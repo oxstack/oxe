@@ -22,6 +22,8 @@ pub struct GenParams {
     pub cache_prompt: bool,
     /// render special (control) tokens in the text
     pub special: bool,
+    /// Chat delimiters that the response parser needs even when the GGUF marks them CONTROL.
+    pub preserved_tokens: Vec<Token>,
     pub ignore_eos: bool,
     /// chat requests: token position of the first user message (the system prompt + tools
     /// end there): anchor checkpoint / prefix-store entry below it
@@ -138,6 +140,7 @@ impl Default for GenParams {
             n_probs: 0,
             cache_prompt: true,
             special: false,
+            preserved_tokens: Vec::new(),
             ignore_eos: false,
             first_user: None,
             query_start: false,
@@ -2944,15 +2947,16 @@ impl<E: Engine> Worker<E> {
             }
             // from the row the token was drawn from (penalties / logit_bias applied), before accept
             let row = run.sampler.effective_row(&run.logits);
+            let piece_for = |id| tok.piece(id, p.special || p.preserved_tokens.contains(&id));
             let probs = (p.n_probs > 0).then(|| TokenProbs {
                 id: t,
-                piece: tok.piece(t, p.special),
+                piece: piece_for(t),
                 prob: token_prob(row, t),
                 top: top_probs(row, p.n_probs)
                     .into_iter()
                     .map(|(id, prob)| ProbEntry {
                         id,
-                        piece: tok.piece(id, p.special),
+                        piece: piece_for(id),
                         prob,
                     })
                     .collect(),
@@ -2967,7 +2971,7 @@ impl<E: Engine> Worker<E> {
                 run.dg.probs_ms += lap(&mut run.tk);
             }
             // process_token: append text, stop strings, send the partial
-            let piece = tok.piece(t, p.special);
+            let piece = piece_for(t);
             run.generated.push_str(&run.dec.push(&piece));
             let incomplete = run.dec.has_pending();
             let mut has_next = true;

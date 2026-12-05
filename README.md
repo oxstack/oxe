@@ -15,7 +15,7 @@ oxstack/snapdragon-engine.
 | `oxe-server` (`crates/server`) | An OpenAI-compatible HTTP server in llama-server shapes, over an `Engine` trait. |
 | `local-ai-memlat-boot` (`crates/memlat`) | The MEMLAT boot-default tool; see [crates/memlat/README.md](crates/memlat/README.md). |
 
-Two engines run behind `oxe-server`:
+The following CPU engines run behind `oxe-server`:
 
 - **`--engine oxe`** (`crates/model`, with `crates/kernels-sys` and `crates/sched`): Ornith-1.5-35B-A3B
   and Qwen3.6-35B-A3B. A static per-model plan, repacked int8 `i8mm` kernels, tiled attention,
@@ -23,6 +23,9 @@ Two engines run behind `oxe-server`:
 - **`--engine flash`** (`crates/qwen4exp`): Qwen3.8-Flash-Next (125B MoE). Dense weights in RAM,
   experts streamed from NVMe through a cache, `O_DIRECT` reads on a dedicated IO core, memory
   admission measured before start.
+
+- **`--engine qwen4`** (also built by the `flash` feature): Qwen4-35B-A3B text inference with
+  mapped experts and SSD-backed n-gram embeddings. See [registering the GGUF](docs/SERVE.md#qwen4-35b-a3b-on-snapdragon).
 
 `--engine stub` serves the tokenizer and chat template only, with no weights; the model-free tests
 and `tools/openai-contract` use it.
@@ -78,9 +81,14 @@ The model-free tests are the workspace minus the Flash crate:
 cargo test --release --locked --workspace --exclude qwen4exp
 ```
 
-**The Flash engine is not built by these commands.** It links a production ggml archive that is
-not in this repository, and the vendored Flash sources do not build from a fresh clone:
-[issue #7](https://github.com/oxstack/oxe/issues/7).
+The ARM64 release includes the native Flash and Qwen4 CPU engines. To reproduce that
+server from public sources, install CMake and Ninja alongside GCC and Rust, then run:
+
+```sh
+export OXF_GGML_PROD="$PWD/target/ggml-prod"
+tools/ci/build_ggml_prod.sh "$(mktemp -d)"
+cargo build --release --locked -p server --bin oxe-server --features flash
+```
 
 ## Quick start
 

@@ -31,6 +31,7 @@ typedef struct fg_ple_params {
     uint32_t head_offsets[16];
     uint32_t head_vocab[16];
     int32_t eos;
+    int32_t qwen4_35b;
 } fg_ple_params;
 
 typedef struct fg_dump {

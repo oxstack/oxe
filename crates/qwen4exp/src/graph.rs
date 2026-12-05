@@ -10,7 +10,6 @@
 use crate::dense::Dense;
 use crate::model::Shards;
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::fs::File;
 use std::os::unix::io::AsRawFd;
 
 #[repr(C)]
@@ -32,6 +31,7 @@ pub struct FgPle {
     pub head_offsets: [u32; 16],
     pub head_vocab: [u32; 16],
     pub eos: i32,
+    pub qwen4_35b: i32,
 }
 #[repr(C)]
 pub struct FgDump {
@@ -168,8 +168,8 @@ impl Drop for Mapped {
 unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
-fn map_file(p: &std::path::Path) -> Result<Mapped, String> {
-    let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+fn map_file(shard: &gguf::Gguf) -> Result<Mapped, String> {
+    let f = shard.file();
     let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
     // SAFETY: read-only shared mapping of a file we keep no writer to.
     let ptr = unsafe {
@@ -185,7 +185,7 @@ fn map_file(p: &std::path::Path) -> Result<Mapped, String> {
     if ptr == libc::MAP_FAILED {
         return Err(format!(
             "mmap {}: {}",
-            p.display(),
+            shard.path.display(),
             std::io::Error::last_os_error()
         ));
     }
@@ -218,11 +218,7 @@ unsafe impl Sync for GraphModel {}
 impl GraphModel {
     /// `map_experts`: give the graph the routed experts from shard mappings (reference / prefill).
     pub fn new(s: &Shards, d: &Dense, map_experts: bool) -> Result<GraphModel, String> {
-        let maps: Vec<Mapped> = s
-            .paths
-            .iter()
-            .map(|p| map_file(p))
-            .collect::<Result<_, _>>()?;
+        let maps: Vec<Mapped> = s.files.iter().map(map_file).collect::<Result<_, _>>()?;
         let (dbase, dlen) = d.region();
         let mut regions = vec![FgRegion {
             base: dbase as *mut c_void,
@@ -286,6 +282,7 @@ impl GraphModel {
             head_offsets: [0; 16],
             head_vocab: [0; 16],
             eos: 0,
+            qwen4_35b: 0,
         };
         for h in 0..16 {
             ple.head_offsets[h] = offs[h] as u32;
@@ -294,6 +291,61 @@ impl GraphModel {
         ple.eos = s
             .meta_u64_pub("qwen4exp.ple.eos_token_id")
             .ok_or("ple eos")? as i32;
+        Self::from_refs(maps, names, &refs, &regions, &ple)
+    }
+
+    pub fn qwen4_35b(path: &std::path::Path) -> Result<Self, String> {
+        let weights = gguf::qwen4::Weights::open(path)?;
+        let maps = weights
+            .files
+            .iter()
+            .map(map_file)
+            .collect::<Result<Vec<_>, _>>()?;
+        let regions = maps
+            .iter()
+            .map(|m| FgRegion {
+                base: m.ptr.cast(),
+                size: m.len,
+            })
+            .collect::<Vec<_>>();
+        let mut refs = Vec::new();
+        let mut names = Vec::new();
+        for (shard, t) in &weights.tensors {
+            let off = weights.files[*shard].header.data_offset + t.offset;
+            let mp = &maps[*shard];
+            tensor_in_mapping(off, t.bytes(), mp.len)?;
+            let mut ne = [1; 4];
+            for (dim, size) in ne.iter_mut().zip(&t.shape) {
+                *dim = *size as i64;
+            }
+            let name = CString::new(t.name.as_str()).map_err(|_| "invalid tensor name")?;
+            refs.push(FgTensorRef {
+                name: name.as_ptr(),
+                ty: t.ty.0 as i32,
+                ne,
+                // SAFETY: the complete tensor lies in the retained mapping.
+                data: unsafe { mp.ptr.add(off as usize) }.cast(),
+                region: *shard as i32,
+            });
+            names.push(name);
+        }
+        let ple = FgPle {
+            mult: weights.multipliers,
+            head_offsets: weights.offsets,
+            head_vocab: weights.vocab,
+            eos: weights.eos,
+            qwen4_35b: 1,
+        };
+        Self::from_refs(maps, names, &refs, &regions, &ple)
+    }
+
+    fn from_refs(
+        maps: Vec<Mapped>,
+        names: Vec<CString>,
+        refs: &[FgTensorRef],
+        regions: &[FgRegion],
+        ple: &FgPle,
+    ) -> Result<Self, String> {
         // SAFETY: refs/regions/ple outlive the call; the model keeps pointers into the arena and the
         // mappings, which GraphModel owns (the arena via the caller's Dense, which must outlive it).
         let m = unsafe {
@@ -302,7 +354,7 @@ impl GraphModel {
                 refs.len() as c_int,
                 regions.as_ptr(),
                 regions.len() as c_int,
-                &ple,
+                ple,
             )
         };
         if m.is_null() {
@@ -905,6 +957,12 @@ mod s1_tests {
         assert!(tensor_in_mapping(4000, 97, 4096).is_err());
         assert!(tensor_in_mapping(u64::MAX - 8, 16, 4096).is_err());
         assert!(tensor_in_mapping(8, u64::MAX, 4096).is_err());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn qwen4_grouped_attention_matches_f64_with_a_sparse_mask() {
+        assert!(super::selftest_attn(512, 5));
     }
 
     /// The real Flash shards (headers only; skipped when absent) pass the parser limits and

@@ -97,7 +97,7 @@ jobs:
             echo "| \`SHA256SUMS\` | the tarball's SHA-256 |"
             echo "| \`oxe-$FILE_VERSION.provenance.jsonl\` | the Sigstore attestation bundle for both files |"
             echo
-            echo "The Flash engine (\`oxe-server --engine flash\`) is not in these binaries: its production ggml archive is not in the source repository (https://github.com/$GITHUB_REPOSITORY/issues/7)."
+            echo "Includes native Qwen4-35B-A3B text inference on Snapdragon. See [model registration](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)."
             echo
             echo "Verify:"
             echo

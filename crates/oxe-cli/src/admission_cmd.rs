@@ -25,7 +25,7 @@ Print JSON allocation bounds from the model header without loading model weights
   --ctx, --ctx-size, -c N         Size allocations for N context positions
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
-  --engine oxe                    Use the native oxe engine
+  --engine oxe|qwen4              Select a native CPU engine (default: detect from GGUF)
   --spec-type TYPE                 Select draft-mtp or none
   --spec-draft-n-max N             Set the draft depth
   --draft, --draft-max, --draft-n N  Enable MTP and set its draft depth
@@ -67,6 +67,7 @@ const NEUTRAL_FLAGS: &[&str] = &["--mlock", "--mtp-sampled", "--json"];
 #[derive(Default)]
 struct Parsed {
     model: Option<String>,
+    engine: Option<String>,
     ctx: Option<usize>,
     cpus: Option<String>,
     prefill_cpus: Option<String>,
@@ -137,11 +138,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--oxe-cpus" => p.cpus = Some(v),
             "--oxe-prefill-cpus" => p.prefill_cpus = Some(v),
             "--engine" => {
-                if v != "oxe" {
+                if !matches!(v.as_str(), "oxe" | "qwen4") {
                     return Err(format!(
-                        "--engine {v}: admission is defined for --engine oxe only (the stub allocates no model; flash has its own streaming admission)"
+                        "--engine {v}: expected --engine oxe or --engine qwen4 (Flash has its own streaming admission)"
                     ));
                 }
+                p.engine = Some(v);
             }
             "--spec-type" => {
                 for t in v.split(',') {
@@ -203,10 +205,92 @@ fn cpu_count(flag: &str, list: &str) -> Result<usize, String> {
     Ok(kept.len())
 }
 
+/// Native, mmap-backed Qwen4 text profile. Account for every backbone
+/// tensor across shards. The n-gram table is faulted by row on demand.
+fn qwen4_report(
+    model: &Path,
+    args: &[String],
+    ctx: Option<usize>,
+    margin: Option<u64>,
+) -> Result<Value, String> {
+    let mut options = args.iter();
+    while let Some(flag) = options.next() {
+        match flag.as_str() {
+            "--json" => (),
+            "--model" | "-m" | "--ctx" | "--ctx-size" | "-c" | "--engine" | "--margin-bytes" => {
+                options.next();
+            }
+            "--ubatch-size" | "-ub" | "--ctx-checkpoints" | "--session-ram-bytes" => {
+                let expected = match flag.as_str() {
+                    "--ctx-checkpoints" => "2",
+                    "--session-ram-bytes" => "0",
+                    _ => "16",
+                };
+                if options.next().map(String::as_str) != Some(expected) {
+                    return Err(format!("the Qwen4 profile requires {flag} {expected}"));
+                }
+            }
+            _ => return Err(format!("unsupported Qwen4 admission option {flag}")),
+        }
+    }
+    let weights = gguf::qwen4::Weights::open(model)?;
+    let ctx = ctx.unwrap_or(16_384);
+    if !(1..=1_048_576).contains(&ctx) {
+        return Err("Qwen4 context must be in 1..=1048576".into());
+    }
+    let margin = margin.unwrap_or(1 << 30);
+    if margin == 0 {
+        return Err("Qwen4 margin must be positive".into());
+    }
+    // Ten attention layers: F16 K and V (2 x 256 each) and two
+    // 128-wide indexer rows. Reserve scratch for the bounded ubatch,
+    // attention mask and indexer, graph arenas, recurrent state and snapshots.
+    let kv = 10 * (2 * 2 * 256 + 2 * 128) * 2;
+    let workspace = (2u64 << 30) + 2048 * (ctx as u64).next_multiple_of(256);
+    Ok(json!({
+        "schema": SCHEMA,
+        "engine": "qwen4",
+        "engine_version": env!("CARGO_PKG_VERSION"),
+        "model": {
+            "path": model,
+            "file_bytes": weights.files.iter().map(|f| f.file_bytes).sum::<u64>(),
+            "resident_weight_bytes": weights.resident_bytes,
+            "architecture": "qwen4exp",
+            "n_ctx_train": 1_048_576,
+        },
+        "arguments": [
+            "--engine", "qwen4", "--ctx-size", ctx.to_string(),
+            "--ubatch-size", "16", "--ctx-checkpoints", "2", "--session-ram-bytes", "0"
+        ],
+        "limits": {
+            "context_window": ctx,
+            "max_output": ctx,
+            "allocation_budget": {
+                "kv_bytes_per_position": kv,
+                "scratch_bytes": workspace,
+                "mtp_state_bytes": 0,
+                "margin_bytes": margin,
+            },
+        },
+        "warnings": [],
+        "weights_note": "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row",
+    }))
+}
+
 /// The whole command on an argument list (after `admission`): the report as JSON, or why not.
 pub fn report_json(args: &[String]) -> Result<Value, String> {
     let p = parse(args)?;
     let model = PathBuf::from(p.model.ok_or("--model is required")?);
+    let file_bytes = std::fs::metadata(&model)
+        .map_err(|e| format!("{}: {e}", model.display()))?
+        .len();
+    let g = gguf::Gguf::open(&model).map_err(|e| format!("{}: {e}", model.display()))?;
+    if gguf::qwen4::is_35b(&g.header) {
+        return qwen4_report(&model, args, p.ctx, p.margin);
+    }
+    if p.engine.as_deref() == Some("qwen4") {
+        return Err("--engine qwen4 requires Qwen4-35B-A3B GGUF".into());
+    }
     let cpus_arg = p.cpus.unwrap_or_else(|| "0-7".to_string());
     let decode = cpu_count("--oxe-cpus", &cpus_arg)?;
     let prefill = match &p.prefill_cpus {
@@ -218,10 +302,6 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     let cache_v = p.cache_v.unwrap_or_else(|| "f16".into());
     let kv = kv_type(&cache_k, &cache_v)?;
 
-    let file_bytes = std::fs::metadata(&model)
-        .map_err(|e| format!("{}: {e}", model.display()))?
-        .len();
-    let g = gguf::Gguf::open(&model).map_err(|e| format!("{}: {e}", model.display()))?;
     // no --ctx: the model's own context_length (stated in the report), never a made-up size
     let (ctx, ctx_source) = match p.ctx {
         Some(c) => (c, "requested"),
