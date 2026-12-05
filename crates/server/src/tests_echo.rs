@@ -36,12 +36,16 @@ pub(crate) fn synth_tokenizer_padded(pad: usize) -> Tokenizer {
 
 /// [`synth_tokenizer_padded`] with another chat template.
 pub(crate) fn synth_tokenizer_with(pad: usize, template: &str) -> Tokenizer {
+    tokenizer_with_specials(pad, template, SPECIALS)
+}
+
+fn tokenizer_with_specials(pad: usize, template: &str, specials: &[(&str, i64)]) -> Tokenizer {
     let table = tokenizer::unicode::byte_to_cpt_table();
     let mut toks: Vec<Meta> = table.iter().map(|c| Meta::Str(c.to_string())).collect();
     let mut types: Vec<Meta> = vec![Meta::Int(1); 256];
     toks.push(Meta::Str("ab".into()));
     types.push(Meta::Int(1));
-    for (s, t) in SPECIALS {
+    for (s, t) in specials {
         toks.push(Meta::Str(s.to_string()));
         types.push(Meta::Int(*t));
     }
@@ -49,7 +53,7 @@ pub(crate) fn synth_tokenizer_with(pad: usize, template: &str) -> Tokenizer {
         toks.push(Meta::Str(format!("zq{i}")));
         types.push(Meta::Int(1));
     }
-    let id = |s: &str| 257 + SPECIALS.iter().position(|(x, _)| *x == s).unwrap() as i64;
+    let id = |s: &str| 257 + specials.iter().position(|(x, _)| *x == s).unwrap() as i64;
     let mut md = HashMap::new();
     md.insert("tokenizer.ggml.model".to_string(), Meta::Str("gpt2".into()));
     md.insert("tokenizer.ggml.pre".to_string(), Meta::Str("qwen2".into()));
@@ -75,7 +79,14 @@ pub(crate) fn synth_tokenizer_with(pad: usize, template: &str) -> Tokenizer {
 }
 
 fn st(scripts: Vec<Vec<u32>>, thinking: bool) -> Arc<State<StubEngine>> {
-    let tok = synth_tokenizer();
+    state_with_tokenizer(synth_tokenizer(), scripts, thinking)
+}
+
+fn state_with_tokenizer(
+    tok: Tokenizer,
+    scripts: Vec<Vec<u32>>,
+    thinking: bool,
+) -> Arc<State<StubEngine>> {
     let mut eng = StubEngine::new(
         1 << 16,
         tok.n_vocab(),
@@ -2210,5 +2221,30 @@ async fn trailing_assistant_continuation_refused_and_h6_unchanged() {
     assert!(
         text.ends_with("Hello<|im_end|>\n"),
         "H6: a finished turn, no opener: {text:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_parses_control_tokens_used_as_reasoning_and_tool_delimiters() {
+    let specials: Vec<_> = SPECIALS.iter().map(|(tag, _)| (*tag, 3)).collect();
+    let tok = tokenizer_with_specials(0, TEMPLATE, &specials);
+    let script = tok.encode("plan</think>\n\n<tool_call>\n<function=weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>", false, true);
+    let st = state_with_tokenizer(tok, vec![script], true);
+    let reply = post(
+        &st,
+        "/v1/chat/completions",
+        json!({
+            "messages":[{"role":"user","content":"Weather?"}],
+            "tools":[{"type":"function","function":{"name":"weather","parameters":{
+                "type":"object","properties":{"city":{"type":"string"}}}}}]
+        }),
+    )
+    .await;
+    let choice = &reply["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["message"]["reasoning_content"], "plan");
+    assert_eq!(
+        choice["message"]["tool_calls"][0]["function"]["name"],
+        "weather"
     );
 }

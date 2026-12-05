@@ -15,6 +15,8 @@ pub mod http;
 pub mod mtp_guard;
 pub mod oxe_engine;
 pub mod prefix_store;
+#[cfg(feature = "flash")]
+pub mod qwen4_engine;
 pub mod sampling;
 pub mod service;
 pub mod startup_check;

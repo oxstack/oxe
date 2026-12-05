@@ -216,6 +216,7 @@ void fg_mtp_stats(const fg_ctx * c, double * out4) {
 }
 
 int fg_mtp_attach(fg_model * m, const fg_tensor_ref * refs, int n, const fg_region * region) {
+    if (m->shape.layers != flash_shape.layers) return -1; // the draft head has Flash geometry
     if (m->mtp && m->mtp->ctx) return -3; // one head per model
     if (!m->mtp) m->mtp = new fg_mtp_model();
     fg_mtp_model & H = *m->mtp;

@@ -87,6 +87,28 @@ oxe models rm ornith
 stores the launch arguments and limits it reports. Narrow `max_output` by hand if you want a
 smaller reply bound.
 
+### Qwen4-35B-A3B on Snapdragon
+
+Build `oxe-server` with the `flash` feature and the production ggml CPU archive described
+in the [build instructions](../README.md#build-from-source). Keep both shards of the
+[Unsloth UD-IQ2_M GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_M)
+in the same directory. Register the first shard:
+
+```sh
+oxe models add /var/lib/local-ai-models/Qwen4-35B-A3B-UD-IQ2_M/*-00001-of-00002.gguf \
+  --id qwen4-35b-a3b-local --ctx 16384
+```
+
+The native `qwen4` CPU graph runs the 40-layer text backbone. The supervisor counts
+backbone weights across the shards. OXE maps the n-gram table from the SSD and reads
+the rows selected by each token. This profile uses ordinary autoregressive decoding.
+
+On Snapdragon, the UD-IQ2_M profile matched all eight greedy tokens from the CPU reference
+(llama.cpp `a105b192467c`) after a 2,356-token prompt at 16K context. Mean KL divergence
+from the reference was 0.0225. Changing the reference prefill batch from 16 to 1 gave 0.0255.
+
+Restart a running `oxe.service` after registering a model so it reads the updated catalog.
+
 ## Importing an oxa settings file
 
 ```sh
@@ -132,6 +154,11 @@ install -Dm644 packaging/systemd/oxe.service ~/.config/systemd/user/oxe.service
 systemctl --user daemon-reload
 systemctl --user enable --now oxe
 ```
+
+An OpenAI-compatible client connects to this listener. Enabling the unit starts the listener
+at user login. Model discovery leaves the weights unloaded. The first completion starts the
+model child, subject to its memory budget. A connection refusal means there is no reachable
+listener. An HTTP 503 with an admission error gives the available and required memory.
 
 The service tests use `OXE_SERVE_FAKE_MEMORY=1` with a fake child; that hook is internal and
 must not be set in a real service.

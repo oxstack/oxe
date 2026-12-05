@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash (default oxe: real weights, qwen35moe/qwen35 only; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35 and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill device|emu --oxe-npu-go-file PATH (guarded W2 experiment, optional build; off by default)]
   [--spec-type draft-mtp|none] [--spec-draft-n-max N (1-3)] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
@@ -819,10 +819,17 @@ fn main() {
     if engine == "oxe" {
         match gguf::Gguf::open(&model) {
             Ok(gguf) => {
-                if let Err(error) = model::desc::ModelDesc::from_header(&gguf.header) {
+                if gguf::qwen4::is_35b(&gguf.header) {
+                    engine = "qwen4".to_owned();
+                } else if let Err(error) = model::desc::ModelDesc::from_header(&gguf.header) {
+                    let supported = if cfg!(feature = "flash") {
+                        "qwen35moe, qwen35 and Qwen4-35B-A3B"
+                    } else {
+                        "qwen35moe and qwen35"
+                    };
                     eprintln!(
                         "oxe-server: {error}\n\
-                         oxe-server: this build runs qwen35moe and qwen35 weights only; {model} cannot be served.\n\
+                         oxe-server: this build runs {supported} weights only; {model} cannot be served.\n\
                          oxe-server: pass --engine stub (protocol/template tests only, no weights) to serve without a model."
                     );
                     std::process::exit(1)
@@ -836,6 +843,11 @@ fn main() {
                 std::process::exit(1)
             }
         }
+    }
+    #[cfg(not(feature = "flash"))]
+    if engine == "qwen4" {
+        eprintln!("Qwen4-35B-A3B needs oxe-server built with --features flash");
+        std::process::exit(1);
     }
     // O-27 / F122: the Flash cache tier is decided here, before anything of the model (tokenizer included) is read;
     // the engine then opens the chosen size, and /props reports the decision as engine_status.flash_cache
@@ -1180,6 +1192,36 @@ fn main() {
             )
         }
         #[cfg(feature = "flash")]
+        "qwen4" => {
+            let eng = server::qwen4_engine::Qwen4Engine::open(
+                std::path::Path::new(&model),
+                n_ctx,
+                flash_threads,
+                flash_threads_batch,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Qwen4 engine: {e}");
+                std::process::exit(1)
+            });
+            serve(
+                cfg,
+                tok,
+                eng,
+                sess,
+                ubatch,
+                prefix,
+                host,
+                port,
+                engine,
+                n_ctx,
+                repeat_watchdog,
+                None,
+                None,
+                false,
+                access,
+            )
+        }
+        #[cfg(feature = "flash")]
         "flash" => {
             // O-21: prompt prefixes stay off the unencrypted weights partition (the sidecar's directory tree)
             let prefix = prefix.filter(|p| match server::prefix_store::inside_dir_of(&p.dir, flash_sidecar.as_deref()) {
@@ -1262,7 +1304,7 @@ fn main() {
             eprintln!(
                 "unknown engine {x} (stub|oxe{})",
                 if cfg!(feature = "flash") {
-                    "|flash"
+                    "|flash|qwen4"
                 } else {
                     ""
                 }

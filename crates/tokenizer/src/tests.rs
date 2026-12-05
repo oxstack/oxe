@@ -168,3 +168,29 @@ fn special_tokens_ornith() {
     assert_eq!(tok.decode(&[tc], false), "<tool_call>");
     assert!(tok.chat_template.is_some());
 }
+
+#[test]
+fn qwen4_prefers_a_whole_word_before_applying_merges() {
+    use crate::gguf_meta::Meta;
+    let strings =
+        |words: &[&str]| Meta::Array(words.iter().map(|s| Meta::Str(s.to_string())).collect());
+    let mut md = HashMap::from([
+        ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Meta::Str("qwen4".into())),
+        (
+            "tokenizer.ggml.tokens".into(),
+            strings(&["a", "b", "c", "ab", "abc"]),
+        ),
+        ("tokenizer.ggml.merges".into(), strings(&["a b"])),
+    ]);
+    let qwen4 = Tokenizer::from_metadata(&md).unwrap();
+    assert_eq!(qwen4.encode("abc", false, false), vec![4]);
+    assert_eq!(qwen4.encode("aba", false, false), vec![3, 0]);
+    md.insert("tokenizer.ggml.pre".into(), Meta::Str("qwen35".into()));
+    assert_eq!(
+        Tokenizer::from_metadata(&md)
+            .unwrap()
+            .encode("abc", false, false),
+        vec![3, 2]
+    );
+}
