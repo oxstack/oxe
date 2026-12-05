@@ -22,7 +22,12 @@ cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES" "$STAGE/"
 cp "$ROOT/vendor/ggml-subset/LICENSE" "$STAGE/licenses/ggml-subset-LICENSE"
 packages=$("$ROOT/tools/ci/binary_packages.py" "$@")
 for package in $packages; do
-  (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package")
+  features=()
+  if [[ $package == server ]]; then
+    features=(--features flash)
+    "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
+  fi
+  (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package" "${features[@]}")
 done
 
 # Highest glibc symbol version any binary needs.
@@ -53,8 +58,8 @@ compiled with target-cpu=oryon-1 and the vendored ggml kernels with
 to stop with "Illegal instruction"; this has not been tested.
 OS:  Linux aarch64 with glibc $glibc or newer.
 
-The Flash engine (oxe-server --engine flash) is not part of these binaries: it links a
-production ggml archive that is not in the source repository (issue #7).
+oxe-server includes the native Flash and Qwen4 CPU engines. The pinned ggml build sources
+and licences are recorded in FLASH-SOURCE-LICENSES.json and licenses/.
 
 Usage: README.md of https://github.com/$repo. No model weights are included.
 

@@ -1043,3 +1043,44 @@ fn a_generating_request_without_a_user_turn_still_fails() {
         );
     }
 }
+
+#[test]
+fn generation_mask_tags_preserve_assistant_text_and_whitespace() {
+    let tmpl = ChatTemplate::new(
+        "A \n{%- generation -%}\n {{ content }} \n{%- endgeneration -%}\n B",
+        "",
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        tmpl.render_ctx(&json!({"content":"answer"})).unwrap(),
+        "AanswerB"
+    );
+}
+
+#[test]
+fn qwen4_resolves_openai_medium_and_explicit_thinking_override() {
+    let tmpl = ChatTemplate::new(
+        "{# <think> #}{% if reasoning_effort is defined and reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('unsupported effort') }}{% endif %}",
+        "", "",
+    ).unwrap();
+    for (body, thinking, effort) in [
+        (json!({"reasoning_effort":"medium"}), true, None),
+        (json!({"reasoning_effort":"high"}), true, Some("high")),
+        (
+            json!({"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}}),
+            false,
+            None,
+        ),
+    ] {
+        let mut body = body;
+        body["messages"] = json!([{"role":"user","content":"Hi"}]);
+        let inp = chat_inputs(&body, &ServerChatOptions::default(), &tmpl).unwrap();
+        assert_eq!(inp.enable_thinking, thinking);
+        assert_eq!(
+            inp.extra.get("reasoning_effort").and_then(Json::as_str),
+            effort
+        );
+        apply(&tmpl, &inp).unwrap();
+    }
+}

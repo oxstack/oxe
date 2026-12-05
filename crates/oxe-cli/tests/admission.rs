@@ -217,7 +217,7 @@ fn admission_report_refuses_unknown_architecture_with_reason() {
         (vec!["--ctx", "999999"], "trained context"),
         (
             vec!["--ctx", "4096", "--engine", "stub"],
-            "--engine oxe only",
+            "--engine oxe or --engine qwen4",
         ),
     ] {
         let out = admission(&mini, &extra);
