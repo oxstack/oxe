@@ -89,8 +89,7 @@ smaller reply bound.
 
 ### Qwen4-35B-A3B on Snapdragon
 
-Build `oxe-server` with the `flash` feature and the production ggml CPU archive described
-in the [build instructions](../README.md#build-from-source). Keep both shards of the
+Use the ARM64 release of `oxe-server` or follow the [source build instructions](../README.md#build-from-source) for the `flash` feature. Keep both shards of the
 [Unsloth UD-IQ2_M GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_M)
 in the same directory. Register the first shard:
 

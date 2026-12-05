@@ -81,16 +81,14 @@ The model-free tests are the workspace minus the Flash crate:
 cargo test --release --locked --workspace --exclude qwen4exp
 ```
 
-**The Flash engine is not built by these commands.** It links a production ggml archive that is
-not in this repository. With the production archive and its matching headers installed via
-`tools/sync_ggml_prod.sh` (or located through `OXF_GGML_PROD`), build the native Flash and Qwen4 server:
+The ARM64 release includes the native Flash and Qwen4 CPU engines. To reproduce that
+server from public sources, install CMake and Ninja alongside GCC and Rust, then run:
 
 ```sh
+export OXF_GGML_PROD="$PWD/target/ggml-prod"
+tools/ci/build_ggml_prod.sh "$(mktemp -d)"
 cargo build --release --locked -p server --bin oxe-server --features flash
 ```
-
-The standalone Flash build dependency is tracked in
-[issue #7](https://github.com/oxstack/oxe/issues/7).
 
 ## Quick start
 

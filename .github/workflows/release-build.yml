@@ -4,8 +4,7 @@ name: release-build
 #
 # The tarball holds oxe, oxe-server and local-ai-memlat-boot under usr/bin/, built by the pinned
 # Rust toolchain and the Fedora 44 GCC 16 container the vendored kernels were bit-matched with
-# (tools/ci/setup_toolchain.sh). The Flash feature is not built: it links a production ggml
-# archive that is not in this repository (issue #7).
+# (tools/ci/setup_toolchain.sh). Build the native Flash/Qwen4 CPU dependency from its public pins.
 on:
   workflow_call:
     inputs:
@@ -37,6 +36,8 @@ jobs:
     container:
       image: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
     timeout-minutes: 180
+    env:
+      OXF_GGML_PROD: ${{ github.workspace }}/target/ggml-prod
     steps:
       # The fedora image ships no git, so actions/checkout would fall back to the REST source
       # archive without .git and every later `git ls-files` would fail. Install it first.
@@ -85,11 +86,15 @@ jobs:
         run: git ls-files -z | xargs -0 touch -c --
       - name: Rust cache result
         run: echo "Rust cache exact hit = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build the pinned ggml CPU libraries
+        run: tools/ci/build_ggml_prod.sh "$RUNNER_TEMP/ggml-source"
+      - name: Check native Qwen4 attention
+        run: cargo test --release --locked -p qwen4exp --lib graph::s1_tests::qwen4_grouped_attention_matches_f64_with_a_sparse_mask -- --exact
       - name: Build the release binaries
         env:
           OX_BUILD_VERSION: ${{ steps.v.outputs.stamp }}
         run: |
-          cargo build --release --locked -p server --bin oxe-server
+          cargo build --release --locked -p server --bin oxe-server --features flash
           cargo build --release --locked -p oxe-cli --bin oxe
           cargo build --release --locked --bin local-ai-memlat-boot
       - name: Binaries report the packaged version
