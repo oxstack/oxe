@@ -426,7 +426,11 @@ pub fn chat_inputs(
             }
             // the template sees only the effort levels (`low` .. `xhigh`); the off words and an
             // unknown word are not passed on (a template that lists its efforts raises on any other)
-            if matches!(re.as_str(), "low" | "medium" | "high" | "xhigh") {
+            // Qwen4 has low, high (its default), xhigh and off. Let its template
+            // choose the default for medium and resolve off from the explicit switch.
+            if tmpl.qwen4_efforts && (!enable_thinking || re == "medium") {
+                kwargs.remove("reasoning_effort");
+            } else if matches!(re.as_str(), "low" | "medium" | "high" | "xhigh") {
                 kwargs.insert("reasoning_effort".into(), Json::String(re.clone()));
             } else {
                 kwargs.remove("reasoning_effort");

@@ -4,6 +4,7 @@
 //! (`parse_builtin`), including its handling of long arrays (> 4096 items are counted,
 //! not stored) and the data-section alignment rule. Tensor payloads are never read here.
 
+pub mod qwen4;
 use memmap2::Mmap;
 use std::fmt;
 use std::fs::File;
@@ -428,6 +429,11 @@ pub struct Gguf {
 }
 
 impl Gguf {
+    /// The read-only file whose header and tensor extents were validated.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Gguf> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?;

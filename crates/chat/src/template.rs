@@ -328,6 +328,7 @@ pub struct ChatTemplate {
     pub format: Format,
     /// template mentions `<think>`
     pub supports_thinking: bool,
+    pub(crate) qwen4_efforts: bool,
 }
 
 impl ChatTemplate {
@@ -341,7 +342,12 @@ impl ChatTemplate {
         env.add_function("strftime_now", |f: String| -> Result<Value, Error> {
             Ok(Value::from(strftime_now(&f)))
         });
-        env.add_template_owned("chat", source.to_string())?;
+        // Hugging Face generation blocks mark the assistant-token training mask.
+        // During inference they render their body with the original whitespace.
+        let render_source = source
+            .replace("{%- generation -%}", "{%- if true -%}")
+            .replace("{%- endgeneration -%}", "{%- endif -%}");
+        env.add_template_owned("chat", render_source)?;
         let format = if source.contains("<tool_call>")
             && source.contains("<function=")
             && source.contains("<parameter=")
@@ -358,6 +364,8 @@ impl ChatTemplate {
             eos_token: eos_token.to_string(),
             format,
             supports_thinking: source.contains("<think>"),
+            qwen4_efforts: source
+                .contains("reasoning_effort not in ('xhigh', 'high', 'low', 'off')"),
         })
     }
 

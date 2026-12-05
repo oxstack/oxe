@@ -765,10 +765,28 @@ fn prepare_model(
             model.model.display()
         ));
     }
+    let engine = model
+        .arguments
+        .windows(2)
+        .filter(|pair| pair[0] == "--engine")
+        .next_back()
+        .map_or("oxe", |pair| pair[1].as_str());
+    // Match oxe-server's automatic native dispatch as well as explicit
+    // catalogs. A shard's file size alone can omit most of the backbone.
+    let qwen4 = engine == "qwen4"
+        || (engine == "oxe"
+            && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header)));
+    let resident_bytes = if qwen4 {
+        gguf::qwen4::Weights::open(&model.model)
+            .map_err(|e| format!("models.{id}: {e}"))?
+            .resident_bytes
+    } else {
+        weights.len()
+    };
     let required = admission::required(
         &model.allocation_budget.to_json(),
         model.context_window,
-        weights.len(),
+        resident_bytes,
     )
     .map_err(|error| format!("models.{id}: {error}"))?;
     let mut arguments: Vec<OsString> = model.arguments.iter().map(OsString::from).collect();
