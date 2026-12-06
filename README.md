@@ -33,8 +33,9 @@ and `tools/openai-contract` use it.
 ## Requirements
 
 - Linux on aarch64. The packaged binaries target ARMv8.6-A cores with dotprod, i8mm, fp16 and
-  bf16, and were measured on the Snapdragon X Elite (X1E80100) only; the X Plus has not been
-  tested. A core without i8mm or bf16 is expected to stop with "Illegal instruction".
+  bf16. The Snapdragon X Elite (X1E80100) is the original performance baseline. Native
+  Qwen4-35B-A3B text inference at 16K context is also verified on the Lenovo IdeaCentre Mini
+  01Q8X10 (Snapdragon X Plus X1P42100).
 - CPU only. The release binaries contain no Adreno GPU or NPU path.
 - Model weights are not part of this repository: bring your own GGUF files.
 

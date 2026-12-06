@@ -89,18 +89,39 @@ smaller reply bound.
 
 ### Qwen4-35B-A3B on Snapdragon
 
-Use the ARM64 release of `oxe-server` or follow the [source build instructions](../README.md#build-from-source) for the `flash` feature. Keep both shards of the
+Use an ARM64 release with the Qwen4 engine or follow the
+[source build instructions](../README.md#build-from-source) for the `flash` feature.
+The engine loads GGUF. Put both shards of the
 [Unsloth UD-IQ2_M GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_M)
-in the same directory. Register the first shard:
+on the SSD you want OXE to read from. With the Hugging Face CLI installed, use:
 
 ```sh
-oxe models add /var/lib/local-ai-models/Qwen4-35B-A3B-UD-IQ2_M/*-00001-of-00002.gguf \
-  --id qwen4-35b-a3b-local --ctx 16384
+model_dir=/mnt/data/models/Qwen4-35B-A3B-GGUF  # Set this to a directory on your SSD.
+hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-IQ2_M/*' --local-dir "$model_dir"
+model="$model_dir/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf"
+oxe admission --model "$model" --ctx 16384 --json
+oxe models add "$model" --id qwen4-35b-a3b-local --ctx 16384
 ```
 
 The native `qwen4` CPU graph runs the 40-layer text backbone. The supervisor counts
 backbone weights across the shards. OXE maps the n-gram table from the SSD and reads
 the rows selected by each token. This profile uses ordinary autoregressive decoding.
+The two shards total about 25 GiB on disk. At 16K context this quantization requires
+about 17 GiB available for the no-swap memory admission check, including the engine's
+scratch space and safety margin.
+
+This profile was smoke-tested on the Lenovo IdeaCentre Mini 01Q8X10 with Snapdragon
+X Plus X1P42100 (8 Oryon cores, 32 GB RAM), Omarchy Linux and an ext4 secondary NVMe.
+The ARM64 release generated text from SSD-backed weights at 16K context through
+the loopback OXE service and the OX gateway. The OXE API also returned a structured
+function call with the expected arguments.
+
+Qwen4 uses in-memory prompt checkpoints and assistant-token replay while the
+engine is loaded. On the Mini, a repeated 37-token prompt reused 32 cached tokens.
+OXE defaults to a seven-day TTL for assistant-token replay and for the optional
+persistent state cache on engines that support it. For this Qwen4 profile, the
+10-minute idle unload releases all inference cache with the engine process.
+The GGUF weights stay on disk for the next request.
 
 On Snapdragon, the UD-IQ2_M profile matched all eight greedy tokens from the CPU reference
 (llama.cpp `a105b192467c`) after a 2,356-token prompt at 16K context. Mean KL divergence

@@ -6,7 +6,7 @@
 #
 # usage: tools/openai-contract/run.sh --mode engine [--server BIN] [--work DIR]
 #                                     [--venv DIR] [--strict] [--keep]
-#   --server BIN   a built oxe-server (default: cargo build --release --locked -p server in engine/)
+#   --server BIN   a built oxe-server (default: build it from the repository root)
 #   --venv DIR     a venv to (re)use for the SDK (default: DIR under --work); requirements.txt is installed
 #   --strict       no expected failures (ignore xfail.<mode>.txt)
 #   --keep         keep the work directory and its logs
@@ -78,11 +78,13 @@ start_engine() { # name, extra args...
   started=$port
 }
 if [ -z "$server" ]; then
-  (cd "$repo/engine" && cargo build --release --locked -p server --bin oxe-server)
-  server="${CARGO_TARGET_DIR:-$repo/engine/target}/release/oxe-server"
+  (cd "$repo" && cargo build --release --locked -p server --bin oxe-server)
+  target_dir=${CARGO_TARGET_DIR:-target}
+  [[ $target_dir = /* ]] || target_dir="$repo/$target_dir"
+  server="$target_dir/release/oxe-server"
 fi
 [ -x "$server" ] || { echo "no oxe-server at $server" >&2; exit 2; }
-python3 -I "$repo/engine/tools/ci/synth_qwen36_model.py" --fixture "$repo/engine/tests/fixtures/qwen36-tokenizer.json.gz" \
+python3 -I "$repo/tools/ci/synth_qwen36_model.py" --fixture "$repo/tests/fixtures/qwen36-tokenizer.json.gz" \
   --out "$work/synth-qwen36.gguf" >"$work/logs/synth.log" 2>&1
 start_engine e1 --stub-prefill-us 2000; e1=$started
 start_engine e2 --stub-reply "$TOOL_REPLY"; e2=$started
