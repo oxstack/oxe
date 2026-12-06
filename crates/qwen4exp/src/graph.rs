@@ -296,6 +296,10 @@ impl GraphModel {
 
     pub fn qwen4_35b(path: &std::path::Path) -> Result<Self, String> {
         let weights = gguf::qwen4::Weights::open(path)?;
+        Self::qwen4_35b_from_weights(&weights)
+    }
+
+    pub fn qwen4_35b_from_weights(weights: &gguf::qwen4::Weights) -> Result<Self, String> {
         let maps = weights
             .files
             .iter()
