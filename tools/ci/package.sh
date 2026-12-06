@@ -52,7 +52,8 @@ Binaries (usr/bin/):
 $sums
 
 CPU: ARMv8.6-A with dotprod, i8mm, fp16 and bf16, no SVE needed. Tuned for and measured
-on the Snapdragon X Elite (X1E80100) only; the X Plus has not been tested. The Rust code is
+on the Snapdragon X Elite (X1E80100). Qwen4 text inference is also verified on the
+Lenovo IdeaCentre Mini 01Q8X10 (Snapdragon X Plus X1P42100). The Rust code is
 compiled with target-cpu=oryon-1 and the vendored ggml kernels with
 -march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme. A core without i8mm or bf16 is expected
 to stop with "Illegal instruction"; this has not been tested.
