@@ -239,6 +239,61 @@ struct fg_ctx {
     Qwen4AttnShared * qwen4_attn = nullptr;
 };
 
+// i8mm repacked dense matmul (kernels-sys callbacks, set once by Rust)
+static fg_repack_ops g_repack_ops = {};
+static int g_repack_tag = 0;
+
+static inline bool fg_is_repacked(const ggml_tensor * w) {
+    return w != nullptr && w->extra == (void *) &g_repack_tag;
+}
+
+static inline bool repack_type_ok(ggml_type ty) {
+    return ty == GGML_TYPE_Q4_K || ty == GGML_TYPE_Q5_K || ty == GGML_TYPE_Q6_K || ty == GGML_TYPE_Q8_0;
+}
+
+static inline int repack_vl_ty(ggml_type ty) {
+    switch (ty) {
+        case GGML_TYPE_Q4_K: return 4;
+        case GGML_TYPE_Q5_K: return 5;
+        case GGML_TYPE_Q6_K: return 6;
+        case GGML_TYPE_Q8_0: return 80;
+        default: return 0;
+    }
+}
+
+static inline size_t repack_act_row_bytes(ggml_type wty, int64_t K) {
+    return wty == GGML_TYPE_Q8_0 ? (size_t) (K / 32) * 34u : (size_t) (K / 256) * 292u;
+}
+
+static inline int64_t repack_nr_group(ggml_type wty) {
+    return wty == GGML_TYPE_Q8_0 ? 4 : 8;
+}
+
+static inline void repack_quant_row(ggml_type wty, const float * x, void * y, int64_t K) {
+    if (wty == GGML_TYPE_Q8_0) g_repack_ops.quant_row_q80(x, y, K);
+    else                       g_repack_ops.quant_row_q8k(x, y, K);
+}
+
+static inline void repack_gemv(ggml_type wty, int K, float * s, const void * w, const void * a, int nc) {
+    switch (wty) {
+        case GGML_TYPE_Q4_K: g_repack_ops.gemv_q4k(K, s, 0, w, a, 1, nc); break;
+        case GGML_TYPE_Q5_K: g_repack_ops.gemv_q5k(K, s, 0, w, a, 1, nc); break;
+        case GGML_TYPE_Q6_K: g_repack_ops.gemv_q6k(K, s, 0, w, a, 1, nc); break;
+        case GGML_TYPE_Q8_0: g_repack_ops.gemv_q80(K, s, 0, w, a, 1, nc); break;
+        default: GGML_ABORT("repack_gemv: unsupported type");
+    }
+}
+
+static inline void repack_gemm(ggml_type wty, int K, float * s, size_t bs, const void * w, const void * a, int nr, int nc) {
+    switch (wty) {
+        case GGML_TYPE_Q4_K: g_repack_ops.pf_gemm_q4k(K, s, bs, w, a, nr, nc); break;
+        case GGML_TYPE_Q5_K: g_repack_ops.gemm_q5k(K, s, bs, w, a, nr, nc); break;
+        case GGML_TYPE_Q6_K: g_repack_ops.pf_gemm_q6k(K, s, bs, w, a, nr, nc); break;
+        case GGML_TYPE_Q8_0: g_repack_ops.gemm_q80(K, s, bs, w, a, nr, nc); break;
+        default: GGML_ABORT("repack_gemm: unsupported type");
+    }
+}
+
 // S-c fused decode phases (model-free bitwise tests in flash-m3 selftest; wired behind fg_options.fuse)
 #include "flash_fuse_hc.inc"
 #include "flash_fuse_ffn.inc"
@@ -942,61 +997,6 @@ void mm_cols_op(ggml_tensor * dst, int ith, int nth, void *);
 // T2 (fg_mtp_set_verify_cache): verify graphs of 1..FG_GRAPH_SLOTS rows are kept per width like the decode graph
 // (their own slots, so a one-row verify never replaces the plain decode graph). Process-wide, default off.
 int g_mtp_verify_cache = 0;
-
-// i8mm repacked dense matmul (kernels-sys callbacks, set once by Rust)
-fg_repack_ops g_repack_ops = {};
-int g_repack_tag = 0;
-
-inline bool fg_is_repacked(const ggml_tensor * w) {
-    return w != nullptr && w->extra == (void *) &g_repack_tag;
-}
-
-inline bool repack_type_ok(ggml_type ty) {
-    return ty == GGML_TYPE_Q4_K || ty == GGML_TYPE_Q5_K || ty == GGML_TYPE_Q6_K || ty == GGML_TYPE_Q8_0;
-}
-
-inline int repack_vl_ty(ggml_type ty) {
-    switch (ty) {
-        case GGML_TYPE_Q4_K: return 4;
-        case GGML_TYPE_Q5_K: return 5;
-        case GGML_TYPE_Q6_K: return 6;
-        case GGML_TYPE_Q8_0: return 80;
-        default: return 0;
-    }
-}
-
-inline size_t repack_act_row_bytes(ggml_type wty, int64_t K) {
-    return wty == GGML_TYPE_Q8_0 ? (size_t) (K / 32) * 34u : (size_t) (K / 256) * 292u;
-}
-
-inline int64_t repack_nr_group(ggml_type wty) {
-    return wty == GGML_TYPE_Q8_0 ? 4 : 8;
-}
-
-inline void repack_quant_row(ggml_type wty, const float * x, void * y, int64_t K) {
-    if (wty == GGML_TYPE_Q8_0) g_repack_ops.quant_row_q80(x, y, K);
-    else                       g_repack_ops.quant_row_q8k(x, y, K);
-}
-
-inline void repack_gemv(ggml_type wty, int K, float * s, const void * w, const void * a, int nc) {
-    switch (wty) {
-        case GGML_TYPE_Q4_K: g_repack_ops.gemv_q4k(K, s, 0, w, a, 1, nc); break;
-        case GGML_TYPE_Q5_K: g_repack_ops.gemv_q5k(K, s, 0, w, a, 1, nc); break;
-        case GGML_TYPE_Q6_K: g_repack_ops.gemv_q6k(K, s, 0, w, a, 1, nc); break;
-        case GGML_TYPE_Q8_0: g_repack_ops.gemv_q80(K, s, 0, w, a, 1, nc); break;
-        default: GGML_ABORT("repack_gemv: unsupported type");
-    }
-}
-
-inline void repack_gemm(ggml_type wty, int K, float * s, size_t bs, const void * w, const void * a, int nr, int nc) {
-    switch (wty) {
-        case GGML_TYPE_Q4_K: g_repack_ops.pf_gemm_q4k(K, s, bs, w, a, nr, nc); break;
-        case GGML_TYPE_Q5_K: g_repack_ops.gemm_q5k(K, s, bs, w, a, nr, nc); break;
-        case GGML_TYPE_Q6_K: g_repack_ops.pf_gemm_q6k(K, s, bs, w, a, nr, nc); break;
-        case GGML_TYPE_Q8_0: g_repack_ops.gemm_q80(K, s, bs, w, a, nr, nc); break;
-        default: GGML_ABORT("repack_gemm: unsupported type");
-    }
-}
 
 // dst: I8 [T * act_rb]; src[0] = x F32 contiguous [K, ...]; ud = 1 for Q8_0, 0 for Q8_K
 void repack_pack_op(ggml_tensor * dst, int ith, int nth, void * ud) {
@@ -1855,7 +1855,7 @@ struct G {
         const Layer & L = m.layers[il];
         ggml_tensor * cur_in = cur;
         fused_ffn_out = nullptr;
-        ggml_tensor * fr = (c.opts.fuse & FG_FUSE_ROUTER) ? fuse_build_router(ctx0, c.fuse_barrier(), cur, L.ffn_gate_inp) : nullptr;
+        ggml_tensor * fr = (c.opts.fuse & FG_FUSE_ROUTER) ? fuse_build_router(ctx0, c.fuse_barrier(), cur, L.ffn_gate_inp, m.shape.active) : nullptr;
         ggml_tensor * selected_experts;
         ggml_tensor * weights;
         if ((c.opts.fuse & FG_FUSE_ROUTER) && !fr) c.fuse_fallback[3]++;
@@ -1863,8 +1863,8 @@ struct G {
             // S-c P5: logits, softmax, top-k, weights and their normalisation in one node (bitwise = the nodes below)
             c.fuse_built[3]++;
             cb(fr, "router_fused", il);
-            selected_experts = fuse_router_selected(ctx0, fr, n_tokens);
-            weights = fuse_router_weights(ctx0, fr, n_tokens);
+            selected_experts = fuse_router_selected(ctx0, fr, n_tokens, m.shape.active);
+            weights = fuse_router_weights(ctx0, fr, n_tokens, m.shape.active);
             ggml_build_forward_expand(gf, weights);
         } else {
         ggml_tensor * logits = mm(L.ffn_gate_inp, cur);
@@ -1942,7 +1942,7 @@ struct G {
             if (fc) {
                 c.fuse_built[4]++;
                 cb(fc, "shexp_combine_fused", il);
-                fused_ffn_out = fuse_shexp_combine_out(ctx0, fc, n_tokens);
+                fused_ffn_out = fuse_shexp_combine_out(ctx0, fc, n_tokens, m.shape.embedding);
                 return fused_ffn_out;
             }
         }
@@ -2345,8 +2345,10 @@ int fg_selftest_abort(void) {
 
 void fg_ctx_set_options(fg_ctx * c, const fg_options * o) {
     c->opts = *o;
-    // These specialized phases assume the original 125B geometry.
-    if (c->m->shape.layers != flash_shape.layers) c->opts.fuse = 0;
+    // P3/P4 (GDN) and P7/P8 (ATTN) still assume the 125B Flash geometry; P1/P2/P5/P6 are parameterized.
+    if (c->m->shape.layers != flash_shape.layers) {
+        c->opts.fuse &= (FG_FUSE_HC | FG_FUSE_HCPOST | FG_FUSE_ROUTER | FG_FUSE_COMB);
+    }
 }
 void fg_ctx_profile_reset(fg_ctx * c) { c->prof.clear(); }
 void fg_ctx_timing(fg_ctx * c, double * out5, int reset) {

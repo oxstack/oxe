@@ -72,8 +72,8 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--flash-hotset FILE|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/flash/hotset.bin: expert ids, written after requests and at shutdown)]
   [--flash-warmup 0|1 (0: the hot-set file is written but never read back; 1: re-read the expert hot set at start and on state resume)]
   [--flash-attn-tile 0|1] [--flash-dense-gemm 0|1] [--flash-expert-tile 0|1] (flash prefill compute, fast path; default 1 each)
-  (MTP default per model: Qwen3.6 draft-mtp depth 2; Ornith depth 2 only with a sidecar head
-   (Qwen3.6's, tools/extract_mtp_head.py), else off; Qwen4 built-in blk.40 head opt-in via --spec-type draft-mtp; flags override)";
+  (MTP default per model: Qwen3.6 and Qwen4 draft-mtp depth 2 when built-in head is present;
+   Ornith depth 2 only with a sidecar head (Qwen3.6's, tools/extract_mtp_head.py), else off; flags override)";
 
 /// llama-server flags accepted for drop-in argv compatibility (flag, takes a value)
 const IGNORED: &[(&str, bool)] = &[
@@ -1216,8 +1216,8 @@ fn main() {
             };
             let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
             let qwen4_spec_depth = match spec_mtp {
-                Some(true) => draft_n_max.unwrap_or(2).min(3),
-                _ => 0,
+                Some(false) => 0,
+                _ => draft_n_max.unwrap_or(2).min(3),
             };
             let mut extra_vocab_ids = Vec::<i32>::new();
             for name in [

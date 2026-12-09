@@ -52,14 +52,15 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * res = dst->src[0]; // residual  [N_EMBD, HC, nt]
     const ggml_tensor * blk = dst->src[1]; // block_out [N_EMBD, nt]
     const ggml_tensor * inj = dst->src[2]; // inject    [HC, nt]
+    const int64_t embd = dst->ne[0];
     const int64_t nt = dst->ne[2];
 
-    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == N_EMBD && dst->ne[1] == HC && dst->ne[3] == 1);
-    GGML_ASSERT(dst->nb[0] == sizeof(float) && dst->nb[1] == N_EMBD * sizeof(float) &&
-                dst->nb[2] == N_EMBD * HC * sizeof(float));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && embd > 0 && embd <= N_EMBD && dst->ne[1] == HC && dst->ne[3] == 1);
+    GGML_ASSERT(dst->nb[0] == sizeof(float) && dst->nb[1] == (size_t) embd * sizeof(float) &&
+                dst->nb[2] == (size_t) embd * HC * sizeof(float));
     GGML_ASSERT(nt >= 1 && nt <= COMB_MAX_TOK);
-    GGML_ASSERT(res->type == GGML_TYPE_F32 && res->ne[0] == N_EMBD && res->ne[1] == HC && res->ne[2] == nt);
-    GGML_ASSERT(blk->type == GGML_TYPE_F32 && blk->ne[0] == N_EMBD && blk->ne[1] == nt && blk->ne[2] == 1);
+    GGML_ASSERT(res->type == GGML_TYPE_F32 && res->ne[0] == embd && res->ne[1] == HC && res->ne[2] == nt);
+    GGML_ASSERT(blk->type == GGML_TYPE_F32 && blk->ne[0] == embd && blk->ne[1] == nt && blk->ne[2] == 1);
     GGML_ASSERT(inj->type == GGML_TYPE_F32 && inj->ne[0] == HC && inj->ne[1] == nt);
 
     float * out = (float *) dst->data;
@@ -77,12 +78,12 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     bar->wait(nth); // barrier 1
 
     // (B) out[i0, hc, t] = round(block_out[i0, t] * w[t, hc]) + residual[i0, hc, t], flat index ir = dst linear index
-    const int64_t nr = N_EMBD * HC * nt;
+    const int64_t nr = embd * HC * nt;
     fuse_split(nr, ith, nth, 1, lo, hi);
     for (int64_t ir = lo; ir < hi; ++ir) {
-        const int64_t i0   = ir % N_EMBD;
-        const int64_t idst = (ir / N_EMBD) % HC;
-        const int64_t t    = ir / (N_EMBD * HC);
+        const int64_t i0   = ir % embd;
+        const int64_t idst = (ir / embd) % HC;
+        const int64_t t    = ir / (embd * HC);
         const float xv = *(const float *) ((const char *) blk->data + i0 * blk->nb[0] + t * blk->nb[1]);
         const float pv = g_comb_w[t * HC + idst];
         const float rv = *(const float *) ((const char *) res->data + i0 * res->nb[0] + idst * res->nb[1] + t * res->nb[2]);
@@ -94,23 +95,25 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // True when fuse_build_hc_combine can build the node for these operands (all F32, shapes as ggml_dsv4_hc_post asserts).
 bool fuse_hc_combine_supported(const ggml_tensor * residual, const ggml_tensor * block_out, const ggml_tensor * inject) {
     if (!residual || !block_out || !inject) return false;
+    const int64_t embd = residual->ne[0];
     const int64_t nt = residual->ne[2];
-    return nt >= 1 && nt <= COMB_MAX_TOK &&
-           residual->type == GGML_TYPE_F32 && residual->ne[0] == N_EMBD && residual->ne[1] == HC && residual->ne[3] == 1 &&
-           block_out->type == GGML_TYPE_F32 && block_out->ne[0] == N_EMBD && block_out->ne[1] == nt && block_out->ne[2] == 1 &&
+    return nt >= 1 && nt <= COMB_MAX_TOK && embd > 0 && embd <= N_EMBD &&
+           residual->type == GGML_TYPE_F32 && residual->ne[1] == HC && residual->ne[3] == 1 &&
+           block_out->type == GGML_TYPE_F32 && block_out->ne[0] == embd && block_out->ne[1] == nt && block_out->ne[2] == 1 &&
            inject->type == GGML_TYPE_F32 && inject->ne[0] == HC && inject->ne[1] == nt;
 }
 
 // Builds the custom node replacing build_hc_combine(residual, block_out, inject). bar: a FuseBarrier that outlives the
-// graph's compute (e.g. fg_ctx::fuse_barrier()). Returns dst F32 [N_EMBD, HC, nt], the same shape and meaning as
+// graph's compute (e.g. fg_ctx::fuse_barrier()). Returns dst F32 [embd, HC, nt], the same shape and meaning as
 // ggml_dsv4_hc_post(block_out, residual, 2*sigmoid(inject), NULL); returns nullptr if the operands are unsupported
 // (the caller then keeps build_hc_combine).
 ggml_tensor * fuse_build_hc_combine(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * residual, ggml_tensor * block_out,
                                     ggml_tensor * inject) {
     if (!fuse_hc_combine_supported(residual, block_out, inject)) return nullptr;
+    const int64_t embd = residual->ne[0];
     const int64_t nt = residual->ne[2];
     ggml_tensor * args[3] = {residual, block_out, inject};
-    return ggml_custom_4d(ctx0, GGML_TYPE_F32, N_EMBD, HC, nt, 1, args, 3, fuse_hc_combine_op, GGML_N_TASKS_MAX, bar);
+    return ggml_custom_4d(ctx0, GGML_TYPE_F32, embd, HC, nt, 1, args, 3, fuse_hc_combine_op, GGML_N_TASKS_MAX, bar);
 }
 
 // Caller side, replacing build_hc_combine's body (flash_graph.cpp):
