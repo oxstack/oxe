@@ -151,6 +151,32 @@ size_t fg_row_size(int32_t type, int64_t n);
 void fg_from_float(int32_t vec_dot_type, const float * x, void * y, int64_t n);
 void fg_vec_dot(int32_t type, int n, float * s, const void * x, const void * y);
 
+// i8mm repacked dense matmul callbacks (supplied by Rust from kernels-sys so liboxf_flash_graph.a
+// stays isolated from kernels-sys's vendored ggml symbols)
+typedef struct {
+    int  (*repack_q4k)(const void * src, void * dst, int64_t nrows, int64_t k);
+    int  (*repack_q5k)(const void * src, void * dst, int64_t nrows, int64_t k);
+    int  (*repack_q6k)(const void * src, void * dst, int64_t nrows, int64_t k);
+    int  (*repack_q80)(const void * src, void * dst, int64_t nrows, int64_t k);
+    void (*quant_row_q8k)(const float * x, void * y, int64_t k);
+    void (*quant_row_q80)(const float * x, void * y, int64_t k);
+    void (*quant_mat4_q8k)(const float * x, void * y, int64_t k);
+    void (*quant_mat4_q80)(const float * x, void * y, int64_t k);
+    void (*gemv_q4k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    void (*gemv_q5k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    void (*gemv_q6k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    void (*gemv_q80)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    int  (*vl_gemv)(int ty, int n, float * const * s, const void * vx, const void * const * y, int nl, int nc);
+    void (*pf_gemm_q4k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    void (*gemm_q5k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    void (*pf_gemm_q6k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    void (*gemm_q80)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+} fg_repack_ops;
+
+void fg_set_repack_ops(const fg_repack_ops * ops);
+int fg_model_mark_repacked(fg_model * m, const char * name);
+int fg_selftest_repack(int nth);
+
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
 

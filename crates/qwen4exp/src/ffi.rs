@@ -6,6 +6,7 @@
 use std::os::raw::c_int;
 
 pub const GGML_TYPE_IQ3_XXS: c_int = 18;
+pub const GGML_TYPE_IQ3_S: c_int = 21;
 pub const GGML_TYPE_IQ2_S: c_int = 22;
 
 pub type VecDot = unsafe extern "C" fn(
@@ -162,6 +163,18 @@ kernel_decls! {
         s: *const *mut f32,
         scratch: *mut c_void,
     );
+    pub fn pf_expert_iq3s_scratch(ne00: i64, nrows: i64) -> usize;
+    /// As `pf_expert_iq2s_rows` for an IQ3_S R4 matrix.
+    pub fn pf_expert_iq3s_rows(
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        xc: *const i8,
+        xd: *const f32,
+        ngroups: i64,
+        s: *const *mut f32,
+        scratch: *mut c_void,
+    );
 }
 
 /// Weight quant types present in the Flash GGUF (ggml type ids).
@@ -173,6 +186,7 @@ pub enum W {
     Q6K,
     Iq2S,
     Iq3Xxs,
+    Iq3S,
     Iq4Xs,
     Iq4Nl,
     Q2_0,
@@ -187,6 +201,7 @@ impl W {
             14 => W::Q6K,
             22 => W::Iq2S,
             18 => W::Iq3Xxs,
+            21 => W::Iq3S,
             23 => W::Iq4Xs,
             20 => W::Iq4Nl,
             42 => W::Q2_0,
@@ -201,6 +216,7 @@ impl W {
             W::Q6K => 14,
             W::Iq2S => 22,
             W::Iq3Xxs => 18,
+            W::Iq3S => 21,
             W::Iq4Xs => 23,
             W::Iq4Nl => 20,
             W::Q2_0 => 42,
@@ -215,6 +231,7 @@ impl W {
             W::Q6K => (256, 210),
             W::Iq2S => (256, 82),
             W::Iq3Xxs => (256, 98),
+            W::Iq3S => (256, 110),
             W::Iq4Xs => (256, 136),
             W::Iq4Nl => (32, 18),
             W::Q2_0 => (64, 18),
@@ -229,7 +246,7 @@ impl W {
     pub fn act(self) -> Option<kernels_sys::ActType> {
         use kernels_sys::ActType::*;
         match self {
-            W::Q6K | W::Iq2S | W::Iq3Xxs | W::Iq4Xs => Some(Q8K),
+            W::Q6K | W::Iq2S | W::Iq3Xxs | W::Iq3S | W::Iq4Xs => Some(Q8K),
             W::Q8_0 | W::Iq4Nl | W::Q2_0 => Some(Q8_0),
             W::F32 | W::Bf16 => None,
         }
@@ -243,7 +260,7 @@ impl W {
             W::Iq4Xs => oxf_vec_dot_iq4_xs_q8_K,
             W::Iq4Nl => oxf_vec_dot_iq4_nl_q8_0,
             W::Q2_0 => oxf_vec_dot_q2_0_q8_0,
-            W::F32 | W::Bf16 => return None,
+            W::F32 | W::Bf16 | W::Iq3S => return None,
         })
     }
     /// The R4 layout exists for this type (gate/up expert slices only).
@@ -251,6 +268,7 @@ impl W {
         match self {
             W::Iq2S => Some(GGML_TYPE_IQ2_S),
             W::Iq3Xxs => Some(GGML_TYPE_IQ3_XXS),
+            W::Iq3S => Some(GGML_TYPE_IQ3_S),
             _ => None,
         }
     }
@@ -774,6 +792,176 @@ mod tests {
         assert_eq!(
             want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq3s_r4_and_pf_bitwise() {
+        let mut s = 0x7319_AB45_2211_9981u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let k = 512usize;
+        let rows = 64usize;
+        let nt = 19usize;
+        let rb = W::Iq3S.row_bytes(k);
+        let nb = k / 256;
+        let mut raw = vec![0u8; rows * rb];
+        for r in 0..rows {
+            for b in 0..nb {
+                let blk = &mut raw[r * rb + b * 110..r * rb + (b + 1) * 110];
+                for x in blk.iter_mut() {
+                    *x = next() as u8;
+                }
+                // finite non-zero fp16 d (exponent in 10..20)
+                let sign = (next() & 1) as u16;
+                let exp = (10 + (next() % 10)) as u16;
+                let mant = (next() & 0x3ff) as u16;
+                let h = (sign << 15) | (exp << 10) | mant;
+                blk[0..2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        let ab = kernels_sys::ActType::Q8K.bytes(k);
+        let mut acts = vec![0u8; nt * ab];
+        let mut xf = vec![0f32; k];
+        for t in 0..nt {
+            for v in &mut xf {
+                *v = ((next() as i32) as f32) * (1.0 / 2147483648.0);
+            }
+            unsafe {
+                kernels_sys::quantize_row_raw(
+                    kernels_sys::ActType::Q8K,
+                    xf.as_ptr(),
+                    acts[t * ab..].as_mut_ptr(),
+                    k,
+                )
+            };
+        }
+        // Reference: production ggml_vec_dot_iq3_s_q8_K via fg_vec_dot
+        let mut want = vec![0f32; nt * rows];
+        for t in 0..nt {
+            for r in 0..rows {
+                let mut v = 0f32;
+                unsafe {
+                    crate::stream::fg_vec_dot(
+                        GGML_TYPE_IQ3_S,
+                        k as c_int,
+                        &mut v,
+                        raw.as_ptr().add(r * rb) as *const c_void,
+                        acts.as_ptr().add(t * ab) as *const c_void,
+                    );
+                }
+                want[t * rows + r] = v;
+            }
+        }
+        // R4 transform + gemv + gemm4 + pf_expert_iq3s_rows
+        let mut r4 = raw.clone();
+        assert!(unsafe {
+            ggml_cpu_expert_r4_slice_to_r4(GGML_TYPE_IQ3_S, r4.as_mut_ptr(), k as i64, rows as i64)
+        });
+        let mut got_gemv = vec![0f32; nt * rows];
+        for t in 0..nt {
+            unsafe {
+                ggml_cpu_expert_r4_gemv(
+                    GGML_TYPE_IQ3_S,
+                    k as i64,
+                    got_gemv[t * rows..].as_mut_ptr(),
+                    r4.as_ptr(),
+                    acts[t * ab..].as_ptr(),
+                    rows as i64,
+                );
+            }
+        }
+        assert_eq!(
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got_gemv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "IQ3_S R4 gemv must be bitwise equal to production ggml_vec_dot_iq3_s_q8_K"
+        );
+        // gemm4 on first 4 tokens
+        let mut got4 = [
+            vec![0f32; rows],
+            vec![0f32; rows],
+            vec![0f32; rows],
+            vec![0f32; rows],
+        ];
+        let s4: [*mut f32; 4] = std::array::from_fn(|t| got4[t].as_mut_ptr());
+        let y4: [*const u8; 4] = std::array::from_fn(|t| acts[t * ab..].as_ptr());
+        unsafe {
+            ggml_cpu_expert_r4_gemm4(
+                GGML_TYPE_IQ3_S,
+                k as i64,
+                s4.as_ptr(),
+                r4.as_ptr(),
+                y4.as_ptr(),
+                rows as i64,
+            );
+        }
+        for t in 0..4 {
+            assert_eq!(
+                want[t * rows..(t + 1) * rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                got4[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "IQ3_S R4 gemm4 token {t} must be bitwise equal"
+            );
+        }
+        // pf_expert_iq3s_rows on all 19 tokens
+        let ng = nt.div_ceil(8);
+        let mut xc = vec![0i8; ng * k * 8];
+        let mut xd = vec![0f32; ng * nb * 8];
+        for g in 0..ng {
+            let n = (nt - g * 8).min(8);
+            let vy: [*const u8; 8] = std::array::from_fn(|t| {
+                if t < n {
+                    acts[(g * 8 + t) * ab..].as_ptr()
+                } else {
+                    std::ptr::null()
+                }
+            });
+            unsafe {
+                pf_expert_pack_x8(
+                    k as i64,
+                    n as c_int,
+                    vy.as_ptr(),
+                    xc[g * k * 8..].as_mut_ptr(),
+                    xd[g * nb * 8..].as_mut_ptr(),
+                );
+            }
+        }
+        let mut got_pf = vec![0f32; nt * rows];
+        let mut scratch =
+            vec![0u32; unsafe { pf_expert_iq3s_scratch(k as i64, rows as i64) }.div_ceil(4)];
+        let sp: Vec<*mut f32> = (0..ng * 8)
+            .map(|t| {
+                if t < nt {
+                    unsafe { got_pf.as_mut_ptr().add(t * rows) }
+                } else {
+                    std::ptr::null_mut()
+                }
+            })
+            .collect();
+        unsafe {
+            pf_expert_iq3s_rows(
+                k as i64,
+                r4.as_ptr(),
+                rows as i64,
+                xc.as_ptr(),
+                xd.as_ptr(),
+                ng as i64,
+                sp.as_ptr(),
+                scratch.as_mut_ptr() as *mut c_void,
+            );
+        }
+        assert!(want.iter().all(|v| v.is_finite() && *v != 0.0));
+        assert_eq!(
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got_pf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "IQ3_S pf_expert_iq3s_rows must be bitwise equal to production ggml_vec_dot_iq3_s_q8_K"
         );
     }
 

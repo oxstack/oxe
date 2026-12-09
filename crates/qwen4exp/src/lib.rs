@@ -41,6 +41,7 @@ pub mod mtp_head;
 pub mod mtp_vocab;
 pub mod ngram;
 pub mod pf_plan;
+pub mod qwen4_experts;
 pub mod sidecar;
 pub mod stream;
 pub mod trace;

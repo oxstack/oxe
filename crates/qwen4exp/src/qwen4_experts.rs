@@ -1,0 +1,1739 @@
+//! Qwen4-35B-A3B routed expert streamer & bounded LFU cache (R4 + 8x4 SMMLA prefill).
+//!
+//! All 40 layers of Qwen4-35B-A3B have 256 routed experts (top-8 active, embd = 2048, ff = 512)
+//! whose gate, up, and down matrices are IQ2_S, IQ3_XXS, or IQ3_S (all Q8_K activation, all
+//! multiples of 256 x 4). This module:
+//!   1. Builds (once, verified by JSON manifest) a 4 KiB-aligned R4 sidecar laying out
+//!      `gate | up | down` contiguously per expert with all three matrices already R4-transformed.
+//!   2. Allocates one anonymous THP arena auto-sized from `/proc/meminfo` `MemAvailable`:
+//!      - When RAM allows (~16+ GiB available), all 256 experts/layer fit (100% resident, zero eviction).
+//!      - When desktop RAM is tighter, per-layer aging LFU pools stream misses asynchronously via
+//!        `io_uring` (`O_DIRECT`, QD64) without polluting or thrashing Linux's file page cache.
+//!   3. Serves `GraphCtx::set_expert_fn`:
+//!      - Decode & MTP verify (`T <= 16`): `FETCH / UP / GATE / DOWN` using `resident_first` +
+//!        R4 NEON `gemv` / `i8mm` `gemm4` (bitwise identical to production `ggml_vec_dot`).
+//!      - Batched prefill (`T >= 17`): double-buffered waves (`pf_order`: resident experts first,
+//!        then misses in ascending file order) with per-expert dynamic work-stealing and 8x4 SMMLA
+//!        tiles (`pf_expert_{iq2s,iq3,iq3s}_rows`) for gate, up, AND down.
+
+use crate::cache::{EMPTY, FAILED, PENDING, READY};
+use crate::ffi::{self, W};
+use crate::io::{self, IoConfig, IoQueue, Req, ReqClass};
+use crate::stream::{
+    fg_vec_dot, fg_vec_swiglu, FgExpertCall, FG_EXP_BATCH, FG_EXP_CAP, FG_EXP_DOWN, FG_EXP_FETCH,
+    FG_EXP_GATE, FG_EXP_UP,
+};
+use crate::uring::Arena;
+use serde_json::json;
+use std::cell::UnsafeCell;
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::raw::c_int;
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const LAYERS: usize = 40;
+pub const EXPERTS: usize = 256;
+pub const TOP_K: usize = 8;
+pub const N_EMBD: usize = 2048;
+pub const FF_EXP: usize = 512;
+const MAX_DECODE_TOKENS: usize = 16;
+const SIDECAR_VERSION: u64 = 2;
+const LFU_AGE: u64 = 1000;
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+struct LayerGeom {
+    gate_w: W,
+    down_w: W,
+    gate_r4: Option<c_int>,
+    down_r4: Option<c_int>,
+    gate_bytes: usize,
+    down_bytes: usize,
+    record: usize,
+    slot: usize,
+    base_off: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    ptr: *const u8,
+    state: *const AtomicU8,
+}
+unsafe impl Send for Entry {}
+unsafe impl Sync for Entry {}
+
+impl Entry {
+    #[inline]
+    fn ready(&self) -> bool {
+        // SAFETY: points into LayerPool::state which outlives every Entry.
+        unsafe { (*self.state).load(Acquire) == READY }
+    }
+    #[inline]
+    fn failed(&self) -> bool {
+        // SAFETY: points into LayerPool::state which outlives every Entry.
+        unsafe { (*self.state).load(Acquire) == FAILED }
+    }
+}
+
+struct LayerPool {
+    slot: usize,
+    n: usize,
+    base: *mut u8,
+    map: Vec<i32>,   // expert -> slot (-1 = absent)
+    owner: Vec<i32>, // slot -> expert (-1 = empty)
+    stamp: Vec<u64>, // last protect stamp touching this slot
+    state: Vec<AtomicU8>,
+    cnt: Vec<u32>,  // LFU demand count per expert
+    last: Vec<u64>, // LRU tie-breaker tick per slot
+    tick: u64,
+}
+
+impl LayerPool {
+    fn new(slot: usize, n: usize, base: *mut u8) -> Self {
+        let mut state = Vec::with_capacity(n);
+        for _ in 0..n {
+            state.push(AtomicU8::new(EMPTY));
+        }
+        Self {
+            slot,
+            n,
+            base,
+            map: vec![-1; EXPERTS],
+            owner: vec![-1; n],
+            stamp: vec![0; n],
+            state,
+            cnt: vec![0; EXPERTS],
+            last: vec![0; n],
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn is_resident(&self, e: usize) -> bool {
+        let s = self.map[e];
+        s >= 0 && self.state[s as usize].load(Relaxed) == READY
+    }
+
+    fn lookup(
+        &mut self,
+        e: usize,
+        cur_stamp: u64,
+        min_keep_stamp: u64,
+        class: ReqClass,
+        fd: i32,
+        geom: &LayerGeom,
+        io: &IoQueue,
+    ) -> Entry {
+        let is_demand = class == ReqClass::Demand;
+        if is_demand {
+            self.tick += 1;
+            self.cnt[e] = self.cnt[e].saturating_add(1);
+            if self.tick.is_multiple_of(LFU_AGE) {
+                for c in &mut self.cnt {
+                    *c >>= 1;
+                }
+            }
+        }
+        let s_cur = self.map[e];
+        if s_cur >= 0 {
+            let s = s_cur as usize;
+            self.stamp[s] = cur_stamp;
+            if is_demand {
+                self.last[s] = self.tick;
+            }
+            let st = self.state[s].load(Acquire);
+            if st == READY {
+                return Entry {
+                    // SAFETY: slot s lies inside the arena slice owned by this pool.
+                    ptr: unsafe { self.base.add(s * self.slot) },
+                    state: &self.state[s] as *const AtomicU8,
+                };
+            }
+            if st == PENDING {
+                if is_demand {
+                    io.promote(&self.state[s] as *const AtomicU8);
+                }
+                return Entry {
+                    ptr: unsafe { self.base.add(s * self.slot) },
+                    state: &self.state[s] as *const AtomicU8,
+                };
+            }
+            // FAILED or EMPTY: fall through to re-issue into same slot
+            self.state[s].store(PENDING, Release);
+            let buf = unsafe { self.base.add(s * self.slot) };
+            io.push(Req {
+                class,
+                fd,
+                buf,
+                len: geom.slot as u32,
+                off: geom.base_off + (e * geom.slot) as u64,
+                state: &self.state[s] as *const AtomicU8,
+            });
+            return Entry {
+                ptr: buf,
+                state: &self.state[s] as *const AtomicU8,
+            };
+        }
+
+        // Fast direct-mapped slot when the entire layer fits in RAM (n == EXPERTS)
+        let victim = if self.n == EXPERTS {
+            e
+        } else {
+            // Find an EMPTY slot first, else lowest-LFU evictable slot (stamp < min_keep_stamp and not PENDING)
+            let mut best = None;
+            let mut best_key = (u32::MAX, u64::MAX);
+            for s in 0..self.n {
+                if self.owner[s] < 0 {
+                    best = Some(s);
+                    break;
+                }
+                if self.stamp[s] >= min_keep_stamp {
+                    continue;
+                }
+                if self.state[s].load(Acquire) == PENDING {
+                    continue;
+                }
+                let old_e = self.owner[s] as usize;
+                let key = (self.cnt[old_e], self.last[s]);
+                if key < best_key {
+                    best_key = key;
+                    best = Some(s);
+                }
+            }
+            best.unwrap_or_else(|| {
+                // Rare: all evictable slots are still PENDING; wait for the oldest un-protected slot to finish.
+                for s in 0..self.n {
+                    if self.stamp[s] < min_keep_stamp {
+                        while self.state[s].load(Acquire) == PENDING {
+                            std::hint::spin_loop();
+                        }
+                        return s;
+                    }
+                }
+                panic!(
+                    "qwen4_experts: layer pool exhausted (n={}, min_keep_stamp={})",
+                    self.n, min_keep_stamp
+                );
+            })
+        };
+
+        let old = self.owner[victim];
+        if old >= 0 {
+            self.map[old as usize] = -1;
+        }
+        self.owner[victim] = e as i32;
+        self.map[e] = victim as i32;
+        self.stamp[victim] = cur_stamp;
+        if is_demand {
+            self.last[victim] = self.tick;
+        }
+        self.state[victim].store(PENDING, Release);
+        let buf = unsafe { self.base.add(victim * self.slot) };
+        io.push(Req {
+            class,
+            fd,
+            buf,
+            len: geom.slot as u32,
+            off: geom.base_off + (e * geom.slot) as u64,
+            state: &self.state[victim] as *const AtomicU8,
+        });
+        Entry {
+            ptr: buf,
+            state: &self.state[victim] as *const AtomicU8,
+        }
+    }
+}
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Line<T>(T);
+impl<T> std::ops::Deref for Line<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+#[derive(Default)]
+struct SpinBarrier {
+    count: Line<AtomicU64>,
+    gen: Line<AtomicU64>,
+}
+impl SpinBarrier {
+    fn wait(&self, nth: usize) {
+        if nth <= 1 {
+            return;
+        }
+        let g = self.gen.load(Acquire);
+        if self.count.fetch_add(1, AcqRel) as usize + 1 == nth {
+            self.count.store(0, Relaxed);
+            self.gen.fetch_add(1, Release);
+        } else {
+            let mut spins = 0u32;
+            while self.gen.load(Acquire) == g {
+                spins += 1;
+                if spins < 4096 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+struct Shared {
+    stamp: u64,
+    // Per-token decode / verify (T <= 16)
+    dec_entries: Vec<Entry>, // [T * TOP_K]
+    dec_ids: Vec<i32>,       // [T * TOP_K]
+    dec_xq: Vec<u8>,         // [T * q8k(N_EMBD)]
+    // Fast load-balanced T == 1 decode scratch inside FG_EXP_BATCH
+    t1_gate: Vec<f32>, // [TOP_K * FF_EXP]
+    t1_up: Vec<f32>,   // [TOP_K * FF_EXP]
+    t1_aq: Vec<u8>,    // [TOP_K * q8k(FF_EXP)]
+    // Batched prefill / unified MoE (FG_EXP_BATCH) — all pre-allocated & reused (zero heap allocs/call)
+    b_xq: Vec<u8>,                   // [T * q8k(N_EMBD)]
+    b_buckets: Vec<Vec<(u32, u32)>>, // [EXPERTS] reusable buckets
+    b_first_seen: Vec<u32>,
+    b_resident: Vec<u32>,
+    b_missing: Vec<u32>,
+    b_experts: Vec<u32>,             // ordered distinct experts for this layer
+    b_pairs: Vec<Vec<(u32, u32)>>,   // per expert index in b_experts: Vec<(token, slot)>
+    b_wave_entries: [Vec<Entry>; 2], // entries for wave w at [w % 2]
+    b_wave_max: usize,
+    b_n_waves: usize,
+    b_wave_stamp: [u64; 2],
+    b_next_idx: AtomicUsize,
+}
+
+#[derive(Default)]
+struct ThreadScratch {
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+    aq: Vec<u8>,
+    xc: Vec<i8>,
+    xd: Vec<f32>,
+    pf_scratch: Vec<u32>,
+}
+
+pub struct Qwen4Experts {
+    geom: Vec<LayerGeom>,
+    pools: UnsafeCell<Vec<LayerPool>>,
+    _arena: Arena,
+    sidecar_fd: i32,
+    io: Arc<IoQueue>,
+    io_thread: Option<std::thread::JoinHandle<()>>,
+    sh: UnsafeCell<Shared>,
+    scratch: Vec<Line<UnsafeCell<ThreadScratch>>>,
+    barrier: SpinBarrier,
+    pub quota_per_layer: usize,
+    pub total_sidecar_bytes: u64,
+    pub cache_bytes: usize,
+}
+
+unsafe impl Send for Qwen4Experts {}
+unsafe impl Sync for Qwen4Experts {}
+
+impl Drop for Qwen4Experts {
+    fn drop(&mut self) {
+        self.io.stop();
+        if let Some(h) = self.io_thread.take() {
+            let _ = h.join();
+        }
+        // SAFETY: owned fd opened by open_direct / File::open.
+        unsafe { libc::close(self.sidecar_fd) };
+    }
+}
+
+fn mem_available_bytes() -> u64 {
+    let Ok(s) = std::fs::read_to_string("/proc/meminfo") else {
+        return 8u64 << 30;
+    };
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                return kb * 1024;
+            }
+        }
+    }
+    8u64 << 30
+}
+
+fn sidecar_path_for(model_path: &Path) -> PathBuf {
+    let stem = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("qwen4");
+    let fname = format!("{stem}.experts-r4.bin");
+    if let Some(parent) = model_path.parent() {
+        // Prefer storing right beside the GGUF (typically fast unencrypted /mnt/data)
+        let probe = parent.join(".oxe-r4-write-probe");
+        if File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return parent.join(fname);
+        }
+    }
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
+    cache_root.join("oxe/qwen4-r4").join(fname)
+}
+
+fn manifest_path(sidecar: &Path) -> PathBuf {
+    let mut p = sidecar.as_os_str().to_owned();
+    p.push(".json");
+    PathBuf::from(p)
+}
+
+fn shard_identity(weights: &gguf::qwen4::Weights) -> serde_json::Value {
+    json!(weights
+        .files
+        .iter()
+        .map(|f| {
+            let m = f.file().metadata().ok();
+            json!({
+                "bytes": m.as_ref().map(|m| m.len()),
+                "mtime": m.and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()),
+            })
+        })
+        .collect::<Vec<_>>())
+}
+
+fn build_manifest(
+    weights: &gguf::qwen4::Weights,
+    geom: &[LayerGeom],
+    total: u64,
+) -> serde_json::Value {
+    json!({
+        "version": SIDECAR_VERSION,
+        "kind": "qwen4-35b R4 expert sidecar (gate|up|down all R4, 4 KiB stride)",
+        "total_bytes": total,
+        "shards": shard_identity(weights),
+        "layers": geom.iter().enumerate().map(|(l, g)| json!({
+            "layer": l,
+            "gate_type": format!("{:?}", g.gate_w),
+            "down_type": format!("{:?}", g.down_w),
+            "gate_bytes": g.gate_bytes,
+            "down_bytes": g.down_bytes,
+            "record": g.record,
+            "slot": g.slot,
+            "base": g.base_off,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn check_sidecar(
+    weights: &gguf::qwen4::Weights,
+    geom: &[LayerGeom],
+    total: u64,
+    path: &Path,
+) -> bool {
+    let Ok(bytes) = std::fs::read(manifest_path(path)) else {
+        return false;
+    };
+    let Ok(m): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else {
+        return false;
+    };
+    let want = build_manifest(weights, geom, total);
+    for k in ["version", "total_bytes", "shards", "layers"] {
+        if m[k] != want[k] {
+            return false;
+        }
+    }
+    std::fs::metadata(path)
+        .map(|md| md.len() == total)
+        .unwrap_or(false)
+}
+
+fn build_sidecar(
+    weights: &gguf::qwen4::Weights,
+    geom: &[LayerGeom],
+    total: u64,
+    out: &Path,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let mut partial = out.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+
+    let wf = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&partial)
+            .or_else(|_| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&partial)
+            })
+            .map_err(|e| format!("{}: {e}", partial.display()))?
+    };
+    // SAFETY: advisory fallocate on our owned fd.
+    unsafe { libc::posix_fallocate(wf.as_raw_fd(), 0, total as i64) };
+
+    const CHUNK: usize = 32;
+    let max_slot = geom.iter().map(|g| g.slot).max().unwrap_or(4096);
+    let wbuf = Arena::new(CHUNK * max_slot, false).map_err(|e| format!("sidecar wbuf: {e}"))?;
+
+    // Map tensor names for O(1) lookup
+    let mut by_name = std::collections::HashMap::with_capacity(weights.tensors.len());
+    for (si, t) in &weights.tensors {
+        by_name.insert(t.name.as_str(), (*si, t));
+    }
+
+    let mut src_g = Vec::<u8>::new();
+    let mut src_u = Vec::<u8>::new();
+    let mut src_d = Vec::<u8>::new();
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+
+    eprintln!(
+        "qwen4-r4: building {:.2} GiB R4 expert sidecar at {}...",
+        total as f64 / (1024.0 * 1024.0 * 1024.0),
+        out.display()
+    );
+
+    for (l, g) in geom.iter().enumerate() {
+        let gn = format!("blk.{l}.ffn_gate_exps.weight");
+        let un = format!("blk.{l}.ffn_up_exps.weight");
+        let dn = format!("blk.{l}.ffn_down_exps.weight");
+        let (sg, tg) = by_name
+            .get(gn.as_str())
+            .copied()
+            .ok_or_else(|| format!("missing {gn}"))?;
+        let (su, tu) = by_name
+            .get(un.as_str())
+            .copied()
+            .ok_or_else(|| format!("missing {un}"))?;
+        let (sd, td) = by_name
+            .get(dn.as_str())
+            .copied()
+            .ok_or_else(|| format!("missing {dn}"))?;
+        let og_base = weights.files[sg].header.data_offset + tg.offset;
+        let ou_base = weights.files[su].header.data_offset + tu.offset;
+        let od_base = weights.files[sd].header.data_offset + td.offset;
+
+        for e0 in (0..EXPERTS).step_by(CHUNK) {
+            let n = CHUNK.min(EXPERTS - e0);
+            src_g.resize(n * g.gate_bytes, 0);
+            src_u.resize(n * g.gate_bytes, 0);
+            src_d.resize(n * g.down_bytes, 0);
+            let fg = weights.files[sg].file();
+            let fu = weights.files[su].file();
+            let fd = weights.files[sd].file();
+            let og = og_base + (e0 * g.gate_bytes) as u64;
+            let ou = ou_base + (e0 * g.gate_bytes) as u64;
+            let od = od_base + (e0 * g.down_bytes) as u64;
+            fg.read_exact_at(&mut src_g, og)
+                .map_err(|e| format!("{gn}: {e}"))?;
+            fu.read_exact_at(&mut src_u, ou)
+                .map_err(|e| format!("{un}: {e}"))?;
+            fd.read_exact_at(&mut src_d, od)
+                .map_err(|e| format!("{dn}: {e}"))?;
+            // Drop source shard pages so building the sidecar doesn't pollute page cache
+            unsafe {
+                libc::posix_fadvise(
+                    fg.as_raw_fd(),
+                    og as i64,
+                    src_g.len() as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+                libc::posix_fadvise(
+                    fu.as_raw_fd(),
+                    ou as i64,
+                    src_u.len() as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+                libc::posix_fadvise(
+                    fd.as_raw_fd(),
+                    od as i64,
+                    src_d.len() as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+
+            // Copy & R4-transform all `n` experts in parallel across CPU cores
+            let dst_base = wbuf.ptr as usize;
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|sc| {
+                for _ in 0..n_threads.min(n) {
+                    sc.spawn(|| loop {
+                        let j = next.fetch_add(1, Relaxed);
+                        if j >= n {
+                            break;
+                        }
+                        // SAFETY: disjoint slots in wbuf.
+                        let rec = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (dst_base as *mut u8).add(j * g.slot),
+                                g.slot,
+                            )
+                        };
+                        rec[..g.gate_bytes]
+                            .copy_from_slice(&src_g[j * g.gate_bytes..(j + 1) * g.gate_bytes]);
+                        rec[g.gate_bytes..2 * g.gate_bytes]
+                            .copy_from_slice(&src_u[j * g.gate_bytes..(j + 1) * g.gate_bytes]);
+                        rec[2 * g.gate_bytes..g.record]
+                            .copy_from_slice(&src_d[j * g.down_bytes..(j + 1) * g.down_bytes]);
+                        rec[g.record..g.slot].fill(0);
+                        if let Some(t) = g.gate_r4 {
+                            for part in 0..2 {
+                                let ok = unsafe {
+                                    ffi::ggml_cpu_expert_r4_slice_to_r4(
+                                        t,
+                                        rec[part * g.gate_bytes..].as_mut_ptr(),
+                                        N_EMBD as i64,
+                                        FF_EXP as i64,
+                                    )
+                                };
+                                assert!(ok, "gate/up R4 transform failed for layer {l}");
+                            }
+                        }
+                        if let Some(t) = g.down_r4 {
+                            let ok = unsafe {
+                                ffi::ggml_cpu_expert_r4_slice_to_r4(
+                                    t,
+                                    rec[2 * g.gate_bytes..].as_mut_ptr(),
+                                    FF_EXP as i64,
+                                    N_EMBD as i64,
+                                )
+                            };
+                            assert!(ok, "down R4 transform failed for layer {l}");
+                        }
+                    });
+                }
+            });
+
+            // SAFETY: wbuf holds n * g.slot bytes, 4 KiB-aligned.
+            let write_slice = unsafe { std::slice::from_raw_parts(wbuf.ptr, n * g.slot) };
+            wf.write_all_at(write_slice, g.base_off + (e0 * g.slot) as u64)
+                .map_err(|e| format!("sidecar write: {e}"))?;
+        }
+    }
+
+    wf.sync_all().map_err(|e| format!("sidecar sync: {e}"))?;
+    drop(wf);
+    std::fs::rename(&partial, out).map_err(|e| format!("sidecar rename: {e}"))?;
+    let m = build_manifest(weights, geom, total);
+    std::fs::write(manifest_path(out), serde_json::to_vec_pretty(&m).unwrap())
+        .map_err(|e| format!("sidecar manifest: {e}"))?;
+    eprintln!(
+        "qwen4-r4: sidecar built in {:.1} s ({:.2} GB/s)",
+        t0.elapsed().as_secs_f64(),
+        total as f64 / 1e9 / t0.elapsed().as_secs_f64().max(1e-3)
+    );
+    Ok(())
+}
+
+impl Qwen4Experts {
+    /// Build or open the R4 expert sidecar for `weights` and initialize the bounded LFU cache
+    /// + `io_uring` `O_DIRECT` worker.
+    pub fn open(
+        weights: &gguf::qwen4::Weights,
+        model_path: &Path,
+        kv_budget_bytes: u64,
+    ) -> Result<Box<Self>, String> {
+        let mut by_name = std::collections::HashMap::with_capacity(weights.tensors.len());
+        for (_, t) in &weights.tensors {
+            by_name.insert(t.name.as_str(), t);
+        }
+        let mut geom = Vec::with_capacity(LAYERS);
+        let mut off = 0u64;
+        for l in 0..LAYERS {
+            let tg = by_name
+                .get(format!("blk.{l}.ffn_gate_exps.weight").as_str())
+                .copied()
+                .ok_or_else(|| format!("missing blk.{l}.ffn_gate_exps.weight"))?;
+            let td = by_name
+                .get(format!("blk.{l}.ffn_down_exps.weight").as_str())
+                .copied()
+                .ok_or_else(|| format!("missing blk.{l}.ffn_down_exps.weight"))?;
+            let gate_w = W::from_ggml(tg.ty.0)
+                .ok_or_else(|| format!("unsupported gate expert quant type {}", tg.ty.0))?;
+            let down_w = W::from_ggml(td.ty.0)
+                .ok_or_else(|| format!("unsupported down expert quant type {}", td.ty.0))?;
+            if gate_w.act() != Some(kernels_sys::ActType::Q8K)
+                || down_w.act() != Some(kernels_sys::ActType::Q8K)
+            {
+                return Err(format!(
+                    "layer {l}: qwen4_experts requires Q8_K expert quant types (got {gate_w:?} / {down_w:?})"
+                ));
+            }
+            let gate_bytes = gate_w.row_bytes(N_EMBD) * FF_EXP;
+            let down_bytes = down_w.row_bytes(FF_EXP) * N_EMBD;
+            let record = 2 * gate_bytes + down_bytes;
+            let slot = record.div_ceil(4096) * 4096;
+            geom.push(LayerGeom {
+                gate_w,
+                down_w,
+                gate_r4: gate_w.r4(),
+                down_r4: down_w.r4(),
+                gate_bytes,
+                down_bytes,
+                record,
+                slot,
+                base_off: off,
+            });
+            off += (slot * EXPERTS) as u64;
+        }
+        let total_sidecar_bytes = off;
+        let path = sidecar_path_for(model_path);
+        if !check_sidecar(weights, &geom, total_sidecar_bytes, &path) {
+            build_sidecar(weights, &geom, total_sidecar_bytes, &path)?;
+        }
+
+        let sidecar_fd = crate::uring::open_direct(&path)
+            .or_else(|_| {
+                use std::os::unix::io::IntoRawFd;
+                File::open(&path).map(|f| f.into_raw_fd())
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+
+        // Auto-size bounded LFU cache from current MemAvailable (keep >= 2.5 GiB headroom + KV budget)
+        let avail = mem_available_bytes();
+        let reserve = (2560u64 << 20).saturating_add(kv_budget_bytes);
+        let budget = avail
+            .saturating_sub(reserve)
+            .clamp(2u64 << 30, total_sidecar_bytes);
+        let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
+        let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+        let cache_bytes = quota * sum_slot;
+        let arena = Arena::new(cache_bytes, false)
+            .map_err(|e| format!("qwen4 expert cache arena ({cache_bytes} B): {e}"))?;
+
+        let mut pools = Vec::with_capacity(LAYERS);
+        let mut aoff = 0usize;
+        for g in &geom {
+            // SAFETY: aoff + quota * g.slot <= cache_bytes == arena.len.
+            let base = unsafe { arena.ptr.add(aoff) };
+            pools.push(LayerPool::new(g.slot, quota, base));
+            aoff += quota * g.slot;
+        }
+
+        let io = Arc::new(IoQueue::new());
+        let io_thread = io::spawn(
+            Arc::clone(&io),
+            IoConfig {
+                qd: 64,
+                prefetch_qd: 32,
+                cpu: None,
+            },
+        );
+
+        let max_threads = 64;
+        let mut scratch = Vec::with_capacity(max_threads);
+        for _ in 0..max_threads {
+            scratch.push(Line(UnsafeCell::new(ThreadScratch::default())));
+        }
+
+        eprintln!(
+            "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} experts/layer, {:.0}% resident, MemAvailable {:.2} GiB)",
+            cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            quota as f64 * 100.0 / EXPERTS as f64,
+            avail as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+
+        Ok(Box::new(Self {
+            geom,
+            pools: UnsafeCell::new(pools),
+            _arena: arena,
+            sidecar_fd,
+            io,
+            io_thread: Some(io_thread),
+            sh: UnsafeCell::new(Shared {
+                stamp: 1,
+                dec_entries: Vec::new(),
+                dec_ids: Vec::new(),
+                dec_xq: Vec::new(),
+                t1_gate: vec![0.0; TOP_K * FF_EXP],
+                t1_up: vec![0.0; TOP_K * FF_EXP],
+                t1_aq: vec![0u8; TOP_K * kernels_sys::ActType::Q8K.bytes(FF_EXP)],
+                b_xq: Vec::new(),
+                b_buckets: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_first_seen: Vec::with_capacity(EXPERTS),
+                b_resident: Vec::with_capacity(EXPERTS),
+                b_missing: Vec::with_capacity(EXPERTS),
+                b_experts: Vec::with_capacity(EXPERTS),
+                b_pairs: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_wave_entries: [Vec::with_capacity(EXPERTS), Vec::with_capacity(EXPERTS)],
+                b_wave_max: 0,
+                b_n_waves: 0,
+                b_wave_stamp: [0, 0],
+                b_next_idx: AtomicUsize::new(0),
+            }),
+            scratch,
+            barrier: SpinBarrier::default(),
+            quota_per_layer: quota,
+            total_sidecar_bytes,
+            cache_bytes,
+        }))
+    }
+
+    pub fn callback() -> crate::graph::ExpertFn {
+        expert_cb
+    }
+
+    #[inline]
+    fn per_token_cap(&self) -> usize {
+        // Reserve room for T * TOP_K distinct experts in one layer without self-eviction.
+        ((self.quota_per_layer.saturating_sub(4)) / TOP_K).clamp(1, MAX_DECODE_TOKENS)
+    }
+
+    #[inline]
+    fn wait_ready(&self, e: Entry) {
+        if e.ready() {
+            return;
+        }
+        let t0 = Instant::now();
+        let mut spins = 0u32;
+        while !e.ready() {
+            if e.failed() {
+                panic!(
+                    "qwen4_experts: sidecar read failed: {:?}",
+                    self.io.take_error()
+                );
+            }
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                // Yield the core immediately so the io_uring worker thread is never starved on 8-core CPUs.
+                std::thread::yield_now();
+                if spins.is_multiple_of(256) && t0.elapsed() > WAIT_TIMEOUT {
+                    panic!("qwen4_experts: timed out waiting for expert read");
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn matvec_r4_or_dot(
+        w: W,
+        r4: Option<c_int>,
+        k: usize,
+        w_ptr: *const u8,
+        r0: usize,
+        nrows: usize,
+        act: *const u8,
+        out: *mut f32,
+    ) {
+        let rb = w.row_bytes(k);
+        if let Some(ty) = r4 {
+            ffi::ggml_cpu_expert_r4_gemv(ty, k as i64, out, w_ptr.add(r0 * rb), act, nrows as i64);
+        } else {
+            let gt = w.ggml_type();
+            for r in 0..nrows {
+                fg_vec_dot(
+                    gt,
+                    k as c_int,
+                    out.add(r),
+                    w_ptr.add((r0 + r) * rb) as *const c_void,
+                    act as *const c_void,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn matmul_expert(
+        w: W,
+        r4: Option<c_int>,
+        k: usize,
+        rows: usize,
+        w_ptr: *const u8,
+        act_ptrs: &[*const u8],
+        out_ptrs: &[*mut f32],
+        xc: &mut Vec<i8>,
+        xd: &mut Vec<f32>,
+        pf_scratch: &mut Vec<u32>,
+    ) {
+        let np = act_ptrs.len();
+        if np == 0 {
+            return;
+        }
+        if let Some(ty) = r4 {
+            if np >= 5 {
+                let ng = np.div_ceil(8);
+                let nb = k / 256;
+                let need_xc = ng * k * 8;
+                let need_xd = ng * nb * 8;
+                if xc.len() < need_xc {
+                    xc.resize(need_xc, 0);
+                }
+                if xd.len() < need_xd {
+                    xd.resize(need_xd, 0.0);
+                }
+                for g in 0..ng {
+                    let n = (np - g * 8).min(8);
+                    let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                        if j < n {
+                            act_ptrs[g * 8 + j]
+                        } else {
+                            std::ptr::null()
+                        }
+                    });
+                    ffi::pf_expert_pack_x8(
+                        k as i64,
+                        n as c_int,
+                        vy.as_ptr(),
+                        xc[g * k * 8..].as_mut_ptr(),
+                        xd[g * nb * 8..].as_mut_ptr(),
+                    );
+                }
+                // Tile in 64-row chunks so decoded weights stay comfortably inside L1/L2
+                const TR: usize = 64;
+                let s_need = match w {
+                    W::Iq2S => ffi::pf_expert_iq2s_scratch(k as i64, TR as i64),
+                    W::Iq3Xxs => ffi::pf_expert_iq3_scratch(k as i64, TR as i64),
+                    W::Iq3S => ffi::pf_expert_iq3s_scratch(k as i64, TR as i64),
+                    _ => unreachable!(),
+                }
+                .div_ceil(4);
+                if pf_scratch.len() < s_need {
+                    pf_scratch.resize(s_need, 0);
+                }
+                let rb = w.row_bytes(k);
+                let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let nr = (rows - r0).min(TR);
+                    sp.clear();
+                    for t in 0..ng * 8 {
+                        if t < np {
+                            sp.push(out_ptrs[t].add(r0));
+                        } else {
+                            sp.push(std::ptr::null_mut());
+                        }
+                    }
+                    match w {
+                        W::Iq2S => ffi::pf_expert_iq2s_rows(
+                            k as i64,
+                            w_ptr.add(r0 * rb),
+                            nr as i64,
+                            xc.as_ptr(),
+                            xd.as_ptr(),
+                            ng as i64,
+                            sp.as_ptr(),
+                            pf_scratch.as_mut_ptr() as *mut c_void,
+                        ),
+                        W::Iq3Xxs => ffi::pf_expert_iq3_rows(
+                            k as i64,
+                            w_ptr.add(r0 * rb),
+                            nr as i64,
+                            xc.as_ptr(),
+                            xd.as_ptr(),
+                            ng as i64,
+                            sp.as_ptr(),
+                            pf_scratch.as_mut_ptr() as *mut c_void,
+                        ),
+                        W::Iq3S => ffi::pf_expert_iq3s_rows(
+                            k as i64,
+                            w_ptr.add(r0 * rb),
+                            nr as i64,
+                            xc.as_ptr(),
+                            xd.as_ptr(),
+                            ng as i64,
+                            sp.as_ptr(),
+                            pf_scratch.as_mut_ptr() as *mut c_void,
+                        ),
+                        _ => unreachable!(),
+                    }
+                    r0 += nr;
+                }
+                return;
+            }
+            if np == 4 && ffi::ggml_cpu_expert_r4_has_gemm() {
+                ffi::ggml_cpu_expert_r4_gemm4(
+                    ty,
+                    k as i64,
+                    out_ptrs.as_ptr(),
+                    w_ptr,
+                    act_ptrs.as_ptr(),
+                    rows as i64,
+                );
+                return;
+            }
+            for i in 0..np {
+                ffi::ggml_cpu_expert_r4_gemv(
+                    ty,
+                    k as i64,
+                    out_ptrs[i],
+                    w_ptr,
+                    act_ptrs[i],
+                    rows as i64,
+                );
+            }
+            return;
+        }
+        for i in 0..np {
+            Self::matvec_r4_or_dot(w, None, k, w_ptr, 0, rows, act_ptrs[i], out_ptrs[i]);
+        }
+    }
+
+    unsafe fn run(&self, c: &FgExpertCall) {
+        if c.kind == FG_EXP_CAP {
+            *c.dst = self.per_token_cap() as f32;
+            return;
+        }
+        let l = c.il as usize;
+        let g = self.geom[l];
+        let nt = c.n_tokens as usize;
+        let ith = c.ith as usize;
+        let nth = c.nth as usize;
+
+        match c.kind {
+            FG_EXP_FETCH => {
+                // ggml calls custom ops on every thread even with n_tasks = 1; only thread 0 runs FETCH.
+                if ith != 0 {
+                    return;
+                }
+                // Single-threaded setup for per-token decode / MTP verify (nt <= cap)
+                let sh = &mut *self.sh.get();
+                let pools = &mut *self.pools.get();
+                let pool = &mut pools[l];
+                sh.stamp += 1;
+                let stamp = sh.stamp;
+                let pairs = nt * TOP_K;
+                sh.dec_entries.clear();
+                sh.dec_entries.reserve(pairs);
+                sh.dec_ids.clear();
+                sh.dec_ids.reserve(pairs);
+                for t in 0..nt {
+                    let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
+                    for s in 0..TOP_K {
+                        let e = *row.add(s);
+                        sh.dec_ids.push(e);
+                        let ent = pool.lookup(
+                            e as usize,
+                            stamp,
+                            stamp,
+                            ReqClass::Demand,
+                            self.sidecar_fd,
+                            &g,
+                            &self.io,
+                        );
+                        sh.dec_entries.push(ent);
+                    }
+                }
+                let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
+                if sh.dec_xq.len() < nt * xq_rb {
+                    sh.dec_xq.resize(nt * xq_rb, 0);
+                }
+                for t in 0..nt {
+                    let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                    kernels_sys::quantize_row_raw(
+                        kernels_sys::ActType::Q8K,
+                        x,
+                        sh.dec_xq[t * xq_rb..].as_mut_ptr(),
+                        N_EMBD,
+                    );
+                }
+            }
+            FG_EXP_GATE | FG_EXP_UP => {
+                let sh = &*self.sh.get();
+                let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
+                let part_off = if c.kind == FG_EXP_GATE {
+                    0
+                } else {
+                    g.gate_bytes
+                };
+                let pairs = nt * TOP_K;
+                const CHUNK_R: usize = 32;
+                let n_chunks = FF_EXP / CHUNK_R;
+                let total_units = pairs * n_chunks;
+                let u0 = total_units * ith / nth;
+                let u1 = total_units * (ith + 1) / nth;
+
+                // Resident-first pass: compute ready experts immediately while misses land
+                let mut deferred = Vec::<usize>::new();
+                for u in u0..u1 {
+                    let p = u / n_chunks;
+                    let ent = sh.dec_entries[p];
+                    if ent.ready() {
+                        let t = p / TOP_K;
+                        let s = p % TOP_K;
+                        let r0 = (u % n_chunks) * CHUNK_R;
+                        let out = ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1)
+                            as *mut f32)
+                            .add(r0);
+                        Self::matvec_r4_or_dot(
+                            g.gate_w,
+                            g.gate_r4,
+                            N_EMBD,
+                            ent.ptr.add(part_off),
+                            r0,
+                            CHUNK_R,
+                            sh.dec_xq[t * xq_rb..].as_ptr(),
+                            out,
+                        );
+                    } else {
+                        deferred.push(u);
+                    }
+                }
+                for u in deferred {
+                    let p = u / n_chunks;
+                    let ent = sh.dec_entries[p];
+                    self.wait_ready(ent);
+                    let t = p / TOP_K;
+                    let s = p % TOP_K;
+                    let r0 = (u % n_chunks) * CHUNK_R;
+                    let out =
+                        ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32).add(r0);
+                    Self::matvec_r4_or_dot(
+                        g.gate_w,
+                        g.gate_r4,
+                        N_EMBD,
+                        ent.ptr.add(part_off),
+                        r0,
+                        CHUNK_R,
+                        sh.dec_xq[t * xq_rb..].as_ptr(),
+                        out,
+                    );
+                }
+            }
+            FG_EXP_DOWN => {
+                let sh = &*self.sh.get();
+                let pairs = nt * TOP_K;
+                let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
+                let mut aq_local = [0u8; 2 * 292]; // FF_EXP = 512 => 2 blocks * 292 B
+                let mut cached_p = usize::MAX;
+                const CHUNK_R: usize = 64;
+                let n_chunks = N_EMBD / CHUNK_R;
+                let total_units = pairs * n_chunks;
+                let u0 = total_units * ith / nth;
+                let u1 = total_units * (ith + 1) / nth;
+                for u in u0..u1 {
+                    let p = u / n_chunks;
+                    let t = p / TOP_K;
+                    let s = p % TOP_K;
+                    if p != cached_p {
+                        let a_in =
+                            (c.src as *const u8).add(t * c.src_nb2 + s * c.src_nb1) as *const f32;
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            a_in,
+                            aq_local.as_mut_ptr(),
+                            FF_EXP,
+                        );
+                        cached_p = p;
+                    }
+                    let ent = sh.dec_entries[p];
+                    self.wait_ready(ent);
+                    let r0 = (u % n_chunks) * CHUNK_R;
+                    let out =
+                        ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32).add(r0);
+                    Self::matvec_r4_or_dot(
+                        g.down_w,
+                        g.down_r4,
+                        FF_EXP,
+                        ent.ptr.add(2 * g.gate_bytes),
+                        r0,
+                        CHUNK_R,
+                        aq_local.as_ptr(),
+                        out,
+                    );
+                }
+                debug_assert_eq!(aq_rb, 2 * 292);
+            }
+            FG_EXP_BATCH => {
+                let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
+                let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
+
+                // Ultra-fast load-balanced path for T == 1 decode: splits gate/up and down across
+                // 64 row chunks (8 experts x 8 chunks) so 4, 6, 7, or 8 threads balance evenly (>94%).
+                if nt == 1 {
+                    if ith == 0 {
+                        let sh = &mut *self.sh.get();
+                        if sh.b_xq.len() < xq_rb {
+                            sh.b_xq.resize(xq_rb, 0);
+                        }
+                        let pools = &mut *self.pools.get();
+                        let pool = &mut pools[l];
+                        sh.stamp += 1;
+                        let stamp = sh.stamp;
+                        sh.dec_entries.clear();
+                        let row = c.ids;
+                        for s in 0..TOP_K {
+                            let e = *row.add(s) as usize;
+                            let ent = pool.lookup(
+                                e,
+                                stamp,
+                                stamp,
+                                ReqClass::Demand,
+                                self.sidecar_fd,
+                                &g,
+                                &self.io,
+                            );
+                            sh.dec_entries.push(ent);
+                        }
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            c.src,
+                            sh.b_xq.as_mut_ptr(),
+                            N_EMBD,
+                        );
+                    }
+                    self.barrier.wait(nth);
+
+                    let xq_ptr = (*self.sh.get()).b_xq.as_ptr();
+                    let t1_gate = (*self.sh.get()).t1_gate.as_mut_ptr();
+                    let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
+                    let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
+                    let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
+
+                    // Step 1: 64 units (8 experts x 8 chunks of 64 rows) for gate + up, resident-first
+                    const GU_CHUNK: usize = 64;
+                    const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 8
+                    const GU_TOTAL: usize = TOP_K * GU_PER_EXP; // 64
+                    let u0 = GU_TOTAL * ith / nth;
+                    let u1 = GU_TOTAL * (ith + 1) / nth;
+                    let mut deferred = [0u16; GU_TOTAL];
+                    let mut n_def = 0usize;
+                    for u in u0..u1 {
+                        let s = u / GU_PER_EXP;
+                        let ent = *entries_ptr.add(s);
+                        if ent.ready() {
+                            let r0 = (u % GU_PER_EXP) * GU_CHUNK;
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_r4,
+                                N_EMBD,
+                                ent.ptr,
+                                r0,
+                                GU_CHUNK,
+                                xq_ptr,
+                                t1_gate.add(s * FF_EXP + r0),
+                            );
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_r4,
+                                N_EMBD,
+                                ent.ptr.add(g.gate_bytes),
+                                r0,
+                                GU_CHUNK,
+                                xq_ptr,
+                                t1_up.add(s * FF_EXP + r0),
+                            );
+                        } else {
+                            deferred[n_def] = u as u16;
+                            n_def += 1;
+                        }
+                    }
+                    for &du in &deferred[..n_def] {
+                        let u = du as usize;
+                        let s = u / GU_PER_EXP;
+                        let ent = *entries_ptr.add(s);
+                        self.wait_ready(ent);
+                        let r0 = (u % GU_PER_EXP) * GU_CHUNK;
+                        Self::matvec_r4_or_dot(
+                            g.gate_w,
+                            g.gate_r4,
+                            N_EMBD,
+                            ent.ptr,
+                            r0,
+                            GU_CHUNK,
+                            xq_ptr,
+                            t1_gate.add(s * FF_EXP + r0),
+                        );
+                        Self::matvec_r4_or_dot(
+                            g.gate_w,
+                            g.gate_r4,
+                            N_EMBD,
+                            ent.ptr.add(g.gate_bytes),
+                            r0,
+                            GU_CHUNK,
+                            xq_ptr,
+                            t1_up.add(s * FF_EXP + r0),
+                        );
+                    }
+                    self.barrier.wait(nth);
+
+                    // Step 2: SwiGLU + quantize Q8_K for the 8 slots (512 floats each)
+                    let mut act_buf = [0f32; FF_EXP];
+                    let mut s = ith;
+                    while s < TOP_K {
+                        fg_vec_swiglu(
+                            FF_EXP as c_int,
+                            act_buf.as_mut_ptr(),
+                            t1_gate.add(s * FF_EXP),
+                            t1_up.add(s * FF_EXP),
+                        );
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            act_buf.as_ptr(),
+                            t1_aq.add(s * aq_rb),
+                            FF_EXP,
+                        );
+                        s += nth;
+                    }
+                    self.barrier.wait(nth);
+
+                    // Step 3: 64 units (8 experts x 8 chunks of 256 rows) for down
+                    const DN_CHUNK: usize = 256;
+                    const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 8
+                    const DN_TOTAL: usize = TOP_K * DN_PER_EXP; // 64
+                    let d0 = DN_TOTAL * ith / nth;
+                    let d1 = DN_TOTAL * (ith + 1) / nth;
+                    for u in d0..d1 {
+                        let s = u / DN_PER_EXP;
+                        let r0 = (u % DN_PER_EXP) * DN_CHUNK;
+                        let ent = *entries_ptr.add(s);
+                        let out = ((c.dst as *mut u8).add(s * c.dst_nb1) as *mut f32).add(r0);
+                        Self::matvec_r4_or_dot(
+                            g.down_w,
+                            g.down_r4,
+                            FF_EXP,
+                            ent.ptr.add(2 * g.gate_bytes),
+                            r0,
+                            DN_CHUNK,
+                            t1_aq.add(s * aq_rb),
+                            out,
+                        );
+                    }
+                    return;
+                }
+
+                // Step 0: thread 0 sizes shared xq buffer & plans waves; barrier before parallel quantize
+                if ith == 0 {
+                    let sh = &mut *self.sh.get();
+                    if sh.b_xq.len() < nt * xq_rb {
+                        sh.b_xq.resize(nt * xq_rb, 0);
+                    }
+                    // Group (token, slot) by expert 0..EXPERTS using reusable pre-allocated buckets
+                    sh.b_first_seen.clear();
+                    for t in 0..nt {
+                        let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
+                        for s in 0..TOP_K {
+                            let e = *row.add(s) as usize;
+                            if sh.b_buckets[e].is_empty() {
+                                sh.b_first_seen.push(e as u32);
+                            }
+                            sh.b_buckets[e].push((t as u32, s as u32));
+                        }
+                    }
+                    // pf_order: resident experts first (first-seen), then missing experts in ascending file order
+                    let pools = &mut *self.pools.get();
+                    let pool = &mut pools[l];
+                    sh.b_resident.clear();
+                    sh.b_missing.clear();
+                    for &e in &sh.b_first_seen {
+                        if pool.is_resident(e as usize) {
+                            sh.b_resident.push(e);
+                        } else {
+                            sh.b_missing.push(e);
+                        }
+                    }
+                    sh.b_missing.sort_unstable();
+                    sh.b_experts.clear();
+                    sh.b_experts.extend_from_slice(&sh.b_resident);
+                    sh.b_experts.extend_from_slice(&sh.b_missing);
+                    let nd = sh.b_experts.len();
+                    for idx in 0..nd {
+                        let e = sh.b_experts[idx] as usize;
+                        sh.b_pairs[idx].clear();
+                        sh.b_pairs[idx].extend_from_slice(&sh.b_buckets[e]);
+                        sh.b_buckets[e].clear();
+                    }
+                    let wave_max = if pool.n == EXPERTS || nd <= pool.n {
+                        nd.max(1)
+                    } else {
+                        (pool.n / 2).max(16)
+                    };
+                    let n_waves = nd.div_ceil(wave_max);
+                    sh.b_wave_max = wave_max;
+                    sh.b_n_waves = n_waves;
+                    if nt <= 4 && n_waves == 1 {
+                        let need_f = nt * TOP_K * FF_EXP;
+                        if sh.t1_gate.len() < need_f {
+                            sh.t1_gate.resize(need_f, 0.0);
+                            sh.t1_up.resize(need_f, 0.0);
+                            sh.t1_aq.resize(nt * TOP_K * aq_rb, 0);
+                        }
+                    }
+
+                    // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps
+                    if n_waves > 0 {
+                        sh.stamp += 1;
+                        let s0 = sh.stamp;
+                        sh.b_wave_stamp[0] = s0;
+                        let w0_end = wave_max.min(nd);
+                        sh.b_wave_entries[0].clear();
+                        for idx in 0..w0_end {
+                            let e = sh.b_experts[idx] as usize;
+                            let ent = pool.lookup(
+                                e,
+                                s0,
+                                s0,
+                                ReqClass::Demand,
+                                self.sidecar_fd,
+                                &g,
+                                &self.io,
+                            );
+                            sh.b_wave_entries[0].push(ent);
+                        }
+                    }
+                    if n_waves > 1 {
+                        sh.stamp += 1;
+                        let s1 = sh.stamp;
+                        let keep = sh.b_wave_stamp[0];
+                        sh.b_wave_stamp[1] = s1;
+                        let w1_start = wave_max;
+                        let w1_end = (2 * wave_max).min(nd);
+                        sh.b_wave_entries[1].clear();
+                        for idx in w1_start..w1_end {
+                            let e = sh.b_experts[idx] as usize;
+                            let ent = pool.lookup(
+                                e,
+                                s1,
+                                keep,
+                                ReqClass::Prefetch,
+                                self.sidecar_fd,
+                                &g,
+                                &self.io,
+                            );
+                            sh.b_wave_entries[1].push(ent);
+                        }
+                    }
+                    sh.b_next_idx.store(0, Relaxed);
+                }
+                self.barrier.wait(nth);
+
+                // Parallel activation quantization of input tokens when nt > 1 (nt == 1 was already done on thread 0)
+                let xq_base = (*self.sh.get()).b_xq.as_mut_ptr();
+                if nt > 1 {
+                    let t0 = nt * ith / nth;
+                    let t1 = nt * (ith + 1) / nth;
+                    for t in t0..t1 {
+                        let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            x,
+                            xq_base.add(t * xq_rb),
+                            N_EMBD,
+                        );
+                    }
+                    self.barrier.wait(nth);
+                }
+
+                let n_waves = (*self.sh.get()).b_n_waves;
+                let wave_max = (*self.sh.get()).b_wave_max;
+                let nd = (*self.sh.get()).b_experts.len();
+
+                // Fine-grained chunked path for small verify batches (nt in 2..=4, single wave):
+                // splits each unique expert into 4 row chunks (~56-96 units across nth threads)
+                // so all threads stay balanced while keeping weights hot across shared tokens.
+                if nt <= 4 && n_waves == 1 && nd > 0 {
+                    let entries = &(&(*self.sh.get()).b_wave_entries)[0];
+                    let t1_gate = (*self.sh.get()).t1_gate.as_mut_ptr();
+                    let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
+                    let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
+
+                    // Step 1: 4 chunks of 128 rows per unique expert for gate + up, resident-first
+                    const GU_CHUNK: usize = 128;
+                    const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 4
+                    let gu_total = nd * GU_PER_EXP;
+                    let u0 = gu_total * ith / nth;
+                    let u1 = gu_total * (ith + 1) / nth;
+                    let mut deferred = [0u16; 128];
+                    let mut n_def = 0usize;
+                    for u in u0..u1 {
+                        let e_idx = u / GU_PER_EXP;
+                        let ent = entries[e_idx];
+                        if ent.ready() {
+                            let r0 = (u % GU_PER_EXP) * GU_CHUNK;
+                            let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                            for &(tok, slot) in pairs {
+                                let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
+                                let xq = xq_base.add(tok as usize * xq_rb);
+                                Self::matvec_r4_or_dot(
+                                    g.gate_w,
+                                    g.gate_r4,
+                                    N_EMBD,
+                                    ent.ptr,
+                                    r0,
+                                    GU_CHUNK,
+                                    xq,
+                                    t1_gate.add(off),
+                                );
+                                Self::matvec_r4_or_dot(
+                                    g.gate_w,
+                                    g.gate_r4,
+                                    N_EMBD,
+                                    ent.ptr.add(g.gate_bytes),
+                                    r0,
+                                    GU_CHUNK,
+                                    xq,
+                                    t1_up.add(off),
+                                );
+                            }
+                        } else {
+                            deferred[n_def] = u as u16;
+                            n_def += 1;
+                        }
+                    }
+                    for &du in &deferred[..n_def] {
+                        let u = du as usize;
+                        let e_idx = u / GU_PER_EXP;
+                        let ent = entries[e_idx];
+                        self.wait_ready(ent);
+                        let r0 = (u % GU_PER_EXP) * GU_CHUNK;
+                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        for &(tok, slot) in pairs {
+                            let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
+                            let xq = xq_base.add(tok as usize * xq_rb);
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_r4,
+                                N_EMBD,
+                                ent.ptr,
+                                r0,
+                                GU_CHUNK,
+                                xq,
+                                t1_gate.add(off),
+                            );
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_r4,
+                                N_EMBD,
+                                ent.ptr.add(g.gate_bytes),
+                                r0,
+                                GU_CHUNK,
+                                xq,
+                                t1_up.add(off),
+                            );
+                        }
+                    }
+                    self.barrier.wait(nth);
+
+                    // Step 2: SwiGLU + Q8_K quantize across all nt * TOP_K pairs
+                    let total_pairs = nt * TOP_K;
+                    let mut act_buf = [0f32; FF_EXP];
+                    let mut p = ith;
+                    while p < total_pairs {
+                        fg_vec_swiglu(
+                            FF_EXP as c_int,
+                            act_buf.as_mut_ptr(),
+                            t1_gate.add(p * FF_EXP),
+                            t1_up.add(p * FF_EXP),
+                        );
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            act_buf.as_ptr(),
+                            t1_aq.add(p * aq_rb),
+                            FF_EXP,
+                        );
+                        p += nth;
+                    }
+                    self.barrier.wait(nth);
+
+                    // Step 3: 4 chunks of 512 rows per unique expert for down
+                    const DN_CHUNK: usize = 512;
+                    const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 4
+                    let dn_total = nd * DN_PER_EXP;
+                    let d0 = dn_total * ith / nth;
+                    let d1 = dn_total * (ith + 1) / nth;
+                    for u in d0..d1 {
+                        let e_idx = u / DN_PER_EXP;
+                        let r0 = (u % DN_PER_EXP) * DN_CHUNK;
+                        let ent = entries[e_idx];
+                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        for &(tok, slot) in pairs {
+                            let p_idx = tok as usize * TOP_K + slot as usize;
+                            let out = ((c.dst as *mut u8)
+                                .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
+                                as *mut f32)
+                                .add(r0);
+                            Self::matvec_r4_or_dot(
+                                g.down_w,
+                                g.down_r4,
+                                FF_EXP,
+                                ent.ptr.add(2 * g.gate_bytes),
+                                r0,
+                                DN_CHUNK,
+                                t1_aq.add(p_idx * aq_rb),
+                                out,
+                            );
+                        }
+                    }
+                    return;
+                }
+
+                let ts = &mut *self.scratch[ith % self.scratch.len()].get();
+                let mut act_ptrs = Vec::<*const u8>::new();
+                let mut gate_ptrs = Vec::<*mut f32>::new();
+                let mut up_ptrs = Vec::<*mut f32>::new();
+                let mut down_out_ptrs = Vec::<*mut f32>::new();
+
+                for w in 0..n_waves {
+                    let w_start = w * wave_max;
+                    let w_len = (w_start + wave_max).min(nd) - w_start;
+                    let entries = &(&(*self.sh.get()).b_wave_entries)[w % 2];
+
+                    // Dynamic work-stealing over the experts of wave `w`
+                    loop {
+                        let local = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                        if local >= w_len {
+                            break;
+                        }
+                        let e_idx = w_start + local;
+                        let ent = entries[local];
+                        self.wait_ready(ent);
+
+                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        let np = pairs.len();
+                        if ts.gate.len() < np * FF_EXP {
+                            ts.gate.resize(np * FF_EXP, 0.0);
+                            ts.up.resize(np * FF_EXP, 0.0);
+                            ts.act.resize(FF_EXP, 0.0);
+                            ts.aq.resize(np * aq_rb, 0);
+                        }
+                        act_ptrs.clear();
+                        gate_ptrs.clear();
+                        up_ptrs.clear();
+                        down_out_ptrs.clear();
+                        for (i, &(tok, slot)) in pairs.iter().enumerate() {
+                            act_ptrs.push(xq_base.add(tok as usize * xq_rb));
+                            gate_ptrs.push(ts.gate.as_mut_ptr().add(i * FF_EXP));
+                            up_ptrs.push(ts.up.as_mut_ptr().add(i * FF_EXP));
+                            down_out_ptrs.push(
+                                (c.dst as *mut u8)
+                                    .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
+                                    as *mut f32,
+                            );
+                        }
+
+                        // Gate + Up (R4 + 8x4 SMMLA for np >= 5, gemm4 for 4, gemv for 1..3)
+                        Self::matmul_expert(
+                            g.gate_w,
+                            g.gate_r4,
+                            N_EMBD,
+                            FF_EXP,
+                            ent.ptr,
+                            &act_ptrs,
+                            &gate_ptrs,
+                            &mut ts.xc,
+                            &mut ts.xd,
+                            &mut ts.pf_scratch,
+                        );
+                        Self::matmul_expert(
+                            g.gate_w,
+                            g.gate_r4,
+                            N_EMBD,
+                            FF_EXP,
+                            ent.ptr.add(g.gate_bytes),
+                            &act_ptrs,
+                            &up_ptrs,
+                            &mut ts.xc,
+                            &mut ts.xd,
+                            &mut ts.pf_scratch,
+                        );
+
+                        // SwiGLU + quantize to Q8_K (stays hot in L1!)
+                        act_ptrs.clear();
+                        for i in 0..np {
+                            fg_vec_swiglu(
+                                FF_EXP as c_int,
+                                ts.act.as_mut_ptr(),
+                                ts.gate.as_ptr().add(i * FF_EXP),
+                                ts.up.as_ptr().add(i * FF_EXP),
+                            );
+                            let dst_q = ts.aq.as_mut_ptr().add(i * aq_rb);
+                            kernels_sys::quantize_row_raw(
+                                kernels_sys::ActType::Q8K,
+                                ts.act.as_ptr(),
+                                dst_q,
+                                FF_EXP,
+                            );
+                            act_ptrs.push(dst_q);
+                        }
+
+                        // Down (R4 + 8x4 SMMLA for np >= 5, gemm4 for 4, gemv for 1..3)
+                        Self::matmul_expert(
+                            g.down_w,
+                            g.down_r4,
+                            FF_EXP,
+                            N_EMBD,
+                            ent.ptr.add(2 * g.gate_bytes),
+                            &act_ptrs,
+                            &down_out_ptrs,
+                            &mut ts.xc,
+                            &mut ts.xd,
+                            &mut ts.pf_scratch,
+                        );
+                    }
+
+                    // All threads done with wave `w`
+                    self.barrier.wait(nth);
+
+                    if w + 1 < n_waves {
+                        if ith == 0 {
+                            let sh = &mut *self.sh.get();
+                            let pools = &mut *self.pools.get();
+                            let pool = &mut pools[l];
+                            // Promote any still-pending reads of wave `w + 1` to Demand
+                            for ent in &sh.b_wave_entries[(w + 1) % 2] {
+                                if !ent.ready() {
+                                    self.io.promote(ent.state);
+                                }
+                            }
+                            // Prefetch wave `w + 2` while protecting wave `w + 1`
+                            if w + 2 < n_waves {
+                                sh.stamp += 1;
+                                let s_next = sh.stamp;
+                                let keep = sh.b_wave_stamp[(w + 1) % 2];
+                                sh.b_wave_stamp[(w + 2) % 2] = s_next;
+                                let start = (w + 2) * wave_max;
+                                let end = ((w + 3) * wave_max).min(nd);
+                                let slot_vec = &mut sh.b_wave_entries[(w + 2) % 2];
+                                slot_vec.clear();
+                                for idx in start..end {
+                                    let e = sh.b_experts[idx] as usize;
+                                    let ent = pool.lookup(
+                                        e,
+                                        s_next,
+                                        keep,
+                                        ReqClass::Prefetch,
+                                        self.sidecar_fd,
+                                        &g,
+                                        &self.io,
+                                    );
+                                    slot_vec.push(ent);
+                                }
+                            }
+                            sh.b_next_idx.store(0, Relaxed);
+                        }
+                        self.barrier.wait(nth);
+                    }
+                }
+            }
+            other => panic!("qwen4_experts: unknown FgExpertCall kind {other}"),
+        }
+    }
+}
+
+unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
+    let this = &*(ud as *const Qwen4Experts);
+    this.run(&*call);
+}

@@ -1,43 +1,294 @@
-//! Qwen4-35B-A3B text inference on OXE's native CPU graph. Routed experts
-//! and n-gram rows are read directly from the read-only GGUF mappings.
+//! Qwen4-35B-A3B text inference on OXE's native CPU graph, with repacked i8mm dense weights,
+//! R4/SMMLA LFU expert streaming, and optional built-in blk.40 MTP speculative decoding.
 use crate::engine::{Engine, EngineError, Result};
-use qwen4exp::graph::{GraphCtx, GraphModel};
+use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+// Marginal cost of an extra verify lane in a 256-expert MoE (~6 extra unique experts/layer +
+// draft pass) is ~35-40% of a 1-token decode, so only verify drafts with confidence >= 0.45.
+const MTP_PROB_FLOOR: f32 = 0.45;
+
+struct Qwen4Mtp {
+    h_dim: usize,
+    depth: usize,
+    max_depth: usize,
+    pending_h: Vec<f32>,
+    synced: bool,
+    last_snap: (usize, Vec<u8>),
+    last_pending_h: Vec<f32>,
+    last_toks: Vec<i32>,
+    lbuf: Vec<f32>,
+    hbuf: Vec<f32>,
+    chain: Vec<f32>,
+    drafted: u64,
+    accepted: u64,
+}
+
+impl Qwen4Mtp {
+    fn new(h_dim: usize, depth: usize, max_depth: usize) -> Self {
+        Self {
+            h_dim,
+            depth: depth.clamp(1, max_depth),
+            max_depth,
+            pending_h: vec![0.0; h_dim],
+            synced: true,
+            last_snap: (0, Vec::new()),
+            last_pending_h: vec![0.0; h_dim],
+            last_toks: Vec::new(),
+            lbuf: Vec::new(),
+            hbuf: Vec::new(),
+            chain: vec![0.0; h_dim],
+            drafted: 0,
+            accepted: 0,
+        }
+    }
+}
+
+pub struct Qwen4Snapshot {
+    pos: usize,
+    rec: Vec<u8>,
+    mtp: Option<(bool, Vec<f32>)>,
+}
+
 pub struct Qwen4Engine {
-    // Fields drop in order. The graph context borrows the weights' mappings.
+    // Fields drop in order: ctx first (before experts / model backing buffers are freed).
     ctx: GraphCtx,
+    _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     _model: GraphModel,
     context: usize,
     threads: usize,
     threads_batch: usize,
     logits: Vec<f32>,
+    state_id: Option<String>,
+    mtp: Option<Qwen4Mtp>,
 }
 
 impl Qwen4Engine {
     pub fn open(path: &Path, context: usize, threads: usize, threads_batch: usize) -> Result<Self> {
+        Self::open_with_mtp(path, context, threads, threads_batch, 0, &[])
+    }
+
+    pub fn open_with_mtp(
+        path: &Path,
+        context: usize,
+        threads: usize,
+        threads_batch: usize,
+        spec_depth: usize,
+        extra_vocab_ids: &[i32],
+    ) -> Result<Self> {
         if !(1..=1_048_576).contains(&context) || threads == 0 || threads_batch == 0 {
             return Err(EngineError(
                 "invalid Qwen4 context size or thread count".into(),
             ));
         }
-        let model = GraphModel::qwen4_35b(path).map_err(EngineError)?;
+        let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
+        let state_id = weights.files.iter().try_fold(
+            format!("qwen4-compact-v1 ctx={context} threads={threads}/{threads_batch}"),
+            |mut id, shard| {
+                let m = shard.file().metadata().ok()?;
+                use std::fmt::Write as _;
+                write!(
+                    id,
+                    " shard={}:{}:{}:{}.{}",
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.ctime(),
+                    m.ctime_nsec()
+                )
+                .ok()?;
+                Some(id)
+            },
+        );
+        let mut model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
+        let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
+            match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
+                Ok(attached) => attached,
+                Err(e) => {
+                    eprintln!("qwen4-mtp: disabled ({e})");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         // The graph pads visible attention cells to 256 positions.
-        let ctx =
-            GraphCtx::try_new(&model, context.next_multiple_of(256) as u32).map_err(EngineError)?;
+        let padded_ctx = context.next_multiple_of(256) as u32;
+        let mut ctx = GraphCtx::try_new(&model, padded_ctx).map_err(EngineError)?;
+        let mtp = if mtp_attached {
+            match ctx.mtp_init() {
+                Ok(()) => {
+                    qwen4exp::mtp_graph::set_verify_cache(true);
+                    let h_dim = ctx.h_dim();
+                    let d = spec_depth.clamp(1, 3);
+                    eprintln!(
+                        "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
+                    );
+                    Some(Qwen4Mtp::new(h_dim, d, d))
+                }
+                Err(e) => {
+                    eprintln!("qwen4-mtp: ctx init failed ({e}); running without speculation");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let experts = if cfg!(target_arch = "aarch64") {
+            let extra_buf = if mtp.is_some() {
+                384u64 << 20
+            } else {
+                256u64 << 20
+            };
+            let kv_budget = (ctx.state_bytes() as u64).saturating_add(extra_buf);
+            match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, kv_budget) {
+                Ok(exp) => {
+                    let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
+                        as *mut std::ffi::c_void;
+                    // SAFETY: `_experts` is boxed (stable heap address) and dropped after `ctx`.
+                    unsafe {
+                        ctx.set_expert_fn(
+                            Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()),
+                            ud,
+                        )
+                    };
+                    Some(exp)
+                }
+                Err(e) => {
+                    eprintln!("qwen4-r4: disabled ({e}); falling back to mapped experts");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        ctx.set_options(&FgOptions {
+            shexp_first: 0,
+            batch_min_tokens: if experts.is_some() { 1 } else { 0 },
+            rs_view: 1,
+            executor: 1,
+            ..FgOptions::default()
+        });
+        qwen4exp::graph::set_dense_gemm(true);
         Ok(Self {
             ctx,
+            _experts: experts,
             _model: model,
             context,
             threads,
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
+            state_id,
+            mtp,
         })
+    }
+
+    /// Run one speculative cycle (propose up to `depth`, verify `[token, d_1..d_r]`, commit
+    /// `1 + accepted`, catch up MTP head cells). Returns `(extra_accepted_tokens, commit_m)`.
+    fn run_spec_cycle(&mut self, token: u32) -> Result<Option<(Vec<u32>, usize)>> {
+        let pos = self.ctx.pos();
+        let (h_dim, k) = match &self.mtp {
+            Some(m) if m.synced => {
+                let avail = self.context.saturating_sub(pos + 1);
+                let k = m.depth.min(m.max_depth).min(avail);
+                if k == 0 {
+                    return Ok(None);
+                }
+                (m.h_dim, k)
+            }
+            _ => return Ok(None),
+        };
+        if token as usize >= self.logits.len() {
+            return Err(EngineError(format!("token {token} out of vocab")));
+        }
+
+        let m = self.mtp.as_mut().unwrap();
+        let snap_pos = self.ctx.save_recurrent_into(&mut m.last_snap.1);
+        m.last_snap.0 = snap_pos;
+        m.last_pending_h.copy_from_slice(&m.pending_h);
+
+        // Propose up to `k` high-confidence draft tokens with the blk.40 head.
+        // Low-confidence drafts (< MTP_PROB_FLOOR) are dropped before verify so we don't pay
+        // MoE unique-expert bandwidth for unlikely guesses.
+        let mut drafts = Vec::<i32>::with_capacity(k);
+        let mut tok = token as i32;
+        let mut h_in = m.pending_h.clone();
+        for i in 0..k {
+            let mut h_out = std::mem::take(&mut m.chain);
+            let res = self
+                .ctx
+                .mtp_step(&[tok], &h_in, pos + i, self.threads, true, &mut h_out);
+            m.chain = h_out;
+            let (d, prob) = res
+                .map_err(EngineError)?
+                .ok_or_else(|| EngineError("mtp_step returned no draft".into()))?;
+            if prob < MTP_PROB_FLOOR {
+                break;
+            }
+            drafts.push(d);
+            tok = d;
+            h_in.copy_from_slice(&m.chain);
+        }
+
+        // Verify `[token, d_1..d_r]` in one batched pass
+        let mut vtoks = Vec::<i32>::with_capacity(1 + drafts.len());
+        vtoks.push(token as i32);
+        vtoks.extend_from_slice(&drafts);
+        let n = vtoks.len();
+        let n_vocab = self.logits.len();
+        m.lbuf.resize(n * n_vocab, 0.0);
+        m.hbuf.resize(n * h_dim, 0.0);
+        self.ctx
+            .verify(&vtoks, self.threads, &mut m.lbuf, &mut m.hbuf)
+            .map_err(EngineError)?;
+
+        // Greedy acceptance against exact target argmax (sampling::argmax)
+        let mut accepted = 0usize;
+        for (i, &d) in drafts.iter().enumerate() {
+            let row = &m.lbuf[i * n_vocab..(i + 1) * n_vocab];
+            if crate::sampling::argmax(row) == d as u32 {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        let commit_m = 1 + accepted;
+        self.ctx.commit(commit_m).map_err(EngineError)?;
+        m.drafted += drafts.len() as u64;
+        m.accepted += accepted as u64;
+
+        // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
+        // Catch up head KV/indexer cells for committed draft positions `pos + 1 .. pos + commit_m`.
+        if commit_m > 1 {
+            let catch_n = commit_m - 1;
+            let hh = &m.hbuf[..catch_n * h_dim];
+            self.ctx
+                .mtp_step(
+                    &vtoks[1..commit_m],
+                    hh,
+                    pos + 1,
+                    self.threads,
+                    false,
+                    &mut [],
+                )
+                .map_err(EngineError)?;
+        }
+        m.pending_h
+            .copy_from_slice(&m.hbuf[(commit_m - 1) * h_dim..commit_m * h_dim]);
+        m.last_toks.clear();
+        m.last_toks.extend_from_slice(&vtoks[..commit_m]);
+        self.logits
+            .copy_from_slice(&m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
+
+        let extra: Vec<u32> = drafts[..accepted].iter().map(|&d| d as u32).collect();
+        Ok(Some((extra, commit_m)))
     }
 }
 
 impl Engine for Qwen4Engine {
-    type Snapshot = (usize, Vec<u8>);
+    type Snapshot = Qwen4Snapshot;
     fn n_ctx(&self) -> usize {
         self.context
     }
@@ -48,7 +299,11 @@ impl Engine for Qwen4Engine {
         self.ctx.pos()
     }
     fn reset(&mut self) {
-        self.ctx.clear()
+        self.ctx.clear();
+        if let Some(m) = &mut self.mtp {
+            m.pending_h.fill(0.0);
+            m.synced = self.ctx.mtp_init().is_ok();
+        }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         if tokens.is_empty()
@@ -58,27 +313,232 @@ impl Engine for Qwen4Engine {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
         let ids = tokens.iter().map(|&t| t as i32).collect::<Vec<_>>();
-        self.ctx
-            .decode(
-                &ids,
-                if ids.len() == 1 {
-                    self.threads
+        let n_threads = if ids.len() == 1 {
+            self.threads
+        } else {
+            self.threads_batch
+        };
+        if let Some(m) = &mut self.mtp {
+            if m.synced {
+                let pos0 = self.ctx.pos();
+                let n = ids.len();
+                let h_dim = m.h_dim;
+                m.hbuf.resize(n * h_dim, 0.0);
+                if n == 1 {
+                    // Width-1 verify is graph-cached and runs via ex_run (unlike uncached decode_h).
+                    let n_vocab = self.logits.len();
+                    m.lbuf.resize(n_vocab, 0.0);
+                    self.ctx
+                        .verify(&ids, n_threads, &mut m.lbuf, &mut m.hbuf)
+                        .map_err(EngineError)?;
+                    self.ctx.commit(1).map_err(EngineError)?;
+                    self.logits.copy_from_slice(&m.lbuf[..n_vocab]);
                 } else {
-                    self.threads_batch
-                },
-                &mut self.logits,
-                None,
-            )
+                    self.ctx
+                        .decode_h(&ids, n_threads, &mut self.logits, &mut m.hbuf)
+                        .map_err(EngineError)?;
+                }
+                let mut hh = vec![0.0f32; n * h_dim];
+                hh[..h_dim].copy_from_slice(&m.pending_h);
+                if n > 1 {
+                    hh[h_dim..].copy_from_slice(&m.hbuf[..(n - 1) * h_dim]);
+                }
+                self.ctx
+                    .mtp_step(&ids, &hh, pos0, n_threads, false, &mut [])
+                    .map_err(EngineError)?;
+                m.pending_h
+                    .copy_from_slice(&m.hbuf[(n - 1) * h_dim..n * h_dim]);
+                return Ok(&self.logits);
+            }
+        }
+        self.ctx
+            .decode(&ids, n_threads, &mut self.logits, None)
             .map_err(EngineError)?;
         Ok(&self.logits)
     }
+    fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        let Some((extra, commit_m)) = self.run_spec_cycle(token)? else {
+            return Ok(None);
+        };
+        let n_vocab = self.logits.len();
+        let m = self.mtp.as_ref().unwrap();
+        let rows = (0..commit_m)
+            .map(|i| m.lbuf[i * n_vocab..(i + 1) * n_vocab].to_vec())
+            .collect();
+        Ok(Some((extra, rows)))
+    }
+    fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        let Some((extra, commit_m)) = self.run_spec_cycle(token)? else {
+            return Ok(None);
+        };
+        let n_vocab = self.logits.len();
+        let m = self.mtp.as_ref().unwrap();
+        let g = (0..commit_m)
+            .map(|i| crate::sampling::argmax(&m.lbuf[i * n_vocab..(i + 1) * n_vocab]))
+            .collect();
+        Ok(Some((extra, g)))
+    }
+    fn spec_rewind(&mut self, keep: usize) -> Result<()> {
+        let Some(m) = &mut self.mtp else {
+            return Ok(());
+        };
+        if keep == 0 || keep >= m.last_toks.len() {
+            return Ok(());
+        }
+        let (pos0, rec) = (m.last_snap.0, m.last_snap.1.clone());
+        let toks = m.last_toks[..keep].to_vec();
+        let prev_h = m.last_pending_h.clone();
+        self.ctx
+            .restore_recurrent(pos0, &rec)
+            .map_err(EngineError)?;
+        let h_dim = m.h_dim;
+        m.pending_h.copy_from_slice(&prev_h);
+        m.hbuf.resize(keep * h_dim, 0.0);
+        self.ctx
+            .decode_h(&toks, self.threads, &mut self.logits, &mut m.hbuf)
+            .map_err(EngineError)?;
+        let mut hh = vec![0.0f32; keep * h_dim];
+        hh[..h_dim].copy_from_slice(&prev_h);
+        if keep > 1 {
+            hh[h_dim..].copy_from_slice(&m.hbuf[..(keep - 1) * h_dim]);
+        }
+        self.ctx
+            .mtp_step(&toks, &hh, pos0, self.threads, false, &mut [])
+            .map_err(EngineError)?;
+        m.pending_h
+            .copy_from_slice(&m.hbuf[(keep - 1) * h_dim..keep * h_dim]);
+        Ok(())
+    }
+    fn spec_max_depth(&self) -> usize {
+        self.mtp.as_ref().map_or(0, |m| m.max_depth)
+    }
+    fn spec_set_depth(&mut self, depth: usize) {
+        if let Some(m) = &mut self.mtp {
+            m.depth = depth.clamp(1, m.max_depth);
+        }
+    }
+    fn spec_counters(&self) -> (u64, u64) {
+        self.mtp
+            .as_ref()
+            .map_or((0, 0), |m| (m.drafted, m.accepted))
+    }
+    fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.ctx.set_abort(flag);
+    }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
-        Ok(self.ctx.save_recurrent())
+        let (pos, rec) = self.ctx.save_recurrent();
+        let mtp = self.mtp.as_ref().map(|m| (m.synced, m.pending_h.clone()));
+        Ok(Qwen4Snapshot { pos, rec, mtp })
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
-        self.ctx.restore_recurrent(s.0, &s.1).map_err(EngineError)
+        self.ctx
+            .restore_recurrent(s.pos, &s.rec)
+            .map_err(EngineError)?;
+        if let (Some(m), Some((synced, h))) = (&mut self.mtp, &s.mtp) {
+            m.synced = *synced;
+            if h.len() == m.h_dim {
+                m.pending_h.copy_from_slice(h);
+            }
+        }
+        Ok(())
     }
     fn snapshot_bytes(s: &Self::Snapshot) -> usize {
-        s.1.len()
+        s.rec.len() + s.mtp.as_ref().map_or(0, |(_, h)| h.len() * 4)
+    }
+    fn state_id(&self) -> Option<String> {
+        self.state_id.clone()
+    }
+    fn state_size_hint(&self) -> usize {
+        8 + 4 * self.ctx.pos() + self.ctx.compact_bytes() + 4 * self.logits.len()
+    }
+    fn save_state(&mut self, w: &mut dyn Write) -> Result<()> {
+        self.ctx.save_compact_to(w).map_err(state_io_error)?;
+        for chunk in self.logits.chunks(16_384) {
+            let bytes: Vec<u8> = chunk.iter().flat_map(|x| x.to_le_bytes()).collect();
+            w.write_all(&bytes).map_err(state_io_error)?;
+        }
+        Ok(())
+    }
+    fn load_state(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        let expected = self
+            .ctx
+            .compact_bytes_at(n_pos, self.context)
+            .ok_or_else(|| EngineError("Qwen4 cache position exceeds context".into()))?;
+        let mut size = [0; 8];
+        r.read_exact(&mut size).map_err(state_io_error)?;
+        if u64::from_le_bytes(size) != expected as u64 {
+            return Err(EngineError("Qwen4 cache state length mismatch".into()));
+        }
+        let mut token_bytes = vec![0; 4 * n_pos];
+        r.read_exact(&mut token_bytes).map_err(state_io_error)?;
+        let tokens = token_bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        if tokens.iter().any(|&t| t as usize >= self.n_vocab()) {
+            return Err(EngineError("Qwen4 cache has an invalid token ID".into()));
+        }
+        let mut state = vec![0; expected];
+        r.read_exact(&mut state).map_err(state_io_error)?;
+        let mut logits = vec![0; 4 * self.logits.len()];
+        r.read_exact(&mut logits).map_err(state_io_error)?;
+        self.ctx
+            .load_compact(&tokens, &state)
+            .map_err(EngineError)?;
+        for (value, bytes) in self.logits.iter_mut().zip(logits.chunks_exact(4)) {
+            *value = f32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        if let Some(m) = &mut self.mtp {
+            // Compact SSD prefix state does not carry blk.40 head KV; fall back to plain decode on restored prefixes.
+            m.synced = false;
+        }
+        Ok(())
+    }
+}
+
+fn state_io_error(error: std::io::Error) -> EngineError {
+    EngineError(format!("Qwen4 cache state: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_compact_state_roundtrip() {
+        let Some(path) = std::env::var_os("OXE_MODEL_QWEN4") else {
+            return;
+        };
+        let path = Path::new(&path);
+        let mut original = Qwen4Engine::open(path, 256, 4, 6).unwrap();
+        original.prefill(&[42, 126, 819, 2048]).unwrap();
+        let checkpoint = original.save_state_vec().unwrap();
+        assert_eq!(original.state_size_hint(), checkpoint.len());
+        let checkpoint_logits: Vec<u32> = original.logits.iter().map(|v| v.to_bits()).collect();
+        let next_logits: Vec<u32> = original
+            .prefill(&[69])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        drop(original);
+
+        let mut restored = Qwen4Engine::open(path, 256, 4, 6).unwrap();
+        assert!(restored.load_state(&mut &checkpoint[..], 257).is_err());
+        assert!(restored.load_state(&mut &checkpoint[..8], 4).is_err());
+        assert_eq!(restored.n_past(), 0);
+        restored.load_state(&mut &checkpoint[..], 4).unwrap();
+        assert_eq!(restored.n_past(), 4);
+        assert!(restored
+            .logits
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(checkpoint_logits));
+        assert!(restored
+            .prefill(&[69])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(next_logits));
     }
 }

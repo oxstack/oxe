@@ -62,6 +62,37 @@ pub enum FgCtx {}
 pub enum GgmlTensor {}
 pub type ExpertFn = unsafe extern "C" fn(call: *const crate::stream::FgExpertCall, ud: *mut c_void);
 
+#[repr(C)]
+pub struct FgRepackOps {
+    pub repack_q4k: unsafe extern "C" fn(*const u8, *mut u8, i64, i64) -> c_int,
+    pub repack_q5k: unsafe extern "C" fn(*const u8, *mut u8, i64, i64) -> c_int,
+    pub repack_q6k: unsafe extern "C" fn(*const u8, *mut u8, i64, i64) -> c_int,
+    pub repack_q80: unsafe extern "C" fn(*const u8, *mut u8, i64, i64) -> c_int,
+    pub quant_row_q8k: unsafe extern "C" fn(*const f32, *mut u8, i64),
+    pub quant_row_q80: unsafe extern "C" fn(*const f32, *mut u8, i64),
+    pub quant_mat4_q8k: unsafe extern "C" fn(*const f32, *mut u8, i64),
+    pub quant_mat4_q80: unsafe extern "C" fn(*const f32, *mut u8, i64),
+    pub gemv_q4k: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub gemv_q5k: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub gemv_q6k: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub gemv_q80: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub vl_gemv: unsafe extern "C" fn(
+        c_int,
+        c_int,
+        *const *mut f32,
+        *const u8,
+        *const *const u8,
+        c_int,
+        c_int,
+    ) -> c_int,
+    pub pf_gemm_q4k:
+        unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub gemm_q5k: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub pf_gemm_q6k:
+        unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub gemm_q80: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+}
+
 kernel_decls! {
     fn fg_model_new(
         refs: *const FgTensorRef,
@@ -92,6 +123,9 @@ kernel_decls! {
     fn fg_ctx_set_trace(c: *mut FgCtx, on: c_int);
     fn fg_ctx_trace_text(c: *const FgCtx, buf: *mut c_char, cap: usize) -> usize;
     fn fg_selftest_attn(n_kv: c_int, n_rows: c_int) -> c_int;
+    fn fg_set_repack_ops(ops: *const FgRepackOps);
+    fn fg_model_mark_repacked(m: *mut FgModel, name: *const c_char) -> c_int;
+    fn fg_selftest_repack(nth: c_int) -> c_int;
     // PREFILL (csrc/flash_dense.cpp): multi-column dense matmul
     fn fg_pf_set_dense(mode: c_int);
     // FP-9 (csrc/pf_phase.cpp): per-phase clocks of the prefill custom ops
@@ -169,6 +203,10 @@ unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
 fn map_file(shard: &gguf::Gguf) -> Result<Mapped, String> {
+    map_file_advice(shard, libc::MADV_RANDOM)
+}
+
+fn map_file_advice(shard: &gguf::Gguf, advice: libc::c_int) -> Result<Mapped, String> {
     let f = shard.file();
     let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
     // SAFETY: read-only shared mapping of a file we keep no writer to.
@@ -190,7 +228,7 @@ fn map_file(shard: &gguf::Gguf) -> Result<Mapped, String> {
         ));
     }
     // SAFETY: advisory.
-    unsafe { libc::madvise(ptr, len, libc::MADV_RANDOM) };
+    unsafe { libc::madvise(ptr, len, advice) };
     Ok(Mapped {
         ptr: ptr as *mut u8,
         len,
@@ -210,7 +248,10 @@ pub(crate) fn tensor_in_mapping(off: u64, bytes: u64, len: usize) -> Result<(), 
 pub struct GraphModel {
     pub(crate) m: *mut FgModel,
     pub maps: Vec<Mapped>,
+    _dense_arena: Option<crate::uring::Arena>,
+    pub(crate) _mtp_arena: Option<crate::uring::Arena>,
     _names: Vec<CString>,
+    pub(crate) _mtp_names: Vec<CString>,
 }
 unsafe impl Send for GraphModel {}
 unsafe impl Sync for GraphModel {}
@@ -291,25 +332,70 @@ impl GraphModel {
         ple.eos = s
             .meta_u64_pub("qwen4exp.ple.eos_token_id")
             .ok_or("ple eos")? as i32;
-        Self::from_refs(maps, names, &refs, &regions, &ple)
+        Self::from_refs(maps, None, names, &refs, &regions, &ple)
     }
 
     pub fn qwen4_35b(path: &std::path::Path) -> Result<Self, String> {
         let weights = gguf::qwen4::Weights::open(path)?;
+        Self::qwen4_35b_from_weights(&weights)
+    }
+
+    pub fn qwen4_35b_from_weights(weights: &gguf::qwen4::Weights) -> Result<Self, String> {
+        use std::os::unix::fs::FileExt;
+        // Shard holding the 11.5 GiB PLE n-gram table stays MADV_RANDOM (16 tiny rows/tok);
+        // Keep mmap'd shards on MADV_RANDOM so uncached expert or PLE lookups do not trigger
+        // 128 KiB kernel read-ahead amplification; dense backbone tensors are read sequentially
+        // via pread into an anonymous THP arena below.
         let maps = weights
             .files
             .iter()
-            .map(map_file)
+            .map(|f| map_file_advice(f, libc::MADV_RANDOM))
             .collect::<Result<Vec<_>, _>>()?;
-        let regions = maps
+
+        // Copy all dense backbone weights (~1.84 GiB) into one anonymous THP arena so they stay
+        // 100% resident on 2 MiB pages and never compete with file page cache or fault 4 KiB pages.
+        let is_dense = |name: &str| {
+            !name.contains("_exps.")
+                && name != "per_layer_token_embd.weight"
+                && name != "token_embd.weight"
+        };
+        let dense_total: usize = weights
+            .tensors
             .iter()
-            .map(|m| FgRegion {
+            .filter(|(_, t)| is_dense(&t.name))
+            .map(|(_, t)| (t.bytes() as usize).div_ceil(64) * 64)
+            .sum();
+        let dense_arena = if dense_total > 0 {
+            Some(
+                crate::uring::Arena::new(dense_total, false)
+                    .map_err(|e| format!("qwen4 dense arena ({dense_total} B): {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        let mut regions = Vec::with_capacity(maps.len() + usize::from(dense_arena.is_some()));
+        let dense_region = if let Some(ref a) = dense_arena {
+            regions.push(FgRegion {
+                base: a.ptr.cast(),
+                size: a.len,
+            });
+            0i32
+        } else {
+            -1i32
+        };
+        let map_region_base = regions.len() as i32;
+        for m in &maps {
+            regions.push(FgRegion {
                 base: m.ptr.cast(),
                 size: m.len,
-            })
-            .collect::<Vec<_>>();
-        let mut refs = Vec::new();
-        let mut names = Vec::new();
+            });
+        }
+
+        let mut refs = Vec::with_capacity(weights.tensors.len());
+        let mut names = Vec::with_capacity(weights.tensors.len());
+        let mut repack_jobs: Vec<(usize, u32, usize, usize, usize)> = Vec::new();
+        let mut dense_off = 0usize;
         for (shard, t) in &weights.tensors {
             let off = weights.files[*shard].header.data_offset + t.offset;
             let mp = &maps[*shard];
@@ -319,16 +405,132 @@ impl GraphModel {
                 *dim = *size as i64;
             }
             let name = CString::new(t.name.as_str()).map_err(|_| "invalid tensor name")?;
+            let (data, region) = if is_dense(&t.name) {
+                let a = dense_arena.as_ref().unwrap();
+                let n = t.bytes() as usize;
+                // SAFETY: dense_off + n <= a.len (sized above).
+                let dst = unsafe { std::slice::from_raw_parts_mut(a.ptr.add(dense_off), n) };
+                let f = weights.files[*shard].file();
+                f.read_exact_at(dst, off)
+                    .map_err(|e| format!("{}: {e}", t.name))?;
+                // Release the source file pages so dense weights aren't double-cached in RAM.
+                // SAFETY: advisory syscall on our fd.
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        off as i64,
+                        n as i64,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+                if cfg!(target_arch = "aarch64") && t.shape.len() == 2 {
+                    let k = ne[0] as usize;
+                    let r = ne[1] as usize;
+                    let eligible = match t.ty.0 {
+                        12 | 13 | 14 => k.is_multiple_of(256) && r.is_multiple_of(8),
+                        8 => k.is_multiple_of(32) && r.is_multiple_of(4),
+                        _ => false,
+                    };
+                    if eligible {
+                        repack_jobs.push((names.len(), t.ty.0, dense_off, k, r));
+                    }
+                }
+                let ptr = dst.as_mut_ptr().cast();
+                dense_off += n.div_ceil(64) * 64;
+                (ptr, dense_region)
+            } else {
+                // SAFETY: the complete tensor lies in the retained mapping.
+                (
+                    unsafe { mp.ptr.add(off as usize) }.cast(),
+                    map_region_base + *shard as i32,
+                )
+            };
             refs.push(FgTensorRef {
                 name: name.as_ptr(),
                 ty: t.ty.0 as i32,
                 ne,
-                // SAFETY: the complete tensor lies in the retained mapping.
-                data: unsafe { mp.ptr.add(off as usize) }.cast(),
-                region: *shard as i32,
+                data,
+                region,
             });
             names.push(name);
         }
+
+        #[cfg(target_arch = "aarch64")]
+        if !repack_jobs.is_empty() {
+            ensure_repack_ops();
+            let base = dense_arena.as_ref().unwrap().ptr as usize;
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|sc| {
+                for _ in 0..n_threads {
+                    sc.spawn(|| {
+                        let mut tmp = Vec::<u8>::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= repack_jobs.len() {
+                                break;
+                            }
+                            let (_, ty, off, k, r) = repack_jobs[idx];
+                            let (grp, rb) = match ty {
+                                12 => (8usize, (k / 256) * 144),
+                                13 => (8usize, (k / 256) * 176),
+                                14 => (8usize, (k / 256) * 210),
+                                8 => (4usize, (k / 32) * 34),
+                                _ => continue,
+                            };
+                            let chunk_rows = (64 / grp) * grp;
+                            let mut r0 = 0usize;
+                            while r0 < r {
+                                let nr = (r - r0).min(chunk_rows);
+                                let nbytes = nr * rb;
+                                if tmp.len() < nbytes {
+                                    tmp.resize(nbytes, 0);
+                                }
+                                // SAFETY: disjoint tensor ranges inside dense_arena.
+                                let ptr = unsafe { (base as *mut u8).add(off + r0 * rb) };
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes)
+                                };
+                                let ok = unsafe {
+                                    match ty {
+                                        12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        _ => -1,
+                                    }
+                                };
+                                assert_eq!(ok, 0, "repack failed for ty={ty} k={k} nr={nr}");
+                                r0 += nr;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
         let ple = FgPle {
             mult: weights.multipliers,
             head_offsets: weights.offsets,
@@ -336,11 +538,19 @@ impl GraphModel {
             eos: weights.eos,
             qwen4_35b: 1,
         };
-        Self::from_refs(maps, names, &refs, &regions, &ple)
+        let model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
+        #[cfg(target_arch = "aarch64")]
+        for (name_idx, _, _, _, _) in &repack_jobs {
+            // SAFETY: valid model and CString owned by model._names.
+            let rc = unsafe { fg_model_mark_repacked(model.m, model._names[*name_idx].as_ptr()) };
+            assert_eq!(rc, 0, "fg_model_mark_repacked failed");
+        }
+        Ok(model)
     }
 
     fn from_refs(
         maps: Vec<Mapped>,
+        dense_arena: Option<crate::uring::Arena>,
         names: Vec<CString>,
         refs: &[FgTensorRef],
         regions: &[FgRegion],
@@ -363,7 +573,10 @@ impl GraphModel {
         Ok(GraphModel {
             m,
             maps,
+            _dense_arena: dense_arena,
+            _mtp_arena: None,
             _names: names,
+            _mtp_names: Vec::new(),
         })
     }
 }
@@ -644,11 +857,20 @@ impl GraphCtx {
     }
     /// Recurrent snapshot at the current position (GDN conv/ssm + PLE history).
     pub fn save_recurrent(&self) -> (usize, Vec<u8>) {
+        let mut b = Vec::new();
+        let pos = self.save_recurrent_into(&mut b);
+        (pos, b)
+    }
+    /// Recurrent snapshot written into a caller-owned buffer (reuses pages across cycles).
+    pub fn save_recurrent_into(&self, dst: &mut Vec<u8>) -> usize {
         // SAFETY: buffer sized by the context.
         unsafe {
-            let mut b = vec![0u8; fg_ctx_recurrent_bytes(self.c)];
-            fg_ctx_save_recurrent(self.c, b.as_mut_ptr() as *mut c_void);
-            (self.pos(), b)
+            let need = fg_ctx_recurrent_bytes(self.c);
+            if dst.len() != need {
+                dst.resize(need, 0);
+            }
+            fg_ctx_save_recurrent(self.c, dst.as_mut_ptr() as *mut c_void);
+            self.pos()
         }
     }
     /// Back to a snapshot taken at `pos` (<= the current position).
@@ -848,6 +1070,41 @@ pub fn dense_gemm_stats(reset: bool) -> [i64; 2] {
     [o[0] as i64, o[1] as i64]
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ensure_repack_ops() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let ops = FgRepackOps {
+            repack_q4k: kernels_sys::ffi::oxe_repack_q4_K_8x8,
+            repack_q5k: kernels_sys::ffi::oxe_repack_q5_K_8x8,
+            repack_q6k: kernels_sys::ffi::oxe_repack_q6_K_8x8,
+            repack_q80: kernels_sys::ffi::oxe_repack_q8_0_4x8,
+            quant_row_q8k: kernels_sys::ffi::oxe_quantize_row_q8_K,
+            quant_row_q80: kernels_sys::ffi::quantize_row_q8_0,
+            quant_mat4_q8k: kernels_sys::ffi::ggml_quantize_mat_q8_K_4x8_generic,
+            quant_mat4_q80: kernels_sys::ffi::ggml_quantize_mat_q8_0_4x8,
+            gemv_q4k: kernels_sys::ffi::ggml_gemv_q4_K_8x8_q8_K,
+            gemv_q5k: kernels_sys::ffi::ggml_gemv_q5_K_8x8_q8_K,
+            gemv_q6k: kernels_sys::ffi::ggml_gemv_q6_K_8x8_q8_K,
+            gemv_q80: kernels_sys::ffi::ggml_gemv_q8_0_4x8_q8_0,
+            vl_gemv: kernels_sys::ffi::oxe_vl_gemv,
+            pf_gemm_q4k: kernels_sys::ffi::oxe_pf_gemm_q4_K,
+            gemm_q5k: kernels_sys::ffi::ggml_gemm_q5_K_8x8_q8_K,
+            pf_gemm_q6k: kernels_sys::ffi::oxe_pf_gemm_q6_K,
+            gemm_q80: kernels_sys::ffi::ggml_gemm_q8_0_4x8_q8_0,
+        };
+        // SAFETY: ops is copied by value into C++ static storage.
+        unsafe { fg_set_repack_ops(&ops) };
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn selftest_repack(nth: usize) -> bool {
+    ensure_repack_ops();
+    // SAFETY: self-contained model-free check.
+    unsafe { fg_selftest_repack(nth as c_int) == 0 }
+}
+
 /// Multi-column dense matmul self-test (synthetic, no model): tiles == scalar definitions, op bitwise == ggml_mul_mat.
 pub fn selftest_dense(nth: usize) -> bool {
     // SAFETY: self-contained.
@@ -963,6 +1220,14 @@ mod s1_tests {
     #[test]
     fn qwen4_grouped_attention_matches_f64_with_a_sparse_mask() {
         assert!(super::selftest_attn(512, 5));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn repack_dense_selftest() {
+        super::ensure_repack_ops();
+        assert!(super::selftest_repack(1));
+        assert!(super::selftest_repack(8));
     }
 
     /// The real Flash shards (headers only; skipped when absent) pass the parser limits and
