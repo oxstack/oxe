@@ -199,12 +199,13 @@ Linux aarch64:
 
    Then run `systemctl --user restart oxe.service`.
 
-   - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and packs 80 dense trunk
-     projections in W8 (~1.32 GiB DMA-buf), overlapping CPU QSA indexer / KV / GDN control ops
-     with Hexagon HMX (`~160–188 tok/s` prefill, `~27–33 tok/s` decode on Purwa `UD-Q4_K_S` at
-     64K context).
-   - `device:fp16`: stores those 80 projections in FP16 (~2.34 GiB DMA-buf) for slightly higher
-     prefill throughput at ~1 GiB less expert-cache headroom.
+   - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and shared-expert
+     `ffn_gate_shexp + ffn_up_shexp`, and packs 320 dense trunk / HyperConnection / shared-expert
+     projections in W8 (~1.80 GiB DMA-buf) using a lock-free spin barrier and CPU/HMX async
+     overlap (`~164–174 tok/s` CPU-only prefill, `~220+ tok/s` with live Hexagon HMX, `~31–35 tok/s`
+     decode on Purwa `UD-Q4_K_S` at 64K context).
+   - `device:fp16`: stores priority trunk projections in FP16 (up to 3.0 GiB budget) for slightly
+     higher prefill throughput at ~1 GiB less expert-cache headroom.
    - Any CDSP/FastRPC error latches permanent CPU fallback for that session without failing
      requests.
 

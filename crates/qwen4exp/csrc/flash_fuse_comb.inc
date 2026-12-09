@@ -66,18 +66,49 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     float * out = (float *) dst->data;
     int64_t lo = 0, hi = 0;
 
-    // (A) w[t, hc] = 2 * sigmoid(inject[hc, t]), one element per (token, hc), split over threads
-    fuse_split(nt * HC, ith, nth, 1, lo, hi);
-    for (int64_t k = lo; k < hi; ++k) {
-        const int64_t t  = k / HC;
-        const int64_t hc = k % HC;
-        const float x = *(const float *) ((const char *) inj->data + hc * inj->nb[0] + t * inj->nb[1]);
-        const float sg = 1.0f / (1.0f + expf(-x)); // unary-ops.cpp sigmoid
-        g_comb_w[k] = 2.0f * sg;                    // ggml_scale(., 2.0f): exact
+    // (A) w[t, hc] = 2 * sigmoid(inject[hc, t]): at most COMB_MAX_TOK * HC (64) floats, so each
+    // thread computes its own stack copy in ~20 ns with ZERO barrier (saves 80 spin barriers/step).
+    (void) bar;
+    float w_loc[COMB_MAX_TOK * HC];
+    for (int64_t t = 0; t < nt; ++t) {
+        const char * ip = (const char *) inj->data + t * inj->nb[1];
+        for (int64_t hc = 0; hc < HC; ++hc) {
+            const float x = *(const float *) (ip + hc * inj->nb[0]);
+            const float sg = 1.0f / (1.0f + expf(-x)); // unary-ops.cpp sigmoid
+            w_loc[t * HC + hc] = 2.0f * sg;             // ggml_scale(., 2.0f): exact
+        }
     }
-    bar->wait(nth); // barrier 1
 
-    // (B) out[i0, hc, t] = round(block_out[i0, t] * w[t, hc]) + residual[i0, hc, t], flat index ir = dst linear index
+    // (B) out[i0, hc, t] = round(block_out[i0, t] * w[t, hc]) + residual[i0, hc, t]
+#if defined(__ARM_NEON)
+    if (blk->nb[0] == sizeof(float) && res->nb[0] == sizeof(float) && (embd & 3) == 0) {
+        const int64_t nvec = embd / 4;
+        const int64_t total_rows = nt * HC;
+        const int64_t total_units = total_rows * nvec;
+        fuse_split(total_units, ith, nth, 1, lo, hi);
+        int64_t u = lo;
+        while (u < hi) {
+            const int64_t row = u / nvec;
+            const int64_t v0 = u - row * nvec;
+            const int64_t v1 = std::min(nvec, v0 + (hi - u));
+            const int64_t t = row / HC;
+            const int64_t idst = row - t * HC;
+            const float * bp = (const float *) ((const char *) blk->data + t * blk->nb[1]);
+            const float * rp = (const float *) ((const char *) res->data + idst * res->nb[1] + t * res->nb[2]);
+            float * op = out + row * embd;
+            const float32x4_t vpv = vdupq_n_f32(w_loc[row]);
+            for (int64_t v = v0; v < v1; ++v) {
+                const int64_t i0 = v * 4;
+                float32x4_t prod = vmulq_f32(vld1q_f32(bp + i0), vpv);
+                // Force rounded fmul before fadd (bitwise identical to ggml_dsv4_hc_post comb==NULL).
+                __asm__ __volatile__("" : "+w"(prod));
+                vst1q_f32(op + i0, vaddq_f32(prod, vld1q_f32(rp + i0)));
+            }
+            u += (v1 - v0);
+        }
+        return;
+    }
+#endif
     const int64_t nr = embd * HC * nt;
     fuse_split(nr, ith, nth, 1, lo, hi);
     for (int64_t ir = lo; ir < hi; ++ir) {
@@ -85,7 +116,7 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const int64_t idst = (ir / embd) % HC;
         const int64_t t    = ir / (embd * HC);
         const float xv = *(const float *) ((const char *) blk->data + i0 * blk->nb[0] + t * blk->nb[1]);
-        const float pv = g_comb_w[t * HC + idst];
+        const float pv = w_loc[t * HC + idst];
         const float rv = *(const float *) ((const char *) res->data + i0 * res->nb[0] + idst * res->nb[1] + t * res->nb[2]);
         const float p = fuse_comb_round(xv * pv); // production: fmul, then fadd (no fused multiply-add)
         out[ir] = p + rv;

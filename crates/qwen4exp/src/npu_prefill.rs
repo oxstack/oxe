@@ -5,6 +5,7 @@
 //! embeddings, and decode (`T < min_tokens`) always run on CPU. Any backend error latches permanent
 //! CPU fallback for the lifetime of the context (never retries, never crashes).
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +18,7 @@ use oxn::wfmt::WFmt;
 use oxn::Backend;
 
 /// Default minimum ubatch width for offloading dense prefill projections to the NPU.
-pub const DEFAULT_MIN_TOKENS: usize = 64;
+pub const DEFAULT_MIN_TOKENS: usize = 32;
 
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 const MAX_PD_BYTES: usize = 7usize << 29;
@@ -142,10 +143,10 @@ impl WeightRows for ConcatWeightRows<'_> {
 }
 
 /// Whether a 2-D dense trunk tensor should be offloaded to the NPU during prefill.
-/// Restricts offload to large projections (`>= 8.4M` params: `attn_qkv`, `attn_gate`,
-/// `ssm_out`, `attn_q`, `attn_output`) where HMX compute dominates FastRPC and pack/unpack
-/// overhead, keeping smaller `hc_*`/`shexp`/`attn_k,v` matrices on CPU and preserving
-/// RAM headroom for the routed-expert LFU cache.
+/// Selects large dense projections (`attn_qkv`, `attn_gate`, `ssm_out`, `attn_q`, `attn_output`),
+/// shared-expert projections (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`), and HyperConnection
+/// projections (`hc_attn_down/up`, `hc_ffn_down/up`) — all Q8_0 multiples of 32 (~1.88 GiB W8 total,
+/// fitting inside the 2.56 GiB single-PD budget).
 pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
     if t.shape.len() != 2 || !t.name.starts_with("blk.") {
         return false;
@@ -161,20 +162,109 @@ pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
     }
     let k = t.shape[0] as usize;
     let o = t.shape[1] as usize;
-    k >= 2048
-        && o >= 2048
-        && k.is_multiple_of(32)
-        && o.is_multiple_of(32)
-        && k.saturating_mul(o) >= 2048 * 4096
+    if !k.is_multiple_of(32) || !o.is_multiple_of(32) {
+        return false;
+    }
+    if t.name.ends_with(".ffn_gate_shexp.weight") || t.name.ends_with(".ffn_up_shexp.weight") {
+        return k >= 2048 && o >= 512;
+    }
+    if t.name.ends_with(".ffn_down_shexp.weight") {
+        return k >= 512 && o >= 2048;
+    }
+    if t.name.ends_with(".hc_attn_down.weight")
+        || t.name.ends_with(".hc_attn_up.weight")
+        || t.name.ends_with(".hc_ffn_down.weight")
+        || t.name.ends_with(".hc_ffn_up.weight")
+    {
+        return k.saturating_mul(o) >= 256 * 2048;
+    }
+    k >= 2048 && o >= 2048 && k.saturating_mul(o) >= 2048 * 4096
+}
+
+fn candidate_priority(t: &TensorInfo) -> u8 {
+    let k = t.shape[0] as usize;
+    let o = t.shape[1] as usize;
+    if k >= 2048 && o >= 2048 {
+        0 // largest trunk projections first
+    } else if t.name.ends_with(".ffn_gate_shexp.weight") || t.name.ends_with(".ffn_up_shexp.weight")
+    {
+        1 // fused shared-expert gate+up (overlapped with CPU MoE)
+    } else if t.name.ends_with(".hc_attn_down.weight")
+        || t.name.ends_with(".hc_attn_up.weight")
+        || t.name.ends_with(".hc_ffn_down.weight")
+        || t.name.ends_with(".hc_ffn_up.weight")
+    {
+        2 // HyperConnection down/up (343.6 GFLOPs / 512 tok)
+    } else {
+        3 // ffn_down_shexp (42.9 GFLOPs / 512 tok)
+    }
 }
 
 #[derive(Default)]
-struct MtState {
-    epoch: u64,
-    stage: u8, // 0=idle, 1=pack, 2=unpack, 3=done
-    pack_done: usize,
-    unpack_done: usize,
-    exit_done: usize,
+#[repr(align(128))]
+struct CacheLine<T>(T);
+
+#[derive(Default)]
+struct SpinBarrier {
+    count: CacheLine<AtomicU64>,
+    gen: CacheLine<AtomicU64>,
+}
+
+impl SpinBarrier {
+    #[inline]
+    fn wait_inner(&self, nth: usize, yield_after: u32) {
+        if nth <= 1 {
+            return;
+        }
+        let g = self.gen.0.load(Ordering::Acquire);
+        if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
+            self.count.0.store(0, Ordering::Relaxed);
+            self.gen.0.fetch_add(1, Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.gen.0.load(Ordering::Acquire) == g {
+                spins += 1;
+                if spins < yield_after {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn wait(&self, nth: usize) {
+        self.wait_inner(nth, 2048);
+    }
+
+    #[inline]
+    fn wait_yield(&self, nth: usize) {
+        if nth <= 1 {
+            return;
+        }
+        let g = self.gen.0.load(Ordering::Acquire);
+        if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
+            self.count.0.store(0, Ordering::Relaxed);
+            self.gen.0.fetch_add(1, Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.gen.0.load(Ordering::Acquire) == g {
+                spins += 1;
+                if spins < 2048 {
+                    std::hint::spin_loop();
+                } else if spins < 4096 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(20));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct MtSlot {
     ok: bool,
     act: Option<NpuAct>,
     out: Option<NpuOut>,
@@ -192,8 +282,8 @@ struct AsyncSlot {
 pub struct Qwen4NpuPrefill {
     ctx: Arc<Mutex<NpuCtx>>,
     linears: HashMap<String, NpuLinear>,
-    mt_mu: Mutex<MtState>,
-    mt_cv: Condvar,
+    mt_bar: SpinBarrier,
+    mt_slot: UnsafeCell<MtSlot>,
     async_slot: Arc<Mutex<AsyncSlot>>,
     async_cv: Arc<Condvar>,
     async_thread: Option<std::thread::JoinHandle<()>>,
@@ -206,6 +296,11 @@ pub struct Qwen4NpuPrefill {
     pub fmt: WFmt,
     pub placed_bytes: usize,
 }
+
+// SAFETY: `mt_slot` is only mutated by `ith == 0` between `mt_bar` barriers, and read by all
+// worker threads only after a matching `mt_bar` Acquire/Release barrier.
+unsafe impl Sync for Qwen4NpuPrefill {}
+unsafe impl Send for Qwen4NpuPrefill {}
 
 impl Drop for Qwen4NpuPrefill {
     fn drop(&mut self) {
@@ -241,36 +336,24 @@ impl Qwen4NpuPrefill {
             }
         };
 
-        let candidates: Vec<(usize, &TensorInfo)> = weights
+        let mut candidates: Vec<(usize, &TensorInfo)> = weights
             .tensors
             .iter()
             .filter(|(_, t)| is_candidate_tensor(t))
             .map(|(s, t)| (*s, t))
             .collect();
+        candidates.sort_by_key(|(_, t)| candidate_priority(t));
         if candidates.is_empty() {
             return Err("qwen4-npu: no eligible dense trunk tensors found".into());
         }
 
-        let all_q8_0 = candidates.iter().all(|(_, t)| t.ty == GgmlType::Q8_0);
         let fmt = match fmt_override {
             Some("fp16") => WFmt::Fp16,
-            Some("w8") => {
-                if !all_q8_0 {
-                    return Err("qwen4-npu: :w8 requires Q8_0 dense trunk tensors".into());
-                }
-                WFmt::W8
-            }
+            Some("w8") | None => WFmt::W8,
             Some(other) => {
                 return Err(format!(
                     "qwen4-npu: unsupported format {other:?} (expected w8 or fp16)"
                 ))
-            }
-            None => {
-                if all_q8_0 {
-                    WFmt::W8
-                } else {
-                    WFmt::Fp16
-                }
             }
         };
 
@@ -332,8 +415,9 @@ impl Qwen4NpuPrefill {
         let mut raw2 = Vec::<u8>::new();
 
         // Pair GDN blk.L.attn_qkv.weight + blk.L.attn_gate.weight (same attn_norm input) into
-        // a single fused NPU linear ("blk.L.attn_qkv_gate.fused"), saving 30 FastRPC round-trips
-        // and 30 FP16 activation packs per prefill chunk with zero extra DMA-buf RAM.
+        // a single fused NPU linear ("blk.L.attn_qkv_gate.fused"), and pair shared-expert
+        // blk.L.ffn_gate_shexp.weight + blk.L.ffn_up_shexp.weight into
+        // "blk.L.ffn_gate_up_shexp.fused" (90 MiB W8 across 40 layers, overlapped with CPU MoE).
         let gate_by_prefix: HashMap<&str, (usize, &TensorInfo)> = candidates
             .iter()
             .filter_map(|&(shard, t)| {
@@ -342,7 +426,15 @@ impl Qwen4NpuPrefill {
                     .map(|p| (p, (shard, t)))
             })
             .collect();
-        let mut consumed_gates = std::collections::HashSet::<&str>::new();
+        let shexp_up_by_prefix: HashMap<&str, (usize, &TensorInfo)> = candidates
+            .iter()
+            .filter_map(|&(shard, t)| {
+                t.name
+                    .strip_suffix(".ffn_up_shexp.weight")
+                    .map(|p| (p, (shard, t)))
+            })
+            .collect();
+        let mut consumed_pairs = std::collections::HashSet::<&str>::new();
 
         let read_tensor =
             |shard: usize, t: &TensorInfo, buf: &mut Vec<u8>| -> Result<usize, String> {
@@ -367,7 +459,44 @@ impl Qwen4NpuPrefill {
             };
 
         for &(shard, t) in candidates {
-            if consumed_gates.contains(t.name.as_str()) {
+            if consumed_pairs.contains(t.name.as_str()) {
+                continue;
+            }
+            if t.name.ends_with(".ffn_up_shexp.weight") {
+                // Only placed as part of fused ffn_gate_up_shexp.
+                continue;
+            }
+            if let Some(prefix) = t.name.strip_suffix(".ffn_gate_shexp.weight") {
+                if let Some(&(u_shard, ut)) = shexp_up_by_prefix.get(prefix) {
+                    if t.shape[0] == ut.shape[0] {
+                        let n1 = read_tensor(shard, t, &mut raw)?;
+                        let n2 = read_tensor(u_shard, ut, &mut raw2)?;
+                        let k = t.shape[0] as usize;
+                        let o1 = t.shape[1] as usize;
+                        let o2 = ut.shape[1] as usize;
+                        let fused_name = format!("{prefix}.ffn_gate_up_shexp.fused");
+                        let placed =
+                            if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 && ut.ty == GgmlType::Q8_0
+                            {
+                                let mut comb = Vec::with_capacity(n1 + n2);
+                                comb.extend_from_slice(&raw[..n1]);
+                                comb.extend_from_slice(&raw2[..n2]);
+                                ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
+                            } else {
+                                let rows = ConcatWeightRows {
+                                    a: GgufWeightRows::new(t, &raw[..n1])?,
+                                    b: GgufWeightRows::new(ut, &raw2[..n2])?,
+                                };
+                                ctx.add_linear_rows(&fused_name, &rows)?
+                            };
+                        if let Some(lin) = placed {
+                            let strip = fmt.strip_bytes(lin.kc);
+                            placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
+                            linears.insert(fused_name, lin);
+                            consumed_pairs.insert(ut.name.as_str());
+                        }
+                    }
+                }
                 continue;
             }
             if let Some(prefix) = t.name.strip_suffix(".attn_qkv.weight") {
@@ -379,23 +508,25 @@ impl Qwen4NpuPrefill {
                         let o1 = t.shape[1] as usize;
                         let o2 = gt.shape[1] as usize;
                         let fused_name = format!("{prefix}.attn_qkv_gate.fused");
-                        let placed = if fmt == WFmt::W8 {
-                            let mut comb = Vec::with_capacity(n1 + n2);
-                            comb.extend_from_slice(&raw[..n1]);
-                            comb.extend_from_slice(&raw2[..n2]);
-                            ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
-                        } else {
-                            let rows = ConcatWeightRows {
-                                a: GgufWeightRows::new(t, &raw[..n1])?,
-                                b: GgufWeightRows::new(gt, &raw2[..n2])?,
+                        let placed =
+                            if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 && gt.ty == GgmlType::Q8_0
+                            {
+                                let mut comb = Vec::with_capacity(n1 + n2);
+                                comb.extend_from_slice(&raw[..n1]);
+                                comb.extend_from_slice(&raw2[..n2]);
+                                ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
+                            } else {
+                                let rows = ConcatWeightRows {
+                                    a: GgufWeightRows::new(t, &raw[..n1])?,
+                                    b: GgufWeightRows::new(gt, &raw2[..n2])?,
+                                };
+                                ctx.add_linear_rows(&fused_name, &rows)?
                             };
-                            ctx.add_linear_rows(&fused_name, &rows)?
-                        };
                         if let Some(lin) = placed {
                             let strip = fmt.strip_bytes(lin.kc);
                             placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
                             linears.insert(fused_name, lin);
-                            consumed_gates.insert(gt.name.as_str());
+                            consumed_pairs.insert(gt.name.as_str());
                             continue;
                         }
                     }
@@ -404,7 +535,7 @@ impl Qwen4NpuPrefill {
             let nbytes = read_tensor(shard, t, &mut raw)?;
             let k = t.shape[0] as usize;
             let o = t.shape[1] as usize;
-            let placed = if fmt == WFmt::W8 {
+            let placed = if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 {
                 ctx.add_linear(&t.name, &raw[..nbytes], o, k, None)?
             } else {
                 let rows = GgufWeightRows::new(t, &raw[..nbytes])?;
@@ -425,8 +556,8 @@ impl Qwen4NpuPrefill {
         Ok(Box::new(Self {
             ctx,
             linears,
-            mt_mu: Mutex::new(MtState::default()),
-            mt_cv: Condvar::new(),
+            mt_bar: SpinBarrier::default(),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
             async_slot,
             async_cv,
             async_thread: Some(async_thread),
@@ -515,12 +646,9 @@ impl Qwen4NpuPrefill {
         let rt1 = n_full * (ith + 1) / nth;
         for rt in rt0..rt1 {
             let sl = &x[rt * 32 * k..(rt + 1) * 32 * k];
-            if sl.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) {
-                return false;
-            }
             // SAFETY: disjoint 32-token row tiles in `act`.
-            unsafe {
-                act.put_tile_rows(rt, 0, k, sl);
+            if !unsafe { act.put_tile_rows_checked(rt, 0, k, sl) } {
+                return false;
             }
         }
         let tail_start = n_full * 32;
@@ -530,12 +658,9 @@ impl Qwen4NpuPrefill {
             let tr1 = tail_start + tail_n * (ith + 1) / nth;
             for row in tr0..tr1 {
                 let sl = &x[row * k..(row + 1) * k];
-                if sl.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) {
-                    return false;
-                }
                 // SAFETY: padding tokens were zeroed by `ctx.act_zero_pad`; row is disjoint per thread.
-                unsafe {
-                    act.put(row, 0, sl);
+                if !unsafe { act.put_checked(row, 0, sl) } {
+                    return false;
                 }
             }
         }
@@ -556,10 +681,7 @@ impl Qwen4NpuPrefill {
         for rt in rt0..rt1 {
             let dst = &mut y[rt * 32 * o..(rt + 1) * 32 * o];
             // SAFETY: `out` is valid for the duration of the lock; `rt` ranges are disjoint.
-            unsafe {
-                out.tile_rows(rt, 0, o, dst);
-            }
-            if dst.iter().any(|v| !v.is_finite()) {
+            if !unsafe { out.tile_rows_checked(rt, 0, o, dst) } {
                 return false;
             }
         }
@@ -571,10 +693,7 @@ impl Qwen4NpuPrefill {
             for row in tr0..tr1 {
                 let dst = &mut y[row * o..(row + 1) * o];
                 // SAFETY: `out` is valid for the duration of the lock; rows are disjoint.
-                unsafe {
-                    out.row(row, 0, dst);
-                }
-                if dst.iter().any(|v| !v.is_finite()) {
+                if !unsafe { out.row_checked(row, 0, dst) } {
                     return false;
                 }
             }
@@ -618,9 +737,9 @@ impl Qwen4NpuPrefill {
         Ok(())
     }
 
-    /// Cooperative zero-spawn multi-thread NPU eval driven by ggml's `nth` spinning worker threads.
-    /// All `nth` threads pack `x -> act` and unpack `out -> y` in parallel on disjoint 32-token tiles,
-    /// while worker threads sleep on `mt_cv` (zero CPU/DRAM contention) during thread 0's `ctx.run`.
+    /// Cooperative zero-spawn multi-thread NPU eval driven by ggml's `nth` worker threads
+    /// synchronized with a lock-free cache-line-padded `SpinBarrier` (eliminating 4x Mutex/Condvar
+    /// futex cycles per NPU call). Workers yield during thread 0's `ctx.run` to avoid DRAM contention.
     fn eval_mt(
         &self,
         name: &str,
@@ -638,19 +757,12 @@ impl Qwen4NpuPrefill {
             return self.eval(name, k, o, t, x, ys);
         }
 
-        // Phase 0 -> 1: Thread 0 acquires `ctx`, validates shape, prepares `act`, wakes workers.
+        // Phase 0 -> 1: Thread 0 acquires `ctx`, validates shape, prepares `act`.
         let mut ctx_guard = None;
         let mut lin_opt: Option<&NpuLinear> = None;
-        let (my_epoch, mut ok, act_opt) = if ith == 0 {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            while st.stage != 0 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            let ep = st.epoch;
+        if ith == 0 {
             self.pack_err.store(false, Ordering::Relaxed);
             self.unpack_err.store(false, Ordering::Relaxed);
-            drop(st);
-
             let setup: Result<(&NpuLinear, NpuAct), String> = (|| {
                 if self.failed.load(Ordering::Acquire) {
                     return Err("qwen4-npu: fault latched".into());
@@ -671,53 +783,44 @@ impl Qwen4NpuPrefill {
                 ctx_guard = Some(guard);
                 Ok((lin, act))
             })();
-
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
             match setup {
                 Ok((lin, act)) => {
                     lin_opt = Some(lin);
                     st.ok = true;
                     st.act = Some(act);
+                    st.out = None;
                     st.err = None;
                 }
                 Err(e) => {
                     st.ok = false;
                     st.act = None;
+                    st.out = None;
                     st.err = Some(e);
                 }
             }
-            st.stage = 1;
-            let ok0 = st.ok;
-            let a0 = st.act;
-            self.mt_cv.notify_all();
-            (ep, ok0, a0)
-        } else {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            while st.stage < 1 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            (st.epoch, st.ok, st.act)
-        };
+        }
+        self.mt_bar.wait(nth);
 
         // Phase 1: Parallel activation pack across all `nth` threads.
-        if ok {
+        let (ok_pack, act_opt) = {
+            // SAFETY: read-only access between barriers.
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.act)
+        };
+        if ok_pack {
             if let Some(act) = act_opt {
                 if !Self::pack_slice(&act, k, t, x, ith, nth) {
                     self.pack_err.store(true, Ordering::Release);
                 }
             }
         }
+        self.mt_bar.wait(nth);
 
-        // Phase 1 -> 2: Barrier; Thread 0 runs Hexagon HMX while workers sleep on `mt_cv`.
-        let out_opt = if ith == 0 {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            st.pack_done += 1;
-            while st.pack_done < nth {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            drop(st);
-
-            let run_res: Result<Option<NpuOut>, String> = if !ok {
+        // Phase 1 -> 2: Thread 0 runs Hexagon HMX while workers wait (yielding cleanly).
+        if ith == 0 {
+            let run_res: Result<Option<NpuOut>, String> = if !ok_pack {
                 Ok(None)
             } else if self.pack_err.load(Ordering::Acquire) {
                 Err("qwen4-npu: nonfinite or fp16-overflow activation".into())
@@ -727,8 +830,8 @@ impl Qwen4NpuPrefill {
                 let act = act_opt.expect("act present when ok");
                 guard.run(lin, &act).map(Some)
             };
-
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
             match run_res {
                 Ok(Some(out)) => {
                     st.out = Some(out);
@@ -740,29 +843,17 @@ impl Qwen4NpuPrefill {
                     st.err = Some(e);
                 }
             }
-            st.stage = 2;
-            ok = st.ok;
-            let o0 = st.out;
-            self.mt_cv.notify_all();
-            o0
-        } else {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            st.pack_done += 1;
-            if st.pack_done == nth {
-                self.mt_cv.notify_all();
-            }
-            while st.stage < 2 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            ok = st.ok;
-            st.out
-        };
+        }
+        self.mt_bar.wait_yield(nth);
 
         // Phase 2: Parallel output unpack across all `nth` threads on disjoint row ranges of `y`.
-        if ok {
+        let (ok_unpack, out_opt) = {
+            // SAFETY: read-only access between barriers.
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.out)
+        };
+        if ok_unpack {
             if let Some(out) = out_opt {
-                // Disjoint slice per thread: `unpack_slice` only writes rows assigned to `(ith, nth)`.
-                // Build exact non-overlapping sub-slices for `rt0..rt1` and tail rows so Rust aliasing rules hold strictly.
                 let n_full = t / 32;
                 let rt0 = n_full * ith / nth;
                 let rt1 = n_full * (ith + 1) / nth;
@@ -770,10 +861,7 @@ impl Qwen4NpuPrefill {
                 for rt in rt0..rt1 {
                     // SAFETY: disjoint 32-token row ranges across threads; `out` is valid until Phase 3 barrier.
                     let dst = unsafe { std::slice::from_raw_parts_mut(y.add(rt * 32 * o), 32 * o) };
-                    unsafe {
-                        out.tile_rows(rt, 0, o, dst);
-                    }
-                    if dst.iter().any(|v| !v.is_finite()) {
+                    if !unsafe { out.tile_rows_checked(rt, 0, o, dst) } {
                         local_ok = false;
                         break;
                     }
@@ -787,10 +875,7 @@ impl Qwen4NpuPrefill {
                         for row in tr0..tr1 {
                             // SAFETY: disjoint tail rows across threads.
                             let dst = unsafe { std::slice::from_raw_parts_mut(y.add(row * o), o) };
-                            unsafe {
-                                out.row(row, 0, dst);
-                            }
-                            if dst.iter().any(|v| !v.is_finite()) {
+                            if !unsafe { out.row_checked(row, 0, dst) } {
                                 local_ok = false;
                                 break;
                             }
@@ -802,15 +887,13 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
+        self.mt_bar.wait(nth);
 
-        // Phase 2 -> 3 -> Exit Barrier: finalize status, release `ctx_guard`, reset `MtState`.
-        let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-        st.unpack_done += 1;
+        // Phase 2 -> 3: Thread 0 releases `ctx_guard`, finalizes status, then final barrier.
         if ith == 0 {
-            while st.unpack_done < nth {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
             drop(ctx_guard);
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
             if st.ok && self.unpack_err.load(Ordering::Acquire) {
                 st.ok = false;
                 st.err = Some("qwen4-npu: nonfinite output".into());
@@ -819,52 +902,30 @@ impl Qwen4NpuPrefill {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 self.rows.fetch_add(t as u64, Ordering::Relaxed);
             }
-            st.stage = 3;
-            self.mt_cv.notify_all();
-        } else {
-            if st.unpack_done == nth {
-                self.mt_cv.notify_all();
-            }
-            while st.stage < 3 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
         }
+        self.mt_bar.wait(nth);
 
-        let res = if st.ok {
-            Ok(())
-        } else if ith == 0 {
-            Err(st
-                .err
-                .clone()
-                .unwrap_or_else(|| "qwen4-npu: eval failed".into()))
-        } else {
-            Err("qwen4-npu: eval failed".into())
+        let res = {
+            // SAFETY: read-only access between barriers.
+            let st = unsafe { &*self.mt_slot.get() };
+            if st.ok {
+                Ok(())
+            } else if ith == 0 {
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: eval failed".into()))
+            } else {
+                Err("qwen4-npu: eval failed".into())
+            }
         };
-
-        st.exit_done += 1;
-        if st.exit_done == nth {
-            st.stage = 0;
-            st.pack_done = 0;
-            st.unpack_done = 0;
-            st.exit_done = 0;
-            st.ok = false;
-            st.act = None;
-            st.out = None;
-            st.err = None;
-            st.epoch = my_epoch.wrapping_add(1);
-            self.mt_cv.notify_all();
-        } else {
-            while st.epoch == my_epoch {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-        }
+        self.mt_bar.wait(nth);
         res
     }
 
     /// Cooperative async launch: all `nth` ggml threads pack `x -> NpuAct` in parallel, then thread 0
     /// hands `(lin, act)` to the persistent `qwen4-npu-rpc` worker thread and returns immediately so
-    /// all `nth` CPU cores can run independent CPU graph ops (e.g. `build_qsa_sel + wk + wv` or
-    /// `ssm_beta + ssm_alpha`) in true hardware parallel with Hexagon HMX.
+    /// all `nth` CPU cores can run independent CPU graph ops in true hardware parallel with Hexagon HMX.
     fn launch_mt(
         &self,
         name: &str,
@@ -908,15 +969,8 @@ impl Qwen4NpuPrefill {
         }
 
         let mut lin_opt: Option<&NpuLinear> = None;
-        let (my_epoch, ok, act_opt) = if ith == 0 {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            while st.stage != 0 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            let ep = st.epoch;
+        if ith == 0 {
             self.pack_err.store(false, Ordering::Relaxed);
-            drop(st);
-
             let setup: Result<(&NpuLinear, NpuAct), String> = (|| {
                 if self.failed.load(Ordering::Acquire) {
                     return Err("qwen4-npu: fault latched".into());
@@ -936,8 +990,8 @@ impl Qwen4NpuPrefill {
                 let act = guard.act_zero_pad(lin.session, 0, t, lin.k, lin.kc)?;
                 Ok((lin, act))
             })();
-
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
             match setup {
                 Ok((lin, act)) => {
                     lin_opt = Some(lin);
@@ -951,33 +1005,24 @@ impl Qwen4NpuPrefill {
                     st.err = Some(e);
                 }
             }
-            st.stage = 1;
-            let ok0 = st.ok;
-            let a0 = st.act;
-            self.mt_cv.notify_all();
-            (ep, ok0, a0)
-        } else {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            while st.stage < 1 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            (st.epoch, st.ok, st.act)
-        };
+        }
+        self.mt_bar.wait(nth);
 
-        if ok {
+        let (ok_pack, act_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.act)
+        };
+        if ok_pack {
             if let Some(act) = act_opt {
                 if !Self::pack_slice(&act, k, t, x, ith, nth) {
                     self.pack_err.store(true, Ordering::Release);
                 }
             }
         }
+        self.mt_bar.wait(nth);
 
-        let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-        st.pack_done += 1;
         if ith == 0 {
-            while st.pack_done < nth {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
+            let st = unsafe { &mut *self.mt_slot.get() };
             if st.ok && self.pack_err.load(Ordering::Acquire) {
                 st.ok = false;
                 st.err = Some("qwen4-npu: nonfinite or fp16-overflow activation".into());
@@ -994,45 +1039,23 @@ impl Qwen4NpuPrefill {
                 s.job = Some((lin, act));
                 self.async_cv.notify_all();
             }
-            st.stage = 3;
-            self.mt_cv.notify_all();
-        } else {
-            if st.pack_done == nth {
-                self.mt_cv.notify_all();
-            }
-            while st.stage < 3 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
         }
+        self.mt_bar.wait(nth);
 
-        let res = if st.ok {
-            Ok(())
-        } else if ith == 0 {
-            Err(st
-                .err
-                .clone()
-                .unwrap_or_else(|| "qwen4-npu: launch failed".into()))
-        } else {
-            Err("qwen4-npu: launch failed".into())
+        let res = {
+            let st = unsafe { &*self.mt_slot.get() };
+            if st.ok {
+                Ok(())
+            } else if ith == 0 {
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: launch failed".into()))
+            } else {
+                Err("qwen4-npu: launch failed".into())
+            }
         };
-
-        st.exit_done += 1;
-        if st.exit_done == nth {
-            st.stage = 0;
-            st.pack_done = 0;
-            st.unpack_done = 0;
-            st.exit_done = 0;
-            st.ok = false;
-            st.act = None;
-            st.out = None;
-            st.err = None;
-            st.epoch = my_epoch.wrapping_add(1);
-            self.mt_cv.notify_all();
-        } else {
-            while st.epoch == my_epoch {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-        }
+        self.mt_bar.wait(nth);
         res
     }
 
@@ -1071,15 +1094,8 @@ impl Qwen4NpuPrefill {
             return Ok(());
         }
 
-        let (my_epoch, ok, out_opt) = if ith == 0 {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            while st.stage != 0 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            let ep = st.epoch;
+        if ith == 0 {
             self.unpack_err.store(false, Ordering::Relaxed);
-            drop(st);
-
             let run_res: Result<NpuOut, String> = {
                 let mut s = self
                     .async_slot
@@ -1095,8 +1111,8 @@ impl Qwen4NpuPrefill {
                     .take()
                     .unwrap_or_else(|| Err("qwen4-npu: wait without pending launch".into()))
             };
-
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
             match run_res {
                 Ok(out) => {
                     st.ok = true;
@@ -1109,20 +1125,14 @@ impl Qwen4NpuPrefill {
                     st.err = Some(e);
                 }
             }
-            st.stage = 2;
-            let ok0 = st.ok;
-            let o0 = st.out;
-            self.mt_cv.notify_all();
-            (ep, ok0, o0)
-        } else {
-            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-            while st.stage < 2 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-            (st.epoch, st.ok, st.out)
-        };
+        }
+        self.mt_bar.wait_yield(nth);
 
-        if ok {
+        let (ok_unpack, out_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.out)
+        };
+        if ok_unpack {
             if let Some(out) = out_opt {
                 let n_full = t / 32;
                 let rt0 = n_full * ith / nth;
@@ -1131,10 +1141,7 @@ impl Qwen4NpuPrefill {
                 for rt in rt0..rt1 {
                     // SAFETY: disjoint 32-token row ranges across threads; `out` is valid until Phase 3 barrier.
                     let dst = unsafe { std::slice::from_raw_parts_mut(y.add(rt * 32 * o), 32 * o) };
-                    unsafe {
-                        out.tile_rows(rt, 0, o, dst);
-                    }
-                    if dst.iter().any(|v| !v.is_finite()) {
+                    if !unsafe { out.tile_rows_checked(rt, 0, o, dst) } {
                         local_ok = false;
                         break;
                     }
@@ -1148,10 +1155,7 @@ impl Qwen4NpuPrefill {
                         for row in tr0..tr1 {
                             // SAFETY: disjoint tail rows across threads.
                             let dst = unsafe { std::slice::from_raw_parts_mut(y.add(row * o), o) };
-                            unsafe {
-                                out.row(row, 0, dst);
-                            }
-                            if dst.iter().any(|v| !v.is_finite()) {
+                            if !unsafe { out.row_checked(row, 0, dst) } {
                                 local_ok = false;
                                 break;
                             }
@@ -1163,13 +1167,10 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
+        self.mt_bar.wait(nth);
 
-        let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
-        st.unpack_done += 1;
         if ith == 0 {
-            while st.unpack_done < nth {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
+            let st = unsafe { &mut *self.mt_slot.get() };
             if st.ok && self.unpack_err.load(Ordering::Acquire) {
                 st.ok = false;
                 st.err = Some("qwen4-npu: nonfinite output".into());
@@ -1178,45 +1179,23 @@ impl Qwen4NpuPrefill {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 self.rows.fetch_add(t as u64, Ordering::Relaxed);
             }
-            st.stage = 3;
-            self.mt_cv.notify_all();
-        } else {
-            if st.unpack_done == nth {
-                self.mt_cv.notify_all();
-            }
-            while st.stage < 3 {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
         }
+        self.mt_bar.wait(nth);
 
-        let res = if st.ok {
-            Ok(())
-        } else if ith == 0 {
-            Err(st
-                .err
-                .clone()
-                .unwrap_or_else(|| "qwen4-npu: wait failed".into()))
-        } else {
-            Err("qwen4-npu: wait failed".into())
+        let res = {
+            let st = unsafe { &*self.mt_slot.get() };
+            if st.ok {
+                Ok(())
+            } else if ith == 0 {
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: wait failed".into()))
+            } else {
+                Err("qwen4-npu: wait failed".into())
+            }
         };
-
-        st.exit_done += 1;
-        if st.exit_done == nth {
-            st.stage = 0;
-            st.pack_done = 0;
-            st.unpack_done = 0;
-            st.exit_done = 0;
-            st.ok = false;
-            st.act = None;
-            st.out = None;
-            st.err = None;
-            st.epoch = my_epoch.wrapping_add(1);
-            self.mt_cv.notify_all();
-        } else {
-            while st.epoch == my_epoch {
-                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
-            }
-        }
+        self.mt_bar.wait(nth);
         res
     }
 }
@@ -1346,8 +1325,8 @@ mod tests {
         let npu = Qwen4NpuPrefill {
             ctx,
             linears,
-            mt_mu: Mutex::new(MtState::default()),
-            mt_cv: Condvar::new(),
+            mt_bar: SpinBarrier::default(),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
             async_slot,
             async_cv,
             async_thread: Some(async_thread),

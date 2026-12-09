@@ -595,7 +595,7 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             flights[id] = Some(Flight { part });
             queued = true;
         }
-        if queued || ring.inflight > 0 {
+        if queued || ring.needs_taskrun() {
             ring.enter(false).expect("io_uring_enter");
             c.max_inflight.fetch_max(ring.inflight as u64, Relaxed);
         }
