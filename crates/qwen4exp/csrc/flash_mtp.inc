@@ -50,7 +50,7 @@ struct fg_mtp_ctx {
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
     ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 3)
-    fg_mtp_slot slots[4];            // [0]: want==1, n==1; [1..3]: want==0, n==1..3
+    fg_mtp_slot slots[5];            // [0]: want==1, n==1; [1..4]: want==0, n==1..4
 };
 
 static void fg_mtp_sub_free(fg_mtp_model * mm) {
@@ -516,7 +516,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1);
 
     const size_t graph_size = 2048;
-    const int slot_idx = (c->reuse_graph && ((want && n == 1) || (!want && n >= 1 && n <= 3))) ? (want ? 0 : n) : -1;
+    const int slot_idx = (c->reuse_graph && ((want && n == 1) || (!want && n >= 1 && n <= 4))) ? (want ? 0 : n) : -1;
     const uint64_t key[6] = {
         (uint64_t) n | ((uint64_t) (want != 0) << 32),
         (uint64_t) n_kv | ((uint64_t) n_pool << 32),
@@ -548,7 +548,9 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
             c->cur_bars = &c->fuse_bars;
         }
         const int saved_fuse = c->opts.fuse;
-        c->opts.fuse = 0;
+        // Enable P1 hc_mix (1), P5 router (2), P2 hc_post (8), P6 shexp+combine (16) for blk.40 draft steps;
+        // flash_fuse_hc.inc / flash_fuse_ffn.inc dispatch repacked weights through i8mm repack_gemv/vl_gemv.
+        c->opts.fuse = (want && n == 1) ? (saved_fuse & (FG_FUSE_HC | FG_FUSE_ROUTER | FG_FUSE_HCPOST | FG_FUSE_COMB)) : 0;
 
         auto input = [&](ggml_tensor * t) {
             ggml_set_input(t);

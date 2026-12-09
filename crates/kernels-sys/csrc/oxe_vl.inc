@@ -28,7 +28,7 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
 
 #define OXE_VL_INLINE static inline __attribute__((always_inline))
-#define OXE_VL_MAX_LANES 4
+#define OXE_VL_MAX_LANES 6
 
 namespace {
 // X operand of lane pair (a, b) for one 8-weight step: [a: 8 codes | b: 8 codes]

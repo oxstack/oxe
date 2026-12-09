@@ -1221,7 +1221,7 @@ fn main() {
             let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
             let qwen4_spec_depth = match spec_mtp {
                 Some(false) => 0,
-                _ => draft_n_max.unwrap_or(3).min(3),
+                _ => draft_n_max.unwrap_or(4).min(4),
             };
             let mut extra_vocab_ids = Vec::<i32>::new();
             for name in [

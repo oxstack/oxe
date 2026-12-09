@@ -125,7 +125,9 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
 static void oxe_vl_gemv_q6_K(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (nl <= 2) {
         oxe_vl_q6k_run<1>(n, s, vx, vy, nl, nc);
-    } else {
+    } else if (nl <= 4) {
         oxe_vl_q6k_run<2>(n, s, vx, vy, nl, nc);
+    } else {
+        oxe_vl_q6k_run<3>(n, s, vx, vy, nl, nc);
     }
 }

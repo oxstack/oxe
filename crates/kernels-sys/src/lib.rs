@@ -130,6 +130,7 @@ pub mod ffi {
         pub fn oxe_sizeof_block_q8_Kx4() -> usize;
         pub fn oxe_quantize_mat_q8_K_4x8(x: *const f32, vy: *mut u8, k: i64);
         pub fn oxe_pf_gemm_q4_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
+        pub fn oxe_pf_gemm_q5_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_gemm_q6_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_gemm_q8_0(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_tiles_available() -> c_int;
@@ -640,7 +641,7 @@ pub unsafe fn gemm_raw(
 /// is the reference [`gemm_raw`]).
 pub fn gemm_tile_has(ty: QType) -> bool {
     // SAFETY: no arguments.
-    matches!(ty, QType::Q4K | QType::Q6K | QType::Q8_0)
+    matches!(ty, QType::Q4K | QType::Q5K | QType::Q6K | QType::Q8_0)
         && unsafe { ffi::oxe_pf_tiles_available() } != 0
 }
 
@@ -665,6 +666,7 @@ pub unsafe fn gemm_tile_raw(
     debug_assert!(nr % 4 == 0 && nc % ty.nr() == 0 && k % ty.qk() == 0);
     match ty {
         QType::Q4K => ffi::oxe_pf_gemm_q4_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
+        QType::Q5K => ffi::oxe_pf_gemm_q5_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         QType::Q6K => ffi::oxe_pf_gemm_q6_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         QType::Q8_0 => ffi::oxe_pf_gemm_q8_0(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         _ => gemm_raw(ty, k, s, bs, w, a, nr, nc),
@@ -792,7 +794,7 @@ pub unsafe fn gemm_generic_raw(
 }
 
 /// Most lanes one [`gemv_lanes_raw`] call takes.
-pub const VL_MAX_LANES: usize = 4;
+pub const VL_MAX_LANES: usize = 6;
 
 /// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for 2..=4 lanes over the
 /// same weight rows. The rows are read and unpacked once and dotted with the lanes in pairs (SMMLA).

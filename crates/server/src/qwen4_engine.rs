@@ -185,7 +185,7 @@ impl Qwen4Engine {
                 Ok(()) => {
                     qwen4exp::mtp_graph::set_verify_cache(true);
                     let h_dim = ctx.h_dim();
-                    let d = spec_depth.clamp(1, 3);
+                    let d = spec_depth.clamp(1, 4);
                     eprintln!(
                         "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
                     );
@@ -234,7 +234,9 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let overlap_shexp = experts.as_ref().is_some_and(|e| !e.is_fully_resident());
+        // Only overlap shexp ahead of routed experts when residency < 90% (frequent NVMe misses);
+        // at >= 90% residency, zero-barrier FG_FUSE_COMB is faster.
+        let overlap_shexp = experts.as_ref().is_some_and(|e| e.quota_per_layer < 230);
         ctx.set_options(&FgOptions {
             shexp_first: i32::from(overlap_shexp),
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
@@ -286,8 +288,8 @@ impl Qwen4Engine {
     }
 
     /// Run one speculative cycle (propose up to `depth`, verify `[token, d_1..d_r]`, commit
-    /// `1 + accepted`, catch up MTP head cells). Returns `(extra_accepted_tokens, commit_m)`.
-    fn run_spec_cycle(&mut self, token: u32) -> Result<Option<(Vec<u32>, usize)>> {
+    /// `1 + accepted`, catch up MTP head cells). Returns `(extra_accepted_tokens, commit_m, greedy_argmaxes)`.
+    fn run_spec_cycle(&mut self, token: u32) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         self.flush_mtp_catchup()?;
         let pos = self.ctx.pos();
         let (h_dim, k) = match &self.mtp {
@@ -344,17 +346,25 @@ impl Qwen4Engine {
             .verify(&vtoks, self.threads, &mut m.lbuf, &mut m.hbuf)
             .map_err(EngineError)?;
 
-        // Greedy acceptance against exact target argmax (sampling::argmax)
+        // Greedy acceptance against exact target argmax (sampling::argmax); save computed argmaxes
+        // so `decode_spec_argmax` avoids re-scanning 248K logits a second time on thread 0.
         let mut accepted = 0usize;
+        let mut argmaxes = Vec::<u32>::with_capacity(1 + drafts.len());
         for (i, &d) in drafts.iter().enumerate() {
             let row = &m.lbuf[i * n_vocab..(i + 1) * n_vocab];
-            if crate::sampling::argmax(row) == d as u32 {
+            let g = crate::sampling::argmax(row);
+            argmaxes.push(g);
+            if g == d as u32 {
                 accepted += 1;
             } else {
                 break;
             }
         }
         let commit_m = 1 + accepted;
+        if argmaxes.len() < commit_m {
+            let last_row = &m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab];
+            argmaxes.push(crate::sampling::argmax(last_row));
+        }
         self.ctx.commit(commit_m).map_err(EngineError)?;
         m.drafted += drafts.len() as u64;
         m.accepted += accepted as u64;
@@ -383,7 +393,7 @@ impl Qwen4Engine {
             .copy_from_slice(&m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
 
         let extra: Vec<u32> = drafts[..accepted].iter().map(|&d| d as u32).collect();
-        Ok(Some((extra, commit_m)))
+        Ok(Some((extra, commit_m, argmaxes)))
     }
 }
 
@@ -458,7 +468,7 @@ impl Engine for Qwen4Engine {
         Ok(&self.logits)
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some((extra, commit_m)) = self.run_spec_cycle(token)? else {
+        let Some((extra, commit_m, _)) = self.run_spec_cycle(token)? else {
             return Ok(None);
         };
         let n_vocab = self.logits.len();
@@ -469,14 +479,9 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, rows)))
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some((extra, commit_m)) = self.run_spec_cycle(token)? else {
+        let Some((extra, _commit_m, g)) = self.run_spec_cycle(token)? else {
             return Ok(None);
         };
-        let n_vocab = self.logits.len();
-        let m = self.mtp.as_ref().unwrap();
-        let g = (0..commit_m)
-            .map(|i| crate::sampling::argmax(&m.lbuf[i * n_vocab..(i + 1) * n_vocab]))
-            .collect();
         Ok(Some((extra, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {

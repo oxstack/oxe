@@ -18,7 +18,7 @@ use oxn::wfmt::WFmt;
 use oxn::Backend;
 
 /// Default minimum ubatch width for offloading dense prefill projections to the NPU.
-pub const DEFAULT_MIN_TOKENS: usize = 64;
+pub const DEFAULT_MIN_TOKENS: usize = 32;
 
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 const MAX_PD_BYTES: usize = 7usize << 29;
@@ -251,12 +251,12 @@ impl SpinBarrier {
             let mut spins = 0u32;
             while self.gen.0.load(Ordering::Acquire) == g {
                 spins += 1;
-                if spins < 512 {
+                if spins < 2048 {
                     std::hint::spin_loop();
-                } else if spins < 1024 {
+                } else if spins < 4096 {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    std::thread::sleep(std::time::Duration::from_micros(20));
                 }
             }
         }
@@ -347,26 +347,13 @@ impl Qwen4NpuPrefill {
             return Err("qwen4-npu: no eligible dense trunk tensors found".into());
         }
 
-        let all_q8_0 = candidates.iter().all(|(_, t)| t.ty == GgmlType::Q8_0);
         let fmt = match fmt_override {
             Some("fp16") => WFmt::Fp16,
-            Some("w8") => {
-                if !all_q8_0 {
-                    return Err("qwen4-npu: :w8 requires Q8_0 dense trunk tensors".into());
-                }
-                WFmt::W8
-            }
+            Some("w8") | None => WFmt::W8,
             Some(other) => {
                 return Err(format!(
                     "qwen4-npu: unsupported format {other:?} (expected w8 or fp16)"
                 ))
-            }
-            None => {
-                if all_q8_0 {
-                    WFmt::W8
-                } else {
-                    WFmt::Fp16
-                }
             }
         };
 
@@ -488,18 +475,20 @@ impl Qwen4NpuPrefill {
                         let o1 = t.shape[1] as usize;
                         let o2 = ut.shape[1] as usize;
                         let fused_name = format!("{prefix}.ffn_gate_up_shexp.fused");
-                        let placed = if fmt == WFmt::W8 {
-                            let mut comb = Vec::with_capacity(n1 + n2);
-                            comb.extend_from_slice(&raw[..n1]);
-                            comb.extend_from_slice(&raw2[..n2]);
-                            ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
-                        } else {
-                            let rows = ConcatWeightRows {
-                                a: GgufWeightRows::new(t, &raw[..n1])?,
-                                b: GgufWeightRows::new(ut, &raw2[..n2])?,
+                        let placed =
+                            if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 && ut.ty == GgmlType::Q8_0
+                            {
+                                let mut comb = Vec::with_capacity(n1 + n2);
+                                comb.extend_from_slice(&raw[..n1]);
+                                comb.extend_from_slice(&raw2[..n2]);
+                                ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
+                            } else {
+                                let rows = ConcatWeightRows {
+                                    a: GgufWeightRows::new(t, &raw[..n1])?,
+                                    b: GgufWeightRows::new(ut, &raw2[..n2])?,
+                                };
+                                ctx.add_linear_rows(&fused_name, &rows)?
                             };
-                            ctx.add_linear_rows(&fused_name, &rows)?
-                        };
                         if let Some(lin) = placed {
                             let strip = fmt.strip_bytes(lin.kc);
                             placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
@@ -519,18 +508,20 @@ impl Qwen4NpuPrefill {
                         let o1 = t.shape[1] as usize;
                         let o2 = gt.shape[1] as usize;
                         let fused_name = format!("{prefix}.attn_qkv_gate.fused");
-                        let placed = if fmt == WFmt::W8 {
-                            let mut comb = Vec::with_capacity(n1 + n2);
-                            comb.extend_from_slice(&raw[..n1]);
-                            comb.extend_from_slice(&raw2[..n2]);
-                            ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
-                        } else {
-                            let rows = ConcatWeightRows {
-                                a: GgufWeightRows::new(t, &raw[..n1])?,
-                                b: GgufWeightRows::new(gt, &raw2[..n2])?,
+                        let placed =
+                            if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 && gt.ty == GgmlType::Q8_0
+                            {
+                                let mut comb = Vec::with_capacity(n1 + n2);
+                                comb.extend_from_slice(&raw[..n1]);
+                                comb.extend_from_slice(&raw2[..n2]);
+                                ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
+                            } else {
+                                let rows = ConcatWeightRows {
+                                    a: GgufWeightRows::new(t, &raw[..n1])?,
+                                    b: GgufWeightRows::new(gt, &raw2[..n2])?,
+                                };
+                                ctx.add_linear_rows(&fused_name, &rows)?
                             };
-                            ctx.add_linear_rows(&fused_name, &rows)?
-                        };
                         if let Some(lin) = placed {
                             let strip = fmt.strip_bytes(lin.kc);
                             placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
@@ -544,7 +535,7 @@ impl Qwen4NpuPrefill {
             let nbytes = read_tensor(shard, t, &mut raw)?;
             let k = t.shape[0] as usize;
             let o = t.shape[1] as usize;
-            let placed = if fmt == WFmt::W8 {
+            let placed = if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 {
                 ctx.add_linear(&t.name, &raw[..nbytes], o, k, None)?
             } else {
                 let rows = GgufWeightRows::new(t, &raw[..nbytes])?;

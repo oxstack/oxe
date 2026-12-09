@@ -67,17 +67,29 @@ struct oxe_pf_q4k_wblk {
     float   dmin[4];         // f32(dmin) of the 4 rows
 };
 
-// decode one block_q4_Kx8 (8 interleaved rows) into two quads
-OXE_PF_INLINE void oxe_pf_q4k_decode(const block_q4_Kx8 * w, oxe_pf_q4k_wblk * o /* [2] */) {
-    const uint8x16_t  m4b = vdupq_n_u8(0x0f);
-    const float32x4_t d0  = vcvt_f32_f16(vld1_f16((const __fp16 *) w->d));
-    const float32x4_t d1  = vcvt_f32_f16(vld1_f16((const __fp16 *) w->d + 4));
-    const float32x4_t m0  = vcvt_f32_f16(vld1_f16((const __fp16 *) w->dmin));
-    const float32x4_t m1  = vcvt_f32_f16(vld1_f16((const __fp16 *) w->dmin + 4));
+// decode one block_q4_Kx8 or block_q5_Kx8 (8 interleaved rows) into two quads
+template <bool IS_Q5>
+OXE_PF_INLINE void oxe_pf_qk_dense_decode(const typename std::conditional<IS_Q5, block_q5_Kx8, block_q4_Kx8>::type * w,
+                                          oxe_pf_q4k_wblk * o /* [2] */) {
+    const uint8x16_t  m4b  = vdupq_n_u8(0x0f);
+    const uint8x16_t  mone = vdupq_n_u8(1);
+    const uint8x16_t  mtwo = vdupq_n_u8(2);
+    const float32x4_t d0   = vcvt_f32_f16(vld1_f16((const __fp16 *) w->d));
+    const float32x4_t d1   = vcvt_f32_f16(vld1_f16((const __fp16 *) w->d + 4));
+    const float32x4_t m0   = vcvt_f32_f16(vld1_f16((const __fp16 *) w->dmin));
+    const float32x4_t m1   = vcvt_f32_f16(vld1_f16((const __fp16 *) w->dmin + 4));
     vst1q_f32(o[0].d, d0);
     vst1q_f32(o[1].d, d1);
     vst1q_f32(o[0].dmin, m0);
     vst1q_f32(o[1].dmin, m1);
+    uint8x16_t qh[4][4];
+    if constexpr (IS_Q5) {
+        for (int cp = 0; cp < 4; cp++) {
+            for (int k = 0; k < 4; k++) {
+                qh[cp][k] = vld1q_u8(w->qh + 16 * cp + 64 * k);
+            }
+        }
+    }
     for (int sb = 0; sb < 4; sb++) {
         for (int blk = 0; blk < 2; blk++) {
             const int sub = sb * 2 + blk;
@@ -87,7 +99,7 @@ OXE_PF_INLINE void oxe_pf_q4k_decode(const block_q4_Kx8 * w, oxe_pf_q4k_wblk * o
             int16_t mn[8];
             vst1q_s16(mn, mins16);
             for (int r = 0; r < 8; r++) {
-                o[r >> 2].sc[sub * 4 + (r & 3)]                      = (int16_t) sc8[r];
+                o[r >> 2].sc[sub * 4 + (r & 3)]                         = (int16_t) sc8[r];
                 o[r >> 2].mins[((r >> 1) & 1) * 16 + (r & 1) * 8 + sub] = (int8_t) mn[r];
             }
         }
@@ -97,8 +109,19 @@ OXE_PF_INLINE void oxe_pf_q4k_decode(const block_q4_Kx8 * w, oxe_pf_q4k_wblk * o
                 const uint8x16_t v  = vld1q_u8(w->qs + sb * QK_K + k * 64 + cp * 16);
                 oxe_pf_q4k_wblk * q = &o[cp >> 1];
                 const int       off = (cp & 1) * 16;
-                vst1q_s8(q->codes + ((sb * 2 + 0) * 4 + k) * 32 + off, vreinterpretq_s8_u8(vandq_u8(v, m4b)));
-                vst1q_s8(q->codes + ((sb * 2 + 1) * 4 + k) * 32 + off, vreinterpretq_s8_u8(vshrq_n_u8(v, 4)));
+                int8x16_t       q_lo, q_hi;
+                if constexpr (IS_Q5) {
+                    const uint8x16_t hbit_lo = vandq_u8(qh[cp][k], mone);
+                    const uint8x16_t hbit_hi = vshlq_n_u8(vandq_u8(qh[cp][k], mtwo), 3);
+                    qh[cp][k]                = vshrq_n_u8(qh[cp][k], 2);
+                    q_lo = vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(v, m4b), hbit_lo, 4));
+                    q_hi = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(v, 4), hbit_hi));
+                } else {
+                    q_lo = vreinterpretq_s8_u8(vandq_u8(v, m4b));
+                    q_hi = vreinterpretq_s8_u8(vshrq_n_u8(v, 4));
+                }
+                vst1q_s8(q->codes + ((sb * 2 + 0) * 4 + k) * 32 + off, q_lo);
+                vst1q_s8(q->codes + ((sb * 2 + 1) * 4 + k) * 32 + off, q_hi);
             }
         }
     }
@@ -194,15 +217,10 @@ OXE_PF_INLINE void oxe_pf_q4k_tile(const int8_t * xa, const int8_t * xb, const u
     }
 }
 
-}  // namespace
-
-extern "C" {
-
-// Drop-in for ggml_gemm_q4_K_8x8_q8_K (same arguments, same bits):
-// s[t * bs + r] = W[r] . a[t] for t < nr (multiple of 4), r < nc (multiple of 8); vx = nc/8 row
-// groups of n/256 block_q4_Kx8, vy = nr/4 token groups of n/256 block_q8_Kx4.
-void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+template <bool IS_Q5>
+static void oxe_pf_gemm_q45_run(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     static thread_local oxe_pf_scratch scratch;
+    typedef typename std::conditional<IS_Q5, block_q5_Kx8, block_q4_Kx8>::type xblock;
     const int nb = n / QK_K;
     if (nr <= 0 || nc <= 0) {
         return;
@@ -213,17 +231,17 @@ void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void *
     char *       mem    = (char *) scratch.get(wpad + fbytes);
     oxe_pf_q4k_wblk * wd = (oxe_pf_q4k_wblk *) mem;  // [b][quad]
     float *           F  = (float *) (mem + wpad);   // [token quad][row quad][16]: tile layout
-    const block_q4_Kx8 * W = (const block_q4_Kx8 *) vx;
+    const xblock *       W = (const xblock *) vx;
     const block_q8_Kx4 * A = (const block_q8_Kx4 *) vy;
 
     for (int c0 = 0; c0 < nc; c0 += OXE_PF_RC) {
         const int ncq = ((nc - c0) < OXE_PF_RC ? (nc - c0) : OXE_PF_RC) / 4;  // row quads in this chunk
         // decode the chunk once: wd[b * ncq + quad]
         for (int g = 0; g < ncq / 2; g++) {
-            const block_q4_Kx8 * wg = W + (size_t) (c0 / 8 + g) * nb;
+            const xblock * wg = W + (size_t) (c0 / 8 + g) * nb;
             for (int b = 0; b < nb; b++) {
                 oxe_pf_q4k_wblk tmp[2];
-                oxe_pf_q4k_decode(wg + b, tmp);
+                oxe_pf_qk_dense_decode<IS_Q5>(wg + b, tmp);
                 wd[(size_t) b * ncq + 2 * g]     = tmp[0];
                 wd[(size_t) b * ncq + 2 * g + 1] = tmp[1];
             }
@@ -290,6 +308,20 @@ void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void *
     }
 }
 
+}  // namespace
+
+extern "C" {
+
+// Drop-in for ggml_gemm_q4_K_8x8_q8_K (same arguments, same bits).
+void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    oxe_pf_gemm_q45_run<false>(n, s, bs, vx, vy, nr, nc);
+}
+
+// Drop-in for ggml_gemm_q5_K_8x8_q8_K (same arguments, same bits).
+void oxe_pf_gemm_q5_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    oxe_pf_gemm_q45_run<true>(n, s, bs, vx, vy, nr, nc);
+}
+
 int oxe_pf_tiles_available(void) { return 1; }
 
 }  // extern "C"
@@ -299,6 +331,9 @@ int oxe_pf_tiles_available(void) { return 1; }
 extern "C" {
 void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q4_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+void oxe_pf_gemm_q5_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q5_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
 }
 int oxe_pf_tiles_available(void) { return 0; }
 }
