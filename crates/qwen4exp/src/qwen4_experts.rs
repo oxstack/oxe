@@ -951,20 +951,34 @@ impl Qwen4Experts {
         acts: &[*const u8],
         outs: &[*mut f32],
     ) {
-        if let ExpertLayout::Repack8x8(qt) = layout {
-            if acts.len() >= 2
-                && acts.len() <= kernels_sys::VL_MAX_LANES
-                && kernels_sys::gemv_lanes_raw(
-                    qt,
-                    k,
-                    outs,
+        match layout {
+            ExpertLayout::Repack8x8(qt) => {
+                if acts.len() >= 2
+                    && acts.len() <= kernels_sys::VL_MAX_LANES
+                    && kernels_sys::gemv_lanes_raw(
+                        qt,
+                        k,
+                        outs,
+                        w_ptr.add(r0 * w.row_bytes(k)),
+                        acts,
+                        nrows,
+                    )
+                {
+                    return;
+                }
+            }
+            ExpertLayout::Raw if w == W::Iq4Xs && acts.len() >= 2 && acts.len() <= 4 => {
+                ffi::pf_expert_iq4xs_vl(
+                    k as i64,
                     w_ptr.add(r0 * w.row_bytes(k)),
-                    acts,
-                    nrows,
-                )
-            {
+                    nrows as i64,
+                    acts.as_ptr(),
+                    outs.as_ptr(),
+                    acts.len() as c_int,
+                );
                 return;
             }
+            _ => {}
         }
         for i in 0..acts.len() {
             Self::matvec_r4_or_dot(w, layout, k, w_ptr, r0, nrows, acts[i], outs[i]);
@@ -1130,6 +1144,77 @@ impl Qwen4Experts {
                 }
             }
             ExpertLayout::Raw => {
+                if w == W::Iq4Xs && np >= 5 && rows.is_multiple_of(4) {
+                    let ng = np.div_ceil(8);
+                    let nb = k / 256;
+                    let need_xc = ng * k * 8;
+                    let need_xd = ng * nb * 8;
+                    if xc.len() < need_xc {
+                        xc.resize(need_xc, 0);
+                    }
+                    if xd.len() < need_xd {
+                        xd.resize(need_xd, 0.0);
+                    }
+                    for g in 0..ng {
+                        let n = (np - g * 8).min(8);
+                        let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                            if j < n {
+                                act_ptrs[g * 8 + j]
+                            } else {
+                                std::ptr::null()
+                            }
+                        });
+                        ffi::pf_expert_pack_x8(
+                            k as i64,
+                            n as c_int,
+                            vy.as_ptr(),
+                            xc[g * k * 8..].as_mut_ptr(),
+                            xd[g * nb * 8..].as_mut_ptr(),
+                        );
+                    }
+                    const TR: usize = 64;
+                    let s_need = ffi::pf_expert_iq4xs_scratch(k as i64, TR as i64).div_ceil(4);
+                    if pf_scratch.len() < s_need {
+                        pf_scratch.resize(s_need, 0);
+                    }
+                    let rb = w.row_bytes(k);
+                    let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+                    let mut r0 = 0usize;
+                    while r0 < rows {
+                        let nr = (rows - r0).min(TR);
+                        sp.clear();
+                        for t in 0..ng * 8 {
+                            if t < np {
+                                sp.push(out_ptrs[t].add(r0));
+                            } else {
+                                sp.push(std::ptr::null_mut());
+                            }
+                        }
+                        ffi::pf_expert_iq4xs_rows(
+                            k as i64,
+                            w_ptr.add(r0 * rb),
+                            nr as i64,
+                            xc.as_ptr(),
+                            xd.as_ptr(),
+                            ng as i64,
+                            sp.as_ptr(),
+                            pf_scratch.as_mut_ptr() as *mut c_void,
+                        );
+                        r0 += nr;
+                    }
+                    return;
+                }
+                if w == W::Iq4Xs && (2..=4).contains(&np) {
+                    ffi::pf_expert_iq4xs_vl(
+                        k as i64,
+                        w_ptr,
+                        rows as i64,
+                        act_ptrs.as_ptr(),
+                        out_ptrs.as_ptr(),
+                        np as c_int,
+                    );
+                    return;
+                }
                 for i in 0..np {
                     Self::matvec_r4_or_dot(
                         w,

@@ -67,8 +67,12 @@ __attribute__((noinline)) static void fuse_scale_inplace(float * a, float s, int
     for (int64_t i = 0; i < n; ++i) a[i] = a[i] * s;
 }
 
-// A type can take this path when production would call its vec_dot with nrc = 1 for the given column count.
+// A type can take this path when production would call its vec_dot with nrc = 1 for the given column count
+// (or when the weight is 8x8/4x8 i8mm repacked and nt <= 4).
 static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt) {
+    if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
+        return nt >= 1 && nt <= 4;
+    }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     if (!tr || !tr->vec_dot || !tr->from_float) return false;
     if (w->nb[0] != ggml_type_size(w->type)) return false;
@@ -89,12 +93,31 @@ static void fuse_quant_rows(ggml_type vt, const char * src, size_t src_stride, i
     }
 }
 
-// out[t * ldo + r] = vec_dot(K, row r of w, quantised column t) for r in [r0, r1): production's nrc = 1 path
-// (ggml_compute_forward_mul_mat_one_chunk: vec_dot(ne00, &tmp, 0, src0_row, 0, src1_col, 0, 1)).
+// out[t * ldo + r] = vec_dot(K, row r of w, quantised column t) for r in [r0, r1).
+// Supports both un-repacked ggml weights (vec_dot nrc = 1) and i8mm repacked weights (repack_gemv / oxe_vl_gemv).
 static void fuse_matvec_rows(const ggml_tensor * w, const char * qin, size_t qin_stride, int64_t nt,
                              float * out, int64_t ldo, int64_t r0, int64_t r1) {
-    const auto * tr = ggml_get_type_traits_cpu(w->type);
+    if (r1 <= r0) return;
     const int K = (int) w->ne[0];
+    if (fg_is_repacked(w)) {
+        const int64_t nc = r1 - r0;
+        const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
+        if (nt == 1) {
+            repack_gemv(w->type, K, out + r0, wp, qin, (int) nc);
+        } else {
+            float * outs[4];
+            const void * acts[4];
+            for (int64_t t = 0; t < nt; ++t) {
+                outs[t] = out + t * ldo + r0;
+                acts[t] = qin + (size_t) t * qin_stride;
+            }
+            if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), K, outs, wp, acts, (int) nt, (int) nc)) {
+                for (int64_t t = 0; t < nt; ++t) repack_gemv(w->type, K, outs[t], wp, acts[t], (int) nc);
+            }
+        }
+        return;
+    }
+    const auto * tr = ggml_get_type_traits_cpu(w->type);
     for (int64_t r = r0; r < r1; ++r) {
         const char * row = (const char *) w->data + r * w->nb[1];
         for (int64_t t = 0; t < nt; ++t) {
@@ -113,108 +136,111 @@ struct FuseRouterLayout {
     size_t o_w, o_logit, o_prob, o_q, total;
 };
 
-static FuseRouterLayout fuse_router_layout(int64_t nt, ggml_type vdt) {
+static FuseRouterLayout fuse_router_layout(int64_t nt, ggml_type vdt, int64_t embd, int64_t n_exp, int64_t n_used) {
     FuseRouterLayout L;
-    L.o_w     = (size_t) nt * N_USED * 4;            // after ids [0, 40 nt)
-    L.o_logit = L.o_w + (size_t) nt * N_USED * 4;
-    L.o_prob  = L.o_logit + (size_t) nt * N_EXPERT * 4;
-    L.o_q     = L.o_prob + (size_t) nt * N_EXPERT * 4;
-    L.total   = L.o_q + (size_t) nt * ggml_row_size(vdt, N_EMBD);
+    L.o_w     = (size_t) nt * (size_t) n_used * 4;
+    L.o_logit = L.o_w + (size_t) nt * (size_t) n_used * 4;
+    L.o_prob  = L.o_logit + (size_t) nt * (size_t) n_exp * 4;
+    L.o_q     = L.o_prob + (size_t) nt * (size_t) n_exp * 4;
+    L.total   = L.o_q + (size_t) nt * ggml_row_size(vdt, embd);
     return L;
 }
 
-// One token: soft_max over the 512 logits, argsort DESC (full std::sort, as production's argsort; the top-k view is
-// its first N_USED entries), gather, sum_rows (sequential double), clamp, div.
-static void fuse_router_token(const float * lg, float * pr, int32_t * sel, float * wn) {
-    // ggml_compute_forward_soft_max_f32: max = sequential MAX, sum = ggml_vec_soft_max_f32, then
-    // sum = 1.0/sum (double) and the scale by (float) of it (ggml_vec_scale_f32 takes a float)
+// One token: soft_max over n_exp logits, argsort DESC (full std::sort, as production's argsort; the top-k view is
+// its first n_used entries), gather, sum_rows (sequential double), clamp, div.
+static void fuse_router_token(const float * lg, float * pr, int32_t * sel, float * wn, int64_t n_exp, int64_t n_used) {
     float mx = -INFINITY;
-    for (int64_t i = 0; i < N_EXPERT; ++i) mx = mx > lg[i] ? mx : lg[i];
-    const double s0 = ggml_vec_soft_max_f32((int) N_EXPERT, pr, lg, mx);
+    for (int64_t i = 0; i < n_exp; ++i) mx = mx > lg[i] ? mx : lg[i];
+    const double s0 = ggml_vec_soft_max_f32((int) n_exp, pr, lg, mx);
     const double inv = 1.0 / s0;
     const float v = (float) inv;
-    for (int64_t i = 0; i < N_EXPERT; ++i) pr[i] = pr[i] * v;
+    for (int64_t i = 0; i < n_exp; ++i) pr[i] = pr[i] * v;
 
-    // ggml_compute_forward_argsort_f32: identity array, std::sort with data[a] > data[b]
     int32_t idx[N_EXPERT];
-    for (int64_t i = 0; i < N_EXPERT; ++i) idx[i] = (int32_t) i;
-    std::sort(idx, idx + N_EXPERT, [pr](int32_t a, int32_t b) { return pr[a] > pr[b]; });
+    for (int64_t i = 0; i < n_exp; ++i) idx[i] = (int32_t) i;
+    std::sort(idx, idx + n_exp, [pr](int32_t a, int32_t b) { return pr[a] > pr[b]; });
 
-    // get_rows (exact copies), sum_rows (ggml_vec_sum_f32: double accumulation, then float)
     float w[N_USED];
-    for (int64_t j = 0; j < N_USED; ++j) {
+    for (int64_t j = 0; j < n_used; ++j) {
         sel[j] = idx[j];
         w[j] = pr[idx[j]];
     }
     double s = 0.0;
-    for (int64_t j = 0; j < N_USED; ++j) s += (double) w[j];
+    for (int64_t j = 0; j < n_used; ++j) s += (double) w[j];
     const float fs = (float) s;
 
-    // ggml_clamp(min = 6.103515625e-5, max = +inf): MAX(MIN(x, max), min) with the ggml macros
     const float lo = 6.103515625e-5f;
     float c = fs < INFINITY ? fs : INFINITY;
     c = c > lo ? c : lo;
 
-    // ggml_div (broadcast over the 10 weights)
-    for (int64_t j = 0; j < N_USED; ++j) wn[j] = w[j] / c;
+    for (int64_t j = 0; j < n_used; ++j) wn[j] = w[j] / c;
 }
 
-// dst: F32 custom node. dst->src = {cur [N_EMBD, nt], w_gate_inp}. ud = FuseBarrier *.
+// dst: F32 custom node. dst->src = {cur [embd, nt], w_gate_inp}. ud = FuseBarrier *.
 void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     FuseBarrier * bar = (FuseBarrier *) ud;
     const ggml_tensor * cur = dst->src[0];
     const ggml_tensor * w = dst->src[1];
+    const int64_t embd = cur->ne[0];
     const int64_t nt = cur->ne[1];
+    const int64_t n_exp = w->ne[1];
+    const int64_t n_used = bar->param > 0 ? bar->param : N_USED;
     const ggml_type vdt = ggml_get_type_traits_cpu(w->type)->vec_dot_type;
-    const FuseRouterLayout L = fuse_router_layout(nt, vdt);
+    const FuseRouterLayout L = fuse_router_layout(nt, vdt, embd, n_exp, n_used);
     char * base = (char *) dst->data;
     int32_t * ids = (int32_t *) base;
     float * wout = (float *) (base + L.o_w);
     float * logit = (float *) (base + L.o_logit);
     float * prob = (float *) (base + L.o_prob);
     char * q = base + L.o_q;
-    const size_t qs = ggml_row_size(vdt, N_EMBD);
+    const size_t qs = ggml_row_size(vdt, embd);
 
     // S0: quantise the input (vec_dot_type of the router weight; F32 is a copy)
-    fuse_quant_rows(vdt, (const char *) cur->data, cur->nb[1], nt, N_EMBD, q, qs, ith, nth);
+    fuse_quant_rows(vdt, (const char *) cur->data, cur->nb[1], nt, embd, q, qs, ith, nth);
     bar->wait(nth);
 
-    // S1: logits rows (512) split over threads
+    // S1: logits rows (n_exp) split over threads
     int64_t r0 = 0, r1 = 0;
-    fuse_split(N_EXPERT, ith, nth, 1, r0, r1);
-    fuse_matvec_rows(w, q, qs, nt, logit, N_EXPERT, r0, r1);
+    const int64_t align = fg_is_repacked(w) ? repack_nr_group(w->type) : 1;
+    fuse_split(n_exp, ith, nth, align, r0, r1);
+    fuse_matvec_rows(w, q, qs, nt, logit, n_exp, r0, r1);
     bar->wait(nth);
 
     // S2: one token per thread (reductions must keep production's order)
     for (int64_t t = ith; t < nt; t += nth) {
-        fuse_router_token(logit + t * N_EXPERT, prob + t * N_EXPERT, ids + t * N_USED, wout + t * N_USED);
+        fuse_router_token(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
     }
 }
 
 // Views of the router output (caller side). nt = number of tokens.
-ggml_tensor * fuse_router_selected(ggml_context * ctx, ggml_tensor * node, int64_t nt) {
-    ggml_tensor * v = ggml_view_2d(ctx, node, N_USED, nt, N_USED * sizeof(int32_t), 0);
+ggml_tensor * fuse_router_selected(ggml_context * ctx, ggml_tensor * node, int64_t nt, int64_t n_used = N_USED) {
+    ggml_tensor * v = ggml_view_2d(ctx, node, n_used, nt, (size_t) n_used * sizeof(int32_t), 0);
     v->type = GGML_TYPE_I32; // same 4-byte element as the F32 node
     return v;
 }
 
-ggml_tensor * fuse_router_weights(ggml_context * ctx, ggml_tensor * node, int64_t nt) {
-    return ggml_view_3d(ctx, node, 1, N_USED, nt, sizeof(float), N_USED * sizeof(float),
-                        (size_t) nt * N_USED * sizeof(float));
+ggml_tensor * fuse_router_weights(ggml_context * ctx, ggml_tensor * node, int64_t nt, int64_t n_used = N_USED) {
+    return ggml_view_3d(ctx, node, 1, n_used, nt, sizeof(float), (size_t) n_used * sizeof(float),
+                        (size_t) nt * (size_t) n_used * sizeof(float));
 }
 
 // Returns the custom node, or nullptr when the shapes or types are not covered (caller keeps the ggml nodes).
-ggml_tensor * fuse_build_router(ggml_context * ctx, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * w_gate_inp) {
-    if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float) || cur->ne[0] != N_EMBD || cur->ne[2] != 1 ||
+ggml_tensor * fuse_build_router(ggml_context * ctx, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * w_gate_inp,
+                                int64_t n_used = N_USED) {
+    const int64_t embd = cur->ne[0];
+    const int64_t n_exp = w_gate_inp->ne[1];
+    if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float) || embd <= 0 || embd > N_EMBD || cur->ne[2] != 1 ||
         cur->ne[3] != 1) {
         return nullptr;
     }
     const int64_t nt = cur->ne[1];
-    if (nt < 1 || w_gate_inp->ne[0] != N_EMBD || w_gate_inp->ne[1] != N_EXPERT || !fuse_matvec_ok(w_gate_inp, nt)) {
+    if (nt < 1 || w_gate_inp->ne[0] != embd || n_exp <= 0 || n_exp > N_EXPERT || n_used <= 0 || n_used > N_USED ||
+        !fuse_matvec_ok(w_gate_inp, nt)) {
         return nullptr;
     }
+    bar->param = n_used;
     const ggml_type vdt = ggml_get_type_traits_cpu(w_gate_inp->type)->vec_dot_type;
-    const FuseRouterLayout L = fuse_router_layout(nt, vdt);
+    const FuseRouterLayout L = fuse_router_layout(nt, vdt, embd, n_exp, n_used);
     ggml_tensor * args[2] = {cur, w_gate_inp};
     return ggml_custom_4d(ctx, GGML_TYPE_F32, (int64_t) (L.total / 4), 1, 1, 1, args, 2, fuse_router_op,
                           GGML_N_TASKS_MAX, bar);
@@ -225,6 +251,7 @@ ggml_tensor * fuse_build_router(ggml_context * ctx, FuseBarrier * bar, ggml_tens
 // ---------------------------------------------------------------------------------------------------------------------
 
 struct FuseCombLayout {
+    int64_t embd;               // model embedding width
     int64_t F;                  // shared-expert width
     ggml_type vt[3];            // distinct quantised-input types among gate / up / gate_inp
     int nslot;
@@ -236,6 +263,7 @@ struct FuseCombLayout {
 static FuseCombLayout fuse_comb_layout(int64_t nt, const ggml_tensor * wg, const ggml_tensor * wu,
                                        const ggml_tensor * wd, const ggml_tensor * wsg) {
     FuseCombLayout L{};
+    L.embd = wg->ne[0];
     L.F = wg->ne[1];
     const ggml_type want[3] = {ggml_get_type_traits_cpu(wg->type)->vec_dot_type,
                                ggml_get_type_traits_cpu(wu->type)->vec_dot_type,
@@ -255,15 +283,15 @@ static FuseCombLayout fuse_comb_layout(int64_t nt, const ggml_tensor * wg, const
         *slot[i] = s;
     }
     size_t o = 0;
-    L.o_out = o; o += (size_t) nt * N_EMBD * 4;
-    L.o_D   = o; o += (size_t) nt * N_EMBD * 4;
+    L.o_out = o; o += (size_t) nt * (size_t) L.embd * 4;
+    L.o_D   = o; o += (size_t) nt * (size_t) L.embd * 4;
     L.o_sg  = o; o += (size_t) nt * 4;
-    L.o_G   = o; o += (size_t) nt * L.F * 4;
-    L.o_U   = o; o += (size_t) nt * L.F * 4;
-    L.o_A   = o; o += (size_t) nt * L.F * 4;
+    L.o_G   = o; o += (size_t) nt * (size_t) L.F * 4;
+    L.o_U   = o; o += (size_t) nt * (size_t) L.F * 4;
+    L.o_A   = o; o += (size_t) nt * (size_t) L.F * 4;
     for (int k = 0; k < L.nslot; ++k) {
         L.o_q[k] = o;
-        o += (size_t) nt * ggml_row_size(L.vt[k], N_EMBD);
+        o += (size_t) nt * ggml_row_size(L.vt[k], L.embd);
     }
     L.o_qa = o; o += (size_t) nt * ggml_row_size(L.vd, L.F);
     L.total = o;
@@ -280,7 +308,9 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * wu = dst->src[4];
     const ggml_tensor * wd = dst->src[5];
     const ggml_tensor * wsg = dst->src[6];
+    const int64_t embd = cur->ne[0];
     const int64_t nt = cur->ne[1];
+    const int64_t n_used = md->ne[1];
     const FuseCombLayout L = fuse_comb_layout(nt, wg, wu, wd, wsg);
     const int64_t F = L.F;
 
@@ -296,22 +326,24 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // S1: quantise cur once per distinct input type
     for (int s = 0; s < L.nslot; ++s) {
-        fuse_quant_rows(L.vt[s], (const char *) cur->data, cur->nb[1], nt, N_EMBD, base + L.o_q[s],
-                        ggml_row_size(L.vt[s], N_EMBD), ith, nth);
+        fuse_quant_rows(L.vt[s], (const char *) cur->data, cur->nb[1], nt, embd, base + L.o_q[s],
+                        ggml_row_size(L.vt[s], embd), ith, nth);
     }
     bar->wait(nth);
 
     // S2: gate and up (F rows each, split), gate_inp (one row, thread 0)
     int64_t r0 = 0, r1 = 0;
-    fuse_split(F, ith, nth, 1, r0, r1);
+    const int64_t align_g = fg_is_repacked(wg) ? repack_nr_group(wg->type) : 1;
+    const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 1;
+    fuse_split(F, ith, nth, std::max(align_g, align_u), r0, r1);
     const char * qg = base + L.o_q[L.slot_g];
     const char * qu = base + L.o_q[L.slot_u];
-    const size_t sg_stride_g = ggml_row_size(L.vt[L.slot_g], N_EMBD);
-    const size_t sg_stride_u = ggml_row_size(L.vt[L.slot_u], N_EMBD);
+    const size_t sg_stride_g = ggml_row_size(L.vt[L.slot_g], embd);
+    const size_t sg_stride_u = ggml_row_size(L.vt[L.slot_u], embd);
     fuse_matvec_rows(wg, qg, sg_stride_g, nt, G, F, r0, r1);
     fuse_matvec_rows(wu, qu, sg_stride_u, nt, U, F, r0, r1);
     if (ith == 0) {
-        fuse_matvec_rows(wsg, base + L.o_q[L.slot_sg], ggml_row_size(L.vt[L.slot_sg], N_EMBD), nt, sg, 1, 0, 1);
+        fuse_matvec_rows(wsg, base + L.o_q[L.slot_sg], ggml_row_size(L.vt[L.slot_sg], embd), nt, sg, 1, 0, 1);
     }
     bar->wait(nth);
 
@@ -329,21 +361,22 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     fuse_quant_rows(L.vd, (const char *) A, F * sizeof(float), nt, F, qa, qa_stride, ith, nth);
     bar->wait(nth);
 
-    // S5: element range [e0, e1) of N_EMBD owned by this thread: down rows, gating, then the routed sum in graph order
-    //     (acc = ev0; acc = acc + ev_j for j = 1..9; ffn_out = acc + shexp_gated), all on the owned elements only.
-    fuse_split(N_EMBD, ith, nth, 1, e0, e1);
+    // S5: element range [e0, e1) of embd owned by this thread: down rows, gating, then the routed sum in graph order
+    //     (acc = ev0; acc = acc + ev_j for j = 1..n_used-1; ffn_out = acc + shexp_gated), all on the owned elements only.
+    const int64_t align_d = fg_is_repacked(wd) ? repack_nr_group(wd->type) : 1;
+    fuse_split(embd, ith, nth, align_d, e0, e1);
     const int64_t Ln = e1 - e0;
     if (Ln <= 0) return;
-    fuse_matvec_rows(wd, qa, qa_stride, nt, D, N_EMBD, e0, e1);
+    fuse_matvec_rows(wd, qa, qa_stride, nt, D, embd, e0, e1);
     float p[N_EMBD];
     for (int64_t t = 0; t < nt; ++t) {
-        float * d = D + t * N_EMBD + e0;
+        float * d = D + t * embd + e0;
         fuse_scale_inplace(d, sg[t], Ln); // ffn_shexp_gated = ffn_shexp * sigmoid(gate)
-        float * o = out + t * N_EMBD + e0;
+        float * o = out + t * embd + e0;
         const char * mdt = (const char *) md->data + t * md->nb[2];
         const char * wtt = (const char *) wt->data + t * wt->nb[2];
         fuse_mul_store(o, (const float *) (mdt + 0 * md->nb[1]) + e0, *(const float *) (wtt + 0 * wt->nb[1]), Ln);
-        for (int64_t j = 1; j < N_USED; ++j) {
+        for (int64_t j = 1; j < n_used; ++j) {
             fuse_mul_store(p, (const float *) (mdt + j * md->nb[1]) + e0, *(const float *) (wtt + j * wt->nb[1]), Ln);
             fuse_add_inplace(o, p, Ln);
         }
@@ -355,23 +388,25 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 ggml_tensor * fuse_build_shexp_combine(ggml_context * ctx, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * moe_down,
                                        ggml_tensor * weights, ggml_tensor * w_gate, ggml_tensor * w_up,
                                        ggml_tensor * w_down, ggml_tensor * w_gate_inp) {
-    if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float) || cur->ne[0] != N_EMBD || cur->ne[2] != 1 ||
+    const int64_t embd = cur->ne[0];
+    if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float) || embd <= 0 || embd > N_EMBD || cur->ne[2] != 1 ||
         cur->ne[3] != 1) {
         return nullptr;
     }
     const int64_t nt = cur->ne[1];
     const int64_t F = w_gate->ne[1];
-    if (nt < 1 || F < 4 || (F % 4) != 0) return nullptr;
-    if (w_gate->ne[0] != N_EMBD || w_up->ne[0] != N_EMBD || w_up->ne[1] != F) return nullptr;
-    if (w_down->ne[0] != F || w_down->ne[1] != N_EMBD) return nullptr;
-    if (w_gate_inp->ne[0] != N_EMBD || w_gate_inp->ne[1] != 1) return nullptr;
+    const int64_t n_used = moe_down->ne[1];
+    if (nt < 1 || F < 4 || (F % 4) != 0 || n_used < 1 || n_used > N_USED) return nullptr;
+    if (w_gate->ne[0] != embd || w_up->ne[0] != embd || w_up->ne[1] != F) return nullptr;
+    if (w_down->ne[0] != F || w_down->ne[1] != embd) return nullptr;
+    if (w_gate_inp->ne[0] != embd || w_gate_inp->ne[1] != 1) return nullptr;
     if (F % ggml_blck_size(ggml_get_type_traits_cpu(w_down->type)->vec_dot_type) != 0) return nullptr;
-    if (moe_down->type != GGML_TYPE_F32 || moe_down->nb[0] != sizeof(float) || moe_down->ne[0] != N_EMBD ||
-        moe_down->ne[1] != N_USED || moe_down->ne[2] != nt || moe_down->ne[3] != 1) {
+    if (moe_down->type != GGML_TYPE_F32 || moe_down->nb[0] != sizeof(float) || moe_down->ne[0] != embd ||
+        moe_down->ne[1] != n_used || moe_down->ne[2] != nt || moe_down->ne[3] != 1) {
         return nullptr;
     }
     if (weights->type != GGML_TYPE_F32 || weights->nb[0] != sizeof(float) || weights->ne[0] != 1 ||
-        weights->ne[1] != N_USED || weights->ne[2] != nt) {
+        weights->ne[1] != n_used || weights->ne[2] != nt) {
         return nullptr;
     }
     if (!fuse_matvec_ok(w_gate, nt) || !fuse_matvec_ok(w_up, nt) || !fuse_matvec_ok(w_down, nt) ||
@@ -384,9 +419,9 @@ ggml_tensor * fuse_build_shexp_combine(ggml_context * ctx, FuseBarrier * bar, gg
                           GGML_N_TASKS_MAX, bar);
 }
 
-// ffn_out view [N_EMBD, nt] of the combine node (caller side).
-ggml_tensor * fuse_shexp_combine_out(ggml_context * ctx, ggml_tensor * node, int64_t nt) {
-    return ggml_view_2d(ctx, node, N_EMBD, nt, N_EMBD * sizeof(float), 0);
+// ffn_out view [embd, nt] of the combine node (caller side).
+ggml_tensor * fuse_shexp_combine_out(ggml_context * ctx, ggml_tensor * node, int64_t nt, int64_t embd = N_EMBD) {
+    return ggml_view_2d(ctx, node, embd, nt, (size_t) embd * sizeof(float), 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
