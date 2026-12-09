@@ -168,7 +168,12 @@ impl PromptLookup {
         }
         // Unlock 4-gram and 3-gram once inside an active copy/edit/RAG region.
         if self.hit_ewma >= 0.35 {
-            let tail4 = [self.toks[n - 3], self.toks[n - 2], self.toks[n - 1], cur_tok];
+            let tail4 = [
+                self.toks[n - 3],
+                self.toks[n - 2],
+                self.toks[n - 1],
+                cur_tok,
+            ];
             if let Some(&end_u32) = self
                 .idx4
                 .get(&Self::pack4(tail4[0], tail4[1], tail4[2], tail4[3]))

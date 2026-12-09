@@ -93,11 +93,16 @@ void oxe_quantize_row_q8_K(const float * x, void * y, int64_t k) {
     found_max:;
         const float iscale = -127.0f / max;
         const float32x4_t vis = vdupq_n_f32(iscale);
+        const float32x4_t vmagic = vdupq_n_f32(12582912.0f);
+        const int32x4_t vmask = vdupq_n_s32(0x007fffff);
+        const int32x4_t vbias = vdupq_n_s32(0x00400000);
+        // Bit-for-bit identical to GCC -ffp-contract=fast `nearest_int(iscale * x[j])`:
+        // single-rounding FMA `iscale * x[j] + 12582912.0f` followed by mantissa extraction.
         for (int j = 0; j < QK_K; j += 16) {
-            const int32x4_t q0 = vminq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + j +  0), vis)), v127);
-            const int32x4_t q1 = vminq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + j +  4), vis)), v127);
-            const int32x4_t q2 = vminq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + j +  8), vis)), v127);
-            const int32x4_t q3 = vminq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xb + j + 12), vis)), v127);
+            const int32x4_t q0 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j +  0), vis)), vmask), vbias), v127);
+            const int32x4_t q1 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j +  4), vis)), vmask), vbias), v127);
+            const int32x4_t q2 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j +  8), vis)), vmask), vbias), v127);
+            const int32x4_t q3 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j + 12), vis)), vmask), vbias), v127);
             const int8x16_t q16 = vcombine_s8(
                 vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))),
                 vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3))));

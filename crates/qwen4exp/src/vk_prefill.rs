@@ -298,8 +298,11 @@ mod imp {
     #[allow(non_snake_case)]
     struct VkFns {
         lib: *mut c_void,
-        vkCreateInstance:
-            unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> i32,
+        vkCreateInstance: unsafe extern "C" fn(
+            *const VkInstanceCreateInfo,
+            *const c_void,
+            *mut VkInstance,
+        ) -> i32,
         vkDestroyInstance: unsafe extern "C" fn(VkInstance, *const c_void),
         vkEnumeratePhysicalDevices:
             unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32,
@@ -315,8 +318,12 @@ mod imp {
         ) -> i32,
         vkDestroyDevice: unsafe extern "C" fn(VkDevice, *const c_void),
         vkGetDeviceQueue: unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue),
-        vkCreateBuffer:
-            unsafe extern "C" fn(VkDevice, *const VkBufferCreateInfo, *const c_void, *mut VkBuffer) -> i32,
+        vkCreateBuffer: unsafe extern "C" fn(
+            VkDevice,
+            *const VkBufferCreateInfo,
+            *const c_void,
+            *mut VkBuffer,
+        ) -> i32,
         vkDestroyBuffer: unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void),
         vkGetBufferMemoryRequirements:
             unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements),
@@ -408,12 +415,22 @@ mod imp {
             u32,
             *const u32,
         ),
-        vkCmdPushConstants:
-            unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void),
+        vkCmdPushConstants: unsafe extern "C" fn(
+            VkCommandBuffer,
+            VkPipelineLayout,
+            VkFlags,
+            u32,
+            u32,
+            *const c_void,
+        ),
         vkCmdDispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
         vkQueueSubmit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> i32,
-        vkCreateFence:
-            unsafe extern "C" fn(VkDevice, *const VkFenceCreateInfo, *const c_void, *mut VkFence) -> i32,
+        vkCreateFence: unsafe extern "C" fn(
+            VkDevice,
+            *const VkFenceCreateInfo,
+            *const c_void,
+            *mut VkFence,
+        ) -> i32,
         vkDestroyFence: unsafe extern "C" fn(VkDevice, VkFence, *const c_void),
         vkWaitForFences: unsafe extern "C" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> i32,
         vkResetFences: unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> i32,
@@ -432,7 +449,10 @@ mod imp {
                     let p = libc::dlsym(lib, cs.as_ptr());
                     if p.is_null() {
                         libc::dlclose(lib);
-                        return Err(format!("qwen4-gpu: missing Vulkan symbol {}", stringify!($name)));
+                        return Err(format!(
+                            "qwen4-gpu: missing Vulkan symbol {}",
+                            stringify!($name)
+                        ));
                     }
                     std::mem::transmute(p)
                 }};
@@ -442,7 +462,9 @@ mod imp {
                 vkCreateInstance: sym!(vkCreateInstance),
                 vkDestroyInstance: sym!(vkDestroyInstance),
                 vkEnumeratePhysicalDevices: sym!(vkEnumeratePhysicalDevices),
-                vkGetPhysicalDeviceQueueFamilyProperties: sym!(vkGetPhysicalDeviceQueueFamilyProperties),
+                vkGetPhysicalDeviceQueueFamilyProperties: sym!(
+                    vkGetPhysicalDeviceQueueFamilyProperties
+                ),
                 vkGetPhysicalDeviceMemoryProperties: sym!(vkGetPhysicalDeviceMemoryProperties),
                 vkCreateDevice: sym!(vkCreateDevice),
                 vkDestroyDevice: sym!(vkDestroyDevice),
@@ -539,7 +561,12 @@ mod imp {
                 (f.vkDestroyBuffer)(dev, buf, null());
                 return Err("qwen4-gpu: vkMapMemory failed".into());
             }
-            Ok(Self { buf, mem, ptr, size })
+            Ok(Self {
+                buf,
+                mem,
+                ptr,
+                size,
+            })
         }
 
         unsafe fn destroy(&self, f: &VkFns, dev: VkDevice) {
@@ -640,7 +667,11 @@ mod imp {
         }
         let k = t.shape[0] as usize;
         let o = t.shape[1] as usize;
-        k >= 2048 && o >= 2048 && k.is_multiple_of(32) && o.is_multiple_of(32) && k * o >= 2048 * 4096
+        k >= 2048
+            && o >= 2048
+            && k.is_multiple_of(32)
+            && o.is_multiple_of(32)
+            && k * o >= 2048 * 4096
     }
 
     pub struct Qwen4VkPrefill {
@@ -1286,16 +1317,7 @@ mod imp {
                 return Err("qwen4-gpu: vkBeginCommandBuffer failed".into());
             }
             (self.f.vkCmdBindPipeline)(self.cb, 1, self.pipe);
-            (self.f.vkCmdBindDescriptorSets)(
-                self.cb,
-                1,
-                self.pl,
-                0,
-                1,
-                &self.dset,
-                1,
-                &dyn_off,
-            );
+            (self.f.vkCmdBindDescriptorSets)(self.cb, 1, self.pl, 0, 1, &self.dset, 1, &dyn_off);
             (self.f.vkCmdPushConstants)(self.cb, self.pl, 0x20, 0, 16, pc.as_ptr().cast());
             (self.f.vkCmdDispatch)(
                 self.cb,
@@ -1335,7 +1357,11 @@ mod imp {
         ) -> Result<(), String> {
             if ith == 0 {
                 let st = unsafe { &mut *self.mt.get() };
-                if self.failed.load(Ordering::Acquire) || t > MAX_ACT_ROWS || k > MAX_ACT_K || o > MAX_OUT_O {
+                if self.failed.load(Ordering::Acquire)
+                    || t > MAX_ACT_ROWS
+                    || k > MAX_ACT_K
+                    || o > MAX_OUT_O
+                {
                     st.ok = false;
                     st.lin = None;
                 } else if let Some(&lin) = self.linears.get(name) {
@@ -1389,7 +1415,8 @@ mod imp {
                 if !st.in_flight {
                     st.ok = false;
                 } else {
-                    let rc = unsafe { (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, u64::MAX) };
+                    let rc =
+                        unsafe { (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, u64::MAX) };
                     st.in_flight = false;
                     if rc != 0 {
                         st.ok = false;
@@ -1409,7 +1436,11 @@ mod imp {
                 let src = self.buf_c.ptr as *const f32;
                 if r0 < r1 {
                     unsafe {
-                        std::ptr::copy_nonoverlapping(src.add(r0 * o), y.add(r0 * o), (r1 - r0) * o);
+                        std::ptr::copy_nonoverlapping(
+                            src.add(r0 * o),
+                            y.add(r0 * o),
+                            (r1 - r0) * o,
+                        );
                     }
                 }
             }
@@ -1458,7 +1489,11 @@ mod imp {
             gpu.launch_mt(name, ku, ou, tu, x, ith as usize, nth as usize)
                 .and_then(|()| gpu.wait_mt(ou, tu, y, ith as usize, nth as usize))
         };
-        if res.is_ok() { 0 } else { -1 }
+        if res.is_ok() {
+            0
+        } else {
+            -1
+        }
     }
 
     #[cfg(test)]
