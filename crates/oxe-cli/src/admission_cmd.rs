@@ -256,6 +256,12 @@ fn qwen4_report(
     // attention mask and indexer, graph arenas, recurrent state and snapshots.
     let kv = 10 * (2 * 2 * 256 + 2 * 128) * 2;
     let workspace = (2u64 << 30) + 2048 * (ctx as u64).next_multiple_of(256);
+    let admission_weights = weights.admission_resident_bytes();
+    let weights_note = if admission_weights < weights.resident_bytes {
+        "oxe serve counts dense backbone + MTP tensors plus the minimum auto-sized routed-expert LFU cache; remaining routed experts stream via O_DIRECT and the n-gram table is read by row"
+    } else {
+        "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row"
+    };
     Ok(json!({
         "schema": SCHEMA,
         "engine": "qwen4",
@@ -263,7 +269,7 @@ fn qwen4_report(
         "model": {
             "path": model,
             "file_bytes": weights.files.iter().map(|f| f.file_bytes).sum::<u64>(),
-            "resident_weight_bytes": weights.resident_bytes,
+            "resident_weight_bytes": admission_weights,
             "architecture": "qwen4exp",
             "n_ctx_train": 1_048_576,
         },
@@ -282,7 +288,7 @@ fn qwen4_report(
             },
         },
         "warnings": [],
-        "weights_note": "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row",
+        "weights_note": weights_note,
     }))
 }
 
