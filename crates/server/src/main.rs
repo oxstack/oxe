@@ -149,7 +149,9 @@ fn main() {
     let mut ubatch_set = false;
     // --engine flash (cargo feature `flash`): Qwen3.8-Flash-Next, graph port + streaming experts
     let mut flash_threads: usize = 4;
+    let mut flash_threads_set = false;
     let mut flash_threads_batch: usize = 6;
+    let mut flash_threads_batch_set = false;
     let mut flash_cache_gib: f64 = 16.0;
     let mut flash_cache_gib_set = false;
     let mut flash_exact = false;
@@ -483,8 +485,14 @@ fn main() {
             ),
             "--oxe-cpus" => oxe_cpus = need(i),
             "--oxe-prefill-cpus" => oxe_prefill_cpus = Some(need(i)),
-            "--flash-threads" => flash_threads = need(i).parse().unwrap_or(4),
-            "--flash-threads-batch" => flash_threads_batch = need(i).parse().unwrap_or(6),
+            "--flash-threads" => {
+                flash_threads_set = true;
+                flash_threads = need(i).parse().unwrap_or(4);
+            }
+            "--flash-threads-batch" => {
+                flash_threads_batch_set = true;
+                flash_threads_batch = need(i).parse().unwrap_or(6);
+            }
             "--flash-cache-gib" | "--flash-cache" => {
                 // fail loudly: a typo must never silently become another cache size (admission is sized for the flag)
                 let v = need(i);
@@ -1193,11 +1201,25 @@ fn main() {
         }
         #[cfg(feature = "flash")]
         "qwen4" => {
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            let qwen4_threads = if flash_threads_set {
+                flash_threads
+            } else {
+                cpus.saturating_sub(2).clamp(4, 8)
+            };
+            let qwen4_threads_batch = if flash_threads_batch_set {
+                flash_threads_batch
+            } else {
+                cpus.min(8)
+            };
+            let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
             let eng = server::qwen4_engine::Qwen4Engine::open(
                 std::path::Path::new(&model),
                 n_ctx,
-                flash_threads,
-                flash_threads_batch,
+                qwen4_threads,
+                qwen4_threads_batch,
             )
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4 engine: {e}");
@@ -1208,7 +1230,7 @@ fn main() {
                 tok,
                 eng,
                 sess,
-                ubatch,
+                qwen4_ubatch,
                 prefix,
                 host,
                 port,

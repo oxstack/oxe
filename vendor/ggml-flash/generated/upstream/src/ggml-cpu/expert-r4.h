@@ -49,6 +49,18 @@ typedef struct {
     block_iq2_s_r4_sub sub[8];
 } block_iq2_s_r4;
 
+typedef struct {
+    uint8_t qs[32];  // [row][8]: low 8 bits of the 8 9-bit grid indices
+    uint8_t qh[4];   // [row]: bit l = bit 8 of grid index l
+    uint8_t sg[16];  // [row][4]: 4 sign bytes (32 weights)
+} block_iq3_s_r4_sub;
+
+typedef struct {
+    uint16_t           d[4];
+    uint8_t            scales[16]; // [pair 0..3][row 0..3]: low nibble = even sub-block, high nibble = odd sub-block
+    block_iq3_s_r4_sub sub[8];
+} block_iq3_s_r4;
+
 // true when this build has an R4 kernel for `type` and the shape fits it (ne00 % QK_K == 0, ne01 % 4 == 0).
 // Only ARM builds with dotprod qualify: elsewhere the upstream vec_dot rounds differently and R4 is not offered.
 bool ggml_cpu_expert_r4_type_ok(enum ggml_type type, int64_t ne00, int64_t ne01);

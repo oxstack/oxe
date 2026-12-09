@@ -60,6 +60,7 @@ fn main() {
         .include(up.join("src/ggml-cpu"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_iq3.c"))
+        .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_iq3s.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_down.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_kernels.c"))
         .compile("oxf_pf");
