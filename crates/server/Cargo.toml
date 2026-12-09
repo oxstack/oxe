@@ -33,3 +33,5 @@ npu-prefill = ["model/npu-prefill", "dep:oxn"]
 npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
 # --engine flash: Qwen3.8-Flash-Next (links the production ggml objects, see crates/qwen4exp)
 flash = ["dep:qwen4exp"]
+flash-npu = ["flash", "npu-prefill", "qwen4exp/npu-prefill"]
+flash-npu-device = ["flash-npu", "npu-device", "qwen4exp/npu-device"]

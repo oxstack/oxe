@@ -40,6 +40,8 @@ pub mod mtp_graph;
 pub mod mtp_head;
 pub mod mtp_vocab;
 pub mod ngram;
+#[cfg(feature = "npu-prefill")]
+pub mod npu_prefill;
 pub mod pf_plan;
 pub mod qwen4_experts;
 pub mod sidecar;

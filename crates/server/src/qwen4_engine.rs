@@ -51,9 +51,11 @@ pub struct Qwen4Snapshot {
 }
 
 pub struct Qwen4Engine {
-    // Fields drop in order: ctx first (before experts / model backing buffers are freed).
+    // Fields drop in order: ctx first (before experts / npu / model backing buffers are freed).
     ctx: GraphCtx,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
+    #[cfg(feature = "flash-npu")]
+    _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
     _model: GraphModel,
     context: usize,
     threads: usize,
@@ -65,7 +67,7 @@ pub struct Qwen4Engine {
 
 impl Qwen4Engine {
     pub fn open(path: &Path, context: usize, threads: usize, threads_batch: usize) -> Result<Self> {
-        Self::open_with_mtp(path, context, threads, threads_batch, 0, &[])
+        Self::open_with_mtp_and_npu(path, context, threads, threads_batch, 0, &[], None)
     }
 
     pub fn open_with_mtp(
@@ -75,6 +77,26 @@ impl Qwen4Engine {
         threads_batch: usize,
         spec_depth: usize,
         extra_vocab_ids: &[i32],
+    ) -> Result<Self> {
+        Self::open_with_mtp_and_npu(
+            path,
+            context,
+            threads,
+            threads_batch,
+            spec_depth,
+            extra_vocab_ids,
+            None,
+        )
+    }
+
+    pub fn open_with_mtp_and_npu(
+        path: &Path,
+        context: usize,
+        threads: usize,
+        threads_batch: usize,
+        spec_depth: usize,
+        extra_vocab_ids: &[i32],
+        npu_mode: Option<&str>,
     ) -> Result<Self> {
         if !(1..=1_048_576).contains(&context) || threads == 0 || threads_batch == 0 {
             return Err(EngineError(
@@ -101,6 +123,34 @@ impl Qwen4Engine {
             },
         );
         let mut model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
+        #[cfg(feature = "flash-npu")]
+        let npu = if let Some(mode) = npu_mode {
+            let npu = qwen4exp::npu_prefill::Qwen4NpuPrefill::open(
+                &weights,
+                mode,
+                qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
+            )
+            .map_err(EngineError)?;
+            for name in npu.tensor_names() {
+                model.mark_npu(name).map_err(EngineError)?;
+            }
+            eprintln!(
+                "qwen4-npu: enabled {mode} prefill ({} dense linears, {:.2} GiB {:?}, min_tokens={})",
+                npu.num_linears(),
+                npu.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                npu.fmt,
+                npu.min_tokens,
+            );
+            Some(npu)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "flash-npu"))]
+        if let Some(mode) = npu_mode {
+            return Err(EngineError(format!(
+                "qwen4-npu: mode {mode:?} requires building with --features flash-npu"
+            )));
+        }
         let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
             match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
                 Ok(attached) => attached,
@@ -115,6 +165,19 @@ impl Qwen4Engine {
         // The graph pads visible attention cells to 256 positions.
         let padded_ctx = context.next_multiple_of(256) as u32;
         let mut ctx = GraphCtx::try_new(&model, padded_ctx).map_err(EngineError)?;
+        #[cfg(feature = "flash-npu")]
+        if let Some(ref npu) = npu {
+            let ud =
+                (&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill) as *mut std::ffi::c_void;
+            // SAFETY: `_npu` is boxed (stable heap address) and dropped after `ctx`.
+            unsafe {
+                ctx.set_npu_mm_fn(
+                    Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::callback()),
+                    ud,
+                    npu.min_tokens,
+                )
+            };
+        }
         let mtp = if mtp_attached {
             match ctx.mtp_init() {
                 Ok(()) => {
@@ -176,6 +239,8 @@ impl Qwen4Engine {
         Ok(Self {
             ctx,
             _experts: experts,
+            #[cfg(feature = "flash-npu")]
+            _npu: npu,
             _model: model,
             context,
             threads,
