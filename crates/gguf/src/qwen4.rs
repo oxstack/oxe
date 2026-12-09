@@ -383,6 +383,77 @@ impl Weights {
             eos,
         })
     }
+
+    /// Minimum resident weight bytes required at admission time.
+    ///
+    /// On aarch64, `Qwen4Experts` streams supported Q8_K-activation routed
+    /// experts (`blk.0..39.ffn_{gate,up,down}_exps.weight`) through an
+    /// auto-sized THP LFU cache whose floor is `max(2 GiB, 1/8 of experts)`.
+    /// All dense backbone tensors and any built-in `blk.40` MTP head tensors
+    /// stay resident. On other targets or unsupported expert types, all
+    /// backbone weights are counted as resident.
+    pub fn admission_resident_bytes(&self) -> u64 {
+        let mtp_bytes: u64 = self.mtp_tensors.iter().map(|(_, t)| t.bytes()).sum();
+        if cfg!(target_arch = "aarch64") {
+            if let Some(exp_bytes) = streamed_expert_bytes(&self.tensors) {
+                let dense_bytes = self.resident_bytes.saturating_sub(exp_bytes);
+                let min_cache = (exp_bytes / 8).max(2u64 << 30).min(exp_bytes);
+                return dense_bytes
+                    .saturating_add(mtp_bytes)
+                    .saturating_add(min_cache);
+            }
+        }
+        self.resident_bytes.saturating_add(mtp_bytes)
+    }
+}
+
+fn is_streamed_expert_type(ty: u32) -> bool {
+    matches!(ty, 11 | 12 | 13 | 14 | 18 | 21 | 22 | 23)
+}
+
+fn streamed_expert_bytes(tensors: &[(usize, TensorInfo)]) -> Option<u64> {
+    let mut gate_ty = [None::<u32>; 40];
+    let mut up_ty = [None::<u32>; 40];
+    let mut down_ty = [None::<u32>; 40];
+    let mut total = 0u64;
+    for (_, t) in tensors {
+        let Some(rest) = t.name.strip_prefix("blk.") else {
+            continue;
+        };
+        let Some((idx_s, suffix)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(layer) = idx_s.parse::<usize>() else {
+            continue;
+        };
+        if layer >= 40 {
+            continue;
+        }
+        match suffix {
+            "ffn_gate_exps.weight" => {
+                gate_ty[layer] = Some(t.ty.0);
+                total = total.checked_add(t.bytes())?;
+            }
+            "ffn_up_exps.weight" => {
+                up_ty[layer] = Some(t.ty.0);
+                total = total.checked_add(t.bytes())?;
+            }
+            "ffn_down_exps.weight" => {
+                down_ty[layer] = Some(t.ty.0);
+                total = total.checked_add(t.bytes())?;
+            }
+            _ => {}
+        }
+    }
+    for l in 0..40 {
+        let g = gate_ty[l]?;
+        let u = up_ty[l]?;
+        let d = down_ty[l]?;
+        if g != u || !is_streamed_expert_type(g) || !is_streamed_expert_type(d) {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 #[cfg(test)]
@@ -404,5 +475,40 @@ mod tests {
         assert_eq!(inject.shape, [2048, 4]);
         assert_eq!(inject.offset, 4096 + 256 * (2048 / 32) * 34);
         assert_eq!(inject.offset + inject.bytes(), end);
+    }
+
+    #[test]
+    fn streamed_expert_detection_matches_q8k_types() {
+        let mut tensors = Vec::new();
+        for l in 0..40 {
+            let g_ty = if l < 8 { GgmlType(23) } else { GgmlType(12) };
+            let d_ty = GgmlType(13);
+            for (suffix, shape, ty) in [
+                ("ffn_gate_exps.weight", vec![2048, 512, 256], g_ty),
+                ("ffn_up_exps.weight", vec![2048, 512, 256], g_ty),
+                ("ffn_down_exps.weight", vec![512, 2048, 256], d_ty),
+            ] {
+                tensors.push((
+                    0,
+                    TensorInfo {
+                        name: format!("blk.{l}.{suffix}"),
+                        shape,
+                        ty,
+                        offset: 0,
+                    },
+                ));
+            }
+        }
+        let exp = streamed_expert_bytes(&tensors).expect("Q4_K/Q5_K/IQ4_XS experts stream");
+        assert!(exp > (16u64 << 30), "expected ~18 GiB, got {exp}");
+
+        // Gate/up type mismatch disables streaming detection.
+        tensors[1].1.ty = GgmlType(14);
+        assert!(streamed_expert_bytes(&tensors).is_none());
+        tensors[1].1.ty = GgmlType(23);
+
+        // Non-Q8_K expert type (Q8_0) disables streaming detection.
+        tensors[2].1.ty = GgmlType::Q8_0;
+        assert!(streamed_expert_bytes(&tensors).is_none());
     }
 }

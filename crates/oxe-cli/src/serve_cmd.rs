@@ -779,7 +779,7 @@ fn prepare_model(
     let resident_bytes = if qwen4 {
         gguf::qwen4::Weights::open(&model.model)
             .map_err(|e| format!("models.{id}: {e}"))?
-            .resident_bytes
+            .admission_resident_bytes()
     } else {
         weights.len()
     };
