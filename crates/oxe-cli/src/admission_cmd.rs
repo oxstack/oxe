@@ -251,10 +251,10 @@ fn qwen4_report(
     if margin == 0 {
         return Err("Qwen4 margin must be positive".into());
     }
-    // Ten attention layers: F16 K and V (2 x 256 each) and two
-    // 128-wide indexer rows. Reserve scratch for the bounded ubatch,
+    // Ten attention layers: Q8_0 K and V (2 x 256 each, 34 B per 32-element block)
+    // and two 128-wide F16 indexer rows. Reserve scratch for the bounded ubatch,
     // attention mask and indexer, graph arenas, recurrent state and snapshots.
-    let kv = 10 * (2 * 2 * 256 + 2 * 128) * 2;
+    let kv = 10 * (2 * (2 * 256 / 32 * 34) + 2 * 128 * 2);
     let workspace = (2u64 << 30) + 2048 * (ctx as u64).next_multiple_of(256);
     let admission_weights = weights.admission_resident_bytes();
     let weights_note = if admission_weights < weights.resident_bytes {

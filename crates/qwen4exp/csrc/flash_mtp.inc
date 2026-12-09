@@ -406,8 +406,9 @@ int fg_mtp_ctx_init(fg_ctx * c) {
         c->mtp = new fg_mtp_ctx();
         ggml_init_params ip = {8 * ggml_tensor_overhead(), nullptr, true};
         c->mtp->sctx = ggml_init(ip);
-        c->k_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, HEAD_D * N_HEAD_KV, c->n_ctx);
-        c->v_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, HEAD_D * N_HEAD_KV, c->n_ctx);
+        const ggml_type kv_type = (c->m->shape.layers == qwen4_35b_shape.layers) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        c->k_l[il] = ggml_new_tensor_2d(c->mtp->sctx, kv_type, HEAD_D * N_HEAD_KV, c->n_ctx);
+        c->v_l[il] = ggml_new_tensor_2d(c->mtp->sctx, kv_type, HEAD_D * N_HEAD_KV, c->n_ctx);
         c->ik_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, 2 * IDX_D, c->n_ctx);
         ggml_set_name(c->k_l[il], "cache_k_mtp");
         ggml_set_name(c->v_l[il], "cache_v_mtp");
