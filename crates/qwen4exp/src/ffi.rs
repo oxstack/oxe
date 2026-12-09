@@ -183,6 +183,9 @@ pub enum W {
     F32,
     Bf16,
     Q8_0,
+    Q3K,
+    Q4K,
+    Q5K,
     Q6K,
     Iq2S,
     Iq3Xxs,
@@ -198,6 +201,9 @@ impl W {
             0 => W::F32,
             30 => W::Bf16,
             8 => W::Q8_0,
+            11 => W::Q3K,
+            12 => W::Q4K,
+            13 => W::Q5K,
             14 => W::Q6K,
             22 => W::Iq2S,
             18 => W::Iq3Xxs,
@@ -213,6 +219,9 @@ impl W {
             W::F32 => 0,
             W::Bf16 => 30,
             W::Q8_0 => 8,
+            W::Q3K => 11,
+            W::Q4K => 12,
+            W::Q5K => 13,
             W::Q6K => 14,
             W::Iq2S => 22,
             W::Iq3Xxs => 18,
@@ -228,6 +237,9 @@ impl W {
             W::F32 => (1, 4),
             W::Bf16 => (1, 2),
             W::Q8_0 => (32, 34),
+            W::Q3K => (256, 110),
+            W::Q4K => (256, 144),
+            W::Q5K => (256, 176),
             W::Q6K => (256, 210),
             W::Iq2S => (256, 82),
             W::Iq3Xxs => (256, 98),
@@ -246,7 +258,9 @@ impl W {
     pub fn act(self) -> Option<kernels_sys::ActType> {
         use kernels_sys::ActType::*;
         match self {
-            W::Q6K | W::Iq2S | W::Iq3Xxs | W::Iq3S | W::Iq4Xs => Some(Q8K),
+            W::Q3K | W::Q4K | W::Q5K | W::Q6K | W::Iq2S | W::Iq3Xxs | W::Iq3S | W::Iq4Xs => {
+                Some(Q8K)
+            }
             W::Q8_0 | W::Iq4Nl | W::Q2_0 => Some(Q8_0),
             W::F32 | W::Bf16 => None,
         }
@@ -260,7 +274,7 @@ impl W {
             W::Iq4Xs => oxf_vec_dot_iq4_xs_q8_K,
             W::Iq4Nl => oxf_vec_dot_iq4_nl_q8_0,
             W::Q2_0 => oxf_vec_dot_q2_0_q8_0,
-            W::F32 | W::Bf16 | W::Iq3S => return None,
+            W::F32 | W::Bf16 | W::Q3K | W::Q4K | W::Q5K | W::Iq3S => return None,
         })
     }
     /// The R4 layout exists for this type (gate/up expert slices only).
