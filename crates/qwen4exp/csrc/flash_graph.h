@@ -182,7 +182,7 @@ int fg_selftest_fast_ops(int nth);
 // Computes Y [O, T] = X [K, T] * W^T [K, O] (F32 contiguous). Returns 0 on success;
 // any non-zero return latches fallback to CPU matmul for this and future calls.
 typedef int (*fg_npu_mm_fn)(const char * w_name, int64_t K, int64_t O, int64_t T,
-                            const float * x, float * y, void * userdata);
+                            const float * x, float * y, int ith, int nth, void * userdata);
 int fg_model_mark_npu(fg_model * m, const char * name);
 void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
 

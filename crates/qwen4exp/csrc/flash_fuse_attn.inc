@@ -95,18 +95,19 @@ constexpr int64_t ATN_MAX_NT = 7;                    // matvec routing (see the 
 
 static_assert(ATN_QD == 6144 && ATN_KW == 512 && ATN_QW == 12288, "production attention shapes");
 
-// PRE output layout in floats for nt tokens.
+// PRE output layout in floats for nt tokens and nh query heads.
 struct AttnPreLayout {
     int64_t q, k, v, g, total;
 };
 
-AttnPreLayout attn_pre_layout(int64_t nt) {
+AttnPreLayout attn_pre_layout(int64_t nt, int64_t nh = ATN_NH) {
+    const int64_t qd = ATN_D * nh;
     AttnPreLayout L;
     L.q = 0;
-    L.k = L.q + ATN_QD * nt;
+    L.k = L.q + qd * nt;
     L.v = L.k + ATN_KW * nt;
     L.g = L.v + ATN_KW * nt;
-    L.total = L.g + ATN_QD * nt;
+    L.total = L.g + qd * nt;
     return L;
 }
 
@@ -136,7 +137,11 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * knw_t = dst->src[5];
 
     const int64_t nt = cur->ne[1];
-    const AttnPreLayout L = attn_pre_layout(nt);
+    const int64_t embd = cur->ne[0];
+    const int64_t qw = w[0]->ne[1];
+    const int64_t qd = qw / 2;
+    const int64_t nh = qd / ATN_D;
+    const AttnPreLayout L = attn_pre_layout(nt, nh);
     float *       out = (float *) dst->data;
     const float * qnw = (const float *) qnw_t->data;
     const float * knw = (const float *) knw_t->data;
@@ -159,26 +164,26 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     // S0: quantise cur (block-split) once per distinct vec_dot_type
     for (int i = 0; i < 3; ++i) {
         if (qs[i] == i && vd[i] != GGML_TYPE_F32) {
-            fuse_quant_rows(vd[i], (const char *) cur->data, cur->nb[1], nt, N_EMBD, (char *) g_attn_q8[i],
-                            ggml_row_size(vd[i], N_EMBD), ith, nth);
+            fuse_quant_rows(vd[i], (const char *) cur->data, cur->nb[1], nt, embd, (char *) g_attn_q8[i],
+                            ggml_row_size(vd[i], embd), ith, nth);
         }
     }
     bar->wait(nth); // barrier 1
 
-    // S1: matvec rows over the combined row space: wq (ATN_QW) | wk (ATN_KW) | wv (ATN_KW)
-    const int64_t gs[4] = {0, ATN_QW, ATN_QW + ATN_KW, ATN_QW + 2 * ATN_KW};
-    fuse_split(gs[3], ith, nth, 1, lo, hi);
+    // S1: matvec rows over the combined row space: wq (qw) | wk (ATN_KW) | wv (ATN_KW), aligned to 8 for repacked i8mm
+    const int64_t gs[4] = {0, qw, qw + ATN_KW, qw + 2 * ATN_KW};
+    fuse_split(gs[3], ith, nth, 8, lo, hi);
     for (int g = 0; g < 3; ++g) {
         const int64_t a0 = std::max(lo, gs[g]);
         const int64_t a1 = std::min(hi, gs[g + 1]);
         if (a0 >= a1) continue;
         const bool f32 = vd[g] == GGML_TYPE_F32;
         const char * qin = f32 ? (const char *) cur->data : (const char *) g_attn_q8[qs[g]];
-        const size_t qst = f32 ? cur->nb[1] : ggml_row_size(vd[g], N_EMBD);
+        const size_t qst = f32 ? cur->nb[1] : ggml_row_size(vd[g], embd);
         float * o = nullptr;
         int64_t ldo = 0;
         switch (g) {
-            case 0:  o = g_attn_qraw; ldo = ATN_QW; break;
+            case 0:  o = g_attn_qraw; ldo = qw; break;
             case 1:  o = g_attn_kraw; ldo = ATN_KW; break;
             default: o = out + L.v;   ldo = ATN_KW; break;
         }
@@ -187,17 +192,17 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     bar->wait(nth); // barrier 2
 
     // S2a: q and k rows, rms_norm over HEAD_D per (token, head) row, one thread per row. Rows [0, NQ) are q rows
-    // (t * N_HEAD + h), rows [NQ, NR) are k rows (t * N_HEAD_KV + h). Output row index = region row (rr * HEAD_D).
-    const int64_t NQ = ATN_NH * nt;
+    // (t * nh + h), rows [NQ, NR) are k rows (t * N_HEAD_KV + h). Output row index = region row (rr * HEAD_D).
+    const int64_t NQ = nh * nt;
     const int64_t NR = NQ + ATN_NKV * nt;
     fuse_split(NR, ith, nth, 1, lo, hi);
     for (int64_t r = lo; r < hi; ++r) {
         const bool isq = r < NQ;
         const int64_t rr = isq ? r : r - NQ;
-        const int64_t nh = isq ? ATN_NH : ATN_NKV;
-        const int64_t t = rr / nh;
-        const int64_t h = rr % nh;
-        const float * x = isq ? g_attn_qraw + t * ATN_QW + h * 2 * ATN_D : g_attn_kraw + t * ATN_KW + h * ATN_D;
+        const int64_t n_h = isq ? nh : ATN_NKV;
+        const int64_t t = rr / n_h;
+        const int64_t h = rr % n_h;
+        const float * x = isq ? g_attn_qraw + t * qw + h * 2 * ATN_D : g_attn_kraw + t * ATN_KW + h * ATN_D;
         float *       y = out + (isq ? L.q : L.k) + rr * ATN_D;
         const float * wn = isq ? qnw : knw;
         const float scale = attn_rms_scale(x, ATN_D, EPS);
@@ -207,13 +212,13 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 
     // S2b: gate = the second half of each wq head row (AT.10 view at offset HEAD_D, then AT.11 cont), element split.
-    fuse_split(nt * ATN_QD, ith, nth, 1, lo, hi);
+    fuse_split(nt * qd, ith, nth, 1, lo, hi);
     for (int64_t e = lo; e < hi; ++e) {
-        const int64_t t = e / ATN_QD;
-        const int64_t j = e % ATN_QD;
+        const int64_t t = e / qd;
+        const int64_t j = e % qd;
         const int64_t h = j / ATN_D;
         const int64_t d = j % ATN_D;
-        out[L.g + e] = g_attn_qraw[t * ATN_QW + h * 2 * ATN_D + ATN_D + d];
+        out[L.g + e] = g_attn_qraw[t * qw + h * 2 * ATN_D + ATN_D + d];
     }
 }
 
@@ -225,15 +230,17 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * wo  = dst->src[2];
 
     const int64_t nt = att->ne[1];
+    const int64_t qd = att->ne[0];
+    const int64_t embd = dst->ne[0];
     float *       out = (float *) dst->data;
     const ggml_type vd = ggml_get_type_traits_cpu(wo->type)->vec_dot_type;
     int64_t lo = 0, hi = 0;
 
     // S0: gated[t][j] = att[t][j] * sigmoid(gate[t][j]) (graph order: cur * gate_sigmoid), element split
-    fuse_split(nt * ATN_QD, ith, nth, 1, lo, hi);
+    fuse_split(nt * qd, ith, nth, 1, lo, hi);
     for (int64_t e = lo; e < hi; ++e) {
-        const int64_t t = e / ATN_QD;
-        const int64_t j = e % ATN_QD;
+        const int64_t t = e / qd;
+        const int64_t j = e % qd;
         const float x  = *(const float *) ((const char *) att->data + t * att->nb[1] + j * att->nb[0]);
         const float gv = *(const float *) ((const char *) gt->data + t * gt->nb[1] + j * gt->nb[0]);
         const float sig = 1.f / (1.f + expf(-gv));
@@ -243,30 +250,34 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // S1: quantise gated (block-split) to vec_dot_type(wo)
     if (vd != GGML_TYPE_F32) {
-        fuse_quant_rows(vd, (const char *) g_attn_gated, ATN_QD * sizeof(float), nt, ATN_QD, (char *) g_attn_qo,
-                        ggml_row_size(vd, ATN_QD), ith, nth);
+        fuse_quant_rows(vd, (const char *) g_attn_gated, (size_t) qd * sizeof(float), nt, qd, (char *) g_attn_qo,
+                        ggml_row_size(vd, qd), ith, nth);
     }
     bar->wait(nth); // barrier 2
 
-    // S2: wo rows (N_EMBD) per token into dst [N_EMBD, nt]
+    // S2: wo rows (embd) per token into dst [embd, nt], aligned to 8 for repacked i8mm
     const bool f32 = vd == GGML_TYPE_F32;
-    fuse_split(N_EMBD, ith, nth, 1, lo, hi);
+    fuse_split(embd, ith, nth, 8, lo, hi);
     fuse_matvec_rows(wo, f32 ? (const char *) g_attn_gated : (const char *) g_attn_qo,
-                     f32 ? ATN_QD * sizeof(float) : ggml_row_size(vd, ATN_QD), nt, out, N_EMBD, lo, hi);
+                     f32 ? (size_t) qd * sizeof(float) : ggml_row_size(vd, qd), nt, out, embd, lo, hi);
 }
 
 // Gate for PRE. Caller contract: use the fused node only when this returns true; otherwise keep the ggml nodes.
 bool fuse_attn_pre_supported(const ggml_tensor * cur, const ggml_tensor * w_q, const ggml_tensor * w_k,
                              const ggml_tensor * w_v, const ggml_tensor * q_norm, const ggml_tensor * k_norm) {
     const int64_t nt = cur->ne[1];
+    const int64_t embd = cur->ne[0];
     if (nt < 1 || nt > ATN_MAX_NT) return false;
-    if (cur->type != GGML_TYPE_F32 || cur->ne[0] != N_EMBD || cur->ne[2] != 1 || cur->ne[3] != 1 ||
-        cur->nb[0] != sizeof(float) || cur->nb[1] != N_EMBD * sizeof(float)) {
+    if (embd <= 0 || embd > N_EMBD || (embd % 8) != 0) return false;
+    if (cur->type != GGML_TYPE_F32 || cur->ne[2] != 1 || cur->ne[3] != 1 ||
+        cur->nb[0] != sizeof(float) || cur->nb[1] != (size_t) embd * sizeof(float)) {
         return false;
     }
-    if (!w_q || !fuse_matvec_ok(w_q, nt) || w_q->ne[0] != N_EMBD || w_q->ne[1] != ATN_QW) return false;
-    if (!w_k || !fuse_matvec_ok(w_k, nt) || w_k->ne[0] != N_EMBD || w_k->ne[1] != ATN_KW) return false;
-    if (!w_v || !fuse_matvec_ok(w_v, nt) || w_v->ne[0] != N_EMBD || w_v->ne[1] != ATN_KW) return false;
+    if (!w_q || !fuse_matvec_ok(w_q, nt) || w_q->ne[0] != embd) return false;
+    const int64_t qw = w_q->ne[1];
+    if (qw <= 0 || qw > ATN_QW || (qw % (2 * ATN_D)) != 0) return false;
+    if (!w_k || !fuse_matvec_ok(w_k, nt) || w_k->ne[0] != embd || w_k->ne[1] != ATN_KW) return false;
+    if (!w_v || !fuse_matvec_ok(w_v, nt) || w_v->ne[0] != embd || w_v->ne[1] != ATN_KW) return false;
     for (const ggml_tensor * n : {q_norm, k_norm}) {
         if (n->type != GGML_TYPE_F32 || n->ne[0] != ATN_D || !ggml_is_contiguous(n)) return false;
     }
@@ -276,16 +287,18 @@ bool fuse_attn_pre_supported(const ggml_tensor * cur, const ggml_tensor * w_q, c
 // Gate for POST. Same contract as fuse_attn_pre_supported.
 bool fuse_attn_post_supported(const ggml_tensor * att, const ggml_tensor * gate, const ggml_tensor * w_o) {
     const int64_t nt = att->ne[1];
+    const int64_t qd = att->ne[0];
     if (nt < 1 || nt > ATN_MAX_NT) return false;
-    if (att->type != GGML_TYPE_F32 || att->ne[0] != ATN_QD || att->ne[2] != 1 || att->ne[3] != 1 ||
-        att->nb[0] != sizeof(float) || att->nb[1] != ATN_QD * sizeof(float)) {
+    if (qd <= 0 || qd > ATN_QD || (qd % ATN_D) != 0) return false;
+    if (att->type != GGML_TYPE_F32 || att->ne[2] != 1 || att->ne[3] != 1 ||
+        att->nb[0] != sizeof(float) || att->nb[1] != (size_t) qd * sizeof(float)) {
         return false;
     }
-    if (gate->type != GGML_TYPE_F32 || gate->ne[0] != ATN_QD || gate->ne[1] != nt || gate->ne[2] != 1 ||
-        gate->nb[0] != sizeof(float) || gate->nb[1] != ATN_QD * sizeof(float)) {
+    if (gate->type != GGML_TYPE_F32 || gate->ne[0] != qd || gate->ne[1] != nt || gate->ne[2] != 1 ||
+        gate->nb[0] != sizeof(float) || gate->nb[1] != (size_t) qd * sizeof(float)) {
         return false;
     }
-    if (!w_o || !fuse_matvec_ok(w_o, nt) || w_o->ne[0] != ATN_QD || w_o->ne[1] != N_EMBD) return false;
+    if (!w_o || !fuse_matvec_ok(w_o, nt) || w_o->ne[0] != qd || w_o->ne[1] <= 0 || w_o->ne[1] > N_EMBD || (w_o->ne[1] % 8) != 0) return false;
     return true;
 }
 
@@ -295,7 +308,7 @@ bool fuse_attn_post_supported(const ggml_tensor * att, const ggml_tensor * gate,
 // Public builders and views (same translation unit as flash_graph.cpp).
 // ---------------------------------------------------------------------------------------------------------------------
 
-// PRE node. cur [N_EMBD, nt] F32, wq / wk / wv quantised [N_EMBD, 12288 / 512 / 512], q_norm / k_norm [HEAD_D] F32.
+// PRE node. cur [embd, nt] F32, wq / wk / wv quantised [embd, 2*nh*256 / 512 / 512], q_norm / k_norm [HEAD_D] F32.
 // Returns nullptr if unsupported (the caller keeps the ggml nodes).
 ggml_tensor * fuse_build_attn_pre(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * w_q,
                                   ggml_tensor * w_k, ggml_tensor * w_v, ggml_tensor * q_norm, ggml_tensor * k_norm) {
@@ -303,50 +316,54 @@ ggml_tensor * fuse_build_attn_pre(ggml_context * ctx0, FuseBarrier * bar, ggml_t
         return nullptr;
     }
     const int64_t nt = cur->ne[1];
-    const AttnPreLayout L = attn_pre_layout(nt);
+    const int64_t nh = w_q->ne[1] / (2 * ATN_D);
+    const AttnPreLayout L = attn_pre_layout(nt, nh);
     ggml_tensor * args[6] = {cur, w_q, w_k, w_v, q_norm, k_norm};
     return ggml_custom_4d(ctx0, GGML_TYPE_F32, L.total, 1, 1, 1, args, 6, fuse_attn_pre_op, GGML_N_TASKS_MAX, bar);
 }
 
 // PRE views. Each reproduces the ne / nb of the production tensor it replaces.
-// q: AT.04 [HEAD_D, N_HEAD, nt, 1], contiguous.
-ggml_tensor * fuse_attn_pre_q(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const AttnPreLayout L = attn_pre_layout(nt);
-    return ggml_view_4d(ctx0, f, ATN_D, ATN_NH, nt, 1, ATN_D * sizeof(float), ATN_QD * sizeof(float),
-                        ATN_QD * sizeof(float) * nt, L.q * sizeof(float));
+// q: AT.04 [HEAD_D, nh, nt, 1], contiguous.
+ggml_tensor * fuse_attn_pre_q(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t nh = ATN_NH) {
+    const int64_t qd = ATN_D * nh;
+    const AttnPreLayout L = attn_pre_layout(nt, nh);
+    return ggml_view_4d(ctx0, f, ATN_D, nh, nt, 1, ATN_D * sizeof(float), (size_t) qd * sizeof(float),
+                        (size_t) qd * sizeof(float) * nt, (size_t) L.q * sizeof(float));
 }
 
 // k: AT.09 [HEAD_D, N_HEAD_KV, nt, 1], contiguous.
-ggml_tensor * fuse_attn_pre_k(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const AttnPreLayout L = attn_pre_layout(nt);
+ggml_tensor * fuse_attn_pre_k(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t nh = ATN_NH) {
+    const AttnPreLayout L = attn_pre_layout(nt, nh);
     return ggml_view_4d(ctx0, f, ATN_D, ATN_NKV, nt, 1, ATN_D * sizeof(float), ATN_KW * sizeof(float),
-                        ATN_KW * sizeof(float) * nt, L.k * sizeof(float));
+                        ATN_KW * sizeof(float) * nt, (size_t) L.k * sizeof(float));
 }
 
 // v: AT.12 reshape [HEAD_D, N_HEAD_KV, nt, 1], contiguous. The kept KV write reads view_2d(v, HEAD_D * N_HEAD_KV, nt,
 // v->nb[2], 0), exactly as build_attn_qsa does with the production reshape.
-ggml_tensor * fuse_attn_pre_v(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const AttnPreLayout L = attn_pre_layout(nt);
+ggml_tensor * fuse_attn_pre_v(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t nh = ATN_NH) {
+    const AttnPreLayout L = attn_pre_layout(nt, nh);
     return ggml_view_4d(ctx0, f, ATN_D, ATN_NKV, nt, 1, ATN_D * sizeof(float), ATN_KW * sizeof(float),
-                        ATN_KW * sizeof(float) * nt, L.v * sizeof(float));
+                        ATN_KW * sizeof(float) * nt, (size_t) L.v * sizeof(float));
 }
 
-// gate: AT.11 [N_HEAD * HEAD_D, nt], contiguous (the cont_2d of the interleaved wq output's gate half).
-ggml_tensor * fuse_attn_pre_gate(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const AttnPreLayout L = attn_pre_layout(nt);
-    return ggml_view_2d(ctx0, f, ATN_QD, nt, ATN_QD * sizeof(float), L.g * sizeof(float));
+// gate: AT.11 [nh * HEAD_D, nt], contiguous (the cont_2d of the interleaved wq output's gate half).
+ggml_tensor * fuse_attn_pre_gate(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t nh = ATN_NH) {
+    const int64_t qd = ATN_D * nh;
+    const AttnPreLayout L = attn_pre_layout(nt, nh);
+    return ggml_view_2d(ctx0, f, qd, nt, (size_t) qd * sizeof(float), (size_t) L.g * sizeof(float));
 }
 
-// POST node. att: kqv_out [ATN_QD, nt] contiguous (AT.28), gate: fuse_attn_pre_gate, wo: attn_output weight
-// [ATN_QD, N_EMBD]. Returns nullptr if unsupported.
+// POST node. att: kqv_out [qd, nt] contiguous (AT.28), gate: fuse_attn_pre_gate, wo: attn_output weight
+// [qd, embd]. Returns nullptr if unsupported.
 ggml_tensor * fuse_build_attn_post(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * att, ggml_tensor * gate,
                                    ggml_tensor * w_o) {
     if (!fuse_attn_post_supported(att, gate, w_o)) {
         return nullptr;
     }
     const int64_t nt = att->ne[1];
+    const int64_t embd = w_o->ne[1];
     ggml_tensor * args[3] = {att, gate, w_o};
-    return ggml_custom_4d(ctx0, GGML_TYPE_F32, N_EMBD, nt, 1, 1, args, 3, fuse_attn_post_op, GGML_N_TASKS_MAX, bar);
+    return ggml_custom_4d(ctx0, GGML_TYPE_F32, embd, nt, 1, 1, args, 3, fuse_attn_post_op, GGML_N_TASKS_MAX, bar);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -383,23 +400,22 @@ ggml_tensor * attn_ref_rope(ggml_context * ctx, ggml_tensor * x, ggml_tensor * p
 
 } // namespace
 
-// Compares PRE + POST against the node sequence of build_layer_attn (Qfull / Kcur / Vcur matvecs, the q / k rms norms and
-// muls, the gate view + cont, sigmoid, mul, the wo matvec), with the rope and the attention output kept as ggml nodes
-// (the attention output is a shared F32 input here, standing in for AT.28). Cases: 1 and 3 tokens; Q8_0 and Q6_K
-// weights at production shapes (N_EMBD 2560, 24 query heads, 2 kv heads, head dim 256). Bitwise on the replaced outputs
-// q (pre-rope), k (pre-rope), v, gate and attn_output, plus the rope'd q / k and the v view read by the kept KV write,
-// which checks the views. One line per case on stderr. Returns 0 on pass.
+// Compares PRE + POST against the node sequence of build_layer_attn at both Flash (2560, 24 heads)
+// and Qwen4-35B-A3B (2048, 16 heads) shapes. Bitwise on all replaced outputs and views.
 int fg_selftest_fuse_attn(int nth) {
-    struct Case { int64_t nt; ggml_type t_q, t_k, t_v, t_o; };
+    struct Case { int64_t nt, embd, nh; ggml_type t_q, t_k, t_v, t_o; };
     const Case cases[] = {
-        {1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
-        {1, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K},
-        {3, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
-        {3, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0},
+        {1, N_EMBD, ATN_NH, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {1, N_EMBD, ATN_NH, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K},
+        {3, N_EMBD, ATN_NH, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {3, N_EMBD, ATN_NH, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0},
+        {1, 2048,   16,     GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {3, 2048,   16,     GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
     };
     int fails = 0;
     for (const Case & cs : cases) {
-        const int64_t nt = cs.nt;
+        const int64_t nt = cs.nt, embd = cs.embd, nh = cs.nh;
+        const int64_t qd = ATN_D * nh, qw = 2 * qd;
         // weights total < 60 MB at production shapes; activations are a few MB
         const size_t mem = (size_t) 128 << 20;
         std::vector<uint8_t> buf(mem);
@@ -421,14 +437,14 @@ int fg_selftest_fuse_attn(int nth) {
             return t;
         };
 
-        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, nt);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, embd, nt);
         fill(cur, 1.0f, 0.0f);
-        ggml_tensor * att = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ATN_QD, nt);   // stands in for AT.28
+        ggml_tensor * att = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, qd, nt);   // stands in for AT.28
         fill(att, 1.0f, 0.0f);
-        ggml_tensor * wq = mat(cs.t_q, N_EMBD, ATN_QW, 0.05f);
-        ggml_tensor * wk = mat(cs.t_k, N_EMBD, ATN_KW, 0.05f);
-        ggml_tensor * wv = mat(cs.t_v, N_EMBD, ATN_KW, 0.05f);
-        ggml_tensor * wo = mat(cs.t_o, ATN_QD, N_EMBD, 0.05f);
+        ggml_tensor * wq = mat(cs.t_q, embd, qw, 0.05f);
+        ggml_tensor * wk = mat(cs.t_k, embd, ATN_KW, 0.05f);
+        ggml_tensor * wv = mat(cs.t_v, embd, ATN_KW, 0.05f);
+        ggml_tensor * wo = mat(cs.t_o, qd, embd, 0.05f);
         ggml_tensor * qnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, HEAD_D);
         fill(qnw, 0.1f, 1.0f);
         ggml_tensor * knw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, HEAD_D);
@@ -439,17 +455,17 @@ int fg_selftest_fuse_attn(int nth) {
         // reference: build_layer_attn, node for node (AT.01-AT.04, AT.05, AT.06-AT.09, AT.10-AT.12, AT.13-AT.14, AT.29-31)
         ggml_cgraph * gr = ggml_new_graph(ctx);
         ggml_tensor * qf_r = ggml_mul_mat(ctx, wq, cur);                                       // AT.01 Qcur_full
-        ggml_tensor * qv_r = ggml_view_3d(ctx, qf_r, HEAD_D, N_HEAD, nt, ATN_D * 2 * sizeof(float),
-                                          ATN_D * 2 * N_HEAD * sizeof(float), 0);              // AT.02
+        ggml_tensor * qv_r = ggml_view_3d(ctx, qf_r, HEAD_D, nh, nt, ATN_D * 2 * sizeof(float),
+                                          ATN_D * 2 * nh * sizeof(float), 0);                  // AT.02
         ggml_tensor * qn_r = ggml_mul(ctx, ggml_rms_norm(ctx, qv_r, EPS), qnw);                // AT.03-AT.04
         ggml_tensor * kr_raw = ggml_mul_mat(ctx, wk, cur);                                     // AT.05 Kcur
         ggml_tensor * k3_r = ggml_reshape_3d(ctx, kr_raw, HEAD_D, N_HEAD_KV, nt);             // AT.07
         ggml_tensor * kn_r = ggml_mul(ctx, ggml_rms_norm(ctx, k3_r, EPS), knw);                // AT.08-AT.09
         ggml_tensor * vr_raw = ggml_mul_mat(ctx, wv, cur);                                     // AT.06 Vcur
         ggml_tensor * v3_r = ggml_reshape_3d(ctx, vr_raw, HEAD_D, N_HEAD_KV, nt);             // AT.12
-        ggml_tensor * gv_r = ggml_view_3d(ctx, qf_r, HEAD_D, N_HEAD, nt, ATN_D * 2 * sizeof(float),
-                                          ATN_D * 2 * N_HEAD * sizeof(float), ATN_D * sizeof(float)); // AT.10
-        ggml_tensor * g_r = ggml_cont_2d(ctx, gv_r, ATN_QD, nt);                               // AT.11
+        ggml_tensor * gv_r = ggml_view_3d(ctx, qf_r, HEAD_D, nh, nt, ATN_D * 2 * sizeof(float),
+                                          ATN_D * 2 * nh * sizeof(float), ATN_D * sizeof(float)); // AT.10
+        ggml_tensor * g_r = ggml_cont_2d(ctx, gv_r, qd, nt);                                   // AT.11
         ggml_tensor * qr_r = attn_ref_rope(ctx, qn_r, pos);                                    // AT.13 (kept)
         ggml_tensor * kc_r = attn_ref_rope(ctx, kn_r, pos);                                    // AT.14 (kept)
         ggml_tensor * vc_r = ggml_view_2d(ctx, v3_r, ATN_KW, nt, v3_r->nb[2], 0);              // AT.17 (KV write input)
@@ -472,10 +488,10 @@ int fg_selftest_fuse_attn(int nth) {
         ggml_tensor * qn_f = nullptr, * kn_f = nullptr, * v3_f = nullptr, * g_f = nullptr;
         ggml_tensor * qr_f = nullptr, * kc_f = nullptr, * vc_f = nullptr, * out_f = nullptr;
         if (f) {
-            qn_f = fuse_attn_pre_q(ctx, f, nt);
-            kn_f = fuse_attn_pre_k(ctx, f, nt);
-            v3_f = fuse_attn_pre_v(ctx, f, nt);
-            g_f  = fuse_attn_pre_gate(ctx, f, nt);
+            qn_f = fuse_attn_pre_q(ctx, f, nt, nh);
+            kn_f = fuse_attn_pre_k(ctx, f, nt, nh);
+            v3_f = fuse_attn_pre_v(ctx, f, nt, nh);
+            g_f  = fuse_attn_pre_gate(ctx, f, nt, nh);
             qr_f = attn_ref_rope(ctx, qn_f, pos);
             kc_f = attn_ref_rope(ctx, kn_f, pos);
             vc_f = ggml_view_2d(ctx, v3_f, ATN_KW, nt, v3_f->nb[2], 0);

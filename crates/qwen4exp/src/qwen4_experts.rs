@@ -986,6 +986,118 @@ impl Qwen4Experts {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn matmul_expert_gate_up(
+        w: W,
+        layout: ExpertLayout,
+        k: usize,
+        rows: usize,
+        w_gate: *const u8,
+        w_up: *const u8,
+        act_ptrs: &[*const u8],
+        gate_outs: &[*mut f32],
+        up_outs: &[*mut f32],
+        xc: &mut Vec<i8>,
+        xd: &mut Vec<f32>,
+        pf_scratch: &mut Vec<u32>,
+    ) {
+        let np = act_ptrs.len();
+        if np == 0 {
+            return;
+        }
+        // Share the packed activation pairs across both gate and up projections when using
+        // multi-token tile kernels (saves redundant packs across all 40 layers).
+        if let ExpertLayout::Repack8x8(qt) = layout {
+            if np > kernels_sys::VL_MAX_LANES && kernels_sys::mmid_tile_has(qt) {
+                let nb = k / 256;
+                let need_bytes = np.div_ceil(2) * nb * kernels_sys::PF_XBLK_BYTES;
+                let need_u32 = need_bytes.div_ceil(4);
+                if pf_scratch.len() < need_u32 {
+                    pf_scratch.resize(need_u32, 0);
+                }
+                let xq = pf_scratch.as_mut_ptr() as *mut u8;
+                kernels_sys::mmid_tile_pack_raw(act_ptrs, k, xq);
+                let ok_g = kernels_sys::mmid_tile_raw(qt, k, gate_outs, w_gate, xq, rows);
+                let ok_u = kernels_sys::mmid_tile_raw(qt, k, up_outs, w_up, xq, rows);
+                if ok_g && ok_u {
+                    return;
+                }
+            }
+        } else if matches!(layout, ExpertLayout::Raw)
+            && w == W::Iq4Xs
+            && np >= 5
+            && rows.is_multiple_of(4)
+        {
+            let ng = np.div_ceil(8);
+            let nb = k / 256;
+            let need_xc = ng * k * 8;
+            let need_xd = ng * nb * 8;
+            if xc.len() < need_xc {
+                xc.resize(need_xc, 0);
+            }
+            if xd.len() < need_xd {
+                xd.resize(need_xd, 0.0);
+            }
+            for g in 0..ng {
+                let n = (np - g * 8).min(8);
+                let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                    if j < n {
+                        act_ptrs[g * 8 + j]
+                    } else {
+                        std::ptr::null()
+                    }
+                });
+                ffi::pf_expert_pack_x8(
+                    k as i64,
+                    n as c_int,
+                    vy.as_ptr(),
+                    xc[g * k * 8..].as_mut_ptr(),
+                    xd[g * nb * 8..].as_mut_ptr(),
+                );
+            }
+            const TR: usize = 64;
+            let s_need = ffi::pf_expert_iq4xs_scratch(k as i64, TR as i64).div_ceil(4);
+            if pf_scratch.len() < s_need {
+                pf_scratch.resize(s_need, 0);
+            }
+            let rb = w.row_bytes(k);
+            let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+            for (w_ptr, outs) in [(w_gate, gate_outs), (w_up, up_outs)] {
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let nr = (rows - r0).min(TR);
+                    sp.clear();
+                    for t in 0..ng * 8 {
+                        if t < np {
+                            sp.push(outs[t].add(r0));
+                        } else {
+                            sp.push(std::ptr::null_mut());
+                        }
+                    }
+                    ffi::pf_expert_iq4xs_rows(
+                        k as i64,
+                        w_ptr.add(r0 * rb),
+                        nr as i64,
+                        xc.as_ptr(),
+                        xd.as_ptr(),
+                        ng as i64,
+                        sp.as_ptr(),
+                        pf_scratch.as_mut_ptr() as *mut c_void,
+                    );
+                    r0 += nr;
+                }
+            }
+            return;
+        }
+        Self::matmul_expert(
+            w, layout, k, rows, w_gate, act_ptrs, gate_outs, xc, xd, pf_scratch,
+        );
+        Self::matmul_expert(
+            w, layout, k, rows, w_up, act_ptrs, up_outs, xc, xd, pf_scratch,
+        );
+    }
+
+    #[inline]
     unsafe fn matmul_expert(
         w: W,
         layout: ExpertLayout,
@@ -1857,26 +1969,16 @@ impl Qwen4Experts {
                             );
                         }
 
-                        // Gate + Up (R4 + 8x4 SMMLA for np >= 5, gemm4 for 4, gemv for 1..3)
-                        Self::matmul_expert(
+                        // Gate + Up (shares packed activations across gate & up for np >= 5)
+                        Self::matmul_expert_gate_up(
                             g.gate_w,
                             g.gate_layout,
                             N_EMBD,
                             FF_EXP,
                             ent.ptr,
-                            &act_ptrs,
-                            &gate_ptrs,
-                            &mut ts.xc,
-                            &mut ts.xd,
-                            &mut ts.pf_scratch,
-                        );
-                        Self::matmul_expert(
-                            g.gate_w,
-                            g.gate_layout,
-                            N_EMBD,
-                            FF_EXP,
                             ent.ptr.add(g.gate_bytes),
                             &act_ptrs,
+                            &gate_ptrs,
                             &up_ptrs,
                             &mut ts.xc,
                             &mut ts.xd,
