@@ -55,11 +55,11 @@ pub struct FgExpertCall {
 }
 
 kernel_decls! {
-    fn fg_vec_dot_type(t: i32) -> i32;
-    fn fg_row_size(t: i32, n: i64) -> usize;
-    fn fg_from_float(vdt: i32, x: *const f32, y: *mut c_void, n: i64);
-    fn fg_vec_dot(t: i32, n: c_int, s: *mut f32, x: *const c_void, y: *const c_void);
-    fn fg_vec_swiglu(n: c_int, y: *mut f32, g: *const f32, u: *const f32);
+    pub(crate) fn fg_vec_dot_type(t: i32) -> i32;
+    pub(crate) fn fg_row_size(t: i32, n: i64) -> usize;
+    pub(crate) fn fg_from_float(vdt: i32, x: *const f32, y: *mut c_void, n: i64);
+    pub(crate) fn fg_vec_dot(t: i32, n: c_int, s: *mut f32, x: *const c_void, y: *const c_void);
+    pub(crate) fn fg_vec_swiglu(n: c_int, y: *mut f32, g: *const f32, u: *const f32);
 }
 
 /// Token cap of an expert-op kind: the 4-node per-token op (FETCH/UP/GATE/DOWN) is sized for MTP-verify

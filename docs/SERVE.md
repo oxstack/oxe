@@ -120,7 +120,7 @@ Qwen4 uses in-memory prompt checkpoints and assistant-token replay while the
 engine is loaded. On the Mini, a repeated 37-token prompt reused 32 cached tokens.
 OXE defaults to a seven-day TTL for assistant-token replay and for the optional
 persistent state cache on engines that support it. For this Qwen4 profile, the
-10-minute idle unload releases all inference cache with the engine process.
+10-minute idle unload releases the in-memory inference cache with the engine process.
 The GGUF weights stay on disk for the next request.
 
 On Snapdragon, the UD-IQ2_M profile matched all eight greedy tokens from the CPU reference
@@ -128,6 +128,32 @@ On Snapdragon, the UD-IQ2_M profile matched all eight greedy tokens from the CPU
 from the reference was 0.0225. Changing the reference prefill batch from 16 to 1 gave 0.0255.
 
 Restart a running `oxe.service` after registering a model so it reads the updated catalog.
+
+#### SSD prefix cache for Qwen4
+
+To reuse a long shared system and tool prefix after an idle unload, append
+these flags to the Qwen4 model's `arguments` in `models.toml`:
+
+```text
+"--prefix-cache", "/mnt/data/oxe-cache/qwen4-prefix",
+"--prefix-cache-max-bytes", "4294967296",
+"--prefix-cache-min-tokens", "1024",
+"--prefix-cache-ttl-h", "168",
+```
+
+Use a private directory on the SSD, then restart the listener to pick up the
+configuration. The cache contains token IDs and inference state from the
+prefix before the first user message. On startup, OXE prunes entries that
+haven't been used in seven days. The cache is capped at 4 GiB with these
+settings.
+
+The first request with a new prefix still computes it. A later request with
+the same token prefix can restore it from SSD and compute the remaining
+tokens. Check `timings.resume_src` for `disk` and
+`usage.prompt_tokens_details.cached_tokens` for the number reused.
+In a 261-token smoke test on the IdeaCentre Mini, a fresh engine reused 240
+tokens from SSD and produced identical token log probabilities. An entry
+aged eight days was pruned at startup and the same request recomputed it.
 
 ## Importing an oxa settings file
 

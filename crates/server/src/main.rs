@@ -73,7 +73,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--flash-warmup 0|1 (0: the hot-set file is written but never read back; 1: re-read the expert hot set at start and on state resume)]
   [--flash-attn-tile 0|1] [--flash-dense-gemm 0|1] [--flash-expert-tile 0|1] (flash prefill compute, fast path; default 1 each)
   (MTP default per model: Qwen3.6 draft-mtp depth 2; Ornith depth 2 only with a sidecar head
-   (Qwen3.6's, tools/extract_mtp_head.py), else off; others off; flags override)";
+   (Qwen3.6's, tools/extract_mtp_head.py), else off; Qwen4 built-in blk.40 head opt-in via --spec-type draft-mtp; flags override)";
 
 /// llama-server flags accepted for drop-in argv compatibility (flag, takes a value)
 const IGNORED: &[(&str, bool)] = &[
@@ -149,7 +149,9 @@ fn main() {
     let mut ubatch_set = false;
     // --engine flash (cargo feature `flash`): Qwen3.8-Flash-Next, graph port + streaming experts
     let mut flash_threads: usize = 4;
+    let mut flash_threads_set = false;
     let mut flash_threads_batch: usize = 6;
+    let mut flash_threads_batch_set = false;
     let mut flash_cache_gib: f64 = 16.0;
     let mut flash_cache_gib_set = false;
     let mut flash_exact = false;
@@ -483,8 +485,14 @@ fn main() {
             ),
             "--oxe-cpus" => oxe_cpus = need(i),
             "--oxe-prefill-cpus" => oxe_prefill_cpus = Some(need(i)),
-            "--flash-threads" => flash_threads = need(i).parse().unwrap_or(4),
-            "--flash-threads-batch" => flash_threads_batch = need(i).parse().unwrap_or(6),
+            "--flash-threads" => {
+                flash_threads_set = true;
+                flash_threads = need(i).parse().unwrap_or(4);
+            }
+            "--flash-threads-batch" => {
+                flash_threads_batch_set = true;
+                flash_threads_batch = need(i).parse().unwrap_or(6);
+            }
             "--flash-cache-gib" | "--flash-cache" => {
                 // fail loudly: a typo must never silently become another cache size (admission is sized for the flag)
                 let v = need(i);
@@ -1193,11 +1201,46 @@ fn main() {
         }
         #[cfg(feature = "flash")]
         "qwen4" => {
-            let eng = server::qwen4_engine::Qwen4Engine::open(
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            let qwen4_threads = if flash_threads_set {
+                flash_threads
+            } else {
+                cpus.saturating_sub(2).clamp(4, 8)
+            };
+            let qwen4_threads_batch = if flash_threads_batch_set {
+                flash_threads_batch
+            } else {
+                cpus.min(8)
+            };
+            let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
+            let qwen4_spec_depth = match spec_mtp {
+                Some(true) => draft_n_max.unwrap_or(2).min(3),
+                _ => 0,
+            };
+            let mut extra_vocab_ids = Vec::<i32>::new();
+            for name in [
+                "<|im_end|>",
+                "<|im_start|>",
+                "<|endoftext|>",
+                "<think>",
+                "</think>",
+            ] {
+                if let Some(id) = tok.token_id(name) {
+                    extra_vocab_ids.push(id as i32);
+                }
+            }
+            if let Some(eos) = tok.eos {
+                extra_vocab_ids.push(eos as i32);
+            }
+            let eng = server::qwen4_engine::Qwen4Engine::open_with_mtp(
                 std::path::Path::new(&model),
                 n_ctx,
-                flash_threads,
-                flash_threads_batch,
+                qwen4_threads,
+                qwen4_threads_batch,
+                qwen4_spec_depth,
+                &extra_vocab_ids,
             )
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4 engine: {e}");
@@ -1208,7 +1251,7 @@ fn main() {
                 tok,
                 eng,
                 sess,
-                ubatch,
+                qwen4_ubatch,
                 prefix,
                 host,
                 port,
@@ -1216,8 +1259,8 @@ fn main() {
                 n_ctx,
                 repeat_watchdog,
                 None,
-                None,
-                false,
+                mtp_max_ctx,
+                mtp_sampled,
                 access,
             )
         }
