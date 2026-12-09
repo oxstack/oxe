@@ -25,6 +25,7 @@
 #include "flash_dense.h"
 #include "pf_attn.h"
 #include "flash_fuse_common.h"
+#include <unordered_set>
 
 // production ggml-cpu's swiglu row kernel (vec.cpp, C linkage; what GGML_OP_GLU/SWIGLU calls per row)
 extern "C" void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g);
@@ -127,6 +128,7 @@ struct fg_model {
     struct fg_mtp_model * mtp = nullptr;
     ggml_tensor *tok_embd = nullptr, *output = nullptr, *hc_head_norm = nullptr, *hc_head_down = nullptr, *hc_head_up = nullptr;
     ggml_tensor * per_layer_tok_embd = nullptr;
+    std::unordered_set<const ggml_tensor *> npu_tensors;
     uint64_t ple_mult[PLE_NGRAM] = {};
     uint32_t ple_off[PLE_HEADS] = {}, ple_voc[PLE_HEADS] = {};
     int32_t ple_eos = 0;
@@ -239,6 +241,10 @@ struct fg_ctx {
     struct fg_mtp_ctx * mtp = nullptr;
     double mtp_stats[4] = {};  // verify calls, verify rows, per-column matmul fallbacks, head passes
     Qwen4AttnShared * qwen4_attn = nullptr;
+    fg_npu_mm_fn npu_mm_fn = nullptr;
+    void * npu_mm_ud = nullptr;
+    int npu_min_tokens = 64;
+    bool npu_failed = false;
 };
 
 // i8mm repacked dense matmul (kernels-sys callbacks, set once by Rust)
@@ -1145,6 +1151,29 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
     }
 }
 
+// Optional dense prefill offload op (single-thread invoke into Rust oxn backend; fault-latched CPU fallback).
+void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    if (ith != 0) return;
+    (void) nth;
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    const int64_t K = w->ne[0], O = w->ne[1];
+    const int64_t T = ggml_nelements(dst) / O;
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_mm_fn) {
+        rc = c->npu_mm_fn(w->name, K, O, T, (const float *) x->data, (float *) dst->data, c->npu_mm_ud);
+    }
+    if (rc != 0) {
+        if (c) c->npu_failed = true;
+        if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
+            repack_mm_op(dst, 0, 1, nullptr);
+        } else {
+            mm_cols_op(dst, 0, 1, nullptr);
+        }
+    }
+}
+
 #if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
 // dst: I8 [((T+7)/8) * K * 8 * sizeof(uint16_t)]; src[0] = x F32 contiguous [K, ...]
 void bf16_pack_op(ggml_tensor * dst, int ith, int nth, void *) {
@@ -1345,6 +1374,15 @@ struct G {
     }
     fg_pf_cache pf_packs; // PREFILL: activation packs of the multi-column matmul (flash_dense.cpp); off => plain ggml_mul_mat
     ggml_tensor * mm(ggml_tensor * w, ggml_tensor * x) {
+        if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_tensors.count(w) &&
+            x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
+            const int64_t K = w->ne[0], R = w->ne[1];
+            const int64_t T = ggml_nelements(x) / K;
+            if (T >= c.npu_min_tokens) {
+                ggml_tensor * a[2] = {w, x};
+                return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, npu_mm_op, 1, &c);
+            }
+        }
         if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type) &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
             const int64_t K = w->ne[0], R = w->ne[1];
@@ -3536,6 +3574,22 @@ int fg_model_mark_repacked(fg_model * m, const char * name) {
     if (it == m->by_name.end() || !it->second) return -1;
     it->second->extra = (void *) &g_repack_tag;
     return 0;
+}
+
+int fg_model_mark_npu(fg_model * m, const char * name) {
+    if (!m || !name) return -1;
+    auto it = m->by_name.find(name);
+    if (it == m->by_name.end() || !it->second) return -1;
+    m->npu_tensors.insert(it->second);
+    return 0;
+}
+
+void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens) {
+    if (!c) return;
+    c->npu_mm_fn = fn;
+    c->npu_mm_ud = userdata;
+    c->npu_min_tokens = min_tokens > 0 ? min_tokens : 64;
+    c->npu_failed = false;
 }
 
 int fg_selftest_repack(int nth) {
