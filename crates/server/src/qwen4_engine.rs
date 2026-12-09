@@ -1,14 +1,15 @@
 //! Qwen4-35B-A3B text inference on OXE's native CPU graph. Routed experts
 //! and n-gram rows are read directly from the read-only GGUF mappings.
 use crate::engine::{Engine, EngineError, Result};
-use qwen4exp::graph::{GraphCtx, GraphModel};
+use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 pub struct Qwen4Engine {
-    // Fields drop in order. The graph context borrows the weights' mappings.
+    // Fields drop in order: ctx first (before experts / model backing buffers are freed).
     ctx: GraphCtx,
+    _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     _model: GraphModel,
     context: usize,
     threads: usize,
@@ -45,10 +46,42 @@ impl Qwen4Engine {
         );
         let model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
         // The graph pads visible attention cells to 256 positions.
-        let ctx =
-            GraphCtx::try_new(&model, context.next_multiple_of(256) as u32).map_err(EngineError)?;
+        let padded_ctx = context.next_multiple_of(256) as u32;
+        let mut ctx = GraphCtx::try_new(&model, padded_ctx).map_err(EngineError)?;
+        let experts = if cfg!(target_arch = "aarch64") {
+            let kv_budget = (ctx.state_bytes() as u64).saturating_add(256u64 << 20);
+            match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, kv_budget) {
+                Ok(exp) => {
+                    let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
+                        as *mut std::ffi::c_void;
+                    // SAFETY: `_experts` is boxed (stable heap address) and dropped after `ctx`.
+                    unsafe {
+                        ctx.set_expert_fn(
+                            Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()),
+                            ud,
+                        )
+                    };
+                    Some(exp)
+                }
+                Err(e) => {
+                    eprintln!("qwen4-r4: disabled ({e}); falling back to mapped experts");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        ctx.set_options(&FgOptions {
+            shexp_first: 0,
+            batch_min_tokens: if experts.is_some() { 1 } else { 0 },
+            rs_view: 1,
+            executor: 1,
+            ..FgOptions::default()
+        });
+        qwen4exp::graph::set_dense_gemm(true);
         Ok(Self {
             ctx,
+            _experts: experts,
             _model: model,
             context,
             threads,
@@ -94,6 +127,9 @@ impl Engine for Qwen4Engine {
             )
             .map_err(EngineError)?;
         Ok(&self.logits)
+    }
+    fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.ctx.set_abort(flag);
     }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
         Ok(self.ctx.save_recurrent())

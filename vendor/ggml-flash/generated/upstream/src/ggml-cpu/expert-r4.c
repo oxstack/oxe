@@ -24,6 +24,7 @@
 
 _Static_assert(sizeof(block_iq3_xxs_r4) == 4 * sizeof(block_iq3_xxs), "IQ3_XXS R4 must be size-neutral");
 _Static_assert(sizeof(block_iq2_s_r4) == 4 * sizeof(block_iq2_s), "IQ2_S R4 must be size-neutral");
+_Static_assert(sizeof(block_iq3_s_r4) == 4 * sizeof(block_iq3_s), "IQ3_S R4 must be size-neutral");
 
 // ---------------------------------------------------------------------------------------------------------------
 // marker
@@ -51,6 +52,7 @@ static size_t r4_block_size(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ3_XXS: return sizeof(block_iq3_xxs);
         case GGML_TYPE_IQ2_S:   return sizeof(block_iq2_s);
+        case GGML_TYPE_IQ3_S:   return sizeof(block_iq3_s);
         default:                return 0;
     }
 }
@@ -168,6 +170,40 @@ static void iq2_s_group_from_r4(block_iq2_s * dst, const block_iq2_s_r4 * src, i
     }
 }
 
+static void iq3_s_group_to_r4(block_iq3_s_r4 * dst, const block_iq3_s * src, int nb) {
+    for (int x = 0; x < nb; ++x) {
+        block_iq3_s_r4 * o = &dst[x];
+        for (int r = 0; r < 4; ++r) {
+            const block_iq3_s * b = &src[r * nb + x];
+            o->d[r] = b->d;
+            for (int p = 0; p < 4; ++p) o->scales[4 * p + r] = b->scales[p];
+            for (int ib = 0; ib < 8; ++ib) {
+                block_iq3_s_r4_sub * s = &o->sub[ib];
+                memcpy(s->qs + 8 * r, b->qs + 8 * ib, 8);
+                s->qh[r] = b->qh[ib];
+                memcpy(s->sg + 4 * r, b->signs + 4 * ib, 4);
+            }
+        }
+    }
+}
+
+static void iq3_s_group_from_r4(block_iq3_s * dst, const block_iq3_s_r4 * src, int nb) {
+    for (int x = 0; x < nb; ++x) {
+        const block_iq3_s_r4 * o = &src[x];
+        for (int r = 0; r < 4; ++r) {
+            block_iq3_s * b = &dst[r * nb + x];
+            b->d = o->d[r];
+            for (int p = 0; p < 4; ++p) b->scales[p] = o->scales[4 * p + r];
+            for (int ib = 0; ib < 8; ++ib) {
+                const block_iq3_s_r4_sub * s = &o->sub[ib];
+                memcpy(b->qs + 8 * ib, s->qs + 8 * r, 8);
+                b->qh[ib] = s->qh[r];
+                memcpy(b->signs + 4 * ib, s->sg + 4 * r, 4);
+            }
+        }
+    }
+}
+
 // in place, one 4-row group at a time through a temp of 4 rows
 static bool r4_slice_convert(enum ggml_type type, void * data, int64_t ne00, int64_t ne01, bool to_r4) {
     if (!r4_shape_ok(type, ne00, ne01) || data == NULL) return false;
@@ -182,9 +218,12 @@ static bool r4_slice_convert(enum ggml_type type, void * data, int64_t ne00, int
         if (type == GGML_TYPE_IQ3_XXS) {
             if (to_r4) iq3_xxs_group_to_r4((block_iq3_xxs_r4 *) p, (const block_iq3_xxs *) tmp, nb);
             else       iq3_xxs_group_from_r4((block_iq3_xxs *) p, (const block_iq3_xxs_r4 *) tmp, nb);
-        } else {
+        } else if (type == GGML_TYPE_IQ2_S) {
             if (to_r4) iq2_s_group_to_r4((block_iq2_s_r4 *) p, (const block_iq2_s *) tmp, nb);
             else       iq2_s_group_from_r4((block_iq2_s *) p, (const block_iq2_s_r4 *) tmp, nb);
+        } else {
+            if (to_r4) iq3_s_group_to_r4((block_iq3_s_r4 *) p, (const block_iq3_s *) tmp, nb);
+            else       iq3_s_group_from_r4((block_iq3_s *) p, (const block_iq3_s_r4 *) tmp, nb);
         }
     }
     if (tmp != stack_tmp) free(tmp);
@@ -270,6 +309,32 @@ static inline __attribute__((always_inline)) void iq2sr4_decode_sub(const block_
     *ls_hi = vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32(vshrq_n_u32(sc, 4), 1), one));
 }
 
+// IQ3_S: one 32-weight sub-block of 4 rows -> signed int8 weights
+static inline __attribute__((always_inline)) void iq3sr4_decode_sub(const block_iq3_s_r4_sub * GGML_RESTRICT s,
+                                                                    int8x16_t w[4][2]) {
+    const uint32_t * GGML_RESTRICT grid = iq3s_grid;
+    for (int r = 0; r < 4; ++r) {
+        uint64_t ix;
+        memcpy(&ix, s->qs + 8 * r, 8);
+        const uint32_t qh = s->qh[r];
+        const uint32x4_t g0 = {
+            grid[(ix & 255)         | ((qh & 0x01u) << 8)],
+            grid[((ix >> 8) & 255)  | ((qh & 0x02u) << 7)],
+            grid[((ix >> 16) & 255) | ((qh & 0x04u) << 6)],
+            grid[((ix >> 24) & 255) | ((qh & 0x08u) << 5)],
+        };
+        const uint32x4_t g1 = {
+            grid[((ix >> 32) & 255) | ((qh & 0x10u) << 4)],
+            grid[((ix >> 40) & 255) | ((qh & 0x20u) << 3)],
+            grid[((ix >> 48) & 255) | ((qh & 0x40u) << 2)],
+            grid[(ix >> 56)         | ((qh & 0x80u) << 1)],
+        };
+        w[r][0] = vreinterpretq_s8_u32(g0);
+        w[r][1] = vreinterpretq_s8_u32(g1);
+    }
+    r4_apply_signs(vld1q_u8(s->sg), w);
+}
+
 // ---- gemv (decode)
 
 static void gemv_iq3_xxs_r4(int nb, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx,
@@ -330,6 +395,43 @@ static void gemv_iq2_s_r4(int nb, float * GGML_RESTRICT s, const void * GGML_RES
             sumf = vfmaq_f32(sumf, vcvtq_f32_s32(sumi), d);
         }
         vst1q_f32(s + 4 * x, vmulq_n_f32(sumf, 0.125f));
+    }
+}
+
+static void gemv_iq3_s_r4(int nb, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx,
+                          const block_q8_K * GGML_RESTRICT y, int64_t nrows) {
+    for (int64_t x = 0; x < nrows / 4; ++x) {
+        const block_iq3_s_r4 * GGML_RESTRICT b = (const block_iq3_s_r4 *) vx + x * nb;
+        float32x4_t sumf = vdupq_n_f32(0.f);
+        for (int i = 0; i < nb; ++i) {
+            const float32x4_t d = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(b[i].d))), y[i].d);
+            int32x4_t sumi = vdupq_n_s32(0);
+            const int8_t * GGML_RESTRICT q8 = y[i].qs;
+            const uint32x4_t one = vdupq_n_u32(1);
+            for (int p = 0; p < 4; ++p) {
+                uint32_t sc4;
+                memcpy(&sc4, b[i].scales + 4 * p, 4);
+                const uint32x4_t sc = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8((uint64_t) sc4))));
+                const int32x4_t ls[2] = {
+                    vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32(vandq_u32(sc, vdupq_n_u32(15)), 1), one)),
+                    vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32(vshrq_n_u32(sc, 4), 1), one)),
+                };
+                const int8x16x4_t q8b = vld1q_s8_x4(q8);
+                q8 += 64;
+                for (int h = 0; h < 2; ++h) {
+                    int8x16_t w[4][2];
+                    iq3sr4_decode_sub(&b[i].sub[2 * p + h], w);
+                    int32x4_t acc[4];
+                    for (int r = 0; r < 4; ++r) {
+                        acc[r] = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w[r][0], q8b.val[2 * h + 0]), w[r][1], q8b.val[2 * h + 1]);
+                    }
+                    const int32x4_t dot = vpaddq_s32(vpaddq_s32(acc[0], acc[1]), vpaddq_s32(acc[2], acc[3]));
+                    sumi = vmlaq_s32(sumi, dot, ls[h]);
+                }
+            }
+            sumf = vfmaq_f32(sumf, vcvtq_f32_s32(sumi), d);
+        }
+        vst1q_f32(s + 4 * x, sumf);
     }
 }
 
@@ -457,6 +559,50 @@ static void gemm4_iq2_s_r4(int nb, float * const s[4], const void * GGML_RESTRIC
     }
 }
 
+static void gemm4_iq3_s_r4(int nb, float * const s[4], const void * GGML_RESTRICT vx, const block_q8_K * const yt[4],
+                           int64_t nrows) {
+    for (int64_t x = 0; x < nrows / 4; ++x) {
+        const block_iq3_s_r4 * GGML_RESTRICT b = (const block_iq3_s_r4 *) vx + x * nb;
+        float32x4_t sumf[2][2] = { { vdupq_n_f32(0.f), vdupq_n_f32(0.f) }, { vdupq_n_f32(0.f), vdupq_n_f32(0.f) } };
+        for (int i = 0; i < nb; ++i) {
+            float32x4_t d[2][2];
+            r4_block_d(b[i].d, yt, i, d);
+            int32x4_t sumi[2][2] = { { vdupq_n_s32(0), vdupq_n_s32(0) }, { vdupq_n_s32(0), vdupq_n_s32(0) } };
+            const uint32x4_t one = vdupq_n_u32(1);
+            for (int p = 0; p < 4; ++p) {
+                uint32_t sc4;
+                memcpy(&sc4, b[i].scales + 4 * p, 4);
+                const uint32x4_t sc = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8((uint64_t) sc4))));
+                const int32x4_t ls[2] = {
+                    vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32(vandq_u32(sc, vdupq_n_u32(15)), 1), one)),
+                    vreinterpretq_s32_u32(vorrq_u32(vshlq_n_u32(vshrq_n_u32(sc, 4), 1), one)),
+                };
+                for (int h = 0; h < 2; ++h) {
+                    const int ib = 2 * p + h;
+                    int8x16_t w[4][2];
+                    iq3sr4_decode_sub(&b[i].sub[ib], w);
+                    int8x16_t A[2][4], B[2][4];
+                    r4_pack_a(w, A);
+                    r4_pack_b(yt, i, ib, B);
+                    const int32x4_t lrow[2] = { vzip1q_s32(ls[h], ls[h]), vzip2q_s32(ls[h], ls[h]) };
+                    for (int rp = 0; rp < 2; ++rp) {
+                        for (int cp = 0; cp < 2; ++cp) {
+                            int32x4_t acc = vmmlaq_s32(vdupq_n_s32(0), A[rp][0], B[cp][0]);
+                            acc = vmmlaq_s32(acc, A[rp][1], B[cp][1]);
+                            acc = vmmlaq_s32(acc, A[rp][2], B[cp][2]);
+                            acc = vmmlaq_s32(acc, A[rp][3], B[cp][3]);
+                            sumi[rp][cp] = vmlaq_s32(sumi[rp][cp], acc, lrow[rp]);
+                        }
+                    }
+                }
+            }
+            for (int rp = 0; rp < 2; ++rp)
+                for (int cp = 0; cp < 2; ++cp) sumf[rp][cp] = vfmaq_f32(sumf[rp][cp], vcvtq_f32_s32(sumi[rp][cp]), d[rp][cp]);
+        }
+        r4_store_tile(s, 4 * x, sumf, 1.0f);
+    }
+}
+
 #endif // R4_HAVE_GEMM
 
 void ggml_cpu_expert_r4_gemv(enum ggml_type type, int64_t ne00, float * s, const void * vx, const void * vy, int64_t nrows) {
@@ -464,6 +610,7 @@ void ggml_cpu_expert_r4_gemv(enum ggml_type type, int64_t ne00, float * s, const
     const int nb = (int) (ne00 / QK_K);
     if (type == GGML_TYPE_IQ3_XXS) gemv_iq3_xxs_r4(nb, s, vx, (const block_q8_K *) vy, nrows);
     else if (type == GGML_TYPE_IQ2_S) gemv_iq2_s_r4(nb, s, vx, (const block_q8_K *) vy, nrows);
+    else if (type == GGML_TYPE_IQ3_S) gemv_iq3_s_r4(nb, s, vx, (const block_q8_K *) vy, nrows);
     else abort();
 #else
     (void) type; (void) ne00; (void) s; (void) vx; (void) vy; (void) nrows;
@@ -479,6 +626,7 @@ void ggml_cpu_expert_r4_gemm4(enum ggml_type type, int64_t ne00, float * const s
                                        (const block_q8_K *) vy[2], (const block_q8_K *) vy[3] };
     if (type == GGML_TYPE_IQ3_XXS) gemm4_iq3_xxs_r4(nb, s, vx, yt, nrows);
     else if (type == GGML_TYPE_IQ2_S) gemm4_iq2_s_r4(nb, s, vx, yt, nrows);
+    else if (type == GGML_TYPE_IQ3_S) gemm4_iq3_s_r4(nb, s, vx, yt, nrows);
     else abort();
 #else
     (void) type; (void) ne00; (void) s; (void) vx; (void) vy; (void) nrows;

@@ -213,6 +213,7 @@ fn qwen4_report(
     ctx: Option<usize>,
     margin: Option<u64>,
 ) -> Result<Value, String> {
+    let mut ubatch: usize = 256;
     let mut options = args.iter();
     while let Some(flag) = options.next() {
         match flag.as_str() {
@@ -220,11 +221,19 @@ fn qwen4_report(
             "--model" | "-m" | "--ctx" | "--ctx-size" | "-c" | "--engine" | "--margin-bytes" => {
                 options.next();
             }
-            "--ubatch-size" | "-ub" | "--ctx-checkpoints" | "--session-ram-bytes" => {
+            "--ubatch-size" | "-ub" => {
+                let raw = options
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                ubatch = number(flag, raw)?;
+                if !(1..=4096).contains(&ubatch) {
+                    return Err("Qwen4 --ubatch-size must be in 1..=4096".into());
+                }
+            }
+            "--ctx-checkpoints" | "--session-ram-bytes" => {
                 let expected = match flag.as_str() {
                     "--ctx-checkpoints" => "2",
-                    "--session-ram-bytes" => "0",
-                    _ => "16",
+                    _ => "0",
                 };
                 if options.next().map(String::as_str) != Some(expected) {
                     return Err(format!("the Qwen4 profile requires {flag} {expected}"));
@@ -260,7 +269,7 @@ fn qwen4_report(
         },
         "arguments": [
             "--engine", "qwen4", "--ctx-size", ctx.to_string(),
-            "--ubatch-size", "16", "--ctx-checkpoints", "2", "--session-ram-bytes", "0"
+            "--ubatch-size", ubatch.to_string(), "--ctx-checkpoints", "2", "--session-ram-bytes", "0"
         ],
         "limits": {
             "context_window": ctx,
