@@ -140,9 +140,9 @@ struct fg_model {
     int32_t ple_eos = 0;
 };
 
-// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP verify = 2..5), each with its own
+// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP / prompt-lookup verify = 2..6), each with its own
 // gallocr, so decode, verify and prefill graphs never invalidate one another
-constexpr int FG_GRAPH_SLOTS = 5;
+constexpr int FG_GRAPH_SLOTS = 6;
 
 struct Qwen4AttnShared {
     FuseBarrier bar;
@@ -253,7 +253,7 @@ struct fg_ctx {
     } pend;
     // 2-bank zero-copy GDN state: bank 0 = s_l[il] (in sbuf), bank 1 = s_alt_ptr[il] (separate THP buffer).
     // Eliminates the 600 MiB dcs[4..7] verify snapshot buffers and 2x DRAM copy on T=1 decode & full-accept verify.
-    static constexpr int MAX_VERIFY_T = 5;
+    static constexpr int MAX_VERIFY_T = 6;
     int gdn_bank = 0;
     void * s_alt_mem = nullptr;
     size_t s_alt_bytes = 0;

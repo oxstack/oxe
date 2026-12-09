@@ -49,8 +49,8 @@ struct fg_mtp_slot {
 struct fg_mtp_ctx {
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
-    ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 3)
-    fg_mtp_slot slots[5];            // [0]: want==1, n==1; [1..4]: want==0, n==1..4
+    ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 6)
+    fg_mtp_slot slots[7];            // [0]: want==1, n==1; [1..6]: want==0, n==1..6
 };
 
 static void fg_mtp_sub_free(fg_mtp_model * mm) {
@@ -506,6 +506,55 @@ int fg_mtp_ctx_init(fg_ctx * c) {
     return 0;
 }
 
+size_t fg_mtp_compact_bytes(const fg_ctx * c, uint32_t pos) {
+    if (!c || !c->mtp || pos > c->n_ctx) return 0;
+    const int il = (int) c->m->shape.layers;
+    size_t n = 0;
+    for (const ggml_tensor * t : {c->k_l[il], c->v_l[il], c->ik_l[il]}) {
+        if (t) n += (size_t) pos * t->nb[1];
+    }
+    return n;
+}
+
+int fg_mtp_save_compact(const fg_ctx * c, void * buf, uint32_t pos) {
+    if (!c || !c->mtp || pos > c->n_ctx || (!buf && pos > 0)) return -1;
+    const int il = (int) c->m->shape.layers;
+    char * p = (char *) buf;
+    for (const ggml_tensor * t : {c->k_l[il], c->v_l[il], c->ik_l[il]}) {
+        if (!t) continue;
+        const size_t b = (size_t) pos * t->nb[1];
+        if (b > 0) std::memcpy(p, t->data, b);
+        p += b;
+    }
+    return 0;
+}
+
+int fg_mtp_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
+    if (!c || pos > c->n_ctx || (!buf && pos > 0)) return -1;
+    if (!c->mtp && fg_mtp_ctx_init(c) != 0) return -2;
+    const int il = (int) c->m->shape.layers;
+    const char * p = (const char *) buf;
+    for (ggml_tensor * t : {c->k_l[il], c->v_l[il], c->ik_l[il]}) {
+        if (!t) continue;
+        const size_t b = (size_t) pos * t->nb[1];
+        if (b > 0) std::memcpy(t->data, p, b);
+        p += b;
+    }
+    if (c->pk_l[il] && c->ik_l[il]) {
+        const uint32_t n_pool = pos / KPOOL;
+        const size_t off_pool = ggml_row_size(GGML_TYPE_F16, IDX_D);
+        const char * ik_base = (const char *) c->ik_l[il]->data;
+        const size_t ik_nb1 = c->ik_l[il]->nb[1];
+        char * pk_base = (char *) c->pk_l[il]->data;
+        const size_t pk_nb1 = c->pk_l[il]->nb[1];
+        for (uint32_t ip = 0; ip < n_pool; ++ip) {
+            const size_t rep = (size_t) ip * KPOOL + (KPOOL - 1);
+            std::memcpy(pk_base + (size_t) ip * pk_nb1, ik_base + rep * ik_nb1 + off_pool, pk_nb1);
+        }
+    }
+    return 0;
+}
+
 int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads, int want, int32_t * tok,
                 float * prob, float * h_out) {
     fg_model & m = *c->m;
@@ -533,7 +582,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1);
 
     const size_t graph_size = 2048;
-    const int slot_idx = (c->reuse_graph && ((want && n == 1) || (!want && n >= 1 && n <= 4))) ? (want ? 0 : n) : -1;
+    const int slot_idx = (c->reuse_graph && ((want && n == 1) || (!want && n >= 1 && n <= 6))) ? (want ? 0 : n) : -1;
     const uint64_t key[6] = {
         (uint64_t) n | ((uint64_t) (want != 0) << 32),
         (uint64_t) n_kv | ((uint64_t) n_pool << 32),

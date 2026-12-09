@@ -68,6 +68,9 @@ kernel_decls! {
     ) -> c_int;
     fn fg_ctx_h_dim(c: *const FgCtx) -> c_int;
     fn fg_mtp_ctx_init(c: *mut FgCtx) -> c_int;
+    fn fg_mtp_compact_bytes(c: *const FgCtx, pos: u32) -> usize;
+    fn fg_mtp_save_compact(c: *const FgCtx, buf: *mut c_void, pos: u32) -> c_int;
+    fn fg_mtp_load_compact(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
     fn fg_mtp_step(
         c: *mut FgCtx,
         tokens: *const i32,
@@ -526,6 +529,36 @@ impl GraphCtx {
         match unsafe { fg_mtp_ctx_init(self.c) } {
             0 => Ok(()),
             r => Err(format!("fg_mtp_ctx_init: {r} (no head attached?)")),
+        }
+    }
+    /// Compact byte size of the MTP head's KV / indexer cells at `pos` positions (0 if unattached).
+    pub fn mtp_compact_bytes_at(&self, pos: usize) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_mtp_compact_bytes(self.c, pos as u32) }
+    }
+    /// Save the MTP head's KV / indexer cells for positions `[0..pos)` into a byte buffer.
+    pub fn mtp_save_compact(&self, pos: usize) -> Result<Vec<u8>, String> {
+        let nb = self.mtp_compact_bytes_at(pos);
+        let mut buf = vec![0u8; nb];
+        // SAFETY: buffer sized to exact `nb`.
+        match unsafe { fg_mtp_save_compact(self.c, buf.as_mut_ptr().cast(), pos as u32) } {
+            0 => Ok(buf),
+            r => Err(format!("fg_mtp_save_compact({pos}): {r}")),
+        }
+    }
+    /// Restore the MTP head's KV / indexer cells for positions `[0..pos)` and rebuild `pk_l`.
+    pub fn mtp_load_compact(&mut self, pos: usize, buf: &[u8]) -> Result<(), String> {
+        let expect = self.mtp_compact_bytes_at(pos);
+        if expect != 0 && buf.len() != expect {
+            return Err(format!(
+                "mtp compact state size mismatch: got {}, expected {expect}",
+                buf.len()
+            ));
+        }
+        // SAFETY: valid context and buffer sized to `pos`.
+        match unsafe { fg_mtp_load_compact(self.c, buf.as_ptr().cast(), pos as u32) } {
+            0 => Ok(()),
+            r => Err(format!("fg_mtp_load_compact({pos}): {r}")),
         }
     }
     /// One head pass over `tokens` at head positions `pos0..pos0 + n`; `h`: n x H_DIM, row i is the residual
