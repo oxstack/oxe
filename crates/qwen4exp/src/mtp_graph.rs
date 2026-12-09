@@ -33,6 +33,7 @@ kernel_decls! {
         h_all: *mut f32,
     ) -> c_int;
     fn fg_commit(c: *mut FgCtx, m: c_int) -> c_int;
+    fn fg_rewind(c: *mut FgCtx, keep: c_int) -> c_int;
     fn fg_decode_h(
         c: *mut FgCtx,
         tokens: *const i32,
@@ -128,7 +129,8 @@ impl GraphModel {
 
         let mut refs = Vec::with_capacity(weights.mtp_tensors.len());
         let mut names = Vec::with_capacity(weights.mtp_tensors.len());
-        let mut repack_jobs: Vec<(usize, u32, usize, usize, usize)> = Vec::new();
+        // (name_idx, ggml_type, byte_off, k, r, n_slices)
+        let mut repack_jobs: Vec<(usize, u32, usize, usize, usize, usize)> = Vec::new();
         let mut off = 0usize;
 
         for (shard, t) in &weights.mtp_tensors {
@@ -152,16 +154,21 @@ impl GraphModel {
             for (d, s) in ne.iter_mut().zip(&t.shape) {
                 *d = *s as i64;
             }
-            if cfg!(target_arch = "aarch64") && t.shape.len() == 2 {
+            if cfg!(target_arch = "aarch64") && (t.shape.len() == 2 || t.shape.len() == 3) {
                 let k = ne[0] as usize;
                 let r = ne[1] as usize;
+                let n_slices = if t.shape.len() == 3 {
+                    ne[2] as usize
+                } else {
+                    1
+                };
                 let eligible = match t.ty.0 {
                     12 | 13 | 14 => k.is_multiple_of(256) && r.is_multiple_of(8),
-                    8 => k.is_multiple_of(32) && r.is_multiple_of(4),
+                    8 if t.shape.len() == 2 => k.is_multiple_of(32) && r.is_multiple_of(4),
                     _ => false,
                 };
                 if eligible {
-                    repack_jobs.push((names.len(), t.ty.0, off, k, r));
+                    repack_jobs.push((names.len(), t.ty.0, off, k, r, n_slices));
                 }
             }
             let name = CString::new(t.name.as_str()).map_err(|_| "invalid mtp tensor name")?;
@@ -179,59 +186,91 @@ impl GraphModel {
         #[cfg(target_arch = "aarch64")]
         if !repack_jobs.is_empty() {
             crate::graph::ensure_repack_ops();
-            let mut tmp = Vec::<u8>::new();
-            for &(_, ty, toff, k, r) in &repack_jobs {
-                let (grp, rb) = match ty {
-                    12 => (8usize, (k / 256) * 144),
-                    13 => (8usize, (k / 256) * 176),
-                    14 => (8usize, (k / 256) * 210),
-                    8 => (4usize, (k / 32) * 34),
+            let mut slices: Vec<(u32, usize, usize, usize)> = Vec::new();
+            for &(_, ty, toff, k, r, n_slices) in &repack_jobs {
+                let rb = match ty {
+                    12 => (k / 256) * 144,
+                    13 => (k / 256) * 176,
+                    14 => (k / 256) * 210,
+                    8 => (k / 32) * 34,
                     _ => continue,
                 };
-                let chunk_rows = (64 / grp) * grp;
-                let mut r0 = 0usize;
-                while r0 < r {
-                    let nr = (r - r0).min(chunk_rows);
-                    let nbytes = nr * rb;
-                    if tmp.len() < nbytes {
-                        tmp.resize(nbytes, 0);
-                    }
-                    // SAFETY: within arena bounds.
-                    let ptr = unsafe { arena.ptr.add(toff + r0 * rb) };
-                    unsafe { std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes) };
-                    let ok = unsafe {
-                        match ty {
-                            12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(
-                                tmp.as_ptr(),
-                                ptr,
-                                nr as i64,
-                                k as i64,
-                            ),
-                            13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(
-                                tmp.as_ptr(),
-                                ptr,
-                                nr as i64,
-                                k as i64,
-                            ),
-                            14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(
-                                tmp.as_ptr(),
-                                ptr,
-                                nr as i64,
-                                k as i64,
-                            ),
-                            8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(
-                                tmp.as_ptr(),
-                                ptr,
-                                nr as i64,
-                                k as i64,
-                            ),
-                            _ => -1,
-                        }
-                    };
-                    assert_eq!(ok, 0, "mtp repack failed for ty={ty}");
-                    r0 += nr;
+                let slice_bytes = r * rb;
+                for s in 0..n_slices {
+                    slices.push((ty, toff + s * slice_bytes, k, r));
                 }
             }
+            let base_addr = arena.ptr as usize;
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(slices.len().max(1));
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|sc| {
+                for _ in 0..n_workers {
+                    sc.spawn(|| {
+                        let mut tmp = Vec::<u8>::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= slices.len() {
+                                break;
+                            }
+                            let (ty, soff, k, r) = slices[idx];
+                            let (grp, rb) = match ty {
+                                12 => (8usize, (k / 256) * 144),
+                                13 => (8usize, (k / 256) * 176),
+                                14 => (8usize, (k / 256) * 210),
+                                8 => (4usize, (k / 32) * 34),
+                                _ => continue,
+                            };
+                            let chunk_rows = (64 / grp) * grp;
+                            let mut r0 = 0usize;
+                            while r0 < r {
+                                let nr = (r - r0).min(chunk_rows);
+                                let nbytes = nr * rb;
+                                if tmp.len() < nbytes {
+                                    tmp.resize(nbytes, 0);
+                                }
+                                // SAFETY: disjoint slice offsets within arena bounds.
+                                let ptr = (base_addr + soff + r0 * rb) as *mut u8;
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes);
+                                    let ok = match ty {
+                                        12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        _ => -1,
+                                    };
+                                    assert_eq!(ok, 0, "mtp repack failed for ty={ty}");
+                                }
+                                r0 += nr;
+                            }
+                        }
+                    });
+                }
+            });
         }
 
         let region = FgRegion {
@@ -241,7 +280,7 @@ impl GraphModel {
         // SAFETY: arena and names are stored on self right below and outlive the C model.
         unsafe { self.mtp_attach(&refs, &region)? };
         #[cfg(target_arch = "aarch64")]
-        for (name_idx, _, _, _, _) in &repack_jobs {
+        for (name_idx, _, _, _, _, _) in &repack_jobs {
             let rc = unsafe { fg_mtp_mark_repacked(self.m, names[*name_idx].as_ptr()) };
             assert_eq!(rc, 0, "fg_mtp_mark_repacked failed");
         }
@@ -398,6 +437,15 @@ impl GraphCtx {
         match unsafe { fg_commit(self.c, m as c_int) } {
             0 => Ok(()),
             r => Err(format!("fg_commit({m}): {r}")),
+        }
+    }
+    /// Rewind the last committed cached `verify` to its first `keep` (`1 <= keep < committed`) positions
+    /// directly from the verify graph's snapshot buffers (no full recurrent snapshot needed).
+    pub fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        // SAFETY: valid context.
+        match unsafe { fg_rewind(self.c, keep as c_int) } {
+            0 => Ok(()),
+            r => Err(format!("fg_rewind({keep}): {r}")),
         }
     }
     /// A prefill ubatch (as `decode`) that also returns the residual `h` of every row (`h_all`: n x H_DIM).

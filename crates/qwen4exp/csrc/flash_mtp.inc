@@ -35,10 +35,22 @@ struct fg_mtp_model {
     std::vector<int32_t> sub_ids;
 };
 
+struct fg_mtp_slot {
+    fg_ctx::DecCache dc;
+    ggml_tensor * h_in = nullptr;
+    ggml_tensor * hrow = nullptr;
+    ggml_tensor * out = nullptr;
+    void reset() {
+        dc.reset();
+        h_in = hrow = out = nullptr;
+    }
+};
+
 struct fg_mtp_ctx {
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
-    ggml_gallocr_t galloc = nullptr; // the head's graphs: never the trunk's allocator (cached decode graph, pending commit)
+    ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 3)
+    fg_mtp_slot slots[4];            // [0]: want==1, n==1; [1..3]: want==0, n==1..3
 };
 
 static void fg_mtp_sub_free(fg_mtp_model * mm) {
@@ -61,6 +73,10 @@ static void fg_mtp_model_free(fg_model * m) {
 
 static void fg_mtp_ctx_free(fg_ctx * c) {
     if (!c->mtp) return;
+    for (auto & sl : c->mtp->slots) {
+        sl.reset();
+        if (sl.dc.galloc) ggml_gallocr_free(sl.dc.galloc);
+    }
     if (c->mtp->galloc) ggml_gallocr_free(c->mtp->galloc);
     if (c->mtp->sbuf) ggml_backend_buffer_free(c->mtp->sbuf);
     if (c->mtp->sctx) ggml_free(c->mtp->sctx);
@@ -183,14 +199,11 @@ int fg_verify(fg_ctx * c, const int32_t * tokens, int n, int n_threads, float * 
     return r;
 }
 
-int fg_commit(fg_ctx * c, int m) {
+static void fg_apply_pend_slot(fg_ctx * c, int m) {
     auto & p = c->pend;
-    if (!p.active) return -1;
-    if (m < 1 || m > p.n) return -2;
     const int slot = p.n - m;
     const int ng = (int) p.gdn.size();
     const size_t ssm_elems = (size_t) c->m->shape.ssm_state();
-    // only this copy advances the GDN states (the verify graph does not write them)
 #pragma omp parallel for schedule(static) num_threads(ng < 8 ? (ng > 0 ? ng : 1) : 8)
     for (int i = 0; i < ng; ++i) std::memcpy(p.gdn[i].state, p.gdn[i].snaps + (size_t) slot * ssm_elems, sizeof(float) * ssm_elems);
     for (const auto & e : p.conv) {
@@ -198,9 +211,27 @@ int fg_commit(fg_ctx * c, int m) {
         for (int64_t ch = 0; ch < e.ch; ++ch) std::memcpy(e.state + ch * e.cols, e.input + ch * w + m, sizeof(float) * e.cols);
     }
     c->toks.resize(p.p0 + m);
+}
+
+int fg_commit(fg_ctx * c, int m) {
+    auto & p = c->pend;
+    if (!p.active) return -1;
+    if (m < 1 || m > p.n) return -2;
+    fg_apply_pend_slot(c, m);
     p.active = false;
-    p.gdn.clear();
-    p.conv.clear();
+    p.committed = m;
+    if (!p.rewind_ok) {
+        p.gdn.clear();
+        p.conv.clear();
+    }
+    return 0;
+}
+
+int fg_rewind(fg_ctx * c, int keep) {
+    auto & p = c->pend;
+    if (p.active || !p.rewind_ok || keep < 1 || keep >= p.committed) return -1;
+    fg_apply_pend_slot(c, keep);
+    p.committed = keep;
     return 0;
 }
 
@@ -415,92 +446,156 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1);
 
     const size_t graph_size = 2048;
-    std::vector<uint8_t> meta(ggml_tensor_overhead() * graph_size * 2 + ggml_graph_overhead_custom(graph_size, false));
-    ggml_init_params ip = {meta.size(), meta.data(), true};
-    ggml_context * ctx0 = ggml_init(ip);
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx0, graph_size, false);
-    G g{m, *c, ctx0, gf, n, 1, n_kv, n_pool, n_new_g, n_sel};
-    g.rs_z = -1;
-    // the head's experts are ordinary mapped tensors computed by production mul_mat_id: no expert callback here
-    const fg_expert_fn saved_fn = c->expert_fn;
-    c->expert_fn = nullptr;
-    // ... and no S-c fused phases in the head graph: they are sized and tested for the trunk's layers, and their
-    // barriers belong to the trunk graph being cached (c->cur_bars). The head only drafts; plain ggml nodes.
-    const int saved_fuse = c->opts.fuse;
-    c->opts.fuse = 0;
-
-    auto input = [&](ggml_tensor * t) {
-        ggml_set_input(t);
-        ggml_build_forward_expand(gf, t);
-        return t;
+    const int slot_idx = (c->reuse_graph && ((want && n == 1) || (!want && n >= 1 && n <= 3))) ? (want ? 0 : n) : -1;
+    const uint64_t key[6] = {
+        (uint64_t) n | ((uint64_t) (want != 0) << 32),
+        (uint64_t) n_kv | ((uint64_t) n_pool << 32),
+        (uint64_t) n_new_g | ((uint64_t) n_sel << 32),
+        (uint64_t) (uintptr_t) (H.out_sub ? H.out_sub : m.output),
+        (uint64_t) c->opts.fixed_attn | ((uint64_t) c->opts.executor << 8) | ((uint64_t) n_threads << 16),
+        (uint64_t) (uintptr_t) c->k_l[il],
     };
-    g.inp_tokens = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n));
-    ggml_tensor * h_in = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, embd * HC, n));
-    g.idx_k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
-    g.pool_cells = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool));
-    g.pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_pool));
-    g.pool_mask = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n));
-    g.tail_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL - 1, n));
-    g.new_pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_new_g));
-    g.new_pool_flat = ggml_reshape_1d(ctx0, g.new_pool_idxs, KPOOL * n_new_g);
-    g.new_pool_rep = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new_g));
-    g.new_pool_pos = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * n_new_g));
-    g.inp_pos = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n * 4));
-    g.inp_out_ids = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1));
-    g.k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
-    g.v_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
 
-    // graph_mtp: [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream (the trunk's token table, as the merged load)
-    ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
-    g.cb(e, "mtp_tok_embd", il);
-    ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
-    g.cb(h_norm, "mtp_hnorm", il);
-    ggml_tensor * e_norm = g.build_norm(e, H.enorm, il);
-    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, embd, 1, n), embd, HC, n, 1);
-    g.cb(e_norm, "mtp_enorm", il);
-    ggml_tensor * res_hc = g.mm(H.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [embd, HC, n]
-    g.cb(res_hc, "mtp_eh_proj", il);
+    auto build_mtp = [&](std::vector<uint8_t> & meta, ggml_context *& ctx0, ggml_cgraph *& gf, G *& gp,
+                         ggml_tensor *& h_in, ggml_tensor *& hrow, ggml_tensor *& out) {
+        meta.resize(ggml_tensor_overhead() * graph_size * 2 + ggml_graph_overhead_custom(graph_size, false));
+        ggml_init_params ip = {meta.size(), meta.data(), true};
+        ctx0 = ggml_init(ip);
+        gf = ggml_new_graph_custom(ctx0, graph_size, false);
+        gp = new G{m, *c, ctx0, gf, n, 1, n_kv, n_pool, n_new_g, n_sel};
+        G & g = *gp;
+        g.rs_z = -1;
+        // the head's experts are resident tensors (repack_moe_op or production mul_mat_id): no streaming callback here
+        const fg_expert_fn saved_fn = c->expert_fn;
+        c->expert_fn = nullptr;
+        const int saved_fuse = c->opts.fuse;
+        c->opts.fuse = 0;
 
-    G::hc_mix attn_mix = g.build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il);
-    ggml_tensor * cur = attn_mix.cur;
-    ggml_build_forward_expand(gf, cur);
-    cur = g.build_layer_attn(cur, il); // writes the head's K / V / indexer cells of these positions
-    ggml_build_forward_expand(gf, cur);
-    ggml_tensor * out = nullptr;
+        auto input = [&](ggml_tensor * t) {
+            ggml_set_input(t);
+            ggml_build_forward_expand(gf, t);
+            return t;
+        };
+        g.inp_tokens = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n));
+        h_in = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, embd * HC, n));
+        g.idx_k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
+        g.pool_cells = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool));
+        g.pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_pool));
+        g.pool_mask = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n));
+        g.tail_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL - 1, n));
+        g.new_pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_new_g));
+        g.new_pool_flat = ggml_reshape_1d(ctx0, g.new_pool_idxs, KPOOL * n_new_g);
+        g.new_pool_rep = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new_g));
+        g.new_pool_pos = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * n_new_g));
+        g.inp_pos = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n * 4));
+        g.inp_out_ids = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1));
+        g.k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
+        g.v_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
+
+        // graph_mtp: [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream (the trunk's token table, as the merged load)
+        ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
+        g.cb(e, "mtp_tok_embd", il);
+        ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
+        g.cb(h_norm, "mtp_hnorm", il);
+        ggml_tensor * e_norm = g.build_norm(e, H.enorm, il);
+        e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, embd, 1, n), embd, HC, n, 1);
+        g.cb(e_norm, "mtp_enorm", il);
+        ggml_tensor * res_hc = g.mm(H.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [embd, HC, n]
+        g.cb(res_hc, "mtp_eh_proj", il);
+
+        G::hc_mix attn_mix = g.build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il);
+        ggml_tensor * cur = attn_mix.cur;
+        ggml_build_forward_expand(gf, cur);
+        cur = g.build_layer_attn(cur, il); // writes the head's K / V / indexer cells of these positions
+        ggml_build_forward_expand(gf, cur);
+        out = nullptr;
+        hrow = nullptr;
+        if (want) {
+            res_hc = g.build_hc_combine(res_hc, cur, attn_mix.inject, il);
+            G::hc_mix ffn_mix = g.build_hc_mix(res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, il);
+            cur = g.build_layer_ffn(ffn_mix.cur, il);
+            res_hc = g.build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+            // the next draft step reads the last row's residual as its h
+            ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, embd * HC, n);
+            hrow = ggml_get_rows(ctx0, flat, g.inp_out_ids);
+            g.cb(hrow, "h_nextn", il);
+            ggml_set_output(hrow);
+            ggml_build_forward_expand(gf, hrow);
+            G::hc_mix head_mix = g.build_hc_mix(ggml_reshape_3d(ctx0, hrow, embd, HC, 1), H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
+            out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
+            g.cb(out, "result_output", -1);
+            ggml_set_output(out);
+            ggml_build_forward_expand(gf, out);
+        }
+        c->expert_fn = saved_fn;
+        c->opts.fuse = saved_fuse;
+    };
+
+    std::vector<uint8_t> tmp_meta;
+    ggml_context * tmp_ctx0 = nullptr;
+    ggml_cgraph * gf = nullptr;
+    G * gp = nullptr;
+    ggml_tensor * h_in = nullptr;
     ggml_tensor * hrow = nullptr;
-    if (want) {
-        res_hc = g.build_hc_combine(res_hc, cur, attn_mix.inject, il);
-        G::hc_mix ffn_mix = g.build_hc_mix(res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, il);
-        cur = g.build_layer_ffn(ffn_mix.cur, il);
-        res_hc = g.build_hc_combine(res_hc, cur, ffn_mix.inject, il);
-        // the next draft step reads the last row's residual as its h
-        ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, embd * HC, n);
-        hrow = ggml_get_rows(ctx0, flat, g.inp_out_ids);
-        g.cb(hrow, "h_nextn", il);
-        ggml_set_output(hrow);
-        ggml_build_forward_expand(gf, hrow);
-        G::hc_mix head_mix = g.build_hc_mix(ggml_reshape_3d(ctx0, hrow, embd, HC, 1), H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
-        out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
-        g.cb(out, "result_output", -1);
-        ggml_set_output(out);
-        ggml_build_forward_expand(gf, out);
-    }
-    c->expert_fn = saved_fn;
-    c->opts.fuse = saved_fuse;
-    // (a catch-up pass, want == 0, stops after the attention block: the cells depend only on the block's input)
+    ggml_tensor * out = nullptr;
+    fg_mtp_slot * sl = slot_idx >= 0 ? &c->mtp->slots[slot_idx] : nullptr;
 
-    if (!ggml_gallocr_alloc_graph(c->mtp->galloc, gf)) {
-        ggml_free(ctx0);
-        return -3;
+    if (sl) {
+        if (!sl->dc.valid || std::memcmp(sl->dc.key, key, sizeof(key)) != 0) {
+            sl->reset();
+            if (!sl->dc.galloc) sl->dc.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
+            G * built_g = nullptr;
+            build_mtp(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out);
+            sl->dc.g = built_g;
+            sl->dc.del = [](void * p) { delete (G *) p; };
+            if (!ggml_gallocr_alloc_graph(sl->dc.galloc, sl->dc.gf)) {
+                sl->reset();
+                return -3;
+            }
+            std::memcpy(sl->dc.key, key, sizeof(key));
+            sl->dc.valid = true;
+        }
+        gf = sl->dc.gf;
+        gp = (G *) sl->dc.g;
+        h_in = sl->h_in;
+        hrow = sl->hrow;
+        out = sl->out;
+    } else {
+        build_mtp(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out);
+        if (!ggml_gallocr_alloc_graph(c->mtp->galloc, gf)) {
+            delete gp;
+            ggml_free(tmp_ctx0);
+            return -3;
+        }
     }
+
+    G & g = *gp;
     std::memcpy(g.inp_tokens->data, tokens, sizeof(int32_t) * n);
     std::memcpy(h_in->data, h, sizeof(float) * (size_t) embd * HC * (size_t) n);
     ((int32_t *) g.inp_out_ids->data)[0] = n - 1;
     mtp_fill_attn_inputs(g, n, pos0, n_kv, n_pool, n_pool_real, new_pools, n_new_g);
-    ggml_backend_cpu_set_n_threads(c->backend, n_threads);
-    const ggml_status st = ggml_backend_graph_compute(c->backend, gf);
+
+    ggml_status st = GGML_STATUS_SUCCESS;
+    if (sl && c->opts.executor) {
+        fg_ctx::DecCache * prev_dc = c->cur_dc;
+        c->cur_dc = &sl->dc;
+        if (!sl->dc.ex_built) ex_build(c, gf, n_threads);
+        if (sl->dc.ex_ok && sl->dc.ex_nth == n_threads) {
+            ex_run(c, gf);
+        } else {
+            ggml_backend_cpu_set_n_threads(c->backend, n_threads);
+            st = ggml_backend_graph_compute(c->backend, gf);
+        }
+        c->cur_dc = prev_dc;
+    } else {
+        ggml_backend_cpu_set_n_threads(c->backend, n_threads);
+        st = ggml_backend_graph_compute(c->backend, gf);
+    }
     if (st != GGML_STATUS_SUCCESS) {
-        ggml_free(ctx0);
+        if (!sl) {
+            delete gp;
+            ggml_free(tmp_ctx0);
+        }
         return -4;
     }
     c->mtp_stats[3] += 1;
@@ -516,7 +611,10 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         if (prob) *prob = (float) (1.0 / sum);
         if (h_out) std::memcpy(h_out, hrow->data, sizeof(float) * (size_t) embd * HC);
     }
-    ggml_free(ctx0);
+    if (!sl) {
+        delete gp;
+        ggml_free(tmp_ctx0);
+    }
     return 0;
 }
 
