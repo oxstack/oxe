@@ -88,7 +88,8 @@ work=$(mktemp -d "$prefix/.download.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 fetch() {
   curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --connect-timeout 15 --max-time 120 --retry 2 --max-filesize "$3" "$1" -o "$2"
+    --connect-timeout 15 --max-time 600 --speed-time 120 --speed-limit 1024 \
+    --retry 2 --max-filesize "$3" "$1" -o "$2"
 }
 
 # 1. The public dev release: its commit, its newest aarch64 tarball and that build's version.
