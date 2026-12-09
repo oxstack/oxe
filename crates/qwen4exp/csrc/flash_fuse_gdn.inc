@@ -85,20 +85,22 @@ constexpr int64_t GDN_NS = SSM_CONV - 1;    // 3: conv state columns per channel
 static_assert(GDN_NS == 3, "conv state layout");
 static_assert(CONV_CH % 4 == 0, "silu chunks rely on CONV_CH % 4 == 0 (every row takes the NEON groups)");
 
-// P3 output layout in floats (region offsets for nt tokens).
+// P3 output layout in floats (region offsets for nt tokens and vh value heads).
 struct GdnPreLayout {
     int64_t conv, q, k, z, g, b, total;
 };
 
-GdnPreLayout gdn_pre_layout(int64_t nt) {
+GdnPreLayout gdn_pre_layout(int64_t nt, int64_t vh = SSM_VH) {
+    const int64_t v_dim = SSM_D * vh;
+    const int64_t conv_ch = 2 * GDN_QK + v_dim;
     GdnPreLayout L;
     L.conv = 0;
-    L.q = L.conv + CONV_CH * nt;
+    L.q = L.conv + conv_ch * nt;
     L.k = L.q + GDN_QK * nt;
     L.z = L.k + GDN_QK * nt;
-    L.g = L.z + GDN_V * nt;
-    L.b = L.g + SSM_VH * nt;
-    L.total = L.b + SSM_VH * nt;
+    L.g = L.z + v_dim * nt;
+    L.b = L.g + vh * nt;
+    L.total = L.b + vh * nt;
     return L;
 }
 
@@ -137,13 +139,19 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * aw  = dst->src[8];
 
     const int64_t nt = cur->ne[1];
-    const GdnPreLayout L = gdn_pre_layout(nt);
+    const int64_t embd = cur->ne[0];
+    const int64_t vh = w[2]->ne[1];
+    const int64_t v_dim = SSM_D * vh;
+    const int64_t conv_ch = 2 * GDN_QK + v_dim;
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
+    const bool save_cin = dst->ne[0] > L.total;
     float *       out  = (float *) dst->data;
     float *       st   = (float *) crow->data;   // conv state rows, state(j, ch) = st[ch * GDN_NS + j]
     const float * cwf  = (const float *) cw->data;
     const float * dtv  = (const float *) dtw->data;
     const float * av   = (const float *) aw->data;
     const int64_t ncs  = GDN_NS + nt;
+    float *       cin_buf = save_cin ? (out + L.total) : g_gdn_cin;
     int64_t lo = 0, hi = 0;
 
     // matvec weights: quantised operand per distinct vec_dot_type (qs[i] = slot holding weight i's operand)
@@ -163,45 +171,45 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     // S0: quantise cur (block-split) once per distinct vec_dot_type
     for (int i = 0; i < 4; ++i) {
         if (qs[i] == i && vd[i] != GGML_TYPE_F32) {
-            fuse_quant_rows(vd[i], (const char *) cur->data, cur->nb[1], nt, N_EMBD, (char *) g_gdn_q[i],
-                            ggml_row_size(vd[i], N_EMBD), ith, nth);
+            fuse_quant_rows(vd[i], (const char *) cur->data, cur->nb[1], nt, embd, (char *) g_gdn_q[i],
+                            ggml_row_size(vd[i], embd), ith, nth);
         }
     }
     bar->wait(nth); // barrier 1
 
-    // S1: matvec rows over the combined row space: qkv | z | beta | alpha
-    const int64_t gs[5] = {0, CONV_CH, CONV_CH + GDN_V, CONV_CH + GDN_V + SSM_VH, CONV_CH + GDN_V + 2 * SSM_VH};
-    fuse_split(gs[4], ith, nth, 1, lo, hi);
+    // S1: matvec rows over the combined row space: qkv | z | beta | alpha (aligned to 8 for repacked i8mm)
+    const int64_t gs[5] = {0, conv_ch, conv_ch + v_dim, conv_ch + v_dim + vh, conv_ch + v_dim + 2 * vh};
+    fuse_split(gs[4], ith, nth, 8, lo, hi);
     for (int g = 0; g < 4; ++g) {
         const int64_t a0 = std::max(lo, gs[g]);
         const int64_t a1 = std::min(hi, gs[g + 1]);
         if (a0 >= a1) continue;
         const bool f32 = vd[g] == GGML_TYPE_F32;
         const char * qin = f32 ? (const char *) cur->data : (const char *) g_gdn_q[qs[g]];
-        const size_t qst = f32 ? cur->nb[1] : ggml_row_size(vd[g], N_EMBD);
+        const size_t qst = f32 ? cur->nb[1] : ggml_row_size(vd[g], embd);
         float * o = nullptr;
         int64_t ldo = 0;
         switch (g) {
-            case 0:  o = g_gdn_qkv;  ldo = CONV_CH; break;
-            case 1:  o = out + L.z;  ldo = GDN_V;   break;
-            case 2:  o = g_gdn_braw; ldo = SSM_VH;  break;
-            default: o = g_gdn_araw; ldo = SSM_VH;  break;
+            case 0:  o = g_gdn_qkv;  ldo = conv_ch; break;
+            case 1:  o = out + L.z;  ldo = v_dim;   break;
+            case 2:  o = g_gdn_braw; ldo = vh;      break;
+            default: o = g_gdn_araw; ldo = vh;      break;
         }
         fuse_matvec_rows(w[g], qin, qst, nt, o, ldo, a0 - gs[g], a1 - gs[g]);
     }
     bar->wait(nth); // barrier 2
 
-    // S2a: conv input. Reads the OLD conv state (rows st), which S3 overwrites after barrier 3.
-    fuse_split(CONV_CH, ith, nth, 1, lo, hi);
+    // S2a: conv input. Reads the OLD conv state (rows st), which S3 overwrites after barrier 3 (unless save_cin/verify).
+    fuse_split(conv_ch, ith, nth, 1, lo, hi);
     for (int64_t ch = lo; ch < hi; ++ch) {
-        float * c = g_gdn_cin + ch * ncs;
+        float * c = cin_buf + ch * ncs;
         for (int64_t k = 0; k < GDN_NS; ++k) c[k] = st[ch * GDN_NS + k];
-        for (int64_t t = 0; t < nt; ++t) c[GDN_NS + t] = g_gdn_qkv[t * CONV_CH + ch];
+        for (int64_t t = 0; t < nt; ++t) c[GDN_NS + t] = g_gdn_qkv[t * conv_ch + ch];
     }
-    // S2b: beta = sigmoid(beta_raw); gate = softplus(alpha_raw + dt) * a, per (token, head); element e = t * SSM_VH + h
-    fuse_split(nt * SSM_VH, ith, nth, 1, lo, hi);
+    // S2b: beta = sigmoid(beta_raw); gate = softplus(alpha_raw + dt) * a, per (token, head); element e = t * vh + h
+    fuse_split(nt * vh, ith, nth, 1, lo, hi);
     for (int64_t e = lo; e < hi; ++e) {
-        const int64_t h = e % SSM_VH;
+        const int64_t h = e % vh;
         const float braw = g_gdn_braw[e];
         out[L.b + e] = 1.f / (1.f + expf(-braw));                          // ggml sigmoid
         const float ab = g_gdn_araw[e] + dtv[h];                          // ggml add (alpha + ssm_dt)
@@ -211,27 +219,29 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     bar->wait(nth); // barrier 3
 
     // S3: ssm_conv (ggml_compute_forward_ssm_conv_f32: sumf = fma(s, c, sumf) from 0.0f, taps in order), and the
-    // conv state write (GDN.20): state[ch][j] = cin[ch][nt + j], the last GDN_NS columns of the conv input.
-    fuse_split(CONV_CH, ith, nth, 1, lo, hi);
+    // conv state write (GDN.20) when !save_cin: state[ch][j] = cin[ch][nt + j].
+    fuse_split(conv_ch, ith, nth, 1, lo, hi);
     for (int64_t ch = lo; ch < hi; ++ch) {
-        const float * c  = g_gdn_cin + ch * ncs;
+        const float * c  = cin_buf + ch * ncs;
         const float * wt = cwf + ch * SSM_CONV;
         for (int64_t t = 0; t < nt; ++t) {
             float sumf = 0.0f;
             for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
                 sumf = fmaf(c[t + i0], wt[i0], sumf);
             }
-            g_gdn_craw[t * CONV_CH + ch] = sumf;
+            g_gdn_craw[t * conv_ch + ch] = sumf;
         }
-        for (int64_t j = 0; j < GDN_NS; ++j) {
-            st[ch * GDN_NS + j] = c[nt + j];
+        if (!save_cin) {
+            for (int64_t j = 0; j < GDN_NS; ++j) {
+                st[ch * GDN_NS + j] = c[nt + j];
+            }
         }
     }
     bar->wait(nth); // barrier 4
 
-    // S4: silu over the flat [nt, CONV_CH] array (ggml_vec_silu_f32 per row in production; CONV_CH % 4 == 0, so the
+    // S4: silu over the flat [nt, conv_ch] array (ggml_vec_silu_f32 per row in production; conv_ch % 4 == 0, so the
     // chunk bounds on multiples of 4 give the same NEON groups and no scalar tail)
-    fuse_split(nt * CONV_CH, ith, nth, 4, lo, hi);
+    fuse_split(nt * conv_ch, ith, nth, 4, lo, hi);
     if (hi > lo) {
         ggml_vec_silu_f32((int) (hi - lo), out + L.conv + lo, g_gdn_craw + lo);
     }
@@ -248,7 +258,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const int64_t rem = r % (SSM_KH * nt);
         const int64_t t = rem / SSM_KH;
         const int64_t h = rem % SSM_KH;
-        const float * x = out + L.conv + t * CONV_CH + kind * GDN_QK + h * SSM_D;
+        const float * x = out + L.conv + t * conv_ch + kind * GDN_QK + h * SSM_D;
         float *       y = out + (kind == 0 ? L.q : L.k) + t * GDN_QK + h * SSM_D;
         const float scale = gdn_rms_scale(x, SSM_D, eps);
         for (int64_t i = 0; i < SSM_D; ++i) {
@@ -257,49 +267,54 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
-// The P4 custom op. src: see the header comment.
+// The P4 custom op. srcs = {att, z, wn, wo [, ns, sd]}.
 void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     FuseBarrier * bar = (FuseBarrier *) ud;
     const ggml_tensor * att = dst->src[0];
-    const ggml_tensor * ns  = dst->src[1];
-    const ggml_tensor * z   = dst->src[2];
-    const ggml_tensor * wn  = dst->src[3];
-    const ggml_tensor * wo  = dst->src[4];
+    const ggml_tensor * z   = dst->src[1];
+    const ggml_tensor * wn  = dst->src[2];
+    const ggml_tensor * wo  = dst->src[3];
+    const ggml_tensor * ns  = dst->src[4];
     ggml_tensor *       sd  = dst->src[5];
 
     const int64_t nt = att->ne[2];
+    const int64_t vh = att->ne[1];
+    const int64_t v_dim = SSM_D * vh;
+    const int64_t embd = dst->ne[0];
     float *       out = (float *) dst->data;
     const float * wnf = (const float *) wn->data;
     const ggml_type vd = ggml_get_type_traits_cpu(wo->type)->vec_dot_type;
     int64_t lo = 0, hi = 0;
 
-    // S0: rms scale per (token, head) row; ssm state write (GDN.37): new_state (head h, row j) -> state row h*SSM_D + j
-    fuse_split(nt * SSM_VH, ith, nth, 1, lo, hi);
+    // S0: rms scale per (token, head) row; optional ssm state write (GDN.37) when ns && sd
+    fuse_split(nt * vh, ith, nth, 1, lo, hi);
     for (int64_t r = lo; r < hi; ++r) {
-        const int64_t t = r / SSM_VH;
-        const int64_t h = r % SSM_VH;
+        const int64_t t = r / vh;
+        const int64_t h = r % vh;
         const float * x = (const float *) ((const char *) att->data + t * att->nb[2] + h * att->nb[1]);
         g_gdn_rs[r] = gdn_rms_scale(x, SSM_D, EPS);
     }
-    fuse_split(SSM_VH * SSM_D, ith, nth, 1, lo, hi);
-    float * sdst = (float *) sd->data;
-    for (int64_t q = lo; q < hi; ++q) {
-        const int64_t h = q / SSM_D;
-        const int64_t j = q % SSM_D;
-        std::memcpy(sdst + q * SSM_D, (const char *) ns->data + h * ns->nb[2] + j * ns->nb[1], SSM_D * sizeof(float));
+    if (ns && sd) {
+        fuse_split(vh * SSM_D, ith, nth, 1, lo, hi);
+        float * sdst = (float *) sd->data;
+        for (int64_t q = lo; q < hi; ++q) {
+            const int64_t h = q / SSM_D;
+            const int64_t j = q % SSM_D;
+            std::memcpy(sdst + q * SSM_D, (const char *) ns->data + h * ns->nb[2] + j * ns->nb[1], SSM_D * sizeof(float));
+        }
     }
     bar->wait(nth); // barrier 1
 
     // S1: gated[t][h][d] = ((attn * rs) * ssm_norm[d]) * sigmoid(z[t][h][d]), graph order
-    fuse_split(nt * GDN_V, ith, nth, 1, lo, hi);
+    fuse_split(nt * v_dim, ith, nth, 1, lo, hi);
     for (int64_t e = lo; e < hi; ++e) {
-        const int64_t t = e / GDN_V;
-        const int64_t rem = e % GDN_V;
+        const int64_t t = e / v_dim;
+        const int64_t rem = e % v_dim;
         const int64_t h = rem / SSM_D;
         const int64_t d = rem % SSM_D;
         const float x  = *(const float *) ((const char *) att->data + t * att->nb[2] + h * att->nb[1] + d * att->nb[0]);
         const float zv = *(const float *) ((const char *) z->data + t * z->nb[1] + rem * z->nb[0]);
-        const float normalized = (x * g_gdn_rs[t * SSM_VH + h]) * wnf[d];
+        const float normalized = (x * g_gdn_rs[t * vh + h]) * wnf[d];
         const float gate = 1.f / (1.f + expf(-zv));
         g_gdn_gated[e] = normalized * gate;
     }
@@ -307,16 +322,16 @@ void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // S2: quantise gated (block-split) to vec_dot_type(ssm_out)
     if (vd != GGML_TYPE_F32) {
-        fuse_quant_rows(vd, (const char *) g_gdn_gated, GDN_V * sizeof(float), nt, GDN_V, (char *) g_gdn_qo,
-                        ggml_row_size(vd, GDN_V), ith, nth);
+        fuse_quant_rows(vd, (const char *) g_gdn_gated, (size_t) v_dim * sizeof(float), nt, v_dim, (char *) g_gdn_qo,
+                        ggml_row_size(vd, v_dim), ith, nth);
     }
     bar->wait(nth); // barrier 3
 
-    // S3: ssm_out rows (N_EMBD) per token into dst [N_EMBD, nt]
+    // S3: ssm_out rows (embd) per token into dst [embd, nt], aligned to 8 for repacked i8mm
     const bool f32 = vd == GGML_TYPE_F32;
-    fuse_split(N_EMBD, ith, nth, 1, lo, hi);
+    fuse_split(embd, ith, nth, 8, lo, hi);
     fuse_matvec_rows(wo, f32 ? (const char *) g_gdn_gated : (const char *) g_gdn_qo,
-                     f32 ? GDN_V * sizeof(float) : ggml_row_size(vd, GDN_V), nt, out, N_EMBD, lo, hi);
+                     f32 ? (size_t) v_dim * sizeof(float) : ggml_row_size(vd, v_dim), nt, out, embd, lo, hi);
 }
 
 // Gate for P3. Caller contract: use the fused node only when this returns true; otherwise keep the ggml nodes.
@@ -324,45 +339,57 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
                             const ggml_tensor * w_z, const ggml_tensor * w_beta, const ggml_tensor * w_alpha,
                             const ggml_tensor * conv1d, const ggml_tensor * dt, const ggml_tensor * a) {
     const int64_t nt = cur->ne[1];
+    const int64_t embd = cur->ne[0];
     if (nt < 1 || nt > GDN_MAX_NT) return false;
-    if (cur->type != GGML_TYPE_F32 || cur->ne[0] != N_EMBD || cur->nb[0] != sizeof(float) ||
-        cur->nb[1] != N_EMBD * sizeof(float)) {
+    if (embd <= 0 || embd > N_EMBD || (embd % 8) != 0) return false;
+    if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float) ||
+        cur->nb[1] != (size_t) embd * sizeof(float)) {
         return false;
     }
-    if (crow->type != GGML_TYPE_F32 || crow->ne[0] != N_EMBD_R || crow->nb[0] != sizeof(float) || !ggml_is_contiguous(crow)) {
+    if (!w_beta || !fuse_matvec_ok(w_beta, nt) || w_beta->ne[0] != embd) return false;
+    const int64_t vh = w_beta->ne[1];
+    if (vh <= 0 || vh > SSM_VH || (vh % 8) != 0) return false;
+    const int64_t v_dim = SSM_D * vh;
+    const int64_t conv_ch = 2 * GDN_QK + v_dim;
+    if (crow->type != GGML_TYPE_F32 || crow->ne[0] != GDN_NS * conv_ch || crow->nb[0] != sizeof(float) || !ggml_is_contiguous(crow)) {
         return false;
     }
-    if (!w_qkv || !fuse_matvec_ok(w_qkv, nt) || w_qkv->ne[0] != N_EMBD || w_qkv->ne[1] != CONV_CH) return false;
-    if (!w_z || !fuse_matvec_ok(w_z, nt) || w_z->ne[0] != N_EMBD || w_z->ne[1] != GDN_V) return false;
-    if (!w_beta || !fuse_matvec_ok(w_beta, nt) || w_beta->ne[0] != N_EMBD || w_beta->ne[1] != SSM_VH) return false;
-    if (!w_alpha || !fuse_matvec_ok(w_alpha, nt) || w_alpha->ne[0] != N_EMBD || w_alpha->ne[1] != SSM_VH) return false;
-    if (conv1d->type != GGML_TYPE_F32 || conv1d->ne[0] != SSM_CONV || conv1d->ne[1] != CONV_CH ||
+    if (!w_qkv || !fuse_matvec_ok(w_qkv, nt) || w_qkv->ne[0] != embd || w_qkv->ne[1] != conv_ch) return false;
+    if (!w_z || !fuse_matvec_ok(w_z, nt) || w_z->ne[0] != embd || w_z->ne[1] != v_dim) return false;
+    if (!w_alpha || !fuse_matvec_ok(w_alpha, nt) || w_alpha->ne[0] != embd || w_alpha->ne[1] != vh) return false;
+    if (conv1d->type != GGML_TYPE_F32 || conv1d->ne[0] != SSM_CONV || conv1d->ne[1] != conv_ch ||
         conv1d->nb[0] != sizeof(float) || conv1d->nb[1] != SSM_CONV * sizeof(float)) {
         return false;
     }
     for (const ggml_tensor * v : {dt, a}) {
-        if (v->type != GGML_TYPE_F32 || v->ne[0] != SSM_VH || !ggml_is_contiguous(v)) return false;
+        if (v->type != GGML_TYPE_F32 || v->ne[0] != vh || !ggml_is_contiguous(v)) return false;
     }
     return true;
 }
 
-// Gate for P4. Same contract as fuse_gdn_pre_supported.
+// Gate for P4. Same contract as fuse_gdn_pre_supported. ns and st may both be nullptr (MTP verify mode).
 bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, const ggml_tensor * z,
                              const ggml_tensor * w_norm, const ggml_tensor * w_out, const ggml_tensor * st) {
     const int64_t nt = att->ne[2];
+    const int64_t vh = att->ne[1];
     if (nt < 1 || nt > GDN_MAX_NT) return false;
-    if (att->type != GGML_TYPE_F32 || att->ne[0] != SSM_D || att->ne[1] != SSM_VH || att->nb[0] != sizeof(float) ||
+    if (vh <= 0 || vh > SSM_VH || (vh % 8) != 0) return false;
+    const int64_t v_dim = SSM_D * vh;
+    if (att->type != GGML_TYPE_F32 || att->ne[0] != SSM_D || att->nb[0] != sizeof(float) ||
         att->nb[1] != SSM_D * sizeof(float)) {
         return false;
     }
-    if (ns->type != GGML_TYPE_F32 || ns->ne[0] != SSM_D || ns->ne[1] != SSM_D || ns->ne[2] != SSM_VH ||
-        ns->nb[0] != sizeof(float) || ns->nb[1] != SSM_D * sizeof(float) || ns->nb[2] != SSM_D * SSM_D * sizeof(float)) {
-        return false;
+    if ((ns != nullptr) != (st != nullptr)) return false;
+    if (ns) {
+        if (ns->type != GGML_TYPE_F32 || ns->ne[0] != SSM_D || ns->ne[1] != SSM_D || ns->ne[2] != vh ||
+            ns->nb[0] != sizeof(float) || ns->nb[1] != SSM_D * sizeof(float) || ns->nb[2] != SSM_D * SSM_D * sizeof(float)) {
+            return false;
+        }
+        if (st->type != GGML_TYPE_F32 || st->ne[0] != SSM_D * SSM_D * vh || !ggml_is_contiguous(st)) return false;
     }
-    if (z->type != GGML_TYPE_F32 || z->ne[0] != GDN_V || z->ne[1] != nt || z->nb[0] != sizeof(float)) return false;
+    if (z->type != GGML_TYPE_F32 || z->ne[0] != v_dim || z->ne[1] != nt || z->nb[0] != sizeof(float)) return false;
     if (w_norm->type != GGML_TYPE_F32 || w_norm->ne[0] != SSM_D || !ggml_is_contiguous(w_norm)) return false;
-    if (!w_out || !fuse_matvec_ok(w_out, nt) || w_out->ne[0] != GDN_V || w_out->ne[1] != N_EMBD) return false;
-    if (st->type != GGML_TYPE_F32 || st->ne[0] != N_EMBD_S || !ggml_is_contiguous(st)) return false;
+    if (!w_out || !fuse_matvec_ok(w_out, nt) || w_out->ne[0] != v_dim || w_out->ne[1] <= 0 || w_out->ne[1] > N_EMBD || (w_out->ne[1] % 8) != 0) return false;
     return true;
 }
 
@@ -372,88 +399,106 @@ bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, co
 // Public builders and views (same translation unit as flash_graph.cpp).
 // ---------------------------------------------------------------------------------------------------------------------
 
-// P3 node. cur [N_EMBD, nt] F32, conv_rows [N_EMBD_R, 1] F32 (the state row, from build_rs), the four matvec weights
-// (qkv, z, beta, alpha), ssm_conv1d [SSM_CONV, CONV_CH], ssm_dt [SSM_VH], ssm_a [SSM_VH]. Returns nullptr if unsupported.
+// P3 node. cur [embd, nt] F32, conv_rows [3*conv_ch, 1] F32 (the state row, from build_rs), the four matvec weights
+// (qkv, z, beta, alpha), ssm_conv1d [SSM_CONV, conv_ch], ssm_dt [vh], ssm_a [vh]. If save_cin is true (verify mode),
+// appends conv_input [3+nt, conv_ch] to the output and leaves conv_rows untouched. Returns nullptr if unsupported.
 ggml_tensor * fuse_build_gdn_pre(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * conv_rows,
                                  ggml_tensor * w_qkv, ggml_tensor * w_z, ggml_tensor * w_beta, ggml_tensor * w_alpha,
-                                 ggml_tensor * conv1d, ggml_tensor * dt, ggml_tensor * a) {
+                                 ggml_tensor * conv1d, ggml_tensor * dt, ggml_tensor * a, bool save_cin = false) {
     if (!fuse_gdn_pre_supported(cur, conv_rows, w_qkv, w_z, w_beta, w_alpha, conv1d, dt, a)) {
         return nullptr;
     }
     const int64_t nt = cur->ne[1];
-    const GdnPreLayout L = gdn_pre_layout(nt);
+    const int64_t vh = w_beta->ne[1];
+    const int64_t conv_ch = 2 * GDN_QK + SSM_D * vh;
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
+    const int64_t total = L.total + (save_cin ? (GDN_NS + nt) * conv_ch : 0);
     ggml_tensor * args[9] = {cur, conv_rows, w_qkv, w_z, w_beta, w_alpha, conv1d, dt, a};
-    return ggml_custom_4d(ctx0, GGML_TYPE_F32, L.total, 1, 1, 1, args, 9, fuse_gdn_pre_op, GGML_N_TASKS_MAX, bar);
+    return ggml_custom_4d(ctx0, GGML_TYPE_F32, total, 1, 1, 1, args, 9, fuse_gdn_pre_op, GGML_N_TASKS_MAX, bar);
 }
 
 // P3 views. Each one reproduces the ne / nb of the production tensor it replaces (build_layer_attn_linear).
 // q_conv_predelta [SSM_D, SSM_KH, nt, 1] contiguous rows; k likewise.
-ggml_tensor * fuse_gdn_pre_q(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const GdnPreLayout L = gdn_pre_layout(nt);
+ggml_tensor * fuse_gdn_pre_q(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t vh = SSM_VH) {
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
     return ggml_view_4d(ctx0, f, SSM_D, SSM_KH, nt, 1, SSM_D * sizeof(float), GDN_QK * sizeof(float),
-                        GDN_QK * sizeof(float) * nt, L.q * sizeof(float));
+                        GDN_QK * sizeof(float) * nt, (size_t) L.q * sizeof(float));
 }
 
-ggml_tensor * fuse_gdn_pre_k(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const GdnPreLayout L = gdn_pre_layout(nt);
+ggml_tensor * fuse_gdn_pre_k(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t vh = SSM_VH) {
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
     return ggml_view_4d(ctx0, f, SSM_D, SSM_KH, nt, 1, SSM_D * sizeof(float), GDN_QK * sizeof(float),
-                        GDN_QK * sizeof(float) * nt, L.k * sizeof(float));
+                        GDN_QK * sizeof(float) * nt, (size_t) L.k * sizeof(float));
 }
 
-// v_conv: [SSM_D, SSM_VH, nt, 1] with the production strides of the conv output view (nb1 = 512, nb2 = CONV_CH * 4).
-ggml_tensor * fuse_gdn_pre_v(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    return ggml_view_4d(ctx0, f, SSM_D, SSM_VH, nt, 1, SSM_D * sizeof(float), CONV_CH * sizeof(float),
-                        CONV_CH * sizeof(float) * nt, 2 * GDN_QK * sizeof(float));
+// v_conv: [SSM_D, vh, nt, 1] with the production strides of the conv output view (nb1 = 512, nb2 = conv_ch * 4).
+ggml_tensor * fuse_gdn_pre_v(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t vh = SSM_VH) {
+    const int64_t conv_ch = 2 * GDN_QK + SSM_D * vh;
+    return ggml_view_4d(ctx0, f, SSM_D, vh, nt, 1, SSM_D * sizeof(float), (size_t) conv_ch * sizeof(float),
+                        (size_t) conv_ch * sizeof(float) * nt, 2 * GDN_QK * sizeof(float));
 }
 
-// z [GDN_V, nt] flat (P4 reads it as [SSM_D, SSM_VH, nt] with nb1 = 512, nb2 = 24576 bytes, the production z_2d).
-ggml_tensor * fuse_gdn_pre_z(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const GdnPreLayout L = gdn_pre_layout(nt);
-    return ggml_view_2d(ctx0, f, GDN_V, nt, GDN_V * sizeof(float), L.z * sizeof(float));
+// z [v_dim, nt] flat (P4 reads it as [SSM_D, vh, nt]).
+ggml_tensor * fuse_gdn_pre_z(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t vh = SSM_VH) {
+    const int64_t v_dim = SSM_D * vh;
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
+    return ggml_view_2d(ctx0, f, v_dim, nt, (size_t) v_dim * sizeof(float), (size_t) L.z * sizeof(float));
 }
 
-// g [1, SSM_VH, nt, 1] contiguous, as the GDN op requires (production: reshape_4d of gate).
-ggml_tensor * fuse_gdn_pre_gate(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const GdnPreLayout L = gdn_pre_layout(nt);
-    return ggml_view_4d(ctx0, f, 1, SSM_VH, nt, 1, sizeof(float), SSM_VH * sizeof(float), SSM_VH * sizeof(float) * nt,
-                        L.g * sizeof(float));
+// g [1, vh, nt, 1] contiguous, as the GDN op requires (production: reshape_4d of gate).
+ggml_tensor * fuse_gdn_pre_gate(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t vh = SSM_VH) {
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
+    return ggml_view_4d(ctx0, f, 1, vh, nt, 1, sizeof(float), (size_t) vh * sizeof(float), (size_t) vh * sizeof(float) * nt,
+                        (size_t) L.g * sizeof(float));
 }
 
-// beta [1, SSM_VH, nt, 1] contiguous (production: sigmoid of reshape_4d of beta).
-ggml_tensor * fuse_gdn_pre_beta(ggml_context * ctx0, ggml_tensor * f, int64_t nt) {
-    const GdnPreLayout L = gdn_pre_layout(nt);
-    return ggml_view_4d(ctx0, f, 1, SSM_VH, nt, 1, sizeof(float), SSM_VH * sizeof(float), SSM_VH * sizeof(float) * nt,
-                        L.b * sizeof(float));
+// beta [1, vh, nt, 1] contiguous (production: sigmoid of reshape_4d of beta).
+ggml_tensor * fuse_gdn_pre_beta(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t vh = SSM_VH) {
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
+    return ggml_view_4d(ctx0, f, 1, vh, nt, 1, sizeof(float), (size_t) vh * sizeof(float), (size_t) vh * sizeof(float) * nt,
+                        (size_t) L.b * sizeof(float));
 }
 
-// GDN result views, as build_layer_attn_linear takes them (output = attn [SSM_D, SSM_VH, nt]; new_state).
-ggml_tensor * fuse_gdn_attn_view(ggml_context * ctx0, ggml_tensor * res, int64_t nt) {
+// conv_input [GDN_NS + nt, conv_ch] contiguous view when built with save_cin = true (verify mode).
+ggml_tensor * fuse_gdn_pre_cin(ggml_context * ctx0, ggml_tensor * f, int64_t nt, int64_t vh = SSM_VH) {
+    const int64_t conv_ch = 2 * GDN_QK + SSM_D * vh;
+    const GdnPreLayout L = gdn_pre_layout(nt, vh);
+    return ggml_view_2d(ctx0, f, GDN_NS + nt, conv_ch, (size_t) (GDN_NS + nt) * sizeof(float), (size_t) L.total * sizeof(float));
+}
+
+// GDN result views, as build_layer_attn_linear takes them (output = attn [SSM_D, vh, nt]; new_state).
+ggml_tensor * fuse_gdn_attn_view(ggml_context * ctx0, ggml_tensor * res, int64_t nt, int64_t vh = SSM_VH) {
     const ggml_type t = res->type;
-    return ggml_view_4d(ctx0, res, SSM_D, SSM_VH, nt, 1, ggml_row_size(t, SSM_D), ggml_row_size(t, SSM_D * SSM_VH),
-                        ggml_row_size(t, SSM_D * SSM_VH * nt), 0);
+    return ggml_view_4d(ctx0, res, SSM_D, vh, nt, 1, ggml_row_size(t, SSM_D), ggml_row_size(t, SSM_D * vh),
+                        ggml_row_size(t, SSM_D * vh * nt), 0);
 }
 
-ggml_tensor * fuse_gdn_state_view(ggml_context * ctx0, ggml_tensor * res, int64_t nt) {
+ggml_tensor * fuse_gdn_state_view(ggml_context * ctx0, ggml_tensor * res, int64_t nt, int64_t vh = SSM_VH) {
     const ggml_type t = res->type;
-    return ggml_view_4d(ctx0, res, SSM_D, SSM_D, SSM_VH, 1, ggml_row_size(t, SSM_D), ggml_row_size(t, SSM_D * SSM_D),
-                        ggml_row_size(t, SSM_D * SSM_D * SSM_VH), ggml_row_size(t, SSM_D * SSM_VH * nt));
+    return ggml_view_4d(ctx0, res, SSM_D, SSM_D, vh, 1, ggml_row_size(t, SSM_D), ggml_row_size(t, SSM_D * SSM_D),
+                        ggml_row_size(t, SSM_D * SSM_D * vh), ggml_row_size(t, SSM_D * vh * nt));
 }
 
-// The state rows the GDN state write targets: view_2d(ssm_states_all, N_EMBD_S, 1, nb1, 0) (production GDN.36).
-ggml_tensor * fuse_gdn_state_target(ggml_context * ctx0, ggml_tensor * s_all) {
-    return ggml_view_2d(ctx0, s_all, N_EMBD_S, 1, s_all->nb[1], 0);
+// The state rows the GDN state write targets: view_2d(ssm_states_all, ssm_state, 1, nb1, 0) (production GDN.36).
+ggml_tensor * fuse_gdn_state_target(ggml_context * ctx0, ggml_tensor * s_all, int64_t vh = SSM_VH) {
+    return ggml_view_2d(ctx0, s_all, SSM_D * SSM_D * vh, 1, s_all->nb[1], 0);
 }
 
-// P4 node. att / ns: the GDN result views (fuse_gdn_attn_view / fuse_gdn_state_view), z: fuse_gdn_pre_z,
-// w_norm: ssm_norm [SSM_D], w_out: ssm_out [GDN_V, N_EMBD], st: fuse_gdn_state_target. Returns nullptr if unsupported.
+// P4 node. att: [SSM_D, vh, nt], z: [v_dim, nt], w_norm: [SSM_D], w_out: [v_dim, embd];
+// ns / st optional (both null in MTP verify mode, both non-null in decode mode). Returns nullptr if unsupported.
 ggml_tensor * fuse_build_gdn_post(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * att, ggml_tensor * ns,
                                   ggml_tensor * z, ggml_tensor * w_norm, ggml_tensor * w_out, ggml_tensor * st) {
     if (!fuse_gdn_post_supported(att, ns, z, w_norm, w_out, st)) {
         return nullptr;
     }
     const int64_t nt = att->ne[2];
-    ggml_tensor * args[6] = {att, ns, z, w_norm, w_out, st};
-    return ggml_custom_4d(ctx0, GGML_TYPE_F32, N_EMBD, nt, 1, 1, args, 6, fuse_gdn_post_op, GGML_N_TASKS_MAX, bar);
+    const int64_t embd = w_out->ne[1];
+    if (ns && st) {
+        ggml_tensor * args[6] = {att, z, w_norm, w_out, ns, st};
+        return ggml_custom_4d(ctx0, GGML_TYPE_F32, embd, nt, 1, 1, args, 6, fuse_gdn_post_op, GGML_N_TASKS_MAX, bar);
+    }
+    ggml_tensor * args[4] = {att, z, w_norm, w_out};
+    return ggml_custom_4d(ctx0, GGML_TYPE_F32, embd, nt, 1, 1, args, 4, fuse_gdn_post_op, GGML_N_TASKS_MAX, bar);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -489,22 +534,25 @@ ggml_tensor * gdn_ref_l2(ggml_context * ctx, ggml_tensor * x) {
 
 } // namespace
 
-// Compares P3 + ggml_gated_delta_net + P4 against the node sequence of build_layer_attn_linear (with the same
-// ggml_gated_delta_net), for 1 and 3 tokens and synthetic Q8_0 / Q6_K / F32 weights. Bitwise on q, k, v, gate, beta, z,
-// the conv state and the ssm state after the writes, the GDN outputs and linear_attn_out. One line per case on stderr.
+// Compares P3 + ggml_gated_delta_net + P4 against the node sequence of build_layer_attn_linear at both
+// Flash (2560, 48 vh) and Qwen4-35B-A3B (2048, 32 vh) shapes, including verify mode (save_cin + null state write).
 // Returns 0 on pass.
 int fg_selftest_fuse_gdn(int nth) {
-    struct Case { int64_t nt; ggml_type t_qkv, t_z, t_ba, t_out; };
+    struct Case { int64_t nt, embd, vh; bool verify; ggml_type t_qkv, t_z, t_ba, t_out; };
     const Case cases[] = {
-        {1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_Q8_0},
-        {1, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K},
-        {3, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
-        {3, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_Q6_K},
+        {1, N_EMBD, SSM_VH, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_Q8_0},
+        {1, N_EMBD, SSM_VH, false, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K},
+        {3, N_EMBD, SSM_VH, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {3, N_EMBD, SSM_VH, false, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_Q6_K},
+        {1, 2048,   32,     false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_Q8_0},
+        {3, 2048,   32,     true,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_Q8_0},
     };
-    const int64_t C = CONV_CH, NV = SSM_VH, D = SSM_D;
+    const int64_t D = SSM_D;
     int fails = 0;
     for (const Case & cs : cases) {
-        const int64_t nt = cs.nt;
+        const int64_t nt = cs.nt, embd = cs.embd, NV = cs.vh;
+        const int64_t v_dim = D * NV, C = 2 * GDN_QK + v_dim;
+        const int64_t r_state = GDN_NS * C, s_state = D * D * NV;
         const size_t mem = (size_t) 256 << 20;
         std::vector<uint8_t> buf(mem);
         ggml_init_params ip = {mem, buf.data(), false};
@@ -527,21 +575,21 @@ int fg_selftest_fuse_gdn(int nth) {
             return t;
         };
 
-        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD, nt);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, embd, nt);
         fill(cur, 1.0f, 0.0f);
-        ggml_tensor * conv_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD_R, 1);
-        ggml_tensor * conv_fus = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD_R, 1);
+        ggml_tensor * conv_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r_state, 1);
+        ggml_tensor * conv_fus = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r_state, 1);
         fill(conv_ref, 0.5f, 0.0f);
         std::memcpy(conv_fus->data, conv_ref->data, ggml_nbytes(conv_ref));
-        ggml_tensor * ssm_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD_S, 1);
-        ggml_tensor * ssm_fus = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N_EMBD_S, 1);
+        ggml_tensor * ssm_ref = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s_state, 1);
+        ggml_tensor * ssm_fus = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s_state, 1);
         fill(ssm_ref, 0.05f, 0.0f);
         std::memcpy(ssm_fus->data, ssm_ref->data, ggml_nbytes(ssm_ref));
 
-        ggml_tensor * wqkv = mat(cs.t_qkv, N_EMBD, C, 0.05f);
-        ggml_tensor * wz   = mat(cs.t_z, N_EMBD, GDN_V, 0.05f);
-        ggml_tensor * wba  = mat(cs.t_ba, N_EMBD, NV, 0.05f);
-        ggml_tensor * wal  = mat(cs.t_ba, N_EMBD, NV, 0.05f);
+        ggml_tensor * wqkv = mat(cs.t_qkv, embd, C, 0.05f);
+        ggml_tensor * wz   = mat(cs.t_z, embd, v_dim, 0.05f);
+        ggml_tensor * wba  = mat(cs.t_ba, embd, NV, 0.05f);
+        ggml_tensor * wal  = mat(cs.t_ba, embd, NV, 0.05f);
         ggml_tensor * conv1d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, SSM_CONV, C);
         fill(conv1d, 0.5f, 0.0f);
         ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NV);
@@ -550,12 +598,12 @@ int fg_selftest_fuse_gdn(int nth) {
         fill(aa, 0.3f, -0.3f);
         ggml_tensor * wnorm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
         fill(wnorm, 0.1f, 1.0f);
-        ggml_tensor * wout = mat(cs.t_out, GDN_V, N_EMBD, 0.05f);
+        ggml_tensor * wout = mat(cs.t_out, v_dim, embd, 0.05f);
 
         // reference: build_layer_attn_linear (rs_view state rows), node for node
         ggml_cgraph * gr = ggml_new_graph(ctx);
-        ggml_tensor * crow_r = ggml_view_2d(ctx, conv_ref, N_EMBD_R, 1, conv_ref->nb[1], 0);
-        ggml_tensor * srow_r = ggml_view_2d(ctx, ssm_ref, N_EMBD_S, 1, ssm_ref->nb[1], 0);
+        ggml_tensor * crow_r = ggml_view_2d(ctx, conv_ref, r_state, 1, conv_ref->nb[1], 0);
+        ggml_tensor * srow_r = ggml_view_2d(ctx, ssm_ref, s_state, 1, ssm_ref->nb[1], 0);
         ggml_tensor * state_r = ggml_reshape_4d(ctx, srow_r, D, D, NV, 1);
         ggml_tensor * qkv = ggml_mul_mat(ctx, wqkv, cur);
         ggml_tensor * qkv3 = ggml_reshape_3d(ctx, qkv, C, nt, 1);
@@ -569,9 +617,11 @@ int fg_selftest_fuse_gdn(int nth) {
         // build_conv_state_at
         ggml_tensor * cst = ggml_reshape_3d(ctx, crow_r, GDN_NS, C, 1);
         ggml_tensor * cin = ggml_concat(ctx, cst, ggml_transpose(ctx, qkv3), 0);
-        ggml_tensor * ctail = ggml_view_3d(ctx, cin, GDN_NS, C, 1, cin->nb[1], cin->nb[2], ggml_row_size(cin->type, nt));
-        ggml_tensor * cdst = ggml_view_2d(ctx, conv_ref, GDN_NS * C, 1, conv_ref->nb[1], 0);
-        ggml_build_forward_expand(gr, ggml_cpy(ctx, ctail, cdst));
+        if (!cs.verify) {
+            ggml_tensor * ctail = ggml_view_3d(ctx, cin, GDN_NS, C, 1, cin->nb[1], cin->nb[2], ggml_row_size(cin->type, nt));
+            ggml_tensor * cdst = ggml_view_2d(ctx, conv_ref, GDN_NS * C, 1, conv_ref->nb[1], 0);
+            ggml_build_forward_expand(gr, ggml_cpy(ctx, ctail, cdst));
+        }
         // conv output and the q / k / v views
         ggml_tensor * silu_r = ggml_silu(ctx, ggml_ssm_conv(ctx, cin, conv1d));
         const size_t rowC = ggml_row_size(GGML_TYPE_F32, C);
@@ -581,40 +631,44 @@ int fg_selftest_fuse_gdn(int nth) {
                                                          rowC, rowC * nt, ggml_row_size(GGML_TYPE_F32, GDN_QK)));
         ggml_tensor * v_r = ggml_view_4d(ctx, silu_r, D, NV, nt, 1, ggml_row_size(GGML_TYPE_F32, D), rowC, rowC * nt,
                                          ggml_row_size(GGML_TYPE_F32, 2 * GDN_QK));
-        ggml_tensor * gdn_r = ggml_gated_delta_net(ctx, q_r, k_r, v_r, gate_r, beta_s, state_r, 1);
+        ggml_tensor * gdn_r = ggml_gated_delta_net(ctx, q_r, k_r, v_r, gate_r, beta_s, state_r, cs.verify ? nt : 1);
         const size_t rD = ggml_row_size(GGML_TYPE_F32, D);
         ggml_tensor * out_r = ggml_view_4d(ctx, gdn_r, D, NV, nt, 1, rD, ggml_row_size(GGML_TYPE_F32, D * NV),
                                            ggml_row_size(GGML_TYPE_F32, D * NV * nt), 0);
         ggml_tensor * ns_r = ggml_view_4d(ctx, gdn_r, D, D, NV, 1, rD, ggml_row_size(GGML_TYPE_F32, D * D),
                                           ggml_row_size(GGML_TYPE_F32, D * D * NV), ggml_row_size(GGML_TYPE_F32, D * NV * nt));
-        ggml_build_forward_expand(gr, ggml_cpy(ctx, ns_r, ggml_view_2d(ctx, ssm_ref, N_EMBD_S, 1, ssm_ref->nb[1], 0)));
+        if (!cs.verify) {
+            ggml_build_forward_expand(gr, ggml_cpy(ctx, ns_r, ggml_view_2d(ctx, ssm_ref, s_state, 1, ssm_ref->nb[1], 0)));
+        }
         ggml_tensor * z2_r = ggml_view_4d(ctx, z_r, D, NV, nt, 1, rD, z_r->nb[1], z_r->nb[1] * nt, 0);
         ggml_tensor * norm_r = ggml_mul(ctx, ggml_rms_norm(ctx, out_r, EPS), wnorm);
         ggml_tensor * attn_r = ggml_mul(ctx, norm_r, ggml_sigmoid(ctx, z2_r));
-        ggml_tensor * lin_r = ggml_mul_mat(ctx, wout, ggml_reshape_2d(ctx, attn_r, GDN_V, nt));
+        ggml_tensor * lin_r = ggml_mul_mat(ctx, wout, ggml_reshape_2d(ctx, attn_r, v_dim, nt));
         ggml_build_forward_expand(gr, lin_r);
 
         // fused: P3, the same GDN op on P3's views, P4
         FuseBarrier bar3, bar4;
-        ggml_tensor * crow_f = ggml_view_2d(ctx, conv_fus, N_EMBD_R, 1, conv_fus->nb[1], 0);
-        ggml_tensor * f = fuse_build_gdn_pre(ctx, &bar3, cur, crow_f, wqkv, wz, wba, wal, conv1d, dt, aa);
+        ggml_tensor * crow_f = ggml_view_2d(ctx, conv_fus, r_state, 1, conv_fus->nb[1], 0);
+        ggml_tensor * f = fuse_build_gdn_pre(ctx, &bar3, cur, crow_f, wqkv, wz, wba, wal, conv1d, dt, aa, cs.verify);
         ggml_tensor * lin_f = nullptr;
         ggml_tensor * q_f = nullptr, * k_f = nullptr, * v_f = nullptr, * g_f = nullptr, * b_f = nullptr, * z_f = nullptr;
-        ggml_tensor * out_f = nullptr, * ns_f = nullptr;
+        ggml_tensor * out_f = nullptr, * ns_f = nullptr, * cin_f = nullptr;
         ggml_cgraph * gf = ggml_new_graph(ctx);
         if (f) {
-            q_f = fuse_gdn_pre_q(ctx, f, nt);
-            k_f = fuse_gdn_pre_k(ctx, f, nt);
-            v_f = fuse_gdn_pre_v(ctx, f, nt);
-            g_f = fuse_gdn_pre_gate(ctx, f, nt);
-            b_f = fuse_gdn_pre_beta(ctx, f, nt);
-            z_f = fuse_gdn_pre_z(ctx, f, nt);
-            ggml_tensor * srow_f = ggml_view_2d(ctx, ssm_fus, N_EMBD_S, 1, ssm_fus->nb[1], 0);
+            q_f = fuse_gdn_pre_q(ctx, f, nt, NV);
+            k_f = fuse_gdn_pre_k(ctx, f, nt, NV);
+            v_f = fuse_gdn_pre_v(ctx, f, nt, NV);
+            g_f = fuse_gdn_pre_gate(ctx, f, nt, NV);
+            b_f = fuse_gdn_pre_beta(ctx, f, nt, NV);
+            z_f = fuse_gdn_pre_z(ctx, f, nt, NV);
+            if (cs.verify) cin_f = fuse_gdn_pre_cin(ctx, f, nt, NV);
+            ggml_tensor * srow_f = ggml_view_2d(ctx, ssm_fus, s_state, 1, ssm_fus->nb[1], 0);
             ggml_tensor * state_f = ggml_reshape_4d(ctx, srow_f, D, D, NV, 1);
-            ggml_tensor * gdn_f = ggml_gated_delta_net(ctx, q_f, k_f, v_f, g_f, b_f, state_f, 1);
-            out_f = fuse_gdn_attn_view(ctx, gdn_f, nt);
-            ns_f = fuse_gdn_state_view(ctx, gdn_f, nt);
-            lin_f = fuse_build_gdn_post(ctx, &bar4, out_f, ns_f, z_f, wnorm, wout, fuse_gdn_state_target(ctx, ssm_fus));
+            ggml_tensor * gdn_f = ggml_gated_delta_net(ctx, q_f, k_f, v_f, g_f, b_f, state_f, cs.verify ? nt : 1);
+            out_f = fuse_gdn_attn_view(ctx, gdn_f, nt, NV);
+            ns_f = fuse_gdn_state_view(ctx, gdn_f, nt, NV);
+            lin_f = fuse_build_gdn_post(ctx, &bar4, out_f, cs.verify ? nullptr : ns_f, z_f, wnorm, wout,
+                                        cs.verify ? nullptr : fuse_gdn_state_target(ctx, ssm_fus, NV));
         }
         if (!f || !lin_f) {
             std::fprintf(stderr, "fg_selftest_fuse_gdn nth %d tokens %d: unsupported (matvec routing), skipped\n", nth,
@@ -638,13 +692,13 @@ int fg_selftest_fuse_gdn(int nth) {
         const bool ok_o = gdn_same_bits(out_r, out_f);
         const bool ok_n = gdn_same_bits(ns_r, ns_f);
         const bool ok_l = gdn_same_bits(lin_r, lin_f);
-        const bool ok = ok_q && ok_k && ok_v && ok_g && ok_b && ok_z && ok_c && ok_s && ok_o && ok_n && ok_l;
+        const bool ok_cin = !cs.verify || gdn_same_bits(ggml_view_2d(ctx, cin, GDN_NS + nt, C, cin->nb[1], 0), cin_f);
+        const bool ok = ok_q && ok_k && ok_v && ok_g && ok_b && ok_z && ok_c && ok_s && ok_o && ok_n && ok_l && ok_cin;
         std::fprintf(stderr,
-                     "fg_selftest_fuse_gdn nth %d tokens %d (qkv %s, z %s, beta/alpha %s, ssm_out %s): bitwise %d "
-                     "(q %d k %d v %d gate %d beta %d z %d conv %d ssm %d gdn %d ns %d lin %d)\n",
-                     nth, (int) nt, ggml_type_name(cs.t_qkv), ggml_type_name(cs.t_z), ggml_type_name(cs.t_ba),
-                     ggml_type_name(cs.t_out), (int) ok, (int) ok_q, (int) ok_k, (int) ok_v, (int) ok_g, (int) ok_b,
-                     (int) ok_z, (int) ok_c, (int) ok_s, (int) ok_o, (int) ok_n, (int) ok_l);
+                     "fg_selftest_fuse_gdn nth %d tokens %d (embd %d vh %d ver %d): bitwise %d "
+                     "(q %d k %d v %d gate %d beta %d z %d conv %d ssm %d gdn %d ns %d lin %d cin %d)\n",
+                     nth, (int) nt, (int) embd, (int) NV, (int) cs.verify, (int) ok, (int) ok_q, (int) ok_k, (int) ok_v,
+                     (int) ok_g, (int) ok_b, (int) ok_z, (int) ok_c, (int) ok_s, (int) ok_o, (int) ok_n, (int) ok_l, (int) ok_cin);
         if (!ok) ++fails;
         ggml_free(ctx);
     }

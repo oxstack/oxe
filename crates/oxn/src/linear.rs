@@ -550,6 +550,56 @@ impl NpuCtx {
         })
     }
 
+    /// Like [`NpuCtx::act`], but only zeroes the trailing partial 32-token tile when `n` is not a
+    /// multiple of 32. Callers must overwrite every real row `0..n` across all `k` columns before
+    /// calling [`NpuCtx::run`].
+    pub fn act_zero_pad(
+        &self,
+        session: usize,
+        id: usize,
+        n: usize,
+        k: usize,
+        kc: usize,
+    ) -> Result<NpuAct, String> {
+        let s = self
+            .sess
+            .get(session)
+            .ok_or_else(|| format!("npu: no session {session}"))?;
+        let buf = *s
+            .act
+            .get(id)
+            .ok_or_else(|| format!("npu: no activation buffer {id}"))?;
+        if n == 0 || k == 0 || k % 32 != 0 || kc == 0 || kc % 32 != 0 || k % kc != 0 {
+            return Err(format!("npu: bad activation shape n {n}, k {k}, kc {kc}"));
+        }
+        let lay = ActLayout::new(n, k, kc);
+        if lay.bytes() > buf.len {
+            return Err(format!(
+                "npu: {n} tokens x {k} channels need {} MiB of activations, the buffer holds {} MiB",
+                lay.bytes() >> 20,
+                buf.len >> 20
+            ));
+        }
+        if !n.is_multiple_of(32) {
+            let nchunks = k / kc;
+            let row_tile_bytes = (kc / 32) * tiles::TILE_BYTES;
+            let last_rt = n / 32;
+            let chunk_bytes = lay.chunk_bytes();
+            for c in 0..nchunks {
+                let off = c * chunk_bytes + last_rt * row_tile_bytes;
+                // SAFETY: off + row_tile_bytes <= lay.bytes() <= buf.len.
+                unsafe { ptr::write_bytes(buf.ptr.add(off), 0, row_tile_bytes) };
+            }
+        }
+        Ok(NpuAct {
+            ptr: buf.ptr as *mut u16,
+            lay,
+            buf_off: 0,
+            slot: buf.slot,
+            session,
+        })
+    }
+
     /// Y = X W^T for `lin`: one backend GEMM per blob on `lin.session` (each writes its output tiles of its K chunk),
     /// partial sums left for `NpuOut::row`. `x` must have been made for the same session.
     pub fn run(&self, lin: &NpuLinear, x: &NpuAct) -> Result<NpuOut, String> {

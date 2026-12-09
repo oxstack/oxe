@@ -100,6 +100,8 @@ pub type NpuMmFn = unsafe extern "C" fn(
     t: i64,
     x: *const f32,
     y: *mut f32,
+    ith: c_int,
+    nth: c_int,
     ud: *mut c_void,
 ) -> c_int;
 
@@ -1271,6 +1273,17 @@ mod s1_tests {
     fn fast_neon_ops_selftest() {
         assert!(super::selftest_fast_ops(1));
         assert!(super::selftest_fast_ops(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fuse_gdn_and_attn_selftest() {
+        assert!(super::selftest_fuse_gdn(1));
+        assert!(super::selftest_fuse_gdn(6));
+        assert!(super::selftest_fuse_gdn(8));
+        assert!(super::selftest_fuse_attn(1));
+        assert!(super::selftest_fuse_attn(6));
+        assert!(super::selftest_fuse_attn(8));
     }
 
     /// The real Flash shards (headers only; skipped when absent) pass the parser limits and

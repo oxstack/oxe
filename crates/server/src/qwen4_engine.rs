@@ -198,13 +198,15 @@ impl Qwen4Engine {
             None
         };
         let experts = if cfg!(target_arch = "aarch64") {
+            // `GraphCtx::try_new` and `ctx.mtp_init` already allocated and zeroed their KV/GDN
+            // state buffers before we sample `MemAvailable` in `Qwen4Experts::open`, so reserve
+            // only graph-compute scratch here instead of double-counting `ctx.state_bytes()`.
             let extra_buf = if mtp.is_some() {
                 384u64 << 20
             } else {
                 256u64 << 20
             };
-            let kv_budget = (ctx.state_bytes() as u64).saturating_add(extra_buf);
-            match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, kv_budget) {
+            match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf) {
                 Ok(exp) => {
                     let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
                         as *mut std::ffi::c_void;
@@ -230,9 +232,10 @@ impl Qwen4Engine {
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
             executor: 1,
-            // Enable parameterized S-c fused decode phases: P1 hc_mix (1), P5 router (2),
-            // P6 shexp+combine (4), P2 hc_post (8)
-            fuse: 1 | 2 | 4 | 8,
+            // Enable all parameterized S-c fused decode/verify phases:
+            // P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), P2 hc_post (8),
+            // P3/P4 GDN pre+post (16), P7 attn pre+post (32)
+            fuse: 1 | 2 | 4 | 8 | 16 | 32,
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);
