@@ -136,6 +136,7 @@ kernel_decls! {
     fn fg_set_repack_ops(ops: *const FgRepackOps);
     fn fg_model_mark_repacked(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_selftest_repack(nth: c_int) -> c_int;
+    fn fg_selftest_fast_ops(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     // PREFILL (csrc/flash_dense.cpp): multi-column dense matmul
@@ -1133,6 +1134,13 @@ pub fn selftest_repack(nth: usize) -> bool {
     unsafe { fg_selftest_repack(nth as c_int) == 0 }
 }
 
+/// Model-free test of NEON Gated DeltaNet (`fg_gdn_x4_op`) and fused RMSNorm/L2Norm/Sigmoid ops.
+#[cfg(target_arch = "aarch64")]
+pub fn selftest_fast_ops(nth: usize) -> bool {
+    // SAFETY: self-contained model-free check.
+    unsafe { fg_selftest_fast_ops(nth as c_int) == 0 }
+}
+
 /// Multi-column dense matmul self-test (synthetic, no model): tiles == scalar definitions, op bitwise == ggml_mul_mat.
 pub fn selftest_dense(nth: usize) -> bool {
     // SAFETY: self-contained.
@@ -1256,6 +1264,13 @@ mod s1_tests {
         super::ensure_repack_ops();
         assert!(super::selftest_repack(1));
         assert!(super::selftest_repack(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fast_neon_ops_selftest() {
+        assert!(super::selftest_fast_ops(1));
+        assert!(super::selftest_fast_ops(8));
     }
 
     /// The real Flash shards (headers only; skipped when absent) pass the parser limits and
