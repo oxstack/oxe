@@ -2412,8 +2412,16 @@ size_t fg_ctx_recurrent_bytes(const fg_ctx * c) {
     return n;
 }
 void fg_ctx_save_recurrent(const fg_ctx * c, void * buf) {
-    char * p = (char *) buf;
-    for (auto * t : recurrent_tensors(c)) { std::memcpy(p, t->data, ggml_nbytes(t)); p += ggml_nbytes(t); }
+    const auto v = recurrent_tensors(c);
+    std::vector<size_t> offs(v.size());
+    size_t off = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        offs[i] = off;
+        off += ggml_nbytes(v[i]);
+    }
+    const int nv = (int) v.size();
+#pragma omp parallel for schedule(static) num_threads(nv < 6 ? (nv > 0 ? nv : 1) : 6)
+    for (int i = 0; i < nv; ++i) std::memcpy((char *) buf + offs[i], v[i]->data, ggml_nbytes(v[i]));
 }
 int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
     if (pos > c->toks.size()) return -1;
@@ -3407,7 +3415,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->fresh = false;
     if (vmode) {
         const int n_h = n_tokens;
-        if (ext->h_all) std::memcpy(ext->h_all, g.h_src->data, sizeof(float) * N_EMBD * HC * n_h);
+        if (ext->h_all) std::memcpy(ext->h_all, g.h_src->data, sizeof(float) * (size_t) m.shape.embedding * HC * (size_t) n_h);
         c->mtp_stats[2] += g.cols_fallback;
     }
     if (vmode == 1) {
@@ -3416,7 +3424,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         c->pend.gdn.clear();
         c->pend.conv.clear();
         for (auto & e : g.pend_gdn)
-            c->pend.gdn.push_back({(float *) e.first->data, (const float *) e.second->data + SSM_D * SSM_VH * n_tokens});
+            c->pend.gdn.push_back({(float *) e.first->data, (const float *) e.second->data + SSM_D * m.shape.value_heads * n_tokens});
         for (auto & e : g.pend_conv) c->pend.conv.push_back({(float *) e.state->data, (const float *) e.input->data, e.cols, e.ch});
         c->pend.n = n_tokens;
         c->pend.p0 = p0;

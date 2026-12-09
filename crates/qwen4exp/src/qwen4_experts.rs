@@ -358,7 +358,11 @@ fn mem_available_bytes() -> u64 {
     };
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
                 return kb * 1024;
             }
         }
@@ -382,9 +386,7 @@ fn sidecar_path_for(model_path: &Path) -> PathBuf {
     }
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")
-        });
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
     cache_root.join("oxe/qwen4-r4").join(fname)
 }
 
@@ -451,7 +453,9 @@ fn check_sidecar(
             return false;
         }
     }
-    std::fs::metadata(path).map(|md| md.len() == total).unwrap_or(false)
+    std::fs::metadata(path)
+        .map(|md| md.len() == total)
+        .unwrap_or(false)
 }
 
 fn build_sidecar(
@@ -550,9 +554,24 @@ fn build_sidecar(
                 .map_err(|e| format!("{dn}: {e}"))?;
             // Drop source shard pages so building the sidecar doesn't pollute page cache
             unsafe {
-                libc::posix_fadvise(fg.as_raw_fd(), og as i64, src_g.len() as i64, libc::POSIX_FADV_DONTNEED);
-                libc::posix_fadvise(fu.as_raw_fd(), ou as i64, src_u.len() as i64, libc::POSIX_FADV_DONTNEED);
-                libc::posix_fadvise(fd.as_raw_fd(), od as i64, src_d.len() as i64, libc::POSIX_FADV_DONTNEED);
+                libc::posix_fadvise(
+                    fg.as_raw_fd(),
+                    og as i64,
+                    src_g.len() as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+                libc::posix_fadvise(
+                    fu.as_raw_fd(),
+                    ou as i64,
+                    src_u.len() as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+                libc::posix_fadvise(
+                    fd.as_raw_fd(),
+                    od as i64,
+                    src_d.len() as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
             }
 
             // Copy & R4-transform all `n` experts in parallel across CPU cores
@@ -685,10 +704,12 @@ impl Qwen4Experts {
             build_sidecar(weights, &geom, total_sidecar_bytes, &path)?;
         }
 
-        let sidecar_fd = crate::uring::open_direct(&path).or_else(|_| {
-            use std::os::unix::io::IntoRawFd;
-            File::open(&path).map(|f| f.into_raw_fd())
-        }).map_err(|e| format!("{}: {e}", path.display()))?;
+        let sidecar_fd = crate::uring::open_direct(&path)
+            .or_else(|_| {
+                use std::os::unix::io::IntoRawFd;
+                File::open(&path).map(|f| f.into_raw_fd())
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))?;
 
         // Auto-size bounded LFU cache from current MemAvailable (keep >= 2.5 GiB headroom + KV budget)
         let avail = mem_available_bytes();
@@ -1033,7 +1054,11 @@ impl Qwen4Experts {
             FG_EXP_GATE | FG_EXP_UP => {
                 let sh = &*self.sh.get();
                 let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
-                let part_off = if c.kind == FG_EXP_GATE { 0 } else { g.gate_bytes };
+                let part_off = if c.kind == FG_EXP_GATE {
+                    0
+                } else {
+                    g.gate_bytes
+                };
                 let pairs = nt * TOP_K;
                 const CHUNK_R: usize = 32;
                 let n_chunks = FF_EXP / CHUNK_R;
@@ -1074,8 +1099,8 @@ impl Qwen4Experts {
                     let t = p / TOP_K;
                     let s = p % TOP_K;
                     let r0 = (u % n_chunks) * CHUNK_R;
-                    let out = ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32)
-                        .add(r0);
+                    let out =
+                        ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32).add(r0);
                     Self::matvec_r4_or_dot(
                         g.gate_w,
                         g.gate_r4,
@@ -1117,8 +1142,8 @@ impl Qwen4Experts {
                     let ent = sh.dec_entries[p];
                     self.wait_ready(ent);
                     let r0 = (u % n_chunks) * CHUNK_R;
-                    let out = ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32)
-                        .add(r0);
+                    let out =
+                        ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32).add(r0);
                     Self::matvec_r4_or_dot(
                         g.down_w,
                         g.down_r4,
@@ -1275,8 +1300,7 @@ impl Qwen4Experts {
                         let s = u / DN_PER_EXP;
                         let r0 = (u % DN_PER_EXP) * DN_CHUNK;
                         let ent = *entries_ptr.add(s);
-                        let out =
-                            ((c.dst as *mut u8).add(s * c.dst_nb1) as *mut f32).add(r0);
+                        let out = ((c.dst as *mut u8).add(s * c.dst_nb1) as *mut f32).add(r0);
                         Self::matvec_r4_or_dot(
                             g.down_w,
                             g.down_r4,
@@ -1332,17 +1356,6 @@ impl Qwen4Experts {
                         sh.b_pairs[idx].extend_from_slice(&sh.b_buckets[e]);
                         sh.b_buckets[e].clear();
                     }
-                    // Fast-path: for T == 1, quantize the single row right here on thread 0 to save a barrier
-                    if nt == 1 {
-                        let x = c.src;
-                        kernels_sys::quantize_row_raw(
-                            kernels_sys::ActType::Q8K,
-                            x,
-                            sh.b_xq.as_mut_ptr(),
-                            N_EMBD,
-                        );
-                    }
-
                     let wave_max = if pool.n == EXPERTS || nd <= pool.n {
                         nd.max(1)
                     } else {
@@ -1351,6 +1364,14 @@ impl Qwen4Experts {
                     let n_waves = nd.div_ceil(wave_max);
                     sh.b_wave_max = wave_max;
                     sh.b_n_waves = n_waves;
+                    if nt <= 4 && n_waves == 1 {
+                        let need_f = nt * TOP_K * FF_EXP;
+                        if sh.t1_gate.len() < need_f {
+                            sh.t1_gate.resize(need_f, 0.0);
+                            sh.t1_up.resize(need_f, 0.0);
+                            sh.t1_aq.resize(nt * TOP_K * aq_rb, 0);
+                        }
+                    }
 
                     // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps
                     if n_waves > 0 {
@@ -1419,6 +1440,146 @@ impl Qwen4Experts {
                 let n_waves = (*self.sh.get()).b_n_waves;
                 let wave_max = (*self.sh.get()).b_wave_max;
                 let nd = (*self.sh.get()).b_experts.len();
+
+                // Fine-grained chunked path for small verify batches (nt in 2..=4, single wave):
+                // splits each unique expert into 4 row chunks (~56-96 units across nth threads)
+                // so all threads stay balanced while keeping weights hot across shared tokens.
+                if nt <= 4 && n_waves == 1 && nd > 0 {
+                    let entries = &(&(*self.sh.get()).b_wave_entries)[0];
+                    let t1_gate = (*self.sh.get()).t1_gate.as_mut_ptr();
+                    let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
+                    let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
+
+                    // Step 1: 4 chunks of 128 rows per unique expert for gate + up, resident-first
+                    const GU_CHUNK: usize = 128;
+                    const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 4
+                    let gu_total = nd * GU_PER_EXP;
+                    let u0 = gu_total * ith / nth;
+                    let u1 = gu_total * (ith + 1) / nth;
+                    let mut deferred = [0u16; 128];
+                    let mut n_def = 0usize;
+                    for u in u0..u1 {
+                        let e_idx = u / GU_PER_EXP;
+                        let ent = entries[e_idx];
+                        if ent.ready() {
+                            let r0 = (u % GU_PER_EXP) * GU_CHUNK;
+                            let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                            for &(tok, slot) in pairs {
+                                let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
+                                let xq = xq_base.add(tok as usize * xq_rb);
+                                Self::matvec_r4_or_dot(
+                                    g.gate_w,
+                                    g.gate_r4,
+                                    N_EMBD,
+                                    ent.ptr,
+                                    r0,
+                                    GU_CHUNK,
+                                    xq,
+                                    t1_gate.add(off),
+                                );
+                                Self::matvec_r4_or_dot(
+                                    g.gate_w,
+                                    g.gate_r4,
+                                    N_EMBD,
+                                    ent.ptr.add(g.gate_bytes),
+                                    r0,
+                                    GU_CHUNK,
+                                    xq,
+                                    t1_up.add(off),
+                                );
+                            }
+                        } else {
+                            deferred[n_def] = u as u16;
+                            n_def += 1;
+                        }
+                    }
+                    for &du in &deferred[..n_def] {
+                        let u = du as usize;
+                        let e_idx = u / GU_PER_EXP;
+                        let ent = entries[e_idx];
+                        self.wait_ready(ent);
+                        let r0 = (u % GU_PER_EXP) * GU_CHUNK;
+                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        for &(tok, slot) in pairs {
+                            let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
+                            let xq = xq_base.add(tok as usize * xq_rb);
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_r4,
+                                N_EMBD,
+                                ent.ptr,
+                                r0,
+                                GU_CHUNK,
+                                xq,
+                                t1_gate.add(off),
+                            );
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_r4,
+                                N_EMBD,
+                                ent.ptr.add(g.gate_bytes),
+                                r0,
+                                GU_CHUNK,
+                                xq,
+                                t1_up.add(off),
+                            );
+                        }
+                    }
+                    self.barrier.wait(nth);
+
+                    // Step 2: SwiGLU + Q8_K quantize across all nt * TOP_K pairs
+                    let total_pairs = nt * TOP_K;
+                    let mut act_buf = [0f32; FF_EXP];
+                    let mut p = ith;
+                    while p < total_pairs {
+                        fg_vec_swiglu(
+                            FF_EXP as c_int,
+                            act_buf.as_mut_ptr(),
+                            t1_gate.add(p * FF_EXP),
+                            t1_up.add(p * FF_EXP),
+                        );
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            act_buf.as_ptr(),
+                            t1_aq.add(p * aq_rb),
+                            FF_EXP,
+                        );
+                        p += nth;
+                    }
+                    self.barrier.wait(nth);
+
+                    // Step 3: 4 chunks of 512 rows per unique expert for down
+                    const DN_CHUNK: usize = 512;
+                    const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 4
+                    let dn_total = nd * DN_PER_EXP;
+                    let d0 = dn_total * ith / nth;
+                    let d1 = dn_total * (ith + 1) / nth;
+                    for u in d0..d1 {
+                        let e_idx = u / DN_PER_EXP;
+                        let r0 = (u % DN_PER_EXP) * DN_CHUNK;
+                        let ent = entries[e_idx];
+                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        for &(tok, slot) in pairs {
+                            let p_idx = tok as usize * TOP_K + slot as usize;
+                            let out = ((c.dst as *mut u8)
+                                .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
+                                as *mut f32)
+                                .add(r0);
+                            Self::matvec_r4_or_dot(
+                                g.down_w,
+                                g.down_r4,
+                                FF_EXP,
+                                ent.ptr.add(2 * g.gate_bytes),
+                                r0,
+                                DN_CHUNK,
+                                t1_aq.add(p_idx * aq_rb),
+                                out,
+                            );
+                        }
+                    }
+                    return;
+                }
+
                 let ts = &mut *self.scratch[ith % self.scratch.len()].get();
                 let mut act_ptrs = Vec::<*const u8>::new();
                 let mut gate_ptrs = Vec::<*mut f32>::new();

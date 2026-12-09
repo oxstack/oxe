@@ -249,7 +249,9 @@ pub struct GraphModel {
     pub(crate) m: *mut FgModel,
     pub maps: Vec<Mapped>,
     _dense_arena: Option<crate::uring::Arena>,
+    pub(crate) _mtp_arena: Option<crate::uring::Arena>,
     _names: Vec<CString>,
+    pub(crate) _mtp_names: Vec<CString>,
 }
 unsafe impl Send for GraphModel {}
 unsafe impl Sync for GraphModel {}
@@ -488,13 +490,35 @@ impl GraphModel {
                                 }
                                 // SAFETY: disjoint tensor ranges inside dense_arena.
                                 let ptr = unsafe { (base as *mut u8).add(off + r0 * rb) };
-                                unsafe { std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes) };
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes)
+                                };
                                 let ok = unsafe {
                                     match ty {
-                                        12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(tmp.as_ptr(), ptr, nr as i64, k as i64),
-                                        13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(tmp.as_ptr(), ptr, nr as i64, k as i64),
-                                        14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(tmp.as_ptr(), ptr, nr as i64, k as i64),
-                                        8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(tmp.as_ptr(), ptr, nr as i64, k as i64),
+                                        12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
+                                        8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(
+                                            tmp.as_ptr(),
+                                            ptr,
+                                            nr as i64,
+                                            k as i64,
+                                        ),
                                         _ => -1,
                                     }
                                 };
@@ -550,7 +574,9 @@ impl GraphModel {
             m,
             maps,
             _dense_arena: dense_arena,
+            _mtp_arena: None,
             _names: names,
+            _mtp_names: Vec::new(),
         })
     }
 }
@@ -831,11 +857,20 @@ impl GraphCtx {
     }
     /// Recurrent snapshot at the current position (GDN conv/ssm + PLE history).
     pub fn save_recurrent(&self) -> (usize, Vec<u8>) {
+        let mut b = Vec::new();
+        let pos = self.save_recurrent_into(&mut b);
+        (pos, b)
+    }
+    /// Recurrent snapshot written into a caller-owned buffer (reuses pages across cycles).
+    pub fn save_recurrent_into(&self, dst: &mut Vec<u8>) -> usize {
         // SAFETY: buffer sized by the context.
         unsafe {
-            let mut b = vec![0u8; fg_ctx_recurrent_bytes(self.c)];
-            fg_ctx_save_recurrent(self.c, b.as_mut_ptr() as *mut c_void);
-            (self.pos(), b)
+            let need = fg_ctx_recurrent_bytes(self.c);
+            if dst.len() != need {
+                dst.resize(need, 0);
+            }
+            fg_ctx_save_recurrent(self.c, dst.as_mut_ptr() as *mut c_void);
+            self.pos()
         }
     }
     /// Back to a snapshot taken at `pos` (<= the current position).

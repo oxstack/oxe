@@ -66,7 +66,8 @@ static void fg_mtp_ctx_free(fg_ctx * c) {
     if (c->mtp->sctx) ggml_free(c->mtp->sctx);
     delete c->mtp;
     c->mtp = nullptr;
-    c->k_l[N_LAYER] = c->v_l[N_LAYER] = c->ik_l[N_LAYER] = nullptr;
+    const int64_t il = c->m ? c->m->shape.layers : N_LAYER;
+    c->k_l[il] = c->v_l[il] = c->ik_l[il] = nullptr;
 }
 
 namespace {
@@ -188,9 +189,10 @@ int fg_commit(fg_ctx * c, int m) {
     if (m < 1 || m > p.n) return -2;
     const int slot = p.n - m;
     const int ng = (int) p.gdn.size();
-    // 36 x 3 MB: only this copy advances the GDN states (the verify graph does not write them)
+    const size_t ssm_elems = (size_t) c->m->shape.ssm_state();
+    // only this copy advances the GDN states (the verify graph does not write them)
 #pragma omp parallel for schedule(static) num_threads(ng < 8 ? (ng > 0 ? ng : 1) : 8)
-    for (int i = 0; i < ng; ++i) std::memcpy(p.gdn[i].state, p.gdn[i].snaps + (size_t) slot * N_EMBD_S, sizeof(float) * N_EMBD_S);
+    for (int i = 0; i < ng; ++i) std::memcpy(p.gdn[i].state, p.gdn[i].snaps + (size_t) slot * ssm_elems, sizeof(float) * ssm_elems);
     for (const auto & e : p.conv) {
         const int64_t w = e.cols + p.n; // conv input: [cols + n, ch], column j of channel ch at ch * w + j
         for (int64_t ch = 0; ch < e.ch; ++ch) std::memcpy(e.state + ch * e.cols, e.input + ch * w + m, sizeof(float) * e.cols);
@@ -215,11 +217,18 @@ void fg_mtp_stats(const fg_ctx * c, double * out4) {
     for (int i = 0; i < 4; ++i) out4[i] = c->mtp_stats[i];
 }
 
+int fg_ctx_h_dim(const fg_ctx * c) {
+    return c && c->m ? (int) (c->m->shape.embedding * HC) : (int) (N_EMBD * HC);
+}
+
 int fg_mtp_attach(fg_model * m, const fg_tensor_ref * refs, int n, const fg_region * region) {
-    if (m->shape.layers != flash_shape.layers) return -1; // the draft head has Flash geometry
+    if (!m || !refs || !region) return -1;
     if (m->mtp && m->mtp->ctx) return -3; // one head per model
     if (!m->mtp) m->mtp = new fg_mtp_model();
     fg_mtp_model & H = *m->mtp;
+    const int64_t il_mtp = m->shape.layers;
+    const int64_t embd = m->shape.embedding;
+    const int64_t n_exp = m->shape.experts;
     ggml_init_params ip = {(size_t) (n + 8) * ggml_tensor_overhead(), nullptr, true};
     H.ctx = ggml_init(ip);
     H.buf = ggml_backend_cpu_buffer_from_ptr(region->base, region->size);
@@ -234,7 +243,7 @@ int fg_mtp_attach(fg_model * m, const fg_tensor_ref * refs, int n, const fg_regi
         H.by_name[r.name] = t;
     }
     bool ok = true;
-    const std::string pre = "blk." + std::to_string((int) N_LAYER) + ".";
+    const std::string pre = "blk." + std::to_string((int) il_mtp) + ".";
     auto get = [&](const char * s) -> ggml_tensor * {
         auto it = H.by_name.find(pre + s);
         if (it == H.by_name.end()) {
@@ -247,18 +256,18 @@ int fg_mtp_attach(fg_model * m, const fg_tensor_ref * refs, int n, const fg_regi
     auto norm2 = [&](const char * s) -> ggml_tensor * {
         ggml_tensor * t = get(s);
         if (!t) return nullptr;
-        if (ggml_nelements(t) != N_EMBD * HC) {
+        if (ggml_nelements(t) != embd * HC) {
             std::fprintf(stderr, "flash_mtp: %s%s is not [n_embd * hc]\n", pre.c_str(), s);
             ok = false;
             return nullptr;
         }
-        t->ne[0] = N_EMBD;
+        t->ne[0] = embd;
         t->ne[1] = HC;
-        t->nb[1] = t->nb[0] * N_EMBD;
+        t->nb[1] = t->nb[0] * embd;
         t->nb[2] = t->nb[3] = t->nb[1] * HC;
         return t;
     };
-    Layer & L = m->layers[N_LAYER];
+    Layer & L = m->layers[il_mtp];
     L = Layer{};
     L.hc_attn_norm = norm2("hc_attn_norm.weight");
     L.hc_attn_down = get("hc_attn_down.weight");
@@ -292,12 +301,12 @@ int fg_mtp_attach(fg_model * m, const fg_tensor_ref * refs, int n, const fg_regi
     H.hc_head_norm = norm2("nextn.hc_head_norm.weight");
     H.hc_head_down = get("nextn.hc_head_down.weight");
     H.hc_head_up = get("nextn.hc_head_up.weight");
-    if (ok && (H.eh_proj->ne[0] != 2 * N_EMBD || H.eh_proj->ne[1] != N_EMBD || L.ffn_up_exps->ne[2] != N_EXPERT)) {
+    if (ok && (H.eh_proj->ne[0] != 2 * embd || H.eh_proj->ne[1] != embd || L.ffn_up_exps->ne[2] != n_exp)) {
         std::fprintf(stderr, "flash_mtp: head tensor shapes do not match this model\n");
         ok = false;
     }
     if (!ok) {
-        m->layers[N_LAYER] = Layer{};
+        m->layers[il_mtp] = Layer{};
         ggml_backend_buffer_free(H.buf);
         ggml_free(H.ctx);
         H.buf = nullptr;
@@ -306,6 +315,14 @@ int fg_mtp_attach(fg_model * m, const fg_tensor_ref * refs, int n, const fg_regi
         H.eh_proj = nullptr;
         return -1;
     }
+    return 0;
+}
+
+int fg_mtp_mark_repacked(fg_model * m, const char * name) {
+    if (!m || !m->mtp || !name) return -1;
+    auto it = m->mtp->by_name.find(name);
+    if (it == m->mtp->by_name.end() || !it->second) return -1;
+    it->second->extra = (void *) &g_repack_tag;
     return 0;
 }
 
@@ -329,18 +346,41 @@ int fg_mtp_set_vocab(fg_model * m, const int32_t * ids, int n) {
     return 0;
 }
 
+int fg_mtp_set_vocab_raw(fg_model * m, const int32_t * ids, int n, const void * row_bytes, int repacked) {
+    if (!m->mtp) m->mtp = new fg_mtp_model();
+    fg_mtp_model & H = *m->mtp;
+    fg_mtp_sub_free(&H);
+    if (n <= 0) return 0;
+    if (!row_bytes) return -1;
+    const size_t rs = m->output->nb[1];
+    for (int i = 0; i < n; ++i)
+        if (ids[i] < 0 || ids[i] >= m->output->ne[1]) return -1;
+    H.sub_data = std::aligned_alloc(64, GGML_PAD(rs * (size_t) n + 64, 64));
+    if (!H.sub_data) return -2;
+    std::memcpy(H.sub_data, row_bytes, rs * (size_t) n);
+    ggml_init_params ip = {4 * ggml_tensor_overhead(), nullptr, true};
+    H.sub_ctx = ggml_init(ip);
+    H.out_sub = ggml_new_tensor_2d(H.sub_ctx, m->output->type, m->output->ne[0], n);
+    ggml_set_name(H.out_sub, "output_sub.weight");
+    H.out_sub->data = H.sub_data;
+    if (repacked) H.out_sub->extra = (void *) &g_repack_tag;
+    H.sub_ids.assign(ids, ids + n);
+    return 0;
+}
+
 int fg_mtp_ctx_init(fg_ctx * c) {
     if (!c->m->mtp || !c->m->mtp->eh_proj) return -1;
+    const int64_t il = c->m->shape.layers;
     if (!c->mtp) {
         c->mtp = new fg_mtp_ctx();
         ggml_init_params ip = {8 * ggml_tensor_overhead(), nullptr, true};
         c->mtp->sctx = ggml_init(ip);
-        c->k_l[N_LAYER] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, HEAD_D * N_HEAD_KV, c->n_ctx);
-        c->v_l[N_LAYER] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, HEAD_D * N_HEAD_KV, c->n_ctx);
-        c->ik_l[N_LAYER] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, 2 * IDX_D, c->n_ctx);
-        ggml_set_name(c->k_l[N_LAYER], "cache_k_mtp");
-        ggml_set_name(c->v_l[N_LAYER], "cache_v_mtp");
-        ggml_set_name(c->ik_l[N_LAYER], "cache_idx_k_mtp");
+        c->k_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, HEAD_D * N_HEAD_KV, c->n_ctx);
+        c->v_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, HEAD_D * N_HEAD_KV, c->n_ctx);
+        c->ik_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, 2 * IDX_D, c->n_ctx);
+        ggml_set_name(c->k_l[il], "cache_k_mtp");
+        ggml_set_name(c->v_l[il], "cache_v_mtp");
+        ggml_set_name(c->ik_l[il], "cache_idx_k_mtp");
         c->mtp->sbuf = ggml_backend_alloc_ctx_tensors(c->mtp->sctx, c->backend);
         c->mtp->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
     }
@@ -354,7 +394,8 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     if (!m.mtp || !m.mtp->eh_proj || !c->mtp) return -1;
     if (n <= 0 || pos0 + (uint32_t) n > c->n_ctx) return -2;
     fg_mtp_model & H = *m.mtp;
-    const int il = (int) N_LAYER;
+    const int il = (int) m.shape.layers;
+    const int64_t embd = m.shape.embedding;
     const Layer & L = m.layers[il];
     // sizes: as fg_decode_impl, for the head's own cells
     const uint32_t n_cells = pos0 + (uint32_t) n;
@@ -394,7 +435,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         return t;
     };
     g.inp_tokens = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n));
-    ggml_tensor * h_in = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, N_EMBD * HC, n));
+    ggml_tensor * h_in = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, embd * HC, n));
     g.idx_k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
     g.pool_cells = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool));
     g.pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_pool));
@@ -412,12 +453,12 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     // graph_mtp: [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream (the trunk's token table, as the merged load)
     ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
     g.cb(e, "mtp_tok_embd", il);
-    ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, N_EMBD, HC, n), H.hnorm, il);
+    ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
     g.cb(h_norm, "mtp_hnorm", il);
     ggml_tensor * e_norm = g.build_norm(e, H.enorm, il);
-    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, N_EMBD, 1, n), N_EMBD, HC, n, 1);
+    e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, embd, 1, n), embd, HC, n, 1);
     g.cb(e_norm, "mtp_enorm", il);
-    ggml_tensor * res_hc = g.mm(H.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [N_EMBD, HC, n]
+    ggml_tensor * res_hc = g.mm(H.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [embd, HC, n]
     g.cb(res_hc, "mtp_eh_proj", il);
 
     G::hc_mix attn_mix = g.build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il);
@@ -433,12 +474,12 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         cur = g.build_layer_ffn(ffn_mix.cur, il);
         res_hc = g.build_hc_combine(res_hc, cur, ffn_mix.inject, il);
         // the next draft step reads the last row's residual as its h
-        ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, N_EMBD * HC, n);
+        ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, embd * HC, n);
         hrow = ggml_get_rows(ctx0, flat, g.inp_out_ids);
         g.cb(hrow, "h_nextn", il);
         ggml_set_output(hrow);
         ggml_build_forward_expand(gf, hrow);
-        G::hc_mix head_mix = g.build_hc_mix(ggml_reshape_3d(ctx0, hrow, N_EMBD, HC, 1), H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
+        G::hc_mix head_mix = g.build_hc_mix(ggml_reshape_3d(ctx0, hrow, embd, HC, 1), H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
         out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
         g.cb(out, "result_output", -1);
         ggml_set_output(out);
@@ -453,7 +494,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         return -3;
     }
     std::memcpy(g.inp_tokens->data, tokens, sizeof(int32_t) * n);
-    std::memcpy(h_in->data, h, sizeof(float) * N_EMBD * HC * n);
+    std::memcpy(h_in->data, h, sizeof(float) * (size_t) embd * HC * (size_t) n);
     ((int32_t *) g.inp_out_ids->data)[0] = n - 1;
     mtp_fill_attn_inputs(g, n, pos0, n_kv, n_pool, n_pool_real, new_pools, n_new_g);
     ggml_backend_cpu_set_n_threads(c->backend, n_threads);
@@ -473,7 +514,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         for (int64_t i = 0; i < nv; ++i) sum += std::exp((double) l[i] - (double) l[best]);
         if (tok) *tok = H.sub_ids.empty() ? (int32_t) best : H.sub_ids[(size_t) best];
         if (prob) *prob = (float) (1.0 / sum);
-        if (h_out) std::memcpy(h_out, hrow->data, sizeof(float) * N_EMBD * HC);
+        if (h_out) std::memcpy(h_out, hrow->data, sizeof(float) * (size_t) embd * HC);
     }
     ggml_free(ctx0);
     return 0;
