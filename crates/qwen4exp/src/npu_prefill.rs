@@ -159,7 +159,6 @@ pub struct Qwen4NpuPrefill {
     pub min_tokens: usize,
     pub fmt: WFmt,
     pub placed_bytes: usize,
-    pack_threads: usize,
 }
 
 impl Qwen4NpuPrefill {
@@ -317,7 +316,6 @@ impl Qwen4NpuPrefill {
             min_tokens: min_tokens.max(1),
             fmt,
             placed_bytes,
-            pack_threads,
         }))
     }
 
@@ -365,96 +363,38 @@ impl Qwen4NpuPrefill {
         let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
         let act = ctx.act(lin.session, 0, t, lin.k, lin.kc)?;
 
-        let bad_in = AtomicBool::new(false);
         let n_full = t / 32;
-        if n_full >= 2 && self.pack_threads > 1 {
-            let n_workers = self.pack_threads.min(n_full);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|sc| {
-                for _ in 0..n_workers {
-                    sc.spawn(|| loop {
-                        let rt = next.fetch_add(1, Ordering::Relaxed);
-                        if rt >= n_full {
-                            break;
-                        }
-                        let sl = &x[rt * 32 * k..(rt + 1) * 32 * k];
-                        if sl.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) {
-                            bad_in.store(true, Ordering::Relaxed);
-                            continue;
-                        }
-                        // SAFETY: disjoint 32-token row tiles in `act`.
-                        unsafe {
-                            act.put_tile_rows(rt, 0, k, sl);
-                        }
-                    });
-                }
-            });
-        } else {
-            for rt in 0..n_full {
-                let sl = &x[rt * 32 * k..(rt + 1) * 32 * k];
-                if sl.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) {
-                    bad_in.store(true, Ordering::Relaxed);
-                    break;
-                }
-                // SAFETY: disjoint 32-token row tiles in `act`.
-                unsafe {
-                    act.put_tile_rows(rt, 0, k, sl);
-                }
+        for rt in 0..n_full {
+            let sl = &x[rt * 32 * k..(rt + 1) * 32 * k];
+            if sl.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) {
+                return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            // SAFETY: disjoint 32-token row tiles in `act`.
+            unsafe {
+                act.put_tile_rows(rt, 0, k, sl);
             }
         }
         for row in n_full * 32..t {
             let sl = &x[row * k..(row + 1) * k];
             if sl.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) {
-                bad_in.store(true, Ordering::Relaxed);
-                break;
+                return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
             }
             // SAFETY: padding tokens were zeroed by `ctx.act`; row is within bounds.
             unsafe {
                 act.put(row, 0, sl);
             }
         }
-        if bad_in.load(Ordering::Relaxed) {
-            return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
-        }
 
         let out = ctx.run(lin, &act)?;
 
-        let bad_out = AtomicBool::new(false);
-        if n_full >= 2 && self.pack_threads > 1 {
-            let full_out = &mut y[..n_full * 32 * o];
-            let chunk_elems = 32 * o;
-            let n_workers = self.pack_threads.min(n_full);
-            let tiles_per_worker = n_full.div_ceil(n_workers);
-            std::thread::scope(|sc| {
-                for (wi, chunk) in full_out
-                    .chunks_mut(tiles_per_worker * chunk_elems)
-                    .enumerate()
-                {
-                    let rt0 = wi * tiles_per_worker;
-                    let bad_out = &bad_out;
-                    sc.spawn(move || {
-                        for (di, tile_dst) in chunk.chunks_exact_mut(chunk_elems).enumerate() {
-                            // SAFETY: `out` is immutable until next `ctx.run`, `rt0 + di < n_full`.
-                            unsafe {
-                                out.tile_rows(rt0 + di, 0, o, tile_dst);
-                            }
-                            if tile_dst.iter().any(|v| !v.is_finite()) {
-                                bad_out.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    });
-                }
-            });
-        } else {
-            for rt in 0..n_full {
-                let dst = &mut y[rt * 32 * o..(rt + 1) * 32 * o];
-                // SAFETY: `out` is valid for the duration of the lock.
-                unsafe {
-                    out.tile_rows(rt, 0, o, dst);
-                }
-                if dst.iter().any(|v| !v.is_finite()) {
-                    bad_out.store(true, Ordering::Relaxed);
-                }
+        for rt in 0..n_full {
+            let dst = &mut y[rt * 32 * o..(rt + 1) * 32 * o];
+            // SAFETY: `out` is valid for the duration of the lock.
+            unsafe {
+                out.tile_rows(rt, 0, o, dst);
+            }
+            if dst.iter().any(|v| !v.is_finite()) {
+                return Err("qwen4-npu: nonfinite output".into());
             }
         }
         for row in n_full * 32..t {
@@ -464,12 +404,8 @@ impl Qwen4NpuPrefill {
                 out.row(row, 0, dst);
             }
             if dst.iter().any(|v| !v.is_finite()) {
-                bad_out.store(true, Ordering::Relaxed);
+                return Err("qwen4-npu: nonfinite output".into());
             }
-        }
-
-        if bad_out.load(Ordering::Relaxed) {
-            return Err("qwen4-npu: nonfinite output".into());
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.rows.fetch_add(t as u64, Ordering::Relaxed);
@@ -591,7 +527,6 @@ mod tests {
             min_tokens: 64,
             fmt: WFmt::W8,
             placed_bytes: o * k,
-            pack_threads: 2,
         };
 
         let mut x = vec![0.0f32; t * k];

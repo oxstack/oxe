@@ -170,9 +170,16 @@ Linux aarch64:
    cargo build --release --locked -p server --bin oxe-server --features flash-npu-device
    ```
 
-   Run `oxe-server` (or your `oxe.service` unit) with `OXN_ATTENDED=1` and
-   `FASTRPC_LIB=/usr/lib/libcdsprpc.so` in the environment, and pass `--oxe-npu-prefill device`
-   in the model's `arguments` in `~/.config/oxe/models.toml`:
+   Because `oxe serve` clears ambient environment variables when spawning `oxe-server`, add an
+   `[environment]` table to `~/.config/oxe/models.toml` alongside `--oxe-npu-prefill device` in
+   the model's `arguments`:
+
+   ```toml
+   [environment]
+   OXN_ATTENDED = "1"
+   FASTRPC_LIB = "/usr/lib/libcdsprpc.so"
+   ```
+
    - `device` (or `device:w8`): packs the 110 largest dense trunk projections in W8 (~1.32 GiB
      DMA-buf), keeping ~99% of routed experts cached in 32 GiB RAM while cutting medium-prompt
      prefill time by ~20% (`~141 tok/s` prefill, `~29.6 tok/s` decode on Purwa `UD-Q4_K_S`).
