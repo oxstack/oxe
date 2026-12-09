@@ -2703,9 +2703,10 @@ void gpu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const bool can_cpu = fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type);
     int rc = -1;
     if (c && !c->gpu_failed && c->gpu_mm_fn) {
-        // Adreno X1-45 (~0.71 TFLOPS FP16) vs 8x Oryon i8mm (~2.2 TFLOPS) -> ~18.75% GPU / 81.25% CPU.
-        int64_t t_gpu = (can_cpu && nth >= 2 && T >= 64) ? (((T * 3) / 16) & ~31LL) : T;
-        if (t_gpu < 32 || (T - t_gpu) < 32) t_gpu = T;
+        // Adreno X1-45 (~0.71 TFLOPS FP16, BM=64 tile) vs 8x Oryon i8mm (~2.2 TFLOPS):
+        // align t_gpu to 64 so zero GPU workgroups are wasted on padded rows (64/512 = 12.5%).
+        int64_t t_gpu = (can_cpu && nth >= 2 && T >= 128) ? ((T / 8) & ~63LL) : T;
+        if (t_gpu < 64 || (T - t_gpu) < 64) t_gpu = T;
         if (t_gpu < T) {
             rc = c->gpu_mm_fn(w->name, K, O, t_gpu, (const float *) x->data, nullptr, ith, nth, c->gpu_mm_ud);
             if (rc == 0) {

@@ -399,11 +399,11 @@ impl Qwen4Engine {
                     "qwen4-gpu: unsupported mode {mode:?} (expected vulkan or auto)"
                 )));
             }
-            // Keep budget modest when NPU is also loaded so 256/256 experts stay resident.
+            // Keep budget modest so 256/256 experts stay resident on 32 GiB unified-memory hosts.
             let budget = if npu_mode.is_some() {
-                1024usize << 20
+                768usize << 20
             } else {
-                2048usize << 20
+                1024usize << 20
             };
             match qwen4exp::vk_prefill::Qwen4VkPrefill::open(
                 &weights,

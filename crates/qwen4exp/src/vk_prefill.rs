@@ -579,8 +579,8 @@ mod imp {
     struct VkLinear {
         k: usize,
         o: usize,
-        /// Offset in `f16vec4` elements inside the shared `weights` slab.
-        b_off_vec4: u32,
+        /// Byte offset inside the shared `buf_b` slab (bound via STORAGE_BUFFER_DYNAMIC).
+        b_off_bytes: u32,
     }
 
     #[derive(Default)]
@@ -700,6 +700,7 @@ mod imp {
     impl Qwen4VkPrefill {
         unsafe fn init_device(
             slab_bytes: VkDeviceSize,
+            max_linear_bytes: VkDeviceSize,
             min_tokens: usize,
         ) -> Result<Self, String> {
             let f = VkFns::load()?;
@@ -817,7 +818,10 @@ mod imp {
             let a_sz = (MAX_ACT_ROWS * MAX_ACT_K * 2) as VkDeviceSize;
             let as_sz = (MAX_ACT_ROWS * 4) as VkDeviceSize;
             let c_sz = (MAX_ACT_ROWS * MAX_OUT_O * 4) as VkDeviceSize;
-            let b_sz = slab_bytes.max(4096);
+            let range_b = max_linear_bytes.max(4096);
+            // Pad buf_b by `range_b` so `dynamicOffset + range_b <= buf_b.size` even on the last linear,
+            // while keeping the active SSBO descriptor range strictly <= maxStorageBufferRange (128 MiB on Adreno).
+            let b_sz = slab_bytes.max(4096) + range_b;
             let buf_a = VkBuf::new(&f, dev, mem_idx, a_sz)?;
             let buf_b = VkBuf::new(&f, dev, mem_idx, b_sz)?;
             let buf_as = VkBuf::new(&f, dev, mem_idx, as_sz)?;
@@ -844,7 +848,7 @@ mod imp {
                 },
                 VkDescriptorSetLayoutBinding {
                     binding: 1,
-                    descriptor_type: 7,
+                    descriptor_type: 9, // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
                     descriptor_count: 1,
                     stage_flags: 0x20,
                     p_immutable_samplers: null(),
@@ -915,17 +919,23 @@ mod imp {
             if (f.vkCreateComputePipelines)(dev, 0, 1, &cpci, null(), &mut pipe) != 0 {
                 return Err("qwen4-gpu: vkCreateComputePipelines failed".into());
             }
-            let dps = VkDescriptorPoolSize {
-                ty: 7,
-                descriptor_count: 4,
-            };
+            let dps = [
+                VkDescriptorPoolSize {
+                    ty: 7,
+                    descriptor_count: 3,
+                },
+                VkDescriptorPoolSize {
+                    ty: 9,
+                    descriptor_count: 1,
+                },
+            ];
             let dpci = VkDescriptorPoolCreateInfo {
                 s_type: 33,
                 p_next: null(),
                 flags: 0,
                 max_sets: 1,
-                pool_size_count: 1,
-                p_pool_sizes: &dps,
+                pool_size_count: 2,
+                p_pool_sizes: dps.as_ptr(),
             };
             let mut dpool: VkDescriptorPool = 0;
             if (f.vkCreateDescriptorPool)(dev, &dpci, null(), &mut dpool) != 0 {
@@ -951,7 +961,7 @@ mod imp {
                 VkDescriptorBufferInfo {
                     buffer: buf_b.buf,
                     offset: 0,
-                    range: buf_b.size,
+                    range: range_b,
                 },
                 VkDescriptorBufferInfo {
                     buffer: buf_as.buf,
@@ -984,7 +994,7 @@ mod imp {
                     dst_binding: 1,
                     dst_array_element: 0,
                     descriptor_count: 1,
-                    descriptor_type: 7,
+                    descriptor_type: 9,
                     p_image_info: null(),
                     p_buffer_info: &bis[1],
                     p_texel_buffer_view: null(),
@@ -1104,20 +1114,28 @@ mod imp {
             // Compute exact slab size for tensors that fit within `budget_bytes`.
             let mut selected = Vec::new();
             let mut total_bytes = 0usize;
+            let mut max_linear_bytes = 0usize;
             for (shard, t) in candidates {
                 let k = t.shape[0] as usize;
                 let o = t.shape[1] as usize;
-                let fp16_bytes = k * o * 2;
+                let fp16_bytes = (k * o * 2).next_multiple_of(256);
                 if total_bytes + fp16_bytes <= budget_bytes {
                     selected.push((shard, t, total_bytes));
                     total_bytes += fp16_bytes;
+                    max_linear_bytes = max_linear_bytes.max(fp16_bytes);
                 }
             }
             if selected.is_empty() {
                 return Err("qwen4-gpu: budget too small for any dense tensor".into());
             }
 
-            let mut eng = Box::new(unsafe { Self::init_device(total_bytes as VkDeviceSize, min_tokens)? });
+            let mut eng = Box::new(unsafe {
+                Self::init_device(
+                    total_bytes as VkDeviceSize,
+                    max_linear_bytes as VkDeviceSize,
+                    min_tokens,
+                )?
+            });
             let b_base_addr = eng.buf_b.ptr as usize;
             let n_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -1199,7 +1217,7 @@ mod imp {
                     VkLinear {
                         k,
                         o,
-                        b_off_vec4: (byte_off / 8) as u32,
+                        b_off_bytes: byte_off as u32,
                     },
                 );
             }
@@ -1253,7 +1271,8 @@ mod imp {
         }
 
         unsafe fn submit_linear(&self, lin: VkLinear, t: usize) -> Result<(), String> {
-            let pc: [u32; 4] = [t as u32, (lin.o / 4) as u32, (lin.k / 4) as u32, lin.b_off_vec4];
+            let pc: [u32; 4] = [t as u32, (lin.o / 4) as u32, (lin.k / 4) as u32, 0u32];
+            let dyn_off: u32 = lin.b_off_bytes;
             let cbbi = VkCommandBufferBeginInfo {
                 s_type: 42,
                 p_next: null(),
@@ -1267,7 +1286,16 @@ mod imp {
                 return Err("qwen4-gpu: vkBeginCommandBuffer failed".into());
             }
             (self.f.vkCmdBindPipeline)(self.cb, 1, self.pipe);
-            (self.f.vkCmdBindDescriptorSets)(self.cb, 1, self.pl, 0, 1, &self.dset, 0, null());
+            (self.f.vkCmdBindDescriptorSets)(
+                self.cb,
+                1,
+                self.pl,
+                0,
+                1,
+                &self.dset,
+                1,
+                &dyn_off,
+            );
             (self.f.vkCmdPushConstants)(self.cb, self.pl, 0x20, 0, 16, pc.as_ptr().cast());
             (self.f.vkCmdDispatch)(
                 self.cb,
@@ -1440,8 +1468,15 @@ mod imp {
         #[test]
         fn vk_fp16_gemm_matches_f32_with_outliers() {
             let (m, k, o) = (96usize, 512usize, 256usize);
-            let Ok(mut gpu) = (unsafe { Qwen4VkPrefill::init_device((k * o * 2) as u64, 32) })
-            else {
+            let lin_bytes = k * o * 2;
+            let dyn_off_bytes = 64 * 1024usize;
+            let Ok(mut gpu) = (unsafe {
+                Qwen4VkPrefill::init_device(
+                    (dyn_off_bytes + lin_bytes) as u64,
+                    lin_bytes as u64,
+                    32,
+                )
+            }) else {
                 eprintln!("skip: no Vulkan 1.2 FP16 compute device available");
                 return;
             };
@@ -1460,7 +1495,7 @@ mod imp {
                 }
             }
             let mut w_f32 = vec![0.0f32; o * k];
-            let b_ptr = gpu.buf_b.ptr as *mut u16;
+            let b_ptr = unsafe { (gpu.buf_b.ptr as *mut u8).add(dyn_off_bytes) as *mut u16 };
             for r in 0..o {
                 for kk in 0..k {
                     let v = next() * 0.05;
@@ -1475,7 +1510,7 @@ mod imp {
                 VkLinear {
                     k,
                     o,
-                    b_off_vec4: 0,
+                    b_off_bytes: dyn_off_bytes as u32,
                 },
             );
             let cname = CString::new("test.weight").unwrap();

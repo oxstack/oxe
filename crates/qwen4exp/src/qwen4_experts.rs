@@ -117,6 +117,11 @@ struct LayerPool {
     cnt: Vec<u32>,  // LFU demand count per expert
     last: Vec<u64>, // LRU tie-breaker tick per slot
     tick: u64,
+    // Monotonic full-layer residency latch when n == EXPERTS (direct-mapped, zero eviction):
+    // once every slot 0..EXPERTS reaches READY, `all_warm` flips true (written only by thread 0
+    // before a barrier) so nt == 1 decode runs completely lock-free with zero internal barriers.
+    warm_cursor: usize,
+    all_warm: bool,
 }
 
 impl LayerPool {
@@ -142,6 +147,21 @@ impl LayerPool {
             cnt: vec![0; EXPERTS],
             last: vec![0; n],
             tick: 0,
+            warm_cursor: 0,
+            all_warm: false,
+        }
+    }
+
+    #[inline]
+    fn refresh_all_warm(&mut self) {
+        if self.n != EXPERTS || self.all_warm {
+            return;
+        }
+        while self.warm_cursor < EXPERTS && self.state[self.warm_cursor].load(Acquire) == READY {
+            self.warm_cursor += 1;
+        }
+        if self.warm_cursor == EXPERTS {
+            self.all_warm = true;
         }
     }
 
@@ -449,6 +469,7 @@ struct Shared {
     // Per-token decode / verify (T <= 16)
     dec_entries: Vec<Entry>, // [T * TOP_K]
     dec_order: [u8; TOP_K],  // resident-first slot ordering for T == 1 work-stealing
+    dec_all_ready: bool,     // true when all TOP_K slots of T == 1 are already READY
     dec_ids: Vec<i32>,       // [T * TOP_K]
     dec_xq: Vec<u8>,         // [T * q8k(N_EMBD)]
     // Fast load-balanced T == 1 decode scratch inside FG_EXP_BATCH
@@ -468,7 +489,9 @@ struct Shared {
     b_n_waves: usize,
     b_wave_stamp: [u64; 2],
     b_bypass: bool,
+    b_w0_all_ready: bool,
     b_next_idx: AtomicUsize,
+    b_next_dn: AtomicUsize,
     b_claimed: Vec<AtomicU8>, // [EXPERTS] ready-first claim bitmap for prefill waves
     // Overlap handshake when FG_EXP_FETCH runs ahead of shexp + FG_EXP_BATCH (shexp_first)
     fetched_layer: usize,
@@ -1002,6 +1025,7 @@ impl Qwen4Experts {
                 stamp: 1,
                 dec_entries: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_all_ready: false,
                 dec_ids: Vec::new(),
                 dec_xq: Vec::new(),
                 t1_gate: vec![0.0; TOP_K * FF_EXP],
@@ -1019,7 +1043,9 @@ impl Qwen4Experts {
                 b_n_waves: 0,
                 b_wave_stamp: [0, 0],
                 b_bypass: false,
+                b_w0_all_ready: false,
                 b_next_idx: AtomicUsize::new(0),
+                b_next_dn: AtomicUsize::new(0),
                 b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
                 fetched_layer: usize::MAX,
                 fetched_nt: 0,
@@ -1875,9 +1901,80 @@ impl Qwen4Experts {
                 let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
                 let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
 
-                // Ultra-fast load-balanced path for T == 1 decode: splits gate/up and down across
-                // 64 row chunks (8 experts x 8 chunks) so 4, 6, 7, or 8 threads balance evenly (>94%).
+                // Ultra-fast paths for T == 1 decode:
+                // 1) Zero-barrier L1-fused fast path when the layer is 100% resident (all_warm)
+                //    and nth == TOP_K (8 cores, 8 identical experts): each thread stack-quantizes
+                //    c.src (2.3 KiB) and executes its own expert gate+up -> SwiGLU+Q8_K -> down
+                //    completely in L1 cache with ZERO barriers and ZERO shared scratch writes.
+                // 2) Single-barrier L1-fused path when all TOP_K slots of this token are READY
+                //    and nth == TOP_K (cold start or SSD-streaming RAM hit): skips Barriers #2/#3.
+                // 3) Fallback 64-chunk resident-first work-stealing path for misses or nth != TOP_K.
                 if nt == 1 {
+                    if nth == TOP_K {
+                        let pool = &(&*self.pools.get())[l];
+                        if pool.all_warm {
+                            let e = *c.ids.add(ith) as usize;
+                            let ent_ptr = pool.base.add(e * pool.slot);
+                            let mut xq_local = [0u8; 8 * 292]; // N_EMBD = 2048 => 8 * 292 B
+                            debug_assert_eq!(xq_rb, xq_local.len());
+                            kernels_sys::quantize_row_raw(
+                                kernels_sys::ActType::Q8K,
+                                c.src,
+                                xq_local.as_mut_ptr(),
+                                N_EMBD,
+                            );
+                            let mut gate_local = [0f32; FF_EXP];
+                            let mut up_local = [0f32; FF_EXP];
+                            let mut act_local = [0f32; FF_EXP];
+                            let mut aq_local = [0u8; 2 * 292]; // FF_EXP = 512 => 2 * 292 B
+                            debug_assert_eq!(aq_rb, aq_local.len());
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_layout,
+                                N_EMBD,
+                                ent_ptr,
+                                0,
+                                FF_EXP,
+                                xq_local.as_ptr(),
+                                gate_local.as_mut_ptr(),
+                            );
+                            Self::matvec_r4_or_dot(
+                                g.gate_w,
+                                g.gate_layout,
+                                N_EMBD,
+                                ent_ptr.add(g.gate_bytes),
+                                0,
+                                FF_EXP,
+                                xq_local.as_ptr(),
+                                up_local.as_mut_ptr(),
+                            );
+                            fg_vec_swiglu(
+                                FF_EXP as c_int,
+                                act_local.as_mut_ptr(),
+                                gate_local.as_ptr(),
+                                up_local.as_ptr(),
+                            );
+                            kernels_sys::quantize_row_raw(
+                                kernels_sys::ActType::Q8K,
+                                act_local.as_ptr(),
+                                aq_local.as_mut_ptr(),
+                                FF_EXP,
+                            );
+                            let out = (c.dst as *mut u8).add(ith * c.dst_nb1) as *mut f32;
+                            Self::matvec_r4_or_dot(
+                                g.down_w,
+                                g.down_layout,
+                                FF_EXP,
+                                ent_ptr.add(2 * g.gate_bytes),
+                                0,
+                                N_EMBD,
+                                aq_local.as_ptr(),
+                                out,
+                            );
+                            return;
+                        }
+                    }
+
                     if ith == 0 {
                         let sh = &mut *self.sh.get();
                         if sh.b_xq.len() < xq_rb {
@@ -1918,12 +2015,14 @@ impl Qwen4Experts {
                                 ord_n += 1;
                             }
                         }
+                        sh.dec_all_ready = ord_n == TOP_K;
                         for s in 0..TOP_K {
                             if !sh.dec_entries[s].ready() {
                                 sh.dec_order[ord_n] = s as u8;
                                 ord_n += 1;
                             }
                         }
+                        pool.refresh_all_warm();
                         sh.b_next_idx.store(0, Relaxed);
                         kernels_sys::quantize_row_raw(
                             kernels_sys::ActType::Q8K,
@@ -1935,10 +2034,64 @@ impl Qwen4Experts {
                     self.barrier.wait(nth);
 
                     let xq_ptr = (*self.sh.get()).b_xq.as_ptr();
+                    let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
+
+                    if nth == TOP_K && (*self.sh.get()).dec_all_ready {
+                        let ent = *entries_ptr.add(ith);
+                        let mut gate_local = [0f32; FF_EXP];
+                        let mut up_local = [0f32; FF_EXP];
+                        let mut act_local = [0f32; FF_EXP];
+                        let mut aq_local = [0u8; 2 * 292];
+                        debug_assert_eq!(aq_rb, aq_local.len());
+                        Self::matvec_r4_or_dot(
+                            g.gate_w,
+                            g.gate_layout,
+                            N_EMBD,
+                            ent.ptr,
+                            0,
+                            FF_EXP,
+                            xq_ptr,
+                            gate_local.as_mut_ptr(),
+                        );
+                        Self::matvec_r4_or_dot(
+                            g.gate_w,
+                            g.gate_layout,
+                            N_EMBD,
+                            ent.ptr.add(g.gate_bytes),
+                            0,
+                            FF_EXP,
+                            xq_ptr,
+                            up_local.as_mut_ptr(),
+                        );
+                        fg_vec_swiglu(
+                            FF_EXP as c_int,
+                            act_local.as_mut_ptr(),
+                            gate_local.as_ptr(),
+                            up_local.as_ptr(),
+                        );
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            act_local.as_ptr(),
+                            aq_local.as_mut_ptr(),
+                            FF_EXP,
+                        );
+                        let out = (c.dst as *mut u8).add(ith * c.dst_nb1) as *mut f32;
+                        Self::matvec_r4_or_dot(
+                            g.down_w,
+                            g.down_layout,
+                            FF_EXP,
+                            ent.ptr.add(2 * g.gate_bytes),
+                            0,
+                            N_EMBD,
+                            aq_local.as_ptr(),
+                            out,
+                        );
+                        return;
+                    }
+
                     let t1_gate = (*self.sh.get()).t1_gate.as_mut_ptr();
                     let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
-                    let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
                     let dec_order = (*self.sh.get()).dec_order;
 
                     // Step 1: 64 units (8 experts x 8 chunks of 64 rows) for gate + up, resident-first work-stealing
@@ -2090,6 +2243,18 @@ impl Qwen4Experts {
                             sh.b_missing.push(e);
                         }
                     }
+                    // Longest Processing Time (LPT) ordering for resident experts: heavy experts
+                    // with many routed tokens run first, light experts fill the tail -> minimizes
+                    // multi-core straggler imbalance across all 40 layers.
+                    {
+                        let buckets = &sh.b_buckets;
+                        sh.b_resident.sort_unstable_by(|&a, &b| {
+                            buckets[b as usize]
+                                .len()
+                                .cmp(&buckets[a as usize].len())
+                                .then_with(|| a.cmp(&b))
+                        });
+                    }
                     let n_empty_main = if bypass && pool.window_slots() > 0 {
                         pool.empty_main_slots()
                     } else {
@@ -2160,6 +2325,7 @@ impl Qwen4Experts {
                     }
 
                     // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps
+                    let mut w0_all_ready = n_waves > 0;
                     if n_waves > 0 {
                         let s0 = if pre_fetched && n_waves == 1 {
                             sh.fetched_stamp
@@ -2183,9 +2349,14 @@ impl Qwen4Experts {
                                 &g,
                                 &self.io,
                             );
+                            if !ent.ready() {
+                                w0_all_ready = false;
+                            }
                             sh.b_wave_entries[0].push(ent);
                         }
                     }
+                    sh.b_w0_all_ready = w0_all_ready;
+                    pool.refresh_all_warm();
                     if n_waves > 1 {
                         sh.stamp += 1;
                         let s1 = sh.stamp;
@@ -2210,15 +2381,31 @@ impl Qwen4Experts {
                         }
                     }
                     sh.b_next_idx.store(0, Relaxed);
-                    for f in &sh.b_claimed[..sh.b_wave_entries[0].len()] {
-                        f.store(0, Relaxed);
+                    sh.b_next_dn.store(0, Relaxed);
+                    if !w0_all_ready {
+                        for f in &sh.b_claimed[..sh.b_wave_entries[0].len()] {
+                            f.store(0, Relaxed);
+                        }
+                    }
+                    // For small verify batches (nt <= 6), quantizing <= 6 input rows on thread 0
+                    // takes ~1-2 us with NEON and eliminates an entire 8-core barrier per layer.
+                    if nt <= 6 {
+                        for t in 0..nt {
+                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                            kernels_sys::quantize_row_raw(
+                                kernels_sys::ActType::Q8K,
+                                x,
+                                sh.b_xq.as_mut_ptr().add(t * xq_rb),
+                                N_EMBD,
+                            );
+                        }
                     }
                 }
                 self.barrier.wait(nth);
 
-                // Parallel activation quantization of input tokens when nt > 1 (nt == 1 was already done on thread 0)
+                // Parallel activation quantization of input tokens for larger batches (nt > 6)
                 let xq_base = (*self.sh.get()).b_xq.as_mut_ptr();
-                if nt > 1 {
+                if nt > 6 {
                     let t0 = nt * ith / nth;
                     let t1 = nt * (ith + 1) / nth;
                     for t in t0..t1 {
@@ -2236,34 +2423,37 @@ impl Qwen4Experts {
                 let n_waves = (*self.sh.get()).b_n_waves;
                 let nd = (*self.sh.get()).b_experts.len();
 
-                // Fine-grained chunked path for small verify batches (nt in 2..=5, single wave):
-                // splits each unique expert into 4 row chunks (~56-160 units across nth threads)
-                // so all threads stay balanced while keeping weights hot across shared tokens.
+                // Fused L1-resident chunked path for small verify batches (nt in 2..=6, single wave):
+                // splits each unique expert into 2 Q8_K-block-aligned halves (256 rows each), computing
+                // gate + up -> SwiGLU -> Q8_K quantize completely in L1 stack buffers without writing
+                // intermediate f32 gate/up matrices to DRAM, cutting 4 barriers/layer down to 2.
                 if nt <= 6 && n_waves == 1 && nd > 0 {
                     let entries = &(&(*self.sh.get()).b_wave_entries)[0];
-                    let t1_gate = (*self.sh.get()).t1_gate.as_mut_ptr();
-                    let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
 
-                    // Step 1: 4 chunks of 128 rows per unique expert for gate + up, resident-first work-stealing
-                    // (entries is sorted resident-first, so atomic stealing ensures ALL threads crunch resident
-                    // chunks before any thread waits on NVMe misses).
-                    const GU_CHUNK: usize = 128;
-                    const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 4
+                    // Step 1: 2 chunks of 256 rows (= 1 Q8_K block) per unique expert:
+                    // fused gate + up + SwiGLU + Q8_K quantize, resident-first work-stealing.
+                    const GU_CHUNK: usize = 256;
+                    const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 2
+                    const Q8K_BLK_BYTES: usize = 292;
+                    debug_assert_eq!(aq_rb, GU_PER_EXP * Q8K_BLK_BYTES);
                     let gu_total = nd * GU_PER_EXP;
                     let mut deferred = [0u16; 256];
                     let mut n_def = 0usize;
-                    let run_gu_chunk = |ent: Entry, r0: usize, pairs: &[(u32, u32)]| {
+                    let mut g_buf = [[0f32; GU_CHUNK]; 6];
+                    let mut u_buf = [[0f32; GU_CHUNK]; 6];
+                    let mut act_buf = [0f32; GU_CHUNK];
+                    let mut run_gu_chunk = |ent: Entry, half_idx: usize, pairs: &[(u32, u32)]| {
+                        let r0 = half_idx * GU_CHUNK;
                         for grp in pairs.chunks(6) {
                             let np = grp.len();
                             let mut acts = [std::ptr::null::<u8>(); 6];
                             let mut g_outs = [std::ptr::null_mut::<f32>(); 6];
                             let mut u_outs = [std::ptr::null_mut::<f32>(); 6];
-                            for (i, &(tok, slot)) in grp.iter().enumerate() {
-                                let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
+                            for (i, &(tok, _slot)) in grp.iter().enumerate() {
                                 acts[i] = xq_base.add(tok as usize * xq_rb);
-                                g_outs[i] = t1_gate.add(off);
-                                u_outs[i] = t1_up.add(off);
+                                g_outs[i] = g_buf[i].as_mut_ptr();
+                                u_outs[i] = u_buf[i].as_mut_ptr();
                             }
                             Self::matvec_chunk_lanes(
                                 g.gate_w,
@@ -2285,6 +2475,21 @@ impl Qwen4Experts {
                                 &acts[..np],
                                 &u_outs[..np],
                             );
+                            for (i, &(tok, slot)) in grp.iter().enumerate() {
+                                let p_idx = tok as usize * TOP_K + slot as usize;
+                                fg_vec_swiglu(
+                                    GU_CHUNK as c_int,
+                                    act_buf.as_mut_ptr(),
+                                    g_buf[i].as_ptr(),
+                                    u_buf[i].as_ptr(),
+                                );
+                                kernels_sys::quantize_row_raw(
+                                    kernels_sys::ActType::Q8K,
+                                    act_buf.as_ptr(),
+                                    t1_aq.add(p_idx * aq_rb + half_idx * Q8K_BLK_BYTES),
+                                    GU_CHUNK,
+                                );
+                            }
                         }
                     };
                     loop {
@@ -2295,9 +2500,8 @@ impl Qwen4Experts {
                         let e_idx = u / GU_PER_EXP;
                         let ent = entries[e_idx];
                         if ent.ready() {
-                            let r0 = (u % GU_PER_EXP) * GU_CHUNK;
                             let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                            run_gu_chunk(ent, r0, pairs);
+                            run_gu_chunk(ent, u % GU_PER_EXP, pairs);
                         } else {
                             deferred[n_def] = u as u16;
                             n_def += 1;
@@ -2308,42 +2512,17 @@ impl Qwen4Experts {
                         let e_idx = u / GU_PER_EXP;
                         let ent = entries[e_idx];
                         self.wait_ready(ent);
-                        let r0 = (u % GU_PER_EXP) * GU_CHUNK;
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        run_gu_chunk(ent, r0, pairs);
+                        run_gu_chunk(ent, u % GU_PER_EXP, pairs);
                     }
                     self.barrier.wait(nth);
 
-                    // Step 2: SwiGLU + Q8_K quantize across all nt * TOP_K pairs
-                    let total_pairs = nt * TOP_K;
-                    let mut act_buf = [0f32; FF_EXP];
-                    let mut p = ith;
-                    while p < total_pairs {
-                        fg_vec_swiglu(
-                            FF_EXP as c_int,
-                            act_buf.as_mut_ptr(),
-                            t1_gate.add(p * FF_EXP),
-                            t1_up.add(p * FF_EXP),
-                        );
-                        kernels_sys::quantize_row_raw(
-                            kernels_sys::ActType::Q8K,
-                            act_buf.as_ptr(),
-                            t1_aq.add(p * aq_rb),
-                            FF_EXP,
-                        );
-                        p += nth;
-                    }
-                    if ith == 0 {
-                        (&(*self.sh.get()).b_next_idx).store(0, Relaxed);
-                    }
-                    self.barrier.wait(nth);
-
-                    // Step 3: 4 chunks of 512 rows per unique expert for down (dynamic work-stealing)
+                    // Step 2: 4 chunks of 512 rows per unique expert for down (dynamic work-stealing)
                     const DN_CHUNK: usize = 512;
                     const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 4
                     let dn_total = nd * DN_PER_EXP;
                     loop {
-                        let u = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                        let u = (&(*self.sh.get()).b_next_dn).fetch_add(1, Relaxed);
                         if u >= dn_total {
                             break;
                         }
@@ -2379,35 +2558,33 @@ impl Qwen4Experts {
                 }
 
                 let ts = &mut *self.scratch[ith % self.scratch.len()].get();
+                let w0_all_ready = (*self.sh.get()).b_w0_all_ready;
 
                 for w in 0..n_waves {
                     let (w_start, w_end) = (&(*self.sh.get()).b_wave_bounds)[w];
                     let w_len = w_end - w_start;
                     let entries = &(&(*self.sh.get()).b_wave_entries)[w % 2];
+                    let lock_free_lpt = w == 0 && w0_all_ready;
 
-                    // Ready-first dynamic work-stealing over wave `w`: always claims already-READY
-                    // experts first to avoid head-of-line stalls on out-of-order NVMe completions.
+                    // Lock-free LPT dynamic work-stealing when every expert in wave 0 is already
+                    // READY (100% resident); falls back to ready-first CAS bitmap when streaming
+                    // out-of-order NVMe completions.
                     let claimed = &(&(*self.sh.get()).b_claimed)[..w_len];
                     let mut scan_hint = 0usize;
                     loop {
-                        let mut picked = None;
-                        // Pass 1: claim any unclaimed READY expert first
-                        for off in 0..w_len {
-                            let idx = (scan_hint + off) % w_len;
-                            if claimed[idx].load(Relaxed) == 0
-                                && entries[idx].ready()
-                                && claimed[idx].compare_exchange(0, 1, AcqRel, Relaxed).is_ok()
-                            {
-                                scan_hint = (idx + 1) % w_len;
-                                picked = Some(idx);
+                        let local = if lock_free_lpt {
+                            let idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                            if idx >= w_len {
                                 break;
                             }
-                        }
-                        // Pass 2: if none are READY yet, claim the first unclaimed pending expert
-                        if picked.is_none() {
+                            idx
+                        } else {
+                            let mut picked = None;
+                            // Pass 1: claim any unclaimed READY expert first
                             for off in 0..w_len {
                                 let idx = (scan_hint + off) % w_len;
                                 if claimed[idx].load(Relaxed) == 0
+                                    && entries[idx].ready()
                                     && claimed[idx].compare_exchange(0, 1, AcqRel, Relaxed).is_ok()
                                 {
                                     scan_hint = (idx + 1) % w_len;
@@ -2415,13 +2592,31 @@ impl Qwen4Experts {
                                     break;
                                 }
                             }
-                        }
-                        let Some(local) = picked else {
-                            break;
+                            // Pass 2: if none are READY yet, claim the first unclaimed pending expert
+                            if picked.is_none() {
+                                for off in 0..w_len {
+                                    let idx = (scan_hint + off) % w_len;
+                                    if claimed[idx].load(Relaxed) == 0
+                                        && claimed[idx]
+                                            .compare_exchange(0, 1, AcqRel, Relaxed)
+                                            .is_ok()
+                                    {
+                                        scan_hint = (idx + 1) % w_len;
+                                        picked = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            let Some(idx) = picked else {
+                                break;
+                            };
+                            idx
                         };
                         let e_idx = w_start + local;
                         let ent = entries[local];
-                        self.wait_ready(ent);
+                        if !lock_free_lpt {
+                            self.wait_ready(ent);
+                        }
 
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
                         let np = pairs.len();
