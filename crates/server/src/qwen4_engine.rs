@@ -286,11 +286,12 @@ pub struct Qwen4Snapshot {
 }
 
 pub struct Qwen4Engine {
-    // Fields drop in order: ctx first (before experts / npu / model backing buffers are freed).
+    // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
+    _gpu: Option<Box<qwen4exp::vk_prefill::Qwen4VkPrefill>>,
     _model: GraphModel,
     context: usize,
     threads: usize,
@@ -334,6 +335,29 @@ impl Qwen4Engine {
         extra_vocab_ids: &[i32],
         npu_mode: Option<&str>,
     ) -> Result<Self> {
+        Self::open_with_mtp_npu_gpu(
+            path,
+            context,
+            threads,
+            threads_batch,
+            spec_depth,
+            extra_vocab_ids,
+            npu_mode,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_mtp_npu_gpu(
+        path: &Path,
+        context: usize,
+        threads: usize,
+        threads_batch: usize,
+        spec_depth: usize,
+        extra_vocab_ids: &[i32],
+        npu_mode: Option<&str>,
+        gpu_mode: Option<&str>,
+    ) -> Result<Self> {
         if !(1..=1_048_576).contains(&context) || threads == 0 || threads_batch == 0 {
             return Err(EngineError(
                 "invalid Qwen4 context size or thread count".into(),
@@ -369,6 +393,44 @@ impl Qwen4Engine {
                 "qwen4-npu: mode {mode:?} requires building with --features flash-npu"
             )));
         }
+        let gpu = if let Some(mode) = gpu_mode {
+            if mode != "vulkan" && mode != "auto" {
+                return Err(EngineError(format!(
+                    "qwen4-gpu: unsupported mode {mode:?} (expected vulkan or auto)"
+                )));
+            }
+            // Keep budget modest when NPU is also loaded so 256/256 experts stay resident.
+            let budget = if npu_mode.is_some() {
+                1024usize << 20
+            } else {
+                2048usize << 20
+            };
+            match qwen4exp::vk_prefill::Qwen4VkPrefill::open(
+                &weights,
+                budget,
+                qwen4exp::vk_prefill::DEFAULT_MIN_TOKENS,
+            ) {
+                Ok(g) => {
+                    for name in g.tensor_names() {
+                        model.mark_gpu(name).map_err(EngineError)?;
+                    }
+                    eprintln!(
+                        "qwen4-gpu: enabled Vulkan FP16 prefill ({} dense linears, {:.2} GiB FP16, min_tokens={})",
+                        g.num_linears(),
+                        g.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        g.min_tokens,
+                    );
+                    Some(g)
+                }
+                Err(e) if mode == "auto" => {
+                    eprintln!("qwen4-gpu: auto skipped ({e})");
+                    None
+                }
+                Err(e) => return Err(EngineError(e)),
+            }
+        } else {
+            None
+        };
         let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
             match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
                 Ok(attached) => attached,
@@ -393,6 +455,18 @@ impl Qwen4Engine {
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::callback()),
                     ud,
                     npu.min_tokens,
+                )
+            };
+        }
+        if let Some(ref gpu) = gpu {
+            let ud =
+                (&**gpu as *const qwen4exp::vk_prefill::Qwen4VkPrefill) as *mut std::ffi::c_void;
+            // SAFETY: `_gpu` is boxed (stable heap address) and dropped after `ctx`.
+            unsafe {
+                ctx.set_gpu_mm_fn(
+                    Some(qwen4exp::vk_prefill::Qwen4VkPrefill::callback()),
+                    ud,
+                    gpu.min_tokens,
                 )
             };
         }
@@ -491,6 +565,7 @@ impl Qwen4Engine {
             _experts: experts,
             #[cfg(feature = "flash-npu")]
             _npu: npu,
+            _gpu: gpu,
             _model: model,
             context,
             threads,

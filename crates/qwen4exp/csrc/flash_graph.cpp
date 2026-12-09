@@ -135,6 +135,7 @@ struct fg_model {
     std::unordered_set<const ggml_tensor *> npu_tensors;
     std::unordered_set<const ggml_tensor *> npu_fused_qkv_gate;
     std::unordered_set<const ggml_tensor *> npu_fused_shexp;
+    std::unordered_set<const ggml_tensor *> gpu_tensors;
     uint64_t ple_mult[PLE_NGRAM] = {};
     uint32_t ple_off[PLE_HEADS] = {}, ple_voc[PLE_HEADS] = {};
     int32_t ple_eos = 0;
@@ -337,6 +338,10 @@ struct fg_ctx {
     void * npu_mm_ud = nullptr;
     int npu_min_tokens = 64;
     bool npu_failed = false;
+    fg_npu_mm_fn gpu_mm_fn = nullptr;
+    void * gpu_mm_ud = nullptr;
+    int gpu_min_tokens = 64;
+    bool gpu_failed = false;
 };
 
 // i8mm repacked dense matmul (kernels-sys callbacks, set once by Rust)
@@ -2617,7 +2622,8 @@ static inline int64_t npu_cpu_split_tokens(int64_t K, int64_t O, int64_t T, int 
     return t_npu;
 }
 
-// Optional dense prefill offload op (simultaneous hybrid CPU + Hexagon HMX split for T >= 64; fault-latched CPU fallback).
+// Optional dense prefill offload op (simultaneous Tri-Heterogeneous Oryon CPU + Hexagon HMX + Adreno GPU
+// or Hybrid CPU + Hexagon HMX split for T >= 64; fault-latched CPU fallback).
 void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w = dst->src[0];
@@ -2625,22 +2631,94 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t K = w->ne[0], O = w->ne[1];
     const int64_t T = ggml_nelements(dst) / O;
     const bool can_cpu = fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type);
-    const int64_t t_npu = npu_cpu_split_tokens(K, O, T, nth, can_cpu, false);
+    const bool can_gpu = c && c->gpu_mm_fn && !c->gpu_failed && c->m && c->m->gpu_tensors.count(w) &&
+                         can_cpu && nth >= 4 && T >= 128;
     int rc = -1;
     if (c && !c->npu_failed && c->npu_mm_fn) {
-        if (t_npu < T) {
-            rc = c->npu_mm_fn(w->name, K, O, t_npu, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
-            if (rc == 0) {
-                repack_mm_slice_f32(w, (const float *) x->data + (size_t) t_npu * K,
-                                    (float *) dst->data + (size_t) t_npu * O, (size_t) O, T - t_npu, ith, nth);
-                rc = c->npu_mm_fn(w->name, K, O, t_npu, nullptr, (float *) dst->data, ith, nth, c->npu_mm_ud);
+        if (can_gpu) {
+            // 3-way simultaneous split: Hexagon HMX [0..t_npu) + Oryon CPU [t_npu..t_npu+t_cpu) + Adreno GPU [t_npu+t_cpu..T).
+            int64_t t_gpu = ((T / 8) & ~31LL);
+            if (t_gpu < 32) t_gpu = 32;
+            int64_t t_cpu = ((T / 4) & ~31LL);
+            if (t_cpu < 32) t_cpu = 32;
+            const int64_t t_npu = T - t_cpu - t_gpu;
+            if (t_npu >= 32) {
+                const int rc_gpu_l = c->gpu_mm_fn(
+                    w->name, K, O, t_gpu,
+                    (const float *) x->data + (size_t) (t_npu + t_cpu) * K, nullptr,
+                    ith, nth, c->gpu_mm_ud);
+                if (rc_gpu_l == 0) {
+                    rc = c->npu_mm_fn(w->name, K, O, t_npu, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
+                    if (rc == 0) {
+                        repack_mm_slice_f32(w, (const float *) x->data + (size_t) t_npu * K,
+                                            (float *) dst->data + (size_t) t_npu * O, (size_t) O, t_cpu, ith, nth);
+                        rc = c->npu_mm_fn(w->name, K, O, t_npu, nullptr, (float *) dst->data, ith, nth, c->npu_mm_ud);
+                    }
+                    const int rc_gpu_w = c->gpu_mm_fn(
+                        w->name, K, O, t_gpu, nullptr,
+                        (float *) dst->data + (size_t) (t_npu + t_cpu) * O,
+                        ith, nth, c->gpu_mm_ud);
+                    if (rc_gpu_w != 0) {
+                        if (ith == 0) c->gpu_failed = true;
+                        repack_mm_slice_f32(w, (const float *) x->data + (size_t) (t_npu + t_cpu) * K,
+                                            (float *) dst->data + (size_t) (t_npu + t_cpu) * O, (size_t) O, t_gpu, ith, nth);
+                    }
+                } else {
+                    if (ith == 0) c->gpu_failed = true;
+                }
             }
-        } else {
-            rc = c->npu_mm_fn(w->name, K, O, T, (const float *) x->data, (float *) dst->data, ith, nth, c->npu_mm_ud);
+        }
+        if (rc != 0 && !c->npu_failed) {
+            const int64_t t_npu = npu_cpu_split_tokens(K, O, T, nth, can_cpu, false);
+            if (t_npu < T) {
+                rc = c->npu_mm_fn(w->name, K, O, t_npu, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
+                if (rc == 0) {
+                    repack_mm_slice_f32(w, (const float *) x->data + (size_t) t_npu * K,
+                                        (float *) dst->data + (size_t) t_npu * O, (size_t) O, T - t_npu, ith, nth);
+                    rc = c->npu_mm_fn(w->name, K, O, t_npu, nullptr, (float *) dst->data, ith, nth, c->npu_mm_ud);
+                }
+            } else {
+                rc = c->npu_mm_fn(w->name, K, O, T, (const float *) x->data, (float *) dst->data, ith, nth, c->npu_mm_ud);
+            }
         }
     }
     if (rc != 0) {
         if (c && ith == 0) c->npu_failed = true;
+        if (can_cpu) {
+            repack_mm_op(dst, ith, nth, nullptr);
+        } else {
+            mm_cols_op(dst, ith, nth, nullptr);
+        }
+    }
+}
+
+// Hybrid CPU + Vulkan GPU dense prefill op (when NPU is off): runs Adreno GPU on [0..t_gpu) (~37.5%)
+// concurrently with 8 Oryon CPU cores on [t_gpu..T) (~62.5%); fault-latched CPU fallback.
+void gpu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    const int64_t K = w->ne[0], O = w->ne[1];
+    const int64_t T = ggml_nelements(dst) / O;
+    const bool can_cpu = fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type);
+    int rc = -1;
+    if (c && !c->gpu_failed && c->gpu_mm_fn) {
+        // Adreno X1-45 (~0.71 TFLOPS FP16) vs 8x Oryon i8mm (~2.2 TFLOPS) -> ~18.75% GPU / 81.25% CPU.
+        int64_t t_gpu = (can_cpu && nth >= 2 && T >= 64) ? (((T * 3) / 16) & ~31LL) : T;
+        if (t_gpu < 32 || (T - t_gpu) < 32) t_gpu = T;
+        if (t_gpu < T) {
+            rc = c->gpu_mm_fn(w->name, K, O, t_gpu, (const float *) x->data, nullptr, ith, nth, c->gpu_mm_ud);
+            if (rc == 0) {
+                repack_mm_slice_f32(w, (const float *) x->data + (size_t) t_gpu * K,
+                                    (float *) dst->data + (size_t) t_gpu * O, (size_t) O, T - t_gpu, ith, nth);
+                rc = c->gpu_mm_fn(w->name, K, O, t_gpu, nullptr, (float *) dst->data, ith, nth, c->gpu_mm_ud);
+            }
+        } else {
+            rc = c->gpu_mm_fn(w->name, K, O, T, (const float *) x->data, (float *) dst->data, ith, nth, c->gpu_mm_ud);
+        }
+    }
+    if (rc != 0) {
+        if (c && ith == 0) c->gpu_failed = true;
         if (can_cpu) {
             repack_mm_op(dst, ith, nth, nullptr);
         } else {
@@ -4422,6 +4500,15 @@ struct G {
             if (T >= c.npu_min_tokens) {
                 ggml_tensor * a[2] = {w, x};
                 return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, npu_mm_op, GGML_N_TASKS_MAX, &c);
+            }
+        }
+        if (!cols_exact && c.gpu_mm_fn && !c.gpu_failed && m.gpu_tensors.count(w) &&
+            x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
+            const int64_t K = w->ne[0], R = w->ne[1];
+            const int64_t T = ggml_nelements(x) / K;
+            if (T >= c.gpu_min_tokens) {
+                ggml_tensor * a[2] = {w, x};
+                return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, gpu_mm_op, GGML_N_TASKS_MAX, &c);
             }
         }
         if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type) &&
@@ -7558,6 +7645,22 @@ void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
     c->npu_mm_ud = userdata;
     c->npu_min_tokens = min_tokens > 0 ? min_tokens : 64;
     c->npu_failed = false;
+}
+
+int fg_model_mark_gpu(fg_model * m, const char * name) {
+    if (!m || !name) return -1;
+    auto it = m->by_name.find(name);
+    if (it == m->by_name.end() || !it->second) return -1;
+    m->gpu_tensors.insert(it->second);
+    return 0;
+}
+
+void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens) {
+    if (!c) return;
+    c->gpu_mm_fn = fn;
+    c->gpu_mm_ud = userdata;
+    c->gpu_min_tokens = min_tokens > 0 ? min_tokens : 64;
+    c->gpu_failed = false;
 }
 
 int fg_selftest_repack(int nth) {
