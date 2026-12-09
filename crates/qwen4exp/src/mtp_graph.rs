@@ -47,7 +47,16 @@ kernel_decls! {
         n: c_int,
         region: *const FgRegion,
     ) -> c_int;
+    fn fg_mtp_mark_repacked(m: *mut FgModel, name: *const std::ffi::c_char) -> c_int;
     fn fg_mtp_set_vocab(m: *mut FgModel, ids: *const i32, n: c_int) -> c_int;
+    fn fg_mtp_set_vocab_raw(
+        m: *mut FgModel,
+        ids: *const i32,
+        n: c_int,
+        row_bytes: *const c_void,
+        repacked: c_int,
+    ) -> c_int;
+    fn fg_ctx_h_dim(c: *const FgCtx) -> c_int;
     fn fg_mtp_ctx_init(c: *mut FgCtx) -> c_int;
     fn fg_mtp_step(
         c: *mut FgCtx,
@@ -93,9 +102,266 @@ impl GraphModel {
             r => Err(format!("fg_mtp_set_vocab: {r}")),
         }
     }
+
+    /// Load and attach Qwen4-35B-A3B's built-in `blk.40.*` MTP head from `weights` into an owned
+    /// anonymous THP arena, repacking eligible 2D dense matrices (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and
+    /// building a repacked restricted draft vocabulary (`32,768` rows) from `output.weight`.
+    pub fn attach_qwen4_35b_mtp(
+        &mut self,
+        weights: &gguf::qwen4::Weights,
+        extra_vocab_ids: &[i32],
+    ) -> Result<bool, String> {
+        if weights.mtp_tensors.is_empty() {
+            return Ok(false);
+        }
+        use std::ffi::CString;
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::io::AsRawFd;
+
+        let total: usize = weights
+            .mtp_tensors
+            .iter()
+            .map(|(_, t)| (t.bytes() as usize).div_ceil(64) * 64)
+            .sum();
+        let arena = crate::uring::Arena::new(total, false)
+            .map_err(|e| format!("qwen4 mtp arena ({total} B): {e}"))?;
+
+        let mut refs = Vec::with_capacity(weights.mtp_tensors.len());
+        let mut names = Vec::with_capacity(weights.mtp_tensors.len());
+        let mut repack_jobs: Vec<(usize, u32, usize, usize, usize)> = Vec::new();
+        let mut off = 0usize;
+
+        for (shard, t) in &weights.mtp_tensors {
+            let file_off = weights.files[*shard].header.data_offset + t.offset;
+            let n = t.bytes() as usize;
+            // SAFETY: off + n <= arena.len (sized above).
+            let dst = unsafe { std::slice::from_raw_parts_mut(arena.ptr.add(off), n) };
+            let f = weights.files[*shard].file();
+            f.read_exact_at(dst, file_off)
+                .map_err(|e| format!("{}: {e}", t.name))?;
+            // SAFETY: advisory syscall on owned fd.
+            unsafe {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    file_off as i64,
+                    n as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+            let mut ne = [1i64; 4];
+            for (d, s) in ne.iter_mut().zip(&t.shape) {
+                *d = *s as i64;
+            }
+            if cfg!(target_arch = "aarch64") && t.shape.len() == 2 {
+                let k = ne[0] as usize;
+                let r = ne[1] as usize;
+                let eligible = match t.ty.0 {
+                    12 | 13 | 14 => k.is_multiple_of(256) && r.is_multiple_of(8),
+                    8 => k.is_multiple_of(32) && r.is_multiple_of(4),
+                    _ => false,
+                };
+                if eligible {
+                    repack_jobs.push((names.len(), t.ty.0, off, k, r));
+                }
+            }
+            let name = CString::new(t.name.as_str()).map_err(|_| "invalid mtp tensor name")?;
+            refs.push(FgTensorRef {
+                name: name.as_ptr(),
+                ty: t.ty.0 as i32,
+                ne,
+                data: dst.as_mut_ptr().cast(),
+                region: 0,
+            });
+            names.push(name);
+            off += n.div_ceil(64) * 64;
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if !repack_jobs.is_empty() {
+            crate::graph::ensure_repack_ops();
+            let mut tmp = Vec::<u8>::new();
+            for &(_, ty, toff, k, r) in &repack_jobs {
+                let (grp, rb) = match ty {
+                    12 => (8usize, (k / 256) * 144),
+                    13 => (8usize, (k / 256) * 176),
+                    14 => (8usize, (k / 256) * 210),
+                    8 => (4usize, (k / 32) * 34),
+                    _ => continue,
+                };
+                let chunk_rows = (64 / grp) * grp;
+                let mut r0 = 0usize;
+                while r0 < r {
+                    let nr = (r - r0).min(chunk_rows);
+                    let nbytes = nr * rb;
+                    if tmp.len() < nbytes {
+                        tmp.resize(nbytes, 0);
+                    }
+                    // SAFETY: within arena bounds.
+                    let ptr = unsafe { arena.ptr.add(toff + r0 * rb) };
+                    unsafe { std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes) };
+                    let ok = unsafe {
+                        match ty {
+                            12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(
+                                tmp.as_ptr(),
+                                ptr,
+                                nr as i64,
+                                k as i64,
+                            ),
+                            13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(
+                                tmp.as_ptr(),
+                                ptr,
+                                nr as i64,
+                                k as i64,
+                            ),
+                            14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(
+                                tmp.as_ptr(),
+                                ptr,
+                                nr as i64,
+                                k as i64,
+                            ),
+                            8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(
+                                tmp.as_ptr(),
+                                ptr,
+                                nr as i64,
+                                k as i64,
+                            ),
+                            _ => -1,
+                        }
+                    };
+                    assert_eq!(ok, 0, "mtp repack failed for ty={ty}");
+                    r0 += nr;
+                }
+            }
+        }
+
+        let region = FgRegion {
+            base: arena.ptr.cast(),
+            size: arena.len,
+        };
+        // SAFETY: arena and names are stored on self right below and outlive the C model.
+        unsafe { self.mtp_attach(&refs, &region)? };
+        #[cfg(target_arch = "aarch64")]
+        for (name_idx, _, _, _, _) in &repack_jobs {
+            let rc = unsafe { fg_mtp_mark_repacked(self.m, names[*name_idx].as_ptr()) };
+            assert_eq!(rc, 0, "fg_mtp_mark_repacked failed");
+        }
+        self._mtp_arena = Some(arena);
+        self._mtp_names = names;
+
+        // Build a restricted 16,384-token draft output table directly from the shard's output.weight
+        // (BPE merge-order IDs 0.. + EOS / extra special IDs), repacked to Q5_K_8x8 for ~0.3 ms drafts.
+        if let Some((out_shard, out_t)) = weights
+            .tensors
+            .iter()
+            .find(|(_, t)| t.name == "output.weight")
+        {
+            const DRAFT_VOCAB: usize = 16_384;
+            let n_vocab = out_t.shape[1] as usize;
+            let k = out_t.shape[0] as usize;
+            let rb = (out_t.bytes() as usize) / n_vocab;
+            let mut ids = Vec::<i32>::with_capacity(DRAFT_VOCAB);
+            let mut seen = std::collections::HashSet::<i32>::with_capacity(DRAFT_VOCAB);
+            for &id in std::iter::once(&weights.eos).chain(extra_vocab_ids.iter()) {
+                if id >= 0 && (id as usize) < n_vocab && seen.insert(id) && ids.len() < DRAFT_VOCAB
+                {
+                    ids.push(id);
+                }
+            }
+            for id in 0..n_vocab as i32 {
+                if ids.len() >= DRAFT_VOCAB {
+                    break;
+                }
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            let mut raw = vec![0u8; ids.len() * rb];
+            let f = weights.files[*out_shard].file();
+            let base_off = weights.files[*out_shard].header.data_offset + out_t.offset;
+            // Read contiguous runs to minimize pread syscalls (0..32760 is 1 single read!)
+            let mut i = 0usize;
+            while i < ids.len() {
+                let start = i;
+                while i + 1 < ids.len() && ids[i + 1] == ids[i] + 1 {
+                    i += 1;
+                }
+                let run = i - start + 1;
+                let file_off = base_off + (ids[start] as u64) * (rb as u64);
+                f.read_exact_at(&mut raw[start * rb..(start + run) * rb], file_off)
+                    .map_err(|e| format!("output.weight mtp vocab: {e}"))?;
+                i += 1;
+            }
+            let mut repacked = 0i32;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut dst = vec![0u8; raw.len()];
+                let ok = unsafe {
+                    match out_t.ty.0 {
+                        12 if k.is_multiple_of(256) && ids.len().is_multiple_of(8) => {
+                            kernels_sys::ffi::oxe_repack_q4_K_8x8(
+                                raw.as_ptr(),
+                                dst.as_mut_ptr(),
+                                ids.len() as i64,
+                                k as i64,
+                            )
+                        }
+                        13 if k.is_multiple_of(256) && ids.len().is_multiple_of(8) => {
+                            kernels_sys::ffi::oxe_repack_q5_K_8x8(
+                                raw.as_ptr(),
+                                dst.as_mut_ptr(),
+                                ids.len() as i64,
+                                k as i64,
+                            )
+                        }
+                        14 if k.is_multiple_of(256) && ids.len().is_multiple_of(8) => {
+                            kernels_sys::ffi::oxe_repack_q6_K_8x8(
+                                raw.as_ptr(),
+                                dst.as_mut_ptr(),
+                                ids.len() as i64,
+                                k as i64,
+                            )
+                        }
+                        8 if k.is_multiple_of(32) && ids.len().is_multiple_of(4) => {
+                            kernels_sys::ffi::oxe_repack_q8_0_4x8(
+                                raw.as_ptr(),
+                                dst.as_mut_ptr(),
+                                ids.len() as i64,
+                                k as i64,
+                            )
+                        }
+                        _ => -1,
+                    }
+                };
+                if ok == 0 {
+                    raw = dst;
+                    repacked = 1;
+                }
+            }
+            // SAFETY: valid model and buffers sized to ids.len() * rb.
+            let rc = unsafe {
+                fg_mtp_set_vocab_raw(
+                    self.m,
+                    ids.as_ptr(),
+                    ids.len() as c_int,
+                    raw.as_ptr().cast(),
+                    repacked,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("fg_mtp_set_vocab_raw: {rc}"));
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl GraphCtx {
+    /// Width of the pre-head residual `h` for this model (`embedding * HC`: 8192 for Qwen4-35B, 10240 for Flash-125B).
+    pub fn h_dim(&self) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_h_dim(self.c) as usize }
+    }
     /// Evaluate `tokens` (1..=MAX_VERIFY) at the next positions, provisionally. `logits_all`: n x N_VOCAB,
     /// `h_all`: n x H_DIM. Must be followed by `commit` before any other evaluation of this context.
     pub fn verify(
@@ -109,7 +375,8 @@ impl GraphCtx {
         if n == 0 || n > MAX_VERIFY {
             return Err(format!("verify width {n}: 1..={MAX_VERIFY}"));
         }
-        assert!(logits_all.len() >= n * N_VOCAB && h_all.len() >= n * H_DIM);
+        let h_dim = self.h_dim();
+        assert!(logits_all.len() >= n * N_VOCAB && h_all.len() >= n * h_dim);
         // SAFETY: valid context, buffers sized above.
         match unsafe {
             fg_verify(
@@ -141,7 +408,8 @@ impl GraphCtx {
         logits: &mut [f32],
         h_all: &mut [f32],
     ) -> Result<(), String> {
-        assert!(logits.len() >= N_VOCAB && h_all.len() >= tokens.len() * H_DIM);
+        let h_dim = self.h_dim();
+        assert!(logits.len() >= N_VOCAB && h_all.len() >= tokens.len() * h_dim);
         // SAFETY: valid context, buffers sized above.
         match unsafe {
             fg_decode_h(
@@ -180,7 +448,8 @@ impl GraphCtx {
         h_out: &mut [f32],
     ) -> Result<Option<(i32, f32)>, String> {
         let n = tokens.len();
-        assert!(n > 0 && h.len() >= n * H_DIM && (!want || h_out.len() >= H_DIM));
+        let h_dim = self.h_dim();
+        assert!(n > 0 && h.len() >= n * h_dim && (!want || h_out.len() >= h_dim));
         let (mut tok, mut prob) = (0i32, 0f32);
         // SAFETY: valid context, buffers sized above.
         let r = unsafe {

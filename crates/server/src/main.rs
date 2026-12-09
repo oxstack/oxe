@@ -73,7 +73,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--flash-warmup 0|1 (0: the hot-set file is written but never read back; 1: re-read the expert hot set at start and on state resume)]
   [--flash-attn-tile 0|1] [--flash-dense-gemm 0|1] [--flash-expert-tile 0|1] (flash prefill compute, fast path; default 1 each)
   (MTP default per model: Qwen3.6 draft-mtp depth 2; Ornith depth 2 only with a sidecar head
-   (Qwen3.6's, tools/extract_mtp_head.py), else off; others off; flags override)";
+   (Qwen3.6's, tools/extract_mtp_head.py), else off; Qwen4 built-in blk.40 head opt-in via --spec-type draft-mtp; flags override)";
 
 /// llama-server flags accepted for drop-in argv compatibility (flag, takes a value)
 const IGNORED: &[(&str, bool)] = &[
@@ -1215,11 +1215,32 @@ fn main() {
                 cpus.min(8)
             };
             let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
-            let eng = server::qwen4_engine::Qwen4Engine::open(
+            let qwen4_spec_depth = match spec_mtp {
+                Some(true) => draft_n_max.unwrap_or(2).min(3),
+                _ => 0,
+            };
+            let mut extra_vocab_ids = Vec::<i32>::new();
+            for name in [
+                "<|im_end|>",
+                "<|im_start|>",
+                "<|endoftext|>",
+                "<think>",
+                "</think>",
+            ] {
+                if let Some(id) = tok.token_id(name) {
+                    extra_vocab_ids.push(id as i32);
+                }
+            }
+            if let Some(eos) = tok.eos {
+                extra_vocab_ids.push(eos as i32);
+            }
+            let eng = server::qwen4_engine::Qwen4Engine::open_with_mtp(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
                 qwen4_threads_batch,
+                qwen4_spec_depth,
+                &extra_vocab_ids,
             )
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4 engine: {e}");
@@ -1238,8 +1259,8 @@ fn main() {
                 n_ctx,
                 repeat_watchdog,
                 None,
-                None,
-                false,
+                mtp_max_ctx,
+                mtp_sampled,
                 access,
             )
         }

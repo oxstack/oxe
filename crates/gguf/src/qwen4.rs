@@ -12,6 +12,7 @@ pub fn is_35b(h: &Header) -> bool {
 pub struct Weights {
     pub files: Vec<Gguf>,
     pub tensors: Vec<(usize, TensorInfo)>,
+    pub mtp_tensors: Vec<(usize, TensorInfo)>,
     pub resident_bytes: u64,
     pub multipliers: [u64; 3],
     pub offsets: [u32; 16],
@@ -44,6 +45,8 @@ fn take_tensor(
     // Small elementwise weights are used by F32 graph ops. Matrix and
     // embedding rows may use the listed ggml CPU dot/gather formats.
     let supported = if name.ends_with("_norm.weight")
+        || name.ends_with(".enorm.weight")
+        || name.ends_with(".hnorm.weight")
         || name.contains(".ple_norm_")
         || name.ends_with(".ssm_dt.bias")
         || name.ends_with(".ssm_a")
@@ -301,9 +304,78 @@ impl Weights {
             return Err("invalid PLE table".into());
         }
         tensors.push((shard, ple));
+        let mut mtp_tensors = Vec::new();
+        if mtp == 1 {
+            let mut take_mtp = |name: &str,
+                                dims: &[u64],
+                                split: Option<(&str, &str, u64)>|
+             -> Result<(), String> {
+                let full = format!("blk.40.{name}");
+                if let Some((first, second, rows)) = split {
+                    let first = format!("blk.40.{first}.weight");
+                    let second = format!("blk.40.{second}.weight");
+                    if table.contains_key(&full) {
+                        let (sh, t) = take_tensor(&mut table, &full, dims)?;
+                        let [left, right] = split_projection(t, first, second, rows);
+                        mtp_tensors.extend([(sh, left), (sh, right)]);
+                    } else {
+                        mtp_tensors.push(take_tensor(&mut table, &first, &[dims[0], rows])?);
+                        mtp_tensors.push(take_tensor(
+                            &mut table,
+                            &second,
+                            &[dims[0], dims[1] - rows],
+                        )?);
+                    }
+                } else {
+                    mtp_tensors.push(take_tensor(&mut table, &full, dims)?);
+                }
+                Ok(())
+            };
+            for (kind, down, inject) in [
+                ("attn", "hc_attn_down", "hc_attn_inject"),
+                ("ffn", "hc_ffn_down", "hc_ffn_inject"),
+            ] {
+                take_mtp(
+                    &format!("hc_{kind}_down_inject.weight"),
+                    &[8192, 260],
+                    Some((down, inject, 256)),
+                )?;
+                take_mtp(&format!("hc_{kind}_norm.weight"), &[8192], None)?;
+                take_mtp(&format!("hc_{kind}_up.weight"), &[256, 8192], None)?;
+            }
+            for (name, dims) in [
+                ("attn_q.weight", &[2048, 8192][..]),
+                ("attn_k.weight", &[2048, 512]),
+                ("attn_v.weight", &[2048, 512]),
+                ("attn_output.weight", &[4096, 2048]),
+                ("attn_q_norm.weight", &[256]),
+                ("attn_k_norm.weight", &[256]),
+                ("indexer.q_proj.weight", &[2048, 512]),
+                ("indexer.k_proj.weight", &[2048, 128]),
+                ("indexer.q_norm.weight", &[128]),
+                ("indexer.k_norm.weight", &[128]),
+                ("ffn_gate_inp.weight", &[2048, 256]),
+                ("ffn_gate_inp_shexp.weight", &[2048]),
+                ("ffn_gate_exps.weight", &[2048, 512, 256]),
+                ("ffn_up_exps.weight", &[2048, 512, 256]),
+                ("ffn_down_exps.weight", &[512, 2048, 256]),
+                ("ffn_gate_shexp.weight", &[2048, 512]),
+                ("ffn_up_shexp.weight", &[2048, 512]),
+                ("ffn_down_shexp.weight", &[512, 2048]),
+                ("nextn.eh_proj.weight", &[4096, 2048]),
+                ("nextn.enorm.weight", &[2048]),
+                ("nextn.hnorm.weight", &[8192]),
+                ("nextn.hc_head_norm.weight", &[8192]),
+                ("nextn.hc_head_down.weight", &[8192, 256]),
+                ("nextn.hc_head_up.weight", &[256, 8192]),
+            ] {
+                take_mtp(name, dims, None)?;
+            }
+        }
         Ok(Self {
             files,
             tensors,
+            mtp_tensors,
             resident_bytes,
             multipliers,
             offsets,

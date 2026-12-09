@@ -882,7 +882,12 @@ mod tests {
             "IQ3_S R4 gemv must be bitwise equal to production ggml_vec_dot_iq3_s_q8_K"
         );
         // gemm4 on first 4 tokens
-        let mut got4 = [vec![0f32; rows], vec![0f32; rows], vec![0f32; rows], vec![0f32; rows]];
+        let mut got4 = [
+            vec![0f32; rows],
+            vec![0f32; rows],
+            vec![0f32; rows],
+            vec![0f32; rows],
+        ];
         let s4: [*mut f32; 4] = std::array::from_fn(|t| got4[t].as_mut_ptr());
         let y4: [*const u8; 4] = std::array::from_fn(|t| acts[t * ab..].as_ptr());
         unsafe {
@@ -897,7 +902,10 @@ mod tests {
         }
         for t in 0..4 {
             assert_eq!(
-                want[t * rows..(t + 1) * rows].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want[t * rows..(t + 1) * rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
                 got4[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "IQ3_S R4 gemm4 token {t} must be bitwise equal"
             );
