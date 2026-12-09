@@ -93,6 +93,16 @@ pub struct FgRepackOps {
     pub gemm_q80: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
 }
 
+pub type NpuMmFn = unsafe extern "C" fn(
+    w_name: *const c_char,
+    k: i64,
+    o: i64,
+    t: i64,
+    x: *const f32,
+    y: *mut f32,
+    ud: *mut c_void,
+) -> c_int;
+
 kernel_decls! {
     fn fg_model_new(
         refs: *const FgTensorRef,
@@ -126,6 +136,8 @@ kernel_decls! {
     fn fg_set_repack_ops(ops: *const FgRepackOps);
     fn fg_model_mark_repacked(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_selftest_repack(nth: c_int) -> c_int;
+    fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
+    fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     // PREFILL (csrc/flash_dense.cpp): multi-column dense matmul
     fn fg_pf_set_dense(mode: c_int);
     // FP-9 (csrc/pf_phase.cpp): per-phase clocks of the prefill custom ops
@@ -548,6 +560,16 @@ impl GraphModel {
         Ok(model)
     }
 
+    /// Mark a named 2-D dense trunk tensor as eligible for the optional NPU prefill callback.
+    pub fn mark_npu(&mut self, name: &str) -> Result<(), String> {
+        let cname = std::ffi::CString::new(name).map_err(|_| "invalid tensor name")?;
+        // SAFETY: valid model and NUL-terminated name.
+        match unsafe { fg_model_mark_npu(self.m, cname.as_ptr()) } {
+            0 => Ok(()),
+            r => Err(format!("fg_model_mark_npu({name}): {r}")),
+        }
+    }
+
     fn from_refs(
         maps: Vec<Mapped>,
         dense_arena: Option<crate::uring::Arena>,
@@ -893,6 +915,12 @@ impl GraphCtx {
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_expert_fn(&mut self, f: Option<ExpertFn>, ud: *mut c_void) {
         fg_ctx_set_expert_fn(self.c, f, ud)
+    }
+    /// Attach an optional dense prefill offload callback (e.g. Hexagon HMX via `oxn`).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
+        fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
     pub fn decode(
         &mut self,

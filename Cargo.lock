@@ -865,6 +865,7 @@ dependencies = [
  "gguf",
  "kernels-sys",
  "libc",
+ "oxn",
  "sched",
  "serde_json",
  "tokenizer",
