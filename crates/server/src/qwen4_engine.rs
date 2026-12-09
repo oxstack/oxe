@@ -242,11 +242,10 @@ impl Qwen4Engine {
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
             executor: 1,
-            // Enable S-c fused phases that beat standalone NEON ops:
-            // P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), and zero-barrier NEON P2 hc_post (8).
-            // Keep P3/P4 GDN (16) and P7 attn (32) OFF on Qwen4 so the engine uses our zero-barrier
-            // NEON `fg_rms_norm_op`, `fg_mul_sigmoid_op`, `fg_sigmoid_op`, and zero-copy `gate`.
-            fuse: 1 | 2 | 4 | 8,
+            // Enable all S-c fused phases with NEON fast paths (bar->param == 1) + 2-bank zero-copy GDN:
+            // P1 folded hc_mix (1), P5 router (2), P6 shexp+combine (4), P2 hc_post (8),
+            // P3+P4 GDN pre/post (16), and P7 attn pre/post (32).
+            fuse: 1 | 2 | 4 | 8 | 16 | 32,
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);
@@ -289,7 +288,13 @@ impl Qwen4Engine {
 
     /// Run one speculative cycle (propose up to `depth`, verify `[token, d_1..d_r]`, commit
     /// `1 + accepted`, catch up MTP head cells). Returns `(extra_accepted_tokens, commit_m, greedy_argmaxes)`.
-    fn run_spec_cycle(&mut self, token: u32) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+    /// When `need_all_logits` is false (greedy fast path), uses parallel NEON `verify_argmax` to skip
+    /// copying `n * N_VOCAB` logits (~5 MB) and single-threaded scanning.
+    fn run_spec_cycle(
+        &mut self,
+        token: u32,
+        need_all_logits: bool,
+    ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         self.flush_mtp_catchup()?;
         let pos = self.ctx.pos();
         let (h_dim, k) = match &self.mtp {
@@ -340,31 +345,55 @@ impl Qwen4Engine {
         vtoks.extend_from_slice(&drafts);
         let n = vtoks.len();
         let n_vocab = self.logits.len();
-        m.lbuf.resize(n * n_vocab, 0.0);
         m.hbuf.resize(n * h_dim, 0.0);
-        self.ctx
-            .verify(&vtoks, self.threads, &mut m.lbuf, &mut m.hbuf)
-            .map_err(EngineError)?;
 
-        // Greedy acceptance against exact target argmax (sampling::argmax); save computed argmaxes
-        // so `decode_spec_argmax` avoids re-scanning 248K logits a second time on thread 0.
         let mut accepted = 0usize;
-        let mut argmaxes = Vec::<u32>::with_capacity(1 + drafts.len());
-        for (i, &d) in drafts.iter().enumerate() {
-            let row = &m.lbuf[i * n_vocab..(i + 1) * n_vocab];
-            let g = crate::sampling::argmax(row);
-            argmaxes.push(g);
-            if g == d as u32 {
-                accepted += 1;
-            } else {
-                break;
+        let mut argmaxes = Vec::<u32>::with_capacity(n);
+        if need_all_logits {
+            m.lbuf.resize(n * n_vocab, 0.0);
+            self.ctx
+                .verify(&vtoks, self.threads, &mut m.lbuf, &mut m.hbuf)
+                .map_err(EngineError)?;
+            for (i, &d) in drafts.iter().enumerate() {
+                let row = &m.lbuf[i * n_vocab..(i + 1) * n_vocab];
+                let g = crate::sampling::argmax(row);
+                argmaxes.push(g);
+                if g == d as u32 {
+                    accepted += 1;
+                } else {
+                    break;
+                }
             }
+            let commit_m = 1 + accepted;
+            if argmaxes.len() < commit_m {
+                let last_row = &m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab];
+                argmaxes.push(crate::sampling::argmax(last_row));
+            }
+            self.logits
+                .copy_from_slice(&m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
+        } else {
+            let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+            self.ctx
+                .verify_argmax(&vtoks, self.threads, &mut am[..n], &mut m.hbuf)
+                .map_err(EngineError)?;
+            for (i, &d) in drafts.iter().enumerate() {
+                let g = am[i] as u32;
+                argmaxes.push(g);
+                if g == d as u32 {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            let commit_m = 1 + accepted;
+            if argmaxes.len() < commit_m {
+                argmaxes.push(am[commit_m - 1] as u32);
+            }
+            self.ctx
+                .verify_copy_logits_row(commit_m - 1, &mut self.logits)
+                .map_err(EngineError)?;
         }
         let commit_m = 1 + accepted;
-        if argmaxes.len() < commit_m {
-            let last_row = &m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab];
-            argmaxes.push(crate::sampling::argmax(last_row));
-        }
         self.ctx.commit(commit_m).map_err(EngineError)?;
         m.drafted += drafts.len() as u64;
         m.accepted += accepted as u64;
@@ -389,8 +418,6 @@ impl Qwen4Engine {
             .copy_from_slice(&m.hbuf[(commit_m - 1) * h_dim..commit_m * h_dim]);
         m.last_toks.clear();
         m.last_toks.extend_from_slice(&vtoks[..commit_m]);
-        self.logits
-            .copy_from_slice(&m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
 
         let extra: Vec<u32> = drafts[..accepted].iter().map(|&d| d as u32).collect();
         Ok(Some((extra, commit_m, argmaxes)))
@@ -468,7 +495,7 @@ impl Engine for Qwen4Engine {
         Ok(&self.logits)
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some((extra, commit_m, _)) = self.run_spec_cycle(token)? else {
+        let Some((extra, commit_m, _)) = self.run_spec_cycle(token, true)? else {
             return Ok(None);
         };
         let n_vocab = self.logits.len();
@@ -479,7 +506,7 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, rows)))
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some((extra, _commit_m, g)) = self.run_spec_cycle(token)? else {
+        let Some((extra, _commit_m, g)) = self.run_spec_cycle(token, false)? else {
             return Ok(None);
         };
         Ok(Some((extra, g)))

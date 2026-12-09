@@ -32,6 +32,15 @@ kernel_decls! {
         logits_all: *mut f32,
         h_all: *mut f32,
     ) -> c_int;
+    fn fg_verify_argmax(
+        c: *mut FgCtx,
+        tokens: *const i32,
+        n: c_int,
+        n_threads: c_int,
+        argmax_out: *mut i32,
+        h_all: *mut f32,
+    ) -> c_int;
+    fn fg_verify_copy_row(c: *const FgCtx, row_idx: c_int, dst: *mut f32) -> c_int;
     fn fg_commit(c: *mut FgCtx, m: c_int) -> c_int;
     fn fg_rewind(c: *mut FgCtx, keep: c_int) -> c_int;
     fn fg_decode_h(
@@ -429,6 +438,44 @@ impl GraphCtx {
         } {
             0 => Ok(()),
             r => Err(format!("fg_verify: {r}")),
+        }
+    }
+    /// Greedy verify: computes exact parallel NEON argmax per row in C without copying `n * N_VOCAB` logits.
+    pub fn verify_argmax(
+        &mut self,
+        tokens: &[i32],
+        n_threads: usize,
+        argmax_out: &mut [i32],
+        h_all: &mut [f32],
+    ) -> Result<(), String> {
+        let n = tokens.len();
+        if n == 0 || n > MAX_VERIFY {
+            return Err(format!("verify width {n}: 1..={MAX_VERIFY}"));
+        }
+        let h_dim = self.h_dim();
+        assert!(argmax_out.len() >= n && h_all.len() >= n * h_dim);
+        // SAFETY: valid context, buffers sized above.
+        match unsafe {
+            fg_verify_argmax(
+                self.c,
+                tokens.as_ptr(),
+                n as c_int,
+                n_threads as c_int,
+                argmax_out.as_mut_ptr(),
+                h_all.as_mut_ptr(),
+            )
+        } {
+            0 => Ok(()),
+            r => Err(format!("fg_verify_argmax: {r}")),
+        }
+    }
+    /// Copy one logit row (`0 <= row_idx < n`) from the last `verify` / `verify_argmax` output buffer.
+    pub fn verify_copy_logits_row(&self, row_idx: usize, dst: &mut [f32]) -> Result<(), String> {
+        assert!(dst.len() >= N_VOCAB);
+        // SAFETY: valid context, dst sized to N_VOCAB.
+        match unsafe { fg_verify_copy_row(self.c, row_idx as c_int, dst.as_mut_ptr()) } {
+            0 => Ok(()),
+            r => Err(format!("fg_verify_copy_row({row_idx}): {r}")),
         }
     }
     /// Keep the first `m` (1..=n) positions of the last `verify`; the rest is rolled back.

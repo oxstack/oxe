@@ -2150,7 +2150,7 @@ impl Qwen4Experts {
                     }
                     let n_waves = sh.b_wave_bounds.len();
                     sh.b_n_waves = n_waves;
-                    if nt <= 5 && n_waves == 1 {
+                    if nt <= 6 && n_waves == 1 {
                         let need_f = nt * TOP_K * FF_EXP;
                         if sh.t1_gate.len() < need_f {
                             sh.t1_gate.resize(need_f, 0.0);
@@ -2239,7 +2239,7 @@ impl Qwen4Experts {
                 // Fine-grained chunked path for small verify batches (nt in 2..=5, single wave):
                 // splits each unique expert into 4 row chunks (~56-160 units across nth threads)
                 // so all threads stay balanced while keeping weights hot across shared tokens.
-                if nt <= 5 && n_waves == 1 && nd > 0 {
+                if nt <= 6 && n_waves == 1 && nd > 0 {
                     let entries = &(&(*self.sh.get()).b_wave_entries)[0];
                     let t1_gate = (*self.sh.get()).t1_gate.as_mut_ptr();
                     let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();

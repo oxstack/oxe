@@ -83,7 +83,7 @@ static void fg_mtp_ctx_free(fg_ctx * c) {
     delete c->mtp;
     c->mtp = nullptr;
     const int64_t il = c->m ? c->m->shape.layers : N_LAYER;
-    c->k_l[il] = c->v_l[il] = c->ik_l[il] = nullptr;
+    c->k_l[il] = c->v_l[il] = c->ik_l[il] = c->pk_l[il] = nullptr;
 }
 
 namespace {
@@ -201,11 +201,26 @@ extern "C" {
 
 int fg_verify(fg_ctx * c, const int32_t * tokens, int n, int n_threads, float * logits_all, float * h_all) {
     if (!logits_all) return -6;
-    const fg_ext ext = {1, logits_all, h_all};
+    const fg_ext ext = {1, logits_all, h_all, nullptr};
     const size_t before = c->toks.size();
     const int r = fg_decode_impl(c, tokens, n, n_threads, nullptr, nullptr, &ext);
     if (r != 0 && c->toks.size() > before && !c->pend.active) c->toks.resize(before); // a failed verify leaves no tokens behind
     return r;
+}
+
+int fg_verify_argmax(fg_ctx * c, const int32_t * tokens, int n, int n_threads, int32_t * argmax_out, float * h_all) {
+    if (!argmax_out) return -6;
+    const fg_ext ext = {1, nullptr, h_all, argmax_out};
+    const size_t before = c->toks.size();
+    const int r = fg_decode_impl(c, tokens, n, n_threads, nullptr, nullptr, &ext);
+    if (r != 0 && c->toks.size() > before && !c->pend.active) c->toks.resize(before);
+    return r;
+}
+
+int fg_verify_copy_row(const fg_ctx * c, int row_idx, float * dst) {
+    if (!c || !c->last_verify_logits || !dst || row_idx < 0 || row_idx >= c->last_verify_n) return -1;
+    std::memcpy(dst, c->last_verify_logits + (size_t) row_idx * N_VOCAB, sizeof(float) * N_VOCAB);
+    return 0;
 }
 
 #if defined(__ARM_NEON)
@@ -305,7 +320,7 @@ int fg_rewind(fg_ctx * c, int keep) {
 }
 
 int fg_decode_h(fg_ctx * c, const int32_t * tokens, int n, int n_threads, float * logits, float * h_all) {
-    const fg_ext ext = {2, nullptr, h_all};
+    const fg_ext ext = {2, nullptr, h_all, nullptr};
     return fg_decode_impl(c, tokens, n, n_threads, logits, nullptr, &ext);
 }
 
@@ -479,9 +494,11 @@ int fg_mtp_ctx_init(fg_ctx * c) {
         c->k_l[il] = ggml_new_tensor_2d(c->mtp->sctx, kv_type, HEAD_D * N_HEAD_KV, c->n_ctx);
         c->v_l[il] = ggml_new_tensor_2d(c->mtp->sctx, kv_type, HEAD_D * N_HEAD_KV, c->n_ctx);
         c->ik_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, 2 * IDX_D, c->n_ctx);
+        c->pk_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, IDX_D, (int64_t) (c->n_ctx / KPOOL) + 1);
         ggml_set_name(c->k_l[il], "cache_k_mtp");
         ggml_set_name(c->v_l[il], "cache_v_mtp");
         ggml_set_name(c->ik_l[il], "cache_idx_k_mtp");
+        ggml_set_name(c->pk_l[il], "cache_idx_pk_mtp");
         c->mtp->sbuf = ggml_backend_alloc_ctx_tensors(c->mtp->sctx, c->backend);
         c->mtp->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
     }
@@ -548,9 +565,11 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
             c->cur_bars = &c->fuse_bars;
         }
         const int saved_fuse = c->opts.fuse;
-        // Enable P1 hc_mix (1), P5 router (2), P2 hc_post (8), P6 shexp+combine (16) for blk.40 draft steps;
-        // flash_fuse_hc.inc / flash_fuse_ffn.inc dispatch repacked weights through i8mm repack_gemv/vl_gemv.
-        c->opts.fuse = (want && n == 1) ? (saved_fuse & (FG_FUSE_HC | FG_FUSE_ROUTER | FG_FUSE_HCPOST | FG_FUSE_COMB)) : 0;
+        // Enable P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), P2 hc_post (8), P7 attn (32) for blk.40 draft steps;
+        // flash_fuse_*.inc dispatch repacked weights through i8mm repack_gemv/vl_gemv.
+        c->opts.fuse = (want && n == 1)
+            ? (saved_fuse & (FG_FUSE_HC | FG_FUSE_ROUTER | FG_FUSE_HCPOST | FG_FUSE_COMB | FG_FUSE_ATTN))
+            : 0;
 
         auto input = [&](ggml_tensor * t) {
             ggml_set_input(t);
