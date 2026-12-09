@@ -105,7 +105,7 @@ impl Qwen4Engine {
         }
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let state_id = weights.files.iter().try_fold(
-            format!("qwen4-compact-v1 ctx={context} threads={threads}/{threads_batch}"),
+            format!("qwen4-compact-v2 ctx={context} threads={threads}/{threads_batch}"),
             |mut id, shard| {
                 let m = shard.file().metadata().ok()?;
                 use std::fmt::Write as _;
