@@ -32,6 +32,15 @@ kernel_decls! {
         logits_all: *mut f32,
         h_all: *mut f32,
     ) -> c_int;
+    fn fg_verify_argmax(
+        c: *mut FgCtx,
+        tokens: *const i32,
+        n: c_int,
+        n_threads: c_int,
+        argmax_out: *mut i32,
+        h_all: *mut f32,
+    ) -> c_int;
+    fn fg_verify_copy_row(c: *const FgCtx, row_idx: c_int, dst: *mut f32) -> c_int;
     fn fg_commit(c: *mut FgCtx, m: c_int) -> c_int;
     fn fg_rewind(c: *mut FgCtx, keep: c_int) -> c_int;
     fn fg_decode_h(
@@ -59,6 +68,9 @@ kernel_decls! {
     ) -> c_int;
     fn fg_ctx_h_dim(c: *const FgCtx) -> c_int;
     fn fg_mtp_ctx_init(c: *mut FgCtx) -> c_int;
+    fn fg_mtp_compact_bytes(c: *const FgCtx, pos: u32) -> usize;
+    fn fg_mtp_save_compact(c: *const FgCtx, buf: *mut c_void, pos: u32) -> c_int;
+    fn fg_mtp_load_compact(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
     fn fg_mtp_step(
         c: *mut FgCtx,
         tokens: *const i32,
@@ -431,6 +443,44 @@ impl GraphCtx {
             r => Err(format!("fg_verify: {r}")),
         }
     }
+    /// Greedy verify: computes exact parallel NEON argmax per row in C without copying `n * N_VOCAB` logits.
+    pub fn verify_argmax(
+        &mut self,
+        tokens: &[i32],
+        n_threads: usize,
+        argmax_out: &mut [i32],
+        h_all: &mut [f32],
+    ) -> Result<(), String> {
+        let n = tokens.len();
+        if n == 0 || n > MAX_VERIFY {
+            return Err(format!("verify width {n}: 1..={MAX_VERIFY}"));
+        }
+        let h_dim = self.h_dim();
+        assert!(argmax_out.len() >= n && h_all.len() >= n * h_dim);
+        // SAFETY: valid context, buffers sized above.
+        match unsafe {
+            fg_verify_argmax(
+                self.c,
+                tokens.as_ptr(),
+                n as c_int,
+                n_threads as c_int,
+                argmax_out.as_mut_ptr(),
+                h_all.as_mut_ptr(),
+            )
+        } {
+            0 => Ok(()),
+            r => Err(format!("fg_verify_argmax: {r}")),
+        }
+    }
+    /// Copy one logit row (`0 <= row_idx < n`) from the last `verify` / `verify_argmax` output buffer.
+    pub fn verify_copy_logits_row(&self, row_idx: usize, dst: &mut [f32]) -> Result<(), String> {
+        assert!(dst.len() >= N_VOCAB);
+        // SAFETY: valid context, dst sized to N_VOCAB.
+        match unsafe { fg_verify_copy_row(self.c, row_idx as c_int, dst.as_mut_ptr()) } {
+            0 => Ok(()),
+            r => Err(format!("fg_verify_copy_row({row_idx}): {r}")),
+        }
+    }
     /// Keep the first `m` (1..=n) positions of the last `verify`; the rest is rolled back.
     pub fn commit(&mut self, m: usize) -> Result<(), String> {
         // SAFETY: valid context.
@@ -479,6 +529,36 @@ impl GraphCtx {
         match unsafe { fg_mtp_ctx_init(self.c) } {
             0 => Ok(()),
             r => Err(format!("fg_mtp_ctx_init: {r} (no head attached?)")),
+        }
+    }
+    /// Compact byte size of the MTP head's KV / indexer cells at `pos` positions (0 if unattached).
+    pub fn mtp_compact_bytes_at(&self, pos: usize) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_mtp_compact_bytes(self.c, pos as u32) }
+    }
+    /// Save the MTP head's KV / indexer cells for positions `[0..pos)` into a byte buffer.
+    pub fn mtp_save_compact(&self, pos: usize) -> Result<Vec<u8>, String> {
+        let nb = self.mtp_compact_bytes_at(pos);
+        let mut buf = vec![0u8; nb];
+        // SAFETY: buffer sized to exact `nb`.
+        match unsafe { fg_mtp_save_compact(self.c, buf.as_mut_ptr().cast(), pos as u32) } {
+            0 => Ok(buf),
+            r => Err(format!("fg_mtp_save_compact({pos}): {r}")),
+        }
+    }
+    /// Restore the MTP head's KV / indexer cells for positions `[0..pos)` and rebuild `pk_l`.
+    pub fn mtp_load_compact(&mut self, pos: usize, buf: &[u8]) -> Result<(), String> {
+        let expect = self.mtp_compact_bytes_at(pos);
+        if expect != 0 && buf.len() != expect {
+            return Err(format!(
+                "mtp compact state size mismatch: got {}, expected {expect}",
+                buf.len()
+            ));
+        }
+        // SAFETY: valid context and buffer sized to `pos`.
+        match unsafe { fg_mtp_load_compact(self.c, buf.as_ptr().cast(), pos as u32) } {
+            0 => Ok(()),
+            r => Err(format!("fg_mtp_load_compact({pos}): {r}")),
         }
     }
     /// One head pass over `tokens` at head positions `pos0..pos0 + n`; `h`: n x H_DIM, row i is the residual
