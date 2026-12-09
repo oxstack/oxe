@@ -227,7 +227,9 @@ struct fg_ctx {
     // T2 (flash_mtp.inc): a verify's provisional recurrent results, applied by fg_commit; the head's state
     struct Pend {
         bool active = false;
+        bool rewind_ok = false;
         int n = 0;
+        int committed = 0;
         uint32_t p0 = 0;
         struct Gdn { float * state; const float * snaps; };            // snaps: n slots of N_EMBD_S floats, slot s = s tokens back
         struct Conv { float * state; const float * input; int64_t cols, ch; }; // input [cols + n, ch]
@@ -1091,6 +1093,58 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void *) {
     }
 }
 
+// Fused resident repacked MoE FFN (for blk.40 MTP head): gate + up + swiglu + down in one node,
+// 1 (token, expert) pair per thread with L1-resident intermediates and 8x8 i8mm gemv.
+// dst: F32 [n_embd, n_used, n_tokens]; src = {gate_exps, up_exps, down_exps, cur, selected_experts}.
+void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
+    const ggml_tensor * wg = dst->src[0];
+    const ggml_tensor * wu = dst->src[1];
+    const ggml_tensor * wd = dst->src[2];
+    const ggml_tensor * x = dst->src[3];
+    const ggml_tensor * ids = dst->src[4];
+    const int64_t n_embd = wg->ne[0];
+    const int64_t ff = wg->ne[1];
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    const int64_t total = n_tokens * n_used;
+    const size_t x_stride = (x->ne[1] == 1 && x->ne[2] == n_tokens) ? x->nb[2] : x->nb[1];
+    const size_t qg_rb = repack_act_row_bytes(wg->type, n_embd);
+    const size_t qu_rb = repack_act_row_bytes(wu->type, n_embd);
+    const size_t qd_rb = repack_act_row_bytes(wd->type, ff);
+    const bool same_gu_act = (wg->type == GGML_TYPE_Q8_0) == (wu->type == GGML_TYPE_Q8_0);
+
+    thread_local std::vector<uint8_t> qg, qu, qd;
+    thread_local std::vector<float> gbuf, ubuf, act;
+    if (qg.size() < qg_rb) qg.resize(qg_rb);
+    if (!same_gu_act && qu.size() < qu_rb) qu.resize(qu_rb);
+    if (qd.size() < qd_rb) qd.resize(qd_rb);
+    if ((int64_t) gbuf.size() < ff) gbuf.resize((size_t) ff);
+    if ((int64_t) ubuf.size() < ff) ubuf.resize((size_t) ff);
+    if ((int64_t) act.size() < ff) act.resize((size_t) ff);
+
+    int64_t cached_t = -1;
+    for (int64_t idx = ith; idx < total; idx += nth) {
+        const int64_t t = idx / n_used;
+        const int64_t u = idx % n_used;
+        if (t != cached_t) {
+            const float * xt = (const float *) ((const char *) x->data + (size_t) t * x_stride);
+            repack_quant_row(wg->type, xt, qg.data(), n_embd);
+            if (!same_gu_act) repack_quant_row(wu->type, xt, qu.data(), n_embd);
+            cached_t = t;
+        }
+        const int32_t e = ((const int32_t *) ((const char *) ids->data + (size_t) t * ids->nb[1]))[u];
+        const void * pg = (const char *) wg->data + (size_t) e * wg->nb[2];
+        const void * pu = (const char *) wu->data + (size_t) e * wu->nb[2];
+        const void * pd = (const char *) wd->data + (size_t) e * wd->nb[2];
+        repack_gemv(wg->type, (int) n_embd, gbuf.data(), pg, qg.data(), (int) ff);
+        repack_gemv(wu->type, (int) n_embd, ubuf.data(), pu, same_gu_act ? qg.data() : qu.data(), (int) ff);
+        fg_vec_swiglu((int) ff, act.data(), gbuf.data(), ubuf.data());
+        repack_quant_row(wd->type, act.data(), qd.data(), ff);
+        float * y = (float *) ((char *) dst->data + (size_t) t * dst->nb[2] + (size_t) u * dst->nb[1]);
+        repack_gemv(wd->type, (int) ff, y, pd, qd.data(), (int) n_embd);
+    }
+}
+
 #if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
 // dst: I8 [((T+7)/8) * K * 8 * sizeof(uint16_t)]; src[0] = x F32 contiguous [K, ...]
 void bf16_pack_op(ggml_tensor * dst, int ith, int nth, void *) {
@@ -1923,6 +1977,13 @@ struct G {
             experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, n_tokens, 1, da, 3, expert_trampoline<FG_EXP_DOWN>,
                                      GGML_N_TASKS_MAX, &c.calls[il]);
             cb(experts, "ffn_moe_down", il);
+        } else if (g_repack_ops.gemv_q4k &&
+                   fg_is_repacked(L.ffn_gate_exps) && fg_is_repacked(L.ffn_up_exps) && fg_is_repacked(L.ffn_down_exps) &&
+                   repack_type_ok(L.ffn_gate_exps->type) && repack_type_ok(L.ffn_up_exps->type) && repack_type_ok(L.ffn_down_exps->type) &&
+                   cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur)) {
+            ggml_tensor * a[5] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps, cur, selected_experts};
+            experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, n_tokens, 1, a, 5, repack_moe_op, GGML_N_TASKS_MAX, nullptr);
+            cb(experts, "ffn_moe_down", il);
         } else {
             ggml_tensor * up = ggml_mul_mat_id(ctx0, L.ffn_up_exps, cur, selected_experts);
             cb(up, "ffn_moe_up", il);
@@ -2310,6 +2371,8 @@ void fg_ctx_clear(fg_ctx * c) {
     c->fresh = true;
     c->rs_dirty = false;
     c->pend.active = false; // W4-K (FLASH-MTP): a cleared context has no verify left to commit
+    c->pend.rewind_ok = false;
+    c->pend.committed = 0;
 }
 
 static bool fg_abort_cb(void * d) { return *(const volatile unsigned char *) d != 0; }
@@ -2432,6 +2495,8 @@ int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
     c->toks.resize(pos);
     c->fresh = pos == 0;
     c->rs_dirty = false;
+    c->pend.rewind_ok = false;
+    c->pend.committed = 0;
     return 0;
 }
 
@@ -3124,6 +3189,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     if (c->rs_dirty) return -7;                          // an aborted decode was not rolled back
     if (c->abort_flag && *c->abort_flag) return -6;      // cancelled before it started: nothing touched
     if (c->pend.active) return -4; // a verify must be committed first
+    c->pend.rewind_ok = false;
+    c->pend.committed = 0;
     const int vmode = ext ? ext->vmode : 0;
     if (vmode == 1 && (c->fresh || n_tokens > 16)) return -5;
     for (int i = 0; i < n_tokens; ++i) c->toks.push_back(tokens[i]);
@@ -3431,6 +3498,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         c->pend.n = n_tokens;
         c->pend.p0 = p0;
         c->pend.active = true;
+        c->pend.rewind_ok = (dslot != nullptr);
+        c->pend.committed = 0;
         c->mtp_stats[0] += 1;
         c->mtp_stats[1] += n_tokens;
     } else if (logits) std::memcpy(logits, out->data, sizeof(float) * N_VOCAB);
@@ -3641,6 +3710,57 @@ int fg_selftest_repack(int nth) {
         }
     }
 #endif
+    // Model-free test of repack_moe_op (3D repacked Q5_K gate/up/down experts) vs ggml_mul_mat_id + ggml_swiglu_split.
+    {
+        const int64_t E = 256, FF = 256, NE = 6, NU = 4, NT = 2;
+        const ggml_type ety = GGML_TYPE_Q5_K;
+        ggml_tensor * wg_raw = ggml_new_tensor_3d(ctx, ety, E, FF, NE);
+        ggml_tensor * wu_raw = ggml_new_tensor_3d(ctx, ety, E, FF, NE);
+        ggml_tensor * wd_raw = ggml_new_tensor_3d(ctx, ety, FF, E, NE);
+        ggml_tensor * wg = ggml_new_tensor_3d(ctx, ety, E, FF, NE);
+        ggml_tensor * wu = ggml_new_tensor_3d(ctx, ety, E, FF, NE);
+        ggml_tensor * wd = ggml_new_tensor_3d(ctx, ety, FF, E, NE);
+        wg->extra = wu->extra = wd->extra = (void *) &g_repack_tag;
+        std::vector<float> tmp((size_t) E * FF);
+        auto init_exp = [&](ggml_tensor * raw, ggml_tensor * rep, int64_t k, int64_t r) {
+            for (int64_t e = 0; e < NE; ++e) {
+                for (auto & v : tmp) v = rnd() * 0.1f;
+                void * pr = (char *) raw->data + (size_t) e * raw->nb[2];
+                void * pp = (char *) rep->data + (size_t) e * rep->nb[2];
+                ggml_quantize_chunk(ety, tmp.data(), pr, 0, r, k, nullptr);
+                if (g_repack_ops.repack_q5k(pr, pp, r, k) != 0) ok = false;
+            }
+        };
+        init_exp(wg_raw, wg, E, FF);
+        init_exp(wu_raw, wu, E, FF);
+        init_exp(wd_raw, wd, FF, E);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, 1, NT);
+        for (int64_t i = 0; i < E * NT; ++i) ((float *) x->data)[i] = rnd();
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, NU, NT);
+        const int32_t sel[8] = {0, 2, 3, 5, 1, 2, 4, 5};
+        std::memcpy(ids->data, sel, sizeof(sel));
+        ggml_tensor * ref_u = ggml_mul_mat_id(ctx, wu_raw, x, ids);
+        ggml_tensor * ref_g = ggml_mul_mat_id(ctx, wg_raw, x, ids);
+        ggml_tensor * ref_a = ggml_swiglu_split(ctx, ref_g, ref_u);
+        ggml_tensor * ref_y = ggml_mul_mat_id(ctx, wd_raw, ref_a, ids);
+        ggml_tensor * a[5] = {wg, wu, wd, x, ids};
+        ggml_tensor * got_y = ggml_custom_4d(ctx, GGML_TYPE_F32, E, NU, NT, 1, a, 5, repack_moe_op, GGML_N_TASKS_MAX, nullptr);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, ref_y);
+        ggml_build_forward_expand(gf, got_y);
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        float max_d = 0.0f;
+        const float * ry = (const float *) ref_y->data;
+        const float * gy = (const float *) got_y->data;
+        for (int64_t i = 0; i < E * NU * NT; ++i) {
+            float d = std::fabs(ry[i] - gy[i]);
+            if (d > max_d) max_d = d;
+        }
+        if (!(max_d < 5e-4f)) {
+            std::fprintf(stderr, "fg_selftest_repack FAIL repack_moe_op max_diff=%.3e\n", max_d);
+            ok = false;
+        }
+    }
     ggml_free(ctx);
     return ok ? 0 : 1;
 }

@@ -16,8 +16,7 @@ struct Qwen4Mtp {
     max_depth: usize,
     pending_h: Vec<f32>,
     synced: bool,
-    last_snap: (usize, Vec<u8>),
-    last_pending_h: Vec<f32>,
+    pending_catchup: Option<(usize, Vec<i32>, Vec<f32>)>,
     last_toks: Vec<i32>,
     lbuf: Vec<f32>,
     hbuf: Vec<f32>,
@@ -34,8 +33,7 @@ impl Qwen4Mtp {
             max_depth,
             pending_h: vec![0.0; h_dim],
             synced: true,
-            last_snap: (0, Vec::new()),
-            last_pending_h: vec![0.0; h_dim],
+            pending_catchup: None,
             last_toks: Vec::new(),
             lbuf: Vec::new(),
             hbuf: Vec::new(),
@@ -169,8 +167,9 @@ impl Qwen4Engine {
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
             executor: 1,
-            // Enable parameterized S-c fused decode phases: P1 hc_mix, P2 hc_post, P5 router, P6 shexp+combine
-            fuse: 1 | 2 | 8 | 16,
+            // Enable parameterized S-c fused decode phases: P1 hc_mix (1), P5 router (2),
+            // P6 shexp+combine (4), P2 hc_post (8)
+            fuse: 1 | 2 | 4 | 8,
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);
@@ -187,9 +186,32 @@ impl Qwen4Engine {
         })
     }
 
+    /// Flush any deferred blk.40 prefill catch-up pass (kept out of prefill() to minimize TTFT).
+    fn flush_mtp_catchup(&mut self) -> Result<()> {
+        let Some(m) = &mut self.mtp else {
+            return Ok(());
+        };
+        let Some((pos0, ids, hh)) = m.pending_catchup.take() else {
+            return Ok(());
+        };
+        if !m.synced || ids.is_empty() {
+            return Ok(());
+        }
+        let n_threads = if ids.len() == 1 {
+            self.threads
+        } else {
+            self.threads_batch
+        };
+        self.ctx
+            .mtp_step(&ids, &hh, pos0, n_threads, false, &mut [])
+            .map_err(EngineError)?;
+        Ok(())
+    }
+
     /// Run one speculative cycle (propose up to `depth`, verify `[token, d_1..d_r]`, commit
     /// `1 + accepted`, catch up MTP head cells). Returns `(extra_accepted_tokens, commit_m)`.
     fn run_spec_cycle(&mut self, token: u32) -> Result<Option<(Vec<u32>, usize)>> {
+        self.flush_mtp_catchup()?;
         let pos = self.ctx.pos();
         let (h_dim, k) = match &self.mtp {
             Some(m) if m.synced => {
@@ -207,9 +229,6 @@ impl Qwen4Engine {
         }
 
         let m = self.mtp.as_mut().unwrap();
-        let snap_pos = self.ctx.save_recurrent_into(&mut m.last_snap.1);
-        m.last_snap.0 = snap_pos;
-        m.last_pending_h.copy_from_slice(&m.pending_h);
 
         // Propose up to `k` high-confidence draft tokens with the blk.40 head.
         // Low-confidence drafts (< MTP_PROB_FLOOR) are dropped before verify so we don't pay
@@ -304,6 +323,7 @@ impl Engine for Qwen4Engine {
         self.ctx.clear();
         if let Some(m) = &mut self.mtp {
             m.pending_h.fill(0.0);
+            m.pending_catchup = None;
             m.synced = self.ctx.mtp_init().is_ok();
         }
     }
@@ -314,6 +334,7 @@ impl Engine for Qwen4Engine {
         {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
+        self.flush_mtp_catchup()?;
         let ids = tokens.iter().map(|&t| t as i32).collect::<Vec<_>>();
         let n_threads = if ids.len() == 1 {
             self.threads
@@ -345,11 +366,10 @@ impl Engine for Qwen4Engine {
                 if n > 1 {
                     hh[h_dim..].copy_from_slice(&m.hbuf[..(n - 1) * h_dim]);
                 }
-                self.ctx
-                    .mtp_step(&ids, &hh, pos0, n_threads, false, &mut [])
-                    .map_err(EngineError)?;
                 m.pending_h
                     .copy_from_slice(&m.hbuf[(n - 1) * h_dim..n * h_dim]);
+                // Defer blk.40 KV catch-up until the first decode/snapshot so token 1 streams immediately.
+                m.pending_catchup = Some((pos0, ids, hh));
                 return Ok(&self.logits);
             }
         }
@@ -381,34 +401,18 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
+        self.flush_mtp_catchup()?;
         let Some(m) = &mut self.mtp else {
             return Ok(());
         };
         if keep == 0 || keep >= m.last_toks.len() {
             return Ok(());
         }
-        let (pos0, rec) = (m.last_snap.0, m.last_snap.1.clone());
-        let toks = m.last_toks[..keep].to_vec();
-        let prev_h = m.last_pending_h.clone();
-        self.ctx
-            .restore_recurrent(pos0, &rec)
-            .map_err(EngineError)?;
+        self.ctx.rewind(keep).map_err(EngineError)?;
         let h_dim = m.h_dim;
-        m.pending_h.copy_from_slice(&prev_h);
-        m.hbuf.resize(keep * h_dim, 0.0);
-        self.ctx
-            .decode_h(&toks, self.threads, &mut self.logits, &mut m.hbuf)
-            .map_err(EngineError)?;
-        let mut hh = vec![0.0f32; keep * h_dim];
-        hh[..h_dim].copy_from_slice(&prev_h);
-        if keep > 1 {
-            hh[h_dim..].copy_from_slice(&m.hbuf[..(keep - 1) * h_dim]);
-        }
-        self.ctx
-            .mtp_step(&toks, &hh, pos0, self.threads, false, &mut [])
-            .map_err(EngineError)?;
         m.pending_h
             .copy_from_slice(&m.hbuf[(keep - 1) * h_dim..keep * h_dim]);
+        m.last_toks.truncate(keep);
         Ok(())
     }
     fn spec_max_depth(&self) -> usize {
@@ -428,6 +432,7 @@ impl Engine for Qwen4Engine {
         self.ctx.set_abort(flag);
     }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
+        self.flush_mtp_catchup()?;
         let (pos, rec) = self.ctx.save_recurrent();
         let mtp = self.mtp.as_ref().map(|m| (m.synced, m.pending_h.clone()));
         Ok(Qwen4Snapshot { pos, rec, mtp })
@@ -437,6 +442,7 @@ impl Engine for Qwen4Engine {
             .restore_recurrent(s.pos, &s.rec)
             .map_err(EngineError)?;
         if let (Some(m), Some((synced, h))) = (&mut self.mtp, &s.mtp) {
+            m.pending_catchup = None;
             m.synced = *synced;
             if h.len() == m.h_dim {
                 m.pending_h.copy_from_slice(h);
@@ -492,6 +498,7 @@ impl Engine for Qwen4Engine {
         }
         if let Some(m) = &mut self.mtp {
             // Compact SSD prefix state does not carry blk.40 head KV; fall back to plain decode on restored prefixes.
+            m.pending_catchup = None;
             m.synced = false;
         }
         Ok(())
