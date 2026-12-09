@@ -68,10 +68,10 @@ __attribute__((noinline)) static void fuse_scale_inplace(float * a, float s, int
 }
 
 // A type can take this path when production would call its vec_dot with nrc = 1 for the given column count
-// (or when the weight is 8x8/4x8 i8mm repacked and nt <= 4).
+// (or when the weight is 8x8/4x8 i8mm repacked and nt <= 5).
 static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt) {
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 4;
+        return nt >= 1 && nt <= 5;
     }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     if (!tr || !tr->vec_dot || !tr->from_float) return false;
@@ -102,17 +102,20 @@ static void fuse_matvec_rows(const ggml_tensor * w, const char * qin, size_t qin
     if (fg_is_repacked(w)) {
         const int64_t nc = r1 - r0;
         const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
-        if (nt == 1) {
-            repack_gemv(w->type, K, out + r0, wp, qin, (int) nc);
-        } else {
-            float * outs[4];
-            const void * acts[4];
-            for (int64_t t = 0; t < nt; ++t) {
-                outs[t] = out + t * ldo + r0;
-                acts[t] = qin + (size_t) t * qin_stride;
-            }
-            if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), K, outs, wp, acts, (int) nt, (int) nc)) {
-                for (int64_t t = 0; t < nt; ++t) repack_gemv(w->type, K, outs[t], wp, acts[t], (int) nc);
+        for (int64_t t0 = 0; t0 < nt; t0 += 6) {
+            const int64_t gn = std::min<int64_t>(6, nt - t0);
+            if (gn == 1 && w->type != GGML_TYPE_Q6_K) {
+                repack_gemv(w->type, K, out + t0 * ldo + r0, wp, qin + (size_t) t0 * qin_stride, (int) nc);
+            } else {
+                float * outs[6];
+                const void * acts[6];
+                for (int64_t i = 0; i < gn; ++i) {
+                    outs[i] = out + (t0 + i) * ldo + r0;
+                    acts[i] = qin + (size_t) (t0 + i) * qin_stride;
+                }
+                if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), K, outs, wp, acts, (int) gn, (int) nc)) {
+                    for (int64_t i = 0; i < gn; ++i) repack_gemv(w->type, K, outs[i], wp, acts[i], (int) nc);
+                }
             }
         }
         return;
@@ -277,15 +280,21 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 #endif
 
-    // S0: quantise the input (vec_dot_type of the router weight; F32 is a copy)
-    fuse_quant_rows(vdt, (const char *) cur->data, cur->nb[1], nt, embd, q, qs, ith, nth);
-    bar->wait(nth);
+    // S0: quantise the input (when vdt == F32, read cur->data directly to skip memcpy + 40 barriers/step)
+    const char * q_in = (const char *) cur->data;
+    size_t q_stride = cur->nb[1];
+    if (vdt != GGML_TYPE_F32) {
+        fuse_quant_rows(vdt, (const char *) cur->data, cur->nb[1], nt, embd, q, qs, ith, nth);
+        bar->wait(nth);
+        q_in = q;
+        q_stride = qs;
+    }
 
     // S1: logits rows (n_exp) split over threads
     int64_t r0 = 0, r1 = 0;
     const int64_t align = fg_is_repacked(w) ? repack_nr_group(w->type) : 1;
     fuse_split(n_exp, ith, nth, align, r0, r1);
-    fuse_matvec_rows(w, q, qs, nt, logit, n_exp, r0, r1);
+    fuse_matvec_rows(w, q_in, q_stride, nt, logit, n_exp, r0, r1);
     bar->wait(nth);
 
     // S2: one token per thread (reductions must keep production's order)
@@ -429,23 +438,19 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     bar->wait(nth);
 
-    // S3: ffn_swiglu = silu(gate) * up over nt*F elements (chunks on multiples of 4, as ggml's NEON groups);
-    //     shared_expert_gate_sigmoid = 1/(1+expf(-x)) per token (owner thread)
-    int64_t e0 = 0, e1 = 0;
-    fuse_split(nt * F, ith, nth, 4, e0, e1);
-    if (e1 > e0) ggml_vec_swiglu_f32((int) (e1 - e0), A + e0, G + e0, U + e0);
+    // S3+S4: fused swiglu(F=512) + sigmoid(sg) + quantise for w_down per token in ONE barrier (saves 40 barriers/step)
+    const auto * tr_vd = ggml_get_type_traits_cpu(L.vd);
     for (int64_t t = ith; t < nt; t += nth) {
+        ggml_vec_swiglu_f32((int) F, A + t * F, G + t * F, U + t * F);
         sg[t] = 1.0f / (1.0f + expf(-sg[t]));
+        tr_vd->from_float(A + t * F, qa + t * qa_stride, F);
     }
-    bar->wait(nth);
-
-    // S4: quantise the swiglu output for w_down
-    fuse_quant_rows(L.vd, (const char *) A, F * sizeof(float), nt, F, qa, qa_stride, ith, nth);
     bar->wait(nth);
 
     // S5: element range [e0, e1) of embd owned by this thread: down rows, gating, then the routed sum in graph order
     //     (acc = ev0; acc = acc + ev_j for j = 1..n_used-1; ffn_out = acc + shexp_gated), all on the owned elements only.
     const int64_t align_d = fg_is_repacked(wd) ? repack_nr_group(wd->type) : 1;
+    int64_t e0 = 0, e1 = 0;
     fuse_split(embd, ith, nth, align_d, e0, e1);
     const int64_t Ln = e1 - e0;
     if (Ln <= 0) return;

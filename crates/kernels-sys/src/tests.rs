@@ -706,7 +706,7 @@ fn tile_x(nact: usize, k: usize, rng: &mut Rng) -> Vec<f32> {
 /// 4-token group.
 #[test]
 fn pf_tile_dense_bitwise() {
-    for ty in [QType::Q4K, QType::Q6K] {
+    for ty in [QType::Q4K, QType::Q5K, QType::Q6K] {
         assert!(gemm_tile_has(ty), "{ty:?}: no tile kernel in this build");
         let mut seed = 7000u64;
         for &(ncols, k, nact) in &[
@@ -723,8 +723,12 @@ fn pf_tile_dense_bitwise() {
             let mut rows = random_rows(ty, ncols, k, &mut rng);
             // extreme sub-block scales / mins and quants in the first rows
             let rbw = ty.row_bytes(k);
-            // (keep the f16 d fields: Q4_K bytes 0..4, Q6_K bytes 208..210)
-            let (lo, hi) = if ty == QType::Q6K { (0, 208) } else { (4, 144) };
+            // (keep the f16 d fields: Q4_K bytes 0..4, Q5_K bytes 0..4, Q6_K bytes 208..210)
+            let (lo, hi) = match ty {
+                QType::Q6K => (0, 208),
+                QType::Q5K => (4, 176),
+                _ => (4, 144),
+            };
             rows[lo..hi].fill(0xff);
             if ncols > 8 {
                 rows[rbw + lo..rbw + hi].fill(0x00);
@@ -1903,7 +1907,7 @@ fn vl_gemv_bitwise() {
             repack(ty, &rows, &mut packed, ncols, k);
             let at = ty.act();
             let rb = at.bytes(k);
-            let nmax = 6usize;
+            let nmax = VL_MAX_LANES + 1;
             let mut x = tile_x(nmax, k, &mut rng);
             // one lane of alternating +-max values (codes +-127 everywhere: the largest integer sums)
             for (i, v) in x[..k].iter_mut().enumerate() {
@@ -1946,9 +1950,10 @@ fn vl_gemv_bitwise() {
                 }
             }
             // out of range lane counts: nothing written
-            let mut o = vec![f32::NAN; 5 * ncols];
-            let outs: Vec<*mut f32> = (0..5).map(|j| o[j * ncols..].as_mut_ptr()).collect();
-            let acts: Vec<*const u8> = (0..5).map(|j| rowq[j * rb..].as_ptr()).collect();
+            let oob = VL_MAX_LANES + 1;
+            let mut o = vec![f32::NAN; oob * ncols];
+            let outs: Vec<*mut f32> = (0..oob).map(|j| o[j * ncols..].as_mut_ptr()).collect();
+            let acts: Vec<*const u8> = (0..oob).map(|j| rowq[j * rb..].as_ptr()).collect();
             assert!(!unsafe { gemv_lanes_raw(ty, k, &outs, packed.as_ptr(), &acts, ncols) });
             assert!(o.iter().all(|v| v.is_nan()));
         }

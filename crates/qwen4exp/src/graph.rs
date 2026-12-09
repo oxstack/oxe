@@ -1112,7 +1112,7 @@ pub(crate) fn ensure_repack_ops() {
             repack_q80: kernels_sys::ffi::oxe_repack_q8_0_4x8,
             quant_row_q8k: kernels_sys::ffi::oxe_quantize_row_q8_K,
             quant_row_q80: kernels_sys::ffi::quantize_row_q8_0,
-            quant_mat4_q8k: kernels_sys::ffi::ggml_quantize_mat_q8_K_4x8_generic,
+            quant_mat4_q8k: kernels_sys::ffi::oxe_quantize_mat_q8_K_4x8,
             quant_mat4_q80: kernels_sys::ffi::ggml_quantize_mat_q8_0_4x8,
             gemv_q4k: kernels_sys::ffi::ggml_gemv_q4_K_8x8_q8_K,
             gemv_q5k: kernels_sys::ffi::ggml_gemv_q5_K_8x8_q8_K,
@@ -1120,9 +1120,9 @@ pub(crate) fn ensure_repack_ops() {
             gemv_q80: kernels_sys::ffi::ggml_gemv_q8_0_4x8_q8_0,
             vl_gemv: kernels_sys::ffi::oxe_vl_gemv,
             pf_gemm_q4k: kernels_sys::ffi::oxe_pf_gemm_q4_K,
-            gemm_q5k: kernels_sys::ffi::ggml_gemm_q5_K_8x8_q8_K,
+            gemm_q5k: kernels_sys::ffi::oxe_pf_gemm_q5_K,
             pf_gemm_q6k: kernels_sys::ffi::oxe_pf_gemm_q6_K,
-            gemm_q80: kernels_sys::ffi::ggml_gemm_q8_0_4x8_q8_0,
+            gemm_q80: kernels_sys::ffi::oxe_pf_gemm_q8_0,
         };
         // SAFETY: ops is copied by value into C++ static storage.
         unsafe { fg_set_repack_ops(&ops) };

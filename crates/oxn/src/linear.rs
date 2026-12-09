@@ -352,23 +352,22 @@ impl NpuCtx {
         })
     }
 
-    /// Place mixed-format logical rows as fp16 tiles. Unsupported shapes remain
-    /// on the CPU. A read/conversion failure is an error, never a placed tensor.
+    /// Place mixed-format logical rows as fp16 or w8 tiles (quantizing each 32-element K-block
+    /// to symmetric int8 + fp16 scale when `self.cfg.weights == WFmt::W8`). Unsupported shapes
+    /// remain on the CPU. A read/conversion failure is an error, never a placed tensor.
     /// On error callers must discard this context (reserved buffers remain owned).
     pub fn add_linear_rows(
         &mut self,
         name: &str,
         rows: &dyn WeightRows,
     ) -> Result<Option<NpuLinear>, String> {
-        if self.cfg.weights != WFmt::Fp16 {
-            return Err("npu: logical row packing requires fp16 weights".into());
-        }
         let (o, k) = rows.shape();
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
         }
+        let fmt = self.cfg.weights;
         self.place_linear(name, o, k, |dst, kc, c, ot0, threads, cpus| {
-            pack_rows_blob(dst, rows, k, kc, c, ot0, threads, cpus)
+            pack_rows_blob(dst, fmt, rows, k, kc, c, ot0, threads, cpus)
         })
     }
 
@@ -899,6 +898,7 @@ fn fp16_step(v: f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 fn pack_rows_blob(
     dst: &mut [u8],
+    fmt: WFmt,
     rows: &dyn WeightRows,
     k: usize,
     kc: usize,
@@ -907,31 +907,75 @@ fn pack_rows_blob(
     threads: usize,
     cpus: &[usize],
 ) -> Result<usize, String> {
-    let strip = WFmt::Fp16.strip_bytes(kc);
+    let strip = fmt.strip_bytes(kc);
     let strips: Vec<Mutex<&mut [u8]>> = dst.chunks_mut(strip).map(Mutex::new).collect();
     let next = AtomicUsize::new(0);
     let worker = || -> Result<(), String> {
         let mut row = vec![0f32; k];
+        let mut q8_strip = if fmt == WFmt::W8 {
+            vec![0u8; 32 * (kc / 32) * 34]
+        } else {
+            Vec::new()
+        };
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= strips.len() {
                 return Ok(());
             }
             let mut dst = strips[i].lock().map_err(|_| "npu: row strip poisoned")?;
-            for nl in 0..32 {
-                rows.read_row((ot0 + i) * 32 + nl, &mut row)?;
-                for kt in 0..kc / 32 {
-                    let src = &row[chunk * kc + kt * 32..chunk * kc + (kt + 1) * 32];
-                    if src.iter().any(|x| !x.is_finite() || x.abs() > 65504.0) {
-                        return Err("npu: row cannot be represented as finite fp16".into());
+            match fmt {
+                WFmt::Fp16 => {
+                    for nl in 0..32 {
+                        rows.read_row((ot0 + i) * 32 + nl, &mut row)?;
+                        for kt in 0..kc / 32 {
+                            let src = &row[chunk * kc + kt * 32..chunk * kc + (kt + 1) * 32];
+                            if src.iter().any(|x| !x.is_finite() || x.abs() > 65504.0) {
+                                return Err("npu: row cannot be represented as finite fp16".into());
+                            }
+                            let mut half = [0u16; 32];
+                            tiles::f32s_to_halfs(src, &mut half);
+                            let tile = &mut dst[kt * 2048..(kt + 1) * 2048];
+                            for (kl, h) in half.iter().enumerate() {
+                                let off = tiles::wt_elem_idx(kl, nl) * 2;
+                                tile[off..off + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
                     }
-                    let mut half = [0u16; 32];
-                    tiles::f32s_to_halfs(src, &mut half);
-                    let tile = &mut dst[kt * 2048..(kt + 1) * 2048];
-                    for (kl, h) in half.iter().enumerate() {
-                        let off = tiles::wt_elem_idx(kl, nl) * 2;
-                        tile[off..off + 2].copy_from_slice(&h.to_le_bytes());
+                }
+                WFmt::W8 => {
+                    let nb = kc / 32;
+                    for nl in 0..32 {
+                        rows.read_row((ot0 + i) * 32 + nl, &mut row)?;
+                        let row_q8 = &mut q8_strip[nl * nb * 34..(nl + 1) * nb * 34];
+                        for kt in 0..nb {
+                            let src = &row[chunk * kc + kt * 32..chunk * kc + (kt + 1) * 32];
+                            let mut amax = 0.0f32;
+                            for &x in src {
+                                if !x.is_finite() {
+                                    return Err("npu: row contains non-finite weight".into());
+                                }
+                                let a = x.abs();
+                                if a > amax {
+                                    amax = a;
+                                }
+                            }
+                            let d = amax / 127.0;
+                            if d > 65504.0 {
+                                return Err("npu: row scale overflows fp16".into());
+                            }
+                            let mut d_h = [0u16; 1];
+                            tiles::f32s_to_halfs(&[d], &mut d_h);
+                            let d_q = tiles::half_to_f32(d_h[0]);
+                            let id = if d_q > 0.0 { 1.0 / d_q } else { 0.0 };
+                            let blk = &mut row_q8[kt * 34..(kt + 1) * 34];
+                            blk[0..2].copy_from_slice(&d_h[0].to_le_bytes());
+                            for (j, &x) in src.iter().enumerate() {
+                                let q = (x * id).round().clamp(-127.0, 127.0) as i8;
+                                blk[2 + j] = q as u8;
+                            }
+                        }
                     }
+                    wfmt::pack_strip(WFmt::W8, &mut dst, &q8_strip, 32, kc, kc, None, 0, 0);
                 }
             }
         }
@@ -1072,6 +1116,20 @@ impl NpuAct {
         )
     }
 
+    /// Like [`NpuAct::put`], returning `false` if any input float is non-finite or `|x| > 65504.0`.
+    ///
+    /// # Safety
+    /// Same as [`NpuAct::put`].
+    pub unsafe fn put_checked(&self, t: usize, k0: usize, row: &[f32]) -> bool {
+        tiles::write_act_row_checked(
+            self.ptr.add(self.buf_off as usize / 2),
+            &self.lay,
+            t,
+            k0,
+            row,
+        )
+    }
+
     /// Write one whole 32-token tile, byte-identical to 32 `put` calls.
     ///
     /// # Safety
@@ -1079,6 +1137,28 @@ impl NpuAct {
     /// exactly32*len elements. Padding tokens must be supplied as zeros.
     pub unsafe fn put_tile_rows(&self, rt: usize, k0: usize, len: usize, rows: &[f32]) {
         tiles::write_act_tile_rows(
+            self.ptr.add(self.buf_off as usize / 2),
+            &self.lay,
+            rt,
+            k0,
+            len,
+            rows,
+        )
+    }
+
+    /// Like [`NpuAct::put_tile_rows`], returning `false` if any input float is non-finite or `|x| > 65504.0`
+    /// in a single NEON pass.
+    ///
+    /// # Safety
+    /// Same as [`NpuAct::put_tile_rows`].
+    pub unsafe fn put_tile_rows_checked(
+        &self,
+        rt: usize,
+        k0: usize,
+        len: usize,
+        rows: &[f32],
+    ) -> bool {
+        tiles::write_act_tile_rows_checked(
             self.ptr.add(self.buf_off as usize / 2),
             &self.lay,
             rt,
@@ -1109,6 +1189,14 @@ impl NpuOut {
         tiles::read_out_row(self.ptr, &self.lay, t, n0, out)
     }
 
+    /// Like [`NpuOut::row`], returning `false` if any output float is non-finite.
+    ///
+    /// # Safety
+    /// Same as [`NpuOut::row`].
+    pub unsafe fn row_checked(&self, t: usize, n0: usize, out: &mut [f32]) -> bool {
+        tiles::read_out_row_checked(self.ptr, &self.lay, t, n0, out)
+    }
+
     /// f32 values of columns `n0 .. n0 + len` of the 32 tokens `32*rt .. 32*rt+32` (`out[r * len + i]` is token
     /// `32*rt + r`, column `n0 + i`), bit-identical to 32 calls of [`NpuOut::row`]. `out.len() == 32 * len`.
     /// Tokens beyond the real count are padding: the caller must not deliver them.
@@ -1117,6 +1205,20 @@ impl NpuOut {
     /// As [`NpuOut::row`]; `rt < lay.t_pad / 32` and `n0 + len <= lay.o`.
     pub unsafe fn tile_rows(&self, rt: usize, n0: usize, len: usize, out: &mut [f32]) {
         tiles::read_out_tile_rows(self.ptr, &self.lay, rt, n0, len, out)
+    }
+
+    /// Like [`NpuOut::tile_rows`], returning `false` if any output float is non-finite in a single NEON pass.
+    ///
+    /// # Safety
+    /// Same as [`NpuOut::tile_rows`].
+    pub unsafe fn tile_rows_checked(
+        &self,
+        rt: usize,
+        n0: usize,
+        len: usize,
+        out: &mut [f32],
+    ) -> bool {
+        tiles::read_out_tile_rows_checked(self.ptr, &self.lay, rt, n0, len, out)
     }
 }
 
@@ -1397,6 +1499,57 @@ mod tests {
             assert_eq!(ctx.stats().parts, 2);
             assert_eq!(ctx.stats().blobs, 8);
         }
+    }
+
+    #[test]
+    fn logical_rows_w8_packs_and_runs_accurately() {
+        let (o, k, t) = (64, 128, 32);
+        let mut rng = Rng(0x55aa_1234_9988_7766);
+        let q8 = random_q8(&mut rng, o, k);
+        let perm: Vec<u32> = (0..o as u32).collect();
+        let rows = Q8Rows {
+            raw: &q8,
+            o,
+            k,
+            perm: &perm,
+        };
+        let cfg = emu_cfg(1 << 30, 2, WFmt::W8, 128 << 20);
+        let mut ctx = NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), cfg).unwrap();
+        let lin = ctx.add_linear_rows("mixed-w8", &rows).unwrap().unwrap();
+        let lin_ref = ctx.add_linear("ref-w8", &q8, o, k, None).unwrap().unwrap();
+        let x: Vec<f32> = (0..t * k)
+            .map(|_| (rng.below(2000) as f32 - 1000.0) * 1e-3)
+            .collect();
+        let act = ctx.act_zero_pad(lin.session, 0, t, k, lin.kc).unwrap();
+        for tr in 0..t {
+            assert!(unsafe { act.put_checked(tr, 0, &x[tr * k..(tr + 1) * k]) });
+        }
+        let out = ctx.run(&lin, &act).unwrap();
+        let mut y_got = vec![0.0f32; t * o];
+        for tr in 0..t {
+            assert!(unsafe { out.row_checked(tr, 0, &mut y_got[tr * o..(tr + 1) * o]) });
+        }
+        let out_ref = ctx.run(&lin_ref, &act).unwrap();
+        let mut y_ref = vec![0.0f32; t * o];
+        for tr in 0..t {
+            assert!(unsafe { out_ref.row_checked(tr, 0, &mut y_ref[tr * o..(tr + 1) * o]) });
+        }
+        let mut max_rel = 0.0f32;
+        for i in 0..t * o {
+            let err = (y_got[i] - y_ref[i]).abs();
+            let denom = y_ref[i].abs().max(25.0);
+            let rel = err / denom;
+            if rel > max_rel {
+                max_rel = rel;
+            }
+            assert!(
+                rel <= 0.025,
+                "W8 logical row vs add_linear mismatch at {i}: got={} ref={} err={err} rel={rel}",
+                y_got[i],
+                y_ref[i]
+            );
+        }
+        assert!(max_rel < 0.025);
     }
 
     struct Q8Rows<'a> {

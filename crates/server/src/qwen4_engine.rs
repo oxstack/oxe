@@ -7,8 +7,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 // Marginal cost of an extra verify lane in a 256-expert MoE (~6 extra unique experts/layer +
-// draft pass) is ~35-40% of a 1-token decode, so only verify drafts with confidence >= 0.45.
+// draft pass) is ~35-40% of a 1-token decode, so require both per-step confidence >= 0.45 and
+// cumulative joint probability >= 0.35 across chained drafts (adaptive depth 1..=3).
 const MTP_PROB_FLOOR: f32 = 0.45;
+const MTP_CUM_PROB_FLOOR: f32 = 0.35;
 
 struct Qwen4Mtp {
     h_dim: usize,
@@ -183,7 +185,7 @@ impl Qwen4Engine {
                 Ok(()) => {
                     qwen4exp::mtp_graph::set_verify_cache(true);
                     let h_dim = ctx.h_dim();
-                    let d = spec_depth.clamp(1, 3);
+                    let d = spec_depth.clamp(1, 4);
                     eprintln!(
                         "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
                     );
@@ -198,14 +200,19 @@ impl Qwen4Engine {
             None
         };
         let experts = if cfg!(target_arch = "aarch64") {
-            // `GraphCtx::try_new` and `ctx.mtp_init` already allocated and zeroed their KV/GDN
-            // state buffers before we sample `MemAvailable` in `Qwen4Experts::open`, so reserve
-            // only graph-compute scratch here instead of double-counting `ctx.state_bytes()`.
-            let extra_buf = if mtp.is_some() {
-                384u64 << 20
+            // KV/indexer pages in `GraphCtx` and `mtp_init` are lazily zeroed via `MADV_DONTNEED`,
+            // so `MemAvailable` includes unfaulted KV headroom. Reserve graph scratch plus any
+            // state beyond a 512 MiB soft window so 128K+ contexts stay OOM-safe while 64K
+            // sessions gain extra resident-expert headroom.
+            // 2-bank zero-copy GDN eliminates the 600 MiB dcs[4..7] verify snapshots (replacing them
+            // with a single 60 MiB alt bank), freeing ~540 MiB for extra resident experts.
+            let base_scratch = if mtp.is_some() {
+                320u64 << 20
             } else {
                 256u64 << 20
             };
+            let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(512u64 << 20);
+            let extra_buf = base_scratch.saturating_add(kv_reserve);
             match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf) {
                 Ok(exp) => {
                     let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
@@ -227,15 +234,19 @@ impl Qwen4Engine {
         } else {
             None
         };
+        // Only overlap shexp ahead of routed experts when residency < 90% (frequent NVMe misses);
+        // at >= 90% residency, zero-barrier FG_FUSE_COMB is faster.
+        let overlap_shexp = experts.as_ref().is_some_and(|e| e.quota_per_layer < 230);
         ctx.set_options(&FgOptions {
-            shexp_first: 0,
+            shexp_first: i32::from(overlap_shexp),
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
             executor: 1,
-            // Enable all parameterized S-c fused decode/verify phases:
-            // P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), P2 hc_post (8),
-            // P3/P4 GDN pre+post (16), P7 attn pre+post (32)
-            fuse: 1 | 2 | 4 | 8 | 16 | 32,
+            // Enable S-c fused phases that beat standalone NEON ops:
+            // P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), and zero-barrier NEON P2 hc_post (8).
+            // Keep P3/P4 GDN (16) and P7 attn (32) OFF on Qwen4 so the engine uses our zero-barrier
+            // NEON `fg_rms_norm_op`, `fg_mul_sigmoid_op`, `fg_sigmoid_op`, and zero-copy `gate`.
+            fuse: 1 | 2 | 4 | 8,
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);
@@ -277,8 +288,8 @@ impl Qwen4Engine {
     }
 
     /// Run one speculative cycle (propose up to `depth`, verify `[token, d_1..d_r]`, commit
-    /// `1 + accepted`, catch up MTP head cells). Returns `(extra_accepted_tokens, commit_m)`.
-    fn run_spec_cycle(&mut self, token: u32) -> Result<Option<(Vec<u32>, usize)>> {
+    /// `1 + accepted`, catch up MTP head cells). Returns `(extra_accepted_tokens, commit_m, greedy_argmaxes)`.
+    fn run_spec_cycle(&mut self, token: u32) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         self.flush_mtp_catchup()?;
         let pos = self.ctx.pos();
         let (h_dim, k) = match &self.mtp {
@@ -304,6 +315,7 @@ impl Qwen4Engine {
         let mut drafts = Vec::<i32>::with_capacity(k);
         let mut tok = token as i32;
         let mut h_in = m.pending_h.clone();
+        let mut cum_p = 1.0f32;
         for i in 0..k {
             let mut h_out = std::mem::take(&mut m.chain);
             let res = self
@@ -313,7 +325,8 @@ impl Qwen4Engine {
             let (d, prob) = res
                 .map_err(EngineError)?
                 .ok_or_else(|| EngineError("mtp_step returned no draft".into()))?;
-            if prob < MTP_PROB_FLOOR {
+            cum_p *= prob;
+            if prob < MTP_PROB_FLOOR || cum_p < MTP_CUM_PROB_FLOOR {
                 break;
             }
             drafts.push(d);
@@ -333,17 +346,25 @@ impl Qwen4Engine {
             .verify(&vtoks, self.threads, &mut m.lbuf, &mut m.hbuf)
             .map_err(EngineError)?;
 
-        // Greedy acceptance against exact target argmax (sampling::argmax)
+        // Greedy acceptance against exact target argmax (sampling::argmax); save computed argmaxes
+        // so `decode_spec_argmax` avoids re-scanning 248K logits a second time on thread 0.
         let mut accepted = 0usize;
+        let mut argmaxes = Vec::<u32>::with_capacity(1 + drafts.len());
         for (i, &d) in drafts.iter().enumerate() {
             let row = &m.lbuf[i * n_vocab..(i + 1) * n_vocab];
-            if crate::sampling::argmax(row) == d as u32 {
+            let g = crate::sampling::argmax(row);
+            argmaxes.push(g);
+            if g == d as u32 {
                 accepted += 1;
             } else {
                 break;
             }
         }
         let commit_m = 1 + accepted;
+        if argmaxes.len() < commit_m {
+            let last_row = &m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab];
+            argmaxes.push(crate::sampling::argmax(last_row));
+        }
         self.ctx.commit(commit_m).map_err(EngineError)?;
         m.drafted += drafts.len() as u64;
         m.accepted += accepted as u64;
@@ -372,7 +393,7 @@ impl Qwen4Engine {
             .copy_from_slice(&m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
 
         let extra: Vec<u32> = drafts[..accepted].iter().map(|&d| d as u32).collect();
-        Ok(Some((extra, commit_m)))
+        Ok(Some((extra, commit_m, argmaxes)))
     }
 }
 
@@ -447,7 +468,7 @@ impl Engine for Qwen4Engine {
         Ok(&self.logits)
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some((extra, commit_m)) = self.run_spec_cycle(token)? else {
+        let Some((extra, commit_m, _)) = self.run_spec_cycle(token)? else {
             return Ok(None);
         };
         let n_vocab = self.logits.len();
@@ -458,14 +479,9 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, rows)))
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some((extra, commit_m)) = self.run_spec_cycle(token)? else {
+        let Some((extra, _commit_m, g)) = self.run_spec_cycle(token)? else {
             return Ok(None);
         };
-        let n_vocab = self.logits.len();
-        let m = self.mtp.as_ref().unwrap();
-        let g = (0..commit_m)
-            .map(|i| crate::sampling::argmax(&m.lbuf[i * n_vocab..(i + 1) * n_vocab]))
-            .collect();
         Ok(Some((extra, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {

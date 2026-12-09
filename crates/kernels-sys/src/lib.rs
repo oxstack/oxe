@@ -128,8 +128,11 @@ pub mod ffi {
         pub fn oxe_interleave_q8_K_rows_x4(rows: *const *const u8, out: *mut u8, n_per_row: i64);
         pub fn oxe_interleave_q8_0_rows_x4(rows: *const *const u8, out: *mut u8, n_per_row: i64);
         pub fn oxe_sizeof_block_q8_Kx4() -> usize;
+        pub fn oxe_quantize_mat_q8_K_4x8(x: *const f32, vy: *mut u8, k: i64);
         pub fn oxe_pf_gemm_q4_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
+        pub fn oxe_pf_gemm_q5_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_gemm_q6_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
+        pub fn oxe_pf_gemm_q8_0(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_tiles_available() -> c_int;
         pub fn oxe_pf_xblk_bytes() -> usize;
         pub fn oxe_pf_pack_q8K_pairs(rows: *const *const u8, nr: c_int, n: c_int, out: *mut u8);
@@ -577,7 +580,7 @@ pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *con
 #[inline]
 pub unsafe fn quantize_mat4_raw(at: ActType, x: *const f32, out: *mut u8, k: usize) {
     match at {
-        ActType::Q8K => ffi::ggml_quantize_mat_q8_K_4x8_generic(x, out, k as i64),
+        ActType::Q8K => ffi::oxe_quantize_mat_q8_K_4x8(x, out, k as i64),
         ActType::Q8_0 => ffi::ggml_quantize_mat_q8_0_4x8(x, out, k as i64),
     }
 }
@@ -638,7 +641,8 @@ pub unsafe fn gemm_raw(
 /// is the reference [`gemm_raw`]).
 pub fn gemm_tile_has(ty: QType) -> bool {
     // SAFETY: no arguments.
-    matches!(ty, QType::Q4K | QType::Q6K) && unsafe { ffi::oxe_pf_tiles_available() } != 0
+    matches!(ty, QType::Q4K | QType::Q5K | QType::Q6K | QType::Q8_0)
+        && unsafe { ffi::oxe_pf_tiles_available() } != 0
 }
 
 /// [`gemm_raw`] through the multi-token tile kernels (csrc/oxe_pf_tiles.inc): the weight rows
@@ -662,7 +666,9 @@ pub unsafe fn gemm_tile_raw(
     debug_assert!(nr % 4 == 0 && nc % ty.nr() == 0 && k % ty.qk() == 0);
     match ty {
         QType::Q4K => ffi::oxe_pf_gemm_q4_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
+        QType::Q5K => ffi::oxe_pf_gemm_q5_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         QType::Q6K => ffi::oxe_pf_gemm_q6_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
+        QType::Q8_0 => ffi::oxe_pf_gemm_q8_0(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         _ => gemm_raw(ty, k, s, bs, w, a, nr, nc),
     }
 }
@@ -788,7 +794,7 @@ pub unsafe fn gemm_generic_raw(
 }
 
 /// Most lanes one [`gemv_lanes_raw`] call takes.
-pub const VL_MAX_LANES: usize = 4;
+pub const VL_MAX_LANES: usize = 6;
 
 /// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for 2..=4 lanes over the
 /// same weight rows. The rows are read and unpacked once and dotted with the lanes in pairs (SMMLA).
@@ -1166,6 +1172,126 @@ mod native_expert_tests {
                 native_expert_tile(ty, &src[..len], k, rows, experts, e, r, c, &mut out).is_err()
             );
             assert_eq!(out, [0x2a2a; 1024]);
+        }
+    }
+
+    #[test]
+    fn neon_quantize_mat_q8k_4x8_matches_generic_bitwise() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+        for &k in &[256usize, 512, 2048] {
+            let mut x = vec![0f32; 4 * k];
+            for v in &mut x {
+                *v = next_f32() * 7.5;
+            }
+            // Exercise edge cases: all-zero block, signed amax tie (+v then -v, -v then +v), half-way rounding ties.
+            for j in 0..256 {
+                x[j] = 0.0;
+            }
+            x[k + 7] = 12.0;
+            x[k + 19] = -12.0;
+            x[2 * k + 3] = -12.0;
+            x[2 * k + 11] = 12.0;
+            x[3 * k + 0] = 254.0;
+            x[3 * k + 1] = 1.0; // 1.0 * (-127/254) = -0.5 (exact tie to even!)
+            x[3 * k + 2] = 3.0; // -1.5 (exact tie to even!)
+            x[3 * k + 3] = -5.0; // +2.5 (exact tie to even!)
+
+            let bytes = 4 * ActType::Q8K.bytes(k);
+            let mut got = vec![0xAAu8; bytes];
+            let mut want = vec![0x55u8; bytes];
+            unsafe {
+                ffi::oxe_quantize_mat_q8_K_4x8(x.as_ptr(), got.as_mut_ptr(), k as i64);
+                ffi::ggml_quantize_mat_q8_K_4x8_generic(x.as_ptr(), want.as_mut_ptr(), k as i64);
+            }
+            assert_eq!(got, want, "oxe_quantize_mat_q8_K_4x8 mismatch for k={k}");
+        }
+    }
+
+    #[test]
+    fn pf_gemm_q80_matches_reference_bitwise() {
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+        for &(k, nr, nc) in &[
+            (32usize, 4usize, 4usize),
+            (64, 8, 8),
+            (128, 12, 12),
+            (256, 68, 72),
+            (512, 128, 128),
+        ] {
+            let mut w_raw = vec![0u8; QType::Q8_0.row_bytes(k) * nc];
+            let mut w_f32 = vec![0f32; k];
+            let rb = QType::Q8_0.row_bytes(k);
+            for r in 0..nc {
+                for v in &mut w_f32 {
+                    *v = next_f32() * 2.0;
+                }
+                unsafe {
+                    quantize_row_raw(
+                        ActType::Q8_0,
+                        w_f32.as_ptr(),
+                        w_raw[r * rb..].as_mut_ptr(),
+                        k,
+                    );
+                }
+            }
+            let mut w_pack = vec![0u8; w_raw.len()];
+            repack(QType::Q8_0, &w_raw, &mut w_pack, nc, k);
+
+            let mut a_f32 = vec![0f32; nr * k];
+            for v in &mut a_f32 {
+                *v = next_f32() * 3.0;
+            }
+            let grp_bytes = 4 * ActType::Q8_0.bytes(k);
+            let mut a_pack = vec![0u8; (nr / 4) * grp_bytes];
+            for g in 0..nr / 4 {
+                unsafe {
+                    quantize_mat4_raw(
+                        ActType::Q8_0,
+                        a_f32[g * 4 * k..].as_ptr(),
+                        a_pack[g * grp_bytes..].as_mut_ptr(),
+                        k,
+                    );
+                }
+            }
+            let bs = nc + 4; // test non-trivial output stride too
+            let mut got = vec![0f32; nr * bs];
+            let mut want = vec![0f32; nr * bs];
+            unsafe {
+                ffi::oxe_pf_gemm_q8_0(
+                    k as c_int,
+                    got.as_mut_ptr(),
+                    bs,
+                    w_pack.as_ptr(),
+                    a_pack.as_ptr(),
+                    nr as c_int,
+                    nc as c_int,
+                );
+                ffi::ggml_gemm_q8_0_4x8_q8_0(
+                    k as c_int,
+                    want.as_mut_ptr(),
+                    bs,
+                    w_pack.as_ptr(),
+                    a_pack.as_ptr(),
+                    nr as c_int,
+                    nc as c_int,
+                );
+            }
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "oxe_pf_gemm_q8_0 mismatch for k={k} nr={nr} nc={nc}"
+            );
         }
     }
 }

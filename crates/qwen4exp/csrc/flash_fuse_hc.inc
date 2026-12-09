@@ -88,9 +88,12 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_type vd = td->vec_dot_type;
     const ggml_type vu = tu->vec_dot_type;
     const ggml_type vi = ti ? ti->vec_dot_type : GGML_TYPE_F32;
-    GGML_ASSERT(td->vec_dot && (vd == GGML_TYPE_F32 || td->from_float));
-    GGML_ASSERT(tu->vec_dot && (vu == GGML_TYPE_F32 || tu->from_float));
-    GGML_ASSERT(!ti || (ti->vec_dot && (vi == GGML_TYPE_F32 || ti->from_float)));
+    const ggml_type_traits_cpu * tvd = ggml_get_type_traits_cpu(vd);
+    const ggml_type_traits_cpu * tvu = ggml_get_type_traits_cpu(vu);
+    const ggml_type_traits_cpu * tvi = ti ? ggml_get_type_traits_cpu(vi) : nullptr;
+    GGML_ASSERT(td->vec_dot && (vd == GGML_TYPE_F32 || (tvd && tvd->from_float)));
+    GGML_ASSERT(tu->vec_dot && (vu == GGML_TYPE_F32 || (tvu && tvu->from_float)));
+    GGML_ASSERT(!ti || (ti->vec_dot && (vi == GGML_TYPE_F32 || (tvi && tvi->from_float))));
     GGML_ASSERT(D % ggml_blck_size(vd) == 0);
     GGML_ASSERT(R % ggml_blck_size(vu) == 0);
     GGML_ASSERT(ggml_row_size(vd, D) <= FUSE_QROW_MAX && ggml_row_size(vu, R) <= FUSE_QROW_MAX);
@@ -118,17 +121,20 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         if (fg_is_repacked(w)) {
             const int64_t nc = r1 - r0;
             const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
-            if (nt == 1) {
-                repack_gemv(w->type, (int) K, dst_base + r0, wp, act_fn(0), (int) nc);
-            } else {
-                float * outs[4];
-                const void * acts[4];
-                for (int64_t t = 0; t < nt; ++t) {
-                    outs[t] = dst_base + t * dst_stride + r0;
-                    acts[t] = act_fn(t);
-                }
-                if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), (int) K, outs, wp, acts, (int) nt, (int) nc)) {
-                    for (int64_t t = 0; t < nt; ++t) repack_gemv(w->type, (int) K, outs[t], wp, acts[t], (int) nc);
+            for (int64_t t0 = 0; t0 < nt; t0 += 6) {
+                const int64_t gn = std::min<int64_t>(6, nt - t0);
+                if (gn == 1 && w->type != GGML_TYPE_Q6_K) {
+                    repack_gemv(w->type, (int) K, dst_base + t0 * dst_stride + r0, wp, act_fn(t0), (int) nc);
+                } else {
+                    float * outs[6];
+                    const void * acts[6];
+                    for (int64_t i = 0; i < gn; ++i) {
+                        outs[i] = dst_base + (t0 + i) * dst_stride + r0;
+                        acts[i] = act_fn(t0 + i);
+                    }
+                    if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), (int) K, outs, wp, acts, (int) gn, (int) nc)) {
+                        for (int64_t i = 0; i < gn; ++i) repack_gemv(w->type, (int) K, outs[i], wp, acts[i], (int) nc);
+                    }
                 }
             }
             if (scale != 1.0f) {
@@ -180,12 +186,12 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     bar->wait(nth); // barrier 2
 
-    // (b) quantise xn for the matvec operands that are not F32
+    // (b) quantise xn for the matvec operands that are not F32 (must use vec_dot_type's from_float, e.g. Q8_K for Q4_K/Q5_K/Q6_K!)
     if (vd != GGML_TYPE_F32) {
-        fuse_quant_part(vd, td->from_float, out, OUT_W, g_fuse_qd, D, nt, ith, nth);
+        fuse_quant_part(vd, tvd->from_float, out, OUT_W, g_fuse_qd, D, nt, ith, nth);
     }
     if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
-        fuse_quant_part(vi, ti->from_float, out, OUT_W, g_fuse_qi, D, nt, ith, nth);
+        fuse_quant_part(vi, tvi->from_float, out, OUT_W, g_fuse_qi, D, nt, ith, nth);
     }
     bar->wait(nth); // barrier 3
 
@@ -200,19 +206,16 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     bar->wait(nth); // barrier 4
 
-    // (d) lo = silu(pre): ggml_vec_silu_f32 over the flat nt*R array. Rows are multiples of 4 long, so chunk bounds
-    // on multiples of 4 give the same NEON groups as ggml's per-row call (no scalar tail inside a chunk).
-    fuse_split(nt * R, ith, nth, 4, lo, hi);
-    if (hi > lo) {
-        ggml_vec_silu_f32((int) (hi - lo), g_fuse_lo + lo, g_fuse_pre + lo);
+    // (d)+(e) lo = silu(pre) + quantise lo for w_up in a single barrier (R = 256 floats/token):
+    // each thread processes whole tokens it owns, eliminating one 80x/step spin barrier.
+    const size_t qu_stride = (vu != GGML_TYPE_F32) ? ggml_row_size(vu, R) : 0;
+    for (int64_t t = ith; t < nt; t += nth) {
+        ggml_vec_silu_f32((int) R, g_fuse_lo + t * R, g_fuse_pre + t * R);
+        if (vu != GGML_TYPE_F32) {
+            tvu->from_float(g_fuse_lo + t * R, g_fuse_qu + t * qu_stride, R);
+        }
     }
-    bar->wait(nth); // barrier 5
-
-    // (e) quantise lo for w_up
-    if (vu != GGML_TYPE_F32) {
-        fuse_quant_part(vu, tu->from_float, g_fuse_lo, R, g_fuse_qu, R, nt, ith, nth);
-    }
-    bar->wait(nth); // barrier 6
+    bar->wait(nth); // barrier 5 (was 5+6)
 
     // (f) gate rows: gate[t, j] = vec_dot(w_up row j, lo_t), no scale (as build_hc_mix's mm(w_up, lo))
     const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 1;
@@ -224,7 +227,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 bool fuse_w_ok(int64_t nt, const ggml_tensor * w) {
     if (!w) return true;
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 4;
+        return nt >= 1 && nt <= 5;
     }
     switch (w->type) {
         case GGML_TYPE_F32:
@@ -276,6 +279,8 @@ int fg_selftest_fuse_hc(int nth) {
     const Case cases[] = {
         {1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32},
         {1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {1, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0},
+        {1, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K},
         {3, GGML_TYPE_F32,  GGML_TYPE_F32,  GGML_TYPE_F32},
         {3, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, // not supported at 3 tokens (llamafile route): must be skipped
     };
