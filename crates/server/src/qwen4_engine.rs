@@ -7,8 +7,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 // Marginal cost of an extra verify lane in a 256-expert MoE (~6 extra unique experts/layer +
-// draft pass) is ~35-40% of a 1-token decode, so only verify drafts with confidence >= 0.45.
+// draft pass) is ~35-40% of a 1-token decode, so require both per-step confidence >= 0.45 and
+// cumulative joint probability >= 0.35 across chained drafts (adaptive depth 1..=3).
 const MTP_PROB_FLOOR: f32 = 0.45;
+const MTP_CUM_PROB_FLOOR: f32 = 0.35;
 
 struct Qwen4Mtp {
     h_dim: usize,
@@ -198,14 +200,19 @@ impl Qwen4Engine {
             None
         };
         let experts = if cfg!(target_arch = "aarch64") {
-            // `GraphCtx::try_new` and `ctx.mtp_init` already allocated and zeroed their KV/GDN
-            // state buffers before we sample `MemAvailable` in `Qwen4Experts::open`, so reserve
-            // only graph-compute scratch here instead of double-counting `ctx.state_bytes()`.
-            let extra_buf = if mtp.is_some() {
-                384u64 << 20
+            // KV/indexer pages in `GraphCtx` and `mtp_init` are lazily zeroed via `MADV_DONTNEED`,
+            // so `MemAvailable` includes unfaulted KV headroom. Reserve graph scratch plus any
+            // state beyond a 512 MiB soft window so 128K+ contexts stay OOM-safe while 64K
+            // sessions gain extra resident-expert headroom.
+            // 2-bank zero-copy GDN eliminates the 600 MiB dcs[4..7] verify snapshots (replacing them
+            // with a single 60 MiB alt bank), freeing ~540 MiB for extra resident experts.
+            let base_scratch = if mtp.is_some() {
+                320u64 << 20
             } else {
                 256u64 << 20
             };
+            let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(512u64 << 20);
+            let extra_buf = base_scratch.saturating_add(kv_reserve);
             match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf) {
                 Ok(exp) => {
                     let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
@@ -227,15 +234,17 @@ impl Qwen4Engine {
         } else {
             None
         };
+        let overlap_shexp = experts.as_ref().is_some_and(|e| !e.is_fully_resident());
         ctx.set_options(&FgOptions {
-            shexp_first: 0,
+            shexp_first: i32::from(overlap_shexp),
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
             executor: 1,
-            // Enable all parameterized S-c fused decode/verify phases:
-            // P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), P2 hc_post (8),
-            // P3/P4 GDN pre+post (16), P7 attn pre+post (32)
-            fuse: 1 | 2 | 4 | 8 | 16 | 32,
+            // Enable S-c fused phases that beat standalone NEON ops:
+            // P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), and zero-barrier NEON P2 hc_post (8).
+            // Keep P3/P4 GDN (16) and P7 attn (32) OFF on Qwen4 so the engine uses our zero-barrier
+            // NEON `fg_rms_norm_op`, `fg_mul_sigmoid_op`, `fg_sigmoid_op`, and zero-copy `gate`.
+            fuse: 1 | 2 | 4 | 8,
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);
@@ -304,6 +313,7 @@ impl Qwen4Engine {
         let mut drafts = Vec::<i32>::with_capacity(k);
         let mut tok = token as i32;
         let mut h_in = m.pending_h.clone();
+        let mut cum_p = 1.0f32;
         for i in 0..k {
             let mut h_out = std::mem::take(&mut m.chain);
             let res = self
@@ -313,7 +323,8 @@ impl Qwen4Engine {
             let (d, prob) = res
                 .map_err(EngineError)?
                 .ok_or_else(|| EngineError("mtp_step returned no draft".into()))?;
-            if prob < MTP_PROB_FLOOR {
+            cum_p *= prob;
+            if prob < MTP_PROB_FLOOR || cum_p < MTP_CUM_PROB_FLOOR {
                 break;
             }
             drafts.push(d);

@@ -1072,6 +1072,20 @@ impl NpuAct {
         )
     }
 
+    /// Like [`NpuAct::put`], returning `false` if any input float is non-finite or `|x| > 65504.0`.
+    ///
+    /// # Safety
+    /// Same as [`NpuAct::put`].
+    pub unsafe fn put_checked(&self, t: usize, k0: usize, row: &[f32]) -> bool {
+        tiles::write_act_row_checked(
+            self.ptr.add(self.buf_off as usize / 2),
+            &self.lay,
+            t,
+            k0,
+            row,
+        )
+    }
+
     /// Write one whole 32-token tile, byte-identical to 32 `put` calls.
     ///
     /// # Safety
@@ -1079,6 +1093,28 @@ impl NpuAct {
     /// exactly32*len elements. Padding tokens must be supplied as zeros.
     pub unsafe fn put_tile_rows(&self, rt: usize, k0: usize, len: usize, rows: &[f32]) {
         tiles::write_act_tile_rows(
+            self.ptr.add(self.buf_off as usize / 2),
+            &self.lay,
+            rt,
+            k0,
+            len,
+            rows,
+        )
+    }
+
+    /// Like [`NpuAct::put_tile_rows`], returning `false` if any input float is non-finite or `|x| > 65504.0`
+    /// in a single NEON pass.
+    ///
+    /// # Safety
+    /// Same as [`NpuAct::put_tile_rows`].
+    pub unsafe fn put_tile_rows_checked(
+        &self,
+        rt: usize,
+        k0: usize,
+        len: usize,
+        rows: &[f32],
+    ) -> bool {
+        tiles::write_act_tile_rows_checked(
             self.ptr.add(self.buf_off as usize / 2),
             &self.lay,
             rt,
@@ -1109,6 +1145,14 @@ impl NpuOut {
         tiles::read_out_row(self.ptr, &self.lay, t, n0, out)
     }
 
+    /// Like [`NpuOut::row`], returning `false` if any output float is non-finite.
+    ///
+    /// # Safety
+    /// Same as [`NpuOut::row`].
+    pub unsafe fn row_checked(&self, t: usize, n0: usize, out: &mut [f32]) -> bool {
+        tiles::read_out_row_checked(self.ptr, &self.lay, t, n0, out)
+    }
+
     /// f32 values of columns `n0 .. n0 + len` of the 32 tokens `32*rt .. 32*rt+32` (`out[r * len + i]` is token
     /// `32*rt + r`, column `n0 + i`), bit-identical to 32 calls of [`NpuOut::row`]. `out.len() == 32 * len`.
     /// Tokens beyond the real count are padding: the caller must not deliver them.
@@ -1117,6 +1161,20 @@ impl NpuOut {
     /// As [`NpuOut::row`]; `rt < lay.t_pad / 32` and `n0 + len <= lay.o`.
     pub unsafe fn tile_rows(&self, rt: usize, n0: usize, len: usize, out: &mut [f32]) {
         tiles::read_out_tile_rows(self.ptr, &self.lay, rt, n0, len, out)
+    }
+
+    /// Like [`NpuOut::tile_rows`], returning `false` if any output float is non-finite in a single NEON pass.
+    ///
+    /// # Safety
+    /// Same as [`NpuOut::tile_rows`].
+    pub unsafe fn tile_rows_checked(
+        &self,
+        rt: usize,
+        n0: usize,
+        len: usize,
+        out: &mut [f32],
+    ) -> bool {
+        tiles::read_out_tile_rows_checked(self.ptr, &self.lay, rt, n0, len, out)
     }
 }
 

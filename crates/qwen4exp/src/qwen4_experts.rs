@@ -108,6 +108,7 @@ impl Entry {
 struct LayerPool {
     slot: usize,
     n: usize,
+    main_n: usize, // [0..main_n) = main LFU hotset; [main_n..n) = W-TinyLFU / prefill-bypass window
     base: *mut u8,
     map: Vec<i32>,   // expert -> slot (-1 = absent)
     owner: Vec<i32>, // slot -> expert (-1 = empty)
@@ -124,9 +125,15 @@ impl LayerPool {
         for _ in 0..n {
             state.push(AtomicU8::new(EMPTY));
         }
+        let win_n = if n < EXPERTS && n >= 48 {
+            (n / 8).clamp(16, 24)
+        } else {
+            0
+        };
         Self {
             slot,
             n,
+            main_n: n - win_n,
             base,
             map: vec![-1; EXPERTS],
             owner: vec![-1; n],
@@ -139,23 +146,36 @@ impl LayerPool {
     }
 
     #[inline]
+    fn window_slots(&self) -> usize {
+        self.n - self.main_n
+    }
+
+    #[inline]
+    fn empty_main_slots(&self) -> usize {
+        self.owner[..self.main_n].iter().filter(|&&o| o < 0).count()
+    }
+
+    #[inline]
     fn is_resident(&self, e: usize) -> bool {
         let s = self.map[e];
         s >= 0 && self.state[s as usize].load(Relaxed) == READY
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lookup(
         &mut self,
         e: usize,
         cur_stamp: u64,
         min_keep_stamp: u64,
         class: ReqClass,
+        bypass: bool,
+        count_lfu: bool,
         fd: i32,
         geom: &LayerGeom,
         io: &IoQueue,
     ) -> Entry {
         let is_demand = class == ReqClass::Demand;
-        if is_demand {
+        if is_demand && count_lfu && !bypass {
             self.tick += 1;
             self.cnt[e] = self.cnt[e].saturating_add(1);
             if self.tick.is_multiple_of(LFU_AGE) {
@@ -163,6 +183,8 @@ impl LayerPool {
                     *c >>= 1;
                 }
             }
+        } else if is_demand && bypass {
+            self.tick += 1;
         }
         let s_cur = self.map[e];
         if s_cur >= 0 {
@@ -208,8 +230,119 @@ impl LayerPool {
         // Fast direct-mapped slot when the entire layer fits in RAM (n == EXPERTS)
         let victim = if self.n == EXPERTS {
             e
+        } else if self.main_n < self.n {
+            // W-TinyLFU + Prefill-Bypass Ring:
+            // 1. Always fill EMPTY Main slots first (cold start).
+            let mut empty_main = None;
+            for s in 0..self.main_n {
+                if self.owner[s] < 0 {
+                    empty_main = Some(s);
+                    break;
+                }
+            }
+            if let Some(s) = empty_main {
+                if bypass && self.cnt[e] == 0 {
+                    self.cnt[e] = 1;
+                }
+                s
+            } else {
+                // Helper: find best evictable slot in [lo..hi)
+                let pick_range = |lo: usize, hi: usize, use_lfu: bool| -> Option<(usize, u32)> {
+                    let mut best = None;
+                    let mut best_key = (u32::MAX, u64::MAX);
+                    for s in lo..hi {
+                        if self.owner[s] < 0 {
+                            return Some((s, 0));
+                        }
+                        if self.stamp[s] >= min_keep_stamp {
+                            continue;
+                        }
+                        if self.state[s].load(Acquire) == PENDING {
+                            continue;
+                        }
+                        let old_e = self.owner[s] as usize;
+                        let key = if use_lfu {
+                            (self.cnt[old_e], self.last[s])
+                        } else {
+                            (0u32, self.last[s])
+                        };
+                        if key < best_key {
+                            best_key = key;
+                            best = Some((s, self.cnt[old_e]));
+                        }
+                    }
+                    best
+                };
+
+                if bypass {
+                    // Prefill bypass: stream misses through Window [main_n..n) without evicting Main hotset.
+                    pick_range(self.main_n, self.n, false)
+                        .map(|(s, _)| s)
+                        .or_else(|| {
+                            // Wait for oldest un-protected Window slot before ever touching Main.
+                            for s in self.main_n..self.n {
+                                if self.stamp[s] < min_keep_stamp {
+                                    while self.state[s].load(Acquire) == PENDING {
+                                        std::hint::spin_loop();
+                                    }
+                                    return Some(s);
+                                }
+                            }
+                            None
+                        })
+                        .or_else(|| pick_range(0, self.main_n, true).map(|(s, _)| s))
+                        .unwrap_or_else(|| {
+                            for s in 0..self.n {
+                                if self.stamp[s] < min_keep_stamp {
+                                    while self.state[s].load(Acquire) == PENDING {
+                                        std::hint::spin_loop();
+                                    }
+                                    return s;
+                                }
+                            }
+                            panic!(
+                                "qwen4_experts: layer pool exhausted (n={}, min_keep_stamp={})",
+                                self.n, min_keep_stamp
+                            );
+                        })
+                } else {
+                    // Decode / verify W-TinyLFU admission: admit into Main iff cnt[e] >= cnt[victim_main];
+                    // otherwise place cold 1-hit wonders in Window [main_n..n) to protect hot Main residents.
+                    let m_vic = pick_range(0, self.main_n, true);
+                    let w_vic = pick_range(self.main_n, self.n, true);
+                    match (m_vic, w_vic) {
+                        (Some((ms, m_cnt)), Some((ws, _))) => {
+                            if self.cnt[e] >= m_cnt {
+                                ms
+                            } else {
+                                ws
+                            }
+                        }
+                        (Some((ms, _)), None) => ms,
+                        (None, Some((ws, _))) => ws,
+                        (None, None) => {
+                            let mut waited = None;
+                            for s in 0..self.n {
+                                if self.stamp[s] < min_keep_stamp {
+                                    while self.state[s].load(Acquire) == PENDING {
+                                        std::hint::spin_loop();
+                                    }
+                                    waited = Some(s);
+                                    break;
+                                }
+                            }
+                            waited.unwrap_or_else(|| {
+                                panic!(
+                                    "qwen4_experts: layer pool exhausted (n={}, min_keep_stamp={})",
+                                    self.n, min_keep_stamp
+                                )
+                            })
+                        }
+                    }
+                }
+            }
         } else {
-            // Find an EMPTY slot first, else lowest-LFU evictable slot (stamp < min_keep_stamp and not PENDING)
+            // Tiny pool (< 48 slots): classic LFU + LRU across all slots
             let mut best = None;
             let mut best_key = (u32::MAX, u64::MAX);
             for s in 0..self.n {
@@ -231,7 +364,6 @@ impl LayerPool {
                 }
             }
             best.unwrap_or_else(|| {
-                // Rare: all evictable slots are still PENDING; wait for the oldest un-protected slot to finish.
                 for s in 0..self.n {
                     if self.stamp[s] < min_keep_stamp {
                         while self.state[s].load(Acquire) == PENDING {
@@ -316,6 +448,7 @@ struct Shared {
     stamp: u64,
     // Per-token decode / verify (T <= 16)
     dec_entries: Vec<Entry>, // [T * TOP_K]
+    dec_order: [u8; TOP_K],  // resident-first slot ordering for T == 1 work-stealing
     dec_ids: Vec<i32>,       // [T * TOP_K]
     dec_xq: Vec<u8>,         // [T * q8k(N_EMBD)]
     // Fast load-balanced T == 1 decode scratch inside FG_EXP_BATCH
@@ -328,13 +461,19 @@ struct Shared {
     b_first_seen: Vec<u32>,
     b_resident: Vec<u32>,
     b_missing: Vec<u32>,
-    b_experts: Vec<u32>,             // ordered distinct experts for this layer
-    b_pairs: Vec<Vec<(u32, u32)>>,   // per expert index in b_experts: Vec<(token, slot)>
-    b_wave_entries: [Vec<Entry>; 2], // entries for wave w at [w % 2]
-    b_wave_max: usize,
+    b_experts: Vec<u32>,                // ordered distinct experts for this layer
+    b_pairs: Vec<Vec<(u32, u32)>>,      // per expert index in b_experts: Vec<(token, slot)>
+    b_wave_entries: [Vec<Entry>; 2],    // entries for wave w at [w % 2]
+    b_wave_bounds: Vec<(usize, usize)>, // (start, end) into b_experts per wave
     b_n_waves: usize,
     b_wave_stamp: [u64; 2],
+    b_bypass: bool,
     b_next_idx: AtomicUsize,
+    b_claimed: Vec<AtomicU8>, // [EXPERTS] ready-first claim bitmap for prefill waves
+    // Overlap handshake when FG_EXP_FETCH runs ahead of shexp + FG_EXP_BATCH (shexp_first)
+    fetched_layer: usize,
+    fetched_nt: usize,
+    fetched_stamp: u64,
 }
 
 #[derive(Default)]
@@ -346,6 +485,11 @@ struct ThreadScratch {
     xc: Vec<i8>,
     xd: Vec<f32>,
     pf_scratch: Vec<u32>,
+    act_ptrs: Vec<*const u8>,
+    gate_ptrs: Vec<*mut f32>,
+    up_ptrs: Vec<*mut f32>,
+    down_out_ptrs: Vec<*mut f32>,
+    sp: Vec<*mut f32>,
 }
 
 pub struct Qwen4Experts {
@@ -804,13 +948,28 @@ impl Qwen4Experts {
         }
 
         let io = Arc::new(IoQueue::new());
-        let io_thread = io::spawn(
+        let io_tuning = match std::env::var("OXF_IO") {
+            Ok(_) => {
+                io::IoTuning::flash_from_env().map_err(|e| format!("qwen4-r4 IO tuning: {e}"))?
+            }
+            Err(_) => {
+                // Keep default idle_spins (20k) so the IO thread parks quickly and never contends
+                // with full-core compute teams on 8-core machines, while enabling zero-lookup
+                // fixed_file + low-syscall defer_taskrun.
+                let mut t = io::IoTuning::default();
+                t.fixed_file = true;
+                t.defer_taskrun = true;
+                t
+            }
+        };
+        let io_thread = io::spawn_tuned(
             Arc::clone(&io),
             IoConfig {
                 qd: 64,
                 prefetch_qd: 32,
                 cpu: None,
             },
+            io_tuning,
         );
 
         let max_threads = 64;
@@ -836,6 +995,7 @@ impl Qwen4Experts {
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
+                dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
                 dec_ids: Vec::new(),
                 dec_xq: Vec::new(),
                 t1_gate: vec![0.0; TOP_K * FF_EXP],
@@ -849,10 +1009,15 @@ impl Qwen4Experts {
                 b_experts: Vec::with_capacity(EXPERTS),
                 b_pairs: (0..EXPERTS).map(|_| Vec::new()).collect(),
                 b_wave_entries: [Vec::with_capacity(EXPERTS), Vec::with_capacity(EXPERTS)],
-                b_wave_max: 0,
+                b_wave_bounds: Vec::with_capacity(64),
                 b_n_waves: 0,
                 b_wave_stamp: [0, 0],
+                b_bypass: false,
                 b_next_idx: AtomicUsize::new(0),
+                b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
+                fetched_layer: usize::MAX,
+                fetched_nt: 0,
+                fetched_stamp: 0,
             }),
             scratch,
             barrier: SpinBarrier::default(),
@@ -860,6 +1025,10 @@ impl Qwen4Experts {
             total_sidecar_bytes,
             cache_bytes,
         }))
+    }
+
+    pub fn is_fully_resident(&self) -> bool {
+        self.quota_per_layer >= EXPERTS
     }
 
     pub fn callback() -> crate::graph::ExpertFn {
@@ -926,6 +1095,19 @@ impl Qwen4Experts {
                 );
             }
             ExpertLayout::Raw => {
+                if w == W::Iq4Xs {
+                    let acts = [act];
+                    let outs = [out];
+                    ffi::pf_expert_iq4xs_vl(
+                        k as i64,
+                        w_ptr.add(r0 * rb),
+                        nrows as i64,
+                        acts.as_ptr(),
+                        outs.as_ptr(),
+                        1,
+                    );
+                    return;
+                }
                 let gt = w.ggml_type();
                 for r in 0..nrows {
                     fg_vec_dot(
@@ -967,7 +1149,7 @@ impl Qwen4Experts {
                     return;
                 }
             }
-            ExpertLayout::Raw if w == W::Iq4Xs && acts.len() >= 2 && acts.len() <= 4 => {
+            ExpertLayout::Raw if w == W::Iq4Xs && !acts.is_empty() && acts.len() <= 4 => {
                 ffi::pf_expert_iq4xs_vl(
                     k as i64,
                     w_ptr.add(r0 * w.row_bytes(k)),
@@ -1000,6 +1182,7 @@ impl Qwen4Experts {
         xc: &mut Vec<i8>,
         xd: &mut Vec<f32>,
         pf_scratch: &mut Vec<u32>,
+        sp: &mut Vec<*mut f32>,
     ) {
         let np = act_ptrs.len();
         if np == 0 {
@@ -1055,13 +1238,13 @@ impl Qwen4Experts {
                     xd[g * nb * 8..].as_mut_ptr(),
                 );
             }
-            const TR: usize = 64;
+            const TR: usize = 16;
             let s_need = ffi::pf_expert_iq4xs_scratch(k as i64, TR as i64).div_ceil(4);
             if pf_scratch.len() < s_need {
                 pf_scratch.resize(s_need, 0);
             }
             let rb = w.row_bytes(k);
-            let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+            sp.reserve(ng * 8);
             for (w_ptr, outs) in [(w_gate, gate_outs), (w_up, up_outs)] {
                 let mut r0 = 0usize;
                 while r0 < rows {
@@ -1090,10 +1273,10 @@ impl Qwen4Experts {
             return;
         }
         Self::matmul_expert(
-            w, layout, k, rows, w_gate, act_ptrs, gate_outs, xc, xd, pf_scratch,
+            w, layout, k, rows, w_gate, act_ptrs, gate_outs, xc, xd, pf_scratch, sp,
         );
         Self::matmul_expert(
-            w, layout, k, rows, w_up, act_ptrs, up_outs, xc, xd, pf_scratch,
+            w, layout, k, rows, w_up, act_ptrs, up_outs, xc, xd, pf_scratch, sp,
         );
     }
 
@@ -1109,6 +1292,7 @@ impl Qwen4Experts {
         xc: &mut Vec<i8>,
         xd: &mut Vec<f32>,
         pf_scratch: &mut Vec<u32>,
+        sp: &mut Vec<*mut f32>,
     ) {
         let np = act_ptrs.len();
         if np == 0 {
@@ -1184,7 +1368,7 @@ impl Qwen4Experts {
                         pf_scratch.resize(s_need, 0);
                     }
                     let rb = w.row_bytes(k);
-                    let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+                    sp.reserve(ng * 8);
                     let mut r0 = 0usize;
                     while r0 < rows {
                         let nr = (rows - r0).min(TR);
@@ -1284,13 +1468,13 @@ impl Qwen4Experts {
                             xd[g * nb * 8..].as_mut_ptr(),
                         );
                     }
-                    const TR: usize = 64;
+                    const TR: usize = 16;
                     let s_need = ffi::pf_expert_iq4xs_scratch(k as i64, TR as i64).div_ceil(4);
                     if pf_scratch.len() < s_need {
                         pf_scratch.resize(s_need, 0);
                     }
                     let rb = w.row_bytes(k);
-                    let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+                    sp.reserve(ng * 8);
                     let mut r0 = 0usize;
                     while r0 < rows {
                         let nr = (rows - r0).min(TR);
@@ -1381,6 +1565,8 @@ impl Qwen4Experts {
                             stamp,
                             stamp,
                             ReqClass::Demand,
+                            false,
+                            true,
                             self.sidecar_fd,
                             &g,
                             &self.io,
@@ -1388,6 +1574,9 @@ impl Qwen4Experts {
                         sh.dec_entries.push(ent);
                     }
                 }
+                sh.fetched_layer = l;
+                sh.fetched_nt = nt;
+                sh.fetched_stamp = stamp;
                 let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
                 if sh.dec_xq.len() < nt * xq_rb {
                     sh.dec_xq.resize(nt * xq_rb, 0);
@@ -1522,8 +1711,14 @@ impl Qwen4Experts {
                         }
                         let pools = &mut *self.pools.get();
                         let pool = &mut pools[l];
-                        sh.stamp += 1;
-                        let stamp = sh.stamp;
+                        let pre_fetched = sh.fetched_layer == l && sh.fetched_nt == 1;
+                        sh.fetched_layer = usize::MAX;
+                        let stamp = if pre_fetched {
+                            sh.fetched_stamp
+                        } else {
+                            sh.stamp += 1;
+                            sh.stamp
+                        };
                         sh.dec_entries.clear();
                         let row = c.ids;
                         for s in 0..TOP_K {
@@ -1533,12 +1728,29 @@ impl Qwen4Experts {
                                 stamp,
                                 stamp,
                                 ReqClass::Demand,
+                                false,
+                                !pre_fetched,
                                 self.sidecar_fd,
                                 &g,
                                 &self.io,
                             );
                             sh.dec_entries.push(ent);
                         }
+                        // Order slots resident-first so all threads crunch resident chunks while misses stream from NVMe.
+                        let mut ord_n = 0usize;
+                        for s in 0..TOP_K {
+                            if sh.dec_entries[s].ready() {
+                                sh.dec_order[ord_n] = s as u8;
+                                ord_n += 1;
+                            }
+                        }
+                        for s in 0..TOP_K {
+                            if !sh.dec_entries[s].ready() {
+                                sh.dec_order[ord_n] = s as u8;
+                                ord_n += 1;
+                            }
+                        }
+                        sh.b_next_idx.store(0, Relaxed);
                         kernels_sys::quantize_row_raw(
                             kernels_sys::ActType::Q8K,
                             c.src,
@@ -1553,17 +1765,20 @@ impl Qwen4Experts {
                     let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
                     let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
+                    let dec_order = (*self.sh.get()).dec_order;
 
-                    // Step 1: 64 units (8 experts x 8 chunks of 64 rows) for gate + up, resident-first
+                    // Step 1: 64 units (8 experts x 8 chunks of 64 rows) for gate + up, resident-first work-stealing
                     const GU_CHUNK: usize = 64;
                     const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 8
                     const GU_TOTAL: usize = TOP_K * GU_PER_EXP; // 64
-                    let u0 = GU_TOTAL * ith / nth;
-                    let u1 = GU_TOTAL * (ith + 1) / nth;
                     let mut deferred = [0u16; GU_TOTAL];
                     let mut n_def = 0usize;
-                    for u in u0..u1 {
-                        let s = u / GU_PER_EXP;
+                    loop {
+                        let u = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                        if u >= GU_TOTAL {
+                            break;
+                        }
+                        let s = dec_order[u / GU_PER_EXP] as usize;
                         let ent = *entries_ptr.add(s);
                         if ent.ready() {
                             let r0 = (u % GU_PER_EXP) * GU_CHUNK;
@@ -1594,7 +1809,7 @@ impl Qwen4Experts {
                     }
                     for &du in &deferred[..n_def] {
                         let u = du as usize;
-                        let s = u / GU_PER_EXP;
+                        let s = dec_order[u / GU_PER_EXP] as usize;
                         let ent = *entries_ptr.add(s);
                         self.wait_ready(ent);
                         let r0 = (u % GU_PER_EXP) * GU_CHUNK;
@@ -1684,9 +1899,14 @@ impl Qwen4Experts {
                             sh.b_buckets[e].push((t as u32, s as u32));
                         }
                     }
-                    // pf_order: resident experts first (first-seen), then missing experts in ascending file order
+                    // pf_order: resident experts first (first-seen), then missing experts
                     let pools = &mut *self.pools.get();
                     let pool = &mut pools[l];
+                    let pre_fetched = sh.fetched_layer == l && sh.fetched_nt == nt;
+                    sh.fetched_layer = usize::MAX;
+                    let bypass = nt >= 16 && !pre_fetched;
+                    let count_lfu = nt < 16 && !pre_fetched;
+                    sh.b_bypass = bypass;
                     sh.b_resident.clear();
                     sh.b_missing.clear();
                     for &e in &sh.b_first_seen {
@@ -1696,7 +1916,25 @@ impl Qwen4Experts {
                             sh.b_missing.push(e);
                         }
                     }
-                    sh.b_missing.sort_unstable();
+                    let n_empty_main = if bypass && pool.window_slots() > 0 {
+                        pool.empty_main_slots()
+                    } else {
+                        0
+                    };
+                    if n_empty_main > 0 && sh.b_missing.len() > n_empty_main {
+                        // Cold start: fill empty Main slots with the highest-frequency experts of this chunk,
+                        // then stream the rest in ascending file order through the Window ring.
+                        let buckets = &sh.b_buckets;
+                        sh.b_missing.sort_unstable_by(|&a, &b| {
+                            buckets[b as usize]
+                                .len()
+                                .cmp(&buckets[a as usize].len())
+                                .then_with(|| a.cmp(&b))
+                        });
+                        sh.b_missing[n_empty_main..].sort_unstable();
+                    } else {
+                        sh.b_missing.sort_unstable();
+                    }
                     sh.b_experts.clear();
                     sh.b_experts.extend_from_slice(&sh.b_resident);
                     sh.b_experts.extend_from_slice(&sh.b_missing);
@@ -1707,13 +1945,36 @@ impl Qwen4Experts {
                         sh.b_pairs[idx].extend_from_slice(&sh.b_buckets[e]);
                         sh.b_buckets[e].clear();
                     }
-                    let wave_max = if pool.n == EXPERTS || nd <= pool.n {
-                        nd.max(1)
-                    } else {
-                        (pool.n / 2).max(16)
-                    };
-                    let n_waves = nd.div_ceil(wave_max);
-                    sh.b_wave_max = wave_max;
+                    sh.b_wave_bounds.clear();
+                    if nd > 0 {
+                        if pool.n == EXPERTS || nd <= pool.n {
+                            sh.b_wave_bounds.push((0, nd));
+                        } else if bypass && pool.window_slots() > 0 {
+                            // Wave 0 = all resident experts (0 NVMe misses, 0 evictions);
+                            // remaining missing experts stream in double-buffered Window waves of <= win_n/2
+                            // so prefill NEVER evicts the Main decode hotset.
+                            let n_res = sh.b_resident.len();
+                            if n_res > 0 {
+                                sh.b_wave_bounds.push((0, n_res));
+                            }
+                            let miss_wave = (pool.window_slots() / 2).max(8);
+                            let mut pos = n_res;
+                            while pos < nd {
+                                let end = (pos + miss_wave).min(nd);
+                                sh.b_wave_bounds.push((pos, end));
+                                pos = end;
+                            }
+                        } else {
+                            let wave_max = (pool.n / 2).max(16);
+                            let mut pos = 0;
+                            while pos < nd {
+                                let end = (pos + wave_max).min(nd);
+                                sh.b_wave_bounds.push((pos, end));
+                                pos = end;
+                            }
+                        }
+                    }
+                    let n_waves = sh.b_wave_bounds.len();
                     sh.b_n_waves = n_waves;
                     if nt <= 4 && n_waves == 1 {
                         let need_f = nt * TOP_K * FF_EXP;
@@ -1726,18 +1987,24 @@ impl Qwen4Experts {
 
                     // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps
                     if n_waves > 0 {
-                        sh.stamp += 1;
-                        let s0 = sh.stamp;
+                        let s0 = if pre_fetched && n_waves == 1 {
+                            sh.fetched_stamp
+                        } else {
+                            sh.stamp += 1;
+                            sh.stamp
+                        };
                         sh.b_wave_stamp[0] = s0;
-                        let w0_end = wave_max.min(nd);
+                        let (w0_start, w0_end) = sh.b_wave_bounds[0];
                         sh.b_wave_entries[0].clear();
-                        for idx in 0..w0_end {
+                        for idx in w0_start..w0_end {
                             let e = sh.b_experts[idx] as usize;
                             let ent = pool.lookup(
                                 e,
                                 s0,
                                 s0,
                                 ReqClass::Demand,
+                                bypass,
+                                count_lfu,
                                 self.sidecar_fd,
                                 &g,
                                 &self.io,
@@ -1750,8 +2017,7 @@ impl Qwen4Experts {
                         let s1 = sh.stamp;
                         let keep = sh.b_wave_stamp[0];
                         sh.b_wave_stamp[1] = s1;
-                        let w1_start = wave_max;
-                        let w1_end = (2 * wave_max).min(nd);
+                        let (w1_start, w1_end) = sh.b_wave_bounds[1];
                         sh.b_wave_entries[1].clear();
                         for idx in w1_start..w1_end {
                             let e = sh.b_experts[idx] as usize;
@@ -1760,6 +2026,8 @@ impl Qwen4Experts {
                                 s1,
                                 keep,
                                 ReqClass::Prefetch,
+                                bypass,
+                                false,
                                 self.sidecar_fd,
                                 &g,
                                 &self.io,
@@ -1768,6 +2036,9 @@ impl Qwen4Experts {
                         }
                     }
                     sh.b_next_idx.store(0, Relaxed);
+                    for f in &sh.b_claimed[..sh.b_wave_entries[0].len()] {
+                        f.store(0, Relaxed);
+                    }
                 }
                 self.barrier.wait(nth);
 
@@ -1789,7 +2060,6 @@ impl Qwen4Experts {
                 }
 
                 let n_waves = (*self.sh.get()).b_n_waves;
-                let wave_max = (*self.sh.get()).b_wave_max;
                 let nd = (*self.sh.get()).b_experts.len();
 
                 // Fine-grained chunked path for small verify batches (nt in 2..=4, single wave):
@@ -1801,12 +2071,12 @@ impl Qwen4Experts {
                     let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
 
-                    // Step 1: 4 chunks of 128 rows per unique expert for gate + up, resident-first
+                    // Step 1: 4 chunks of 128 rows per unique expert for gate + up, resident-first work-stealing
+                    // (entries is sorted resident-first, so atomic stealing ensures ALL threads crunch resident
+                    // chunks before any thread waits on NVMe misses).
                     const GU_CHUNK: usize = 128;
                     const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 4
                     let gu_total = nd * GU_PER_EXP;
-                    let u0 = gu_total * ith / nth;
-                    let u1 = gu_total * (ith + 1) / nth;
                     let mut deferred = [0u16; 128];
                     let mut n_def = 0usize;
                     let run_gu_chunk = |ent: Entry, r0: usize, pairs: &[(u32, u32)]| {
@@ -1843,7 +2113,11 @@ impl Qwen4Experts {
                             );
                         }
                     };
-                    for u in u0..u1 {
+                    loop {
+                        let u = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                        if u >= gu_total {
+                            break;
+                        }
                         let e_idx = u / GU_PER_EXP;
                         let ent = entries[e_idx];
                         if ent.ready() {
@@ -1885,15 +2159,20 @@ impl Qwen4Experts {
                         );
                         p += nth;
                     }
+                    if ith == 0 {
+                        (&(*self.sh.get()).b_next_idx).store(0, Relaxed);
+                    }
                     self.barrier.wait(nth);
 
-                    // Step 3: 4 chunks of 512 rows per unique expert for down
+                    // Step 3: 4 chunks of 512 rows per unique expert for down (dynamic work-stealing)
                     const DN_CHUNK: usize = 512;
                     const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 4
                     let dn_total = nd * DN_PER_EXP;
-                    let d0 = dn_total * ith / nth;
-                    let d1 = dn_total * (ith + 1) / nth;
-                    for u in d0..d1 {
+                    loop {
+                        let u = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                        if u >= dn_total {
+                            break;
+                        }
                         let e_idx = u / DN_PER_EXP;
                         let r0 = (u % DN_PER_EXP) * DN_CHUNK;
                         let ent = entries[e_idx];
@@ -1926,22 +2205,46 @@ impl Qwen4Experts {
                 }
 
                 let ts = &mut *self.scratch[ith % self.scratch.len()].get();
-                let mut act_ptrs = Vec::<*const u8>::new();
-                let mut gate_ptrs = Vec::<*mut f32>::new();
-                let mut up_ptrs = Vec::<*mut f32>::new();
-                let mut down_out_ptrs = Vec::<*mut f32>::new();
 
                 for w in 0..n_waves {
-                    let w_start = w * wave_max;
-                    let w_len = (w_start + wave_max).min(nd) - w_start;
+                    let (w_start, w_end) = (&(*self.sh.get()).b_wave_bounds)[w];
+                    let w_len = w_end - w_start;
                     let entries = &(&(*self.sh.get()).b_wave_entries)[w % 2];
 
-                    // Dynamic work-stealing over the experts of wave `w`
+                    // Ready-first dynamic work-stealing over wave `w`: always claims already-READY
+                    // experts first to avoid head-of-line stalls on out-of-order NVMe completions.
+                    let claimed = &(&(*self.sh.get()).b_claimed)[..w_len];
+                    let mut scan_hint = 0usize;
                     loop {
-                        let local = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
-                        if local >= w_len {
-                            break;
+                        let mut picked = None;
+                        // Pass 1: claim any unclaimed READY expert first
+                        for off in 0..w_len {
+                            let idx = (scan_hint + off) % w_len;
+                            if claimed[idx].load(Relaxed) == 0
+                                && entries[idx].ready()
+                                && claimed[idx].compare_exchange(0, 1, AcqRel, Relaxed).is_ok()
+                            {
+                                scan_hint = (idx + 1) % w_len;
+                                picked = Some(idx);
+                                break;
+                            }
                         }
+                        // Pass 2: if none are READY yet, claim the first unclaimed pending expert
+                        if picked.is_none() {
+                            for off in 0..w_len {
+                                let idx = (scan_hint + off) % w_len;
+                                if claimed[idx].load(Relaxed) == 0
+                                    && claimed[idx].compare_exchange(0, 1, AcqRel, Relaxed).is_ok()
+                                {
+                                    scan_hint = (idx + 1) % w_len;
+                                    picked = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(local) = picked else {
+                            break;
+                        };
                         let e_idx = w_start + local;
                         let ent = entries[local];
                         self.wait_ready(ent);
@@ -1954,15 +2257,15 @@ impl Qwen4Experts {
                             ts.act.resize(FF_EXP, 0.0);
                             ts.aq.resize(np * aq_rb, 0);
                         }
-                        act_ptrs.clear();
-                        gate_ptrs.clear();
-                        up_ptrs.clear();
-                        down_out_ptrs.clear();
+                        ts.act_ptrs.clear();
+                        ts.gate_ptrs.clear();
+                        ts.up_ptrs.clear();
+                        ts.down_out_ptrs.clear();
                         for (i, &(tok, slot)) in pairs.iter().enumerate() {
-                            act_ptrs.push(xq_base.add(tok as usize * xq_rb));
-                            gate_ptrs.push(ts.gate.as_mut_ptr().add(i * FF_EXP));
-                            up_ptrs.push(ts.up.as_mut_ptr().add(i * FF_EXP));
-                            down_out_ptrs.push(
+                            ts.act_ptrs.push(xq_base.add(tok as usize * xq_rb));
+                            ts.gate_ptrs.push(ts.gate.as_mut_ptr().add(i * FF_EXP));
+                            ts.up_ptrs.push(ts.up.as_mut_ptr().add(i * FF_EXP));
+                            ts.down_out_ptrs.push(
                                 (c.dst as *mut u8)
                                     .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
                                     as *mut f32,
@@ -1977,16 +2280,17 @@ impl Qwen4Experts {
                             FF_EXP,
                             ent.ptr,
                             ent.ptr.add(g.gate_bytes),
-                            &act_ptrs,
-                            &gate_ptrs,
-                            &up_ptrs,
+                            &ts.act_ptrs,
+                            &ts.gate_ptrs,
+                            &ts.up_ptrs,
                             &mut ts.xc,
                             &mut ts.xd,
                             &mut ts.pf_scratch,
+                            &mut ts.sp,
                         );
 
                         // SwiGLU + quantize to Q8_K (stays hot in L1!)
-                        act_ptrs.clear();
+                        ts.act_ptrs.clear();
                         for i in 0..np {
                             fg_vec_swiglu(
                                 FF_EXP as c_int,
@@ -2001,7 +2305,7 @@ impl Qwen4Experts {
                                 dst_q,
                                 FF_EXP,
                             );
-                            act_ptrs.push(dst_q);
+                            ts.act_ptrs.push(dst_q);
                         }
 
                         // Down (R4 + 8x4 SMMLA for np >= 5, gemm4 for 4, gemv for 1..3)
@@ -2011,11 +2315,12 @@ impl Qwen4Experts {
                             FF_EXP,
                             N_EMBD,
                             ent.ptr.add(2 * g.gate_bytes),
-                            &act_ptrs,
-                            &down_out_ptrs,
+                            &ts.act_ptrs,
+                            &ts.down_out_ptrs,
                             &mut ts.xc,
                             &mut ts.xd,
                             &mut ts.pf_scratch,
+                            &mut ts.sp,
                         );
                     }
 
@@ -2038,9 +2343,9 @@ impl Qwen4Experts {
                                 sh.stamp += 1;
                                 let s_next = sh.stamp;
                                 let keep = sh.b_wave_stamp[(w + 1) % 2];
+                                let bypass = sh.b_bypass;
                                 sh.b_wave_stamp[(w + 2) % 2] = s_next;
-                                let start = (w + 2) * wave_max;
-                                let end = ((w + 3) * wave_max).min(nd);
+                                let (start, end) = sh.b_wave_bounds[w + 2];
                                 let slot_vec = &mut sh.b_wave_entries[(w + 2) % 2];
                                 slot_vec.clear();
                                 for idx in start..end {
@@ -2050,6 +2355,8 @@ impl Qwen4Experts {
                                         s_next,
                                         keep,
                                         ReqClass::Prefetch,
+                                        bypass,
+                                        false,
                                         self.sidecar_fd,
                                         &g,
                                         &self.io,
@@ -2058,6 +2365,10 @@ impl Qwen4Experts {
                                 }
                             }
                             sh.b_next_idx.store(0, Relaxed);
+                            let next_len = sh.b_wave_entries[(w + 1) % 2].len();
+                            for f in &sh.b_claimed[..next_len] {
+                                f.store(0, Relaxed);
+                            }
                         }
                         self.barrier.wait(nth);
                     }
@@ -2193,6 +2504,7 @@ mod tests {
                 let mut xc = Vec::new();
                 let mut xd = Vec::new();
                 let mut pf_scratch = Vec::new();
+                let mut sp = Vec::new();
                 for np in [1usize, 2, 3, 4, 5, 16, 19] {
                     let mut outs = vec![vec![0f32; rows]; np];
                     let act_ptrs: Vec<*const u8> =
@@ -2211,6 +2523,7 @@ mod tests {
                             &mut xc,
                             &mut xd,
                             &mut pf_scratch,
+                            &mut sp,
                         );
                     }
                     let _ = &mut out_ptrs;
@@ -2224,5 +2537,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn layer_pool_wtinylfu_and_prefill_bypass() {
+        let mut backing = vec![0u8; 64 * 64];
+        let mut pool = LayerPool::new(64, 64, backing.as_mut_ptr());
+        assert_eq!(pool.window_slots(), 16);
+        assert_eq!(pool.main_n, 48);
+        let io = IoQueue::new();
+        let geom = LayerGeom {
+            gate_w: W::Q4K,
+            down_w: W::Q5K,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: 64,
+            base_off: 0,
+        };
+        let mark_all_ready = |p: &LayerPool| {
+            for st in &p.state {
+                if st.load(Acquire) == PENDING {
+                    st.store(READY, Release);
+                }
+            }
+        };
+        // Populate Main (48 slots) with hot experts 0..48 (cnt = 5 each)
+        let mut stamp = 1u64;
+        for _ in 0..5 {
+            stamp += 1;
+            for e in 0..48 {
+                pool.lookup(
+                    e,
+                    stamp,
+                    stamp,
+                    ReqClass::Demand,
+                    false,
+                    true,
+                    -1,
+                    &geom,
+                    &io,
+                );
+            }
+            mark_all_ready(&pool);
+        }
+        assert_eq!(pool.empty_main_slots(), 0);
+        // 1. Prefill bypass: touch cold experts 100..160 in 8-expert waves; NONE of 0..48 may be evicted!
+        for chunk in (100..160).step_by(8) {
+            stamp += 1;
+            for e in chunk..(chunk + 8).min(160) {
+                pool.lookup(
+                    e,
+                    stamp,
+                    stamp,
+                    ReqClass::Demand,
+                    true,
+                    false,
+                    -1,
+                    &geom,
+                    &io,
+                );
+            }
+            mark_all_ready(&pool);
+        }
+        for e in 0..48 {
+            assert!(
+                pool.is_resident(e),
+                "prefill bypass must not evict hot Main expert {e}"
+            );
+        }
+        // 2. Decode W-TinyLFU: a 1-hit wonder (e = 200, cnt = 1) must land in Window, not evict Main (cnt = 5)
+        stamp += 1;
+        pool.lookup(
+            200,
+            stamp,
+            stamp,
+            ReqClass::Demand,
+            false,
+            true,
+            -1,
+            &geom,
+            &io,
+        );
+        mark_all_ready(&pool);
+        for e in 0..48 {
+            assert!(
+                pool.is_resident(e),
+                "1-hit wonder must not evict hot Main expert {e}"
+            );
+        }
+        assert!(pool.map[200] as usize >= pool.main_n);
     }
 }

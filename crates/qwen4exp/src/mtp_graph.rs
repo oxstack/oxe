@@ -547,3 +547,12 @@ pub fn selftest_mtp(nth: usize) -> bool {
 
 #[allow(dead_code)]
 fn _unused(_: *mut c_void) {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mtp_selftest_two_bank_gdn_bitwise() {
+        assert!(super::selftest_mtp(1));
+        assert!(super::selftest_mtp(8));
+    }
+}

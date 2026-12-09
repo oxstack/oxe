@@ -20,9 +20,11 @@ const IORING_OP_READ_FIXED: u8 = 4;
 const IORING_SETUP_SQPOLL: u32 = 1 << 1;
 const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
 const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 const IORING_SQ_NEED_WAKEUP: u32 = 1;
+const IORING_SQ_TASKRUN: u32 = 1 << 2;
 const IORING_REGISTER_BUFFERS: u32 = 0;
 const IORING_REGISTER_FILES: u32 = 2;
 const IOSQE_FIXED_FILE: u8 = 1;
@@ -123,6 +125,7 @@ pub struct Ring {
     sq_array: *mut u32,
     sq_flags: *const AtomicU32,
     sqpoll: bool,
+    defer_taskrun: bool,
     /// a file / buffer is registered (index 0)
     fixed_file: Option<i32>,
     fixed_buf: Option<(usize, usize)>,
@@ -158,8 +161,10 @@ impl Ring {
                 p.sq_thread_cpu = c;
             }
         } else if o.defer_taskrun {
-            p.flags |=
-                IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+            p.flags |= IORING_SETUP_COOP_TASKRUN
+                | IORING_SETUP_TASKRUN_FLAG
+                | IORING_SETUP_SINGLE_ISSUER
+                | IORING_SETUP_DEFER_TASKRUN;
         }
         // SAFETY: plain syscall with a correctly sized params struct.
         let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries, &mut p as *mut Params) }
@@ -218,6 +223,7 @@ impl Ring {
                 sq_array: sq_ptr.add(p.sq_off.array as usize) as *mut u32,
                 sq_flags: sq_ptr.add(p.sq_off.flags as usize) as *const AtomicU32,
                 sqpoll: o.sqpoll,
+                defer_taskrun: !o.sqpoll && o.defer_taskrun,
                 fixed_file: None,
                 fixed_buf: None,
                 cq_head: cq_ptr.add(p.cq_off.head as usize) as *const AtomicU32,
@@ -331,6 +337,17 @@ impl Ring {
         self.unsubmitted += 1;
         self.inflight += 1;
         true
+    }
+
+    /// True when the kernel has pending deferred task work (DEFER_TASKRUN) that needs an
+    /// `io_uring_enter(GETEVENTS)` call to run and post CQEs.
+    #[inline]
+    pub fn needs_taskrun(&self) -> bool {
+        if !self.defer_taskrun {
+            return false;
+        }
+        // SAFETY: ring word valid for the ring's lifetime.
+        unsafe { (*self.sq_flags).load(Acquire) & IORING_SQ_TASKRUN != 0 }
     }
 
     /// Submit queued SQEs; with `wait`, block until at least one completion is available.
@@ -463,10 +480,11 @@ impl Arena {
         if raw == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        // FLASH_ARENA_ALIGN2M=1 arms the alignment (FD-5 ABBA arm); default keeps the old placement (mmap's own address)
+        // 2 MiB-aligned arena by default so MADV_HUGEPAGE backs 1.8 MiB expert slots with real 2 MiB THPs
+        // (eliminating dTLB thrash on 12-16 GiB expert arenas); FLASH_ARENA_ALIGN2M=0 disables alignment.
         let align = std::env::var("FLASH_ARENA_ALIGN2M")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+            .map(|v| v != "0")
+            .unwrap_or(true);
         let start = if align {
             (raw as usize).div_ceil(HUGE) * HUGE
         } else {
