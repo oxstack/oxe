@@ -59,7 +59,61 @@ int oxe_repack_q3_K_8x8(const void * src, void * dst, int64_t nrows, int64_t k) 
 }
 
 void oxe_quantize_row_q8_K(const float * x, void * y, int64_t k) {
+#if defined(__ARM_NEON)
+    block_q8_K * out = (block_q8_K *) y;
+    const int64_t nb = k / QK_K;
+    const int32x4_t v127 = vdupq_n_s32(127);
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * QK_K;
+        float32x4_t m0 = vdupq_n_f32(0.0f), m1 = m0, m2 = m0, m3 = m0;
+        for (int j = 0; j < QK_K; j += 16) {
+            m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(xb + j +  0)));
+            m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(xb + j +  4)));
+            m2 = vmaxq_f32(m2, vabsq_f32(vld1q_f32(xb + j +  8)));
+            m3 = vmaxq_f32(m3, vabsq_f32(vld1q_f32(xb + j + 12)));
+        }
+        const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        if (amax == 0.0f) {
+            out[i].d = 0.0f;
+            memset(out[i].qs, 0, QK_K);
+            memset(out[i].bsums, 0, sizeof(out[i].bsums));
+            continue;
+        }
+        // Match quantize_row_q8_K_ref's exact sign (first element achieving amax).
+        float max = amax;
+        const float32x4_t vamax = vdupq_n_f32(amax);
+        for (int j = 0; j < QK_K; j += 4) {
+            const float32x4_t v = vld1q_f32(xb + j);
+            if (vmaxvq_u32(vceqq_f32(vabsq_f32(v), vamax)) != 0u) {
+                for (int l = 0; l < 4; ++l) {
+                    if (fabsf(xb[j + l]) == amax) { max = xb[j + l]; goto found_max; }
+                }
+            }
+        }
+    found_max:;
+        const float iscale = -127.0f / max;
+        const float32x4_t vis = vdupq_n_f32(iscale);
+        const float32x4_t vmagic = vdupq_n_f32(12582912.0f);
+        const int32x4_t vmask = vdupq_n_s32(0x007fffff);
+        const int32x4_t vbias = vdupq_n_s32(0x00400000);
+        // Bit-for-bit identical to GCC -ffp-contract=fast `nearest_int(iscale * x[j])`:
+        // single-rounding FMA `iscale * x[j] + 12582912.0f` followed by mantissa extraction.
+        for (int j = 0; j < QK_K; j += 16) {
+            const int32x4_t q0 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j +  0), vis)), vmask), vbias), v127);
+            const int32x4_t q1 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j +  4), vis)), vmask), vbias), v127);
+            const int32x4_t q2 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j +  8), vis)), vmask), vbias), v127);
+            const int32x4_t q3 = vminq_s32(vsubq_s32(vandq_s32(vreinterpretq_s32_f32(vfmaq_f32(vmagic, vld1q_f32(xb + j + 12), vis)), vmask), vbias), v127);
+            const int8x16_t q16 = vcombine_s8(
+                vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))),
+                vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3))));
+            vst1q_s8(out[i].qs + j, q16);
+            out[i].bsums[j / 16] = (int16_t) vaddlvq_s8(q16);
+        }
+        out[i].d = 1.0f / iscale;
+    }
+#else
     quantize_row_q8_K_ref(x, (block_q8_K *) y, k);
+#endif
 }
 
 // f32 -> f16 row conversion (KV cache writes).

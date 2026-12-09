@@ -141,6 +141,8 @@ kernel_decls! {
     fn fg_selftest_fast_ops(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
+    fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     // PREFILL (csrc/flash_dense.cpp): multi-column dense matmul
     fn fg_pf_set_dense(mode: c_int);
     // FP-9 (csrc/pf_phase.cpp): per-phase clocks of the prefill custom ops
@@ -573,6 +575,16 @@ impl GraphModel {
         }
     }
 
+    /// Mark a named 2-D dense trunk tensor as eligible for the optional Vulkan GPU prefill callback.
+    pub fn mark_gpu(&mut self, name: &str) -> Result<(), String> {
+        let cname = std::ffi::CString::new(name).map_err(|_| "invalid tensor name")?;
+        // SAFETY: valid model and NUL-terminated name.
+        match unsafe { fg_model_mark_gpu(self.m, cname.as_ptr()) } {
+            0 => Ok(()),
+            r => Err(format!("fg_model_mark_gpu({name}): {r}")),
+        }
+    }
+
     fn from_refs(
         maps: Vec<Mapped>,
         dense_arena: Option<crate::uring::Arena>,
@@ -924,6 +936,12 @@ impl GraphCtx {
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
+    }
+    /// Attach an optional Vulkan GPU dense prefill offload callback (e.g. Adreno X1-45).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_gpu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
+        fg_ctx_set_gpu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
     pub fn decode(
         &mut self,

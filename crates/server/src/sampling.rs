@@ -46,10 +46,25 @@ impl SamplingParams {
 pub fn argmax(logits: &[f32]) -> u32 {
     let mut best = 0usize;
     let mut bv = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
+    let mut chunks = logits.chunks_exact(8);
+    let mut base = 0usize;
+    for c in &mut chunks {
+        let m0 = c[0].max(c[1]).max(c[2].max(c[3]));
+        let m1 = c[4].max(c[5]).max(c[6].max(c[7]));
+        if m0.max(m1) > bv {
+            for (k, &v) in c.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    best = base + k;
+                }
+            }
+        }
+        base += 8;
+    }
+    for (k, &v) in chunks.remainder().iter().enumerate() {
         if v > bv {
             bv = v;
-            best = i;
+            best = base + k;
         }
     }
     best as u32

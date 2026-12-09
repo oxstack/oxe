@@ -71,7 +71,7 @@ __attribute__((noinline)) static void fuse_scale_inplace(float * a, float s, int
 // (or when the weight is 8x8/4x8 i8mm repacked and nt <= 5).
 static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt) {
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 5;
+        return nt >= 1 && nt <= 6;
     }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     if (!tr || !tr->vec_dot || !tr->from_float) return false;
@@ -93,24 +93,22 @@ static void fuse_quant_rows(ggml_type vt, const char * src, size_t src_stride, i
     }
 }
 
-// out[t * ldo + r] = vec_dot(K, row r of w, quantised column t) for r in [r0, r1).
-// Supports both un-repacked ggml weights (vec_dot nrc = 1) and i8mm repacked weights (repack_gemv / oxe_vl_gemv).
-static void fuse_matvec_rows(const ggml_tensor * w, const char * qin, size_t qin_stride, int64_t nt,
-                             float * out, int64_t ldo, int64_t r0, int64_t r1) {
-    if (r1 <= r0) return;
+// out[t * ldo + j] = vec_dot(K, row (r0 + j) of w, quantised column t) for j in [0, nc).
+static void fuse_matvec_rows_at(const ggml_tensor * w, const char * qin, size_t qin_stride, int64_t nt,
+                                float * out, int64_t ldo, int64_t r0, int64_t nc) {
+    if (nc <= 0) return;
     const int K = (int) w->ne[0];
     if (fg_is_repacked(w)) {
-        const int64_t nc = r1 - r0;
         const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
         for (int64_t t0 = 0; t0 < nt; t0 += 6) {
             const int64_t gn = std::min<int64_t>(6, nt - t0);
             if (gn == 1 && w->type != GGML_TYPE_Q6_K) {
-                repack_gemv(w->type, K, out + t0 * ldo + r0, wp, qin + (size_t) t0 * qin_stride, (int) nc);
+                repack_gemv(w->type, K, out + t0 * ldo, wp, qin + (size_t) t0 * qin_stride, (int) nc);
             } else {
                 float * outs[6];
                 const void * acts[6];
                 for (int64_t i = 0; i < gn; ++i) {
-                    outs[i] = out + (t0 + i) * ldo + r0;
+                    outs[i] = out + (t0 + i) * ldo;
                     acts[i] = qin + (size_t) (t0 + i) * qin_stride;
                 }
                 if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), K, outs, wp, acts, (int) gn, (int) nc)) {
@@ -121,14 +119,22 @@ static void fuse_matvec_rows(const ggml_tensor * w, const char * qin, size_t qin
         return;
     }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
-    for (int64_t r = r0; r < r1; ++r) {
-        const char * row = (const char *) w->data + r * w->nb[1];
+    for (int64_t j = 0; j < nc; ++j) {
+        const char * row = (const char *) w->data + (r0 + j) * w->nb[1];
         for (int64_t t = 0; t < nt; ++t) {
             float s = 0.0f;
             tr->vec_dot(K, &s, 0, row, 0, qin + t * qin_stride, 0, 1);
-            out[t * ldo + r] = s;
+            out[t * ldo + j] = s;
         }
     }
+}
+
+// out[t * ldo + r] = vec_dot(K, row r of w, quantised column t) for r in [r0, r1).
+// Supports both un-repacked ggml weights (vec_dot nrc = 1) and i8mm repacked weights (repack_gemv / oxe_vl_gemv).
+static void fuse_matvec_rows(const ggml_tensor * w, const char * qin, size_t qin_stride, int64_t nt,
+                             float * out, int64_t ldo, int64_t r0, int64_t r1) {
+    if (r1 <= r0) return;
+    fuse_matvec_rows_at(w, qin, qin_stride, nt, out + r0, ldo, r0, r1 - r0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

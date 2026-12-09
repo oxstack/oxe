@@ -1,0 +1,132 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Adreno X1-45 zero-copy FP16 x scaled-FP16 GEMM (64x128x16, 8x8 outputs/thread):
+//   A:  [M, K/4] f16vec4  (row-major FP16, normalized by a_scale[m] so max|A| <= 1.0)
+//   B:  [K, N/4] f16vec4  (K-major FP16 weights inside shared slab at B_off)
+//   AS: [M] float         (per-row activation scale)
+//   C:  [M, N/4] vec4     (row-major FP32 output)
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer A  { f16vec4 a[]; };
+layout(set = 0, binding = 1) readonly buffer B  { f16vec4 b[]; };
+layout(set = 0, binding = 2) readonly buffer AS { float   a_scale[]; };
+layout(set = 0, binding = 3) writeonly buffer C { vec4    c[]; };
+layout(push_constant) uniform PC { uint M; uint N4; uint K4; uint B_off; };
+
+shared f16vec4 sA[64][4];  // 2 KiB
+shared f16vec4 sB[16][32]; // 4 KiB
+
+void main() {
+    uint wg_m = gl_WorkGroupID.y * 64u;
+    uint wg_n4 = gl_WorkGroupID.x * 32u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    uint ld_ak = tid & 3u;
+    uint ld_ar = tid >> 2u;
+
+    f16vec4 c00 = f16vec4(0.0), c01 = f16vec4(0.0);
+    f16vec4 c10 = f16vec4(0.0), c11 = f16vec4(0.0);
+    f16vec4 c20 = f16vec4(0.0), c21 = f16vec4(0.0);
+    f16vec4 c30 = f16vec4(0.0), c31 = f16vec4(0.0);
+    f16vec4 c40 = f16vec4(0.0), c41 = f16vec4(0.0);
+    f16vec4 c50 = f16vec4(0.0), c51 = f16vec4(0.0);
+    f16vec4 c60 = f16vec4(0.0), c61 = f16vec4(0.0);
+    f16vec4 c70 = f16vec4(0.0), c71 = f16vec4(0.0);
+
+    uint r0 = ly * 8u;
+    uint gn4_0 = wg_n4 + lx;
+    uint gn4_1 = wg_n4 + lx + 16u;
+    bool n0_ok = gn4_0 < N4;
+    bool n1_ok = gn4_1 < N4;
+
+    for (uint k4 = 0u; k4 < K4; k4 += 4u) {
+        uint gk4 = k4 + ld_ak;
+        bool k4_ok = gk4 < K4;
+        uint gm0 = wg_m + ld_ar;
+        uint gm1 = gm0 + 32u;
+        sA[ld_ar][ld_ak]       = (gm0 < M && k4_ok) ? a[gm0 * K4 + gk4] : f16vec4(0.0);
+        sA[ld_ar + 32u][ld_ak] = (gm1 < M && k4_ok) ? a[gm1 * K4 + gk4] : f16vec4(0.0);
+
+        uint gk0 = k4 * 4u + ly;
+        uint gk1 = gk0 + 8u;
+        sB[ly][lx]            = (n0_ok && gk0 < K4 * 4u) ? b[B_off + gk0 * N4 + gn4_0] : f16vec4(0.0);
+        sB[ly][lx + 16u]      = (n1_ok && gk0 < K4 * 4u) ? b[B_off + gk0 * N4 + gn4_1] : f16vec4(0.0);
+        sB[ly + 8u][lx]       = (n0_ok && gk1 < K4 * 4u) ? b[B_off + gk1 * N4 + gn4_0] : f16vec4(0.0);
+        sB[ly + 8u][lx + 16u] = (n1_ok && gk1 < K4 * 4u) ? b[B_off + gk1 * N4 + gn4_1] : f16vec4(0.0);
+        barrier();
+
+        for (uint kk = 0u; kk < 4u; ++kk) {
+            uint kb = kk * 4u;
+            f16vec4 a0 = sA[r0 + 0u][kk], a1 = sA[r0 + 1u][kk];
+            f16vec4 a2 = sA[r0 + 2u][kk], a3 = sA[r0 + 3u][kk];
+            f16vec4 a4 = sA[r0 + 4u][kk], a5 = sA[r0 + 5u][kk];
+            f16vec4 a6 = sA[r0 + 6u][kk], a7 = sA[r0 + 7u][kk];
+
+            f16vec4 b0 = sB[kb + 0u][lx], b1 = sB[kb + 0u][lx + 16u];
+            c00 = fma(f16vec4(a0.x), b0, c00); c01 = fma(f16vec4(a0.x), b1, c01);
+            c10 = fma(f16vec4(a1.x), b0, c10); c11 = fma(f16vec4(a1.x), b1, c11);
+            c20 = fma(f16vec4(a2.x), b0, c20); c21 = fma(f16vec4(a2.x), b1, c21);
+            c30 = fma(f16vec4(a3.x), b0, c30); c31 = fma(f16vec4(a3.x), b1, c31);
+            c40 = fma(f16vec4(a4.x), b0, c40); c41 = fma(f16vec4(a4.x), b1, c41);
+            c50 = fma(f16vec4(a5.x), b0, c50); c51 = fma(f16vec4(a5.x), b1, c51);
+            c60 = fma(f16vec4(a6.x), b0, c60); c61 = fma(f16vec4(a6.x), b1, c61);
+            c70 = fma(f16vec4(a7.x), b0, c70); c71 = fma(f16vec4(a7.x), b1, c71);
+
+            b0 = sB[kb + 1u][lx]; b1 = sB[kb + 1u][lx + 16u];
+            c00 = fma(f16vec4(a0.y), b0, c00); c01 = fma(f16vec4(a0.y), b1, c01);
+            c10 = fma(f16vec4(a1.y), b0, c10); c11 = fma(f16vec4(a1.y), b1, c11);
+            c20 = fma(f16vec4(a2.y), b0, c20); c21 = fma(f16vec4(a2.y), b1, c21);
+            c30 = fma(f16vec4(a3.y), b0, c30); c31 = fma(f16vec4(a3.y), b1, c31);
+            c40 = fma(f16vec4(a4.y), b0, c40); c41 = fma(f16vec4(a4.y), b1, c41);
+            c50 = fma(f16vec4(a5.y), b0, c50); c51 = fma(f16vec4(a5.y), b1, c51);
+            c60 = fma(f16vec4(a6.y), b0, c60); c61 = fma(f16vec4(a6.y), b1, c61);
+            c70 = fma(f16vec4(a7.y), b0, c70); c71 = fma(f16vec4(a7.y), b1, c71);
+
+            b0 = sB[kb + 2u][lx]; b1 = sB[kb + 2u][lx + 16u];
+            c00 = fma(f16vec4(a0.z), b0, c00); c01 = fma(f16vec4(a0.z), b1, c01);
+            c10 = fma(f16vec4(a1.z), b0, c10); c11 = fma(f16vec4(a1.z), b1, c11);
+            c20 = fma(f16vec4(a2.z), b0, c20); c21 = fma(f16vec4(a2.z), b1, c21);
+            c30 = fma(f16vec4(a3.z), b0, c30); c31 = fma(f16vec4(a3.z), b1, c31);
+            c40 = fma(f16vec4(a4.z), b0, c40); c41 = fma(f16vec4(a4.z), b1, c41);
+            c50 = fma(f16vec4(a5.z), b0, c50); c51 = fma(f16vec4(a5.z), b1, c51);
+            c60 = fma(f16vec4(a6.z), b0, c60); c61 = fma(f16vec4(a6.z), b1, c61);
+            c70 = fma(f16vec4(a7.z), b0, c70); c71 = fma(f16vec4(a7.z), b1, c71);
+
+            b0 = sB[kb + 3u][lx]; b1 = sB[kb + 3u][lx + 16u];
+            c00 = fma(f16vec4(a0.w), b0, c00); c01 = fma(f16vec4(a0.w), b1, c01);
+            c10 = fma(f16vec4(a1.w), b0, c10); c11 = fma(f16vec4(a1.w), b1, c11);
+            c20 = fma(f16vec4(a2.w), b0, c20); c21 = fma(f16vec4(a2.w), b1, c21);
+            c30 = fma(f16vec4(a3.w), b0, c30); c31 = fma(f16vec4(a3.w), b1, c31);
+            c40 = fma(f16vec4(a4.w), b0, c40); c41 = fma(f16vec4(a4.w), b1, c41);
+            c50 = fma(f16vec4(a5.w), b0, c50); c51 = fma(f16vec4(a5.w), b1, c51);
+            c60 = fma(f16vec4(a6.w), b0, c60); c61 = fma(f16vec4(a6.w), b1, c61);
+            c70 = fma(f16vec4(a7.w), b0, c70); c71 = fma(f16vec4(a7.w), b1, c71);
+        }
+        barrier();
+    }
+
+    uint gm0 = wg_m + r0;
+    if (n0_ok) {
+        if (gm0+0u<M) c[(gm0+0u)*N4+gn4_0] = vec4(c00) * a_scale[gm0+0u];
+        if (gm0+1u<M) c[(gm0+1u)*N4+gn4_0] = vec4(c10) * a_scale[gm0+1u];
+        if (gm0+2u<M) c[(gm0+2u)*N4+gn4_0] = vec4(c20) * a_scale[gm0+2u];
+        if (gm0+3u<M) c[(gm0+3u)*N4+gn4_0] = vec4(c30) * a_scale[gm0+3u];
+        if (gm0+4u<M) c[(gm0+4u)*N4+gn4_0] = vec4(c40) * a_scale[gm0+4u];
+        if (gm0+5u<M) c[(gm0+5u)*N4+gn4_0] = vec4(c50) * a_scale[gm0+5u];
+        if (gm0+6u<M) c[(gm0+6u)*N4+gn4_0] = vec4(c60) * a_scale[gm0+6u];
+        if (gm0+7u<M) c[(gm0+7u)*N4+gn4_0] = vec4(c70) * a_scale[gm0+7u];
+    }
+    if (n1_ok) {
+        if (gm0+0u<M) c[(gm0+0u)*N4+gn4_1] = vec4(c01) * a_scale[gm0+0u];
+        if (gm0+1u<M) c[(gm0+1u)*N4+gn4_1] = vec4(c11) * a_scale[gm0+1u];
+        if (gm0+2u<M) c[(gm0+2u)*N4+gn4_1] = vec4(c21) * a_scale[gm0+2u];
+        if (gm0+3u<M) c[(gm0+3u)*N4+gn4_1] = vec4(c31) * a_scale[gm0+3u];
+        if (gm0+4u<M) c[(gm0+4u)*N4+gn4_1] = vec4(c41) * a_scale[gm0+4u];
+        if (gm0+5u<M) c[(gm0+5u)*N4+gn4_1] = vec4(c51) * a_scale[gm0+5u];
+        if (gm0+6u<M) c[(gm0+6u)*N4+gn4_1] = vec4(c61) * a_scale[gm0+6u];
+        if (gm0+7u<M) c[(gm0+7u)*N4+gn4_1] = vec4(c71) * a_scale[gm0+7u];
+    }
+}

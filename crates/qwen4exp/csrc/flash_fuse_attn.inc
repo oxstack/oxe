@@ -161,6 +161,87 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
     }
 
+#if defined(__ARM_NEON)
+    if (bar && bar->param == 1 && nt <= 6) {
+        // ZERO-BARRIER NEON megakernel P7 PRE:
+        // Each thread quantises cur [embd, nt] in L1, computes its own query heads of wq -> immediate
+        // L1 RMSNorm (Q) + gate split (zero g_attn_qraw DRAM traffic!), plus wk -> RMSNorm and wv.
+        thread_local std::vector<char> lq[3];
+        size_t qst_l[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            if (qs[i] == i && vd[i] != GGML_TYPE_F32) {
+                const size_t rs = ggml_row_size(vd[i], embd);
+                qst_l[i] = rs;
+                if (lq[i].size() < rs * (size_t) nt) lq[i].resize(rs * (size_t) nt);
+                const ggml_from_float_t qfn = (vd[i] == GGML_TYPE_Q8_K && g_repack_ops.quant_row_q8k)
+                    ? (ggml_from_float_t) g_repack_ops.quant_row_q8k
+                    : ggml_get_type_traits_cpu(vd[i])->from_float;
+                for (int64_t t = 0; t < nt; ++t) {
+                    qfn((const float *) ((const char *) cur->data + (size_t) t * cur->nb[1]),
+                        lq[i].data() + (size_t) t * rs, embd);
+                }
+            }
+        }
+        auto get_qin = [&](int g, size_t & stride) -> const char * {
+            if (vd[g] == GGML_TYPE_F32) {
+                stride = cur->nb[1];
+                return (const char *) cur->data;
+            }
+            stride = qst_l[qs[g]];
+            return lq[qs[g]].data();
+        };
+
+        // 1. wq heads [h0, h1) -> L1 buffer -> immediate RMSNorm(Q) + gate copy
+        int64_t h0 = 0, h1 = 0;
+        fuse_split(nh, ith, nth, 1, h0, h1);
+        size_t qst0 = 0;
+        const char * qin0 = get_qin(0, qst0);
+        alignas(64) float qraw_l[6 * 2 * ATN_D];
+        for (int64_t h = h0; h < h1; ++h) {
+            fuse_matvec_rows_at(w[0], qin0, qst0, nt, qraw_l, 2 * ATN_D, h * 2 * ATN_D, 2 * ATN_D);
+            for (int64_t t = 0; t < nt; ++t) {
+                const float * xp = qraw_l + t * 2 * ATN_D;
+                float * yp = out + L.q + (t * nh + h) * ATN_D;
+                const double mean = fg_neon_sum_sq_f64(xp, ATN_D) / (double) ATN_D;
+                const float scale = 1.0f / sqrtf((float) mean + EPS);
+                const float32x4_t vs = vdupq_n_f32(scale);
+                for (int64_t i = 0; i < ATN_D; i += 4) {
+                    vst1q_f32(yp + i, vmulq_f32(vmulq_f32(vld1q_f32(xp + i), vs), vld1q_f32(qnw + i)));
+                }
+                std::memcpy(out + L.g + t * qd + h * ATN_D, xp + ATN_D, ATN_D * sizeof(float));
+            }
+        }
+
+        // 2. wk (ATN_NKV heads -> RMSNorm) + wv (ATN_NKV heads -> L.v), 4 independent head-units
+        int64_t kv0 = 0, kv1 = 0;
+        fuse_split(2 * ATN_NKV, ith, nth, 1, kv0, kv1);
+        alignas(64) float kraw_l[6 * ATN_D];
+        for (int64_t u = kv0; u < kv1; ++u) {
+            if (u < ATN_NKV) {
+                size_t qst1 = 0;
+                const char * qin1 = get_qin(1, qst1);
+                fuse_matvec_rows_at(w[1], qin1, qst1, nt, kraw_l, ATN_D, u * ATN_D, ATN_D);
+                for (int64_t t = 0; t < nt; ++t) {
+                    const float * xp = kraw_l + t * ATN_D;
+                    float * yp = out + L.k + (t * ATN_NKV + u) * ATN_D;
+                    const double mean = fg_neon_sum_sq_f64(xp, ATN_D) / (double) ATN_D;
+                    const float scale = 1.0f / sqrtf((float) mean + EPS);
+                    const float32x4_t vs = vdupq_n_f32(scale);
+                    for (int64_t i = 0; i < ATN_D; i += 4) {
+                        vst1q_f32(yp + i, vmulq_f32(vmulq_f32(vld1q_f32(xp + i), vs), vld1q_f32(knw + i)));
+                    }
+                }
+            } else {
+                const int64_t vh_idx = u - ATN_NKV;
+                size_t qst2 = 0;
+                const char * qin2 = get_qin(2, qst2);
+                fuse_matvec_rows(w[2], qin2, qst2, nt, out + L.v, ATN_KW, vh_idx * ATN_D, (vh_idx + 1) * ATN_D);
+            }
+        }
+        return;
+    }
+#endif
+
     // S0: quantise cur (block-split) once per distinct vec_dot_type
     for (int i = 0; i < 3; ++i) {
         if (qs[i] == i && vd[i] != GGML_TYPE_F32) {
@@ -205,13 +286,35 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float * x = isq ? g_attn_qraw + t * qw + h * 2 * ATN_D : g_attn_kraw + t * ATN_KW + h * ATN_D;
         float *       y = out + (isq ? L.q : L.k) + rr * ATN_D;
         const float * wn = isq ? qnw : knw;
+#if defined(__ARM_NEON)
+        if (bar && bar->param == 1) {
+            const double mean = fg_neon_sum_sq_f64(x, ATN_D) / (double) ATN_D;
+            const float scale = 1.0f / sqrtf((float) mean + EPS);
+            const float32x4_t vs = vdupq_n_f32(scale);
+            for (int64_t i = 0; i < ATN_D; i += 4) {
+                vst1q_f32(y + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vs), vld1q_f32(wn + i)));
+            }
+            continue;
+        }
+#endif
         const float scale = attn_rms_scale(x, ATN_D, EPS);
         for (int64_t i = 0; i < ATN_D; ++i) {
             y[i] = (x[i] * scale) * wn[i];
         }
     }
 
-    // S2b: gate = the second half of each wq head row (AT.10 view at offset HEAD_D, then AT.11 cont), element split.
+    // S2b: gate = the second half of each wq head row (AT.10 view at offset HEAD_D, then AT.11 cont)
+    if (bar && bar->param == 1) {
+        int64_t g0 = 0, g1 = 0;
+        fuse_split(nt * nh, ith, nth, 1, g0, g1);
+        for (int64_t r = g0; r < g1; ++r) {
+            const int64_t t = r / nh;
+            const int64_t h = r % nh;
+            std::memcpy(out + L.g + t * qd + h * ATN_D, g_attn_qraw + t * qw + h * 2 * ATN_D + ATN_D,
+                        ATN_D * sizeof(float));
+        }
+        return;
+    }
     fuse_split(nt * qd, ith, nth, 1, lo, hi);
     for (int64_t e = lo; e < hi; ++e) {
         const int64_t t = e / qd;
@@ -235,6 +338,34 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     float *       out = (float *) dst->data;
     const ggml_type vd = ggml_get_type_traits_cpu(wo->type)->vec_dot_type;
     int64_t lo = 0, hi = 0;
+
+#if defined(__ARM_NEON)
+    if (bar && bar->param == 1 && vd != GGML_TYPE_F32 && (qd % 256) == 0 && (256 % ggml_blck_size(vd)) == 0) {
+        // Fast NEON 1-barrier POST: att * sigmoid(gate) + quantise in 256-float L1 chunks directly into g_attn_qo!
+        const auto * tv = ggml_get_type_traits_cpu(vd);
+        const size_t qo_stride = ggml_row_size(vd, qd);
+        const size_t blk_bytes = ggml_row_size(vd, 256);
+        const int64_t nblk = qd / 256;
+        int64_t b0 = 0, b1 = 0;
+        fuse_split(nblk, ith, nth, 1, b0, b1);
+        alignas(64) float tmp[256];
+        for (int64_t b = b0; b < b1; ++b) {
+            const int64_t j0 = b * 256;
+            for (int64_t t = 0; t < nt; ++t) {
+                const float * xp = (const float *) ((const char *) att->data + t * att->nb[1]) + j0;
+                const float * gp = (const float *) ((const char *) gt->data + t * gt->nb[1]) + j0;
+                for (int64_t i = 0; i < 256; i += 4) {
+                    vst1q_f32(tmp + i, vmulq_f32(vld1q_f32(xp + i), fg_neon_sigmoid_f32x4(vld1q_f32(gp + i))));
+                }
+                tv->from_float(tmp, g_attn_qo + t * qo_stride + (size_t) b * blk_bytes, 256);
+            }
+        }
+        bar->wait(nth); // single barrier!
+        fuse_split(embd, ith, nth, 8, lo, hi);
+        fuse_matvec_rows(wo, (const char *) g_attn_qo, qo_stride, nt, out, embd, lo, hi);
+        return;
+    }
+#endif
 
     // S0: gated[t][j] = att[t][j] * sigmoid(gate[t][j]) (graph order: cur * gate_sigmoid), element split
     fuse_split(nt * qd, ith, nth, 1, lo, hi);
@@ -533,6 +664,29 @@ int fg_selftest_fuse_attn(int nth) {
                      ggml_type_name(cs.t_o), (int) ok, (int) ok_q, (int) ok_k, (int) ok_v, (int) ok_g, (int) ok_rq,
                      (int) ok_rk, (int) ok_vc, (int) ok_o);
         if (!ok) ++fails;
+
+#if defined(__ARM_NEON)
+        // Also verify fast NEON mode (bar->param == 1).
+        {
+            FuseBarrier bp_fast, bo_fast;
+            bp_fast.param = 1;
+            bo_fast.param = 1;
+            ggml_tensor * f2 = fuse_build_attn_pre(ctx, &bp_fast, cur, wq, wk, wv, qnw, knw);
+            ggml_tensor * g2 = fuse_attn_pre_gate(ctx, f2, nt, nh);
+            ggml_tensor * o2 = fuse_build_attn_post(ctx, &bo_fast, att, g2, wo);
+            ggml_cgraph * gf2 = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf2, o2);
+            ggml_graph_compute_with_ctx(ctx, gf2, nth);
+            double max_o = 0.0;
+            for (int64_t i = 0; i < ggml_nelements(out_r); ++i) {
+                max_o = std::max(max_o, (double) std::fabs(((const float *) o2->data)[i] - ((const float *) out_r->data)[i]));
+            }
+            const bool ok_fast = max_o < 1e-4;
+            std::fprintf(stderr, "fg_selftest_fuse_attn fast NEON nth %d tokens %d: ok %d (max_o %.3e)\n",
+                         nth, (int) nt, (int) ok_fast, max_o);
+            if (!ok_fast) ++fails;
+        }
+#endif
         ggml_free(ctx);
     }
     return fails == 0 ? 0 : 1;

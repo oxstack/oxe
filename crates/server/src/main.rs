@@ -12,6 +12,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35 and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill device|emu --oxe-npu-go-file PATH (guarded W2 experiment, optional build; off by default)]
+  [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--spec-type draft-mtp|none] [--spec-draft-n-max N (1-3)] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
@@ -145,6 +146,7 @@ fn main() {
     let mut oxe_prefill_cpus: Option<String> = None;
     let mut oxe_npu_prefill: Option<String> = None;
     let mut oxe_npu_go_file: Option<String> = None;
+    let mut oxe_gpu_prefill: Option<String> = None;
     let mut ubatch = model::engine::UBATCH;
     let mut ubatch_set = false;
     // --engine flash (cargo feature `flash`): Qwen3.8-Flash-Next, graph port + streaming experts
@@ -538,6 +540,7 @@ fn main() {
             }
             "--oxe-npu-prefill" => oxe_npu_prefill = Some(need(i)),
             "--oxe-npu-go-file" => oxe_npu_go_file = Some(need(i)),
+            "--oxe-gpu-prefill" => oxe_gpu_prefill = Some(need(i)),
             "--flash-desktop-floor-gib" | "--flash-psi-some" | "--flash-psi-full" => {
                 let v = need(i);
                 let g = match v.parse::<f64>() {
@@ -739,6 +742,10 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+    if oxe_gpu_prefill.is_some() && !(engine == "qwen4" && cfg!(feature = "flash")) {
+        eprintln!("oxe-server: --oxe-gpu-prefill needs engine=qwen4 (feature flash)");
+        std::process::exit(2);
     }
     // B1: API key (fails closed: a named but unusable key file stops the server)
     let api_key_file = api_key_file.or_else(|| {
@@ -1238,7 +1245,7 @@ fn main() {
             if let Some(eos) = tok.eos {
                 extra_vocab_ids.push(eos as i32);
             }
-            let eng = server::qwen4_engine::Qwen4Engine::open_with_mtp_and_npu(
+            let eng = server::qwen4_engine::Qwen4Engine::open_with_mtp_npu_gpu(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
@@ -1246,6 +1253,7 @@ fn main() {
                 qwen4_spec_depth,
                 &extra_vocab_ids,
                 oxe_npu_prefill.as_deref(),
+                oxe_gpu_prefill.as_deref(),
             )
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4 engine: {e}");

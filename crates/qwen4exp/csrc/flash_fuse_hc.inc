@@ -34,6 +34,7 @@ constexpr int64_t FUSE_D = HC * N_EMBD;                    // 10240: xn / gate w
 constexpr int64_t FUSE_QROW_MAX = FUSE_D * (int64_t) sizeof(float); // largest vec_dot_type row used here (F32 worst case)
 
 alignas(64) float   g_fuse_rs[FUSE_MAX_TOK * HC];            // rms scale per (token, hc row)
+alignas(64) float   g_fuse_xn[FUSE_MAX_TOK * FUSE_D];        // xn scratch for folded hc_pre_gated mode (bar->param == 1)
 alignas(64) float   g_fuse_pre[FUSE_MAX_TOK * HC_LR];        // lo before silu, already scaled by 1/HC
 alignas(64) float   g_fuse_lo[FUSE_MAX_TOK * HC_LR];         // silu(lo)
 alignas(64) uint8_t g_fuse_qd[FUSE_MAX_TOK * FUSE_QROW_MAX]; // xn quantised for vec_dot_type(w_down)
@@ -56,10 +57,15 @@ void fuse_quant_part(ggml_type type, ggml_from_float_t from_float, const float *
     }
 }
 
-// The custom op. ud = FuseBarrier *. dst = F32 [OUT_W, nt], OUT_W = 2*HC*embd + n_inj, per token column:
-// [xn (HC*embd) | gate (HC*embd) | inject (n_inj)]. src = {x, w_norm, w_down, w_up, w_inject} (w_inject optional).
+// The custom op. ud = FuseBarrier *.
+// Mode bar->param == 0 (legacy/bitwise): dst = F32 [2*HC*embd + n_inj, nt], per token column:
+//   [xn (HC*embd) | gate (HC*embd) | inject (n_inj)].
+// Mode bar->param == 1 (folded NEON hc_pre_gated): dst = F32 [(embd + n_inj) * nt, 1]:
+//   [mixed (embd * nt contiguous) | inject (n_inj * nt contiguous)].
+// src = {x, w_norm, w_down, w_up, w_inject} (w_inject optional).
 void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     FuseBarrier * bar = (FuseBarrier *) ud;
+    const bool folded = bar && bar->param == 1;
     const ggml_tensor * x  = dst->src[0];
     const ggml_tensor * wn = dst->src[1];
     const ggml_tensor * wd = dst->src[2];
@@ -68,12 +74,16 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t embd = x->ne[0];
     const int64_t D = HC * embd;
     const int64_t R = wd->ne[1];
-    const int64_t nt = dst->ne[1];
+    const int64_t nt = x->ne[2];
     const int64_t n_inj = wi ? wi->ne[1] : 0;
-    const int64_t OUT_W = 2 * D + n_inj;
+    const int64_t OUT_W = folded ? embd : (2 * D + n_inj);
 
     GGML_ASSERT(embd > 0 && embd <= N_EMBD && D <= FUSE_D && R > 0 && R <= HC_LR && (R % 4) == 0);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == OUT_W && dst->nb[0] == sizeof(float));
+    if (folded) {
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == (embd + n_inj) * nt && dst->nb[0] == sizeof(float));
+    } else {
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == OUT_W && dst->ne[1] == nt && dst->nb[0] == sizeof(float));
+    }
     GGML_ASSERT(nt >= 1 && nt <= FUSE_MAX_TOK);
     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == embd && x->ne[1] == HC && x->ne[2] == nt && x->nb[0] == sizeof(float));
     GGML_ASSERT(wn->type == GGML_TYPE_F32 && wn->ne[0] == embd && wn->ne[1] == HC && wn->nb[0] == sizeof(float) &&
@@ -105,106 +115,182 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     float * out = (float *) dst->data;
     const float sc = 1.0f / (float) HC; // ggml_scale factor (production: 1.0f / (float) HC)
+    float * xn_buf = folded ? g_fuse_xn : out;
+    const int64_t xn_stride = folded ? D : OUT_W;
 
-    // row pointer of xn for token t as vec_dot's second operand: F32 -> dst column in place, else packed bytes
+    // row pointer of xn for token t as vec_dot's second operand: F32 -> xn_buf in place, else packed bytes
     auto xq_row = [&](ggml_type ty, const uint8_t * qbuf, int64_t t) -> const void * {
-        return ty == GGML_TYPE_F32 ? (const void *) (out + t * OUT_W)
+        return ty == GGML_TYPE_F32 ? (const void *) (xn_buf + t * xn_stride)
                                    : (const void *) (qbuf + t * ggml_row_size(ty, D));
     };
     auto lo_row = [&](int64_t t) -> const void * {
         return vu == GGML_TYPE_F32 ? (const void *) (g_fuse_lo + t * R)
                                    : (const void *) (g_fuse_qu + t * ggml_row_size(vu, R));
     };
-    auto hc_matvec = [&](const ggml_tensor * w, const ggml_type_traits_cpu * tr, int64_t K,
-                         auto && act_fn, float * dst_base, int64_t dst_stride, int64_t r0, int64_t r1, float scale) {
-        if (r1 <= r0) return;
+    auto hc_matvec_slice = [&](const ggml_tensor * w, const ggml_type_traits_cpu * tr, int64_t K,
+                               auto && act_fn, float * dst_base, int64_t dst_stride, int64_t r0, int64_t nc,
+                               int64_t t0, int64_t gn, float scale) {
+        if (nc <= 0 || gn <= 0) return;
         if (fg_is_repacked(w)) {
-            const int64_t nc = r1 - r0;
             const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
-            for (int64_t t0 = 0; t0 < nt; t0 += 6) {
-                const int64_t gn = std::min<int64_t>(6, nt - t0);
-                if (gn == 1 && w->type != GGML_TYPE_Q6_K) {
-                    repack_gemv(w->type, (int) K, dst_base + t0 * dst_stride + r0, wp, act_fn(t0), (int) nc);
-                } else {
-                    float * outs[6];
-                    const void * acts[6];
-                    for (int64_t i = 0; i < gn; ++i) {
-                        outs[i] = dst_base + (t0 + i) * dst_stride + r0;
-                        acts[i] = act_fn(t0 + i);
-                    }
-                    if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), (int) K, outs, wp, acts, (int) gn, (int) nc)) {
-                        for (int64_t i = 0; i < gn; ++i) repack_gemv(w->type, (int) K, outs[i], wp, acts[i], (int) nc);
-                    }
+            if (gn == 1 && w->type != GGML_TYPE_Q6_K) {
+                repack_gemv(w->type, (int) K, dst_base, wp, act_fn(t0), (int) nc);
+            } else {
+                float * outs[6];
+                const void * acts[6];
+                for (int64_t i = 0; i < gn; ++i) {
+                    outs[i] = dst_base + i * dst_stride;
+                    acts[i] = act_fn(t0 + i);
+                }
+                if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), (int) K, outs, wp, acts, (int) gn, (int) nc)) {
+                    for (int64_t i = 0; i < gn; ++i) repack_gemv(w->type, (int) K, outs[i], wp, acts[i], (int) nc);
                 }
             }
             if (scale != 1.0f) {
-                for (int64_t t = 0; t < nt; ++t) {
-                    float * row = dst_base + t * dst_stride + r0;
+                for (int64_t i = 0; i < gn; ++i) {
+                    float * row = dst_base + i * dst_stride;
                     for (int64_t j = 0; j < nc; ++j) row[j] *= scale;
                 }
             }
         } else {
-            for (int64_t t = 0; t < nt; ++t) {
-                const void * a = act_fn(t);
-                float * row = dst_base + t * dst_stride;
-                for (int64_t j = r0; j < r1; ++j) {
+            for (int64_t i = 0; i < gn; ++i) {
+                const void * a = act_fn(t0 + i);
+                float * row = dst_base + i * dst_stride;
+                for (int64_t j = 0; j < nc; ++j) {
                     float s = 0.0f;
-                    tr->vec_dot((int) K, &s, 0, (const char *) w->data + j * w->nb[1], 0, a, 0, 1);
+                    tr->vec_dot((int) K, &s, 0, (const char *) w->data + (r0 + j) * w->nb[1], 0, a, 0, 1);
                     row[j] = scale == 1.0f ? s : s * scale;
                 }
             }
         }
     };
+    auto hc_matvec = [&](const ggml_tensor * w, const ggml_type_traits_cpu * tr, int64_t K,
+                         auto && act_fn, float * dst_base, int64_t dst_stride, int64_t r0, int64_t r1, float scale) {
+        if (r1 <= r0) return;
+        const int64_t nc = r1 - r0;
+        for (int64_t t0 = 0; t0 < nt; t0 += 6) {
+            const int64_t gn = std::min<int64_t>(6, nt - t0);
+            hc_matvec_slice(w, tr, K, act_fn, dst_base + t0 * dst_stride + r0, dst_stride, r0, nc, t0, gn, scale);
+        }
+    };
 
     int64_t lo = 0, hi = 0;
-
-    // (a1) rms scale per (token, hc row): ggml_compute_forward_rms_norm_f32, one thread per row
-    fuse_split(nt * HC, ith, nth, 1, lo, hi);
-    for (int64_t r = lo; r < hi; ++r) {
-        const int64_t t = r / HC;
-        const int64_t hc = r % HC;
-        const float * xr = (const float *) ((const char *) x->data + t * x->nb[2] + hc * x->nb[1]);
-        double sum = 0.0;
-        for (int64_t i0 = 0; i0 < embd; ++i0) {
-            sum += (double) (xr[i0] * xr[i0]);
-        }
-        const float mean = sum / embd;
-        g_fuse_rs[r] = 1.0f / sqrtf(mean + EPS);
-    }
-    bar->wait(nth); // barrier 1
-
-    // (a2) xn = (x * scale) * w_norm, element-wise; w_norm[hc * embd + i0] (ggml_mul broadcast over tokens)
     const float * wnf = (const float *) wn->data;
-    fuse_split(nt * D, ith, nth, 1, lo, hi);
-    for (int64_t e = lo; e < hi; ++e) {
-        const int64_t t = e / D;
-        const int64_t k = e % D;
-        const int64_t hc = k / embd;
-        const int64_t i0 = k % embd;
-        const float xv = *(const float *) ((const char *) x->data + t * x->nb[2] + hc * x->nb[1] + i0 * x->nb[0]);
-        out[t * OUT_W + k] = xv * g_fuse_rs[t * HC + hc] * wnf[k];
-    }
-    bar->wait(nth); // barrier 2
 
-    // (b) quantise xn for the matvec operands that are not F32 (must use vec_dot_type's from_float, e.g. Q8_K for Q4_K/Q5_K/Q6_K!)
-    if (vd != GGML_TYPE_F32) {
-        fuse_quant_part(vd, tvd->from_float, out, OUT_W, g_fuse_qd, D, nt, ith, nth);
-    }
-    if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
-        fuse_quant_part(vi, tvi->from_float, out, OUT_W, g_fuse_qi, D, nt, ith, nth);
-    }
-    bar->wait(nth); // barrier 3
+#if defined(__ARM_NEON)
+    if (folded && nt >= 2 && (embd % ggml_blck_size(vd)) == 0 && (!ti || inj_shares_d || (embd % ggml_blck_size(vi)) == 0)) {
+        // (a)+(b) Fused NEON RMSNorm + scale + L1 quantise per (token, hc) row -> 1 barrier instead of 3!
+        // Only when nt >= 2 (nt*HC >= 8) so all 8 cores stay saturated.
+        const size_t qd_row_sz = (vd != GGML_TYPE_F32) ? ggml_row_size(vd, D) : 0;
+        const size_t qd_hc_sz  = (vd != GGML_TYPE_F32) ? ggml_row_size(vd, embd) : 0;
+        const size_t qi_row_sz = (ti && !inj_shares_d && vi != GGML_TYPE_F32) ? ggml_row_size(vi, D) : 0;
+        const size_t qi_hc_sz  = (ti && !inj_shares_d && vi != GGML_TYPE_F32) ? ggml_row_size(vi, embd) : 0;
+        fuse_split(nt * HC, ith, nth, 1, lo, hi);
+        for (int64_t r = lo; r < hi; ++r) {
+            const int64_t t = r / HC;
+            const int64_t hc = r % HC;
+            const float * xr = (const float *) ((const char *) x->data + t * x->nb[2] + hc * x->nb[1]);
+            const float * wr = wnf + hc * embd;
+            float * yr = xn_buf + t * D + hc * embd;
+            const double mean = fg_neon_sum_sq_f64(xr, embd) / (double) embd;
+            const float scale = 1.0f / sqrtf((float) mean + EPS);
+            const float32x4_t vs = vdupq_n_f32(scale);
+            int64_t i0 = 0;
+            for (; i0 + 4 <= embd; i0 += 4) {
+                vst1q_f32(yr + i0, vmulq_f32(vmulq_f32(vld1q_f32(xr + i0), vs), vld1q_f32(wr + i0)));
+            }
+            for (; i0 < embd; ++i0) yr[i0] = (xr[i0] * scale) * wr[i0];
+            if (vd != GGML_TYPE_F32) {
+                tvd->from_float(yr, g_fuse_qd + t * qd_row_sz + hc * qd_hc_sz, embd);
+            }
+            if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
+                tvi->from_float(yr, g_fuse_qi + t * qi_row_sz + hc * qi_hc_sz, embd);
+            }
+        }
+        bar->wait(nth); // barrier 1
+    } else if (folded && nt == 1) {
+        // nt == 1: 4 threads compute NEON rms scale (0.3 us), then ALL 8 threads fuse scale+quantise (1024 floats/core).
+        fuse_split(HC, ith, nth, 1, lo, hi);
+        for (int64_t hc = lo; hc < hi; ++hc) {
+            const float * xr = (const float *) ((const char *) x->data + hc * x->nb[1]);
+            const double mean = fg_neon_sum_sq_f64(xr, embd) / (double) embd;
+            g_fuse_rs[hc] = 1.0f / sqrtf((float) mean + EPS);
+        }
+        bar->wait(nth); // barrier 1
+        const int64_t bs_d = vd != GGML_TYPE_F32 ? ggml_blck_size(vd) : 4;
+        const int64_t bs_i = (ti && !inj_shares_d && vi != GGML_TYPE_F32) ? ggml_blck_size(vi) : 4;
+        const int64_t blk = std::max<int64_t>(bs_d, bs_i);
+        int64_t k0 = 0, k1 = 0;
+        fuse_split(D, ith, nth, blk, k0, k1);
+        for (int64_t k = k0; k < k1; k += blk) {
+            const int64_t hc = k / embd;
+            const int64_t i0 = k % embd;
+            const int64_t kn = std::min<int64_t>(blk, k1 - k);
+            const float * xr = (const float *) ((const char *) x->data + hc * x->nb[1]) + i0;
+            const float * wr = wnf + k;
+            float * yr = xn_buf + k;
+            const float32x4_t vs = vdupq_n_f32(g_fuse_rs[hc]);
+            for (int64_t j = 0; j < kn; j += 4) {
+                vst1q_f32(yr + j, vmulq_f32(vmulq_f32(vld1q_f32(xr + j), vs), vld1q_f32(wr + j)));
+            }
+            if (vd != GGML_TYPE_F32) {
+                tvd->from_float(yr, g_fuse_qd + ggml_row_size(vd, k), kn);
+            }
+            if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
+                tvi->from_float(yr, g_fuse_qi + ggml_row_size(vi, k), kn);
+            }
+        }
+        bar->wait(nth); // barrier 2
+    } else
+#endif
+    {
+        // (a1) rms scale per (token, hc row): ggml_compute_forward_rms_norm_f32, one thread per row
+        fuse_split(nt * HC, ith, nth, 1, lo, hi);
+        for (int64_t r = lo; r < hi; ++r) {
+            const int64_t t = r / HC;
+            const int64_t hc = r % HC;
+            const float * xr = (const float *) ((const char *) x->data + t * x->nb[2] + hc * x->nb[1]);
+            double sum = 0.0;
+            for (int64_t i0 = 0; i0 < embd; ++i0) {
+                sum += (double) (xr[i0] * xr[i0]);
+            }
+            const float mean = sum / embd;
+            g_fuse_rs[r] = 1.0f / sqrtf(mean + EPS);
+        }
+        bar->wait(nth); // barrier 1
 
-    // (c) down rows (R, scaled by 1/HC into g_fuse_pre) and inject rows (HC, scaled into dst)
+        // (a2) xn = (x * scale) * w_norm, element-wise; w_norm[hc * embd + i0] (ggml_mul broadcast over tokens)
+        fuse_split(nt * D, ith, nth, 1, lo, hi);
+        for (int64_t e = lo; e < hi; ++e) {
+            const int64_t t = e / D;
+            const int64_t k = e % D;
+            const int64_t hc = k / embd;
+            const int64_t i0 = k % embd;
+            const float xv = *(const float *) ((const char *) x->data + t * x->nb[2] + hc * x->nb[1] + i0 * x->nb[0]);
+            xn_buf[t * xn_stride + k] = xv * g_fuse_rs[t * HC + hc] * wnf[k];
+        }
+        bar->wait(nth); // barrier 2
+
+        // (b) quantise xn for the matvec operands that are not F32 (must use vec_dot_type's from_float, e.g. Q8_K for Q4_K/Q5_K/Q6_K!)
+        if (vd != GGML_TYPE_F32) {
+            fuse_quant_part(vd, tvd->from_float, xn_buf, xn_stride, g_fuse_qd, D, nt, ith, nth);
+        }
+        if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
+            fuse_quant_part(vi, tvi->from_float, xn_buf, xn_stride, g_fuse_qi, D, nt, ith, nth);
+        }
+        bar->wait(nth); // barrier 3
+    }
+
+    // (c) down rows (R, scaled by 1/HC into g_fuse_pre) and inject rows (n_inj, assigned to last thread to avoid thread-0 stall)
     const int64_t align_d = fg_is_repacked(wd) ? repack_nr_group(wd->type) : 1;
     fuse_split(R, ith, nth, align_d, lo, hi);
     hc_matvec(wd, td, D, [&](int64_t t) { return xq_row(vd, g_fuse_qd, t); }, g_fuse_pre, R, lo, hi, sc);
-    if (wi) {
-        const int64_t align_i = fg_is_repacked(wi) ? repack_nr_group(wi->type) : 1;
-        fuse_split(n_inj, ith, nth, align_i, lo, hi);
-        hc_matvec(wi, ti, D, [&](int64_t t) { return xq_row(vi, qbuf_i, t); }, out + 2 * D, OUT_W, lo, hi, sc);
+    if (wi && ith == nth - 1) {
+        float * inj_dst = folded ? (out + embd * nt) : (out + 2 * D);
+        const int64_t inj_stride = folded ? n_inj : OUT_W;
+        hc_matvec(wi, ti, D, [&](int64_t t) { return xq_row(vi, qbuf_i, t); }, inj_dst, inj_stride, 0, n_inj, sc);
     }
-    bar->wait(nth); // barrier 4
+    bar->wait(nth); // barrier 4 (2 in folded mode)
 
     // (d)+(e) lo = silu(pre) + quantise lo for w_up in a single barrier (R = 256 floats/token):
     // each thread processes whole tokens it owns, eliminating one 80x/step spin barrier.
@@ -215,19 +301,64 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             tvu->from_float(g_fuse_lo + t * R, g_fuse_qu + t * qu_stride, R);
         }
     }
-    bar->wait(nth); // barrier 5 (was 5+6)
+    bar->wait(nth); // barrier 5 (3 in folded mode)
 
-    // (f) gate rows: gate[t, j] = vec_dot(w_up row j, lo_t), no scale (as build_hc_mix's mm(w_up, lo))
-    const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 1;
-    fuse_split(D, ith, nth, align_u, lo, hi);
-    hc_matvec(wu, tu, R, lo_row, out + D, OUT_W, lo, hi, 1.0f);
+    // (f) gate rows (or folded gate + hc_pre_gated directly into contiguous mixed [embd, nt])
+    const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 4;
+    if (folded) {
+        int64_t e0 = 0, e1 = 0;
+        fuse_split(embd, ith, nth, align_u, e0, e1);
+        constexpr int64_t EB = 256;
+        alignas(64) float gtmp[HC][6 * EB];
+        for (int64_t t0 = 0; t0 < nt; t0 += 6) {
+            const int64_t gn = std::min<int64_t>(6, nt - t0);
+            for (int64_t eb0 = e0; eb0 < e1; eb0 += EB) {
+                const int64_t en = std::min<int64_t>(EB, e1 - eb0);
+                for (int64_t s = 0; s < HC; ++s) {
+                    hc_matvec_slice(wu, tu, R, lo_row, gtmp[s], en, s * embd + eb0, en, t0, gn, 1.0f);
+                }
+                for (int64_t ti_idx = 0; ti_idx < gn; ++ti_idx) {
+                    const int64_t t = t0 + ti_idx;
+                    const float * x0 = xn_buf + t * D + 0 * embd + eb0;
+                    const float * x1 = xn_buf + t * D + 1 * embd + eb0;
+                    const float * x2 = xn_buf + t * D + 2 * embd + eb0;
+                    const float * x3 = xn_buf + t * D + 3 * embd + eb0;
+                    const float * g0 = gtmp[0] + ti_idx * en;
+                    const float * g1 = gtmp[1] + ti_idx * en;
+                    const float * g2 = gtmp[2] + ti_idx * en;
+                    const float * g3 = gtmp[3] + ti_idx * en;
+                    float * yp = out + t * embd + eb0;
+                    int64_t i = 0;
+#if defined(__ARM_NEON)
+                    const float32x4_t vinv = vdupq_n_f32(sc);
+                    for (; i + 4 <= en; i += 4) {
+                        float32x4_t acc = vmulq_f32(vld1q_f32(x0 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g0 + i)));
+                        acc = vfmaq_f32(acc, vld1q_f32(x1 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g1 + i)));
+                        acc = vfmaq_f32(acc, vld1q_f32(x2 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g2 + i)));
+                        acc = vfmaq_f32(acc, vld1q_f32(x3 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g3 + i)));
+                        vst1q_f32(yp + i, vmulq_f32(acc, vinv));
+                    }
+#endif
+                    for (; i < en; ++i) {
+                        const float acc = x0[i] / (1.0f + expf(-g0[i])) + x1[i] / (1.0f + expf(-g1[i]))
+                                        + x2[i] / (1.0f + expf(-g2[i])) + x3[i] / (1.0f + expf(-g3[i]));
+                        yp[i] = acc * sc;
+                    }
+                }
+            }
+        }
+    } else {
+        const int64_t align_raw = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 1;
+        fuse_split(D, ith, nth, align_raw, lo, hi);
+        hc_matvec(wu, tu, R, lo_row, out + D, OUT_W, lo, hi, 1.0f);
+    }
 }
 
 // True when the vec_dot path of fuse_hc_mix_op is what ggml's mul_mat computes for this weight at nt tokens.
 bool fuse_w_ok(int64_t nt, const ggml_tensor * w) {
     if (!w) return true;
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 5;
+        return nt >= 1 && nt <= 6;
     }
     switch (w->type) {
         case GGML_TYPE_F32:
@@ -248,15 +379,22 @@ bool fuse_hc_mix_supported(int64_t nt, const ggml_tensor * w_down, const ggml_te
 }
 
 // Builds the custom node. bar: a FuseBarrier that outlives the graph's compute (e.g. fg_ctx::fuse_barrier()).
-// Returns dst F32 [2*HC*embd + n_inj, nt]; the caller takes views (see the comment below).
+// Mode bar->param == 0: returns dst F32 [2*HC*embd + n_inj, nt].
+// Mode bar->param == 1 (folded hc_pre_gated): returns dst F32 [(embd + n_inj) * nt, 1] where
+//   [0, embd*nt) is contiguous mixed [embd, nt] and [embd*nt, (embd+n_inj)*nt) is contiguous inject [n_inj, nt].
 ggml_tensor * fuse_build_hc_mix(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * x, ggml_tensor * w_norm,
                                 ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject) {
-    const int64_t D = HC * x->ne[0];
+    const int64_t embd = x->ne[0];
+    const int64_t D = HC * embd;
     const int64_t nt = x->ne[2];
     GGML_ASSERT(fuse_hc_mix_supported(nt, w_down, w_up, w_inject));
     const int64_t n_inj = w_inject ? w_inject->ne[1] : 0;
     ggml_tensor * args[5] = {x, w_norm, w_down, w_up, w_inject};
     const int n_args = w_inject ? 5 : 4;
+    if (bar && bar->param == 1) {
+        return ggml_custom_4d(ctx0, GGML_TYPE_F32, (embd + n_inj) * nt, 1, 1, 1, args, n_args, fuse_hc_mix_op,
+                              GGML_N_TASKS_MAX, bar);
+    }
     return ggml_custom_4d(ctx0, GGML_TYPE_F32, 2 * D + n_inj, nt, 1, 1, args, n_args, fuse_hc_mix_op,
                           GGML_N_TASKS_MAX, bar);
 }
@@ -357,6 +495,38 @@ int fg_selftest_fuse_hc(int nth) {
         std::fprintf(stderr, "fg_selftest_fuse_hc nth %d tokens %d: bitwise %d (w_inject %s; xn %d gate %d inject %d)\n", nth,
                      (int) nt, (int) ok, ggml_type_name(cs.t_inj), (int) ok_xn, (int) ok_gate, (int) ok_inj);
         if (!ok) ++fails;
+
+        // Also check folded hc_pre_gated mode (bar->param == 1) against reference xn + gate + hc_pre_gated.
+        FuseBarrier bar_fold;
+        bar_fold.param = 1;
+        ggml_tensor * ff = fuse_build_hc_mix(ctx, &bar_fold, x, wn, wd, wu, wi);
+        ggml_tensor * mix_v = ggml_view_2d(ctx, ff, N_EMBD, nt, N_EMBD * sizeof(float), 0);
+        ggml_tensor * inj_f = ggml_view_2d(ctx, ff, NI, nt, NI * sizeof(float), (size_t) N_EMBD * (size_t) nt * sizeof(float));
+        ggml_cgraph * gff = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gff, ff);
+        ggml_graph_compute_with_ctx(ctx, gff, nth);
+        double max_mix_err = 0.0, max_inj_err = 0.0;
+        for (int64_t t = 0; t < nt; ++t) {
+            const float * got_m = (const float *) ((const char *) mix_v->data + t * mix_v->nb[1]);
+            for (int64_t i = 0; i < N_EMBD; ++i) {
+                float ref = 0.0f;
+                for (int64_t s = 0; s < HC; ++s) {
+                    const float xv = r_xn[t * D + s * N_EMBD + i];
+                    const float gv = r_gate[t * D + s * N_EMBD + i];
+                    ref += xv / (1.0f + expf(-gv));
+                }
+                ref *= 1.0f / (float) HC;
+                max_mix_err = std::max(max_mix_err, (double) std::fabs(got_m[i] - ref));
+            }
+            const float * got_i = (const float *) ((const char *) inj_f->data + t * inj_f->nb[1]);
+            for (int64_t j = 0; j < NI; ++j) {
+                max_inj_err = std::max(max_inj_err, (double) std::fabs(got_i[j] - r_inj[t * NI + j]));
+            }
+        }
+        const bool ok_fold = max_mix_err < 1e-5 && max_inj_err < 1e-5;
+        std::fprintf(stderr, "fg_selftest_fuse_hc folded nth %d tokens %d: ok %d (max_mix %.3e max_inj %.3e)\n",
+                     nth, (int) nt, (int) ok_fold, max_mix_err, max_inj_err);
+        if (!ok_fold) ++fails;
         ggml_free(ctx);
     }
     return fails == 0 ? 0 : 1;
