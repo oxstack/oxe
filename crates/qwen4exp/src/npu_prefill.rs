@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use gguf::{GgmlType, TensorInfo};
 use kernels_sys::QType;
@@ -181,11 +181,22 @@ struct MtState {
     err: Option<String>,
 }
 
+#[derive(Default)]
+struct AsyncSlot {
+    job: Option<(NpuLinear, NpuAct)>,
+    in_flight: bool,
+    result: Option<Result<NpuOut, String>>,
+    shutdown: bool,
+}
+
 pub struct Qwen4NpuPrefill {
-    ctx: Mutex<NpuCtx>,
+    ctx: Arc<Mutex<NpuCtx>>,
     linears: HashMap<String, NpuLinear>,
     mt_mu: Mutex<MtState>,
     mt_cv: Condvar,
+    async_slot: Arc<Mutex<AsyncSlot>>,
+    async_cv: Arc<Condvar>,
+    async_thread: Option<std::thread::JoinHandle<()>>,
     pack_err: AtomicBool,
     unpack_err: AtomicBool,
     failed: AtomicBool,
@@ -194,6 +205,18 @@ pub struct Qwen4NpuPrefill {
     pub min_tokens: usize,
     pub fmt: WFmt,
     pub placed_bytes: usize,
+}
+
+impl Drop for Qwen4NpuPrefill {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.async_slot.lock() {
+            s.shutdown = true;
+            self.async_cv.notify_all();
+        }
+        if let Some(h) = self.async_thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Qwen4NpuPrefill {
@@ -397,11 +420,16 @@ impl Qwen4NpuPrefill {
             return Err("qwen4-npu: zero dense linears fit within NPU weight budget".into());
         }
 
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
         Ok(Box::new(Self {
-            ctx: Mutex::new(ctx),
+            ctx,
             linears,
             mt_mu: Mutex::new(MtState::default()),
             mt_cv: Condvar::new(),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
             pack_err: AtomicBool::new(false),
             unpack_err: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -411,6 +439,54 @@ impl Qwen4NpuPrefill {
             fmt,
             placed_bytes,
         }))
+    }
+
+    fn spawn_async_worker(
+        ctx: Arc<Mutex<NpuCtx>>,
+    ) -> (
+        Arc<Mutex<AsyncSlot>>,
+        Arc<Condvar>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let slot = Arc::new(Mutex::new(AsyncSlot::default()));
+        let cv = Arc::new(Condvar::new());
+        let slot_bg = Arc::clone(&slot);
+        let cv_bg = Arc::clone(&cv);
+        let handle = std::thread::Builder::new()
+            .name("qwen4-npu-rpc".into())
+            .spawn(move || loop {
+                let (lin, act) = {
+                    let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
+                    while s.job.is_none() && !s.shutdown {
+                        s = cv_bg.wait(s).expect("qwen4-npu: async_cv poisoned");
+                    }
+                    if s.shutdown {
+                        break;
+                    }
+                    s.job.take().expect("job checked Some")
+                };
+                let res = match ctx.lock() {
+                    Ok(guard) => guard.run(&lin, &act),
+                    Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
+                };
+                let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
+                s.in_flight = false;
+                s.result = Some(res);
+                cv_bg.notify_all();
+            })
+            .expect("qwen4-npu: failed to spawn async rpc worker");
+        (slot, cv, handle)
+    }
+
+    fn drain_async(&self) {
+        let mut s = self
+            .async_slot
+            .lock()
+            .expect("qwen4-npu: async_slot poisoned");
+        while s.in_flight || s.job.is_some() {
+            s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+        }
+        s.result = None;
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
@@ -518,6 +594,7 @@ impl Qwen4NpuPrefill {
         if self.failed.load(Ordering::Acquire) {
             return Err("qwen4-npu: fault latched".into());
         }
+        self.drain_async();
         let Some(lin) = self.linears.get(name) else {
             return Err(format!("qwen4-npu: unplaced tensor {name}"));
         };
@@ -578,6 +655,7 @@ impl Qwen4NpuPrefill {
                 if self.failed.load(Ordering::Acquire) {
                     return Err("qwen4-npu: fault latched".into());
                 }
+                self.drain_async();
                 let lin = self
                     .linears
                     .get(name)
@@ -782,6 +860,365 @@ impl Qwen4NpuPrefill {
         }
         res
     }
+
+    /// Cooperative async launch: all `nth` ggml threads pack `x -> NpuAct` in parallel, then thread 0
+    /// hands `(lin, act)` to the persistent `qwen4-npu-rpc` worker thread and returns immediately so
+    /// all `nth` CPU cores can run independent CPU graph ops (e.g. `build_qsa_sel + wk + wv` or
+    /// `ssm_beta + ssm_alpha`) in true hardware parallel with Hexagon HMX.
+    fn launch_mt(
+        &self,
+        name: &str,
+        k: usize,
+        o: usize,
+        t: usize,
+        x: &[f32],
+        ith: usize,
+        nth: usize,
+    ) -> Result<(), String> {
+        if nth <= 1 {
+            if self.failed.load(Ordering::Acquire) {
+                return Err("qwen4-npu: fault latched".into());
+            }
+            self.drain_async();
+            let Some(lin) = self.linears.get(name) else {
+                return Err(format!("qwen4-npu: unplaced tensor {name}"));
+            };
+            if lin.k != k || lin.o != o || x.len() != t * k {
+                return Err(format!(
+                    "qwen4-npu: shape mismatch for {name} (got {k}x{o}x{t}, placed {}x{})",
+                    lin.k, lin.o
+                ));
+            }
+            let act = {
+                let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+                guard.act_zero_pad(lin.session, 0, t, lin.k, lin.kc)?
+            };
+            if !Self::pack_slice(&act, k, t, x, 0, 1) {
+                return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            let mut s = self
+                .async_slot
+                .lock()
+                .expect("qwen4-npu: async_slot poisoned");
+            s.result = None;
+            s.in_flight = true;
+            s.job = Some((lin.clone(), act));
+            self.async_cv.notify_all();
+            return Ok(());
+        }
+
+        let mut lin_opt: Option<&NpuLinear> = None;
+        let (my_epoch, ok, act_opt) = if ith == 0 {
+            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            while st.stage != 0 {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+            let ep = st.epoch;
+            self.pack_err.store(false, Ordering::Relaxed);
+            drop(st);
+
+            let setup: Result<(&NpuLinear, NpuAct), String> = (|| {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err("qwen4-npu: fault latched".into());
+                }
+                self.drain_async();
+                let lin = self
+                    .linears
+                    .get(name)
+                    .ok_or_else(|| format!("qwen4-npu: unplaced tensor {name}"))?;
+                if lin.k != k || lin.o != o || x.len() != t * k {
+                    return Err(format!(
+                        "qwen4-npu: shape mismatch for {name} (got {k}x{o}x{t}, placed {}x{})",
+                        lin.k, lin.o
+                    ));
+                }
+                let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+                let act = guard.act_zero_pad(lin.session, 0, t, lin.k, lin.kc)?;
+                Ok((lin, act))
+            })();
+
+            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            match setup {
+                Ok((lin, act)) => {
+                    lin_opt = Some(lin);
+                    st.ok = true;
+                    st.act = Some(act);
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.act = None;
+                    st.err = Some(e);
+                }
+            }
+            st.stage = 1;
+            let ok0 = st.ok;
+            let a0 = st.act;
+            self.mt_cv.notify_all();
+            (ep, ok0, a0)
+        } else {
+            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            while st.stage < 1 {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+            (st.epoch, st.ok, st.act)
+        };
+
+        if ok {
+            if let Some(act) = act_opt {
+                if !Self::pack_slice(&act, k, t, x, ith, nth) {
+                    self.pack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+        st.pack_done += 1;
+        if ith == 0 {
+            while st.pack_done < nth {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+            if st.ok && self.pack_err.load(Ordering::Acquire) {
+                st.ok = false;
+                st.err = Some("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            if st.ok {
+                let lin = lin_opt.expect("lin present when ok").clone();
+                let act = act_opt.expect("act present when ok");
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                s.result = None;
+                s.in_flight = true;
+                s.job = Some((lin, act));
+                self.async_cv.notify_all();
+            }
+            st.stage = 3;
+            self.mt_cv.notify_all();
+        } else {
+            if st.pack_done == nth {
+                self.mt_cv.notify_all();
+            }
+            while st.stage < 3 {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+        }
+
+        let res = if st.ok {
+            Ok(())
+        } else if ith == 0 {
+            Err(st
+                .err
+                .clone()
+                .unwrap_or_else(|| "qwen4-npu: launch failed".into()))
+        } else {
+            Err("qwen4-npu: launch failed".into())
+        };
+
+        st.exit_done += 1;
+        if st.exit_done == nth {
+            st.stage = 0;
+            st.pack_done = 0;
+            st.unpack_done = 0;
+            st.exit_done = 0;
+            st.ok = false;
+            st.act = None;
+            st.out = None;
+            st.err = None;
+            st.epoch = my_epoch.wrapping_add(1);
+            self.mt_cv.notify_all();
+        } else {
+            while st.epoch == my_epoch {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+        }
+        res
+    }
+
+    /// Cooperative async wait: thread 0 awaits the in-flight Hexagon HMX result from `launch_mt`,
+    /// then all `nth` ggml threads unpack `NpuOut -> y` in parallel.
+    fn wait_mt(
+        &self,
+        o: usize,
+        t: usize,
+        y: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> Result<(), String> {
+        if nth <= 1 {
+            let run_res = {
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                while s.result.is_none() {
+                    if !s.in_flight && s.job.is_none() {
+                        return Err("qwen4-npu: wait without pending launch".into());
+                    }
+                    s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                }
+                s.result.take().expect("result checked Some")
+            };
+            let out = run_res?;
+            // SAFETY: single thread owns full `y` slice of length `t * o`.
+            let ys = unsafe { std::slice::from_raw_parts_mut(y, t * o) };
+            if !Self::unpack_slice(&out, o, t, ys, 0, 1) {
+                return Err("qwen4-npu: nonfinite output".into());
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let (my_epoch, ok, out_opt) = if ith == 0 {
+            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            while st.stage != 0 {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+            let ep = st.epoch;
+            self.unpack_err.store(false, Ordering::Relaxed);
+            drop(st);
+
+            let run_res: Result<NpuOut, String> = {
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                while s.result.is_none() {
+                    if !s.in_flight && s.job.is_none() {
+                        break;
+                    }
+                    s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                }
+                s.result
+                    .take()
+                    .unwrap_or_else(|| Err("qwen4-npu: wait without pending launch".into()))
+            };
+
+            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            match run_res {
+                Ok(out) => {
+                    st.ok = true;
+                    st.out = Some(out);
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+            st.stage = 2;
+            let ok0 = st.ok;
+            let o0 = st.out;
+            self.mt_cv.notify_all();
+            (ep, ok0, o0)
+        } else {
+            let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+            while st.stage < 2 {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+            (st.epoch, st.ok, st.out)
+        };
+
+        if ok {
+            if let Some(out) = out_opt {
+                let n_full = t / 32;
+                let rt0 = n_full * ith / nth;
+                let rt1 = n_full * (ith + 1) / nth;
+                let mut local_ok = true;
+                for rt in rt0..rt1 {
+                    // SAFETY: disjoint 32-token row ranges across threads; `out` is valid until Phase 3 barrier.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(y.add(rt * 32 * o), 32 * o) };
+                    unsafe {
+                        out.tile_rows(rt, 0, o, dst);
+                    }
+                    if dst.iter().any(|v| !v.is_finite()) {
+                        local_ok = false;
+                        break;
+                    }
+                }
+                if local_ok {
+                    let tail_start = n_full * 32;
+                    let tail_n = t - tail_start;
+                    if tail_n > 0 {
+                        let tr0 = tail_start + tail_n * ith / nth;
+                        let tr1 = tail_start + tail_n * (ith + 1) / nth;
+                        for row in tr0..tr1 {
+                            // SAFETY: disjoint tail rows across threads.
+                            let dst = unsafe { std::slice::from_raw_parts_mut(y.add(row * o), o) };
+                            unsafe {
+                                out.row(row, 0, dst);
+                            }
+                            if dst.iter().any(|v| !v.is_finite()) {
+                                local_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !local_ok {
+                    self.unpack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let mut st = self.mt_mu.lock().expect("qwen4-npu: mt_mu poisoned");
+        st.unpack_done += 1;
+        if ith == 0 {
+            while st.unpack_done < nth {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+            if st.ok && self.unpack_err.load(Ordering::Acquire) {
+                st.ok = false;
+                st.err = Some("qwen4-npu: nonfinite output".into());
+            }
+            if st.ok {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            }
+            st.stage = 3;
+            self.mt_cv.notify_all();
+        } else {
+            if st.unpack_done == nth {
+                self.mt_cv.notify_all();
+            }
+            while st.stage < 3 {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+        }
+
+        let res = if st.ok {
+            Ok(())
+        } else if ith == 0 {
+            Err(st
+                .err
+                .clone()
+                .unwrap_or_else(|| "qwen4-npu: wait failed".into()))
+        } else {
+            Err("qwen4-npu: wait failed".into())
+        };
+
+        st.exit_done += 1;
+        if st.exit_done == nth {
+            st.stage = 0;
+            st.pack_done = 0;
+            st.unpack_done = 0;
+            st.exit_done = 0;
+            st.ok = false;
+            st.act = None;
+            st.out = None;
+            st.err = None;
+            st.epoch = my_epoch.wrapping_add(1);
+            self.mt_cv.notify_all();
+        } else {
+            while st.epoch == my_epoch {
+                st = self.mt_cv.wait(st).expect("qwen4-npu: mt_cv poisoned");
+            }
+        }
+        res
+    }
 }
 
 #[cfg(feature = "npu-device")]
@@ -809,8 +1246,7 @@ unsafe extern "C" fn npu_mm_cb(
     ud: *mut c_void,
 ) -> c_int {
     if w_name.is_null()
-        || x.is_null()
-        || y.is_null()
+        || (x.is_null() && y.is_null())
         || ud.is_null()
         || k <= 0
         || o <= 0
@@ -827,8 +1263,16 @@ unsafe extern "C" fn npu_mm_cb(
         return -1;
     };
     let (ku, ou, tu) = (k as usize, o as usize, t as usize);
-    let xs = std::slice::from_raw_parts(x, tu * ku);
-    match npu.eval_mt(name, ku, ou, tu, xs, y, ith as usize, nth as usize) {
+    let res = if y.is_null() {
+        let xs = std::slice::from_raw_parts(x, tu * ku);
+        npu.launch_mt(name, ku, ou, tu, xs, ith as usize, nth as usize)
+    } else if x.is_null() {
+        npu.wait_mt(ou, tu, y, ith as usize, nth as usize)
+    } else {
+        let xs = std::slice::from_raw_parts(x, tu * ku);
+        npu.eval_mt(name, ku, ou, tu, xs, y, ith as usize, nth as usize)
+    };
+    match res {
         Ok(()) => 0,
         Err(e) => {
             if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
@@ -896,11 +1340,17 @@ mod tests {
             .unwrap();
         let mut linears = HashMap::new();
         linears.insert("blk.0.attn_qkv.weight".to_string(), lin);
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_thread) =
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
         let npu = Qwen4NpuPrefill {
-            ctx: Mutex::new(ctx),
+            ctx,
             linears,
             mt_mu: Mutex::new(MtState::default()),
             mt_cv: Condvar::new(),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
             pack_err: AtomicBool::new(false),
             unpack_err: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -969,6 +1419,59 @@ mod tests {
             assert_eq!(y_mt, y);
         }
         assert_eq!(npu.calls(), 3);
+
+        // Async launch + wait (nth=1 and nth=8) must match synchronous eval bit-for-bit.
+        for n_thr in [1usize, nth] {
+            let mut y_async = vec![0.0f32; t * o];
+            let y_async_addr = y_async.as_mut_ptr() as usize;
+            std::thread::scope(|s| {
+                for ith in 0..n_thr {
+                    let npu_ref = &npu;
+                    let x_ref = &x;
+                    let cname_ref = &cname;
+                    s.spawn(move || {
+                        let rc = unsafe {
+                            npu_mm_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                o as i64,
+                                t as i64,
+                                x_ref.as_ptr(),
+                                std::ptr::null_mut(),
+                                ith as c_int,
+                                n_thr as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0);
+                    });
+                }
+            });
+            std::thread::scope(|s| {
+                for ith in 0..n_thr {
+                    let npu_ref = &npu;
+                    let cname_ref = &cname;
+                    s.spawn(move || {
+                        let rc = unsafe {
+                            npu_mm_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                o as i64,
+                                t as i64,
+                                std::ptr::null(),
+                                y_async_addr as *mut f32,
+                                ith as c_int,
+                                n_thr as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0);
+                    });
+                }
+            });
+            assert_eq!(y_async, y);
+        }
+        assert_eq!(npu.calls(), 5);
 
         // Nonfinite input must fail cleanly across all threads and latch fallback via callback.
         x[0] = f32::NAN;

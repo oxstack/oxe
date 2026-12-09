@@ -1520,6 +1520,122 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
+// Async launch half of `npu_mm_op`: packs `x` on all `nth` threads and kicks off Hexagon HMX on the
+// background RPC worker thread, returning immediately so all `nth` CPU threads can run independent CPU ops.
+void npu_mm_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    const int64_t K = w->ne[0], O = w->ne[1];
+    const int64_t T = ggml_nelements(x) / K;
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_mm_fn) {
+        rc = c->npu_mm_fn(w->name, K, O, T, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
+    }
+    if (ith == 0) {
+        ((float *) dst->data)[0] = (rc == 0) ? 0.0f : -1.0f;
+        if (rc != 0 && c) c->npu_failed = true;
+    }
+}
+
+// Async wait half of `npu_mm_op`: awaits the Hexagon HMX result launched by `npu_mm_launch_op` and
+// unpacks into `dst` on all `nth` threads; runs fault-latched CPU fallback on error.
+void npu_mm_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * tok = dst->src[2];
+    const int64_t K = w->ne[0], O = w->ne[1];
+    const int64_t T = ggml_nelements(dst) / O;
+    const bool launched = ((const float *) tok->data)[0] == 0.0f;
+    int rc = -1;
+    if (launched && c && !c->npu_failed && c->npu_mm_fn) {
+        rc = c->npu_mm_fn(w->name, K, O, T, nullptr, (float *) dst->data, ith, nth, c->npu_mm_ud);
+    }
+    if (rc != 0) {
+        if (c && ith == 0) c->npu_failed = true;
+        if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
+            repack_mm_op(dst, ith, nth, nullptr);
+        } else {
+            mm_cols_op(dst, ith, nth, nullptr);
+        }
+    }
+}
+
+// Async launch half of `npu_qkv_gate_op` for 30 GDN layers.
+void npu_qkv_gate_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w1 = dst->src[0];
+    const ggml_tensor * w2 = dst->src[1];
+    const ggml_tensor * x  = dst->src[2];
+    const int64_t K = w1->ne[0], O1 = w1->ne[1], O2 = w2->ne[1], O = O1 + O2;
+    const int64_t T = ggml_nelements(x) / K;
+    char fname[128];
+    const char * suff = std::strstr(w1->name, ".attn_qkv.weight");
+    const bool name_ok = (suff != nullptr) && ((size_t) (suff - w1->name) + 21 < sizeof(fname));
+    if (name_ok) {
+        const size_t plen = (size_t) (suff - w1->name);
+        std::memcpy(fname, w1->name, plen);
+        std::memcpy(fname + plen, ".attn_qkv_gate.fused", 21);
+    }
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_mm_fn && name_ok) {
+        rc = c->npu_mm_fn(fname, K, O, T, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
+    }
+    if (ith == 0) {
+        ((float *) dst->data)[0] = (rc == 0) ? 0.0f : -1.0f;
+        if (rc != 0 && c) c->npu_failed = true;
+    }
+}
+
+// Async wait half of `npu_qkv_gate_op` for 30 GDN layers.
+void npu_qkv_gate_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w1  = dst->src[0];
+    const ggml_tensor * w2  = dst->src[1];
+    const ggml_tensor * x   = dst->src[2];
+    const ggml_tensor * tok = dst->src[3];
+    const int64_t K = w1->ne[0], O1 = w1->ne[1], O2 = w2->ne[1], O = O1 + O2;
+    const int64_t T = ggml_nelements(dst) / O;
+    const bool launched = ((const float *) tok->data)[0] == 0.0f;
+    char fname[128];
+    const char * suff = std::strstr(w1->name, ".attn_qkv.weight");
+    const bool name_ok = (suff != nullptr) && ((size_t) (suff - w1->name) + 21 < sizeof(fname));
+    if (name_ok) {
+        const size_t plen = (size_t) (suff - w1->name);
+        std::memcpy(fname, w1->name, plen);
+        std::memcpy(fname + plen, ".attn_qkv_gate.fused", 21);
+    }
+    int rc = -1;
+    if (launched && c && !c->npu_failed && c->npu_mm_fn && name_ok) {
+        rc = c->npu_mm_fn(fname, K, O, T, nullptr, (float *) dst->data, ith, nth, c->npu_mm_ud);
+    }
+    if (rc != 0) {
+        if (ith != 0) return;
+        if (c) c->npu_failed = true;
+        std::vector<float> y1((size_t) (T * O1)), y2((size_t) (T * O2));
+        auto run_cpu = [&](const ggml_tensor * w, float * out, int64_t ow) {
+            ggml_tensor tmp = *dst;
+            tmp.ne[0] = ow;
+            tmp.nb[1] = (size_t) ow * sizeof(float);
+            tmp.data = out;
+            tmp.src[0] = const_cast<ggml_tensor *>(w);
+            tmp.src[1] = const_cast<ggml_tensor *>(x);
+            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
+                repack_mm_op(&tmp, 0, 1, nullptr);
+            } else {
+                mm_cols_op(&tmp, 0, 1, nullptr);
+            }
+        };
+        run_cpu(w1, y1.data(), O1);
+        run_cpu(w2, y2.data(), O2);
+        float * dp = (float *) dst->data;
+        for (int64_t t = 0; t < T; ++t) {
+            std::memcpy(dp + t * O,      y1.data() + t * O1, (size_t) O1 * sizeof(float));
+            std::memcpy(dp + t * O + O1, y2.data() + t * O2, (size_t) O2 * sizeof(float));
+        }
+    }
+}
+
 // Fused NPU op for GDN layers: computes [qkv_mixed (O1) || z (O2)] = cur [K, T] * [W_qkv || W_gate]^T
 // in ONE single Hexagon HMX call (halves FastRPC round-trips and FP16 activation packs across 30 GDN layers).
 void npu_qkv_gate_op(ggml_tensor * dst, int ith, int nth, void * ud) {
@@ -3131,50 +3247,92 @@ struct G {
 
     ggml_tensor * build_layer_attn(ggml_tensor * cur, int il) {
         const Layer & L = m.layers[il];
-        ggml_tensor * sel = build_qsa_sel(cur, il);
         // S-c P7 (fuse bit 32): Q/K/V projections, q/k norms and the gate split in one node; rope, KV writes, the
         // indexer and the fixed-chunk attention stay; POST = sigmoid(gate) * attention, wo (bitwise, model-free tested)
         ggml_tensor * fpre = (c.opts.fuse & FG_FUSE_ATTN)
                                  ? fuse_build_attn_pre(ctx0, c.fuse_barrier(), cur, L.wq, L.wk, L.wv, L.attn_q_norm, L.attn_k_norm)
                                  : nullptr;
+        ggml_tensor * sel = nullptr;
         ggml_tensor * Qcur;
         ggml_tensor * Kcur;
         ggml_tensor * Vcur;
         ggml_tensor * gate;
+        int sections[4] = {11, 11, 10, 0};
         if ((c.opts.fuse & FG_FUSE_ATTN) && !fpre) c.fuse_fallback[5]++;
         if (fpre) {
+            sel = build_qsa_sel(cur, il);
             c.fuse_built[5]++;
             cb(fpre, "attn_pre_fused", il);
             Qcur = fuse_attn_pre_q(ctx0, fpre, n_tokens, m.shape.heads);
             Kcur = fuse_attn_pre_k(ctx0, fpre, n_tokens, m.shape.heads);
             Vcur = fuse_attn_pre_v(ctx0, fpre, n_tokens, m.shape.heads);
             gate = fuse_attn_pre_gate(ctx0, fpre, n_tokens, m.shape.heads);
+            Qcur = ggml_rope_multi(ctx0, Qcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                   ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+            Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                   ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+        } else if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_tensors.count(L.wq) &&
+                   cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && n_tokens >= c.npu_min_tokens) {
+            // Overlap Hexagon HMX `wq` with CPU `build_qsa_sel` + `wk` (norm + RoPE) + `wv`.
+            ggml_tensor * la[2] = {L.wq, cur};
+            ggml_tensor * wq_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2, npu_mm_launch_op, GGML_N_TASKS_MAX, &c);
+            ggml_build_forward_expand(gf, wq_tok);
+
+            sel = build_qsa_sel(cur, il);
+            ggml_build_forward_expand(gf, sel);
+            Kcur = mm(L.wk, cur);
+            cb(Kcur, "Kcur", il);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, HEAD_D, N_HEAD_KV, n_tokens);
+            Kcur = build_norm(Kcur, L.attn_k_norm, il);
+            cb(Kcur, "Kcur_normed", il);
+            Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                   ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+            ggml_build_forward_expand(gf, Kcur);
+            Vcur = mm(L.wv, cur);
+            cb(Vcur, "Vcur", il);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, HEAD_D, N_HEAD_KV, n_tokens);
+            ggml_build_forward_expand(gf, Vcur);
+
+            ggml_tensor * wa[3] = {L.wq, cur, wq_tok};
+            ggml_tensor * Qcur_full = ggml_custom_4d(ctx0, GGML_TYPE_F32, L.wq->ne[1], n_tokens, 1, 1, wa, 3, npu_mm_wait_op, GGML_N_TASKS_MAX, &c);
+            cb(Qcur_full, "Qcur_full", il);
+            Qcur = ggml_view_3d(ctx0, Qcur_full, HEAD_D, m.shape.heads, n_tokens, ggml_element_size(Qcur_full) * HEAD_D * 2,
+                                ggml_element_size(Qcur_full) * HEAD_D * 2 * m.shape.heads, 0);
+            cb(Qcur, "Qcur_reshaped", il);
+            Qcur = build_norm(Qcur, L.attn_q_norm, il);
+            cb(Qcur, "Qcur_normed", il);
+            gate = ggml_view_3d(ctx0, Qcur_full, HEAD_D, m.shape.heads, n_tokens, ggml_element_size(Qcur_full) * HEAD_D * 2,
+                                ggml_element_size(Qcur_full) * HEAD_D * 2 * m.shape.heads, ggml_element_size(Qcur_full) * HEAD_D);
+            gate = ggml_cont_2d(ctx0, gate, HEAD_D * m.shape.heads, n_tokens);
+            cb(gate, "gate_reshaped", il);
+            Qcur = ggml_rope_multi(ctx0, Qcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                   ATTN_FACTOR, BETA_FAST, BETA_SLOW);
         } else {
-        ggml_tensor * Qcur_full = mm(L.wq, cur);
-        cb(Qcur_full, "Qcur_full", il);
-        Qcur = ggml_view_3d(ctx0, Qcur_full, HEAD_D, m.shape.heads, n_tokens, ggml_element_size(Qcur_full) * HEAD_D * 2,
-                                          ggml_element_size(Qcur_full) * HEAD_D * 2 * m.shape.heads, 0);
-        cb(Qcur, "Qcur_reshaped", il);
-        Qcur = build_norm(Qcur, L.attn_q_norm, il);
-        cb(Qcur, "Qcur_normed", il);
-        Kcur = mm(L.wk, cur);
-        cb(Kcur, "Kcur", il);
-        Vcur = mm(L.wv, cur);
-        cb(Vcur, "Vcur", il);
-        Kcur = ggml_reshape_3d(ctx0, Kcur, HEAD_D, N_HEAD_KV, n_tokens);
-        Kcur = build_norm(Kcur, L.attn_k_norm, il);
-        cb(Kcur, "Kcur_normed", il);
-        gate = ggml_view_3d(ctx0, Qcur_full, HEAD_D, m.shape.heads, n_tokens, ggml_element_size(Qcur_full) * HEAD_D * 2,
-                                          ggml_element_size(Qcur_full) * HEAD_D * 2 * m.shape.heads, ggml_element_size(Qcur_full) * HEAD_D);
-        gate = ggml_cont_2d(ctx0, gate, HEAD_D * m.shape.heads, n_tokens);
-        cb(gate, "gate_reshaped", il);
-        Vcur = ggml_reshape_3d(ctx0, Vcur, HEAD_D, N_HEAD_KV, n_tokens);
+            sel = build_qsa_sel(cur, il);
+            ggml_tensor * Qcur_full = mm(L.wq, cur);
+            cb(Qcur_full, "Qcur_full", il);
+            Qcur = ggml_view_3d(ctx0, Qcur_full, HEAD_D, m.shape.heads, n_tokens, ggml_element_size(Qcur_full) * HEAD_D * 2,
+                                ggml_element_size(Qcur_full) * HEAD_D * 2 * m.shape.heads, 0);
+            cb(Qcur, "Qcur_reshaped", il);
+            Qcur = build_norm(Qcur, L.attn_q_norm, il);
+            cb(Qcur, "Qcur_normed", il);
+            Kcur = mm(L.wk, cur);
+            cb(Kcur, "Kcur", il);
+            Vcur = mm(L.wv, cur);
+            cb(Vcur, "Vcur", il);
+            Kcur = ggml_reshape_3d(ctx0, Kcur, HEAD_D, N_HEAD_KV, n_tokens);
+            Kcur = build_norm(Kcur, L.attn_k_norm, il);
+            cb(Kcur, "Kcur_normed", il);
+            gate = ggml_view_3d(ctx0, Qcur_full, HEAD_D, m.shape.heads, n_tokens, ggml_element_size(Qcur_full) * HEAD_D * 2,
+                                ggml_element_size(Qcur_full) * HEAD_D * 2 * m.shape.heads, ggml_element_size(Qcur_full) * HEAD_D);
+            gate = ggml_cont_2d(ctx0, gate, HEAD_D * m.shape.heads, n_tokens);
+            cb(gate, "gate_reshaped", il);
+            Vcur = ggml_reshape_3d(ctx0, Vcur, HEAD_D, N_HEAD_KV, n_tokens);
+            Qcur = ggml_rope_multi(ctx0, Qcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                   ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+            Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                   ATTN_FACTOR, BETA_FAST, BETA_SLOW);
         }
-        int sections[4] = {11, 11, 10, 0};
-        Qcur = ggml_rope_multi(ctx0, Qcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
-                               ATTN_FACTOR, BETA_FAST, BETA_SLOW);
-        Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
-                               ATTN_FACTOR, BETA_FAST, BETA_SLOW);
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
@@ -3270,11 +3428,35 @@ struct G {
         }
         ggml_tensor * qkv_mixed = nullptr;
         ggml_tensor * z = nullptr;
+        ggml_tensor * beta = nullptr;
+        ggml_tensor * gate = nullptr;
         if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
             cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && n_seq_tokens >= c.npu_min_tokens) {
-            ggml_tensor * qa[3] = {L.wqkv, L.wqkv_gate, cur};
+            // Overlap Hexagon HMX fused `qkv_gate` with CPU `ssm_beta` + `ssm_alpha` + `sigmoid/softplus/gate`.
+            ggml_tensor * la[3] = {L.wqkv, L.wqkv_gate, cur};
+            ggml_tensor * qg_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3, npu_qkv_gate_launch_op, GGML_N_TASKS_MAX, &c);
+            ggml_build_forward_expand(gf, qg_tok);
+
+            beta = mm(L.ssm_beta, cur);
+            beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+            ggml_tensor * alpha = mm(L.ssm_alpha, cur);
+            alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+            cb(beta, "beta", il);
+            cb(alpha, "alpha", il);
+            beta = build_sigmoid(beta);
+            cb(beta, "beta_sigmoid", il);
+            ggml_build_forward_expand(gf, beta);
+            ggml_tensor * alpha_biased = ggml_add(ctx0, alpha, L.ssm_dt);
+            ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+            cb(alpha_softplus, "a_softplus", il);
+            gate = ggml_mul(ctx0, alpha_softplus, L.ssm_a);
+            cb(gate, "gate", il);
+            gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+            ggml_build_forward_expand(gf, gate);
+
+            ggml_tensor * wa[4] = {L.wqkv, L.wqkv_gate, cur, qg_tok};
             const int64_t o_tot = L.wqkv->ne[1] + L.wqkv_gate->ne[1];
-            ggml_tensor * comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, n_seq_tokens, n_seqs, 1, qa, 3, npu_qkv_gate_op, GGML_N_TASKS_MAX, &c);
+            ggml_tensor * comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, n_seq_tokens, n_seqs, 1, wa, 4, npu_qkv_gate_wait_op, GGML_N_TASKS_MAX, &c);
             cb(comb, "npu_qkv_gate", il);
             qkv_mixed = ggml_view_3d(ctx0, comb, L.wqkv->ne[1], n_seq_tokens, n_seqs, comb->nb[1], comb->nb[1] * n_seq_tokens, 0);
             z = ggml_view_2d(ctx0, comb, L.wqkv_gate->ne[1], n_seq_tokens * n_seqs, comb->nb[1], ggml_row_size(GGML_TYPE_F32, L.wqkv->ne[1]));
@@ -3284,21 +3466,21 @@ struct G {
             cb(qkv_mixed, "linear_attn_qkv_mixed", il);
             z = mm(L.wqkv_gate, cur);
             cb(z, "z", il);
+            beta = mm(L.ssm_beta, cur);
+            beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+            ggml_tensor * alpha = mm(L.ssm_alpha, cur);
+            alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+            cb(beta, "beta", il);
+            cb(alpha, "alpha", il);
+            beta = build_sigmoid(beta);
+            cb(beta, "beta_sigmoid", il);
+            ggml_tensor * alpha_biased = ggml_add(ctx0, alpha, L.ssm_dt);
+            ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+            cb(alpha_softplus, "a_softplus", il);
+            gate = ggml_mul(ctx0, alpha_softplus, L.ssm_a);
+            cb(gate, "gate", il);
+            gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
         }
-        ggml_tensor * beta = mm(L.ssm_beta, cur);
-        beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
-        ggml_tensor * alpha = mm(L.ssm_alpha, cur);
-        alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
-        cb(beta, "beta", il);
-        cb(alpha, "alpha", il);
-        beta = build_sigmoid(beta);
-        cb(beta, "beta_sigmoid", il);
-        ggml_tensor * alpha_biased = ggml_add(ctx0, alpha, L.ssm_dt);
-        ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
-        cb(alpha_softplus, "a_softplus", il);
-        ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, L.ssm_a);
-        cb(gate, "gate", il);
-        gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
         ggml_tensor * conv_states_all = c.r_l[il];
         ggml_tensor * ssm_states_all = c.s_l[il];
         ggml_tensor * conv_kernel = L.ssm_conv1d;
