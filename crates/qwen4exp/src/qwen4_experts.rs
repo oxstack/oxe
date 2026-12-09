@@ -46,12 +46,37 @@ const SIDECAR_VERSION: u64 = 2;
 const LFU_AGE: u64 = 1000;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpertLayout {
+    Raw,
+    R4(c_int),
+    Repack8x8(kernels_sys::QType),
+}
+
+impl ExpertLayout {
+    fn for_weight(w: W) -> Self {
+        if let Some(t) = w.r4() {
+            return Self::R4(t);
+        }
+        if cfg!(target_arch = "aarch64") {
+            match w {
+                W::Q3K => return Self::Repack8x8(kernels_sys::QType::Q3K),
+                W::Q4K => return Self::Repack8x8(kernels_sys::QType::Q4K),
+                W::Q5K => return Self::Repack8x8(kernels_sys::QType::Q5K),
+                W::Q6K => return Self::Repack8x8(kernels_sys::QType::Q6K),
+                _ => {}
+            }
+        }
+        Self::Raw
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LayerGeom {
     gate_w: W,
     down_w: W,
-    gate_r4: Option<c_int>,
-    down_r4: Option<c_int>,
+    gate_layout: ExpertLayout,
+    down_layout: ExpertLayout,
     gate_bytes: usize,
     down_bytes: usize,
     record: usize,
@@ -591,37 +616,73 @@ fn build_sidecar(
                                 g.slot,
                             )
                         };
-                        rec[..g.gate_bytes]
-                            .copy_from_slice(&src_g[j * g.gate_bytes..(j + 1) * g.gate_bytes]);
-                        rec[g.gate_bytes..2 * g.gate_bytes]
-                            .copy_from_slice(&src_u[j * g.gate_bytes..(j + 1) * g.gate_bytes]);
-                        rec[2 * g.gate_bytes..g.record]
-                            .copy_from_slice(&src_d[j * g.down_bytes..(j + 1) * g.down_bytes]);
-                        rec[g.record..g.slot].fill(0);
-                        if let Some(t) = g.gate_r4 {
-                            for part in 0..2 {
+                        let sg_slice = &src_g[j * g.gate_bytes..(j + 1) * g.gate_bytes];
+                        let su_slice = &src_u[j * g.gate_bytes..(j + 1) * g.gate_bytes];
+                        let sd_slice = &src_d[j * g.down_bytes..(j + 1) * g.down_bytes];
+                        match g.gate_layout {
+                            ExpertLayout::Repack8x8(qt) => {
+                                kernels_sys::repack(
+                                    qt,
+                                    sg_slice,
+                                    &mut rec[..g.gate_bytes],
+                                    FF_EXP,
+                                    N_EMBD,
+                                );
+                                kernels_sys::repack(
+                                    qt,
+                                    su_slice,
+                                    &mut rec[g.gate_bytes..2 * g.gate_bytes],
+                                    FF_EXP,
+                                    N_EMBD,
+                                );
+                            }
+                            ExpertLayout::R4(t) => {
+                                rec[..g.gate_bytes].copy_from_slice(sg_slice);
+                                rec[g.gate_bytes..2 * g.gate_bytes].copy_from_slice(su_slice);
+                                for part in 0..2 {
+                                    let ok = unsafe {
+                                        ffi::ggml_cpu_expert_r4_slice_to_r4(
+                                            t,
+                                            rec[part * g.gate_bytes..].as_mut_ptr(),
+                                            N_EMBD as i64,
+                                            FF_EXP as i64,
+                                        )
+                                    };
+                                    assert!(ok, "gate/up R4 transform failed for layer {l}");
+                                }
+                            }
+                            ExpertLayout::Raw => {
+                                rec[..g.gate_bytes].copy_from_slice(sg_slice);
+                                rec[g.gate_bytes..2 * g.gate_bytes].copy_from_slice(su_slice);
+                            }
+                        }
+                        match g.down_layout {
+                            ExpertLayout::Repack8x8(qt) => {
+                                kernels_sys::repack(
+                                    qt,
+                                    sd_slice,
+                                    &mut rec[2 * g.gate_bytes..g.record],
+                                    N_EMBD,
+                                    FF_EXP,
+                                );
+                            }
+                            ExpertLayout::R4(t) => {
+                                rec[2 * g.gate_bytes..g.record].copy_from_slice(sd_slice);
                                 let ok = unsafe {
                                     ffi::ggml_cpu_expert_r4_slice_to_r4(
                                         t,
-                                        rec[part * g.gate_bytes..].as_mut_ptr(),
-                                        N_EMBD as i64,
+                                        rec[2 * g.gate_bytes..].as_mut_ptr(),
                                         FF_EXP as i64,
+                                        N_EMBD as i64,
                                     )
                                 };
-                                assert!(ok, "gate/up R4 transform failed for layer {l}");
+                                assert!(ok, "down R4 transform failed for layer {l}");
+                            }
+                            ExpertLayout::Raw => {
+                                rec[2 * g.gate_bytes..g.record].copy_from_slice(sd_slice);
                             }
                         }
-                        if let Some(t) = g.down_r4 {
-                            let ok = unsafe {
-                                ffi::ggml_cpu_expert_r4_slice_to_r4(
-                                    t,
-                                    rec[2 * g.gate_bytes..].as_mut_ptr(),
-                                    FF_EXP as i64,
-                                    N_EMBD as i64,
-                                )
-                            };
-                            assert!(ok, "down R4 transform failed for layer {l}");
-                        }
+                        rec[g.record..g.slot].fill(0);
                     });
                 }
             });
@@ -666,10 +727,20 @@ impl Qwen4Experts {
                 .get(format!("blk.{l}.ffn_gate_exps.weight").as_str())
                 .copied()
                 .ok_or_else(|| format!("missing blk.{l}.ffn_gate_exps.weight"))?;
+            let tu = by_name
+                .get(format!("blk.{l}.ffn_up_exps.weight").as_str())
+                .copied()
+                .ok_or_else(|| format!("missing blk.{l}.ffn_up_exps.weight"))?;
             let td = by_name
                 .get(format!("blk.{l}.ffn_down_exps.weight").as_str())
                 .copied()
                 .ok_or_else(|| format!("missing blk.{l}.ffn_down_exps.weight"))?;
+            if tg.ty != tu.ty {
+                return Err(format!(
+                    "layer {l}: mismatched gate/up expert quant types ({:?} vs {:?})",
+                    tg.ty, tu.ty
+                ));
+            }
             let gate_w = W::from_ggml(tg.ty.0)
                 .ok_or_else(|| format!("unsupported gate expert quant type {}", tg.ty.0))?;
             let down_w = W::from_ggml(td.ty.0)
@@ -688,8 +759,8 @@ impl Qwen4Experts {
             geom.push(LayerGeom {
                 gate_w,
                 down_w,
-                gate_r4: gate_w.r4(),
-                down_r4: down_w.r4(),
+                gate_layout: ExpertLayout::for_weight(gate_w),
+                down_layout: ExpertLayout::for_weight(down_w),
                 gate_bytes,
                 down_bytes,
                 record,
@@ -831,7 +902,7 @@ impl Qwen4Experts {
     #[inline]
     unsafe fn matvec_r4_or_dot(
         w: W,
-        r4: Option<c_int>,
+        layout: ExpertLayout,
         k: usize,
         w_ptr: *const u8,
         r0: usize,
@@ -840,26 +911,84 @@ impl Qwen4Experts {
         out: *mut f32,
     ) {
         let rb = w.row_bytes(k);
-        if let Some(ty) = r4 {
-            ffi::ggml_cpu_expert_r4_gemv(ty, k as i64, out, w_ptr.add(r0 * rb), act, nrows as i64);
-        } else {
-            let gt = w.ggml_type();
-            for r in 0..nrows {
-                fg_vec_dot(
-                    gt,
-                    k as c_int,
-                    out.add(r),
-                    w_ptr.add((r0 + r) * rb) as *const c_void,
-                    act as *const c_void,
+        match layout {
+            ExpertLayout::Repack8x8(qt) => {
+                kernels_sys::gemv_raw(qt, k, out, w_ptr.add(r0 * rb), act, nrows);
+            }
+            ExpertLayout::R4(ty) => {
+                ffi::ggml_cpu_expert_r4_gemv(
+                    ty,
+                    k as i64,
+                    out,
+                    w_ptr.add(r0 * rb),
+                    act,
+                    nrows as i64,
                 );
             }
+            ExpertLayout::Raw => {
+                let gt = w.ggml_type();
+                for r in 0..nrows {
+                    fg_vec_dot(
+                        gt,
+                        k as c_int,
+                        out.add(r),
+                        w_ptr.add((r0 + r) * rb) as *const c_void,
+                        act as *const c_void,
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn matvec_chunk_lanes(
+        w: W,
+        layout: ExpertLayout,
+        k: usize,
+        w_ptr: *const u8,
+        r0: usize,
+        nrows: usize,
+        acts: &[*const u8],
+        outs: &[*mut f32],
+    ) {
+        match layout {
+            ExpertLayout::Repack8x8(qt) => {
+                if acts.len() >= 2
+                    && acts.len() <= kernels_sys::VL_MAX_LANES
+                    && kernels_sys::gemv_lanes_raw(
+                        qt,
+                        k,
+                        outs,
+                        w_ptr.add(r0 * w.row_bytes(k)),
+                        acts,
+                        nrows,
+                    )
+                {
+                    return;
+                }
+            }
+            ExpertLayout::Raw if w == W::Iq4Xs && acts.len() >= 2 && acts.len() <= 4 => {
+                ffi::pf_expert_iq4xs_vl(
+                    k as i64,
+                    w_ptr.add(r0 * w.row_bytes(k)),
+                    nrows as i64,
+                    acts.as_ptr(),
+                    outs.as_ptr(),
+                    acts.len() as c_int,
+                );
+                return;
+            }
+            _ => {}
+        }
+        for i in 0..acts.len() {
+            Self::matvec_r4_or_dot(w, layout, k, w_ptr, r0, nrows, acts[i], outs[i]);
         }
     }
 
     #[inline]
     unsafe fn matmul_expert(
         w: W,
-        r4: Option<c_int>,
+        layout: ExpertLayout,
         k: usize,
         rows: usize,
         w_ptr: *const u8,
@@ -873,122 +1002,232 @@ impl Qwen4Experts {
         if np == 0 {
             return;
         }
-        if let Some(ty) = r4 {
-            if np >= 5 {
-                let ng = np.div_ceil(8);
-                let nb = k / 256;
-                let need_xc = ng * k * 8;
-                let need_xd = ng * nb * 8;
-                if xc.len() < need_xc {
-                    xc.resize(need_xc, 0);
+        match layout {
+            ExpertLayout::Repack8x8(qt) => {
+                if np == 1 {
+                    kernels_sys::gemv_raw(qt, k, out_ptrs[0], w_ptr, act_ptrs[0], rows);
+                    return;
                 }
-                if xd.len() < need_xd {
-                    xd.resize(need_xd, 0.0);
+                if np <= kernels_sys::VL_MAX_LANES
+                    && kernels_sys::gemv_lanes_raw(qt, k, out_ptrs, w_ptr, act_ptrs, rows)
+                {
+                    return;
                 }
-                for g in 0..ng {
-                    let n = (np - g * 8).min(8);
-                    let vy: [*const u8; 8] = std::array::from_fn(|j| {
-                        if j < n {
-                            act_ptrs[g * 8 + j]
-                        } else {
-                            std::ptr::null()
-                        }
-                    });
-                    ffi::pf_expert_pack_x8(
-                        k as i64,
-                        n as c_int,
-                        vy.as_ptr(),
-                        xc[g * k * 8..].as_mut_ptr(),
-                        xd[g * nb * 8..].as_mut_ptr(),
-                    );
-                }
-                // Tile in 64-row chunks so decoded weights stay comfortably inside L1/L2
-                const TR: usize = 64;
-                let s_need = match w {
-                    W::Iq2S => ffi::pf_expert_iq2s_scratch(k as i64, TR as i64),
-                    W::Iq3Xxs => ffi::pf_expert_iq3_scratch(k as i64, TR as i64),
-                    W::Iq3S => ffi::pf_expert_iq3s_scratch(k as i64, TR as i64),
-                    _ => unreachable!(),
-                }
-                .div_ceil(4);
-                if pf_scratch.len() < s_need {
-                    pf_scratch.resize(s_need, 0);
-                }
-                let rb = w.row_bytes(k);
-                let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
-                let mut r0 = 0usize;
-                while r0 < rows {
-                    let nr = (rows - r0).min(TR);
-                    sp.clear();
-                    for t in 0..ng * 8 {
-                        if t < np {
-                            sp.push(out_ptrs[t].add(r0));
-                        } else {
-                            sp.push(std::ptr::null_mut());
-                        }
+                if np >= 2 && kernels_sys::mmid_tile_has(qt) {
+                    let nb = k / 256;
+                    let need_bytes = np.div_ceil(2) * nb * kernels_sys::PF_XBLK_BYTES;
+                    let need_u32 = need_bytes.div_ceil(4);
+                    if pf_scratch.len() < need_u32 {
+                        pf_scratch.resize(need_u32, 0);
                     }
-                    match w {
-                        W::Iq2S => ffi::pf_expert_iq2s_rows(
+                    let xq = pf_scratch.as_mut_ptr() as *mut u8;
+                    kernels_sys::mmid_tile_pack_raw(act_ptrs, k, xq);
+                    if kernels_sys::mmid_tile_raw(qt, k, out_ptrs, w_ptr, xq, rows) {
+                        return;
+                    }
+                }
+                for i in 0..np {
+                    kernels_sys::gemv_raw(qt, k, out_ptrs[i], w_ptr, act_ptrs[i], rows);
+                }
+            }
+            ExpertLayout::R4(ty) => {
+                if np >= 5 {
+                    let ng = np.div_ceil(8);
+                    let nb = k / 256;
+                    let need_xc = ng * k * 8;
+                    let need_xd = ng * nb * 8;
+                    if xc.len() < need_xc {
+                        xc.resize(need_xc, 0);
+                    }
+                    if xd.len() < need_xd {
+                        xd.resize(need_xd, 0.0);
+                    }
+                    for g in 0..ng {
+                        let n = (np - g * 8).min(8);
+                        let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                            if j < n {
+                                act_ptrs[g * 8 + j]
+                            } else {
+                                std::ptr::null()
+                            }
+                        });
+                        ffi::pf_expert_pack_x8(
                             k as i64,
-                            w_ptr.add(r0 * rb),
-                            nr as i64,
-                            xc.as_ptr(),
-                            xd.as_ptr(),
-                            ng as i64,
-                            sp.as_ptr(),
-                            pf_scratch.as_mut_ptr() as *mut c_void,
-                        ),
-                        W::Iq3Xxs => ffi::pf_expert_iq3_rows(
-                            k as i64,
-                            w_ptr.add(r0 * rb),
-                            nr as i64,
-                            xc.as_ptr(),
-                            xd.as_ptr(),
-                            ng as i64,
-                            sp.as_ptr(),
-                            pf_scratch.as_mut_ptr() as *mut c_void,
-                        ),
-                        W::Iq3S => ffi::pf_expert_iq3s_rows(
-                            k as i64,
-                            w_ptr.add(r0 * rb),
-                            nr as i64,
-                            xc.as_ptr(),
-                            xd.as_ptr(),
-                            ng as i64,
-                            sp.as_ptr(),
-                            pf_scratch.as_mut_ptr() as *mut c_void,
-                        ),
+                            n as c_int,
+                            vy.as_ptr(),
+                            xc[g * k * 8..].as_mut_ptr(),
+                            xd[g * nb * 8..].as_mut_ptr(),
+                        );
+                    }
+                    // Tile in 64-row chunks so decoded weights stay comfortably inside L1/L2
+                    const TR: usize = 64;
+                    let s_need = match w {
+                        W::Iq2S => ffi::pf_expert_iq2s_scratch(k as i64, TR as i64),
+                        W::Iq3Xxs => ffi::pf_expert_iq3_scratch(k as i64, TR as i64),
+                        W::Iq3S => ffi::pf_expert_iq3s_scratch(k as i64, TR as i64),
                         _ => unreachable!(),
                     }
-                    r0 += nr;
+                    .div_ceil(4);
+                    if pf_scratch.len() < s_need {
+                        pf_scratch.resize(s_need, 0);
+                    }
+                    let rb = w.row_bytes(k);
+                    let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+                    let mut r0 = 0usize;
+                    while r0 < rows {
+                        let nr = (rows - r0).min(TR);
+                        sp.clear();
+                        for t in 0..ng * 8 {
+                            if t < np {
+                                sp.push(out_ptrs[t].add(r0));
+                            } else {
+                                sp.push(std::ptr::null_mut());
+                            }
+                        }
+                        match w {
+                            W::Iq2S => ffi::pf_expert_iq2s_rows(
+                                k as i64,
+                                w_ptr.add(r0 * rb),
+                                nr as i64,
+                                xc.as_ptr(),
+                                xd.as_ptr(),
+                                ng as i64,
+                                sp.as_ptr(),
+                                pf_scratch.as_mut_ptr() as *mut c_void,
+                            ),
+                            W::Iq3Xxs => ffi::pf_expert_iq3_rows(
+                                k as i64,
+                                w_ptr.add(r0 * rb),
+                                nr as i64,
+                                xc.as_ptr(),
+                                xd.as_ptr(),
+                                ng as i64,
+                                sp.as_ptr(),
+                                pf_scratch.as_mut_ptr() as *mut c_void,
+                            ),
+                            W::Iq3S => ffi::pf_expert_iq3s_rows(
+                                k as i64,
+                                w_ptr.add(r0 * rb),
+                                nr as i64,
+                                xc.as_ptr(),
+                                xd.as_ptr(),
+                                ng as i64,
+                                sp.as_ptr(),
+                                pf_scratch.as_mut_ptr() as *mut c_void,
+                            ),
+                            _ => unreachable!(),
+                        }
+                        r0 += nr;
+                    }
+                    return;
                 }
-                return;
+                if np == 4 && ffi::ggml_cpu_expert_r4_has_gemm() {
+                    ffi::ggml_cpu_expert_r4_gemm4(
+                        ty,
+                        k as i64,
+                        out_ptrs.as_ptr(),
+                        w_ptr,
+                        act_ptrs.as_ptr(),
+                        rows as i64,
+                    );
+                    return;
+                }
+                for i in 0..np {
+                    ffi::ggml_cpu_expert_r4_gemv(
+                        ty,
+                        k as i64,
+                        out_ptrs[i],
+                        w_ptr,
+                        act_ptrs[i],
+                        rows as i64,
+                    );
+                }
             }
-            if np == 4 && ffi::ggml_cpu_expert_r4_has_gemm() {
-                ffi::ggml_cpu_expert_r4_gemm4(
-                    ty,
-                    k as i64,
-                    out_ptrs.as_ptr(),
-                    w_ptr,
-                    act_ptrs.as_ptr(),
-                    rows as i64,
-                );
-                return;
+            ExpertLayout::Raw => {
+                if w == W::Iq4Xs && np >= 5 && rows.is_multiple_of(4) {
+                    let ng = np.div_ceil(8);
+                    let nb = k / 256;
+                    let need_xc = ng * k * 8;
+                    let need_xd = ng * nb * 8;
+                    if xc.len() < need_xc {
+                        xc.resize(need_xc, 0);
+                    }
+                    if xd.len() < need_xd {
+                        xd.resize(need_xd, 0.0);
+                    }
+                    for g in 0..ng {
+                        let n = (np - g * 8).min(8);
+                        let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                            if j < n {
+                                act_ptrs[g * 8 + j]
+                            } else {
+                                std::ptr::null()
+                            }
+                        });
+                        ffi::pf_expert_pack_x8(
+                            k as i64,
+                            n as c_int,
+                            vy.as_ptr(),
+                            xc[g * k * 8..].as_mut_ptr(),
+                            xd[g * nb * 8..].as_mut_ptr(),
+                        );
+                    }
+                    const TR: usize = 64;
+                    let s_need = ffi::pf_expert_iq4xs_scratch(k as i64, TR as i64).div_ceil(4);
+                    if pf_scratch.len() < s_need {
+                        pf_scratch.resize(s_need, 0);
+                    }
+                    let rb = w.row_bytes(k);
+                    let mut sp: Vec<*mut f32> = Vec::with_capacity(ng * 8);
+                    let mut r0 = 0usize;
+                    while r0 < rows {
+                        let nr = (rows - r0).min(TR);
+                        sp.clear();
+                        for t in 0..ng * 8 {
+                            if t < np {
+                                sp.push(out_ptrs[t].add(r0));
+                            } else {
+                                sp.push(std::ptr::null_mut());
+                            }
+                        }
+                        ffi::pf_expert_iq4xs_rows(
+                            k as i64,
+                            w_ptr.add(r0 * rb),
+                            nr as i64,
+                            xc.as_ptr(),
+                            xd.as_ptr(),
+                            ng as i64,
+                            sp.as_ptr(),
+                            pf_scratch.as_mut_ptr() as *mut c_void,
+                        );
+                        r0 += nr;
+                    }
+                    return;
+                }
+                if w == W::Iq4Xs && (2..=4).contains(&np) {
+                    ffi::pf_expert_iq4xs_vl(
+                        k as i64,
+                        w_ptr,
+                        rows as i64,
+                        act_ptrs.as_ptr(),
+                        out_ptrs.as_ptr(),
+                        np as c_int,
+                    );
+                    return;
+                }
+                for i in 0..np {
+                    Self::matvec_r4_or_dot(
+                        w,
+                        ExpertLayout::Raw,
+                        k,
+                        w_ptr,
+                        0,
+                        rows,
+                        act_ptrs[i],
+                        out_ptrs[i],
+                    );
+                }
             }
-            for i in 0..np {
-                ffi::ggml_cpu_expert_r4_gemv(
-                    ty,
-                    k as i64,
-                    out_ptrs[i],
-                    w_ptr,
-                    act_ptrs[i],
-                    rows as i64,
-                );
-            }
-            return;
-        }
-        for i in 0..np {
-            Self::matvec_r4_or_dot(w, None, k, w_ptr, 0, rows, act_ptrs[i], out_ptrs[i]);
         }
     }
 
@@ -1080,7 +1319,7 @@ impl Qwen4Experts {
                             .add(r0);
                         Self::matvec_r4_or_dot(
                             g.gate_w,
-                            g.gate_r4,
+                            g.gate_layout,
                             N_EMBD,
                             ent.ptr.add(part_off),
                             r0,
@@ -1103,7 +1342,7 @@ impl Qwen4Experts {
                         ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32).add(r0);
                     Self::matvec_r4_or_dot(
                         g.gate_w,
-                        g.gate_r4,
+                        g.gate_layout,
                         N_EMBD,
                         ent.ptr.add(part_off),
                         r0,
@@ -1146,7 +1385,7 @@ impl Qwen4Experts {
                         ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32).add(r0);
                     Self::matvec_r4_or_dot(
                         g.down_w,
-                        g.down_r4,
+                        g.down_layout,
                         FF_EXP,
                         ent.ptr.add(2 * g.gate_bytes),
                         r0,
@@ -1218,7 +1457,7 @@ impl Qwen4Experts {
                             let r0 = (u % GU_PER_EXP) * GU_CHUNK;
                             Self::matvec_r4_or_dot(
                                 g.gate_w,
-                                g.gate_r4,
+                                g.gate_layout,
                                 N_EMBD,
                                 ent.ptr,
                                 r0,
@@ -1228,7 +1467,7 @@ impl Qwen4Experts {
                             );
                             Self::matvec_r4_or_dot(
                                 g.gate_w,
-                                g.gate_r4,
+                                g.gate_layout,
                                 N_EMBD,
                                 ent.ptr.add(g.gate_bytes),
                                 r0,
@@ -1249,7 +1488,7 @@ impl Qwen4Experts {
                         let r0 = (u % GU_PER_EXP) * GU_CHUNK;
                         Self::matvec_r4_or_dot(
                             g.gate_w,
-                            g.gate_r4,
+                            g.gate_layout,
                             N_EMBD,
                             ent.ptr,
                             r0,
@@ -1259,7 +1498,7 @@ impl Qwen4Experts {
                         );
                         Self::matvec_r4_or_dot(
                             g.gate_w,
-                            g.gate_r4,
+                            g.gate_layout,
                             N_EMBD,
                             ent.ptr.add(g.gate_bytes),
                             r0,
@@ -1303,7 +1542,7 @@ impl Qwen4Experts {
                         let out = ((c.dst as *mut u8).add(s * c.dst_nb1) as *mut f32).add(r0);
                         Self::matvec_r4_or_dot(
                             g.down_w,
-                            g.down_r4,
+                            g.down_layout,
                             FF_EXP,
                             ent.ptr.add(2 * g.gate_bytes),
                             r0,
@@ -1458,36 +1697,47 @@ impl Qwen4Experts {
                     let u1 = gu_total * (ith + 1) / nth;
                     let mut deferred = [0u16; 128];
                     let mut n_def = 0usize;
+                    let run_gu_chunk = |ent: Entry, r0: usize, pairs: &[(u32, u32)]| {
+                        for grp in pairs.chunks(4) {
+                            let np = grp.len();
+                            let mut acts = [std::ptr::null::<u8>(); 4];
+                            let mut g_outs = [std::ptr::null_mut::<f32>(); 4];
+                            let mut u_outs = [std::ptr::null_mut::<f32>(); 4];
+                            for (i, &(tok, slot)) in grp.iter().enumerate() {
+                                let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
+                                acts[i] = xq_base.add(tok as usize * xq_rb);
+                                g_outs[i] = t1_gate.add(off);
+                                u_outs[i] = t1_up.add(off);
+                            }
+                            Self::matvec_chunk_lanes(
+                                g.gate_w,
+                                g.gate_layout,
+                                N_EMBD,
+                                ent.ptr,
+                                r0,
+                                GU_CHUNK,
+                                &acts[..np],
+                                &g_outs[..np],
+                            );
+                            Self::matvec_chunk_lanes(
+                                g.gate_w,
+                                g.gate_layout,
+                                N_EMBD,
+                                ent.ptr.add(g.gate_bytes),
+                                r0,
+                                GU_CHUNK,
+                                &acts[..np],
+                                &u_outs[..np],
+                            );
+                        }
+                    };
                     for u in u0..u1 {
                         let e_idx = u / GU_PER_EXP;
                         let ent = entries[e_idx];
                         if ent.ready() {
                             let r0 = (u % GU_PER_EXP) * GU_CHUNK;
                             let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                            for &(tok, slot) in pairs {
-                                let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
-                                let xq = xq_base.add(tok as usize * xq_rb);
-                                Self::matvec_r4_or_dot(
-                                    g.gate_w,
-                                    g.gate_r4,
-                                    N_EMBD,
-                                    ent.ptr,
-                                    r0,
-                                    GU_CHUNK,
-                                    xq,
-                                    t1_gate.add(off),
-                                );
-                                Self::matvec_r4_or_dot(
-                                    g.gate_w,
-                                    g.gate_r4,
-                                    N_EMBD,
-                                    ent.ptr.add(g.gate_bytes),
-                                    r0,
-                                    GU_CHUNK,
-                                    xq,
-                                    t1_up.add(off),
-                                );
-                            }
+                            run_gu_chunk(ent, r0, pairs);
                         } else {
                             deferred[n_def] = u as u16;
                             n_def += 1;
@@ -1500,30 +1750,7 @@ impl Qwen4Experts {
                         self.wait_ready(ent);
                         let r0 = (u % GU_PER_EXP) * GU_CHUNK;
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        for &(tok, slot) in pairs {
-                            let off = (tok as usize * TOP_K + slot as usize) * FF_EXP + r0;
-                            let xq = xq_base.add(tok as usize * xq_rb);
-                            Self::matvec_r4_or_dot(
-                                g.gate_w,
-                                g.gate_r4,
-                                N_EMBD,
-                                ent.ptr,
-                                r0,
-                                GU_CHUNK,
-                                xq,
-                                t1_gate.add(off),
-                            );
-                            Self::matvec_r4_or_dot(
-                                g.gate_w,
-                                g.gate_r4,
-                                N_EMBD,
-                                ent.ptr.add(g.gate_bytes),
-                                r0,
-                                GU_CHUNK,
-                                xq,
-                                t1_up.add(off),
-                            );
-                        }
+                        run_gu_chunk(ent, r0, pairs);
                     }
                     self.barrier.wait(nth);
 
@@ -1559,21 +1786,27 @@ impl Qwen4Experts {
                         let r0 = (u % DN_PER_EXP) * DN_CHUNK;
                         let ent = entries[e_idx];
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        for &(tok, slot) in pairs {
-                            let p_idx = tok as usize * TOP_K + slot as usize;
-                            let out = ((c.dst as *mut u8)
-                                .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
-                                as *mut f32)
-                                .add(r0);
-                            Self::matvec_r4_or_dot(
+                        for grp in pairs.chunks(4) {
+                            let np = grp.len();
+                            let mut acts = [std::ptr::null::<u8>(); 4];
+                            let mut outs = [std::ptr::null_mut::<f32>(); 4];
+                            for (i, &(tok, slot)) in grp.iter().enumerate() {
+                                let p_idx = tok as usize * TOP_K + slot as usize;
+                                acts[i] = t1_aq.add(p_idx * aq_rb);
+                                outs[i] = ((c.dst as *mut u8)
+                                    .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
+                                    as *mut f32)
+                                    .add(r0);
+                            }
+                            Self::matvec_chunk_lanes(
                                 g.down_w,
-                                g.down_r4,
+                                g.down_layout,
                                 FF_EXP,
                                 ent.ptr.add(2 * g.gate_bytes),
                                 r0,
                                 DN_CHUNK,
-                                t1_aq.add(p_idx * aq_rb),
-                                out,
+                                &acts[..np],
+                                &outs[..np],
                             );
                         }
                     }
@@ -1627,7 +1860,7 @@ impl Qwen4Experts {
                         // Gate + Up (R4 + 8x4 SMMLA for np >= 5, gemm4 for 4, gemv for 1..3)
                         Self::matmul_expert(
                             g.gate_w,
-                            g.gate_r4,
+                            g.gate_layout,
                             N_EMBD,
                             FF_EXP,
                             ent.ptr,
@@ -1639,7 +1872,7 @@ impl Qwen4Experts {
                         );
                         Self::matmul_expert(
                             g.gate_w,
-                            g.gate_r4,
+                            g.gate_layout,
                             N_EMBD,
                             FF_EXP,
                             ent.ptr.add(g.gate_bytes),
@@ -1672,7 +1905,7 @@ impl Qwen4Experts {
                         // Down (R4 + 8x4 SMMLA for np >= 5, gemm4 for 4, gemv for 1..3)
                         Self::matmul_expert(
                             g.down_w,
-                            g.down_r4,
+                            g.down_layout,
                             FF_EXP,
                             N_EMBD,
                             ent.ptr.add(2 * g.gate_bytes),
@@ -1736,4 +1969,158 @@ impl Qwen4Experts {
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     let this = &*(ud as *const Qwen4Experts);
     this.run(&*call);
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+
+    /// Model-free verification that `Repack8x8` (`Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) expert paths in
+    /// `Qwen4Experts` (`matvec_r4_or_dot` on row chunks and `matmul_expert` across `np = 1..=19`
+    /// covering `gemv_raw`, `gemv_lanes_raw`, and `mmid_tile_raw`) are bitwise identical to
+    /// `kernels_sys::gemv_raw` on every output element.
+    #[test]
+    fn repack8x8_expert_paths_match_gemv_bitwise() {
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| ((next_u64(s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+
+        for (w, qt) in [
+            (W::Q3K, kernels_sys::QType::Q3K),
+            (W::Q4K, kernels_sys::QType::Q4K),
+            (W::Q5K, kernels_sys::QType::Q5K),
+            (W::Q6K, kernels_sys::QType::Q6K),
+        ] {
+            let layout = ExpertLayout::for_weight(w);
+            assert_eq!(layout, ExpertLayout::Repack8x8(qt));
+
+            for (k, rows, chunk) in [(512usize, 128usize, 64usize), (2048usize, 64usize, 32usize)] {
+                let rb = w.row_bytes(k);
+                assert_eq!(rb, qt.row_bytes(k));
+                let nbytes = rows * rb;
+                let mut raw = vec![0u8; nbytes];
+                for b in &mut raw {
+                    *b = (next_u64(&mut seed) >> 56) as u8;
+                }
+                // Make fp16 block scales valid finite small values (avoid NaN/Inf in random bits).
+                let nb = k / 256;
+                let bb = qt.block_bytes();
+                for r in 0..rows {
+                    for b in 0..nb {
+                        let off = r * rb + b * bb;
+                        let d_off = match qt {
+                            kernels_sys::QType::Q3K => off + bb - 2,
+                            kernels_sys::QType::Q4K | kernels_sys::QType::Q5K => off,
+                            kernels_sys::QType::Q6K => off + bb - 2,
+                            _ => unreachable!(),
+                        };
+                        // fp16 0x3400 = 0.25
+                        raw[d_off] = 0x00;
+                        raw[d_off + 1] = 0x34;
+                        if matches!(qt, kernels_sys::QType::Q4K | kernels_sys::QType::Q5K) {
+                            raw[d_off + 2] = 0x00;
+                            raw[d_off + 3] = 0x30; // dmin = 0.125
+                        }
+                    }
+                }
+                let mut repacked = vec![0u8; nbytes];
+                kernels_sys::repack(qt, &raw, &mut repacked, rows, k);
+
+                let act_rb = kernels_sys::ActType::Q8K.bytes(k);
+                let max_np = 19usize;
+                let mut acts = vec![0u8; max_np * act_rb];
+                let mut x_f32 = vec![0f32; k];
+                for t in 0..max_np {
+                    for v in &mut x_f32 {
+                        *v = next_f32(&mut seed);
+                    }
+                    unsafe {
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            x_f32.as_ptr(),
+                            acts[t * act_rb..].as_mut_ptr(),
+                            k,
+                        );
+                    }
+                }
+
+                // Reference per-token GEMV
+                let mut refs = vec![vec![0f32; rows]; max_np];
+                for t in 0..max_np {
+                    unsafe {
+                        kernels_sys::gemv_raw(
+                            qt,
+                            k,
+                            refs[t].as_mut_ptr(),
+                            repacked.as_ptr(),
+                            acts[t * act_rb..].as_ptr(),
+                            rows,
+                        );
+                    }
+                    assert!(refs[t].iter().all(|v| v.is_finite()));
+                }
+
+                // Check chunked matvec_r4_or_dot
+                let mut chunked = vec![0f32; rows];
+                for r0 in (0..rows).step_by(chunk) {
+                    unsafe {
+                        Qwen4Experts::matvec_r4_or_dot(
+                            w,
+                            layout,
+                            k,
+                            repacked.as_ptr(),
+                            r0,
+                            chunk,
+                            acts.as_ptr(),
+                            chunked[r0..].as_mut_ptr(),
+                        );
+                    }
+                }
+                assert_eq!(
+                    chunked.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    refs[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "chunked matvec mismatch for {w:?} k={k} rows={rows}"
+                );
+
+                // Check matmul_expert across np = 1, 2, 3, 4 (gemv_lanes), 5, 16, 19 (mmid_tile)
+                let mut xc = Vec::new();
+                let mut xd = Vec::new();
+                let mut pf_scratch = Vec::new();
+                for np in [1usize, 2, 3, 4, 5, 16, 19] {
+                    let mut outs = vec![vec![0f32; rows]; np];
+                    let act_ptrs: Vec<*const u8> =
+                        (0..np).map(|t| acts[t * act_rb..].as_ptr()).collect();
+                    let mut out_ptrs: Vec<*mut f32> =
+                        outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                    unsafe {
+                        Qwen4Experts::matmul_expert(
+                            w,
+                            layout,
+                            k,
+                            rows,
+                            repacked.as_ptr(),
+                            &act_ptrs,
+                            &out_ptrs,
+                            &mut xc,
+                            &mut xd,
+                            &mut pf_scratch,
+                        );
+                    }
+                    let _ = &mut out_ptrs;
+                    for t in 0..np {
+                        assert_eq!(
+                            outs[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            refs[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "matmul_expert mismatch for {w:?} k={k} rows={rows} np={np} t={t}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

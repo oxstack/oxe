@@ -26,6 +26,7 @@ struct FuseBarrier {
     // waiters spin on)
     alignas(128) std::atomic<int> count{0};
     alignas(128) std::atomic<int> gen{0};
+    int64_t param = 0; // optional per-node geometry parameter (e.g. active experts for P5 router)
     void wait(int nth) {
         if (nth <= 1) return;
         const bool tr = fuse_trace_on().load(std::memory_order_relaxed);

@@ -169,6 +169,8 @@ impl Qwen4Engine {
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
             executor: 1,
+            // Enable parameterized S-c fused decode phases: P1 hc_mix, P2 hc_post, P5 router, P6 shexp+combine
+            fuse: 1 | 2 | 8 | 16,
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);

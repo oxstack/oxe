@@ -175,6 +175,27 @@ kernel_decls! {
         s: *const *mut f32,
         scratch: *mut c_void,
     );
+    pub fn pf_expert_iq4xs_scratch(ne00: i64, nrows: i64) -> usize;
+    /// 8-token SMMLA tiles for raw IQ4_XS expert matrices.
+    pub fn pf_expert_iq4xs_rows(
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        xc: *const i8,
+        xd: *const f32,
+        ngroups: i64,
+        s: *const *mut f32,
+        scratch: *mut c_void,
+    );
+    /// 1..=4-lane verify GEMV for raw IQ4_XS expert matrices (unpacks weights once).
+    pub fn pf_expert_iq4xs_vl(
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        vy: *const *const u8,
+        s: *const *mut f32,
+        nl: c_int,
+    );
 }
 
 /// Weight quant types present in the Flash GGUF (ggml type ids).
@@ -183,6 +204,9 @@ pub enum W {
     F32,
     Bf16,
     Q8_0,
+    Q3K,
+    Q4K,
+    Q5K,
     Q6K,
     Iq2S,
     Iq3Xxs,
@@ -198,6 +222,9 @@ impl W {
             0 => W::F32,
             30 => W::Bf16,
             8 => W::Q8_0,
+            11 => W::Q3K,
+            12 => W::Q4K,
+            13 => W::Q5K,
             14 => W::Q6K,
             22 => W::Iq2S,
             18 => W::Iq3Xxs,
@@ -213,6 +240,9 @@ impl W {
             W::F32 => 0,
             W::Bf16 => 30,
             W::Q8_0 => 8,
+            W::Q3K => 11,
+            W::Q4K => 12,
+            W::Q5K => 13,
             W::Q6K => 14,
             W::Iq2S => 22,
             W::Iq3Xxs => 18,
@@ -228,6 +258,9 @@ impl W {
             W::F32 => (1, 4),
             W::Bf16 => (1, 2),
             W::Q8_0 => (32, 34),
+            W::Q3K => (256, 110),
+            W::Q4K => (256, 144),
+            W::Q5K => (256, 176),
             W::Q6K => (256, 210),
             W::Iq2S => (256, 82),
             W::Iq3Xxs => (256, 98),
@@ -246,7 +279,9 @@ impl W {
     pub fn act(self) -> Option<kernels_sys::ActType> {
         use kernels_sys::ActType::*;
         match self {
-            W::Q6K | W::Iq2S | W::Iq3Xxs | W::Iq3S | W::Iq4Xs => Some(Q8K),
+            W::Q3K | W::Q4K | W::Q5K | W::Q6K | W::Iq2S | W::Iq3Xxs | W::Iq3S | W::Iq4Xs => {
+                Some(Q8K)
+            }
             W::Q8_0 | W::Iq4Nl | W::Q2_0 => Some(Q8_0),
             W::F32 | W::Bf16 => None,
         }
@@ -260,7 +295,7 @@ impl W {
             W::Iq4Xs => oxf_vec_dot_iq4_xs_q8_K,
             W::Iq4Nl => oxf_vec_dot_iq4_nl_q8_0,
             W::Q2_0 => oxf_vec_dot_q2_0_q8_0,
-            W::F32 | W::Bf16 | W::Iq3S => return None,
+            W::F32 | W::Bf16 | W::Q3K | W::Q4K | W::Q5K | W::Iq3S => return None,
         })
     }
     /// The R4 layout exists for this type (gate/up expert slices only).
@@ -962,6 +997,149 @@ mod tests {
             want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             got_pf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "IQ3_S pf_expert_iq3s_rows must be bitwise equal to production ggml_vec_dot_iq3_s_q8_K"
+        );
+    }
+
+    #[test]
+    fn iq4xs_vl_and_pf_bitwise() {
+        let k = 2048usize;
+        let rows = 32usize;
+        let nt = 19usize;
+        let rb = W::Iq4Xs.row_bytes(k);
+        let nb = k / 256;
+        let mut s = 0x3c6e_f372_fe94_f82bu64;
+        let next = |st: &mut u64| {
+            *st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *st
+        };
+        let mut raw = vec![0u8; rows * rb];
+        for b in &mut raw {
+            *b = (next(&mut s) >> 56) as u8;
+        }
+        // Set valid finite f16 d scales (0x3400 = 0.25) per 136-byte block_iq4_xs
+        for r in 0..rows {
+            for b in 0..nb {
+                let off = r * rb + b * 136;
+                raw[off] = 0x00;
+                raw[off + 1] = 0x34;
+            }
+        }
+        let act_rb = kernels_sys::ActType::Q8K.bytes(k);
+        let mut acts = vec![0u8; nt * act_rb];
+        let mut xf = vec![0f32; k];
+        for t in 0..nt {
+            for v in &mut xf {
+                *v = ((next(&mut s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+            }
+            unsafe {
+                kernels_sys::quantize_row_raw(
+                    kernels_sys::ActType::Q8K,
+                    xf.as_ptr(),
+                    acts[t * act_rb..].as_mut_ptr(),
+                    k,
+                );
+            }
+        }
+        // Reference: production oxf_vec_dot_iq4_xs_q8_K per (token, row)
+        let mut want = vec![0f32; nt * rows];
+        for t in 0..nt {
+            for r in 0..rows {
+                unsafe {
+                    oxf_vec_dot_iq4_xs_q8_K(
+                        k as c_int,
+                        want.as_mut_ptr().add(t * rows + r),
+                        0,
+                        raw[r * rb..].as_ptr(),
+                        0,
+                        acts[t * act_rb..].as_ptr(),
+                        0,
+                        1,
+                    );
+                }
+            }
+        }
+        assert!(want.iter().all(|v| v.is_finite() && *v != 0.0));
+
+        // Check pf_expert_iq4xs_vl for nl = 1, 2, 3, 4
+        for nl in 1..=4usize {
+            let mut got = vec![0f32; nl * rows];
+            let vy: Vec<*const u8> = (0..nl).map(|t| acts[t * act_rb..].as_ptr()).collect();
+            let sp: Vec<*mut f32> = (0..nl)
+                .map(|t| unsafe { got.as_mut_ptr().add(t * rows) })
+                .collect();
+            unsafe {
+                pf_expert_iq4xs_vl(
+                    k as i64,
+                    raw.as_ptr(),
+                    rows as i64,
+                    vy.as_ptr(),
+                    sp.as_ptr(),
+                    nl as c_int,
+                );
+            }
+            assert_eq!(
+                want[..nl * rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "IQ4_XS pf_expert_iq4xs_vl(nl={nl}) must be bitwise equal to oxf_vec_dot_iq4_xs_q8_K"
+            );
+        }
+
+        // Check pf_expert_iq4xs_rows on all 19 tokens
+        let ng = nt.div_ceil(8);
+        let mut xc = vec![0i8; ng * k * 8];
+        let mut xd = vec![0f32; ng * nb * 8];
+        for g in 0..ng {
+            let n = (nt - g * 8).min(8);
+            let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                if j < n {
+                    acts[(g * 8 + j) * act_rb..].as_ptr()
+                } else {
+                    std::ptr::null()
+                }
+            });
+            unsafe {
+                pf_expert_pack_x8(
+                    k as i64,
+                    n as c_int,
+                    vy.as_ptr(),
+                    xc[g * k * 8..].as_mut_ptr(),
+                    xd[g * nb * 8..].as_mut_ptr(),
+                );
+            }
+        }
+        let mut scratch =
+            vec![0u32; unsafe { pf_expert_iq4xs_scratch(k as i64, rows as i64) }.div_ceil(4)];
+        let mut got_pf = vec![0f32; nt * rows];
+        let sp: Vec<*mut f32> = (0..ng * 8)
+            .map(|t| {
+                if t < nt {
+                    unsafe { got_pf.as_mut_ptr().add(t * rows) }
+                } else {
+                    std::ptr::null_mut()
+                }
+            })
+            .collect();
+        unsafe {
+            pf_expert_iq4xs_rows(
+                k as i64,
+                raw.as_ptr(),
+                rows as i64,
+                xc.as_ptr(),
+                xd.as_ptr(),
+                ng as i64,
+                sp.as_ptr(),
+                scratch.as_mut_ptr() as *mut c_void,
+            );
+        }
+        assert_eq!(
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got_pf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "IQ4_XS pf_expert_iq4xs_rows must be bitwise equal to oxf_vec_dot_iq4_xs_q8_K"
         );
     }
 
