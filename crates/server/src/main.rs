@@ -730,11 +730,15 @@ fn main() {
         }
         i += used;
     }
-    if oxe_npu_prefill.is_some() && (engine != "oxe" || !cfg!(feature = "npu-prefill")) {
-        eprintln!(
-            "oxe-server: --oxe-npu-prefill needs engine=oxe and the optional npu-prefill build"
-        );
-        std::process::exit(2);
+    if oxe_npu_prefill.is_some() {
+        let ok = (engine == "oxe" && cfg!(feature = "npu-prefill"))
+            || (engine == "qwen4" && cfg!(feature = "flash-npu"));
+        if !ok {
+            eprintln!(
+                "oxe-server: --oxe-npu-prefill needs engine=oxe (feature npu-prefill) or engine=qwen4 (feature flash-npu)"
+            );
+            std::process::exit(2);
+        }
     }
     // B1: API key (fails closed: a named but unusable key file stops the server)
     let api_key_file = api_key_file.or_else(|| {
@@ -1234,13 +1238,14 @@ fn main() {
             if let Some(eos) = tok.eos {
                 extra_vocab_ids.push(eos as i32);
             }
-            let eng = server::qwen4_engine::Qwen4Engine::open_with_mtp(
+            let eng = server::qwen4_engine::Qwen4Engine::open_with_mtp_and_npu(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
                 qwen4_threads_batch,
                 qwen4_spec_depth,
                 &extra_vocab_ids,
+                oxe_npu_prefill.as_deref(),
             )
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4 engine: {e}");

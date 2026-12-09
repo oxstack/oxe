@@ -120,11 +120,66 @@ so install it only with the policy you mean to run.
 
 ## NPU crates and the Hexagon SDK
 
-The NPU work (`crates/oxn`, `crates/image-npu`, the `npu-prefill` / `npu-device` features) is
-opt-in and off in the default build. The device backend compiles against FastRPC headers that you
-supply: point `FASTRPC_INC` at that include directory (`crates/oxn/build.rs`) and check the
-licence of your copy. No Qualcomm Hexagon SDK, QAIRT headers, IDL, stubs or shared objects are
-part of this repository.
+The NPU work (`crates/oxn`, `crates/image-npu`, the `npu-prefill` / `npu-device` and
+`flash-npu` / `flash-npu-device` features) is opt-in and off in the default build. The device
+backend compiles against FastRPC headers that you supply: point `FASTRPC_INC` at that include
+directory (`crates/oxn/build.rs`) and check the licence of your copy. No Qualcomm Hexagon SDK,
+QAIRT headers, IDL, stubs or shared objects are part of this repository.
+
+### Replicating Qwen4-35B-A3B + MEMLAT + Hexagon NPU prefill on Snapdragon X
+
+On a 32 GiB Snapdragon X machine (e.g. Lenovo IdeaCentre Mini 01Q8X10, X1P42100 Purwa) running
+Linux aarch64:
+
+1. **Enable MEMLAT (SCMI `protocol@80`) for full LPDDR5X bandwidth.**
+   Without SCMI memory-latency scaling (`ddr` / `llcc` / `ddr-qos` devfreq devices), LPDDR5X
+   bandwidth is capped well below hardware limits (~90 GB/s vs ~127 GB/s on Purwa). On supported
+   Hamoa laptops use `local-ai-memlat-boot` ([crates/memlat/README.md](crates/memlat/README.md));
+   on Purwa boards whose upstream DTB does not yet include `/firmware/scmi/protocol@80`, apply a
+   matching MEMLAT DTB overlay (or boot pre-hook that regenerates it on kernel updates) and verify
+   `/sys/class/devfreq/{ddr,llcc,ddr-qos}` are active.
+
+2. **Use `UD-Q4_K_S` (or `UD-IQ2_M`) with `--engine qwen4`.**
+   The `qwen4` engine auto-sizes an in-RAM routed-expert LFU cache (with `io_uring` `O_DIRECT`
+   reads for misses) and enables built-in `blk.40` MTP speculative decoding by default. Register
+   the GGUF with `oxe models add` (see [docs/SERVE.md](docs/SERVE.md#qwen4-35b-a3b-on-snapdragon))
+   and configure `--ubatch-size 256` plus `--prefix-cache` for fast repeat TTFT.
+
+3. **Optional: enable Hexagon v73 HMX prefill offload (`--oxe-npu-prefill`).**
+   For the CPU emulator test path (no SDK needed):
+
+   ```sh
+   export OXF_GGML_PROD="$PWD/target/ggml-prod"
+   cargo test --locked -p qwen4exp --features npu-prefill --lib
+   ```
+
+   For live CDSP hardware offload, supply your own open-source FastRPC headers (`FASTRPC_INC`),
+   host transport (`npu/oxn/host/oxn_host.{c,h}`), a Qualcomm Hexagon `fastrpc_shell_unsigned_3`
+   whose firmware build ID matches your device's booted `qccdsp8380.mbn`, and the matching v73
+   DSP skeleton shared object:
+
+   ```sh
+   # Install your unsigned FastRPC shell and v73 DSP skeleton where libcdsprpc searches:
+   sudo install -Dm644 fastrpc_shell_unsigned_3 /usr/share/qcom/hexagon/v73/fastrpc_shell_unsigned_3
+   sudo install -Dm644 liboxn_skel_v73.so /usr/share/qcom/hexagon/v73/liboxn_skel_v73.so
+   sudo ln -sfn /usr/share/qcom/hexagon/v73 /usr/lib/dsp
+
+   # Build oxe-server with Hexagon device prefill enabled:
+   export OXF_GGML_PROD="$PWD/target/ggml-prod"
+   export FASTRPC_INC=/usr/include/fastrpc
+   cargo build --release --locked -p server --bin oxe-server --features flash-npu-device
+   ```
+
+   Run `oxe-server` (or your `oxe.service` unit) with `OXN_ATTENDED=1` and
+   `FASTRPC_LIB=/usr/lib/libcdsprpc.so` in the environment, and pass `--oxe-npu-prefill device`
+   in the model's `arguments` in `~/.config/oxe/models.toml`:
+   - `device` (or `device:w8`): packs the 110 largest dense trunk projections in W8 (~1.32 GiB
+     DMA-buf), keeping ~99% of routed experts cached in 32 GiB RAM while cutting medium-prompt
+     prefill time by ~20% (`~141 tok/s` prefill, `~29.6 tok/s` decode on Purwa `UD-Q4_K_S`).
+   - `device:fp16`: stores those 110 projections in FP16 (~2.34 GiB DMA-buf) for maximum prefill
+     throughput (`~152–184 tok/s`, +31% on 375-token prompts) at ~1 GiB less expert-cache headroom.
+   - Any CDSP/FastRPC error latches permanent CPU fallback for that session without failing
+     requests.
 
 ## Layout
 

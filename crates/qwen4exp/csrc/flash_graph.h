@@ -177,6 +177,14 @@ void fg_set_repack_ops(const fg_repack_ops * ops);
 int fg_model_mark_repacked(fg_model * m, const char * name);
 int fg_selftest_repack(int nth);
 
+// Optional dense prefill offload callback (e.g. Hexagon HMX via oxn).
+// Computes Y [O, T] = X [K, T] * W^T [K, O] (F32 contiguous). Returns 0 on success;
+// any non-zero return latches fallback to CPU matmul for this and future calls.
+typedef int (*fg_npu_mm_fn)(const char * w_name, int64_t K, int64_t O, int64_t T,
+                            const float * x, float * y, void * userdata);
+int fg_model_mark_npu(fg_model * m, const char * name);
+void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
+
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
 

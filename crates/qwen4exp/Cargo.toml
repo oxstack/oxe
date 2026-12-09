@@ -11,9 +11,14 @@ build = "build.rs"
 gguf = { path = "../gguf" }
 tokenizer = { path = "../tokenizer" }
 kernels-sys = { path = "../kernels-sys" }
+oxn = { path = "../oxn", optional = true }
 sched = { path = "../sched" }
 libc.workspace = true
 serde_json.workspace = true
+
+[features]
+npu-prefill = ["dep:oxn"]
+npu-device = ["npu-prefill", "oxn/device"]
 
 [build-dependencies]
 cc.workspace = true
