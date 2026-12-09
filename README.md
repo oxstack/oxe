@@ -131,7 +131,16 @@ QAIRT headers, IDL, stubs or shared objects are part of this repository.
 On a 32 GiB Snapdragon X machine (e.g. Lenovo IdeaCentre Mini 01Q8X10, X1P42100 Purwa) running
 Linux aarch64:
 
-1. **Enable MEMLAT (SCMI `protocol@80`) for full LPDDR5X bandwidth.**
+1. **Install `oxe` + `oxe-server` and the user systemd service.**
+   Extract the `linux-aarch64` release tarball into `~/.local/bin/` (or build from source), then
+   install the user unit so `oxe serve` runs in the background with `MemorySwapMax=0`:
+
+   ```sh
+   install -Dm644 packaging/systemd/oxe.service ~/.config/systemd/user/oxe.service
+   systemctl --user daemon-reload
+   ```
+
+2. **Enable MEMLAT (SCMI `protocol@80`) for full LPDDR5X bandwidth.**
    Without SCMI memory-latency scaling (`ddr` / `llcc` / `ddr-qos` devfreq devices), LPDDR5X
    bandwidth is capped well below hardware limits (~90 GB/s vs ~127 GB/s on Purwa). On supported
    Hamoa laptops use `local-ai-memlat-boot` ([crates/memlat/README.md](crates/memlat/README.md));
@@ -139,24 +148,29 @@ Linux aarch64:
    matching MEMLAT DTB overlay (or boot pre-hook that regenerates it on kernel updates) and verify
    `/sys/class/devfreq/{ddr,llcc,ddr-qos}` are active.
 
-2. **Use `UD-Q4_K_S` (or `UD-IQ2_M`) with `--engine qwen4`.**
-   The `qwen4` engine auto-sizes an in-RAM routed-expert LFU cache (with `io_uring` `O_DIRECT`
-   reads for misses) and enables built-in `blk.40` MTP speculative decoding by default. Register
-   the GGUF with `oxe models add` (see [docs/SERVE.md](docs/SERVE.md#qwen4-35b-a3b-on-snapdragon))
-   and configure `--ubatch-size 256` plus `--prefix-cache` for fast repeat TTFT.
+3. **Register `UD-Q4_K_S` (or `UD-IQ2_M`) with `--engine qwen4`.**
+   The `qwen4` engine stores K/V in `Q8_0` (`kv_bytes_per_position = 16000`, saving ~660 MiB at
+   64K context vs F16), auto-sizes an in-RAM routed-expert LFU cache (with `io_uring` `O_DIRECT`
+   reads for misses), and enables built-in `blk.40` MTP speculative decoding by default. Register
+   the GGUF with `oxe models add` (see [docs/SERVE.md](docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)),
+   use `--ubatch-size 512` plus `--prefix-cache` for fast repeat TTFT, and start the service:
 
-3. **Optional: enable Hexagon v73 HMX prefill offload (`--oxe-npu-prefill`).**
-   For the CPU emulator test path (no SDK needed):
+   ```sh
+   systemctl --user enable --now oxe.service
+   ```
+
+4. **Optional: enable Hexagon v73 HMX prefill offload (`--oxe-npu-prefill`).**
+   The public release tarball is CPU-only. For the CPU emulator test path (no SDK needed):
 
    ```sh
    export OXF_GGML_PROD="$PWD/target/ggml-prod"
    cargo test --locked -p qwen4exp --features npu-prefill --lib
    ```
 
-   For live CDSP hardware offload, supply your own open-source FastRPC headers (`FASTRPC_INC`),
-   host transport (`npu/oxn/host/oxn_host.{c,h}`), a Qualcomm Hexagon `fastrpc_shell_unsigned_3`
-   whose firmware build ID matches your device's booted `qccdsp8380.mbn`, and the matching v73
-   DSP skeleton shared object:
+   For live CDSP hardware offload, install your distro's open-source `fastrpc` package
+   (`libcdsprpc.so` + `/usr/include/fastrpc`) and supply your own host transport
+   (`npu/oxn/host/oxn_host.{c,h}`), a Qualcomm Hexagon `fastrpc_shell_unsigned_3` whose firmware
+   build ID matches your device's booted `qccdsp8380.mbn`, and the matching v73 DSP skeleton:
 
    ```sh
    # Install your unsigned FastRPC shell and v73 DSP skeleton where libcdsprpc searches:
@@ -164,27 +178,33 @@ Linux aarch64:
    sudo install -Dm644 liboxn_skel_v73.so /usr/share/qcom/hexagon/v73/liboxn_skel_v73.so
    sudo ln -sfn /usr/share/qcom/hexagon/v73 /usr/lib/dsp
 
-   # Build oxe-server with Hexagon device prefill enabled:
+   # Build oxe-server with Hexagon device prefill enabled (or copy the binary from another
+   # matching Snapdragon X Linux aarch64 host):
    export OXF_GGML_PROD="$PWD/target/ggml-prod"
    export FASTRPC_INC=/usr/include/fastrpc
    cargo build --release --locked -p server --bin oxe-server --features flash-npu-device
    ```
 
-   Because `oxe serve` clears ambient environment variables when spawning `oxe-server`, add an
-   `[environment]` table to `~/.config/oxe/models.toml` alongside `--oxe-npu-prefill device` in
-   the model's `arguments`:
+   Point `binary` in `~/.config/oxe/models.toml` at your `flash-npu-device` `oxe-server` binary,
+   add `--oxe-npu-prefill device` to the model's `arguments`, and add an `[environment]` table
+   (since `oxe serve` clears ambient environment variables when spawning `oxe-server`):
 
    ```toml
+   binary = "/path/to/oxe-server"
+
    [environment]
    OXN_ATTENDED = "1"
    FASTRPC_LIB = "/usr/lib/libcdsprpc.so"
    ```
 
-   - `device` (or `device:w8`): packs the 110 largest dense trunk projections in W8 (~1.32 GiB
-     DMA-buf), keeping ~99% of routed experts cached in 32 GiB RAM while cutting medium-prompt
-     prefill time by ~20% (`~141 tok/s` prefill, `~29.6 tok/s` decode on Purwa `UD-Q4_K_S`).
-   - `device:fp16`: stores those 110 projections in FP16 (~2.34 GiB DMA-buf) for maximum prefill
-     throughput (`~152–184 tok/s`, +31% on 375-token prompts) at ~1 GiB less expert-cache headroom.
+   Then run `systemctl --user restart oxe.service`.
+
+   - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and packs 80 dense trunk
+     projections in W8 (~1.32 GiB DMA-buf), overlapping CPU QSA indexer / KV / GDN control ops
+     with Hexagon HMX (`~160–188 tok/s` prefill, `~27–33 tok/s` decode on Purwa `UD-Q4_K_S` at
+     64K context).
+   - `device:fp16`: stores those 80 projections in FP16 (~2.34 GiB DMA-buf) for slightly higher
+     prefill throughput at ~1 GiB less expert-cache headroom.
    - Any CDSP/FastRPC error latches permanent CPU fallback for that session without failing
      requests.
 
