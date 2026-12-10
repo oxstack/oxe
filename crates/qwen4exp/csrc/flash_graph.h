@@ -192,6 +192,17 @@ void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
 
+// Speculative tree verification & batched top-K MTP drafting (flash_mtp.inc)
+int fg_verify_tree(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, float * logits_all, float * h_all);
+int fg_verify_tree_argmax(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, int32_t * argmax_out, float * h_all);
+int fg_commit_tree(fg_ctx * c, const int32_t * path, int m);
+int fg_mtp_step_topk(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads,
+                     int k_out, int32_t * toks_out, float * probs_out, float * h_out);
+int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t base_p0, uint32_t pos_d,
+                           const uint32_t * cells, const uint32_t * anc_cells, const int32_t * anc_cnt, int max_anc,
+                           int n_threads, int k_out, int32_t * toks_out, float * probs_out, float * h_out);
+int fg_selftest_tree(int nth);
+
 #ifdef __cplusplus
 }
 #endif
