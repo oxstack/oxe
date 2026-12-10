@@ -471,8 +471,8 @@ fn mini_gguf_decode_is_thread_count_invariant() {
     std::env::set_var("OXE_MODEL_SHA256", "0".repeat(64));
     let opt = mini_opts(&dir);
     let (ids1, lg1, b1) = run_mini(&path, &opt, 1, 12);
-    // plan barriers + 2 inside the (one) tiled attention phase
-    assert_eq!(b1, 3 * 5 + 6 + 1 + 2);
+    // plan barriers + 2 inside the (one) tiled attention phase - 4 saved by MoeFused (4 MoE layers)
+    assert_eq!(b1, 3 * 5 + 6 + 1 + 2 - 4);
     for lg in &lg1 {
         assert!(lg.iter().all(|v| v.is_finite()));
     }
@@ -1499,6 +1499,11 @@ fn mini_decode_profile_is_bit_identical_and_counts() {
         PhaseKind::Head,
     ] {
         let i = k.index();
+        if k == PhaseKind::MoeDown && b.moe_fused() {
+            // MoeFused folds MoeDown into MoeGateUp (eliminating the barrier).
+            assert_eq!(sum(&|q| q.phase_work[i]), 0);
+            continue;
+        }
         assert!(sum(&|q| q.phase_work[i]) > 0, "{k:?} has no work");
         assert!(sum(&|q| q.phase_bytes[i]) > 0, "{k:?} has no bytes");
     }
@@ -4209,5 +4214,170 @@ fn mini_gguf_all_experts_used() {
             Some(w) => assert!(same_bits(&lg, w), "{n} threads: logits differ"),
         }
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// P1b + P1c on Qwen3.5 MoE (hybrid delta-net + full attention + gated shared expert + MTP):
+/// - `MoeFused` is bit-identical to unfused MoE across 1/2/3 threads, multi-lane verify, and MTP,
+///   saving 1 barrier per MoE layer.
+/// - Single-pass `fattn_q8` (`KvType::KV8` + `set_attn_fused(true)`) is thread-invariant,
+///   batch-invariant, saves 2 barriers per attention layer vs tiled KV8, and matches tiled KV8.
+#[test]
+fn qwen35moe_moe_fused_and_kv8_fattn_q8() {
+    let (dir, path, plan2, ws2, mw, pool2) = mtp_setup("q35_moefused_kv8", 2);
+    let cfg = EngineConfig {
+        n_ctx: 512,
+        logits: true,
+        trace: false,
+        profile: false,
+    };
+    let toks: Vec<u32> = (0..145).map(|i| (i * 11 + 3) % 64).collect();
+
+    // 1. MoeFused vs unfused (f16 KV, with MTP verify/rollback)
+    let mut unfused = Engine::with_options(
+        &plan2,
+        &ws2,
+        cfg.clone(),
+        crate::engine::EngineOptions {
+            verify_lanes: 4,
+            mtp: Some(&mw),
+            kv_type: None,
+        },
+    )
+    .unwrap();
+    unfused.set_moe_fused(false);
+    let b0 = pool2.barrier_episodes();
+    let mut want = Vec::new();
+    for &t in &toks[..16] {
+        unfused.step(&pool2, t);
+        want.push(unfused.logits().to_vec());
+    }
+    let unfused_barriers = (pool2.barrier_episodes() - b0) / 16;
+
+    for nth in [1usize, 2, 3] {
+        let (plan_n, ws_n, pool_n) = mini_engine_parts(&path, &mini_opts(&dir), nth);
+        let fused = Engine::with_options(
+            &plan_n,
+            &ws_n,
+            cfg.clone(),
+            crate::engine::EngineOptions {
+                verify_lanes: 4,
+                mtp: Some(&mw),
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        assert!(fused.moe_fused());
+        let b0 = pool_n.barrier_episodes();
+        for (i, &t) in toks[..16].iter().enumerate() {
+            fused.step(&pool_n, t);
+            assert!(
+                bits_eq(fused.logits(), &want[i]),
+                "qwen35moe MoeFused {nth}t step {i} differs from unfused"
+            );
+        }
+        let fused_barriers = (pool_n.barrier_episodes() - b0) / 16;
+        // Mini Qwen3.5 MoE has 4 MoE layers -> 4 fewer barriers/token
+        assert_eq!(fused_barriers + 4, unfused_barriers);
+        assert_eq!(fused.barriers_per_token() as u64, fused_barriers);
+
+        // Multi-lane verify with rollback
+        fused.reset();
+        fused.verify(&pool_n, &toks[..4]);
+        for ln in 0..4 {
+            assert!(
+                bits_eq(fused.logits_lane(ln), &want[ln]),
+                "qwen35moe MoeFused verify {nth}t lane {ln} differs"
+            );
+        }
+        fused.commit(3);
+        fused.verify(&pool_n, &toks[3..7]);
+        for ln in 0..4 {
+            assert!(
+                bits_eq(fused.logits_lane(ln), &want[3 + ln]),
+                "qwen35moe MoeFused verify2 {nth}t lane {ln} differs"
+            );
+        }
+    }
+
+    // 2. Single-pass fattn_q8 on Qwen3.5 MoE (crosses chunk=128 boundary)
+    let mut kv8_tiled = Engine::with_options(
+        &plan2,
+        &ws2,
+        cfg.clone(),
+        crate::engine::EngineOptions {
+            verify_lanes: 4,
+            mtp: None,
+            kv_type: Some(crate::engine::KvType::KV8),
+        },
+    )
+    .unwrap();
+    kv8_tiled.set_attn_tiled_min_kv(0);
+    kv8_tiled.set_attn_fused(false);
+    let b0 = pool2.barrier_episodes();
+    let mut tiled_lg = Vec::new();
+    for &t in &toks {
+        kv8_tiled.step(&pool2, t);
+        tiled_lg.push(kv8_tiled.logits().to_vec());
+    }
+    let kv8_tiled_barriers = (pool2.barrier_episodes() - b0) / toks.len() as u64;
+
+    let mut kv8_fused_ref: Option<Vec<Vec<f32>>> = None;
+    let mut kv8_fused_barriers = 0u64;
+    for nth in [1usize, 3] {
+        let (plan_n, ws_n, pool_n) = mini_engine_parts(&path, &mini_opts(&dir), nth);
+        let mut eng = Engine::with_options(
+            &plan_n,
+            &ws_n,
+            cfg.clone(),
+            crate::engine::EngineOptions {
+                verify_lanes: 4,
+                mtp: None,
+                kv_type: Some(crate::engine::KvType::KV8),
+            },
+        )
+        .unwrap();
+        eng.set_attn_tiled_min_kv(0);
+        eng.set_attn_fused(true);
+        eng.set_attn_fused_min_kv(0, 0);
+        eng.set_attn_fused_chunk(128);
+        assert!(eng.attn_fused());
+        let b0 = pool_n.barrier_episodes();
+        let mut lg = Vec::new();
+        for &t in &toks {
+            eng.step(&pool_n, t);
+            lg.push(eng.logits().to_vec());
+        }
+        let b = (pool_n.barrier_episodes() - b0) / toks.len() as u64;
+        assert_eq!(eng.barriers_per_token() as u64, b);
+        match &kv8_fused_ref {
+            None => {
+                kv8_fused_ref = Some(lg);
+                kv8_fused_barriers = b;
+            }
+            Some(w) => {
+                assert_eq!(b, kv8_fused_barriers);
+                for (s, (a, b)) in lg.iter().zip(w).enumerate() {
+                    assert!(bits_eq(a, b), "qwen35moe fattn_q8 {nth}t step {s} differs");
+                }
+            }
+        }
+    }
+    // 1 attention layer x 2 fewer internal barriers = 2 saved
+    assert_eq!(kv8_fused_barriers + 2, kv8_tiled_barriers);
+    let kv8_fused_ref = kv8_fused_ref.unwrap();
+    let mut worst = 0.0f64;
+    for (a, b) in kv8_fused_ref.iter().zip(&tiled_lg) {
+        let sc = b.iter().fold(0f32, |m, v| m.max(v.abs())) as f64;
+        let d = a
+            .iter()
+            .zip(b)
+            .fold(0f64, |m, (x, y)| m.max((x - y).abs() as f64));
+        worst = worst.max(d / sc.max(1e-30));
+    }
+    assert!(
+        worst < 2e-2,
+        "qwen35moe fattn_q8 diverged from tiled kv8: {worst:.3e}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

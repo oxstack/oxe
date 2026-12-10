@@ -139,6 +139,7 @@ pub mod ffi {
         pub fn oxe_pf_mmid_tile(ty: c_int, n: c_int, orow: *const *mut f32, vx: *const u8, xq: *const u8, nr: c_int, nc: c_int) -> c_int;
         // verify-lane GEMVs (csrc/oxe_vl.inc)
         pub fn oxe_vl_gemv(ty: c_int, n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
+        pub fn oxe_vl_q4k_1lane(n: c_int, s: *mut f32, vx: *const u8, vy: *const u8, nc: c_int);
 
         // csrc/oxe_ops.cpp
         pub fn oxe_rms_norm_f32(x: *const f32, y: *mut f32, n: i64, eps: f32);
@@ -146,6 +147,7 @@ pub mod ffi {
         pub fn oxe_gdn_l2_norm_f32(x: *mut f32, n: i64, eps: f32);
         pub fn oxe_vec_scale_f32(n: c_int, y: *mut f32, v: f32);
         pub fn oxe_vec_dot_f32(n: c_int, x: *const f32, y: *const f32) -> f32;
+        pub fn oxe_gemv_f32_4r(n: c_int, nrows: c_int, w: *const f32, x: *const f32, out: *mut f32);
         pub fn oxe_vec_dot_f16(n: c_int, x: *const u16, y: *const u16) -> f32;
         pub fn oxe_fp32_to_fp16_row(x: *const f32, y: *mut u16, n: i64);
         pub fn oxe_silu_f32(n: c_int, y: *mut f32, x: *const f32);
@@ -327,6 +329,27 @@ pub mod ffi {
             v_stride: i64,
             hd: c_int,
             p16: *mut u16,
+            out: *mut f32,
+            ml: *mut f32,
+        );
+        /// Single-pass Q8_0 fused attention chunk (matching `oxe_attn_fchunk_f16`):
+        /// chunk-local softmax -> `oxe_pv_q8_fast` on cached V rows + local Q8_0 V rows.
+        pub fn oxe_attn_fchunk_q8(
+            s: *mut f32,
+            ss: i64,
+            ncol: c_int,
+            nvalid: *const c_int,
+            len: c_int,
+            scale: f32,
+            v_cached: *const u8,
+            n_cached: c_int,
+            v_local: *const *const u8,
+            local_off: c_int,
+            n_local: c_int,
+            vs: i64,
+            hd: c_int,
+            p16: *mut u16,
+            pv_scr: *mut f32,
             out: *mut f32,
             ml: *mut f32,
         );
@@ -827,7 +850,7 @@ pub unsafe fn gemm_generic_raw(
 }
 
 /// Most lanes one [`gemv_lanes_raw`] call takes.
-pub const VL_MAX_LANES: usize = 6;
+pub const VL_MAX_LANES: usize = 8;
 
 /// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for 2..=4 lanes over the
 /// same weight rows. The rows are read and unpacked once and dotted with the lanes in pairs (SMMLA).
