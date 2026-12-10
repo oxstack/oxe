@@ -88,6 +88,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXF_IO` | qwen4exp/src/io.rs | `IoTuning` spec; `default` = `IoTuning::default()`; unset: `spins=1000000` (Flash) | IO thread tuning of the expert streamer; a malformed value is an error | tuning |
 | `OXE_PLE_IO` | qwen4exp/src/ple_io.rs | `0` disables (falls back to mmap `ggml_get_rows`); unset or other: on | async `O_DIRECT` + `io_uring` + Clock row-cache loader for `per_layer_token_embd.weight` | experiment |
 | `OXE_PLE_CACHE_MB` | qwen4exp/src/ple_io.rs | integer MiB (`0` = uncached `io_uring`); unset or unparsable: `64` | bounded Clock row-cache budget for `per_layer_token_embd.weight` | tuning |
+| `OXE_DUAL_MICROBATCH` | qwen4exp/src/graph.rs | `0` disables; `1` or unset: on (when NPU prefill active and `nt >= 128`) | two-microbatch CPU↔HMX prefill pipelining (DeepSeek-style DualPipe overlap across Layers 2..39) | experiment |
 | `OXF_EXPERT_TRACE` | qwen4exp/src/bin/flash-m0.rs | path to an expert-id CSV; unset: the cached fixed353 trace | trace file of the `flash-m0` tool (`--trace` overrides) | option |
 | `FLASH_ARENA_ALIGN2M` | qwen4exp/src/uring.rs | `1` arms; unset or other: off | aligns the IO arena to 2 MiB (A/B arm); not an `OX*` name, so not scanned | experiment |
 

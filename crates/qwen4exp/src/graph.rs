@@ -133,6 +133,8 @@ kernel_decls! {
     fn fg_ctx_clear(c: *mut FgCtx);
     fn fg_ctx_state_bytes(c: *const FgCtx) -> usize;
     fn fg_ctx_set_expert_fn(c: *mut FgCtx, f: Option<ExpertFn>, ud: *mut c_void);
+    fn fg_ctx_set_expert_async(c: *mut FgCtx, on: c_int);
+    fn fg_ctx_set_dual_microbatch(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_options(c: *mut FgCtx, o: *const FgOptions);
     fn fg_ctx_profile_text(c: *const FgCtx, buf: *mut c_char, cap: usize) -> usize;
     fn fg_ctx_profile_reset(c: *mut FgCtx);
@@ -168,6 +170,8 @@ kernel_decls! {
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
     fn fg_selftest_ple_conv(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_dual_microbatch(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_quantize_test_rows(
         ggml_ty: i32,
@@ -800,6 +804,11 @@ impl GraphCtx {
                 "fg_ctx_new_kv failed (n_ctx {n_ctx}, kv_v_q4 {kv_v_q4}): context allocation"
             ));
         }
+        let dual_mb = std::env::var("OXE_DUAL_MICROBATCH")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        // SAFETY: `c` is a newly allocated, non-null context.
+        unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
         Ok(GraphCtx { c, abort: None })
     }
     pub fn clear(&mut self) {
@@ -1074,6 +1083,14 @@ impl GraphCtx {
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_expert_fn(&mut self, f: Option<ExpertFn>, ud: *mut c_void) {
         fg_ctx_set_expert_fn(self.c, f, ud)
+    }
+    /// Enable async `FG_EXP_BATCH_LAUNCH`/`FG_EXP_BATCH_WAIT` overlap for the attached expert callback.
+    pub fn set_expert_async(&mut self, on: bool) {
+        unsafe { fg_ctx_set_expert_async(self.c, c_int::from(on)) }
+    }
+    /// Enable or disable two-microbatch CPU↔HMX prefill pipelining (`OXE_DUAL_MICROBATCH`).
+    pub fn set_dual_microbatch(&mut self, on: bool) {
+        unsafe { fg_ctx_set_dual_microbatch(self.c, c_int::from(on)) }
     }
     /// Attach an optional dense prefill offload callback (e.g. Hexagon HMX via `oxn`).
     /// # Safety
@@ -1679,6 +1696,20 @@ mod s1_tests {
     #[test]
     fn fuse_barrier_hierarchical_stress_selftest() {
         assert!(super::selftest_fuse_barrier());
+    }
+
+    #[test]
+    fn dual_microbatch_parity_1t_and_8t() {
+        assert_eq!(
+            unsafe { super::fg_selftest_dual_microbatch(1) },
+            0,
+            "dual-microbatch parity failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_dual_microbatch(8) },
+            0,
+            "dual-microbatch parity failed at nth=8"
+        );
     }
 
     #[cfg(target_arch = "aarch64")]
