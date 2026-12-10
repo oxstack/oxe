@@ -1192,6 +1192,16 @@ impl Qwen4Experts {
                             acts[i],
                             nrows as i64,
                         );
+                    } else if n == 2 && w == W::Iq3S {
+                        ffi::pf_expert_iq3s_vl2(
+                            k as i64,
+                            wp,
+                            nrows as i64,
+                            acts[i],
+                            acts[i + 1],
+                            outs[i],
+                            outs[i + 1],
+                        );
                     } else {
                         let a4: [*const u8; 4] = [
                             acts[i],
@@ -1591,7 +1601,17 @@ impl Qwen4Experts {
                     return;
                 }
                 if (2..=4).contains(&np) && ffi::ggml_cpu_expert_r4_has_gemm() {
-                    if np == 4 {
+                    if np == 2 && w == W::Iq3S {
+                        ffi::pf_expert_iq3s_vl2(
+                            k as i64,
+                            w_ptr,
+                            rows as i64,
+                            act_ptrs[0],
+                            act_ptrs[1],
+                            out_ptrs[0],
+                            out_ptrs[1],
+                        );
+                    } else if np == 4 {
                         ffi::ggml_cpu_expert_r4_gemm4(
                             ty,
                             k as i64,

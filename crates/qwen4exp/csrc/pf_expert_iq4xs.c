@@ -117,6 +117,12 @@ void pf_expert_iq4xs_vl(int64_t ne00, const void * vx, int64_t nrows, const void
             const block_iq4_xs * r3 = bx + (r + 3) * nb;
             float sf0 = 0.0f, sf1 = 0.0f, sf2 = 0.0f, sf3 = 0.0f;
             for (int64_t ibl = 0; ibl < nb; ++ibl) {
+                if (ibl + 1 < nb) {
+                    __builtin_prefetch(&r0[ibl + 1], 0, 0);
+                    __builtin_prefetch(&r1[ibl + 1], 0, 0);
+                    __builtin_prefetch(&r2[ibl + 1], 0, 0);
+                    __builtin_prefetch(&r3[ibl + 1], 0, 0);
+                }
                 const uint8_t * q4_0 = r0[ibl].qs;
                 const uint8_t * q4_1 = r1[ibl].qs;
                 const uint8_t * q4_2 = r2[ibl].qs;
@@ -224,7 +230,133 @@ void pf_expert_iq4xs_vl(int64_t ne00, const void * vx, int64_t nrows, const void
     for (int l = 0; l < nl; ++l) y[l] = (const block_q8_K *) vy[l];
     const int32x4_t vz = vdupq_n_s32(0);
 
-    for (int64_t r = 0; r < nrows; ++r) {
+    int64_t r = 0;
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    // 2-row x nl-lane ARMv8.6 i8mm SMMLA path (nl in 2..=4): computes 2 rows x 2 tokens per
+    // vmmlaq_s32 instruction, doubling throughput over 1-row vdotq_s32 while staying bitwise
+    // identical to ggml_vec_dot_iq4_xs_q8_K.
+    for (; r + 2 <= nrows; r += 2) {
+        const block_iq4_xs * r0 = bx + (r + 0) * nb;
+        const block_iq4_xs * r1 = bx + (r + 1) * nb;
+        float32x4_t sf01 = vdupq_n_f32(0.0f); // [r0t0, r0t1, r1t0, r1t1]
+        float32x4_t sf23 = vdupq_n_f32(0.0f); // [r0t2, r0t3, r1t2, r1t3]
+        const block_q8_K * y2 = (nl >= 3) ? y[2] : y[0];
+        const block_q8_K * y3 = (nl == 4) ? y[3] : y[0];
+        for (int64_t ibl = 0; ibl < nb; ++ibl) {
+            if (ibl + 1 < nb) {
+                __builtin_prefetch(&r0[ibl + 1], 0, 0);
+                __builtin_prefetch(&r1[ibl + 1], 0, 0);
+            }
+            const uint8_t * q4_0 = r0[ibl].qs;
+            const uint8_t * q4_1 = r1[ibl].qs;
+            uint16_t h0 = r0[ibl].scales_h;
+            uint16_t h1 = r1[ibl].scales_h;
+            int32x4_t sum01 = vz;
+            int32x4_t sum23 = vz;
+            for (int ib = 0; ib < 4; ++ib) {
+                const uint8x16_t b0_0 = vld1q_u8(q4_0), b1_0 = vld1q_u8(q4_0 + 16); q4_0 += 32;
+                const uint8x16_t b0_1 = vld1q_u8(q4_1), b1_1 = vld1q_u8(q4_1 + 16); q4_1 += 32;
+
+                const int8x16_t w00 = vqtbl1q_s8(lut, vandq_u8(b0_0, m4));
+                const int8x16_t w01 = vqtbl1q_s8(lut, vshrq_n_u8(b0_0, 4));
+                const int8x16_t w02 = vqtbl1q_s8(lut, vandq_u8(b1_0, m4));
+                const int8x16_t w03 = vqtbl1q_s8(lut, vshrq_n_u8(b1_0, 4));
+
+                const int8x16_t w10 = vqtbl1q_s8(lut, vandq_u8(b0_1, m4));
+                const int8x16_t w11 = vqtbl1q_s8(lut, vshrq_n_u8(b0_1, 4));
+                const int8x16_t w12 = vqtbl1q_s8(lut, vandq_u8(b1_1, m4));
+                const int8x16_t w13 = vqtbl1q_s8(lut, vshrq_n_u8(b1_1, 4));
+
+                // Pack 2 rows into SMMLA A operands: [r0[0..7], r1[0..7]]
+                const int8x16_t A0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(w00), vreinterpretq_s64_s8(w10)));
+                const int8x16_t A1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(w00), vreinterpretq_s64_s8(w10)));
+                const int8x16_t A2 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(w01), vreinterpretq_s64_s8(w11)));
+                const int8x16_t A3 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(w01), vreinterpretq_s64_s8(w11)));
+
+                const int8x16_t A4 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(w02), vreinterpretq_s64_s8(w12)));
+                const int8x16_t A5 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(w02), vreinterpretq_s64_s8(w12)));
+                const int8x16_t A6 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(w03), vreinterpretq_s64_s8(w13)));
+                const int8x16_t A7 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(w03), vreinterpretq_s64_s8(w13)));
+
+                const int ls0_1 = ((r0[ibl].scales_l[ib] & 0x0f) | ((h0 << 4) & 0x30)) - 32;
+                const int ls0_2 = ((r0[ibl].scales_l[ib] >> 4) | ((h0 << 2) & 0x30)) - 32;
+                h0 >>= 4;
+                const int ls1_1 = ((r1[ibl].scales_l[ib] & 0x0f) | ((h1 << 4) & 0x30)) - 32;
+                const int ls1_2 = ((r1[ibl].scales_l[ib] >> 4) | ((h1 << 2) & 0x30)) - 32;
+                h1 >>= 4;
+                const int32_t s1_arr[4] = { ls0_1, ls0_1, ls1_1, ls1_1 };
+                const int32_t s2_arr[4] = { ls0_2, ls0_2, ls1_2, ls1_2 };
+                const int32x4_t vs1 = vld1q_s32(s1_arr);
+                const int32x4_t vs2 = vld1q_s32(s2_arr);
+
+                // Tokens 0 & 1
+                const int8_t * q0 = y[0][ibl].qs + ib * 64;
+                const int8_t * q1 = y[1][ibl].qs + ib * 64;
+                const int64x2_t t0_0 = vreinterpretq_s64_s8(vld1q_s8(q0 + 0)),  t1_0 = vreinterpretq_s64_s8(vld1q_s8(q1 + 0));
+                const int64x2_t t0_1 = vreinterpretq_s64_s8(vld1q_s8(q0 + 16)), t1_1 = vreinterpretq_s64_s8(vld1q_s8(q1 + 16));
+                int32x4_t p1 = vmmlaq_s32(vz, A0, vreinterpretq_s8_s64(vzip1q_s64(t0_0, t1_0)));
+                p1 = vmmlaq_s32(p1, A1, vreinterpretq_s8_s64(vzip2q_s64(t0_0, t1_0)));
+                p1 = vmmlaq_s32(p1, A2, vreinterpretq_s8_s64(vzip1q_s64(t0_1, t1_1)));
+                p1 = vmmlaq_s32(p1, A3, vreinterpretq_s8_s64(vzip2q_s64(t0_1, t1_1)));
+                sum01 = vmlaq_s32(sum01, p1, vs1);
+
+                const int64x2_t t0_2 = vreinterpretq_s64_s8(vld1q_s8(q0 + 32)), t1_2 = vreinterpretq_s64_s8(vld1q_s8(q1 + 32));
+                const int64x2_t t0_3 = vreinterpretq_s64_s8(vld1q_s8(q0 + 48)), t1_3 = vreinterpretq_s64_s8(vld1q_s8(q1 + 48));
+                int32x4_t p2 = vmmlaq_s32(vz, A4, vreinterpretq_s8_s64(vzip1q_s64(t0_2, t1_2)));
+                p2 = vmmlaq_s32(p2, A5, vreinterpretq_s8_s64(vzip2q_s64(t0_2, t1_2)));
+                p2 = vmmlaq_s32(p2, A6, vreinterpretq_s8_s64(vzip1q_s64(t0_3, t1_3)));
+                p2 = vmmlaq_s32(p2, A7, vreinterpretq_s8_s64(vzip2q_s64(t0_3, t1_3)));
+                sum01 = vmlaq_s32(sum01, p2, vs2);
+
+                if (nl >= 3) {
+                    const int8_t * q2 = y2[ibl].qs + ib * 64;
+                    const int8_t * q3 = y3[ibl].qs + ib * 64;
+                    const int64x2_t t2_0 = vreinterpretq_s64_s8(vld1q_s8(q2 + 0)),  t3_0 = vreinterpretq_s64_s8(vld1q_s8(q3 + 0));
+                    const int64x2_t t2_1 = vreinterpretq_s64_s8(vld1q_s8(q2 + 16)), t3_1 = vreinterpretq_s64_s8(vld1q_s8(q3 + 16));
+                    int32x4_t p3 = vmmlaq_s32(vz, A0, vreinterpretq_s8_s64(vzip1q_s64(t2_0, t3_0)));
+                    p3 = vmmlaq_s32(p3, A1, vreinterpretq_s8_s64(vzip2q_s64(t2_0, t3_0)));
+                    p3 = vmmlaq_s32(p3, A2, vreinterpretq_s8_s64(vzip1q_s64(t2_1, t3_1)));
+                    p3 = vmmlaq_s32(p3, A3, vreinterpretq_s8_s64(vzip2q_s64(t2_1, t3_1)));
+                    sum23 = vmlaq_s32(sum23, p3, vs1);
+
+                    const int64x2_t t2_2 = vreinterpretq_s64_s8(vld1q_s8(q2 + 32)), t3_2 = vreinterpretq_s64_s8(vld1q_s8(q3 + 32));
+                    const int64x2_t t2_3 = vreinterpretq_s64_s8(vld1q_s8(q2 + 48)), t3_3 = vreinterpretq_s64_s8(vld1q_s8(q3 + 48));
+                    int32x4_t p4 = vmmlaq_s32(vz, A4, vreinterpretq_s8_s64(vzip1q_s64(t2_2, t3_2)));
+                    p4 = vmmlaq_s32(p4, A5, vreinterpretq_s8_s64(vzip2q_s64(t2_2, t3_2)));
+                    p4 = vmmlaq_s32(p4, A6, vreinterpretq_s8_s64(vzip1q_s64(t2_3, t3_3)));
+                    p4 = vmmlaq_s32(p4, A7, vreinterpretq_s8_s64(vzip2q_s64(t2_3, t3_3)));
+                    sum23 = vmlaq_s32(sum23, p4, vs2);
+                }
+            }
+            const float dw0 = iq4xs_f16_to_f32(r0[ibl].d);
+            const float dw1 = iq4xs_f16_to_f32(r1[ibl].d);
+            const float d01_arr[4] = { dw0 * y[0][ibl].d, dw0 * y[1][ibl].d, dw1 * y[0][ibl].d, dw1 * y[1][ibl].d };
+            sf01 = vfmaq_f32(sf01, vcvtq_f32_s32(sum01), vld1q_f32(d01_arr));
+            if (nl >= 3) {
+                const float d23_arr[4] = { dw0 * y2[ibl].d, dw0 * y3[ibl].d, dw1 * y2[ibl].d, dw1 * y3[ibl].d };
+                sf23 = vfmaq_f32(sf23, vcvtq_f32_s32(sum23), vld1q_f32(d23_arr));
+            }
+        }
+        float o01[4];
+        vst1q_f32(o01, sf01);
+        s[0][r + 0] = o01[0];
+        s[1][r + 0] = o01[1];
+        s[0][r + 1] = o01[2];
+        s[1][r + 1] = o01[3];
+        if (nl >= 3) {
+            float o23[4];
+            vst1q_f32(o23, sf23);
+            s[2][r + 0] = o23[0];
+            s[2][r + 1] = o23[2];
+            if (nl == 4) {
+                s[3][r + 0] = o23[1];
+                s[3][r + 1] = o23[3];
+            }
+        }
+    }
+#endif
+
+    for (; r < nrows; ++r) {
         const block_iq4_xs * row = bx + r * nb;
         float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int64_t ibl = 0; ibl < nb; ++ibl) {
