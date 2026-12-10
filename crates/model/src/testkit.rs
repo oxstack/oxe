@@ -491,3 +491,76 @@ pub fn mini_dspark_model(path: &std::path::Path) {
     ));
     w.write(path);
 }
+
+/// Like [`mini_minicpm5_model`], with mixed MoE down-projection quants across layers:
+/// - Layer 0: leading dense SwiGLU (`Q4_K` gate/up, `Q6_K` down)
+/// - Layer 1: MoE with `Q4_K` gate/up/down experts and `Q4_K` shared expert (`MOE_KIND_Q4K_8X8`)
+/// - Layer 2: MoE with `Q4_K` gate/up + `Q6_K` down experts and `Q6_K` shared expert (`MOE_KIND_Q6K_8X8`)
+pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
+    let vocab = 64u64;
+    let mut w = GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    let a = "minicpm5_moe";
+    w.str("general.architecture", a);
+    w.u32("general.alignment", 32);
+    for (k, v) in [
+        ("block_count", 3),
+        ("leading_dense_block_count", 1),
+        ("embedding_length", 256),
+        ("feed_forward_length", MINI_DENSE_FF as u32),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+        ("attention.key_length", 128),
+        ("attention.value_length", 128),
+        ("rope.dimension_count", 128),
+        ("context_length", 4096),
+        ("expert_count", 8),
+        ("expert_used_count", 2),
+        ("expert_shared_count", 1),
+        ("expert_feed_forward_length", 256),
+        ("expert_gating_func", 2),
+    ] {
+        w.u32(&format!("{a}.{k}"), v);
+    }
+    w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+    w.f32(&format!("{a}.rope.freq_base"), 5_000_000.0);
+    w.bool(&format!("{a}.expert_weights_norm"), true);
+    w.f32(&format!("{a}.expert_weights_scale"), 3.66);
+
+    let (e, aw, kvw) = (256u64, 4 * 128u64, 2 * 128u64);
+    let (q4, q6, f32_) = (GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::F32);
+    w.tensor("token_embd.weight", &[e, vocab], q4, 1);
+    w.tensor("output_norm.weight", &[e], f32_, 2);
+    w.tensor("output.weight", &[e, vocab], q6, 3);
+
+    for il in 0..3u64 {
+        let p = |s: &str| format!("blk.{il}.{s}");
+        let s = 200 * (il + 1);
+        w.tensor(&p("attn_norm.weight"), &[e], f32_, s);
+        w.tensor(&p("attn_q.weight"), &[e, aw], q4, s + 1);
+        w.tensor(&p("attn_gate.weight"), &[e, aw], q4, s + 2);
+        w.tensor(&p("attn_k.weight"), &[e, kvw], q4, s + 3);
+        w.tensor(&p("attn_v.weight"), &[e, kvw], q6, s + 4);
+        w.tensor(&p("attn_output.weight"), &[aw, e], q4, s + 5);
+        w.tensor(&p("ffn_norm.weight"), &[e], f32_, s + 6);
+        if il == 0 {
+            w.tensor(&p("ffn_gate.weight"), &[e, MINI_DENSE_FF], q4, s + 7);
+            w.tensor(&p("ffn_up.weight"), &[e, MINI_DENSE_FF], q4, s + 8);
+            w.tensor(&p("ffn_down.weight"), &[MINI_DENSE_FF, e], q6, s + 9);
+        } else {
+            let down_ty = if il == 1 { q4 } else { q6 };
+            w.tensor(&p("ffn_gate_inp.weight"), &[e, 8], f32_, s + 10);
+            w.tensor(&p("exp_probs_b.bias"), &[8], f32_, s + 11);
+            w.tensor(&p("ffn_gate_exps.weight"), &[e, 256, 8], q4, s + 12);
+            w.tensor(&p("ffn_up_exps.weight"), &[e, 256, 8], q4, s + 13);
+            w.tensor(&p("ffn_down_exps.weight"), &[256, e, 8], down_ty, s + 14);
+            w.tensor(&p("ffn_gate_shexp.weight"), &[e, 256], q4, s + 15);
+            w.tensor(&p("ffn_up_shexp.weight"), &[e, 256], q4, s + 16);
+            w.tensor(&p("ffn_down_shexp.weight"), &[256, e], down_ty, s + 17);
+        }
+    }
+    w.write(path);
+}

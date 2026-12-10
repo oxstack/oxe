@@ -898,3 +898,489 @@ fn hidden_tap_matches_trace_step_verify_and_prefill() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "npu-prefill")]
+fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (x as f64, y as f64);
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    ab / (aa.sqrt() * bb.sqrt()).max(1e-30)
+}
+
+#[cfg(feature = "npu-prefill")]
+fn argmax_id(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+        .unwrap()
+}
+
+/// Stage 4: Verify `oxe_pfg_unit_kq_f32` (packed 8x16 panels with F32-accumulated KQ + standard PV)
+/// matches `oxe_dot_f16_tile_f32` (`max_abs < 1e-4`), avoids FP16 product overflow for no-QK-norm
+/// outliers (`K=800, Q=200`), and stays enabled as `PfKernel::Pfg` on `minicpm5_moe`.
+#[test]
+fn minicpm5_pfg_kq_f32_matches_tiled_f32_and_avoids_overflow() {
+    use crate::engine::pfattn::{GParams, PfAttn, PfKernel, PgMk, Scratch, Tile};
+
+    let hd = 128usize;
+    let group = 16usize;
+    let nt = 4usize;
+    let ncol = nt * group; // 64 columns
+    let pos0 = 64usize;
+    let n_ctx = 128usize;
+    let rows = pos0 + nt;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_f = || -> f32 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+    };
+
+    // Build K [n_ctx, hd], V^T [hd, n_ctx], Q [ncol, hd] with no-QK-norm outlier channel
+    // where K*Q = 800 * 200 = 160,000 > FP16 max (65,504)!
+    let mut k_f32 = vec![0.0f32; n_ctx * hd];
+    let mut vt_f32 = vec![0.0f32; hd * n_ctx];
+    let mut q_f32 = vec![0.0f32; ncol * hd];
+    for p in 0..rows {
+        for d in 0..hd {
+            k_f32[p * hd + d] = if p == 0 && d == 0 {
+                800.0
+            } else if p == 1 && d == 0 {
+                -750.0
+            } else {
+                next_f() * 0.5
+            };
+            vt_f32[d * n_ctx + p] = next_f() * 0.5;
+        }
+    }
+    for c in 0..ncol {
+        for d in 0..hd {
+            q_f32[c * hd + d] = if d == 0 && c % 4 == 0 {
+                200.0
+            } else if d == 0 && c % 4 == 1 {
+                -180.0
+            } else {
+                next_f() * 0.5
+            };
+        }
+    }
+    let mut k16 = vec![0u16; n_ctx * hd];
+    let mut vt16 = vec![0u16; hd * n_ctx];
+    let mut q16 = vec![0u16; ncol * hd];
+    unsafe {
+        kernels_sys::ffi::oxe_f32_to_f16(k_f32.as_ptr(), k16.as_mut_ptr(), (n_ctx * hd) as i64);
+        kernels_sys::ffi::oxe_f32_to_f16(vt_f32.as_ptr(), vt16.as_mut_ptr(), (hd * n_ctx) as i64);
+        kernels_sys::ffi::oxe_f32_to_f16(q_f32.as_ptr(), q16.as_mut_ptr(), (ncol * hd) as i64);
+    }
+
+    // Reference 1: `oxe_dot_f16_tile_f32` KQ scores + exact F32 softmax & F32 PV (proves exact
+    // F32 KQ/PV parity of `oxe_pfg_unit_kq_f32` within `< 1e-4` without FP16 PV rounding noise!).
+    let tile = Tile {
+        hd,
+        ncol,
+        group,
+        pos0,
+        scale,
+        k: k16.as_ptr(),
+        vt: vt16.as_ptr(),
+        v_stride: n_ctx,
+        n_ctx,
+        q16: q16.as_ptr(),
+    };
+    let mut ref_s = vec![0.0f32; ncol * n_ctx];
+    unsafe {
+        kernels_sys::ffi::oxe_dot_f16_tile_f32(
+            hd as i32,
+            k16.as_ptr(),
+            hd as i64,
+            rows as i32,
+            q16.as_ptr(),
+            hd as i64,
+            ncol as i32,
+            ref_s.as_mut_ptr(),
+            1,
+            n_ctx as i64,
+            std::ptr::null(),
+        );
+    }
+    let mut ref_f32_out = vec![0.0f32; ncol * hd];
+    let mut vt_deq = vec![0.0f32; hd * n_ctx];
+    for d in 0..hd {
+        for p in 0..rows {
+            vt_deq[d * n_ctx + p] = oxn::tiles::half_to_f32(vt16[d * n_ctx + p]);
+        }
+    }
+    for c in 0..ncol {
+        let pos = pos0 + c / group;
+        let mut mx = f32::NEG_INFINITY;
+        for p in 0..=pos {
+            mx = mx.max(ref_s[c * n_ctx + p] * scale);
+        }
+        let mut w = vec![0.0f32; pos + 1];
+        let mut l = 0.0f32;
+        for p in 0..=pos {
+            let e = (ref_s[c * n_ctx + p] * scale - mx).exp();
+            // Match FP16 P quantization of flash-attention-2
+            let h = oxn::tiles::f32_to_half(e);
+            let ef = oxn::tiles::half_to_f32(h);
+            w[p] = ef;
+            l += ef;
+        }
+        for d in 0..hd {
+            let mut acc = 0.0f32;
+            for p in 0..=pos {
+                acc += vt_deq[d * n_ctx + p] * w[p];
+            }
+            ref_f32_out[c * hd + d] = acc / l;
+        }
+    }
+
+    // Reference 2: `Tile::run_kq_f32(..., true)` (FA2 with FP16 PV)
+    let mut fa2_scr = Scratch::new(ncol, hd);
+    unsafe { tile.run_kq_f32(&mut fa2_scr, true) };
+
+    for mk in [PgMk::Ld1r, PgMk::Elem] {
+        let gp = GParams::new(16, 32, 128, 16, mk).unwrap();
+        let mut scr = Scratch::new_pfg(hd, group);
+        unsafe { tile.run_g_kq_f32(&mut scr, gp, None, true) };
+        let mut max_abs_f32 = 0.0f32;
+        let mut max_abs_fa2 = 0.0f32;
+        for c in 0..ncol {
+            let got = scr.out(c);
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "pfg_kq_f32 ({mk:?}) produced non-finite at col {c}"
+            );
+            let want_fa2 = fa2_scr.out(c);
+            for d in 0..hd {
+                max_abs_f32 = max_abs_f32.max((got[d] - ref_f32_out[c * hd + d]).abs());
+                max_abs_fa2 = max_abs_fa2.max((got[d] - want_fa2[d]).abs());
+            }
+        }
+        assert!(
+            max_abs_f32 < 1e-4,
+            "pfg_kq_f32 ({mk:?}) max_abs {max_abs_f32} >= 1e-4 vs oxe_dot_f16_tile_f32"
+        );
+        assert!(
+            max_abs_fa2 < 1e-3,
+            "pfg_kq_f32 ({mk:?}) max_abs {max_abs_fa2} >= 1e-3 vs fa2 (fp16 PV)"
+        );
+    }
+
+    // Engine integration: `minicpm5_moe` with `PfAttn::Pfg` keeps `PfKernel::Pfg` (not downgraded).
+    let (dir, path) = mcpm_paths("pfg");
+    let opt = mini_opts(&dir);
+    let (plan, ws, pool) = mini_engine_parts(&path, &opt, 2);
+    let mut eng = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    eng.set_pf_attn(PfAttn::Pfg);
+    assert_eq!(eng.pf_attn_path().kernel, PfKernel::Pfg);
+    let toks: Vec<u32> = (0..16).map(|i| (i * 5 + 1) % 64).collect();
+    let got_tok = eng.prefill(&pool, &toks, 16).unwrap();
+    assert_eq!(
+        eng.prefill_ctx_bytes_allocated(),
+        Some(eng.ctx_mem().prefill_per_thread)
+    );
+    let eng_ref = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    let ref_tok = eng_ref.prefill(&pool, &toks, 16).unwrap();
+    assert_eq!(got_tok, ref_tok);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn minicpm5_npu_stage1_stage2_mixed_q4k_q6k_parity() {
+    let dir = std::env::temp_dir().join(format!("oxe-minicpm5-npu-s12-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("minicpm5_mixed.gguf");
+    mini_minicpm5_mixed_model(&path);
+    let opt = mini_opts(&dir);
+    let (plan, ws, pool) = mini_engine_parts(&path, &opt, 2);
+    let toks: Vec<u32> = (0..64).map(|i| ((i * 13 + 7) % 64) as u32).collect();
+
+    // Pure CPU reference (`prefill_ext` runs all 64 rows through the last Q6_K MoE layer too!)
+    let cpu = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    let mut cpu_hid = Vec::new();
+    let cpu_tok = cpu
+        .prefill_ext(&pool, &toks, 64, Some(&mut cpu_hid))
+        .unwrap();
+    let cpu_logits = cpu.logits().to_vec();
+
+    let run_arm = |caps: u32| -> (u32, Vec<f32>, crate::npu_prefill::Stats) {
+        let mut eng = Engine::new(&plan, &ws, cfg(false)).unwrap();
+        let backend: Box<dyn oxn::Backend> =
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps));
+        eng.enable_npu_prefill(
+            &gguf::Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            backend,
+            crate::npu_prefill::Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+        let mut hid = Vec::new();
+        let tok = eng.prefill_ext(&pool, &toks, 64, Some(&mut hid)).unwrap();
+        let logits = eng.logits().to_vec();
+        let st = eng.npu_prefill_stats().unwrap();
+        // Verify decode step does NOT invoke NPU!
+        eng.step(&pool, tok);
+        let st_after = eng.npu_prefill_stats().unwrap();
+        assert_eq!(st_after.calls, st.calls, "decode must not call dense NPU");
+        assert_eq!(
+            st_after.moe_calls, st.moe_calls,
+            "decode must not call MoE NPU"
+        );
+        (tok, logits, st)
+    };
+
+    // Arm 1: Stage 1 only (W8 + attn_q+gate fusion + ffn_gate+up fusion + CPU+HMX split, no MoE)
+    let (t1, l1, s1) = run_arm(0);
+    let c1 = cosine_sim(&l1, &cpu_logits);
+    assert_eq!(s1.weights_fmt, "w8");
+    assert!(!s1.moe_enabled);
+    assert!(s1.calls > 0 && s1.first_error.is_none());
+    assert_eq!(t1, cpu_tok, "Stage 1 top-1 mismatch (cos={c1:.6})");
+    assert!(c1 > 0.999, "Stage 1 cosine {c1:.6} <= 0.999");
+
+    // Arm 2: Stage 2 legacy v0.4.1 skel (Q4_K MoE + hot tier, NO Q6_K cap -> Layer 2 CPU fallback!)
+    let (t2, l2, s2) = run_arm(oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT);
+    let c2 = cosine_sim(&l2, &cpu_logits);
+    assert!(s2.moe_enabled && !s2.moe_q6k_supported);
+    assert!(s2.moe_calls >= 1 && s2.first_error.is_none());
+    assert_eq!(t2, cpu_tok, "Stage 2 legacy top-1 mismatch (cos={c2:.6})");
+    assert!(c2 > 0.999, "Stage 2 legacy cosine {c2:.6} <= 0.999");
+
+    // Arm 3: Stage 2 full (Q4_K + Q6_K MoE + shexp slot 0 + hot tier!)
+    let (t3, l3, s3) =
+        run_arm(oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8);
+    let c3 = cosine_sim(&l3, &cpu_logits);
+    assert!(s3.moe_enabled && s3.moe_q6k_supported && s3.moe_slab_supported);
+    assert!(s3.moe_hot_slots_per_layer > 0);
+    assert!(
+        s3.moe_calls >= 2,
+        "both Q4_K and Q6_K layers must run on HMX"
+    );
+    assert!(s3.moe_zero_copy_experts > 0);
+    assert!(s3.first_error.is_none());
+    assert_eq!(t3, cpu_tok, "Stage 2 full top-1 mismatch (cos={c3:.6})");
+    assert!(c3 > 0.999, "Stage 2 full cosine {c3:.6} <= 0.999");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn minicpm5_npu_stage3_dualpipe_causality_parity() {
+    let dir = std::env::temp_dir().join(format!("oxe-minicpm5-npu-s3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("minicpm5_mixed_dual.gguf");
+    mini_minicpm5_mixed_model(&path);
+    let opt = mini_opts(&dir);
+    let (plan, ws, pool) = mini_engine_parts(&path, &opt, 2);
+    let n = 256usize;
+    let toks: Vec<u32> = (0..n).map(|i| ((i * 19 + 5) % 64) as u32).collect();
+    let de = plan.desc.n_embd;
+
+    // Pure CPU single-batch reference (capturing all 256 hidden rows + final logits!)
+    let cpu = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    let mut cpu_hid = Vec::new();
+    let cpu_tok = cpu
+        .prefill_ext(&pool, &toks, 256, Some(&mut cpu_hid))
+        .unwrap();
+    let cpu_logits = cpu.logits().to_vec();
+
+    // Stage 3 DualPipe (uA = [0..128), uB = [128..256)) on full Q4_K+Q6_K Emu!
+    let mut dual = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    let backend: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+        8 << 20,
+        1,
+        oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+    ));
+    dual.enable_npu_prefill(
+        &gguf::Gguf::open(&path).unwrap(),
+        &ws.info.model_sha256,
+        backend,
+        crate::npu_prefill::Config {
+            pack_threads: 2,
+            ..Default::default()
+        },
+        pool.cpus(),
+    )
+    .unwrap();
+    let mut dual_hid = Vec::new();
+    let dual_tok = dual
+        .prefill_ext(&pool, &toks, 256, Some(&mut dual_hid))
+        .unwrap();
+    let dual_logits = dual.logits().to_vec();
+    let st = dual.npu_prefill_stats().unwrap();
+
+    assert!(
+        st.first_error.is_none(),
+        "unexpected NPU error: {:?}",
+        st.first_error
+    );
+    assert!(
+        st.calls >= 12,
+        "expected dense DualPipe calls, got {}",
+        st.calls
+    );
+    assert!(
+        st.moe_calls >= 4,
+        "expected >=4 MoE calls (2 layers x uA/uB), got {}",
+        st.moe_calls
+    );
+    assert!(st.moe_zero_copy_experts > 0);
+
+    let logits_cos = cosine_sim(&dual_logits, &cpu_logits);
+    assert_eq!(
+        dual_tok,
+        cpu_tok,
+        "DualPipe top-1 mismatch (cos={logits_cos:.6}, dual={} cpu={})",
+        argmax_id(&dual_logits),
+        argmax_id(&cpu_logits)
+    );
+    assert!(
+        logits_cos > 0.999,
+        "DualPipe logits cosine {logits_cos:.6} <= 0.999"
+    );
+
+    // Verify strict causal KV parity across BOTH uA and uB:
+    // 1. Compare DualPipe against pure CPU on mean hidden cosine (> 0.999) + final logits (> 0.999).
+    let mut sum_cos_cpu = 0.0f64;
+    for pos in 0..n {
+        sum_cos_cpu += cosine_sim(
+            &dual_hid[pos * de..(pos + 1) * de],
+            &cpu_hid[pos * de..(pos + 1) * de],
+        );
+    }
+    let mean_cos_cpu = sum_cos_cpu / n as f64;
+    assert!(
+        mean_cos_cpu > 0.999,
+        "DualPipe mean hidden cosine vs CPU {mean_cos_cpu:.6} <= 0.999"
+    );
+
+    // 2. Compare DualPipe (uA + uB) vs sequential single-batch NPU (2x128 ubatches) on the exact
+    // same W8+MoE Emu backend across ALL 256 positions: proves ZERO data-race or causal KV leakage!
+    let mut seq_npu = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    let seq_be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+        8 << 20,
+        1,
+        oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+    ));
+    seq_npu
+        .enable_npu_prefill(
+            &gguf::Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            seq_be,
+            crate::npu_prefill::Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+    // ubatch=128 forces 2 sequential single-batch passes (n=128 < 256 -> non-DualPipe!).
+    let mut seq_hid = Vec::new();
+    let seq_tok = seq_npu
+        .prefill_ext(&pool, &toks, 128, Some(&mut seq_hid))
+        .unwrap();
+    assert_eq!(
+        dual_tok, seq_tok,
+        "DualPipe vs sequential NPU top-1 mismatch"
+    );
+    let seq_logits_cos = cosine_sim(&dual_logits, seq_npu.logits());
+    assert!(
+        seq_logits_cos > 0.999,
+        "DualPipe vs sequential NPU logits cosine {seq_logits_cos:.6} <= 0.999"
+    );
+    let mut sum_cos_seq = 0.0f64;
+    for pos in 0..n {
+        sum_cos_seq += cosine_sim(
+            &dual_hid[pos * de..(pos + 1) * de],
+            &seq_hid[pos * de..(pos + 1) * de],
+        );
+    }
+    let mean_cos_seq = sum_cos_seq / n as f64;
+    assert!(
+        mean_cos_seq > 0.999,
+        "DualPipe vs sequential NPU mean hidden cosine {mean_cos_seq:.6} <= 0.999"
+    );
+    for pos in [0usize, 63, 127, 128, 191, 255] {
+        let c = cosine_sim(
+            &dual_hid[pos * de..(pos + 1) * de],
+            &seq_hid[pos * de..(pos + 1) * de],
+        );
+        assert!(
+            c > 0.998,
+            "DualPipe vs sequential NPU causality parity failed at pos {pos}: cosine {c:.6}"
+        );
+    }
+
+    // 3. Bit-exact causal isolation check: mutating uB ([128..256)) MUST leave ALL uA ([0..128))
+    // hidden states bit-identical — proves zero future-to-past KV leakage or double-buffer aliasing!
+    let mut toks_mut = toks.clone();
+    for t in &mut toks_mut[128..] {
+        *t = (*t + 17) % 64;
+    }
+    let mut dual_mut = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    let mut_be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+        8 << 20,
+        1,
+        oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+    ));
+    dual_mut
+        .enable_npu_prefill(
+            &gguf::Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            mut_be,
+            crate::npu_prefill::Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+    let mut mut_hid = Vec::new();
+    let _ = dual_mut
+        .prefill_ext(&pool, &toks_mut, 256, Some(&mut mut_hid))
+        .unwrap();
+    for pos in 0..128 {
+        let a = &dual_hid[pos * de..(pos + 1) * de];
+        let b = &mut_hid[pos * de..(pos + 1) * de];
+        let same_bits = a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        assert!(
+            same_bits,
+            "DualPipe causal isolation violation at uA pos {pos}: mutating uB altered uA!"
+        );
+    }
+
+    // Follow-up decode step after DualPipe prefill stays aligned and uses 0 NPU calls.
+    let calls_before = st.calls;
+    let moe_before = st.moe_calls;
+    let cpu_next = cpu.step(&pool, cpu_tok);
+    let dual_next = dual.step(&pool, dual_tok);
+    let next_cos = cosine_sim(dual.logits(), cpu.logits());
+    assert_eq!(dual_next, cpu_next, "post-DualPipe decode top-1 mismatch");
+    assert!(
+        next_cos > 0.999,
+        "post-DualPipe decode cosine {next_cos:.6} <= 0.999"
+    );
+    let st_after = dual.npu_prefill_stats().unwrap();
+    assert_eq!(st_after.calls, calls_before);
+    assert_eq!(st_after.moe_calls, moe_before);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
