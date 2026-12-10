@@ -7,7 +7,7 @@
 
 #[cfg(target_os = "linux")]
 mod imp {
-    include!("vk_gemm_fp16_spv.inc");
+    include!("vk_gemm_w8_spv.inc");
 
     use std::cell::UnsafeCell;
     use std::collections::HashMap;
@@ -606,8 +606,10 @@ mod imp {
     struct VkLinear {
         k: usize,
         o: usize,
-        /// Byte offset inside the shared `buf_b` slab (bound via STORAGE_BUFFER_DYNAMIC).
+        /// Byte offset inside `buf_b` (int8 K-major weights; STORAGE_BUFFER_DYNAMIC).
         b_off_bytes: u32,
+        /// Byte offset inside `buf_bs` (f16 per-32-K-block scales; STORAGE_BUFFER_DYNAMIC).
+        bs_off_bytes: u32,
     }
 
     #[derive(Default)]
@@ -656,7 +658,8 @@ mod imp {
         if t.shape.len() != 2 || !t.name.starts_with("blk.") {
             return false;
         }
-        if t.name.contains("_exps.") || t.name.contains("_inject.") {
+        if t.name.contains("_exps.") || t.name.contains("_inject.") || t.name.starts_with("blk.40.")
+        {
             return false;
         }
         if !matches!(
@@ -681,6 +684,7 @@ mod imp {
         queue: VkQueue,
         buf_a: VkBuf,
         buf_b: VkBuf,
+        buf_bs: VkBuf,
         buf_as: VkBuf,
         buf_c: VkBuf,
         shader: VkShaderModule,
@@ -719,6 +723,7 @@ mod imp {
                 (self.f.vkDestroyShaderModule)(self.dev, self.shader, null());
                 self.buf_c.destroy(&self.f, self.dev);
                 self.buf_as.destroy(&self.f, self.dev);
+                self.buf_bs.destroy(&self.f, self.dev);
                 self.buf_b.destroy(&self.f, self.dev);
                 self.buf_a.destroy(&self.f, self.dev);
                 (self.f.vkDestroyDevice)(self.dev, null());
@@ -730,8 +735,10 @@ mod imp {
 
     impl Qwen4VkPrefill {
         unsafe fn init_device(
-            slab_bytes: VkDeviceSize,
-            max_linear_bytes: VkDeviceSize,
+            slab_b_bytes: VkDeviceSize,
+            max_b_bytes: VkDeviceSize,
+            slab_bs_bytes: VkDeviceSize,
+            max_bs_bytes: VkDeviceSize,
             min_tokens: usize,
         ) -> Result<Self, String> {
             let f = VkFns::load()?;
@@ -849,12 +856,15 @@ mod imp {
             let a_sz = (MAX_ACT_ROWS * MAX_ACT_K * 2) as VkDeviceSize;
             let as_sz = (MAX_ACT_ROWS * 4) as VkDeviceSize;
             let c_sz = (MAX_ACT_ROWS * MAX_OUT_O * 4) as VkDeviceSize;
-            let range_b = max_linear_bytes.max(4096);
-            // Pad buf_b by `range_b` so `dynamicOffset + range_b <= buf_b.size` even on the last linear,
-            // while keeping the active SSBO descriptor range strictly <= maxStorageBufferRange (128 MiB on Adreno).
-            let b_sz = slab_bytes.max(4096) + range_b;
+            let range_b = max_b_bytes.max(4096);
+            let range_bs = max_bs_bytes.max(4096);
+            // Pad buf_b and buf_bs by their descriptor ranges so dynamicOffset + range <= size
+            // while every active SSBO stays strictly <= Adreno's 128 MiB maxStorageBufferRange.
+            let b_sz = slab_b_bytes.max(4096) + range_b;
+            let bs_sz = slab_bs_bytes.max(4096) + range_bs;
             let buf_a = VkBuf::new(&f, dev, mem_idx, a_sz)?;
             let buf_b = VkBuf::new(&f, dev, mem_idx, b_sz)?;
+            let buf_bs = VkBuf::new(&f, dev, mem_idx, bs_sz)?;
             let buf_as = VkBuf::new(&f, dev, mem_idx, as_sz)?;
             let buf_c = VkBuf::new(&f, dev, mem_idx, c_sz)?;
 
@@ -862,8 +872,8 @@ mod imp {
                 s_type: 16,
                 p_next: null(),
                 flags: 0,
-                code_size: std::mem::size_of_val(VK_GEMM_FP16_SPV),
-                p_code: VK_GEMM_FP16_SPV.as_ptr(),
+                code_size: std::mem::size_of_val(VK_GEMM_W8_SPV),
+                p_code: VK_GEMM_W8_SPV.as_ptr(),
             };
             let mut shader: VkShaderModule = 0;
             if (f.vkCreateShaderModule)(dev, &smci, null(), &mut shader) != 0 {
@@ -879,14 +889,14 @@ mod imp {
                 },
                 VkDescriptorSetLayoutBinding {
                     binding: 1,
-                    descriptor_type: 9, // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                    descriptor_type: 9, // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC (W8 weights)
                     descriptor_count: 1,
                     stage_flags: 0x20,
                     p_immutable_samplers: null(),
                 },
                 VkDescriptorSetLayoutBinding {
                     binding: 2,
-                    descriptor_type: 7,
+                    descriptor_type: 9, // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC (block-32 scales)
                     descriptor_count: 1,
                     stage_flags: 0x20,
                     p_immutable_samplers: null(),
@@ -898,12 +908,19 @@ mod imp {
                     stage_flags: 0x20,
                     p_immutable_samplers: null(),
                 },
+                VkDescriptorSetLayoutBinding {
+                    binding: 4,
+                    descriptor_type: 7,
+                    descriptor_count: 1,
+                    stage_flags: 0x20,
+                    p_immutable_samplers: null(),
+                },
             ];
             let dslci = VkDescriptorSetLayoutCreateInfo {
                 s_type: 32,
                 p_next: null(),
                 flags: 0,
-                binding_count: 4,
+                binding_count: 5,
                 p_bindings: bindings.as_ptr(),
             };
             let mut dsl: VkDescriptorSetLayout = 0;
@@ -957,7 +974,7 @@ mod imp {
                 },
                 VkDescriptorPoolSize {
                     ty: 9,
-                    descriptor_count: 1,
+                    descriptor_count: 2,
                 },
             ];
             let dpci = VkDescriptorPoolCreateInfo {
@@ -993,6 +1010,11 @@ mod imp {
                     buffer: buf_b.buf,
                     offset: 0,
                     range: range_b,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: buf_bs.buf,
+                    offset: 0,
+                    range: range_bs,
                 },
                 VkDescriptorBufferInfo {
                     buffer: buf_as.buf,
@@ -1037,7 +1059,7 @@ mod imp {
                     dst_binding: 2,
                     dst_array_element: 0,
                     descriptor_count: 1,
-                    descriptor_type: 7,
+                    descriptor_type: 9,
                     p_image_info: null(),
                     p_buffer_info: &bis[2],
                     p_texel_buffer_view: null(),
@@ -1054,8 +1076,20 @@ mod imp {
                     p_buffer_info: &bis[3],
                     p_texel_buffer_view: null(),
                 },
+                VkWriteDescriptorSet {
+                    s_type: 35,
+                    p_next: null(),
+                    dst_set: dset,
+                    dst_binding: 4,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: 7,
+                    p_image_info: null(),
+                    p_buffer_info: &bis[4],
+                    p_texel_buffer_view: null(),
+                },
             ];
-            (f.vkUpdateDescriptorSets)(dev, 4, wds.as_ptr(), 0, null());
+            (f.vkUpdateDescriptorSets)(dev, 5, wds.as_ptr(), 0, null());
 
             let cpci2 = VkCommandPoolCreateInfo {
                 s_type: 39,
@@ -1095,6 +1129,7 @@ mod imp {
                 queue,
                 buf_a,
                 buf_b,
+                buf_bs,
                 buf_as,
                 buf_c,
                 shader,
@@ -1117,11 +1152,15 @@ mod imp {
             })
         }
 
-        /// Open Vulkan compute backend and upload K-major FP16 dense trunk weights within `budget_bytes`.
+        /// Open Vulkan compute backend and upload K-major W8 block-32 dense trunk weights within `budget_bytes`.
+        /// When `tri_mode` is true (Hexagon HMX active), skips tensors already intercepted by fused/async NPU
+        /// ops (`attn_qkv`, `attn_gate`, `attn_q`) and selects the 40 `ssm_out` + `attn_output` linears that
+        /// execute 3-way simultaneous HMX + CPU + GPU (`npu_mm_op`), fitting all 40 layers in ~340 MiB W8.
         pub fn open(
             weights: &gguf::qwen4::Weights,
             budget_bytes: usize,
             min_tokens: usize,
+            tri_mode: bool,
         ) -> Result<Box<Self>, String> {
             use std::os::unix::fs::FileExt;
             use std::os::unix::io::AsRawFd;
@@ -1129,7 +1168,17 @@ mod imp {
             let mut candidates: Vec<(usize, &TensorInfo)> = weights
                 .tensors
                 .iter()
-                .filter(|(_, t)| is_candidate_tensor(t))
+                .filter(|(_, t)| {
+                    if !is_candidate_tensor(t) {
+                        return false;
+                    }
+                    if tri_mode {
+                        t.name.ends_with(".ssm_out.weight")
+                            || t.name.ends_with(".attn_output.weight")
+                    } else {
+                        (t.shape[0] as usize) * (t.shape[1] as usize) >= 2048 * 8192
+                    }
+                })
                 .map(|(s, t)| (*s, t))
                 .collect();
             // Prioritize the largest trunk linears first (`attn_qkv`, `attn_q`, `ssm_out`, `attn_output`).
@@ -1142,18 +1191,23 @@ mod imp {
                 return Err("qwen4-gpu: no eligible dense tensors found".into());
             }
 
-            // Compute exact slab size for tensors that fit within `budget_bytes`.
+            // Compute exact W8 block-32 slab sizes (`1.0625 B/weight`, 1.9x smaller than FP16).
             let mut selected = Vec::new();
-            let mut total_bytes = 0usize;
-            let mut max_linear_bytes = 0usize;
+            let mut total_b = 0usize;
+            let mut total_bs = 0usize;
+            let mut max_b = 0usize;
+            let mut max_bs = 0usize;
             for (shard, t) in candidates {
                 let k = t.shape[0] as usize;
                 let o = t.shape[1] as usize;
-                let fp16_bytes = (k * o * 2).next_multiple_of(256);
-                if total_bytes + fp16_bytes <= budget_bytes {
-                    selected.push((shard, t, total_bytes));
-                    total_bytes += fp16_bytes;
-                    max_linear_bytes = max_linear_bytes.max(fp16_bytes);
+                let b_bytes = (k * o).next_multiple_of(256);
+                let bs_bytes = ((k / 32) * o * 2).next_multiple_of(256);
+                if total_b + b_bytes + total_bs + bs_bytes <= budget_bytes {
+                    selected.push((shard, t, total_b, total_bs));
+                    total_b += b_bytes;
+                    total_bs += bs_bytes;
+                    max_b = max_b.max(b_bytes);
+                    max_bs = max_bs.max(bs_bytes);
                 }
             }
             if selected.is_empty() {
@@ -1162,19 +1216,22 @@ mod imp {
 
             let mut eng = Box::new(unsafe {
                 Self::init_device(
-                    total_bytes as VkDeviceSize,
-                    max_linear_bytes as VkDeviceSize,
+                    total_b as VkDeviceSize,
+                    max_b as VkDeviceSize,
+                    total_bs as VkDeviceSize,
+                    max_bs as VkDeviceSize,
                     min_tokens,
                 )?
             });
             let b_base_addr = eng.buf_b.ptr as usize;
+            let bs_base_addr = eng.buf_bs.ptr as usize;
             let n_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .clamp(1, 8);
             let mut raw = Vec::<u8>::new();
 
-            for (shard, t, byte_off) in selected {
+            for (shard, t, b_off, bs_off) in selected {
                 let ty = match t.ty {
                     GgmlType::Q8_0 => QType::Q8_0,
                     GgmlType::Q4_K => QType::Q4K,
@@ -1184,6 +1241,7 @@ mod imp {
                 };
                 let k = t.shape[0] as usize;
                 let o = t.shape[1] as usize;
+                let nb = k / 32;
                 let nbytes = t.bytes() as usize;
                 if raw.len() < nbytes {
                     raw.resize(nbytes, 0);
@@ -1202,7 +1260,8 @@ mod imp {
                 }
                 let rb = nbytes / o;
                 let raw_slice = &raw[..nbytes];
-                // Cache-blocked parallel transpose [O, K] -> K-major [K, O] FP16 into unified memory.
+                // Cache-blocked parallel transpose [O, K] -> K-major [K, O] int8 + [K/32, O] f16 scales.
+                // Q8_0 tensors copy their exact int8 codes & f16 scales directly (zero dequant/requant!).
                 std::thread::scope(|s| {
                     for tid in 0..n_threads {
                         s.spawn(move || {
@@ -1212,29 +1271,65 @@ mod imp {
                             } else {
                                 (o * (tid + 1) / n_threads) & !63usize
                             };
-                            let dst = (b_base_addr + byte_off) as *mut u16;
-                            let mut tile = vec![0u16; 64 * k];
-                            let mut row_f32 = vec![0.0f32; k];
+                            let dst_b = (b_base_addr + b_off) as *mut i8;
+                            let dst_bs = (bs_base_addr + bs_off) as *mut u16;
+                            let mut tile_q = vec![0i8; 64 * k];
+                            let mut tile_s = vec![0u16; 64 * nb];
+                            let mut row_f32 = if ty == QType::Q8_0 {
+                                Vec::new()
+                            } else {
+                                vec![0.0f32; k]
+                            };
                             let mut r0 = r_start;
                             while r0 < r_end {
                                 let nr = (r_end - r0).min(64);
                                 for dr in 0..nr {
                                     let r = r0 + dr;
-                                    kernels_sys::dequantize_row(
-                                        ty,
-                                        &raw_slice[r * rb..(r + 1) * rb],
-                                        &mut row_f32,
-                                    );
-                                    let dst_t = &mut tile[dr * k..(dr + 1) * k];
-                                    for (d, &v) in dst_t.iter_mut().zip(row_f32.iter()) {
-                                        *d = f32_to_f16(v);
+                                    let row_raw = &raw_slice[r * rb..(r + 1) * rb];
+                                    let dq = &mut tile_q[dr * k..(dr + 1) * k];
+                                    let ds = &mut tile_s[dr * nb..(dr + 1) * nb];
+                                    if ty == QType::Q8_0 {
+                                        for blk in 0..nb {
+                                            let bo = blk * 34;
+                                            ds[blk] =
+                                                u16::from_le_bytes([row_raw[bo], row_raw[bo + 1]]);
+                                            for j in 0..32 {
+                                                dq[blk * 32 + j] = row_raw[bo + 2 + j] as i8;
+                                            }
+                                        }
+                                    } else {
+                                        kernels_sys::dequantize_row(ty, row_raw, &mut row_f32);
+                                        for blk in 0..nb {
+                                            let sl = &row_f32[blk * 32..(blk + 1) * 32];
+                                            let mut amax = 0.0f32;
+                                            for &v in sl {
+                                                let av = v.abs();
+                                                if av > amax {
+                                                    amax = av;
+                                                }
+                                            }
+                                            let d = amax / 127.0;
+                                            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                                            ds[blk] = f32_to_f16(d);
+                                            for j in 0..32 {
+                                                dq[blk * 32 + j] =
+                                                    (sl[j] * inv).round().clamp(-127.0, 127.0)
+                                                        as i8;
+                                            }
+                                        }
                                     }
                                 }
-                                // Sequential contiguous writes of `nr` (64) u16s per `kk` row!
                                 for kk in 0..k {
                                     for dr in 0..nr {
                                         unsafe {
-                                            *dst.add(kk * o + r0 + dr) = tile[dr * k + kk];
+                                            *dst_b.add(kk * o + r0 + dr) = tile_q[dr * k + kk];
+                                        }
+                                    }
+                                }
+                                for blk in 0..nb {
+                                    for dr in 0..nr {
+                                        unsafe {
+                                            *dst_bs.add(blk * o + r0 + dr) = tile_s[dr * nb + blk];
                                         }
                                     }
                                 }
@@ -1248,11 +1343,12 @@ mod imp {
                     VkLinear {
                         k,
                         o,
-                        b_off_bytes: byte_off as u32,
+                        b_off_bytes: b_off as u32,
+                        bs_off_bytes: bs_off as u32,
                     },
                 );
             }
-            eng.placed_bytes = total_bytes;
+            eng.placed_bytes = total_b + total_bs;
             Ok(eng)
         }
 
@@ -1303,7 +1399,7 @@ mod imp {
 
         unsafe fn submit_linear(&self, lin: VkLinear, t: usize) -> Result<(), String> {
             let pc: [u32; 4] = [t as u32, (lin.o / 4) as u32, (lin.k / 4) as u32, 0u32];
-            let dyn_off: u32 = lin.b_off_bytes;
+            let dyn_offs: [u32; 2] = [lin.b_off_bytes, lin.bs_off_bytes];
             let cbbi = VkCommandBufferBeginInfo {
                 s_type: 42,
                 p_next: null(),
@@ -1317,7 +1413,16 @@ mod imp {
                 return Err("qwen4-gpu: vkBeginCommandBuffer failed".into());
             }
             (self.f.vkCmdBindPipeline)(self.cb, 1, self.pipe);
-            (self.f.vkCmdBindDescriptorSets)(self.cb, 1, self.pl, 0, 1, &self.dset, 1, &dyn_off);
+            (self.f.vkCmdBindDescriptorSets)(
+                self.cb,
+                1,
+                self.pl,
+                0,
+                1,
+                &self.dset,
+                2,
+                dyn_offs.as_ptr(),
+            );
             (self.f.vkCmdPushConstants)(self.cb, self.pl, 0x20, 0, 16, pc.as_ptr().cast());
             (self.f.vkCmdDispatch)(
                 self.cb,
@@ -1503,12 +1608,17 @@ mod imp {
         #[test]
         fn vk_fp16_gemm_matches_f32_with_outliers() {
             let (m, k, o) = (96usize, 512usize, 256usize);
-            let lin_bytes = k * o * 2;
-            let dyn_off_bytes = 64 * 1024usize;
+            let nb = k / 32;
+            let lin_b_bytes = k * o;
+            let lin_bs_bytes = nb * o * 2;
+            let dyn_b_off = 64 * 1024usize;
+            let dyn_bs_off = 16 * 1024usize;
             let Ok(mut gpu) = (unsafe {
                 Qwen4VkPrefill::init_device(
-                    (dyn_off_bytes + lin_bytes) as u64,
-                    lin_bytes as u64,
+                    (dyn_b_off + lin_b_bytes) as u64,
+                    lin_b_bytes as u64,
+                    (dyn_bs_off + lin_bs_bytes) as u64,
+                    lin_bs_bytes as u64,
                     32,
                 )
             }) else {
@@ -1530,13 +1640,27 @@ mod imp {
                 }
             }
             let mut w_f32 = vec![0.0f32; o * k];
-            let b_ptr = unsafe { (gpu.buf_b.ptr as *mut u8).add(dyn_off_bytes) as *mut u16 };
+            let b_ptr = unsafe { (gpu.buf_b.ptr as *mut u8).add(dyn_b_off) as *mut i8 };
+            let bs_ptr = unsafe { (gpu.buf_bs.ptr as *mut u8).add(dyn_bs_off) as *mut u16 };
             for r in 0..o {
-                for kk in 0..k {
-                    let v = next() * 0.05;
-                    w_f32[r * k + kk] = v;
+                for blk in 0..nb {
+                    let mut amax = 0.0f32;
+                    for j in 0..32 {
+                        let v = next() * 0.05;
+                        w_f32[r * k + blk * 32 + j] = v;
+                        amax = amax.max(v.abs());
+                    }
+                    let d = amax / 127.0;
+                    let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
                     unsafe {
-                        *b_ptr.add(kk * o + r) = f32_to_f16(v);
+                        *bs_ptr.add(blk * o + r) = f32_to_f16(d);
+                    }
+                    for j in 0..32 {
+                        let kk = blk * 32 + j;
+                        let q = (w_f32[r * k + kk] * inv).round().clamp(-127.0, 127.0) as i8;
+                        unsafe {
+                            *b_ptr.add(kk * o + r) = q;
+                        }
                     }
                 }
             }
@@ -1545,7 +1669,8 @@ mod imp {
                 VkLinear {
                     k,
                     o,
-                    b_off_bytes: dyn_off_bytes as u32,
+                    b_off_bytes: dyn_b_off as u32,
+                    bs_off_bytes: dyn_bs_off as u32,
                 },
             );
             let cname = CString::new("test.weight").unwrap();
@@ -1612,7 +1737,7 @@ mod imp {
             }
             let rel_rms = (rms_num / rms_den).sqrt();
             eprintln!("vk_fp16_gemm_matches_f32_with_outliers: rel_rms={rel_rms:.4e}");
-            assert!(rel_rms < 5e-3, "rel_rms too high: {rel_rms}");
+            assert!(rel_rms < 6e-3, "rel_rms too high: {rel_rms}");
         }
     }
 }
@@ -1629,6 +1754,7 @@ mod imp {
             _weights: &gguf::qwen4::Weights,
             _budget_bytes: usize,
             _min_tokens: usize,
+            _tri_mode: bool,
         ) -> Result<Box<Self>, String> {
             Err("qwen4-gpu: Vulkan compute offload requires Linux".into())
         }

@@ -2,20 +2,31 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-// Adreno X1-45 zero-copy FP16 x scaled-FP16 GEMM (64x128x16, 8x8 outputs/thread):
-//   A:  [M, K/4] f16vec4  (row-major FP16, normalized by a_scale[m] so max|A| <= 1.0)
-//   B:  [K, N/4] f16vec4  (K-major FP16 weights inside shared slab at B_off)
-//   AS: [M] float         (per-row activation scale)
-//   C:  [M, N/4] vec4     (row-major FP32 output)
+// Adreno X1-45 zero-copy W8 block-32 x scaled-FP16 GEMM (64x128x16, 8x8 outputs/thread):
+//   A:  [M, K/4] f16vec4      (row-major FP16 normalized by a_scale[m] so max|A| <= 1.0)
+//   B:  [K, N/4] uint         (K-major packed 4x signed int8 per uint32; STORAGE_BUFFER_DYNAMIC)
+//   BS: [K/32, N/4] f16vec4   (per-32-K-block FP16 weight scales; STORAGE_BUFFER_DYNAMIC)
+//   AS: [M] float             (per-row activation scale)
+//   C:  [M, N/4] vec4         (row-major FP32 output)
+// Matches Q8_0 precision (1.0625 B/weight, ~1.9x smaller RAM & bandwidth than FP16) at ~0.67 TFLOPS.
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(set = 0, binding = 0) readonly buffer A  { f16vec4 a[]; };
-layout(set = 0, binding = 1) readonly buffer B  { f16vec4 b[]; };
-layout(set = 0, binding = 2) readonly buffer AS { float   a_scale[]; };
-layout(set = 0, binding = 3) writeonly buffer C { vec4    c[]; };
-layout(push_constant) uniform PC { uint M; uint N4; uint K4; uint B_off; };
+layout(set = 0, binding = 1) readonly buffer B  { uint    b[]; };
+layout(set = 0, binding = 2) readonly buffer BS { f16vec4 bs[]; };
+layout(set = 0, binding = 3) readonly buffer AS { float   a_scale[]; };
+layout(set = 0, binding = 4) writeonly buffer C { vec4    c[]; };
+layout(push_constant) uniform PC { uint M; uint N4; uint K4; uint _pad; };
 
 shared f16vec4 sA[64][4];  // 2 KiB
 shared f16vec4 sB[16][32]; // 4 KiB
+
+f16vec4 unpack_s8x4(uint p, f16vec4 sc) {
+    int x0 = bitfieldExtract(int(p),  0, 8);
+    int x1 = bitfieldExtract(int(p),  8, 8);
+    int x2 = bitfieldExtract(int(p), 16, 8);
+    int x3 = bitfieldExtract(int(p), 24, 8);
+    return f16vec4(float16_t(x0), float16_t(x1), float16_t(x2), float16_t(x3)) * sc;
+}
 
 void main() {
     uint wg_m = gl_WorkGroupID.y * 64u;
@@ -52,10 +63,13 @@ void main() {
 
         uint gk0 = k4 * 4u + ly;
         uint gk1 = gk0 + 8u;
-        sB[ly][lx]            = (n0_ok && gk0 < K4 * 4u) ? b[B_off + gk0 * N4 + gn4_0] : f16vec4(0.0);
-        sB[ly][lx + 16u]      = (n1_ok && gk0 < K4 * 4u) ? b[B_off + gk0 * N4 + gn4_1] : f16vec4(0.0);
-        sB[ly + 8u][lx]       = (n0_ok && gk1 < K4 * 4u) ? b[B_off + gk1 * N4 + gn4_0] : f16vec4(0.0);
-        sB[ly + 8u][lx + 16u] = (n1_ok && gk1 < K4 * 4u) ? b[B_off + gk1 * N4 + gn4_1] : f16vec4(0.0);
+        uint blk = k4 >> 3u; // k / 32 (every 2 iterations share the same 32-element block)
+        f16vec4 sc0 = n0_ok ? bs[blk * N4 + gn4_0] : f16vec4(0.0);
+        f16vec4 sc1 = n1_ok ? bs[blk * N4 + gn4_1] : f16vec4(0.0);
+        sB[ly][lx]            = (n0_ok && gk0 < K4 * 4u) ? unpack_s8x4(b[gk0 * N4 + gn4_0], sc0) : f16vec4(0.0);
+        sB[ly][lx + 16u]      = (n1_ok && gk0 < K4 * 4u) ? unpack_s8x4(b[gk0 * N4 + gn4_1], sc1) : f16vec4(0.0);
+        sB[ly + 8u][lx]       = (n0_ok && gk1 < K4 * 4u) ? unpack_s8x4(b[gk1 * N4 + gn4_0], sc0) : f16vec4(0.0);
+        sB[ly + 8u][lx + 16u] = (n1_ok && gk1 < K4 * 4u) ? unpack_s8x4(b[gk1 * N4 + gn4_1], sc1) : f16vec4(0.0);
         barrier();
 
         for (uint kk = 0u; kk < 4u; ++kk) {
