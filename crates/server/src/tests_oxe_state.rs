@@ -388,5 +388,90 @@ fn oxe_engine_dspark_lossless_parity_and_rewind() {
     spec.restore(&snap).unwrap();
     assert_eq!(spec.n_past(), p_snap);
 
+    // Verify full DSpark 5-layer KV persistence across `save_state`/`load_state` AND
+    // segmented `kv_rows_save`/`snap_save_live`/`kv_rows_load`/`snap_load`!
+    let mut state_bytes = Vec::new();
+    spec.save_state(&mut state_bytes).unwrap();
+    let mut kv_bytes = Vec::new();
+    spec.kv_rows_save(0, p_snap, &mut kv_bytes).unwrap();
+    assert_eq!(kv_bytes.len(), p_snap * spec.kv_row_bytes());
+    let mut snap_bytes = Vec::new();
+    spec.snap_save_live(&mut snap_bytes).unwrap();
+
+    // Reference continuation from live `spec`
+    let mut live_cont = Vec::new();
+    let mut cur = next;
+    for _ in 0..4 {
+        let (_extra, g) = spec.decode_spec_argmax(cur).unwrap().unwrap();
+        live_cont.extend_from_slice(&g);
+        cur = *g.last().unwrap();
+    }
+
+    // 1. Restore via monolithic `load_state` on a freshly reset engine: DSpark MUST stay active!
+    let mut restored_state = OxeEngine::open_cache(
+        &target,
+        Some(&draft),
+        &[0, 1],
+        None,
+        16,
+        512,
+        7,
+        Some(dir.join("cache-spec")),
+    )
+    .unwrap();
+    restored_state
+        .load_state(&mut &state_bytes[..], p_snap)
+        .unwrap();
+    assert_eq!(restored_state.n_past(), p_snap);
+    let c0 = restored_state.spec_counters();
+    let mut st_cont = Vec::new();
+    let mut cur = next;
+    for _ in 0..4 {
+        let (_extra, g) = restored_state.decode_spec_argmax(cur).unwrap().unwrap();
+        st_cont.extend_from_slice(&g);
+        cur = *g.last().unwrap();
+    }
+    assert_eq!(
+        st_cont, live_cont,
+        "DSpark load_state continuation diverged"
+    );
+    assert!(
+        restored_state.spec_counters().0 > c0.0,
+        "DSpark was disabled after load_state!"
+    );
+
+    // 2. Restore via segmented `kv_rows_load` + `snap_load`: DSpark MUST stay active!
+    let mut restored_snap = OxeEngine::open_cache(
+        &target,
+        Some(&draft),
+        &[0, 1],
+        None,
+        16,
+        512,
+        7,
+        Some(dir.join("cache-spec")),
+    )
+    .unwrap();
+    restored_snap
+        .kv_rows_load(0, p_snap, &mut &kv_bytes[..])
+        .unwrap();
+    restored_snap
+        .snap_load(&mut &snap_bytes[..], p_snap)
+        .unwrap();
+    assert_eq!(restored_snap.n_past(), p_snap);
+    let c0 = restored_snap.spec_counters();
+    let mut sn_cont = Vec::new();
+    let mut cur = next;
+    for _ in 0..4 {
+        let (_extra, g) = restored_snap.decode_spec_argmax(cur).unwrap().unwrap();
+        sn_cont.extend_from_slice(&g);
+        cur = *g.last().unwrap();
+    }
+    assert_eq!(sn_cont, live_cont, "DSpark snap_load continuation diverged");
+    assert!(
+        restored_snap.spec_counters().0 > c0.0,
+        "DSpark was disabled after snap_load!"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

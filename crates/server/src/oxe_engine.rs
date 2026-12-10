@@ -17,7 +17,7 @@
 //!   [`Engine::decode_spec`]; output is bit-identical to MTP off.
 
 use crate::engine::{Engine, EngineError, Result};
-use model::dflash::{is_dflash_gguf, DsparkDriver, DsparkModel};
+use model::dflash::{is_dflash_gguf, DsparkDriver, DsparkModel, DsparkSnapshot};
 use model::engine::{Engine as Core, EngineConfig, EngineOptions, RecurrentSnapshot};
 use model::mtp::{MtpDriver, MtpWeights};
 use model::weights::LoadOptions;
@@ -56,6 +56,9 @@ pub struct OxeSnapshot {
     /// pairs (tokens + target h rows) and the target h_nextn of position pos-1 (the draft input).
     /// A restore imports it exactly, so a resumed MTP run has the uninterrupted run's draft state.
     mtp: Option<MtpState>,
+    /// DSpark driver state at the snapshot position (KV length + SAM token history; live DSpark KV
+    /// stays in place for RAM restore and is written/read via `kv_rows_*` for disk snapshots).
+    dspark: Option<DsparkSnapshot>,
 }
 
 /// [`MtpDriver::export_state`]: (q, catch-up tokens, their h rows, h_prev).
@@ -123,10 +126,11 @@ impl MtpState {
     }
 }
 
-/// Snapshot file tag after the recurrent part: no MTP / MTP driver state v2 (q + catch-up + h_prev).
+/// Snapshot file tag after the recurrent part: no spec / MTP driver state v2 / DSpark KV v1.
 /// (Tag 1, P2's h_prev only, is refused: the state store's format version moved with it.)
 const SNAP_NO_MTP: u8 = 0;
 const SNAP_MTP_V2: u8 = 2;
+const SNAP_DSPARK_V1: u8 = 3;
 
 impl OxeEngine {
     /// PREFILL-LONG: the prefill attention kernel choice of the model engine (default from
@@ -307,7 +311,7 @@ impl OxeEngine {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| src.display().to_string());
-            mtp_id = Some(format!("dspark:{fname}:{}", dmodel.quant.name()));
+            mtp_id = Some(format!("dspark:{fname}:{}:kv1", dmodel.quant.name()));
             let mut eng = Core::with_options(
                 plan,
                 ws,
@@ -320,12 +324,14 @@ impl OxeEngine {
             )?;
             let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
             eprintln!(
-                "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, quant {}, conf_thresh {:.2}, taps {:?})",
+                "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, quant {}, markov {}, stop {}, sam={}, taps {:?})",
                 drv.model.cfg.n_layer,
                 drv.model.cfg.block_size,
                 drv.depth,
                 drv.model.quant.name(),
-                drv.conf_thresh,
+                drv.model.markov_mode.name(),
+                drv.stop_policy_summary(),
+                drv.sam_enabled,
                 drv.model.cfg.tap_layers,
             );
             (eng, None, Some(drv))
@@ -667,25 +673,33 @@ impl Engine for OxeEngine {
         Ok(())
     }
     fn snapshot(&mut self) -> Result<OxeSnapshot> {
+        let pool = &self.pool;
         Ok(OxeSnapshot {
             rec: self.eng.save_recurrent(),
             mtp: self.mtp.as_ref().map(MtpState::of),
+            dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
         })
     }
     fn snapshot_reuse(&mut self, old: OxeSnapshot) -> Result<OxeSnapshot> {
         let rec = self.eng.save_recurrent_into(old.rec);
+        let pool = &self.pool;
         Ok(OxeSnapshot {
             rec,
             mtp: self.mtp.as_ref().map(MtpState::of),
+            dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
         })
     }
     fn state_size_hint(&self) -> usize {
-        // + MTP rows when on (h per position): a hint only
+        // + MTP rows / DSpark KV rows when on: a hint only
         self.eng.state_bytes()
             + self
                 .mtp
                 .as_ref()
                 .map_or(0, |_| self.eng.pos() * 4 * self.eng.plan.desc.n_embd)
+            + self
+                .dspark
+                .as_ref()
+                .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
     }
     fn restore(&mut self, s: &OxeSnapshot) -> Result<()> {
         if s.rec.pos > self.eng.pos() {
@@ -696,12 +710,18 @@ impl Engine for OxeEngine {
         self.eng.restore_recurrent(&s.rec);
         self.restore_mtp(s.mtp.as_ref());
         if let Some(d) = &mut self.dspark {
-            d.sync(self.eng.pos());
+            if let Some(ds) = &s.dspark {
+                d.restore_snapshot(ds);
+            } else {
+                d.sync(self.eng.pos());
+            }
         }
         Ok(())
     }
     fn snapshot_bytes(s: &OxeSnapshot) -> usize {
-        s.rec.bytes() + s.mtp.as_ref().map_or(0, MtpState::bytes)
+        s.rec.bytes()
+            + s.mtp.as_ref().map_or(0, MtpState::bytes)
+            + s.dspark.as_ref().map_or(0, DsparkSnapshot::bytes)
     }
     fn state_id(&self) -> Option<String> {
         #[cfg(feature = "npu-prefill")]
@@ -720,39 +740,55 @@ impl Engine for OxeEngine {
         ))
     }
     fn kv_row_bytes(&self) -> usize {
-        self.eng.kv_row_bytes()
+        self.eng.kv_row_bytes() + self.dspark.as_ref().map_or(0, DsparkDriver::kv_row_bytes)
     }
     fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn std::io::Write) -> Result<()> {
         self.eng
             .write_kv_rows(a, b, w)
-            .map_err(|e| EngineError(format!("save kv rows: {e}")))
+            .map_err(|e| EngineError(format!("save kv rows: {e}")))?;
+        if let Some(d) = &mut self.dspark {
+            d.flush_pending(&self.pool);
+            d.write_kv_rows(a, b, w)
+                .map_err(|e| EngineError(format!("save dspark kv rows: {e}")))?;
+        }
+        Ok(())
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
         self.eng
             .read_kv_rows(a, b, r)
-            .map_err(|e| EngineError(format!("load kv rows: {e}")))
+            .map_err(|e| EngineError(format!("load kv rows: {e}")))?;
+        if let Some(d) = &mut self.dspark {
+            d.read_kv_rows(a, b, r)
+                .map_err(|e| EngineError(format!("load dspark kv rows: {e}")))?;
+        }
+        Ok(())
     }
     fn snap_save(&mut self, s: &OxeSnapshot, w: &mut dyn std::io::Write) -> Result<()> {
         let e = |e: std::io::Error| EngineError(format!("save snapshot: {e}"));
         s.rec.write_to(w).map_err(e)?;
-        match &s.mtp {
-            Some(m) => {
-                w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
-                m.write(w).map_err(e)
-            }
-            None => w.write_all(&[SNAP_NO_MTP]).map_err(e),
+        if let Some(m) = &s.mtp {
+            w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
+            m.write(w).map_err(e)
+        } else if let Some(ds) = &s.dspark {
+            w.write_all(&[SNAP_DSPARK_V1]).map_err(e)?;
+            ds.write(w).map_err(e)
+        } else {
+            w.write_all(&[SNAP_NO_MTP]).map_err(e)
         }
     }
     fn snap_save_live(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
         // straight from the live buffers: no 63 MiB snapshot copy (shutdown memory floor, M2)
         let e = |e: std::io::Error| EngineError(format!("save snapshot: {e}"));
         self.eng.write_recurrent(w).map_err(e)?;
-        match &self.mtp {
-            Some(d) => {
-                w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
-                MtpState::of(d).write(w).map_err(e)
-            }
-            None => w.write_all(&[SNAP_NO_MTP]).map_err(e),
+        if let Some(d) = &self.mtp {
+            w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
+            MtpState::of(d).write(w).map_err(e)
+        } else if let Some(d) = &mut self.dspark {
+            let ds = d.snapshot(&self.pool);
+            w.write_all(&[SNAP_DSPARK_V1]).map_err(e)?;
+            ds.write(w).map_err(e)
+        } else {
+            w.write_all(&[SNAP_NO_MTP]).map_err(e)
         }
     }
     fn snap_load(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
@@ -766,20 +802,30 @@ impl Engine for OxeEngine {
         }
         let mut b1 = [0u8; 1];
         r.read_exact(&mut b1).map_err(e)?;
-        let mtp = match (b1[0], self.mtp.is_some()) {
-            (SNAP_NO_MTP, false) => None,
-            (SNAP_MTP_V2, true) => {
-                Some(MtpState::read(r, self.eng.plan.desc.n_embd, n_pos).map_err(e)?)
+        match (b1[0], self.mtp.is_some(), self.dspark.is_some()) {
+            (SNAP_NO_MTP, false, false) => {
+                self.eng.restore_recurrent(&rec);
+                self.restore_mtp(None);
+                Ok(())
             }
-            _ => {
-                return Err(EngineError(
-                    "load snapshot: MTP state does not match this engine".into(),
-                ))
+            (SNAP_MTP_V2, true, false) => {
+                let mtp = MtpState::read(r, self.eng.plan.desc.n_embd, n_pos).map_err(e)?;
+                self.eng.restore_recurrent(&rec);
+                self.restore_mtp(Some(&mtp));
+                Ok(())
             }
-        };
-        self.eng.restore_recurrent(&rec);
-        self.restore_mtp(mtp.as_ref());
-        Ok(())
+            (SNAP_DSPARK_V1, false, true) => {
+                let ds = DsparkSnapshot::read(r, n_pos).map_err(e)?;
+                self.eng.restore_recurrent(&rec);
+                if let Some(d) = &mut self.dspark {
+                    d.restore_snapshot(&ds);
+                }
+                Ok(())
+            }
+            _ => Err(EngineError(
+                "load snapshot: speculative state does not match this engine".into(),
+            )),
+        }
     }
     fn arith_id(&self) -> String {
         // every env knob that selects an arithmetic path (attention, prefill tiling / grouping,
@@ -826,6 +872,10 @@ impl Engine for OxeEngine {
                 w.write_all(&x.to_le_bytes()).map_err(e)?;
             }
         }
+        if let Some(d) = &mut self.dspark {
+            d.flush_pending(&self.pool);
+            d.save_kv(w).map_err(e)?;
+        }
         Ok(())
     }
     fn load_state(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
@@ -854,6 +904,9 @@ impl Engine for OxeEngine {
             let (h, hl) = f.split_at(n * ne);
             d.import_state(&self.eng, q, toks, h.to_vec(), hl)
                 .map_err(EngineError)?;
+        }
+        if let Some(d) = &mut self.dspark {
+            d.load_kv(r, n_pos).map_err(e)?;
         }
         Ok(())
     }
