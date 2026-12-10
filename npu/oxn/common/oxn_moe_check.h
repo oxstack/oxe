@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * Fused routed-MoE FFN (gate + up + HVX SwiGLU + down) wire contract (OXN_OP_MOE_FFN = 15).
- * Supports native block_lut4_r4 (IQ4_XS, IQ3_S, IQ3_XXS), Q4_K_8x8, and Q5_K_8x8 directly
+ * Supports native block_lut4_r4 (IQ4_XS, IQ3_S, IQ3_XXS), Q4_K_8x8, Q5_K_8x8, and Q6_K_8x8 directly
  * in the exact gate|up|down sidecar layout with variable padded row tiles R_e per expert.
  */
 #ifndef OXN_MOE_CHECK_H
@@ -21,6 +21,7 @@ enum oxn_moe_kind {
     OXN_MOE_LUT4_IQ3_XXS = 2u,  /* block_lut4_r4 (560 B / 4 rows x 256 K) */
     OXN_MOE_Q4K_8X8      = 4u,  /* block_q4_Kx8  (1152 B / 8 rows x 256 K) */
     OXN_MOE_Q5K_8X8      = 5u,  /* block_q5_Kx8  (1408 B / 8 rows x 256 K) */
+    OXN_MOE_Q6K_8X8      = 6u,  /* block_q6_Kx8  (1680 B / 8 rows x 256 K) */
 };
 
 /* Flags (a[13]) */
@@ -50,7 +51,7 @@ static inline uint32_t oxn_moe_desc_wslot(uint32_t raw, uint32_t flags, uint32_t
 static inline uint32_t oxn_moe_kind_valid(uint32_t kind) {
     return kind == OXN_MOE_LUT4_IQ4_XS || kind == OXN_MOE_LUT4_IQ3_S ||
            kind == OXN_MOE_LUT4_IQ3_XXS || kind == OXN_MOE_Q4K_8X8 ||
-           kind == OXN_MOE_Q5K_8X8;
+           kind == OXN_MOE_Q5K_8X8 || kind == OXN_MOE_Q6K_8X8;
 }
 
 /* Bytes for 32 output rows across K columns (K multiple of 256) */
@@ -65,6 +66,8 @@ static inline uint32_t oxn_moe_strip32_bytes(uint32_t kind, uint32_t K) {
             return 4u * nb * 1152u;   /* 4 groups of 8 rows */
         case OXN_MOE_Q5K_8X8:
             return 4u * nb * 1408u;   /* 4 groups of 8 rows */
+        case OXN_MOE_Q6K_8X8:
+            return 4u * nb * 1680u;   /* 4 groups of 8 rows */
         default:
             return 0u;
     }

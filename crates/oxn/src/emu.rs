@@ -10,9 +10,9 @@ use std::time::Instant;
 use crate::{
     moe_matrix_bytes, Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeDesc, MoeFfnArgs,
     GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_W8, GF_YCOL, HC_CAP_CHAIN, HC_MAX_M, MAX_SLOTS,
-    MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT, MOE_F_GATE_ONLY, MOE_F_KNOWN,
-    MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS,
-    MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
+    MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY,
+    MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS,
+    MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8,
 };
 
 const ALIGN: usize = 4096;
@@ -148,6 +148,112 @@ fn tile_idx(i: usize, j: usize) -> usize {
 #[inline]
 fn u16_at(b: &[u8], pos: usize) -> u16 {
     u16::from_le_bytes([b[pos], b[pos + 1]])
+}
+
+/// Exact scalar dequantization of `block_q4_Kx8` (`is_q5 = false`, 1152 B) or
+/// `block_q5_Kx8` (`is_q5 = true`, 1408 B) into row-major `[o, k]` f32 weights.
+fn deq_q45k_matrix_f32(src: &[u8], o: usize, k: usize, is_q5: bool) -> Vec<f32> {
+    let blk_bytes = if is_q5 { 1408usize } else { 1152usize };
+    let no = o / 32;
+    let nb = k / 256;
+    let strip_bytes = 4 * nb * blk_bytes;
+    let qs_base = if is_q5 { 384usize } else { 128usize };
+    let mut out = vec![0f32; o * k];
+    for ot in 0..no {
+        let strip = &src[ot * strip_bytes..(ot + 1) * strip_bytes];
+        for g in 0..4 {
+            for kb in 0..nb {
+                let b = &strip[(g * nb + kb) * blk_bytes..(g * nb + kb + 1) * blk_bytes];
+                for j in 0..8 {
+                    let row = ot * 32 + g * 8 + j;
+                    let d = half_to_f32(u16_at(b, 2 * j));
+                    let dmin = half_to_f32(u16_at(b, 16 + 2 * j));
+                    for ib in 0..8 {
+                        let sc = &b[32 + 12 * ib..32 + 12 * ib + 12];
+                        let c = j & 3;
+                        let sv = if j < 4 {
+                            (sc[c] & 63) as u32
+                        } else {
+                            ((sc[8 + c] & 15) | ((sc[c] >> 6) << 4)) as u32
+                        };
+                        let mv = if j < 4 {
+                            (sc[4 + c] & 63) as u32
+                        } else {
+                            ((sc[8 + c] >> 4) | ((sc[4 + c] >> 6) << 4)) as u32
+                        };
+                        let scale = d * sv as f32;
+                        let minv = dmin * mv as f32;
+                        let sb = ib >> 1;
+                        let hi_nib = (ib & 1) != 0;
+                        for kl in 0..32 {
+                            let chunk = kl >> 3;
+                            let pos = kl & 7;
+                            let qbyte = b[qs_base + sb * 256 + chunk * 64 + j * 8 + pos];
+                            let mut q = if hi_nib { qbyte >> 4 } else { qbyte & 0x0f } as u32;
+                            if is_q5 {
+                                let hbyte = b[128 + chunk * 64 + j * 8 + pos];
+                                q |= (((hbyte >> ib) & 1) as u32) << 4;
+                            }
+                            out[row * k + kb * 256 + ib * 32 + kl] = scale * q as f32 - minv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact scalar dequantization of `block_q6_Kx8` (1680 B / 8 rows x 256 K)
+/// into row-major `[o, k]` f32 weights.
+fn deq_q6k_matrix_f32(src: &[u8], o: usize, k: usize) -> Vec<f32> {
+    const BLK_BYTES: usize = 1680;
+    let no = o / 32;
+    let nb = k / 256;
+    let strip_bytes = 4 * nb * BLK_BYTES;
+    let mut out = vec![0f32; o * k];
+    for ot in 0..no {
+        let strip = &src[ot * strip_bytes..(ot + 1) * strip_bytes];
+        for g in 0..4 {
+            for kb in 0..nb {
+                let b = &strip[(g * nb + kb) * BLK_BYTES..(g * nb + kb + 1) * BLK_BYTES];
+                for j in 0..8 {
+                    let row = ot * 32 + g * 8 + j;
+                    let d = half_to_f32(u16_at(b, 2 * j));
+                    for k_in_blk in 0..256 {
+                        let sb16 = k_in_blk >> 4;
+                        let sc = b[16 + sb16 * 8 + j] as i8;
+                        let half = k_in_blk >> 7;
+                        let kh = k_in_blk & 127;
+                        let q = kh >> 5;
+                        let kl = kh & 31;
+                        let chunk = kl >> 3;
+                        let pos = kl & 7;
+                        let ql_off = 144 + half * 512 + (q & 1) * 256 + chunk * 64 + j * 8 + pos;
+                        let qh_off = 1168 + half * 256 + chunk * 64 + j * 8 + pos;
+                        let lo4 = if (q & 2) != 0 {
+                            b[ql_off] >> 4
+                        } else {
+                            b[ql_off] & 0x0f
+                        };
+                        let hi2 = (b[qh_off] >> (q * 2)) & 0x03;
+                        let q6 = ((hi2 << 4) | lo4) as i32 - 32;
+                        out[row * k + kb * 256 + k_in_blk] = d * sc as f32 * q6 as f32;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn deq_kquant_matrix_f32(kind: u32, src: &[u8], o: usize, k: usize) -> Vec<f32> {
+    match kind {
+        MOE_KIND_Q4K_8X8 => deq_q45k_matrix_f32(src, o, k, false),
+        MOE_KIND_Q5K_8X8 => deq_q45k_matrix_f32(src, o, k, true),
+        MOE_KIND_Q6K_8X8 => deq_q6k_matrix_f32(src, o, k),
+        _ => unreachable!("non-kquant kind {kind}"),
+    }
 }
 
 impl Backend for Emu {
@@ -365,6 +471,10 @@ impl Backend for Emu {
             == (MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT)
     }
 
+    fn supports_moe_ffn_q6k(&mut self) -> bool {
+        (self.moe_caps & (MOE_CAP_FFN | MOE_CAP_Q6K_8X8)) == (MOE_CAP_FFN | MOE_CAP_Q6K_8X8)
+    }
+
     fn supports_hc_chain(&mut self) -> bool {
         (self.moe_caps & HC_CAP_CHAIN) != 0
     }
@@ -579,6 +689,7 @@ impl Backend for Emu {
                     | MOE_KIND_LUT4_IQ3_XXS
                     | MOE_KIND_Q4K_8X8
                     | MOE_KIND_Q5K_8X8
+                    | MOE_KIND_Q6K_8X8
             )
         };
         if m.k == 0
@@ -594,6 +705,11 @@ impl Backend for Emu {
             || (m.flags & !MOE_F_KNOWN) != 0
         {
             return Err("MOE_DIMS: invalid moe_ffn dimensions, kinds, or flags".into());
+        }
+        if (m.gate_kind == MOE_KIND_Q6K_8X8 || m.down_kind == MOE_KIND_Q6K_8X8)
+            && (self.moe_caps & MOE_CAP_Q6K_8X8) == 0
+        {
+            return Err("MOE_DIMS: MOE_KIND_Q6K_8X8 unsupported by skeleton".into());
         }
         let per_expert_wslot = (m.flags & MOE_F_PER_EXPERT_WSLOT) != 0;
         if per_expert_wslot && (self.moe_caps & MOE_CAP_PER_EXPERT_WSLOT) == 0 {
@@ -680,9 +796,18 @@ impl Backend for Emu {
             }
         }
 
-        // Write deterministic finite fp16 outputs derived from the actual resolved (w_slot, w_off)
-        // weight bytes so host tests can verify exact zero-copy vs staging reads.
+        let x_base = unsafe { tab[m.x_slot as usize].ptr.add(m.x_off as usize) };
         let y_base = unsafe { tab[m.y_slot as usize].ptr.add(m.y_off as usize) };
+        let exact_kquant = matches!(
+            m.gate_kind,
+            MOE_KIND_Q4K_8X8 | MOE_KIND_Q5K_8X8 | MOE_KIND_Q6K_8X8
+        ) && matches!(
+            m.down_kind,
+            MOE_KIND_Q4K_8X8 | MOE_KIND_Q5K_8X8 | MOE_KIND_Q6K_8X8
+        );
+        let k_dim = m.k as usize;
+        let ff_dim = m.ff as usize;
+
         for &d in &descs {
             let r_tiles = d.r_tiles_val(m.flags) as usize;
             let w_ptr = if per_expert_wslot {
@@ -695,7 +820,93 @@ impl Backend for Emu {
                         .add(m.w_off as usize + d.w_off as usize)
                 }
             };
-            // Read first byte of gate, up, down (or gate only) from the resolved weight pointer.
+            if exact_kquant {
+                let t_rows = r_tiles * 32;
+                let xb = unsafe {
+                    std::slice::from_raw_parts(x_base.add(d.x_off as usize), r_tiles * nkt_k * 2048)
+                };
+                let mut x_f32 = vec![0f32; t_rows * k_dim];
+                for row in 0..t_rows {
+                    for kk in 0..k_dim {
+                        let tile = (row / 32) * nkt_k + kk / 32;
+                        let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
+                        x_f32[row * k_dim + kk] = half_to_f32(u16_at(xb, pos));
+                    }
+                }
+                let w_slice = unsafe { std::slice::from_raw_parts(w_ptr, exp_w_bytes) };
+                let wg =
+                    deq_kquant_matrix_f32(m.gate_kind, &w_slice[..gate_mat_bytes], ff_dim, k_dim);
+
+                let y_dst = unsafe { y_base.add(d.y_off as usize) };
+                if gate_only {
+                    for row in 0..t_rows {
+                        let xr = &x_f32[row * k_dim..(row + 1) * k_dim];
+                        for fi in 0..ff_dim {
+                            let wr = &wg[fi * k_dim..(fi + 1) * k_dim];
+                            let mut acc = 0f32;
+                            for kk in 0..k_dim {
+                                acc += xr[kk] * wr[kk];
+                            }
+                            let h = f32_to_half(acc).to_le_bytes();
+                            let tile = (row / 32) * nkt_ff + fi / 32;
+                            let pos = (tile * TILE_ELMS + tile_idx(row, fi)) * 2;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(h.as_ptr(), y_dst.add(pos), 2);
+                            }
+                        }
+                    }
+                } else {
+                    let wu = deq_kquant_matrix_f32(
+                        m.gate_kind,
+                        &w_slice[gate_mat_bytes..2 * gate_mat_bytes],
+                        ff_dim,
+                        k_dim,
+                    );
+                    let wd = deq_kquant_matrix_f32(
+                        m.down_kind,
+                        &w_slice[2 * gate_mat_bytes..2 * gate_mat_bytes + down_mat_bytes],
+                        k_dim,
+                        ff_dim,
+                    );
+                    let mut act = vec![0f32; t_rows * ff_dim];
+                    for row in 0..t_rows {
+                        let xr = &x_f32[row * k_dim..(row + 1) * k_dim];
+                        for fi in 0..ff_dim {
+                            let wgr = &wg[fi * k_dim..(fi + 1) * k_dim];
+                            let wur = &wu[fi * k_dim..(fi + 1) * k_dim];
+                            let mut gacc = 0f32;
+                            let mut uacc = 0f32;
+                            for kk in 0..k_dim {
+                                gacc += xr[kk] * wgr[kk];
+                                uacc += xr[kk] * wur[kk];
+                            }
+                            let gh = half_to_f32(f32_to_half(gacc));
+                            let uh = half_to_f32(f32_to_half(uacc));
+                            let swiglu = (gh / (1.0f32 + (-gh).exp())) * uh;
+                            act[row * ff_dim + fi] = half_to_f32(f32_to_half(swiglu));
+                        }
+                    }
+                    for row in 0..t_rows {
+                        let ar = &act[row * ff_dim..(row + 1) * ff_dim];
+                        for kk in 0..k_dim {
+                            let wdr = &wd[kk * ff_dim..(kk + 1) * ff_dim];
+                            let mut acc = 0f32;
+                            for fi in 0..ff_dim {
+                                acc += ar[fi] * wdr[fi];
+                            }
+                            let h = f32_to_half(acc).to_le_bytes();
+                            let tile = (row / 32) * nkt_k + kk / 32;
+                            let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(h.as_ptr(), y_dst.add(pos), 2);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // LUT4 lightweight deterministic weight-signature path (used by routing/slab tests).
             let g0 = unsafe { *w_ptr } as u32;
             let (u0, dn0) = if gate_only {
                 (0u32, 0u32)
@@ -1406,5 +1617,331 @@ mod tests {
             got_u16, ref_u16,
             "hc_chain must match 2-op path bit-for-bit in Emu"
         );
+    }
+
+    /// Build a deterministic `block_q4_Kx8` matrix (`[o, k]`) and return `(raw_bytes, f32_ref)`.
+    fn build_q4k_matrix(o: usize, k: usize, seed: &mut u32) -> (Vec<u8>, Vec<f32>) {
+        let no = o / 32;
+        let nb = k / 256;
+        let strip_bytes = 4 * nb * 1152;
+        let mut raw = vec![0u8; no * strip_bytes];
+        let mut w_ref = vec![0f32; o * k];
+        let base_d = 0.003f32 / (k as f32).sqrt();
+        let base_m = 0.002f32 / (k as f32).sqrt();
+        for ot in 0..no {
+            let strip = &mut raw[ot * strip_bytes..(ot + 1) * strip_bytes];
+            for g in 0..4 {
+                for kb in 0..nb {
+                    let b = &mut strip[(g * nb + kb) * 1152..(g * nb + kb + 1) * 1152];
+                    for j in 0..8 {
+                        let dh = f32_to_half(base_d * (0.6 + 0.1 * j as f32));
+                        let dm = f32_to_half(base_m * (0.5 + 0.1 * j as f32));
+                        b[2 * j..2 * j + 2].copy_from_slice(&dh.to_le_bytes());
+                        b[16 + 2 * j..16 + 2 * j + 2].copy_from_slice(&dm.to_le_bytes());
+                    }
+                    for byte in &mut b[32..1152] {
+                        *byte = rng(seed) as u8;
+                    }
+                    // Independent reference from ggml block_q4_Kx8 spec
+                    for j in 0..8 {
+                        let row = ot * 32 + g * 8 + j;
+                        let d = half_to_f32(u16_at(b, 2 * j));
+                        let dmin = half_to_f32(u16_at(b, 16 + 2 * j));
+                        for ib in 0..8 {
+                            let sc = &b[32 + 12 * ib..32 + 12 * ib + 12];
+                            let c = j & 3;
+                            let (sv, mv) = if j < 4 {
+                                ((sc[c] & 63) as f32, (sc[4 + c] & 63) as f32)
+                            } else {
+                                (
+                                    ((sc[8 + c] & 15) | ((sc[c] >> 6) << 4)) as f32,
+                                    ((sc[8 + c] >> 4) | ((sc[4 + c] >> 6) << 4)) as f32,
+                                )
+                            };
+                            let sb = ib >> 1;
+                            let hi = (ib & 1) != 0;
+                            for kl in 0..32 {
+                                let qbyte = b[128 + sb * 256 + (kl / 8) * 64 + j * 8 + (kl % 8)];
+                                let q = if hi { qbyte >> 4 } else { qbyte & 0x0f } as f32;
+                                w_ref[row * k + kb * 256 + ib * 32 + kl] = d * sv * q - dmin * mv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (raw, w_ref)
+    }
+
+    /// Build a deterministic `block_q6_Kx8` matrix (`[o, k]`) and return `(raw_bytes, f32_ref)`
+    /// using the exact ggml `ggml_gemv_q6_K_NxM_q8_K_generic_impl<8, 8>` indexing.
+    fn build_q6k_matrix(o: usize, k: usize, seed: &mut u32) -> (Vec<u8>, Vec<f32>) {
+        let no = o / 32;
+        let nb = k / 256;
+        let strip_bytes = 4 * nb * 1680;
+        let mut raw = vec![0u8; no * strip_bytes];
+        let mut w_ref = vec![0f32; o * k];
+        let base_d = 0.0015f32 / (k as f32).sqrt();
+        for ot in 0..no {
+            let strip = &mut raw[ot * strip_bytes..(ot + 1) * strip_bytes];
+            for g in 0..4 {
+                for kb in 0..nb {
+                    let b = &mut strip[(g * nb + kb) * 1680..(g * nb + kb + 1) * 1680];
+                    for j in 0..8 {
+                        let dh = f32_to_half(base_d * (0.65 + 0.09 * j as f32));
+                        b[2 * j..2 * j + 2].copy_from_slice(&dh.to_le_bytes());
+                    }
+                    for byte in &mut b[16..144] {
+                        let sv = (rng(seed) % 121) as i32 - 60;
+                        *byte = sv as i8 as u8;
+                    }
+                    for byte in &mut b[144..1680] {
+                        *byte = rng(seed) as u8;
+                    }
+                    // Independent reference directly mirroring ggml_gemv_q6_K_NxM_q8_K_generic_impl<8, 8>
+                    for kk_chunk in 0..16 {
+                        let base_l = (kk_chunk / 8) * 128 + (kk_chunk % 8) * 8;
+                        let base_h = base_l + 64;
+                        let scale_idx_l = base_l / 16;
+                        let scale_idx_h = base_h / 16;
+                        let qh_shift_l = ((base_l % 128) / 32) * 2;
+                        let qh_shift_h = ((base_h % 128) / 32) * 2;
+                        let qh_half_l = (base_l / 128) * 32;
+                        let qh_half_h = (base_h / 128) * 32;
+                        for j in 0..8 {
+                            let row = ot * 32 + g * 8 + j;
+                            let d = half_to_f32(u16_at(b, 2 * j));
+                            let sc_l = b[16 + scale_idx_l * 8 + j] as i8 as f32;
+                            let sc_h = b[16 + scale_idx_h * 8 + j] as i8 as f32;
+                            for i in 0..8 {
+                                let ql_pos = 144 + kk_chunk * 64 + j * 8 + i;
+                                let l4 = (b[ql_pos] & 0x0f) as i32;
+                                let h4 = ((b[ql_pos] >> 4) & 0x0f) as i32;
+
+                                let qh_idx_l = qh_half_l + ((base_l + i) % 32);
+                                let qh_off_l = 1168 + (qh_idx_l / 8) * 64 + j * 8 + (qh_idx_l % 8);
+                                let hi2_l = ((b[qh_off_l] >> qh_shift_l) & 0x03) as i32;
+
+                                let qh_idx_h = qh_half_h + ((base_h + i) % 32);
+                                let qh_off_h = 1168 + (qh_idx_h / 8) * 64 + j * 8 + (qh_idx_h % 8);
+                                let hi2_h = ((b[qh_off_h] >> qh_shift_h) & 0x03) as i32;
+
+                                let q_l = ((hi2_l << 4) | l4) - 32;
+                                let q_h = ((hi2_h << 4) | h4) - 32;
+                                w_ref[row * k + kb * 256 + base_l + i] = d * sc_l * q_l as f32;
+                                w_ref[row * k + kb * 256 + base_h + i] = d * sc_h * q_h as f32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (raw, w_ref)
+    }
+
+    #[test]
+    fn moe_ffn_q4k_q6k_matches_scalar_ref_and_gates_legacy_skel() {
+        assert_eq!(crate::moe_strip32_bytes(MOE_KIND_Q6K_8X8, 512), 13440);
+        assert_eq!(crate::moe_strip32_bytes(MOE_KIND_Q6K_8X8, 512) % 128, 0);
+
+        // 1. Legacy v0.4.1 skeleton (caps = 7: no MOE_CAP_Q6K_8X8): graceful false + clean rejection.
+        let mut legacy = Emu::with_moe_caps(
+            8 << 20,
+            1,
+            MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT | HC_CAP_CHAIN,
+        );
+        assert!(legacy.supports_moe_ffn());
+        assert!(legacy.supports_moe_ffn_slab());
+        assert!(legacy.supports_hc_chain());
+        assert!(!legacy.supports_moe_ffn_q6k());
+        let leg_err = legacy
+            .moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    k: 512,
+                    ff: 256,
+                    experts: 1,
+                    gate_kind: MOE_KIND_Q4K_8X8,
+                    down_kind: MOE_KIND_Q6K_8X8,
+                    ..Default::default()
+                },
+            )
+            .expect_err("legacy v0.4.1 skeleton must reject MOE_KIND_Q6K_8X8");
+        assert!(leg_err.contains("MOE_KIND_Q6K_8X8"), "{leg_err}");
+
+        // 2. Mixed Q4_K gate/up + Q6_K down (MiniCPM5 layout) AND all-Q6_K shape on caps = 15.
+        let mut emu = Emu::with_moe_caps(
+            8 << 20,
+            1,
+            MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT | HC_CAP_CHAIN | MOE_CAP_Q6K_8X8,
+        );
+        assert!(emu.supports_moe_ffn_q6k());
+
+        for &(k, ff, gk, dk, use_per_slot, seed_init) in &[
+            (
+                512usize,
+                256usize,
+                MOE_KIND_Q4K_8X8,
+                MOE_KIND_Q6K_8X8,
+                true,
+                0x51a7_0001u32,
+            ),
+            (
+                256usize,
+                256usize,
+                MOE_KIND_Q6K_8X8,
+                MOE_KIND_Q6K_8X8,
+                false,
+                0x51a7_0002u32,
+            ),
+        ] {
+            let mut seed = seed_init;
+            let e_cnt = if use_per_slot { 2usize } else { 1usize };
+            let r_tiles_list = if use_per_slot {
+                vec![1usize, 1]
+            } else {
+                vec![1usize]
+            };
+            let total_r: usize = r_tiles_list.iter().sum();
+            let nkt_k = k / 32;
+            let gate_bytes = moe_matrix_bytes(gk, ff as u32, k as u32);
+            let down_bytes = moe_matrix_bytes(dk, k as u32, ff as u32);
+            let exp_bytes = 2 * gate_bytes + down_bytes;
+
+            let x_buf = emu.alloc(0, round_up(total_r * nkt_k * 2048)).unwrap();
+            let w_buf0 = emu.alloc(0, round_up(exp_bytes)).unwrap();
+            let w_buf1 = emu.alloc(0, round_up(exp_bytes)).unwrap();
+            let y_buf = emu.alloc(0, round_up(total_r * nkt_k * 2048)).unwrap();
+            let d_buf = emu.alloc(0, 4096).unwrap();
+
+            let mut x_per_exp = Vec::new();
+            let mut w_refs = Vec::new();
+            let mut r_cur = 0usize;
+            for ei in 0..e_cnt {
+                let r_e = r_tiles_list[ei];
+                let t_e = r_e * 32;
+                let x_h: Vec<u16> = (0..t_e * k)
+                    .map(|_| f32_to_half(rand_f(&mut seed, 0.9)))
+                    .collect();
+                let x_packed = pack_x(&x_h, t_e, k);
+                let x_off = r_cur * nkt_k * 2048;
+                write_u16(&x_buf, x_off, &x_packed);
+                let x_f32: Vec<f32> = x_h.iter().map(|&h| half_to_f32(h)).collect();
+                x_per_exp.push(x_f32);
+
+                let (wg_raw, wg_ref) = if gk == MOE_KIND_Q4K_8X8 {
+                    build_q4k_matrix(ff, k, &mut seed)
+                } else {
+                    build_q6k_matrix(ff, k, &mut seed)
+                };
+                let (wu_raw, wu_ref) = if gk == MOE_KIND_Q4K_8X8 {
+                    build_q4k_matrix(ff, k, &mut seed)
+                } else {
+                    build_q6k_matrix(ff, k, &mut seed)
+                };
+                let (wd_raw, wd_ref) = build_q6k_matrix(k, ff, &mut seed);
+
+                let target_w = if ei == 0 { &w_buf0 } else { &w_buf1 };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wg_raw.as_ptr(), target_w.ptr, gate_bytes);
+                    std::ptr::copy_nonoverlapping(
+                        wu_raw.as_ptr(),
+                        target_w.ptr.add(gate_bytes),
+                        gate_bytes,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        wd_raw.as_ptr(),
+                        target_w.ptr.add(2 * gate_bytes),
+                        down_bytes,
+                    );
+                }
+                w_refs.push((wg_ref, wu_ref, wd_ref));
+
+                let desc = if use_per_slot {
+                    MoeDesc::with_wslot(x_off as u32, target_w.slot, 0, x_off as u32, r_e as u32)
+                } else {
+                    MoeDesc::new(x_off as u32, 0, x_off as u32, r_e as u32)
+                };
+                unsafe {
+                    *(d_buf.ptr as *mut MoeDesc).add(ei) = desc;
+                }
+                r_cur += r_e;
+            }
+
+            let args = MoeFfnArgs {
+                x_slot: x_buf.slot,
+                w_slot: w_buf0.slot,
+                y_slot: y_buf.slot,
+                d_slot: d_buf.slot,
+                k: k as u32,
+                ff: ff as u32,
+                experts: e_cnt as u32,
+                gate_kind: gk,
+                down_kind: dk,
+                flags: if use_per_slot {
+                    MOE_F_PER_EXPERT_WSLOT
+                } else {
+                    0
+                },
+                ..Default::default()
+            };
+            emu.moe_ffn(0, &args).unwrap();
+
+            // Verify every single output element against exact scalar FP32 reference!
+            let mut r_cur = 0usize;
+            let (mut se, mut sr, mut dot, mut na, mut nb, mut max_abs, mut max_ref) =
+                (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+            for ei in 0..e_cnt {
+                let r_e = r_tiles_list[ei];
+                let t_e = r_e * 32;
+                let y_off = r_cur * nkt_k * 2048;
+                let yt = read_u16(&y_buf, y_off, r_e * nkt_k * TILE_ELMS);
+                let x_f = &x_per_exp[ei];
+                let (wg_ref, wu_ref, wd_ref) = &w_refs[ei];
+                let mut act = vec![0f32; t_e * ff];
+                for row in 0..t_e {
+                    for fi in 0..ff {
+                        let mut ga = 0f32;
+                        let mut ua = 0f32;
+                        for kk in 0..k {
+                            ga += x_f[row * k + kk] * wg_ref[fi * k + kk];
+                            ua += x_f[row * k + kk] * wu_ref[fi * k + kk];
+                        }
+                        act[row * ff + fi] = (ga / (1.0 + (-ga).exp())) * ua;
+                    }
+                }
+                for row in 0..t_e {
+                    for kk in 0..k {
+                        let mut ref_v = 0f32;
+                        for fi in 0..ff {
+                            ref_v += act[row * ff + fi] * wd_ref[kk * ff + fi];
+                        }
+                        let tile = (row / 32) * nkt_k + kk / 32;
+                        let got = half_to_f32(yt[tile * TILE_ELMS + tile_idx(row, kk)]);
+                        assert!(got.is_finite(), "non-finite output at e={ei} ({row},{kk})");
+                        let diff = (got as f64 - ref_v as f64).abs();
+                        if diff > max_abs {
+                            max_abs = diff;
+                        }
+                        if (ref_v as f64).abs() > max_ref {
+                            max_ref = (ref_v as f64).abs();
+                        }
+                        se += diff * diff;
+                        sr += (ref_v as f64) * (ref_v as f64);
+                        dot += (got as f64) * (ref_v as f64);
+                        na += (got as f64) * (got as f64);
+                        nb += (ref_v as f64) * (ref_v as f64);
+                    }
+                }
+                r_cur += r_e;
+            }
+            let rel_l2 = (se / sr).sqrt();
+            let max_rel = max_abs / max_ref;
+            let cos_sim = dot / (na.sqrt() * nb.sqrt());
+            assert!(
+                rel_l2 < 1e-3 && max_rel < 2e-3 && cos_sim > 0.99999,
+                "gk={gk} dk={dk} parity failed: max_abs={max_abs:.3e} max_rel={max_rel:.3e} rel_l2={rel_l2:.3e} cos={cos_sim:.8}"
+            );
+        }
     }
 }
