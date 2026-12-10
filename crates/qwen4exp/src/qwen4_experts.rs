@@ -3346,7 +3346,7 @@ impl Qwen4Experts {
                             N_EMBD,
                         );
                     }
-                    self.barrier.wait(nth);
+                    crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
 
                     let xq_ptr = (*self.sh.get()).b_xq.as_ptr();
                     let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
@@ -3476,7 +3476,7 @@ impl Qwen4Experts {
                             t1_up.add(s * FF_EXP + r0),
                         );
                     }
-                    self.barrier.wait(nth);
+                    crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
 
                     // Step 2: SwiGLU + quantize Q8_K for the 8 slots (512 floats each)
                     let mut act_buf = [0f32; FF_EXP];
@@ -3496,7 +3496,7 @@ impl Qwen4Experts {
                         );
                         s += nth;
                     }
-                    self.barrier.wait(nth);
+                    crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
 
                     // Step 3: 64 units (8 experts x 8 chunks of 256 rows) for down
                     const DN_CHUNK: usize = 256;
@@ -3576,7 +3576,7 @@ impl Qwen4Experts {
                             );
                         }
                     }
-                    self.barrier.wait(nth);
+                    crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
 
                     let pool = &(&*self.pools.get())[l];
                     let xq_base = (*self.sh.get()).b_xq.as_ptr();
@@ -3918,6 +3918,14 @@ impl Qwen4Experts {
                                             &mut sh.npu_moe_tiles,
                                         );
                                         if let Some(p) = plan {
+                                            if crate::phase_prof::enabled() {
+                                                let pairs: usize = sh.b_pairs
+                                                    [w0_start..w0_start + p.total_e]
+                                                    .iter()
+                                                    .map(Vec::len)
+                                                    .sum();
+                                                eprintln!("oxe-phase moe layer={} tokens={nt} experts={} staged={} pairs={pairs}/{}", c.il, p.total_e, sh.npu_moe_stage_list.len(), nt * TOP_K);
+                                            }
                                             npu_moe_e = p.total_e;
                                             sh.npu_moe_e = p.total_e;
                                             sh.npu_moe_ea = p.ea;
@@ -4028,7 +4036,7 @@ impl Qwen4Experts {
                             }
                         }
                     }
-                    self.barrier.wait(nth);
+                    crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
 
                     // Parallel activation quantization of input tokens for larger batches (nt > 6),
                     // pipelined with 2-batch Hexagon HMX MoE staging so Batch A fires in <1ms and
@@ -4091,7 +4099,7 @@ impl Qwen4Experts {
                                     sh.npu_moe_stage_err.store(true, Release);
                                 }
                             }
-                            self.barrier.wait(nth);
+                            crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                             if ith == 0 {
                                 let sh = &mut *self.sh.get();
                                 if !sh.npu_moe_stage_err.load(Acquire) {
@@ -4185,7 +4193,7 @@ impl Qwen4Experts {
                                 }
                             }
                         }
-                        self.barrier.wait(nth);
+                        crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                         #[cfg(feature = "npu-prefill")]
                         if has_npu_moe && ith == 0 {
                             let sh = &mut *self.sh.get();
@@ -4214,7 +4222,7 @@ impl Qwen4Experts {
                         }
                     }
                     if is_launch_only {
-                        self.barrier.wait(nth);
+                        crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                         if ith == 0 && !c.dst.is_null() {
                             *c.dst = 0.0;
                         }
@@ -4316,7 +4324,7 @@ impl Qwen4Experts {
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
                         run_gu_chunk(ent, u % GU_PER_EXP, pairs);
                     }
-                    self.barrier.wait(nth);
+                    crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
 
                     // Step 2: 4 chunks of 512 rows per unique expert for down (dynamic work-stealing)
                     const DN_CHUNK: usize = 512;
@@ -4509,7 +4517,7 @@ impl Qwen4Experts {
                     }
 
                     // All threads done with wave `w`
-                    self.barrier.wait(nth);
+                    crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
 
                     if w + 1 < n_waves {
                         if ith == 0 {
@@ -4554,7 +4562,7 @@ impl Qwen4Experts {
                                 f.store(0, Relaxed);
                             }
                         }
-                        self.barrier.wait(nth);
+                        crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                     }
                 }
 
@@ -4592,7 +4600,7 @@ impl Qwen4Experts {
                             sh.npu_moe_stage_err.store(false, Relaxed);
                             sh.npu_moe_stage_err_b.store(false, Relaxed);
                         }
-                        self.barrier.wait(nth);
+                        crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                         let (w0_start, _) = (&(*self.sh.get()).b_wave_bounds)[0];
                         // Unpack Batch A tiles (overlapped with Hexagon finishing Batch B!)
                         if (*self.sh.get()).npu_moe_ok_a {
@@ -4620,7 +4628,7 @@ impl Qwen4Experts {
                             }
                         }
                         if eb > 0 {
-                            self.barrier.wait(nth);
+                            crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                             if ith == 0 {
                                 let sh = &mut *self.sh.get();
                                 if sh.npu_moe_ok_b {
@@ -4645,7 +4653,7 @@ impl Qwen4Experts {
                                     }
                                 }
                             }
-                            self.barrier.wait(nth);
+                            crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                             if (*self.sh.get()).npu_moe_ok_b {
                                 let sh = &*self.sh.get();
                                 if let Some(staging) = sh.npu_moe_staging {
@@ -4672,7 +4680,7 @@ impl Qwen4Experts {
                                 }
                             }
                         }
-                        self.barrier.wait(nth);
+                        crate::phase_prof::measure(ith == 0, true, || self.barrier.wait(nth));
                         let sh = &*self.sh.get();
                         let all_ok = sh.npu_moe_ok_a
                             && (eb == 0 || sh.npu_moe_ok_b)

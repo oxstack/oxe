@@ -859,6 +859,8 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
     fg_model & m = *c->m;
     if (!m.mtp || !m.mtp->eh_proj || !c->mtp) return -1;
     if (n <= 0 || pos0 + (uint32_t) n > c->n_ctx) return -2;
+    std::optional<PhaseChunk> phase;
+    if (phase_enabled && n >= 64) phase.emplace("mtp", n);
     fg_mtp_model & H = *m.mtp;
     const int il = (int) m.shape.layers;
     const int64_t embd = m.shape.embedding;

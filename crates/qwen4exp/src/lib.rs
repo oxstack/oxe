@@ -43,6 +43,7 @@ pub mod ngram;
 #[cfg(feature = "npu-prefill")]
 pub mod npu_prefill;
 pub mod pf_plan;
+mod phase_prof;
 pub mod ple_io;
 pub mod qwen4_experts;
 pub mod sidecar;

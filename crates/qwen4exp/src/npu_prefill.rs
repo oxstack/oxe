@@ -483,7 +483,7 @@ struct AsyncSlot {
     result: Option<Result<NpuOut, String>>,
     moe_queue: VecDeque<oxn::MoeFfnArgs>,
     moe_in_flight: usize,
-    moe_results: VecDeque<Result<oxn::GemmStats, String>>,
+    moe_results: VecDeque<(Result<oxn::GemmStats, String>, Option<std::time::Instant>)>,
     shutdown: bool,
 }
 
@@ -910,7 +910,10 @@ impl Qwen4NpuPrefill {
                         };
                         let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
                         s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
-                        s.moe_results.push_back(res);
+                        s.moe_results.push_back((
+                            res,
+                            crate::phase_prof::enabled().then(std::time::Instant::now),
+                        ));
                         cv_bg.notify_all();
                     }
                 }
@@ -925,7 +928,9 @@ impl Qwen4NpuPrefill {
             .lock()
             .expect("qwen4-npu: async_slot poisoned");
         while s.in_flight || s.job.is_some() || s.moe_in_flight > 0 || !s.moe_queue.is_empty() {
-            s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+            s = crate::phase_prof::measure(true, false, || {
+                self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned")
+            });
         }
         s.result = None;
         s.moe_results.clear();
@@ -1087,9 +1092,19 @@ impl Qwen4NpuPrefill {
             if s.moe_in_flight == 0 && s.moe_queue.is_empty() {
                 return Err("qwen4-npu: wait_moe_ffn without pending launch".into());
             }
-            s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+            s = crate::phase_prof::measure(true, false, || {
+                self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned")
+            });
         }
-        let res = s.moe_results.pop_front().expect("moe_results non-empty");
+        let (res, done) = s.moe_results.pop_front().expect("moe_results non-empty");
+        if let Some(done) = done {
+            if s.moe_results.is_empty() && s.moe_in_flight == 0 {
+                eprintln!(
+                    "oxe-phase moe_last_rpc_to_collect_ms={:.3}",
+                    done.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
         match res {
             Ok(st) => {
                 self.moe_calls.fetch_add(1, Ordering::Relaxed);
@@ -1503,7 +1518,7 @@ impl Qwen4NpuPrefill {
         if !Self::pack_slice(&act, k, t, x, 0, 1) {
             return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
         }
-        let out = ctx.run(lin, &act)?;
+        let out = crate::phase_prof::measure(true, false, || ctx.run(lin, &act))?;
         if !Self::unpack_slice(&out, o, t, y, 0, 1) {
             return Err("qwen4-npu: nonfinite output".into());
         }
@@ -1576,7 +1591,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         // Phase 1: Parallel activation pack across all `nth` threads.
         let (ok_pack, act_opt) = {
@@ -1591,7 +1606,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         // Phase 1 -> 2: Thread 0 runs Hexagon HMX while workers wait (yielding cleanly).
         if ith == 0 {
@@ -1603,7 +1618,7 @@ impl Qwen4NpuPrefill {
                 let guard = ctx_guard.as_ref().expect("ctx_guard present when ok");
                 let lin = lin_opt.expect("lin present when ok");
                 let act = act_opt.expect("act present when ok");
-                guard.run(lin, &act).map(Some)
+                crate::phase_prof::measure(true, false, || guard.run(lin, &act)).map(Some)
             };
             // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
             let st = unsafe { &mut *self.mt_slot.get() };
@@ -1619,7 +1634,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait_yield(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait_yield(nth));
 
         // Phase 2: Parallel output unpack across all `nth` threads on disjoint row ranges of `y`.
         let (ok_unpack, out_opt) = {
@@ -1662,7 +1677,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         // Phase 2 -> 3: Thread 0 releases `ctx_guard`, finalizes status, then final barrier.
         if ith == 0 {
@@ -1678,7 +1693,7 @@ impl Qwen4NpuPrefill {
                 self.rows.fetch_add(t as u64, Ordering::Relaxed);
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let res = {
             // SAFETY: read-only access between barriers.
@@ -1694,7 +1709,7 @@ impl Qwen4NpuPrefill {
                 Err("qwen4-npu: eval failed".into())
             }
         };
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
         res
     }
 
@@ -1781,7 +1796,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let (ok_pack, act_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -1794,7 +1809,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         if ith == 0 {
             let st = unsafe { &mut *self.mt_slot.get() };
@@ -1815,7 +1830,7 @@ impl Qwen4NpuPrefill {
                 self.async_cv.notify_all();
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let st = unsafe { &*self.mt_slot.get() };
         if st.ok {
@@ -1855,7 +1870,9 @@ impl Qwen4NpuPrefill {
                         if !s.in_flight && s.job.is_none() {
                             return Err("qwen4-npu: wait without pending launch".into());
                         }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                        s = crate::phase_prof::measure(true, false, || {
+                            self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned")
+                        });
                     }
                     tw.elapsed().as_micros().min(1_000_000) as u32
                 };
@@ -1886,7 +1903,9 @@ impl Qwen4NpuPrefill {
                         if !s.in_flight && s.job.is_none() {
                             break;
                         }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                        s = crate::phase_prof::measure(true, false, || {
+                            self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned")
+                        });
                     }
                     wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
                 }
@@ -1909,7 +1928,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait_yield(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait_yield(nth));
 
         let (ok_unpack, out_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -1950,7 +1969,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let unpack_failed = self.unpack_err.load(Ordering::Acquire);
         if ok_unpack && !unpack_failed {
@@ -2009,7 +2028,7 @@ impl Qwen4NpuPrefill {
             if !Self::pack_slice(&act, k, t, lo, 0, 1) {
                 return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
             }
-            let out = ctx.run(lin, &act)?;
+            let out = crate::phase_prof::measure(true, false, || ctx.run(lin, &act))?;
             if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, 0, 1) {
                 return Err("qwen4-npu: nonfinite output".into());
             }
@@ -2061,7 +2080,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let (ok_pack, act_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2074,7 +2093,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         if ith == 0 {
             let run_res: Result<Option<NpuOut>, String> = if !ok_pack {
@@ -2085,7 +2104,7 @@ impl Qwen4NpuPrefill {
                 let guard = ctx_guard.as_ref().expect("ctx_guard present when ok");
                 let lin = lin_opt.expect("lin present when ok");
                 let act = act_opt.expect("act present when ok");
-                guard.run(lin, &act).map(Some)
+                crate::phase_prof::measure(true, false, || guard.run(lin, &act)).map(Some)
             };
             let st = unsafe { &mut *self.mt_slot.get() };
             match run_res {
@@ -2100,7 +2119,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait_yield(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait_yield(nth));
 
         let (ok_unpack, out_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2113,7 +2132,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         if ith == 0 {
             drop(ctx_guard);
@@ -2127,7 +2146,7 @@ impl Qwen4NpuPrefill {
                 self.rows.fetch_add(t as u64, Ordering::Relaxed);
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let res = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2142,7 +2161,7 @@ impl Qwen4NpuPrefill {
                 Err("qwen4-npu: eval_hc_mix failed".into())
             }
         };
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
         res
     }
 
@@ -2172,7 +2191,9 @@ impl Qwen4NpuPrefill {
                         if !s.in_flight && s.job.is_none() {
                             return Err("qwen4-npu: wait_hc_mix without pending launch".into());
                         }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                        s = crate::phase_prof::measure(true, false, || {
+                            self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned")
+                        });
                     }
                     tw.elapsed().as_micros().min(1_000_000) as u32
                 };
@@ -2201,7 +2222,9 @@ impl Qwen4NpuPrefill {
                         if !s.in_flight && s.job.is_none() {
                             break;
                         }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                        s = crate::phase_prof::measure(true, false, || {
+                            self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned")
+                        });
                     }
                     wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
                 }
@@ -2223,7 +2246,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait_yield(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait_yield(nth));
 
         let (ok_unpack, out_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2236,7 +2259,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let unpack_failed = self.unpack_err.load(Ordering::Acquire);
         if ok_unpack && !unpack_failed {
@@ -2299,7 +2322,9 @@ impl Qwen4NpuPrefill {
             if !Self::pack_slice(&act, k, t, xn, 0, 1) {
                 return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
             }
-            let out = ctx.run_hc_chain(down, up, &act, scale)?;
+            let out = crate::phase_prof::measure(true, false, || {
+                ctx.run_hc_chain(down, up, &act, scale)
+            })?;
             if !Self::unpack_hc_mix_slice(&out, embd, t, xn.as_ptr(), mixed, 0, 1) {
                 return Err("qwen4-npu: nonfinite output".into());
             }
@@ -2354,7 +2379,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let (ok_pack, act_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2367,7 +2392,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         if ith == 0 {
             let run_res: Result<Option<NpuOut>, String> = if !ok_pack {
@@ -2378,7 +2403,10 @@ impl Qwen4NpuPrefill {
                 let guard = ctx_guard.as_ref().expect("ctx_guard present when ok");
                 let (down, up) = pair_opt.expect("pair present when ok");
                 let act = act_opt.expect("act present when ok");
-                guard.run_hc_chain(down, up, &act, scale).map(Some)
+                crate::phase_prof::measure(true, false, || {
+                    guard.run_hc_chain(down, up, &act, scale)
+                })
+                .map(Some)
             };
             let st = unsafe { &mut *self.mt_slot.get() };
             match run_res {
@@ -2393,7 +2421,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait_yield(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait_yield(nth));
 
         let (ok_unpack, out_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2406,7 +2434,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         if ith == 0 {
             drop(ctx_guard);
@@ -2420,7 +2448,7 @@ impl Qwen4NpuPrefill {
                 self.rows.fetch_add(t as u64, Ordering::Relaxed);
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let res = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2435,7 +2463,7 @@ impl Qwen4NpuPrefill {
                 Err("qwen4-npu: eval_hc_chain_mix failed".into())
             }
         };
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
         res
     }
 
@@ -2535,7 +2563,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let (ok_pack, act_opt) = {
             let st = unsafe { &*self.mt_slot.get() };
@@ -2548,7 +2576,7 @@ impl Qwen4NpuPrefill {
                 }
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         if ith == 0 {
             let st = unsafe { &mut *self.mt_slot.get() };
@@ -2574,7 +2602,7 @@ impl Qwen4NpuPrefill {
                 self.async_cv.notify_all();
             }
         }
-        self.mt_bar.wait(nth);
+        crate::phase_prof::measure(ith == 0, true, || self.mt_bar.wait(nth));
 
         let st = unsafe { &*self.mt_slot.get() };
         if st.ok {

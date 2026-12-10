@@ -66,6 +66,7 @@ extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tenso
 #include <sys/stat.h>
 #include <vector>
 #include <array>
+#include <optional>
 #include <deque>
 #include <thread>
 #include <omp.h>
@@ -77,6 +78,62 @@ extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tenso
 
 namespace {
 
+// Thread zero of the CPU backend runs on the submitting thread. Keep each
+// request's counters there, including nested Rust callbacks on the same thread.
+enum Phase { HC_CHAIN, GDN, QSA, QKV, WQ, SHEXP, MOE, PLE, DENSE, MTP, N_PHASE };
+static const bool phase_enabled = [] {
+    const char *v = std::getenv("OXE_PHASE_PROF");
+    return v && std::strcmp(v, "1") == 0;
+}();
+using PhaseClock = std::chrono::steady_clock;
+struct PhaseRow { int calls = 0; double wall = 0, wait = 0, barrier = 0; };
+struct PhaseChunk;
+static thread_local PhaseChunk *phase_chunk;
+static thread_local PhaseRow *phase_row;
+struct PhaseChunk {
+    PhaseRow rows[N_PHASE]{};
+    const char *tag;
+    int tokens;
+    PhaseClock::time_point start;
+    PhaseChunk(const char *name, int n) : tag(name), tokens(n) {
+        start = PhaseClock::now();
+        phase_chunk = this;
+    }
+    ~PhaseChunk() {
+        static constexpr const char *names[] = {"hc_chain","gdn_x4","qsa","qkv_gate","wq","shexp","moe_cpu","ple","dense","mtp"};
+        double wall = std::chrono::duration<double,std::milli>(PhaseClock::now()-start).count();
+        double barriers = 0, accounted = 0;
+        std::fprintf(stderr, "oxe-phase chunk=%s tokens=%d wall_ms=%.3f", tag, tokens, wall);
+        for (int i = 0; i < N_PHASE; ++i) {
+            auto &r = rows[i];
+            if (!r.calls) continue;
+            std::fprintf(stderr, " %s=%d/%.3f/%.3f", names[i], r.calls, r.wall-r.wait-r.barrier, i == MOE ? 0.0 : r.wait);
+            barriers += r.barrier;
+            accounted += r.wall;
+        }
+        std::fprintf(stderr, " moe_hmx_wait_ms=%.3f barrier_ms=%.3f other_ms=%.3f\n",
+                     rows[MOE].wait, barriers, wall-accounted);
+        phase_chunk = nullptr;
+    }
+};
+struct PhaseScope {
+    PhaseRow *row = nullptr;
+    PhaseClock::time_point start;
+    PhaseScope(int ith, Phase phase, const char *weight = nullptr) {
+        if (!phase_enabled || ith || !phase_chunk) return;
+        if (weight && std::strstr(weight, "shexp")) phase = SHEXP;
+        else if (weight && std::strstr(weight, "attn_q.weight")) phase = WQ;
+        row = &phase_chunk->rows[phase];
+        phase_row = row;
+        start = PhaseClock::now();
+    }
+    ~PhaseScope() {
+        if (!row) return;
+        row->wall += std::chrono::duration<double,std::milli>(PhaseClock::now()-start).count();
+        ++row->calls;
+        phase_row = nullptr;
+    }
+};
 constexpr int64_t N_EMBD = 2560, HC = 4, HC_LR = 320, N_LAYER = 48, N_EXPERT = 512, N_USED = 10;
 constexpr int64_t FF_EXP = 640; // routed expert FFN width
 constexpr int64_t N_VOCAB = 248320;
@@ -663,6 +720,7 @@ namespace {
 
 template <int KIND>
 void expert_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, MOE);
     auto * call = (fg_ctx::Call *) ud;
     const ggml_tensor * src = dst->src[0];
     const ggml_tensor * ids = dst->src[1];
@@ -1796,6 +1854,7 @@ static inline void fg_qsa_emit_all_valid(
 }
 
 static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, QSA);
     const ggml_tensor * pooled_st  = dst->src[0]; // F16 [IDX_D, n_cells] or contiguous pk_l [IDX_D, n_ctx/KPOOL+1]
     const ggml_tensor * q          = dst->src[1]; // F32 [IDX_D, IDX_H, n_tokens]
     const ggml_tensor * pool_cells = dst->src[2]; // I32 [n_pool]
@@ -2057,6 +2116,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 }
 
 static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, QSA);
     const auto *q = dst->src[0], *k = dst->src[1], *v = dst->src[2], *mask = dst->src[3];
     const bool is_q80 = k->type == GGML_TYPE_Q8_0;
     const bool v_q40 = v->type == GGML_TYPE_Q4_0;
@@ -3339,6 +3399,7 @@ static inline void repack_hc_up_mix_slice_f32(
 // Runs Hexagon HMX on [0..t_npu) and unpacks FP16 gate tiles directly into L1-resident 32x32 strips -> mixed,
 // overlapped with L2-hot CPU `repack_hc_up_mix_slice_f32` on [t_npu..T). Never materializes 16 MiB gate in DRAM.
 void npu_hc_up_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, HC_CHAIN);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * lo = dst->src[1];
@@ -3409,6 +3470,7 @@ void npu_hc_up_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Async launch half of `npu_hc_up_mix_op`: packs `lo [K, T]` on all `nth` threads and kicks off
 // Hexagon HMX `w_up` (`full_hmx = true`: all `T` tokens on HMX so CPU runs the other microbatch).
 void npu_hc_up_mix_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, HC_CHAIN);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w  = dst->src[0];
     const ggml_tensor * lo = dst->src[1];
@@ -3427,6 +3489,7 @@ void npu_hc_up_mix_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Async wait half of `npu_hc_up_mix_op`: awaits HMX `w_up` and performs L1-hot fused unpack into `mixed`,
 // with fault-latched CPU fallback.
 void npu_hc_up_mix_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, HC_CHAIN);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w   = dst->src[0];
     const ggml_tensor * lo  = dst->src[1];
@@ -3566,6 +3629,7 @@ static void cpu_hc_chain_mix_slice_f32(
 // Synchronous fused in-VTCM `OXN_OP_HC_CHAIN` + L1-hot `hc_pre_gated` op:
 // src = {w_down [K, M], w_up [M, 4*embd], xn [4*embd, T]} -> dst [embd, T].
 void npu_hc_chain_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, HC_CHAIN);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w_down = dst->src[0];
     const ggml_tensor * w_up   = dst->src[1];
@@ -3588,6 +3652,7 @@ void npu_hc_chain_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Async launch half of `npu_hc_chain_mix_op`: packs `xn [K, T]` on all `nth` threads and kicks off
 // Hexagon `OXN_OP_HC_CHAIN` (`hc_down -> scale(0.25)*SiLU -> hc_up` in VTCM).
 void npu_hc_chain_mix_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, HC_CHAIN);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w_down = dst->src[0];
     const ggml_tensor * w_up   = dst->src[1];
@@ -3608,6 +3673,7 @@ void npu_hc_chain_mix_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) 
 // Async wait half of `npu_hc_chain_mix_op`: awaits `OXN_OP_HC_CHAIN` and performs L1-hot fused unpack
 // into `mixed`, with fault-latched CPU fallback.
 void npu_hc_chain_mix_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, HC_CHAIN);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w_down = dst->src[0];
     const ggml_tensor * w_up   = dst->src[1];
@@ -3633,6 +3699,7 @@ void npu_hc_chain_mix_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Optional dense prefill offload op (simultaneous Tri-Heterogeneous Oryon CPU + Hexagon HMX + Adreno GPU
 // or Hybrid CPU + Hexagon HMX split for T >= 64; fault-latched CPU fallback).
 void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, DENSE, dst->src[0]->name);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
@@ -3747,6 +3814,7 @@ void gpu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // background RPC worker thread, returning immediately so all `nth` CPU threads can run independent CPU ops
 // plus the remaining `[t_npu..T)` hybrid CPU slice before awaiting HMX.
 void npu_mm_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, DENSE, dst->src[0]->name);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
@@ -3768,6 +3836,7 @@ void npu_mm_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Async wait half of `npu_mm_op`: runs any hybrid CPU tail `[t_npu..T)` concurrently while Hexagon HMX
 // finishes `[0..t_npu)`, then awaits & unpacks HMX; runs fault-latched CPU fallback on error.
 void npu_mm_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, DENSE, dst->src[0]->name);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
@@ -3803,6 +3872,7 @@ void npu_mm_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
 // Async launch half of `npu_qkv_gate_op` for 30 GDN layers (with hybrid CPU+HMX split).
 void npu_qkv_gate_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, QKV);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w1 = dst->src[0];
     const ggml_tensor * w2 = dst->src[1];
@@ -3833,6 +3903,7 @@ void npu_qkv_gate_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
 // Async wait half of `npu_qkv_gate_op` for 30 GDN layers (runs hybrid CPU tail `[t_npu..T)` in parallel with HMX).
 void npu_qkv_gate_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, QKV);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w1  = dst->src[0];
     const ggml_tensor * w2  = dst->src[1];
@@ -3895,6 +3966,7 @@ void npu_qkv_gate_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
 // Async launch half for fused shared-expert [ffn_gate_shexp || ffn_up_shexp] overlapped with CPU routed MoE.
 void npu_shexp_gate_up_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, SHEXP);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w1 = dst->src[0]; // blk.L.ffn_gate_shexp.weight [K, O1]
     const ggml_tensor * w2 = dst->src[1]; // blk.L.ffn_up_shexp.weight   [K, O2]
@@ -3921,6 +3993,7 @@ void npu_shexp_gate_up_launch_op(ggml_tensor * dst, int ith, int nth, void * ud)
 
 // Async wait half for fused shared-expert [ffn_gate_shexp || ffn_up_shexp].
 void npu_shexp_gate_up_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, SHEXP);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w1  = dst->src[0];
     const ggml_tensor * w2  = dst->src[1];
@@ -3971,6 +4044,7 @@ void npu_shexp_gate_up_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Fused NPU op for GDN layers: computes [qkv_mixed (O1) || z (O2)] = cur [K, T] * [W_qkv || W_gate]^T
 // in ONE single Hexagon HMX call (halves FastRPC round-trips and FP16 activation packs across 30 GDN layers).
 void npu_qkv_gate_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, QKV);
     fg_ctx * c = (fg_ctx *) ud;
     const ggml_tensor * w1 = dst->src[0]; // blk.L.attn_qkv.weight  [K, O1]
     const ggml_tensor * w2 = dst->src[1]; // blk.L.attn_gate.weight [K, O2]
@@ -5417,6 +5491,7 @@ static void fg_gdn_chunked_head_128(
 //     or pointer to fg_ctx::GdnOpUd (2-bank zero-copy mode: dst holds attn_out ONLY; updates bank in-place
 //     for normal decode/prefill, or writes final state to alt bank + saves (q,k,v,g,b) for verify).
 static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, GDN);
     const ggml_tensor * q  = dst->src[0];
     const ggml_tensor * k  = dst->src[1];
     const ggml_tensor * v  = dst->src[2];
@@ -5860,6 +5935,7 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
 // src = {k_raw [IDX_D, nt] F32, kst, idx_k_idxs [nt] I64, new_pool_flat [KPOOL * n_new_g] I32, index_k_norm [IDX_D] F32}.
 // dst = [IDX_D, n_new_g] F32. ud = FuseBarrier* (nullptr when nt <= 5 -> single-threaded zero-barrier).
 static void fg_qsa_k_write_and_pool_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, QSA);
     const ggml_tensor * k_raw = dst->src[0];
     ggml_tensor * ik_l        = dst->src[1];
     const ggml_tensor * idxs  = dst->src[2];
@@ -6087,6 +6163,7 @@ static void fg_qsa_k_write_and_pool_op(ggml_tensor * dst, int ith, int nth, void
 //   - Legacy 4-src mode  (`src = {pooled_st, pooled_new, new_pool_rep, pk_l}`): writes both `pooled_st` and `pk_l`.
 // dst = F32 [1] (explicit dependency token for fg_qsa_select_op).
 static void fg_qsa_pool_write_op(ggml_tensor * dst, int ith, int nth, void *) {
+    PhaseScope phase(ith, QSA);
     const bool compact_only    = (dst->src[3] == nullptr);
     ggml_tensor * pooled_st    = compact_only ? nullptr : dst->src[0];
     const ggml_tensor * pnew   = dst->src[1];
@@ -6301,6 +6378,7 @@ void bf16_mm_op(ggml_tensor * dst, int ith, int nth, void *) {
 // src = {padded [hist + nt, hc_dim] F32, w [kern, hc_dim] (F32, F16, or BF16)}.
 // dst = [hc_dim, nt] F32. ud = fg_ctx * (may be nullptr in standalone tests).
 static void fg_ple_conv_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, PLE);
     const fg_ctx * c = (const fg_ctx *) ud;
     const ggml_tensor * padded = dst->src[0];
     const ggml_tensor * w = dst->src[1];
@@ -6417,6 +6495,7 @@ static void fg_ple_conv_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) 
 // Async PLE launch (runs before Layer 0): submits O_DIRECT io_uring reads for ple_rows[0..n_rows).
 // src = {per_layer_tok_embd, ple_rows}. dst = [1] F32 status token (1.0 = async ok, 0.0 = fallback).
 static void fg_ple_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, PLE);
     const fg_model * m = (const fg_model *) ud;
     if (ith != 0) return;
     const ggml_tensor * rows_t = dst->src[1];
@@ -6431,6 +6510,7 @@ static void fg_ple_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Context-aware async PLE launch node used by G::build(): if fg_decode_impl already pre-launched
 // PLE ahead of graph build / gallocr / k-pool setup, consume the latch in 1 ns with zero double-launch.
 static void fg_ple_launch_ctx_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, PLE);
     fg_ctx * c = (fg_ctx *) ud;
     if (ith != 0) return;
     if (c && c->ple_prelaunched) {
@@ -6497,6 +6577,7 @@ static void fg_compute_ple_rows(
 // type traits (bitwise identical to ggml_get_rows for every ggml type), falling back to mmap on error.
 // src = {per_layer_tok_embd, ple_rows, ple_tok}. dst = [ne0, n_rows] F32.
 static void fg_ple_gather_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    PhaseScope phase(ith, PLE);
     const fg_model * m = (const fg_model *) ud;
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * rows_t = dst->src[1];
@@ -9340,6 +9421,10 @@ ggml_custom_op_t fg_attn_merge_op_ptr() { return attn_merge_op; }
 
 extern "C" {
 
+void fg_phase_blocked(bool barrier, uint64_t ns) {
+    if (phase_row) (barrier ? phase_row->barrier : phase_row->wait) += ns * 1e-6;
+}
+
 fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * regions, int n_regions, const fg_ple_params * ple) {
     auto * m = new fg_model();
     if (ple->qwen4_35b) m->shape = qwen4_35b_shape;
@@ -11016,6 +11101,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                              (uint64_t) (skip_output ? 1 : 0) << 39 | (uint64_t) c->opts.rs_view << 40 | (uint64_t) c->opts.fuse << 48};
     const bool reuse = cacheable && dslot->valid && std::memcmp(key, dslot->key, sizeof key) == 0;
     if (dslot) c->cur_dc = dslot;
+    std::optional<PhaseChunk> phase;
+    if (phase_enabled && n_tokens >= 64) phase.emplace("trunk", n_tokens);
     const auto tt0 = std::chrono::steady_clock::now();
     auto lap = [&](int k, std::chrono::steady_clock::time_point & t) {
         const auto n = std::chrono::steady_clock::now();
@@ -11324,6 +11411,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         }
     }
     lap(3, tt);
+    phase.reset();
     c->tim[4] += 1;
     c->fresh = false;
     if (vmode) {
