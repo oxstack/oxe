@@ -1112,6 +1112,17 @@ impl<'a> Engine<'a> {
         } else {
             1
         };
+        #[cfg(feature = "npu-prefill")]
+        let group = if let Some(npu) = &self.npu_prefill {
+            if !npu.is_failed() {
+                let max_g = (npu.max_rows() / ubatch.max(1)).max(1);
+                group.min(max_g)
+            } else {
+                group
+            }
+        } else {
+            group
+        };
         let gsz = ubatch * group;
         let ub_cap = gsz.min(tokens.len());
         let mask = pf_tiles(); // one sample for the whole call
