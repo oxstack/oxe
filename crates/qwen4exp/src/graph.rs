@@ -131,6 +131,7 @@ kernel_decls! {
     fn fg_ctx_new_kv(m: *mut FgModel, n_ctx: u32, kv_v_q4: c_int) -> *mut FgCtx;
     fn fg_ctx_free(c: *mut FgCtx);
     fn fg_ctx_clear(c: *mut FgCtx);
+    fn fg_ctx_release_prefill_scratch(c: *mut FgCtx) -> usize;
     fn fg_ctx_state_bytes(c: *const FgCtx) -> usize;
     fn fg_ctx_set_expert_fn(c: *mut FgCtx, f: Option<ExpertFn>, ud: *mut c_void);
     fn fg_ctx_set_expert_async(c: *mut FgCtx, on: c_int);
@@ -165,6 +166,7 @@ kernel_decls! {
     fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_ctx_set_npu_limits(c: *mut FgCtx, max_act_bytes: usize, max_out_bytes: usize);
     fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
@@ -174,6 +176,8 @@ kernel_decls! {
     fn fg_selftest_dual_microbatch(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_hc_norm_inject(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_compact_idx(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_quantize_test_rows(
         ggml_ty: i32,
@@ -816,6 +820,12 @@ impl GraphCtx {
     pub fn clear(&mut self) {
         unsafe { fg_ctx_clear(self.c) }
     }
+    /// Release the uncached prefill scratch allocator(s) (`c->galloc` and `c->mtp->galloc`) while
+    /// leaving cached decode/verify `dslot` allocations intact. Returns the freed byte count.
+    pub fn release_prefill_scratch(&mut self) -> usize {
+        // SAFETY: valid context; only frees & recreates uncached prefill gallocr buffers.
+        unsafe { fg_ctx_release_prefill_scratch(self.c) }
+    }
     /// Profile table (kind, calls, ms) accumulated since the last reset (options.profile).
     pub fn profile(&self) -> Vec<(String, u64, f64)> {
         // SAFETY: two-call size protocol on a valid context.
@@ -1099,6 +1109,11 @@ impl GraphCtx {
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
+    }
+    /// Set the NPU activation and output staging buffer size limits (bytes) used to guard dispatch.
+    pub fn set_npu_limits(&mut self, max_act_bytes: usize, max_out_bytes: usize) {
+        // SAFETY: valid context; plain scalar limit update.
+        unsafe { fg_ctx_set_npu_limits(self.c, max_act_bytes, max_out_bytes) }
     }
     /// Attach an optional fused `hc_up` + `hc_pre_gated` NPU callback (eliminates 16 MiB F32 `gate` in DRAM).
     /// # Safety
@@ -1711,6 +1726,20 @@ mod s1_tests {
             unsafe { super::fg_selftest_dual_microbatch(8) },
             0,
             "dual-microbatch parity failed at nth=8"
+        );
+    }
+
+    #[test]
+    fn compact_idx_and_scratch_release_1t_and_8t() {
+        assert_eq!(
+            unsafe { super::fg_selftest_compact_idx(1) },
+            0,
+            "compact indexer + scratch release selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_compact_idx(8) },
+            0,
+            "compact indexer + scratch release selftest failed at nth=8"
         );
     }
 

@@ -2202,6 +2202,8 @@ mod tests {
             weights: oxn::wfmt::WFmt::Fp16,
             max_blob_bytes: 8192,
             audit,
+            act_bytes: 0,
+            out_bytes: 0,
         };
         FastModel::from_source_npu(
             src,

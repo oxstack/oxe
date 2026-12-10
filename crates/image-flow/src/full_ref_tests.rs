@@ -980,6 +980,8 @@ fn npu_cfg(
         weights,
         max_blob_bytes,
         audit,
+        act_bytes: 0,
+        out_bytes: 0,
     };
     Some((
         Box::new(oxn::emu::Emu::new(8 << 20, sessions)) as Box<dyn oxn::Backend>,
@@ -1176,6 +1178,8 @@ fn fast_model_npu_emu_two_sessions() {
         weights: oxn::wfmt::WFmt::W8,
         max_blob_bytes: 0,
         audit: false,
+        act_bytes: 0,
+        out_bytes: 0,
     };
     let mut two =
         FastModel::from_source_npu(&src, &pool, tiny_fast_cfg(), Some((Box::new(backend), cfg)))

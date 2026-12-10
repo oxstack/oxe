@@ -336,6 +336,8 @@ impl Prefill {
                 weights: WFmt::Fp16,
                 max_blob_bytes: 128 << 20,
                 audit: false,
+                act_bytes: 0,
+                out_bytes: 0,
             },
         )?
         .with_pack_cpus(pack_cpus);
@@ -690,6 +692,8 @@ mod tests {
                 weights: WFmt::Fp16,
                 max_blob_bytes: 0,
                 audit: false,
+                act_bytes: 0,
+                out_bytes: 0,
             },
         )
         .unwrap();

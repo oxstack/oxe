@@ -23,8 +23,12 @@ use crate::tiles::{self, ActLayout, OutLayout};
 use crate::wfmt::{self, WFmt};
 use crate::{Backend, Buf, GemmArgs, GemmStats, MoeFfnArgs, GF_YCOL};
 
-const ACT_BYTES: usize = 64 << 20;
-const OUT_BYTES: usize = 128 << 20;
+/// Default activation buffer size per session (two buffers `a0`, `a1` are allocated per session).
+pub const DEFAULT_ACT_BYTES: usize = 64 << 20;
+/// Default output buffer size per session.
+pub const DEFAULT_OUT_BYTES: usize = 128 << 20;
+const ACT_BYTES: usize = DEFAULT_ACT_BYTES;
+const OUT_BYTES: usize = DEFAULT_OUT_BYTES;
 const WEIGHT_BYTES: usize = 128 << 20;
 /// Alignment of every offset handed to the backend (oxn GEMM_ALIGN).
 const ALIGN: usize = 128;
@@ -53,6 +57,10 @@ pub struct NpuConfig {
     /// Accuracy audit (see [`NpuCtx::audit_rows`]): the audited outputs are compared with an exact f32 reference.
     /// Changes no output.
     pub audit: bool,
+    /// Per-session activation buffer size in bytes (two buffers allocated per session; 0 = [`DEFAULT_ACT_BYTES`] = 64 MiB).
+    pub act_bytes: usize,
+    /// Per-session output buffer size in bytes (0 = [`DEFAULT_OUT_BYTES`] = 128 MiB).
+    pub out_bytes: usize,
 }
 
 /// A logical, row-major weight source. Implementations may dequantize one GGUF row
@@ -247,15 +255,30 @@ impl NpuCtx {
                 cfg.max_blob_bytes
             ));
         }
+        let act_bytes = if cfg.act_bytes == 0 {
+            ACT_BYTES
+        } else {
+            cfg.act_bytes
+        };
+        let out_bytes = if cfg.out_bytes == 0 {
+            OUT_BYTES
+        } else {
+            cfg.out_bytes
+        };
+        if act_bytes % ALIGN != 0 || out_bytes % ALIGN != 0 {
+            return Err(format!(
+                "npu: act_bytes ({act_bytes}) and out_bytes ({out_bytes}) must be multiples of {ALIGN}"
+            ));
+        }
         let n = backend.sessions();
         if n == 0 {
             return Err("npu: the backend has no sessions".into());
         }
         let mut sess = Vec::with_capacity(n);
         for s in 0..n {
-            let a0 = backend.alloc(s, ACT_BYTES)?;
-            let a1 = backend.alloc(s, ACT_BYTES)?;
-            let out = backend.alloc(s, OUT_BYTES)?;
+            let a0 = backend.alloc(s, act_bytes)?;
+            let a1 = backend.alloc(s, act_bytes)?;
+            let out = backend.alloc(s, out_bytes)?;
             sess.push(Session {
                 act: [a0, a1],
                 out,
@@ -286,6 +309,16 @@ impl NpuCtx {
     pub fn with_pack_cpus(mut self, cpus: &[usize]) -> Self {
         self.pack_cpus = cpus.to_vec();
         self
+    }
+
+    /// Per-session activation staging buffer size in bytes.
+    pub fn act_bytes(&self) -> usize {
+        self.sess.first().map_or(0, |s| s.act[0].len)
+    }
+
+    /// Per-session output staging buffer size in bytes.
+    pub fn out_bytes(&self) -> usize {
+        self.sess.first().map_or(0, |s| s.out.len)
     }
 
     /// True if the underlying backend advertises `OXN_OP_MOE_FFN` support.
@@ -1334,6 +1367,8 @@ mod tests {
             weights,
             max_blob_bytes,
             audit: false,
+            act_bytes: 0,
+            out_bytes: 0,
         }
     }
 
@@ -1761,6 +1796,43 @@ mod tests {
             ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
         };
         assert!(NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), cfg).is_err());
+    }
+
+    #[test]
+    fn custom_staging_sizes_trim_allocated_bytes_and_enforce_bounds() {
+        let cfg = NpuConfig {
+            act_bytes: 32 << 20,
+            out_bytes: 64 << 20,
+            ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
+        };
+        let mut ctx = NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), cfg).expect("npu ctx");
+        assert_eq!(ctx.act_bytes(), 32 << 20);
+        assert_eq!(ctx.out_bytes(), 64 << 20);
+        assert_eq!(ctx.stats().allocated_bytes, 128 << 20);
+        // Fits within 32 MiB act: 64 tokens x 256 channels = 32 KiB.
+        assert!(ctx.act(0, 0, 64, 256, 64).is_ok());
+        // Exceeds 32 MiB act: 4096 tokens x 8192 channels = 64 MiB -> rejected.
+        assert!(ctx.act(0, 0, 4096, 8192, 64).is_err());
+        // Fits within 32 MiB act: 2048 tokens x 8192 channels = 32 MiB -> accepted.
+        assert!(ctx.act(0, 0, 2048, 8192, 64).is_ok());
+        // Verify unaligned staging sizes are rejected.
+        let bad_cfg = NpuConfig {
+            act_bytes: 100,
+            out_bytes: 64 << 20,
+            ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
+        };
+        assert!(NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), bad_cfg).is_err());
+        // Place a linear and run a GEMM with trimmed staging.
+        let (o, k) = (64usize, 128usize);
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        let q8 = random_q8(&mut rng, o, k);
+        let lin = ctx
+            .add_linear("trimmed", &q8, o, k, None)
+            .expect("add_linear")
+            .expect("placed");
+        let act = ctx.act(0, 0, 32, k, lin.kc).expect("act");
+        let out = ctx.run(&lin, &act).expect("run");
+        assert_eq!(out.lay.o, o);
     }
 
     #[test]

@@ -13,7 +13,8 @@ use std::path::Path;
 const MTP_PROB_FLOOR: f32 = 0.45;
 const MTP_CUM_PROB_FLOOR: f32 = 0.35;
 const MTP_SIBLING_PROB_FLOOR: f32 = 0.25;
-const MTP_STATE_MAGIC: &[u8; 4] = b"MTP4";
+// Bumped to MTP5 when Qwen4-35B replaced dead 512 B/tok ik_l with compact pk_l + ik_tail.
+const MTP_STATE_MAGIC: &[u8; 4] = b"MTP5";
 const PL_MAX_DEPTH: usize = 5; // T = 6 (keeps verify graph pool RAM compact for 256/256 Q4 residency)
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
@@ -933,6 +934,7 @@ impl Qwen4Engine {
                     ud,
                     npu.min_tokens,
                 );
+                ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
                     ud,
@@ -1041,7 +1043,7 @@ impl Qwen4Engine {
         let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
         let state_id = weights.files.iter().try_fold(
             format!(
-                "qwen4-compact-v3 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}"
+                "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}"
             ),
             |mut id, shard| {
                 let m = shard.file().metadata().ok()?;
@@ -1215,6 +1217,9 @@ impl Qwen4Engine {
                 }
                 m.pending_h
                     .copy_from_slice(&self.spec_hbuf[(n - 1) * h_dim..n * h_dim]);
+                if !quiet {
+                    self.ctx.release_prefill_scratch();
+                }
                 return Ok(());
             }
         }
@@ -1226,6 +1231,7 @@ impl Qwen4Engine {
             self.ctx
                 .decode(&ids, n_threads, &mut self.logits, None)
                 .map_err(EngineError)?;
+            self.ctx.release_prefill_scratch();
         }
         self.lookup.extend(tokens);
         Ok(())
@@ -1308,6 +1314,7 @@ impl Qwen4Engine {
             };
             if fused_i0.is_none() {
                 this.flush_mtp_catchup()?;
+                this.ctx.release_prefill_scratch();
             }
             let h_dim = this.mtp.as_ref().unwrap().h_dim;
             let td = std::time::Instant::now();
@@ -1794,6 +1801,7 @@ impl Qwen4Engine {
                 .is_some_and(|(_, ids, _)| ids.len() >= 256)
             {
                 self.flush_mtp_catchup()?;
+                self.ctx.release_prefill_scratch();
             }
         }
 
@@ -1818,6 +1826,7 @@ impl Engine for Qwen4Engine {
     }
     fn reset(&mut self) {
         self.ctx.clear();
+        self.ctx.release_prefill_scratch();
         self.lookup.clear();
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
@@ -1836,6 +1845,13 @@ impl Engine for Qwen4Engine {
         self.prefill_inner(tokens, true)
     }
     fn on_idle(&mut self) {
+        let freed_scratch = self.ctx.release_prefill_scratch();
+        if freed_scratch > 0 {
+            eprintln!(
+                "qwen4: released idle prefill scratch ({:.1} MiB)",
+                freed_scratch as f64 / (1024.0 * 1024.0)
+            );
+        }
         if let Some(exp) = &self._experts {
             exp.release_pages();
             let cpu_gib = exp.cache_bytes.saturating_sub(exp.hot_tier_bytes) as f64
