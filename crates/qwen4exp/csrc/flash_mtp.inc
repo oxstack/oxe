@@ -50,7 +50,7 @@ struct fg_mtp_ctx {
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
     ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 6)
-    fg_mtp_slot slots[12];           // [0..5]: want==1, n==1..6; [6..11]: want==0, n==1..6
+    fg_mtp_slot slots[15];           // [0..5]: want==1, n==1..6; [6..11]: want==0, n==1..6; [12..14]: want==2 (batch), n==1..3
 };
 
 static void fg_mtp_sub_free(fg_mtp_model * mm) {
@@ -213,7 +213,7 @@ extern "C" {
 
 int fg_verify(fg_ctx * c, const int32_t * tokens, int n, int n_threads, float * logits_all, float * h_all) {
     if (!logits_all) return -6;
-    const fg_ext ext = {1, logits_all, h_all, nullptr};
+    const fg_ext ext = {1, logits_all, h_all, nullptr, nullptr};
     const size_t before = c->toks.size();
     const int r = fg_decode_impl(c, tokens, n, n_threads, nullptr, nullptr, &ext);
     if (r != 0 && c->toks.size() > before && !c->pend.active) c->toks.resize(before); // a failed verify leaves no tokens behind
@@ -222,7 +222,25 @@ int fg_verify(fg_ctx * c, const int32_t * tokens, int n, int n_threads, float * 
 
 int fg_verify_argmax(fg_ctx * c, const int32_t * tokens, int n, int n_threads, int32_t * argmax_out, float * h_all) {
     if (!argmax_out) return -6;
-    const fg_ext ext = {1, nullptr, h_all, argmax_out};
+    const fg_ext ext = {1, nullptr, h_all, argmax_out, nullptr};
+    const size_t before = c->toks.size();
+    const int r = fg_decode_impl(c, tokens, n, n_threads, nullptr, nullptr, &ext);
+    if (r != 0 && c->toks.size() > before && !c->pend.active) c->toks.resize(before);
+    return r;
+}
+
+int fg_verify_tree(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, float * logits_all, float * h_all) {
+    if (!logits_all || !parents) return -6;
+    const fg_ext ext = {1, logits_all, h_all, nullptr, parents};
+    const size_t before = c->toks.size();
+    const int r = fg_decode_impl(c, tokens, n, n_threads, nullptr, nullptr, &ext);
+    if (r != 0 && c->toks.size() > before && !c->pend.active) c->toks.resize(before);
+    return r;
+}
+
+int fg_verify_tree_argmax(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, int32_t * argmax_out, float * h_all) {
+    if (!argmax_out || !parents) return -6;
+    const fg_ext ext = {1, nullptr, h_all, argmax_out, parents};
     const size_t before = c->toks.size();
     const int r = fg_decode_impl(c, tokens, n, n_threads, nullptr, nullptr, &ext);
     if (r != 0 && c->toks.size() > before && !c->pend.active) c->toks.resize(before);
@@ -236,7 +254,7 @@ int fg_verify_copy_row(const fg_ctx * c, int row_idx, float * dst) {
 }
 
 #if defined(__ARM_NEON)
-static void fg_gdn_replay_two_bank(fg_ctx * c, int m, int src_bank, int dst_bank) {
+static void fg_gdn_replay_two_bank_path(fg_ctx * c, const int32_t * path, int m, int src_bank, int dst_bank) {
     const auto & layers = c->pend.gdn_layers;
     const int ng = (int) layers.size();
     if (ng == 0 || m <= 0) return;
@@ -254,16 +272,21 @@ static void fg_gdn_replay_two_bank(fg_ctx * c, int m, int src_bank, int dst_bank
         const float * st_in = c->gdn_bank_ptr(il, src_bank) + (size_t) h * state_elems;
         float * st_out = c->gdn_bank_ptr(il, dst_bank) + (size_t) h * state_elems;
         alignas(64) float l1_state[128 * 128];
-        for (int t = 0; t < m; ++t) {
+        for (int r = 0; r < m; ++r) {
+            const int t = path ? path[r] : r;
             const float * kp = pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) hk) * (size_t) S_v;
             const float * vp = pq.v.data() + ((size_t) t * (size_t) H_v + (size_t) h) * (size_t) S_v;
             const float gv   = pq.g[(size_t) t * (size_t) H_v + (size_t) h];
             const float bv   = pq.b[(size_t) t * (size_t) H_v + (size_t) h];
-            const float * sin_t = (t == 0) ? st_in : l1_state;
-            float * sout_t = (t == m - 1) ? st_out : l1_state;
-            fg_gdn_step_x4_from(sout_t, sin_t, nullptr, kp, vp, gv, bv, S_v, nullptr, /*stage_tmp=*/(t == m - 1));
+            const float * sin_t = (r == 0) ? st_in : l1_state;
+            float * sout_t = (r == m - 1) ? st_out : l1_state;
+            fg_gdn_step_x4_from(sout_t, sin_t, nullptr, kp, vp, gv, bv, S_v, nullptr, /*stage_tmp=*/(r == m - 1));
         }
     }
+}
+
+static void fg_gdn_replay_two_bank(fg_ctx * c, int m, int src_bank, int dst_bank) {
+    fg_gdn_replay_two_bank_path(c, nullptr, m, src_bank, dst_bank);
 }
 #endif
 
@@ -274,6 +297,111 @@ static void fg_apply_pend_conv_and_toks(fg_ctx * c, int m) {
         for (int64_t ch = 0; ch < e.ch; ++ch) std::memcpy(e.state + ch * e.cols, e.input + ch * w + m, sizeof(float) * e.cols);
     }
     c->toks.resize(p.p0 + m);
+}
+
+static void fg_apply_pend_conv_and_toks_path(fg_ctx * c, const int32_t * path, int m) {
+    auto & p = c->pend;
+    for (const auto & e : p.conv) {
+        const int64_t w = e.cols + p.n;
+        const int64_t cols = e.cols;
+        // New conv state has the last `cols` entries of [old_st[0..cols-1], input[cols + path[0..m-1]]].
+        int64_t src_idx[16];
+        for (int64_t j = 0; j < cols; ++j) {
+            const int64_t pos_in_seq = m + j; // in [m .. m + cols - 1]
+            if (pos_in_seq < cols) {
+                src_idx[j] = pos_in_seq;
+            } else {
+                src_idx[j] = cols + path[pos_in_seq - cols];
+            }
+        }
+        for (int64_t ch = 0; ch < e.ch; ++ch) {
+            const float * inp = e.input + ch * w;
+            float * st = e.state + ch * cols;
+            for (int64_t j = 0; j < cols; ++j) st[j] = inp[src_idx[j]];
+        }
+    }
+    c->toks.resize(p.p0 + m);
+    for (int r = 0; r < m; ++r) c->toks[p.p0 + r] = p.tree_toks[path[r]];
+}
+
+// Recompute one completed QSA indexer pool `ip` (rows ip*KPOOL .. ip*KPOOL+KPOOL-1) into ik_l & pk_l.
+static void fg_rebuild_qsa_pool_one(fg_ctx * c, int il, uint32_t ip) {
+    ggml_tensor * ik = c->ik_l[il];
+    if (!ik || ik->type != GGML_TYPE_F16) return;
+    const Layer & L = c->m->layers[il];
+    if (!L.index_k_norm || L.index_k_norm->type != GGML_TYPE_F32) return;
+    const float * wn = (const float *) L.index_k_norm->data;
+    char * ik_base = (char *) ik->data;
+    const size_t ik_nb1 = ik->nb[1];
+    const uint32_t j = ip * KPOOL;
+    const uint32_t rep = j + KPOOL - 1;
+    alignas(64) float tmp[IDX_D];
+    double sum_sq = 0.0;
+    for (int64_t d = 0; d < IDX_D; ++d) {
+        float acc = 0.0f;
+        for (uint32_t k = 0; k < KPOOL; ++k) {
+            const ggml_fp16_t * row = (const ggml_fp16_t *) (ik_base + (size_t) (j + k) * ik_nb1);
+            acc += ggml_fp16_to_fp32(row[d]);
+        }
+        tmp[d] = acc * (1.0f / (float) KPOOL);
+        sum_sq += (double) tmp[d] * (double) tmp[d];
+    }
+    const float scale = 1.0f / sqrtf((float) (sum_sq / (double) IDX_D) + EPS);
+    for (int64_t d = 0; d < IDX_D; ++d) tmp[d] = tmp[d] * scale * wn[d];
+    // IMROPE text (all 3 positions == j, sections = {11, 11, 10, 0}, N_ROT = 64, EXT_FACTOR = 0):
+    // identical to half-split NEOX RoPE on [0..N_ROT/2) paired with [N_ROT/2..N_ROT).
+    const float pos_f = (float) j;
+    const float theta_scale = powf(FREQ_BASE, -2.0f / (float) N_ROT);
+    float freq = 1.0f;
+    for (int64_t i = 0; i < N_ROT / 2; ++i) {
+        const float angle = pos_f * freq;
+        const float cs = cosf(angle);
+        const float sn = sinf(angle);
+        const float x0 = tmp[i];
+        const float x1 = tmp[i + N_ROT / 2];
+        tmp[i]             = x0 * cs - x1 * sn;
+        tmp[i + N_ROT / 2] = x0 * sn + x1 * cs;
+        freq *= theta_scale;
+    }
+    ggml_fp16_t * dst_st = (ggml_fp16_t *) (ik_base + (size_t) rep * ik_nb1 + ggml_row_size(GGML_TYPE_F16, IDX_D));
+    ggml_fp16_t * dst_pk = (c->pk_l[il] && (int64_t) ip < c->pk_l[il]->ne[1])
+        ? (ggml_fp16_t *) ((char *) c->pk_l[il]->data + (size_t) ip * c->pk_l[il]->nb[1])
+        : nullptr;
+    for (int64_t d = 0; d < IDX_D; ++d) {
+        const ggml_fp16_t h = ggml_fp32_to_fp16(tmp[d]);
+        dst_st[d] = h;
+        if (dst_pk) dst_pk[d] = h;
+    }
+}
+
+static void fg_compact_qsa_kv_path(fg_ctx * c, uint32_t p0, const int32_t * path, int m) {
+    const int n_layers = (int) c->m->shape.layers;
+    const uint32_t first_ip = p0 / KPOOL;
+    const uint32_t last_ip = (p0 + (uint32_t) m) / KPOOL;
+    for (int il = 0; il < n_layers; ++il) {
+        if (is_recr(il)) continue;
+        // path[0] == 0 < path[1] < ... < path[m-1], so path[r] >= r always -> forward copy is alias-safe!
+        for (int r = 1; r < m; ++r) {
+            if (path[r] == r) continue;
+            const size_t src_row = (size_t) p0 + (size_t) path[r];
+            const size_t dst_row = (size_t) p0 + (size_t) r;
+            if (c->k_l[il]) {
+                const size_t nb1 = c->k_l[il]->nb[1];
+                std::memcpy((char *) c->k_l[il]->data + dst_row * nb1, (const char *) c->k_l[il]->data + src_row * nb1, nb1);
+            }
+            if (c->v_l[il]) {
+                const size_t nb1 = c->v_l[il]->nb[1];
+                std::memcpy((char *) c->v_l[il]->data + dst_row * nb1, (const char *) c->v_l[il]->data + src_row * nb1, nb1);
+            }
+            if (c->ik_l[il]) {
+                const size_t nb1 = c->ik_l[il]->nb[1];
+                std::memcpy((char *) c->ik_l[il]->data + dst_row * nb1, (const char *) c->ik_l[il]->data + src_row * nb1, nb1);
+            }
+        }
+        for (uint32_t ip = first_ip; ip < last_ip; ++ip) {
+            fg_rebuild_qsa_pool_one(c, il, ip);
+        }
+    }
 }
 
 static void fg_apply_pend_slot(fg_ctx * c, int m) {
@@ -290,6 +418,11 @@ int fg_commit(fg_ctx * c, int m) {
     auto & p = c->pend;
     if (!p.active) return -1;
     if (m < 1 || m > p.n) return -2;
+    if (p.tree_mode) {
+        int32_t lin[FG_GRAPH_SLOTS];
+        for (int r = 0; r < m; ++r) lin[r] = r;
+        return fg_commit_tree(c, lin, m);
+    }
     if (p.two_bank) {
 #if defined(__ARM_NEON)
         // Full accept (m == p.n): 0-byte bank flip! Pre-verify state remains in c->gdn_bank ^ 1 for fg_rewind.
@@ -313,9 +446,47 @@ int fg_commit(fg_ctx * c, int m) {
     return 0;
 }
 
+int fg_commit_tree(fg_ctx * c, const int32_t * path, int m) {
+    auto & p = c->pend;
+    if (!p.active || !path) return -1;
+    if (m < 1 || m > p.n || m > FG_GRAPH_SLOTS) return -2;
+    if (path[0] != 0) return -2;
+    for (int r = 1; r < m; ++r) {
+        if (path[r] <= path[r - 1] || path[r] >= p.n) return -2;
+    }
+    if (!p.two_bank) return -3;
+#if defined(__ARM_NEON)
+    if (path[m - 1] != p.tree_primary_leaf) {
+        fg_gdn_replay_two_bank_path(c, path, m, c->gdn_bank, c->gdn_bank ^ 1);
+    }
+    c->gdn_bank ^= 1;
+#endif
+    fg_apply_pend_conv_and_toks_path(c, path, m);
+    fg_compact_qsa_kv_path(c, p.p0, path, m);
+    for (int r = 0; r < m; ++r) p.commit_path[r] = path[r];
+    p.active = false;
+    p.committed = m;
+    if (!p.rewind_ok) {
+        p.gdn.clear();
+        p.gdn_layers.clear();
+        p.conv.clear();
+    }
+    return 0;
+}
+
 int fg_rewind(fg_ctx * c, int keep) {
     auto & p = c->pend;
     if (p.active || !p.rewind_ok || keep < 1 || keep >= p.committed) return -1;
+    if (p.tree_mode) {
+        if (!p.two_bank) return -1;
+#if defined(__ARM_NEON)
+        fg_gdn_replay_two_bank_path(c, p.commit_path, keep, c->gdn_bank ^ 1, c->gdn_bank);
+#endif
+        fg_apply_pend_conv_and_toks_path(c, p.commit_path, keep);
+        // QSA KV at p0..p0+keep-1 was already compacted into place by fg_commit_tree!
+        p.committed = keep;
+        return 0;
+    }
     if (p.two_bank) {
 #if defined(__ARM_NEON)
         // Pre-verify state is preserved in c->gdn_bank ^ 1; replay [0..keep) into active c->gdn_bank.
@@ -330,7 +501,7 @@ int fg_rewind(fg_ctx * c, int keep) {
 }
 
 int fg_decode_h(fg_ctx * c, const int32_t * tokens, int n, int n_threads, float * logits, float * h_all) {
-    const fg_ext ext = {2, nullptr, h_all, nullptr};
+    const fg_ext ext = {2, nullptr, h_all, nullptr, nullptr};
     return fg_decode_impl(c, tokens, n, n_threads, logits, nullptr, &ext);
 }
 
@@ -566,8 +737,52 @@ int fg_mtp_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     return 0;
 }
 
-int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads, int want, int32_t * tok,
-                float * prob, float * h_out) {
+static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int32_t> & sub_ids,
+                             int k_out, int32_t * toks_out, float * probs_out) {
+    if (k_out <= 0 || nv <= 0) return;
+    const int k = std::min<int>(k_out, (int) std::min<int64_t>(nv, 8));
+    int64_t best_idx[8];
+    float best_val[8];
+    for (int j = 0; j < k; ++j) {
+        best_idx[j] = 0;
+        best_val[j] = -INFINITY;
+    }
+    for (int64_t i = 0; i < nv; ++i) {
+        const float v = l[i];
+        if (v > best_val[k - 1]) {
+            int pos = k - 1;
+            while (pos > 0 && v > best_val[pos - 1]) {
+                best_val[pos] = best_val[pos - 1];
+                best_idx[pos] = best_idx[pos - 1];
+                --pos;
+            }
+            best_val[pos] = v;
+            best_idx[pos] = i;
+        }
+    }
+    const float max_v = best_val[0];
+    double sum = 0.0;
+    int64_t i = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t vmax = vdupq_n_f32(max_v);
+    float32x4_t vsum0 = vdupq_n_f32(0.0f);
+    float32x4_t vsum1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= nv; i += 8) {
+        vsum0 = vaddq_f32(vsum0, fg_neon_exp_f32x4(vsubq_f32(vld1q_f32(l + i), vmax)));
+        vsum1 = vaddq_f32(vsum1, fg_neon_exp_f32x4(vsubq_f32(vld1q_f32(l + i + 4), vmax)));
+    }
+    sum = (double) vaddvq_f32(vaddq_f32(vsum0, vsum1));
+#endif
+    for (; i < nv; ++i) sum += std::exp((double) l[i] - (double) max_v);
+    const double inv_sum = 1.0 / sum;
+    for (int j = 0; j < k; ++j) {
+        if (toks_out) toks_out[j] = sub_ids.empty() ? (int32_t) best_idx[j] : sub_ids[(size_t) best_idx[j]];
+        if (probs_out) probs_out[j] = (float) (std::exp((double) best_val[j] - (double) max_v) * inv_sum);
+    }
+}
+
+static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads,
+                            int want, int k_out, int32_t * toks_out, float * probs_out, float * h_out) {
     fg_model & m = *c->m;
     if (!m.mtp || !m.mtp->eh_proj || !c->mtp) return -1;
     if (n <= 0 || pos0 + (uint32_t) n > c->n_ctx) return -2;
@@ -787,25 +1002,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     if (want) {
         const float * l = (const float *) out->data;
         const int64_t nv = out->ne[0];
-        int64_t best = 0;
-        for (int64_t i = 1; i < nv; ++i)
-            if (l[i] > l[best]) best = i;
-        double sum = 0.0;
-        const float max_v = l[best];
-        int64_t i = 0;
-#if defined(__ARM_NEON)
-        const float32x4_t vmax = vdupq_n_f32(max_v);
-        float32x4_t vsum0 = vdupq_n_f32(0.0f);
-        float32x4_t vsum1 = vdupq_n_f32(0.0f);
-        for (; i + 8 <= nv; i += 8) {
-            vsum0 = vaddq_f32(vsum0, fg_neon_exp_f32x4(vsubq_f32(vld1q_f32(l + i), vmax)));
-            vsum1 = vaddq_f32(vsum1, fg_neon_exp_f32x4(vsubq_f32(vld1q_f32(l + i + 4), vmax)));
-        }
-        sum = (double) vaddvq_f32(vaddq_f32(vsum0, vsum1));
-#endif
-        for (; i < nv; ++i) sum += std::exp((double) l[i] - (double) max_v);
-        if (tok) *tok = H.sub_ids.empty() ? (int32_t) best : H.sub_ids[(size_t) best];
-        if (prob) *prob = (float) (1.0 / sum);
+        mtp_extract_topk(l, nv, H.sub_ids, k_out, toks_out, probs_out);
         if (h_out) std::memcpy(h_out, hrow->data, sizeof(float) * (size_t) embd * HC);
     }
     if (!sl) {
@@ -813,6 +1010,322 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         ggml_free(tmp_ctx0);
     }
     return 0;
+}
+
+int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads, int want, int32_t * tok,
+                float * prob, float * h_out) {
+    return fg_mtp_step_impl(c, tokens, h, n, pos0, n_threads, want, 1, tok, prob, h_out);
+}
+
+int fg_mtp_step_topk(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads,
+                     int k_out, int32_t * toks_out, float * probs_out, float * h_out) {
+    if (k_out <= 0 || k_out > 8) return -2;
+    return fg_mtp_step_impl(c, tokens, h, n, pos0, n_threads, 1, k_out, toks_out, probs_out, h_out);
+}
+
+// Batched sibling tree drafting in blk.40 (n in 1..=3 siblings at RoPE position `pos_d`).
+// Each sibling `j` writes its ephemeral K/V to `cells[j]` (> base_p0) and attends ONLY to
+// history [0..base_p0] + its own `anc_cells[j][0..anc_cnt[j])` + `cells[j]`.
+int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t base_p0, uint32_t pos_d,
+                           const uint32_t * cells, const uint32_t * anc_cells, const int32_t * anc_cnt, int max_anc,
+                           int n_threads, int k_out, int32_t * toks_out, float * probs_out, float * h_out) {
+    fg_model & m = *c->m;
+    if (!m.mtp || !m.mtp->eh_proj || !c->mtp) return -1;
+    if (n <= 0 || n > 3 || k_out <= 0 || k_out > 8 || !tokens || !h || !cells) return -2;
+    uint32_t max_cell = base_p0;
+    for (int j = 0; j < n; ++j) {
+        if (cells[j] <= base_p0 || cells[j] >= c->n_ctx) return -2;
+        if (cells[j] > max_cell) max_cell = cells[j];
+    }
+    fg_mtp_model & H = *m.mtp;
+    const int il = (int) m.shape.layers;
+    const int64_t embd = m.shape.embedding;
+    const Layer & L = m.layers[il];
+
+    const uint32_t n_cells = max_cell + 1;
+    const uint32_t n_kv = std::min<uint32_t>(c->n_ctx, std::max<uint32_t>(256u, GGML_PAD(n_cells, 256u)));
+    const uint32_t n_hist = base_p0 + 1;
+    const uint32_t n_pool_real = n_hist / KPOOL;
+    const uint32_t n_pool = kpool_pad(n_cells / KPOOL);
+    const uint32_t n_new_g = 1;
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
+    const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1 + FG_GRAPH_SLOTS);
+
+    const size_t graph_size = 2048;
+    const int slot_idx = (c->reuse_graph && n >= 1 && n <= 3) ? (11 + n) : -1;
+    const uint64_t key[6] = {
+        (uint64_t) n | (2ull << 32),
+        (uint64_t) n_kv | ((uint64_t) n_pool << 32),
+        (uint64_t) n_new_g | ((uint64_t) n_sel << 32),
+        (uint64_t) (uintptr_t) (H.out_sub ? H.out_sub : m.output),
+        (uint64_t) c->opts.fixed_attn | ((uint64_t) c->opts.executor << 8) | ((uint64_t) n_threads << 16) | ((uint64_t) (c->opts.fuse & 0xff) << 32),
+        (uint64_t) (uintptr_t) c->k_l[il],
+    };
+
+    fg_mtp_slot * sl = slot_idx >= 0 ? &c->mtp->slots[slot_idx] : nullptr;
+
+    auto build_batch = [&](std::vector<uint8_t> & meta, ggml_context *& ctx0, ggml_cgraph *& gf, G *& gp,
+                           ggml_tensor *& h_in, ggml_tensor *& hrow, ggml_tensor *& out) {
+        meta.resize(ggml_tensor_overhead() * graph_size * 2 + ggml_graph_overhead_custom(graph_size, false));
+        ggml_init_params ip = {meta.size(), meta.data(), true};
+        ctx0 = ggml_init(ip);
+        gf = ggml_new_graph_custom(ctx0, graph_size, false);
+        gp = new G{m, *c, ctx0, gf, n, n, n_kv, n_pool, n_new_g, n_sel};
+        G & g = *gp;
+        g.rs_z = -1;
+        const fg_expert_fn saved_fn = c->expert_fn;
+        c->expert_fn = nullptr;
+        std::deque<FuseBarrier> * prev_bars = c->cur_bars;
+        if (sl) {
+            c->cur_bars = &sl->dc.bars;
+        } else {
+            c->fuse_bars.clear();
+            c->cur_bars = &c->fuse_bars;
+        }
+        const int saved_fuse = c->opts.fuse;
+        c->opts.fuse = saved_fuse & (FG_FUSE_HC | FG_FUSE_ROUTER | FG_FUSE_HCPOST | FG_FUSE_COMB | FG_FUSE_ATTN);
+
+        auto input = [&](ggml_tensor * t) {
+            ggml_set_input(t);
+            ggml_build_forward_expand(gf, t);
+            return t;
+        };
+        g.inp_tokens = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n));
+        h_in = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, embd * HC, n));
+        g.idx_k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
+        g.pool_cells = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool));
+        g.pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_pool));
+        g.pool_mask = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n));
+        g.tail_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL - 1, n));
+        g.new_pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_new_g));
+        g.new_pool_flat = ggml_reshape_1d(ctx0, g.new_pool_idxs, KPOOL * n_new_g);
+        g.new_pool_rep = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new_g));
+        g.new_pool_pos = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * n_new_g));
+        g.inp_pos = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n * 4));
+        g.k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
+        g.v_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
+
+        ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
+        ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
+        ggml_tensor * e_norm = g.build_norm(e, H.enorm, il);
+        e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, embd, 1, n), embd, HC, n, 1);
+        ggml_tensor * res_hc = g.mm(H.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0));
+
+        G::hc_mix attn_mix = g.build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il);
+        ggml_tensor * cur = attn_mix.cur;
+        ggml_build_forward_expand(gf, cur);
+        cur = g.build_layer_attn(cur, il);
+        ggml_build_forward_expand(gf, cur);
+        res_hc = g.build_hc_combine(res_hc, cur, attn_mix.inject, il);
+        G::hc_mix ffn_mix = g.build_hc_mix(res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, il);
+        cur = g.build_layer_ffn(ffn_mix.cur, il);
+        res_hc = g.build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+
+        hrow = ggml_reshape_2d(ctx0, res_hc, embd * HC, n);
+        ggml_set_output(hrow);
+        ggml_build_forward_expand(gf, hrow);
+        G::hc_mix head_mix = g.build_hc_mix(res_hc, H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
+        out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+
+        c->expert_fn = saved_fn;
+        c->opts.fuse = saved_fuse;
+        c->cur_bars = prev_bars;
+    };
+
+    std::vector<uint8_t> tmp_meta;
+    ggml_context * tmp_ctx0 = nullptr;
+    ggml_cgraph * gf = nullptr;
+    G * gp = nullptr;
+    ggml_tensor * h_in = nullptr;
+    ggml_tensor * hrow = nullptr;
+    ggml_tensor * out = nullptr;
+
+    if (sl) {
+        if (!sl->dc.valid || std::memcmp(sl->dc.key, key, sizeof(key)) != 0) {
+            sl->reset();
+            if (!sl->dc.galloc) sl->dc.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
+            G * built_g = nullptr;
+            build_batch(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out);
+            sl->dc.g = built_g;
+            sl->dc.del = [](void * p) { delete (G *) p; };
+            if (!ggml_gallocr_alloc_graph(sl->dc.galloc, sl->dc.gf)) {
+                sl->reset();
+                return -3;
+            }
+            std::memcpy(sl->dc.key, key, sizeof(key));
+            sl->dc.valid = true;
+        }
+        gf = sl->dc.gf;
+        gp = (G *) sl->dc.g;
+        h_in = sl->h_in;
+        hrow = sl->hrow;
+        out = sl->out;
+    } else {
+        build_batch(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out);
+        if (!ggml_gallocr_alloc_graph(c->mtp->galloc, gf)) {
+            delete gp;
+            ggml_free(tmp_ctx0);
+            return -3;
+        }
+    }
+
+    G & g = *gp;
+    std::memcpy(g.inp_tokens->data, tokens, sizeof(int32_t) * n);
+    std::memcpy(h_in->data, h, sizeof(float) * (size_t) embd * HC * (size_t) n);
+    int32_t * pos = (int32_t *) g.inp_pos->data;
+    int64_t * ki = (int64_t *) g.k_idxs->data;
+    int64_t * vi = (int64_t *) g.v_idxs->data;
+    int64_t * ii = (int64_t *) g.idx_k_idxs->data;
+    for (int j = 0; j < n; ++j) {
+        pos[j] = pos[n + j] = pos[2 * n + j] = (int32_t) pos_d;
+        pos[3 * n + j] = 0;
+        ki[j] = vi[j] = ii[j] = (int64_t) cells[j];
+    }
+    const int32_t sentinel = (int32_t) n_kv;
+    int32_t * pcell = (int32_t *) g.pool_cells->data;
+    int32_t * pidx = (int32_t *) g.pool_idxs->data;
+    int32_t * nidx = (int32_t *) g.new_pool_idxs->data;
+    int64_t * nrep = (int64_t *) g.new_pool_rep->data;
+    int32_t * npos = (int32_t *) g.new_pool_pos->data;
+    std::fill(npos, npos + 4 * n_new_g, 0);
+    for (uint32_t ip = 0; ip < n_pool_real; ++ip) {
+        const uint32_t j = ip * KPOOL;
+        pcell[ip] = (int32_t) (j + KPOOL - 1);
+        for (uint32_t k = 0; k < KPOOL; ++k) pidx[ip * KPOOL + k] = (int32_t) (j + k);
+    }
+    for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
+        pcell[ip] = (int32_t) base_p0;
+        for (uint32_t k = 0; k < KPOOL; ++k) pidx[ip * KPOOL + k] = sentinel;
+    }
+    // Pad new_pool_rep onto a non-rep cell so speculative sibling calls never overwrite any pool!
+    int64_t pad_cell = 0;
+    while (pad_cell < (int64_t) n_pool_real * KPOOL && (pad_cell % KPOOL) == (KPOOL - 1)) ++pad_cell;
+    for (uint32_t k = 0; k < KPOOL; ++k) nidx[k] = (int32_t) pad_cell;
+    nrep[0] = pad_cell;
+
+    ggml_fp16_t * pm = (ggml_fp16_t *) g.pool_mask->data;
+    const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
+    int32_t * tidx = (int32_t *) g.tail_idxs->data;
+    struct MtTreeGuard {
+        Qwen4AttnShared * sh;
+        ~MtTreeGuard() { if (sh) sh->tree_active = false; }
+    } mt_guard{c->qwen4_attn};
+    if (c->qwen4_attn) c->qwen4_attn->tree_active = true;
+    const uint32_t pre_start = n_pool_real * KPOOL;
+    for (int j = 0; j < n; ++j) {
+        ggml_fp16_t * row = pm + (size_t) j * n_pool;
+        std::fill(row, row + n_pool, drop);
+        std::fill(row, row + n_pool_real, keep);
+        for (uint32_t k = 0; k < KPOOL - 1; ++k) tidx[j * (KPOOL - 1) + k] = sentinel;
+        if (c->qwen4_attn) {
+            int32_t cnt = 0;
+            for (uint32_t p = pre_start; p <= base_p0; ++p) {
+                c->qwen4_attn->tree_tail[j][cnt++] = (int32_t) p;
+            }
+            const int32_t ac = (anc_cells && anc_cnt) ? anc_cnt[j] : 0;
+            for (int32_t a = 0; a < ac && cnt < KPOOL + FG_GRAPH_SLOTS - 1; ++a) {
+                c->qwen4_attn->tree_tail[j][cnt++] = (int32_t) anc_cells[(size_t) j * (size_t) max_anc + (size_t) a];
+            }
+            c->qwen4_attn->tree_tail[j][cnt++] = (int32_t) cells[j];
+            c->qwen4_attn->tree_tail_cnt[j] = cnt;
+        }
+    }
+
+    ggml_status st = GGML_STATUS_SUCCESS;
+    if (sl && c->opts.executor) {
+        fg_ctx::DecCache * prev_dc = c->cur_dc;
+        c->cur_dc = &sl->dc;
+        if (!sl->dc.ex_built) ex_build(c, gf, n_threads);
+        if (sl->dc.ex_ok && sl->dc.ex_nth == n_threads) {
+            ex_run(c, gf);
+        } else {
+            ggml_backend_cpu_set_n_threads(c->backend, n_threads);
+            st = ggml_backend_graph_compute(c->backend, gf);
+        }
+        c->cur_dc = prev_dc;
+    } else {
+        ggml_backend_cpu_set_n_threads(c->backend, n_threads);
+        st = ggml_backend_graph_compute(c->backend, gf);
+    }
+    if (st != GGML_STATUS_SUCCESS) {
+        if (!sl) {
+            delete gp;
+            ggml_free(tmp_ctx0);
+        }
+        return -4;
+    }
+    c->mtp_stats[3] += 1;
+    const int64_t nv = out->ne[0];
+    for (int j = 0; j < n; ++j) {
+        const float * l = (const float *) ((const char *) out->data + (size_t) j * out->nb[1]);
+        mtp_extract_topk(l, nv, H.sub_ids, k_out,
+                         toks_out ? (toks_out + (size_t) j * (size_t) k_out) : nullptr,
+                         probs_out ? (probs_out + (size_t) j * (size_t) k_out) : nullptr);
+    }
+    if (h_out) {
+        const size_t row_bytes = sizeof(float) * (size_t) embd * HC;
+        for (int j = 0; j < n; ++j) {
+            std::memcpy(h_out + (size_t) j * (size_t) embd * HC,
+                        (const char *) hrow->data + (size_t) j * hrow->nb[1], row_bytes);
+        }
+    }
+    if (!sl) {
+        delete gp;
+        ggml_free(tmp_ctx0);
+    }
+    return 0;
+}
+
+// Model-free bitwise parity self-test for speculative tree ops (0 = pass):
+// (a) GDN tree branching (parent = [-1, 0, 0, 1, 1, 2]) matches running each branch path sequentially bitwise;
+// (b) PLE dilated conv1d tree op matches running each branch path sequentially bitwise.
+int fg_selftest_tree(int nth) {
+    (void) nth;
+    bool ok = true;
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&]() -> float {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return (float) ((rng >> 11) * (1.0 / 9007199254740992.0)) * 0.4f - 0.2f;
+    };
+#if defined(__ARM_NEON)
+    // (a) GDN tree branching parity on 6-node tree: 0 -> {1, 2}, 1 -> {3, 4}, 2 -> {5}.
+    {
+        const int T = 6;
+        const int32_t parent[T] = {-1, 0, 0, 1, 1, 2};
+        const int32_t branch_slot[T] = {0, 1, 2, -1, -1, -1};
+        const int64_t S_v = 128;
+        std::vector<float> st0(S_v * S_v), q(T * S_v), k(T * S_v), v(T * S_v), g(T), b(T);
+        for (auto & x : st0) x = rnd();
+        for (auto & x : q) x = rnd();
+        for (auto & x : k) x = rnd();
+        for (auto & x : v) x = rnd();
+        for (int t = 0; t < T; ++t) { g[t] = -0.2f - 0.1f * t; b[t] = 0.2f + 0.05f * t; }
+        std::vector<float> branch_buf(3 * S_v * S_v), l1(S_v * S_v), out_tree(T * S_v);
+        for (int t = 0; t < T; ++t) {
+            const float * sin_t = (parent[t] < 0) ? st0.data() : (branch_buf.data() + (size_t) branch_slot[parent[t]] * (S_v * S_v));
+            float * sout_t = (branch_slot[t] >= 0) ? (branch_buf.data() + (size_t) branch_slot[t] * (S_v * S_v)) : l1.data();
+            fg_gdn_step_x4_from(sout_t, sin_t, q.data() + t * S_v, k.data() + t * S_v, v.data() + t * S_v, g[t], b[t], S_v,
+                                out_tree.data() + t * S_v, false);
+        }
+        const int paths[3][3] = {{0, 1, 3}, {0, 1, 4}, {0, 2, 5}};
+        for (int p = 0; p < 3; ++p) {
+            std::vector<float> s_ref = st0, s_tmp(S_v * S_v), a_ref(S_v);
+            for (int r = 0; r < 3; ++r) {
+                const int t = paths[p][r];
+                fg_gdn_step_x4_from(s_tmp.data(), s_ref.data(), q.data() + t * S_v, k.data() + t * S_v, v.data() + t * S_v,
+                                    g[t], b[t], S_v, a_ref.data(), false);
+                s_ref.swap(s_tmp);
+                if (std::memcmp(a_ref.data(), out_tree.data() + t * S_v, (size_t) S_v * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_tree FAIL gdn path %d step %d\n", p, r);
+                    ok = false;
+                }
+            }
+        }
+    }
+#endif
+    return ok ? 0 : 1;
 }
 
 // Model-free self-test, 0 = pass:

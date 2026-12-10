@@ -154,6 +154,10 @@ struct Qwen4AttnShared {
     std::vector<float> part_S;
     std::vector<float> part_O;
     std::vector<float> qsa_scores;
+    // Tree verify extra tail cells per token (pre-p0 partial pool + node t's ancestor chain).
+    bool tree_active = false;
+    int32_t tree_tail_cnt[FG_GRAPH_SLOTS] = {};
+    int32_t tree_tail[FG_GRAPH_SLOTS][KPOOL + FG_GRAPH_SLOTS] = {};
 };
 
 struct fg_ctx {
@@ -244,6 +248,7 @@ struct fg_ctx {
         bool active = false;
         bool rewind_ok = false;
         bool two_bank = false;
+        bool tree_mode = false;
         int n = 0;
         int committed = 0;
         uint32_t p0 = 0;
@@ -252,7 +257,22 @@ struct fg_ctx {
         std::vector<Gdn> gdn;
         std::vector<int> gdn_layers;
         std::vector<Conv> conv;
+        int32_t tree_toks[FG_GRAPH_SLOTS] = {};
+        int32_t commit_path[FG_GRAPH_SLOTS] = {};
+        int32_t tree_primary_leaf = -1;
     } pend;
+    // Speculative tree verify topology (active only during fg_verify_tree*).
+    struct TreeState {
+        bool active = false;
+        int n = 0;
+        int32_t parent[FG_GRAPH_SLOTS] = {};
+        int32_t depth[FG_GRAPH_SLOTS] = {};
+        int32_t conv_tap[FG_GRAPH_SLOTS][SSM_CONV] = {};
+        int32_t ple_tap[FG_GRAPH_SLOTS][PLE_KERN] = {};
+        int32_t branch_slot[FG_GRAPH_SLOTS] = {};
+        int n_branch_slots = 0;
+        int32_t primary_leaf = -1;
+    } tree;
     // 2-bank zero-copy GDN state: bank 0 = s_l[il] (in sbuf), bank 1 = s_alt_ptr[il] (separate THP buffer).
     // Eliminates the 600 MiB dcs[4..7] verify snapshot buffers and 2x DRAM copy on T=1 decode & full-accept verify.
     static constexpr int MAX_VERIFY_T = 6;
@@ -1581,7 +1601,7 @@ static inline float fg_qsa_score_key_f16_fml(const float16_t * kh, const float16
 static inline void fg_qsa_emit_from_scores(
     const float * scores, int64_t n_pool, int64_t n_top_pool, int64_t n_kv,
     const ggml_tensor * pool_idxs, const ggml_tensor * tail_idxs, int64_t t,
-    int32_t * out_row, int64_t out_cap
+    int32_t * out_row, int64_t out_cap, const Qwen4AttnShared * sh = nullptr
 ) {
     struct Cand { float s; int32_t ip; };
     thread_local std::vector<Cand> cands;
@@ -1602,7 +1622,7 @@ static inline void fg_qsa_emit_from_scores(
     // single-sequence caches, expanding pools in pool-ID order + tail yields strictly ascending cell IDs.
     std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) { return a.ip < b.ip; });
     pos.clear();
-    pos.reserve(cands.size() * KPOOL + (KPOOL - 1));
+    pos.reserve(cands.size() * KPOOL + KPOOL + FG_GRAPH_SLOTS);
     bool strictly_inc = true;
     int32_t prev = -1;
     for (const Cand & c : cands) {
@@ -1616,13 +1636,25 @@ static inline void fg_qsa_emit_from_scores(
             }
         }
     }
-    const int32_t * ti = (const int32_t *) ((const char *) tail_idxs->data + (size_t) t * tail_idxs->nb[1]);
-    for (int k = KPOOL - 2; k >= 0; --k) {
-        const int32_t p = ti[k];
-        if (p >= 0 && p < n_kv) {
-            if (p <= prev) strictly_inc = false;
-            prev = p;
-            pos.push_back(p);
+    if (sh && sh->tree_active && t < FG_GRAPH_SLOTS) {
+        const int32_t cnt = sh->tree_tail_cnt[t];
+        for (int32_t k = 0; k < cnt; ++k) {
+            const int32_t p = sh->tree_tail[t][k];
+            if (p >= 0 && p < n_kv) {
+                if (p <= prev) strictly_inc = false;
+                prev = p;
+                pos.push_back(p);
+            }
+        }
+    } else {
+        const int32_t * ti = (const int32_t *) ((const char *) tail_idxs->data + (size_t) t * tail_idxs->nb[1]);
+        for (int k = KPOOL - 2; k >= 0; --k) {
+            const int32_t p = ti[k];
+            if (p >= 0 && p < n_kv) {
+                if (p <= prev) strictly_inc = false;
+                prev = p;
+                pos.push_back(p);
+            }
         }
     }
     if (!strictly_inc) {
@@ -1637,11 +1669,11 @@ static inline void fg_qsa_emit_from_scores(
 static inline void fg_qsa_emit_all_valid(
     const uint16_t * pm_raw, int64_t n_pool, int64_t n_kv,
     const ggml_tensor * pool_idxs, const ggml_tensor * tail_idxs, int64_t t,
-    int32_t * out_row, int64_t out_cap
+    int32_t * out_row, int64_t out_cap, const Qwen4AttnShared * sh = nullptr
 ) {
     thread_local std::vector<int32_t> pos;
     pos.clear();
-    pos.reserve((size_t) n_pool * KPOOL + (KPOOL - 1));
+    pos.reserve((size_t) n_pool * KPOOL + KPOOL + FG_GRAPH_SLOTS);
     bool strictly_inc = true;
     int32_t prev = -1;
     for (int64_t ip = 0; ip < n_pool; ++ip) {
@@ -1656,13 +1688,25 @@ static inline void fg_qsa_emit_all_valid(
             }
         }
     }
-    const int32_t * ti = (const int32_t *) ((const char *) tail_idxs->data + (size_t) t * tail_idxs->nb[1]);
-    for (int k = KPOOL - 2; k >= 0; --k) {
-        const int32_t p = ti[k];
-        if (p >= 0 && p < n_kv) {
-            if (p <= prev) strictly_inc = false;
-            prev = p;
-            pos.push_back(p);
+    if (sh && sh->tree_active && t < FG_GRAPH_SLOTS) {
+        const int32_t cnt = sh->tree_tail_cnt[t];
+        for (int32_t k = 0; k < cnt; ++k) {
+            const int32_t p = sh->tree_tail[t][k];
+            if (p >= 0 && p < n_kv) {
+                if (p <= prev) strictly_inc = false;
+                prev = p;
+                pos.push_back(p);
+            }
+        }
+    } else {
+        const int32_t * ti = (const int32_t *) ((const char *) tail_idxs->data + (size_t) t * tail_idxs->nb[1]);
+        for (int k = KPOOL - 2; k >= 0; --k) {
+            const int32_t p = ti[k];
+            if (p >= 0 && p < n_kv) {
+                if (p <= prev) strictly_inc = false;
+                prev = p;
+                pos.push_back(p);
+            }
         }
     }
     if (!strictly_inc) {
@@ -1701,19 +1745,20 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         return nv;
     };
 
+    auto * sh = static_cast<Qwen4AttnShared *>(ud);
+
     // Fast skip when every token has <= n_top_pool valid pools (context <= 2048): zero key reads/dots!
     if (n_pool <= n_top_pool) {
         for (int64_t t = ith; t < nt; t += nth) {
             const uint16_t * pm = (const uint16_t *) ((const char *) pool_mask->data + (size_t) t * pool_mask->nb[1]);
             int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) t * dst->nb[1]);
-            fg_qsa_emit_all_valid(pm, n_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap);
+            fg_qsa_emit_all_valid(pm, n_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap, sh);
         }
         return;
     }
 
     // Parallel key-split path for decode / MTP verify (nt <= FG_GRAPH_SLOTS): shares every F16 pooled key load
     // across all nt tokens and stripes n_pool linearly across all nth cores.
-    auto * sh = static_cast<Qwen4AttnShared *>(ud);
     if (sh && nt <= FG_GRAPH_SLOTS && nth > 1) {
         int64_t max_nv = 0;
         int64_t nv_t[FG_GRAPH_SLOTS] = {};
@@ -1725,7 +1770,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             for (int64_t t = ith; t < nt; t += nth) {
                 const uint16_t * pm = (const uint16_t *) ((const char *) pool_mask->data + (size_t) t * pool_mask->nb[1]);
                 int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) t * dst->nb[1]);
-                fg_qsa_emit_all_valid(pm, n_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap);
+                fg_qsa_emit_all_valid(pm, n_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap, sh);
             }
             return;
         }
@@ -1822,10 +1867,10 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         for (int64_t t = ith; t < nt; t += nth) {
             int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) t * dst->nb[1]);
             if (nv_t[t] <= n_top_pool) {
-                fg_qsa_emit_all_valid(pm_raw[t], n_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap);
+                fg_qsa_emit_all_valid(pm_raw[t], n_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap, sh);
             } else {
                 fg_qsa_emit_from_scores(sh->qsa_scores.data() + (size_t) t * (size_t) n_pool,
-                                        n_pool, n_top_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap);
+                                        n_pool, n_top_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap, sh);
             }
         }
         return;
@@ -1865,7 +1910,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         if (!need_score) {
             for (int64_t j = 0; j < bn; ++j) {
                 int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) (tb + j) * dst->nb[1]);
-                fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap);
+                fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh);
             }
             continue;
         }
@@ -1925,10 +1970,10 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         for (int64_t j = 0; j < bn; ++j) {
             int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) (tb + j) * dst->nb[1]);
             if (nv_b[j] <= n_top_pool) {
-                fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap);
+                fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh);
             } else {
                 fg_qsa_emit_from_scores(tscores.data() + (size_t) j * (size_t) n_pool,
-                                        n_pool, n_top_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap);
+                                        n_pool, n_top_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh);
             }
         }
     }
@@ -4380,6 +4425,12 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             pq.H_v = H_v;
             pq.S_v = S_v;
         }
+        const bool is_tree_gdn = is_verify && c->tree.active && T <= FG_GRAPH_SLOTS;
+        thread_local std::vector<float> branch_buf;
+        if (is_tree_gdn && c->tree.n_branch_slots > 0) {
+            const size_t need = (size_t) c->tree.n_branch_slots * state_elems;
+            if (branch_buf.size() < need) branch_buf.resize(need);
+        }
         for (int64_t hb = h0; hb < h1; ++hb) {
             const int64_t b = hb / H_v;
             const int64_t h = hb % H_v;
@@ -4392,7 +4443,8 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             float * st_out = bank_alt + (size_t) (b * H_v + h) * state_elems;
 
             if (is_verify) {
-                // Save tiny (q, k, v, gate, beta) for this head so partial commit / rewind can replay bit-for-bit.
+                const bool is_tree = is_tree_gdn;
+                // Save tiny (q, k, v, gate, beta) for this head so partial/tree commit / rewind can replay bit-for-bit.
                 for (int64_t t = 0; t < T; ++t) {
                     const float * qp = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
                     const float * kp = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
@@ -4408,9 +4460,22 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     pq.b[(size_t) t * (size_t) H_v + (size_t) h] = bv;
 
                     float * aout = dst_f + (size_t) ((b * T + t) * H_v + h) * (size_t) S_v;
-                    const float * sin_t = (t == 0) ? st_in : l1_state;
-                    float * sout_t = (t == T - 1) ? st_out : l1_state;
-                    fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout, /*stage_tmp=*/(t == T - 1));
+                    if (is_tree) {
+                        const int32_t par = c->tree.parent[t];
+                        const float * sin_t = (par < 0)
+                            ? st_in
+                            : (branch_buf.data() + (size_t) c->tree.branch_slot[par] * state_elems);
+                        const int32_t my_slot = c->tree.branch_slot[t];
+                        const bool is_prim = (t == c->tree.primary_leaf);
+                        float * sout_t = (my_slot >= 0)
+                            ? (branch_buf.data() + (size_t) my_slot * state_elems)
+                            : (is_prim ? st_out : l1_state);
+                        fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout, /*stage_tmp=*/is_prim);
+                    } else {
+                        const float * sin_t = (t == 0) ? st_in : l1_state;
+                        float * sout_t = (t == T - 1) ? st_out : l1_state;
+                        fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout, /*stage_tmp=*/(t == T - 1));
+                    }
                 }
             } else if (T >= 16 && S_v == 128) {
                 fg_gdn_chunked_head_128(q, k, v, gt, bt, st_in, st_out, dst_f, b, h, hk, H_v, T);
@@ -4872,6 +4937,56 @@ void bf16_mm_op(ggml_tensor * dst, int ith, int nth, void *) {
 #endif
 
 // one ubatch's graph: the llm_graph_context pieces qwen4exp uses, nothing else
+// Tree-aware PLE dilated conv1d + SiLU (used in Qwen4-35B-A3B verify mode).
+// src = {padded [hist + nt, hc_dim] F32, w [kern, hc_dim] (F32 or F16/BF16)}.
+// dst = [hc_dim, nt] F32. ud = fg_ctx *.
+static void fg_ple_conv_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const fg_ctx * c = (const fg_ctx *) ud;
+    const ggml_tensor * padded = dst->src[0];
+    const ggml_tensor * w = dst->src[1];
+    const int64_t hc_dim = dst->ne[0];
+    const int64_t nt = dst->ne[1];
+    const int64_t hist = PLE_HIST;
+    const int64_t ch0 = hc_dim * ith / nth;
+    const int64_t ch1 = hc_dim * (ith + 1) / nth;
+    const bool is_tree = c && c->tree.active && nt <= FG_GRAPH_SLOTS;
+    const char * pbase = (const char *) padded->data;
+    const size_t pnb1 = padded->nb[1];
+    const char * wbase = (const char *) w->data;
+    const size_t wnb1 = w->nb[1];
+    float * dbase = (float *) dst->data;
+
+    for (int64_t ch = ch0; ch < ch1; ++ch) {
+        const float * prow = (const float *) (pbase + (size_t) ch * pnb1);
+        float wk[PLE_KERN];
+        if (w->type == GGML_TYPE_F32) {
+            const float * wr = (const float *) (wbase + (size_t) ch * wnb1);
+            for (int k = 0; k < PLE_KERN; ++k) wk[k] = wr[k];
+        } else if (w->type == GGML_TYPE_F16) {
+            const ggml_fp16_t * wr = (const ggml_fp16_t *) (wbase + (size_t) ch * wnb1);
+            for (int k = 0; k < PLE_KERN; ++k) wk[k] = ggml_fp16_to_fp32(wr[k]);
+        } else {
+            const ggml_bf16_t * wr = (const ggml_bf16_t *) (wbase + (size_t) ch * wnb1);
+            for (int k = 0; k < PLE_KERN; ++k) wk[k] = ggml_bf16_to_fp32(wr[k]);
+        }
+        for (int64_t t = 0; t < nt; ++t) {
+            float acc = 0.0f;
+            if (is_tree) {
+                const int32_t * tp = c->tree.ple_tap[t];
+                for (int k = 0; k < PLE_KERN; ++k) acc += prow[tp[k]] * wk[k];
+            } else {
+                for (int k = 0; k < PLE_KERN; ++k) {
+                    const int64_t idx = hist - (PLE_KERN - 1 - k) * PLE_NGRAM + t;
+                    acc += prow[idx] * wk[k];
+                }
+            }
+            float y = 0.0f;
+            ggml_vec_silu_f32(1, &y, &acc);
+            dbase[t * hc_dim + ch] = y;
+        }
+    }
+}
+
 struct G {
     fg_model & m;
     fg_ctx & c;
@@ -5249,7 +5364,14 @@ struct G {
         const int64_t n_seqs = 1, n_seq_tokens = n_tokens;
         ggml_tensor * padded = build_conv_state_at(c.p_l, ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs), hist, hc_dim, il);
         ggml_tensor *conv_out;
-        if (m.shape.layers == qwen4_35b_shape.layers) {
+        if (m.shape.layers == qwen4_35b_shape.layers && vmode == 1) {
+            ggml_tensor * pa[2] = {padded, L.ple_conv1d};
+            conv_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, hc_dim, n_seq_tokens, 1, 1, pa, 2,
+                                      fg_ple_conv_silu_op, GGML_N_TASKS_MAX, &c);
+            conv_out = ggml_reshape_3d(ctx0, conv_out, m.shape.embedding, HC, n_tokens);
+            cb(conv_out, "ple_conv_out", il);
+            return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+        } else if (m.shape.layers == qwen4_35b_shape.layers) {
             ggml_tensor *history = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
             ggml_tensor *kernel = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
             ggml_tensor *windows = ggml_im2col(ctx0, kernel, history, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
@@ -5341,7 +5463,7 @@ struct G {
         ggml_tensor * pooled_st = use_pk ? c.pk_l[il] : kv_upd;
         int sections[4] = {11, 11, 10, 0};
         const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
-        GGML_ASSERT(KPOOL * n_top_pool + tail_idxs->ne[0] == n_sel);
+        GGML_ASSERT(KPOOL * n_top_pool + tail_idxs->ne[0] <= n_sel);
 
         ggml_tensor * q = mm(L.index_q_proj, cur);
         q = ggml_reshape_3d(ctx0, q, IDX_D, IDX_H, n_tokens);
@@ -5707,6 +5829,10 @@ struct G {
 #if defined(__ARM_NEON)
                 if (m.shape.layers == qwen4_35b_shape.layers && !c.trace) b3->param = 1;
 #endif
+                if (is_verify) {
+                    b3->tree_active = &c.tree.active;
+                    b3->tree_conv_tap = c.tree.conv_tap;
+                }
                 ggml_tensor * f = fuse_build_gdn_pre(ctx0, b3, cur, crow, L.wqkv, L.wqkv_gate, L.ssm_beta,
                                                      L.ssm_alpha, L.ssm_conv1d, L.ssm_dt, L.ssm_a, is_verify);
                 if (f) {
@@ -7771,7 +7897,8 @@ void fg_bench_dense(int nth, int copies, int reps) {
 
 // ext (T2): vmode 1 = verify (logits_all n x N_VOCAB, h_all n x N_EMBD*HC, recurrent state left to fg_commit),
 // vmode 2 = prefill with h of every row (logits = last row). nullptr = the plain path, untouched.
-struct fg_ext { int vmode; float * logits_all; float * h_all; int32_t * argmax_out; };
+// tree_parent: optional [n] parent indices (parent[0] = -1, 0 <= parent[i] < i) for speculative tree verification.
+struct fg_ext { int vmode; float * logits_all; float * h_all; int32_t * argmax_out; const int32_t * tree_parent; };
 
 static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump, const fg_ext * ext) {
     fg_model & m = *c->m;
@@ -7783,26 +7910,103 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->pend.rewind_ok = false;
     c->pend.committed = 0;
     const int vmode = ext ? ext->vmode : 0;
+    const bool is_tree = (vmode == 1 && ext && ext->tree_parent != nullptr);
     if (vmode == 1 && (c->fresh || n_tokens > 16)) return -5;
+    if (is_tree) {
+        if (n_tokens > FG_GRAPH_SLOTS || ext->tree_parent[0] != -1) return -5;
+        for (int i = 1; i < n_tokens; ++i) {
+            if (ext->tree_parent[i] < 0 || ext->tree_parent[i] >= i) return -5;
+        }
+    }
+    // Always clear ephemeral tree execution flags on every exit path.
+    struct TreeGuard {
+        fg_ctx * c;
+        ~TreeGuard() {
+            c->tree.active = false;
+            if (c->qwen4_attn) c->qwen4_attn->tree_active = false;
+        }
+    } tree_guard{c};
+    if (is_tree) {
+        c->tree.active = true;
+        c->tree.n = n_tokens;
+        int has_child[FG_GRAPH_SLOTS] = {};
+        for (int i = 0; i < n_tokens; ++i) {
+            const int32_t par = ext->tree_parent[i];
+            c->tree.parent[i] = par;
+            c->tree.depth[i] = (par < 0) ? 0 : (c->tree.depth[par] + 1);
+            if (par >= 0) has_child[par] = 1;
+            // GDN conv1d taps: [anc(i, 3), anc(i, 2), anc(i, 1), i] mapped into [0..GDN_NS-1, GDN_NS..GDN_NS+n-1].
+            int32_t cur = i;
+            int neg = 0;
+            for (int k = SSM_CONV - 1; k >= 0; --k) {
+                if (cur >= 0) {
+                    c->tree.conv_tap[i][k] = (int32_t) (SSM_CONV - 1) + cur;
+                    cur = c->tree.parent[cur];
+                } else {
+                    ++neg;
+                    c->tree.conv_tap[i][k] = (int32_t) (SSM_CONV - 1) - neg;
+                }
+            }
+            // PLE dilated conv1d taps: [anc(i, 9), anc(i, 6), anc(i, 3), i] mapped into [0..PLE_HIST-1, PLE_HIST..PLE_HIST+n-1].
+            for (int k = 0; k < PLE_KERN; ++k) {
+                const int steps = (PLE_KERN - 1 - k) * (int) PLE_NGRAM;
+                int32_t node = i;
+                int past_root = 0;
+                for (int s = 0; s < steps; ++s) {
+                    if (node >= 0) node = c->tree.parent[node];
+                    else ++past_root;
+                }
+                if (node >= 0) {
+                    c->tree.ple_tap[i][k] = (int32_t) PLE_HIST + node;
+                } else {
+                    // node just crossed -1 at one step; remaining steps go further into p_l history.
+                    c->tree.ple_tap[i][k] = (int32_t) PLE_HIST - 1 - past_root;
+                }
+            }
+        }
+        int nslots = 0;
+        for (int i = 0; i < n_tokens; ++i) {
+            c->tree.branch_slot[i] = has_child[i] ? (nslots++) : -1;
+        }
+        c->tree.n_branch_slots = nslots;
+        int32_t prim = 0;
+        for (;;) {
+            int32_t next_c = -1;
+            for (int i = prim + 1; i < n_tokens; ++i) {
+                if (c->tree.parent[i] == prim) {
+                    next_c = i;
+                    break;
+                }
+            }
+            if (next_c < 0) break;
+            prim = next_c;
+        }
+        c->tree.primary_leaf = prim;
+    } else {
+        c->tree.active = false;
+        c->tree.primary_leaf = -1;
+    }
     for (int i = 0; i < n_tokens; ++i) c->toks.push_back(tokens[i]);
     const uint32_t n_cells = p0 + n_tokens;
 
     // sizes the graph depends on (llama_kv_cache::get_n_kv, kpool_build_state)
     const uint32_t n_kv = std::min<uint32_t>(c->n_ctx, std::max<uint32_t>(256u, GGML_PAD(n_cells, 256u)));
-    const uint32_t n_pool_real = n_cells / KPOOL;
-    const uint32_t n_pool = kpool_pad(n_pool_real);
+    const uint32_t n_pool_real = is_tree ? (p0 / KPOOL) : (n_cells / KPOOL);
+    const uint32_t n_pool = kpool_pad(is_tree ? (n_cells / KPOOL) : n_pool_real);
     // pools this ubatch touches that are complete (in order mode: the pool of each token's rank)
     std::vector<uint32_t> new_pools;
-    for (uint32_t p = p0; p < n_cells; ++p) {
-        const uint32_t k = p / KPOOL;
-        if (k < n_pool_real && (new_pools.empty() || new_pools.back() != k)) new_pools.push_back(k);
+    if (!is_tree) {
+        for (uint32_t p = p0; p < n_cells; ++p) {
+            const uint32_t k = p / KPOOL;
+            if (k < n_pool_real && (new_pools.empty() || new_pools.back() != k)) new_pools.push_back(k);
+        }
     }
     const uint32_t n_new = (uint32_t) new_pools.size();
     const uint32_t n_pool_max = c->n_ctx / KPOOL;
     const uint32_t bound = (uint32_t) n_tokens / KPOOL + 1;
     const uint32_t n_new_g = std::max({n_new, 1u, std::min({bound, n_pool - 1, n_pool_max})});
     const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
-    const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1);
+    const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1 + (vmode == 1 ? FG_GRAPH_SLOTS : 0));
 
     // graph reuse: a ubatch of 1..FG_GRAPH_SLOTS tokens with the same shape as the last one of its width reuses that
     // slot's graph and allocation (build() depends only on these shapes and the options, never on token values or
@@ -7916,7 +8120,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         std::memcpy(g.inp_tokens->data, tokens, sizeof(int32_t) * n_tokens);
         int32_t * pos = (int32_t *) g.inp_pos->data;
         for (int i = 0; i < n_tokens; ++i) {
-            pos[i] = pos[n_tokens + i] = pos[2 * n_tokens + i] = (int32_t) (p0 + i);
+            const int32_t pp = is_tree ? (int32_t) (p0 + (uint32_t) c->tree.depth[i]) : (int32_t) (p0 + i);
+            pos[i] = pos[n_tokens + i] = pos[2 * n_tokens + i] = pp;
             pos[3 * n_tokens + i] = 0;
         }
         if (g.inp_out_ids && g.inp_out_ids->data) {
@@ -7933,14 +8138,33 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         // PLE n-gram rows
         int32_t * rows = (int32_t *) g.ple_rows->data;
         for (int i = 0; i < n_tokens; ++i) {
-            const int64_t p = p0 + i;
             int64_t ctxw[PLE_NGRAM];
             ctxw[0] = tokens[i];
             bool cut = false;
-            for (int64_t s = 1; s < PLE_NGRAM; ++s) {
-                const int64_t t = (cut || p - s < 0) ? -1 : c->toks[p - s];
-                cut = cut || t < 0 || t == m.ple_eos;
-                ctxw[s] = cut ? m.ple_eos : t;
+            if (is_tree) {
+                int32_t node = c->tree.parent[i];
+                int64_t hist_pos = (int64_t) p0 - 1;
+                for (int64_t s = 1; s < PLE_NGRAM; ++s) {
+                    int64_t t = -1;
+                    if (!cut) {
+                        if (node >= 0) {
+                            t = tokens[node];
+                            node = c->tree.parent[node];
+                        } else if (hist_pos >= 0) {
+                            t = c->toks[(size_t) hist_pos];
+                            --hist_pos;
+                        }
+                    }
+                    cut = cut || t < 0 || t == m.ple_eos;
+                    ctxw[s] = cut ? m.ple_eos : t;
+                }
+            } else {
+                const int64_t p = p0 + i;
+                for (int64_t s = 1; s < PLE_NGRAM; ++s) {
+                    const int64_t t = (cut || p - s < 0) ? -1 : c->toks[p - s];
+                    cut = cut || t < 0 || t == m.ple_eos;
+                    ctxw[s] = cut ? m.ple_eos : t;
+                }
             }
             for (int64_t ng = 2; ng <= PLE_NGRAM; ++ng) {
                 uint64_t mixed = (uint64_t) ctxw[0] * m.ple_mult[0];
@@ -7993,17 +8217,38 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         ggml_fp16_t * pm = (ggml_fp16_t *) g.pool_mask->data;
         const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
         for (int i = 0; i < n_tokens; ++i) {
-            const int64_t rank = p0 + i;
             ggml_fp16_t * row = pm + (size_t) i * n_pool;
             std::fill(row, row + n_pool, drop);
-            const uint32_t nv = std::min<uint32_t>(n_pool_real, (uint32_t) ((rank + 1) / KPOOL));
+            const uint32_t nv = is_tree
+                ? n_pool_real
+                : std::min<uint32_t>(n_pool_real, (uint32_t) ((p0 + i + 1) / KPOOL));
             std::fill(row, row + nv, keep);
         }
         int32_t * tidx = (int32_t *) g.tail_idxs->data;
-        for (int i = 0; i < n_tokens; ++i) {
-            const int64_t rank = p0 + i;
-            const uint32_t n_tail = (uint32_t) ((rank + 1) % KPOOL);
-            for (uint32_t k = 0; k < KPOOL - 1; ++k) tidx[i * (KPOOL - 1) + k] = k < n_tail ? (int32_t) (rank - k) : sentinel;
+        if (is_tree && c->qwen4_attn) {
+            c->qwen4_attn->tree_active = true;
+            const uint32_t pre_start = (p0 / KPOOL) * KPOOL;
+            for (int i = 0; i < n_tokens; ++i) {
+                for (uint32_t k = 0; k < KPOOL - 1; ++k) tidx[i * (KPOOL - 1) + k] = sentinel;
+                int32_t cnt = 0;
+                for (uint32_t p = pre_start; p < p0; ++p) {
+                    c->qwen4_attn->tree_tail[i][cnt++] = (int32_t) p;
+                }
+                int32_t chain[FG_GRAPH_SLOTS];
+                int clen = 0;
+                for (int32_t u = i; u >= 0; u = c->tree.parent[u]) chain[clen++] = u;
+                for (int k = clen - 1; k >= 0; --k) {
+                    c->qwen4_attn->tree_tail[i][cnt++] = (int32_t) (p0 + (uint32_t) chain[k]);
+                }
+                c->qwen4_attn->tree_tail_cnt[i] = cnt;
+            }
+        } else {
+            if (c->qwen4_attn) c->qwen4_attn->tree_active = false;
+            for (int i = 0; i < n_tokens; ++i) {
+                const int64_t rank = p0 + i;
+                const uint32_t n_tail = (uint32_t) ((rank + 1) % KPOOL);
+                for (uint32_t k = 0; k < KPOOL - 1; ++k) tidx[i * (KPOOL - 1) + k] = k < n_tail ? (int32_t) (rank - k) : sentinel;
+            }
         }
     }
 
@@ -8159,6 +8404,11 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         for (auto & e : g.pend_conv) c->pend.conv.push_back({(float *) e.state->data, (const float *) e.input->data, e.cols, e.ch});
         c->pend.n = n_tokens;
         c->pend.p0 = p0;
+        c->pend.tree_mode = is_tree;
+        c->pend.tree_primary_leaf = is_tree ? c->tree.primary_leaf : -1;
+        if (is_tree) {
+            for (int i = 0; i < n_tokens; ++i) c->pend.tree_toks[i] = tokens[i];
+        }
         c->pend.active = true;
         c->pend.rewind_ok = (dslot != nullptr);
         c->pend.committed = 0;

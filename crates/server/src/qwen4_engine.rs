@@ -13,7 +13,7 @@ use std::path::Path;
 const MTP_PROB_FLOOR: f32 = 0.45;
 const MTP_CUM_PROB_FLOOR: f32 = 0.35;
 const MTP_STATE_MAGIC: &[u8; 4] = b"MTP4";
-const PL_MAX_DEPTH: usize = 5; // T = 6 (matches MAX_VERIFY)
+const PL_MAX_DEPTH: usize = 5; // T = 6 (keeps verify graph pool RAM compact for 256/256 Q4 residency)
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];
@@ -468,6 +468,10 @@ impl PromptLookup {
     }
 }
 
+const MTP_TREE_BRANCH_FLOOR: f32 = 0.42;
+const MTP_TREE_MAX_NODES: usize = 6;
+const MTP_TREE_TOPK: usize = 3;
+
 struct Qwen4Mtp {
     h_dim: usize,
     depth: usize,
@@ -477,7 +481,9 @@ struct Qwen4Mtp {
     synced: bool,
     pending_catchup: Option<(usize, Vec<i32>, Vec<f32>)>,
     last_toks: Vec<i32>,
-    chain: Vec<f32>,
+    h_tree: Vec<f32>,
+    h_batch_in: Vec<f32>,
+    h_batch_out: Vec<f32>,
     cum_accept: [f32; 4],
 }
 
@@ -492,7 +498,9 @@ impl Qwen4Mtp {
             synced: true,
             pending_catchup: None,
             last_toks: Vec::new(),
-            chain: vec![0.0; h_dim],
+            h_tree: vec![0.0; MTP_TREE_MAX_NODES * h_dim],
+            h_batch_in: vec![0.0; 3 * h_dim],
+            h_batch_out: vec![0.0; 3 * h_dim],
             cum_accept: MTP_CUM_PRIOR,
         }
     }
@@ -542,6 +550,7 @@ pub struct Qwen4Engine {
     spec_lbuf: Vec<f32>,
     spec_hbuf: Vec<f32>,
     spec_last_len: usize,
+    spec_last_path: [usize; qwen4exp::mtp_graph::MAX_VERIFY],
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: SpecCostModel,
@@ -864,6 +873,7 @@ impl Qwen4Engine {
             spec_lbuf: Vec::new(),
             spec_hbuf: Vec::new(),
             spec_last_len: 0,
+            spec_last_path: [0; qwen4exp::mtp_graph::MAX_VERIFY],
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost: SpecCostModel::new(),
@@ -993,10 +1003,9 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Run one speculative cycle: arbitrates between O(1) prompt-lookup N-gram drafting (up to 5
-    /// tokens, ~5 us, works even without a `blk.40` MTP head) and the built-in `blk.40` MTP head
-    /// using online EWMA wall-clock verify/draft timings (`SpecCostModel`). Verifies `[token, d_1..d_r]`,
-    /// commits `1 + accepted`, and keeps `blk.40` KV synced (deferring catch-up during PL bursts).
+    /// Run one speculative cycle: arbitrates between O(1) prompt-lookup N-gram drafting,
+    /// hybrid PromptLookup + MTP trees, and EAGLE-2 dynamic best-first `blk.40` MTP trees
+    /// (with batched sibling `blk.40` calls and exact GDN+QSA tree verification).
     fn run_spec_cycle(
         &mut self,
         token: u32,
@@ -1015,6 +1024,7 @@ impl Qwen4Engine {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
 
+        let max_nodes = (1 + max_draft).min(MTP_TREE_MAX_NODES);
         let mtp_info = self
             .mtp
             .as_ref()
@@ -1029,33 +1039,45 @@ impl Qwen4Engine {
             }
         });
 
-        // Fast path: O(1) prompt-lookup N-gram draft (up to PL_MAX_DEPTH=5 tokens, T=6 verify).
+        // O(1) prompt-lookup N-gram draft (up to PL_MAX_DEPTH=5 tokens, ~5 us).
         let pl_max = max_draft.min(PL_MAX_DEPTH);
         let pl_drafts = self.lookup.propose(token, pl_max);
         let pl_chosen = self
             .spec_cost
             .best_pl(pl_drafts.len(), self.lookup.hit_ewma);
-        let used_pl = pl_chosen.is_some();
 
         let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut cum_ps = [0.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
         vtoks[0] = token as i32;
-        let n_drafts: usize;
+        parents[0] = -1;
+        cum_ps[0] = 1.0;
 
-        if let Some(pl_n) = pl_chosen {
-            n_drafts = pl_n;
-            vtoks[1..=n_drafts].copy_from_slice(&pl_drafts[..n_drafts]);
-        } else {
-            let Some((k, _)) = mtp_best else {
-                return Ok(None);
-            };
-            // If pending blk.40 catch-up ends right at `pos` and fits in the cached fused
-            // `want == 1` slot (catch_n + 1 <= 6), fuse catch-up + draft step i=0 into ONE
-            // blk.40 call (saving an entire blk.40 pass on every accepted cycle!).
+        let mut n_nodes = 1usize;
+        let mut used_pl = false;
+        let mut ran_mtp_root = false;
+        let mut pl_branch_len = 0usize;
+        let mut max_tree_depth = 0usize;
+
+        // MoE marginal-value helper: adding a node at total size `new_n` improves tok/s iff
+        // `cum_p > cur_rate * marginal_verify_ms(new_n)`.
+        let marg_verify_ms = |new_n: usize, cost: &SpecCostModel| -> f32 {
+            let idx = new_n.saturating_sub(1).min(cost.verify_ms.len() - 1);
+            let prev = idx.saturating_sub(1);
+            (cost.verify_ms[idx] - cost.verify_ms[prev]).max(1.5)
+        };
+
+        // Helper closure-free inline step 0 (fused catch-up + top-K root draft in blk.40).
+        let run_mtp_root = |this: &mut Self,
+                            root_tok: i32,
+                            toks_out: &mut [i32; MTP_TREE_TOPK],
+                            probs_out: &mut [f32; MTP_TREE_TOPK]|
+         -> Result<()> {
             let fused_i0 = {
-                let m = self.mtp.as_mut().unwrap();
+                let m = this.mtp.as_mut().unwrap();
                 let can_fuse = matches!(
                     &m.pending_catchup,
-                    Some((p0, ids, _)) if *p0 + ids.len() == pos && !ids.is_empty() && ids.len() + 1 <= 6
+                    Some((p0, ids, _)) if *p0 + ids.len() == pos && !ids.is_empty() && ids.len() < 6
                 );
                 if can_fuse {
                     m.pending_catchup.take()
@@ -1064,167 +1086,427 @@ impl Qwen4Engine {
                 }
             };
             if fused_i0.is_none() {
-                self.flush_mtp_catchup()?;
+                this.flush_mtp_catchup()?;
             }
-            let m = self.mtp.as_mut().unwrap();
-            m.h_in.copy_from_slice(&m.pending_h);
-            let mut tok = token as i32;
-            let mut cum_p = 1.0f32;
-            let mut fused_opt = fused_i0;
-            let mut count = 0usize;
-            for i in 0..k {
-                let td = std::time::Instant::now();
-                let mut h_out = std::mem::take(&mut m.chain);
-                let res = if i == 0 {
-                    if let Some((p0, mut fids, mut fhh)) = fused_opt.take() {
-                        fids.push(tok);
-                        fhh.extend_from_slice(&m.h_in);
-                        self.ctx
-                            .mtp_step(&fids, &fhh, p0, self.threads, true, &mut h_out)
-                    } else {
-                        self.ctx
-                            .mtp_step(&[tok], &m.h_in, pos, self.threads, true, &mut h_out)
+            let h_dim = this.mtp.as_ref().unwrap().h_dim;
+            let td = std::time::Instant::now();
+            let res = {
+                let m = this.mtp.as_mut().unwrap();
+                m.h_in.copy_from_slice(&m.pending_h);
+                if let Some((p0, mut fids, mut fhh)) = fused_i0 {
+                    fids.push(root_tok);
+                    fhh.extend_from_slice(&m.h_in);
+                    this.ctx.mtp_step_topk(
+                        &fids,
+                        &fhh,
+                        p0,
+                        this.threads,
+                        MTP_TREE_TOPK,
+                        toks_out,
+                        probs_out,
+                        &mut m.h_tree[..h_dim],
+                    )
+                } else {
+                    this.ctx.mtp_step_topk(
+                        &[root_tok],
+                        &m.h_in,
+                        pos,
+                        this.threads,
+                        MTP_TREE_TOPK,
+                        toks_out,
+                        probs_out,
+                        &mut m.h_tree[..h_dim],
+                    )
+                }
+            };
+            this.spec_cost
+                .observe_draft(td.elapsed().as_secs_f32() * 1e3);
+            res.map_err(EngineError)
+        };
+
+        if let Some(pl_n) = pl_chosen {
+            // Fast path: high-confidence verbatim copy streak -> pure zero-cost PromptLookup chain.
+            if mtp_best.is_none() || self.lookup.hit_ewma >= 0.80 || max_nodes < 4 {
+                used_pl = true;
+                pl_branch_len = pl_n;
+                for i in 0..pl_n {
+                    vtoks[1 + i] = pl_drafts[i];
+                    parents[1 + i] = i as i32;
+                }
+                n_nodes = 1 + pl_n;
+            } else {
+                // Hybrid PromptLookup + MTP Tree: run 1 fused blk.40 root check; if PL & MTP disagree,
+                // verify BOTH the PL branch and the MTP branch in the same tree!
+                used_pl = true;
+                let mut rtoks = [0i32; MTP_TREE_TOPK];
+                let mut rprobs = [0.0f32; MTP_TREE_TOPK];
+                run_mtp_root(self, token as i32, &mut rtoks, &mut rprobs)?;
+                ran_mtp_root = true;
+
+                if rtoks[0] == pl_drafts[0] {
+                    // PL and MTP agree on depth-1 token -> keep full PL chain + optional free backup branch!
+                    let pl_take = pl_n.min(max_nodes - 1);
+                    pl_branch_len = pl_take;
+                    for i in 0..pl_take {
+                        vtoks[1 + i] = pl_drafts[i];
+                        parents[1 + i] = i as i32;
+                    }
+                    n_nodes = 1 + pl_take;
+                    if n_nodes < max_nodes && rprobs[1] >= MTP_TREE_BRANCH_FLOOR {
+                        vtoks[n_nodes] = rtoks[1];
+                        parents[n_nodes] = 0;
+                        n_nodes += 1;
                     }
                 } else {
-                    self.ctx
-                        .mtp_step(&[tok], &m.h_in, pos + i, self.threads, true, &mut h_out)
+                    // Disagree: if MTP is strongly confident (>= 0.65), split 3 PL + up to 2 MTP;
+                    // otherwise keep 4 PL + 1 free MTP backup (zero extra blk.40 call!).
+                    let want_mtp2 = rprobs[0] >= 0.65;
+                    let pl_cap = if want_mtp2 { 3 } else { 4 };
+                    let pl_take = pl_n.min(pl_cap).min(max_nodes - 2);
+                    pl_branch_len = pl_take;
+                    for i in 0..pl_take {
+                        vtoks[1 + i] = pl_drafts[i];
+                        parents[1 + i] = i as i32;
+                    }
+                    n_nodes = 1 + pl_take;
+                    if n_nodes < max_nodes && rprobs[0] >= MTP_PROB_FLOOR {
+                        let mtp_idx = n_nodes;
+                        vtoks[mtp_idx] = rtoks[0];
+                        parents[mtp_idx] = 0;
+                        n_nodes += 1;
+                        // Extend MTP backup branch to depth 2 only when MTP is strongly confident.
+                        if want_mtp2 && n_nodes < max_nodes {
+                            let h_dim = self.mtp.as_ref().unwrap().h_dim;
+                            let mut btoks = [0i32; MTP_TREE_TOPK];
+                            let mut bprobs = [0.0f32; MTP_TREE_TOPK];
+                            let cell = (pos + mtp_idx) as u32;
+                            let td = std::time::Instant::now();
+                            let res = {
+                                let m = self.mtp.as_mut().unwrap();
+                                m.h_batch_in[..h_dim].copy_from_slice(&m.h_tree[..h_dim]);
+                                self.ctx.mtp_step_batch_topk(
+                                    &[rtoks[0]],
+                                    &m.h_batch_in[..h_dim],
+                                    pos,
+                                    pos + 1,
+                                    &[cell],
+                                    &[],
+                                    &[0],
+                                    0,
+                                    self.threads,
+                                    MTP_TREE_TOPK,
+                                    &mut btoks,
+                                    &mut bprobs,
+                                    &mut m.h_batch_out[..h_dim],
+                                )
+                            };
+                            self.spec_cost
+                                .observe_draft(td.elapsed().as_secs_f32() * 1e3);
+                            res.map_err(EngineError)?;
+                            if bprobs[0] >= MTP_PROB_FLOOR
+                                && rprobs[0] * bprobs[0] >= MTP_CUM_PROB_FLOOR
+                            {
+                                vtoks[n_nodes] = btoks[0];
+                                parents[n_nodes] = mtp_idx as i32;
+                                n_nodes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let Some((k_chain, _)) = mtp_best else {
+                return Ok(None);
+            };
+            let h_dim = self.mtp.as_ref().unwrap().h_dim;
+            let mut rtoks = [0i32; MTP_TREE_TOPK];
+            let mut rprobs = [0.0f32; MTP_TREE_TOPK];
+            run_mtp_root(self, token as i32, &mut rtoks, &mut rprobs)?;
+            ran_mtp_root = true;
+
+            // Step 1: Build the exact v0.3.3 backbone chain (0..k_chain) using fast cached `slots[0]`
+            // `mtp_step_topk` calls, while collecting ZERO-COST runner-up leaf candidates `(tok, parent, cum_p)`.
+            let mut alt_cands = [(0i32, 0usize, 0.0f32); 12];
+            let mut alt_len = 0usize;
+            let mut exp_tokens = 1.0f32;
+            let mut exp_ms = self.spec_cost.verify_ms[0] + self.spec_cost.draft_ms;
+            let mut cur_tok = token as i32;
+            let mut cur_cum_p = 1.0f32;
+            let mut prev_node = 0usize;
+
+            for i in 0..k_chain {
+                let (toks_i, probs_i) = if i == 0 {
+                    (rtoks, rprobs)
+                } else {
+                    let mut ti = [0i32; MTP_TREE_TOPK];
+                    let mut pi = [0.0f32; MTP_TREE_TOPK];
+                    let td = std::time::Instant::now();
+                    let res = {
+                        let m = self.mtp.as_mut().unwrap();
+                        m.h_in
+                            .copy_from_slice(&m.h_tree[(i - 1) * h_dim..i * h_dim]);
+                        self.ctx.mtp_step_topk(
+                            &[cur_tok],
+                            &m.h_in,
+                            pos + i,
+                            self.threads,
+                            MTP_TREE_TOPK,
+                            &mut ti,
+                            &mut pi,
+                            &mut m.h_tree[i * h_dim..(i + 1) * h_dim],
+                        )
+                    };
+                    let dt = td.elapsed().as_secs_f32() * 1e3;
+                    self.spec_cost.observe_draft(dt);
+                    exp_ms += dt;
+                    res.map_err(EngineError)?;
+                    (ti, pi)
                 };
-                m.chain = h_out;
-                self.spec_cost
-                    .observe_draft(td.elapsed().as_secs_f32() * 1e3);
-                let (d, prob) = res
-                    .map_err(EngineError)?
-                    .ok_or_else(|| EngineError("mtp_step returned no draft".into()))?;
-                cum_p *= prob;
-                if prob < MTP_PROB_FLOOR || cum_p < MTP_CUM_PROB_FLOOR {
+
+                let p0_step = probs_i[0];
+                let next_cum = cur_cum_p * p0_step;
+                if p0_step < MTP_PROB_FLOOR || next_cum < MTP_CUM_PROB_FLOOR || n_nodes >= max_nodes
+                {
                     break;
                 }
-                count += 1;
-                vtoks[count] = d;
-                tok = d;
-                m.h_in.copy_from_slice(&m.chain);
+                // Record zero-cost runner-up leaf ONLY on genuine ~50/50 splits where both top-1
+                // and runner-up clear the MoE marginal verify hurdle (`>= 0.42`).
+                for r in 1..MTP_TREE_TOPK {
+                    let cp_alt = cur_cum_p * probs_i[r];
+                    if probs_i[r] >= MTP_TREE_BRANCH_FLOOR
+                        && cp_alt >= MTP_TREE_BRANCH_FLOOR
+                        && alt_len < alt_cands.len()
+                    {
+                        alt_cands[alt_len] = (toks_i[r], prev_node, cp_alt);
+                        alt_len += 1;
+                    }
+                }
+                let node_idx = n_nodes;
+                vtoks[node_idx] = toks_i[0];
+                parents[node_idx] = prev_node as i32;
+                cum_ps[node_idx] = next_cum;
+                exp_tokens += next_cum;
+                exp_ms += marg_verify_ms(n_nodes + 1, &self.spec_cost);
+                n_nodes += 1;
+                max_tree_depth = i + 1;
+                prev_node = node_idx;
+                cur_tok = toks_i[0];
+                cur_cum_p = next_cum;
             }
-            n_drafts = count;
+
+            // Step 2: Fill remaining verify slots ONLY with zero-draft-cost runner-up branches whose
+            // exact `cum_p` strictly beats MoE marginal verify cost (`cur_rate * marg_verify_ms`).
+            if n_nodes < max_nodes && alt_len > 0 {
+                alt_cands[..alt_len]
+                    .sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+                for &(tok_c, par_u, cp) in &alt_cands[..alt_len] {
+                    if n_nodes >= max_nodes {
+                        break;
+                    }
+                    // Skip duplicates under the same parent.
+                    let dup = (1..n_nodes).any(|j| parents[j] == par_u as i32 && vtoks[j] == tok_c);
+                    if dup {
+                        continue;
+                    }
+                    let m_ms = marg_verify_ms(n_nodes + 1, &self.spec_cost);
+                    let cur_rate = exp_tokens / exp_ms.max(1.0);
+                    if cp < (cur_rate * m_ms).max(MTP_TREE_BRANCH_FLOOR) {
+                        break;
+                    }
+                    let idx = n_nodes;
+                    vtoks[idx] = tok_c;
+                    parents[idx] = par_u as i32;
+                    cum_ps[idx] = cp;
+                    exp_tokens += cp;
+                    exp_ms += m_ms;
+                    n_nodes += 1;
+                }
+            }
         }
 
-        // Verify `[token, d_1..d_r]` in one batched pass
-        let n = 1 + n_drafts;
+        // Determine if the verified topology is a branching tree or a simple linear chain.
+        let n = n_nodes;
+        let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
+        let n_drafts = n - 1;
         let vslice = &vtoks[..n];
-        let drafts = &vtoks[1..n];
         let n_vocab = self.logits.len();
         let h_dim = self.ctx.h_dim();
         self.spec_hbuf.resize(n * h_dim, 0.0);
 
-        let mut accepted = 0usize;
+        let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        path[0] = 0;
+        let mut path_len = 1usize;
         let mut argmaxes = Vec::<u32>::with_capacity(n);
+
         let tv = std::time::Instant::now();
         if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
-            self.ctx
-                .verify(
-                    vslice,
-                    self.threads,
-                    &mut self.spec_lbuf,
-                    &mut self.spec_hbuf,
-                )
-                .map_err(EngineError)?;
+            if is_tree {
+                self.ctx
+                    .verify_tree(
+                        vslice,
+                        &parents[..n],
+                        self.threads,
+                        &mut self.spec_lbuf,
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            } else {
+                self.ctx
+                    .verify(
+                        vslice,
+                        self.threads,
+                        &mut self.spec_lbuf,
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            }
             self.spec_cost
                 .observe_verify(n, tv.elapsed().as_secs_f32() * 1e3);
-            for (i, &d) in drafts.iter().enumerate() {
-                let row = &self.spec_lbuf[i * n_vocab..(i + 1) * n_vocab];
+            let mut cur = 0usize;
+            loop {
+                let row = &self.spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab];
                 let g = crate::sampling::argmax(row);
                 argmaxes.push(g);
-                if g == d as u32 {
-                    accepted += 1;
+                let mut next_node = None;
+                for v in (cur + 1)..n {
+                    if parents[v] == cur as i32 && vtoks[v] == g as i32 {
+                        next_node = Some(v);
+                        break;
+                    }
+                }
+                if let Some(v) = next_node {
+                    path[path_len] = v as i32;
+                    path_len += 1;
+                    cur = v;
                 } else {
                     break;
                 }
             }
-            let commit_m = 1 + accepted;
-            if argmaxes.len() < commit_m {
-                let last_row = &self.spec_lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab];
-                argmaxes.push(crate::sampling::argmax(last_row));
-            }
+            let last_node = path[path_len - 1] as usize;
             self.logits
-                .copy_from_slice(&self.spec_lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
+                .copy_from_slice(&self.spec_lbuf[last_node * n_vocab..(last_node + 1) * n_vocab]);
             self.logits_dirty_row = None;
         } else {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-            self.ctx
-                .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
-                .map_err(EngineError)?;
+            if is_tree {
+                self.ctx
+                    .verify_tree_argmax(
+                        vslice,
+                        &parents[..n],
+                        self.threads,
+                        &mut am[..n],
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            } else {
+                self.ctx
+                    .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
+                    .map_err(EngineError)?;
+            }
             self.spec_cost
                 .observe_verify(n, tv.elapsed().as_secs_f32() * 1e3);
-            for (i, &d) in drafts.iter().enumerate() {
-                let g = am[i] as u32;
+            let mut cur = 0usize;
+            loop {
+                let g = am[cur] as u32;
                 argmaxes.push(g);
-                if g == d as u32 {
-                    accepted += 1;
+                let mut next_node = None;
+                for v in (cur + 1)..n {
+                    if parents[v] == cur as i32 && vtoks[v] == g as i32 {
+                        next_node = Some(v);
+                        break;
+                    }
+                }
+                if let Some(v) = next_node {
+                    path[path_len] = v as i32;
+                    path_len += 1;
+                    cur = v;
                 } else {
                     break;
                 }
             }
-            let commit_m = 1 + accepted;
-            if argmaxes.len() < commit_m {
-                argmaxes.push(am[commit_m - 1] as u32);
-            }
-            // Defer the 1 MiB logits row copy unless save_state() actually needs it.
-            self.logits_dirty_row = Some(commit_m - 1);
+            let last_node = path[path_len - 1] as usize;
+            self.logits_dirty_row = Some(last_node);
         }
-        let commit_m = 1 + accepted;
-        self.ctx.commit(commit_m).map_err(EngineError)?;
+
+        let commit_m = path_len;
+        let accepted = commit_m - 1;
+        if is_tree {
+            self.ctx
+                .commit_tree(&path[..commit_m])
+                .map_err(EngineError)?;
+        } else {
+            self.ctx.commit(commit_m).map_err(EngineError)?;
+        }
+
+        let mut committed_toks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        for r in 0..commit_m {
+            let idx = path[r] as usize;
+            self.spec_last_path[r] = idx;
+            committed_toks[r] = vtoks[idx];
+            self.lookup.push(vtoks[idx] as u32);
+        }
+
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
         self.spec_last_len = commit_m;
-        for &t in &vtoks[..commit_m] {
-            self.lookup.push(t as u32);
-        }
 
         if used_pl {
-            self.lookup.observe(n_drafts, accepted);
+            let pl_acc = if commit_m > 1 && path[1] == 1 {
+                accepted.min(pl_branch_len)
+            } else {
+                0
+            };
+            self.lookup.observe(pl_branch_len, pl_acc);
         }
         if let Some(m) = &mut self.mtp {
-            if used_pl {
+            if !ran_mtp_root {
                 if m.synced {
-                    // Defer blk.40 catch-up for all `commit_m` positions (including `pos`, since blk.40
-                    // drafting was skipped); consecutive prompt-lookup hits batch into a single pass.
                     let append_existing = matches!(
                         &m.pending_catchup,
                         Some((p0, ids, _)) if *p0 + ids.len() == pos
                     );
                     if append_existing {
                         let (_, ids, hh) = m.pending_catchup.as_mut().unwrap();
-                        ids.extend_from_slice(&vtoks[..commit_m]);
+                        ids.extend_from_slice(&committed_toks[..commit_m]);
                         hh.extend_from_slice(&m.pending_h);
-                        if commit_m > 1 {
-                            hh.extend_from_slice(&self.spec_hbuf[..(commit_m - 1) * h_dim]);
+                        for &node in &path[..commit_m - 1] {
+                            let idx = node as usize;
+                            hh.extend_from_slice(&self.spec_hbuf[idx * h_dim..(idx + 1) * h_dim]);
                         }
                     } else {
                         let mut hh = Vec::with_capacity(commit_m * h_dim);
                         hh.extend_from_slice(&m.pending_h);
-                        if commit_m > 1 {
-                            hh.extend_from_slice(&self.spec_hbuf[..(commit_m - 1) * h_dim]);
+                        for &node in &path[..commit_m - 1] {
+                            let idx = node as usize;
+                            hh.extend_from_slice(&self.spec_hbuf[idx * h_dim..(idx + 1) * h_dim]);
                         }
-                        m.pending_catchup = Some((pos, vtoks[..commit_m].to_vec(), hh));
+                        m.pending_catchup = Some((pos, committed_toks[..commit_m].to_vec(), hh));
                     }
                 }
             } else {
-                m.observe(n_drafts, accepted);
+                if !used_pl {
+                    m.observe(max_tree_depth.max(accepted), accepted);
+                }
                 // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
-                // Defer catch-up for committed draft positions `pos + 1 .. pos + commit_m` so the next
-                // cycle's draft step i=0 fuses catch-up + drafting into one single blk.40 call!
+                // Defer catch-up for committed positions `pos + 1 .. pos + commit_m` using each token's
+                // true target-model parent residual `spec_hbuf[path[r - 1]]`!
                 if commit_m > 1 {
                     let catch_n = commit_m - 1;
-                    let hh = self.spec_hbuf[..catch_n * h_dim].to_vec();
-                    m.pending_catchup = Some((pos + 1, vtoks[1..commit_m].to_vec(), hh));
+                    let mut hh = Vec::with_capacity(catch_n * h_dim);
+                    for &node in &path[..catch_n] {
+                        let idx = node as usize;
+                        hh.extend_from_slice(&self.spec_hbuf[idx * h_dim..(idx + 1) * h_dim]);
+                    }
+                    m.pending_catchup = Some((pos + 1, committed_toks[1..commit_m].to_vec(), hh));
                 }
             }
+            let last_node = path[commit_m - 1] as usize;
             m.pending_h
-                .copy_from_slice(&self.spec_hbuf[(commit_m - 1) * h_dim..commit_m * h_dim]);
+                .copy_from_slice(&self.spec_hbuf[last_node * h_dim..(last_node + 1) * h_dim]);
             m.last_toks.clear();
-            m.last_toks.extend_from_slice(&vtoks[..commit_m]);
+            m.last_toks.extend_from_slice(&committed_toks[..commit_m]);
 
-            // Cap deferred catch-up buffer during very long verbatim copies.
             if m.pending_catchup
                 .as_ref()
                 .is_some_and(|(_, ids, _)| ids.len() >= 256)
@@ -1233,7 +1515,10 @@ impl Qwen4Engine {
             }
         }
 
-        let extra: Vec<u32> = drafts[..accepted].iter().map(|&d| d as u32).collect();
+        let extra: Vec<u32> = committed_toks[1..commit_m]
+            .iter()
+            .map(|&d| d as u32)
+            .collect();
         Ok(Some((extra, commit_m, argmaxes)))
     }
 }
@@ -1282,7 +1567,10 @@ impl Engine for Qwen4Engine {
         };
         let n_vocab = self.logits.len();
         let rows = (0..commit_m)
-            .map(|i| self.spec_lbuf[i * n_vocab..(i + 1) * n_vocab].to_vec())
+            .map(|i| {
+                let idx = self.spec_last_path[i];
+                self.spec_lbuf[idx * n_vocab..(idx + 1) * n_vocab].to_vec()
+            })
             .collect();
         Ok(Some((extra, rows)))
     }
@@ -1321,15 +1609,16 @@ impl Engine for Qwen4Engine {
             }
         }
         self.ctx.rewind(keep).map_err(EngineError)?;
+        let keep_idx = self.spec_last_path[keep - 1];
         if self.logits_dirty_row.is_some() {
-            self.logits_dirty_row = Some(keep - 1);
+            self.logits_dirty_row = Some(keep_idx);
         }
         self.lookup.truncate(self.ctx.pos());
         self.spec_last_len = keep;
         if let Some(m) = &mut self.mtp {
             let h_dim = m.h_dim;
             m.pending_h
-                .copy_from_slice(&self.spec_hbuf[(keep - 1) * h_dim..keep * h_dim]);
+                .copy_from_slice(&self.spec_hbuf[keep_idx * h_dim..(keep_idx + 1) * h_dim]);
             m.last_toks.truncate(keep);
         }
         Ok(())
