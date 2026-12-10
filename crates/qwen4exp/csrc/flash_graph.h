@@ -73,6 +73,7 @@ fg_ctx * fg_ctx_new(fg_model * m, uint32_t n_ctx);
 fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4);
 void fg_ctx_free(fg_ctx * c);
 void fg_ctx_clear(fg_ctx * c);
+size_t fg_ctx_release_prefill_scratch(fg_ctx * c);
 size_t fg_ctx_state_bytes(const fg_ctx * c);
 void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * userdata);
 void fg_ctx_set_expert_async(fg_ctx * c, int on);
@@ -194,6 +195,7 @@ typedef int (*fg_npu_hc_mix_fn)(const char * w_name, int64_t K, int64_t embd, in
                                 int ith, int nth, void * userdata);
 int fg_model_mark_npu(fg_model * m, const char * name);
 void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
+void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes);
 void fg_ctx_set_npu_hc_mix_fn(fg_ctx * c, fg_npu_hc_mix_fn fn, void * userdata);
 int fg_model_mark_gpu(fg_model * m, const char * name);
 void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
@@ -215,6 +217,7 @@ int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, c
                            const int32_t * row_ids, int64_t n_lookup, int nth,
                            fg_ple_io_fn ple_fn, void * ple_ud);
 int fg_selftest_dual_microbatch(int nth);
+int fg_selftest_compact_idx(int nth);
 
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);

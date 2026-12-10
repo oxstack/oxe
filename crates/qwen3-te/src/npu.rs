@@ -109,6 +109,8 @@ impl<'w, 'a> NpuLinears<'w, 'a> {
                 weights: opts.weights,
                 max_blob_bytes: 0,
                 audit: false,
+                act_bytes: 0,
+                out_bytes: 0,
             },
         )?;
         let mut placed = HashMap::new();

@@ -34,6 +34,15 @@ pub const MAX_HOT_SLAB_BYTES: usize = 256 << 20;
 /// Weight budget inside one PD (leaves headroom for act/out buffers and slab slack).
 const DEFAULT_WEIGHT_BUDGET: usize = 2560 << 20;
 
+/// Per-session activation staging buffer size for Qwen4-35B dense prefill (two buffers `a0`, `a1`).
+/// Covers every Qwen4-35B dense linear up to `T = 2048` (`hc_down`: `2048 * 8192 * 2 = 32 MiB`) and
+/// `blk.40.nextn.eh_proj` up to `n = 1024` (`4096 * 4096 * 2 = 32 MiB`).
+pub const QWEN4_NPU_ACT_BYTES: usize = 32 << 20;
+
+/// Per-session output staging buffer size for Qwen4-35B dense prefill.
+/// Covers every Qwen4-35B dense linear up to `T = 2048` (`qkv_gate`: `2048 * 12288 * 2 = 48 MiB`).
+pub const QWEN4_NPU_OUT_BYTES: usize = 64 << 20;
+
 struct PdUsage {
     reserved: Vec<AtomicUsize>,
     slots: Vec<AtomicUsize>,
@@ -614,6 +623,8 @@ impl Qwen4NpuPrefill {
                 weights: fmt,
                 max_blob_bytes: 128 << 20,
                 audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
             },
         )?;
 
@@ -913,6 +924,22 @@ impl Qwen4NpuPrefill {
         self.pd_usage.used_slots(0)
     }
 
+    /// Configured per-session activation staging capacity in bytes.
+    pub fn max_act_bytes(&self) -> usize {
+        self.ctx
+            .lock()
+            .map(|c| c.act_bytes())
+            .unwrap_or(QWEN4_NPU_ACT_BYTES)
+    }
+
+    /// Configured per-session output staging capacity in bytes.
+    pub fn max_out_bytes(&self) -> usize {
+        self.ctx
+            .lock()
+            .map(|c| c.out_bytes())
+            .unwrap_or(QWEN4_NPU_OUT_BYTES)
+    }
+
     /// Allocate FastRPC-mapped `rpcmem` slabs for the zero-copy hot-expert tier across all layers
     /// within `HOT_TIER_PD_CAP` (3.34 GiB) and remaining FastRPC slots. Returns `Ok(Vec::new())` if
     /// the skeleton lacks `MOE_F_PER_EXPERT_WSLOT` or no hot slots fit within the PD cap.
@@ -1078,6 +1105,8 @@ impl Qwen4NpuPrefill {
                 weights: WFmt::W8,
                 max_blob_bytes: 32 << 20,
                 audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
             },
         )
         .unwrap();
@@ -2368,6 +2397,8 @@ mod tests {
                 weights: WFmt::W8,
                 max_blob_bytes: 32 << 20,
                 audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
             },
         )
         .unwrap();
@@ -2577,6 +2608,23 @@ mod tests {
         }
         assert_eq!(cursor, 40);
 
+        // With trimmed 128 MiB act/out staging (32+32+64 MiB), +128 MiB PD headroom grows
+        // the zero-copy hot-expert tier from 16 -> 18 slots/layer (+80 hot experts across 40 layers).
+        let used_bytes_trimmed = (128 + 1920 + 176) << 20;
+        let avail_bytes_trimmed = HOT_TIER_PD_CAP - used_bytes_trimmed; // 1200 MiB
+        let (hot_trimmed, slabs_trimmed) = plan_hot_slabs(
+            &lut4_layers,
+            256,
+            avail_bytes_trimmed,
+            avail_slots,
+            MAX_HOT_SLAB_BYTES,
+        );
+        assert_eq!(hot_trimmed, 18);
+        let total_trimmed: usize = slabs_trimmed.iter().map(|&(_, _, b)| b).sum();
+        assert_eq!(total_trimmed, 18 * 40 * 1_720_320);
+        assert!(used_bytes_trimmed + total_trimmed <= HOT_TIER_PD_CAP);
+        assert!(22 + slabs_trimmed.len() <= oxn::MAX_SLOTS);
+
         // Tight slot budget (only 2 slots left) forces smaller hot_n that fits in <= 2 slabs.
         let (hot_tight, slabs_tight) =
             plan_hot_slabs(&lut4_layers, 256, avail_bytes, 2, MAX_HOT_SLAB_BYTES);
@@ -2613,6 +2661,8 @@ mod tests {
                     weights: WFmt::W8,
                     max_blob_bytes: 32 << 20,
                     audit: false,
+                    act_bytes: QWEN4_NPU_ACT_BYTES,
+                    out_bytes: QWEN4_NPU_OUT_BYTES,
                 },
             )
             .unwrap();
@@ -2773,6 +2823,8 @@ mod tests {
                 weights: WFmt::W8,
                 max_blob_bytes: 32 << 20,
                 audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
             },
         )
         .unwrap();
