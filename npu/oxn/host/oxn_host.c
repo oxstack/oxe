@@ -1,0 +1,531 @@
+/* SPDX-License-Identifier: MIT
+ * oxn_host: reusable host session for the oxn skel (NPU-1). Session code extracted from oxn_bench.c.
+ * See oxn_host.h. No stdout/stderr output: errors go into the caller's buffer.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "remote.h"
+#include "AEEStdErr.h"
+#include "oxn_proto.h"
+#include "oxn_check.h"
+#include "oxn_k1_check.h"
+#include "oxn_native_check.h"
+#include "oxn_host.h"
+
+#define RPCMEM_HEAP_ID_SYSTEM_ 25
+#define RPCMEM_DEFAULT_FLAGS_  1
+#define OXN_HOST_MAX_BYTES     (512u * 1024u * 1024u)
+#define OXN_HOST_PAGE          4096u
+
+typedef int   (*h64_open_fn)(const char *, remote_handle64 *);
+typedef int   (*h64_invoke_fn)(remote_handle64, uint32_t, remote_arg *);
+typedef int   (*h64_close_fn)(remote_handle64);
+typedef int   (*sess_control_fn)(uint32_t, void *, uint32_t);
+typedef void *(*rpcmem_alloc_fn)(int, uint32_t, int);
+typedef void  (*rpcmem_free_fn)(void *);
+typedef int   (*rpcmem_to_fd_fn)(void *);
+typedef int   (*frpc_mmap_fn)(int, int, void *, int, size_t, enum fastrpc_map_flags);
+typedef int   (*frpc_munmap_fn)(int, int, void *, size_t);
+
+struct oxn_buf {
+    void * p;
+    int fd;
+    size_t bytes;
+    int host_mapped;   /* fastrpc_mmap done */
+    int dsp_mapped;    /* OXN_OP_MMAP done */
+    int borrowed_readonly; /* CPU allocation owned independently, never freed here */
+};
+
+/* One FastRPC session (user PD). */
+struct oxn_sess {
+    int dom;                                 /* effective domain id */
+    remote_handle64 handle;
+    int handle_open;
+    uint32_t vtcm;
+    uint32_t nbuf;                           /* buffers in slot order: slot i == bufs[i] */
+    struct oxn_buf bufs[OXN_MAX_SLOTS];
+    struct oxn_slot_view sv[OXN_MAX_SLOTS];  /* mapped slots, for oxn_gemm_check */
+};
+
+struct oxn_host {
+    size_t window_limit; /* opt-in per-PD mapped VA cap; zero preserves legacy probes */
+    void * lib;
+    char path[PATH_MAX];
+    h64_open_fn open_;
+    h64_invoke_fn invoke;
+    h64_close_fn close_;
+    sess_control_fn sctl;
+    rpcmem_alloc_fn alloc;
+    rpcmem_free_fn free_;
+    rpcmem_to_fd_fn to_fd;
+    frpc_mmap_fn mmap_;
+    frpc_munmap_fn munmap_;
+    int n;                                   /* sessions set up so far (the last one may be partial while opening) */
+    int failed;                              /* sticky kill switch, all sessions */
+    struct oxn_sess s[OXN_HOST_MAX_SESSIONS];
+};
+
+static struct oxn_host * g_host;   /* the live object: one per process; the atexit handler closes it */
+static int g_atexit_set;
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void set_err(char * err, size_t errlen, const char * fmt, ...) {
+    if (!err || !errlen) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+/* a failure of any call: sticky, text in err, returns -1 */
+static int fail(struct oxn_host * h, char * err, size_t errlen, const char * fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    set_err(err, errlen, "%s", msg);
+    if (h) h->failed = 1;
+    return -1;
+}
+
+#define SYM(dst, name) do { *(void **) &(dst) = dlsym(h->lib, name); if (!(dst)) { set_err(err, errlen, "%s missing", name); return -3; } } while (0)
+
+static int load_lib(struct oxn_host * h, char * err, size_t errlen) {
+    const char * p = getenv("FASTRPC_LIB");
+    if (!p || !realpath(p, h->path)) { set_err(err, errlen, "FASTRPC_LIB unset or missing"); return -3; }
+    h->lib = dlopen(h->path, RTLD_NOW | RTLD_LOCAL);
+    if (!h->lib) { set_err(err, errlen, "dlopen %s: %s", h->path, dlerror()); return -3; }
+    SYM(h->open_, "remote_handle64_open");
+    SYM(h->invoke, "remote_handle64_invoke");
+    SYM(h->close_, "remote_handle64_close");
+    SYM(h->sctl, "remote_session_control");
+    SYM(h->alloc, "rpcmem_alloc");
+    SYM(h->free_, "rpcmem_free");
+    SYM(h->to_fd, "rpcmem_to_fd");
+    SYM(h->mmap_, "fastrpc_mmap");
+    SYM(h->munmap_, "fastrpc_munmap");
+    return 0;
+}
+#undef SYM
+
+/* one raw CMD invoke on session si, no sticky check (used by teardown and by the session start) */
+static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
+                   double * wall_s, char * err, size_t errlen, int check) {
+    struct oxn_cmd c;
+    memset(&c, 0, sizeof c);
+    c.op = op;
+    c.ver = OXN_PROTO_VER;
+    for (int i = 0; i < na && i < OXN_NARGS; i++) c.a[i] = a[i];
+    memset(rsp, 0, sizeof *rsp);
+    remote_arg ra[2];
+    ra[0].buf.pv = &c;   ra[0].buf.nLen = sizeof c;
+    ra[1].buf.pv = rsp;  ra[1].buf.nLen = sizeof *rsp;
+    const double t0 = now_s();
+    const int rc = h->invoke(h->s[si].handle, OXN_SC_CMD, ra);
+    if (wall_s) *wall_s = now_s() - t0;
+    if (!check) return rc;
+    if (rc || rsp->status || rsp->magic != OXN_MAGIC || rsp->op != op) {
+        const int code = rsp->status ? rsp->status : rc;
+        const char * what = (code == 0) ? "reply magic or op mismatch" : oxn_strerror(code);
+        set_err(err, errlen, "session %d op %u rc %d status 0x%08x detail 0x%08x: %s", si, (unsigned) op, rc,
+                (unsigned) rsp->status, (unsigned) rsp->v[OXN_V_DETAIL], what);
+        return -1;
+    }
+    return 0;
+}
+
+/* checked command on session si: sticky kill switch, GEMM pre-check against that session's slots, error text */
+static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
+                       double * wall_s, char * err, size_t errlen) {
+    if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
+    if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(h, err, errlen, "cmd: bad argument count %d", na);
+    if (op == OXN_OP_GEMM) {
+        if (na < OXN_GEMM_NARGS) return fail(h, err, errlen, "GEMM: %d args, need %d", na, OXN_GEMM_NARGS);
+        uint32_t detail = 0;
+        const int lc = oxn_gemm_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) {
+            return fail(h, err, errlen, "local refusal: session %d oxn_gemm_check 0x%08x detail %u: %s", si,
+                        (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        }
+        if (h->s[si].bufs[a[OXN_GEMM_Y_SLOT]].borrowed_readonly)
+            return fail(h, err, errlen, "GEMM output is a read-only imported weight slot");
+    }
+    if (op == OXN_OP_K1) {
+        if (na != OXN_NARGS) return fail(h, err, errlen, "K1: need fourteen arguments");
+        struct oxn_k1_plan plan;
+        uint32_t detail = 0;
+        int rc = oxn_k1_check(a, h->s[si].sv, h->s[si].vtcm, &plan, &detail);
+        if (rc) return fail(h, err, errlen, "K1 local bounds rc %d detail %u", rc, detail);
+        if (h->s[si].bufs[a[K1_Y]].borrowed_readonly)
+            return fail(h, err, errlen, "K1 output is a read-only imported weight slot");
+    }
+    if(op==OXN_OP_NATIVE_BATCH){
+        if(na!=OXN_NATIVE_NARGS)return fail(h,err,errlen,"native batch needs fourteen arguments");
+        uint32_t detail=0;int lc=oxn_native_batch_check(a,h->s[si].sv,h->s[si].vtcm,&detail);
+        if(lc)return fail(h,err,errlen,"native batch local bounds rc %d detail %u",lc,detail);
+        if(h->s[si].bufs[a[4]].borrowed_readonly)return fail(h,err,errlen,"native output is read-only weight slot");
+    }
+    if (raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1)) { h->failed = 1; return -1; }
+    return 0;
+}
+
+/* Session si: its handle is opened and its effective domain id known. Session 0 is the default session;
+ * sessions 1.. are reserved by name first (as open_session2 in oxn_bench.c). */
+static int session_open(struct oxn_host * h, int si, char * err, size_t errlen) {
+    struct oxn_sess * s = &h->s[si];
+    uint32_t session_id = 0;
+    s->dom = CDSP_DOMAIN_ID;
+    if (si == 0) {
+        remote_rpc_effective_domain_id_t eff;
+        memset(&eff, 0, sizeof eff);
+        eff.domain_name = (char *) CDSP_DOMAIN_NAME;
+        eff.domain_name_len = (uint32_t) strlen(CDSP_DOMAIN_NAME);
+        eff.session_id = 0;
+        if (h->sctl(FASTRPC_GET_EFFECTIVE_DOMAIN_ID, &eff, sizeof eff) == AEE_SUCCESS) s->dom = (int) eff.effective_domain_id;
+    } else {
+        static char names[OXN_HOST_MAX_SESSIONS][16];   /* static: the library may keep the pointer */
+        char * name = names[si];
+        snprintf(name, sizeof names[si], "oxn%d", si);
+        remote_rpc_reserve_new_session_t rs;
+        memset(&rs, 0, sizeof rs);
+        rs.domain_name = (char *) CDSP_DOMAIN_NAME;
+        rs.domain_name_len = (uint32_t) strlen(CDSP_DOMAIN_NAME);
+        rs.session_name = name;
+        rs.session_name_len = (uint32_t) strlen(name);
+        const int rrc = h->sctl(FASTRPC_RESERVE_NEW_SESSION, &rs, sizeof rs);
+        if (rrc) { set_err(err, errlen, "session %d: FASTRPC_RESERVE_NEW_SESSION 0x%x", si, (unsigned) rrc); return -9; }
+        s->dom = (int) rs.effective_domain_id;
+        session_id = rs.session_id;
+    }
+
+    struct remote_rpc_control_unsigned_module u;
+    u.domain = s->dom;
+    u.enable = 1;
+    const int err_rc = h->sctl(DSPRPC_CONTROL_UNSIGNED_MODULE, &u, sizeof u);
+    if (err_rc) { set_err(err, errlen, "session %d: DSPRPC_CONTROL_UNSIGNED_MODULE 0x%x", si, (unsigned) err_rc); return -4; }
+
+    char uri[512];
+    remote_rpc_get_uri_t gu;
+    memset(&gu, 0, sizeof gu);
+    gu.domain_name = (char *) CDSP_DOMAIN_NAME;
+    gu.domain_name_len = (uint32_t) strlen(CDSP_DOMAIN_NAME);
+    gu.session_id = session_id;
+    gu.module_uri = (char *) OXN_MODULE_URI;
+    gu.module_uri_len = (uint32_t) strlen(OXN_MODULE_URI);
+    gu.uri = uri;
+    gu.uri_len = sizeof uri;
+    if (h->sctl(FASTRPC_GET_URI, &gu, sizeof gu) != AEE_SUCCESS) {
+        /* the default session may fall back to the plain URI; a reserved session must not (it would open session 0) */
+        if (si != 0) { set_err(err, errlen, "session %d: FASTRPC_GET_URI failed", si); return -9; }
+        snprintf(uri, sizeof uri, "%s%s", OXN_MODULE_URI, CDSP_DOMAIN);
+    }
+
+    remote_handle64 hv = 0;
+    const int orc = h->open_(uri, &hv);
+    if (orc) { set_err(err, errlen, "session %d: remote_handle64_open(%s) 0x%x: skel load failed", si, uri, (unsigned) orc); return -5; }
+    s->handle = hv;
+    s->handle_open = 1;
+    return 0;
+}
+
+/* ECHO and START of session si. START: VTCM and HMX as before; the resource mode is HOLD for one session and
+ * PEROP for several. */
+static int session_start(struct oxn_host * h, int si, int n_sessions, char * err, size_t errlen) {
+    struct oxn_rsp r;
+    const uint32_t a0[1] = { 7 };
+    if (raw_cmd(h, si, OXN_OP_ECHO, a0, 1, &r, NULL, err, errlen, 1)) return -6;
+    if (r.v[0] != 7) { set_err(err, errlen, "session %d: ECHO round trip: wrong seq %u", si, (unsigned) r.v[0]); return -6; }
+    const uint32_t mode = n_sessions > 1 ? (uint32_t) OXN_RES_PEROP : (uint32_t) OXN_RES_HOLD;
+    const uint32_t sa[3] = { OXN_PWR_HIGH, 0, mode };
+    if (raw_cmd(h, si, OXN_OP_START, sa, 3, &r, NULL, err, errlen, 1)) return -7;
+    h->s[si].vtcm = r.v[0];
+    if (r.v[1] != 1) {
+        set_err(err, errlen, "session %d: START reports HMX %u (need 1)", si, (unsigned) r.v[1]);
+        return -8;
+    }
+    return 0;
+}
+
+static void oxn_host_atexit(void) {
+    if (g_host) oxn_host_close(g_host);
+}
+
+int oxn_host_open(struct oxn_host ** out, int n_sessions, char * err, size_t errlen) {
+    if (!out) return -1;
+    *out = NULL;
+    if (n_sessions < 1 || n_sessions > OXN_HOST_MAX_SESSIONS) {
+        set_err(err, errlen, "n_sessions %d: must be 1..%d", n_sessions, OXN_HOST_MAX_SESSIONS);
+        return -1;
+    }
+    const char * att = getenv("OXN_ATTENDED");
+    if (!att || strcmp(att, "1") != 0) {
+        set_err(err, errlen, "device run refused: OXN_ATTENDED=1 not set (attended tickets only)");
+        return -2;
+    }
+    if (g_host) { set_err(err, errlen, "a session is already open in this process"); return -2; }
+    struct oxn_host * h = calloc(1, sizeof *h);
+    if (!h) { set_err(err, errlen, "out of memory"); return -1; }
+
+    int rc = load_lib(h, err, errlen);
+    for (int si = 0; !rc && si < n_sessions; si++) {
+        h->n = si + 1;   /* counted before the attempt, so a partial session is torn down by oxn_host_close */
+        rc = session_open(h, si, err, errlen);
+        if (!rc) rc = session_start(h, si, n_sessions, err, errlen);
+    }
+    if (!rc && !g_atexit_set) {
+        if (atexit(oxn_host_atexit)) { set_err(err, errlen, "atexit registration failed"); rc = -10; }
+        else g_atexit_set = 1;
+    }
+    if (rc) {
+        oxn_host_close(h);
+        return rc;
+    }
+    g_host = h;
+    *out = h;
+    return 0;
+}
+
+int oxn_host_sessions(const struct oxn_host * h) { return h ? h->n : 0; }
+
+uint32_t oxn_host_vtcm_bytes(const struct oxn_host * h) { return h ? h->s[0].vtcm : 0; }
+
+int oxn_host_failed(const struct oxn_host * h) { return h ? h->failed : 1; }
+
+/* Mapping charge differs from CPU ownership: one CPU buffer can be imported
+ * into more than one PD. Include partially detached mappings conservatively. */
+size_t oxn_host_window_bytes(const struct oxn_host*h,int session){
+    if(!h||session<0||session>=h->n)return SIZE_MAX;
+    const struct oxn_sess*s=&h->s[session];size_t used=0;
+    for(uint32_t i=0;i<s->nbuf;i++){const struct oxn_buf*b=&s->bufs[i];
+        if(b->p&&(b->host_mapped||b->dsp_mapped)){if(b->bytes>SIZE_MAX-used)return SIZE_MAX;used+=b->bytes;}}
+    return used;
+}
+int oxn_host_set_window_limit(struct oxn_host*h,size_t bytes,char*err,size_t errlen){
+    if(!h||h->failed||!bytes||bytes%OXN_HOST_PAGE||bytes>OXN_HOST_WINDOW_MAX){set_err(err,errlen,"window limit invalid (4KiB..3.5GiB)");return -1;}
+    for(int si=0;si<h->n;si++)if(oxn_host_window_bytes(h,si)>bytes){set_err(err,errlen,"window limit below existing mappings");return -1;}
+    h->window_limit=bytes;return 0;
+}
+int oxn_host_window_admit(const struct oxn_host*h,int session,size_t bytes,char*err,size_t errlen){
+    const size_t used=oxn_host_window_bytes(h,session);
+    if(used==SIZE_MAX||h->failed){set_err(err,errlen,"window admission: invalid/failed session");return -1;}
+    if(h->window_limit&&(used>h->window_limit||bytes>h->window_limit-used)){
+        set_err(err,errlen,"window admission: %zu mapped + %zu requested > %zu limit",used,bytes,h->window_limit);return -1;}
+    return 0;
+}
+
+int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err, size_t errlen) {
+    if (!h) return -1;
+    if (session < 0 || session >= h->n) { set_err(err, errlen, "alloc_map: session %d out of range", session); return -1; }
+    if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
+    if (!slot || !ptr) return fail(h, err, errlen, "alloc_map: null output");
+    if (bytes == 0 || bytes % OXN_HOST_PAGE || bytes > OXN_HOST_MAX_BYTES)
+        return fail(h, err, errlen, "alloc_map: bytes %zu must be a non-zero multiple of 4096 and <= 512 MiB", bytes);
+    if (oxn_host_window_admit(h,session,bytes,err,errlen)) return -1;
+    struct oxn_sess * s = &h->s[session];
+    if (s->nbuf >= OXN_MAX_SLOTS) return fail(h, err, errlen, "alloc_map: session %d: all %d slots in use", session, OXN_MAX_SLOTS);
+
+    const uint32_t sl = s->nbuf;
+    struct oxn_buf * b = &s->bufs[sl];
+    memset(b, 0, sizeof *b);
+    b->bytes = bytes;
+    b->p = h->alloc(RPCMEM_HEAP_ID_SYSTEM_, RPCMEM_DEFAULT_FLAGS_, (int) bytes);
+    if (!b->p) return fail(h, err, errlen, "rpcmem_alloc %zu bytes failed", bytes);
+    b->fd = h->to_fd(b->p);
+    s->nbuf++;   /* counted from here on, so teardown frees it even if mapping fails */
+    memset(b->p, 0, bytes);
+
+    const int merr = h->mmap_(s->dom, b->fd, b->p, 0, bytes, FASTRPC_MAP_FD_DELAYED);
+    if (merr) return fail(h, err, errlen, "fastrpc_mmap fd %d %zu bytes: 0x%x", b->fd, bytes, (unsigned) merr);
+    b->host_mapped = 1;
+
+    struct oxn_rsp r;
+    const uint32_t a[3] = { (uint32_t) b->fd, (uint32_t) bytes, sl };
+    if (checked_cmd(h, session, OXN_OP_MMAP, a, 3, &r, NULL, err, errlen)) return -1;
+    b->dsp_mapped = 1;
+    s->sv[sl].bytes = (uint32_t) bytes;
+    *slot = sl;
+    *ptr = b->p;
+    return 0;
+}
+
+/* Window-latency probe: preserve host allocation/CPU pointers across map cycles.
+ * The first error remains sticky; normal teardown still owns every allocation. */
+int oxn_host_unmap_keep(struct oxn_host * h, int session, uint32_t slot, char * err, size_t errlen) {
+    if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "unmap: invalid session"); return -1; }
+    if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
+    struct oxn_sess * s = &h->s[session];
+    if (slot >= s->nbuf) return fail(h, err, errlen, "unmap: invalid slot %u", slot);
+    struct oxn_buf * b = &s->bufs[slot];
+    if (b->borrowed_readonly) return fail(h, err, errlen, "unmap: use release_weight for borrowed slots");
+    if (!b->p || !b->host_mapped || !b->dsp_mapped) return fail(h, err, errlen, "unmap: slot %u is not mapped", slot);
+    struct oxn_rsp rsp;
+    if (checked_cmd(h, session, OXN_OP_MUNMAP, &slot, 1, &rsp, NULL, err, errlen)) return -1;
+    b->dsp_mapped = 0;
+    s->sv[slot].bytes = 0;
+    const int rc = h->munmap_(s->dom, b->fd, b->p, b->bytes);
+    if (rc) return fail(h, err, errlen, "fastrpc_munmap slot %u: 0x%x", slot, (unsigned) rc);
+    b->host_mapped = 0;
+    return 0;
+}
+
+int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, size_t errlen) {
+    if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "remap: invalid session"); return -1; }
+    if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
+    struct oxn_sess * s = &h->s[session];
+    if (slot >= s->nbuf) return fail(h, err, errlen, "remap: invalid slot %u", slot);
+    struct oxn_buf * b = &s->bufs[slot];
+    if (b->borrowed_readonly) return fail(h, err, errlen, "remap: borrowed slot is not an owned allocation");
+    if (!b->p || b->host_mapped || b->dsp_mapped) return fail(h, err, errlen, "remap: slot %u is not unmapped", slot);
+    if (oxn_host_window_admit(h,session,b->bytes,err,errlen)) return -1;
+    const int rc = h->mmap_(s->dom, b->fd, b->p, 0, b->bytes, FASTRPC_MAP_FD_DELAYED);
+    if (rc) return fail(h, err, errlen, "fastrpc_mmap existing slot %u: 0x%x", slot, (unsigned) rc);
+    b->host_mapped = 1;
+    struct oxn_rsp rsp;
+    const uint32_t a[3] = { (uint32_t) b->fd, (uint32_t) b->bytes, slot };
+    if (checked_cmd(h, session, OXN_OP_MMAP, a, 3, &rsp, NULL, err, errlen)) return -1;
+    b->dsp_mapped = 1;
+    s->sv[slot].bytes = (uint32_t) b->bytes;
+    return 0;
+}
+
+int oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
+                 double * wall_s, char * err, size_t errlen) {
+    if (!h) return -1;
+    if (session < 0 || session >= h->n) { set_err(err, errlen, "cmd: session %d out of range", session); return -1; }
+    if (!rsp) return fail(h, err, errlen, "cmd: null response");
+    return checked_cmd(h, session, op, a, na, rsp, wall_s, err, errlen);
+}
+
+void oxn_host_close(struct oxn_host * h) {
+    if (!h) return;
+    if (g_host == h) g_host = NULL;
+    /* teardown is allowed after a failure: direct invokes, errors ignored. Sessions in reverse order. */
+    for (int si = h->n - 1; si >= 0; si--) {
+        struct oxn_sess * s = &h->s[si];
+        for (int i = (int) s->nbuf - 1; i >= 0; i--) {
+            struct oxn_buf * b = &s->bufs[i];
+            if (b->dsp_mapped && s->handle_open) {
+                struct oxn_rsp r;
+                const uint32_t a[1] = { (uint32_t) i };
+                raw_cmd(h, si, OXN_OP_MUNMAP, a, 1, &r, NULL, NULL, 0, 0);
+            }
+            if (b->host_mapped) h->munmap_(s->dom, b->fd, b->p, b->bytes);
+            if (b->p && !b->borrowed_readonly) h->free_(b->p);
+        }
+        if (s->handle_open) {
+            struct oxn_rsp r;
+            raw_cmd(h, si, OXN_OP_STOP, NULL, 0, &r, NULL, NULL, 0, 0);
+            h->close_(s->handle);
+            s->handle_open = 0;
+        }
+    }
+    free(h);
+}
+
+/* Independent CPU allocation pool. No remote session, DSP map, or power call.
+ * Runtime code stays mapped after dlclose (NODELETE): library worker teardown is
+ * not coupled to the lifetime of CPU weights. C refs also protect early close. */
+struct oxn_memory_pool {
+    void *lib; rpcmem_alloc_fn alloc; rpcmem_free_fn free_; rpcmem_to_fd_fn to_fd;
+    size_t refs;
+};
+struct oxn_memory { struct oxn_memory_pool *pool; void *p; int fd; size_t bytes; };
+static void memory_pool_release(struct oxn_memory_pool *p){
+    if(p && --p->refs==0){if(p->lib)dlclose(p->lib);free(p);}
+}
+int oxn_memory_pool_open(struct oxn_memory_pool **out,char *err,size_t errlen){
+    if(!out)return -1;
+    *out=NULL;char path[PATH_MAX];const char *name=getenv("FASTRPC_LIB");
+    if(!name||!realpath(name,path)){set_err(err,errlen,"FASTRPC_LIB unset or missing");return -1;}
+    struct oxn_memory_pool*p=calloc(1,sizeof(*p));if(!p){set_err(err,errlen,"memory pool allocation failed");return -1;}
+    p->refs=1;p->lib=dlopen(path,RTLD_NOW|RTLD_LOCAL|RTLD_NODELETE);
+    if(p->lib){*(void**)&p->alloc=dlsym(p->lib,"rpcmem_alloc");*(void**)&p->free_=dlsym(p->lib,"rpcmem_free");*(void**)&p->to_fd=dlsym(p->lib,"rpcmem_to_fd");}
+    if(!p->lib||!p->alloc||!p->free_||!p->to_fd){set_err(err,errlen,"memory runtime load/symbol failure");memory_pool_release(p);return -1;}
+    *out=p;return 0;
+}
+void oxn_memory_pool_close(struct oxn_memory_pool*p){memory_pool_release(p);}
+int oxn_memory_alloc(struct oxn_memory_pool*p,size_t bytes,struct oxn_memory**out,void**ptr,int*fd,char*err,size_t errlen){
+    if(!out||!ptr||!fd)return -1;
+    *out=NULL;*ptr=NULL;*fd=-1;
+    if(!p||!bytes||bytes%OXN_HOST_PAGE||bytes>OXN_HOST_MAX_BYTES||p->refs==SIZE_MAX){set_err(err,errlen,"invalid CPU shared allocation size");return -1;}
+    struct oxn_memory*m=calloc(1,sizeof(*m));if(!m){set_err(err,errlen,"memory metadata allocation failed");return -1;}
+    m->p=p->alloc(RPCMEM_HEAP_ID_SYSTEM_,RPCMEM_DEFAULT_FLAGS_,(int)bytes);
+    if(!m->p){free(m);set_err(err,errlen,"CPU shared allocation failed");return -1;}
+    m->fd=p->to_fd(m->p);
+    if(m->fd<0){p->free_(m->p);free(m);set_err(err,errlen,"CPU allocation has no shared fd");return -1;}
+    memset(m->p,0,bytes);m->pool=p;m->bytes=bytes;p->refs++;
+    *out=m;*ptr=m->p;*fd=m->fd;return 0;
+}
+void oxn_memory_free(struct oxn_memory*m){if(m){struct oxn_memory_pool*p=m->pool;p->free_(m->p);free(m);memory_pool_release(p);}}
+
+/* A borrowed CPU allocation is imported read-only and never freed by the DSP
+ * owner. Caller must retain that CPU allocation until confirmed detach. */
+int oxn_host_import_weight(struct oxn_host*h,int session,int fd,void*ptr,size_t bytes,uint32_t*slot,char*err,size_t errlen){
+    if(slot)*slot=UINT32_MAX;
+    if(!h||session<0||session>=h->n||!slot){set_err(err,errlen,"import: invalid session/output");return -1;}
+    if(h->failed){set_err(err,errlen,"session failed earlier");return -1;}
+    if(fd<0||!ptr||(uintptr_t)ptr%OXN_HOST_PAGE||!bytes||bytes%OXN_HOST_PAGE||bytes>OXN_HOST_MAX_BYTES){set_err(err,errlen,"import: invalid CPU buffer");return -1;}
+    if(oxn_host_window_admit(h,session,bytes,err,errlen))return -1;
+    struct oxn_sess*s=&h->s[session];uint32_t sl=0;
+    for(uint32_t i=0;i<s->nbuf;i++)if(s->bufs[i].p==ptr&&s->bufs[i].fd==fd){set_err(err,errlen,"import: CPU buffer already belongs to this session");return -1;}
+    while(sl<s->nbuf&&s->bufs[sl].p)sl++;
+    if(sl>=OXN_MAX_SLOTS){set_err(err,errlen,"import: no free slot");return -1;}
+    if(sl==s->nbuf)s->nbuf++;
+    struct oxn_buf*b=&s->bufs[sl];memset(b,0,sizeof(*b));
+    b->p=ptr;b->fd=fd;b->bytes=bytes;b->borrowed_readonly=1;*slot=sl;
+    int rc=h->mmap_(s->dom,fd,ptr,0,bytes,FASTRPC_MAP_FD_DELAYED);
+    if(rc)return fail(h,err,errlen,"import fastrpc_mmap: 0x%x",(unsigned)rc);
+    b->host_mapped=1;struct oxn_rsp rsp;const uint32_t a[3]={(uint32_t)fd,(uint32_t)bytes,sl};
+    if(checked_cmd(h,session,OXN_OP_MMAP,a,3,&rsp,NULL,err,errlen))return -1;
+    b->dsp_mapped=1;s->sv[sl].bytes=(uint32_t)bytes;return 0;
+}
+int oxn_host_release_weight(struct oxn_host*h,int session,uint32_t slot,char*err,size_t errlen){
+    if(!h||session<0||session>=h->n){set_err(err,errlen,"release: invalid session");return -1;}
+    if(h->failed){set_err(err,errlen,"session failed earlier");return -1;}
+    struct oxn_sess*s=&h->s[session];
+    if(slot>=s->nbuf){set_err(err,errlen,"release: invalid slot");return -1;}
+    struct oxn_buf*b=&s->bufs[slot];
+    if(!b->p||!b->borrowed_readonly||!b->host_mapped||!b->dsp_mapped){set_err(err,errlen,"release: not a fully mapped borrowed slot");return -1;}
+    struct oxn_rsp rsp;if(checked_cmd(h,session,OXN_OP_MUNMAP,&slot,1,&rsp,NULL,err,errlen))return -1;
+    b->dsp_mapped=0;s->sv[slot].bytes=0;
+    int rc=h->munmap_(s->dom,b->fd,b->p,b->bytes);
+    if(rc)return fail(h,err,errlen,"release fastrpc_munmap: 0x%x",(unsigned)rc);
+    memset(b,0,sizeof(*b));return 0;
+}
+int oxn_host_drain_weights(struct oxn_host*h,char*err,size_t errlen){
+    if(!h)return -1;
+    if(h->failed){set_err(err,errlen,"failed session: imported ownership remains uncertain");return -1;}
+    for(int si=0;si<h->n;si++)for(uint32_t slot=0;slot<h->s[si].nbuf;slot++)
+        if(h->s[si].bufs[slot].p&&h->s[si].bufs[slot].borrowed_readonly)
+            if(oxn_host_release_weight(h,si,slot,err,errlen))return -1;
+    return 0;
+}
+
+/* Pure host oracle for bounded pricing samples; opens no device. Native packed
+ * weights -> f32, activation tiles -> fp16, accumulation in f64. */
+int oxn_native_reference_sample(const uint8_t*w,size_t nw,const uint16_t*x,size_t nx,
+ uint32_t kind,uint32_t T,uint32_t K,uint32_t O,uint32_t E,uint32_t e,uint32_t m,uint32_t n,double*out){
+ if(!w||!x||!out||(kind!=3&&kind!=4)||(T!=32&&T!=128)||!K||K>8192||K%512||!O||O>8192||O%32||!E||E>256||e>=E||m>=T||n>=O)return -1;
+ const size_t nb=oxn_native_bytes(kind,K,O,E);
+ if(!nb||nw<nb||nx<(size_t)E*T*K)return -1;
+ const size_t bs=oxn_native_block_bytes(kind);double sum=0;
+ for(uint32_t k=0;k<K;k++){
+  const uint8_t*b=w+(((size_t)e*(O/8)+n/8)*(K/256)+k/256)*bs;
+  sum+=(double)oxn_native_value(b,kind,n%8,k%256)*(double)oxn_h2f(oxn_act_get(x+(size_t)e*T*K,K,m,k));
+ }
+ *out=sum;return 0;
+}

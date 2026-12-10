@@ -5,6 +5,10 @@
 //     acc = vfmaq_f32(acc, d_w * d_x, f32(scale_hi * I_hi))
 // and once per block, with B = sum over the 8 sub-blocks of min * bsum:
 //     acc = vmlsq_f32(acc, f32(B), dmin_w * d_x)
+//
+// Register-pressure discipline: keep live Q-registers <= 32 even at NP=3 (6 lanes) by staging
+// pre-interleaved activation pairs in an L1 stack tile (128 B/pair), computing d_w*d_x on the fly
+// per row pair, and deferring the per-block min-bias accumulation out of the inner dot loop.
 
 namespace {
 
@@ -34,28 +38,17 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
         for (int b = 0; b < nb; b++) {
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));         // d of rows 0..3
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));     // rows 4..7
-            const float32x4_t wm0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin));
-            const float32x4_t wm1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin + 4));
             const float32x4_t wdq[4] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0), oxe_vl_rr_lo(wd1), oxe_vl_rr_hi(wd1) };
-            const float32x4_t wmq[4] = { oxe_vl_rr_lo(wm0), oxe_vl_rr_hi(wm0), oxe_vl_rr_lo(wm1), oxe_vl_rr_hi(wm1) };
-            float32x4_t sbs[NP][4];   // d_w * d_x
-            float32x4_t sbm[NP][4];   // dmin_w * d_x
-            int32x4_t   bias[NP][4];
-            int32_t     bsz[NP][8];   // [sub-block pair j]: int16 pair (bsum_a[j], bsum_b[j])
+            float32x4_t xd[NP];
             for (int p = 0; p < NP; p++) {
                 const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
-                const float32x4_t xd  = vcombine_f32(dab, dab);   // [d_a, d_b, d_a, d_b]
-                for (int q = 0; q < 4; q++) {
-                    sbs[p][q]  = vmulq_f32(wdq[q], xd);
-                    sbm[p][q]  = vmulq_f32(wmq[q], xd);
-                    bias[p][q] = vdupq_n_s32(0);
-                }
-                // the reference's pairwise add: the 8 sums of 32 values of the block
-                const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
-                const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
-                vst1q_s32(bsz[p], vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
-                vst1q_s32(bsz[p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                xd[p] = vcombine_f32(dab, dab);   // [d_a, d_b, d_a, d_b]
             }
+
+            // Stage decoded 6-bit mins (8 sub-blocks x 8 rows = 128 B in L1) so bias stays out of
+            // the hot SMMLA loop without re-decoding w[b].scales.
+            int16_t mins_blk[8][8];
+
             for (int sb = 0; sb < QK_K / 64; sb++) {
                 // 6-bit scales and mins of the two 32-weight sub-blocks of this step, rows 0..7
                 int16x8_t mins[2];
@@ -63,61 +56,83 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
                 for (int i = 0; i < 2; i++) {
                     int8_t aux[8];
                     decode_q_Kx8_6bit_scales(&w[b].scales[sb * 24 + i * 12], &mins[i], aux);
+                    vst1q_s16(mins_blk[2 * sb + i], mins[i]);
                     scales[i] = vmovl_s8(vld1_s8(aux));
                 }
-                // row pair q: [v(2q), v(2q), v(2q+1), v(2q+1)]
                 const int16x8_t sl0 = vzip1q_s16(scales[0], scales[0]), sl1 = vzip2q_s16(scales[0], scales[0]);
                 const int16x8_t sh0 = vzip1q_s16(scales[1], scales[1]), sh1 = vzip2q_s16(scales[1], scales[1]);
-                const int16x8_t ml0 = vzip1q_s16(mins[0], mins[0]), ml1 = vzip2q_s16(mins[0], mins[0]);
-                const int16x8_t mh0 = vzip1q_s16(mins[1], mins[1]), mh1 = vzip2q_s16(mins[1], mins[1]);
                 const int32x4_t sc_lo[4] = { vmovl_s16(vget_low_s16(sl0)), vmovl_high_s16(sl0), vmovl_s16(vget_low_s16(sl1)), vmovl_high_s16(sl1) };
                 const int32x4_t sc_hi[4] = { vmovl_s16(vget_low_s16(sh0)), vmovl_high_s16(sh0), vmovl_s16(vget_low_s16(sh1)), vmovl_high_s16(sh1) };
-                const int16x4_t mn_lo[4] = { vget_low_s16(ml0), vget_high_s16(ml0), vget_low_s16(ml1), vget_high_s16(ml1) };
-                const int16x4_t mn_hi[4] = { vget_low_s16(mh0), vget_high_s16(mh0), vget_low_s16(mh1), vget_high_s16(mh1) };
 
-                // the 64 activation codes of this step per lane pair: X[k] = weights 8k .. 8k+7
-                int8x16_t X[NP][8];
+                // Pack activation pairs once per sb into a 128 B/pair L1 stack tile (reused by all 4 q).
+                alignas(16) int8_t xp[NP][8][16];
                 for (int p = 0; p < NP; p++) {
                     const int8_t * qa = ya[p][b].qs + sb * 64;
                     const int8_t * qb = yb[p][b].qs + sb * 64;
                     for (int k = 0; k < 8; k++) {
-                        X[p][k] = oxe_vl_x(qa + 8 * k, qb + 8 * k);
+                        vst1q_s8(xp[p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
                     }
                 }
+
                 const uint8_t * q4 = w[b].qs + sb * QK_K;
                 for (int q = 0; q < 4; q++) {
-                    // rows 2q, 2q+1: low nibbles = weights 0..31 of the step, high nibbles = 32..63
                     const uint8x16_t v0 = vld1q_u8(q4 + 16 * q);
                     const uint8x16_t v1 = vld1q_u8(q4 + 16 * q + 64);
                     const uint8x16_t v2 = vld1q_u8(q4 + 16 * q + 128);
                     const uint8x16_t v3 = vld1q_u8(q4 + 16 * q + 192);
-                    const int8x16_t  l0 = vreinterpretq_s8_u8(vandq_u8(v0, m4b)), h0 = vreinterpretq_s8_u8(vshrq_n_u8(v0, 4));
-                    const int8x16_t  l1 = vreinterpretq_s8_u8(vandq_u8(v1, m4b)), h1 = vreinterpretq_s8_u8(vshrq_n_u8(v1, 4));
-                    const int8x16_t  l2 = vreinterpretq_s8_u8(vandq_u8(v2, m4b)), h2 = vreinterpretq_s8_u8(vshrq_n_u8(v2, 4));
-                    const int8x16_t  l3 = vreinterpretq_s8_u8(vandq_u8(v3, m4b)), h3 = vreinterpretq_s8_u8(vshrq_n_u8(v3, 4));
+
+                    const int8x16_t l0 = vreinterpretq_s8_u8(vandq_u8(v0, m4b));
+                    const int8x16_t l1 = vreinterpretq_s8_u8(vandq_u8(v1, m4b));
+                    const int8x16_t l2 = vreinterpretq_s8_u8(vandq_u8(v2, m4b));
+                    const int8x16_t l3 = vreinterpretq_s8_u8(vandq_u8(v3, m4b));
+                    const int8x16_t h0 = vreinterpretq_s8_u8(vshrq_n_u8(v0, 4));
+                    const int8x16_t h1 = vreinterpretq_s8_u8(vshrq_n_u8(v1, 4));
+                    const int8x16_t h2 = vreinterpretq_s8_u8(vshrq_n_u8(v2, 4));
+                    const int8x16_t h3 = vreinterpretq_s8_u8(vshrq_n_u8(v3, 4));
+
                     for (int p = 0; p < NP; p++) {
-                        int32x4_t lo = vmmlaq_s32(vdupq_n_s32(0), l0, X[p][0]);
-                        int32x4_t hi = vmmlaq_s32(vdupq_n_s32(0), h0, X[p][4]);
-                        lo = vmmlaq_s32(lo, l1, X[p][1]);
-                        hi = vmmlaq_s32(hi, h1, X[p][5]);
-                        lo = vmmlaq_s32(lo, l2, X[p][2]);
-                        hi = vmmlaq_s32(hi, h2, X[p][6]);
-                        lo = vmmlaq_s32(lo, l3, X[p][3]);
-                        hi = vmmlaq_s32(hi, h3, X[p][7]);
+                        int32x4_t lo = vmmlaq_s32(vdupq_n_s32(0), l0, vld1q_s8(xp[p][0]));
+                        int32x4_t hi = vmmlaq_s32(vdupq_n_s32(0), h0, vld1q_s8(xp[p][4]));
+                        lo           = vmmlaq_s32(lo, l1, vld1q_s8(xp[p][1]));
+                        hi           = vmmlaq_s32(hi, h1, vld1q_s8(xp[p][5]));
+                        lo           = vmmlaq_s32(lo, l2, vld1q_s8(xp[p][2]));
+                        hi           = vmmlaq_s32(hi, h2, vld1q_s8(xp[p][6]));
+                        lo           = vmmlaq_s32(lo, l3, vld1q_s8(xp[p][3]));
+                        hi           = vmmlaq_s32(hi, h3, vld1q_s8(xp[p][7]));
+                        const float32x4_t sbs  = vmulq_f32(wdq[q], xd[p]);
                         const float32x4_t f_lo = vcvtq_f32_s32(vmulq_s32(sc_lo[q], lo));
-                        accf[p][q]             = vfmaq_f32(accf[p][q], sbs[p][q], f_lo);
+                        accf[p][q]             = vfmaq_f32(accf[p][q], sbs, f_lo);
                         const float32x4_t f_hi = vcvtq_f32_s32(vmulq_s32(sc_hi[q], hi));
-                        accf[p][q]             = vfmaq_f32(accf[p][q], sbs[p][q], f_hi);
-                        // [bsum_a, bsum_b, bsum_a, bsum_b] x [min r, min r, min r', min r']
-                        bias[p][q] = vmlal_s16(bias[p][q], vreinterpret_s16_s32(vdup_n_s32(bsz[p][2 * sb])), mn_lo[q]);
-                        bias[p][q] = vmlal_s16(bias[p][q], vreinterpret_s16_s32(vdup_n_s32(bsz[p][2 * sb + 1])), mn_hi[q]);
+                        accf[p][q]             = vfmaq_f32(accf[p][q], sbs, f_hi);
                     }
                 }
             }
+
+            // Per-block min-bias term, applied once per block after all 4 sub-block pairs (bitwise exact).
+            const float32x4_t wm0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin));
+            const float32x4_t wm1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin + 4));
+            const float32x4_t wmq[4] = { oxe_vl_rr_lo(wm0), oxe_vl_rr_hi(wm0), oxe_vl_rr_lo(wm1), oxe_vl_rr_hi(wm1) };
             for (int p = 0; p < NP; p++) {
-                for (int q = 0; q < 4; q++) {
-                    accf[p][q] = vmlsq_f32(accf[p][q], vcvtq_f32_s32(bias[p][q]), sbm[p][q]);
+                const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
+                const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
+                int32_t bsz[8];
+                vst1q_s32(bsz,     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
+                vst1q_s32(bsz + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                int32x4_t bias0 = vdupq_n_s32(0), bias1 = vdupq_n_s32(0);
+                int32x4_t bias2 = vdupq_n_s32(0), bias3 = vdupq_n_s32(0);
+                for (int j = 0; j < 8; j++) {
+                    const int16x8_t mv = vld1q_s16(mins_blk[j]);
+                    const int16x8_t m0 = vzip1q_s16(mv, mv), m1 = vzip2q_s16(mv, mv);
+                    const int16x4_t bs = vreinterpret_s16_s32(vdup_n_s32(bsz[j]));
+                    bias0 = vmlal_s16(bias0, bs, vget_low_s16(m0));
+                    bias1 = vmlal_s16(bias1, bs, vget_high_s16(m0));
+                    bias2 = vmlal_s16(bias2, bs, vget_low_s16(m1));
+                    bias3 = vmlal_s16(bias3, bs, vget_high_s16(m1));
                 }
+                accf[p][0] = vmlsq_f32(accf[p][0], vcvtq_f32_s32(bias0), vmulq_f32(wmq[0], xd[p]));
+                accf[p][1] = vmlsq_f32(accf[p][1], vcvtq_f32_s32(bias1), vmulq_f32(wmq[1], xd[p]));
+                accf[p][2] = vmlsq_f32(accf[p][2], vcvtq_f32_s32(bias2), vmulq_f32(wmq[2], xd[p]));
+                accf[p][3] = vmlsq_f32(accf[p][3], vcvtq_f32_s32(bias3), vmulq_f32(wmq[3], xd[p]));
             }
         }
         for (int p = 0; p < NP; p++) {

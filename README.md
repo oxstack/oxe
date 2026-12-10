@@ -38,7 +38,8 @@ and `tools/openai-contract` use it.
   01Q8X10 (Snapdragon X Plus X1P42100).
 - CPU by default. The release binaries also include an opt-in zero-dependency Vulkan 1.2 W8
   block-32 prefill path (`--oxe-gpu-prefill vulkan`, dynamically loading `libvulkan.so.1`) for
-  Adreno GPUs; Hexagon NPU offload remains opt-in at build time (no SDK files in the repo).
+  Adreno GPUs, and opt-in BYO-SDK Hexagon v73 HMX host support (`--oxe-npu-prefill device`,
+  dynamically loading open-source `libcdsprpc.so`; no Qualcomm Hexagon SDK binaries are bundled).
 - Model weights are not part of this repository: bring your own GGUF files.
 
 ## Install from a release tarball
@@ -122,11 +123,15 @@ so install it only with the policy you mean to run.
 
 ## NPU crates and the Hexagon SDK
 
-The NPU work (`crates/oxn`, `crates/image-npu`, the `npu-prefill` / `npu-device` and
-`flash-npu` / `flash-npu-device` features) is opt-in and off in the default build. The device
-backend compiles against FastRPC headers that you supply: point `FASTRPC_INC` at that include
-directory (`crates/oxn/build.rs`) and check the licence of your copy. No Qualcomm Hexagon SDK,
-QAIRT headers, IDL, stubs or shared objects are part of this repository.
+The NPU host transport (`crates/oxn`, `npu/oxn/host/oxn_host.{c,h}`, `crates/image-npu`) is MIT
+licensed and compiles against the open-source BSD-3
+[`qualcomm/fastrpc`](https://github.com/qualcomm/fastrpc) ABI headers (`FASTRPC_INC`, fetched via
+`tools/ci/fetch_fastrpc_inc.sh` in release builds). The release `oxe-server` binary ships with
+`flash-npu-device` host support precompiled so users who already hold a Qualcomm Hexagon SDK
+installation can enable `--oxe-npu-prefill device` without rebuilding from source. `libcdsprpc.so`
+is loaded lazily via `dlopen()` only when `--oxe-npu-prefill device` is explicitly passed. No
+Qualcomm Hexagon SDK, QAIRT headers, IDL, stubs, shells, or DSP skeletons are part of this
+repository or its release tarballs.
 
 ### Replicating Qwen4-35B-A3B + MEMLAT + Hexagon NPU prefill on Snapdragon X
 
@@ -179,7 +184,9 @@ Linux aarch64:
    fallback.
 
 5. **Optional: enable Hexagon v73 HMX prefill offload (`--oxe-npu-prefill`).**
-   The public release tarball does not ship Qualcomm SDK files. For the CPU emulator test path (no SDK needed):
+   The public `linux-aarch64` release tarball already builds `oxe-server` with
+   `--features flash,flash-npu-device` (MIT host code + BSD-3 `qualcomm/fastrpc` ABI headers; no
+   Qualcomm SDK binaries are bundled). For the CPU emulator test path (no SDK needed):
 
    ```sh
    export OXF_GGML_PROD="$PWD/target/ggml-prod"
@@ -187,30 +194,31 @@ Linux aarch64:
    ```
 
    For live CDSP hardware offload, install your distro's open-source `fastrpc` package
-   (`libcdsprpc.so` + `/usr/include/fastrpc`) and supply your own host transport
-   (`npu/oxn/host/oxn_host.{c,h}`), a Qualcomm Hexagon `fastrpc_shell_unsigned_3` whose firmware
-   build ID matches your device's booted `qccdsp8380.mbn`, and the matching v73 DSP skeleton:
+   (`libcdsprpc.so`), obtain `fastrpc_shell_unsigned_3` (matching your device's booted
+   `qccdsp8380.mbn` firmware build ID) and your v73 DSP skeleton (`liboxn_skel_v73.so`) under your
+   own Qualcomm Hexagon SDK licence, and run the BYO-SDK helper script:
 
    ```sh
-   # Install your unsigned FastRPC shell and v73 DSP skeleton where libcdsprpc searches:
-   sudo install -Dm644 fastrpc_shell_unsigned_3 /usr/share/qcom/hexagon/v73/fastrpc_shell_unsigned_3
-   sudo install -Dm644 liboxn_skel_v73.so /usr/share/qcom/hexagon/v73/liboxn_skel_v73.so
-   sudo ln -sfn /usr/share/qcom/hexagon/v73 /usr/lib/dsp
-
-   # Build oxe-server with Hexagon device prefill enabled (or copy the binary from another
-   # matching Snapdragon X Linux aarch64 host):
-   export OXF_GGML_PROD="$PWD/target/ggml-prod"
-   export FASTRPC_INC=/usr/include/fastrpc
-   cargo build --release --locked -p server --bin oxe-server --features flash-npu-device
+   tools/setup-hexagon-npu.sh \
+     --shell /path/to/fastrpc_shell_unsigned_3 \
+     --skel  /path/to/liboxn_skel_v73.so
    ```
 
-   Point `binary` in `~/.config/oxe/models.toml` at your `flash-npu-device` `oxe-server` binary,
-   add `--oxe-npu-prefill device` to the model's `arguments`, and add an `[environment]` table
-   (since `oxe serve` clears ambient environment variables when spawning `oxe-server`):
+   (To build `oxe-server` from source with Hexagon device prefill enabled instead of using the
+   release tarball:)
+
+   ```sh
+   export OXF_GGML_PROD="$PWD/target/ggml-prod"
+   tools/ci/fetch_fastrpc_inc.sh /tmp/fastrpc
+   export FASTRPC_INC=/tmp/fastrpc/inc
+   cargo build --release --locked -p server --bin oxe-server --features flash,flash-npu-device
+   ```
+
+   Add `--oxe-npu-prefill device` to the model's `arguments` in `~/.config/oxe/models.toml`, and
+   add an `[environment]` table (since `oxe serve` clears ambient environment variables when
+   spawning `oxe-server`):
 
    ```toml
-   binary = "/path/to/oxe-server"
-
    [environment]
    OXN_ATTENDED = "1"
    FASTRPC_LIB = "/usr/lib/libcdsprpc.so"
@@ -221,23 +229,26 @@ Linux aarch64:
    - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and shared-expert
      `ffn_gate_shexp + ffn_up_shexp`, packs 320 dense trunk / HyperConnection / shared-expert
      projections in W8 (~1.80 GiB DMA-buf), and token-splits every dense prefill linear
-     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.3.2` also
-     adds lossless sidecar transcoding (`block_lut4`, single-cycle ARM64 NEON `vqtbl1q_s8` +
-     1–6 lane i8mm SMMLA) for `IQ3_S` / `IQ3_XXS` / `IQ4_XS` routed experts, true `prefill_quiet`
-     (skipping the 398 MiB `output.weight` head on non-final chunks + unlocking Layer 39 HMX/repack),
-     fused L1-streaming NEON `argmax`, single-barrier `all_warm` verify, `blk.40` pre-attention
-     crop, multi-occurrence 12-token left-context `PromptLookup`, opt-in `--oxe-kv-quant q4_0`
-     (halves V-cache RAM while keeping K in `Q8_0`), and `--oxe-idle-release-secs N` (reclaims
-     16–18 GiB of anonymous expert arena pages via `MADV_DONTNEED` when idle while keeping KV and
-     Hexagon sessions live). Measured on Purwa (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
-     - **CPU-only (`UD-Q4_K_S`)**: **`~198.5 tok/s`** prefill, **`~41–46 tok/s`** decode
-       (**`~67.4–68.4 tok/s`** on edit/copy prompts and `~42–43 tok/s` on cross-turn recall).
-     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-Q4_K_S`)**: **`~246–249 tok/s`**
-       prefill, **`~38–44 tok/s`** decode (**`~65.4 tok/s`** edit/copy, `~40.1 tok/s` thinking prose,
-       `~42.3 tok/s` cross-turn recall; idle arena drops `21.98 → 4.07 GiB`, freeing `17.91 GiB`).
-     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-IQ3_S` with lossless `Lut4`)**:
-       **`~253.5 tok/s`** prefill, **`~41.4 tok/s`** 6.8K decode (**`~59.4 tok/s`** edit/copy,
-       **`~43.1 tok/s`** cross-turn recall) at **`19.87 GiB`** RSS (`2.1 GiB` less RAM than `UD-Q4_K_S`).
+     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.3.3` builds
+     on `v0.3.2` with 4-row pre-interleaved SMMLA `block_lut4_r4` (`SIDECAR_VERSION = 4`, zero RAM
+     increase, lossless bitwise-exact for `IQ4_XS` / `IQ3_S` / `IQ3_XXS`), ARM64 NEON
+     register-spill elimination across 2–6 lane `Q4_K` / `Q5_K` / `Q6_K` verify kernels plus a
+     dedicated 8-row 1-lane `Q6_K` SDOT kernel, `MaybeUninit` stack scratch (eliminating 9.4 MiB
+     of zero-init per verify step) and `np > 96` hot-expert prefill splitting, online EWMA
+     `SpecCostModel` + standalone `PromptLookup` (works even without `blk.40` MTP), and
+     ready-compiled BYO-SDK `flash-npu-device` host support in GitHub Releases. Measured on Purwa
+     (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
+     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-IQ3_S` with `block_lut4_r4`)**:
+       **`~261.4 tok/s`** prefill, **`~44–50.8 tok/s`** 6.8K decode, **`~41.6–45.2 tok/s`**
+       thinking prose, **`~66.1 tok/s`** edit/copy at **`19.9 GiB`** RSS (`2.0 GiB` less RAM than
+       `UD-Q4_K_S` while beating it across prefill, decode, and edits).
+     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-Q4_K_S`)**: **`~245.5 tok/s`** prefill,
+       **`~44.0 tok/s`** 6.8K decode, **`~38.7–39.3 tok/s`** code/prose, **`~63.6 tok/s`**
+       edit/copy, **`~43.8 tok/s`** cross-turn recall (idle arena drops `21.97 → 4.06 GiB`,
+       freeing `17.91 GiB`).
+     - **CPU-only (`UD-Q4_K_S`)**: **`~198.2 tok/s`** prefill, **`~40.7–45.1 tok/s`** 6.8K decode,
+       **`~36.6–38.0 tok/s`** prose, **`~41.7 tok/s`** Rust code, **`~62.3 tok/s`** edit/copy,
+       **`~42.3–50.3 tok/s`** cross-turn recall.
    - `device:fp16`: stores priority trunk projections in FP16 (up to 3.0 GiB budget) for slightly
      higher prefill throughput at ~1 GiB less expert-cache headroom.
    - **Licensing note for end users**: `oxe-server` and `crates/oxn` are MIT-licensed and use only
