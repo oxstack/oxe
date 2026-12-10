@@ -969,7 +969,14 @@ impl<'a> Engine<'a> {
         if self.kv.any8() || self.trace.is_some() {
             return pfattn::PfPath::TILED;
         }
-        self.pf_attn.path(self.n_ctx, self.pf_auto)
+        let mut path = self.pf_attn.path(self.n_ctx, self.pf_auto);
+        // fa2x and pfg accumulate QK in f16; models without QK-norm need f32 KQ accumulation (fa2).
+        if !self.plan.desc.has_qk_norm
+            && matches!(path.kernel, pfattn::PfKernel::Fa2x | pfattn::PfKernel::Pfg)
+        {
+            path.kernel = pfattn::PfKernel::Fa2;
+        }
+        path
     }
 
     /// APPEND-PREFILL: the fa2x kernel parameters when the fa2 units run fa2x
@@ -1157,7 +1164,7 @@ impl<'a> Engine<'a> {
                 ffi::oxe_mrope_cache_init(
                     (p0 + t) as i64,
                     d.rope_sections.as_ptr(),
-                    1,
+                    d.is_imrope as i32,
                     d.n_rot as i32,
                     d.n_rot as i64,
                     d.rope_freq_base,
@@ -1953,6 +1960,23 @@ impl<'a> Engine<'a> {
 
     // ------------------------------------------------------------ attention layer
 
+    /// Gate slice (length `head_dim`) for token `t`, query head `h` in `pf.qkv`.
+    /// For interleaved `[Q, gate]` (`qwen35moe`/`qwen35`), sits at `t * 2*att_w + h * 2*hd + hd`.
+    /// For separate `attn_gate.weight` (`minicpm5_moe`), sits in the second half `pf.ub * att_w + t * att_w + h * hd`.
+    #[inline]
+    unsafe fn pf_gate<'p>(&self, pf: &'p Pf, t: usize, h: usize) -> &'p [f32] {
+        let d = &self.plan.desc;
+        let hd = d.head_dim;
+        let att_w = d.n_head * hd;
+        if d.attn_gate_separate {
+            let off = pf.ub * att_w + t * att_w + h * hd;
+            pf.qkv.s(off..off + hd)
+        } else {
+            let off = t * 2 * att_w + h * 2 * hd + hd;
+            pf.qkv.s(off..off + hd)
+        }
+    }
+
     fn pf_attention(
         &self,
         ctx: &mut Ctx,
@@ -1966,6 +1990,7 @@ impl<'a> Engine<'a> {
         let lt = &self.plan.layers[l];
         let Mixer::Attention {
             q,
+            gate,
             k,
             v,
             q_norm,
@@ -1986,7 +2011,11 @@ impl<'a> Engine<'a> {
         let trace = self.trace.is_some();
 
         // [1] norm + activations
-        let ats = self.acts_of(&[q, k, v]);
+        let ats = if let Some(g) = gate {
+            self.acts_of(&[q, g, k, v])
+        } else {
+            self.acts_of(&[q, k, v])
+        };
         self.pf_norm_act(
             ctx,
             pf,
@@ -2003,21 +2032,37 @@ impl<'a> Engine<'a> {
 
         // [2] Q(+gate), K, V projections
         let xn = pf.xn.p(0) as *const f32;
-        let ops = [
-            self.dense(pf, n, q, xn, pf.qkv.p(0), 2 * att_w, std::ptr::null()),
-            self.dense(pf, n, k, xn, pf.kr.p(0), kvw, std::ptr::null()),
-            self.dense(pf, n, v, xn, pf.vr.p(0), kvw, std::ptr::null()),
-        ];
-        self.pf_dense(pf, ts, &ops, n);
+        if let Some(g) = gate {
+            let ops = [
+                self.dense(pf, n, q, xn, pf.qkv.p(0), att_w, std::ptr::null()),
+                self.dense(
+                    pf,
+                    n,
+                    g,
+                    xn,
+                    pf.qkv.p(pf.ub * att_w),
+                    att_w,
+                    std::ptr::null(),
+                ),
+                self.dense(pf, n, k, xn, pf.kr.p(0), kvw, std::ptr::null()),
+                self.dense(pf, n, v, xn, pf.vr.p(0), kvw, std::ptr::null()),
+            ];
+            self.pf_dense(pf, ts, &ops, n);
+        } else {
+            let ops = [
+                self.dense(pf, n, q, xn, pf.qkv.p(0), 2 * att_w, std::ptr::null()),
+                self.dense(pf, n, k, xn, pf.kr.p(0), kvw, std::ptr::null()),
+                self.dense(pf, n, v, xn, pf.vr.p(0), kvw, std::ptr::null()),
+            ];
+            self.pf_dense(pf, ts, &ops, n);
+        }
         self.bar(ctx, pf, PH_ATT_PROJ_DENSE);
 
-        // [3] q/k norm, RoPE, K/V cache writes, f16 Q (head-major) per token
+        // [3] q/k norm (optional), RoPE, K/V cache writes, f16 Q (head-major) per token
         let ai = self.att_index[l];
         let kv_len = nkv * self.n_ctx * hd;
-        let (wqn, wkn) = (
-            self.ws.get(q_norm).f32_slice(),
-            self.ws.get(k_norm).f32_slice(),
-        );
+        let wqn = q_norm.map(|id| self.ws.get(id).f32_slice());
+        let wkn = k_norm.map(|id| self.ws.get(id).f32_slice());
         for t in share(pf, ts, n, 2, tid) {
             let pos = p0 + t;
             // SAFETY: token t's rows (q16, K/V cache at pos) are owned by this thread; the rope
@@ -2025,13 +2070,20 @@ impl<'a> Engine<'a> {
             unsafe {
                 let cache = pf.rope.s(t * hd..(t + 1) * hd);
                 for h in 0..nh {
-                    let src = pf
-                        .qkv
-                        .s(t * 2 * att_w + h * 2 * hd..t * 2 * att_w + h * 2 * hd + hd);
+                    let src = if gate.is_some() {
+                        pf.qkv.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
+                    } else {
+                        pf.qkv
+                            .s(t * 2 * att_w + h * 2 * hd..t * 2 * att_w + h * 2 * hd + hd)
+                    };
                     let qn = &mut ts.tmpn[..hd];
-                    ops::rms_norm_mul(src, wqn, qn, eps);
-                    if trace {
-                        self.ptr(l, "Qcur_normed", n * att_w, t * att_w + h * hd, qn);
+                    if let Some(wqn) = wqn {
+                        ops::rms_norm_mul(src, wqn, qn, eps);
+                        if trace {
+                            self.ptr(l, "Qcur_normed", n * att_w, t * att_w + h * hd, qn);
+                        }
+                    } else {
+                        qn.copy_from_slice(src);
                     }
                     ffi::oxe_rope_neox_inplace(qn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr());
                     if trace {
@@ -2050,9 +2102,13 @@ impl<'a> Engine<'a> {
                 for kvh in 0..nkv {
                     let src = pf.kr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
                     let kn = &mut ts.tmpn[..hd];
-                    ops::rms_norm_mul(src, wkn, kn, eps);
-                    if trace {
-                        self.ptr(l, "Kcur_normed", n * kvw, t * kvw + kvh * hd, kn);
+                    if let Some(wkn) = wkn {
+                        ops::rms_norm_mul(src, wkn, kn, eps);
+                        if trace {
+                            self.ptr(l, "Kcur_normed", n * kvw, t * kvw + kvh * hd, kn);
+                        }
+                    } else {
+                        kn.copy_from_slice(src);
                     }
                     ffi::oxe_rope_neox_inplace(kn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr());
                     #[cfg(feature = "f32-reference")]
@@ -2112,7 +2168,17 @@ impl<'a> Engine<'a> {
         if trace && tid == 0 {
             // SAFETY: complete after the barrier.
             unsafe {
-                self.ptr(l, "Qcur_full", n * 2 * att_w, 0, pf.qkv.s(0..n * 2 * att_w));
+                if gate.is_some() {
+                    self.ptr(
+                        l,
+                        "attn_gate_proj",
+                        n * att_w,
+                        0,
+                        pf.qkv.s(pf.ub * att_w..pf.ub * att_w + n * att_w),
+                    );
+                } else {
+                    self.ptr(l, "Qcur_full", n * 2 * att_w, 0, pf.qkv.s(0..n * 2 * att_w));
+                }
                 self.ptr(l, "Vcur", n * kvw, 0, pf.vr.s(0..n * kvw));
             }
         }
@@ -2158,9 +2224,7 @@ impl<'a> Engine<'a> {
                             ts.wp.as_ptr(),
                         );
                     }
-                    let gsrc = pf
-                        .qkv
-                        .s(t * 2 * att_w + h * 2 * hd + hd..t * 2 * att_w + (h + 1) * 2 * hd);
+                    let gsrc = self.pf_gate(pf, t, h);
                     ops::sigmoid(gsrc, &mut ts.gsig);
                     let out = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     for dd in 0..hd {
@@ -2254,8 +2318,13 @@ impl<'a> Engine<'a> {
                 let pos = p0 + t;
                 // SAFETY: K/V cache rows < p0 + n are complete (step [3]) and read-only here;
                 // q rows read-only; scratch is this thread's; O columns of head h, row t owned.
+                let head_fn = if d.has_qk_norm {
+                    ffi::oxe_attn_head_f16
+                } else {
+                    ffi::oxe_attn_head_f16_f32
+                };
                 unsafe {
-                    ffi::oxe_attn_head_f16(
+                    head_fn(
                         pf.qf.p(t * att_w + h * hd),
                         self.kcache.ptr_at(kbase),
                         hd as i64,
@@ -2282,9 +2351,7 @@ impl<'a> Engine<'a> {
                             &ts.kq[..n_kv],
                         );
                     }
-                    let gsrc = pf
-                        .qkv
-                        .s(t * 2 * att_w + h * 2 * hd + hd..t * 2 * att_w + (h + 1) * 2 * hd);
+                    let gsrc = self.pf_gate(pf, t, h);
                     ops::sigmoid(gsrc, &mut ts.gsig);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     for dd in 0..hd {
@@ -2468,9 +2535,24 @@ impl<'a> Engine<'a> {
                         ts.akq.as_mut_ptr(),
                         cs,
                         &mut ts.kv8s,
+                        !d.has_qk_norm,
+                    );
+                } else if d.has_qk_norm {
+                    ffi::oxe_dot_f16_tile(
+                        hd as i32,
+                        self.kcache.ptr_at(kbase),
+                        hd as i64,
+                        rows as i32,
+                        pf.q16.p(c0 * hd),
+                        hd as i64,
+                        ncol as i32,
+                        ts.akq.as_mut_ptr(),
+                        1,
+                        cs as i64,
+                        std::ptr::null(),
                     );
                 } else {
-                    ffi::oxe_dot_f16_tile(
+                    ffi::oxe_dot_f16_tile_f32(
                         hd as i32,
                         self.kcache.ptr_at(kbase),
                         hd as i64,
@@ -2575,9 +2657,7 @@ impl<'a> Engine<'a> {
                 }
                 for col in 0..ncol {
                     let (t, h) = (t0 + col / group, kvh * group + col % group);
-                    let gsrc = pf
-                        .qkv
-                        .s(t * 2 * att_w + h * 2 * hd + hd..t * 2 * att_w + (h + 1) * 2 * hd);
+                    let gsrc = self.pf_gate(pf, t, h);
                     ops::sigmoid(gsrc, &mut ts.gsig);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     for dd in 0..hd {
@@ -2632,7 +2712,7 @@ impl<'a> Engine<'a> {
             if let Some(g) = gp {
                 tile.run_g(&mut ts.fa2, g, None);
             } else if x == 0 {
-                tile.run(&mut ts.fa2);
+                tile.run_kq_f32(&mut ts.fa2, !d.has_qk_norm);
             } else {
                 tile.run_x(
                     &mut ts.fa2,
@@ -2644,9 +2724,7 @@ impl<'a> Engine<'a> {
             }
             for col in 0..ncol {
                 let (t, h) = (t0 + col / group, kvh * group + col % group);
-                let gsrc = pf
-                    .qkv
-                    .s(t * 2 * att_w + h * 2 * hd + hd..t * 2 * att_w + (h + 1) * 2 * hd);
+                let gsrc = self.pf_gate(pf, t, h);
                 ops::sigmoid(gsrc, &mut ts.gsig);
                 let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                 for (dd, x) in ts.fa2.out(col).iter().enumerate() {
@@ -2832,33 +2910,65 @@ impl<'a> Engine<'a> {
         #[cfg(not(feature = "npu-prefill"))]
         let shared_overlap = false;
         self.pf_dense(pf, ts, if shared_overlap { &ops[..1] } else { &ops }, n);
-        let gs = self.ws.get(lt.shexp_gate).f32_slice();
-        for t in share(pf, ts, n, 8, tid) {
-            // SAFETY: row t of xn read-only; sg[t] owned.
-            unsafe {
-                let sgv = ops::dot_f32(&gs[..de], pf.xn.s(t * de..(t + 1) * de));
-                *pf.sg.p(t) = ops::sigmoid1(sgv);
+        if let Some(sg_tid) = lt.shexp_gate {
+            let gs = self.ws.get(sg_tid).f32_slice();
+            for t in share(pf, ts, n, 8, tid) {
+                // SAFETY: row t of xn read-only; sg[t] owned.
+                unsafe {
+                    let sgv = ops::dot_f32(&gs[..de], pf.xn.s(t * de..(t + 1) * de));
+                    *pf.sg.p(t) = ops::sigmoid1(sgv);
+                }
+            }
+        } else {
+            for t in share(pf, ts, n, 8, tid) {
+                // SAFETY: sg[t] owned.
+                unsafe {
+                    *pf.sg.p(t) = 1.0;
+                }
             }
         }
         self.bar(ctx, pf, PH_MOE_ROUTER_SHARED);
 
         // [3] routing per token; shared expert swiglu + its down activations
+        let exp_bias = lt.exp_probs_b.map(|id| self.ws.get(id).f32_slice());
         for t in share(pf, ts, n, 4, tid) {
             // SAFETY: token t's routing rows are owned by this thread.
             unsafe {
                 let lg = pf.router.s(t * ne..(t + 1) * ne);
                 let probs = pf.probs.s(t * ne..(t + 1) * ne);
-                ops::soft_max(lg, probs, &mut ts.wp[..ne]);
+                match d.expert_gating {
+                    ExpertGating::Softmax => {
+                        ops::soft_max(lg, probs, &mut ts.wp[..ne]);
+                    }
+                    ExpertGating::Sigmoid => {
+                        ops::sigmoid(lg, probs);
+                    }
+                }
                 let ids = pf.ids.s(t * ku..(t + 1) * ku);
-                ops::argsort_top_k(probs, ku, ids, &mut ts.iscr);
+                if let Some(bias) = exp_bias {
+                    for i in 0..ne {
+                        ts.wp[i] = probs[i] + bias[i];
+                    }
+                    ops::argsort_top_k(&ts.wp[..ne], ku, ids, &mut ts.iscr);
+                } else {
+                    ops::argsort_top_k(probs, ku, ids, &mut ts.iscr);
+                }
                 let w = pf.w.s(t * ku..(t + 1) * ku);
                 for j in 0..ku {
                     w[j] = probs[ids[j] as usize];
                 }
-                let s = ops::sum(w);
-                let s = s.min(f32::INFINITY).max(6.103515625e-5);
-                for x in w.iter_mut() {
-                    *x /= s;
+                if d.expert_weights_norm {
+                    let s = ops::sum(w);
+                    let s = s.min(f32::INFINITY).max(6.103515625e-5);
+                    for x in w.iter_mut() {
+                        *x /= s;
+                    }
+                }
+                if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
+                    let sc = d.expert_weights_scale;
+                    for x in w.iter_mut() {
+                        *x *= sc;
+                    }
                 }
                 if !shared_overlap {
                     ops::swiglu(
@@ -3104,7 +3214,11 @@ impl<'a> Engine<'a> {
                         let p = dn[j * ds + c] * w[j];
                         m += p;
                     }
-                    let s = sdn[c] * sg;
+                    let s = if lt.shexp_gate.is_some() {
+                        sdn[c] * sg
+                    } else {
+                        sdn[c]
+                    };
                     let f = m + s;
                     x[c] = f + x1[c];
                 }
@@ -3715,11 +3829,7 @@ impl<'a> Engine<'a> {
                 unsafe {
                     let q = pf.qf.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     self.pf_ref_head(ai, kvh, q, p0 + t + 1, &mut s, &mut out);
-                    ops::sigmoid(
-                        pf.qkv
-                            .s(t * 2 * att_w + h * 2 * hd + hd..t * 2 * att_w + (h + 1) * 2 * hd),
-                        &mut gate,
-                    );
+                    ops::sigmoid(self.pf_gate(pf, t, h), &mut gate);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     for j in 0..hd {
                         o[j] = out[j] * gate[j];
@@ -3765,11 +3875,7 @@ impl<'a> Engine<'a> {
                 unsafe {
                     let q = pf.qf.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     self.pf_ref_head(ai, kvh, q, pos + 1, &mut s, &mut out);
-                    ops::sigmoid(
-                        pf.qkv
-                            .s(t * 2 * att_w + h * 2 * hd + hd..t * 2 * att_w + (h + 1) * 2 * hd),
-                        &mut gate,
-                    );
+                    ops::sigmoid(self.pf_gate(pf, t, h), &mut gate);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     for j in 0..hd {
                         let r = (out[j] * gate[j]) as f64;

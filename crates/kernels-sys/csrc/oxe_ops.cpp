@@ -585,9 +585,146 @@ static inline bool oxe_has_neg_zero(const float16x8_t * a) {
     return vmaxvq_u16(m) != 0;
 }
 
+// F32-accumulated FP16 dot product for architectures without QK-norm (e.g. minicpm5_moe), where
+// K[j] * Q[j] can exceed FP16 max (65504) while K[j] and Q[j] individually fit in FP16.
+// Both the scalar helper and the tiled kernel process 8 elements per step into a single float32x4
+// accumulator (low 4 then high 4) followed by vaddvq_f32, so single-head and tiled paths are
+// bit-identical for n % 8 == 0.
+static inline float oxe_vec_dot_f16_f32(int n, const ggml_fp16_t * x, const ggml_fp16_t * y) {
+    const __fp16 * xp = (const __fp16 *) x;
+    const __fp16 * yp = (const __fp16 *) y;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        const float16x8_t xv = vld1q_f16(xp + i);
+        const float16x8_t yv = vld1q_f16(yp + i);
+        acc = vfmaq_f32(acc, vcvt_f32_f16(vget_low_f16(xv)),  vcvt_f32_f16(vget_low_f16(yv)));
+        acc = vfmaq_f32(acc, vcvt_f32_f16(vget_high_f16(xv)), vcvt_f32_f16(vget_high_f16(yv)));
+    }
+    float sum = vaddvq_f32(acc);
+    for (; i < n; i++) {
+        sum = fmaf((float) xp[i], (float) yp[i], sum);
+    }
+    return sum;
+}
+
+template <int R, int C>
+static inline void oxe_tile_f32(int n, const __fp16 * const * xr, const __fp16 * const * yc,
+                                float * out, int64_t ox, int64_t oy) {
+    float32x4_t a[R][C];
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int r = 0; r < R; r++) {
+        for (int c = 0; c < C; c++) {
+            a[r][c] = zero;
+        }
+    }
+    for (int i = 0; i < n; i += 8) {
+        float32x4_t xlo[R], xhi[R];
+        float32x4_t ylo[C], yhi[C];
+        for (int r = 0; r < R; r++) {
+            const float16x8_t xv = vld1q_f16(xr[r] + i);
+            xlo[r] = vcvt_f32_f16(vget_low_f16(xv));
+            xhi[r] = vcvt_f32_f16(vget_high_f16(xv));
+        }
+        for (int c = 0; c < C; c++) {
+            const float16x8_t yv = vld1q_f16(yc[c] + i);
+            ylo[c] = vcvt_f32_f16(vget_low_f16(yv));
+            yhi[c] = vcvt_f32_f16(vget_high_f16(yv));
+        }
+        for (int r = 0; r < R; r++) {
+            for (int c = 0; c < C; c++) {
+                a[r][c] = vfmaq_f32(a[r][c], xlo[r], ylo[c]);
+                a[r][c] = vfmaq_f32(a[r][c], xhi[r], yhi[c]);
+            }
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        for (int c = 0; c < C; c++) {
+            out[(int64_t) r * ox + (int64_t) c * oy] = vaddvq_f32(a[r][c]);
+        }
+    }
+}
+
+template <int R>
+static inline void oxe_tile_f32_c(int nc, int n, const __fp16 * const * xr, const __fp16 * const * yc,
+                                  float * out, int64_t ox, int64_t oy) {
+    switch (nc) {
+        case 1: oxe_tile_f32<R, 1>(n, xr, yc, out, ox, oy); break;
+        case 2: oxe_tile_f32<R, 2>(n, xr, yc, out, ox, oy); break;
+        case 3: oxe_tile_f32<R, 3>(n, xr, yc, out, ox, oy); break;
+        default: oxe_tile_f32<R, 4>(n, xr, yc, out, ox, oy); break;
+    }
+}
+
 }  // namespace
 
 extern "C" {
+
+// Same as oxe_attn_head_f16, but accumulates KQ dot products in f32 so un-normalized K/Q
+// products > FP16 max (65504) do not overflow to +-inf.
+void oxe_attn_head_f16_f32(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
+                           const ggml_fp16_t * vt, int64_t v_stride,
+                           int n_kv, int pos_last, int head_dim, float scale, ggml_fp16_t * q16, float * kq, float * mask,
+                           float * wp, ggml_fp16_t * p16, float * out) {
+    for (int i = 0; i < head_dim; i++) {
+        q16[i] = GGML_CPU_FP32_TO_FP16(q[i]);
+    }
+    for (int p = 0; p < n_kv; p++) {
+        if (p <= pos_last) {
+            const ggml_fp16_t * kr = p == pos_last ? k_last : k + p * k_stride;
+            kq[p] = oxe_vec_dot_f16_f32(head_dim, kr, q16);
+            mask[p] = 0.0f;
+        } else {
+            kq[p] = 0.0f;
+            mask[p] = -INFINITY;
+        }
+    }
+    oxe_soft_max_f32(n_kv, kq, kq, scale, mask, wp);
+    for (int p = 0; p < n_kv; p++) {
+        p16[p] = GGML_CPU_FP32_TO_FP16(kq[p]);
+    }
+    for (int d = 0; d < head_dim; d++) {
+        float s = 0.0f;
+        ggml_vec_dot_f16(n_kv, &s, 0, (ggml_fp16_t *) (vt + d * v_stride), 0, p16, 0, 1);
+        out[d] = s;
+    }
+}
+
+// Same interface as oxe_dot_f16_tile, accumulating in f32 (for KQ scores without QK-norm).
+void oxe_dot_f16_tile_f32(int n, const ggml_fp16_t * x, int64_t xs, int nx, const ggml_fp16_t * y, int64_t ys, int ny,
+                          float * out, int64_t ox, int64_t oy, const int * n_full) {
+    (void) n_full;
+    if (n % 8 != 0) {
+        for (int r = 0; r < nx; r++) {
+            for (int c = 0; c < ny; c++) {
+                out[(int64_t) r * ox + (int64_t) c * oy] =
+                    oxe_vec_dot_f16_f32(n, x + (int64_t) r * xs, y + (int64_t) c * ys);
+            }
+        }
+        return;
+    }
+    for (int r0 = 0; r0 < nx; r0 += 4) {
+        const int nr = std::min(4, nx - r0);
+        const __fp16 * xr[4];
+        for (int r = 0; r < nr; r++) {
+            xr[r] = (const __fp16 *) (x + (int64_t) (r0 + r) * xs);
+        }
+        for (int c0 = 0; c0 < ny; c0 += 4) {
+            const int nc = std::min(4, ny - c0);
+            const __fp16 * yc[4];
+            for (int c = 0; c < nc; c++) {
+                yc[c] = (const __fp16 *) (y + (int64_t) (c0 + c) * ys);
+            }
+            float * o = out + (int64_t) r0 * ox + (int64_t) c0 * oy;
+            switch (nr) {
+                case 1: oxe_tile_f32_c<1>(nc, n, xr, yc, o, ox, oy); break;
+                case 2: oxe_tile_f32_c<2>(nc, n, xr, yc, o, ox, oy); break;
+                case 3: oxe_tile_f32_c<3>(nc, n, xr, yc, o, ox, oy); break;
+                default: oxe_tile_f32_c<4>(nc, n, xr, yc, o, ox, oy); break;
+            }
+        }
+    }
+}
 
 // out[r*ox + c*oy] = ggml_vec_dot_f16(n, x + r*xs, y + c*ys) for r < nx, c < ny, bit for bit.
 // n_full (optional, per column, multiples of 32, >= n): the reference length when y[c] is +0

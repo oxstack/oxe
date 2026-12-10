@@ -235,7 +235,14 @@ fn candidates(plan: &Plan, cfg: Config) -> BTreeSet<Tid> {
                 ids.extend([qkv, z, out])
             }
             Mixer::Recurrent { .. } => {}
-            Mixer::Attention { q, k, v, out, .. } => ids.extend([q, k, v, out]),
+            Mixer::Attention {
+                q, gate, k, v, out, ..
+            } => {
+                ids.extend([q, k, v, out]);
+                if let Some(g) = gate {
+                    ids.insert(g);
+                }
+            }
         }
         match &l.ffn {
             crate::plan::Ffn::Moe(m) => ids.extend([m.gate_shexp, m.up_shexp, m.down_shexp]),

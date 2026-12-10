@@ -142,6 +142,12 @@ impl Value {
             _ => None,
         }
     }
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Value::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,8 +238,8 @@ impl Header {
 /// Name of the output head tensor.
 pub const OUTPUT_HEAD: &str = "output.weight";
 /// Architectures whose files may omit `output.weight` and reuse `token_embd.weight` as the head
-/// (the dense Qwen3.5 small models). See [`Header::tie_output_head`].
-pub const TIED_HEAD_ARCHES: [&str; 1] = ["qwen35"];
+/// (the dense Qwen3.5 small models, MiniCPM5 MoE). See [`Header::tie_output_head`].
+pub const TIED_HEAD_ARCHES: [&str; 2] = ["qwen35", "minicpm5_moe"];
 
 struct Cursor<'a> {
     buf: &'a [u8],

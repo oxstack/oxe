@@ -39,6 +39,7 @@ pub enum PreType {
     Qwen2,
     Qwen35,
     Qwen4,
+    MiniCpm5,
 }
 
 #[derive(Debug)]
@@ -151,9 +152,10 @@ impl Tokenizer {
             "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => PreType::Qwen2,
             "qwen35" => PreType::Qwen35,
             "qwen4" => PreType::Qwen4,
+            "minicpm5" => PreType::MiniCpm5,
             p => {
                 return Err(e(format!(
-                    "unsupported pre-tokenizer '{p}' (only qwen2/qwen35/qwen4)"
+                    "unsupported pre-tokenizer '{p}' (only qwen2/qwen35/qwen4/minicpm5)"
                 )))
             }
         };
@@ -164,6 +166,8 @@ impl Tokenizer {
         let mut fp = 0xcbf29ce484222325u64;
         if pre == PreType::Qwen4 {
             fnv(&mut fp, b"qwen4-ignore-merges");
+        } else if pre == PreType::MiniCpm5 {
+            fnv(&mut fp, b"minicpm5-ignore-merges");
         }
         let mut tokens = Vec::with_capacity(toks.len());
         for (i, t) in toks.iter().enumerate() {
@@ -471,7 +475,11 @@ impl Tokenizer {
     /// Port of `llm_tokenizer_bpe_session::tokenize` for one raw-text fragment.
     fn bpe(&self, text: &str, out: &mut Vec<Token>) {
         let cpts: Vec<u32> = text.chars().map(|c| c as u32).collect();
-        let lens = unicode::split_qwen(&cpts, self.pre != PreType::Qwen2);
+        let lens = if self.pre == PreType::MiniCpm5 {
+            unicode::split_minicpm5(&cpts)
+        } else {
+            unicode::split_qwen(&cpts, self.pre != PreType::Qwen2)
+        };
         let bmap = unicode::byte_to_cpt_table();
         let mut start = 0usize;
         let mut word = String::new();
@@ -484,8 +492,9 @@ impl Tokenizer {
                 }
             }
             start += len;
-            // Qwen4 prefers a complete pre-token already in its vocabulary.
-            if self.pre == PreType::Qwen4 {
+            // Qwen4 and MiniCPM5 set ignore_merges = true: prefer a complete pre-token
+            // already in the vocabulary over running BPE merges.
+            if matches!(self.pre, PreType::Qwen4 | PreType::MiniCpm5) {
                 if let Some(&id) = self.token_to_id.get(&word) {
                     out.push(id);
                     continue;

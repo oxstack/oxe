@@ -333,6 +333,12 @@ impl<E: Engine> State<E> {
     /// tokens are exactly `encode(prompt, true, true)`.
     fn render(&self, pc: &PreparedChat) -> Rendered {
         let text = &pc.applied.prompt;
+        // Avoid doubling BOS when the chat template already emitted `bos_token` (e.g. MiniCPM5).
+        let add_special = !self
+            .tok
+            .bos
+            .and_then(|t| self.tok.token_text(t))
+            .is_some_and(|b| !b.is_empty() && text.starts_with(b));
         let marks = match (&self.tmpl, &self.asst_delim) {
             (Some(t), Some(_)) => chat::request::template_marks(t, &pc.inputs, text)
                 .ok()
@@ -340,7 +346,7 @@ impl<E: Engine> State<E> {
             _ => None,
         };
         let Some((starts, ends)) = marks else {
-            let tokens = self.tok.encode(text, true, true);
+            let tokens = self.tok.encode(text, add_special, true);
             let (msg_starts, first_user) = match &self.user_delim {
                 Some(d) => (
                     tokens
@@ -378,7 +384,7 @@ impl<E: Engine> State<E> {
         let mut cuts: Vec<usize> = starts.iter().chain(&ends).copied().collect();
         cuts.sort_unstable();
         cuts.dedup();
-        let (tokens, at) = self.tok.encode_cuts(text, true, true, &cuts);
+        let (tokens, at) = self.tok.encode_cuts(text, add_special, true, &cuts);
         let tok_at = |b: usize| cuts.binary_search(&b).ok().and_then(|i| at[i]);
         let is = |b: usize, role: &str| text[b + chat::request::IM_START.len()..].starts_with(role);
         let msg_starts: Vec<usize> = starts.iter().filter_map(|&b| tok_at(b)).collect();

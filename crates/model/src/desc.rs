@@ -8,8 +8,24 @@ use gguf::{GgmlType, Header, TensorInfo};
 pub enum LayerKind {
     /// Gated delta-net (linear attention) mixer.
     Recurrent,
-    /// Full softmax attention (every `full_attention_interval`-th layer).
+    /// Full softmax attention (every `full_attention_interval`-th layer, or all layers in `minicpm5_moe`).
     Attention,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfnKind {
+    /// Dense SwiGLU FFN (`qwen35`, and leading dense blocks of `minicpm5_moe`).
+    Dense,
+    /// Sparse Mixture-of-Experts FFN (`qwen35moe`, and MoE blocks of `minicpm5_moe`).
+    Moe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertGating {
+    /// Softmax over router logits (`qwen35moe`, `expert_gating_func = 1`).
+    Softmax,
+    /// Sigmoid over router logits (`minicpm5_moe`, `expert_gating_func = 2`).
+    Sigmoid,
 }
 
 #[derive(Clone, Debug)]
@@ -26,8 +42,8 @@ pub struct ModelDesc {
     pub n_expert_used: usize,
     pub ff_exp: usize,
     pub ff_shexp: usize,
-    /// Dense FFN width (`qwen35`: `feed_forward_length`, one gate/up/down triple per layer);
-    /// 0 for the MoE architecture, whose expert fields above are then all 0 for a dense model.
+    /// Dense FFN width (`feed_forward_length`, used on layers with [`FfnKind::Dense`]);
+    /// 0 when no layer has a dense FFN.
     pub ff_dense: usize,
     pub ssm_conv_kernel: usize,
     /// Key head dim of the delta net (`ssm.state_size`).
@@ -39,25 +55,53 @@ pub struct ModelDesc {
     /// Value width (`ssm.inner_size`) = n_vheads * head_v_dim.
     pub ssm_d_inner: usize,
     pub rms_eps: f32,
-    /// RoPE: rotated dims (`rope.dimension_count`), base, M-RoPE sections, training context.
+    /// RoPE: rotated dims (`rope.dimension_count`), base, M-RoPE sections, IMRoPE flag, training context.
     pub n_rot: usize,
     pub rope_freq_base: f32,
     pub rope_sections: [i32; 4],
+    pub is_imrope: bool,
     pub n_ctx_train: usize,
     pub layers: Vec<LayerKind>,
+    /// Per-layer FFN kind (same length as `layers`).
+    pub ffn_layers: Vec<FfnKind>,
+    /// Per-head Q/K RMSNorm (`qwen35moe`/`qwen35` = true; `minicpm5_moe` = false).
+    pub has_qk_norm: bool,
+    /// Separate `attn_gate.weight` (`minicpm5_moe` = true) vs interleaved `[Q, gate]` in `attn_q.weight`.
+    pub attn_gate_separate: bool,
+    /// MoE router gating function.
+    pub expert_gating: ExpertGating,
+    /// Normalize top-k expert weights to sum to 1 before scaling.
+    pub expert_weights_norm: bool,
+    /// Multiply top-k expert weights by this factor (`minicpm5_moe`: `expert_weights_scale`, e.g. 3.66).
+    pub expert_weights_scale: f32,
+    /// Scalar gate on shared expert (`qwen35moe` = true; `minicpm5_moe` = false).
+    pub has_shexp_gate: bool,
+    /// Router selection bias `blk.L.exp_probs_b.bias` (`minicpm5_moe` = true).
+    pub has_exp_probs_b: bool,
 }
 
-/// Architectures the engine runs: the MoE model and the dense small models of the same family
-/// (same hybrid delta-net + attention backbone, a dense SwiGLU FFN instead of the experts).
-pub const ARCHES: [&str; 2] = ["qwen35moe", "qwen35"];
+/// Architectures the engine runs: `qwen35moe`, its dense sibling `qwen35`, and `minicpm5_moe`.
+pub const ARCHES: [&str; 3] = ["qwen35moe", "qwen35", "minicpm5_moe"];
 
 impl ModelDesc {
-    /// A dense FFN model (`qwen35`): no router, no experts.
+    /// A fully-dense FFN model (`qwen35`): no router, no experts on any layer.
     pub fn is_dense(&self) -> bool {
-        self.ff_dense > 0
+        self.n_expert == 0
+    }
+    /// Whether layer `il` uses a dense FFN rather than MoE.
+    pub fn layer_is_dense(&self, il: usize) -> bool {
+        self.ffn_layers[il] == FfnKind::Dense
+    }
+    /// Whether any layer uses a dense FFN.
+    pub fn has_dense_ffn(&self) -> bool {
+        self.ffn_layers.contains(&FfnKind::Dense)
+    }
+    /// Whether any layer uses a MoE FFN.
+    pub fn has_moe_ffn(&self) -> bool {
+        self.ffn_layers.contains(&FfnKind::Moe)
     }
     pub fn ssm_head_v_dim(&self) -> usize {
-        self.ssm_d_inner / self.ssm_n_vheads
+        self.ssm_d_inner.checked_div(self.ssm_n_vheads).unwrap_or(0)
     }
     /// Channels of the causal conv (q, k, v concatenated) = rows of `attn_qkv`.
     pub fn ssm_conv_channels(&self) -> usize {
@@ -65,8 +109,12 @@ impl ModelDesc {
     }
     /// f32 recurrent state per recurrent layer: conv state + delta-rule S (bytes).
     pub fn recurrent_state_bytes_per_layer(&self) -> usize {
-        4 * ((self.ssm_conv_kernel - 1) * self.ssm_conv_channels()
-            + self.ssm_d_state * self.ssm_d_inner)
+        if self.ssm_conv_kernel == 0 {
+            0
+        } else {
+            4 * ((self.ssm_conv_kernel - 1) * self.ssm_conv_channels()
+                + self.ssm_d_state * self.ssm_d_inner)
+        }
     }
     /// f16 K+V bytes per cached position per attention layer.
     pub fn kv_bytes_per_pos_per_layer(&self) -> usize {
@@ -92,101 +140,235 @@ impl ModelDesc {
             .to_string();
         if !ARCHES.contains(&arch.as_str()) {
             return Err(format!(
-                "architecture {arch} is not supported (qwen35moe or qwen35 only)"
+                "architecture {arch} is not supported (qwen35moe, qwen35, or minicpm5_moe only)"
             ));
         }
-        let dense = arch == "qwen35";
         let u = |k: &str| -> Result<usize, String> {
             h.get(&format!("{arch}.{k}"))
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .ok_or(format!("missing {arch}.{k}"))
         };
-        let block_count = u("block_count")?;
-        let nextn = u("nextn_predict_layers").unwrap_or(0);
-        let n_layer = block_count - nextn;
-        let interval = u("full_attention_interval")?;
+        let u_or_uniform_arr = |k: &str| -> Result<usize, String> {
+            match h.get(&format!("{arch}.{k}")) {
+                Some(gguf::Value::Array(a)) if !a.is_empty() => {
+                    let first = a[0]
+                        .as_u64()
+                        .ok_or_else(|| format!("bad {arch}.{k} array"))?
+                        as usize;
+                    if a.iter().any(|v| v.as_u64() != Some(first as u64)) {
+                        return Err(format!(
+                            "{arch}.{k} must be uniform across layers (got {a:?})"
+                        ));
+                    }
+                    Ok(first)
+                }
+                Some(v) => v
+                    .as_u64()
+                    .map(|v| v as usize)
+                    .ok_or_else(|| format!("missing {arch}.{k}")),
+                None => Err(format!("missing {arch}.{k}")),
+            }
+        };
         let eps = h
             .get(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .and_then(|v| v.as_f64())
             .ok_or("missing rms eps")? as f32;
         let output = h.tensor("output.weight").ok_or("no output.weight")?;
-        let mut layers = Vec::with_capacity(n_layer);
-        for il in 0..n_layer {
-            let rec = h.tensor(&format!("blk.{il}.ssm_a")).is_some();
-            let att = h.tensor(&format!("blk.{il}.attn_q.weight")).is_some();
-            let kind = match (rec, att) {
-                (true, false) => LayerKind::Recurrent,
-                (false, true) => LayerKind::Attention,
-                _ => {
-                    return Err(format!(
-                        "layer {il}: cannot classify (ssm_a {rec}, attn_q {att})"
-                    ))
-                }
-            };
-            // llama.cpp qwen35moe: recurrent iff (il + 1) % interval != 0
-            let expect = if (il + 1) % interval != 0 {
-                LayerKind::Recurrent
-            } else {
-                LayerKind::Attention
-            };
-            if kind != expect {
+        let d = if arch == "minicpm5_moe" {
+            let n_layer = u("block_count")?;
+            let leading_dense = u("leading_dense_block_count").unwrap_or(0);
+            if leading_dense > n_layer {
                 return Err(format!(
-                    "layer {il}: tensors say {kind:?}, full_attention_interval says {expect:?}"
+                    "leading_dense_block_count {leading_dense} > block_count {n_layer}"
                 ));
             }
-            layers.push(kind);
-        }
-        let d = ModelDesc {
-            n_layer,
-            n_embd: u("embedding_length")?,
-            n_vocab: output.shape[1] as usize,
-            n_head: u("attention.head_count")?,
-            n_head_kv: u("attention.head_count_kv")?,
-            head_dim: u("attention.key_length")?,
-            n_expert: if dense { 0 } else { u("expert_count")? },
-            n_expert_used: if dense { 0 } else { u("expert_used_count")? },
-            ff_exp: if dense {
-                0
+            let head_dim = u("attention.key_length")?;
+            if let Ok(vd) = u("attention.value_length") {
+                if vd != head_dim {
+                    return Err(format!(
+                        "minicpm5_moe requires equal key_length ({head_dim}) and value_length ({vd})"
+                    ));
+                }
+            }
+            let has_moe = leading_dense < n_layer;
+            let ff_exp = if has_moe {
+                u_or_uniform_arr("expert_feed_forward_length")?
             } else {
-                u("expert_feed_forward_length")?
-            },
-            ff_shexp: if dense {
                 0
+            };
+            let n_expert_shared = if has_moe {
+                u("expert_shared_count").unwrap_or(0)
             } else {
-                u("expert_shared_feed_forward_length")?
-            },
-            ff_dense: if dense { u("feed_forward_length")? } else { 0 },
-            ssm_conv_kernel: u("ssm.conv_kernel")?,
-            ssm_d_state: u("ssm.state_size")?,
-            ssm_n_kheads: u("ssm.group_count")?,
-            ssm_n_vheads: u("ssm.time_step_rank")?,
-            ssm_d_inner: u("ssm.inner_size")?,
-            rms_eps: eps,
-            n_rot: u("rope.dimension_count")?,
-            rope_freq_base: h
-                .get(&format!("{arch}.rope.freq_base"))
+                0
+            };
+            if has_moe && n_expert_shared == 0 {
+                return Err("minicpm5_moe requires expert_shared_count >= 1".into());
+            }
+            let gating_code = u("expert_gating_func").unwrap_or(2);
+            let expert_gating = match gating_code {
+                0 | 2 => ExpertGating::Sigmoid,
+                1 => ExpertGating::Softmax,
+                x => {
+                    return Err(format!(
+                    "minicpm5_moe: unsupported expert_gating_func {x} (only 1=softmax, 2=sigmoid)"
+                ))
+                }
+            };
+            let expert_weights_norm = h
+                .get(&format!("{arch}.expert_weights_norm"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let expert_weights_scale = h
+                .get(&format!("{arch}.expert_weights_scale"))
                 .and_then(|v| v.as_f64())
-                .ok_or("missing rope.freq_base")? as f32,
-            rope_sections: {
-                let mut s = [0i32; 4];
-                match h.get(&format!("{arch}.rope.dimension_sections")) {
-                    Some(gguf::Value::Array(a)) => {
-                        for (i, v) in a.iter().take(4).enumerate() {
-                            s[i] = v.as_f64().ok_or("bad rope section")? as i32;
+                .unwrap_or(1.0) as f32;
+            let n_rot = u("rope.dimension_count")?;
+            let ffn_layers = (0..n_layer)
+                .map(|il| {
+                    if il < leading_dense {
+                        FfnKind::Dense
+                    } else {
+                        FfnKind::Moe
+                    }
+                })
+                .collect();
+            ModelDesc {
+                n_layer,
+                n_embd: u("embedding_length")?,
+                n_vocab: output.shape[1] as usize,
+                n_head: u("attention.head_count")?,
+                n_head_kv: u("attention.head_count_kv")?,
+                head_dim,
+                n_expert: if has_moe { u("expert_count")? } else { 0 },
+                n_expert_used: if has_moe { u("expert_used_count")? } else { 0 },
+                ff_exp,
+                ff_shexp: ff_exp * n_expert_shared,
+                ff_dense: if leading_dense > 0 {
+                    u("feed_forward_length")?
+                } else {
+                    0
+                },
+                ssm_conv_kernel: 0,
+                ssm_d_state: 0,
+                ssm_n_kheads: 0,
+                ssm_n_vheads: 0,
+                ssm_d_inner: 0,
+                rms_eps: eps,
+                n_rot,
+                rope_freq_base: h
+                    .get(&format!("{arch}.rope.freq_base"))
+                    .and_then(|v| v.as_f64())
+                    .ok_or("missing rope.freq_base")? as f32,
+                rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
+                is_imrope: false,
+                n_ctx_train: u("context_length")?,
+                layers: vec![LayerKind::Attention; n_layer],
+                ffn_layers,
+                has_qk_norm: false,
+                attn_gate_separate: true,
+                expert_gating,
+                expert_weights_norm,
+                expert_weights_scale,
+                has_shexp_gate: false,
+                has_exp_probs_b: has_moe,
+                arch,
+            }
+        } else {
+            let dense = arch == "qwen35";
+            let block_count = u("block_count")?;
+            let nextn = u("nextn_predict_layers").unwrap_or(0);
+            let n_layer = block_count - nextn;
+            let interval = u("full_attention_interval")?;
+            let mut layers = Vec::with_capacity(n_layer);
+            for il in 0..n_layer {
+                let rec = h.tensor(&format!("blk.{il}.ssm_a")).is_some();
+                let att = h.tensor(&format!("blk.{il}.attn_q.weight")).is_some();
+                let kind = match (rec, att) {
+                    (true, false) => LayerKind::Recurrent,
+                    (false, true) => LayerKind::Attention,
+                    _ => {
+                        return Err(format!(
+                            "layer {il}: cannot classify (ssm_a {rec}, attn_q {att})"
+                        ))
+                    }
+                };
+                // llama.cpp qwen35moe: recurrent iff (il + 1) % interval != 0
+                let expect = if (il + 1) % interval != 0 {
+                    LayerKind::Recurrent
+                } else {
+                    LayerKind::Attention
+                };
+                if kind != expect {
+                    return Err(format!(
+                        "layer {il}: tensors say {kind:?}, full_attention_interval says {expect:?}"
+                    ));
+                }
+                layers.push(kind);
+            }
+            let ffn_layers = vec![if dense { FfnKind::Dense } else { FfnKind::Moe }; n_layer];
+            ModelDesc {
+                n_layer,
+                n_embd: u("embedding_length")?,
+                n_vocab: output.shape[1] as usize,
+                n_head: u("attention.head_count")?,
+                n_head_kv: u("attention.head_count_kv")?,
+                head_dim: u("attention.key_length")?,
+                n_expert: if dense { 0 } else { u("expert_count")? },
+                n_expert_used: if dense { 0 } else { u("expert_used_count")? },
+                ff_exp: if dense {
+                    0
+                } else {
+                    u("expert_feed_forward_length")?
+                },
+                ff_shexp: if dense {
+                    0
+                } else {
+                    u("expert_shared_feed_forward_length")?
+                },
+                ff_dense: if dense { u("feed_forward_length")? } else { 0 },
+                ssm_conv_kernel: u("ssm.conv_kernel")?,
+                ssm_d_state: u("ssm.state_size")?,
+                ssm_n_kheads: u("ssm.group_count")?,
+                ssm_n_vheads: u("ssm.time_step_rank")?,
+                ssm_d_inner: u("ssm.inner_size")?,
+                rms_eps: eps,
+                n_rot: u("rope.dimension_count")?,
+                rope_freq_base: h
+                    .get(&format!("{arch}.rope.freq_base"))
+                    .and_then(|v| v.as_f64())
+                    .ok_or("missing rope.freq_base")? as f32,
+                rope_sections: {
+                    let mut s = [0i32; 4];
+                    match h.get(&format!("{arch}.rope.dimension_sections")) {
+                        Some(gguf::Value::Array(a)) => {
+                            for (i, v) in a.iter().take(4).enumerate() {
+                                s[i] = v.as_f64().ok_or("bad rope section")? as i32;
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "missing rope.dimension_sections (qwen35moe uses IMRoPE)".into()
+                            )
                         }
                     }
-                    _ => {
-                        return Err("missing rope.dimension_sections (qwen35moe uses IMRoPE)".into())
-                    }
-                }
-                s
-            },
-            n_ctx_train: u("context_length")?,
-            layers,
-            arch,
+                    s
+                },
+                is_imrope: true,
+                n_ctx_train: u("context_length")?,
+                layers,
+                ffn_layers,
+                has_qk_norm: true,
+                attn_gate_separate: false,
+                expert_gating: ExpertGating::Softmax,
+                expert_weights_norm: true,
+                expert_weights_scale: 1.0,
+                has_shexp_gate: !dense,
+                has_exp_probs_b: false,
+                arch,
+            }
         };
-        if dense && d.ff_dense == 0 {
+        if d.has_dense_ffn() && d.ff_dense == 0 {
             return Err(format!("{}.feed_forward_length is 0", d.arch));
         }
         d.check(h)?;
@@ -213,16 +395,34 @@ impl ModelDesc {
                     }
                 }
                 LayerKind::Attention => {
-                    if shape(&p("attn_q.weight"))?
-                        != vec![e, (2 * self.n_head * self.head_dim) as u64]
-                    {
+                    let aw = (self.n_head * self.head_dim) as u64;
+                    let kvw = (self.n_head_kv * self.head_dim) as u64;
+                    if self.attn_gate_separate {
+                        if shape(&p("attn_q.weight"))? != vec![e, aw] {
+                            return Err(format!("layer {il}: attn_q shape (expected [{e}, {aw}])"));
+                        }
+                        if shape(&p("attn_gate.weight"))? != vec![e, aw] {
+                            return Err(format!(
+                                "layer {il}: attn_gate shape (expected [{e}, {aw}])"
+                            ));
+                        }
+                        if shape(&p("attn_k.weight"))? != vec![e, kvw] {
+                            return Err(format!("layer {il}: attn_k shape"));
+                        }
+                        if shape(&p("attn_v.weight"))? != vec![e, kvw] {
+                            return Err(format!("layer {il}: attn_v shape"));
+                        }
+                        if shape(&p("attn_output.weight"))? != vec![aw, e] {
+                            return Err(format!("layer {il}: attn_output shape"));
+                        }
+                    } else if shape(&p("attn_q.weight"))? != vec![e, 2 * aw] {
                         return Err(format!(
                             "layer {il}: attn_q shape (expected q + gate per head)"
                         ));
                     }
                 }
             }
-            if self.is_dense() {
+            if self.layer_is_dense(il) {
                 let ff = self.ff_dense as u64;
                 for (t, want) in [
                     ("ffn_gate.weight", vec![e, ff]),
@@ -233,43 +433,52 @@ impl ModelDesc {
                         return Err(format!("layer {il}: {t} shape (dense FFN {ff})"));
                     }
                 }
-            } else if shape(&p("ffn_gate_exps.weight"))?
-                != vec![e, self.ff_exp as u64, self.n_expert as u64]
-            {
-                return Err(format!("layer {il}: ffn_gate_exps shape"));
+            } else {
+                if shape(&p("ffn_gate_exps.weight"))?
+                    != vec![e, self.ff_exp as u64, self.n_expert as u64]
+                {
+                    return Err(format!("layer {il}: ffn_gate_exps shape"));
+                }
+                if self.has_exp_probs_b
+                    && shape(&p("exp_probs_b.bias"))? != vec![self.n_expert as u64]
+                {
+                    return Err(format!("layer {il}: exp_probs_b.bias shape"));
+                }
             }
         }
         // OXE-TOPK-EQ-N: every expert may be used (k == n selects all, the routing weights stay
-        // softmax + normalisation); more than there are is a malformed GGUF, refused here.
+        // softmax/sigmoid + normalisation); more than there are is a malformed GGUF, refused here.
         // The dense FFN runs in 256-row blocks (one activation block of the down projection).
-        if self.is_dense() {
-            if self.ff_dense % kernels_sys::QK_K != 0 {
-                return Err("dense FFN width must be a multiple of 256".into());
-            }
-        } else if self.n_expert == 0
-            || self.n_expert_used == 0
-            || self.n_expert_used > self.n_expert
-        {
-            return Err(format!(
-                "expert_used_count {} must be between 1 and expert_count {}",
-                self.n_expert_used, self.n_expert
-            ));
+        if self.has_dense_ffn() && self.ff_dense % kernels_sys::QK_K != 0 {
+            return Err("dense FFN width must be a multiple of 256".into());
         }
-        if self.ssm_n_vheads % self.ssm_n_kheads != 0 || self.n_head % self.n_head_kv != 0 {
+        if self.has_moe_ffn() {
+            if self.n_expert == 0 || self.n_expert_used == 0 || self.n_expert_used > self.n_expert {
+                return Err(format!(
+                    "expert_used_count {} must be between 1 and expert_count {}",
+                    self.n_expert_used, self.n_expert
+                ));
+            }
+            if self.ff_exp % kernels_sys::QK_K != 0 || self.ff_shexp % kernels_sys::QK_K != 0 {
+                return Err(
+                    "expert FFN width must be a multiple of 256 (one activation block per MoE unit)"
+                        .into(),
+                );
+            }
+        }
+        if self.n_head_kv == 0 || self.n_head % self.n_head_kv != 0 {
             return Err("head counts do not divide".into());
         }
-        if !self.is_dense()
-            && (self.ff_exp % kernels_sys::QK_K != 0 || self.ff_shexp % kernels_sys::QK_K != 0)
-        {
-            return Err(
-                "expert FFN width must be a multiple of 256 (one activation block per MoE unit)"
-                    .into(),
-            );
-        }
-        if self.ssm_d_state != self.ssm_head_v_dim() {
-            return Err(
-                "delta-net head_k_dim != head_v_dim (the fused GDN op requires S_k == S_v)".into(),
-            );
+        if self.n_recurrent() > 0 {
+            if self.ssm_n_kheads == 0 || self.ssm_n_vheads % self.ssm_n_kheads != 0 {
+                return Err("ssm head counts do not divide".into());
+            }
+            if self.ssm_d_state != self.ssm_head_v_dim() {
+                return Err(
+                    "delta-net head_k_dim != head_v_dim (the fused GDN op requires S_k == S_v)"
+                        .into(),
+                );
+            }
         }
         if self.n_rot > self.head_dim || self.n_rot % 2 != 0 {
             return Err("bad rope.dimension_count".into());

@@ -222,3 +222,35 @@ pub fn split_qwen(cpts: &[u32], marks: bool) -> Vec<usize> {
     }
     out
 }
+
+/// Port of llama.cpp's `LLAMA_VOCAB_PRE_TYPE_MINICPM5` two-stage pre-tokenizer:
+/// 1. `\p{N}{1,3}` isolates contiguous Unicode number runs into chunks of 1..=3 codepoints.
+/// 2. The remaining non-number spans are split by the GPT-4 / Qwen2 regex (identical to
+///    `split_qwen(span, false)` when a span contains no NUMBER codepoints; each isolated
+///    1..=3 digit chunk matches `\p{N}+` intact).
+pub fn split_minicpm5(cpts: &[u32]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(cpts.len() / 3 + 1);
+    let n = cpts.len();
+    let mut i = 0usize;
+    let mut non_num_start = 0usize;
+    while i < n {
+        if flags(cpts[i]) & NUMBER != 0 {
+            if i > non_num_start {
+                out.extend(split_qwen(&cpts[non_num_start..i], false));
+            }
+            let start = i;
+            let limit = (i + 3).min(n);
+            while i < limit && flags(cpts[i]) & NUMBER != 0 {
+                i += 1;
+            }
+            out.push(i - start);
+            non_num_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if n > non_num_start {
+        out.extend(split_qwen(&cpts[non_num_start..n], false));
+    }
+    out
+}
