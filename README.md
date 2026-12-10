@@ -221,15 +221,31 @@ Linux aarch64:
    - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and shared-expert
      `ffn_gate_shexp + ffn_up_shexp`, packs 320 dense trunk / HyperConnection / shared-expert
      projections in W8 (~1.80 GiB DMA-buf), and token-splits every dense prefill linear
-     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). Measured on
-     Purwa (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
-     - **CPU-only (`UD-Q4_K_S`)**: `~197 tok/s` prefill, `~36–43 tok/s` decode (`~64.3 tok/s` on
-       edit/copy prompts and `~45.9 tok/s` on cross-turn code recall via 32K prompt-lookup history).
-     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`)**: `~247 tok/s` prefill on `UD-Q4_K_S`
-       (`~244 tok/s` on `UD-IQ3_S`), `~37–42 tok/s` decode (`~61.2 tok/s` edit/copy, `~46.3 tok/s`
-       cross-turn recall on `UD-Q4_K_S`; `~49.2 tok/s` edit/copy on `UD-IQ3_S`).
+     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.3.2` also
+     adds lossless sidecar transcoding (`block_lut4`, single-cycle ARM64 NEON `vqtbl1q_s8` +
+     1–6 lane i8mm SMMLA) for `IQ3_S` / `IQ3_XXS` / `IQ4_XS` routed experts, true `prefill_quiet`
+     (skipping the 398 MiB `output.weight` head on non-final chunks + unlocking Layer 39 HMX/repack),
+     fused L1-streaming NEON `argmax`, single-barrier `all_warm` verify, `blk.40` pre-attention
+     crop, multi-occurrence 12-token left-context `PromptLookup`, opt-in `--oxe-kv-quant q4_0`
+     (halves V-cache RAM while keeping K in `Q8_0`), and `--oxe-idle-release-secs N` (reclaims
+     16–18 GiB of anonymous expert arena pages via `MADV_DONTNEED` when idle while keeping KV and
+     Hexagon sessions live). Measured on Purwa (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
+     - **CPU-only (`UD-Q4_K_S`)**: **`~198.5 tok/s`** prefill, **`~41–46 tok/s`** decode
+       (**`~67.4–68.4 tok/s`** on edit/copy prompts and `~42–43 tok/s` on cross-turn recall).
+     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-Q4_K_S`)**: **`~246–249 tok/s`**
+       prefill, **`~38–44 tok/s`** decode (**`~65.4 tok/s`** edit/copy, `~40.1 tok/s` thinking prose,
+       `~42.3 tok/s` cross-turn recall; idle arena drops `21.98 → 4.07 GiB`, freeing `17.91 GiB`).
+     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-IQ3_S` with lossless `Lut4`)**:
+       **`~253.5 tok/s`** prefill, **`~41.4 tok/s`** 6.8K decode (**`~59.4 tok/s`** edit/copy,
+       **`~43.1 tok/s`** cross-turn recall) at **`19.87 GiB`** RSS (`2.1 GiB` less RAM than `UD-Q4_K_S`).
    - `device:fp16`: stores priority trunk projections in FP16 (up to 3.0 GiB budget) for slightly
      higher prefill throughput at ~1 GiB less expert-cache headroom.
+   - **Licensing note for end users**: `oxe-server` and `crates/oxn` are MIT-licensed and use only
+     the open-source BSD-3 [`qualcomm/fastrpc`](https://github.com/qualcomm/fastrpc) headers/runtime
+     (`libcdsprpc.so`). Qualcomm's proprietary `fastrpc_shell_unsigned_3` and any Hexagon DSP
+     skeleton compiled against the Qualcomm Hexagon SDK (`liboxn_skel_v73.so`) are **never**
+     redistributed here — install the Qualcomm Hexagon SDK under Qualcomm's own terms and supply
+     those two files locally.
    - Any CDSP/FastRPC error latches permanent CPU fallback for that session without failing
      requests.
 

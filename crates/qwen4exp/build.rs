@@ -62,6 +62,7 @@ fn main() {
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_iq3.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_iq3s.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_iq4xs.c"))
+        .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_lut4.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_down.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_kernels.c"))
         .compile("oxf_pf");

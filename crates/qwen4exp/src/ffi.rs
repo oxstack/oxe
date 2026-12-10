@@ -175,6 +175,14 @@ kernel_decls! {
         s: *const *mut f32,
         scratch: *mut c_void,
     );
+    /// Prefetched, row-interleaved 4-row x 1-token SDOT kernel for IQ3_S R4 decode.
+    pub fn pf_expert_iq3s_vl1(
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        vy0: *const u8,
+        s0: *mut f32,
+    );
     /// Dedicated 4-row x 2-token SMMLA kernel for IQ3_S R4 (half the work of gemm4 on np == 2).
     pub fn pf_expert_iq3s_vl2(
         ne00: i64,
@@ -184,6 +192,18 @@ kernel_decls! {
         vy1: *const u8,
         s0: *mut f32,
         s1: *mut f32,
+    );
+    /// Dedicated 4-row x 3-token SMMLA+SDOT kernel for IQ3_S R4 (avoids gemm4 padding on np == 3).
+    pub fn pf_expert_iq3s_vl3(
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        vy0: *const u8,
+        vy1: *const u8,
+        vy2: *const u8,
+        s0: *mut f32,
+        s1: *mut f32,
+        s2: *mut f32,
     );
     pub fn pf_expert_iq4xs_scratch(ne00: i64, nrows: i64) -> usize;
     /// 8-token SMMLA tiles for raw IQ4_XS expert matrices.
@@ -199,6 +219,37 @@ kernel_decls! {
     );
     /// 1..=4-lane verify GEMV for raw IQ4_XS expert matrices (unpacks weights once).
     pub fn pf_expert_iq4xs_vl(
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        vy: *const *const u8,
+        s: *const *mut f32,
+        nl: c_int,
+    );
+    /// Lossless sidecar transcoder: IQ4_XS (kind=0), IQ3_S (kind=1), IQ3_XXS (kind=2) -> block_lut4 (140 B/256).
+    pub fn pf_lut4_transcode_rows(
+        kind: c_int,
+        ne00: i64,
+        nrows: i64,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> c_int;
+    pub fn pf_expert_lut4_scratch(ne00: i64, nrows: i64) -> usize;
+    /// 8-token SMMLA tiles for transcoded block_lut4 expert matrices.
+    pub fn pf_expert_lut4_rows(
+        kind: c_int,
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        xc: *const i8,
+        xd: *const f32,
+        ngroups: i64,
+        s: *const *mut f32,
+        scratch: *mut c_void,
+    );
+    /// 1..=6-lane verify GEMV/SMMLA for transcoded block_lut4 expert matrices (zero dead-lane padding).
+    pub fn pf_expert_lut4_vl(
+        kind: c_int,
         ne00: i64,
         vx: *const u8,
         nrows: i64,
@@ -955,6 +1006,22 @@ mod tests {
                 "IQ3_S R4 gemm4 token {t} must be bitwise equal"
             );
         }
+        // pf_expert_iq3s_vl1 on token 0
+        let mut got1 = vec![0f32; rows];
+        unsafe {
+            pf_expert_iq3s_vl1(
+                k as i64,
+                r4.as_ptr(),
+                rows as i64,
+                acts[0..].as_ptr(),
+                got1.as_mut_ptr(),
+            );
+        }
+        assert_eq!(
+            want[..rows].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "IQ3_S R4 pf_expert_iq3s_vl1 must be bitwise equal"
+        );
         // pf_expert_iq3s_vl2 on first 2 tokens
         let mut got2 = [vec![0f32; rows], vec![0f32; rows]];
         unsafe {
@@ -976,6 +1043,31 @@ mod tests {
                     .collect::<Vec<_>>(),
                 got2[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "IQ3_S R4 pf_expert_iq3s_vl2 token {t} must be bitwise equal"
+            );
+        }
+        // pf_expert_iq3s_vl3 on first 3 tokens
+        let mut got3 = [vec![0f32; rows], vec![0f32; rows], vec![0f32; rows]];
+        unsafe {
+            pf_expert_iq3s_vl3(
+                k as i64,
+                r4.as_ptr(),
+                rows as i64,
+                acts[0..].as_ptr(),
+                acts[ab..].as_ptr(),
+                acts[2 * ab..].as_ptr(),
+                got3[0].as_mut_ptr(),
+                got3[1].as_mut_ptr(),
+                got3[2].as_mut_ptr(),
+            );
+        }
+        for t in 0..3 {
+            assert_eq!(
+                want[t * rows..(t + 1) * rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                got3[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "IQ3_S R4 pf_expert_iq3s_vl3 token {t} must be bitwise equal"
             );
         }
         // pf_expert_iq3s_rows on all 19 tokens
@@ -1174,6 +1266,199 @@ mod tests {
             got_pf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             "IQ4_XS pf_expert_iq4xs_rows must be bitwise equal to oxf_vec_dot_iq4_xs_q8_K"
         );
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn lut4_transcode_and_kernels_match_ggml_exact() {
+        let k = 512usize;
+        let nb = k / 256;
+        let rows = 16usize;
+        let nt = 13usize;
+        let act_rb = kernels_sys::ActType::Q8K.bytes(k);
+
+        let mut st = 0x517cc1b727220a95u64;
+        let mut next_u64 = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+
+        let mut acts = vec![0u8; nt * act_rb];
+        for t in 0..nt {
+            let xf: Vec<f32> = (0..k)
+                .map(|_| ((next_u64() >> 40) as f32 / 16777216.0 - 0.5) * 4.0)
+                .collect();
+            unsafe {
+                kernels_sys::quantize_row_raw(
+                    kernels_sys::ActType::Q8K,
+                    xf.as_ptr(),
+                    acts[t * act_rb..].as_mut_ptr(),
+                    k,
+                );
+            }
+        }
+
+        let cases: [(c_int, W, &str); 3] = [
+            (0, W::Iq4Xs, "IQ4_XS"),
+            (1, W::Iq3S, "IQ3_S"),
+            (2, W::Iq3Xxs, "IQ3_XXS"),
+        ];
+        for (kind, w, label) in cases {
+            let raw_rb = w.row_bytes(k);
+            let raw_blk = raw_rb / nb;
+            let mut raw = vec![0u8; rows * raw_rb];
+            for r in 0..rows {
+                for b in 0..nb {
+                    let blk = &mut raw[r * raw_rb + b * raw_blk..r * raw_rb + (b + 1) * raw_blk];
+                    // Valid positive fp16 scale d (~0.01..0.05)
+                    let d_bits: u16 = 0x2200 + ((next_u64() & 0x3ff) as u16);
+                    blk[0] = (d_bits & 0xff) as u8;
+                    blk[1] = (d_bits >> 8) as u8;
+                    for byte in &mut blk[2..] {
+                        *byte = (next_u64() & 0xff) as u8;
+                    }
+                }
+            }
+
+            let lut4_rb = nb * 140;
+            let mut lut4 = vec![0u8; rows * lut4_rb];
+            let rc = unsafe {
+                pf_lut4_transcode_rows(kind, k as i64, rows as i64, raw.as_ptr(), lut4.as_mut_ptr())
+            };
+            assert_eq!(rc, 0, "{label}: pf_lut4_transcode_rows failed");
+
+            // Reference: ggml vec_dot on raw GGUF blocks
+            let mut want = vec![0f32; nt * rows];
+            for t in 0..nt {
+                for r in 0..rows {
+                    let mut out = 0f32;
+                    unsafe {
+                        crate::stream::fg_vec_dot(
+                            w.ggml_type(),
+                            k as c_int,
+                            &mut out,
+                            raw[r * raw_rb..].as_ptr() as *const c_void,
+                            acts[t * act_rb..].as_ptr() as *const c_void,
+                        );
+                    }
+                    want[t * rows + r] = out;
+                }
+            }
+
+            // Check pf_expert_lut4_vl for ALL nl = 1..=6
+            let mut vl1_out = Vec::new();
+            for nl in 1..=6usize {
+                let mut got = vec![0f32; nl * rows];
+                let vy: Vec<*const u8> = (0..nl).map(|t| acts[t * act_rb..].as_ptr()).collect();
+                let sp: Vec<*mut f32> = (0..nl)
+                    .map(|t| unsafe { got.as_mut_ptr().add(t * rows) })
+                    .collect();
+                unsafe {
+                    pf_expert_lut4_vl(
+                        kind,
+                        k as i64,
+                        lut4.as_ptr(),
+                        rows as i64,
+                        vy.as_ptr(),
+                        sp.as_ptr(),
+                        nl as c_int,
+                    );
+                }
+                if nl == 1 {
+                    vl1_out = got.clone();
+                } else {
+                    assert_eq!(
+                        got[..rows].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        vl1_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{label}: lut4_vl(nl={nl}) lane 0 must be bitwise equal to vl(nl=1)"
+                    );
+                }
+                for idx in 0..nl * rows {
+                    let diff = (got[idx] - want[idx]).abs();
+                    let tol = if w == W::Iq3Xxs {
+                        // ggml ARM NEON IQ3_XXS uses float accumulation inside sub-blocks (0.5f + scale),
+                        // whereas generic & lut4 use exact int32 sub-block sum * 0.25f (diff <= 1e-5 relative).
+                        1e-4 * want[idx].abs().max(1.0)
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        diff <= tol,
+                        "{label} nl={nl} idx={idx}: got {} vs want {} (diff {diff:e} > tol {tol:e})",
+                        got[idx],
+                        want[idx]
+                    );
+                }
+            }
+
+            // Check 8-token SMMLA prefill kernel pf_expert_lut4_rows bitwise == vl1..6
+            let ng = nt.div_ceil(8);
+            let mut xc = vec![0i8; ng * k * 8];
+            let mut xd = vec![0f32; ng * nb * 8];
+            for g in 0..ng {
+                let n = (nt - g * 8).min(8);
+                let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                    if j < n {
+                        acts[(g * 8 + j) * act_rb..].as_ptr()
+                    } else {
+                        std::ptr::null()
+                    }
+                });
+                unsafe {
+                    pf_expert_pack_x8(
+                        k as i64,
+                        n as c_int,
+                        vy.as_ptr(),
+                        xc[g * k * 8..].as_mut_ptr(),
+                        xd[g * nb * 8..].as_mut_ptr(),
+                    );
+                }
+            }
+            let mut scratch =
+                vec![0u32; unsafe { pf_expert_lut4_scratch(k as i64, rows as i64) }.div_ceil(4)];
+            let mut got_pf = vec![0f32; nt * rows];
+            let sp: Vec<*mut f32> = (0..ng * 8)
+                .map(|t| {
+                    if t < nt {
+                        unsafe { got_pf.as_mut_ptr().add(t * rows) }
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                })
+                .collect();
+            unsafe {
+                pf_expert_lut4_rows(
+                    kind,
+                    k as i64,
+                    lut4.as_ptr(),
+                    rows as i64,
+                    xc.as_ptr(),
+                    xd.as_ptr(),
+                    ng as i64,
+                    sp.as_ptr(),
+                    scratch.as_mut_ptr() as *mut c_void,
+                );
+            }
+            assert_eq!(
+                got_pf[..rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                vl1_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: pf_expert_lut4_rows must be bitwise equal to pf_expert_lut4_vl"
+            );
+            for idx in 0..nt * rows {
+                let diff = (got_pf[idx] - want[idx]).abs();
+                let tol = if w == W::Iq3Xxs {
+                    1e-4 * want[idx].abs().max(1.0)
+                } else {
+                    0.0
+                };
+                assert!(diff <= tol, "{label} pf idx={idx}: diff {diff:e}");
+            }
+        }
     }
 
     #[test]

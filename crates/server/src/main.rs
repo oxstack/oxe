@@ -13,6 +13,8 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill device|emu --oxe-npu-go-file PATH (guarded W2 experiment, optional build; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
+  [--oxe-kv-quant q8_0|q4_0 (Qwen4 KV cache quant: default q8_0; q4_0 keeps K in Q8_0 and quantizes V to Q4_0 to halve V-cache RAM)]
+  [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
   [--spec-type draft-mtp|none] [--spec-draft-n-max N (1-3)] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
@@ -147,6 +149,8 @@ fn main() {
     let mut oxe_npu_prefill: Option<String> = None;
     let mut oxe_npu_go_file: Option<String> = None;
     let mut oxe_gpu_prefill: Option<String> = None;
+    let mut oxe_kv_v_q4 = false;
+    let mut oxe_idle_release_secs: u64 = 0;
     let mut ubatch = model::engine::UBATCH;
     let mut ubatch_set = false;
     // --engine flash (cargo feature `flash`): Qwen3.8-Flash-Next, graph port + streaming experts
@@ -541,6 +545,27 @@ fn main() {
             "--oxe-npu-prefill" => oxe_npu_prefill = Some(need(i)),
             "--oxe-npu-go-file" => oxe_npu_go_file = Some(need(i)),
             "--oxe-gpu-prefill" => oxe_gpu_prefill = Some(need(i)),
+            "--oxe-kv-quant" => {
+                let v = need(i);
+                match v.as_str() {
+                    "q8_0" => oxe_kv_v_q4 = false,
+                    "q4_0" => oxe_kv_v_q4 = true,
+                    _ => {
+                        eprintln!("oxe-server: --oxe-kv-quant {v:?}: expected q8_0 or q4_0");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--oxe-idle-release-secs" => {
+                let v = need(i);
+                oxe_idle_release_secs = match v.parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("oxe-server: --oxe-idle-release-secs {v:?}: non-negative integer seconds");
+                        std::process::exit(2);
+                    }
+                };
+            }
             "--flash-desktop-floor-gib" | "--flash-psi-some" | "--flash-psi-full" => {
                 let v = need(i);
                 let g = match v.parse::<f64>() {
@@ -745,6 +770,10 @@ fn main() {
     }
     if oxe_gpu_prefill.is_some() && !(engine == "qwen4" && cfg!(feature = "flash")) {
         eprintln!("oxe-server: --oxe-gpu-prefill needs engine=qwen4 (feature flash)");
+        std::process::exit(2);
+    }
+    if oxe_kv_v_q4 && !(engine == "qwen4" && cfg!(feature = "flash")) {
+        eprintln!("oxe-server: --oxe-kv-quant q4_0 needs engine=qwen4 (feature flash)");
         std::process::exit(2);
     }
     // B1: API key (fails closed: a named but unusable key file stops the server)
@@ -984,6 +1013,7 @@ fn main() {
         offlock,
         budget_global,
         session_writes,
+        idle_release_secs: oxe_idle_release_secs,
     };
     match engine.as_str() {
         "stub" => {
@@ -1245,7 +1275,7 @@ fn main() {
             if let Some(eos) = tok.eos {
                 extra_vocab_ids.push(eos as i32);
             }
-            let eng = server::qwen4_engine::Qwen4Engine::open_with_mtp_npu_gpu(
+            let eng = server::qwen4_engine::Qwen4Engine::open_with_options(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
@@ -1254,6 +1284,7 @@ fn main() {
                 &extra_vocab_ids,
                 oxe_npu_prefill.as_deref(),
                 oxe_gpu_prefill.as_deref(),
+                oxe_kv_v_q4,
             )
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4 engine: {e}");
@@ -1402,6 +1433,8 @@ struct SessionOpts {
     budget_global: bool,
     /// `--session-cache-writes auto|on|off` (v0.1.3 store-depth)
     session_writes: String,
+    /// `--oxe-idle-release-secs N` (0 = off)
+    idle_release_secs: u64,
 }
 
 static TERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1653,6 +1686,41 @@ fn serve<E: Engine>(
         }
     }
     let st = Arc::new(st);
+    if sess.idle_release_secs > 0 {
+        let st_idle = st.clone();
+        let wait = std::time::Duration::from_secs(sess.idle_release_secs);
+        eprintln!(
+            "oxe-server: idle memory release armed ({}s)",
+            sess.idle_release_secs
+        );
+        std::thread::spawn(move || {
+            let mut last_reqs = st_idle.reqs.load(std::sync::atomic::Ordering::Relaxed);
+            let mut last_active = std::time::Instant::now();
+            let mut released = false;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if TERM.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let busy = st_idle.work.load(std::sync::atomic::Ordering::Acquire) > 0;
+                let reqs = st_idle.reqs.load(std::sync::atomic::Ordering::Acquire);
+                if busy || reqs != last_reqs {
+                    last_reqs = reqs;
+                    last_active = std::time::Instant::now();
+                    released = false;
+                } else if !released && last_active.elapsed() >= wait {
+                    if let Ok(mut w) = st_idle.worker.try_lock() {
+                        if st_idle.work.load(std::sync::atomic::Ordering::Acquire) == 0
+                            && st_idle.reqs.load(std::sync::atomic::Ordering::Acquire) == last_reqs
+                        {
+                            w.engine.on_idle();
+                            released = true;
+                        }
+                    }
+                }
+            }
+        });
+    }
     // SIGTERM/SIGINT (controller unload, model switch): write the sessions, then exit
     unsafe {
         libc::signal(
