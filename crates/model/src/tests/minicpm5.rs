@@ -542,3 +542,120 @@ fn minicpm5_f16_kq_f32_avoids_fp16_product_overflow() {
         aout[0]
     );
 }
+
+#[test]
+fn hidden_tap_matches_trace_step_verify_and_prefill() {
+    let (dir, path) = mcpm_paths("tap");
+    let opt = mini_opts(&dir);
+    let (plan, ws, pool) = mini_engine_parts(&path, &opt, 2);
+    let de = plan.desc.n_embd;
+    // Tap dense layer 0 and MoE layer 2 (out of 4 layers in the synthetic mini MiniCPM5 model).
+    let tap_layers = [0usize, 2usize];
+
+    // 1. step(): tapped_lane(0) must be bit-identical to Trace l_out-{0,2}.
+    let mut eng = Engine::with_options(
+        &plan,
+        &ws,
+        cfg(true),
+        EngineOptions {
+            verify_lanes: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    eng.set_hidden_tap(&tap_layers);
+    eng.step(&pool, 5);
+    let tr = eng.trace.as_ref().unwrap().take();
+    let got_step = eng.tapped_lane(0).to_vec();
+    assert_eq!(got_step.len(), tap_layers.len() * de);
+    for (slot, &l) in tap_layers.iter().enumerate() {
+        let want = &tr[&format!("l_out-{l}")];
+        assert_eq!(
+            &got_step[slot * de..(slot + 1) * de],
+            want.as_slice(),
+            "step tap mismatch at layer {l}"
+        );
+    }
+
+    // 2. verify(): tapped_lane(ln) for 3 lanes must match sequential step() taps bit-for-bit.
+    let seq_toks = [11u32, 17, 23];
+    let mut seq_taps = Vec::new();
+    for &t in &seq_toks {
+        eng.step(&pool, t);
+        seq_taps.push(eng.tapped_lane(0).to_vec());
+    }
+    eng.reset();
+    eng.step(&pool, 5);
+    eng.verify(&pool, &seq_toks);
+    for (ln, want) in seq_taps.iter().enumerate() {
+        assert_eq!(
+            eng.tapped_lane(ln),
+            want.as_slice(),
+            "verify tap mismatch at lane {ln}"
+        );
+    }
+
+    // 3. prefill(): tapped_prefill() must match Trace l_out-{0,2} for every prompt token.
+    let mut eng_pf = Engine::new(&plan, &ws, cfg(true)).unwrap();
+    eng_pf.set_hidden_tap(&tap_layers);
+    let prompt = [5u32, 11, 17, 23, 31, 41];
+    eng_pf.prefill(&pool, &prompt, 4);
+    let pf_taps = eng_pf.tapped_prefill().to_vec();
+    assert_eq!(pf_taps.len(), prompt.len() * tap_layers.len() * de);
+
+    // Compare each token in the last ubatch (tokens 4..6) by taking Trace of a two-call prefill
+    // (Trace keeps the first ubatch's allocation when the second ubatch is smaller, so take()
+    // between chunks gives exact Trace for both chunks!).
+    eng_pf.trace.as_ref().unwrap().take();
+    eng_pf.reset();
+    eng_pf.prefill(&pool, &prompt[..4], 4);
+    let tr_ub0 = eng_pf.trace.as_ref().unwrap().take();
+    eng_pf.prefill(&pool, &prompt[4..], 4);
+    let tr_ub1 = eng_pf.trace.as_ref().unwrap().take();
+    for (slot, &l) in tap_layers.iter().enumerate() {
+        let ub0 = &tr_ub0[&format!("l_out-{l}")];
+        let ub1 = &tr_ub1[&format!("l_out-{l}")];
+        assert_eq!(ub0.len(), 4 * de);
+        assert_eq!(ub1.len(), 2 * de);
+        for tok in 0..4 {
+            let got = &pf_taps[tok * tap_layers.len() * de + slot * de
+                ..tok * tap_layers.len() * de + (slot + 1) * de];
+            assert_eq!(
+                got,
+                &ub0[tok * de..(tok + 1) * de],
+                "prefill multi-ubatch tap mismatch at tok {tok} layer {l}"
+            );
+        }
+        for u in 0..2 {
+            let tok = 4 + u;
+            let got = &pf_taps[tok * tap_layers.len() * de + slot * de
+                ..tok * tap_layers.len() * de + (slot + 1) * de];
+            assert_eq!(
+                got,
+                &ub1[u * de..(u + 1) * de],
+                "prefill multi-ubatch tap mismatch at tok {tok} layer {l}"
+            );
+        }
+    }
+
+    // Also verify single-ubatch prefill tap against Trace for all 6 tokens!
+    eng_pf.reset();
+    eng_pf.prefill(&pool, &prompt, 16);
+    let pf_taps_all = eng_pf.tapped_prefill().to_vec();
+    let tr_all = eng_pf.trace.as_ref().unwrap().take();
+    for (slot, &l) in tap_layers.iter().enumerate() {
+        let all_l = &tr_all[&format!("l_out-{l}")];
+        assert_eq!(all_l.len(), prompt.len() * de);
+        for tok in 0..prompt.len() {
+            let got = &pf_taps_all[tok * tap_layers.len() * de + slot * de
+                ..tok * tap_layers.len() * de + (slot + 1) * de];
+            assert_eq!(
+                got,
+                &all_l[tok * de..(tok + 1) * de],
+                "prefill single-ubatch tap mismatch at tok {tok} layer {l}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

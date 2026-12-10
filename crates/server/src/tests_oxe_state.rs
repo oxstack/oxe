@@ -307,3 +307,86 @@ async fn chat_render_does_not_double_bos_when_template_emits_bos() {
     // Tokens: <s>(0), <|im_start|>(2), user(4), \n(7), hi(6), <|im_end|>(3), \n(7), <|im_start|>(2), assistant(5), \n(7) = 10
     assert_eq!(v["usage"]["prompt_tokens"], 10, "resp: {v}");
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn oxe_engine_dspark_lossless_parity_and_rewind() {
+    use crate::engine::Engine;
+    use crate::oxe_engine::OxeEngine;
+    use crate::sampling::argmax;
+
+    let dir = std::env::temp_dir().join(format!("oxe-srv-dspark-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("minicpm5.gguf");
+    let draft = dir.join("minicpm5-dspark.gguf");
+    model::testkit::mini_minicpm5_model(&target);
+    model::testkit::mini_dspark_model(&draft);
+
+    let prompt = [2u32, 7, 13, 19, 29, 31];
+    let n_gen = 20usize;
+
+    // Plain baseline OxeEngine
+    let mut base = OxeEngine::open_cache(
+        &target,
+        None,
+        &[0, 1],
+        None,
+        16,
+        512,
+        0,
+        Some(dir.join("cache-base")),
+    )
+    .unwrap();
+    let mut tok = argmax(base.prefill(&prompt).unwrap());
+    let mut base_toks = vec![tok];
+    while base_toks.len() < n_gen {
+        tok = base.decode_argmax(tok).unwrap();
+        base_toks.push(tok);
+    }
+
+    // DSpark OxeEngine (auto-detected via general.architecture == "dflash")
+    let mut spec = OxeEngine::open_cache(
+        &target,
+        Some(&draft),
+        &[0, 1],
+        None,
+        16,
+        512,
+        7,
+        Some(dir.join("cache-spec")),
+    )
+    .unwrap();
+    assert_eq!(spec.spec_max_depth(), 7);
+    assert!(spec
+        .mtp_identity()
+        .unwrap_or("")
+        .starts_with("dspark:minicpm5-dspark.gguf:"));
+
+    let mut next = argmax(spec.prefill(&prompt).unwrap());
+    let mut spec_toks = vec![next];
+    while spec_toks.len() < n_gen {
+        let (extra, g) = spec.decode_spec_argmax(next).unwrap().unwrap();
+        assert_eq!(extra.len() + 1, g.len());
+        for &t in &g {
+            if spec_toks.len() < n_gen {
+                spec_toks.push(t);
+            }
+        }
+        next = *g.last().unwrap();
+    }
+    assert_eq!(spec_toks, base_toks, "OxeEngine DSpark diverged from plain");
+    assert!(spec.spec_counters().0 > 0);
+
+    // Also verify decode_spec + spec_rewind + snapshot/restore stay synced.
+    let snap = spec.snapshot().unwrap();
+    let p_snap = spec.n_past();
+    let (_extra, rows) = spec.decode_spec(next).unwrap().unwrap();
+    assert!(!rows.is_empty());
+    spec.spec_rewind(1).unwrap();
+    assert_eq!(spec.n_past(), p_snap + 1);
+    spec.restore(&snap).unwrap();
+    assert_eq!(spec.n_past(), p_snap);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
