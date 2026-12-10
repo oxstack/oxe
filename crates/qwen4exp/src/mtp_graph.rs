@@ -339,8 +339,18 @@ impl GraphModel {
                 }
                 let run = i - start + 1;
                 let file_off = base_off + (ids[start] as u64) * (rb as u64);
-                f.read_exact_at(&mut raw[start * rb..(start + run) * rb], file_off)
+                let run_bytes = run * rb;
+                f.read_exact_at(&mut raw[start * rb..start * rb + run_bytes], file_off)
                     .map_err(|e| format!("output.weight mtp vocab: {e}"))?;
+                // Release source file pages so draft-vocab rows aren't double-cached in Linux page cache.
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        file_off as i64,
+                        run_bytes as i64,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
                 i += 1;
             }
             let mut repacked = 0i32;
@@ -521,6 +531,30 @@ impl GraphCtx {
         } {
             0 => Ok(()),
             r => Err(format!("fg_decode_h: {r}")),
+        }
+    }
+    /// Quiet prefill ubatch returning residual `h` of every row while skipping `output.weight`.
+    pub fn decode_h_quiet(
+        &mut self,
+        tokens: &[i32],
+        n_threads: usize,
+        h_all: &mut [f32],
+    ) -> Result<(), String> {
+        let h_dim = self.h_dim();
+        assert!(h_all.len() >= tokens.len() * h_dim);
+        // SAFETY: valid context, h_all sized above; null logits instructs fg_decode_impl to skip lm_head.
+        match unsafe {
+            fg_decode_h(
+                self.c,
+                tokens.as_ptr(),
+                tokens.len() as c_int,
+                n_threads as c_int,
+                std::ptr::null_mut(),
+                h_all.as_mut_ptr(),
+            )
+        } {
+            0 => Ok(()),
+            r => Err(format!("fg_decode_h_quiet: {r}")),
         }
     }
     /// Allocate the head's KV / indexer cells (the model must have a head attached).
