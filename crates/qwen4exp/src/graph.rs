@@ -143,6 +143,30 @@ kernel_decls! {
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
+    fn fg_selftest_ple_conv(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_quantize_test_rows(
+        ggml_ty: i32,
+        src: *const f32,
+        dst: *mut c_void,
+        n_rows: i64,
+        ne0: i64,
+    ) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_ple_gather(
+        ggml_ty: i32,
+        ne0: i64,
+        n_rows_total: i64,
+        weight_data: *const c_void,
+        row_ids: *const i32,
+        n_lookup: i64,
+        nth: c_int,
+        ple_fn: Option<crate::ple_io::PleIoFn>,
+        ple_ud: *mut c_void,
+    ) -> c_int;
+    #[allow(dead_code)]
+    fn fg_row_size(ty: i32, n: i64) -> usize;
     // PREFILL (csrc/flash_dense.cpp): multi-column dense matmul
     fn fg_pf_set_dense(mode: c_int);
     // FP-9 (csrc/pf_phase.cpp): per-phase clocks of the prefill custom ops
@@ -267,6 +291,7 @@ pub struct GraphModel {
     pub maps: Vec<Mapped>,
     _dense_arena: Option<crate::uring::Arena>,
     pub(crate) _mtp_arena: Option<crate::uring::Arena>,
+    _ple_io: Option<Box<crate::ple_io::PleIo>>,
     _names: Vec<CString>,
     pub(crate) _mtp_names: Vec<CString>,
 }
@@ -290,6 +315,7 @@ impl GraphModel {
         }
         let mut names = Vec::new();
         let mut refs = Vec::new();
+        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
         for t in &s.tensors {
             let is_exp = t.name.contains("_exps.");
             let (data, region) = if let Some(m) = d.mats.get(&t.name) {
@@ -304,6 +330,18 @@ impl GraphModel {
                     .ok_or_else(|| format!("{}: shard {} not mapped", t.name, t.shard))?;
                 tensor_in_mapping(t.off, t.bytes, mp.len)
                     .map_err(|e| format!("{}: {e}", t.name))?;
+                if t.name == "per_layer_token_embd.weight" && t.shape.len() >= 2 && t.shape[1] > 0 {
+                    let n_rows = t.shape[1];
+                    if t.bytes % n_rows == 0 {
+                        ple_backing = Some((
+                            s.files[t.shard].path.clone(),
+                            t.off,
+                            mp.len as u64,
+                            (t.bytes / n_rows) as usize,
+                            n_rows,
+                        ));
+                    }
+                }
                 // SAFETY: [off, off + bytes) lies inside the mapping of its shard (checked above).
                 (
                     unsafe { mp.ptr.add(t.off as usize) } as *mut c_void,
@@ -349,7 +387,11 @@ impl GraphModel {
         ple.eos = s
             .meta_u64_pub("qwen4exp.ple.eos_token_id")
             .ok_or("ple eos")? as i32;
-        Self::from_refs(maps, None, names, &refs, &regions, &ple)
+        let mut model = Self::from_refs(maps, None, names, &refs, &regions, &ple)?;
+        if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
+            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
+        }
+        Ok(model)
     }
 
     pub fn qwen4_35b(path: &std::path::Path) -> Result<Self, String> {
@@ -412,11 +454,25 @@ impl GraphModel {
         let mut refs = Vec::with_capacity(weights.tensors.len());
         let mut names = Vec::with_capacity(weights.tensors.len());
         let mut repack_jobs: Vec<(usize, u32, usize, usize, usize)> = Vec::new();
+        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
         let mut dense_off = 0usize;
         for (shard, t) in &weights.tensors {
             let off = weights.files[*shard].header.data_offset + t.offset;
             let mp = &maps[*shard];
             tensor_in_mapping(off, t.bytes(), mp.len)?;
+            if t.name == "per_layer_token_embd.weight" && t.shape.len() >= 2 && t.shape[1] > 0 {
+                let n_rows = t.shape[1];
+                let tbytes = t.bytes();
+                if tbytes % n_rows == 0 {
+                    ple_backing = Some((
+                        weights.files[*shard].path.clone(),
+                        off,
+                        mp.len as u64,
+                        (tbytes / n_rows) as usize,
+                        n_rows,
+                    ));
+                }
+            }
             let mut ne = [1; 4];
             for (dim, size) in ne.iter_mut().zip(&t.shape) {
                 *dim = *size as i64;
@@ -555,14 +611,57 @@ impl GraphModel {
             eos: weights.eos,
             qwen4_35b: 1,
         };
-        let model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
+        let mut model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
         #[cfg(target_arch = "aarch64")]
         for (name_idx, _, _, _, _) in &repack_jobs {
             // SAFETY: valid model and CString owned by model._names.
             let rc = unsafe { fg_model_mark_repacked(model.m, model._names[*name_idx].as_ptr()) };
             assert_eq!(rc, 0, "fg_model_mark_repacked failed");
         }
+        if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
+            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
+        }
         Ok(model)
+    }
+
+    fn try_attach_ple_io(
+        &mut self,
+        path: &std::path::Path,
+        off: u64,
+        file_len: u64,
+        row_bytes: usize,
+        n_rows: u64,
+    ) {
+        match crate::ple_io::PleIo::open(
+            path,
+            off,
+            file_len,
+            row_bytes,
+            n_rows,
+            crate::ple_io::DEFAULT_CACHE_BYTES,
+        ) {
+            Ok(ple_io) => {
+                let st = ple_io.stats();
+                let ud = (&*ple_io as *const crate::ple_io::PleIo) as *mut c_void;
+                // SAFETY: `_ple_io` is boxed (stable heap address) and dropped after `fg_model_free`.
+                unsafe {
+                    fg_model_set_ple_fn(self.m, Some(crate::ple_io::PleIo::callback()), ud);
+                }
+                self._ple_io = Some(ple_io);
+                eprintln!(
+                    "qwen4-ple: async io_uring O_DIRECT enabled (row_bytes={row_bytes}, cache={:.1} MiB, {} rows)",
+                    st.cache_bytes as f64 / (1024.0 * 1024.0),
+                    st.cache_cap_rows,
+                );
+            }
+            Err(e) => {
+                eprintln!("qwen4-ple: fallback to mmap get_rows ({e})");
+            }
+        }
+    }
+
+    pub fn ple_stats(&self) -> Option<crate::ple_io::PleStats> {
+        self._ple_io.as_ref().map(|p| p.stats())
     }
 
     /// Mark a named 2-D dense trunk tensor as eligible for the optional NPU prefill callback.
@@ -612,6 +711,7 @@ impl GraphModel {
             maps,
             _dense_arena: dense_arena,
             _mtp_arena: None,
+            _ple_io: None,
             _names: names,
             _mtp_names: Vec::new(),
         })
@@ -1188,6 +1288,14 @@ pub fn selftest_fast_ops(nth: usize) -> bool {
     unsafe { fg_selftest_fast_ops(nth as c_int) == 0 }
 }
 
+/// Model-free parity test of `fg_ple_conv_silu_op` vs reference `im2col + mul_mat + permute + silu`
+/// for `nt = 1, 5, 64, 512` across F32, F16, and BF16 weights.
+#[cfg(target_arch = "aarch64")]
+pub fn selftest_ple_conv(nth: usize) -> bool {
+    // SAFETY: self-contained model-free check.
+    unsafe { fg_selftest_ple_conv(nth as c_int) == 0 }
+}
+
 /// Multi-column dense matmul self-test (synthetic, no model): tiles == scalar definitions, op bitwise == ggml_mul_mat.
 pub fn selftest_dense(nth: usize) -> bool {
     // SAFETY: self-contained.
@@ -1318,6 +1426,188 @@ mod s1_tests {
     fn fast_neon_ops_selftest() {
         assert!(super::selftest_fast_ops(1));
         assert!(super::selftest_fast_ops(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn ple_conv_silu_prefill_parity() {
+        assert!(super::selftest_ple_conv(1));
+        assert!(super::selftest_ple_conv(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn ple_gather_bitwise_parity_all_quant_types() {
+        use std::io::Write;
+        use std::path::{Path, PathBuf};
+
+        unsafe extern "C" fn always_fail_ple(
+            _phase: std::ffi::c_int,
+            _rows: *const i32,
+            _n_rows: i64,
+            _raw_out: *mut *const u8,
+            _ith: std::ffi::c_int,
+            _nth: std::ffi::c_int,
+            _ud: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            -1
+        }
+
+        let base_dir = if Path::new("/var/tmp").is_dir() {
+            PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_dir.join(format!("oxe-ple-gather-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Test IQ4_NL (Qwen4-35B 128 & Flash 160), Q4_0, Q4_K, Q8_0, F16, BF16, and F32.
+        let cases: &[(i32, i64, &str)] = &[
+            (20, 128, "IQ4_NL_128"),
+            (20, 160, "IQ4_NL_160"),
+            (2, 128, "Q4_0_128"),
+            (12, 256, "Q4_K_256"),
+            (8, 128, "Q8_0_128"),
+            (1, 128, "F16_128"),
+            (30, 128, "BF16_128"),
+            (0, 128, "F32_128"),
+        ];
+
+        let mut rng = 0x1234_5678u32;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((rng >> 8) as i32 as f32 / 8388608.0) - 1.0
+        };
+
+        for &(ty, ne0, label) in cases {
+            let n_rows_total = 512i64;
+            let row_bytes = unsafe { super::fg_row_size(ty, ne0) };
+            assert!(row_bytes > 0, "{label}: invalid row_bytes");
+            let mut src_f32 = vec![0.0f32; (n_rows_total * ne0) as usize];
+            for v in &mut src_f32 {
+                *v = next_f32() * 1.5;
+            }
+            let mut weight_buf = vec![0u8; (n_rows_total as usize) * row_bytes];
+            let qrc = unsafe {
+                super::fg_quantize_test_rows(
+                    ty,
+                    src_f32.as_ptr(),
+                    weight_buf.as_mut_ptr().cast(),
+                    n_rows_total,
+                    ne0,
+                )
+            };
+            assert_eq!(qrc, 0, "{label}: quantize failed");
+
+            // Non-4096 base offset so rows straddle 4 KiB page boundaries & EOF is unaligned.
+            let base_offset = 173u64;
+            let path = dir.join(format!("{label}.bin"));
+            {
+                let mut f = std::fs::File::create(&path).unwrap();
+                f.write_all(&vec![0xA5u8; base_offset as usize]).unwrap();
+                f.write_all(&weight_buf).unwrap();
+            }
+            let file_len = base_offset + weight_buf.len() as u64;
+
+            // Build a lookup batch containing straddling rows, EOF row, row 0, and duplicates.
+            let mut row_ids: Vec<i32> = Vec::new();
+            let mut n_straddlers = 0usize;
+            for r in 0..n_rows_total as i32 {
+                let off = base_offset + (r as u64) * (row_bytes as u64);
+                if off / 4096 != (off + row_bytes as u64 - 1) / 4096 {
+                    row_ids.push(r);
+                    n_straddlers += 1;
+                }
+            }
+            assert!(n_straddlers > 0, "{label}: expected straddling rows");
+            row_ids.push(0);
+            row_ids.push((n_rows_total - 1) as i32);
+            row_ids.push(row_ids[0]); // duplicate straddling row
+            for r in (1..200).step_by(5) {
+                row_ids.push(r);
+                row_ids.push(r); // duplicate in-batch
+            }
+
+            // 1. Test real async io_uring + O_DIRECT + small Clock row cache (misses, hits, evictions).
+            if let Ok(ple) = crate::ple_io::PleIo::open(
+                &path,
+                base_offset,
+                file_len,
+                row_bytes,
+                n_rows_total as u64,
+                8192, // small cache to force evictions too
+            ) {
+                let ud = (&*ple as *const crate::ple_io::PleIo) as *mut std::ffi::c_void;
+                for nth in [1usize, 8usize] {
+                    // Cold / mixed batch
+                    let rc = unsafe {
+                        super::fg_selftest_ple_gather(
+                            ty,
+                            ne0,
+                            n_rows_total,
+                            weight_buf.as_ptr().cast(),
+                            row_ids.as_ptr(),
+                            row_ids.len() as i64,
+                            nth as std::ffi::c_int,
+                            Some(crate::ple_io::PleIo::callback()),
+                            ud,
+                        )
+                    };
+                    assert_eq!(rc, 0, "{label} nth={nth} batch1 bitwise mismatch");
+
+                    // Hot cache-hit batch (recent rows including straddler + EOF)
+                    let hot = [0i32, (n_rows_total - 1) as i32, row_ids[0], 0i32];
+                    let rc2 = unsafe {
+                        super::fg_selftest_ple_gather(
+                            ty,
+                            ne0,
+                            n_rows_total,
+                            weight_buf.as_ptr().cast(),
+                            hot.as_ptr(),
+                            hot.len() as i64,
+                            nth as std::ffi::c_int,
+                            Some(crate::ple_io::PleIo::callback()),
+                            ud,
+                        )
+                    };
+                    assert_eq!(rc2, 0, "{label} nth={nth} hot-cache bitwise mismatch");
+                }
+                assert!(ple.stats().hits > 0, "{label}: expected cache hits");
+            }
+
+            // 2. Test explicit non-O_DIRECT / error fallback path (bitwise identical to ggml_get_rows).
+            let rc_none = unsafe {
+                super::fg_selftest_ple_gather(
+                    ty,
+                    ne0,
+                    n_rows_total,
+                    weight_buf.as_ptr().cast(),
+                    row_ids.as_ptr(),
+                    row_ids.len() as i64,
+                    4,
+                    None,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc_none, 0, "{label} fallback(None) bitwise mismatch");
+
+            let rc_err = unsafe {
+                super::fg_selftest_ple_gather(
+                    ty,
+                    ne0,
+                    n_rows_total,
+                    weight_buf.as_ptr().cast(),
+                    row_ids.as_ptr(),
+                    row_ids.len() as i64,
+                    4,
+                    Some(always_fail_ple),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc_err, 0, "{label} fallback(err) bitwise mismatch");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_arch = "aarch64")]

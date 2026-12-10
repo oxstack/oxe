@@ -189,6 +189,23 @@ void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
 int fg_model_mark_gpu(fg_model * m, const char * name);
 void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
 
+// Optional async PLE (per_layer_token_embd) O_DIRECT + io_uring + row-cache callback.
+// FG_PLE_LAUNCH: called before Layer 0 on all graph threads (acts on ith == 0) to submit async reads.
+// FG_PLE_WAIT: called at Layer 1 on all graph threads before parallel dequant; sets *raw_out to
+//   contiguous raw quantized rows [n_rows * row_bytes], valid until the next FG_PLE_LAUNCH.
+// Non-zero return from either phase falls back to reading per_layer_token_embd via mmap.
+enum { FG_PLE_LAUNCH = 0, FG_PLE_WAIT = 1 };
+typedef int (*fg_ple_io_fn)(int phase, const int32_t * rows, int64_t n_rows,
+                            const uint8_t ** raw_out, int ith, int nth, void * userdata);
+void fg_model_set_ple_fn(fg_model * m, fg_ple_io_fn fn, void * userdata);
+
+// Model-free parity tests for PLE dilated conv1d + SiLU and async PLE gather vs ggml_get_rows.
+int fg_selftest_ple_conv(int nth);
+int fg_quantize_test_rows(int32_t ggml_ty, const float * src, void * dst, int64_t n_rows, int64_t ne0);
+int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, const void * weight_data,
+                           const int32_t * row_ids, int64_t n_lookup, int nth,
+                           fg_ple_io_fn ple_fn, void * ple_ud);
+
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
 

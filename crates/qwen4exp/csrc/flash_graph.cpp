@@ -132,6 +132,8 @@ struct fg_model {
     struct fg_mtp_model * mtp = nullptr;
     ggml_tensor *tok_embd = nullptr, *output = nullptr, *hc_head_norm = nullptr, *hc_head_down = nullptr, *hc_head_up = nullptr;
     ggml_tensor * per_layer_tok_embd = nullptr;
+    fg_ple_io_fn ple_fn = nullptr;
+    void * ple_ud = nullptr;
     std::unordered_set<const ggml_tensor *> npu_tensors;
     std::unordered_set<const ggml_tensor *> npu_fused_qkv_gate;
     std::unordered_set<const ggml_tensor *> npu_fused_shexp;
@@ -5085,18 +5087,22 @@ void bf16_mm_op(ggml_tensor * dst, int ith, int nth, void *) {
 #endif
 
 // one ubatch's graph: the llm_graph_context pieces qwen4exp uses, nothing else
-// Tree-aware PLE dilated conv1d + SiLU (used in Qwen4-35B-A3B verify mode).
-// src = {padded [hist + nt, hc_dim] F32, w [kern, hc_dim] (F32 or F16/BF16)}.
-// dst = [hc_dim, nt] F32. ud = fg_ctx *.
+// Tree-aware & prefill-vectorized PLE dilated conv1d + SiLU (Qwen4-35B-A3B decode, verify, and prefill).
+// src = {padded [hist + nt, hc_dim] F32, w [kern, hc_dim] (F32, F16, or BF16)}.
+// dst = [hc_dim, nt] F32. ud = fg_ctx * (may be nullptr in standalone tests).
 static void fg_ple_conv_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const fg_ctx * c = (const fg_ctx *) ud;
     const ggml_tensor * padded = dst->src[0];
     const ggml_tensor * w = dst->src[1];
     const int64_t hc_dim = dst->ne[0];
     const int64_t nt = dst->ne[1];
-    const int64_t hist = PLE_HIST;
-    const int64_t ch0 = hc_dim * ith / nth;
-    const int64_t ch1 = hc_dim * (ith + 1) / nth;
+    // Align channel slices to multiples of 4 so ggml_vec_silu_f32 takes the identical 4-wide NEON
+    // path as ggml_silu across all thread counts.
+    const int64_t n_groups = (hc_dim + 3) / 4;
+    const int64_t ch0 = std::min<int64_t>(hc_dim, (n_groups * ith / nth) * 4);
+    const int64_t ch1 = std::min<int64_t>(hc_dim, (n_groups * (ith + 1) / nth) * 4);
+    if (ch0 >= ch1) return;
+
     const bool is_tree = c && c->tree.active && nt <= FG_GRAPH_SLOTS;
     const char * pbase = (const char *) padded->data;
     const size_t pnb1 = padded->nb[1];
@@ -5104,9 +5110,7 @@ static void fg_ple_conv_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) 
     const size_t wnb1 = w->nb[1];
     float * dbase = (float *) dst->data;
 
-    for (int64_t ch = ch0; ch < ch1; ++ch) {
-        const float * prow = (const float *) (pbase + (size_t) ch * pnb1);
-        float wk[PLE_KERN];
+    auto load_wk = [&](int64_t ch, float wk[PLE_KERN]) {
         if (w->type == GGML_TYPE_F32) {
             const float * wr = (const float *) (wbase + (size_t) ch * wnb1);
             for (int k = 0; k < PLE_KERN; ++k) wk[k] = wr[k];
@@ -5117,20 +5121,137 @@ static void fg_ple_conv_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) 
             const ggml_bf16_t * wr = (const ggml_bf16_t *) (wbase + (size_t) ch * wnb1);
             for (int k = 0; k < PLE_KERN; ++k) wk[k] = ggml_bf16_to_fp32(wr[k]);
         }
-        for (int64_t t = 0; t < nt; ++t) {
-            float acc = 0.0f;
-            if (is_tree) {
+    };
+
+    static_assert(PLE_KERN == 4 && PLE_NGRAM == 3 && PLE_HIST == 9, "PLE kernel geometry mismatch");
+
+    if (is_tree) {
+        for (int64_t ch = ch0; ch < ch1; ++ch) {
+            const float * prow = (const float *) (pbase + (size_t) ch * pnb1);
+            float wk[PLE_KERN];
+            load_wk(ch, wk);
+            for (int64_t t = 0; t < nt; ++t) {
                 const int32_t * tp = c->tree.ple_tap[t];
-                for (int k = 0; k < PLE_KERN; ++k) acc += prow[tp[k]] * wk[k];
-            } else {
-                for (int k = 0; k < PLE_KERN; ++k) {
-                    const int64_t idx = hist - (PLE_KERN - 1 - k) * PLE_NGRAM + t;
-                    acc += prow[idx] * wk[k];
+                float acc = prow[tp[0]] * wk[0];
+                acc = std::fmaf(prow[tp[1]], wk[1], acc);
+                acc = std::fmaf(prow[tp[2]], wk[2], acc);
+                acc = std::fmaf(prow[tp[3]], wk[3], acc);
+                dbase[t * hc_dim + ch] = acc;
+            }
+        }
+        const int64_t nch = ch1 - ch0;
+        for (int64_t t = 0; t < nt; ++t) {
+            float * drow = dbase + t * hc_dim + ch0;
+            ggml_vec_silu_f32((int) nch, drow, drow);
+        }
+        return;
+    }
+
+    // Linear path (decode, linear verify, and prefill):
+    // Tile CH_BLK=16 channels x T_BLK=64 tokens in L1 so reads along padded [hist + nt] are
+    // contiguous (NEON 4-wide over t), stores into dst [hc_dim, nt] are contiguous cache-line
+    // writes along ch (avoiding 32 KiB-stride L1 aliasing on prefill), and ggml_vec_silu_f32
+    // runs batched in-place on each contiguous channel block.
+    constexpr int64_t CH_BLK = 16;
+    constexpr int64_t T_BLK = 64;
+    alignas(64) float tile[CH_BLK][T_BLK];
+    float wk_blk[CH_BLK][PLE_KERN];
+
+    for (int64_t cb0 = ch0; cb0 < ch1; cb0 += CH_BLK) {
+        const int64_t cb = std::min<int64_t>(CH_BLK, ch1 - cb0);
+        for (int64_t ci = 0; ci < cb; ++ci) {
+            load_wk(cb0 + ci, wk_blk[ci]);
+        }
+        for (int64_t t0 = 0; t0 < nt; t0 += T_BLK) {
+            const int64_t tb = std::min<int64_t>(T_BLK, nt - t0);
+            for (int64_t ci = 0; ci < cb; ++ci) {
+                const float * prow = (const float *) (pbase + (size_t) (cb0 + ci) * pnb1) + t0;
+                const float w0 = wk_blk[ci][0];
+                const float w1 = wk_blk[ci][1];
+                const float w2 = wk_blk[ci][2];
+                const float w3 = wk_blk[ci][3];
+                float * dst_t = tile[ci];
+                int64_t j = 0;
+#if defined(__ARM_NEON)
+                const float32x4_t vw0 = vdupq_n_f32(w0);
+                const float32x4_t vw1 = vdupq_n_f32(w1);
+                const float32x4_t vw2 = vdupq_n_f32(w2);
+                const float32x4_t vw3 = vdupq_n_f32(w3);
+                for (; j + 4 <= tb; j += 4) {
+                    float32x4_t acc = vmulq_f32(vld1q_f32(prow + j + 0), vw0);
+                    acc = vfmaq_f32(acc, vld1q_f32(prow + j + 3), vw1);
+                    acc = vfmaq_f32(acc, vld1q_f32(prow + j + 6), vw2);
+                    acc = vfmaq_f32(acc, vld1q_f32(prow + j + 9), vw3);
+                    vst1q_f32(dst_t + j, acc);
+                }
+#endif
+                for (; j < tb; ++j) {
+                    float acc = prow[j + 0] * w0;
+                    acc = std::fmaf(prow[j + 3], w1, acc);
+                    acc = std::fmaf(prow[j + 6], w2, acc);
+                    acc = std::fmaf(prow[j + 9], w3, acc);
+                    dst_t[j] = acc;
                 }
             }
-            float y = 0.0f;
-            ggml_vec_silu_f32(1, &y, &acc);
-            dbase[t * hc_dim + ch] = y;
+            for (int64_t j = 0; j < tb; ++j) {
+                float * drow = dbase + (t0 + j) * hc_dim + cb0;
+                for (int64_t ci = 0; ci < cb; ++ci) {
+                    drow[ci] = tile[ci][j];
+                }
+                ggml_vec_silu_f32((int) cb, drow, drow);
+            }
+        }
+    }
+}
+
+// Async PLE launch (runs before Layer 0): submits O_DIRECT io_uring reads for ple_rows[0..n_rows).
+// src = {per_layer_tok_embd, ple_rows}. dst = [1] F32 status token (1.0 = async ok, 0.0 = fallback).
+static void fg_ple_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const fg_model * m = (const fg_model *) ud;
+    if (ith != 0) return;
+    const ggml_tensor * rows_t = dst->src[1];
+    const int64_t n_rows = ggml_nelements(rows_t);
+    int rc = -1;
+    if (m && m->ple_fn) {
+        rc = m->ple_fn(FG_PLE_LAUNCH, (const int32_t *) rows_t->data, n_rows, nullptr, 0, nth, m->ple_ud);
+    }
+    ((float *) dst->data)[0] = (rc == 0) ? 1.0f : 0.0f;
+}
+
+// Async PLE wait + parallel dequant (runs at Layer 1 right before build_ple):
+// awaits async O_DIRECT io_uring batch and dequantizes all rows across nth threads via ggml's
+// type traits (bitwise identical to ggml_get_rows for every ggml type), falling back to mmap on error.
+// src = {per_layer_tok_embd, ple_rows, ple_tok}. dst = [ne0, n_rows] F32.
+static void fg_ple_gather_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const fg_model * m = (const fg_model *) ud;
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * rows_t = dst->src[1];
+    const ggml_tensor * tok = dst->src[2];
+    const int64_t ne0 = w->ne[0];
+    const int64_t n_rows = ggml_nelements(rows_t);
+    const int32_t * rows = (const int32_t *) rows_t->data;
+    const size_t row_bytes = w->nb[1];
+    const uint8_t * raw_rows = nullptr;
+    int rc = -1;
+    if (m && m->ple_fn && ((const float *) tok->data)[0] > 0.5f) {
+        rc = m->ple_fn(FG_PLE_WAIT, rows, n_rows, &raw_rows, ith, nth, m->ple_ud);
+    }
+    const bool use_raw = (rc == 0 && raw_rows != nullptr);
+    const ggml_to_float_t to_float = (w->type == GGML_TYPE_F32) ? nullptr : ggml_get_type_traits(w->type)->to_float;
+    const int64_t r0 = n_rows * ith / nth;
+    const int64_t r1 = n_rows * (ith + 1) / nth;
+    const char * wbase = (const char *) w->data;
+    char * dbase = (char *) dst->data;
+    const size_t dnb1 = dst->nb[1];
+    for (int64_t r = r0; r < r1; ++r) {
+        float * dst_row = (float *) (dbase + (size_t) r * dnb1);
+        const void * src_row = use_raw
+            ? (const void *) (raw_rows + (size_t) r * row_bytes)
+            : (const void *) (wbase + (size_t) rows[r] * row_bytes);
+        if (w->type == GGML_TYPE_F32) {
+            std::memcpy(dst_row, src_row, (size_t) ne0 * sizeof(float));
+        } else {
+            to_float(src_row, dst_row, ne0);
         }
     }
 }
@@ -5353,12 +5474,16 @@ struct G {
             // Overlap Hexagon HMX hc_down [8192 -> 256] with CPU hc_inject [8192 -> 4].
             ggml_tensor * la[2] = {w_down, xn};
             ggml_tensor * d_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2, npu_mm_launch_op, GGML_N_TASKS_MAX, &c);
+            cb(d_tok, "npu_hc_down_launch", il);
             ggml_build_forward_expand(gf, d_tok);
-            inject = ggml_scale(ctx0, mm(w_inject, xn), 1.0f / (float) HC);
+            ggml_tensor * inj_mm = mm(w_inject, xn);
+            cb(inj_mm, "hc_inject_mm", il);
+            inject = ggml_scale(ctx0, inj_mm, 1.0f / (float) HC);
             cb(inject, "hc_inject", il);
             ggml_build_forward_expand(gf, inject);
             ggml_tensor * wa[3] = {w_down, xn, d_tok};
             lo_raw = ggml_custom_4d(ctx0, GGML_TYPE_F32, w_down->ne[1], nt, 1, 1, wa, 3, npu_mm_wait_op, GGML_N_TASKS_MAX, &c);
+            cb(lo_raw, "npu_hc_down_wait", il);
         } else {
             lo_raw = mm(w_down, xn);
         }
@@ -5490,7 +5615,9 @@ struct G {
         const int64_t hc_dim = HC * m.shape.embedding;
         const Layer & L = m.layers[il];
         ggml_tensor * key = mm(L.ple_key, emb);
+        cb(key, "ple_key_mm", il);
         ggml_tensor * value = mm(L.ple_value, emb);
+        cb(value, "ple_value_mm", il);
         auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
             ggml_tensor * t = ggml_reshape_3d(ctx0, x, m.shape.embedding, HC, n_tokens);
             return build_norm(t, w, -1);
@@ -5512,22 +5639,14 @@ struct G {
         const int64_t n_seqs = 1, n_seq_tokens = n_tokens;
         ggml_tensor * padded = build_conv_state_at(c.p_l, ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs), hist, hc_dim, il);
         ggml_tensor *conv_out;
-        if (m.shape.layers == qwen4_35b_shape.layers && vmode == 1) {
+        if (m.shape.layers == qwen4_35b_shape.layers) {
             ggml_tensor * pa[2] = {padded, L.ple_conv1d};
             conv_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, hc_dim, n_seq_tokens, 1, 1, pa, 2,
                                       fg_ple_conv_silu_op, GGML_N_TASKS_MAX, &c);
+            cb(conv_out, "ple_conv_silu", il);
             conv_out = ggml_reshape_3d(ctx0, conv_out, m.shape.embedding, HC, n_tokens);
             cb(conv_out, "ple_conv_out", il);
             return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
-        } else if (m.shape.layers == qwen4_35b_shape.layers) {
-            ggml_tensor *history = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-            ggml_tensor *kernel = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-            ggml_tensor *windows = ggml_im2col(ctx0, kernel, history, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-            windows = ggml_reshape_4d(ctx0, windows, kern, n_seq_tokens, hc_dim, n_seqs);
-            ggml_tensor *w = ggml_cast(ctx0, L.ple_conv1d, GGML_TYPE_F32);
-            w = ggml_reshape_3d(ctx0, w, kern, 1, hc_dim);
-            conv_out = ggml_mul_mat(ctx0, w, windows);
-            conv_out = ggml_cont(ctx0, ggml_permute(ctx0, conv_out, 2, 1, 0, 3));
         } else {
             conv_out = nullptr;
             for (int64_t k = 0; k < kern; ++k) {
@@ -5565,6 +5684,7 @@ struct G {
             void * bar_ud = (n_tokens > 5) ? (void *) c.fuse_barrier() : nullptr;
             pooled_new = ggml_custom_4d(ctx0, GGML_TYPE_F32, IDX_D, n_new_g, 1, 1, qa, 5,
                                         fg_qsa_k_write_and_pool_op, GGML_N_TASKS_MAX, bar_ud);
+            cb(pooled_new, "qsa_k_pool", il);
         }
 #endif
         if (!pooled_new) {
@@ -5596,6 +5716,7 @@ struct G {
             pooled_st->type == GGML_TYPE_F16 && pooled_new->type == GGML_TYPE_F32 && new_pool_rep->type == GGML_TYPE_I64) {
             ggml_tensor * pw_a[4] = {pooled_st, pooled_new, new_pool_rep, c.pk_l[il]};
             ggml_tensor * pw = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, pw_a, 4, fg_qsa_pool_write_op, GGML_N_TASKS_MAX, nullptr);
+            cb(pw, "qsa_pool_write", il);
             ggml_build_forward_expand(gf, pw);
             return pw; // caller uses c.pk_l[il] + pw dependency token
         }
@@ -5614,6 +5735,7 @@ struct G {
         GGML_ASSERT(KPOOL * n_top_pool + tail_idxs->ne[0] <= n_sel);
 
         ggml_tensor * q = mm(L.index_q_proj, cur);
+        cb(q, "indexer_q_mm", il);
         q = ggml_reshape_3d(ctx0, q, IDX_D, IDX_H, n_tokens);
         q = build_norm(q, L.index_q_norm, il);
         q = ggml_rope_multi(ctx0, q, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
@@ -5624,6 +5746,7 @@ struct G {
             ggml_tensor * qa[7] = {pooled_st, q, pool_cells, pool_mask, pool_idxs, tail_idxs, use_pk ? kv_upd : nullptr};
             ggml_tensor * sel = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1 + n_sel, n_tokens, 1, 1,
                                                qa, use_pk ? 7 : 6, fg_qsa_select_op, GGML_N_TASKS_MAX, c.qwen4_attn);
+            cb(sel, "qsa_select", il);
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) n_kv;
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) n_top_pool;
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = use_pk ? 1 : 0;
@@ -5678,6 +5801,7 @@ struct G {
             ggml_tensor *inputs[] = {q, k, v, sel};
             cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, HEAD_D, m.shape.heads, n_tokens, 1, inputs, 4,
                                  qwen4_attention, GGML_N_TASKS_MAX, c.qwen4_attn);
+            cb(cur, "qwen4_attn", il);
         } else if (c.opts.fixed_attn) {
             const int64_t nb = (n_kv + FG_ATTN_BLOCK - 1) / FG_ATTN_BLOCK;
             ggml_tensor * pa[4] = {q, k, v, sel};
@@ -5865,6 +5989,7 @@ struct G {
             // Overlap Hexagon HMX `wq` with CPU `build_qsa_sel` + `wk` (norm + RoPE) + `wv`.
             ggml_tensor * la[2] = {L.wq, cur};
             ggml_tensor * wq_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2, npu_mm_launch_op, GGML_N_TASKS_MAX, &c);
+            cb(wq_tok, "npu_wq_launch", il);
             ggml_build_forward_expand(gf, wq_tok);
 
             sel = build_qsa_sel(cur, il);
@@ -5952,7 +6077,9 @@ struct G {
         }
         if (gate->ne[0] == HEAD_D && gate->ne[1] == m.shape.heads && gate->ne[2] == n_tokens) {
             ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, HEAD_D, m.shape.heads, n_tokens);
-            cur = ggml_reshape_2d(ctx0, build_mul_sigmoid(cur3, gate), HEAD_D * m.shape.heads, n_tokens);
+            ggml_tensor * g_out = build_mul_sigmoid(cur3, gate);
+            cb(g_out, "attn_mul_sig", il);
+            cur = ggml_reshape_2d(ctx0, g_out, HEAD_D * m.shape.heads, n_tokens);
         } else {
             cur = build_mul_sigmoid(cur, gate);
         }
@@ -6075,11 +6202,14 @@ struct G {
             // Overlap Hexagon HMX fused `qkv_gate` with CPU `ssm_beta` + `ssm_alpha` + `sigmoid/softplus/gate`.
             ggml_tensor * la[3] = {L.wqkv, L.wqkv_gate, cur};
             ggml_tensor * qg_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3, npu_qkv_gate_launch_op, GGML_N_TASKS_MAX, &c);
+            cb(qg_tok, "npu_qkv_launch", il);
             ggml_build_forward_expand(gf, qg_tok);
 
             beta = mm(L.ssm_beta, cur);
+            cb(beta, "beta_mm", il);
             beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
             ggml_tensor * alpha = mm(L.ssm_alpha, cur);
+            cb(alpha, "alpha_mm", il);
             alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
             cb(beta, "beta", il);
             cb(alpha, "alpha", il);
@@ -6430,6 +6560,7 @@ struct G {
         if (npu_shexp) {
             ggml_tensor * la[3] = {L.ffn_gate_shexp, L.ffn_up_shexp, cur};
             shexp_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3, npu_shexp_gate_up_launch_op, GGML_N_TASKS_MAX, &c);
+            cb(shexp_tok, "npu_shexp_launch", il);
             ggml_build_forward_expand(gf, shexp_tok);
         }
         ggml_tensor * moe_out = build_moe_ffn(cur, il);
@@ -6453,6 +6584,7 @@ struct G {
                 // Overlap Hexagon HMX ffn_down_shexp [512 -> 2048] with CPU shared_gate + sigmoid.
                 ggml_tensor * la[2] = {L.ffn_down_shexp, g};
                 ggml_tensor * dn_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2, npu_mm_launch_op, GGML_N_TASKS_MAX, &c);
+                cb(dn_tok, "npu_shexp_dn_launch", il);
                 ggml_build_forward_expand(gf, dn_tok);
                 shared_gate = mm(L.ffn_gate_inp_shexp, cur);
                 cb(shared_gate, "shared_expert_gate", il);
@@ -6505,10 +6637,30 @@ struct G {
         // PLE input (build_inp_ple)
         ple_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, PLE_HEADS * n_tokens);
         ggml_set_input(ple_rows);
-        ggml_tensor * ple_emb = ggml_get_rows(ctx0, m.per_layer_tok_embd, ple_rows);
-        ple_emb = ggml_reshape_2d(ctx0, ple_emb, m.shape.ple_width * PLE_HEADS, n_tokens);
-        cb(ple_emb, "ple_embd", -1);
-        ggml_build_forward_expand(gf, ple_emb);
+        ggml_tensor * ple_emb = nullptr;
+        const bool ple_async = m.ple_fn && m.per_layer_tok_embd &&
+            (m.per_layer_tok_embd->type == GGML_TYPE_F32 ||
+             ggml_get_type_traits(m.per_layer_tok_embd->type)->to_float != nullptr);
+        if (ple_async) {
+            ggml_tensor * la[2] = {m.per_layer_tok_embd, ple_rows};
+            ggml_tensor * ple_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2,
+                                                   fg_ple_launch_op, GGML_N_TASKS_MAX, &m);
+            cb(ple_tok, "ple_launch", -1);
+            ggml_build_forward_expand(gf, ple_tok);
+            ggml_tensor * ga[3] = {m.per_layer_tok_embd, ple_rows, ple_tok};
+            ple_emb = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.ple_width, PLE_HEADS * n_tokens, 1, 1, ga, 3,
+                                     fg_ple_gather_op, GGML_N_TASKS_MAX, &m);
+            cb(ple_emb, "ple_gather", -1);
+            ple_emb = ggml_reshape_2d(ctx0, ple_emb, m.shape.ple_width * PLE_HEADS, n_tokens);
+            cb(ple_emb, "ple_embd", -1);
+            // Intentionally NOT expanded before Layer 0: build_ple at il == PLE_LAYER (layer 1)
+            // pulls ple_gather into the graph AFTER Layer 0 completes, overlapping NVMe I/O with Layer 0.
+        } else {
+            ple_emb = ggml_get_rows(ctx0, m.per_layer_tok_embd, ple_rows);
+            ple_emb = ggml_reshape_2d(ctx0, ple_emb, m.shape.ple_width * PLE_HEADS, n_tokens);
+            cb(ple_emb, "ple_embd", -1);
+            ggml_build_forward_expand(gf, ple_emb);
+        }
         // token embeddings (build_inp_embd; the token path)
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_name(inp_tokens, "inp_tokens");
@@ -8179,7 +8331,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     }
     const bool skip_output = (vmode != 1) && (logits == nullptr) && !(dump && dump->dir);
     const uint64_t key[6] = {n_kv, n_pool, n_new_g, (uint64_t) n_sel | (uint64_t) std::min(c->per_tok_cap, 0xffff) << 32,
-                             (uint64_t) (uintptr_t) c->expert_fn,
+                             (uint64_t) (uintptr_t) c->expert_fn ^ ((uint64_t) (uintptr_t) m.ple_fn << 1),
                              (uint64_t) c->opts.fixed_attn | (uint64_t) c->opts.shexp_first << 8 | (uint64_t) c->opts.batch_min_tokens << 16 |
                              (uint64_t) (skip_output ? 1 : 0) << 39 | (uint64_t) c->opts.rs_view << 40 | (uint64_t) c->opts.fuse << 48};
     const bool reuse = cacheable && dslot->valid && std::memcmp(key, dslot->key, sizeof key) == 0;
@@ -8647,6 +8799,12 @@ void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
     c->gpu_failed = false;
 }
 
+void fg_model_set_ple_fn(fg_model * m, fg_ple_io_fn fn, void * userdata) {
+    if (!m) return;
+    m->ple_fn = fn;
+    m->ple_ud = userdata;
+}
+
 int fg_selftest_repack(int nth) {
     if (!g_repack_ops.gemv_q4k) {
         std::fprintf(stderr, "fg_selftest_repack: repack ops not registered\n");
@@ -9091,6 +9249,143 @@ int fg_selftest_fast_ops(int nth) {
     ggml_free(ctx);
     return ok ? 0 : 1;
 #endif
+}
+
+int fg_selftest_ple_conv(int nth) {
+    ggml_init_params gp = { 256u * 1024u * 1024u, nullptr, false };
+    ggml_context * ctx = ggml_init(gp);
+    if (!ctx) return 1;
+    uint32_t rng = 0x9e3779b9u;
+    auto rnd = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((int32_t) (rng >> 8) / 8388608.0f) - 1.0f;
+    };
+    bool ok = true;
+    const int64_t hc_dim = 512; // representative multiple of 4 & 16
+    const int64_t kern = PLE_KERN, dil = PLE_NGRAM, hist = PLE_HIST;
+    const ggml_type wtypes[3] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    for (ggml_type wty : wtypes) {
+        for (int64_t nt : {1, 5, 64, 512}) {
+            ggml_tensor * padded = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hist + nt, hc_dim, 1);
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, wty, kern, hc_dim);
+            for (int64_t i = 0; i < ggml_nelements(padded); ++i) ((float *) padded->data)[i] = rnd() * 1.5f;
+            std::vector<float> wf((size_t) (kern * hc_dim));
+            for (auto & v : wf) v = rnd() * 0.5f;
+            if (wty == GGML_TYPE_F32) {
+                std::memcpy(w->data, wf.data(), wf.size() * sizeof(float));
+            } else {
+                ggml_quantize_chunk(wty, wf.data(), w->data, 0, hc_dim, kern, nullptr);
+            }
+
+            // Reference path (previous prefill graph: im2col -> mul_mat -> permute -> cont -> silu)
+            ggml_tensor * history = ggml_reshape_3d(ctx, padded, padded->ne[0], 1, hc_dim);
+            ggml_tensor * kernel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kern, 1);
+            ggml_tensor * windows = ggml_im2col(ctx, kernel, history, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+            windows = ggml_reshape_4d(ctx, windows, kern, nt, hc_dim, 1);
+            ggml_tensor * wf32 = ggml_cast(ctx, w, GGML_TYPE_F32);
+            wf32 = ggml_reshape_3d(ctx, wf32, kern, 1, hc_dim);
+            ggml_tensor * ref = ggml_mul_mat(ctx, wf32, windows);
+            ref = ggml_cont(ctx, ggml_permute(ctx, ref, 2, 1, 0, 3));
+            ref = ggml_silu(ctx, ref);
+            ref = ggml_cont(ctx, ref);
+
+            // Fast op under test
+            ggml_tensor * pa[2] = {padded, w};
+            ggml_tensor * got = ggml_custom_4d(ctx, GGML_TYPE_F32, hc_dim, nt, 1, 1, pa, 2,
+                                               fg_ple_conv_silu_op, GGML_N_TASKS_MAX, nullptr);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, ref);
+            ggml_build_forward_expand(gf, got);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+
+            const int64_t n = hc_dim * nt;
+            const float * rp = (const float *) ref->data;
+            const float * gp_out = (const float *) got->data;
+            float max_d = 0.0f;
+            for (int64_t i = 0; i < n; ++i) {
+                float d = std::fabs(rp[i] - gp_out[i]);
+                if (d > max_d) max_d = d;
+            }
+            if (!(max_d < 2e-6f)) {
+                std::fprintf(stderr, "fg_selftest_ple_conv FAIL ty=%d nt=%lld nth=%d max_d=%.3e\n",
+                             (int) wty, (long long) nt, nth, max_d);
+                ok = false;
+            }
+        }
+    }
+    ggml_free(ctx);
+    return ok ? 0 : 1;
+}
+
+int fg_quantize_test_rows(int32_t ggml_ty, const float * src, void * dst, int64_t n_rows, int64_t ne0) {
+    const ggml_type ty = (ggml_type) ggml_ty;
+    if (ty == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) n_rows * (size_t) ne0 * sizeof(float));
+        return 0;
+    }
+    ggml_quantize_chunk(ty, src, dst, 0, n_rows, ne0, nullptr);
+    return 0;
+}
+
+int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, const void * weight_data,
+                           const int32_t * row_ids, int64_t n_lookup, int nth,
+                           fg_ple_io_fn ple_fn, void * ple_ud) {
+    const ggml_type ty = (ggml_type) ggml_ty;
+    const size_t out_bytes = (size_t) ne0 * (size_t) n_lookup * sizeof(float);
+    const size_t mem = std::max<size_t>(32u << 20, out_bytes * 4 + (16u << 20));
+    std::vector<uint8_t> buf(mem);
+    ggml_init_params gp = { mem, buf.data(), false };
+    ggml_context * ctx = ggml_init(gp);
+    if (!ctx) return 1;
+
+    // Weight tensor points directly at caller's buffer (zero-copy view).
+    ggml_init_params wp = { 4 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * wctx = ggml_init(wp);
+    ggml_tensor * w = ggml_new_tensor_2d(wctx, ty, ne0, n_rows_total);
+    w->data = (void *) weight_data;
+
+    ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_lookup);
+    std::memcpy(ids->data, row_ids, (size_t) n_lookup * sizeof(int32_t));
+
+    ggml_tensor * ref = ggml_get_rows(ctx, w, ids);
+
+    fg_model dummy_m{};
+    dummy_m.per_layer_tok_embd = w;
+    dummy_m.ple_fn = ple_fn;
+    dummy_m.ple_ud = ple_ud;
+    ggml_tensor * la[2] = {w, ids};
+    ggml_tensor * tok = ggml_custom_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1, la, 2,
+                                       fg_ple_launch_op, GGML_N_TASKS_MAX, &dummy_m);
+    ggml_tensor * ga[3] = {w, ids, tok};
+    ggml_tensor * got = ggml_custom_4d(ctx, GGML_TYPE_F32, ne0, n_lookup, 1, 1, ga, 3,
+                                       fg_ple_gather_op, GGML_N_TASKS_MAX, &dummy_m);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, tok);
+    ggml_build_forward_expand(gf, ref);
+    ggml_build_forward_expand(gf, got);
+    ggml_graph_compute_with_ctx(ctx, gf, nth);
+
+    const bool exact = (std::memcmp(ref->data, got->data, out_bytes) == 0);
+    if (!exact) {
+        const float * rp = (const float *) ref->data;
+        const float * gp_out = (const float *) got->data;
+        int64_t mismatches = 0;
+        for (int64_t i = 0; i < ne0 * n_lookup; ++i) {
+            if (std::memcmp(&rp[i], &gp_out[i], sizeof(float)) != 0) {
+                if (mismatches < 5) {
+                    std::fprintf(stderr, "fg_selftest_ple_gather FAIL ty=%d row=%lld col=%lld ref=%g got=%g\n",
+                                 (int) ty, (long long) (i / ne0), (long long) (i % ne0), rp[i], gp_out[i]);
+                }
+                ++mismatches;
+            }
+        }
+        std::fprintf(stderr, "fg_selftest_ple_gather FAIL total mismatches=%lld\n", (long long) mismatches);
+    }
+    ggml_free(wctx);
+    ggml_free(ctx);
+    return exact ? 0 : 1;
 }
 
 } // extern "C"
