@@ -114,7 +114,7 @@ kernel_decls! {
         ple: *const FgPle,
     ) -> *mut FgModel;
     fn fg_model_free(m: *mut FgModel);
-    fn fg_ctx_new(m: *mut FgModel, n_ctx: u32) -> *mut FgCtx;
+    fn fg_ctx_new_kv(m: *mut FgModel, n_ctx: u32, kv_v_q4: c_int) -> *mut FgCtx;
     fn fg_ctx_free(c: *mut FgCtx);
     fn fg_ctx_clear(c: *mut FgCtx);
     fn fg_ctx_state_bytes(c: *const FgCtx) -> usize;
@@ -649,11 +649,15 @@ impl GraphCtx {
     /// S9 (REVIEW-v0.1.1): `fg_ctx_new` returns null when the context cannot be allocated; every later call would
     /// dereference it. Checked here, like `fg_model_new`.
     pub fn try_new(m: &GraphModel, n_ctx: u32) -> Result<GraphCtx, String> {
+        Self::try_new_kv(m, n_ctx, false)
+    }
+    /// Context allocation with optional `Q4_0` V-cache (`kv_v_q4 = true`, opt-in; K stays `Q8_0`).
+    pub fn try_new_kv(m: &GraphModel, n_ctx: u32, kv_v_q4: bool) -> Result<GraphCtx, String> {
         // SAFETY: valid model.
-        let c = unsafe { fg_ctx_new(m.m, n_ctx) };
+        let c = unsafe { fg_ctx_new_kv(m.m, n_ctx, c_int::from(kv_v_q4)) };
         if c.is_null() {
             return Err(format!(
-                "fg_ctx_new failed (n_ctx {n_ctx}): context allocation"
+                "fg_ctx_new_kv failed (n_ctx {n_ctx}, kv_v_q4 {kv_v_q4}): context allocation"
             ));
         }
         Ok(GraphCtx { c, abort: None })
@@ -989,6 +993,29 @@ impl GraphCtx {
                 "fg_decode: -7 (state dirty: an aborted decode was not rolled back)".to_string(),
             ),
             r => Err(format!("fg_decode: {r}")),
+        }
+    }
+
+    /// Quiet prefill ubatch: skips `head_mix` + `output.weight` when caller discards logits.
+    pub fn decode_quiet(&mut self, tokens: &[i32], n_threads: usize) -> Result<(), String> {
+        // SAFETY: valid context; null logits instructs fg_decode_impl to skip lm_head.
+        let r = unsafe {
+            fg_decode(
+                self.c,
+                tokens.as_ptr(),
+                tokens.len() as c_int,
+                n_threads as c_int,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        match r {
+            0 => Ok(()),
+            -6 => Err(DECODE_ABORTED.to_string()),
+            -7 => Err(
+                "fg_decode: -7 (state dirty: an aborted decode was not rolled back)".to_string(),
+            ),
+            r => Err(format!("fg_decode_quiet: {r}")),
         }
     }
 

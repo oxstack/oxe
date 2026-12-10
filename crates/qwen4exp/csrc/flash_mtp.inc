@@ -174,12 +174,22 @@ void mtp_fill_attn_inputs(G & g, int n_tokens, uint32_t p0, uint32_t n_kv, uint3
             }
         }
     }
+    if (g.inp_pos_last) {
+        int32_t * pl = (int32_t *) g.inp_pos_last->data;
+        const int32_t last_p = (int32_t) (p0 + (uint32_t) (n_tokens - 1));
+        pl[0] = last_p;
+        pl[1] = last_p;
+        pl[2] = last_p;
+        pl[3] = 0;
+    }
     if (g.pool_mask) {
         ggml_fp16_t * pm = (ggml_fp16_t *) g.pool_mask->data;
         const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
-        for (int i = 0; i < n_tokens; ++i) {
-            const int64_t rank = p0 + i;
-            ggml_fp16_t * row = pm + (size_t) i * n_pool;
+        const int64_t pm_rows = g.pool_mask->ne[1];
+        const int i_start = (pm_rows == 1 && n_tokens > 1) ? (n_tokens - 1) : 0;
+        for (int64_t r = 0; r < pm_rows; ++r) {
+            const int64_t rank = p0 + i_start + r;
+            ggml_fp16_t * row = pm + (size_t) r * n_pool;
             std::fill(row, row + n_pool, drop);
             const uint32_t nv = std::min<uint32_t>(n_pool_real, (uint32_t) ((rank + 1) / KPOOL));
             std::fill(row, row + nv, keep);
@@ -187,10 +197,12 @@ void mtp_fill_attn_inputs(G & g, int n_tokens, uint32_t p0, uint32_t n_kv, uint3
     }
     if (g.tail_idxs) {
         int32_t * tidx = (int32_t *) g.tail_idxs->data;
-        for (int i = 0; i < n_tokens; ++i) {
-            const int64_t rank = p0 + i;
+        const int64_t ti_rows = g.tail_idxs->ne[1];
+        const int i_start = (ti_rows == 1 && n_tokens > 1) ? (n_tokens - 1) : 0;
+        for (int64_t r = 0; r < ti_rows; ++r) {
+            const int64_t rank = p0 + i_start + r;
             const uint32_t n_tail = (uint32_t) ((rank + 1) % KPOOL);
-            for (uint32_t k = 0; k < KPOOL - 1; ++k) tidx[i * (KPOOL - 1) + k] = k < n_tail ? (int32_t) (rank - k) : sentinel;
+            for (uint32_t k = 0; k < KPOOL - 1; ++k) tidx[r * (KPOOL - 1) + k] = k < n_tail ? (int32_t) (rank - k) : sentinel;
         }
     }
 }
@@ -242,16 +254,14 @@ static void fg_gdn_replay_two_bank(fg_ctx * c, int m, int src_bank, int dst_bank
         const float * st_in = c->gdn_bank_ptr(il, src_bank) + (size_t) h * state_elems;
         float * st_out = c->gdn_bank_ptr(il, dst_bank) + (size_t) h * state_elems;
         alignas(64) float l1_state[128 * 128];
-        alignas(64) float aout_tmp[128];
         for (int t = 0; t < m; ++t) {
-            const float * qp = pq.q.data() + ((size_t) t * (size_t) H_k + (size_t) hk) * (size_t) S_v;
             const float * kp = pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) hk) * (size_t) S_v;
             const float * vp = pq.v.data() + ((size_t) t * (size_t) H_v + (size_t) h) * (size_t) S_v;
             const float gv   = pq.g[(size_t) t * (size_t) H_v + (size_t) h];
             const float bv   = pq.b[(size_t) t * (size_t) H_v + (size_t) h];
             const float * sin_t = (t == 0) ? st_in : l1_state;
             float * sout_t = (t == m - 1) ? st_out : l1_state;
-            fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout_tmp, /*stage_tmp=*/(t == m - 1));
+            fg_gdn_step_x4_from(sout_t, sin_t, nullptr, kp, vp, gv, bv, S_v, nullptr, /*stage_tmp=*/(t == m - 1));
         }
     }
 }
@@ -490,9 +500,10 @@ int fg_mtp_ctx_init(fg_ctx * c) {
         c->mtp = new fg_mtp_ctx();
         ggml_init_params ip = {8 * ggml_tensor_overhead(), nullptr, true};
         c->mtp->sctx = ggml_init(ip);
-        const ggml_type kv_type = (c->m->shape.layers == qwen4_35b_shape.layers) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
-        c->k_l[il] = ggml_new_tensor_2d(c->mtp->sctx, kv_type, HEAD_D * N_HEAD_KV, c->n_ctx);
-        c->v_l[il] = ggml_new_tensor_2d(c->mtp->sctx, kv_type, HEAD_D * N_HEAD_KV, c->n_ctx);
+        const ggml_type k_type = (c->m->shape.layers == qwen4_35b_shape.layers) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        const ggml_type v_type = c->kv_v_q4 ? GGML_TYPE_Q4_0 : k_type;
+        c->k_l[il] = ggml_new_tensor_2d(c->mtp->sctx, k_type, HEAD_D * N_HEAD_KV, c->n_ctx);
+        c->v_l[il] = ggml_new_tensor_2d(c->mtp->sctx, v_type, HEAD_D * N_HEAD_KV, c->n_ctx);
         c->ik_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, 2 * IDX_D, c->n_ctx);
         c->pk_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, IDX_D, (int64_t) (c->n_ctx / KPOOL) + 1);
         ggml_set_name(c->k_l[il], "cache_k_mtp");
@@ -629,11 +640,15 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         h_in = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, embd * HC, n));
         g.idx_k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
         if (want) {
+            const int64_t q_rows = (n > 1) ? 1 : n;
             g.pool_cells = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool));
             g.pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_pool));
-            g.pool_mask = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n));
-            g.tail_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL - 1, n));
+            g.pool_mask = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, q_rows));
+            g.tail_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL - 1, q_rows));
             g.inp_out_ids = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1));
+            if (n > 1) {
+                g.inp_pos_last = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4));
+            }
         }
         g.new_pool_idxs = input(ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, KPOOL, n_new_g));
         g.new_pool_flat = ggml_reshape_1d(ctx0, g.new_pool_idxs, KPOOL * n_new_g);
@@ -662,22 +677,23 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         if (!want) {
             g.build_layer_attn_kv_only(cur, il); // writes the head's K / V / indexer cells of these positions
         } else {
-            cur = g.build_layer_attn(cur, il); // writes the head's K / V / indexer cells of all n positions
-            ggml_build_forward_expand(gf, cur);
             if (n > 1) {
-                // Fused catch-up + draft: rows 0..n-2 only needed their blk.40 K/V/indexer cells
-                // updated above; slice to the last token (n - 1) so FFN + lm_head run on 1 token!
+                // Fused catch-up + draft: update K/V/indexer for all n positions, then crop BEFORE
+                // Wq, indexer Q, QSA top-k, attention, gating, Wo, FFN, and lm_head (1 token only!).
+                cur = g.build_layer_attn_q_last_only(cur, il);
+                ggml_build_forward_expand(gf, cur);
                 const size_t off_res = (size_t) (n - 1) * res_hc->nb[2];
                 res_hc = ggml_view_3d(ctx0, res_hc, res_hc->ne[0], res_hc->ne[1], 1,
                                       res_hc->nb[1], res_hc->nb[2], off_res);
-                const size_t off_cur = (size_t) (n - 1) * cur->nb[1];
-                cur = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], off_cur);
                 if (attn_mix.inject) {
                     const size_t off_inj = (size_t) (n - 1) * attn_mix.inject->nb[1];
                     attn_mix.inject = ggml_view_2d(ctx0, attn_mix.inject, attn_mix.inject->ne[0], 1,
                                                    attn_mix.inject->nb[1], off_inj);
                 }
                 g.n_tokens = 1;
+            } else {
+                cur = g.build_layer_attn(cur, il); // writes the head's K / V / indexer cells of position 0
+                ggml_build_forward_expand(gf, cur);
             }
             res_hc = g.build_hc_combine(res_hc, cur, attn_mix.inject, il);
             G::hc_mix ffn_mix = g.build_hc_mix(res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, il);
@@ -741,7 +757,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     G & g = *gp;
     std::memcpy(g.inp_tokens->data, tokens, sizeof(int32_t) * n);
     std::memcpy(h_in->data, h, sizeof(float) * (size_t) embd * HC * (size_t) n);
-    if (g.inp_out_ids) ((int32_t *) g.inp_out_ids->data)[0] = 0;
+    if (g.inp_out_ids && g.inp_out_ids->data) ((int32_t *) g.inp_out_ids->data)[0] = 0;
     mtp_fill_attn_inputs(g, n, pos0, n_kv, n_pool, n_pool_real, new_pools, n_new_g);
 
     ggml_status st = GGML_STATUS_SUCCESS;

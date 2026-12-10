@@ -70,6 +70,7 @@ fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * reg
 void fg_model_free(fg_model * m);
 
 fg_ctx * fg_ctx_new(fg_model * m, uint32_t n_ctx);
+fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4);
 void fg_ctx_free(fg_ctx * c);
 void fg_ctx_clear(fg_ctx * c);
 size_t fg_ctx_state_bytes(const fg_ctx * c);

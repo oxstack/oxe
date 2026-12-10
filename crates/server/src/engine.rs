@@ -53,6 +53,10 @@ pub trait Engine: Send + 'static {
     /// Must complete before the process exits; ordinary engines own no devices.
     #[cfg(feature = "npu-prefill")]
     fn release_accelerators(&mut self) {}
+    /// Optional idle memory release hook called while the worker owns the engine exclusively
+    /// after `--oxe-idle-release-secs` of inactivity. Engines with reloadable anonymous caches
+    /// may drop physical pages (`MADV_DONTNEED`) without losing KV state.
+    fn on_idle(&mut self) {}
     /// Append one token and return the logits after it (the decode hot path).
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
         self.prefill(&[token])
