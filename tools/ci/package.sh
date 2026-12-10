@@ -24,7 +24,12 @@ packages=$("$ROOT/tools/ci/binary_packages.py" "$@")
 for package in $packages; do
   features=()
   if [[ $package == server ]]; then
-    features=(--features flash)
+    if [[ -n ${FASTRPC_LICENSE:-} ]]; then
+      features=(--features flash,flash-npu-device)
+      cp "$FASTRPC_LICENSE" "$STAGE/licenses/fastrpc-LICENSE"
+    else
+      features=(--features flash)
+    fi
     "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
   fi
   (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package" "${features[@]}")
@@ -59,8 +64,10 @@ compiled with target-cpu=oryon-1 and the vendored ggml kernels with
 to stop with "Illegal instruction"; this has not been tested.
 OS:  Linux aarch64 with glibc $glibc or newer.
 
-oxe-server includes the native Flash and Qwen4 CPU engines. The pinned ggml build sources
-and licences are recorded in FLASH-SOURCE-LICENSES.json and licenses/.
+oxe-server includes the native Flash and Qwen4 CPU engines plus optional BYO-SDK Hexagon NPU
+host support (dlopen of open-source libcdsprpc.so only; no Qualcomm Hexagon SDK binaries are
+bundled). The pinned build sources and licences are recorded in FLASH-SOURCE-LICENSES.json and
+licenses/.
 
 Usage: README.md of https://github.com/$repo. No model weights are included.
 

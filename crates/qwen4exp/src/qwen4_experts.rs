@@ -42,7 +42,7 @@ pub const TOP_K: usize = 8;
 pub const N_EMBD: usize = 2048;
 pub const FF_EXP: usize = 512;
 const MAX_DECODE_TOKENS: usize = 16;
-const SIDECAR_VERSION: u64 = 3;
+const SIDECAR_VERSION: u64 = 4;
 const LFU_AGE: u64 = 1000;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -500,7 +500,8 @@ struct Shared {
     b_missing: Vec<u32>,
     b_experts: Vec<u32>,                // ordered distinct experts for this layer
     b_pairs: Vec<Vec<(u32, u32)>>,      // per expert index in b_experts: Vec<(token, slot)>
-    b_wave_entries: [Vec<Entry>; 2],    // entries for wave w at [w % 2]
+    b_work: Vec<(u16, u16, u16)>, // (local_idx, p0, p1) LPT work slices for all-resident wave 0
+    b_wave_entries: [Vec<Entry>; 2], // entries for wave w at [w % 2]
     b_wave_bounds: Vec<(usize, usize)>, // (start, end) into b_experts per wave
     b_n_waves: usize,
     b_wave_stamp: [u64; 2],
@@ -1094,6 +1095,7 @@ impl Qwen4Experts {
                 b_missing: Vec::with_capacity(EXPERTS),
                 b_experts: Vec::with_capacity(EXPERTS),
                 b_pairs: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_work: Vec::with_capacity(EXPERTS * 2),
                 b_wave_entries: [Vec::with_capacity(EXPERTS), Vec::with_capacity(EXPERTS)],
                 b_wave_bounds: Vec::with_capacity(64),
                 b_n_waves: 0,
@@ -1166,7 +1168,7 @@ impl Qwen4Experts {
     }
 
     #[inline]
-    fn per_token_cap(&self) -> usize {
+    pub fn per_token_cap(&self) -> usize {
         // Reserve room for T * TOP_K distinct experts in one layer without self-eviction.
         ((self.quota_per_layer.saturating_sub(4)) / TOP_K).clamp(1, MAX_DECODE_TOKENS)
     }
@@ -1337,7 +1339,6 @@ impl Qwen4Experts {
             }
             ExpertLayout::R4(ty) if acts.len() >= 2 && ffi::ggml_cpu_expert_r4_has_gemm() => {
                 let wp = w_ptr.add(r0 * rb);
-                let mut sink = [0f32; 512];
                 let mut i = 0usize;
                 while i < acts.len() {
                     let rem = acts.len() - i;
@@ -1396,6 +1397,8 @@ impl Qwen4Experts {
                         );
                     } else {
                         // n in 2..=3 for non-IQ3_S R4 (e.g. IQ3_XXS): tile in 512-row strips for sink
+                        let mut sink_uninit = std::mem::MaybeUninit::<[f32; 512]>::uninit();
+                        let sink_ptr = sink_uninit.as_mut_ptr() as *mut f32;
                         let a4: [*const u8; 4] = [
                             acts[i],
                             acts[i + 1],
@@ -1408,12 +1411,8 @@ impl Qwen4Experts {
                             let o4: [*mut f32; 4] = [
                                 outs[i].add(sr),
                                 outs[i + 1].add(sr),
-                                if n > 2 {
-                                    outs[i + 2].add(sr)
-                                } else {
-                                    sink.as_mut_ptr()
-                                },
-                                sink.as_mut_ptr(),
+                                if n > 2 { outs[i + 2].add(sr) } else { sink_ptr },
+                                sink_ptr,
                             ];
                             ffi::ggml_cpu_expert_r4_gemm4(
                                 ty,
@@ -1591,7 +1590,7 @@ impl Qwen4Experts {
             }
             return;
         } else if let ExpertLayout::Lut4(kind) = layout {
-            if np >= 5 && rows.is_multiple_of(4) {
+            if np >= 7 && rows.is_multiple_of(4) {
                 let ng = np.div_ceil(8);
                 let nb = k / 256;
                 let need_xc = ng * k * 8;
@@ -1619,8 +1618,8 @@ impl Qwen4Experts {
                         xd[g * nb * 8..].as_mut_ptr(),
                     );
                 }
-                const TR: usize = 16;
-                let s_need = ffi::pf_expert_lut4_scratch(k as i64, TR as i64).div_ceil(4);
+                let tr: usize = if k <= 512 { 64 } else { 16 };
+                let s_need = ffi::pf_expert_lut4_scratch(k as i64, tr as i64).div_ceil(4);
                 if pf_scratch.len() < s_need {
                     pf_scratch.resize(s_need, 0);
                 }
@@ -1629,7 +1628,7 @@ impl Qwen4Experts {
                 for (w_ptr, outs) in [(w_gate, gate_outs), (w_up, up_outs)] {
                     let mut r0 = 0usize;
                     while r0 < rows {
-                        let nr = (rows - r0).min(TR);
+                        let nr = (rows - r0).min(tr);
                         sp.clear();
                         for t in 0..ng * 8 {
                             if t < np {
@@ -1748,7 +1747,7 @@ impl Qwen4Experts {
         }
         match layout {
             ExpertLayout::Lut4(kind) => {
-                if np >= 5 && rows.is_multiple_of(4) {
+                if np >= 7 && rows.is_multiple_of(4) {
                     let ng = np.div_ceil(8);
                     let nb = k / 256;
                     let need_xc = ng * k * 8;
@@ -1776,8 +1775,8 @@ impl Qwen4Experts {
                             xd[g * nb * 8..].as_mut_ptr(),
                         );
                     }
-                    const TR: usize = 16;
-                    let s_need = ffi::pf_expert_lut4_scratch(k as i64, TR as i64).div_ceil(4);
+                    let tr: usize = if k <= 512 { 64 } else { 16 };
+                    let s_need = ffi::pf_expert_lut4_scratch(k as i64, tr as i64).div_ceil(4);
                     if pf_scratch.len() < s_need {
                         pf_scratch.resize(s_need, 0);
                     }
@@ -1785,7 +1784,7 @@ impl Qwen4Experts {
                     sp.reserve(ng * 8);
                     let mut r0 = 0usize;
                     while r0 < rows {
-                        let nr = (rows - r0).min(TR);
+                        let nr = (rows - r0).min(tr);
                         sp.clear();
                         for t in 0..ng * 8 {
                             if t < np {
@@ -2300,19 +2299,24 @@ impl Qwen4Experts {
                         if pool.all_warm {
                             let e = *c.ids.add(ith) as usize;
                             let ent_ptr = pool.base.add(e * pool.slot);
-                            let mut xq_local = [0u8; 8 * 292]; // N_EMBD = 2048 => 8 * 292 B
-                            debug_assert_eq!(xq_rb, xq_local.len());
+                            let mut xq_local = std::mem::MaybeUninit::<[u8; 8 * 292]>::uninit();
+                            let xq_ptr = xq_local.as_mut_ptr() as *mut u8;
+                            debug_assert_eq!(xq_rb, 8 * 292);
                             kernels_sys::quantize_row_raw(
                                 kernels_sys::ActType::Q8K,
                                 c.src,
-                                xq_local.as_mut_ptr(),
+                                xq_ptr,
                                 N_EMBD,
                             );
-                            let mut gate_local = [0f32; FF_EXP];
-                            let mut up_local = [0f32; FF_EXP];
-                            let mut act_local = [0f32; FF_EXP];
-                            let mut aq_local = [0u8; 2 * 292]; // FF_EXP = 512 => 2 * 292 B
-                            debug_assert_eq!(aq_rb, aq_local.len());
+                            let mut gate_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+                            let mut up_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+                            let mut act_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+                            let mut aq_local = std::mem::MaybeUninit::<[u8; 2 * 292]>::uninit();
+                            let gate_ptr = gate_local.as_mut_ptr() as *mut f32;
+                            let up_ptr = up_local.as_mut_ptr() as *mut f32;
+                            let act_ptr = act_local.as_mut_ptr() as *mut f32;
+                            let aq_ptr = aq_local.as_mut_ptr() as *mut u8;
+                            debug_assert_eq!(aq_rb, 2 * 292);
                             Self::matvec_r4_or_dot(
                                 g.gate_w,
                                 g.gate_layout,
@@ -2320,8 +2324,8 @@ impl Qwen4Experts {
                                 ent_ptr,
                                 0,
                                 FF_EXP,
-                                xq_local.as_ptr(),
-                                gate_local.as_mut_ptr(),
+                                xq_ptr,
+                                gate_ptr,
                             );
                             Self::matvec_r4_or_dot(
                                 g.gate_w,
@@ -2330,19 +2334,14 @@ impl Qwen4Experts {
                                 ent_ptr.add(g.gate_bytes),
                                 0,
                                 FF_EXP,
-                                xq_local.as_ptr(),
-                                up_local.as_mut_ptr(),
+                                xq_ptr,
+                                up_ptr,
                             );
-                            fg_vec_swiglu(
-                                FF_EXP as c_int,
-                                act_local.as_mut_ptr(),
-                                gate_local.as_ptr(),
-                                up_local.as_ptr(),
-                            );
+                            fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
                             kernels_sys::quantize_row_raw(
                                 kernels_sys::ActType::Q8K,
-                                act_local.as_ptr(),
-                                aq_local.as_mut_ptr(),
+                                act_ptr,
+                                aq_ptr,
                                 FF_EXP,
                             );
                             let out = (c.dst as *mut u8).add(ith * c.dst_nb1) as *mut f32;
@@ -2353,7 +2352,7 @@ impl Qwen4Experts {
                                 ent_ptr.add(2 * g.gate_bytes),
                                 0,
                                 N_EMBD,
-                                aq_local.as_ptr(),
+                                aq_ptr,
                                 out,
                             );
                             return;
@@ -2647,10 +2646,14 @@ impl Qwen4Experts {
                     let pool = &(&*self.pools.get())[l];
                     let xq_base = (*self.sh.get()).b_xq.as_ptr();
                     let nd = (*self.sh.get()).b_experts.len();
-                    let mut g_buf = [[0f32; FF_EXP]; 6];
-                    let mut u_buf = [[0f32; FF_EXP]; 6];
-                    let mut act_buf = [0f32; FF_EXP];
-                    let mut aq_buf = [[0u8; 2 * 292]; 6];
+                    let mut g_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 6]>::uninit();
+                    let mut u_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 6]>::uninit();
+                    let mut act_buf = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+                    let mut aq_buf = std::mem::MaybeUninit::<[[u8; 2 * 292]; 6]>::uninit();
+                    let g_base = g_buf.as_mut_ptr() as *mut f32;
+                    let u_base = u_buf.as_mut_ptr() as *mut f32;
+                    let act_ptr = act_buf.as_mut_ptr() as *mut f32;
+                    let aq_base = aq_buf.as_mut_ptr() as *mut u8;
                     debug_assert_eq!(aq_rb, 2 * 292);
                     loop {
                         let e_idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
@@ -2669,9 +2672,9 @@ impl Qwen4Experts {
                             let mut d_outs = [std::ptr::null_mut::<f32>(); 6];
                             for (i, &(tok, slot)) in grp.iter().enumerate() {
                                 acts[i] = xq_base.add(tok as usize * xq_rb);
-                                g_outs[i] = g_buf[i].as_mut_ptr();
-                                u_outs[i] = u_buf[i].as_mut_ptr();
-                                d_acts[i] = aq_buf[i].as_ptr();
+                                g_outs[i] = g_base.add(i * FF_EXP);
+                                u_outs[i] = u_base.add(i * FF_EXP);
+                                d_acts[i] = aq_base.add(i * aq_rb);
                                 d_outs[i] = (c.dst as *mut u8)
                                     .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
                                     as *mut f32;
@@ -2720,16 +2723,11 @@ impl Qwen4Experts {
                                 );
                             }
                             for i in 0..np {
-                                fg_vec_swiglu(
-                                    FF_EXP as c_int,
-                                    act_buf.as_mut_ptr(),
-                                    g_buf[i].as_ptr(),
-                                    u_buf[i].as_ptr(),
-                                );
+                                fg_vec_swiglu(FF_EXP as c_int, act_ptr, g_outs[i], u_outs[i]);
                                 kernels_sys::quantize_row_raw(
                                     kernels_sys::ActType::Q8K,
-                                    act_buf.as_ptr(),
-                                    aq_buf[i].as_mut_ptr(),
+                                    act_ptr,
+                                    aq_base.add(i * aq_rb),
                                     FF_EXP,
                                 );
                             }
@@ -2910,6 +2908,34 @@ impl Qwen4Experts {
                     }
                     sh.b_w0_all_ready = w0_all_ready;
                     pool.refresh_all_warm();
+                    // For all-resident wave 0 during prefill (nt > 6), split only extreme hot experts
+                    // (np > 96) into balanced multiple-of-8 token chunks so no single core stalls at
+                    // the wave barrier without doubling weight bandwidth on medium experts.
+                    sh.b_work.clear();
+                    if w0_all_ready && nt > 6 && n_waves > 0 {
+                        let (w0_start, w0_end) = sh.b_wave_bounds[0];
+                        for local in 0..(w0_end - w0_start) {
+                            let np = sh.b_pairs[w0_start + local].len();
+                            if np > 96 {
+                                let k = np.div_ceil(48);
+                                let step = ((np.div_ceil(k) + 7) & !7).max(24);
+                                let mut p0 = 0usize;
+                                while p0 < np {
+                                    let p1 = (p0 + step).min(np);
+                                    sh.b_work.push((local as u16, p0 as u16, p1 as u16));
+                                    p0 = p1;
+                                }
+                            } else if np > 0 {
+                                sh.b_work.push((local as u16, 0, np as u16));
+                            }
+                        }
+                        sh.b_work.sort_unstable_by(|a, b| {
+                            (b.2 - b.1)
+                                .cmp(&(a.2 - a.1))
+                                .then_with(|| a.0.cmp(&b.0))
+                                .then_with(|| a.1.cmp(&b.1))
+                        });
+                    }
                     if n_waves > 1 {
                         sh.stamp += 1;
                         let s1 = sh.stamp;
@@ -2993,10 +3019,13 @@ impl Qwen4Experts {
                     let gu_total = nd * GU_PER_EXP;
                     let mut deferred = [0u16; 256];
                     let mut n_def = 0usize;
-                    let mut g_buf = [[0f32; GU_CHUNK]; 6];
-                    let mut u_buf = [[0f32; GU_CHUNK]; 6];
-                    let mut act_buf = [0f32; GU_CHUNK];
-                    let mut run_gu_chunk = |ent: Entry, half_idx: usize, pairs: &[(u32, u32)]| {
+                    let mut g_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 6]>::uninit();
+                    let mut u_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 6]>::uninit();
+                    let mut act_buf = std::mem::MaybeUninit::<[f32; GU_CHUNK]>::uninit();
+                    let g_base = g_buf.as_mut_ptr() as *mut f32;
+                    let u_base = u_buf.as_mut_ptr() as *mut f32;
+                    let act_ptr = act_buf.as_mut_ptr() as *mut f32;
+                    let run_gu_chunk = |ent: Entry, half_idx: usize, pairs: &[(u32, u32)]| {
                         let r0 = half_idx * GU_CHUNK;
                         for grp in pairs.chunks(6) {
                             let np = grp.len();
@@ -3005,8 +3034,8 @@ impl Qwen4Experts {
                             let mut u_outs = [std::ptr::null_mut::<f32>(); 6];
                             for (i, &(tok, _slot)) in grp.iter().enumerate() {
                                 acts[i] = xq_base.add(tok as usize * xq_rb);
-                                g_outs[i] = g_buf[i].as_mut_ptr();
-                                u_outs[i] = u_buf[i].as_mut_ptr();
+                                g_outs[i] = g_base.add(i * GU_CHUNK);
+                                u_outs[i] = u_base.add(i * GU_CHUNK);
                             }
                             Self::matvec_chunk_lanes(
                                 g.gate_w,
@@ -3030,15 +3059,10 @@ impl Qwen4Experts {
                             );
                             for (i, &(tok, slot)) in grp.iter().enumerate() {
                                 let p_idx = tok as usize * TOP_K + slot as usize;
-                                fg_vec_swiglu(
-                                    GU_CHUNK as c_int,
-                                    act_buf.as_mut_ptr(),
-                                    g_buf[i].as_ptr(),
-                                    u_buf[i].as_ptr(),
-                                );
+                                fg_vec_swiglu(GU_CHUNK as c_int, act_ptr, g_outs[i], u_outs[i]);
                                 kernels_sys::quantize_row_raw(
                                     kernels_sys::ActType::Q8K,
-                                    act_buf.as_ptr(),
+                                    act_ptr,
                                     t1_aq.add(p_idx * aq_rb + half_idx * Q8K_BLK_BYTES),
                                     GU_CHUNK,
                                 );
@@ -3123,14 +3147,23 @@ impl Qwen4Experts {
                     // READY (100% resident); falls back to ready-first CAS bitmap when streaming
                     // out-of-order NVMe completions.
                     let claimed = &(&(*self.sh.get()).b_claimed)[..w_len];
+                    let work_slices = &(*self.sh.get()).b_work;
+                    let use_work_slices = lock_free_lpt && !work_slices.is_empty();
                     let mut scan_hint = 0usize;
                     loop {
-                        let local = if lock_free_lpt {
+                        let (local, p_start, p_end) = if use_work_slices {
+                            let idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                            if idx >= work_slices.len() {
+                                break;
+                            }
+                            let (loc, p0, p1) = work_slices[idx];
+                            (loc as usize, p0 as usize, p1 as usize)
+                        } else if lock_free_lpt {
                             let idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
                             if idx >= w_len {
                                 break;
                             }
-                            idx
+                            (idx, 0, usize::MAX)
                         } else {
                             let mut picked = None;
                             // Pass 1: claim any unclaimed READY expert first
@@ -3163,7 +3196,7 @@ impl Qwen4Experts {
                             let Some(idx) = picked else {
                                 break;
                             };
-                            idx
+                            (idx, 0, usize::MAX)
                         };
                         let e_idx = w_start + local;
                         let ent = entries[local];
@@ -3171,7 +3204,12 @@ impl Qwen4Experts {
                             self.wait_ready(ent);
                         }
 
-                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        let all_pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        let pairs = if p_end == usize::MAX {
+                            &all_pairs[..]
+                        } else {
+                            &all_pairs[p_start..p_end]
+                        };
                         let np = pairs.len();
                         if ts.gate.len() < np * FF_EXP {
                             ts.gate.resize(np * FF_EXP, 0.0);
