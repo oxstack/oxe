@@ -702,6 +702,44 @@ pub fn lpt_assign(costs: &[u64], bins: usize, out: &mut [u8], loads: &mut [u64])
     }
 }
 
+/// Optional Linux PM QoS RAII guard for `/dev/cpu_dma_latency`.
+///
+/// Opening `/dev/cpu_dma_latency` and writing a microsecond budget (e.g. `10i32`) asks the kernel
+/// not to enter deep CPU sleep states (`cpu-sleep-0`, ~500 us wake stall) while the descriptor
+/// stays open. Dropping the guard closes the descriptor and releases the constraint immediately.
+///
+/// Silently becomes a no-op if `/dev/cpu_dma_latency` does not exist or is not writable by the
+/// current user (never fails, panics, or spams logs).
+pub struct CpuDmaLatencyGuard {
+    _fd: Option<std::fs::File>,
+}
+
+impl CpuDmaLatencyGuard {
+    /// Default QoS budget in microseconds (10 us: avoids ~500 us deep sleep wake stalls).
+    pub const DEFAULT_US: i32 = 10;
+
+    /// Acquire `/dev/cpu_dma_latency` with `max_latency_us` (or no-op if unavailable/unwritable).
+    pub fn acquire(max_latency_us: i32) -> Self {
+        Self::acquire_path(std::path::Path::new("/dev/cpu_dma_latency"), max_latency_us)
+    }
+
+    /// Acquire a custom QoS path (for tests); writes `max_latency_us.to_le_bytes()` and holds the fd.
+    pub fn acquire_path(path: &std::path::Path, max_latency_us: i32) -> Self {
+        use std::io::Write;
+        let fd = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .ok()
+            .and_then(|mut f| f.write_all(&max_latency_us.to_le_bytes()).ok().map(|()| f));
+        Self { _fd: fd }
+    }
+
+    /// Whether the PM QoS descriptor was successfully opened and written.
+    pub fn is_active(&self) -> bool {
+        self._fd.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

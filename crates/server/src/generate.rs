@@ -2448,6 +2448,7 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<GenResult, GenError> {
+        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
             return Err(GenError::Engine(EngineError("empty prompt".into())));
@@ -2498,6 +2499,7 @@ impl<E: Engine> Worker<E> {
         prompt: &[Token],
         p: &GenParams,
     ) -> Result<SlicedRun<E::Snapshot>, GenError> {
+        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
             return Err(GenError::Engine(EngineError("empty prompt".into())));
@@ -2536,6 +2538,7 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<Option<GenResult>, GenError> {
+        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let Some(mut run) = sr.run.take() else {
             return Err(GenError::Engine(EngineError(
                 "generation already finished".into(),

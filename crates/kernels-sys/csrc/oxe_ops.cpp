@@ -1091,29 +1091,34 @@ extern "C" {
 // the r0 position loop into 16B-aligned L1 tiles (for nb <= 16, ny <= 64); each row's 4 dots
 // are 2 sdot each, folded to one int32x4 by pairwise adds and accumulated into one float32x4.
 // Tails reuse the last row / column (computed, not stored). n % 32 == 0.
-void oxe_dot_q8_tile(int n, const uint8_t * x, int64_t xs, int nx, const uint8_t * y, int64_t ys, int ny,
-                     float * out, int64_t ox, int64_t oy) {
-    const int nb = n / 32;
+// Hoisted 4x4 Q8_0 tile dot helper (noinline so small nx < 8 calls pay zero stack setup):
+// stages up to 64 (col-group, block) slots in 9 KiB L1 stack (64 cols at hd=128, 32 cols at hd=256),
+// streams x rows with non-temporal PRFM PLDL1STRM, and handles arbitrary ny in chunks.
+static void __attribute__((noinline)) oxe_dot_q8_tile_hoist(int nb, const uint8_t * x, int64_t xs, int nx,
+                                                            const uint8_t * y, int64_t ys, int ny,
+                                                            float * out, int64_t ox, int64_t oy) {
     const int32x4_t zi = vdupq_n_s32(0);
-    constexpr int MAX_HOIST_NB = 16;  // head_dim <= 512
-    constexpr int MAX_HOIST_CG = 16;  // ny <= 64
+    constexpr int MAX_SLOTS = 64;  // 9 KiB stack: 16 cg x 4 blk (hd<=128) or 8 cg x 8 blk (hd<=256)
+    const int cg_step = MAX_SLOTS / nb;
     const int ncg = (ny + 3) / 4;
-    if (nb <= MAX_HOIST_NB && ncg <= MAX_HOIST_CG) {
-        alignas(64) float  y_dy[MAX_HOIST_CG][MAX_HOIST_NB][4];
-        alignas(64) int8_t y_qs[MAX_HOIST_CG][MAX_HOIST_NB][4][32];
-        for (int cg = 0; cg < ncg; cg++) {
-            const int c0 = cg * 4;
+    alignas(64) float  y_dy[MAX_SLOTS][4];
+    alignas(64) int8_t y_qs[MAX_SLOTS][4][32];
+    for (int cg_base = 0; cg_base < ncg; cg_base += cg_step) {
+        const int cg_cnt = std::min(cg_step, ncg - cg_base);
+        for (int cg = 0; cg < cg_cnt; cg++) {
+            const int c0 = (cg_base + cg) * 4;
             const int nc = std::min(4, ny - c0);
             const uint8_t * yc[4];
             for (int c = 0; c < 4; c++) {
                 yc[c] = y + (int64_t) (c0 + std::min(c, nc - 1)) * ys;
             }
             for (int ib = 0; ib < nb; ib++) {
+                const int slot = cg * nb + ib;
                 for (int c = 0; c < 4; c++) {
                     const uint8_t * b = yc[c] + ib * 34;
-                    y_dy[cg][ib][c] = oxe_q8_d(b);
-                    vst1q_s8(y_qs[cg][ib][c],      vld1q_s8((const int8_t *) (b + 2)));
-                    vst1q_s8(y_qs[cg][ib][c] + 16, vld1q_s8((const int8_t *) (b + 18)));
+                    y_dy[slot][c] = oxe_q8_d(b);
+                    vst1q_s8(y_qs[slot][c],      vld1q_s8((const int8_t *) (b + 2)));
+                    vst1q_s8(y_qs[slot][c] + 16, vld1q_s8((const int8_t *) (b + 18)));
                 }
             }
         }
@@ -1124,21 +1129,22 @@ void oxe_dot_q8_tile(int n, const uint8_t * x, int64_t xs, int nx, const uint8_t
                 xr[r] = x + (int64_t) (r0 + std::min(r, nr - 1)) * xs;
             }
             if (r0 + 4 < nx) {
-                __builtin_prefetch(x + (int64_t) (r0 + 4) * xs, 0, 1);
-                if (r0 + 5 < nx) {
-                    __builtin_prefetch(x + (int64_t) (r0 + 5) * xs, 0, 1);
+                __builtin_prefetch(x + (int64_t) (r0 + 4) * xs, 0, 0);
+                if (r0 + 6 < nx) {
+                    __builtin_prefetch(x + (int64_t) (r0 + 6) * xs, 0, 0);
                 }
             }
-            for (int cg = 0; cg < ncg; cg++) {
-                const int c0 = cg * 4;
+            for (int cg = 0; cg < cg_cnt; cg++) {
+                const int c0 = (cg_base + cg) * 4;
                 const int nc = std::min(4, ny - c0);
                 float32x4_t acc[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
                 for (int ib = 0; ib < nb; ib++) {
-                    const float32x4_t dyv = vld1q_f32(y_dy[cg][ib]);
-                    const int8x16_t ya0 = vld1q_s8(y_qs[cg][ib][0]),      yb0 = vld1q_s8(y_qs[cg][ib][0] + 16);
-                    const int8x16_t ya1 = vld1q_s8(y_qs[cg][ib][1]),      yb1 = vld1q_s8(y_qs[cg][ib][1] + 16);
-                    const int8x16_t ya2 = vld1q_s8(y_qs[cg][ib][2]),      yb2 = vld1q_s8(y_qs[cg][ib][2] + 16);
-                    const int8x16_t ya3 = vld1q_s8(y_qs[cg][ib][3]),      yb3 = vld1q_s8(y_qs[cg][ib][3] + 16);
+                    const int slot = cg * nb + ib;
+                    const float32x4_t dyv = vld1q_f32(y_dy[slot]);
+                    const int8x16_t ya0 = vld1q_s8(y_qs[slot][0]),      yb0 = vld1q_s8(y_qs[slot][0] + 16);
+                    const int8x16_t ya1 = vld1q_s8(y_qs[slot][1]),      yb1 = vld1q_s8(y_qs[slot][1] + 16);
+                    const int8x16_t ya2 = vld1q_s8(y_qs[slot][2]),      yb2 = vld1q_s8(y_qs[slot][2] + 16);
+                    const int8x16_t ya3 = vld1q_s8(y_qs[slot][3]),      yb3 = vld1q_s8(y_qs[slot][3] + 16);
                     for (int r = 0; r < 4; r++) {
                         const uint8_t * b = xr[r] + ib * 34;
                         const float dx = oxe_q8_d(b);
@@ -1161,8 +1167,17 @@ void oxe_dot_q8_tile(int n, const uint8_t * x, int64_t xs, int nx, const uint8_t
                 }
             }
         }
+    }
+}
+
+void oxe_dot_q8_tile(int n, const uint8_t * x, int64_t xs, int nx, const uint8_t * y, int64_t ys, int ny,
+                     float * out, int64_t ox, int64_t oy) {
+    const int nb = n / 32;
+    if ((nb >= 1 && nb <= 4 && nx >= 8) || (nb > 4 && nb <= 8 && nx >= 64)) {
+        oxe_dot_q8_tile_hoist(nb, x, xs, nx, y, ys, ny, out, ox, oy);
         return;
     }
+    const int32x4_t zi = vdupq_n_s32(0);
     for (int r0 = 0; r0 < nx; r0 += 4) {
         const int nr = std::min(4, nx - r0);
         const uint8_t * xr[4];
@@ -1462,29 +1477,27 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
     const int nc4 = (ncol + 3) & ~3;
     float * pf = scr;
     float * w = scr + (int64_t) np * nc4;
-    constexpr int MAX_SKIP_NP = 4096;
+    constexpr int MAX_SKIP_NP = 512;
     if (np <= MAX_SKIP_NP) {
+        // Column-outer sequential NEON OR-reduction over prob (avoids double 131 KiB-strided reads).
+        uint16_t any_p[MAX_SKIP_NP];
         int32_t active_p[MAX_SKIP_NP];
+        memset(any_p, 0, (size_t) np * sizeof(uint16_t));
+        for (int c = 0; c < ncol; c++) {
+            const uint16_t * pc = prob + (int64_t) c * ps + p0;
+            int p = 0;
+            for (; p + 8 <= np; p += 8) {
+                vst1q_u16(any_p + p, vorrq_u16(vld1q_u16(any_p + p), vld1q_u16(pc + p)));
+            }
+            for (; p < np; p++) {
+                any_p[p] |= pc[p];
+            }
+        }
         int n_active = 0;
         for (int p = 0; p < np; p++) {
-            uint16_t any = 0;
-            for (int c = 0; c < ncol; c++) {
-                any |= prob[(int64_t) c * ps + p0 + p];
+            if (any_p[p] != 0) {
+                active_p[n_active++] = p;
             }
-            if (any == 0) {
-                continue;
-            }
-            active_p[n_active] = p;
-            float * dst = pf + (int64_t) n_active * nc4;
-            for (int c = 0; c < ncol; c++) {
-                __fp16 h;
-                memcpy(&h, prob + (int64_t) c * ps + p0 + p, 2);
-                dst[c] = (float) h;
-            }
-            for (int c = ncol; c < nc4; c++) {
-                dst[c] = 0.0f;
-            }
-            n_active++;
         }
         if (n_active == 0) {
             for (int c = 0; c < ncol; c++) {
@@ -1494,6 +1507,29 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
         }
         const uint8_t * v0 = v + (int64_t) p0 * vs;
         if (n_active == np) {
+            for (int c = 0; c < ncol; c++) {
+                const uint16_t * pc = prob + (int64_t) c * ps + p0;
+                int p = 0;
+                for (; p + 4 <= np; p += 4) {
+                    const float32x4_t f = vcvt_f32_f16(vld1_f16((const __fp16 *) (pc + p)));
+                    pf[(int64_t) (p + 0) * nc4 + c] = vgetq_lane_f32(f, 0);
+                    pf[(int64_t) (p + 1) * nc4 + c] = vgetq_lane_f32(f, 1);
+                    pf[(int64_t) (p + 2) * nc4 + c] = vgetq_lane_f32(f, 2);
+                    pf[(int64_t) (p + 3) * nc4 + c] = vgetq_lane_f32(f, 3);
+                }
+                for (; p < np; p++) {
+                    __fp16 h;
+                    memcpy(&h, pc + p, 2);
+                    pf[(int64_t) p * nc4 + c] = (float) h;
+                }
+            }
+            if (ncol < nc4) {
+                for (int p = 0; p < np; p++) {
+                    for (int c = ncol; c < nc4; c++) {
+                        pf[(int64_t) p * nc4 + c] = 0.0f;
+                    }
+                }
+            }
             for (int blk = 0; blk < hd / 32; blk++) {
                 const uint8_t * b = v0 + blk * 34;
                 for (int p = 0; p < np; p++) {
@@ -1517,6 +1553,21 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
                 }
             }
         } else {
+            for (int c = 0; c < ncol; c++) {
+                const uint16_t * pc = prob + (int64_t) c * ps + p0;
+                for (int a = 0; a < n_active; a++) {
+                    __fp16 h;
+                    memcpy(&h, pc + active_p[a], 2);
+                    pf[(int64_t) a * nc4 + c] = (float) h;
+                }
+            }
+            if (ncol < nc4) {
+                for (int a = 0; a < n_active; a++) {
+                    for (int c = ncol; c < nc4; c++) {
+                        pf[(int64_t) a * nc4 + c] = 0.0f;
+                    }
+                }
+            }
             for (int blk = 0; blk < hd / 32; blk++) {
                 const uint8_t * b = v0 + blk * 34;
                 for (int a = 0; a < n_active; a++) {

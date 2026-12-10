@@ -120,6 +120,25 @@ fn cpu_list_parsing() {
 }
 
 #[test]
+fn cpu_dma_latency_guard_writes_and_silently_noops() {
+    let dir = std::env::temp_dir().join(format!("oxe-qos-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("cpu_dma_latency");
+    std::fs::File::create(&p).unwrap();
+    {
+        let g = CpuDmaLatencyGuard::acquire_path(&p, CpuDmaLatencyGuard::DEFAULT_US);
+        assert!(g.is_active());
+        let bytes = std::fs::read(&p).unwrap();
+        assert_eq!(bytes, 10i32.to_le_bytes());
+    }
+    // Missing / unwritable path silently no-ops without failing.
+    let missing = CpuDmaLatencyGuard::acquire_path(&dir.join("does-not-exist"), 10);
+    assert!(!missing.is_active());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn lpt_balances_moe_units() {
     // 8 routed experts x 2 halves (Q3_K-sized) + shared x 2 (Q6_K-sized), 8 threads
     let mut costs = vec![675_840u64; 16];

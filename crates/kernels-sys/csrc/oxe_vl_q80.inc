@@ -40,6 +40,11 @@ static void oxe_vl_q80_run(int n, float * const * s, const void * vx, const void
             accf[p][1] = vdupq_n_f32(0);
         }
         for (int b = 0; b < nb; b++) {
+            if (b + 2 < nb) {
+                oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(&w[b + 2]);
+            } else if (b + 2 == nb && x + 1 < nc / 4) {
+                oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>((const block_q8_0x4 *) vx + (size_t) (x + 1) * nb);
+            }
             // weight side, shared by all lane pairs: d of rows 0..3, codes of rows (2q, 2q+1) per group k
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
             const float32x4_t wdq[2] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0) };
