@@ -97,6 +97,28 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
         oa[p] = s[la];
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
+    // Hoist activation-pair interleaving out of the nc/8 row-group loop (<= 24 KiB L1D for nb <= 16;
+    // removes 31,040x repeated oxe_vl_x zips across lm_head + eliminates NP==3 X_mem store/reloads).
+    alignas(64) int8_t x_pre[16][2][4][NP][64];
+    const bool use_pre = (nb <= 16);
+    if (use_pre) {
+        for (int b = 0; b < nb; b++) {
+            for (int half = 0; half < 2; half++) {
+                for (int sb = 0; sb < QK_K / 64; sb++) {
+                    const int st0 = half * 16 + sb * 2;
+                    for (int p = 0; p < NP; p++) {
+                        const int8_t * qa = ya[p][b].qs;
+                        const int8_t * qb = yb[p][b].qs;
+                        int8_t * dst = x_pre[b][half][sb][p];
+                        vst1q_s8(dst +  0, oxe_vl_x(qa + 8 * st0,       qb + 8 * st0));
+                        vst1q_s8(dst + 16, oxe_vl_x(qa + 8 * (st0 + 1), qb + 8 * (st0 + 1)));
+                        vst1q_s8(dst + 32, oxe_vl_x(qa + 8 * (st0 + 8), qb + 8 * (st0 + 8)));
+                        vst1q_s8(dst + 48, oxe_vl_x(qa + 8 * (st0 + 9), qb + 8 * (st0 + 9)));
+                    }
+                }
+            }
+        }
+    }
     for (int x = 0; x < nc / 8; x++) {
         const block_q6_Kx8 * w = (const block_q6_Kx8 *) vx + (size_t) x * nb;
         float32x4_t accf[NP][4];
@@ -106,6 +128,11 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
             }
         }
         for (int b = 0; b < nb; b++) {
+            if (b + 1 < nb) {
+                __builtin_prefetch(&w[b + 1], 0, 1);
+            } else if (x + 1 < nc / 8) {
+                __builtin_prefetch((const block_q6_Kx8 *) vx + (size_t) (x + 1) * nb, 0, 1);
+            }
             int32x4_t I[NP][4];
             for (int p = 0; p < NP; p++) {
                 for (int q = 0; q < 4; q++) {
@@ -119,11 +146,19 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
                     const int st0    = half * 16 + sb * 2;
                     const int qh_off = (sb * QK_K / 2) & 255;
 
-                    // For NP <= 2 (<= 4 lanes), X[NP][4] fits in 4..8 Q-regs; for NP == 3 (5..6 lanes),
-                    // stage X in L1d (192 B) so I[3][4] + accf[3][4] + W[4] stay spill-free.
                     int8x16_t X_reg[NP <= 2 ? NP : 1][4];
                     alignas(16) int8_t X_mem[NP > 2 ? NP : 1][4][16];
-                    if constexpr (NP <= 2) {
+                    if (use_pre) {
+                        if constexpr (NP <= 2) {
+                            for (int p = 0; p < NP; p++) {
+                                const int8_t * xp = x_pre[b][half][sb][p];
+                                X_reg[p][0] = vld1q_s8(xp +  0);
+                                X_reg[p][1] = vld1q_s8(xp + 16);
+                                X_reg[p][2] = vld1q_s8(xp + 32);
+                                X_reg[p][3] = vld1q_s8(xp + 48);
+                            }
+                        }
+                    } else if constexpr (NP <= 2) {
                         for (int p = 0; p < NP; p++) {
                             const int8_t * qa = ya[p][b].qs;
                             const int8_t * qb = yb[p][b].qs;
@@ -167,10 +202,10 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
                         const int8x16_t w2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(hq0, mask_hi))), m32s);
                         const int8x16_t w3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vandq_u8(hq1, mask_hi))), m32s);
                         for (int p = 0; p < NP; p++) {
-                            const int8x16_t x0 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][0] : vld1q_s8(X_mem[NP > 2 ? p : 0][0]);
-                            const int8x16_t x1 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][1] : vld1q_s8(X_mem[NP > 2 ? p : 0][1]);
-                            const int8x16_t x2 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][2] : vld1q_s8(X_mem[NP > 2 ? p : 0][2]);
-                            const int8x16_t x3 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][3] : vld1q_s8(X_mem[NP > 2 ? p : 0][3]);
+                            const int8x16_t x0 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][0] : (use_pre ? vld1q_s8(x_pre[b][half][sb][p] +  0) : vld1q_s8(X_mem[NP > 2 ? p : 0][0]));
+                            const int8x16_t x1 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][1] : (use_pre ? vld1q_s8(x_pre[b][half][sb][p] + 16) : vld1q_s8(X_mem[NP > 2 ? p : 0][1]));
+                            const int8x16_t x2 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][2] : (use_pre ? vld1q_s8(x_pre[b][half][sb][p] + 32) : vld1q_s8(X_mem[NP > 2 ? p : 0][2]));
+                            const int8x16_t x3 = (NP <= 2) ? X_reg[NP <= 2 ? p : 0][3] : (use_pre ? vld1q_s8(x_pre[b][half][sb][p] + 48) : vld1q_s8(X_mem[NP > 2 ? p : 0][3]));
                             int32x4_t d0 = vmmlaq_s32(vdupq_n_s32(0), w0, x0);
                             int32x4_t d1 = vmmlaq_s32(vdupq_n_s32(0), w2, x2);
                             d0           = vmmlaq_s32(d0, w1, x1);

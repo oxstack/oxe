@@ -204,6 +204,17 @@ Linux aarch64:
      --skel  /path/to/liboxn_skel_v73.so
    ```
 
+   **Building DSP skeletons directly on ARM64 Linux (`qemu-x86_64`):** Qualcomm's official
+   [Hexagon SDK 6.7.0.0 Linux archive](https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexagon_SDK/Linux/Debian/6.7.0.0/Hexagon_SDK_Linux_6.7.0.zip)
+   ships x86_64 `hexagon-clang` / `hexagon-sim` toolchains under Qualcomm's licence. On an ARM64
+   Snapdragon Linux host with `qemu-user-static` + `binfmt_misc` and an x86_64 sysroot
+   (`QEMU_LD_PREFIX`), `hexagon-clang` and `hexagon-sim` run transparently on-device to compile and
+   simulate v73 DSP skeletons against `npu/oxn/common/{oxn_proto.h,oxn_check.h,oxn_moe_check.h}`
+   with zero x86_64 build machine required. To load a user-local skeleton without touching
+   `/usr/share/qcom/hexagon/v73`, place `liboxn_skel_v73.so` in `~/.local/lib/oxe/dsp/` and add
+   `DSP_LIBRARY_PATH = "/home/$USER/.local/lib/oxe/dsp;/usr/share/qcom/hexagon/v73"` under
+   `[environment]` in `~/.config/oxe/models.toml`.
+
    (To build `oxe-server` from source with Hexagon device prefill enabled instead of using the
    release tarball:)
 
@@ -229,24 +240,32 @@ Linux aarch64:
    - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and shared-expert
      `ffn_gate_shexp + ffn_up_shexp`, packs 320 dense trunk / HyperConnection / shared-expert
      projections in W8 (~1.80 GiB DMA-buf), and token-splits every dense prefill linear
-     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.3.4` builds
-     on `v0.3.3` with full GDN + conv1d + PLE + QSA speculative tree verification (`fg_verify_tree*`
-     / `fg_commit_tree` with zero-copy `tree_primary_leaf` bank flip and compact KV/pool rebuild),
-     batched top-K `blk.40` sibling drafting (`fg_mtp_step_topk` / `fg_mtp_step_batch_topk`), and
-     Hybrid `PromptLookup + MTP` speculative trees (verifying both the N-gram branch and the neural
-     MTP backup branch simultaneously on edit points, plus zero-draft-cost high-confidence splits).
-     Measured on Purwa (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
-     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-IQ3_S` with `block_lut4_r4`)**:
-       **`~261.4 tok/s`** prefill, **`~44–50.8 tok/s`** 6.8K decode, **`~49.4 tok/s`** Rust code
-       (`+13.4%` vs `v0.3.3`), **`~38.9–45.2 tok/s`** thinking prose, **`~70.5–71.8 tok/s`**
-       edit/copy at **`19.9 GiB`** RSS.
-     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-Q4_K_S`)**: **`~245.5 tok/s`** prefill,
-       **`~40–44.0 tok/s`** 6.8K decode, **`~46.0 tok/s`** Rust code, **`~71.6 tok/s`** edit/copy
-       (`+24.7%` vs `v0.3.3`), **`~53.1 tok/s`** cross-turn recall (`+23.4%` vs `v0.3.3`; idle arena
-       drops `21.97 → 4.06 GiB`, freeing `17.91 GiB`).
-     - **CPU-only (`UD-Q4_K_S`)**: **`~198.2 tok/s`** prefill, **`~39.9 tok/s`** 6.8K decode,
-       **`~46.0 tok/s`** Rust code, **`~71.6 tok/s`** edit/copy, **`~53.1 tok/s`** cross-turn
-       recall.
+     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.4.0` adds:
+     - **Fused routed-MoE Hexagon HMX offload (`OXN_OP_MOE_FFN = 15`)** with capability-gated
+       detection (`OXN_OP_INFO` bit 0, safe on older skeletons), 1-pass NEON `fcvtn`/`fcvtl` tile
+       packing/unpacking, 2-batch pipelined staging (overlapping Q8_K quant + Batch B staging behind
+       Hexagon Batch A and Batch A unpack behind Batch B), and transparent CPU fallback across
+       `block_lut4_r4` (`IQ4_XS`/`IQ3_S`/`IQ3_XXS`), `Q4_K_8x8`, and `Q5_K_8x8`.
+     - **Bitwise-identical Track B decode & verify optimizations**: row-slab fused multi-step linear
+       & tree GDN (`fg_gdn_steps_x4_linear` / `fg_gdn_steps_x4_tree`, cutting per-head working set
+       from 64–448 KiB down to 2–14 KiB in L1D), hoisted activation-pair interleaving + `bsum`
+       reduction + software prefetching across `pf_expert_lut4` and `oxe_vl_{q4k,q5k,q6k}`, and
+       pool-exhaustion wave-cap hardening when `quota < 256`.
+     - **Multi-Snapdragon 12-core X Elite scaling**: scales batched prefill, GDN OpenMP, and
+       sidecar/pack workers up to 16 cores while keeping `T=1..6` decode within ≤8 cores to avoid
+       cross-cluster barrier overhead.
+
+     Measured `v0.4.0` steady-state (5.2K–5.5K real Rust source prompts, MEMLAT active, 0 fallbacks):
+     - **Snapdragon X Elite (Lenovo Yoga Slim 7x, 12-core Hamoa, 32 GiB LPDDR5X-8448, `UD-Q4_K_S`, CPU + Hexagon HMX)**:
+       **`296.3 tok/s`** mean prefill (**`319.3 tok/s`** peak, `+9.9%` mean / `+16.2%` peak vs
+       `v0.3.4`), **`49.3 tok/s`** mean 5.2K decode (**`50.2 tok/s`** peak, `+7.7%` vs `v0.3.4`),
+       **`64.6 tok/s`** Rust edit.
+     - **Snapdragon X Plus (Lenovo IdeaCentre Mini 01Q8X10, 8-core Purwa, 32 GiB LPDDR5X-8448, CPU + Hexagon HMX)**:
+       - **`UD-IQ3_S` (`block_lut4_r4`)**: **`291.8 tok/s`** steady prefill (**`292.1 tok/s`** peak,
+         `+14.6%` vs `v0.3.4`), **`40–44 tok/s`** 5.5K decode.
+       - **`UD-Q4_K_S`**: **`269.4 tok/s`** steady prefill (**`278.7 tok/s`** peak),
+         **`43.6 tok/s`** mean 5.5K decode (**`47.1 tok/s`** peak, `+6.6%` vs `v0.3.4`),
+         **`43.3 tok/s`** Rust code (`+9.6%`), **`50.8 tok/s`** Rust edit (`+5.6%`).
    - `device:fp16`: stores priority trunk projections in FP16 (up to 3.0 GiB budget) for slightly
      higher prefill throughput at ~1 GiB less expert-cache headroom.
    - **Licensing note for end users**: `oxe-server` and `crates/oxn` are MIT-licensed and use only

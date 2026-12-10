@@ -18,6 +18,7 @@
 #include "oxn_check.h"
 #include "oxn_k1_check.h"
 #include "oxn_native_check.h"
+#include "oxn_moe_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -178,6 +179,13 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         uint32_t detail=0;int lc=oxn_native_batch_check(a,h->s[si].sv,h->s[si].vtcm,&detail);
         if(lc)return fail(h,err,errlen,"native batch local bounds rc %d detail %u",lc,detail);
         if(h->s[si].bufs[a[4]].borrowed_readonly)return fail(h,err,errlen,"native output is read-only weight slot");
+    }
+    if (op == OXN_OP_MOE_FFN) {
+        if (na != OXN_MOE_NARGS) return fail(h, err, errlen, "moe ffn needs fourteen arguments");
+        uint32_t detail = 0;
+        int lc = oxn_moe_ffn_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) return fail(h, err, errlen, "moe ffn local bounds rc 0x%x detail %u", (unsigned) lc, detail);
+        if (h->s[si].bufs[a[4]].borrowed_readonly) return fail(h, err, errlen, "moe output is read-only weight slot");
     }
     if (raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1)) { h->failed = 1; return -1; }
     return 0;
