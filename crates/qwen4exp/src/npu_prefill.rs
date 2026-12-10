@@ -23,13 +23,13 @@ pub const DEFAULT_MIN_TOKENS: usize = 32;
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 const MAX_PD_BYTES: usize = 7usize << 29;
 
-/// Safe per-PD cap when carving out the zero-copy hot-expert `rpcmem` tier (3.34 GiB = 3424 MiB,
-/// leaving 160 MiB safety headroom under `MAX_PD_BYTES` = 3.50 GiB).
-pub const HOT_TIER_PD_CAP: usize = 3424 << 20;
+/// Safe per-PD cap when carving out the zero-copy hot-expert `rpcmem` tier (3.00 GiB = 3072 MiB,
+/// leaving 512 MiB safety headroom under `MAX_PD_BYTES` = 3.50 GiB).
+pub const HOT_TIER_PD_CAP: usize = 3072 << 20;
 
-/// Maximum single hot-expert `rpcmem` slab size (256 MiB <= `OXN_HOST_MAX_BYTES` = 512 MiB).
-/// Packing 7–9 contiguous layers per slab keeps all 40 layers within 4–5 FastRPC slots (<= 32 total).
-pub const MAX_HOT_SLAB_BYTES: usize = 256 << 20;
+/// Maximum single hot-expert `rpcmem` slab size (128 MiB, matching the proven dense slab size
+/// so `fastrpc_mmap` never rejects oversized buffers on Snapdragon X Linux).
+pub const MAX_HOT_SLAB_BYTES: usize = 128 << 20;
 
 /// Weight budget inside one PD (leaves headroom for act/out buffers and slab slack).
 const DEFAULT_WEIGHT_BUDGET: usize = 2560 << 20;
@@ -1027,7 +1027,8 @@ impl Qwen4NpuPrefill {
             let buf = match ctx.alloc_aux_buf(0, slab_bytes) {
                 Ok(b) => b,
                 Err(e) => {
-                    self.failed.store(true, Ordering::Release);
+                    // Optional hot-expert tier refusal must NEVER latch `self.failed`: the live
+                    // Hexagon dense + HC_CHAIN + staged MoE session remains 100% healthy!
                     return Err(format!(
                         "qwen4-npu: hot-expert rpcmem slab ({slab_bytes} B for layers {l0}..{l1}) failed: {e}"
                     ));
@@ -3054,9 +3055,9 @@ mod tests {
     fn plan_hot_slabs_respects_pd_cap_and_slot_budget() {
         // Real Qwen4-35B-A3B Lut4 geometry: 40 layers * 1,720,320 B (1.640625 MiB) = 65.625 MiB/slot.
         let lut4_layers = vec![1_720_320usize; 40];
-        // Dense W8 (15 slabs = 1920 MiB) + act/out (256 MiB) + MoE staging (176 MiB + 64 KiB) = 2352 MiB, 22 slots used.
+        // Dense W8 (15 slabs = 1920 MiB) + act/out (256 MiB) + MoE staging (176 MiB) = 2352 MiB, 22 slots used.
         let used_bytes = (256 + 1920 + 176) << 20;
-        let avail_bytes = HOT_TIER_PD_CAP - used_bytes; // 1072 MiB
+        let avail_bytes = HOT_TIER_PD_CAP - used_bytes; // 720 MiB
         let avail_slots = oxn::MAX_SLOTS - 22; // 10 slots
         let (hot_n, slabs) = plan_hot_slabs(
             &lut4_layers,
@@ -3065,10 +3066,10 @@ mod tests {
             avail_slots,
             MAX_HOT_SLAB_BYTES,
         );
-        assert_eq!(hot_n, 16);
-        assert_eq!(slabs.len(), 5);
+        assert_eq!(hot_n, 10);
+        assert!(slabs.len() <= avail_slots);
         let total: usize = slabs.iter().map(|&(_, _, b)| b).sum();
-        assert_eq!(total, 16 * 40 * 1_720_320);
+        assert_eq!(total, hot_n * 40 * 1_720_320);
         assert!(used_bytes + total <= HOT_TIER_PD_CAP);
         assert!(22 + slabs.len() <= oxn::MAX_SLOTS);
         // Verify contiguous full-layer coverage 0..40 and exact 4 KiB alignment
@@ -3084,9 +3085,9 @@ mod tests {
         assert_eq!(cursor, 40);
 
         // With trimmed 128 MiB act/out staging (32+32+64 MiB), +128 MiB PD headroom grows
-        // the zero-copy hot-expert tier from 16 -> 18 slots/layer (+80 hot experts across 40 layers).
+        // the zero-copy hot-expert tier by +2 slots/layer (10 -> 12, +80 hot experts across 40 layers).
         let used_bytes_trimmed = (128 + 1920 + 176) << 20;
-        let avail_bytes_trimmed = HOT_TIER_PD_CAP - used_bytes_trimmed; // 1200 MiB
+        let avail_bytes_trimmed = HOT_TIER_PD_CAP - used_bytes_trimmed; // 848 MiB
         let (hot_trimmed, slabs_trimmed) = plan_hot_slabs(
             &lut4_layers,
             256,
@@ -3094,9 +3095,9 @@ mod tests {
             avail_slots,
             MAX_HOT_SLAB_BYTES,
         );
-        assert_eq!(hot_trimmed, 18);
+        assert_eq!(hot_trimmed, 12);
         let total_trimmed: usize = slabs_trimmed.iter().map(|&(_, _, b)| b).sum();
-        assert_eq!(total_trimmed, 18 * 40 * 1_720_320);
+        assert_eq!(total_trimmed, hot_trimmed * 40 * 1_720_320);
         assert!(used_bytes_trimmed + total_trimmed <= HOT_TIER_PD_CAP);
         assert!(22 + slabs_trimmed.len() <= oxn::MAX_SLOTS);
 
