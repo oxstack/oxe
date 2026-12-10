@@ -224,6 +224,7 @@ const KNOWN: &[(&str, Kind)] = &[
     // Flash (lane G v0.1.3): F123 hot-resident protection in batched prefill ops (default off)
     ("OXE_FLASH_PF_PROTECT_HOT", Kind::Bool01),
     // Qwen4 prefill: two-microbatch CPU<->HMX pipelining (default on when NPU prefill active)
+    ("OXE_PREFILL_WAVE1", Kind::Bool01),
     ("OXE_PHASE_PROF", Kind::Bool01),
     ("OXE_DUAL_MICROBATCH", Kind::Bool01),
     ("OXE_MLOCK", Kind::Any),

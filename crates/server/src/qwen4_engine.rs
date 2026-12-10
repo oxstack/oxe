@@ -1820,6 +1820,14 @@ impl Qwen4Engine {
 }
 
 impl Engine for Qwen4Engine {
+    // Each prefill call builds one GGML graph over the entire slice.
+    fn max_prefill_ubatches(&self) -> usize {
+        if qwen4exp::prefill_wave1() {
+            1
+        } else {
+            usize::MAX
+        }
+    }
     type Snapshot = Qwen4Snapshot;
     fn n_ctx(&self) -> usize {
         self.context

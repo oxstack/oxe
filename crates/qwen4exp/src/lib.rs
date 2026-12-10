@@ -53,6 +53,12 @@ pub mod uring;
 pub mod vk_prefill;
 
 pub const KERNEL_CFLAGS: &str = env!("OXF_KERNEL_CFLAGS");
+/// Wave 1 changes the CPU/DSP routing boundary and is opt-in until parity is established.
+pub fn prefill_wave1() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OXE_PREFILL_WAVE1").as_deref() == Some("1".as_ref()))
+}
+
 pub const ENGINE_COMMIT: &str = env!("OXE_GIT_COMMIT");
 
 /// The production archive identity carried by Flash execution receipts.

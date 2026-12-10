@@ -1818,7 +1818,7 @@ impl<E: Engine> Worker<E> {
             if p.cancelled() {
                 return Err(GenError::Cancelled);
             }
-            let step = u * chunk_ubatches(seg.len() - i, u);
+            let step = u * chunk_ubatches(seg.len() - i, u).min(self.engine.max_prefill_ubatches());
             let cur = self.cache.tokens.len();
             let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
             let take = (next - cur).min(seg.len() - i);

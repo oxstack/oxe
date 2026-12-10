@@ -26,6 +26,10 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 pub const CANCELLED_MARK: &str = "[cancelled]";
 
 pub trait Engine: Send + 'static {
+    /// Maximum number of configured ubatches the engine can accept per cancellation check.
+    fn max_prefill_ubatches(&self) -> usize {
+        usize::MAX
+    }
     /// Opaque saved state at one position (recurrent state + position; KV is kept in place).
     type Snapshot: Send + 'static;
 

@@ -86,6 +86,10 @@ static const bool phase_enabled = [] {
     const char *v = std::getenv("OXE_PHASE_PROF");
     return v && std::strcmp(v, "1") == 0;
 }();
+static const bool prefill_wave1 = [] {
+    const char *v = std::getenv("OXE_PREFILL_WAVE1");
+    return v && std::strcmp(v, "1") == 0;
+}();
 using PhaseClock = std::chrono::steady_clock;
 static uint64_t phase_cpu_ns() {
     timespec t{};
@@ -3642,6 +3646,24 @@ static void cpu_hc_chain_mix_slice_f32(
     }
 }
 
+// Both activation and output slots are row-tiled. Split oversized prefill
+// synchronously so every worker finishes unpacking before the slot is reused.
+static int64_t npu_row_limit(const fg_ctx &c, int64_t k, int64_t o) {
+    return std::min(c.npu_max_act_bytes / (2*k), c.npu_max_out_bytes / (2*o)) & ~31LL;
+}
+
+template<class F>
+static int npu_row_calls(const fg_ctx &c, int64_t t, int64_t k, int64_t o, F call) {
+    const int64_t limit = npu_row_limit(c, k, o);
+    if (!limit) return -1;
+    const int64_t parts = (t + limit - 1) / limit;
+    const int64_t step = std::min(limit, ((t + parts - 1) / parts + 31) & ~int64_t(31));
+    for (int64_t off = 0; off < t; off += step) {
+        if (call(off, std::min(step, t-off)) < 0) return -1;
+    }
+    return 0;
+}
+
 // Synchronous fused in-VTCM `OXN_OP_HC_CHAIN` + L1-hot `hc_pre_gated` op:
 // src = {w_down [K, M], w_up [M, 4*embd], xn [4*embd, T]} -> dst [embd, T].
 void npu_hc_chain_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
@@ -3656,8 +3678,10 @@ void npu_hc_chain_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     float * dst_f = (float *) dst->data;
     int rc = -1;
     if (c && !c->npu_failed && c->npu_hc_chain_fn) {
-        rc = c->npu_hc_chain_fn(FG_HC_CHAIN_SYNC, w_down->name, w_up->name, K, M, embd, HC, T,
-                                xn_f, dst_f, ith, nth, c->npu_hc_chain_ud);
+        rc = npu_row_calls(*c, T, K, HC*embd, [&](int64_t off, int64_t count) {
+            return c->npu_hc_chain_fn(FG_HC_CHAIN_SYNC, w_down->name, w_up->name, K, M, embd, HC, count,
+                                      xn_f + off*K, dst_f + off*embd, ith, nth, c->npu_hc_chain_ud);
+        });
     }
     if (rc < 0) {
         if (c && ith == 0) c->npu_failed = true;
@@ -3726,7 +3750,13 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                          can_cpu && nth >= 4 && T >= 128;
     int rc = -1;
     if (c && !c->npu_failed && c->npu_mm_fn) {
-        if (can_gpu) {
+        const bool split = T > npu_row_limit(*c, K, O);
+        if (split) {
+            rc = npu_row_calls(*c, T, K, O, [&](int64_t off, int64_t count) {
+                return c->npu_mm_fn(w->name, K, O, count, (const float *)x->data + off*K,
+                                    (float *)dst->data + off*O, ith, nth, c->npu_mm_ud);
+            });
+        } else if (can_gpu) {
             // 3-way simultaneous split: Hexagon HMX [0..t_npu) + Oryon CPU [t_npu..t_npu+t_cpu) + Adreno GPU [t_npu+t_cpu..T).
             int64_t t_gpu = ((T / 8) & ~31LL);
             if (t_gpu < 32) t_gpu = 32;
@@ -3759,7 +3789,7 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
             }
         }
-        if (rc < 0 && !c->npu_failed) {
+        if (!split && rc < 0 && !c->npu_failed) {
             const int64_t t_npu = npu_cpu_split_tokens(c, K, O, T, nth, can_cpu, false);
             if (t_npu < T) {
                 rc = c->npu_mm_fn(w->name, K, O, t_npu, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
@@ -4078,7 +4108,10 @@ void npu_qkv_gate_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     int rc = -1;
     if (c && !c->npu_failed && c->npu_mm_fn && name_ok) {
-        rc = c->npu_mm_fn(fname, K, O, T, (const float *) x->data, (float *) dst->data, ith, nth, c->npu_mm_ud);
+        rc = npu_row_calls(*c, T, K, O, [&](int64_t off, int64_t count) {
+            return c->npu_mm_fn(fname, K, O, count, (const float *)x->data + off*K,
+                                (float *)dst->data + off*O, ith, nth, c->npu_mm_ud);
+        });
     }
     if (rc != 0) {
         if (ith != 0) return;
@@ -6681,7 +6714,7 @@ struct G {
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
             const int64_t K = w->ne[0], R = w->ne[1];
             const int64_t T = ggml_nelements(x) / K;
-            if (npu_fits(T, K, R)) {
+            if (npu_fits(T, K, R) || (prefill_wave1 && T >= c.npu_min_tokens && npu_row_limit(c, K, R) > 0)) {
                 ggml_tensor * a[2] = {w, x};
                 return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, npu_mm_op, GGML_N_TASKS_MAX, &c);
             }
@@ -6883,8 +6916,8 @@ struct G {
             xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
             cb(xn, "hc_norm", il);
         }
-        if (can_npu_hc_chain(w_down, w_up, xn)) {
-            if (w_inject && !inject) {
+        if (can_npu_hc_chain(w_down, w_up, xn, prefill_wave1)) {
+            if (w_inject && !inject && npu_fits(nt, hc_dim, hc_dim)) {
                 // Single-RPC in-VTCM `hc_down -> scale*SiLU -> hc_up` overlapped with CPU `w_inject`!
                 ggml_tensor * la[3] = {w_down, w_up, xn};
                 ggml_tensor * c_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3,
@@ -6902,6 +6935,7 @@ struct G {
                 cb(mixed, "hc_chain_mixed", il);
                 return {mixed, inject};
             } else {
+                if (w_inject && !inject) inject = ggml_scale(ctx0, mm(w_inject, xn), 1.0f / (float)HC);
                 ggml_tensor * ca[3] = {w_down, w_up, xn};
                 ggml_tensor * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
                                                      ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
@@ -7693,12 +7727,16 @@ struct G {
         ggml_tensor * gate = nullptr;
         if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
             cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
-            npu_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1])) {
+            (npu_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1]) ||
+             (prefill_wave1 && n_seq_tokens >= c.npu_min_tokens && npu_row_limit(c, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1]) > 0))) {
             // Overlap Hexagon HMX fused `qkv_gate` with CPU `ssm_beta` + `ssm_alpha` + `sigmoid/softplus/gate`.
             ggml_tensor * la[3] = {L.wqkv, L.wqkv_gate, cur};
-            ggml_tensor * qg_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3, npu_qkv_gate_launch_op, GGML_N_TASKS_MAX, &c);
-            cb(qg_tok, "npu_qkv_launch", il);
-            ggml_build_forward_expand(gf, qg_tok);
+            ggml_tensor * qg_tok = nullptr;
+            if (npu_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1])) {
+                qg_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3, npu_qkv_gate_launch_op, GGML_N_TASKS_MAX, &c);
+                cb(qg_tok, "npu_qkv_launch", il);
+                ggml_build_forward_expand(gf, qg_tok);
+            }
 
             beta = mm(L.ssm_beta, cur);
             cb(beta, "beta_mm", il);
@@ -7729,7 +7767,7 @@ struct G {
 
             ggml_tensor * wa[4] = {L.wqkv, L.wqkv_gate, cur, qg_tok};
             const int64_t o_tot = L.wqkv->ne[1] + L.wqkv_gate->ne[1];
-            ggml_tensor * comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, n_seq_tokens, n_seqs, 1, wa, 4, npu_qkv_gate_wait_op, GGML_N_TASKS_MAX, &c);
+            ggml_tensor * comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, n_seq_tokens, n_seqs, 1, wa, qg_tok ? 4 : 3, qg_tok ? npu_qkv_gate_wait_op : npu_qkv_gate_op, GGML_N_TASKS_MAX, &c);
             cb(comb, "npu_qkv_gate", il);
             qkv_mixed = ggml_view_3d(ctx0, comb, L.wqkv->ne[1], n_seq_tokens, n_seqs, comb->nb[1], comb->nb[1] * n_seq_tokens, 0);
             z = ggml_view_2d(ctx0, comb, L.wqkv_gate->ne[1], n_seq_tokens * n_seqs, comb->nb[1], ggml_row_size(GGML_TYPE_F32, L.wqkv->ne[1]));
@@ -8244,7 +8282,7 @@ struct G {
         return mixed;
     }
 
-    bool can_npu_hc_chain(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+    bool can_npu_hc_chain(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn, bool split = false) const {
         const int64_t hc_dim = HC * m.shape.embedding;
         if (cols_exact || !c.npu_hc_chain_fn || c.npu_failed ||
             !m.npu_tensors.count(w_down) || !m.npu_tensors.count(w_up) ||
@@ -8256,7 +8294,7 @@ struct G {
             (m.shape.embedding % 32) != 0) {
             return false;
         }
-        return npu_fits(xn->ne[1], hc_dim, hc_dim);
+        return split ? xn->ne[1] >= c.npu_min_tokens && npu_row_limit(c, hc_dim, hc_dim) > 0 : npu_fits(xn->ne[1], hc_dim, hc_dim);
     }
 
     NpuAsyncOp launch_hc_chain_full(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn,
@@ -9140,7 +9178,7 @@ struct G {
         if (use_async_moe) {
             ggml_tensor * wa[3] = {cur3_ffn, sel_ffn, moe_tok};
             experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, s_ffn.nt, 1, wa, 3,
-                                     expert_trampoline<FG_EXP_BATCH_WAIT>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
+                                 expert_trampoline<FG_EXP_BATCH_WAIT>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
             cb(experts, "ffn_moe_down", il_ffn);
         } else {
             experts = build_moe_sync_slice(cur3_ffn, sel_ffn, s_ffn.nt, il_ffn);
@@ -13114,6 +13152,9 @@ int fg_selftest_dual_microbatch(int nth) {
         fg_ctx_set_expert_fn(ctx_ref, mock_expert_cb, &npu_ref2);
         fg_ctx_set_dual_microbatch(ctx_ref, 0);
 
+        // Force the full 131-row HC input through two calls, including a
+        // non-tile-aligned final slice. The reference keeps its full slot.
+        if (prefill_wave1) fg_ctx_set_npu_limits(ctx_chain, 96 * HC_DIM * sizeof(uint16_t), 0);
         constexpr int NT5 = 131;
         std::vector<int32_t> toks(NT5);
         for (int i = 0; i < NT5; ++i) toks[i] = (int32_t) ((i * 37 + 11) % VOC_TOK);
