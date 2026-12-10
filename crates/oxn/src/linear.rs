@@ -21,10 +21,14 @@ use std::time::Instant;
 
 use crate::tiles::{self, ActLayout, OutLayout};
 use crate::wfmt::{self, WFmt};
-use crate::{Backend, Buf, GemmArgs, GemmStats, MoeFfnArgs, GF_YCOL};
+use crate::{Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeFfnArgs, GF_YCOL};
 
-const ACT_BYTES: usize = 64 << 20;
-const OUT_BYTES: usize = 128 << 20;
+/// Default activation buffer size per session (two buffers `a0`, `a1` are allocated per session).
+pub const DEFAULT_ACT_BYTES: usize = 64 << 20;
+/// Default output buffer size per session.
+pub const DEFAULT_OUT_BYTES: usize = 128 << 20;
+const ACT_BYTES: usize = DEFAULT_ACT_BYTES;
+const OUT_BYTES: usize = DEFAULT_OUT_BYTES;
 const WEIGHT_BYTES: usize = 128 << 20;
 /// Alignment of every offset handed to the backend (oxn GEMM_ALIGN).
 const ALIGN: usize = 128;
@@ -53,6 +57,10 @@ pub struct NpuConfig {
     /// Accuracy audit (see [`NpuCtx::audit_rows`]): the audited outputs are compared with an exact f32 reference.
     /// Changes no output.
     pub audit: bool,
+    /// Per-session activation buffer size in bytes (two buffers allocated per session; 0 = [`DEFAULT_ACT_BYTES`] = 64 MiB).
+    pub act_bytes: usize,
+    /// Per-session output buffer size in bytes (0 = [`DEFAULT_OUT_BYTES`] = 128 MiB).
+    pub out_bytes: usize,
 }
 
 /// A logical, row-major weight source. Implementations may dequantize one GGUF row
@@ -247,15 +255,30 @@ impl NpuCtx {
                 cfg.max_blob_bytes
             ));
         }
+        let act_bytes = if cfg.act_bytes == 0 {
+            ACT_BYTES
+        } else {
+            cfg.act_bytes
+        };
+        let out_bytes = if cfg.out_bytes == 0 {
+            OUT_BYTES
+        } else {
+            cfg.out_bytes
+        };
+        if act_bytes % ALIGN != 0 || out_bytes % ALIGN != 0 {
+            return Err(format!(
+                "npu: act_bytes ({act_bytes}) and out_bytes ({out_bytes}) must be multiples of {ALIGN}"
+            ));
+        }
         let n = backend.sessions();
         if n == 0 {
             return Err("npu: the backend has no sessions".into());
         }
         let mut sess = Vec::with_capacity(n);
         for s in 0..n {
-            let a0 = backend.alloc(s, ACT_BYTES)?;
-            let a1 = backend.alloc(s, ACT_BYTES)?;
-            let out = backend.alloc(s, OUT_BYTES)?;
+            let a0 = backend.alloc(s, act_bytes)?;
+            let a1 = backend.alloc(s, act_bytes)?;
+            let out = backend.alloc(s, out_bytes)?;
             sess.push(Session {
                 act: [a0, a1],
                 out,
@@ -288,12 +311,127 @@ impl NpuCtx {
         self
     }
 
+    /// Per-session activation staging buffer size in bytes.
+    pub fn act_bytes(&self) -> usize {
+        self.sess.first().map_or(0, |s| s.act[0].len)
+    }
+
+    /// Per-session output staging buffer size in bytes.
+    pub fn out_bytes(&self) -> usize {
+        self.sess.first().map_or(0, |s| s.out.len)
+    }
+
     /// True if the underlying backend advertises `OXN_OP_MOE_FFN` support.
     pub fn supports_moe_ffn(&self) -> bool {
         self.backend
             .lock()
             .map(|mut b| b.supports_moe_ffn())
             .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `MOE_F_PER_EXPERT_WSLOT` zero-copy slab support.
+    pub fn supports_moe_ffn_slab(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.supports_moe_ffn_slab())
+            .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `OXN_OP_HC_CHAIN` support and weights are W8.
+    pub fn supports_hc_chain(&self) -> bool {
+        self.cfg.weights == WFmt::W8
+            && self
+                .backend
+                .lock()
+                .map(|mut b| b.supports_hc_chain())
+                .unwrap_or(false)
+    }
+
+    /// Fused in-VTCM HyperConnections chain: `Y = SiLU(scale * (X * W_down^T)) * W_up^T`.
+    /// Returns an `NpuOut` with the exact `ycol=1` layout produced by [`NpuCtx::run`].
+    pub fn run_hc_chain(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+    ) -> Result<NpuOut, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        if self.cfg.weights != WFmt::W8 {
+            return Err("npu: hc_chain requires W8 weights".into());
+        }
+        if x.session != down.session || x.session != up.session {
+            return Err("npu: hc_chain session mismatch".into());
+        }
+        if down.k != down.kc
+            || up.k != up.kc
+            || down.blobs.len() != 1
+            || up.blobs.len() != 1
+            || x.lay.k != down.k
+            || x.lay.kc != down.kc
+            || down.o != up.k
+            || down.o > crate::HC_MAX_M as usize
+            || !scale.is_finite()
+        {
+            return Err(format!(
+                "npu: hc_chain incompatible shapes down={}x{} (blobs={}) up={}x{} (blobs={})",
+                down.k,
+                down.o,
+                down.blobs.len(),
+                up.k,
+                up.o,
+                up.blobs.len()
+            ));
+        }
+        let out = self.sess[down.session].out;
+        let lay = OutLayout {
+            t_pad: x.lay.t_pad,
+            o: up.o,
+            nchunks: 1,
+            ycol: true,
+        };
+        if lay.bytes() > out.len {
+            return Err(format!(
+                "npu: hc_chain output of {} MiB does not fit the {} MiB buffer",
+                lay.bytes() >> 20,
+                out.len >> 20
+            ));
+        }
+        let wd = down.blobs[0];
+        let wu = up.blobs[0];
+        let args = HcChainArgs {
+            x_slot: x.slot,
+            x_off: x.buf_off,
+            wd_slot: wd.slot,
+            wd_off: wd.off,
+            wu_slot: wu.slot,
+            wu_off: wu.off,
+            y_slot: out.slot,
+            y_off: 0,
+            r_tot: (x.lay.t_pad / 32) as u32,
+            k: down.k as u32,
+            m: down.o as u32,
+            o: up.o as u32,
+            scale_f32_bits: scale.to_bits(),
+            flags: crate::HC_F_YCOL,
+        };
+        let s = {
+            let mut be = self.backend.lock().expect("npu backend");
+            be.hc_chain(down.session, &args)?
+        };
+        let mut st = self.stats.lock().expect("npu stats");
+        st.calls += 1;
+        st.gemm_s += s.wall_s;
+        st.dsp_us += s.dsp_us as u64;
+        st.pcycles += s.pcycles;
+        st.hmx_pcycles += s.hmx_pcycles;
+        st.deq_cycles += s.deq_pcycles;
+        Ok(NpuOut {
+            ptr: out.ptr as *const u16,
+            lay,
+        })
     }
 
     /// Allocate an auxiliary shared DMA buffer in `session` (e.g. for fused MoE staging).
@@ -1326,6 +1464,8 @@ mod tests {
             weights,
             max_blob_bytes,
             audit: false,
+            act_bytes: 0,
+            out_bytes: 0,
         }
     }
 
@@ -1753,6 +1893,43 @@ mod tests {
             ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
         };
         assert!(NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), cfg).is_err());
+    }
+
+    #[test]
+    fn custom_staging_sizes_trim_allocated_bytes_and_enforce_bounds() {
+        let cfg = NpuConfig {
+            act_bytes: 32 << 20,
+            out_bytes: 64 << 20,
+            ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
+        };
+        let mut ctx = NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), cfg).expect("npu ctx");
+        assert_eq!(ctx.act_bytes(), 32 << 20);
+        assert_eq!(ctx.out_bytes(), 64 << 20);
+        assert_eq!(ctx.stats().allocated_bytes, 128 << 20);
+        // Fits within 32 MiB act: 64 tokens x 256 channels = 32 KiB.
+        assert!(ctx.act(0, 0, 64, 256, 64).is_ok());
+        // Exceeds 32 MiB act: 4096 tokens x 8192 channels = 64 MiB -> rejected.
+        assert!(ctx.act(0, 0, 4096, 8192, 64).is_err());
+        // Fits within 32 MiB act: 2048 tokens x 8192 channels = 32 MiB -> accepted.
+        assert!(ctx.act(0, 0, 2048, 8192, 64).is_ok());
+        // Verify unaligned staging sizes are rejected.
+        let bad_cfg = NpuConfig {
+            act_bytes: 100,
+            out_bytes: 64 << 20,
+            ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
+        };
+        assert!(NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), bad_cfg).is_err());
+        // Place a linear and run a GEMM with trimmed staging.
+        let (o, k) = (64usize, 128usize);
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        let q8 = random_q8(&mut rng, o, k);
+        let lin = ctx
+            .add_linear("trimmed", &q8, o, k, None)
+            .expect("add_linear")
+            .expect("placed");
+        let act = ctx.act(0, 0, 32, k, lin.kc).expect("act");
+        let out = ctx.run(&lin, &act).expect("run");
+        assert_eq!(out.lay.o, o);
     }
 
     #[test]

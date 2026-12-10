@@ -1,7 +1,43 @@
 # oxe
 
-CPU inference for large mixture-of-experts GGUF models on Snapdragon X laptops under Linux
-(aarch64), including a Flash engine that streams experts from an SSD.
+High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF models on
+Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
+Flash SSD-streamed MoE execution.
+
+## Snapdragon X `v0.4.1` Performance (`Qwen4-35B-A3B`)
+
+Measured on real 6.8K–6.9K-token Rust source prompts (**CPU + Hexagon v73 HMX NPU prefill** via
+`--oxe-npu-prefill device`, `--ctx-size 65536`, `--ubatch-size 2048`, SCMI MEMLAT active, zero
+quality loss, zero fallbacks, zero errors):
+
+| Machine (Snapdragon X) | Quant | `v0.4.0` Prefill (`ub=512`) | **`v0.4.1` Prefill (`ub=2048`)** | **Steady RSS (64K ctx)** | **Decode (6.8K / Code / Edit)** | **128K ctx Free RAM** |
+|---|---|---:|---:|---:|---|---:|
+| **Yoga Slim 7x** *(12c X Elite X1E80100, 32 GiB)* | `UD-Q4_K_S` | 327.7 tok/s | **373.8 tok/s** *(peak **377.4**, +14.1%)* | **21.10 GiB** *(−1.29 GiB)* | **54.2** / 59–66 / 50 tok/s | **10.9 GiB free** |
+| **IdeaCentre Mini** *(8c X Plus X1P42100, 32 GiB)* | `UD-Q4_K_S` | 263.8 tok/s | **308.7 tok/s** *(peak **310.0**, +17.0%)* | **21.05 GiB** *(−0.51 GiB)* | **45–52** / **53.0** *(peak 84.5)* / **55.7** *(peak 71.8)* tok/s | **11.2 GiB free** |
+| **IdeaCentre Mini** *(8c X Plus X1P42100, 32 GiB)* | `UD-IQ3_S` | 289.5 tok/s | **322.7 tok/s** *(peak **323.4**, +11.5%)* | **18.85 GiB** *(−1.28 GiB)* | 42.7 / 48.5 / 54.4 tok/s | — |
+
+> **NPU activation (BYO-SDK, no rebuild required):** The public `linux-aarch64` release tarball
+> already ships with Hexagon NPU host support compiled in (`--oxe-npu-prefill device`), and works
+> CPU-only out of the box. To unlock the Hexagon HMX NPU prefill numbers above, users must download
+> the [Qualcomm Hexagon SDK](https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexagon_SDK/Linux/Debian/6.7.0.0/Hexagon_SDK_Linux_6.7.0.zip)
+> themselves under Qualcomm's licence and activate it with [`tools/setup-hexagon-npu.sh`](tools/setup-hexagon-npu.sh)
+> (see [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x)
+> below—no Qualcomm SDK files are bundled in this repo or its releases).
+
+**Why `oxe` runs 3–4× faster than generic CPU engines on Snapdragon X:**
+- **DualPipe two-microbatch CPU↔Hexagon HMX pipelining (`OXE_DUAL_MICROBATCH=1`)**: splits `ub=2048` into `1024 + 1024` halves across Layers 2..39, overlapping Hexagon HMX dense + routed-MoE batches directly against Oryon CPU GDN/QSA attention (+19% over unpipelined `ub=2048`).
+- **In-VTCM Hexagon v73 `OXN_OP_HC_CHAIN` + zero-copy `rpcmem` hot experts**: chains `hc_down → scale·SiLU → hc_up` entirely inside Hexagon's 8 MiB VTCM (zero DRAM round-trips for intermediate activations) and maps 11–12 hottest experts/layer (~0.78 GiB) directly in zero-copy `rpcmem` (`MOE_F_PER_EXPERT_WSLOT`) at zero net extra RAM.
+- **325 NPU dense linears + fused CPU ops**: offloads all 40 trunk layers plus `blk.40` MTP catch-up to Hexagon HMX, fuses `hc_norm + hc_inject` and `hc_up` FP16 tile unpack, and uses ARMv8.6 `i8mm` `SMMLA` kernels (`Q4_K`/`Q5_K`/`IQ4_XS`/`IQ3_S`) with a 2-level per-cluster spin barrier for 12-core X Elite.
+- **Async `io_uring` `O_DIRECT` PLE & 4-worker expert I/O**: streams the 11.5 GiB n-gram embedding table via QD=128 `io_uring` `O_DIRECT` into a bounded 64 MiB Clock row cache (eliminating OS page-cache bloat) and prefetches cold experts across 4 parallel `io_uring` workers.
+- **Compact zero-loss KV & scratch reclamation**: `Q8_0` K + `Q4_0` V + eliminated dead QSA `ik_l` cuts KV RAM by ~30% (`12.7 KiB/tok`, saving 352 MiB @ 64K / 704 MiB @ 128K / 1.38 GiB @ 256K), while post-prefill scratch reclamation and 128 MiB NPU staging free up to 1.5 GiB steady RAM.
+- **Hybrid `blk.40` MTP + 32K prompt-lookup speculative tree decoding**: adaptive expert-aware tree cost model drives 45–55 tok/s sustained decode and 55–85 tok/s on code/edit workloads with zero quality loss.
+
+### Snapdragon X Hardware Sizing (16 GiB vs 32 GiB Shared RAM)
+
+| Machine RAM | Recommended `Qwen4-35B-A3B` Setup | Typical Context | Notes |
+|---|---|---|---|
+| **32 GiB** *(X Plus / X Elite)* | **`UD-Q4_K_S`** (highest quality) or **`UD-IQ3_S`** (fastest, ~18.9 GiB RSS) | **64K – 128K+** | 100% resident routed experts (256/256) + Hexagon HMX + `blk.40` MTP + SSD prefix cache; `--ubatch-size 2048` recommended with NPU. |
+| **16 GiB** *(X Plus / X Elite)* | **`UD-IQ2_M`** (with Dec-7 refreshed `blk.40` MTP) or SSD-streamed **`UD-IQ3_S`** | **16K – 32K** | `oxe`'s bounded `O_DIRECT` PLE cache + compact `12.7 KiB/tok` KV + LFU expert streaming keep RSS strictly within no-swap admission limits. |
 
 This repository is the engine, split out of [oxstack/ox-llm](https://github.com/oxstack/ox-llm)
 at tag `final-monorepo`. History before the split is in oxstack/ox-llm and, earlier,
@@ -156,15 +192,18 @@ Linux aarch64:
    `/sys/class/devfreq/{ddr,llcc,ddr-qos}` are active.
 
 3. **Register `UD-Q4_K_S` (or `UD-IQ3_S` / `UD-IQ2_M`) with `--engine qwen4`.**
-   The `qwen4` engine stores K/V in `Q8_0` (`kv_bytes_per_position = 16000`, saving ~660 MiB at
-   64K context vs F16), auto-sizes an in-RAM routed-expert LFU cache (with zero-barrier L1-fused
-   decode, LPT-sorted lock-free prefill waves, ARMv8.6 `i8mm` `SMMLA` kernels for `Q4_K`/`Q5_K`/
-   `IQ4_XS`/`IQ3_S`, and `io_uring` `O_DIRECT` reads for misses), and enables built-in `blk.40`
-   MTP speculative decoding (with fused catch-up + draft `i=0`, EWMA adaptive depth, O(1) live +
+   The `qwen4` engine stores compact K/V (`Q8_0` K + `Q4_0` V, `kv_bytes_per_position = 11520` /
+   ~`12.7 KiB/tok` total, saving ~1.0 GiB at 64K context vs F16), streams the 11.5 GiB n-gram
+   embedding table via async `io_uring` `O_DIRECT` with a bounded 64 MiB Clock row cache,
+   auto-sizes an in-RAM routed-expert LFU cache (with zero-barrier L1-fused decode, LPT-sorted
+   lock-free prefill waves, ARMv8.6 `i8mm` `SMMLA` kernels for `Q4_K`/`Q5_K`/`IQ4_XS`/`IQ3_S`,
+   and 4-worker `io_uring` `O_DIRECT` reads for misses), and enables built-in `blk.40` MTP
+   speculative tree decoding (with expert-aware tree cost model, fused catch-up + draft `i=0`,
    32K cross-turn prompt-lookup drafting, and persisted `blk.40` KV inside SSD prefix-cache
    snapshots) by default. Register the GGUF with `oxe models add` (see
-   [docs/SERVE.md](docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)), use `--ubatch-size 512` plus
-   `--prefix-cache` for fast repeat TTFT, and start the service:
+   [docs/SERVE.md](docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)), use `--ubatch-size 2048` (with
+   Hexagon NPU DualPipe) or `--ubatch-size 512` (CPU-only) plus `--prefix-cache` for fast repeat
+   TTFT, and start the service:
 
    ```sh
    systemctl --user enable --now oxe.service
@@ -238,34 +277,40 @@ Linux aarch64:
    Then run `systemctl --user restart oxe.service`.
 
    - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and shared-expert
-     `ffn_gate_shexp + ffn_up_shexp`, packs 320 dense trunk / HyperConnection / shared-expert
-     projections in W8 (~1.80 GiB DMA-buf), and token-splits every dense prefill linear
-     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.4.0` adds:
-     - **Fused routed-MoE Hexagon HMX offload (`OXN_OP_MOE_FFN = 15`)** with capability-gated
-       detection (`OXN_OP_INFO` bit 0, safe on older skeletons), 1-pass NEON `fcvtn`/`fcvtl` tile
-       packing/unpacking, 2-batch pipelined staging (overlapping Q8_K quant + Batch B staging behind
-       Hexagon Batch A and Batch A unpack behind Batch B), and transparent CPU fallback across
-       `block_lut4_r4` (`IQ4_XS`/`IQ3_S`/`IQ3_XXS`), `Q4_K_8x8`, and `Q5_K_8x8`.
-     - **Bitwise-identical Track B decode & verify optimizations**: row-slab fused multi-step linear
-       & tree GDN (`fg_gdn_steps_x4_linear` / `fg_gdn_steps_x4_tree`, cutting per-head working set
-       from 64–448 KiB down to 2–14 KiB in L1D), hoisted activation-pair interleaving + `bsum`
-       reduction + software prefetching across `pf_expert_lut4` and `oxe_vl_{q4k,q5k,q6k}`, and
-       pool-exhaustion wave-cap hardening when `quota < 256`.
-     - **Multi-Snapdragon 12-core X Elite scaling**: scales batched prefill, GDN OpenMP, and
-       sidecar/pack workers up to 16 cores while keeping `T=1..6` decode within ≤8 cores to avoid
-       cross-cluster barrier overhead.
+     `ffn_gate_shexp + ffn_up_shexp`, packs 325 dense trunk / HyperConnection / shared-expert /
+     `blk.40` MTP projections in W8 (~1.82 GiB DMA-buf), and runs **DualPipe two-microbatch
+     CPU↔HMX prefill** (`OXE_DUAL_MICROBATCH=1`, optimal at `--ubatch-size 2048` = `1024 + 1024`
+     halves) alongside:
+     - **In-VTCM `OXN_OP_HC_CHAIN` (op 16, capability bit 2)**: chains `hc_down → scale(0.25)·SiLU
+       → hc_up` keeping intermediate activations 100% inside Hexagon's 8 MiB VTCM (eliminating
+       redundant DRAM round-trips and halving Phase-1 HMX RPCs; safely falls back on v0.4.0 skels).
+     - **Fused routed-MoE Hexagon HMX offload (`OXN_OP_MOE_FFN = 15`) + zero-copy `rpcmem` hot
+       experts (`MOE_F_PER_EXPERT_WSLOT`, capability bit 1)**: maps 11–12 hottest experts/layer
+       (~0.78 GiB in 128 MiB slabs within a 3.0 GiB safe PD cap, 0 net extra RAM) directly in
+       zero-copy `rpcmem` while staging remaining experts in 2-batch pipelined buffers, supporting
+       `ub=2048` via multi-descriptor splitting across `block_lut4_r4`, `Q4_K_8x8`, and `Q5_K_8x8`.
+       Optional hot-slab refusal cleanly rolls back without poisoning the live NPU session.
+     - **Lossless decode, verify & memory optimizations**: fused `hc_norm + hc_inject` and `hc_up`
+       FP16 unpack, row-slab fused multi-step GDN (`fg_gdn_steps_x4_{linear,tree}`), inline
+       zero-futex PLE decode cache hits, expert-aware speculative tree cost model, 2-level
+       per-cluster spin barrier for 12-core X Elite, reclaimed prefill scratch, trimmed 128 MiB NPU
+       staging, and dead QSA `ik_l` elimination (`12.7 KiB/tok` KV).
 
-     Measured `v0.4.0` steady-state (5.2K–5.5K real Rust source prompts, MEMLAT active, 0 fallbacks):
+     Measured `v0.4.1` steady-state (6.8K–6.9K real Rust source prompts, `--ctx-size 65536`,
+     `--ubatch-size 2048`, MEMLAT active, 0 fallbacks, 0 errors):
      - **Snapdragon X Elite (Lenovo Yoga Slim 7x, 12-core Hamoa, 32 GiB LPDDR5X-8448, `UD-Q4_K_S`, CPU + Hexagon HMX)**:
-       **`296.3 tok/s`** mean prefill (**`319.3 tok/s`** peak, `+9.9%` mean / `+16.2%` peak vs
-       `v0.3.4`), **`49.3 tok/s`** mean 5.2K decode (**`50.2 tok/s`** peak, `+7.7%` vs `v0.3.4`),
-       **`64.6 tok/s`** Rust edit.
+       **`373.8 tok/s`** mean prefill (**`377.4 tok/s`** peak, **`+14.1%`** vs `v0.4.0` `327.7`
+       and **`+38%`** vs `v0.3.4`), **`336.7 tok/s`** cold prefill (`+19.8%`), **`54.2 tok/s`**
+       mean 6.8K decode, **`21.10 GiB`** steady RSS (**`−1.29 GiB`** vs `v0.4.0`); **`128K`**
+       context verified live with **`10.9 GiB`** system RAM free.
      - **Snapdragon X Plus (Lenovo IdeaCentre Mini 01Q8X10, 8-core Purwa, 32 GiB LPDDR5X-8448, CPU + Hexagon HMX)**:
-       - **`UD-IQ3_S` (`block_lut4_r4`)**: **`291.8 tok/s`** steady prefill (**`292.1 tok/s`** peak,
-         `+14.6%` vs `v0.3.4`), **`40–44 tok/s`** 5.5K decode.
-       - **`UD-Q4_K_S`**: **`269.4 tok/s`** steady prefill (**`278.7 tok/s`** peak),
-         **`43.6 tok/s`** mean 5.5K decode (**`47.1 tok/s`** peak, `+6.6%` vs `v0.3.4`),
-         **`43.3 tok/s`** Rust code (`+9.6%`), **`50.8 tok/s`** Rust edit (`+5.6%`).
+       - **`UD-Q4_K_S`**: **`308.7 tok/s`** mean prefill (**`310.0 tok/s`** peak, **`+17.0%`** vs
+         `v0.4.0` `263.8`), **`45–52 tok/s`** 6.9K decode, **`53.0 tok/s`** Rust code (peak
+         **`84.5 tok/s`**), **`55.7 tok/s`** Rust edit (peak **`71.8 tok/s`**), **`21.05 GiB`**
+         steady RSS (**`−0.51 GiB`**); **`128K`** context verified live with **`11.2 GiB`** free.
+       - **`UD-IQ3_S` (`block_lut4_r4`)**: **`322.7 tok/s`** mean prefill (**`323.4 tok/s`** peak,
+         **`+11.5%`** vs `v0.4.0` `289.5`), **`295.5 tok/s`** cold prefill (`+15.7%`),
+         **`18.85 GiB`** steady RSS (**`−1.28 GiB`** vs `v0.4.0`), **`43–54 tok/s`** decode.
    - `device:fp16`: stores priority trunk projections in FP16 (up to 3.0 GiB budget) for slightly
      higher prefill throughput at ~1 GiB less expert-cache headroom.
    - **Licensing note for end users**: `oxe-server` and `crates/oxn` are MIT-licensed and use only

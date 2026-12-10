@@ -53,7 +53,7 @@ typedef struct fg_dump {
 // FG_EXP_CAP: a query at graph build, not a node: the callback writes into dst[0] how many tokens the per-token op
 // may take (tokens x n_used experts must fit in the smallest pool with room to spare); wider ubatches use the
 // batched op (same bits). F38: a 16-token chunk needs 160 distinct slots under one stamp.
-enum { FG_EXP_FETCH = 0, FG_EXP_GATE = 1, FG_EXP_UP = 2, FG_EXP_DOWN = 3, FG_EXP_BATCH = 4, FG_EXP_CAP = 5 };
+enum { FG_EXP_FETCH = 0, FG_EXP_GATE = 1, FG_EXP_UP = 2, FG_EXP_DOWN = 3, FG_EXP_BATCH = 4, FG_EXP_CAP = 5, FG_EXP_BATCH_LAUNCH = 6, FG_EXP_BATCH_WAIT = 7 };
 typedef struct fg_expert_call {
     int kind, il, ith, nth;
     int n_tokens;
@@ -73,8 +73,11 @@ fg_ctx * fg_ctx_new(fg_model * m, uint32_t n_ctx);
 fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4);
 void fg_ctx_free(fg_ctx * c);
 void fg_ctx_clear(fg_ctx * c);
+size_t fg_ctx_release_prefill_scratch(fg_ctx * c);
 size_t fg_ctx_state_bytes(const fg_ctx * c);
 void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * userdata);
+void fg_ctx_set_expert_async(fg_ctx * c, int on);
+void fg_ctx_set_dual_microbatch(fg_ctx * c, int on);
 
 // Fast-path options (all 0 = the M1 exact graph, production-identical).
 #define FG_FUSE_HC 1     // P1 hc-mix (norm, down, silu, up, inject)
@@ -111,6 +114,7 @@ int fg_selftest_fuse_ffn(int nth);
 int fg_selftest_fuse_hcpost(int nth);
 int fg_selftest_fuse_gdn(int nth);
 int fg_selftest_fuse_attn(int nth);
+int fg_selftest_fuse_barrier(void);
 // chunked-prefill split test: which components differ between one chunk and split chunks (flash_split_test.inc)
 int fg_selftest_split(int nth);
 // F87: per (type, width) bitwise columns of a w-column mul_mat vs 1-column calls (flash_mmcols_test.inc)
@@ -176,18 +180,51 @@ typedef struct {
 
 void fg_set_repack_ops(const fg_repack_ops * ops);
 int fg_model_mark_repacked(fg_model * m, const char * name);
+int fg_model_init_tok_cache(fg_model * m, int fd, uint64_t file_off, int32_t n_prefix);
 int fg_selftest_repack(int nth);
 int fg_selftest_fast_ops(int nth);
+int fg_selftest_tok_embd(int nth);
 
 // Optional dense prefill offload callback (e.g. Hexagon HMX via oxn).
 // Computes Y [O, T] = X [K, T] * W^T [K, O] (F32 contiguous). Returns 0 on success;
 // any non-zero return latches fallback to CPU matmul for this and future calls.
 typedef int (*fg_npu_mm_fn)(const char * w_name, int64_t K, int64_t O, int64_t T,
                             const float * x, float * y, int ith, int nth, void * userdata);
+typedef int (*fg_npu_hc_mix_fn)(const char * w_name, int64_t K, int64_t embd, int64_t hc, int64_t T,
+                                const float * lo, const float * xn, float * mixed,
+                                int ith, int nth, void * userdata);
+enum { FG_HC_CHAIN_SYNC = 0, FG_HC_CHAIN_LAUNCH = 1, FG_HC_CHAIN_WAIT = 2 };
+typedef int (*fg_npu_hc_chain_fn)(int phase, const char * w_down_name, const char * w_up_name,
+                                  int64_t K, int64_t M, int64_t embd, int64_t hc, int64_t T,
+                                  const float * xn, float * mixed,
+                                  int ith, int nth, void * userdata);
 int fg_model_mark_npu(fg_model * m, const char * name);
 void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
+void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes);
+void fg_ctx_set_npu_hc_mix_fn(fg_ctx * c, fg_npu_hc_mix_fn fn, void * userdata);
+void fg_ctx_set_npu_hc_chain_fn(fg_ctx * c, fg_npu_hc_chain_fn fn, void * userdata);
 int fg_model_mark_gpu(fg_model * m, const char * name);
 void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
+
+// Optional async PLE (per_layer_token_embd) O_DIRECT + io_uring + row-cache callback.
+// FG_PLE_LAUNCH: called before Layer 0 on all graph threads (acts on ith == 0) to submit async reads.
+// FG_PLE_WAIT: called at Layer 1 on all graph threads before parallel dequant; sets *raw_out to
+//   contiguous raw quantized rows [n_rows * row_bytes], valid until the next FG_PLE_LAUNCH.
+// Non-zero return from either phase falls back to reading per_layer_token_embd via mmap.
+enum { FG_PLE_LAUNCH = 0, FG_PLE_WAIT = 1 };
+typedef int (*fg_ple_io_fn)(int phase, const int32_t * rows, int64_t n_rows,
+                            const uint8_t ** raw_out, int ith, int nth, void * userdata);
+void fg_model_set_ple_fn(fg_model * m, fg_ple_io_fn fn, void * userdata);
+
+// Model-free parity tests for PLE dilated conv1d + SiLU and async PLE gather vs ggml_get_rows.
+int fg_selftest_ple_conv(int nth);
+int fg_quantize_test_rows(int32_t ggml_ty, const float * src, void * dst, int64_t n_rows, int64_t ne0);
+int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, const void * weight_data,
+                           const int32_t * row_ids, int64_t n_lookup, int nth,
+                           fg_ple_io_fn ple_fn, void * ple_ud);
+int fg_selftest_dual_microbatch(int nth);
+int fg_selftest_hc_norm_inject(int nth);
+int fg_selftest_compact_idx(int nth);
 
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);

@@ -19,6 +19,7 @@
 #include "oxn_k1_check.h"
 #include "oxn_native_check.h"
 #include "oxn_moe_check.h"
+#include "oxn_hc_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -187,6 +188,13 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         if (lc) return fail(h, err, errlen, "moe ffn local bounds rc 0x%x detail %u", (unsigned) lc, detail);
         if (h->s[si].bufs[a[4]].borrowed_readonly) return fail(h, err, errlen, "moe output is read-only weight slot");
     }
+    if (op == OXN_OP_HC_CHAIN) {
+        if (na != OXN_HC_NARGS) return fail(h, err, errlen, "hc_chain needs fourteen arguments");
+        uint32_t detail = 0;
+        int lc = oxn_hc_chain_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) return fail(h, err, errlen, "hc_chain local bounds rc 0x%x detail %u", (unsigned) lc, detail);
+        if (h->s[si].bufs[a[OXN_HC_Y_SLOT]].borrowed_readonly) return fail(h, err, errlen, "hc_chain output is read-only weight slot");
+    }
     if (raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1)) { h->failed = 1; return -1; }
     return 0;
 }
@@ -351,18 +359,33 @@ int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t 
     memset(b, 0, sizeof *b);
     b->bytes = bytes;
     b->p = h->alloc(RPCMEM_HEAP_ID_SYSTEM_, RPCMEM_DEFAULT_FLAGS_, (int) bytes);
-    if (!b->p) return fail(h, err, errlen, "rpcmem_alloc %zu bytes failed", bytes);
+    if (!b->p) {
+        memset(b, 0, sizeof *b);
+        set_err(err, errlen, "rpcmem_alloc %zu bytes failed", bytes);
+        return -1;
+    }
     b->fd = h->to_fd(b->p);
-    s->nbuf++;   /* counted from here on, so teardown frees it even if mapping fails */
     memset(b->p, 0, bytes);
 
     const int merr = h->mmap_(s->dom, b->fd, b->p, 0, bytes, FASTRPC_MAP_FD_DELAYED);
-    if (merr) return fail(h, err, errlen, "fastrpc_mmap fd %d %zu bytes: 0x%x", b->fd, bytes, (unsigned) merr);
+    if (merr) {
+        int fd = b->fd;
+        h->free_(b->p);
+        memset(b, 0, sizeof *b);
+        set_err(err, errlen, "fastrpc_mmap fd %d %zu bytes: 0x%x", fd, bytes, (unsigned) merr);
+        return -1;
+    }
     b->host_mapped = 1;
 
     struct oxn_rsp r;
     const uint32_t a[3] = { (uint32_t) b->fd, (uint32_t) bytes, sl };
-    if (checked_cmd(h, session, OXN_OP_MMAP, a, 3, &r, NULL, err, errlen)) return -1;
+    if (raw_cmd(h, session, OXN_OP_MMAP, a, 3, &r, NULL, err, errlen, 1)) {
+        h->munmap_(s->dom, b->fd, b->p, bytes);
+        h->free_(b->p);
+        memset(b, 0, sizeof *b);
+        return -1;
+    }
+    s->nbuf++;
     b->dsp_mapped = 1;
     s->sv[sl].bytes = (uint32_t) bytes;
     *slot = sl;

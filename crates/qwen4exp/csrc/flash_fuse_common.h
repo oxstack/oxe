@@ -11,6 +11,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 extern "C" void ggml_vec_silu_f32(const int n, float * y, const float * x);
 extern "C" void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g);
@@ -22,35 +25,100 @@ inline std::atomic<uint64_t> & fuse_spin_ns() { static std::atomic<uint64_t> v{0
 inline std::atomic<uint64_t> & fuse_waits() { static std::atomic<uint64_t> v{0}; return v; }
 
 struct FuseBarrier {
+    // 2-level hierarchical spin barrier tuned for 12-core Snapdragon X Elite (3 x 4-core Oryon clusters):
+    //   - nth <= 4: single flat atomic counter (stays inside one 4-core cluster's local L2).
+    //   - nth >  4: 4 threads per cluster reduce on a dedicated 64 B cache-line slot (local L2),
+    //               only cluster leaders arrive at the global counter, then one release store wakes all.
+    static constexpr int CLUSTER_SZ = 4;
+    static constexpr int MAX_CLUSTERS = 8; // up to 32 threads hierarchically; falls back to flat above
+
+    struct alignas(64) ClusterSlot {
+        std::atomic<int> arrived{0};
+    };
+
+    ClusterSlot clusters[MAX_CLUSTERS];
     // count and gen on separate 128-byte lines (aliasing sweep: arrivals' RMW on count must not bounce the line the
     // waiters spin on)
     alignas(128) std::atomic<int> count{0};
-    alignas(128) std::atomic<int> gen{0};
+    alignas(128) std::atomic<uint32_t> gen{0};
     int64_t param = 0; // optional per-node geometry parameter (e.g. active experts for P5 router)
     const bool * tree_active = nullptr;           // non-null on P3 GDN verify nodes; true iff tree verify is running
     const int32_t (*tree_conv_tap)[4] = nullptr;  // [t][0..3] indices into [st0, st1, st2, qkv_0..qkv_{nt-1}]
-    void wait(int nth) {
+
+    static inline void spin_pause(uint32_t & spins) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause");
+#endif
+        ++spins;
+#if defined(__linux__)
+        if ((spins & 0xFFFFu) == 0u) {
+            sched_yield();
+        }
+#endif
+    }
+
+    void wait(int ith, int nth) {
         if (nth <= 1) return;
         const bool tr = fuse_trace_on().load(std::memory_order_relaxed);
         const auto t0 = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        wait_inner(nth);
+        if (nth <= CLUSTER_SZ || ith < 0 || ith >= nth || nth > CLUSTER_SZ * MAX_CLUSTERS) {
+            wait_flat(nth);
+        } else {
+            wait_hier(ith, nth);
+        }
         if (tr) {
             fuse_spin_ns().fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
                                      std::memory_order_relaxed);
             fuse_waits().fetch_add(1, std::memory_order_relaxed);
         }
     }
-    void wait_inner(int nth) {
-        const int g = gen.load(std::memory_order_acquire);
+
+    void wait(int nth) {
+        wait(-1, nth);
+    }
+
+    void wait_flat(int nth) {
+        const uint32_t g = gen.load(std::memory_order_acquire);
         if (count.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
             count.store(0, std::memory_order_relaxed);
             gen.fetch_add(1, std::memory_order_release);
         } else {
+            uint32_t spins = 0;
             while (gen.load(std::memory_order_acquire) == g) {
-#if defined(__aarch64__)
-                __asm__ __volatile__("yield");
-#endif
+                spin_pause(spins);
             }
+        }
+    }
+
+    void wait_hier(int ith, int nth) {
+        const uint32_t g = gen.load(std::memory_order_acquire);
+        const int c = ith / CLUSTER_SZ;
+        const int c_start = c * CLUSTER_SZ;
+        const int c_end = std::min(nth, c_start + CLUSTER_SZ);
+        const int c_size = c_end - c_start;
+        const int n_clusters = (nth + CLUSTER_SZ - 1) / CLUSTER_SZ;
+
+        bool is_leader = (c_size == 1);
+        if (!is_leader) {
+            if (clusters[c].arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == c_size) {
+                // Reset local cluster slot BEFORE arriving at the global counter: all other threads in
+                // this cluster are still spinning on `gen == g`, so no thread can enter `g + 1` yet.
+                clusters[c].arrived.store(0, std::memory_order_relaxed);
+                is_leader = true;
+            }
+        }
+        if (is_leader) {
+            if (count.fetch_add(1, std::memory_order_acq_rel) + 1 == n_clusters) {
+                count.store(0, std::memory_order_relaxed);
+                gen.fetch_add(1, std::memory_order_release);
+                return;
+            }
+        }
+        uint32_t spins = 0;
+        while (gen.load(std::memory_order_acquire) == g) {
+            spin_pause(spins);
         }
     }
 };

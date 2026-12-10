@@ -434,6 +434,8 @@ fn npu_setup(a: &Args) -> Result<Option<(Box<dyn oxn::Backend>, NpuConfig)>, Str
         weights,
         max_blob_bytes: 0,
         audit: npu_audit_env(),
+        act_bytes: 0,
+        out_bytes: 0,
     };
     Ok(Some((backend, cfg)))
 }

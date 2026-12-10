@@ -8,7 +8,7 @@
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use gguf::{GgmlType, TensorInfo};
@@ -23,12 +23,57 @@ pub const DEFAULT_MIN_TOKENS: usize = 32;
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 const MAX_PD_BYTES: usize = 7usize << 29;
 
+/// Safe per-PD cap when carving out the zero-copy hot-expert `rpcmem` tier (3.00 GiB = 3072 MiB,
+/// leaving 512 MiB safety headroom under `MAX_PD_BYTES` = 3.50 GiB).
+pub const HOT_TIER_PD_CAP: usize = 3072 << 20;
+
+/// Maximum single hot-expert `rpcmem` slab size (128 MiB, matching the proven dense slab size
+/// so `fastrpc_mmap` never rejects oversized buffers on Snapdragon X Linux).
+pub const MAX_HOT_SLAB_BYTES: usize = 128 << 20;
+
 /// Weight budget inside one PD (leaves headroom for act/out buffers and slab slack).
 const DEFAULT_WEIGHT_BUDGET: usize = 2560 << 20;
 
+/// Per-session activation staging buffer size for Qwen4-35B dense prefill (two buffers `a0`, `a1`).
+/// Covers every Qwen4-35B dense linear up to `T = 2048` (`hc_down`: `2048 * 8192 * 2 = 32 MiB`) and
+/// `blk.40.nextn.eh_proj` up to `n = 1024` (`4096 * 4096 * 2 = 32 MiB`).
+pub const QWEN4_NPU_ACT_BYTES: usize = 32 << 20;
+
+/// Per-session output staging buffer size for Qwen4-35B dense prefill.
+/// Covers every Qwen4-35B dense linear up to `T = 2048` (`qkv_gate`: `2048 * 12288 * 2 = 48 MiB`).
+pub const QWEN4_NPU_OUT_BYTES: usize = 64 << 20;
+
+struct PdUsage {
+    reserved: Vec<AtomicUsize>,
+    slots: Vec<AtomicUsize>,
+}
+
+impl PdUsage {
+    fn new(n_sessions: usize) -> Self {
+        Self {
+            reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+            slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    fn reserved_bytes(&self, session: usize) -> usize {
+        self.reserved
+            .get(session)
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    fn used_slots(&self, session: usize) -> usize {
+        self.slots
+            .get(session)
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+}
+
 struct BoundedBackend {
     inner: Box<dyn Backend>,
-    reserved: Vec<usize>,
+    usage: Arc<PdUsage>,
 }
 
 impl Backend for BoundedBackend {
@@ -42,10 +87,19 @@ impl Backend for BoundedBackend {
         self.inner.vtcm_bytes()
     }
     fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
-        let used = *self
+        let used = self
+            .usage
             .reserved
             .get(s)
-            .ok_or("qwen4-npu: bad allocation session")?;
+            .ok_or("qwen4-npu: bad allocation session")?
+            .load(Ordering::Acquire);
+        let used_slots = self.usage.slots[s].load(Ordering::Acquire);
+        if used_slots >= oxn::MAX_SLOTS {
+            return Err(format!(
+                "qwen4-npu: exceeded {}-slot per-PD FastRPC table",
+                oxn::MAX_SLOTS
+            ));
+        }
         let next = used
             .checked_add(bytes)
             .ok_or("qwen4-npu: reserved capacity overflow")?;
@@ -53,7 +107,8 @@ impl Backend for BoundedBackend {
             return Err("qwen4-npu: exceeded 3.5 GiB per-PD reserved-capacity bound".into());
         }
         let b = self.inner.alloc(s, bytes)?;
-        self.reserved[s] = next;
+        self.usage.reserved[s].store(next, Ordering::Release);
+        self.usage.slots[s].store(used_slots + 1, Ordering::Release);
         Ok(b)
     }
     fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
@@ -65,6 +120,83 @@ impl Backend for BoundedBackend {
     fn supports_moe_ffn(&mut self) -> bool {
         self.inner.supports_moe_ffn()
     }
+    fn supports_moe_ffn_slab(&mut self) -> bool {
+        self.inner.supports_moe_ffn_slab()
+    }
+    fn hc_chain(&mut self, s: usize, a: &oxn::HcChainArgs) -> Result<oxn::GemmStats, String> {
+        self.inner.hc_chain(s, a)
+    }
+    fn supports_hc_chain(&mut self) -> bool {
+        self.inner.supports_hc_chain()
+    }
+}
+
+/// Pure slab bin-packer for the zero-copy hot-expert `rpcmem` tier.
+/// Returns `(hot_slots_per_layer, slabs)` where each slab entry is
+/// `(start_layer, end_layer, exact_slab_bytes)` with `exact_slab_bytes <= max_slab_bytes`,
+/// total bytes `<= avail_bytes`, and `slabs.len() <= avail_slots`.
+pub fn plan_hot_slabs(
+    layer_slot_bytes: &[usize],
+    max_slots_per_layer: usize,
+    avail_bytes: usize,
+    avail_slots: usize,
+    max_slab_bytes: usize,
+) -> (usize, Vec<(usize, usize, usize)>) {
+    if layer_slot_bytes.is_empty()
+        || max_slots_per_layer == 0
+        || avail_slots == 0
+        || max_slab_bytes == 0
+    {
+        return (0, Vec::new());
+    }
+    let sum_slot: usize = layer_slot_bytes.iter().copied().sum();
+    if sum_slot == 0 || avail_bytes < sum_slot {
+        return (0, Vec::new());
+    }
+    let upper = (avail_bytes / sum_slot).min(max_slots_per_layer);
+    for cand in (1..=upper).rev() {
+        let mut slabs = Vec::new();
+        let mut l = 0usize;
+        let mut ok = true;
+        while l < layer_slot_bytes.len() {
+            let first_bytes = match layer_slot_bytes[l].checked_mul(cand) {
+                Some(b) if b > 0 && b <= max_slab_bytes && b % 4096 == 0 => b,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            let start = l;
+            let mut acc = first_bytes;
+            l += 1;
+            while l < layer_slot_bytes.len() {
+                let next_b = match layer_slot_bytes[l].checked_mul(cand) {
+                    Some(b) if b > 0 && b % 4096 == 0 => b,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                if acc + next_b > max_slab_bytes {
+                    break;
+                }
+                acc += next_b;
+                l += 1;
+            }
+            if !ok {
+                break;
+            }
+            slabs.push((start, l, acc));
+            if slabs.len() > avail_slots {
+                ok = false;
+                break;
+            }
+        }
+        if ok && slabs.len() <= avail_slots {
+            return (cand, slabs);
+        }
+    }
+    (0, Vec::new())
 }
 
 struct GgufWeightRows<'a> {
@@ -187,11 +319,41 @@ pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
     k >= 2048 && o >= 2048 && k.saturating_mul(o) >= 2048 * 4096
 }
 
+/// Whether a 2-D `blk.40` MTP head projection should be offloaded to the NPU during large
+/// catch-up (`want == 0`, `n >= npu_min_tokens`) passes.
+/// Selects only the 5 dense projections executed in `blk.40` catch-up (`eh_proj`, `hc_attn_down`,
+/// `hc_attn_up`, `attn_k`, `attn_v` — ~14.9 MiB W8 total), leaving draft-only `n=1` projections
+/// on CPU to avoid wasting DMA-heap or startup packing time.
+pub fn is_mtp_catchup_candidate(t: &TensorInfo) -> bool {
+    if t.shape.len() != 2 || !t.name.starts_with("blk.40.") {
+        return false;
+    }
+    if !matches!(
+        t.ty,
+        GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    ) {
+        return false;
+    }
+    let k = t.shape[0] as usize;
+    let o = t.shape[1] as usize;
+    if k % 32 != 0 || o % 32 != 0 {
+        return false;
+    }
+    matches!(
+        t.name.as_str(),
+        "blk.40.nextn.eh_proj.weight"
+            | "blk.40.hc_attn_down.weight"
+            | "blk.40.hc_attn_up.weight"
+            | "blk.40.attn_k.weight"
+            | "blk.40.attn_v.weight"
+    )
+}
+
 fn candidate_priority(t: &TensorInfo) -> u8 {
     let k = t.shape[0] as usize;
     let o = t.shape[1] as usize;
     if k >= 2048 && o >= 2048 {
-        0 // largest trunk projections first
+        0 // largest trunk projections + blk.40.nextn.eh_proj first
     } else if t.name.ends_with(".ffn_gate_shexp.weight") || t.name.ends_with(".ffn_up_shexp.weight")
     {
         1 // fused shared-expert gate+up (overlapped with CPU MoE)
@@ -199,8 +361,10 @@ fn candidate_priority(t: &TensorInfo) -> u8 {
         || t.name.ends_with(".hc_attn_up.weight")
         || t.name.ends_with(".hc_ffn_down.weight")
         || t.name.ends_with(".hc_ffn_up.weight")
+        || t.name == "blk.40.attn_k.weight"
+        || t.name == "blk.40.attn_v.weight"
     {
-        2 // HyperConnection down/up (343.6 GFLOPs / 512 tok)
+        2 // HyperConnection down/up (343.6 GFLOPs / 512 tok) + blk.40 catch-up K/V
     } else {
         3 // ffn_down_shexp (42.9 GFLOPs / 512 tok)
     }
@@ -285,9 +449,36 @@ pub struct MoeStaging {
     pub d: oxn::Buf,
 }
 
+/// Contiguous slice of a FastRPC-mapped `rpcmem` slab backing one layer's zero-copy hot-expert tier.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeHotSlice {
+    /// FastRPC buffer slot in session 0.
+    pub slab_slot: u32,
+    /// Byte offset of this layer's first hot slot within `slab_slot` (4096B aligned).
+    pub slab_off: u32,
+    /// Host-accessible CPU pointer to slot 0 of this layer's hot tier.
+    pub ptr: *mut u8,
+    /// Number of hot expert slots allocated for this layer.
+    pub slots: usize,
+    /// Byte stride per expert slot (multiple of 4096).
+    pub slot_bytes: usize,
+}
+unsafe impl Send for MoeHotSlice {}
+unsafe impl Sync for MoeHotSlice {}
+
+enum AsyncDenseJob {
+    Dense(NpuLinear, NpuAct),
+    HcChain {
+        down: NpuLinear,
+        up: NpuLinear,
+        act: NpuAct,
+        scale: f32,
+    },
+}
+
 #[derive(Default)]
 struct AsyncSlot {
-    job: Option<(NpuLinear, NpuAct)>,
+    job: Option<AsyncDenseJob>,
     in_flight: bool,
     result: Option<Result<NpuOut, String>>,
     moe_queue: VecDeque<oxn::MoeFfnArgs>,
@@ -298,8 +489,11 @@ struct AsyncSlot {
 
 pub struct Qwen4NpuPrefill {
     ctx: Arc<Mutex<NpuCtx>>,
+    pd_usage: Arc<PdUsage>,
     linears: HashMap<String, NpuLinear>,
     moe: Option<MoeStaging>,
+    moe_slab_supported: bool,
+    hc_chain_supported: bool,
     mt_bar: SpinBarrier,
     mt_slot: UnsafeCell<MtSlot>,
     async_slot: Arc<Mutex<AsyncSlot>>,
@@ -312,6 +506,7 @@ pub struct Qwen4NpuPrefill {
     rows: AtomicU64,
     moe_calls: AtomicU64,
     moe_experts: AtomicU64,
+    moe_zero_copy_experts: AtomicU64,
     pub min_tokens: usize,
     pub fmt: WFmt,
     pub placed_bytes: usize,
@@ -336,11 +531,23 @@ impl Drop for Qwen4NpuPrefill {
 
 impl Qwen4NpuPrefill {
     /// Open an `oxn` backend (`"emu"` or `"device"`, optionally suffixed with `:fp16` or `:w8`)
-    /// and pack eligible Qwen4-35B-A3B dense trunk matrices for prefill offload.
+    /// and pack eligible Qwen4-35B-A3B dense trunk matrices (plus `blk.40` MTP catch-up
+    /// projections when present) for prefill offload.
     pub fn open(
         weights: &gguf::qwen4::Weights,
         mode: &str,
         min_tokens: usize,
+    ) -> Result<Box<Self>, String> {
+        Self::open_with_mtp(weights, mode, min_tokens, !weights.mtp_tensors.is_empty())
+    }
+
+    /// Like [`Self::open`], with explicit control over whether `blk.40` MTP catch-up projections
+    /// (`eh_proj`, `hc_attn_down`, `hc_attn_up`, `attn_k`, `attn_v`) are packed onto the NPU.
+    pub fn open_with_mtp(
+        weights: &gguf::qwen4::Weights,
+        mode: &str,
+        min_tokens: usize,
+        include_mtp: bool,
     ) -> Result<Box<Self>, String> {
         let (backend_mode, fmt_override) = match mode.split_once(':') {
             Some((m, f)) => (m, Some(f)),
@@ -362,6 +569,15 @@ impl Qwen4NpuPrefill {
             .filter(|(_, t)| is_candidate_tensor(t))
             .map(|(s, t)| (*s, t))
             .collect();
+        if include_mtp {
+            candidates.extend(
+                weights
+                    .mtp_tensors
+                    .iter()
+                    .filter(|(_, t)| is_mtp_catchup_candidate(t))
+                    .map(|(s, t)| (*s, t)),
+            );
+        }
         candidates.sort_by_key(|(_, t)| candidate_priority(t));
         if candidates.is_empty() {
             return Err("qwen4-npu: no eligible dense trunk tensors found".into());
@@ -408,9 +624,10 @@ impl Qwen4NpuPrefill {
         pack_threads: usize,
     ) -> Result<Box<Self>, String> {
         let ns = backend.sessions();
+        let pd_usage = Arc::new(PdUsage::new(ns));
         let bounded = Box::new(BoundedBackend {
             inner: backend,
-            reserved: vec![0; ns],
+            usage: Arc::clone(&pd_usage),
         });
         let mut ctx = NpuCtx::new(
             bounded,
@@ -423,6 +640,8 @@ impl Qwen4NpuPrefill {
                 weights: fmt,
                 max_blob_bytes: 128 << 20,
                 audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
             },
         )?;
 
@@ -571,18 +790,24 @@ impl Qwen4NpuPrefill {
             return Err("qwen4-npu: zero dense linears fit within NPU weight budget".into());
         }
 
+        let moe_slab_supported = ctx.supports_moe_ffn_slab();
+        let hc_chain_supported = ctx.supports_hc_chain();
+        if hc_chain_supported {
+            eprintln!("qwen4-npu: fused in-VTCM HC chain enabled (OXN_OP_HC_CHAIN)");
+        }
         let moe = if ctx.supports_moe_ffn() {
             let alloc_res = (|| -> Result<MoeStaging, String> {
-                let x = ctx.alloc_aux_buf(0, 24 << 20)?;
+                let x = ctx.alloc_aux_buf(0, 32 << 20)?;
                 let w = ctx.alloc_aux_buf(0, 128 << 20)?;
-                let y = ctx.alloc_aux_buf(0, 24 << 20)?;
+                let y = ctx.alloc_aux_buf(0, 32 << 20)?;
                 let d = ctx.alloc_aux_buf(0, 64 << 10)?;
                 Ok(MoeStaging { x, w, y, d })
             })();
             match alloc_res {
                 Ok(m) => {
                     eprintln!(
-                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 176 MiB staging)"
+                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 192 MiB staging, zero_copy_slab={})",
+                        moe_slab_supported
                     );
                     Some(m)
                 }
@@ -599,8 +824,11 @@ impl Qwen4NpuPrefill {
         let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
         Ok(Box::new(Self {
             ctx,
+            pd_usage,
             linears,
             moe,
+            moe_slab_supported,
+            hc_chain_supported,
             mt_bar: SpinBarrier::default(),
             mt_slot: UnsafeCell::new(MtSlot::default()),
             async_slot,
@@ -613,6 +841,7 @@ impl Qwen4NpuPrefill {
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
             min_tokens: min_tokens.max(1),
             fmt,
             placed_bytes,
@@ -634,7 +863,7 @@ impl Qwen4NpuPrefill {
             .name("qwen4-npu-rpc".into())
             .spawn(move || loop {
                 enum Work {
-                    Dense(NpuLinear, NpuAct),
+                    Dense(AsyncDenseJob),
                     Moe(oxn::MoeFfnArgs),
                 }
                 let work = {
@@ -645,8 +874,8 @@ impl Qwen4NpuPrefill {
                     if s.shutdown {
                         break;
                     }
-                    if let Some((lin, act)) = s.job.take() {
-                        Work::Dense(lin, act)
+                    if let Some(job) = s.job.take() {
+                        Work::Dense(job)
                     } else {
                         Work::Moe(
                             s.moe_queue
@@ -656,9 +885,17 @@ impl Qwen4NpuPrefill {
                     }
                 };
                 match work {
-                    Work::Dense(lin, act) => {
+                    Work::Dense(job) => {
                         let res = match ctx.lock() {
-                            Ok(guard) => guard.run(&lin, &act),
+                            Ok(guard) => match job {
+                                AsyncDenseJob::Dense(lin, act) => guard.run(&lin, &act),
+                                AsyncDenseJob::HcChain {
+                                    down,
+                                    up,
+                                    act,
+                                    scale,
+                                } => guard.run_hc_chain(&down, &up, &act, scale),
+                            },
                             Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
                         };
                         let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
@@ -699,6 +936,132 @@ impl Qwen4NpuPrefill {
             return None;
         }
         self.moe
+    }
+
+    /// True when the loaded accelerator skeleton supports `MOE_F_PER_EXPERT_WSLOT` (zero-copy
+    /// multi-slab hot-expert weights) and MoE staging is active.
+    pub fn supports_moe_ffn_slab(&self) -> bool {
+        !self.failed.load(Ordering::Acquire) && self.moe.is_some() && self.moe_slab_supported
+    }
+
+    /// True when the loaded accelerator skeleton supports `OXN_OP_HC_CHAIN` (in-VTCM `hc_down -> scale*SiLU -> hc_up`).
+    pub fn supports_hc_chain(&self) -> bool {
+        !self.failed.load(Ordering::Acquire) && self.hc_chain_supported
+    }
+
+    /// Current FastRPC PD reserved bytes in session 0.
+    pub fn pd_reserved_bytes(&self) -> usize {
+        self.pd_usage.reserved_bytes(0)
+    }
+
+    /// Current FastRPC mapped slot count in session 0 (out of `oxn::MAX_SLOTS = 32`).
+    pub fn pd_used_slots(&self) -> usize {
+        self.pd_usage.used_slots(0)
+    }
+
+    /// Configured per-session activation staging capacity in bytes.
+    pub fn max_act_bytes(&self) -> usize {
+        self.ctx
+            .lock()
+            .map(|c| c.act_bytes())
+            .unwrap_or(QWEN4_NPU_ACT_BYTES)
+    }
+
+    /// Configured per-session output staging capacity in bytes.
+    pub fn max_out_bytes(&self) -> usize {
+        self.ctx
+            .lock()
+            .map(|c| c.out_bytes())
+            .unwrap_or(QWEN4_NPU_OUT_BYTES)
+    }
+
+    /// Allocate FastRPC-mapped `rpcmem` slabs for the zero-copy hot-expert tier across all layers
+    /// within `HOT_TIER_PD_CAP` (3.34 GiB) and remaining FastRPC slots. Returns `Ok(Vec::new())` if
+    /// the skeleton lacks `MOE_F_PER_EXPERT_WSLOT` or no hot slots fit within the PD cap.
+    pub fn alloc_moe_hot_tier(
+        &self,
+        layer_slot_bytes: &[usize],
+        max_slots_per_layer: usize,
+    ) -> Result<Vec<MoeHotSlice>, String> {
+        self.alloc_moe_hot_tier_with_cap(
+            layer_slot_bytes,
+            max_slots_per_layer,
+            HOT_TIER_PD_CAP,
+            MAX_HOT_SLAB_BYTES,
+        )
+    }
+
+    pub fn alloc_moe_hot_tier_with_cap(
+        &self,
+        layer_slot_bytes: &[usize],
+        max_slots_per_layer: usize,
+        pd_cap: usize,
+        max_slab_bytes: usize,
+    ) -> Result<Vec<MoeHotSlice>, String> {
+        if !self.supports_moe_ffn_slab() || layer_slot_bytes.is_empty() || max_slots_per_layer == 0
+        {
+            return Ok(Vec::new());
+        }
+        let pd_cap = pd_cap.min(MAX_PD_BYTES);
+        let reserved = self.pd_reserved_bytes();
+        let used_slots = self.pd_used_slots();
+        let avail_bytes = pd_cap.saturating_sub(reserved);
+        let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+        let (hot_n, slabs) = plan_hot_slabs(
+            layer_slot_bytes,
+            max_slots_per_layer,
+            avail_bytes,
+            avail_slots,
+            max_slab_bytes.min(oxn::MAX_SLOT_BYTES),
+        );
+        if hot_n == 0 || slabs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| "qwen4-npu: ctx mutex poisoned")?;
+        let mut slices = Vec::with_capacity(layer_slot_bytes.len());
+        let mut total_hot_bytes = 0usize;
+        for &(l0, l1, slab_bytes) in &slabs {
+            let buf = match ctx.alloc_aux_buf(0, slab_bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    // Optional hot-expert tier refusal must NEVER latch `self.failed`: the live
+                    // Hexagon dense + HC_CHAIN + staged MoE session remains 100% healthy!
+                    return Err(format!(
+                        "qwen4-npu: hot-expert rpcmem slab ({slab_bytes} B for layers {l0}..{l1}) failed: {e}"
+                    ));
+                }
+            };
+            total_hot_bytes += slab_bytes;
+            let mut off = 0usize;
+            for &slot_bytes in &layer_slot_bytes[l0..l1] {
+                let layer_bytes = hot_n * slot_bytes;
+                // SAFETY: `off + layer_bytes <= slab_bytes == buf.len`.
+                let ptr = unsafe { buf.ptr.add(off) };
+                slices.push(MoeHotSlice {
+                    slab_slot: buf.slot,
+                    slab_off: off as u32,
+                    ptr,
+                    slots: hot_n,
+                    slot_bytes,
+                });
+                off += layer_bytes;
+            }
+            debug_assert_eq!(off, slab_bytes);
+        }
+        eprintln!(
+            "qwen4-npu: zero-copy hot-expert rpcmem tier enabled ({hot_n} slots/layer x {} layers = {:.2} GiB in {} slabs, PD {:.2}/{:.2} GiB, {}/{} slots)",
+            layer_slot_bytes.len(),
+            total_hot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            slabs.len(),
+            self.pd_reserved_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            MAX_PD_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.pd_used_slots(),
+            oxn::MAX_SLOTS,
+        );
+        Ok(slices)
     }
 
     pub fn launch_moe_ffn(&self, args: oxn::MoeFfnArgs) -> Result<(), String> {
@@ -743,12 +1106,84 @@ impl Qwen4NpuPrefill {
         self.moe_experts.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub fn record_moe_zero_copy_experts(&self, n: u64) {
+        self.moe_zero_copy_experts.fetch_add(n, Ordering::Relaxed);
+    }
+
     pub fn moe_calls(&self) -> u64 {
         self.moe_calls.load(Ordering::Relaxed)
     }
 
     pub fn moe_experts(&self) -> u64 {
         self.moe_experts.load(Ordering::Relaxed)
+    }
+
+    pub fn moe_zero_copy_experts(&self) -> u64 {
+        self.moe_zero_copy_experts.load(Ordering::Relaxed)
+    }
+
+    /// Construct an emulated `Qwen4NpuPrefill` with MoE staging for crate-internal unit tests.
+    #[cfg(test)]
+    pub(crate) fn open_for_moe_test(caps: u32, staging_w_bytes: usize) -> Box<Self> {
+        let pd_usage = Arc::new(PdUsage::new(1));
+        let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+            inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+            usage: Arc::clone(&pd_usage),
+        });
+        let ctx = NpuCtx::new(
+            backend,
+            NpuConfig {
+                budget_bytes: 32 << 20,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 1,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 32 << 20,
+                audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
+            },
+        )
+        .unwrap();
+        let moe_slab_supported = ctx.supports_moe_ffn_slab();
+        let hc_chain_supported = ctx.supports_hc_chain();
+        let moe = if ctx.supports_moe_ffn() {
+            Some(MoeStaging {
+                x: ctx.alloc_aux_buf(0, 16 << 20).unwrap(),
+                w: ctx.alloc_aux_buf(0, staging_w_bytes).unwrap(),
+                y: ctx.alloc_aux_buf(0, 16 << 20).unwrap(),
+                d: ctx.alloc_aux_buf(0, 64 << 10).unwrap(),
+            })
+        } else {
+            None
+        };
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
+        Box::new(Self {
+            ctx,
+            pd_usage,
+            linears: HashMap::new(),
+            moe,
+            moe_slab_supported,
+            hc_chain_supported,
+            mt_bar: SpinBarrier::default(),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
+            pack_err: AtomicBool::new(false),
+            unpack_err: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
+            min_tokens: 64,
+            fmt: WFmt::W8,
+            placed_bytes: 0,
+        })
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
@@ -769,6 +1204,215 @@ impl Qwen4NpuPrefill {
 
     pub fn callback() -> crate::graph::NpuMmFn {
         npu_mm_cb
+    }
+
+    pub fn hc_mix_callback() -> crate::graph::NpuHcMixFn {
+        npu_hc_mix_cb
+    }
+
+    pub fn hc_chain_mix_callback() -> crate::graph::NpuHcChainFn {
+        npu_hc_chain_cb
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_sigmoid_f32x4(
+        x: core::arch::aarch64::float32x4_t,
+    ) -> core::arch::aarch64::float32x4_t {
+        use core::arch::aarch64::*;
+        let one = vdupq_n_f32(1.0);
+        let z = vminq_f32(
+            vmaxq_f32(vnegq_f32(x), vdupq_n_f32(-80.0)),
+            vdupq_n_f32(80.0),
+        );
+        let n = vrndnq_f32(vmulq_f32(z, vdupq_n_f32(1.4426950408889634)));
+        let r = vfmsq_f32(
+            vfmsq_f32(z, n, vdupq_n_f32(0.693145751953125)),
+            n,
+            vdupq_n_f32(1.428606765330187e-6),
+        );
+        let mut p = vdupq_n_f32(1.0 / 120.0);
+        p = vfmaq_f32(vdupq_n_f32(1.0 / 24.0), p, r);
+        p = vfmaq_f32(vdupq_n_f32(1.0 / 6.0), p, r);
+        p = vfmaq_f32(vdupq_n_f32(0.5), p, r);
+        p = vfmaq_f32(one, p, r);
+        p = vfmaq_f32(one, p, r);
+        let ni = vcvtq_s32_f32(n);
+        let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ni, vdupq_n_s32(127))));
+        let d = vfmaq_f32(one, p, pow2n);
+        let mut inv = vrecpeq_f32(d);
+        inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+        inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+        inv
+    }
+
+    #[inline(always)]
+    unsafe fn fuse_hc4_strip(
+        x0: *const f32,
+        x1: *const f32,
+        x2: *const f32,
+        x3: *const f32,
+        g0: *const f32,
+        g1: *const f32,
+        g2: *const f32,
+        g3: *const f32,
+        dst: *mut f32,
+        len: usize,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let vinv = vdupq_n_f32(0.25);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let mut acc = vmulq_f32(
+                    vld1q_f32(x0.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g0.add(i))),
+                );
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(x1.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g1.add(i))),
+                );
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(x2.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g2.add(i))),
+                );
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(x3.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g3.add(i))),
+                );
+                vst1q_f32(dst.add(i), vmulq_f32(acc, vinv));
+                i += 4;
+            }
+            while i < len {
+                let s0 = 1.0f32 / (1.0f32 + (-*g0.add(i)).exp());
+                let s1 = 1.0f32 / (1.0f32 + (-*g1.add(i)).exp());
+                let s2 = 1.0f32 / (1.0f32 + (-*g2.add(i)).exp());
+                let s3 = 1.0f32 / (1.0f32 + (-*g3.add(i)).exp());
+                *dst.add(i) = 0.25f32
+                    * (*x0.add(i) * s0 + *x1.add(i) * s1 + *x2.add(i) * s2 + *x3.add(i) * s3);
+                i += 1;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..len {
+                let s0 = 1.0f32 / (1.0f32 + (-*g0.add(i)).exp());
+                let s1 = 1.0f32 / (1.0f32 + (-*g1.add(i)).exp());
+                let s2 = 1.0f32 / (1.0f32 + (-*g2.add(i)).exp());
+                let s3 = 1.0f32 / (1.0f32 + (-*g3.add(i)).exp());
+                *dst.add(i) = 0.25f32
+                    * (*x0.add(i) * s0 + *x1.add(i) * s1 + *x2.add(i) * s2 + *x3.add(i) * s3);
+            }
+        }
+    }
+
+    /// Fused L1-hot unpack of `NpuOut` (`[4 * embd, t]`) directly into
+    /// `mixed[d, tok] = 0.25 * sum_{s=0..4} xn[d, s, tok] * sigmoid(gate[s * embd + d, tok])`.
+    /// Unpacks 4 × 32×32 tiles (16 KiB total) inside L1 cache so the 16 MiB `gate` tensor
+    /// is never materialized in DRAM.
+    fn unpack_hc_mix_slice(
+        out: &NpuOut,
+        embd: usize,
+        t: usize,
+        xn: *const f32,
+        mixed: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> bool {
+        if embd == 0 || embd % 32 != 0 {
+            return false;
+        }
+        let n_full = t / 32;
+        let rt0 = n_full * ith / nth;
+        let rt1 = n_full * (ith + 1) / nth;
+        let mut g0 = [0.0f32; 32 * 32];
+        let mut g1 = [0.0f32; 32 * 32];
+        let mut g2 = [0.0f32; 32 * 32];
+        let mut g3 = [0.0f32; 32 * 32];
+        for rt in rt0..rt1 {
+            let tok_base = rt * 32;
+            let mut d0 = 0usize;
+            while d0 < embd {
+                // SAFETY: `out` is valid between barriers; `rt` ranges are disjoint across threads.
+                let ok = unsafe {
+                    out.tile_rows_checked(rt, d0, 32, &mut g0)
+                        && out.tile_rows_checked(rt, embd + d0, 32, &mut g1)
+                        && out.tile_rows_checked(rt, 2 * embd + d0, 32, &mut g2)
+                        && out.tile_rows_checked(rt, 3 * embd + d0, 32, &mut g3)
+                };
+                if !ok {
+                    return false;
+                }
+                for r in 0..32 {
+                    let tok = tok_base + r;
+                    let roff = r * 32;
+                    // SAFETY: disjoint token rows `tok` across threads; `xn` is `[4 * embd, t]`, `mixed` is `[embd, t]`.
+                    unsafe {
+                        let xb = xn.add(tok * 4 * embd + d0);
+                        Self::fuse_hc4_strip(
+                            xb,
+                            xb.add(embd),
+                            xb.add(2 * embd),
+                            xb.add(3 * embd),
+                            g0.as_ptr().add(roff),
+                            g1.as_ptr().add(roff),
+                            g2.as_ptr().add(roff),
+                            g3.as_ptr().add(roff),
+                            mixed.add(tok * embd + d0),
+                            32,
+                        );
+                    }
+                }
+                d0 += 32;
+            }
+        }
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        if tail_n > 0 {
+            let tr0 = tail_start + tail_n * ith / nth;
+            let tr1 = tail_start + tail_n * (ith + 1) / nth;
+            let mut r0 = [0.0f32; 32];
+            let mut r1 = [0.0f32; 32];
+            let mut r2 = [0.0f32; 32];
+            let mut r3 = [0.0f32; 32];
+            for row in tr0..tr1 {
+                let mut d0 = 0usize;
+                while d0 < embd {
+                    // SAFETY: `out` is valid between barriers; tail rows are disjoint across threads.
+                    let ok = unsafe {
+                        out.row_checked(row, d0, &mut r0)
+                            && out.row_checked(row, embd + d0, &mut r1)
+                            && out.row_checked(row, 2 * embd + d0, &mut r2)
+                            && out.row_checked(row, 3 * embd + d0, &mut r3)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    // SAFETY: disjoint tail rows across threads.
+                    unsafe {
+                        let xb = xn.add(row * 4 * embd + d0);
+                        Self::fuse_hc4_strip(
+                            xb,
+                            xb.add(embd),
+                            xb.add(2 * embd),
+                            xb.add(3 * embd),
+                            r0.as_ptr(),
+                            r1.as_ptr(),
+                            r2.as_ptr(),
+                            r3.as_ptr(),
+                            mixed.add(row * embd + d0),
+                            32,
+                        );
+                    }
+                    d0 += 32;
+                }
+            }
+        }
+        true
     }
 
     fn pack_slice(act: &NpuAct, k: usize, t: usize, x: &[f32], ith: usize, nth: usize) -> bool {
@@ -1094,7 +1738,7 @@ impl Qwen4NpuPrefill {
                 .expect("qwen4-npu: async_slot poisoned");
             s.result = None;
             s.in_flight = true;
-            s.job = Some((lin.clone(), act));
+            s.job = Some(AsyncDenseJob::Dense(lin.clone(), act));
             self.async_cv.notify_all();
             return Ok(());
         }
@@ -1167,7 +1811,7 @@ impl Qwen4NpuPrefill {
                     .expect("qwen4-npu: async_slot poisoned");
                 s.result = None;
                 s.in_flight = true;
-                s.job = Some((lin, act));
+                s.job = Some(AsyncDenseJob::Dense(lin, act));
                 self.async_cv.notify_all();
             }
         }
@@ -1330,6 +1974,620 @@ impl Qwen4NpuPrefill {
             Err("qwen4-npu: wait failed".into())
         }
     }
+
+    /// Synchronous fused `hc_up` + `hc_pre_gated` across `nth` threads without materializing `gate`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_hc_mix_mt(
+        &self,
+        name: &str,
+        k: usize,
+        embd: usize,
+        t: usize,
+        lo: &[f32],
+        xn: *const f32,
+        mixed: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> Result<(), String> {
+        let o = 4 * embd;
+        if nth <= 1 {
+            if self.failed.load(Ordering::Acquire) {
+                return Err("qwen4-npu: fault latched".into());
+            }
+            self.drain_async();
+            let Some(lin) = self.linears.get(name) else {
+                return Err(format!("qwen4-npu: unplaced tensor {name}"));
+            };
+            if lin.k != k || lin.o != o || lo.len() != t * k {
+                return Err(format!(
+                    "qwen4-npu: shape mismatch for {name} (got {k}x{o}x{t}, placed {}x{})",
+                    lin.k, lin.o
+                ));
+            }
+            let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+            let act = ctx.act_zero_pad(lin.session, 0, t, lin.k, lin.kc)?;
+            if !Self::pack_slice(&act, k, t, lo, 0, 1) {
+                return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            let out = ctx.run(lin, &act)?;
+            if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, 0, 1) {
+                return Err("qwen4-npu: nonfinite output".into());
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut ctx_guard = None;
+        let mut lin_opt: Option<&NpuLinear> = None;
+        if ith == 0 {
+            self.pack_err.store(false, Ordering::Relaxed);
+            self.unpack_err.store(false, Ordering::Relaxed);
+            let setup: Result<(&NpuLinear, NpuAct), String> = (|| {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err("qwen4-npu: fault latched".into());
+                }
+                self.drain_async();
+                let lin = self
+                    .linears
+                    .get(name)
+                    .ok_or_else(|| format!("qwen4-npu: unplaced tensor {name}"))?;
+                if lin.k != k || lin.o != o || lo.len() != t * k {
+                    return Err(format!(
+                        "qwen4-npu: shape mismatch for {name} (got {k}x{o}x{t}, placed {}x{})",
+                        lin.k, lin.o
+                    ));
+                }
+                let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+                let act = guard.act_zero_pad(lin.session, 0, t, lin.k, lin.kc)?;
+                ctx_guard = Some(guard);
+                Ok((lin, act))
+            })();
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match setup {
+                Ok((lin, act)) => {
+                    lin_opt = Some(lin);
+                    st.ok = true;
+                    st.act = Some(act);
+                    st.out = None;
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.act = None;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let (ok_pack, act_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.act)
+        };
+        if ok_pack {
+            if let Some(act) = act_opt {
+                if !Self::pack_slice(&act, k, t, lo, ith, nth) {
+                    self.pack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        if ith == 0 {
+            let run_res: Result<Option<NpuOut>, String> = if !ok_pack {
+                Ok(None)
+            } else if self.pack_err.load(Ordering::Acquire) {
+                Err("qwen4-npu: nonfinite or fp16-overflow activation".into())
+            } else {
+                let guard = ctx_guard.as_ref().expect("ctx_guard present when ok");
+                let lin = lin_opt.expect("lin present when ok");
+                let act = act_opt.expect("act present when ok");
+                guard.run(lin, &act).map(Some)
+            };
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match run_res {
+                Ok(Some(out)) => {
+                    st.out = Some(out);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    st.ok = false;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait_yield(nth);
+
+        let (ok_unpack, out_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.out)
+        };
+        if ok_unpack {
+            if let Some(out) = out_opt {
+                if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, ith, nth) {
+                    self.unpack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        if ith == 0 {
+            drop(ctx_guard);
+            let st = unsafe { &mut *self.mt_slot.get() };
+            if st.ok && self.unpack_err.load(Ordering::Acquire) {
+                st.ok = false;
+                st.err = Some("qwen4-npu: nonfinite output".into());
+            }
+            if st.ok {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let res = {
+            let st = unsafe { &*self.mt_slot.get() };
+            if st.ok {
+                Ok(())
+            } else if ith == 0 {
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: eval_hc_mix failed".into()))
+            } else {
+                Err("qwen4-npu: eval_hc_mix failed".into())
+            }
+        };
+        self.mt_bar.wait(nth);
+        res
+    }
+
+    /// Cooperative async wait + fused `hc_pre_gated` unpack: awaits the in-flight Hexagon HMX
+    /// `hc_up` result and unpacks directly into `mixed` inside L1 without materializing `gate`.
+    /// Returns exact pure-wait microseconds on `ith == 0`.
+    fn wait_hc_mix_mt(
+        &self,
+        embd: usize,
+        t: usize,
+        xn: *const f32,
+        mixed: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> Result<c_int, String> {
+        if nth <= 1 {
+            let (run_res, wait_us) = {
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                let wait_us = if s.result.is_some() {
+                    0u32
+                } else {
+                    let tw = std::time::Instant::now();
+                    while s.result.is_none() {
+                        if !s.in_flight && s.job.is_none() {
+                            return Err("qwen4-npu: wait_hc_mix without pending launch".into());
+                        }
+                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                    }
+                    tw.elapsed().as_micros().min(1_000_000) as u32
+                };
+                (s.result.take().expect("result checked Some"), wait_us)
+            };
+            let out = run_res?;
+            if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, 0, 1) {
+                return Err("qwen4-npu: nonfinite output".into());
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            return Ok(wait_us as c_int);
+        }
+
+        let mut wait_us: u32 = 0;
+        if ith == 0 {
+            self.unpack_err.store(false, Ordering::Relaxed);
+            let run_res: Result<NpuOut, String> = {
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                if s.result.is_none() {
+                    let tw = std::time::Instant::now();
+                    while s.result.is_none() {
+                        if !s.in_flight && s.job.is_none() {
+                            break;
+                        }
+                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                    }
+                    wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
+                }
+                s.result
+                    .take()
+                    .unwrap_or_else(|| Err("qwen4-npu: wait_hc_mix without pending launch".into()))
+            };
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match run_res {
+                Ok(out) => {
+                    st.ok = true;
+                    st.out = Some(out);
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait_yield(nth);
+
+        let (ok_unpack, out_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.out)
+        };
+        if ok_unpack {
+            if let Some(out) = out_opt {
+                if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, ith, nth) {
+                    self.unpack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let unpack_failed = self.unpack_err.load(Ordering::Acquire);
+        if ok_unpack && !unpack_failed {
+            if ith == 0 {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            }
+            return Ok(if ith == 0 { wait_us as c_int } else { 0 });
+        }
+        if ith == 0 {
+            if unpack_failed {
+                Err("qwen4-npu: nonfinite output".into())
+            } else {
+                let st = unsafe { &*self.mt_slot.get() };
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: wait_hc_mix failed".into()))
+            }
+        } else {
+            Err("qwen4-npu: wait_hc_mix failed".into())
+        }
+    }
+
+    /// Synchronous fused in-VTCM `hc_down -> scale*SiLU -> hc_up` + L1-hot `hc_pre_gated` unpack.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_hc_chain_mix_mt(
+        &self,
+        down_name: &str,
+        up_name: &str,
+        k: usize,
+        m: usize,
+        embd: usize,
+        t: usize,
+        scale: f32,
+        xn: &[f32],
+        mixed: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> Result<(), String> {
+        let o = 4 * embd;
+        if nth <= 1 {
+            if self.failed.load(Ordering::Acquire) {
+                return Err("qwen4-npu: fault latched".into());
+            }
+            self.drain_async();
+            let Some(down) = self.linears.get(down_name) else {
+                return Err(format!("qwen4-npu: unplaced tensor {down_name}"));
+            };
+            let Some(up) = self.linears.get(up_name) else {
+                return Err(format!("qwen4-npu: unplaced tensor {up_name}"));
+            };
+            if down.k != k || down.o != m || up.k != m || up.o != o || xn.len() != t * k {
+                return Err(format!(
+                    "qwen4-npu: hc_chain shape mismatch for {down_name}/{up_name}"
+                ));
+            }
+            let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+            let act = ctx.act_zero_pad(down.session, 0, t, down.k, down.kc)?;
+            if !Self::pack_slice(&act, k, t, xn, 0, 1) {
+                return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            let out = ctx.run_hc_chain(down, up, &act, scale)?;
+            if !Self::unpack_hc_mix_slice(&out, embd, t, xn.as_ptr(), mixed, 0, 1) {
+                return Err("qwen4-npu: nonfinite output".into());
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut ctx_guard = None;
+        let mut pair_opt: Option<(&NpuLinear, &NpuLinear)> = None;
+        if ith == 0 {
+            self.pack_err.store(false, Ordering::Relaxed);
+            self.unpack_err.store(false, Ordering::Relaxed);
+            let setup: Result<(&NpuLinear, &NpuLinear, NpuAct), String> = (|| {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err("qwen4-npu: fault latched".into());
+                }
+                self.drain_async();
+                let down = self
+                    .linears
+                    .get(down_name)
+                    .ok_or_else(|| format!("qwen4-npu: unplaced tensor {down_name}"))?;
+                let up = self
+                    .linears
+                    .get(up_name)
+                    .ok_or_else(|| format!("qwen4-npu: unplaced tensor {up_name}"))?;
+                if down.k != k || down.o != m || up.k != m || up.o != o || xn.len() != t * k {
+                    return Err(format!(
+                        "qwen4-npu: hc_chain shape mismatch for {down_name}/{up_name}"
+                    ));
+                }
+                let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+                let act = guard.act_zero_pad(down.session, 0, t, down.k, down.kc)?;
+                ctx_guard = Some(guard);
+                Ok((down, up, act))
+            })();
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match setup {
+                Ok((down, up, act)) => {
+                    pair_opt = Some((down, up));
+                    st.ok = true;
+                    st.act = Some(act);
+                    st.out = None;
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.act = None;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let (ok_pack, act_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.act)
+        };
+        if ok_pack {
+            if let Some(act) = act_opt {
+                if !Self::pack_slice(&act, k, t, xn, ith, nth) {
+                    self.pack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        if ith == 0 {
+            let run_res: Result<Option<NpuOut>, String> = if !ok_pack {
+                Ok(None)
+            } else if self.pack_err.load(Ordering::Acquire) {
+                Err("qwen4-npu: nonfinite or fp16-overflow activation".into())
+            } else {
+                let guard = ctx_guard.as_ref().expect("ctx_guard present when ok");
+                let (down, up) = pair_opt.expect("pair present when ok");
+                let act = act_opt.expect("act present when ok");
+                guard.run_hc_chain(down, up, &act, scale).map(Some)
+            };
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match run_res {
+                Ok(Some(out)) => {
+                    st.out = Some(out);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    st.ok = false;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait_yield(nth);
+
+        let (ok_unpack, out_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.out)
+        };
+        if ok_unpack {
+            if let Some(out) = out_opt {
+                if !Self::unpack_hc_mix_slice(&out, embd, t, xn.as_ptr(), mixed, ith, nth) {
+                    self.unpack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        if ith == 0 {
+            drop(ctx_guard);
+            let st = unsafe { &mut *self.mt_slot.get() };
+            if st.ok && self.unpack_err.load(Ordering::Acquire) {
+                st.ok = false;
+                st.err = Some("qwen4-npu: nonfinite output".into());
+            }
+            if st.ok {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let res = {
+            let st = unsafe { &*self.mt_slot.get() };
+            if st.ok {
+                Ok(())
+            } else if ith == 0 {
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: eval_hc_chain_mix failed".into()))
+            } else {
+                Err("qwen4-npu: eval_hc_chain_mix failed".into())
+            }
+        };
+        self.mt_bar.wait(nth);
+        res
+    }
+
+    /// Cooperative async launch for `OXN_OP_HC_CHAIN`: packs `xn` across `nth` threads and submits
+    /// to the background RPC thread; caller completes via `wait_hc_mix_mt`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hc_chain_mt(
+        &self,
+        down_name: &str,
+        up_name: &str,
+        k: usize,
+        m: usize,
+        o: usize,
+        t: usize,
+        scale: f32,
+        xn: &[f32],
+        ith: usize,
+        nth: usize,
+    ) -> Result<(), String> {
+        if nth <= 1 {
+            if self.failed.load(Ordering::Acquire) {
+                return Err("qwen4-npu: fault latched".into());
+            }
+            self.drain_async();
+            let Some(down) = self.linears.get(down_name) else {
+                return Err(format!("qwen4-npu: unplaced tensor {down_name}"));
+            };
+            let Some(up) = self.linears.get(up_name) else {
+                return Err(format!("qwen4-npu: unplaced tensor {up_name}"));
+            };
+            if down.k != k || down.o != m || up.k != m || up.o != o || xn.len() != t * k {
+                return Err(format!(
+                    "qwen4-npu: hc_chain shape mismatch for {down_name}/{up_name}"
+                ));
+            }
+            let act = {
+                let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+                guard.act_zero_pad(down.session, 0, t, down.k, down.kc)?
+            };
+            if !Self::pack_slice(&act, k, t, xn, 0, 1) {
+                return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            let mut s = self
+                .async_slot
+                .lock()
+                .expect("qwen4-npu: async_slot poisoned");
+            s.result = None;
+            s.in_flight = true;
+            s.job = Some(AsyncDenseJob::HcChain {
+                down: down.clone(),
+                up: up.clone(),
+                act,
+                scale,
+            });
+            self.async_cv.notify_all();
+            return Ok(());
+        }
+
+        let mut pair_opt: Option<(&NpuLinear, &NpuLinear)> = None;
+        if ith == 0 {
+            self.pack_err.store(false, Ordering::Relaxed);
+            let setup: Result<(&NpuLinear, &NpuLinear, NpuAct), String> = (|| {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err("qwen4-npu: fault latched".into());
+                }
+                self.drain_async();
+                let down = self
+                    .linears
+                    .get(down_name)
+                    .ok_or_else(|| format!("qwen4-npu: unplaced tensor {down_name}"))?;
+                let up = self
+                    .linears
+                    .get(up_name)
+                    .ok_or_else(|| format!("qwen4-npu: unplaced tensor {up_name}"))?;
+                if down.k != k || down.o != m || up.k != m || up.o != o || xn.len() != t * k {
+                    return Err(format!(
+                        "qwen4-npu: hc_chain shape mismatch for {down_name}/{up_name}"
+                    ));
+                }
+                let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+                let act = guard.act_zero_pad(down.session, 0, t, down.k, down.kc)?;
+                Ok((down, up, act))
+            })();
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match setup {
+                Ok((down, up, act)) => {
+                    pair_opt = Some((down, up));
+                    st.ok = true;
+                    st.act = Some(act);
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.act = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let (ok_pack, act_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.act)
+        };
+        if ok_pack {
+            if let Some(act) = act_opt {
+                if !Self::pack_slice(&act, k, t, xn, ith, nth) {
+                    self.pack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        if ith == 0 {
+            let st = unsafe { &mut *self.mt_slot.get() };
+            if st.ok && self.pack_err.load(Ordering::Acquire) {
+                st.ok = false;
+                st.err = Some("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            if st.ok {
+                let (down, up) = pair_opt.expect("pair present when ok");
+                let act = act_opt.expect("act present when ok");
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                s.result = None;
+                s.in_flight = true;
+                s.job = Some(AsyncDenseJob::HcChain {
+                    down: down.clone(),
+                    up: up.clone(),
+                    act,
+                    scale,
+                });
+                self.async_cv.notify_all();
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let st = unsafe { &*self.mt_slot.get() };
+        if st.ok {
+            Ok(())
+        } else if ith == 0 {
+            Err(st
+                .err
+                .clone()
+                .unwrap_or_else(|| "qwen4-npu: launch_hc_chain failed".into()))
+        } else {
+            Err("qwen4-npu: launch_hc_chain failed".into())
+        }
+    }
 }
 
 #[cfg(feature = "npu-device")]
@@ -1396,6 +2654,172 @@ unsafe extern "C" fn npu_mm_cb(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn npu_hc_mix_cb(
+    w_name: *const c_char,
+    k: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    lo: *const f32,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int {
+    if w_name.is_null()
+        || (lo.is_null() && mixed.is_null())
+        || ud.is_null()
+        || k <= 0
+        || embd <= 0
+        || hc != 4
+        || t <= 0
+        || ith < 0
+        || nth <= 0
+        || ith >= nth
+    {
+        return -1;
+    }
+    let npu = &*(ud as *const Qwen4NpuPrefill);
+    let Ok(name) = CStr::from_ptr(w_name).to_str() else {
+        npu.failed.store(true, Ordering::Release);
+        return -1;
+    };
+    let (ku, eu, tu) = (k as usize, embd as usize, t as usize);
+    let res: Result<c_int, String> = if mixed.is_null() {
+        let ls = std::slice::from_raw_parts(lo, tu * ku);
+        npu.launch_mt(name, ku, 4 * eu, tu, ls, ith as usize, nth as usize)
+            .map(|()| 0)
+    } else if lo.is_null() {
+        if xn.is_null() {
+            return -1;
+        }
+        npu.wait_hc_mix_mt(eu, tu, xn, mixed, ith as usize, nth as usize)
+    } else {
+        if xn.is_null() {
+            return -1;
+        }
+        let ls = std::slice::from_raw_parts(lo, tu * ku);
+        npu.eval_hc_mix_mt(name, ku, eu, tu, ls, xn, mixed, ith as usize, nth as usize)
+            .map(|()| 0)
+    };
+    match res {
+        Ok(rc) => rc,
+        Err(e) => {
+            if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
+                eprintln!("qwen4-npu: hc_mix disabled after error ({e}); falling back to CPU");
+            }
+            -1
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn npu_hc_chain_cb(
+    phase: c_int,
+    w_down_name: *const c_char,
+    w_up_name: *const c_char,
+    k: i64,
+    m: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int {
+    if ud.is_null()
+        || k <= 0
+        || m <= 0
+        || embd <= 0
+        || hc != 4
+        || t <= 0
+        || xn.is_null()
+        || ith < 0
+        || nth <= 0
+        || ith >= nth
+    {
+        return -1;
+    }
+    let npu = &*(ud as *const Qwen4NpuPrefill);
+    let (ku, mu, eu, tu) = (k as usize, m as usize, embd as usize, t as usize);
+    let scale = 1.0f32 / (hc as f32);
+    let res: Result<c_int, String> = match phase {
+        crate::graph::FG_HC_CHAIN_WAIT => {
+            if mixed.is_null() {
+                return -1;
+            }
+            npu.wait_hc_mix_mt(eu, tu, xn, mixed, ith as usize, nth as usize)
+        }
+        crate::graph::FG_HC_CHAIN_LAUNCH => {
+            if w_down_name.is_null() || w_up_name.is_null() {
+                return -1;
+            }
+            let (Ok(dname), Ok(uname)) = (
+                CStr::from_ptr(w_down_name).to_str(),
+                CStr::from_ptr(w_up_name).to_str(),
+            ) else {
+                npu.failed.store(true, Ordering::Release);
+                return -1;
+            };
+            let xs = std::slice::from_raw_parts(xn, tu * ku);
+            npu.launch_hc_chain_mt(
+                dname,
+                uname,
+                ku,
+                mu,
+                4 * eu,
+                tu,
+                scale,
+                xs,
+                ith as usize,
+                nth as usize,
+            )
+            .map(|()| 0)
+        }
+        crate::graph::FG_HC_CHAIN_SYNC => {
+            if w_down_name.is_null() || w_up_name.is_null() || mixed.is_null() {
+                return -1;
+            }
+            let (Ok(dname), Ok(uname)) = (
+                CStr::from_ptr(w_down_name).to_str(),
+                CStr::from_ptr(w_up_name).to_str(),
+            ) else {
+                npu.failed.store(true, Ordering::Release);
+                return -1;
+            };
+            let xs = std::slice::from_raw_parts(xn, tu * ku);
+            npu.eval_hc_chain_mix_mt(
+                dname,
+                uname,
+                ku,
+                mu,
+                eu,
+                tu,
+                scale,
+                xs,
+                mixed,
+                ith as usize,
+                nth as usize,
+            )
+            .map(|()| 0)
+        }
+        _ => return -1,
+    };
+    match res {
+        Ok(rc) => rc,
+        Err(e) => {
+            if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
+                eprintln!("qwen4-npu: hc_chain disabled after error ({e}); falling back to CPU");
+            }
+            -1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,7 +2856,11 @@ mod tests {
     fn qwen4_npu_prefill_emu_matches_f32_and_fault_latches() {
         let (k, o, t) = (256usize, 128usize, 67usize);
         let (raw, f32_w) = make_q8_0_matrix(o, k);
-        let backend: Box<dyn Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+        let pd_usage = Arc::new(PdUsage::new(1));
+        let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+            inner: Box::new(oxn::emu::Emu::new(8 << 20, 1)),
+            usage: Arc::clone(&pd_usage),
+        });
         let mut ctx = NpuCtx::new(
             backend,
             NpuConfig {
@@ -1444,6 +2872,8 @@ mod tests {
                 weights: WFmt::W8,
                 max_blob_bytes: 32 << 20,
                 audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
             },
         )
         .unwrap();
@@ -1458,6 +2888,7 @@ mod tests {
             Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
         let npu = Qwen4NpuPrefill {
             ctx,
+            pd_usage,
             linears,
             mt_bar: SpinBarrier::default(),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -1473,8 +2904,11 @@ mod tests {
             fmt: WFmt::W8,
             placed_bytes: o * k,
             moe: None,
+            moe_slab_supported: false,
+            hc_chain_supported: false,
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
         };
 
         let mut x = vec![0.0f32; t * k];
@@ -1607,6 +3041,724 @@ mod tests {
                             y_mt_addr as *mut f32,
                             ith as c_int,
                             nth as c_int,
+                            (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                        )
+                    };
+                    assert_ne!(rc, 0);
+                });
+            }
+        });
+        assert!(npu.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn plan_hot_slabs_respects_pd_cap_and_slot_budget() {
+        // Real Qwen4-35B-A3B Lut4 geometry: 40 layers * 1,720,320 B (1.640625 MiB) = 65.625 MiB/slot.
+        let lut4_layers = vec![1_720_320usize; 40];
+        // Dense W8 (15 slabs = 1920 MiB) + act/out (256 MiB) + MoE staging (176 MiB) = 2352 MiB, 22 slots used.
+        let used_bytes = (256 + 1920 + 176) << 20;
+        let avail_bytes = HOT_TIER_PD_CAP - used_bytes; // 720 MiB
+        let avail_slots = oxn::MAX_SLOTS - 22; // 10 slots
+        let (hot_n, slabs) = plan_hot_slabs(
+            &lut4_layers,
+            256,
+            avail_bytes,
+            avail_slots,
+            MAX_HOT_SLAB_BYTES,
+        );
+        assert_eq!(hot_n, 10);
+        assert!(slabs.len() <= avail_slots);
+        let total: usize = slabs.iter().map(|&(_, _, b)| b).sum();
+        assert_eq!(total, hot_n * 40 * 1_720_320);
+        assert!(used_bytes + total <= HOT_TIER_PD_CAP);
+        assert!(22 + slabs.len() <= oxn::MAX_SLOTS);
+        // Verify contiguous full-layer coverage 0..40 and exact 4 KiB alignment
+        let mut cursor = 0usize;
+        for &(l0, l1, b) in &slabs {
+            assert_eq!(l0, cursor);
+            assert!(l1 > l0);
+            assert!(b <= MAX_HOT_SLAB_BYTES);
+            assert_eq!(b % 4096, 0);
+            assert_eq!(b, (l1 - l0) * hot_n * 1_720_320);
+            cursor = l1;
+        }
+        assert_eq!(cursor, 40);
+
+        // With trimmed 128 MiB act/out staging (32+32+64 MiB), +128 MiB PD headroom grows
+        // the zero-copy hot-expert tier by +2 slots/layer (10 -> 12, +80 hot experts across 40 layers).
+        let used_bytes_trimmed = (128 + 1920 + 176) << 20;
+        let avail_bytes_trimmed = HOT_TIER_PD_CAP - used_bytes_trimmed; // 848 MiB
+        let (hot_trimmed, slabs_trimmed) = plan_hot_slabs(
+            &lut4_layers,
+            256,
+            avail_bytes_trimmed,
+            avail_slots,
+            MAX_HOT_SLAB_BYTES,
+        );
+        assert_eq!(hot_trimmed, 12);
+        let total_trimmed: usize = slabs_trimmed.iter().map(|&(_, _, b)| b).sum();
+        assert_eq!(total_trimmed, hot_trimmed * 40 * 1_720_320);
+        assert!(used_bytes_trimmed + total_trimmed <= HOT_TIER_PD_CAP);
+        assert!(22 + slabs_trimmed.len() <= oxn::MAX_SLOTS);
+
+        // Tight slot budget (only 2 slots left) forces smaller hot_n that fits in <= 2 slabs.
+        let (hot_tight, slabs_tight) =
+            plan_hot_slabs(&lut4_layers, 256, avail_bytes, 2, MAX_HOT_SLAB_BYTES);
+        assert!(hot_tight > 0 && hot_tight < hot_n);
+        assert!(slabs_tight.len() <= 2);
+
+        // Zero available bytes or zero slots returns (0, []).
+        assert_eq!(
+            plan_hot_slabs(&lut4_layers, 256, 0, 10, MAX_HOT_SLAB_BYTES).0,
+            0
+        );
+        assert_eq!(
+            plan_hot_slabs(&lut4_layers, 256, avail_bytes, 0, MAX_HOT_SLAB_BYTES).0,
+            0
+        );
+    }
+
+    #[test]
+    fn alloc_moe_hot_tier_capabilities_and_legacy_fallback() {
+        let make_npu = |caps: u32| -> Qwen4NpuPrefill {
+            let pd_usage = Arc::new(PdUsage::new(1));
+            let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+                inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+                usage: Arc::clone(&pd_usage),
+            });
+            let ctx = NpuCtx::new(
+                backend,
+                NpuConfig {
+                    budget_bytes: 32 << 20,
+                    kc_max: 0,
+                    ycol: true,
+                    pack_threads: 1,
+                    cpu_rows_pct: 0,
+                    weights: WFmt::W8,
+                    max_blob_bytes: 32 << 20,
+                    audit: false,
+                    act_bytes: QWEN4_NPU_ACT_BYTES,
+                    out_bytes: QWEN4_NPU_OUT_BYTES,
+                },
+            )
+            .unwrap();
+            let moe_slab_supported = ctx.supports_moe_ffn_slab();
+            let hc_chain_supported = ctx.supports_hc_chain();
+            let moe = if ctx.supports_moe_ffn() {
+                Some(MoeStaging {
+                    x: ctx.alloc_aux_buf(0, 4 << 20).unwrap(),
+                    w: ctx.alloc_aux_buf(0, 8 << 20).unwrap(),
+                    y: ctx.alloc_aux_buf(0, 4 << 20).unwrap(),
+                    d: ctx.alloc_aux_buf(0, 64 << 10).unwrap(),
+                })
+            } else {
+                None
+            };
+            let ctx = Arc::new(Mutex::new(ctx));
+            let (async_slot, async_cv, async_thread) =
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill {
+                ctx,
+                pd_usage,
+                linears: HashMap::new(),
+                moe,
+                moe_slab_supported,
+                hc_chain_supported,
+                mt_bar: SpinBarrier::default(),
+                mt_slot: UnsafeCell::new(MtSlot::default()),
+                async_slot,
+                async_cv,
+                async_thread: Some(async_thread),
+                pack_err: AtomicBool::new(false),
+                unpack_err: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                calls: AtomicU64::new(0),
+                rows: AtomicU64::new(0),
+                moe_calls: AtomicU64::new(0),
+                moe_experts: AtomicU64::new(0),
+                moe_zero_copy_experts: AtomicU64::new(0),
+                min_tokens: 64,
+                fmt: WFmt::W8,
+                placed_bytes: 0,
+            }
+        };
+
+        // 1. Legacy v0.4.0 skeleton (MOE_CAP_FFN only): gracefully returns empty hot tier.
+        let legacy = make_npu(oxn::MOE_CAP_FFN);
+        assert!(legacy.moe_staging().is_some());
+        assert!(!legacy.supports_moe_ffn_slab());
+        let slots_before = legacy.pd_used_slots();
+        let res_before = legacy.pd_reserved_bytes();
+        let slices = legacy.alloc_moe_hot_tier(&[64 << 10; 4], 8).unwrap();
+        assert!(slices.is_empty());
+        assert_eq!(legacy.pd_used_slots(), slots_before);
+        assert_eq!(legacy.pd_reserved_bytes(), res_before);
+
+        // 2. v0.4.1 skeleton (MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT): allocates packed slabs.
+        let v041 = make_npu(oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT);
+        assert!(v041.supports_moe_ffn_slab());
+        let base_bytes = v041.pd_reserved_bytes();
+        let base_slots = v041.pd_used_slots();
+        // 4 layers * 64 KiB * 4 slots = 1 MiB total; cap slab at 512 KiB -> 2 slabs of 512 KiB.
+        let slices = v041
+            .alloc_moe_hot_tier_with_cap(&[64 << 10; 4], 4, base_bytes + (1 << 20), 512 << 10)
+            .unwrap();
+        assert_eq!(slices.len(), 4);
+        for s in &slices {
+            assert_eq!(s.slots, 4);
+            assert_eq!(s.slot_bytes, 64 << 10);
+            assert_eq!(s.slab_off % 4096, 0);
+        }
+        assert_eq!(slices[0].slab_slot, slices[1].slab_slot);
+        assert_eq!(slices[1].slab_off, (4 * 64) << 10);
+        assert_ne!(slices[1].slab_slot, slices[2].slab_slot);
+        assert_eq!(slices[2].slab_slot, slices[3].slab_slot);
+        assert_eq!(v041.pd_used_slots(), base_slots + 2);
+        assert_eq!(v041.pd_reserved_bytes(), base_bytes + (1 << 20));
+    }
+
+    #[test]
+    fn mtp_catchup_candidate_filter_selects_only_catchup_dense_projections() {
+        let mk = |name: &str, shape: &[u64], ty: GgmlType| TensorInfo {
+            name: name.to_string(),
+            shape: shape.to_vec(),
+            ty,
+            offset: 0,
+        };
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.nextn.eh_proj.weight",
+            &[4096, 2048],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_down.weight",
+            &[8192, 256],
+            GgmlType::Q4_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_up.weight",
+            &[256, 8192],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_k.weight",
+            &[2048, 512],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_v.weight",
+            &[2048, 512],
+            GgmlType::Q4_K
+        )));
+        // Draft-only / tiny / unsupported quant tensors must be excluded.
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_inject.weight",
+            &[8192, 4],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_q.weight",
+            &[2048, 8192],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_output.weight",
+            &[4096, 2048],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_ffn_down.weight",
+            &[8192, 256],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.ffn_gate_exps.weight",
+            &[2048, 512, 256],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.indexer.k_proj.weight",
+            &[2048, 128],
+            GgmlType(30)
+        )));
+    }
+
+    #[test]
+    fn qwen4_npu_hc_mix_matches_f32_gate_reference() {
+        // Non-multiple-of-32 T exercises both 32-token L1 tile strips and tail rows.
+        let (k, embd, hc, t) = (256usize, 128usize, 4usize, 67usize);
+        let o = hc * embd;
+        let (raw, _f32_w) = make_q8_0_matrix(o, k);
+        let backend: Box<dyn Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+        let mut ctx = NpuCtx::new(
+            backend,
+            NpuConfig {
+                budget_bytes: 64 << 20,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 2,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 32 << 20,
+                audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
+            },
+        )
+        .unwrap();
+        let lin = ctx
+            .add_linear("blk.0.hc_attn_up.weight", &raw, o, k, None)
+            .unwrap()
+            .unwrap();
+        let mut linears = HashMap::new();
+        linears.insert("blk.0.hc_attn_up.weight".to_string(), lin);
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_thread) =
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+        let npu = Qwen4NpuPrefill {
+            ctx,
+            pd_usage: Arc::new(PdUsage::new(1)),
+            linears,
+            mt_bar: SpinBarrier::default(),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
+            pack_err: AtomicBool::new(false),
+            unpack_err: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            min_tokens: 32,
+            fmt: WFmt::W8,
+            placed_bytes: o * k,
+            moe: None,
+            moe_slab_supported: false,
+            hc_chain_supported: false,
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
+        };
+
+        let mut lo = vec![0.0f32; t * k];
+        for (i, v) in lo.iter_mut().enumerate() {
+            *v = ((i * 29) % 113) as f32 * 0.015 - 0.85;
+        }
+        let mut xn = vec![0.0f32; t * o];
+        for (i, v) in xn.iter_mut().enumerate() {
+            *v = ((i * 19) % 89) as f32 * 0.02 - 0.88;
+        }
+
+        // Reference: materialize full F32 `gate` via npu.eval, then exact f64 hc_pre_gated.
+        let mut gate_ref = vec![0.0f32; t * o];
+        npu.eval("blk.0.hc_attn_up.weight", k, o, t, &lo, &mut gate_ref)
+            .unwrap();
+        let mut mixed_ref = vec![0.0f32; t * embd];
+        for tok in 0..t {
+            for d in 0..embd {
+                let mut acc = 0.0f64;
+                for s in 0..hc {
+                    let xv = xn[(tok * hc + s) * embd + d] as f64;
+                    let gv = gate_ref[tok * o + s * embd + d] as f64;
+                    acc += xv / (1.0 + (-gv).exp());
+                }
+                mixed_ref[tok * embd + d] = (0.25 * acc) as f32;
+            }
+        }
+
+        let cname = std::ffi::CString::new("blk.0.hc_attn_up.weight").unwrap();
+        let mut first_fused = Vec::new();
+        for &nth in &[1usize, 8usize] {
+            // 1. Synchronous fused eval_hc_mix_mt
+            let mut mixed_sync = vec![0.0f32; t * embd];
+            let m_addr = mixed_sync.as_mut_ptr() as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let lo_ref = &lo;
+                    let xn_ref = &xn;
+                    let cname_ref = &cname;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_mix_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                lo_ref.as_ptr(),
+                                xn_ref.as_ptr(),
+                                m_addr as *mut f32,
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0, "sync hc_mix failed rc={rc}");
+                    });
+                }
+            });
+            let max_d = mixed_sync
+                .iter()
+                .zip(mixed_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_d < 1e-5,
+                "sync hc_mix max_d={max_d:.3e} exceeds 1e-5 (nth={nth})"
+            );
+            if first_fused.is_empty() {
+                first_fused = mixed_sync.clone();
+            } else {
+                assert_eq!(
+                    mixed_sync, first_fused,
+                    "nth={nth} sync must match nth=1 bit-for-bit"
+                );
+            }
+
+            // 2. Async launch + wait_hc_mix_mt
+            let mut mixed_async = vec![0.0f32; t * embd];
+            let ma_addr = mixed_async.as_mut_ptr() as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let lo_ref = &lo;
+                    let cname_ref = &cname;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_mix_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                lo_ref.as_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0, "async launch hc_mix failed rc={rc}");
+                    });
+                }
+            });
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let xn_ref = &xn;
+                    let cname_ref = &cname;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_mix_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                std::ptr::null(),
+                                xn_ref.as_ptr(),
+                                ma_addr as *mut f32,
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert!(rc >= 0, "async wait hc_mix failed rc={rc}");
+                    });
+                }
+            });
+            assert_eq!(
+                mixed_async, first_fused,
+                "nth={nth} async hc_mix must match sync bit-for-bit"
+            );
+        }
+
+        // Nonfinite activation must fail cleanly and latch fallback.
+        lo[0] = f32::NAN;
+        let mut mixed_bad = vec![0.0f32; t * embd];
+        let mb_addr = mixed_bad.as_mut_ptr() as usize;
+        std::thread::scope(|sc| {
+            for ith in 0..4usize {
+                let npu_ref = &npu;
+                let lo_ref = &lo;
+                let xn_ref = &xn;
+                let cname_ref = &cname;
+                sc.spawn(move || {
+                    let rc = unsafe {
+                        npu_hc_mix_cb(
+                            cname_ref.as_ptr(),
+                            k as i64,
+                            embd as i64,
+                            hc as i64,
+                            t as i64,
+                            lo_ref.as_ptr(),
+                            xn_ref.as_ptr(),
+                            mb_addr as *mut f32,
+                            ith as c_int,
+                            4,
+                            (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                        )
+                    };
+                    assert_ne!(rc, 0);
+                });
+            }
+        });
+        assert!(npu.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn qwen4_npu_hc_chain_mix_matches_reference() {
+        let (embd, hc, m, t) = (128usize, 4usize, 64usize, 67usize);
+        let k = hc * embd;
+        let o = k;
+        let (raw_dn, _) = make_q8_0_matrix(m, k);
+        let (raw_up, _) = make_q8_0_matrix(o, m);
+
+        let build = |caps: u32| {
+            let backend: Box<dyn Backend> =
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps));
+            let mut ctx = NpuCtx::new(
+                backend,
+                NpuConfig {
+                    budget_bytes: 64 << 20,
+                    kc_max: 0,
+                    ycol: true,
+                    pack_threads: 2,
+                    cpu_rows_pct: 0,
+                    weights: WFmt::W8,
+                    max_blob_bytes: 32 << 20,
+                    act_bytes: 0,
+                    out_bytes: 0,
+                    audit: false,
+                },
+            )
+            .unwrap();
+            let hc_chain_supported = ctx.supports_hc_chain();
+            let l_dn = ctx
+                .add_linear("blk.0.hc_attn_down.weight", &raw_dn, m, k, None)
+                .unwrap()
+                .unwrap();
+            let l_up = ctx
+                .add_linear("blk.0.hc_attn_up.weight", &raw_up, o, m, None)
+                .unwrap()
+                .unwrap();
+            let mut linears = HashMap::new();
+            linears.insert("blk.0.hc_attn_down.weight".to_string(), l_dn);
+            linears.insert("blk.0.hc_attn_up.weight".to_string(), l_up);
+            let ctx = Arc::new(Mutex::new(ctx));
+            let (async_slot, async_cv, async_thread) =
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill {
+                ctx,
+                pd_usage: Arc::new(PdUsage::new(1)),
+                linears,
+                mt_bar: SpinBarrier::default(),
+                mt_slot: UnsafeCell::new(MtSlot::default()),
+                async_slot,
+                async_cv,
+                async_thread: Some(async_thread),
+                pack_err: AtomicBool::new(false),
+                unpack_err: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                calls: AtomicU64::new(0),
+                rows: AtomicU64::new(0),
+                min_tokens: 32,
+                fmt: WFmt::W8,
+                placed_bytes: m * k + o * m,
+                moe: None,
+                moe_slab_supported: false,
+                hc_chain_supported,
+                moe_calls: AtomicU64::new(0),
+                moe_experts: AtomicU64::new(0),
+                moe_zero_copy_experts: AtomicU64::new(0),
+            }
+        };
+
+        // Legacy skel without HC_CAP_CHAIN must report supports_hc_chain() == false.
+        let legacy = build(oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT);
+        assert!(!legacy.supports_hc_chain());
+
+        // v0.4.1 skel with HC_CAP_CHAIN reports true and matches 2-op + f64 reference.
+        let npu = build(oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::HC_CAP_CHAIN);
+        assert!(npu.supports_hc_chain());
+
+        let mut xn = vec![0.0f32; t * k];
+        for (i, v) in xn.iter_mut().enumerate() {
+            *v = ((i * 23) % 97) as f32 * 0.018 - 0.85;
+        }
+
+        // Reference: 2-op path (eval hc_down -> scale(0.25)*SiLU -> eval hc_up -> exact f64 hc_pre_gated)
+        let mut lo_raw = vec![0.0f32; t * m];
+        npu.eval("blk.0.hc_attn_down.weight", k, m, t, &xn, &mut lo_raw)
+            .unwrap();
+        let lo: Vec<f32> = lo_raw
+            .iter()
+            .map(|&v| {
+                let g = 0.25f32 * v;
+                g / (1.0f32 + (-g).exp())
+            })
+            .collect();
+        let mut gate_ref = vec![0.0f32; t * o];
+        npu.eval("blk.0.hc_attn_up.weight", m, o, t, &lo, &mut gate_ref)
+            .unwrap();
+        let mut mixed_ref = vec![0.0f32; t * embd];
+        for tok in 0..t {
+            for d in 0..embd {
+                let mut acc = 0.0f64;
+                for s in 0..hc {
+                    let xv = xn[(tok * hc + s) * embd + d] as f64;
+                    let gv = gate_ref[tok * o + s * embd + d] as f64;
+                    acc += xv / (1.0 + (-gv).exp());
+                }
+                mixed_ref[tok * embd + d] = (0.25 * acc) as f32;
+            }
+        }
+
+        let cd = std::ffi::CString::new("blk.0.hc_attn_down.weight").unwrap();
+        let cu = std::ffi::CString::new("blk.0.hc_attn_up.weight").unwrap();
+        let mut first_fused = Vec::new();
+        for &nth in &[1usize, 8usize] {
+            // 1. Sync phase
+            let mut mixed_sync = vec![0.0f32; t * embd];
+            let m_addr = mixed_sync.as_mut_ptr() as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let xn_ref = &xn;
+                    let cd_ref = &cd;
+                    let cu_ref = &cu;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_chain_cb(
+                                crate::graph::FG_HC_CHAIN_SYNC,
+                                cd_ref.as_ptr(),
+                                cu_ref.as_ptr(),
+                                k as i64,
+                                m as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                xn_ref.as_ptr(),
+                                m_addr as *mut f32,
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0, "sync hc_chain failed rc={rc}");
+                    });
+                }
+            });
+            let max_d = mixed_sync
+                .iter()
+                .zip(mixed_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_d < 1e-5,
+                "sync hc_chain max_d={max_d:.3e} exceeds 1e-5 (nth={nth})"
+            );
+            if first_fused.is_empty() {
+                first_fused = mixed_sync.clone();
+            } else {
+                assert_eq!(
+                    mixed_sync, first_fused,
+                    "nth={nth} sync must match nth=1 bit-for-bit"
+                );
+            }
+
+            // 2. Async launch + wait
+            let mut mixed_async = vec![0.0f32; t * embd];
+            let ma_addr = mixed_async.as_mut_ptr() as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let xn_ref = &xn;
+                    let cd_ref = &cd;
+                    let cu_ref = &cu;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_chain_cb(
+                                crate::graph::FG_HC_CHAIN_LAUNCH,
+                                cd_ref.as_ptr(),
+                                cu_ref.as_ptr(),
+                                k as i64,
+                                m as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                xn_ref.as_ptr(),
+                                std::ptr::null_mut(),
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0, "async launch hc_chain failed rc={rc}");
+                    });
+                }
+            });
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let xn_ref = &xn;
+                    let cd_ref = &cd;
+                    let cu_ref = &cu;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_chain_cb(
+                                crate::graph::FG_HC_CHAIN_WAIT,
+                                cd_ref.as_ptr(),
+                                cu_ref.as_ptr(),
+                                k as i64,
+                                m as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                xn_ref.as_ptr(),
+                                ma_addr as *mut f32,
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert!(rc >= 0, "async wait hc_chain failed rc={rc}");
+                    });
+                }
+            });
+            assert_eq!(
+                mixed_async, first_fused,
+                "nth={nth} async hc_chain must match sync bit-for-bit"
+            );
+        }
+
+        // Nonfinite activation must fail cleanly and latch fallback.
+        xn[0] = f32::NAN;
+        let mut mixed_bad = vec![0.0f32; t * embd];
+        let mb_addr = mixed_bad.as_mut_ptr() as usize;
+        std::thread::scope(|sc| {
+            for ith in 0..4usize {
+                let npu_ref = &npu;
+                let xn_ref = &xn;
+                let cd_ref = &cd;
+                let cu_ref = &cu;
+                sc.spawn(move || {
+                    let rc = unsafe {
+                        npu_hc_chain_cb(
+                            crate::graph::FG_HC_CHAIN_SYNC,
+                            cd_ref.as_ptr(),
+                            cu_ref.as_ptr(),
+                            k as i64,
+                            m as i64,
+                            embd as i64,
+                            hc as i64,
+                            t as i64,
+                            xn_ref.as_ptr(),
+                            mb_addr as *mut f32,
+                            ith as c_int,
+                            4,
                             (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
                         )
                     };

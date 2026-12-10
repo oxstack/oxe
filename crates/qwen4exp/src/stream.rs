@@ -36,6 +36,10 @@ pub const FG_EXP_DOWN: c_int = 3;
 pub const FG_EXP_BATCH: c_int = 4;
 /// graph-build query (flash_graph.h): write the per-token op's token cap into dst[0]
 pub const FG_EXP_CAP: c_int = 5;
+/// async batched prefill launch: plan waves, stage/launch Hexagon HMX MoE, quantize input tokens
+pub const FG_EXP_BATCH_LAUNCH: c_int = 6;
+/// async batched prefill wait: compute remaining CPU tail experts + await/unpack Hexagon HMX MoE
+pub const FG_EXP_BATCH_WAIT: c_int = 7;
 
 #[repr(C)]
 pub struct FgExpertCall {

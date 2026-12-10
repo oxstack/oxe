@@ -71,6 +71,12 @@ static void fg_mtp_model_free(fg_model * m) {
     m->mtp = nullptr;
 }
 
+static ggml_tensor * fg_mtp_find_tensor(const fg_model * m, const char * name) {
+    if (!m || !m->mtp || !name) return nullptr;
+    auto it = m->mtp->by_name.find(name);
+    return (it != m->mtp->by_name.end()) ? it->second : nullptr;
+}
+
 static void fg_mtp_ctx_free(fg_ctx * c) {
     if (!c->mtp) return;
     for (auto & sl : c->mtp->slots) {
@@ -83,7 +89,16 @@ static void fg_mtp_ctx_free(fg_ctx * c) {
     delete c->mtp;
     c->mtp = nullptr;
     const int64_t il = c->m ? c->m->shape.layers : N_LAYER;
-    c->k_l[il] = c->v_l[il] = c->ik_l[il] = c->pk_l[il] = nullptr;
+    c->k_l[il] = c->v_l[il] = c->ik_l[il] = c->ik_tail[il] = c->pk_l[il] = nullptr;
+}
+
+static size_t fg_mtp_release_prefill_scratch(fg_ctx * c) {
+    if (!c || !c->mtp || !c->mtp->galloc) return 0;
+    const size_t sz = ggml_gallocr_get_buffer_size(c->mtp->galloc, 0);
+    if (sz == 0) return 0;
+    ggml_gallocr_free(c->mtp->galloc);
+    c->mtp->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
+    return sz;
 }
 
 namespace {
@@ -340,15 +355,19 @@ static void fg_apply_pend_conv_and_toks_path(fg_ctx * c, const int32_t * path, i
     for (int r = 0; r < m; ++r) c->toks[p.p0 + r] = p.tree_toks[path[r]];
 }
 
-// Recompute one completed QSA indexer pool `ip` (rows ip*KPOOL .. ip*KPOOL+KPOOL-1) into ik_l & pk_l.
+// Recompute one completed QSA indexer pool `ip` (rows ip*KPOOL .. ip*KPOOL+KPOOL-1) into pk_l (and legacy ik_l).
 static void fg_rebuild_qsa_pool_one(fg_ctx * c, int il, uint32_t ip) {
     ggml_tensor * ik = c->ik_l[il];
-    if (!ik || ik->type != GGML_TYPE_F16) return;
+    ggml_tensor * ikt = c->ik_tail[il];
+    const bool use_ring = (ik == nullptr);
+    ggml_tensor * src_t = use_ring ? ikt : ik;
+    if (!src_t || src_t->type != GGML_TYPE_F16) return;
     const Layer & L = c->m->layers[il];
     if (!L.index_k_norm || L.index_k_norm->type != GGML_TYPE_F32) return;
     const float * wn = (const float *) L.index_k_norm->data;
-    char * ik_base = (char *) ik->data;
-    const size_t ik_nb1 = ik->nb[1];
+    char * src_base = (char *) src_t->data;
+    const size_t src_nb1 = src_t->nb[1];
+    const size_t ring_mask = use_ring ? ((size_t) src_t->ne[1] - 1u) : 0u;
     const uint32_t j = ip * KPOOL;
     const uint32_t rep = j + KPOOL - 1;
     alignas(64) float tmp[IDX_D];
@@ -356,7 +375,8 @@ static void fg_rebuild_qsa_pool_one(fg_ctx * c, int il, uint32_t ip) {
     for (int64_t d = 0; d < IDX_D; ++d) {
         float acc = 0.0f;
         for (uint32_t k = 0; k < KPOOL; ++k) {
-            const ggml_fp16_t * row = (const ggml_fp16_t *) (ik_base + (size_t) (j + k) * ik_nb1);
+            const size_t idx = use_ring ? (((size_t) (j + k)) & ring_mask) : (size_t) (j + k);
+            const ggml_fp16_t * row = (const ggml_fp16_t *) (src_base + idx * src_nb1);
             acc += ggml_fp16_to_fp32(row[d]);
         }
         tmp[d] = acc * (1.0f / (float) KPOOL);
@@ -379,13 +399,15 @@ static void fg_rebuild_qsa_pool_one(fg_ctx * c, int il, uint32_t ip) {
         tmp[i + N_ROT / 2] = x0 * sn + x1 * cs;
         freq *= theta_scale;
     }
-    ggml_fp16_t * dst_st = (ggml_fp16_t *) (ik_base + (size_t) rep * ik_nb1 + ggml_row_size(GGML_TYPE_F16, IDX_D));
+    ggml_fp16_t * dst_st = (!use_ring)
+        ? (ggml_fp16_t *) (src_base + (size_t) rep * src_nb1 + ggml_row_size(GGML_TYPE_F16, IDX_D))
+        : nullptr;
     ggml_fp16_t * dst_pk = (c->pk_l[il] && (int64_t) ip < c->pk_l[il]->ne[1])
         ? (ggml_fp16_t *) ((char *) c->pk_l[il]->data + (size_t) ip * c->pk_l[il]->nb[1])
         : nullptr;
     for (int64_t d = 0; d < IDX_D; ++d) {
         const ggml_fp16_t h = ggml_fp32_to_fp16(tmp[d]);
-        dst_st[d] = h;
+        if (dst_st) dst_st[d] = h;
         if (dst_pk) dst_pk[d] = h;
     }
 }
@@ -412,6 +434,11 @@ static void fg_compact_qsa_kv_path(fg_ctx * c, uint32_t p0, const int32_t * path
             if (c->ik_l[il]) {
                 const size_t nb1 = c->ik_l[il]->nb[1];
                 std::memcpy((char *) c->ik_l[il]->data + dst_row * nb1, (const char *) c->ik_l[il]->data + src_row * nb1, nb1);
+            } else if (c->ik_tail[il]) {
+                const size_t nb1 = c->ik_tail[il]->nb[1];
+                const size_t mask = (size_t) c->ik_tail[il]->ne[1] - 1u;
+                std::memcpy((char *) c->ik_tail[il]->data + (dst_row & mask) * nb1,
+                            (const char *) c->ik_tail[il]->data + (src_row & mask) * nb1, nb1);
             }
         }
         for (uint32_t ip = first_ip; ip < last_ip; ++ip) {
@@ -688,15 +715,23 @@ int fg_mtp_ctx_init(fg_ctx * c) {
         c->mtp = new fg_mtp_ctx();
         ggml_init_params ip = {8 * ggml_tensor_overhead(), nullptr, true};
         c->mtp->sctx = ggml_init(ip);
+        const bool compact_idx = fg_compact_idx(*c->m);
         const ggml_type k_type = (c->m->shape.layers == qwen4_35b_shape.layers) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
         const ggml_type v_type = c->kv_v_q4 ? GGML_TYPE_Q4_0 : k_type;
         c->k_l[il] = ggml_new_tensor_2d(c->mtp->sctx, k_type, HEAD_D * N_HEAD_KV, c->n_ctx);
         c->v_l[il] = ggml_new_tensor_2d(c->mtp->sctx, v_type, HEAD_D * N_HEAD_KV, c->n_ctx);
-        c->ik_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, 2 * IDX_D, c->n_ctx);
+        if (compact_idx) {
+            c->ik_l[il] = nullptr;
+            c->ik_tail[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, IDX_D, IK_RING);
+            ggml_set_name(c->ik_tail[il], "cache_idx_tail_mtp");
+        } else {
+            c->ik_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, 2 * IDX_D, c->n_ctx);
+            c->ik_tail[il] = nullptr;
+            ggml_set_name(c->ik_l[il], "cache_idx_k_mtp");
+        }
         c->pk_l[il] = ggml_new_tensor_2d(c->mtp->sctx, GGML_TYPE_F16, IDX_D, (int64_t) (c->n_ctx / KPOOL) + 1);
         ggml_set_name(c->k_l[il], "cache_k_mtp");
         ggml_set_name(c->v_l[il], "cache_v_mtp");
-        ggml_set_name(c->ik_l[il], "cache_idx_k_mtp");
         ggml_set_name(c->pk_l[il], "cache_idx_pk_mtp");
         c->mtp->sbuf = ggml_backend_alloc_ctx_tensors(c->mtp->sctx, c->backend);
         c->mtp->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
@@ -709,35 +744,56 @@ size_t fg_mtp_compact_bytes(const fg_ctx * c, uint32_t pos) {
     if (!c || !c->mtp || pos > c->n_ctx) return 0;
     const int il = (int) c->m->shape.layers;
     size_t n = 0;
-    for (const ggml_tensor * t : {c->k_l[il], c->v_l[il], c->ik_l[il]}) {
-        if (t) n += (size_t) pos * t->nb[1];
+    if (c->k_l[il]) n += (size_t) pos * c->k_l[il]->nb[1];
+    if (c->v_l[il]) n += (size_t) pos * c->v_l[il]->nb[1];
+    if (c->ik_l[il]) {
+        n += (size_t) pos * c->ik_l[il]->nb[1];
+    } else {
+        if (c->pk_l[il]) n += (size_t) (pos / KPOOL) * c->pk_l[il]->nb[1];
+        if (c->ik_tail[il]) n += ggml_nbytes(c->ik_tail[il]);
     }
     return n;
 }
 
 int fg_mtp_save_compact(const fg_ctx * c, void * buf, uint32_t pos) {
-    if (!c || !c->mtp || pos > c->n_ctx || (!buf && pos > 0)) return -1;
+    if (!c || !c->mtp || pos > c->n_ctx) return -1;
+    const size_t total = fg_mtp_compact_bytes(c, pos);
+    if (!buf && total > 0) return -1;
     const int il = (int) c->m->shape.layers;
     char * p = (char *) buf;
-    for (const ggml_tensor * t : {c->k_l[il], c->v_l[il], c->ik_l[il]}) {
-        if (!t) continue;
-        const size_t b = (size_t) pos * t->nb[1];
-        if (b > 0) std::memcpy(p, t->data, b);
+    auto put = [&](const void * src, size_t b) {
+        if (b > 0) std::memcpy(p, src, b);
         p += b;
+    };
+    if (c->k_l[il]) put(c->k_l[il]->data, (size_t) pos * c->k_l[il]->nb[1]);
+    if (c->v_l[il]) put(c->v_l[il]->data, (size_t) pos * c->v_l[il]->nb[1]);
+    if (c->ik_l[il]) {
+        put(c->ik_l[il]->data, (size_t) pos * c->ik_l[il]->nb[1]);
+    } else {
+        if (c->pk_l[il]) put(c->pk_l[il]->data, (size_t) (pos / KPOOL) * c->pk_l[il]->nb[1]);
+        if (c->ik_tail[il]) put(c->ik_tail[il]->data, ggml_nbytes(c->ik_tail[il]));
     }
     return 0;
 }
 
 int fg_mtp_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
-    if (!c || pos > c->n_ctx || (!buf && pos > 0)) return -1;
+    if (!c || pos > c->n_ctx) return -1;
     if (!c->mtp && fg_mtp_ctx_init(c) != 0) return -2;
+    const size_t total = fg_mtp_compact_bytes(c, pos);
+    if (!buf && total > 0) return -1;
     const int il = (int) c->m->shape.layers;
     const char * p = (const char *) buf;
-    for (ggml_tensor * t : {c->k_l[il], c->v_l[il], c->ik_l[il]}) {
-        if (!t) continue;
-        const size_t b = (size_t) pos * t->nb[1];
-        if (b > 0) std::memcpy(t->data, p, b);
+    auto take = [&](void * dst, size_t b) {
+        if (b > 0) std::memcpy(dst, p, b);
         p += b;
+    };
+    if (c->k_l[il]) take(c->k_l[il]->data, (size_t) pos * c->k_l[il]->nb[1]);
+    if (c->v_l[il]) take(c->v_l[il]->data, (size_t) pos * c->v_l[il]->nb[1]);
+    if (c->ik_l[il]) {
+        take(c->ik_l[il]->data, (size_t) pos * c->ik_l[il]->nb[1]);
+    } else {
+        if (c->pk_l[il]) take(c->pk_l[il]->data, (size_t) (pos / KPOOL) * c->pk_l[il]->nb[1]);
+        if (c->ik_tail[il]) take(c->ik_tail[il]->data, ggml_nbytes(c->ik_tail[il]));
     }
     if (c->pk_l[il] && c->ik_l[il]) {
         const uint32_t n_pool = pos / KPOOL;
@@ -849,6 +905,18 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         // the head's experts are resident tensors (repack_moe_op or production mul_mat_id): no streaming callback here
         const fg_expert_fn saved_fn = c->expert_fn;
         c->expert_fn = nullptr;
+        // Offload blk.40 dense catch-up projections (eh_proj, hc_attn_down/up, attn_k/v) to NPU only when
+        // !want && n >= npu_min_tokens so all draft / verify / small catch-up steps stay 100% exact CPU.
+        const fg_npu_mm_fn saved_npu_fn = c->npu_mm_fn;
+        const fg_npu_hc_mix_fn saved_npu_hc_fn = c->npu_hc_mix_fn;
+        const fg_npu_hc_chain_fn saved_npu_hc_chain_fn = c->npu_hc_chain_fn;
+        const fg_npu_mm_fn saved_gpu_fn = c->gpu_mm_fn;
+        if (want || n < c->npu_min_tokens) {
+            c->npu_mm_fn = nullptr;
+            c->npu_hc_mix_fn = nullptr;
+            c->npu_hc_chain_fn = nullptr;
+            c->gpu_mm_fn = nullptr;
+        }
         std::deque<FuseBarrier> * prev_bars = c->cur_bars;
         if (sl) {
             c->cur_bars = &sl->dc.bars;
@@ -891,7 +959,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         g.v_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
 
         // graph_mtp: [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream (the trunk's token table, as the merged load)
-        ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
+        ggml_tensor * e = g.build_tok_embd(g.inp_tokens);
         g.cb(e, "mtp_tok_embd", il);
         ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
         g.cb(h_norm, "mtp_hnorm", il);
@@ -945,6 +1013,10 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
             ggml_build_forward_expand(gf, out);
         }
         c->expert_fn = saved_fn;
+        c->npu_mm_fn = saved_npu_fn;
+        c->npu_hc_mix_fn = saved_npu_hc_fn;
+        c->npu_hc_chain_fn = saved_npu_hc_chain_fn;
+        c->gpu_mm_fn = saved_gpu_fn;
         c->opts.fuse = saved_fuse;
         c->cur_bars = prev_bars;
     };
@@ -1092,6 +1164,14 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         g.rs_z = -1;
         const fg_expert_fn saved_fn = c->expert_fn;
         c->expert_fn = nullptr;
+        const fg_npu_mm_fn saved_npu_fn = c->npu_mm_fn;
+        const fg_npu_hc_mix_fn saved_npu_hc_fn = c->npu_hc_mix_fn;
+        const fg_npu_hc_chain_fn saved_npu_hc_chain_fn = c->npu_hc_chain_fn;
+        const fg_npu_mm_fn saved_gpu_fn = c->gpu_mm_fn;
+        c->npu_mm_fn = nullptr;
+        c->npu_hc_mix_fn = nullptr;
+        c->npu_hc_chain_fn = nullptr;
+        c->gpu_mm_fn = nullptr;
         std::deque<FuseBarrier> * prev_bars = c->cur_bars;
         if (sl) {
             c->cur_bars = &sl->dc.bars;
@@ -1122,7 +1202,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         g.k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
         g.v_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
 
-        ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
+        ggml_tensor * e = g.build_tok_embd(g.inp_tokens);
         ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
         ggml_tensor * e_norm = g.build_norm(e, H.enorm, il);
         e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, embd, 1, n), embd, HC, n, 1);
@@ -1147,6 +1227,10 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         ggml_build_forward_expand(gf, out);
 
         c->expert_fn = saved_fn;
+        c->npu_mm_fn = saved_npu_fn;
+        c->npu_hc_mix_fn = saved_npu_hc_fn;
+        c->npu_hc_chain_fn = saved_npu_hc_chain_fn;
+        c->gpu_mm_fn = saved_gpu_fn;
         c->opts.fuse = saved_fuse;
         c->cur_bars = prev_bars;
     };
@@ -1511,6 +1595,432 @@ int fg_selftest_mtp(int nth) {
         }
     }
     ggml_free(ctx);
+    return ok ? 0 : 1;
+}
+
+// End-to-end verification of compact QSA indexer (ik_tail ring + pk_l, no 512 B/tok ik_l)
+// and fg_ctx_release_prefill_scratch across:
+//   1. Exact memory savings (state_bytes & compact_bytes) vs legacy full ik_l;
+//   2. Multi-chunk prefill with non-multiple-of-4 boundary (131 + 19 + 1) vs legacy ik_l;
+//   3. fg_ctx_release_prefill_scratch frees > 0 after prefill, 0 on second call, keeps dslot decode exact;
+//   4. fg_ctx_save_compact + fg_ctx_load_compact at mid-pool (pos = 131, 131 % 4 == 3);
+//   5. fg_ctx_save_recurrent + fg_ctx_restore_recurrent at mid-pool after advancing 40 tokens (> IK_RING=32);
+//   6. fg_ctx_copy_state at mid-pool;
+//   7. fg_verify_tree + fg_commit_tree + fg_rewind across a pool boundary (on ARM NEON 2-bank path).
+int fg_selftest_compact_idx(int nth) {
+    if (nth < 1) nth = 1;
+    constexpr ModelShape S{64, 8, 4, 16, 4, 64, 16, 16, 262144};
+    constexpr int64_t HC_DIM = HC * S.embedding;
+    constexpr int64_t HC_LR_T = 32;
+    constexpr int64_t VOC_TOK = 256;
+    constexpr int64_t PLE_ROWS_TOT = 512;
+    constexpr uint32_t N_CTX = 512;
+
+    std::vector<std::vector<float>> f32_bufs;
+    std::vector<ggml_fp16_t> out_w_f16;
+    f32_bufs.reserve(256);
+
+    auto make_model = [&](bool fast_ops, bool init_weights) -> fg_model * {
+        auto * m = new fg_model();
+        m->shape = S;
+        m->test_fast_ops = fast_ops;
+        m->ple_mult[0] = 1000003ULL; m->ple_mult[1] = 2000003ULL; m->ple_mult[2] = 3000017ULL;
+        for (int i = 0; i < PLE_HEADS; ++i) {
+            m->ple_off[i] = (uint32_t) (i * 32);
+            m->ple_voc[i] = 32u;
+        }
+        m->ple_eos = 0;
+        ggml_init_params ip = {(size_t) 512 * ggml_tensor_overhead(), nullptr, true};
+        m->ctx = ggml_init(ip);
+
+        uint64_t rng = 0x517cc1b727220a95ULL;
+        auto next_f32 = [&](float scale) -> float {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            const int32_t v = (int32_t) ((rng >> 40) & 0xFFFF) - 32768;
+            return ((float) v / 32768.0f) * scale;
+        };
+        size_t buf_idx = 0;
+        auto make_f32 = [&](const std::string & name, int64_t n0, int64_t n1 = 1, int64_t n2 = 1,
+                            float scale = 0.06f, float bias = 0.0f) -> ggml_tensor * {
+            int nd = 1;
+            int64_t ne[4] = {n0, n1, n2, 1};
+            if (n2 > 1) nd = 3;
+            else if (n1 > 1) nd = 2;
+            ggml_tensor * t = ggml_new_tensor(m->ctx, GGML_TYPE_F32, nd, ne);
+            ggml_set_name(t, name.c_str());
+            if (init_weights) {
+                f32_bufs.emplace_back((size_t) (n0 * n1 * n2));
+                auto & buf = f32_bufs.back();
+                for (size_t i = 0; i < buf.size(); ++i) buf[i] = bias + next_f32(scale);
+            }
+            t->data = f32_bufs[buf_idx++].data();
+            m->by_name[name] = t;
+            return t;
+        };
+
+        m->tok_embd = make_f32("token_embd.weight", S.embedding, VOC_TOK, 1, 0.25f, 0.0f);
+        {
+            if (init_weights) {
+                out_w_f16.resize((size_t) S.embedding * (size_t) N_VOCAB);
+                for (size_t i = 0; i < out_w_f16.size(); ++i) out_w_f16[i] = ggml_fp32_to_fp16(next_f32(0.08f));
+            }
+            ggml_tensor * ow = ggml_new_tensor_2d(m->ctx, GGML_TYPE_F16, S.embedding, N_VOCAB);
+            ggml_set_name(ow, "output.weight");
+            ow->data = out_w_f16.data();
+            m->by_name["output.weight"] = ow;
+            m->output = ow;
+        }
+        m->hc_head_norm = make_f32("output_hc_norm.weight", S.embedding, HC, 1, 0.1f, 1.0f);
+        m->hc_head_down = make_f32("output_hc_down.weight", HC_DIM, HC_LR_T, 1, 0.06f);
+        m->hc_head_up   = make_f32("output_hc_up.weight", HC_LR_T, HC_DIM, 1, 0.06f);
+        m->per_layer_tok_embd = make_f32("per_layer_token_embd.weight", S.ple_width, PLE_ROWS_TOT, 1, 0.15f);
+
+        for (int il = 0; il < S.layers; ++il) {
+            Layer & L = m->layers[il];
+            auto n = [&](const char * s) { return "blk." + std::to_string(il) + "." + s; };
+            L.hc_attn_norm   = make_f32(n("hc_attn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.hc_attn_down   = make_f32(n("hc_attn_down.weight"), HC_DIM, HC_LR_T, 1, 0.06f);
+            L.hc_attn_up     = make_f32(n("hc_attn_up.weight"), HC_LR_T, HC_DIM, 1, 0.06f);
+            L.hc_attn_inject = make_f32(n("hc_attn_inject.weight"), HC_DIM, HC, 1, 0.06f);
+            L.hc_ffn_norm    = make_f32(n("hc_ffn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.hc_ffn_down    = make_f32(n("hc_ffn_down.weight"), HC_DIM, HC_LR_T, 1, 0.06f);
+            L.hc_ffn_up      = make_f32(n("hc_ffn_up.weight"), HC_LR_T, HC_DIM, 1, 0.06f);
+            L.hc_ffn_inject  = make_f32(n("hc_ffn_inject.weight"), HC_DIM, HC, 1, 0.06f);
+            if (is_recr(il)) {
+                const int64_t cch = S.conv_channels();
+                const int64_t vh_dim = SSM_D * S.value_heads;
+                L.wqkv       = make_f32(n("attn_qkv.weight"), S.embedding, cch, 1, 0.04f);
+                L.wqkv_gate  = make_f32(n("attn_gate.weight"), S.embedding, vh_dim, 1, 0.04f);
+                L.ssm_conv1d = make_f32(n("ssm_conv1d.weight"), SSM_CONV, cch, 1, 0.15f);
+                L.ssm_dt     = make_f32(n("ssm_dt.bias"), S.value_heads, 1, 1, 0.1f, -0.5f);
+                L.ssm_a      = make_f32(n("ssm_a"), S.value_heads, 1, 1, 0.1f, -0.5f);
+                L.ssm_beta   = make_f32(n("ssm_beta.weight"), S.embedding, S.value_heads, 1, 0.06f);
+                L.ssm_alpha  = make_f32(n("ssm_alpha.weight"), S.embedding, S.value_heads, 1, 0.06f);
+                L.ssm_norm   = make_f32(n("ssm_norm.weight"), SSM_D, 1, 1, 0.1f, 1.0f);
+                L.ssm_out    = make_f32(n("ssm_out.weight"), vh_dim, S.embedding, 1, 0.03f);
+            } else {
+                L.wq           = make_f32(n("attn_q.weight"), S.embedding, HEAD_D * S.heads * 2, 1, 0.04f);
+                L.wk           = make_f32(n("attn_k.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+                L.wv           = make_f32(n("attn_v.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+                L.wo           = make_f32(n("attn_output.weight"), HEAD_D * S.heads, S.embedding, 1, 0.03f);
+                L.attn_q_norm  = make_f32(n("attn_q_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+                L.attn_k_norm  = make_f32(n("attn_k_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+                L.index_q_proj = make_f32(n("indexer.q_proj.weight"), S.embedding, IDX_D * IDX_H, 1, 0.05f);
+                L.index_k_proj = make_f32(n("indexer.k_proj.weight"), S.embedding, IDX_D, 1, 0.05f);
+                L.index_q_norm = make_f32(n("indexer.q_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+                L.index_k_norm = make_f32(n("indexer.k_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+            }
+            if (il == PLE_LAYER) {
+                L.ple_key        = make_f32(n("ple_key.weight"), S.ple_width * PLE_HEADS, HC_DIM, 1, 0.05f);
+                L.ple_value      = make_f32(n("ple_value.weight"), S.ple_width * PLE_HEADS, S.embedding, 1, 0.05f);
+                L.ple_norm_key   = make_f32(n("ple_norm_key.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+                L.ple_norm_query = make_f32(n("ple_norm_query.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+                L.ple_norm_conv  = make_f32(n("ple_norm_conv.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+                L.ple_conv1d     = make_f32(n("ple_conv1d.weight"), PLE_KERN, HC_DIM, 1, 0.15f);
+            }
+            L.ffn_gate_inp       = make_f32(n("ffn_gate_inp.weight"), S.embedding, S.experts, 1, 0.08f);
+            L.ffn_gate_exps      = make_f32(n("ffn_gate_exps.weight"), S.embedding, S.expert_width, S.experts, 0.05f);
+            L.ffn_up_exps        = make_f32(n("ffn_up_exps.weight"), S.embedding, S.expert_width, S.experts, 0.05f);
+            L.ffn_down_exps      = make_f32(n("ffn_down_exps.weight"), S.expert_width, S.embedding, S.experts, 0.05f);
+            L.ffn_gate_inp_shexp = make_f32(n("ffn_gate_inp_shexp.weight"), S.embedding, 1, 1, 0.06f);
+            L.ffn_gate_shexp     = make_f32(n("ffn_gate_shexp.weight"), S.embedding, S.expert_width, 1, 0.05f);
+            L.ffn_up_shexp       = make_f32(n("ffn_up_shexp.weight"), S.embedding, S.expert_width, 1, 0.05f);
+            L.ffn_down_shexp     = make_f32(n("ffn_down_shexp.weight"), S.expert_width, S.embedding, 1, 0.05f);
+        }
+        return m;
+    };
+
+    fg_model * m_compact = make_model(true, true);
+    fg_model * m_legacy  = make_model(false, false);
+
+    fg_ctx * ctx_c = fg_ctx_new(m_compact, N_CTX);
+    fg_ctx * ctx_l = fg_ctx_new(m_legacy, N_CTX);
+    fg_options opts{};
+    opts.rs_view = 1;
+    opts.fuse = 0;
+    fg_ctx_set_options(ctx_c, &opts);
+    fg_ctx_set_options(ctx_l, &opts);
+
+    bool ok = true;
+    // 1. Check compact indexer eliminates ik_l and cuts state_bytes + compact_bytes.
+    if (ctx_c->ik_l[3] != nullptr || ctx_c->ik_tail[3] == nullptr || ctx_c->pk_l[3] == nullptr || ctx_c->pk_sbuf != nullptr) {
+        std::fprintf(stderr, "fg_selftest_compact_idx FAIL layout pointers\n");
+        ok = false;
+    }
+    const size_t sb_c = fg_ctx_state_bytes(ctx_c);
+    const size_t sb_l = fg_ctx_state_bytes(ctx_l);
+    const size_t cb_c = fg_ctx_compact_bytes(ctx_c, 256);
+    const size_t cb_l = fg_ctx_compact_bytes(ctx_l, 256);
+    if (!(sb_c < sb_l && cb_c < cb_l)) {
+        std::fprintf(stderr, "fg_selftest_compact_idx FAIL size reduction sb=(%zu vs %zu) cb=(%zu vs %zu)\n",
+                     sb_c, sb_l, cb_c, cb_l);
+        ok = false;
+    }
+
+    std::vector<int32_t> toks(200);
+    for (int i = 0; i < 200; ++i) toks[i] = (int32_t) ((i * 37 + 11) % VOC_TOK);
+    std::vector<float> lc(N_VOCAB), ll(N_VOCAB), ltmp(N_VOCAB);
+
+    // 2. Chunk 1: p0=0, nt=131 (131 % 4 == 3 -> leaves 3-token incomplete pool tail in ik_tail!).
+    if (fg_decode(ctx_c, toks.data(), 131, nth, lc.data(), nullptr) != 0 ||
+        fg_decode(ctx_l, toks.data(), 131, nth, ll.data(), nullptr) != 0) {
+        std::fprintf(stderr, "fg_selftest_compact_idx FAIL chunk1 decode\n");
+        ok = false;
+    }
+
+    // 3. Win 1: release_prefill_scratch must free > 0 after prefill and 0 on repeat call.
+    const size_t freed1 = fg_ctx_release_prefill_scratch(ctx_c);
+    const size_t freed2 = fg_ctx_release_prefill_scratch(ctx_c);
+    if (freed1 == 0 || freed2 != 0) {
+        std::fprintf(stderr, "fg_selftest_compact_idx FAIL release_prefill_scratch freed=(%zu, %zu)\n", freed1, freed2);
+        ok = false;
+    }
+
+    // Save compact, recurrent, and copy_state snapshots right at mid-pool pos=131!
+    std::vector<uint8_t> snap_compact(fg_ctx_compact_bytes(ctx_c, 131));
+    fg_ctx_save_compact(ctx_c, snap_compact.data());
+    std::vector<uint8_t> snap_rec(fg_ctx_recurrent_bytes(ctx_c));
+    fg_ctx_save_recurrent(ctx_c, snap_rec.data());
+    fg_ctx * ctx_copy = fg_ctx_new(m_compact, N_CTX);
+    fg_ctx_set_options(ctx_copy, &opts);
+    if (fg_ctx_copy_state(ctx_copy, ctx_c) != 0) {
+        std::fprintf(stderr, "fg_selftest_compact_idx FAIL copy_state\n");
+        ok = false;
+    }
+
+    // Advance ctx_c by 19 + 1 tokens (131 -> 150 -> 151) and ctx_l by the same tokens.
+    if (fg_decode(ctx_c, toks.data() + 131, 19, nth, lc.data(), nullptr) != 0 ||
+        fg_decode(ctx_l, toks.data() + 131, 19, nth, ll.data(), nullptr) != 0 ||
+        fg_decode(ctx_c, toks.data() + 150, 1, nth, lc.data(), nullptr) != 0 ||
+        fg_decode(ctx_l, toks.data() + 150, 1, nth, ll.data(), nullptr) != 0) {
+        std::fprintf(stderr, "fg_selftest_compact_idx FAIL chunk2+decode\n");
+        ok = false;
+    }
+    // Check Layer 3 pk_l (first attention layer, identical inputs!) matches legacy ik_l pooled keys!
+    {
+        const uint32_t n_pool = 151 / KPOOL;
+        const size_t off_pool = ggml_row_size(GGML_TYPE_F16, IDX_D);
+        double max_dp = 0.0;
+        for (uint32_t ip = 0; ip < n_pool; ++ip) {
+            const auto * pc = (const ggml_fp16_t *) ((const char *) ctx_c->pk_l[3]->data + (size_t) ip * ctx_c->pk_l[3]->nb[1]);
+            const auto * pl = (const ggml_fp16_t *) ((const char *) ctx_l->ik_l[3]->data + (size_t) (ip * KPOOL + KPOOL - 1) * ctx_l->ik_l[3]->nb[1] + off_pool);
+            for (int64_t d = 0; d < IDX_D; ++d) {
+                const double diff = std::fabs((double) ggml_fp16_to_fp32(pc[d]) - (double) ggml_fp16_to_fp32(pl[d]));
+                if (diff > max_dp) max_dp = diff;
+            }
+        }
+        if (!(max_dp <= 1e-3)) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL L3 pk_l vs legacy ik_l max_dp=%.3e\n", max_dp);
+            ok = false;
+        }
+    }
+
+    // 2b. Bitwise parity of fg_qsa_k_write_and_pool_op + fg_qsa_pool_write_op:
+    // compact ring (ik_tail + pk_l) vs legacy (ik_l + pk_l) on identical k_raw across 131 + 19 tokens.
+    {
+        const size_t qmem = 16u << 20;
+        std::vector<uint8_t> qbuf(qmem);
+        ggml_init_params qip = {qmem, qbuf.data(), false};
+        ggml_context * qc = ggml_init(qip);
+        uint64_t qr = 0x243f6a8885a308d3ULL;
+        auto qf = [&]() -> float {
+            qr = qr * 6364136223846793005ULL + 1442695040888963407ULL;
+            return ((float) ((int32_t) ((qr >> 40) & 0xFFFF) - 32768) / 32768.0f) * 1.5f;
+        };
+        ggml_tensor * ik_leg  = ggml_new_tensor_2d(qc, GGML_TYPE_F16, 2 * IDX_D, N_CTX);
+        ggml_tensor * pk_leg  = ggml_new_tensor_2d(qc, GGML_TYPE_F16, IDX_D, (int64_t) (N_CTX / KPOOL) + 1);
+        ggml_tensor * ik_ring = ggml_new_tensor_2d(qc, GGML_TYPE_F16, IDX_D, IK_RING);
+        ggml_tensor * pk_ring = ggml_new_tensor_2d(qc, GGML_TYPE_F16, IDX_D, (int64_t) (N_CTX / KPOOL) + 1);
+        std::memset(ik_leg->data, 0, ggml_nbytes(ik_leg));
+        std::memset(pk_leg->data, 0, ggml_nbytes(pk_leg));
+        std::memset(ik_ring->data, 0, ggml_nbytes(ik_ring));
+        std::memset(pk_ring->data, 0, ggml_nbytes(pk_ring));
+        ggml_tensor * knorm = ggml_new_tensor_1d(qc, GGML_TYPE_F32, IDX_D);
+        for (int64_t d = 0; d < IDX_D; ++d) ((float *) knorm->data)[d] = 1.0f + qf() * 0.1f;
+
+        const int chunks[2] = {131, 19};
+        uint32_t pcur = 0;
+        for (int nt_c : chunks) {
+            const uint32_t p_end = pcur + (uint32_t) nt_c;
+            std::vector<uint32_t> nps;
+            for (uint32_t p = pcur; p < p_end; ++p) {
+                const uint32_t k = p / KPOOL;
+                if (k < p_end / KPOOL && (nps.empty() || nps.back() != k)) nps.push_back(k);
+            }
+            const int64_t ng = (int64_t) nps.size();
+            ggml_tensor * kraw = ggml_new_tensor_2d(qc, GGML_TYPE_F32, IDX_D, nt_c);
+            for (int64_t i = 0; i < IDX_D * nt_c; ++i) ((float *) kraw->data)[i] = qf();
+            ggml_tensor * idxs = ggml_new_tensor_1d(qc, GGML_TYPE_I64, nt_c);
+            for (int i = 0; i < nt_c; ++i) ((int64_t *) idxs->data)[i] = (int64_t) (pcur + (uint32_t) i);
+            ggml_tensor * pflat = ggml_new_tensor_1d(qc, GGML_TYPE_I32, KPOOL * ng);
+            ggml_tensor * nrep  = ggml_new_tensor_1d(qc, GGML_TYPE_I64, ng);
+            for (int64_t g = 0; g < ng; ++g) {
+                const uint32_t j = nps[(size_t) g] * KPOOL;
+                for (uint32_t k = 0; k < KPOOL; ++k) ((int32_t *) pflat->data)[g * KPOOL + k] = (int32_t) (j + k);
+                ((int64_t *) nrep->data)[g] = (int64_t) (j + KPOOL - 1);
+            }
+            FuseBarrier b_leg, b_ring;
+            ggml_tensor * a_leg[5] = {kraw, ik_leg, idxs, pflat, knorm};
+            ggml_tensor * out_leg = ggml_custom_4d(qc, GGML_TYPE_F32, IDX_D, ng, 1, 1, a_leg, 5,
+                                                   fg_qsa_k_write_and_pool_op, GGML_N_TASKS_MAX, &b_leg);
+            ggml_tensor * pooled_st = ggml_view_2d(qc, ik_leg, IDX_D, N_CTX, ik_leg->nb[1], ggml_row_size(GGML_TYPE_F16, IDX_D));
+            ggml_tensor * pw_leg_a[4] = {pooled_st, out_leg, nrep, pk_leg};
+            ggml_tensor * pw_leg = ggml_custom_4d(qc, GGML_TYPE_F32, 1, 1, 1, 1, pw_leg_a, 4,
+                                                  fg_qsa_pool_write_op, GGML_N_TASKS_MAX, nullptr);
+
+            ggml_tensor * a_ring[5] = {kraw, ik_ring, idxs, pflat, knorm};
+            ggml_tensor * out_ring = ggml_custom_4d(qc, GGML_TYPE_F32, IDX_D, ng, 1, 1, a_ring, 5,
+                                                    fg_qsa_k_write_and_pool_op, GGML_N_TASKS_MAX, &b_ring);
+            ggml_tensor * pw_ring_a[3] = {pk_ring, out_ring, nrep};
+            ggml_tensor * pw_ring = ggml_custom_4d(qc, GGML_TYPE_F32, 1, 1, 1, 1, pw_ring_a, 3,
+                                                   fg_qsa_pool_write_op, GGML_N_TASKS_MAX, nullptr);
+
+            ggml_cgraph * qgf = ggml_new_graph(qc);
+            ggml_build_forward_expand(qgf, pw_leg);
+            ggml_build_forward_expand(qgf, pw_ring);
+            ggml_graph_compute_with_ctx(qc, qgf, nth);
+            if (std::memcmp(out_leg->data, out_ring->data, ggml_nbytes(out_leg)) != 0) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL bitwise qsa_k_pool pcur=%u\n", pcur);
+                ok = false;
+            }
+            pcur = p_end;
+        }
+        const size_t pk_bytes = (size_t) (pcur / KPOOL) * pk_leg->nb[1];
+        if (std::memcmp(pk_leg->data, pk_ring->data, pk_bytes) != 0) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL bitwise pk_l\n");
+            ok = false;
+        }
+        ggml_free(qc);
+    }
+
+    auto check_exact_pk_and_logits = [&](const char * tag, fg_ctx * other, const std::vector<float> & other_l) {
+        double dl = 0.0;
+        for (size_t i = 0; i < (size_t) N_VOCAB; ++i) {
+            const double d = std::fabs((double) lc[i] - (double) other_l[i]);
+            if (d > dl) dl = d;
+        }
+        bool pk_same = true;
+        for (int il : {3, 7}) {
+            const size_t nbytes = (size_t) (151 / KPOOL) * ctx_c->pk_l[il]->nb[1];
+            if (std::memcmp(ctx_c->pk_l[il]->data, other->pk_l[il]->data, nbytes) != 0) pk_same = false;
+        }
+        if (!(dl <= 1e-5 && pk_same)) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL %s dl=%.3e pk_same=%d\n", tag, dl, (int) pk_same);
+            ok = false;
+        }
+    };
+
+    // 4. Mid-pool save_compact + load_compact into fresh ctx -> decode 19 + 1 -> exact match!
+    {
+        fg_ctx * ctx_load = fg_ctx_new(m_compact, N_CTX);
+        fg_ctx_set_options(ctx_load, &opts);
+        if (fg_ctx_load_compact(ctx_load, snap_compact.data(), 131) != 0) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL load_compact\n");
+            ok = false;
+        }
+        fg_ctx_set_tokens(ctx_load, toks.data(), 131);
+        if (fg_decode(ctx_load, toks.data() + 131, 19, nth, ltmp.data(), nullptr) != 0 ||
+            fg_decode(ctx_load, toks.data() + 150, 1, nth, ltmp.data(), nullptr) != 0) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL loaded decode\n");
+            ok = false;
+        }
+        check_exact_pk_and_logits("save_load_compact_midpool", ctx_load, ltmp);
+        fg_ctx_free(ctx_load);
+    }
+
+    // 5. Mid-pool copy_state -> decode 19 + 1 -> exact match!
+    {
+        if (fg_decode(ctx_copy, toks.data() + 131, 19, nth, ltmp.data(), nullptr) != 0 ||
+            fg_decode(ctx_copy, toks.data() + 150, 1, nth, ltmp.data(), nullptr) != 0) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL copy decode\n");
+            ok = false;
+        }
+        check_exact_pk_and_logits("copy_state_midpool", ctx_copy, ltmp);
+    }
+
+    // 6. Mid-pool restore_recurrent AFTER advancing 40 tokens (> IK_RING = 32!) -> decode 19 + 1 -> exact match!
+    {
+        // ctx_copy is at pos=151; push 20 more tokens (total +40 past 131, wrapping IK_RING=32!)
+        if (fg_decode(ctx_copy, toks.data() + 151, 20, nth, ltmp.data(), nullptr) != 0 ||
+            fg_ctx_restore_recurrent(ctx_copy, snap_rec.data(), 131) != 0 ||
+            fg_decode(ctx_copy, toks.data() + 131, 19, nth, ltmp.data(), nullptr) != 0 ||
+            fg_decode(ctx_copy, toks.data() + 150, 1, nth, ltmp.data(), nullptr) != 0) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL restore_recurrent_wrap\n");
+            ok = false;
+        }
+        check_exact_pk_and_logits("restore_recurrent_past_ik_ring", ctx_copy, ltmp);
+    }
+
+#if defined(__ARM_NEON)
+    // 7. Tree verify + commit_tree + rewind across a pool boundary (p0 = 130 -> 130, 131, 132 -> rewind to 132).
+    {
+        const int prev_vcache = g_mtp_verify_cache;
+        g_mtp_verify_cache = 1;
+        fg_options opts_tree = opts;
+        opts_tree.fuse = FG_FUSE_GDN;
+        fg_ctx * ctx_tree = fg_ctx_new(m_compact, N_CTX);
+        fg_ctx * ctx_seq  = fg_ctx_new(m_compact, N_CTX);
+        fg_ctx_set_options(ctx_tree, &opts_tree);
+        fg_ctx_set_options(ctx_seq, &opts_tree);
+        if (fg_decode(ctx_tree, toks.data(), 130, nth, ltmp.data(), nullptr) != 0 ||
+            fg_decode(ctx_seq, toks.data(), 130, nth, ltmp.data(), nullptr) != 0) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL tree prefix\n");
+            ok = false;
+        }
+        // 5-node tree: 0 -> {1, 2}, 1 -> 3, 2 -> 4; commit branch [0, 2, 4] (non-identity compaction!),
+        // then rewind to keep=2 (positions 130, 131 -> completes pool 32!), then decode 3 more tokens!
+        const int32_t t_toks[5]    = {17, 23, 41, 59, 73};
+        const int32_t t_parents[5] = {-1, 0, 0, 1, 2};
+        const int32_t t_path[3]    = {0, 2, 4};
+        std::vector<float> t_logits(5 * (size_t) N_VOCAB);
+        std::vector<float> t_h(5 * (size_t) HC_DIM);
+        if (fg_verify_tree(ctx_tree, t_toks, t_parents, 5, nth, t_logits.data(), t_h.data()) != 0 ||
+            fg_commit_tree(ctx_tree, t_path, 3) != 0 ||
+            fg_rewind(ctx_tree, 2) != 0) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL tree verify/commit/rewind\n");
+            ok = false;
+        }
+        const int32_t tail_toks[3] = {88, 91, 97};
+        std::vector<float> lt_out(N_VOCAB), ls_out(N_VOCAB);
+        // Reference sequential path: 130 -> 17, 41 (keep=2 of [0,2,4]) -> 88, 91, 97.
+        const int32_t seq_toks[5] = {17, 41, 88, 91, 97};
+        for (int i = 0; i < 3; ++i) {
+            if (fg_decode(ctx_tree, &tail_toks[i], 1, nth, lt_out.data(), nullptr) != 0) ok = false;
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (fg_decode(ctx_seq, &seq_toks[i], 1, nth, ls_out.data(), nullptr) != 0) ok = false;
+        }
+        double dl = 0.0;
+        for (size_t i = 0; i < (size_t) N_VOCAB; ++i) {
+            const double d = std::fabs((double) lt_out[i] - (double) ls_out[i]);
+            if (d > dl) dl = d;
+        }
+        bool pk_ok = true;
+        for (int il : {3, 7}) {
+            const uint32_t np = 135 / KPOOL;
+            const auto * p1 = (const ggml_fp16_t *) ctx_tree->pk_l[il]->data;
+            const auto * p2 = (const ggml_fp16_t *) ctx_seq->pk_l[il]->data;
+            for (size_t i = 0; i < (size_t) np * IDX_D; ++i) {
+                if (std::fabs((double) ggml_fp16_to_fp32(p1[i]) - (double) ggml_fp16_to_fp32(p2[i])) > 1e-3) {
+                    pk_ok = false;
+                }
+            }
+        }
+        if (!(dl < 1e-3 && pk_ok)) {
+            std::fprintf(stderr, "fg_selftest_compact_idx FAIL tree_commit_rewind dl=%.3e pk_ok=%d\n", dl, (int) pk_ok);
+            ok = false;
+        }
+        fg_ctx_free(ctx_tree);
+        fg_ctx_free(ctx_seq);
+        g_mtp_verify_cache = prev_vcache;
+    }
+#endif
+
+    fg_ctx_free(ctx_copy);
+    fg_ctx_free(ctx_c);
+    fg_ctx_free(ctx_l);
+    fg_model_free(m_compact);
+    fg_model_free(m_legacy);
     return ok ? 0 : 1;
 }
 

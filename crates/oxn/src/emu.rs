@@ -8,13 +8,15 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::time::Instant;
 
 use crate::{
-    Backend, Buf, GemmArgs, GemmStats, GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_W8, GF_YCOL,
+    moe_matrix_bytes, Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeDesc, MoeFfnArgs,
+    GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_W8, GF_YCOL, HC_CAP_CHAIN, HC_MAX_M, MAX_SLOTS,
+    MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT, MOE_F_GATE_ONLY, MOE_F_KNOWN,
+    MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS,
+    MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
 };
 
 const ALIGN: usize = 4096;
-/// slots per session, as the device (OXN_MAX_SLOTS)
-const MAX_SLOTS: usize = 32;
-const MAX_BYTES: usize = 128 << 20;
+const MAX_BYTES: usize = MAX_SLOT_BYTES;
 const TILE_ELMS: usize = 1024;
 const W8_TILE_BYTES: usize = 1152;
 const W8_SCALE_OFF: usize = 1024;
@@ -31,6 +33,8 @@ pub struct Emu {
     vtcm: u32,
     /// slot table per session
     sessions: Vec<Vec<Slot>>,
+    /// Simulated `OXN_OP_INFO` `v[4]` capability mask (`0` = dense GEMM only).
+    moe_caps: u32,
 }
 
 // The raw pointers are exclusively owned by this Emu (allocated in `alloc`, freed in `drop`).
@@ -39,10 +43,17 @@ unsafe impl Send for Emu {}
 impl Emu {
     /// `n_sessions` >= 1 independent sessions, each with VTCM `vtcm_bytes` (the same size) and its own slots.
     pub fn new(vtcm_bytes: u32, n_sessions: usize) -> Emu {
+        Self::with_moe_caps(vtcm_bytes, n_sessions, 0)
+    }
+
+    /// Construct an emulator advertising `moe_caps` (e.g. `MOE_CAP_FFN` or
+    /// `MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT`) for testing fused MoE dispatch.
+    pub fn with_moe_caps(vtcm_bytes: u32, n_sessions: usize, moe_caps: u32) -> Emu {
         assert!(n_sessions >= 1, "Emu needs at least one session");
         Emu {
             vtcm: vtcm_bytes,
             sessions: (0..n_sessions).map(|_| Vec::new()).collect(),
+            moe_caps,
         }
     }
 }
@@ -161,7 +172,7 @@ impl Backend for Emu {
         }
         if bytes == 0 || bytes % ALIGN != 0 || bytes > MAX_BYTES {
             return Err(format!(
-                "alloc: {bytes} bytes must be a non-zero multiple of 4096 and <= 128 MiB"
+                "alloc: {bytes} bytes must be a non-zero multiple of 4096 and <= 512 MiB"
             ));
         }
         let tab = &mut self.sessions[session];
@@ -341,6 +352,378 @@ impl Backend for Emu {
 
         Ok(GemmStats {
             wall_s: t0.elapsed().as_secs_f64(),
+            ..Default::default()
+        })
+    }
+
+    fn supports_moe_ffn(&mut self) -> bool {
+        (self.moe_caps & MOE_CAP_FFN) != 0
+    }
+
+    fn supports_moe_ffn_slab(&mut self) -> bool {
+        (self.moe_caps & (MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT))
+            == (MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT)
+    }
+
+    fn supports_hc_chain(&mut self) -> bool {
+        (self.moe_caps & HC_CAP_CHAIN) != 0
+    }
+
+    fn hc_chain(&mut self, session: usize, a: &HcChainArgs) -> Result<GemmStats, String> {
+        let t0 = Instant::now();
+        if (self.moe_caps & HC_CAP_CHAIN) == 0 {
+            return Err("oxn: hc_chain unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "HC_SESSION: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        if a.r_tot == 0
+            || a.r_tot > 2048
+            || a.k == 0
+            || a.k % 32 != 0
+            || a.k > 16384
+            || a.m == 0
+            || a.m % 32 != 0
+            || a.m > HC_MAX_M
+            || a.o == 0
+            || a.o % 32 != 0
+            || a.o > 65536
+        {
+            return Err(format!(
+                "HC_DIMS: invalid dims r_tot={} K={} M={} O={}",
+                a.r_tot, a.k, a.m, a.o
+            ));
+        }
+        let scale = f32::from_bits(a.scale_f32_bits);
+        if !scale.is_finite() {
+            return Err(format!(
+                "HC_DIMS: nonfinite scale bits 0x{:08x}",
+                a.scale_f32_bits
+            ));
+        }
+        if a.flags != 0 {
+            return Err(format!("HC_FLAGS: unknown flag bits 0x{:x}", a.flags));
+        }
+
+        let tab = &self.sessions[session];
+        let (r_tot, k, m, o) = (a.r_tot as usize, a.k as usize, a.m as usize, a.o as usize);
+        let t = r_tot * 32;
+        let (nkt, nmt, not) = (k / 32, m / 32, o / 32);
+        let len = [
+            (r_tot * nkt * 2048) as u64,
+            (nmt * nkt * W8_TILE_BYTES) as u64,
+            (not * nmt * W8_TILE_BYTES) as u64,
+            (r_tot * not * 2048) as u64,
+        ];
+        let slot = [a.x_slot, a.wd_slot, a.wu_slot, a.y_slot];
+        let off = [
+            a.x_off as u64,
+            a.wd_off as u64,
+            a.wu_off as u64,
+            a.y_off as u64,
+        ];
+        let names = ["X", "WD", "WU", "Y"];
+        for i in 0..4 {
+            let s = slot[i] as usize;
+            if s >= tab.len() {
+                return Err(format!("HC_SLOT_{}: slot {} not mapped", names[i], slot[i]));
+            }
+            if off[i] % 128 != 0 {
+                return Err(format!(
+                    "HC_ALIGN: {} offset {} not 128B aligned",
+                    names[i], off[i]
+                ));
+            }
+            let cap = tab[s].len as u64;
+            if off[i] + len[i] > cap {
+                return Err(format!(
+                    "HC_BOUNDS_{}: {} + {} bytes past slot len {}",
+                    names[i], off[i], len[i], cap
+                ));
+            }
+        }
+        for i in 0..3 {
+            if slot[i] == slot[3] && off[i] < off[3] + len[3] && off[3] < off[i] + len[i] {
+                return Err(format!("HC_OVERLAP: Y overlaps {}", names[i]));
+            }
+        }
+        let au2048 = |v: u64| (v + 2047) & !2047;
+        let hdr = 2048 + au2048(nmt as u64 * 2048);
+        let s1 = au2048(nkt as u64 * 2048)
+            + 2 * (au2048(nkt as u64 * W8_TILE_BYTES as u64) + au2048(nkt as u64 * 2048));
+        let s3 = 2 * (au2048(nmt as u64 * W8_TILE_BYTES as u64) + au2048(nmt as u64 * 2048) + 2048);
+        let min_vtcm = hdr + s1.max(s3);
+        if (self.vtcm as u64) < min_vtcm {
+            return Err(format!(
+                "HC_VTCM_CAP: VTCM {} below minimum {} bytes",
+                self.vtcm, min_vtcm
+            ));
+        }
+
+        // Decode X [T, K] from fp16 tiles
+        let mut x = vec![0f32; t * k];
+        {
+            let xb = unsafe {
+                std::slice::from_raw_parts(
+                    tab[a.x_slot as usize].ptr.add(off[0] as usize),
+                    len[0] as usize,
+                )
+            };
+            for row in 0..t {
+                for kk in 0..k {
+                    let tile = (row / 32) * nkt + kk / 32;
+                    let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
+                    x[row * k + kk] = half_to_f32(u16_at(xb, pos));
+                }
+            }
+        }
+        // Decode W_down [M, K] from W8 tiles
+        let mut wd = vec![0f32; m * k];
+        {
+            let wb = unsafe {
+                std::slice::from_raw_parts(
+                    tab[a.wd_slot as usize].ptr.add(off[1] as usize),
+                    len[1] as usize,
+                )
+            };
+            for mm in 0..m {
+                for kk in 0..k {
+                    let tile = (mm / 32) * nkt + kk / 32;
+                    let rec = tile * W8_TILE_BYTES;
+                    let q = wb[rec + tile_idx(kk, mm)] as i8;
+                    let s = half_to_f32(u16_at(wb, rec + W8_SCALE_OFF + 2 * (mm % 32)));
+                    wd[mm * k + kk] = s * q as f32;
+                }
+            }
+        }
+        // Decode W_up [O, M] from W8 tiles
+        let mut wu = vec![0f32; o * m];
+        {
+            let wb = unsafe {
+                std::slice::from_raw_parts(
+                    tab[a.wu_slot as usize].ptr.add(off[2] as usize),
+                    len[2] as usize,
+                )
+            };
+            for oo in 0..o {
+                for mm in 0..m {
+                    let tile = (oo / 32) * nmt + mm / 32;
+                    let rec = tile * W8_TILE_BYTES;
+                    let q = wb[rec + tile_idx(mm, oo)] as i8;
+                    let s = half_to_f32(u16_at(wb, rec + W8_SCALE_OFF + 2 * (oo % 32)));
+                    wu[oo * m + mm] = s * q as f32;
+                }
+            }
+        }
+
+        // Stage 1 + 2: lo_raw -> fp16 -> scale * SiLU -> fp16
+        let mut lo = vec![0f32; t * m];
+        for row in 0..t {
+            let xr = &x[row * k..(row + 1) * k];
+            for mm in 0..m {
+                let wr = &wd[mm * k..(mm + 1) * k];
+                let mut acc = 0f32;
+                for kk in 0..k {
+                    acc += xr[kk] * wr[kk];
+                }
+                let raw_h = half_to_f32(f32_to_half(acc));
+                let g = scale * raw_h;
+                let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                lo[row * m + mm] = half_to_f32(f32_to_half(g * sig));
+            }
+        }
+
+        // Stage 3: Y = lo * W_up^T -> fp16 ycol=1 tiles
+        let yb = tab[a.y_slot as usize].ptr;
+        for row in 0..t {
+            let lr = &lo[row * m..(row + 1) * m];
+            for oo in 0..o {
+                let wr = &wu[oo * m..(oo + 1) * m];
+                let mut acc = 0f32;
+                for mm in 0..m {
+                    acc += lr[mm] * wr[mm];
+                }
+                let yh = f32_to_half(acc);
+                let tile = (oo / 32) * r_tot + row / 32;
+                let pos = off[3] as usize + (tile * TILE_ELMS + tile_idx(row, oo)) * 2;
+                let bytes = yh.to_le_bytes();
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+            }
+        }
+
+        Ok(GemmStats {
+            wall_s: t0.elapsed().as_secs_f64(),
+            ..Default::default()
+        })
+    }
+
+    fn moe_ffn(&mut self, session: usize, m: &MoeFfnArgs) -> Result<GemmStats, String> {
+        let t0 = Instant::now();
+        if (self.moe_caps & MOE_CAP_FFN) == 0 {
+            return Err("oxn: moe_ffn unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "MOE_SESSION: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        let kind_ok = |k: u32| {
+            matches!(
+                k,
+                MOE_KIND_LUT4_IQ4_XS
+                    | MOE_KIND_LUT4_IQ3_S
+                    | MOE_KIND_LUT4_IQ3_XXS
+                    | MOE_KIND_Q4K_8X8
+                    | MOE_KIND_Q5K_8X8
+            )
+        };
+        if m.k == 0
+            || m.k % 256 != 0
+            || m.k > 4096
+            || m.ff == 0
+            || m.ff % 256 != 0
+            || m.ff > 4096
+            || m.experts == 0
+            || m.experts > 256
+            || !kind_ok(m.gate_kind)
+            || !kind_ok(m.down_kind)
+            || (m.flags & !MOE_F_KNOWN) != 0
+        {
+            return Err("MOE_DIMS: invalid moe_ffn dimensions, kinds, or flags".into());
+        }
+        let per_expert_wslot = (m.flags & MOE_F_PER_EXPERT_WSLOT) != 0;
+        if per_expert_wslot && (self.moe_caps & MOE_CAP_PER_EXPERT_WSLOT) == 0 {
+            return Err("MOE_FLAGS: MOE_F_PER_EXPERT_WSLOT unsupported by skeleton".into());
+        }
+        if self.vtcm < (4 << 20) {
+            return Err(format!("MOE_VTCM_CAP: VTCM {} below 4 MiB", self.vtcm));
+        }
+        let tab = &self.sessions[session];
+        let operands = [
+            ("X", m.x_slot, m.x_off),
+            ("W", m.w_slot, m.w_off),
+            ("Y", m.y_slot, m.y_off),
+            ("D", m.d_slot, m.d_off),
+        ];
+        for (name, slot, off) in operands {
+            let s = slot as usize;
+            if s >= tab.len() {
+                return Err(format!("MOE_SLOT_{name}: slot {slot} not mapped"));
+            }
+            if off % 128 != 0 {
+                return Err(format!("MOE_ALIGN: {name} offset {off} not 128B aligned"));
+            }
+            if (off as usize) > tab[s].len {
+                return Err(format!(
+                    "MOE_BOUNDS_{name}: offset {off} past slot len {}",
+                    tab[s].len
+                ));
+            }
+        }
+        let desc_bytes = m.experts as usize * std::mem::size_of::<MoeDesc>();
+        let d_cap = tab[m.d_slot as usize].len - m.d_off as usize;
+        if desc_bytes > d_cap {
+            return Err(format!(
+                "MOE_BOUNDS_D: {desc_bytes} descriptor bytes exceed remaining {d_cap}"
+            ));
+        }
+
+        let gate_only = (m.flags & MOE_F_GATE_ONLY) != 0;
+        let gate_mat_bytes = moe_matrix_bytes(m.gate_kind, m.ff, m.k);
+        let down_mat_bytes = moe_matrix_bytes(m.down_kind, m.k, m.ff);
+        let exp_w_bytes = if gate_only {
+            gate_mat_bytes
+        } else {
+            2 * gate_mat_bytes + down_mat_bytes
+        };
+        let nkt_k = (m.k / 32) as usize;
+        let nkt_ff = (m.ff / 32) as usize;
+        let x_cap = tab[m.x_slot as usize].len - m.x_off as usize;
+        let w_cap = tab[m.w_slot as usize].len - m.w_off as usize;
+        let y_cap = tab[m.y_slot as usize].len - m.y_off as usize;
+
+        // Read descriptors and validate every expert upfront (mirroring `oxn_moe_ffn_run`).
+        let descs: Vec<MoeDesc> = (0..m.experts as usize)
+            .map(|i| unsafe {
+                let p = tab[m.d_slot as usize]
+                    .ptr
+                    .add(m.d_off as usize + i * std::mem::size_of::<MoeDesc>())
+                    as *const MoeDesc;
+                std::ptr::read_unaligned(p)
+            })
+            .collect();
+
+        for (ei, &d) in descs.iter().enumerate() {
+            let r_tiles = d.r_tiles_val(m.flags) as usize;
+            if r_tiles == 0 || r_tiles > 16 || ((d.x_off | d.w_off | d.y_off) & 127) != 0 {
+                return Err(format!("MOE_DESC: invalid descriptor {ei}: {d:?}"));
+            }
+            let x_sz = r_tiles * nkt_k * 2048;
+            let y_sz = r_tiles * if gate_only { nkt_ff } else { nkt_k } * 2048;
+            if d.x_off as usize + x_sz > x_cap || d.y_off as usize + y_sz > y_cap {
+                return Err(format!("MOE_DESC_BOUNDS: expert {ei} X/Y out of bounds"));
+            }
+            if per_expert_wslot {
+                let ws = d.w_slot_val(m.flags, m.w_slot) as usize;
+                if ws >= tab.len() || d.w_off as usize + exp_w_bytes > tab[ws].len {
+                    return Err(format!(
+                        "MOE_DESC_WSLOT: expert {ei} w_slot={ws} w_off={} len={exp_w_bytes} out of bounds",
+                        d.w_off
+                    ));
+                }
+            } else if d.w_off as usize + exp_w_bytes > w_cap {
+                return Err(format!("MOE_DESC_BOUNDS: expert {ei} W out of bounds"));
+            }
+        }
+
+        // Write deterministic finite fp16 outputs derived from the actual resolved (w_slot, w_off)
+        // weight bytes so host tests can verify exact zero-copy vs staging reads.
+        let y_base = unsafe { tab[m.y_slot as usize].ptr.add(m.y_off as usize) };
+        for &d in &descs {
+            let r_tiles = d.r_tiles_val(m.flags) as usize;
+            let w_ptr = if per_expert_wslot {
+                let ws = d.w_slot_val(m.flags, m.w_slot) as usize;
+                unsafe { tab[ws].ptr.add(d.w_off as usize) }
+            } else {
+                unsafe {
+                    tab[m.w_slot as usize]
+                        .ptr
+                        .add(m.w_off as usize + d.w_off as usize)
+                }
+            };
+            // Read first byte of gate, up, down (or gate only) from the resolved weight pointer.
+            let g0 = unsafe { *w_ptr } as u32;
+            let (u0, dn0) = if gate_only {
+                (0u32, 0u32)
+            } else {
+                unsafe {
+                    (
+                        *w_ptr.add(gate_mat_bytes) as u32,
+                        *w_ptr.add(2 * gate_mat_bytes) as u32,
+                    )
+                }
+            };
+            // Finite fp16 tag encoding the resolved weight signature (exact multiple of 1/16).
+            let sig = ((g0.wrapping_mul(3) ^ u0.wrapping_mul(5) ^ dn0.wrapping_mul(7)) & 0xff)
+                as f32
+                * 0.0625;
+            let h = f32_to_half(sig);
+            let h_bytes = h.to_le_bytes();
+            let y_sz = r_tiles * if gate_only { nkt_ff } else { nkt_k } * 2048;
+            let dst = unsafe { std::slice::from_raw_parts_mut(y_base.add(d.y_off as usize), y_sz) };
+            for chunk in dst.chunks_exact_mut(2) {
+                chunk[0] = h_bytes[0];
+                chunk[1] = h_bytes[1];
+            }
+        }
+
+        Ok(GemmStats {
+            wall_s: t0.elapsed().as_secs_f64(),
+            steps: m.experts,
             ..Default::default()
         })
     }
@@ -751,5 +1134,277 @@ mod tests {
         // and the session index itself is checked
         assert!(e.alloc(2, 4096).is_err());
         assert!(e.gemm(2, &only0).is_err());
+    }
+
+    #[test]
+    fn moe_ffn_mixed_zero_copy_slabs_and_legacy_fallback() {
+        let k = 256u32;
+        let ff = 256u32;
+        let gk = MOE_KIND_LUT4_IQ4_XS;
+        let dk = MOE_KIND_LUT4_IQ4_XS;
+        let gate_bytes = moe_matrix_bytes(gk, ff, k);
+        let down_bytes = moe_matrix_bytes(dk, k, ff);
+        let exp_bytes = 2 * gate_bytes + down_bytes;
+        let stride = exp_bytes.div_ceil(4096) * 4096;
+
+        // 1. Legacy v0.4.0 skeleton (MOE_CAP_FFN only, no bit 1): supports_moe_ffn_slab() == false
+        //    and MOE_F_PER_EXPERT_WSLOT must be rejected cleanly.
+        let mut legacy = Emu::with_moe_caps(8 << 20, 1, MOE_CAP_FFN);
+        assert!(legacy.supports_moe_ffn());
+        assert!(!legacy.supports_moe_ffn_slab());
+        let x = legacy.alloc(0, 64 << 10).unwrap();
+        let w = legacy.alloc(0, 2 * stride).unwrap();
+        let y = legacy.alloc(0, 64 << 10).unwrap();
+        let d = legacy.alloc(0, 4096).unwrap();
+        unsafe {
+            *w.ptr = 11;
+            *w.ptr.add(gate_bytes) = 22;
+            *w.ptr.add(2 * gate_bytes) = 33;
+            *(d.ptr as *mut MoeDesc) = MoeDesc::new(0, 0, 0, 1);
+        }
+        let mut args = MoeFfnArgs {
+            x_slot: x.slot,
+            w_slot: w.slot,
+            y_slot: y.slot,
+            d_slot: d.slot,
+            k,
+            ff,
+            experts: 1,
+            gate_kind: gk,
+            down_kind: dk,
+            flags: 0,
+            ..Default::default()
+        };
+        legacy.moe_ffn(0, &args).unwrap();
+        let want_sig = ((11u32 * 3 ^ 22u32 * 5 ^ 33u32 * 7) & 0xff) as f32 * 0.0625;
+        assert_eq!(read_u16(&y, 0, 1)[0], f32_to_half(want_sig));
+        // Reject per-expert wslot on legacy skeleton
+        args.flags = MOE_F_PER_EXPERT_WSLOT;
+        assert!(legacy
+            .moe_ffn(0, &args)
+            .unwrap_err()
+            .contains("MOE_F_PER_EXPERT_WSLOT"));
+
+        // 2. v0.4.1 skeleton (MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT): mixed zero-copy slabs + staging.w
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT);
+        assert!(emu.supports_moe_ffn());
+        assert!(emu.supports_moe_ffn_slab());
+        let x = emu.alloc(0, 256 << 10).unwrap();
+        let staging_w = emu.alloc(0, 2 * stride).unwrap();
+        let hot_slab_a = emu.alloc(0, 2 * stride).unwrap();
+        let hot_slab_b = emu.alloc(0, 2 * stride).unwrap();
+        let y = emu.alloc(0, 256 << 10).unwrap();
+        let d = emu.alloc(0, 4096).unwrap();
+
+        // Populate distinct weight signatures:
+        // Expert 0 -> zero-copy hot_slab_a @ offset 0
+        // Expert 1 -> staged in staging_w @ offset 0
+        // Expert 2 -> zero-copy hot_slab_b @ offset stride
+        let fill_sig = |buf: &Buf, off: usize, g: u8, u: u8, dn: u8| unsafe {
+            *buf.ptr.add(off) = g;
+            *buf.ptr.add(off + gate_bytes) = u;
+            *buf.ptr.add(off + 2 * gate_bytes) = dn;
+        };
+        fill_sig(&hot_slab_a, 0, 10, 20, 30);
+        fill_sig(&staging_w, 0, 40, 50, 60);
+        fill_sig(&hot_slab_b, stride, 70, 80, 90);
+        // Poison staging_w at offset `stride` to prove hot_slab_b did NOT read staging_w!
+        fill_sig(&staging_w, stride, 0xff, 0xff, 0xff);
+
+        let tile_bytes = ((k / 32) as usize * 2048) as u32;
+        let descs = [
+            MoeDesc::with_wslot(0, hot_slab_a.slot, 0, 0, 1),
+            MoeDesc::with_wslot(tile_bytes, staging_w.slot, 0, tile_bytes, 1),
+            MoeDesc::with_wslot(
+                2 * tile_bytes,
+                hot_slab_b.slot,
+                stride as u32,
+                2 * tile_bytes,
+                2,
+            ),
+        ];
+        for (i, &desc) in descs.iter().enumerate() {
+            unsafe {
+                *(d.ptr as *mut MoeDesc).add(i) = desc;
+            }
+        }
+        let args = MoeFfnArgs {
+            x_slot: x.slot,
+            w_slot: staging_w.slot,
+            y_slot: y.slot,
+            d_slot: d.slot,
+            k,
+            ff,
+            experts: 3,
+            gate_kind: gk,
+            down_kind: dk,
+            flags: MOE_F_PER_EXPERT_WSLOT,
+            ..Default::default()
+        };
+        emu.moe_ffn(0, &args).unwrap();
+
+        let expected = [
+            (0usize, (10u32, 20u32, 30u32)),
+            (tile_bytes as usize, (40u32, 50u32, 60u32)),
+            (2 * tile_bytes as usize, (70u32, 80u32, 90u32)),
+        ];
+        for (y_off, (g, u, dn)) in expected {
+            let sig = ((g * 3 ^ u * 5 ^ dn * 7) & 0xff) as f32 * 0.0625;
+            assert_eq!(read_u16(&y, y_off, 1)[0], f32_to_half(sig));
+        }
+
+        // Reject out-of-range per-expert w_slot and out-of-bounds per-expert w_off.
+        unsafe {
+            *(d.ptr as *mut MoeDesc) = MoeDesc::with_wslot(0, 31, 0, 0, 1);
+        }
+        assert!(emu
+            .moe_ffn(0, &args)
+            .unwrap_err()
+            .contains("MOE_DESC_WSLOT"));
+        unsafe {
+            *(d.ptr as *mut MoeDesc) =
+                MoeDesc::with_wslot(0, hot_slab_a.slot, (2 * stride) as u32, 0, 1);
+        }
+        assert!(emu
+            .moe_ffn(0, &args)
+            .unwrap_err()
+            .contains("MOE_DESC_WSLOT"));
+    }
+
+    #[test]
+    fn hc_chain_matches_two_gemm_scale_silu_and_rejects_legacy_skel() {
+        let (r_tot, k, m, o) = (2usize, 128usize, 64usize, 128usize);
+        let t = r_tot * 32;
+        let scale = 0.25f32;
+
+        // 1. Legacy skeleton (no HC_CAP_CHAIN): supports_hc_chain == false, hc_chain errors.
+        let mut legacy = Emu::with_moe_caps(8 << 20, 1, MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT);
+        assert!(!legacy.supports_hc_chain());
+        assert!(legacy.hc_chain(0, &HcChainArgs::default()).is_err());
+
+        // 2. v0.4.1 HC_CHAIN skeleton: matches 2x W8 GEMM + scale(0.25)*SiLU bit-for-bit.
+        let mut emu = Emu::with_moe_caps(
+            8 << 20,
+            1,
+            MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT | HC_CAP_CHAIN,
+        );
+        assert!(emu.supports_hc_chain());
+        let x_buf = emu.alloc(0, (t * k * 2).div_ceil(4096) * 4096).unwrap();
+        let wd_buf = emu
+            .alloc(
+                0,
+                ((m / 32) * (k / 32) * W8_TILE_BYTES).div_ceil(4096) * 4096,
+            )
+            .unwrap();
+        let wu_buf = emu
+            .alloc(
+                0,
+                ((o / 32) * (m / 32) * W8_TILE_BYTES).div_ceil(4096) * 4096,
+            )
+            .unwrap();
+        let lo_raw_buf = emu.alloc(0, (t * m * 2).div_ceil(4096) * 4096).unwrap();
+        let lo_act_buf = emu.alloc(0, (t * m * 2).div_ceil(4096) * 4096).unwrap();
+        let y_ref_buf = emu.alloc(0, (t * o * 2).div_ceil(4096) * 4096).unwrap();
+        let y_chain_buf = emu.alloc(0, (t * o * 2).div_ceil(4096) * 4096).unwrap();
+
+        // Fill X tiles and W8 records deterministically
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        unsafe {
+            let xp = std::slice::from_raw_parts_mut(x_buf.ptr as *mut u16, t * k);
+            for v in xp.iter_mut() {
+                let u = ((next() & 0xff) as f32 / 127.5) - 1.0;
+                *v = f32_to_half(u * 0.8);
+            }
+            for (buf, nt) in [
+                (&wd_buf, (m / 32) * (k / 32)),
+                (&wu_buf, (o / 32) * (m / 32)),
+            ] {
+                let wp = std::slice::from_raw_parts_mut(buf.ptr, nt * W8_TILE_BYTES);
+                for ti in 0..nt {
+                    let rec = &mut wp[ti * W8_TILE_BYTES..(ti + 1) * W8_TILE_BYTES];
+                    for b in &mut rec[..W8_SCALE_OFF] {
+                        *b = ((next() % 201) as i32 - 100) as i8 as u8;
+                    }
+                    for j in 0..32 {
+                        let sc = f32_to_half(0.002 + (j as f32) * 0.0001).to_le_bytes();
+                        rec[W8_SCALE_OFF + 2 * j] = sc[0];
+                        rec[W8_SCALE_OFF + 2 * j + 1] = sc[1];
+                    }
+                }
+            }
+        }
+
+        // Reference 2-op path: GEMM(wd) -> scale(0.25)*SiLU -> GEMM(wu, ycol=1)
+        emu.gemm(
+            0,
+            &GemmArgs {
+                x_slot: x_buf.slot,
+                w_slot: wd_buf.slot,
+                y_slot: lo_raw_buf.slot,
+                t: t as u32,
+                k: k as u32,
+                o: m as u32,
+                flags: GF_W8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        unsafe {
+            let raw = std::slice::from_raw_parts(lo_raw_buf.ptr as *const u16, t * m);
+            let act = std::slice::from_raw_parts_mut(lo_act_buf.ptr as *mut u16, t * m);
+            for (d, &h) in act.iter_mut().zip(raw.iter()) {
+                let g = scale * half_to_f32(h);
+                *d = f32_to_half(g / (1.0 + (-g).exp()));
+            }
+        }
+        emu.gemm(
+            0,
+            &GemmArgs {
+                x_slot: lo_act_buf.slot,
+                w_slot: wu_buf.slot,
+                y_slot: y_ref_buf.slot,
+                t: t as u32,
+                k: m as u32,
+                o: o as u32,
+                flags: GF_W8 | GF_YCOL,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Fused single-op HC_CHAIN
+        emu.hc_chain(
+            0,
+            &HcChainArgs {
+                x_slot: x_buf.slot,
+                x_off: 0,
+                wd_slot: wd_buf.slot,
+                wd_off: 0,
+                wu_slot: wu_buf.slot,
+                wu_off: 0,
+                y_slot: y_chain_buf.slot,
+                y_off: 0,
+                r_tot: r_tot as u32,
+                k: k as u32,
+                m: m as u32,
+                o: o as u32,
+                scale_f32_bits: scale.to_bits(),
+                flags: 0,
+            },
+        )
+        .unwrap();
+
+        let ref_u16 = read_u16(&y_ref_buf, 0, t * o);
+        let got_u16 = read_u16(&y_chain_buf, 0, t * o);
+        assert_eq!(
+            got_u16, ref_u16,
+            "hc_chain must match 2-op path bit-for-bit in Emu"
+        );
     }
 }

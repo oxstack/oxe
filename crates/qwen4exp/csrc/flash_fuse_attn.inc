@@ -249,7 +249,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             ggml_row_size(vd[i], embd), ith, nth);
         }
     }
-    bar->wait(nth); // barrier 1
+    bar->wait(ith, nth); // barrier 1
 
     // S1: matvec rows over the combined row space: wq (qw) | wk (ATN_KW) | wv (ATN_KW), aligned to 8 for repacked i8mm
     const int64_t gs[4] = {0, qw, qw + ATN_KW, qw + 2 * ATN_KW};
@@ -270,7 +270,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         fuse_matvec_rows(w[g], qin, qst, nt, o, ldo, a0 - gs[g], a1 - gs[g]);
     }
-    bar->wait(nth); // barrier 2
+    bar->wait(ith, nth); // barrier 2
 
     // S2a: q and k rows, rms_norm over HEAD_D per (token, head) row, one thread per row. Rows [0, NQ) are q rows
     // (t * nh + h), rows [NQ, NR) are k rows (t * N_HEAD_KV + h). Output row index = region row (rr * HEAD_D).
@@ -360,7 +360,7 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 tv->from_float(tmp, g_attn_qo + t * qo_stride + (size_t) b * blk_bytes, 256);
             }
         }
-        bar->wait(nth); // single barrier!
+        bar->wait(ith, nth); // single barrier!
         fuse_split(embd, ith, nth, 8, lo, hi);
         fuse_matvec_rows(wo, (const char *) g_attn_qo, qo_stride, nt, out, embd, lo, hi);
         return;
@@ -377,14 +377,14 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float sig = 1.f / (1.f + expf(-gv));
         g_attn_gated[e] = x * sig;
     }
-    bar->wait(nth); // barrier 1
+    bar->wait(ith, nth); // barrier 1
 
     // S1: quantise gated (block-split) to vec_dot_type(wo)
     if (vd != GGML_TYPE_F32) {
         fuse_quant_rows(vd, (const char *) g_attn_gated, (size_t) qd * sizeof(float), nt, qd, (char *) g_attn_qo,
                         ggml_row_size(vd, qd), ith, nth);
     }
-    bar->wait(nth); // barrier 2
+    bar->wait(ith, nth); // barrier 2
 
     // S2: wo rows (embd) per token into dst [embd, nt], aligned to 8 for repacked i8mm
     const bool f32 = vd == GGML_TYPE_F32;

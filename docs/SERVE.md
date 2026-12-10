@@ -91,30 +91,31 @@ smaller reply bound.
 
 Use an ARM64 release with the Qwen4 engine or follow the
 [source build instructions](../README.md#build-from-source) for the `flash` feature.
-The engine loads GGUF. Put both shards of the
-[Unsloth UD-IQ2_M GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_M)
-on the SSD you want OXE to read from. With the Hugging Face CLI installed, use:
+The engine loads GGUF directly:
+- **32 GiB Snapdragon X (recommended):** download [Unsloth `UD-Q4_K_S`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_S)
+  (highest quality, ~21.1 GiB RSS at 64K ctx) or `UD-IQ3_S` (~18.9 GiB RSS at 64K ctx) for
+  100% resident routed experts up to 64K–128K context.
+- **16 GiB Snapdragon X:** download [Unsloth `UD-IQ2_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_M)
+  (or stream `UD-IQ3_S` experts from NVMe via OXE's bounded LFU cache) at 16K–32K context.
 
 ```sh
 model_dir=/mnt/data/models/Qwen4-35B-A3B-GGUF  # Set this to a directory on your SSD.
-hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-IQ2_M/*' --local-dir "$model_dir"
-model="$model_dir/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf"
-oxe admission --model "$model" --ctx 16384 --json
-oxe models add "$model" --id qwen4-35b-a3b-local --ctx 16384
+hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-Q4_K_S/*' --local-dir "$model_dir"
+model="$model_dir/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+oxe admission --model "$model" --ctx 65536 --json
+oxe models add "$model" --id qwen4-35b-a3b-local --ctx 65536
 ```
 
-The native `qwen4` CPU graph runs the 40-layer text backbone. The supervisor counts
-backbone weights across the shards. OXE maps the n-gram table from the SSD and reads
-the rows selected by each token. This profile uses ordinary autoregressive decoding.
-The two shards total about 25 GiB on disk. At 16K context this quantization requires
-about 17 GiB available for the no-swap memory admission check, including the engine's
-scratch space and safety margin.
+The native `qwen4` engine runs the 40-layer text backbone plus built-in **`blk.40` MTP + 32K
+prompt-lookup speculative tree decoding** by default, stores compact `Q8_0`/`Q4_0` KV
+(`kv_bytes_per_position = 11520`, ~12.7 KiB/tok total), and streams the 11.5 GiB n-gram table
+from SSD via async `io_uring` `O_DIRECT` into a bounded 64 MiB Clock row cache. When pairing
+with `--oxe-npu-prefill device` (Hexagon v73 HMX + DualPipe), set `--ubatch-size 2048` for peak
+prefill throughput (`309–377 tok/s` across Snapdragon X Plus / X Elite).
 
-This profile was smoke-tested on the Lenovo IdeaCentre Mini 01Q8X10 with Snapdragon
-X Plus X1P42100 (8 Oryon cores, 32 GB RAM), Omarchy Linux and an ext4 secondary NVMe.
-The ARM64 release generated text from SSD-backed weights at 16K context through
-the loopback OXE service and the OX gateway. The OXE API also returned a structured
-function call with the expected arguments.
+Verified across both the Lenovo IdeaCentre Mini 01Q8X10 (8-core Snapdragon X Plus X1P42100,
+32 GiB) and Lenovo Yoga Slim 7x (12-core Snapdragon X Elite X1E80100, 32 GiB) on Omarchy Linux
+with SCMI MEMLAT active (see the benchmark table in [README.md](../README.md)).
 
 Qwen4 uses in-memory prompt checkpoints and assistant-token replay while the
 engine is loaded. On the Mini, a repeated 37-token prompt reused 32 cached tokens.
