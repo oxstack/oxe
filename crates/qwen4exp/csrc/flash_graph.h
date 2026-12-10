@@ -53,7 +53,7 @@ typedef struct fg_dump {
 // FG_EXP_CAP: a query at graph build, not a node: the callback writes into dst[0] how many tokens the per-token op
 // may take (tokens x n_used experts must fit in the smallest pool with room to spare); wider ubatches use the
 // batched op (same bits). F38: a 16-token chunk needs 160 distinct slots under one stamp.
-enum { FG_EXP_FETCH = 0, FG_EXP_GATE = 1, FG_EXP_UP = 2, FG_EXP_DOWN = 3, FG_EXP_BATCH = 4, FG_EXP_CAP = 5 };
+enum { FG_EXP_FETCH = 0, FG_EXP_GATE = 1, FG_EXP_UP = 2, FG_EXP_DOWN = 3, FG_EXP_BATCH = 4, FG_EXP_CAP = 5, FG_EXP_BATCH_LAUNCH = 6, FG_EXP_BATCH_WAIT = 7 };
 typedef struct fg_expert_call {
     int kind, il, ith, nth;
     int n_tokens;
@@ -75,6 +75,8 @@ void fg_ctx_free(fg_ctx * c);
 void fg_ctx_clear(fg_ctx * c);
 size_t fg_ctx_state_bytes(const fg_ctx * c);
 void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * userdata);
+void fg_ctx_set_expert_async(fg_ctx * c, int on);
+void fg_ctx_set_dual_microbatch(fg_ctx * c, int on);
 
 // Fast-path options (all 0 = the M1 exact graph, production-identical).
 #define FG_FUSE_HC 1     // P1 hc-mix (norm, down, silu, up, inject)
@@ -211,6 +213,7 @@ int fg_quantize_test_rows(int32_t ggml_ty, const float * src, void * dst, int64_
 int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, const void * weight_data,
                            const int32_t * row_ids, int64_t n_lookup, int nth,
                            fg_ple_io_fn ple_fn, void * ple_ud);
+int fg_selftest_dual_microbatch(int nth);
 
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);

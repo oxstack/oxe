@@ -822,8 +822,9 @@ impl Qwen4Engine {
                         ctx.set_expert_fn(
                             Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()),
                             ud,
-                        )
-                    };
+                        );
+                    }
+                    ctx.set_expert_async(true);
                     Some(exp)
                 }
                 Err(e) => {

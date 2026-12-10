@@ -765,16 +765,16 @@ impl Qwen4NpuPrefill {
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
         let moe = if ctx.supports_moe_ffn() {
             let alloc_res = (|| -> Result<MoeStaging, String> {
-                let x = ctx.alloc_aux_buf(0, 24 << 20)?;
+                let x = ctx.alloc_aux_buf(0, 32 << 20)?;
                 let w = ctx.alloc_aux_buf(0, 128 << 20)?;
-                let y = ctx.alloc_aux_buf(0, 24 << 20)?;
+                let y = ctx.alloc_aux_buf(0, 32 << 20)?;
                 let d = ctx.alloc_aux_buf(0, 64 << 10)?;
                 Ok(MoeStaging { x, w, y, d })
             })();
             match alloc_res {
                 Ok(m) => {
                     eprintln!(
-                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 176 MiB staging, zero_copy_slab={})",
+                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 192 MiB staging, zero_copy_slab={})",
                         moe_slab_supported
                     );
                     Some(m)
