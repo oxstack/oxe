@@ -234,16 +234,15 @@ impl OxeEngine {
         depth: usize,
         cache_dir: Option<std::path::PathBuf>,
     ) -> std::result::Result<OxeEngine, String> {
-        // OXE_WEIGHTS=anon (--oxe-weights anon): chunked copy into a THP-advised anonymous arena;
+        // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
+        // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
+        // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
         // OXE_MLOCK=1 (--mlock): lock the arena, or fail to start
-        let backing = match std::env::var("OXE_WEIGHTS").as_deref() {
-            Ok("anon") => model::weights::Backing::Anon,
-            Ok("file") | Err(_) => model::weights::Backing::File,
-            Ok(x) => return Err(format!("--oxe-weights {x}: file|anon")),
-        };
+        let (backing, thp_collapse) = model::weights::resolve_thp_backing(model)?;
         let opt = LoadOptions {
             threads: cpus.len().max(1),
             backing,
+            thp_collapse,
             mlock: std::env::var_os("OXE_MLOCK").is_some(),
             progress: cache_dir.is_none(),
             cache_dir,

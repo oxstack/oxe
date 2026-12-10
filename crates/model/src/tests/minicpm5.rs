@@ -1092,6 +1092,79 @@ fn minicpm5_pfg_kq_f32_matches_tiled_f32_and_avoids_overflow() {
     let eng_ref = Engine::new(&plan, &ws, cfg(false)).unwrap();
     let ref_tok = eng_ref.prefill(&pool, &toks, 16).unwrap();
     assert_eq!(got_tok, ref_tok);
+
+    // Wave 2B: on minicpm5_moe with n_ctx > 1024 and default PfAttn::Auto, Pfg activates
+    // automatically above cut = 1024 (f16 KV, no trace), runs pfg units on a 1280-token prefill,
+    // matches tiled prefill logits, and matches ctx_mem accounting; KV8 stays tiled for prefill
+    // while enabling single-pass fattn_q8 by default above 4096.
+    let cfg_2k = EngineConfig {
+        n_ctx: 2048,
+        logits: true,
+        trace: false,
+        profile: false,
+    };
+    let mut auto_pfg = Engine::new(&plan, &ws, cfg_2k.clone()).unwrap();
+    assert_eq!(
+        auto_pfg.pf_attn_path(),
+        crate::engine::PfPath {
+            kernel: PfKernel::Pfg,
+            cut: crate::engine::pfattn::PFA_MINICPM5_AUTO_MIN_KV,
+        }
+    );
+    let toks_1280: Vec<u32> = (0..1280).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+    auto_pfg.set_pf_check(Some(vec![1024, 1152, 1279]));
+    let tok_pfg = auto_pfg.prefill(&pool, &toks_1280, 256).unwrap();
+    let pfg_errs = auto_pfg.take_pf_check();
+    let max_pfg_err = pfg_errs
+        .iter()
+        .map(|&(_, e2, r2)| (e2 / r2.max(1e-30)).sqrt())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_pfg_err < 2e-3,
+        "auto Pfg attention rel_L2 vs exact f32 ref too high: {max_pfg_err:.3e} ({pfg_errs:?})"
+    );
+    assert!(
+        auto_pfg.pf_kernel_units().pfg > 0,
+        "minicpm5_moe auto prefill beyond 1024 must execute pfg units"
+    );
+    assert_eq!(
+        auto_pfg.prefill_ctx_bytes_allocated(),
+        Some(auto_pfg.ctx_mem().prefill_per_thread)
+    );
+    let mut tiled_2k = Engine::new(&plan, &ws, cfg_2k.clone()).unwrap();
+    tiled_2k.set_pf_attn(PfAttn::Tiled);
+    let tok_tiled = tiled_2k.prefill(&pool, &toks_1280, 256).unwrap();
+    let cos = cosine_sim(auto_pfg.logits(), tiled_2k.logits());
+    assert_eq!(
+        tok_pfg, tok_tiled,
+        "auto Pfg top-1 mismatch vs tiled at 1280 (cos={cos:.6})"
+    );
+    assert!(
+        cos > 0.99,
+        "auto Pfg logits drifted from tiled at 1280 (cos={cos:.6})"
+    );
+    let kv8_eng = Engine::with_options(
+        &plan,
+        &ws,
+        cfg_2k,
+        EngineOptions {
+            kv_type: Some(KvType::KV8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(kv8_eng.pf_attn_path(), crate::engine::PfPath::TILED);
+    assert!(
+        kv8_eng.attn_fused(),
+        "minicpm5_moe + KvType::KV8 should enable single-pass fattn_q8 by default"
+    );
+    assert_eq!(
+        kv8_eng.attn_fused_min_kv(),
+        (
+            crate::engine::ATTN_FUSED_MIN_KV,
+            crate::engine::ATTN_FUSED_MIN_KV
+        )
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

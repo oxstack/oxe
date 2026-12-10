@@ -1010,12 +1010,7 @@ impl<'a> Engine<'a> {
         if self.kv.any8() || self.trace.is_some() {
             return pfattn::PfPath::TILED;
         }
-        let mut path = self.pf_attn.path(self.n_ctx, self.pf_auto);
-        // fa2x accumulates QK in f16; models without QK-norm need f32 KQ accumulation (fa2 or pfg).
-        if !self.plan.desc.has_qk_norm && path.kernel == pfattn::PfKernel::Fa2x {
-            path.kernel = pfattn::PfKernel::Fa2;
-        }
-        path
+        pfattn::resolve_for_desc(&self.plan.desc, self.n_ctx, self.pf_attn, self.pf_auto)
     }
 
     /// APPEND-PREFILL: the fa2x kernel parameters when the fa2 units run fa2x

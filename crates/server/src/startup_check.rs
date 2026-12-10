@@ -208,6 +208,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_IDLE_SPIN_US", Kind::Uint(0, 10_000_000)),
     ("OXE_MTP_DRAFT_K", Kind::Uint(1, u64::MAX)),
     ("OXE_WEIGHTS", Kind::Word(&["file", "anon"])),
+    ("OXE_WEIGHTS_BACKING", Kind::Word(&["file", "anon"])),
+    ("OXE_THP", Kind::Bool01),
     (
         "OXE_ECHO",
         Kind::Word(&["0", "1", "on", "off", "true", "false", "yes", "no"]),

@@ -149,9 +149,9 @@ static void oxe_vl_q5k_run(int n, float * const * s, const void * vx, const void
         }
         for (int b = 0; b < nb; b++) {
             if (b + 1 < nb) {
-                __builtin_prefetch(&w[b + 1], 0, 1);
+                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(&w[b + 1]);
             } else if (x + 1 < nc / 8) {
-                __builtin_prefetch((const block_q5_Kx8 *) vx + (size_t) (x + 1) * nb, 0, 1);
+                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>((const block_q5_Kx8 *) vx + (size_t) (x + 1) * nb);
             }
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));         // d of rows 0..3
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));     // rows 4..7

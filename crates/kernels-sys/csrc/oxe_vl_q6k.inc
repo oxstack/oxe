@@ -27,6 +27,11 @@ static void oxe_vl_q6k_1lane(int n, float * s0, const void * vx, const void * vy
         float32x4_t acc03 = vdupq_n_f32(0);
         float32x4_t acc47 = vdupq_n_f32(0);
         for (int b = 0; b < nb; b++) {
+            if (b + 1 < nb) {
+                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(&w[b + 1]);
+            } else if (x + 1 < nc / 8) {
+                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>((const block_q6_Kx8 *) vx + (size_t) (x + 1) * nb);
+            }
             int32x4_t I03 = vz;
             int32x4_t I47 = vz;
             const int8_t * qa = y0[b].qs;
@@ -129,9 +134,9 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
         }
         for (int b = 0; b < nb; b++) {
             if (b + 1 < nb) {
-                __builtin_prefetch(&w[b + 1], 0, 1);
+                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(&w[b + 1]);
             } else if (x + 1 < nc / 8) {
-                __builtin_prefetch((const block_q6_Kx8 *) vx + (size_t) (x + 1) * nb, 0, 1);
+                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>((const block_q6_Kx8 *) vx + (size_t) (x + 1) * nb);
             }
             int32x4_t I[NP][4];
             for (int p = 0; p < NP; p++) {

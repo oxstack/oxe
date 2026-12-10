@@ -1156,11 +1156,7 @@ pub fn ctx_mem_with_auto(
             if kv.any8() {
                 pfattn::PfPath::TILED
             } else {
-                let mut p = pf_attn.path(n_ctx, auto);
-                if !d.has_qk_norm && p.kernel == pfattn::PfKernel::Fa2x {
-                    p.kernel = pfattn::PfKernel::Fa2;
-                }
-                p
+                pfattn::resolve_for_desc(d, n_ctx, pf_attn, auto)
             },
         ),
     }
@@ -1547,13 +1543,22 @@ impl<'a> Engine<'a> {
             kv8_pv: kv8::pv_mode_from_env(),
             aq8: Raw::new(&state, aq8.0, aq8.1),
             vpart: f(vpart),
-            attn_fused: std::env::var("OXE_ATTN")
-                .map(|v| v == "fused")
-                .unwrap_or(false),
+            // On minicpm5_moe + KvType::KV8, single-pass fattn_q8 saves 56 barriers/token and
+            // eliminates akq/ap16 DRAM scratch traffic at >= 4096 KV positions; OXE_ATTN=tiled
+            // overrides. Other architectures keep tiled default to preserve existing CI goldens.
+            attn_fused: match std::env::var("OXE_ATTN") {
+                Ok(v) => v == "fused",
+                Err(_) => d.arch == "minicpm5_moe" && kv == KvType::KV8,
+            },
             attn_fused_ch: fattn::chunk_from_env(),
             attn_fused_min_kv: env_usize("OXE_ATTN_FUSED_MIN_KV").unwrap_or(ATTN_FUSED_MIN_KV),
-            attn_fused_min_kv1: env_usize("OXE_ATTN_FUSED_1LANE_MIN_KV")
-                .unwrap_or(ATTN_FUSED_1LANE_MIN_KV),
+            attn_fused_min_kv1: env_usize("OXE_ATTN_FUSED_1LANE_MIN_KV").unwrap_or(
+                if d.arch == "minicpm5_moe" && kv == KvType::KV8 {
+                    ATTN_FUSED_MIN_KV
+                } else {
+                    ATTN_FUSED_1LANE_MIN_KV
+                },
+            ),
             pf_attn: pfattn::PfAttn::from_env(),
             pf_auto: pfattn::AutoPolicy::from_env(),
             pf_xparams: pfattn::XParams::from_env(),
