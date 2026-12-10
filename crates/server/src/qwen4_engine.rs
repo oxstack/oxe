@@ -958,6 +958,8 @@ impl Qwen4Engine {
         {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
+        // Any plain decode or prefill invalidates the prior speculative verify rewind window.
+        self.spec_last_len = 0;
         let cur_pos = self.ctx.pos();
         // Keep deferred blk.40 catch-up bounded (~32 MiB) across multi-chunk quiet prefills,
         // and flush if any non-contiguous catch-up exists.
@@ -1050,6 +1052,7 @@ impl Qwen4Engine {
         token: u32,
         need_all_logits: bool,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+        self.spec_last_len = 0;
         if !self.spec_enabled {
             return Ok(None);
         }
@@ -1576,6 +1579,7 @@ impl Engine for Qwen4Engine {
     fn reset(&mut self) {
         self.ctx.clear();
         self.lookup.clear();
+        self.spec_last_len = 0;
         self.logits_dirty_row = None;
         if let Some(m) = &mut self.mtp {
             m.pending_h.fill(0.0);
@@ -1695,6 +1699,7 @@ impl Engine for Qwen4Engine {
         })
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        self.spec_last_len = 0;
         self.logits_dirty_row = None;
         self.ctx
             .restore_recurrent(s.pos, &s.rec)
@@ -1778,6 +1783,7 @@ impl Engine for Qwen4Engine {
         for (value, bytes) in self.logits.iter_mut().zip(logits.chunks_exact(4)) {
             *value = f32::from_le_bytes(bytes.try_into().unwrap());
         }
+        self.spec_last_len = 0;
         self.logits_dirty_row = None;
         let u32_toks: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         self.lookup.rebuild(&u32_toks);

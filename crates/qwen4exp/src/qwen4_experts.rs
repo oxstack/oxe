@@ -181,6 +181,7 @@ struct LayerPool {
 }
 
 impl LayerPool {
+    #[cfg_attr(feature = "npu-prefill", allow(dead_code))]
     fn new(slot: usize, n: usize, base: *mut u8) -> Self {
         Self::new_tiered(slot, n, base, 0, None)
     }

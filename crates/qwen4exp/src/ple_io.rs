@@ -569,6 +569,17 @@ impl PleIo {
         };
 
         let fd = open_direct(path).map_err(|e| format!("open_direct {}: {e}", path.display()))?;
+        // Drop any pre-existing OS page-cache pages for the 11.5 GiB PLE byte range so they
+        // never compete with the resident MoE expert arena under memory pressure.
+        // SAFETY: valid open fd and non-negative file range validated against file_len above.
+        unsafe {
+            libc::posix_fadvise(
+                fd,
+                base_offset as libc::off_t,
+                tensor_bytes as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
         let ring = match Ring::new(RING_ENTRIES) {
             Ok(r) => r,
             Err(e) => {
