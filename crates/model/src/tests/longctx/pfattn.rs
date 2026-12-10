@@ -311,7 +311,10 @@ fn fused_engine<'a>(
 fn o70_fused_cutoffs_lane_policy_and_stats() {
     let (dir, plan, ws, _, pool) = long_parts("o70pol", 2, false);
     let n_att = plan.desc.n_attention();
-    let base = plan.barriers_per_token();
+    let n_moe = (0..plan.desc.n_layer)
+        .filter(|&il| !plan.desc.layer_is_dense(il))
+        .count();
+    let base = plan.barriers_per_token() - n_moe;
     let mk = |fused: bool, any: usize, one: usize| fused_engine(&plan, &ws, fused, any, one);
     let rec = rec_bytes(&mk(false, 0, 0), &pool);
     for n_pos in [6_000usize, 20_000] {

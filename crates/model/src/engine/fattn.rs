@@ -64,6 +64,10 @@ pub struct FaScratch {
     p: Vec<u16>,
     nv: Vec<i32>,
     w: Vec<f32>,
+    /// Q8_0 fused attention: `oxe_pv_q8_fast` scratch (2 * ch * round_up(ncol, 4) floats)
+    pv_scr: Vec<f32>,
+    /// Q8_0 fused attention: quantized local V rows for this run's lanes (nl * row_bytes(hd))
+    v_local: Vec<u8>,
 }
 
 /// One attention layer's fused attention for a run of `nl` lanes at positions pos0..pos0+nl
@@ -303,6 +307,451 @@ impl Fa {
                     self.out.add(ln * self.out_ls + h * hd),
                     scr.w.as_mut_ptr(),
                 );
+            }
+        }
+    }
+}
+
+/// Single-pass fused decode / verify attention over Q8_0 K and Q8_0 V (`KvType::KV8`).
+/// Matches [`Fa`]: 1 internal barrier instead of 3, zero `akq`/`ap16` DRAM scratch traffic,
+/// chunk-local softmax, f32 V·p accumulation with exact zero-probability position skip,
+/// and deterministic chunk-ordered merge (thread-count and batch invariant).
+#[derive(Clone, Copy)]
+pub struct FaQ8 {
+    pub hd: usize,
+    pub nkv: usize,
+    pub group: usize,
+    pub nl: usize,
+    pub pos0: usize,
+    pub ch: usize,
+    pub scale: f32,
+    /// Q8_0 K rows: row (kv head h, pos p) at `k + (h * n_ctx + p) * row_bytes(hd)`
+    pub k: *const u8,
+    pub n_ctx: usize,
+    /// lane i's own Q8_0 K rows: kv head h at `k_local[i] + h * row_bytes(hd)`
+    pub k_local: [*const u8; MAX_LANES],
+    /// Q8_0 V rows: row (kv head h, pos p) at `v + (h * n_ctx + p) * row_bytes(hd)` (p < pos0 only)
+    pub v: *const u8,
+    /// lane i's raw f32 V rows: kv head h at `vraw[i] + h * hd` (complete since AttnQkv barrier)
+    pub vraw: [*const f32; MAX_LANES],
+    /// Q8_0 query columns and f32 sigmoid gates: column (kvh, lane, g) at `kvh * cpk + lane * group + g`
+    pub q8: *const u8,
+    pub gate: *const f32,
+    pub cpk: usize,
+    pub part: *mut f32,
+    pub ml: *mut f32,
+    pub out: *mut f32,
+    pub out_ls: usize,
+}
+// SAFETY: plain pointers into buffers whose ownership rules the callers uphold.
+unsafe impl Send for FaQ8 {}
+unsafe impl Sync for FaQ8 {}
+
+impl FaQ8 {
+    #[inline]
+    pub fn last(&self) -> usize {
+        self.pos0 + self.nl - 1
+    }
+
+    #[inline]
+    pub fn ncol(&self) -> usize {
+        self.nl * self.group
+    }
+
+    #[inline]
+    pub fn nch(&self) -> usize {
+        ((self.last() + 1).div_ceil(32) * 32).div_ceil(self.ch)
+    }
+
+    /// Step 1 (before the single internal barrier): this thread's (KV head, chunk) items.
+    ///
+    /// # Safety
+    /// All pointers valid for the shapes above; cached K/V rows < pos0 complete and read-only;
+    /// local K rows, raw V rows, q8 and gates complete and read-only; partial slots of this
+    /// thread's items are written by no one else; `ch % 32 == 0`, `hd % 32 == 0`, `nl <= MAX_LANES`.
+    pub unsafe fn chunks_stats(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        stats: Option<&[AtomicU64; 3]>,
+    ) {
+        let (hd, group, nl, pos0) = (self.hd, self.group, self.nl, self.pos0);
+        let rb = super::kv8::row_bytes(hd);
+        let ncol = self.ncol();
+        let nc4 = ncol.div_ceil(4) * 4;
+        let last = self.last();
+        let n32 = (last + 1).div_ceil(32) * 32;
+        let nch = self.nch();
+        let items = self.nkv * nch;
+        let ss = self.ch;
+        if scr.s.len() < ncol * ss {
+            scr.s.resize(ncol * ss, 0.0);
+        }
+        if scr.p.len() < ncol * ss {
+            scr.p.resize(ncol * ss, 0);
+        }
+        if scr.nv.len() < ncol {
+            scr.nv.resize(ncol, 0);
+        }
+        if scr.pv_scr.len() < 2 * ss * nc4 {
+            scr.pv_scr.resize(2 * ss * nc4, 0.0);
+        }
+        if scr.v_local.len() < nl * rb {
+            scr.v_local.resize(nl * rb, 0);
+        }
+        let s = scr.s.as_mut_ptr();
+        for it in items * tid / nth..items * (tid + 1) / nth {
+            let (kvh, ch) = (it / nch, it % nch);
+            let s0 = ch * self.ch;
+            let e = (s0 + self.ch).min(n32);
+            let len = e - s0;
+            let qc = self.q8.add(kvh * self.cpk * rb);
+            // [1] Q8_0 K . Q scores into L1 scratch `s`
+            let ce = e.min(pos0);
+            let n_cached = ce.saturating_sub(s0);
+            if n_cached > 0 {
+                ffi::oxe_dot_q8_tile(
+                    hd as i32,
+                    self.k.add((kvh * self.n_ctx + s0) * rb),
+                    rb as i64,
+                    n_cached as i32,
+                    qc,
+                    rb as i64,
+                    ncol as i32,
+                    s,
+                    1,
+                    ss as i64,
+                );
+            }
+            let loc_start = s0.max(pos0);
+            let loc_end = e.min(last + 1);
+            let n_local = loc_end.saturating_sub(loc_start);
+            let mut v_loc_ptrs = [std::ptr::null::<u8>(); MAX_LANES];
+            for (li, p) in (loc_start..loc_end).enumerate() {
+                let i = p - pos0;
+                ffi::oxe_dot_q8_tile(
+                    hd as i32,
+                    self.k_local[i].add(kvh * rb),
+                    rb as i64,
+                    1,
+                    qc.add(i * group * rb),
+                    rb as i64,
+                    ((nl - i) * group) as i32,
+                    s.add(i * group * ss + (p - s0)),
+                    1,
+                    ss as i64,
+                );
+                // Quantize this run's V row locally (zero race with designated vcache8 writer)
+                let dst = &mut scr.v_local[li * rb..(li + 1) * rb];
+                let vr = std::slice::from_raw_parts(self.vraw[i].add(kvh * hd), hd);
+                super::kv8::quant_row(vr, dst);
+                v_loc_ptrs[li] = dst.as_ptr();
+            }
+            for (c, v) in scr.nv.iter_mut().enumerate().take(ncol) {
+                *v = (pos0 + c / group + 1).saturating_sub(s0).min(len) as i32;
+            }
+            let idx = kvh * nch + ch;
+            ffi::oxe_attn_fchunk_q8(
+                s,
+                ss as i64,
+                ncol as i32,
+                scr.nv.as_ptr(),
+                len as i32,
+                self.scale,
+                self.v.add((kvh * self.n_ctx + s0) * rb),
+                n_cached as i32,
+                v_loc_ptrs.as_ptr(),
+                loc_start.saturating_sub(s0) as i32,
+                n_local as i32,
+                rb as i64,
+                hd as i32,
+                scr.p.as_mut_ptr(),
+                scr.pv_scr.as_mut_ptr(),
+                self.part.add(idx * ncol * hd),
+                self.ml.add(idx * 2 * ncol),
+            );
+            if let Some(st) = stats {
+                let (mut full, mut z, mut t) = (0u64, 0u64, 0u64);
+                for c in 0..ncol {
+                    let nv = scr.nv[c].max(0) as usize;
+                    let w = &scr.p[c * len..c * len + nv];
+                    for b in w.chunks_exact(32) {
+                        let m = b.iter().map(|&x| x & 0x7fff).max().unwrap_or(0);
+                        full += 1;
+                        z += (m == 0) as u64;
+                        t += (m < 0x1400) as u64;
+                    }
+                }
+                st[0].fetch_add(full, Relaxed);
+                st[1].fetch_add(z, Relaxed);
+                st[2].fetch_add(t, Relaxed);
+            }
+        }
+    }
+
+    /// Step 2 (after the single internal barrier): chunk-ordered merge + sigmoid gate.
+    ///
+    /// # Safety
+    /// As [`Self::chunks_stats`]; every partial complete.
+    pub unsafe fn merge(&self, tid: usize, nth: usize, scr: &mut FaScratch) {
+        let (hd, group) = (self.hd, self.group);
+        let ncol = self.ncol();
+        let nch = self.nch();
+        if scr.w.len() < nch.div_ceil(4) * 4 {
+            scr.w.resize(nch.div_ceil(4) * 4, 0.0);
+        }
+        let rows = self.nkv * hd;
+        let my = rows * tid / nth..rows * (tid + 1) / nth;
+        for kvh in 0..self.nkv {
+            let a = my.start.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
+            let b = my.end.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
+            if a >= b {
+                continue;
+            }
+            let base = kvh * nch;
+            for col in 0..ncol {
+                let (ln, g) = (col / group, col % group);
+                let h = kvh * group + g;
+                let ml = self.ml.add(base * 2 * ncol + col);
+                ffi::oxe_attn_fmerge_f32(
+                    nch as i32,
+                    self.part.add(base * ncol * hd + col * hd),
+                    (ncol * hd) as i64,
+                    ml,
+                    ml.add(ncol),
+                    (2 * ncol) as i64,
+                    a as i32,
+                    b as i32,
+                    self.gate.add((kvh * self.cpk + col) * hd),
+                    self.out.add(ln * self.out_ls + h * hd),
+                    scr.w.as_mut_ptr(),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::kv8;
+
+    /// Direct model-free parity test of `FaQ8` against reference tiled Q8_0 attention
+    /// (`oxe_dot_q8_tile` + `oxe_attn_softmax_row_f16` + `oxe_pv_q8`) across chunk boundaries,
+    /// multiple lanes, and multiple threads.
+    #[test]
+    fn fattn_q8_matches_reference_kv8_across_chunks_lanes_and_threads() {
+        let hd = 128usize;
+        let rb = kv8::row_bytes(hd);
+        let nkv = 2usize;
+        let group = 4usize;
+        let nhead = nkv * group;
+        let ch = 128usize;
+        let mut seed = 0xfeed_face_1234_5678u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+
+        for &(n, nl) in &[
+            (1usize, 1usize),
+            (2, 1),
+            (33, 2),
+            (127, 4),
+            (128, 2),
+            (260, 4),
+        ] {
+            let pos0 = n - 1;
+            let last = pos0 + nl - 1;
+            let n_ctx = (last + 1).div_ceil(256).max(1) * 256;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let cpk = nl * group;
+
+            let mut kcache = vec![0u8; nkv * n_ctx * rb];
+            let mut vcache = vec![0u8; nkv * n_ctx * rb];
+            let mut k_local_buf = vec![vec![0u8; nkv * rb]; nl];
+            let mut vraw_buf = vec![vec![0f32; nkv * hd]; nl];
+            let mut row_f32 = vec![0f32; hd];
+            for kvh in 0..nkv {
+                for p in 0..=last {
+                    for x in &mut row_f32 {
+                        *x = next_f32() * 1.5;
+                    }
+                    let mut qk = vec![0u8; rb];
+                    kv8::quant_row(&row_f32, &mut qk);
+                    if p < pos0 {
+                        kcache[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb]
+                            .copy_from_slice(&qk);
+                    } else {
+                        let i = p - pos0;
+                        k_local_buf[i][kvh * rb..(kvh + 1) * rb].copy_from_slice(&qk);
+                        // Also populate reference cache for the tiled oracle.
+                        kcache[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb]
+                            .copy_from_slice(&qk);
+                    }
+
+                    for x in &mut row_f32 {
+                        *x = next_f32() * 1.5;
+                    }
+                    let mut qv = vec![0u8; rb];
+                    kv8::quant_row(&row_f32, &mut qv);
+                    if p < pos0 {
+                        vcache[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb]
+                            .copy_from_slice(&qv);
+                    } else {
+                        let i = p - pos0;
+                        vraw_buf[i][kvh * hd..(kvh + 1) * hd].copy_from_slice(&row_f32);
+                        vcache[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb]
+                            .copy_from_slice(&qv);
+                    }
+                }
+            }
+            let mut q8 = vec![0u8; nkv * cpk * rb];
+            let mut gate = vec![0f32; nkv * cpk * hd];
+            for c in 0..nkv * cpk {
+                for x in &mut row_f32 {
+                    *x = next_f32() * 2.0;
+                }
+                kv8::quant_row(&row_f32, &mut q8[c * rb..(c + 1) * rb]);
+                for d in 0..hd {
+                    gate[c * hd + d] = 0.25 + 0.5 * (next_f32() * 0.5 + 0.5);
+                }
+            }
+
+            // Reference tiled Q8_0 attention: oxe_dot_q8_tile -> oxe_attn_softmax_row_f16 -> oxe_pv_q8
+            let n32 = (last + 1).div_ceil(32) * 32;
+            let mut ref_out = vec![0f32; nl * nhead * hd];
+            let mut scores = vec![0f32; cpk * n_ctx];
+            let mut probs = vec![0u16; cpk * n32];
+            let mut wp = vec![0f32; n_ctx];
+            let mut dp = vec![0f32; n_ctx];
+            let mut pv_out = vec![0f32; cpk * hd];
+            let mut pv_scr = vec![0f32; n32 * cpk.div_ceil(4) * 4];
+            for kvh in 0..nkv {
+                unsafe {
+                    ffi::oxe_dot_q8_tile(
+                        hd as i32,
+                        kcache[kvh * n_ctx * rb..].as_ptr(),
+                        rb as i64,
+                        (last + 1) as i32,
+                        q8[kvh * cpk * rb..].as_ptr(),
+                        rb as i64,
+                        cpk as i32,
+                        scores.as_mut_ptr(),
+                        1,
+                        n_ctx as i64,
+                    );
+                    for col in 0..cpk {
+                        let ln = col / group;
+                        let pos = pos0 + ln;
+                        ffi::oxe_attn_softmax_row_f16(
+                            scores[col * n_ctx..].as_ptr(),
+                            pos as i32,
+                            n_ctx as i32,
+                            scale,
+                            wp.as_mut_ptr(),
+                            dp.as_mut_ptr(),
+                            probs[col * n32..].as_mut_ptr(),
+                            n32 as i32,
+                        );
+                    }
+                    ffi::oxe_pv_q8(
+                        hd as i32,
+                        vcache[kvh * n_ctx * rb..].as_ptr(),
+                        rb as i64,
+                        0,
+                        n32 as i32,
+                        probs.as_ptr(),
+                        n32 as i64,
+                        cpk as i32,
+                        pv_out.as_mut_ptr(),
+                        pv_scr.as_mut_ptr(),
+                    );
+                }
+                for col in 0..cpk {
+                    let (ln, g) = (col / group, col % group);
+                    let h = kvh * group + g;
+                    for d in 0..hd {
+                        ref_out[ln * nhead * hd + h * hd + d] =
+                            pv_out[col * hd + d] * gate[(kvh * cpk + col) * hd + d];
+                    }
+                }
+            }
+
+            // Poison cache rows >= pos0 so FaQ8 proves it never reads them!
+            for kvh in 0..nkv {
+                for p in pos0..n_ctx {
+                    kcache[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb].fill(0xff);
+                    vcache[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb].fill(0xff);
+                }
+            }
+
+            let mut k_local = [std::ptr::null::<u8>(); MAX_LANES];
+            let mut vraw = [std::ptr::null::<f32>(); MAX_LANES];
+            for i in 0..nl {
+                k_local[i] = k_local_buf[i].as_ptr();
+                vraw[i] = vraw_buf[i].as_ptr();
+            }
+
+            let mut out1: Option<Vec<f32>> = None;
+            for nth in [1usize, 2, 4] {
+                let mut part = vec![0f32; part_len(n_ctx, nkv, group, hd, nl)];
+                let mut ml = vec![0f32; ml_len(n_ctx, nkv, group, nl)];
+                let mut out = vec![f32::NAN; nl * nhead * hd];
+                let fa = FaQ8 {
+                    hd,
+                    nkv,
+                    group,
+                    nl,
+                    pos0,
+                    ch,
+                    scale,
+                    k: kcache.as_ptr(),
+                    n_ctx,
+                    k_local,
+                    v: vcache.as_ptr(),
+                    vraw,
+                    q8: q8.as_ptr(),
+                    gate: gate.as_ptr(),
+                    cpk,
+                    part: part.as_mut_ptr(),
+                    ml: ml.as_mut_ptr(),
+                    out: out.as_mut_ptr(),
+                    out_ls: nhead * hd,
+                };
+                let mut scrs = (0..nth).map(|_| FaScratch::default()).collect::<Vec<_>>();
+                for (tid, scr) in scrs.iter_mut().enumerate() {
+                    unsafe { fa.chunks_stats(tid, nth, scr, None) };
+                }
+                for (tid, scr) in scrs.iter_mut().enumerate() {
+                    unsafe { fa.merge(tid, nth, scr) };
+                }
+                match &out1 {
+                    None => {
+                        let (mut e2, mut r2) = (0f64, 0f64);
+                        for (&a, &b) in out.iter().zip(&ref_out) {
+                            assert!(a.is_finite());
+                            e2 += ((a - b) as f64).powi(2);
+                            r2 += (b as f64).powi(2);
+                        }
+                        let rel = (e2 / r2.max(1e-30)).sqrt();
+                        assert!(
+                            rel < 1e-3,
+                            "FaQ8 n={n} nl={nl} rel_L2 vs ref kv8 = {rel:.3e}"
+                        );
+                        out1 = Some(out);
+                    }
+                    Some(w) => {
+                        assert_eq!(
+                            out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "FaQ8 n={n} nl={nl} nth={nth} differs from 1 thread"
+                        );
+                    }
+                }
             }
         }
     }
