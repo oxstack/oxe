@@ -74,6 +74,10 @@ struct Part {
     len: u32,
     off: u64,
     retried: bool,
+    /// When a read targets a `VM_PFNMAP` dma-buf (`-EFAULT` on `O_DIRECT`), we bounce asynchronously
+    /// through an anonymous 4 KiB-aligned `io_uring` bounce slot and copy into `bounce_dst` on CQE.
+    bounce_dst: Option<*mut u8>,
+    bounce_slot: Option<usize>,
     join: Arc<Join>,
 }
 unsafe impl Send for Part {}
@@ -226,6 +230,8 @@ impl IoQueue {
                     len: l,
                     off: r.off + o as u64,
                     retried: false,
+                    bounce_dst: None,
+                    bounce_slot: None,
                     join: join.clone(),
                 });
             }
@@ -236,6 +242,73 @@ impl IoQueue {
             // SeqCst pair with the worker's (sleeping = true; read pushed): one of the two sees the other
             self.w[wi].pushed.fetch_add(1, SeqCst);
             self.wake(wi);
+        }
+    }
+
+    /// Push a batch of requests under a single mutex lock and at most one wake per worker.
+    /// Ideal for cold-start / post-idle layer refills where up to 256 experts miss together.
+    pub fn push_batch(&self, reqs: &mut Vec<Req>) {
+        if reqs.is_empty() {
+            return;
+        }
+        if reqs.len() == 1 {
+            self.push(reqs.pop().unwrap());
+            return;
+        }
+        let n = self.workers.load(Relaxed).max(1);
+        let split_max = self.split.load(Relaxed).min(n as u32);
+        let split_min = self.split_min.load(Relaxed);
+        let align = self.split_align.load(Relaxed);
+        let split_pf = self.split_prefetch.load(Relaxed);
+        let trace_on = self.trace_on.load(Relaxed);
+        let push_ns = if trace_on { now_ns().max(1) } else { 0 };
+        let t0 = Instant::now();
+        let mut touched = [false; MAX_WORKERS];
+        let mut total_parts = 0u64;
+        {
+            let mut g = self.q.lock().unwrap();
+            for r in reqs.drain(..) {
+                let mut parts = 1u32;
+                if n > 1 && (r.class == ReqClass::Demand || split_pf) {
+                    parts = (r.len / split_min).clamp(1, split_max);
+                }
+                let np = Self::stripe(r.len, parts, align).count() as u32;
+                let join = Arc::new(Join {
+                    state: r.state,
+                    left: AtomicU32::new(np),
+                    failed: AtomicBool::new(false),
+                    t0,
+                    push_ns,
+                    submit_ns: AtomicU64::new(0),
+                    len: r.len,
+                    class: r.class,
+                });
+                let start = self.rr.fetch_add(1, Relaxed);
+                for (i, (o, l)) in Self::stripe(r.len, parts, align).enumerate() {
+                    let wi = (start + i) % n;
+                    touched[wi] = true;
+                    g[wi][r.class as usize].push_back(Part {
+                        class: r.class,
+                        fd: r.fd,
+                        // SAFETY: inside the caller's buffer of r.len bytes.
+                        buf: unsafe { r.buf.add(o as usize) },
+                        len: l,
+                        off: r.off + o as u64,
+                        retried: false,
+                        bounce_dst: None,
+                        bounce_slot: None,
+                        join: join.clone(),
+                    });
+                }
+                total_parts += np as u64;
+            }
+        }
+        self.counters.parts.fetch_add(total_parts, Relaxed);
+        for (wi, &hit) in touched.iter().enumerate().take(n) {
+            if hit {
+                self.w[wi].pushed.fetch_add(1, SeqCst);
+                self.wake(wi);
+            }
         }
     }
 
@@ -541,10 +614,70 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     let mut pf_inflight = 0u32;
     let mut idle = 0u32;
     let mut retry_q: Vec<Part> = Vec::new();
+    // Lazy async io_uring bounce pool for VM_PFNMAP dma-buf mappings (FastRPC rpcmem hot slabs)
+    // that return -EFAULT on direct O_DIRECT reads. Allocated only on first -EFAULT (0 B otherwise).
+    struct BouncePool {
+        arena: crate::uring::Arena,
+        slot_bytes: usize,
+        n_slots: usize,
+        free: Vec<usize>,
+    }
+    impl BouncePool {
+        fn new(slot_bytes: usize, n_slots: usize) -> Option<Self> {
+            let sb = slot_bytes.next_multiple_of(4096).max(4096);
+            let arena = crate::uring::Arena::new(sb.checked_mul(n_slots)?, false).ok()?;
+            Some(Self {
+                arena,
+                slot_bytes: sb,
+                n_slots,
+                free: (0..n_slots).rev().collect(),
+            })
+        }
+        #[inline]
+        fn slot_ptr(&self, idx: usize) -> *mut u8 {
+            // SAFETY: idx < n_slots and n_slots * slot_bytes == arena.len.
+            unsafe { self.arena.ptr.add(idx * self.slot_bytes) }
+        }
+    }
+    let bounce_slots = if t.workers() > 1 { 4usize } else { 8usize };
+    let mut bounce_pool: Option<BouncePool> = None;
+    let mut bounce_wait: VecDeque<Part> = VecDeque::new();
     let mut efault_bounce: Option<crate::uring::Arena> = None;
     let c = &q.counters;
     loop {
         let busy0 = Instant::now();
+        // Promote any waiting async bounce parts into free bounce slots ahead of new reads.
+        while let Some(front) = bounce_wait.front() {
+            let need = front.len as usize;
+            let need_grow = match bounce_pool {
+                Some(ref bp) => need > bp.slot_bytes,
+                None => true,
+            };
+            if need_grow {
+                let all_idle = bounce_pool
+                    .as_ref()
+                    .map(|bp| bp.free.len() == bp.n_slots)
+                    .unwrap_or(true);
+                if !all_idle {
+                    break;
+                }
+                if let Some(bp) = BouncePool::new(need, bounce_slots) {
+                    bounce_pool = Some(bp);
+                } else {
+                    break;
+                }
+            }
+            let Some(ref mut bp) = bounce_pool else {
+                break;
+            };
+            let Some(bslot) = bp.free.pop() else {
+                break;
+            };
+            let mut part = bounce_wait.pop_front().unwrap();
+            part.buf = bp.slot_ptr(bslot);
+            part.bounce_slot = Some(bslot);
+            batch.push_front(part);
+        }
         // take from the shared queues only what fits the ring now: demand, then N-gram, then prefetch (capped);
         // what stays queued stays promotable
         let p = me.pushed.load(Acquire);
@@ -604,11 +737,55 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             let id = cq.user_data as usize;
             let mut f = flights[id].take().expect("known completion").part;
             free.push(id);
-            if cq.res != f.len as i32 {
+            if let Some(bslot) = f.bounce_slot.take() {
+                let dst = f.bounce_dst.take().expect("bounce_dst set with bounce_slot");
+                let ok_bounce = cq.res == f.len as i32;
+                if ok_bounce {
+                    // SAFETY: `f.buf` is the completed bounce slot and `dst` is the reserved PENDING slot.
+                    unsafe { std::ptr::copy_nonoverlapping(f.buf, dst, f.len as usize) };
+                }
+                if let Some(ref mut bp) = bounce_pool {
+                    bp.free.push(bslot);
+                }
+                f.buf = dst;
+                if !ok_bounce {
+                    if !f.retried {
+                        c.retried.fetch_add(1, Relaxed);
+                        f.retried = true;
+                        retry_q.push(f);
+                        return;
+                    }
+                    c.failed.fetch_add(1, Relaxed);
+                    let mut e = q.error.lock().unwrap();
+                    if e.is_none() {
+                        *e = Some(format!(
+                            "expert/N-gram bounce read failed twice: res {} (wanted {} bytes) at offset {}",
+                            cq.res, f.len, f.off
+                        ));
+                    }
+                    f.join.failed.store(true, Release);
+                }
+            } else if cq.res != f.len as i32 {
                 // `O_DIRECT` `get_user_pages` returns `-EFAULT` on `VM_PFNMAP` `dma-buf` mappings
-                // (e.g. FastRPC `rpcmem` system-heap hot-expert slabs). Bounce once through a
-                // lazily-allocated 4 KiB-aligned anonymous `Arena` via `O_DIRECT` `pread` so NVMe
-                // never pollutes page cache and cold loads into zero-copy slabs always succeed.
+                // (e.g. FastRPC `rpcmem` system-heap hot-expert slabs). Queue onto the async
+                // `io_uring` bounce pool so multiple dma-buf reads stay in flight at full QD
+                // without blocking the worker in synchronous `pread`.
+                if cq.res == -libc::EFAULT && (f.len as usize) % 4096 == 0 && f.bounce_dst.is_none()
+                {
+                    let can_async = bounce_pool.is_some()
+                        || BouncePool::new(f.len as usize, bounce_slots)
+                            .map(|bp| {
+                                bounce_pool = Some(bp);
+                                true
+                            })
+                            .unwrap_or(false);
+                    if can_async {
+                        f.bounce_dst = Some(f.buf);
+                        bounce_wait.push_back(f);
+                        return;
+                    }
+                }
+                // Last-resort synchronous fallback if BouncePool allocation failed under memory pressure.
                 let mut bounced_ok = false;
                 if cq.res == -libc::EFAULT && (f.len as usize) % 4096 == 0 {
                     let need = f.len as usize;
@@ -715,8 +892,11 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
         if ring.inflight == 0 && batch.is_empty() && backlog {
             cap_changed = true; // nothing in flight can free capacity later: look at the queue again
         }
-        let idle_now =
-            ring.inflight == 0 && batch.is_empty() && !backlog && me.pushed.load(SeqCst) == seen;
+        let idle_now = ring.inflight == 0
+            && batch.is_empty()
+            && bounce_wait.is_empty()
+            && !backlog
+            && me.pushed.load(SeqCst) == seen;
         if q.stop.load(Acquire) && idle_now {
             return;
         }
@@ -1177,6 +1357,57 @@ mod tests {
             assert!(wait_state(s, READY, 20000));
         }
         assert_eq!(q.counters.completed[2].load(Relaxed), N as u64);
+        q.stop();
+        h.join().unwrap();
+        unsafe { libc_close(fd) };
+    }
+
+    #[test]
+    fn push_batch_multi_worker_reads_exact() {
+        let p = scratch("batch", 2 << 20);
+        let Ok(fd) = open_direct(&p) else { return };
+        let q = Arc::new(IoQueue::new());
+        let t = IoTuning {
+            cpus: vec![usize::MAX; 4],
+            fixed_file: true,
+            defer_taskrun: true,
+            ..IoTuning::default()
+        };
+        let h = spawn_tuned_unpinned(
+            q.clone(),
+            IoConfig {
+                qd: 64,
+                prefetch_qd: 32,
+                cpu: None,
+            },
+            t,
+        );
+        const N: usize = 32;
+        const BLK: usize = 64 << 10;
+        let arena = Arena::new(N * BLK, false).unwrap();
+        let st: Vec<AtomicU8> = (0..N).map(|_| AtomicU8::new(PENDING)).collect();
+        let mut reqs = Vec::with_capacity(N);
+        for i in 0..N {
+            reqs.push(Req {
+                class: ReqClass::Demand,
+                fd,
+                buf: unsafe { arena.ptr.add(i * BLK) },
+                len: BLK as u32,
+                off: (i * BLK) as u64,
+                state: &st[i],
+            });
+        }
+        q.push_batch(&mut reqs);
+        assert!(reqs.is_empty());
+        for s in &st {
+            assert!(wait_state(s, READY, 10000), "batched read timed out");
+        }
+        let want: Vec<u8> = (0..(N * BLK))
+            .map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[3])
+            .collect();
+        let got = unsafe { std::slice::from_raw_parts(arena.ptr, N * BLK) };
+        assert_eq!(got, &want[..]);
+        assert_eq!(q.counters.completed[0].load(Relaxed), N as u64);
         q.stop();
         h.join().unwrap();
         unsafe { libc_close(fd) };

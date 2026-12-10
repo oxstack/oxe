@@ -1838,9 +1838,11 @@ impl Engine for Qwen4Engine {
     fn on_idle(&mut self) {
         if let Some(exp) = &self._experts {
             exp.release_pages();
+            let cpu_gib = exp.cache_bytes.saturating_sub(exp.hot_tier_bytes) as f64
+                / (1024.0 * 1024.0 * 1024.0);
+            let hot_gib = exp.hot_tier_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             eprintln!(
-                "qwen4-r4: released idle expert arena ({:.2} GiB MADV_DONTNEED)",
-                exp.cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                "qwen4-r4: released idle CPU expert arena ({cpu_gib:.2} GiB MADV_DONTNEED; retained {hot_gib:.2} GiB hot rpcmem)"
             );
         }
     }

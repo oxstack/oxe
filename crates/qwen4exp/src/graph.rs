@@ -173,6 +173,8 @@ kernel_decls! {
     #[allow(dead_code)]
     fn fg_selftest_dual_microbatch(nth: c_int) -> c_int;
     #[allow(dead_code)]
+    fn fg_selftest_hc_norm_inject(nth: c_int) -> c_int;
+    #[allow(dead_code)]
     fn fg_quantize_test_rows(
         ggml_ty: i32,
         src: *const f32,
@@ -1709,6 +1711,22 @@ mod s1_tests {
             unsafe { super::fg_selftest_dual_microbatch(8) },
             0,
             "dual-microbatch parity failed at nth=8"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn hc_norm_inject_selftest() {
+        super::ensure_repack_ops();
+        assert_eq!(
+            unsafe { super::fg_selftest_hc_norm_inject(1) },
+            0,
+            "hc_norm_inject parity failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_hc_norm_inject(8) },
+            0,
+            "hc_norm_inject parity failed at nth=8"
         );
     }
 

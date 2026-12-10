@@ -215,6 +215,7 @@ int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, c
                            const int32_t * row_ids, int64_t n_lookup, int nth,
                            fg_ple_io_fn ple_fn, void * ple_ud);
 int fg_selftest_dual_microbatch(int nth);
+int fg_selftest_hc_norm_inject(int nth);
 
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);

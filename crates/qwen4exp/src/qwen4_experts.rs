@@ -298,6 +298,134 @@ impl LayerPool {
         s >= 0 && self.state[s as usize].load(Relaxed) == READY
     }
 
+    /// Drain any in-flight `PENDING` reads and clear only CPU-arena slots `[hot_n..n)`,
+    /// preserving already-resident `READY` zero-copy `rpcmem` hot slots `[0..hot_n)` intact
+    /// (since `MADV_DONTNEED` only releases `self._arena` backing `[hot_n..n)`).
+    fn release_cpu_pages(&mut self) {
+        for st in &self.state {
+            let mut spins = 0u32;
+            while st.load(Acquire) == PENDING {
+                spins += 1;
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        self.all_warm = false;
+        self.warm_cursor = 0;
+        self.alloc_cursor = 0;
+        self.tick = 0;
+        self.hot_age_tick = 0;
+        self.stamp.fill(0);
+        self.last.fill(0);
+
+        for s in 0..self.n {
+            let keep_hot =
+                s < self.hot_n && self.owner[s] >= 0 && self.state[s].load(Acquire) == READY;
+            if keep_hot {
+                let e = self.owner[s] as usize;
+                self.cnt[e] = self.cnt[e].max(1);
+            } else {
+                let old = self.owner[s];
+                if old >= 0 {
+                    let ou = old as usize;
+                    if self.map[ou] == s as i32 {
+                        self.map[ou] = -1;
+                    }
+                    self.cnt[ou] = 0;
+                    self.hot_score[ou] = 0;
+                }
+                self.owner[s] = -1;
+                self.state[s].store(EMPTY, Release);
+            }
+        }
+        for e in 0..EXPERTS {
+            let s = self.map[e];
+            if s < 0 || (s as usize) >= self.hot_n || self.owner[s as usize] != e as i32 {
+                self.map[e] = -1;
+                self.cnt[e] = 0;
+                self.hot_score[e] = 0;
+            }
+        }
+    }
+
+    /// Cold-start sequential cross-layer prefetch for full-residency layers (`n == EXPERTS`):
+    /// queues up to `limit` unmapped experts in ascending file order into empty CPU-arena slots
+    /// `[hot_n..n)`, leaving zero-copy `rpcmem` slots `[0..hot_n)` untouched for true hot experts.
+    fn prefetch_cold_cpu_slots(
+        &mut self,
+        fd: i32,
+        geom: &LayerGeom,
+        limit: usize,
+        out_reqs: &mut Vec<Req>,
+    ) -> usize {
+        if self.n != EXPERTS || self.all_warm || limit == 0 {
+            return 0;
+        }
+        let mut issued = 0usize;
+        if self.hot_n == 0 {
+            for e in 0..EXPERTS {
+                if issued >= limit {
+                    break;
+                }
+                if self.map[e] >= 0 || self.owner[e] >= 0 || self.state[e].load(Acquire) != EMPTY {
+                    continue;
+                }
+                self.owner[e] = e as i32;
+                self.map[e] = e as i32;
+                self.stamp[e] = 0;
+                self.state[e].store(PENDING, Release);
+                let buf = self.slot_ptr(e);
+                out_reqs.push(Req {
+                    class: ReqClass::Prefetch,
+                    fd,
+                    buf,
+                    len: geom.slot as u32,
+                    off: geom.base_off + (e * geom.slot) as u64,
+                    state: &self.state[e] as *const AtomicU8,
+                });
+                issued += 1;
+            }
+            return issued;
+        }
+        let mut slot_scan = self.hot_n;
+        for e in 0..EXPERTS {
+            if issued >= limit {
+                break;
+            }
+            if self.map[e] >= 0 {
+                continue;
+            }
+            while slot_scan < self.n
+                && (self.owner[slot_scan] >= 0 || self.state[slot_scan].load(Acquire) != EMPTY)
+            {
+                slot_scan += 1;
+            }
+            if slot_scan >= self.n {
+                break;
+            }
+            let s = slot_scan;
+            slot_scan += 1;
+            self.owner[s] = e as i32;
+            self.map[e] = s as i32;
+            self.stamp[s] = 0;
+            self.state[s].store(PENDING, Release);
+            let buf = self.slot_ptr(s);
+            out_reqs.push(Req {
+                class: ReqClass::Prefetch,
+                fd,
+                buf,
+                len: geom.slot as u32,
+                off: geom.base_off + (e * geom.slot) as u64,
+                state: &self.state[s] as *const AtomicU8,
+            });
+            issued += 1;
+        }
+        issued
+    }
+
     /// Bounded warm-state promotion of super-hot prefill experts from CPU `Arena` slots
     /// `[hot_n..n)` into zero-copy `rpcmem` slots `[0..hot_n)`. Must be called only on `ith == 0`
     /// before thread barriers when no worker thread is reading this pool.
@@ -439,6 +567,34 @@ impl LayerPool {
         geom: &LayerGeom,
         io: &IoQueue,
     ) -> Entry {
+        self.lookup_into(
+            e,
+            cur_stamp,
+            min_keep_stamp,
+            class,
+            bypass,
+            count_lfu,
+            fd,
+            geom,
+            io,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_into(
+        &mut self,
+        e: usize,
+        cur_stamp: u64,
+        min_keep_stamp: u64,
+        class: ReqClass,
+        bypass: bool,
+        count_lfu: bool,
+        fd: i32,
+        geom: &LayerGeom,
+        io: &IoQueue,
+        batch_reqs: Option<&mut Vec<Req>>,
+    ) -> Entry {
         let is_demand = class == ReqClass::Demand;
         if is_demand && count_lfu && !bypass {
             self.tick += 1;
@@ -471,14 +627,19 @@ impl LayerPool {
             // FAILED or EMPTY: fall through to re-issue into same slot
             self.state[s].store(PENDING, Release);
             let buf = self.slot_ptr(s);
-            io.push(Req {
+            let req = Req {
                 class,
                 fd,
                 buf,
                 len: geom.slot as u32,
                 off: geom.base_off + (e * geom.slot) as u64,
                 state: &self.state[s] as *const AtomicU8,
-            });
+            };
+            if let Some(reqs) = batch_reqs {
+                reqs.push(req);
+            } else {
+                io.push(req);
+            }
             return self.make_entry(s);
         }
 
@@ -667,14 +828,19 @@ impl LayerPool {
         }
         self.state[victim].store(PENDING, Release);
         let buf = self.slot_ptr(victim);
-        io.push(Req {
+        let req = Req {
             class,
             fd,
             buf,
             len: geom.slot as u32,
             off: geom.base_off + (e * geom.slot) as u64,
             state: &self.state[victim] as *const AtomicU8,
-        });
+        };
+        if let Some(reqs) = batch_reqs {
+            reqs.push(req);
+        } else {
+            io.push(req);
+        }
         self.make_entry(victim)
     }
 }
@@ -747,6 +913,7 @@ struct Shared {
     b_next_idx: AtomicUsize,
     b_next_dn: AtomicUsize,
     b_claimed: Vec<AtomicU8>, // [EXPERTS] ready-first claim bitmap for prefill waves
+    b_io_reqs: Vec<Req>,      // reusable batch buffer for single-lock IoQueue::push_batch
     // Overlap handshake when FG_EXP_FETCH runs ahead of shexp + FG_EXP_BATCH (shexp_first)
     fetched_layer: usize,
     fetched_nt: usize,
@@ -1426,10 +1593,17 @@ impl Qwen4Experts {
                 io::IoTuning::flash_from_env().map_err(|e| format!("qwen4-r4 IO tuning: {e}"))?
             }
             Err(_) => {
-                // Keep default idle_spins (20k) so the IO thread parks quickly and never contends
-                // with full-core compute teams on 8-core machines, while enabling zero-lookup
-                // fixed_file + low-syscall defer_taskrun.
+                // Default to up to 4 unpinned io_uring workers so dm-crypt `no_read_workqueue`
+                // inline AES-XTS decryption scales across cores during cold-start / post-idle
+                // refill (~4x throughput vs 1 core), while keeping default idle_spins (20k) so
+                // workers park quickly to 0% CPU once warm.
+                let n_workers = std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).clamp(1, io::MAX_WORKERS))
+                    .unwrap_or(1);
                 let mut t = io::IoTuning::default();
+                if n_workers > 1 {
+                    t.cpus = vec![usize::MAX; n_workers];
+                }
                 t.fixed_file = true;
                 t.defer_taskrun = true;
                 t
@@ -1494,6 +1668,7 @@ impl Qwen4Experts {
                 b_next_idx: AtomicUsize::new(0),
                 b_next_dn: AtomicUsize::new(0),
                 b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
+                b_io_reqs: Vec::with_capacity(EXPERTS),
                 fetched_layer: usize::MAX,
                 fetched_nt: 0,
                 fetched_stamp: 0,
@@ -1889,39 +2064,19 @@ impl Qwen4Experts {
         true
     }
 
-    /// Drop physical pages backing the anonymous expert arena via `MADV_DONTNEED` when idle,
-    /// safely resetting every layer pool so the next request seamlessly re-streams experts from NVMe.
+    /// Drop physical pages backing the anonymous CPU expert arena via `MADV_DONTNEED` when idle,
+    /// preserving any already-resident zero-copy `rpcmem` hot tier `[0..hot_n)` intact while
+    /// resetting CPU-arena slots `[hot_n..n)` so the next request re-streams only cold CPU experts.
     /// Must only be called when no inference callback is active on this engine.
     pub fn release_pages(&self) {
         // SAFETY: caller guarantees exclusive quiesced access; drain any in-flight `PENDING`
-        // slot reads and reset `pools` before discarding pages so `all_warm` / `READY` entries
-        // can never observe zeroed memory.
+        // slot reads and reset CPU-arena slots `[hot_n..n)` before discarding CPU-arena pages so
+        // `all_warm` / `READY` entries can never observe zeroed memory, while keeping `rpcmem`
+        // hot-tier `[0..hot_n)` entries valid (not backed by `self._arena`).
         unsafe {
             let pools = &mut *self.pools.get();
             for pool in pools.iter_mut() {
-                for st in &pool.state {
-                    let mut spins = 0u32;
-                    while st.load(Acquire) == PENDING {
-                        spins += 1;
-                        if spins < 64 {
-                            std::hint::spin_loop();
-                        } else {
-                            std::thread::yield_now();
-                        }
-                    }
-                    st.store(EMPTY, Release);
-                }
-                pool.all_warm = false;
-                pool.warm_cursor = 0;
-                pool.alloc_cursor = 0;
-                pool.map.fill(-1);
-                pool.owner.fill(-1);
-                pool.stamp.fill(0);
-                pool.cnt.fill(0);
-                pool.hot_score.fill(0);
-                pool.hot_age_tick = 0;
-                pool.last.fill(0);
-                pool.tick = 0;
+                pool.release_cpu_pages();
             }
             if let Some(ref arena) = self._arena {
                 let ps = libc::sysconf(libc::_SC_PAGESIZE) as usize;
@@ -3681,9 +3836,10 @@ impl Qwen4Experts {
                         sh.b_wave_stamp[0] = s0;
                         let (w0_start, w0_end) = sh.b_wave_bounds[0];
                         sh.b_wave_entries[0].clear();
+                        sh.b_io_reqs.clear();
                         for idx in w0_start..w0_end {
                             let e = sh.b_experts[idx] as usize;
-                            let ent = pool.lookup(
+                            let ent = pool.lookup_into(
                                 e,
                                 s0,
                                 s0,
@@ -3693,6 +3849,7 @@ impl Qwen4Experts {
                                 self.sidecar_fd,
                                 &g,
                                 &self.io,
+                                Some(&mut sh.b_io_reqs),
                             );
                             if !ent.ready() {
                                 w0_all_ready = false;
@@ -3701,6 +3858,7 @@ impl Qwen4Experts {
                             }
                             sh.b_wave_entries[0].push(ent);
                         }
+                        self.io.push_batch(&mut sh.b_io_reqs);
                     }
                     sh.b_w0_all_ready = w0_all_ready;
                     pool.refresh_all_warm();
@@ -3807,9 +3965,10 @@ impl Qwen4Experts {
                         sh.b_wave_stamp[1] = s1;
                         let (w1_start, w1_end) = sh.b_wave_bounds[1];
                         sh.b_wave_entries[1].clear();
+                        sh.b_io_reqs.clear();
                         for idx in w1_start..w1_end {
                             let e = sh.b_experts[idx] as usize;
-                            let ent = pool.lookup(
+                            let ent = pool.lookup_into(
                                 e,
                                 s1,
                                 keep,
@@ -3819,8 +3978,28 @@ impl Qwen4Experts {
                                 self.sidecar_fd,
                                 &g,
                                 &self.io,
+                                Some(&mut sh.b_io_reqs),
                             );
                             sh.b_wave_entries[1].push(ent);
+                        }
+                        self.io.push_batch(&mut sh.b_io_reqs);
+                    }
+                    // Cross-layer sequential cold-start prefetch: overlap Layer l+1 cold CPU-arena
+                    // reads (ascending file order, Prefetch priority) with Layer l compute + Layer l+1
+                    // Attention so NVMe stays continuously saturated across layer boundaries!
+                    if nt >= 64 && l + 1 < LAYERS {
+                        let next_g = self.geom[l + 1];
+                        let next_pool = &mut pools[l + 1];
+                        if next_pool.n == EXPERTS && !next_pool.all_warm {
+                            let pf_lim = if w0_all_ready { 128 } else { 64 };
+                            sh.b_io_reqs.clear();
+                            next_pool.prefetch_cold_cpu_slots(
+                                self.sidecar_fd,
+                                &next_g,
+                                pf_lim,
+                                &mut sh.b_io_reqs,
+                            );
+                            self.io.push_batch(&mut sh.b_io_reqs);
                         }
                     }
                     sh.b_next_idx.store(0, Relaxed);
@@ -5341,6 +5520,194 @@ mod tests {
         let ent = p_cpu.lookup(123, 1, 1, ReqClass::Demand, false, false, -1, &geom, &io);
         assert!(!ent.is_npu_zero_copy());
         assert_eq!(p_cpu.map[123], 123);
+    }
+
+    #[test]
+    fn release_cpu_pages_preserves_hot_rpcmem_tier() {
+        let io = IoQueue::new();
+        let slot_sz = 64usize;
+        let geom = LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: slot_sz,
+            base_off: 4096,
+        };
+        let hot_n = 16usize;
+        let mut hot_slab = vec![0u8; hot_n * slot_sz];
+        let mut cpu_arena = vec![0u8; (EXPERTS - hot_n) * slot_sz];
+        let hb = HotBacking {
+            slab_slot: 10,
+            slab_off: 0,
+            base: hot_slab.as_mut_ptr(),
+        };
+        let mut pool =
+            LayerPool::new_tiered(slot_sz, EXPERTS, cpu_arena.as_mut_ptr(), hot_n, Some(hb));
+
+        // Fill hot tier with experts 200..216, then remaining 240 experts into CPU arena.
+        for e in 200..(200 + hot_n) {
+            let ent = pool.lookup(e, 1, 1, ReqClass::Demand, true, false, -1, &geom, &io);
+            assert!(ent.is_npu_zero_copy());
+            unsafe { *(ent.ptr as *mut u8) = (e as u8).wrapping_add(7) };
+        }
+        for e in (0..200).chain((200 + hot_n)..EXPERTS) {
+            let ent = pool.lookup(e, 1, 1, ReqClass::Demand, true, false, -1, &geom, &io);
+            assert!(!ent.is_npu_zero_copy());
+            unsafe { *(ent.ptr as *mut u8) = (e as u8).wrapping_add(7) };
+        }
+        for st in &pool.state {
+            if st.load(Acquire) == PENDING {
+                st.store(READY, Release);
+            }
+        }
+        pool.refresh_all_warm();
+        assert!(pool.all_warm);
+
+        // Release CPU pages and zero CPU arena (simulating MADV_DONTNEED).
+        pool.release_cpu_pages();
+        cpu_arena.fill(0);
+
+        assert!(!pool.all_warm);
+        assert_eq!(pool.empty_hot_slots(), 0);
+        // Hot rpcmem experts 200..216 must stay READY with intact payloads!
+        for e in 200..(200 + hot_n) {
+            assert!(pool.is_resident(e), "hot expert {e} was evicted on idle");
+            let s = pool.map[e] as usize;
+            assert!(s < hot_n);
+            assert_eq!(pool.owner[s], e as i32);
+            assert!(pool.cnt[e] >= 1);
+            assert_eq!(unsafe { *pool.slot_ptr(s) }, (e as u8).wrapping_add(7));
+        }
+        // CPU-arena experts must be cleared so they re-stream cleanly on next prompt.
+        for e in (0..200).chain((200 + hot_n)..EXPERTS) {
+            assert_eq!(pool.map[e], -1, "CPU expert {e} should be cleared");
+            assert!(!pool.is_resident(e));
+        }
+        for s in hot_n..EXPERTS {
+            assert_eq!(pool.owner[s], -1);
+            assert_eq!(pool.state[s].load(Acquire), EMPTY);
+        }
+
+        // Next cold lookups: hot experts hit immediately with 0 I/O; cold experts fill [hot_n..256).
+        let mut reqs = Vec::new();
+        for e in 200..(200 + hot_n) {
+            let ent = pool.lookup_into(
+                e,
+                2,
+                2,
+                ReqClass::Demand,
+                true,
+                false,
+                -1,
+                &geom,
+                &io,
+                Some(&mut reqs),
+            );
+            assert!(ent.ready());
+            assert!(ent.is_npu_zero_copy());
+        }
+        assert!(reqs.is_empty(), "hot rpcmem experts must not trigger IO");
+
+        for e in 0..32 {
+            let ent = pool.lookup_into(
+                e,
+                2,
+                2,
+                ReqClass::Demand,
+                true,
+                false,
+                -1,
+                &geom,
+                &io,
+                Some(&mut reqs),
+            );
+            assert!(!ent.ready());
+            assert!(!ent.is_npu_zero_copy());
+            assert!((pool.map[e] as usize) >= hot_n);
+        }
+        assert_eq!(reqs.len(), 32);
+
+        // CPU-only pool (hot_n == 0) must still clear all slots completely.
+        let mut cpu_only = vec![0u8; EXPERTS * slot_sz];
+        let mut p_cpu = LayerPool::new(slot_sz, EXPERTS, cpu_only.as_mut_ptr());
+        p_cpu.lookup(42, 1, 1, ReqClass::Demand, false, true, -1, &geom, &io);
+        p_cpu.state[42].store(READY, Release);
+        p_cpu.release_cpu_pages();
+        assert_eq!(p_cpu.map[42], -1);
+        assert_eq!(p_cpu.owner[42], -1);
+        assert_eq!(p_cpu.state[42].load(Acquire), EMPTY);
+    }
+
+    #[test]
+    fn cold_cross_layer_prefetch_invariants() {
+        let slot_sz = 4096usize;
+        let geom = LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 1024,
+            down_bytes: 1024,
+            record: 3072,
+            slot: slot_sz,
+            base_off: 16384,
+        };
+
+        // 1. Tiered full-residency pool (n = 256, hot_n = 16):
+        //    prefetch fills only CPU slots [16..256) in ascending file order, leaving [0..16) empty!
+        let hot_n = 16usize;
+        let mut hot_slab = vec![0u8; hot_n * slot_sz];
+        let mut cpu_arena = vec![0u8; (EXPERTS - hot_n) * slot_sz];
+        let mut pool = LayerPool::new_tiered(
+            slot_sz,
+            EXPERTS,
+            cpu_arena.as_mut_ptr(),
+            hot_n,
+            Some(HotBacking {
+                slab_slot: 1,
+                slab_off: 0,
+                base: hot_slab.as_mut_ptr(),
+            }),
+        );
+        let mut reqs = Vec::new();
+        let n1 = pool.prefetch_cold_cpu_slots(3, &geom, 64, &mut reqs);
+        assert_eq!(n1, 64);
+        assert_eq!(reqs.len(), 64);
+        assert_eq!(pool.empty_hot_slots(), hot_n);
+        for (i, r) in reqs.iter().enumerate() {
+            assert_eq!(r.class, ReqClass::Prefetch);
+            assert_eq!(r.off, geom.base_off + (i * slot_sz) as u64);
+            assert!((pool.map[i] as usize) >= hot_n);
+            assert_eq!(pool.state[pool.map[i] as usize].load(Acquire), PENDING);
+        }
+
+        // Second call advances without re-issuing experts 0..64, capping at remaining CPU slots.
+        reqs.clear();
+        let n2 = pool.prefetch_cold_cpu_slots(3, &geom, 256, &mut reqs);
+        assert_eq!(n2, EXPERTS - hot_n - 64);
+        assert_eq!(pool.empty_hot_slots(), hot_n);
+
+        // 2. CPU-only full-residency pool (hot_n == 0): preserves direct mapping slot == e.
+        let mut cpu_only = vec![0u8; EXPERTS * slot_sz];
+        let mut p_cpu = LayerPool::new(slot_sz, EXPERTS, cpu_only.as_mut_ptr());
+        reqs.clear();
+        let nc = p_cpu.prefetch_cold_cpu_slots(3, &geom, 32, &mut reqs);
+        assert_eq!(nc, 32);
+        for e in 0..32 {
+            assert_eq!(p_cpu.map[e], e as i32);
+            assert_eq!(p_cpu.owner[e], e as i32);
+        }
+
+        // 3. Partial-residency pool (n < EXPERTS): prefetch_cold_cpu_slots is a safe no-op.
+        let mut small = vec![0u8; 64 * slot_sz];
+        let mut p_small = LayerPool::new(slot_sz, 64, small.as_mut_ptr());
+        reqs.clear();
+        assert_eq!(p_small.prefetch_cold_cpu_slots(3, &geom, 64, &mut reqs), 0);
+        assert!(reqs.is_empty());
     }
 
     #[cfg(feature = "npu-prefill")]
