@@ -859,10 +859,12 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         // !want && n >= npu_min_tokens so all draft / verify / small catch-up steps stay 100% exact CPU.
         const fg_npu_mm_fn saved_npu_fn = c->npu_mm_fn;
         const fg_npu_hc_mix_fn saved_npu_hc_fn = c->npu_hc_mix_fn;
+        const fg_npu_hc_chain_fn saved_npu_hc_chain_fn = c->npu_hc_chain_fn;
         const fg_npu_mm_fn saved_gpu_fn = c->gpu_mm_fn;
         if (want || n < c->npu_min_tokens) {
             c->npu_mm_fn = nullptr;
             c->npu_hc_mix_fn = nullptr;
+            c->npu_hc_chain_fn = nullptr;
             c->gpu_mm_fn = nullptr;
         }
         std::deque<FuseBarrier> * prev_bars = c->cur_bars;
@@ -963,6 +965,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         c->expert_fn = saved_fn;
         c->npu_mm_fn = saved_npu_fn;
         c->npu_hc_mix_fn = saved_npu_hc_fn;
+        c->npu_hc_chain_fn = saved_npu_hc_chain_fn;
         c->gpu_mm_fn = saved_gpu_fn;
         c->opts.fuse = saved_fuse;
         c->cur_bars = prev_bars;
@@ -1113,9 +1116,11 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         c->expert_fn = nullptr;
         const fg_npu_mm_fn saved_npu_fn = c->npu_mm_fn;
         const fg_npu_hc_mix_fn saved_npu_hc_fn = c->npu_hc_mix_fn;
+        const fg_npu_hc_chain_fn saved_npu_hc_chain_fn = c->npu_hc_chain_fn;
         const fg_npu_mm_fn saved_gpu_fn = c->gpu_mm_fn;
         c->npu_mm_fn = nullptr;
         c->npu_hc_mix_fn = nullptr;
+        c->npu_hc_chain_fn = nullptr;
         c->gpu_mm_fn = nullptr;
         std::deque<FuseBarrier> * prev_bars = c->cur_bars;
         if (sl) {
@@ -1174,6 +1179,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         c->expert_fn = saved_fn;
         c->npu_mm_fn = saved_npu_fn;
         c->npu_hc_mix_fn = saved_npu_hc_fn;
+        c->npu_hc_chain_fn = saved_npu_hc_chain_fn;
         c->gpu_mm_fn = saved_gpu_fn;
         c->opts.fuse = saved_fuse;
         c->cur_bars = prev_bars;

@@ -937,6 +937,12 @@ impl Qwen4Engine {
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
                     ud,
                 );
+                if npu.supports_hc_chain() {
+                    ctx.set_npu_hc_chain_fn(
+                        Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_chain_mix_callback()),
+                        ud,
+                    );
+                }
             };
         }
         if let Some(ref gpu) = gpu {

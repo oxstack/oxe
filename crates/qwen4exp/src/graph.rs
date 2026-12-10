@@ -119,6 +119,26 @@ pub type NpuHcMixFn = unsafe extern "C" fn(
     ud: *mut c_void,
 ) -> c_int;
 
+pub const FG_HC_CHAIN_SYNC: c_int = 0;
+pub const FG_HC_CHAIN_LAUNCH: c_int = 1;
+pub const FG_HC_CHAIN_WAIT: c_int = 2;
+
+pub type NpuHcChainFn = unsafe extern "C" fn(
+    phase: c_int,
+    w_down_name: *const c_char,
+    w_up_name: *const c_char,
+    k: i64,
+    m: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
 kernel_decls! {
     fn fg_model_new(
         refs: *const FgTensorRef,
@@ -166,6 +186,7 @@ kernel_decls! {
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
+    fn fg_ctx_set_npu_hc_chain_fn(c: *mut FgCtx, f: Option<NpuHcChainFn>, ud: *mut c_void);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
@@ -1103,6 +1124,13 @@ impl GraphCtx {
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_npu_hc_mix_fn(&mut self, f: Option<NpuHcMixFn>, ud: *mut c_void) {
         fg_ctx_set_npu_hc_mix_fn(self.c, f, ud)
+    }
+    /// Attach an optional fused in-VTCM `hc_down -> scale -> SiLU -> hc_up` + `hc_pre_gated` NPU callback
+    /// (`OXN_OP_HC_CHAIN`, halves HyperConnections FastRPC calls and eliminates DDR `lo` round-trip).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_hc_chain_fn(&mut self, f: Option<NpuHcChainFn>, ud: *mut c_void) {
+        fg_ctx_set_npu_hc_chain_fn(self.c, f, ud)
     }
     /// Attach an optional Vulkan GPU dense prefill offload callback (e.g. Adreno X1-45).
     /// # Safety

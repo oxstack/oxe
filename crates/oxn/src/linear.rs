@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use crate::tiles::{self, ActLayout, OutLayout};
 use crate::wfmt::{self, WFmt};
-use crate::{Backend, Buf, GemmArgs, GemmStats, MoeFfnArgs, GF_YCOL};
+use crate::{Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeFfnArgs, GF_YCOL};
 
 const ACT_BYTES: usize = 64 << 20;
 const OUT_BYTES: usize = 128 << 20;
@@ -302,6 +302,103 @@ impl NpuCtx {
             .lock()
             .map(|mut b| b.supports_moe_ffn_slab())
             .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `OXN_OP_HC_CHAIN` support and weights are W8.
+    pub fn supports_hc_chain(&self) -> bool {
+        self.cfg.weights == WFmt::W8
+            && self
+                .backend
+                .lock()
+                .map(|mut b| b.supports_hc_chain())
+                .unwrap_or(false)
+    }
+
+    /// Fused in-VTCM HyperConnections chain: `Y = SiLU(scale * (X * W_down^T)) * W_up^T`.
+    /// Returns an `NpuOut` with the exact `ycol=1` layout produced by [`NpuCtx::run`].
+    pub fn run_hc_chain(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+    ) -> Result<NpuOut, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        if self.cfg.weights != WFmt::W8 {
+            return Err("npu: hc_chain requires W8 weights".into());
+        }
+        if x.session != down.session || x.session != up.session {
+            return Err("npu: hc_chain session mismatch".into());
+        }
+        if down.k != down.kc
+            || up.k != up.kc
+            || down.blobs.len() != 1
+            || up.blobs.len() != 1
+            || x.lay.k != down.k
+            || x.lay.kc != down.kc
+            || down.o != up.k
+            || down.o > crate::HC_MAX_M as usize
+            || !scale.is_finite()
+        {
+            return Err(format!(
+                "npu: hc_chain incompatible shapes down={}x{} (blobs={}) up={}x{} (blobs={})",
+                down.k,
+                down.o,
+                down.blobs.len(),
+                up.k,
+                up.o,
+                up.blobs.len()
+            ));
+        }
+        let out = self.sess[down.session].out;
+        let lay = OutLayout {
+            t_pad: x.lay.t_pad,
+            o: up.o,
+            nchunks: 1,
+            ycol: true,
+        };
+        if lay.bytes() > out.len {
+            return Err(format!(
+                "npu: hc_chain output of {} MiB does not fit the {} MiB buffer",
+                lay.bytes() >> 20,
+                out.len >> 20
+            ));
+        }
+        let wd = down.blobs[0];
+        let wu = up.blobs[0];
+        let args = HcChainArgs {
+            x_slot: x.slot,
+            x_off: x.buf_off,
+            wd_slot: wd.slot,
+            wd_off: wd.off,
+            wu_slot: wu.slot,
+            wu_off: wu.off,
+            y_slot: out.slot,
+            y_off: 0,
+            r_tot: (x.lay.t_pad / 32) as u32,
+            k: down.k as u32,
+            m: down.o as u32,
+            o: up.o as u32,
+            scale_f32_bits: scale.to_bits(),
+            flags: crate::HC_F_YCOL,
+        };
+        let s = {
+            let mut be = self.backend.lock().expect("npu backend");
+            be.hc_chain(down.session, &args)?
+        };
+        let mut st = self.stats.lock().expect("npu stats");
+        st.calls += 1;
+        st.gemm_s += s.wall_s;
+        st.dsp_us += s.dsp_us as u64;
+        st.pcycles += s.pcycles;
+        st.hmx_pcycles += s.hmx_pcycles;
+        st.deq_cycles += s.deq_pcycles;
+        Ok(NpuOut {
+            ptr: out.ptr as *const u16,
+            lay,
+        })
     }
 
     /// Allocate an auxiliary shared DMA buffer in `session` (e.g. for fused MoE staging).

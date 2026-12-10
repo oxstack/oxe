@@ -38,6 +38,11 @@ pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT;
 /// `OXN_OP_INFO` capability bits in `rsp.v[4]`.
 pub const MOE_CAP_FFN: u32 = 1 << 0;
 pub const MOE_CAP_PER_EXPERT_WSLOT: u32 = 1 << 1;
+pub const HC_CAP_CHAIN: u32 = 1 << 2;
+
+/// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
+pub const HC_F_YCOL: u32 = 0;
+pub const HC_MAX_M: u32 = 512;
 
 /// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
 pub const MAX_SLOTS: usize = 32;
@@ -132,6 +137,24 @@ pub struct MoeFfnArgs {
     pub flags: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HcChainArgs {
+    pub x_slot: u32,
+    pub x_off: u32,
+    pub wd_slot: u32,
+    pub wd_off: u32,
+    pub wu_slot: u32,
+    pub wu_off: u32,
+    pub y_slot: u32,
+    pub y_off: u32,
+    pub r_tot: u32,
+    pub k: u32,
+    pub m: u32,
+    pub o: u32,
+    pub scale_f32_bits: u32,
+    pub flags: u32,
+}
+
 /// A buffer shared with the accelerator. `ptr` stays valid until the backend is dropped.
 /// `session` and `slot` name it in the backend: slots count from 0 in each session.
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +219,14 @@ pub trait Backend: Send {
     /// True when the loaded accelerator skeleton also advertises `MOE_F_PER_EXPERT_WSLOT` (bit 1 of
     /// `OXN_OP_INFO` `v[4]`) for zero-copy multi-slab expert weight descriptors.
     fn supports_moe_ffn_slab(&mut self) -> bool {
+        false
+    }
+    /// Fused in-VTCM HyperConnections chain (`hc_down -> scale -> HVX SiLU -> hc_up`, `OXN_OP_HC_CHAIN = 16`).
+    fn hc_chain(&mut self, _session: usize, _a: &HcChainArgs) -> Result<GemmStats, String> {
+        Err("oxn: hc_chain unsupported by backend".into())
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_OP_HC_CHAIN` (bit 2 of `OXN_OP_INFO` `v[4]`).
+    fn supports_hc_chain(&mut self) -> bool {
         false
     }
 }
