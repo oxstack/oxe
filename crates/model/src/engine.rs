@@ -26,7 +26,7 @@
 //! - Every thread computes the cheap redundant prologues itself (norms, quantisation, routing),
 //!   all with identical inputs and code, so they agree bit for bit.
 
-use crate::desc::{LayerKind, ModelDesc};
+use crate::desc::{ExpertGating, LayerKind, ModelDesc};
 use crate::plan::{Ffn, LayerTensors, Mixer, Phase, PhaseKind, Plan, Tid, Work};
 use crate::weights::{Mapping, WeightRef, WeightStore};
 use kernels_sys::{ffi, gemv_raw, ops, quantize_act, ActType, QType, QK_K};
@@ -1010,7 +1010,7 @@ pub fn ctx_mem_with_auto(
     } else {
         n_att * d.n_head_kv * hd * kv_vpad() * 2
     };
-    let conv = (d.ssm_conv_kernel - 1) * d.ssm_conv_channels();
+    let conv = d.ssm_conv_kernel.saturating_sub(1) * d.ssm_conv_channels();
     let ssm = d.ssm_n_vheads * d.ssm_head_v_dim() * d.ssm_head_v_dim();
     let group = d.n_head / d.n_head_kv;
     let acs = if dec_attn_pad_default() {
@@ -1038,7 +1038,13 @@ pub fn ctx_mem_with_auto(
             if kv.any8() {
                 pfattn::PfPath::TILED
             } else {
-                pf_attn.path(n_ctx, auto)
+                let mut p = pf_attn.path(n_ctx, auto);
+                if !d.has_qk_norm
+                    && matches!(p.kernel, pfattn::PfKernel::Fa2x | pfattn::PfKernel::Pfg)
+                {
+                    p.kernel = pfattn::PfKernel::Fa2;
+                }
+                p
             },
         ),
     }
@@ -1197,7 +1203,7 @@ impl<'a> Engine<'a> {
             .unwrap();
         let n_rec = d.n_recurrent();
         let n_att = d.n_attention() + opt.mtp.is_some() as usize;
-        let conv_len = (d.ssm_conv_kernel - 1) * d.ssm_conv_channels();
+        let conv_len = d.ssm_conv_kernel.saturating_sub(1) * d.ssm_conv_channels();
         let ssm_len = d.ssm_n_vheads * hv * hv;
         let kv = match opt.kv_type {
             Some(t) => t,
@@ -2450,7 +2456,7 @@ impl<'a> Engine<'a> {
         let hd = d.head_dim;
         let kvw = d.n_head_kv * hd;
         let kv_len = d.n_head_kv * self.n_ctx * hd;
-        let conv_len = (d.ssm_conv_kernel - 1) * d.ssm_conv_channels();
+        let conv_len = d.ssm_conv_kernel.saturating_sub(1) * d.ssm_conv_channels();
         let ssm_len = d.ssm_n_vheads * d.ssm_head_v_dim() * d.ssm_head_v_dim();
         let (cr, sr) = self.slot_ranges();
         // SAFETY: called between runs by the owner thread.
@@ -2533,7 +2539,7 @@ impl<'a> Engine<'a> {
             ffi::oxe_mrope_cache_init(
                 pos as i64,
                 d.rope_sections.as_ptr(),
-                1,
+                d.is_imrope as i32,
                 d.n_rot as i32,
                 d.n_rot as i64,
                 d.rope_freq_base,
@@ -3479,6 +3485,16 @@ impl<'a> Engine<'a> {
 
     // ---------------------------------------------------------------- attention
 
+    #[inline]
+    fn attn_gate_slice<'s>(&self, qg: &'s [f32], h: usize) -> &'s [f32] {
+        let hd = self.plan.desc.head_dim;
+        if self.plan.desc.attn_gate_separate {
+            &qg[h * hd..(h + 1) * hd]
+        } else {
+            &qg[h * 2 * hd + hd..(h + 1) * 2 * hd]
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attn_qkv(
         &self,
@@ -3492,7 +3508,10 @@ impl<'a> Engine<'a> {
     ) {
         let d = &self.plan.desc;
         let lt = self.layer(l);
-        let Mixer::Attention { q, q_norm, .. } = lt.mixer else {
+        let Mixer::Attention {
+            q, gate, q_norm, ..
+        } = lt.mixer
+        else {
             unreachable!()
         };
         for ts in tss.iter_mut() {
@@ -3503,26 +3522,55 @@ impl<'a> Engine<'a> {
         }
         let hd = d.head_dim;
         let eps = d.rms_eps;
-        let qr = qheads.start * 2 * hd..qheads.end * 2 * hd;
         let wq = *self.w(q);
-        self.mv_xn_lanes(tss, &wq, 0, qr.clone(), |_, ts| {
-            ts.qg[qr.start..].as_mut_ptr()
-        });
-        let wqn = self.w(q_norm).f32_slice();
+        if let Some(gate_tid) = gate {
+            let r = qheads.start * hd..qheads.end * hd;
+            self.mv_xn_lanes(tss, &wq, 0, r.clone(), |_, ts| ts.q[r.start..].as_mut_ptr());
+            let wg = *self.w(gate_tid);
+            self.mv_xn_lanes(tss, &wg, 0, r.clone(), |_, ts| {
+                ts.qg[r.start..].as_mut_ptr()
+            });
+        } else {
+            let qr = qheads.start * 2 * hd..qheads.end * 2 * hd;
+            self.mv_xn_lanes(tss, &wq, 0, qr.clone(), |_, ts| {
+                ts.qg[qr.start..].as_mut_ptr()
+            });
+        }
+        let wqn = q_norm.map(|id| self.w(id).f32_slice());
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: rope cache written before the run, read-only.
             let cache = unsafe { self.rope.at(ln, 0..hd) };
             for h in qheads.clone() {
-                let (a0, b0) = (h * 2 * hd, h * 2 * hd + hd);
-                ops::rms_norm_mul(&ts.qg[a0..b0], wqn, &mut ts.q[h * hd..(h + 1) * hd], eps);
-                if self.trace.is_some() {
-                    self.tr(
-                        "Qcur_normed",
-                        Some(l),
-                        d.n_head * hd,
-                        h * hd,
-                        &ts.q[h * hd..(h + 1) * hd].to_vec(),
-                    );
+                if let Some(wqn) = wqn {
+                    if gate.is_some() {
+                        ts.tmpn[..hd].copy_from_slice(&ts.q[h * hd..(h + 1) * hd]);
+                        ops::rms_norm_mul(
+                            &ts.tmpn[..hd],
+                            wqn,
+                            &mut ts.q[h * hd..(h + 1) * hd],
+                            eps,
+                        );
+                    } else {
+                        let (a0, b0) = (h * 2 * hd, h * 2 * hd + hd);
+                        ops::rms_norm_mul(
+                            &ts.qg[a0..b0],
+                            wqn,
+                            &mut ts.q[h * hd..(h + 1) * hd],
+                            eps,
+                        );
+                    }
+                    if self.trace.is_some() {
+                        self.tr(
+                            "Qcur_normed",
+                            Some(l),
+                            d.n_head * hd,
+                            h * hd,
+                            &ts.q[h * hd..(h + 1) * hd].to_vec(),
+                        );
+                    }
+                } else if gate.is_none() {
+                    let (a0, b0) = (h * 2 * hd, h * 2 * hd + hd);
+                    ts.q[h * hd..(h + 1) * hd].copy_from_slice(&ts.qg[a0..b0]);
                 }
                 // SAFETY: q head of hd floats; cache of n_rot floats.
                 unsafe {
@@ -3542,7 +3590,7 @@ impl<'a> Engine<'a> {
                             self.aq16.at(c * hd..(c + 1) * hd),
                         );
                         ops::sigmoid(
-                            &ts.qg[h * 2 * hd + hd..(h + 1) * 2 * hd],
+                            self.attn_gate_slice(&ts.qg, h),
                             self.agate.at(c * hd..(c + 1) * hd),
                         );
                         if self.kv.k8() {
@@ -3557,13 +3605,19 @@ impl<'a> Engine<'a> {
                 }
             }
             if self.trace.is_some() {
-                self.tr(
-                    "Qcur_full",
-                    Some(l),
-                    2 * d.n_head * hd,
-                    qr.start,
-                    &ts.qg[qr.clone()].to_vec(),
-                );
+                if gate.is_some() {
+                    let r = qheads.start * hd..qheads.end * hd;
+                    self.tr("attn_gate_proj", Some(l), d.n_head * hd, r.start, &ts.qg[r]);
+                } else {
+                    let qr = qheads.start * 2 * hd..qheads.end * 2 * hd;
+                    self.tr(
+                        "Qcur_full",
+                        Some(l),
+                        2 * d.n_head * hd,
+                        qr.start,
+                        &ts.qg[qr].to_vec(),
+                    );
+                }
                 self.tr(
                     "Qcur",
                     Some(l),
@@ -3649,7 +3703,7 @@ impl<'a> Engine<'a> {
         let group = d.n_head / d.n_head_kv;
         let ai = self.att_index[l];
         let kv_len = d.n_head_kv * self.n_ctx * hd;
-        let wkn = self.w(k_norm).f32_slice();
+        let wkn = k_norm.map(|id| self.w(id).f32_slice());
         for kvh in 0..d.n_head_kv {
             if !qheads.contains(&(kvh * group)) {
                 continue;
@@ -3658,7 +3712,11 @@ impl<'a> Engine<'a> {
                 // SAFETY: kraw complete (AttnQkv barrier); rope cache read-only.
                 let kr = unsafe { self.kraw.at(ln, kvh * hd..(kvh + 1) * hd) };
                 let cache = unsafe { self.rope.at(ln, 0..hd) };
-                ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
+                if let Some(wkn) = wkn {
+                    ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
+                } else {
+                    ts.kn.copy_from_slice(kr);
+                }
                 // SAFETY: hd floats; cache of n_rot floats.
                 unsafe {
                     ffi::oxe_rope_neox_inplace(ts.kn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr())
@@ -3723,7 +3781,7 @@ impl<'a> Engine<'a> {
         let ai = self.att_index[l];
         let kv_len = d.n_head_kv * self.n_ctx * hd;
         let scale = 1.0 / (hd as f32).sqrt();
-        let wkn = self.w(k_norm).f32_slice();
+        let wkn = k_norm.map(|id| self.w(id).f32_slice());
         if tss.len() == 1 {
             let ts = &mut tss[0];
             let pos = pos0;
@@ -3737,15 +3795,19 @@ impl<'a> Engine<'a> {
                     cur_kvh = kvh;
                     // SAFETY: kraw complete (AttnQkv barrier), read-only here.
                     let kr = unsafe { self.kraw.at(0, kvh * hd..(kvh + 1) * hd) };
-                    ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
-                    if self.trace.is_some() && qheads.contains(&(kvh * group)) {
-                        self.tr(
-                            "Kcur_normed",
-                            Some(l),
-                            d.n_head_kv * hd,
-                            kvh * hd,
-                            &ts.kn.clone(),
-                        );
+                    if let Some(wkn) = wkn {
+                        ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
+                        if self.trace.is_some() && qheads.contains(&(kvh * group)) {
+                            self.tr(
+                                "Kcur_normed",
+                                Some(l),
+                                d.n_head_kv * hd,
+                                kvh * hd,
+                                &ts.kn.clone(),
+                            );
+                        }
+                    } else {
+                        ts.kn.copy_from_slice(kr);
                     }
                     // SAFETY: hd floats; cache of n_rot floats.
                     unsafe {
@@ -3818,7 +3880,7 @@ impl<'a> Engine<'a> {
         let kv_len = nkv * self.n_ctx * hd;
         let n_ctx = self.n_ctx;
         let scale = 1.0 / (hd as f32).sqrt();
-        let wkn = self.w(k_norm).f32_slice();
+        let wkn = k_norm.map(|id| self.w(id).f32_slice());
         let last = pos0 + nl - 1;
         // K rows of this run's positions: computed by every thread (identical bits, as in the
         // per-head path), kept locally for the scores and stored by the designated writer (the
@@ -3829,7 +3891,11 @@ impl<'a> Engine<'a> {
             for kvh in 0..nkv {
                 // SAFETY: kraw complete (AttnQkv barrier), read-only here.
                 let kr = unsafe { self.kraw.at(ln, kvh * hd..(kvh + 1) * hd) };
-                ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
+                if let Some(wkn) = wkn {
+                    ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
+                } else {
+                    ts.kn.copy_from_slice(kr);
+                }
                 // SAFETY: hd floats; cache of n_rot floats.
                 unsafe {
                     ffi::oxe_rope_neox_inplace(ts.kn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr())
@@ -3936,9 +4002,15 @@ impl<'a> Engine<'a> {
                         self.akq.ptr_at(c0 * self.acs + a),
                         self.acs,
                         &mut tss[0].kv8s,
+                        !d.has_qk_norm,
                     );
                 }
             }
+            let dot_fn = if d.has_qk_norm {
+                ffi::oxe_dot_f16_tile
+            } else {
+                ffi::oxe_dot_f16_tile_f32
+            };
             // cache rows (< pos0): every lane attends to them
             let mut p = if self.kv.k8() { b.min(pos0).max(a) } else { a };
             while p < b.min(pos0) {
@@ -3946,7 +4018,7 @@ impl<'a> Engine<'a> {
                 // SAFETY: cache rows < pos0 complete and read-only; q16 complete (AttnQkv
                 // barrier); score columns of rows p..pe are written only by this thread.
                 unsafe {
-                    ffi::oxe_dot_f16_tile(
+                    dot_fn(
                         hd as i32,
                         self.kcache.ptr_at(kbase + p * hd),
                         hd as i64,
@@ -3967,7 +4039,7 @@ impl<'a> Engine<'a> {
                 let i = p - pos0;
                 // SAFETY: as above; the row is this thread's local copy.
                 unsafe {
-                    ffi::oxe_dot_f16_tile(
+                    dot_fn(
                         hd as i32,
                         tss[i].k16[kvh * hd..].as_ptr(),
                         hd as i64,
@@ -4238,7 +4310,7 @@ impl<'a> Engine<'a> {
         // item are written only by its thread; after the barrier each O element of (kvh, dim) rows
         // is written only by the owner of the row.
         unsafe {
-            fa.chunks_stats(tid, nth, scr, self.att_stats.as_ref());
+            fa.chunks_stats_kq_f32(tid, nth, scr, self.att_stats.as_ref(), !d.has_qk_norm);
         }
         self.ibar(ctx);
         // SAFETY: as above; every partial complete (barrier).
@@ -4303,7 +4375,7 @@ impl<'a> Engine<'a> {
                     scale,
                     &mut out,
                 );
-                ops::sigmoid(&ts.qg[h * 2 * hd + hd..(h + 1) * 2 * hd], &mut gate);
+                ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut gate);
                 // SAFETY: complete after the barrier; read only.
                 let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
                 for j in 0..hd {
@@ -4356,7 +4428,7 @@ impl<'a> Engine<'a> {
                     kv8::deq_f32(&qq, hd, &mut q);
                 }
                 f(&q, k, v, pos + 1, hd, scale, &mut ts.aout);
-                ops::sigmoid(&ts.qg[h * 2 * hd + hd..(h + 1) * 2 * hd], &mut ts.gsig);
+                ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
                 // SAFETY: O rows of our query heads.
                 let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
                 for j in 0..hd {
@@ -4395,8 +4467,13 @@ impl<'a> Engine<'a> {
         // SAFETY: cache rows < pos are complete and read-only; row pos of K is k_last, row pos
         // of V^T was written by the V owners before the AttnQkv barrier; all scratch buffers
         // hold n_ctx >= n_kv entries.
+        let head_fn = if d.has_qk_norm {
+            ffi::oxe_attn_head_f16
+        } else {
+            ffi::oxe_attn_head_f16_f32
+        };
         unsafe {
-            ffi::oxe_attn_head_f16(
+            head_fn(
                 ts.q[h * hd..].as_ptr(),
                 self.kcache.ptr_at(kbase),
                 hd as i64,
@@ -4415,7 +4492,7 @@ impl<'a> Engine<'a> {
                 ts.aout.as_mut_ptr(),
             );
         }
-        ops::sigmoid(&ts.qg[h * 2 * hd + hd..(h + 1) * 2 * hd], &mut ts.gsig);
+        ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
         // SAFETY: O rows of our query heads.
         let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
         for j in 0..hd {
@@ -4465,11 +4542,17 @@ impl<'a> Engine<'a> {
         self.mv_xn_lanes(tss, &wr, 0, rows.clone(), |ln, _| {
             self.router.ptr_at(ln, rows.start)
         });
-        // shared-expert gate (redundant on every thread)
-        let gs = self.w(lt.shexp_gate).f32_slice();
-        for ts in tss.iter_mut() {
-            let sg = ops::dot_f32(&gs[..d.n_embd], &ts.xn);
-            ts.sh_gate = ops::sigmoid1(sg);
+        // shared-expert gate (redundant on every thread); un-gated (1.0) when absent
+        if let Some(sg_tid) = lt.shexp_gate {
+            let gs = self.w(sg_tid).f32_slice();
+            for ts in tss.iter_mut() {
+                let sg = ops::dot_f32(&gs[..d.n_embd], &ts.xn);
+                ts.sh_gate = ops::sigmoid1(sg);
+            }
+        } else {
+            for ts in tss.iter_mut() {
+                ts.sh_gate = 1.0;
+            }
         }
         // shared expert gate/up rows -> h_shared slice
         if !sh_rows.is_empty() {
@@ -4500,21 +4583,50 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Routing (redundant, identical on every thread): softmax, top-k, normalised weights.
-    fn route(&self, ts: &mut ThreadState, ln: usize) {
+    /// Routing (redundant, identical on every thread):
+    /// - `Softmax`: softmax(logits), top-k, normalized weights (Qwen3.5 MoE).
+    /// - `Sigmoid`: sigmoid(logits), top-k by (probs + exp_probs_b.bias), weights from unbiased
+    ///   probs, normalized if `expert_weights_norm`, multiplied by `expert_weights_scale`
+    ///   (MiniCPM5 MoE, matching llama.cpp `build_moe_ffn`).
+    fn route(&self, ts: &mut ThreadState, l: usize, ln: usize) {
         let d = &self.plan.desc;
+        let lt = self.layer(l).moe();
         // SAFETY: router logits complete (MoeRouter barrier), read-only here.
         let lg = unsafe { self.router.at(ln, 0..d.n_expert) };
-        ops::soft_max(lg, &mut ts.probs, &mut ts.pwp);
-        ops::argsort_top_k(&ts.probs, d.n_expert_used, &mut ts.ids, &mut ts.iscr);
+        match d.expert_gating {
+            ExpertGating::Softmax => {
+                ops::soft_max(lg, &mut ts.probs, &mut ts.pwp);
+            }
+            ExpertGating::Sigmoid => {
+                ops::sigmoid(lg, &mut ts.probs);
+            }
+        }
+        let sel: &[f32] = if let Some(b_tid) = lt.exp_probs_b {
+            let bias = self.w(b_tid).f32_slice();
+            for i in 0..d.n_expert {
+                ts.pwp[i] = ts.probs[i] + bias[i];
+            }
+            &ts.pwp[..d.n_expert]
+        } else {
+            &ts.probs[..d.n_expert]
+        };
+        ops::argsort_top_k(sel, d.n_expert_used, &mut ts.ids, &mut ts.iscr);
         for j in 0..d.n_expert_used {
             ts.w[j] = ts.probs[ts.ids[j] as usize];
         }
-        // ggml_sum_rows -> ggml_clamp(6.103515625e-5, INF) -> ggml_div
-        let s = ops::sum(&ts.w);
-        let s = s.min(f32::INFINITY).max(6.103515625e-5);
-        for j in 0..d.n_expert_used {
-            ts.w[j] /= s;
+        if d.expert_weights_norm {
+            // ggml_sum_rows -> ggml_clamp(6.103515625e-5, INF) -> ggml_div
+            let s = ops::sum(&ts.w);
+            let s = s.min(f32::INFINITY).max(6.103515625e-5);
+            for x in &mut ts.w[..d.n_expert_used] {
+                *x /= s;
+            }
+        }
+        if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
+            let sc = d.expert_weights_scale;
+            for x in &mut ts.w[..d.n_expert_used] {
+                *x *= sc;
+            }
         }
     }
 
@@ -4529,7 +4641,7 @@ impl<'a> Engine<'a> {
         let lt = self.layer(l).moe();
         let n = tss.len();
         for (ln, ts) in tss.iter_mut().enumerate() {
-            self.route(ts, ln);
+            self.route(ts, l, ln);
         }
         if self.trace.is_some() && tid == 0 {
             let ts = &tss[0];
@@ -4746,7 +4858,11 @@ impl<'a> Engine<'a> {
                     let p = ts.dtmp[j * d.n_embd + i] * ts.w[j];
                     m += p;
                 }
-                let s = ts.dtmp[k * d.n_embd + i] * sg; // ffn_shexp_gated
+                let s = if lt.shexp_gate.is_some() {
+                    ts.dtmp[k * d.n_embd + i] * sg
+                } else {
+                    ts.dtmp[k * d.n_embd + i]
+                }; // ffn_shexp (gated or un-gated)
                 let f = m + s; // ffn_out
                 x2[i] = f + x1[i]; // post_moe / l_out
             }

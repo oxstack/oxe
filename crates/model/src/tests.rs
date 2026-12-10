@@ -3171,6 +3171,7 @@ fn mtp_sidecar_head_sha_ignores_model_sha_env() {
 mod dense;
 mod fprec;
 mod longctx;
+mod minicpm5;
 
 fn run_mini_fused(
     path: &std::path::Path,

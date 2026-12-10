@@ -242,9 +242,42 @@ pub mod ffi {
             p16: *mut u16,
             out: *mut f32,
         );
+        /// Same as `oxe_attn_head_f16`, accumulating KQ dot products in f32 (for models without QK-norm).
+        pub fn oxe_attn_head_f16_f32(
+            q: *const f32,
+            k: *const u16,
+            k_stride: i64,
+            k_last: *const u16,
+            vt: *const u16,
+            v_stride: i64,
+            n_kv: c_int,
+            pos_last: c_int,
+            head_dim: c_int,
+            scale: f32,
+            q16: *mut u16,
+            kq: *mut f32,
+            mask: *mut f32,
+            wp: *mut f32,
+            p16: *mut u16,
+            out: *mut f32,
+        );
         /// Block of `ggml_vec_dot_f16` results, bit-identical per element (archived docs/lab-notes/M3-ATTN.md):
         /// out[r*ox + c*oy] = dot(n, x + r*xs, y + c*ys); optional per-column `n_full` tail rule.
         pub fn oxe_dot_f16_tile(
+            n: c_int,
+            x: *const u16,
+            xs: i64,
+            nx: c_int,
+            y: *const u16,
+            ys: i64,
+            ny: c_int,
+            out: *mut f32,
+            ox: i64,
+            oy: i64,
+            n_full: *const c_int,
+        );
+        /// Same interface as `oxe_dot_f16_tile`, accumulating in f32 (for KQ scores without QK-norm).
+        pub fn oxe_dot_f16_tile_f32(
             n: c_int,
             x: *const u16,
             xs: i64,

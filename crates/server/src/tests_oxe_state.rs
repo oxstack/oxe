@@ -197,3 +197,113 @@ fn oxe_snapshot_glue_and_mtp_driver_resume_exactly_from_the_state_store() {
     std::env::remove_var("OXE_MODEL_SHA256");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn oxe_engine_runs_minicpm5_and_snapshots_roundtrip() {
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("oxe-minicpm5-server-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    std::fs::set_permissions(
+        dir.join("cache"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let model = dir.join("mini-minicpm5.gguf");
+    model::testkit::mini_minicpm5_model(&model);
+    let mut eng = engine(&model, &dir.join("cache"), 0);
+    let prompt: Vec<u32> = (0..12).map(|i| (i * 5 + 1) % 64).collect();
+    let l1 = eng.prefill(&prompt[..8]).unwrap().to_vec();
+    assert!(l1.iter().all(|v| v.is_finite()));
+    let snap = eng.snapshot().unwrap();
+    let l2 = eng.prefill(&prompt[8..]).unwrap().to_vec();
+    let tok_a = eng.decode_argmax(3).unwrap();
+    let st_a = state(&mut eng);
+
+    eng.restore(&snap).unwrap();
+    let l2_b = eng.prefill(&prompt[8..]).unwrap().to_vec();
+    let tok_b = eng.decode_argmax(3).unwrap();
+    assert_eq!(l2, l2_b);
+    assert_eq!(tok_a, tok_b);
+    assert_eq!(st_a, state(&mut eng));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_render_does_not_double_bos_when_template_emits_bos() {
+    use crate::generate::Worker;
+    use crate::service::{handle, Config, Reply, State};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokenizer::gguf_meta::Meta;
+    let strings =
+        |words: &[&str]| Meta::Array(words.iter().map(|s| Meta::Str(s.to_string())).collect());
+    let types = |ts: &[i64]| Meta::Array(ts.iter().map(|&t| Meta::Int(t)).collect());
+    let tmpl = concat!(
+        "{{- bos_token }}",
+        "{%- for m in messages %}",
+        "{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' }}",
+        "{%- endfor %}",
+        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}",
+    );
+    let md = HashMap::from([
+        ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Meta::Str("minicpm5".into())),
+        (
+            "tokenizer.ggml.tokens".into(),
+            strings(&[
+                "<s>",
+                "</s>",
+                "<|im_start|>",
+                "<|im_end|>",
+                "user",
+                "assistant",
+                "hi",
+                "Ċ",
+            ]),
+        ),
+        (
+            "tokenizer.ggml.token_type".into(),
+            types(&[3, 3, 3, 3, 1, 1, 1, 1]),
+        ),
+        ("tokenizer.ggml.merges".into(), strings(&[])),
+        ("tokenizer.ggml.bos_token_id".into(), Meta::UInt(0)),
+        ("tokenizer.ggml.eos_token_id".into(), Meta::UInt(1)),
+        ("tokenizer.ggml.add_bos_token".into(), Meta::Bool(true)),
+        ("tokenizer.chat_template".into(), Meta::Str(tmpl.into())),
+    ]);
+    let tok = tokenizer::Tokenizer::from_metadata(&md).unwrap();
+    assert!(tok.add_bos);
+    assert_eq!(tok.bos, Some(0));
+    let eng = crate::engine::StubEngine::new(256, tok.n_vocab(), 1, vec![6]);
+    let cfg = Config {
+        model_name: "minicpm5".into(),
+        model_path: "/m.gguf".into(),
+        chat_opts: chat::ServerChatOptions::default(),
+        fingerprint: "oxe-test".into(),
+        slots: false,
+        idle_reprefill: false,
+        engine_status: None,
+    };
+    let st = Arc::new(State::new(cfg, tok, Worker::new(eng, 4)).unwrap());
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1
+    });
+    let Reply::Json(code, v) = handle(
+        st,
+        "POST",
+        "/v1/chat/completions",
+        "",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .await
+    else {
+        panic!("expected JSON reply");
+    };
+    assert_eq!(code, 200, "resp: {v}");
+    // Prompt tokens should have a SINGLE BOS (0), not double [0, 0, ...]
+    // Tokens: <s>(0), <|im_start|>(2), user(4), \n(7), hi(6), <|im_end|>(3), \n(7), <|im_start|>(2), assistant(5), \n(7) = 10
+    assert_eq!(v["usage"]["prompt_tokens"], 10, "resp: {v}");
+}

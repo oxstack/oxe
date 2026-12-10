@@ -194,3 +194,40 @@ fn qwen4_prefers_a_whole_word_before_applying_merges() {
         vec![3, 2]
     );
 }
+
+#[test]
+fn minicpm5_pre_tokenizer_splits_digits_and_ignores_merges() {
+    use crate::gguf_meta::Meta;
+    let cpts: Vec<u32> = "foo12345 bar's 99".chars().map(|c| c as u32).collect();
+    let lens = crate::unicode::split_minicpm5(&cpts);
+    let mut off = 0;
+    let pieces: Vec<String> = lens
+        .into_iter()
+        .map(|l| {
+            let s: String = cpts[off..off + l]
+                .iter()
+                .map(|&c| char::from_u32(c).unwrap())
+                .collect();
+            off += l;
+            s
+        })
+        .collect();
+    assert_eq!(pieces, vec!["foo", "123", "45", " bar", "'s", " ", "99"]);
+
+    let strings =
+        |words: &[&str]| Meta::Array(words.iter().map(|s| Meta::Str(s.to_string())).collect());
+    let md = HashMap::from([
+        ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Meta::Str("minicpm5".into())),
+        (
+            "tokenizer.ggml.tokens".into(),
+            strings(&["1", "2", "3", "4", "123", "a", "b", "c", "ab", "abc"]),
+        ),
+        ("tokenizer.ggml.merges".into(), strings(&["a b", "1 2"])),
+    ]);
+    let tok = Tokenizer::from_metadata(&md).unwrap();
+    assert_eq!(tok.pre_type(), PreType::MiniCpm5);
+    // ignore_merges = true: whole pre-tokens "abc" and "123" match directly in vocab
+    assert_eq!(tok.encode("abc", false, false), vec![9]);
+    assert_eq!(tok.encode("1234", false, false), vec![4, 3]);
+}

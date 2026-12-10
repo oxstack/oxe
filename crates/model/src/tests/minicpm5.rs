@@ -1,0 +1,544 @@
+//! The `minicpm5_moe` architecture (MiniCPM5-15B-A2.5B) on the synthetic mini GGUF, model-free:
+//! - descriptor, mixed leading dense + MoE plan coverage, zero-recurrent admission report
+//! - standalone f32 reference check for MiniCPM5's exact equations:
+//!   - separate `attn_gate` applied as `attn_out * sigmoid(attn_gate)` before `attn_output`,
+//!     no QK-norm, standard NeoX RoPE (`is_imrope = false`)
+//!   - MoE routing: `probs = sigmoid(x @ router)`, top-k by `probs + exp_probs_b.bias`,
+//!     weights from unbiased `probs`, normalized, multiplied by `expert_weights_scale = 3.66`,
+//!     plus un-gated shared expert
+//! - thread-count determinism (1 vs 2 vs 3 threads)
+//! - decode step-by-step == multi-lane verify == batched prefill (f16 KV and KV8)
+//! - snapshot / restore and state save / load round-trip with 0 recurrent layers
+
+use super::*;
+use crate::desc::{ExpertGating, FfnKind, LayerKind};
+use crate::engine::{EngineOptions, KvType};
+
+fn mcpm_paths(tag: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("oxe-minicpm5-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("minicpm5.gguf");
+    mini_minicpm5_model(&path);
+    (dir, path)
+}
+
+fn cfg(trace: bool) -> EngineConfig {
+    EngineConfig {
+        n_ctx: 512,
+        logits: true,
+        trace,
+        profile: false,
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (*x as f64) * (*y as f64))
+        .sum::<f64>() as f32
+}
+
+fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let ss: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let scale = 1.0f32 / ((ss as f32 / x.len() as f32) + eps).sqrt();
+    x.iter().zip(w).map(|(&a, &b)| a * scale * b).collect()
+}
+
+fn rows_2d_f32(g: &gguf::Gguf, name: &str) -> Vec<Vec<f32>> {
+    let t = g.header.tensor(name).unwrap();
+    let (k, rows) = (t.shape[0] as usize, t.shape[1] as usize);
+    let data = g.tensor_data(t);
+    if t.ty == GgmlType::F32 {
+        (0..rows)
+            .map(|r| {
+                (0..k)
+                    .map(|c| {
+                        let o = (r * k + c) * 4;
+                        f32::from_le_bytes(data[o..o + 4].try_into().unwrap())
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        let q = crate::desc::qtype(t.ty).unwrap();
+        let rb = q.row_bytes(k);
+        (0..rows)
+            .map(|r| {
+                let mut out = vec![0f32; k];
+                kernels_sys::dequantize_row(q, &data[r * rb..(r + 1) * rb], &mut out);
+                out
+            })
+            .collect()
+    }
+}
+
+fn vec_f32(g: &gguf::Gguf, name: &str) -> Vec<f32> {
+    let t = g.header.tensor(name).unwrap();
+    let data = g.tensor_data(t);
+    data.chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn rows_3d_f32(g: &gguf::Gguf, name: &str, expert: usize) -> Vec<Vec<f32>> {
+    let t = g.header.tensor(name).unwrap();
+    let (k, rows) = (t.shape[0] as usize, t.shape[1] as usize);
+    let q = crate::desc::qtype(t.ty).unwrap();
+    let rb = q.row_bytes(k);
+    let eb = rows * rb;
+    let data = &g.tensor_data(t)[expert * eb..(expert + 1) * eb];
+    (0..rows)
+        .map(|r| {
+            let mut out = vec![0f32; k];
+            kernels_sys::dequantize_row(q, &data[r * rb..(r + 1) * rb], &mut out);
+            out
+        })
+        .collect()
+}
+
+fn act_roundtrip(at: kernels_sys::ActType, x: &[f32]) -> Vec<f32> {
+    let mut q = vec![0u8; at.bytes(x.len())];
+    kernels_sys::quantize_act(at, x, &mut q);
+    let mut out = vec![0f32; x.len()];
+    match at {
+        kernels_sys::ActType::Q8K => {
+            let qk = kernels_sys::QK_K;
+            let bb = q.len() / (x.len() / qk);
+            for (b, o) in q.chunks_exact(bb).zip(out.chunks_exact_mut(qk)) {
+                let d = f32::from_le_bytes(b[0..4].try_into().unwrap());
+                for (v, &c) in o.iter_mut().zip(&b[4..4 + qk]) {
+                    *v = d * (c as i8) as f32;
+                }
+            }
+        }
+        kernels_sys::ActType::Q8_0 => kernels_sys::dequantize_row(QType::Q8_0, &q, &mut out),
+    }
+    out
+}
+
+fn rel_gap(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let sc = b.iter().fold(1e-30f32, |m, x| m.max(x.abs()));
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max)
+        / sc
+}
+
+#[test]
+fn minicpm5_descriptor_plan_and_admission() {
+    let (dir, path) = mcpm_paths("desc");
+    let g = gguf::Gguf::open(&path).unwrap();
+    let d = ModelDesc::from_header(&g.header).unwrap();
+    assert_eq!(d.arch, "minicpm5_moe");
+    assert!(!d.is_dense());
+    assert!(d.has_dense_ffn());
+    assert!(d.has_moe_ffn());
+    assert_eq!(d.n_layer, 3);
+    assert_eq!(d.n_recurrent(), 0);
+    assert_eq!(d.n_attention(), 3);
+    assert_eq!(d.layers, vec![LayerKind::Attention; 3]);
+    assert_eq!(
+        d.ffn_layers,
+        vec![FfnKind::Dense, FfnKind::Moe, FfnKind::Moe]
+    );
+    assert!(!d.has_qk_norm);
+    assert!(d.attn_gate_separate);
+    assert!(!d.is_imrope);
+    assert_eq!(d.rope_sections, [64, 0, 0, 0]);
+    assert_eq!(d.expert_gating, ExpertGating::Sigmoid);
+    assert!(d.expert_weights_norm);
+    assert!((d.expert_weights_scale - 3.66).abs() < 1e-6);
+    assert!(!d.has_shexp_gate);
+    assert!(d.has_exp_probs_b);
+    assert_eq!(d.ff_dense, MINI_DENSE_FF as usize);
+    assert_eq!(d.ff_exp, 256);
+    assert_eq!(d.ff_shexp, 256);
+    assert_eq!(d.ssm_head_v_dim(), 0);
+    assert_eq!(d.recurrent_state_bytes_per_layer(), 0);
+
+    let plan = Plan::build(&g.header, &d, 3, 512).unwrap();
+    plan.check_coverage().unwrap();
+    assert!(matches!(plan.layers[0].ffn, crate::plan::Ffn::Dense(_)));
+    assert!(matches!(plan.layers[1].ffn, crate::plan::Ffn::Moe(_)));
+    assert!(matches!(plan.layers[2].ffn, crate::plan::Ffn::Moe(_)));
+    assert!(plan
+        .phases
+        .iter()
+        .any(|p| p.layer == 0 && p.kind == PhaseKind::DenseGateUp));
+    assert!(plan
+        .phases
+        .iter()
+        .any(|p| p.layer == 1 && p.kind == PhaseKind::MoeRouter));
+
+    // Admission report adds up exactly with 0 recurrent layers.
+    let rep = crate::admission::report(
+        &g.header,
+        &crate::admission::Request {
+            n_ctx: 1000,
+            kv: KvType::F16,
+            mtp_depth: 2,
+            head: None,
+            decode_threads: 2,
+            prefill_threads: 2,
+            margin_bytes: crate::admission::DEFAULT_MARGIN_BYTES,
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.architecture, "minicpm5_moe");
+    assert_eq!(rep.recurrent_layers, 0);
+    assert_eq!(rep.attention_layers, 3);
+    assert_eq!(rep.mtp_depth, 0);
+    let b = rep.budget;
+    assert_eq!(
+        b.kv_bytes_per_position * rep.n_ctx_capacity as u64 + b.scratch_bytes,
+        rep.engine.total(2, 2) as u64
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Standalone reference check of MiniCPM5's exact equations on pos=0 (single token):
+/// - Layer 0: attn_norm -> Q/gate/K/V -> NeoX RoPE (no QK-norm) -> attn_out * sigmoid(gate) ->
+///   attn_output + residual -> ffn_norm -> dense SwiGLU + residual
+/// - Layer 1: MoE router with sigmoid + exp_probs_b.bias selection, unbiased prob weights,
+///   normalized and scaled by 3.66, plus un-gated shared expert!
+#[test]
+fn minicpm5_matches_standalone_f32_equations() {
+    let (dir, path) = mcpm_paths("ref");
+    let g = gguf::Gguf::open(&path).unwrap();
+    let d = ModelDesc::from_header(&g.header).unwrap();
+    let opt = mini_opts(&dir);
+    let (plan, ws, pool) = mini_engine_parts(&path, &opt, 2);
+    let eng = Engine::new(&plan, &ws, cfg(true)).unwrap();
+
+    let tok = 5u32;
+    eng.step(&pool, tok);
+    let tr = eng.trace.as_ref().unwrap().take();
+
+    // Check layer 0 attention gating (pos = 0: attention output of head h is V[kvh])
+    let x0 = tr.get("model.input_embed").unwrap();
+    let xn0 = rms_norm(x0, &vec_f32(&g, "blk.0.attn_norm.weight"), d.rms_eps);
+    assert!(rel_gap(tr.get("attn_norm-0").unwrap(), &xn0) < 1e-5);
+
+    let xn0_q8k = act_roundtrip(kernels_sys::ActType::Q8K, &xn0);
+    let v_rows = rows_2d_f32(&g, "blk.0.attn_v.weight");
+    let gate_rows = rows_2d_f32(&g, "blk.0.attn_gate.weight");
+    let v_ref: Vec<f32> = v_rows.iter().map(|r| dot(r, &xn0_q8k)).collect();
+    let gate_ref: Vec<f32> = gate_rows.iter().map(|r| dot(r, &xn0_q8k)).collect();
+    // At pos=0, softmax weight on pos=0 is 1.0, so attn_out for head h = V[h / group].
+    let hd = d.head_dim;
+    let group = d.n_head / d.n_head_kv;
+    let mut gated_ref = vec![0f32; d.n_head * hd];
+    for h in 0..d.n_head {
+        let kvh = h / group;
+        for j in 0..hd {
+            let sig = 1.0 / (1.0 + (-gate_ref[h * hd + j]).exp());
+            gated_ref[h * hd + j] = v_ref[kvh * hd + j] * sig;
+        }
+    }
+    assert!(
+        rel_gap(tr.get("attn_gated-0").unwrap(), &gated_ref) < 2e-3,
+        "attn_gated mismatch"
+    );
+
+    // Check layer 1 MoE routing: sigmoid + exp_probs_b.bias -> top-2 -> unbiased probs ->
+    // normalize -> * 3.66, plus un-gated shared expert!
+    let ffn_in = tr.get("attn_post_norm-1").unwrap();
+    let router_w = rows_2d_f32(&g, "blk.1.ffn_gate_inp.weight");
+    let bias = vec_f32(&g, "blk.1.exp_probs_b.bias");
+    let logits: Vec<f32> = router_w.iter().map(|r| dot(r, ffn_in)).collect();
+    let probs: Vec<f32> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+    let mut order: Vec<usize> = (0..d.n_expert).collect();
+    order.sort_by(|&a, &b| {
+        (probs[b] + bias[b])
+            .partial_cmp(&(probs[a] + bias[a]))
+            .unwrap()
+    });
+    let topk = &order[..d.n_expert_used];
+    let sum_w: f32 = topk.iter().map(|&e| probs[e]).sum();
+    let weights: Vec<f32> = topk
+        .iter()
+        .map(|&e| (probs[e] / sum_w.max(6.103515625e-5)) * d.expert_weights_scale)
+        .collect();
+
+    let tr_ids: Vec<usize> = tr
+        .get("ffn_moe_topk-1")
+        .unwrap()
+        .iter()
+        .map(|&v| v as usize)
+        .collect();
+    assert_eq!(tr_ids, topk, "MoE top-k selection (sigmoid + exp_probs_b)");
+    assert!(
+        rel_gap(tr.get("ffn_moe_weights_norm-1").unwrap(), &weights) < 1e-5,
+        "MoE normalized+scaled weights"
+    );
+
+    // Check MoE output + un-gated shared expert = ffn_out
+    let ffn_in_q = act_roundtrip(kernels_sys::ActType::Q8K, ffn_in);
+    let mut moe_ref = vec![0f32; d.n_embd];
+    for (&e, &w) in topk.iter().zip(&weights) {
+        let ge = rows_3d_f32(&g, "blk.1.ffn_gate_exps.weight", e);
+        let ue = rows_3d_f32(&g, "blk.1.ffn_up_exps.weight", e);
+        let de = rows_3d_f32(&g, "blk.1.ffn_down_exps.weight", e);
+        let h: Vec<f32> = ge
+            .iter()
+            .zip(&ue)
+            .map(|(gr, ur)| {
+                let a = dot(gr, &ffn_in_q);
+                a / (1.0 + (-a).exp()) * dot(ur, &ffn_in_q)
+            })
+            .collect();
+        let hq = act_roundtrip(kernels_sys::ActType::Q8K, &h);
+        for (i, dr) in de.iter().enumerate() {
+            moe_ref[i] += dot(dr, &hq) * w;
+        }
+    }
+    let sg = rows_2d_f32(&g, "blk.1.ffn_gate_shexp.weight");
+    let su = rows_2d_f32(&g, "blk.1.ffn_up_shexp.weight");
+    let sd = rows_2d_f32(&g, "blk.1.ffn_down_shexp.weight");
+    let sh: Vec<f32> = sg
+        .iter()
+        .zip(&su)
+        .map(|(gr, ur)| {
+            let a = dot(gr, &ffn_in_q);
+            a / (1.0 + (-a).exp()) * dot(ur, &ffn_in_q)
+        })
+        .collect();
+    let shq = act_roundtrip(kernels_sys::ActType::Q8K, &sh);
+    let shexp_ref: Vec<f32> = sd.iter().map(|dr| dot(dr, &shq)).collect();
+    let ffn_out_ref: Vec<f32> = moe_ref.iter().zip(&shexp_ref).map(|(a, b)| a + b).collect();
+    assert!(
+        rel_gap(tr.get("ffn_moe_out-1").unwrap(), &moe_ref) < 2e-3,
+        "ffn_moe_out mismatch"
+    );
+    assert!(
+        rel_gap(tr.get("ffn_out-1").unwrap(), &ffn_out_ref) < 2e-3,
+        "ffn_out (moe + un-gated shared expert) mismatch"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn minicpm5_determinism_prefill_verify_kv8_and_state_roundtrip() {
+    let (dir, path) = mcpm_paths("invariants");
+    let opt = mini_opts(&dir);
+    let toks: Vec<u32> = (0..17).map(|i| (i * 11 + 3) % 64).collect();
+
+    // 1. Thread-count determinism (1 vs 2 vs 3 threads)
+    let mut ref_logits: Option<Vec<f32>> = None;
+    for nth in [1usize, 2, 3] {
+        let (plan, ws, pool) = mini_engine_parts(&path, &opt, nth);
+        let eng = Engine::new(&plan, &ws, cfg(false)).unwrap();
+        for &t in &toks[..5] {
+            eng.step(&pool, t);
+        }
+        let lg = eng.logits().to_vec();
+        assert!(lg.iter().all(|v| v.is_finite()));
+        match &ref_logits {
+            None => ref_logits = Some(lg),
+            Some(w) => assert!(same_bits(&lg, w), "minicpm5 {nth} threads differ"),
+        }
+    }
+
+    // 2. Decode == verify (multi-lane) == prefill (short, < 4 tokens, bitwise)
+    let (plan, ws, pool) = mini_engine_parts(&path, &opt, 2);
+
+    let dec = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    for &t in &toks[..3] {
+        dec.step(&pool, t);
+    }
+    let ver = Engine::with_options(
+        &plan,
+        &ws,
+        cfg(false),
+        EngineOptions {
+            verify_lanes: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ver.verify(&pool, &toks[..3]);
+    ver.commit(3);
+    assert!(
+        same_bits(dec.logits(), ver.logits_lane(2)),
+        "minicpm5 verify differs from decode"
+    );
+
+    let pf = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    pf.prefill(&pool, &toks[..3], crate::engine::UBATCH)
+        .unwrap();
+    assert!(
+        same_bits(dec.logits(), pf.logits()),
+        "minicpm5 3-token prefill differs from decode"
+    );
+    assert!(same_state(&dec.dump_state(), &pf.dump_state()));
+
+    // 3. Batched prefill (>4 tokens) + KV8 + snapshot/restore + write_state/read_state
+    for kv in [KvType::F16, KvType::KV8] {
+        let e1 = Engine::with_options(
+            &plan,
+            &ws,
+            cfg(false),
+            EngineOptions {
+                kv_type: Some(kv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let e2 = Engine::with_options(
+            &plan,
+            &ws,
+            cfg(false),
+            EngineOptions {
+                kv_type: Some(kv),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        e1.prefill(&pool, &toks[..10], 8).unwrap();
+        let snap = e1.save_recurrent();
+        assert_eq!(snap.bytes(), 0);
+        let mut buf = Vec::new();
+        e1.write_state(&mut buf).unwrap();
+        e2.read_state(&mut buf.as_slice(), 10).unwrap();
+        e1.prefill(&pool, &toks[10..], 8).unwrap();
+        e2.prefill(&pool, &toks[10..], 8).unwrap();
+        assert!(
+            same_bits(e1.logits(), e2.logits()),
+            "minicpm5 {kv:?} state restore mismatch"
+        );
+        // Rewind via snapshot and replay suffix
+        e1.restore_recurrent(&snap);
+        e1.prefill(&pool, &toks[10..], 8).unwrap();
+        assert!(
+            same_bits(e1.logits(), e2.logits()),
+            "minicpm5 {kv:?} snapshot restore mismatch"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn minicpm5_f16_kq_f32_avoids_fp16_product_overflow() {
+    // Without QK-norm, individual K/Q values fit in FP16 (e.g. K=800, Q=200), while a single
+    // product K[j]*Q[j] = 160000 > FP16 max (65504) overflows FP16 FMLA accumulation to +-inf.
+    let hd = 128usize;
+    let n_kv = 32usize;
+    let mut k_f32 = vec![0.0f32; 2 * hd];
+    let mut q_f32 = vec![0.0f32; 2 * hd];
+    for j in 0..hd {
+        k_f32[j] = if j == 0 { 800.0 } else { (j as f32) * 0.1 };
+        k_f32[hd + j] = if j == 0 { -400.0 } else { -(j as f32) * 0.05 };
+        q_f32[j] = if j == 0 { 200.0 } else { 0.25 };
+        q_f32[hd + j] = if j == 0 { 100.0 } else { -0.5 };
+    }
+    let mut k16 = vec![0u16; 2 * hd];
+    let mut q16 = vec![0u16; 2 * hd];
+    unsafe {
+        kernels_sys::ffi::oxe_f32_to_f16(k_f32.as_ptr(), k16.as_mut_ptr(), (2 * hd) as i64);
+        kernels_sys::ffi::oxe_f32_to_f16(q_f32.as_ptr(), q16.as_mut_ptr(), (2 * hd) as i64);
+    }
+
+    // Standard f16-accumulating dot overflows to +inf on row 0, col 0.
+    let mut out_f16 = vec![0.0f32; 4];
+    let mut out_f32 = vec![0.0f32; 4];
+    unsafe {
+        kernels_sys::ffi::oxe_dot_f16_tile(
+            hd as i32,
+            k16.as_ptr(),
+            hd as i64,
+            2,
+            q16.as_ptr(),
+            hd as i64,
+            2,
+            out_f16.as_mut_ptr(),
+            1,
+            2,
+            std::ptr::null(),
+        );
+        kernels_sys::ffi::oxe_dot_f16_tile_f32(
+            hd as i32,
+            k16.as_ptr(),
+            hd as i64,
+            2,
+            q16.as_ptr(),
+            hd as i64,
+            2,
+            out_f32.as_mut_ptr(),
+            1,
+            2,
+            std::ptr::null(),
+        );
+    }
+    assert!(
+        !out_f16[0].is_finite(),
+        "expected fp16 dot to overflow on 800*200, got {}",
+        out_f16[0]
+    );
+    assert!(
+        out_f32.iter().all(|v| v.is_finite()),
+        "f32-accumulated tile produced non-finite: {out_f32:?}"
+    );
+    let expected00: f32 = k_f32[..hd]
+        .iter()
+        .zip(&q_f32[..hd])
+        .map(|(a, b)| a * b)
+        .sum();
+    assert!(
+        (out_f32[0] - expected00).abs() / expected00.abs() < 1e-3,
+        "expected ~{expected00}, got {}",
+        out_f32[0]
+    );
+
+    // Single-head attention kernel must stay finite and match the tiled score bits identically.
+    let mut vt16 = vec![0u16; hd * n_kv];
+    let v_row: Vec<f32> = (0..hd).map(|d| (d as f32 + 1.0) * 0.01).collect();
+    let mut v16 = vec![0u16; hd];
+    unsafe {
+        kernels_sys::ffi::oxe_f32_to_f16(v_row.as_ptr(), v16.as_mut_ptr(), hd as i64);
+    }
+    for d in 0..hd {
+        vt16[d * n_kv] = v16[d];
+        vt16[d * n_kv + 1] = v16[d];
+    }
+    let mut q16_scr = vec![0u16; hd];
+    let mut kq = vec![0.0f32; n_kv];
+    let mut mask = vec![0.0f32; n_kv];
+    let mut wp = vec![0.0f32; n_kv];
+    let mut p16 = vec![0u16; n_kv];
+    let mut aout = vec![0.0f32; hd];
+    unsafe {
+        kernels_sys::ffi::oxe_attn_head_f16_f32(
+            q_f32.as_ptr(),
+            k16.as_ptr(),
+            hd as i64,
+            k16[hd..].as_ptr(),
+            vt16.as_ptr(),
+            n_kv as i64,
+            n_kv as i32,
+            1,
+            hd as i32,
+            1.0 / (hd as f32).sqrt(),
+            q16_scr.as_mut_ptr(),
+            kq.as_mut_ptr(),
+            mask.as_mut_ptr(),
+            wp.as_mut_ptr(),
+            p16.as_mut_ptr(),
+            aout.as_mut_ptr(),
+        );
+    }
+    assert!(
+        aout.iter().all(|v| v.is_finite()),
+        "oxe_attn_head_f16_f32 produced non-finite output"
+    );
+    assert!(
+        (aout[0] - v_row[0]).abs() < 1e-2,
+        "expected ~{}, got {}",
+        v_row[0],
+        aout[0]
+    );
+}

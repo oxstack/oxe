@@ -1084,3 +1084,53 @@ fn qwen4_resolves_openai_medium_and_explicit_thinking_override() {
         apply(&tmpl, &inp).unwrap();
     }
 }
+
+#[test]
+fn minicpm5_template_renders_reverse_slice_and_thinking() {
+    let src = concat!(
+        "{{- bos_token }}",
+        "{%- set ns = namespace(last_query_index=messages|length - 1) %}",
+        "{%- for message in messages[::-1] %}",
+        "{%- set index = (messages|length - 1) - loop.index0 %}",
+        "{%- if message.role == 'user' %}{%- set ns.last_query_index = index %}{%- endif %}",
+        "{%- endfor %}",
+        "{%- for message in messages %}",
+        "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}",
+        "{%- endfor %}",
+        "{%- if add_generation_prompt %}",
+        "{{- '<|im_start|>assistant\\n' }}",
+        "{%- if enable_thinking is defined %}",
+        "{%- if enable_thinking is false %}{{- '<think>\\n\\n</think>\\n\\n' }}",
+        "{%- elif enable_thinking is true %}{{- '<think>\\n' }}{%- endif %}",
+        "{%- endif %}",
+        "{%- endif %}",
+    );
+    let tmpl = ChatTemplate::new(src, "<s>", "</s>").unwrap();
+    assert!(tmpl.supports_thinking);
+    let body = json!({
+        "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+        "chat_template_kwargs": {"enable_thinking": false}
+    });
+    let inp = chat_inputs(&body, &ServerChatOptions::default(), &tmpl).unwrap();
+    let app = apply(&tmpl, &inp).unwrap();
+    assert_eq!(
+        app.prompt,
+        "<s><|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    let mut sess = Session::new(
+        ParserConfig {
+            format: tmpl.format,
+            tools: vec![],
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
+            reasoning_format: ReasoningFormat::Deepseek,
+            supports_thinking: true,
+            lenient: true,
+        },
+        app.generation_prompt,
+        Box::new(|| "id0".into()),
+    );
+    sess.feed("2 + 2 = 4.", true).unwrap();
+    assert_eq!(sess.msg().content, "2 + 2 = 4.");
+    assert_eq!(sess.msg().reasoning_content, "");
+}

@@ -702,6 +702,15 @@ impl Tile {
     /// Pointers valid as documented on the fields; `scr` built for at least `ncol` columns of `hd`;
     /// `ncol <= PFA_MAX_COLS`, `n_ctx % 32 == 0`, `last() < n_ctx`.
     pub unsafe fn run(&self, scr: &mut Scratch) {
+        self.run_kq_f32(scr, false);
+    }
+
+    /// [`Self::run`] with optional f32 accumulation for KQ scores (`kq_f32 = true` for
+    /// architectures without QK-norm).
+    ///
+    /// # Safety
+    /// As [`Self::run`].
+    pub unsafe fn run_kq_f32(&self, scr: &mut Scratch, kq_f32: bool) {
         let (hd, ncol, group) = (self.hd, self.ncol, self.group);
         assert!(
             ncol >= 1 && ncol <= scr.ncol && hd == scr.hd && ncol <= PFA_MAX_COLS && group >= 1
@@ -713,13 +722,18 @@ impl Tile {
         acc.fill(0.0);
         scr.m[..ncol].fill(f32::NEG_INFINITY);
         scr.l[..ncol].fill(0.0);
+        let dot_fn = if kq_f32 {
+            ffi::oxe_dot_f16_tile_f32
+        } else {
+            ffi::oxe_dot_f16_tile
+        };
         let mut s0 = 0;
         while s0 < n32 {
             let e = (s0 + PFA_CH).min(n32);
             let len = e - s0;
             let kr = rows.min(e) - s0;
             // scores of the chunk's K rows (rows >= rows are masked for every column: not computed)
-            ffi::oxe_dot_f16_tile(
+            dot_fn(
                 hd as i32,
                 self.k.add(s0 * hd),
                 hd as i64,

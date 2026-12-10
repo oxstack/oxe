@@ -23,19 +23,23 @@ pub enum Mixer {
     },
     Attention {
         q: Tid,
+        /// Separate attention output gate (`minicpm5_moe`: `attn_gate.weight`).
+        /// When `None`, the gate is interleaved per-head inside `q` (`qwen35moe`/`qwen35`).
+        gate: Option<Tid>,
         k: Tid,
         v: Tid,
-        q_norm: Tid,
-        k_norm: Tid,
+        q_norm: Option<Tid>,
+        k_norm: Option<Tid>,
         out: Tid,
     },
 }
 
-/// The MoE FFN of a layer: router, routed experts and the gated shared expert.
+/// The MoE FFN of a layer: router, optional selection bias, routed experts and shared expert.
 #[derive(Clone, Debug)]
 pub struct MoeTensors {
     pub router: Tid,
-    pub shexp_gate: Tid,
+    pub exp_probs_b: Option<Tid>,
+    pub shexp_gate: Option<Tid>,
     pub gate_exps: Tid,
     pub up_exps: Tid,
     pub down_exps: Tid,
@@ -45,17 +49,23 @@ pub struct MoeTensors {
 }
 
 impl MoeTensors {
-    pub fn all(&self) -> [Tid; 8] {
-        [
+    pub fn all(&self) -> Vec<Tid> {
+        let mut v = vec![
             self.router,
-            self.shexp_gate,
             self.gate_exps,
             self.up_exps,
             self.down_exps,
             self.gate_shexp,
             self.up_shexp,
             self.down_shexp,
-        ]
+        ];
+        if let Some(b) = self.exp_probs_b {
+            v.push(b);
+        }
+        if let Some(g) = self.shexp_gate {
+            v.push(g);
+        }
+        v
     }
 }
 
@@ -110,12 +120,24 @@ impl LayerTensors {
             } => v.extend([qkv, z, beta, alpha, conv1d, a, dt_bias, norm, out]),
             Mixer::Attention {
                 q,
+                gate,
                 k,
                 v: vv,
                 q_norm,
                 k_norm,
                 out,
-            } => v.extend([q, k, vv, q_norm, k_norm, out]),
+            } => {
+                v.extend([q, k, vv, out]);
+                if let Some(g) = gate {
+                    v.push(g);
+                }
+                if let Some(qn) = q_norm {
+                    v.push(qn);
+                }
+                if let Some(kn) = k_norm {
+                    v.push(kn);
+                }
+            }
         }
         v
     }
@@ -318,14 +340,27 @@ impl Plan {
                 },
                 LayerKind::Attention => Mixer::Attention {
                     q: t("attn_q.weight")?,
+                    gate: if desc.attn_gate_separate {
+                        Some(t("attn_gate.weight")?)
+                    } else {
+                        None
+                    },
                     k: t("attn_k.weight")?,
                     v: t("attn_v.weight")?,
-                    q_norm: t("attn_q_norm.weight")?,
-                    k_norm: t("attn_k_norm.weight")?,
+                    q_norm: if desc.has_qk_norm {
+                        Some(t("attn_q_norm.weight")?)
+                    } else {
+                        None
+                    },
+                    k_norm: if desc.has_qk_norm {
+                        Some(t("attn_k_norm.weight")?)
+                    } else {
+                        None
+                    },
                     out: t("attn_output.weight")?,
                 },
             };
-            let ffn = if desc.is_dense() {
+            let ffn = if desc.layer_is_dense(il) {
                 Ffn::Dense(DenseFfn {
                     gate: t("ffn_gate.weight")?,
                     up: t("ffn_up.weight")?,
@@ -334,7 +369,16 @@ impl Plan {
             } else {
                 Ffn::Moe(MoeTensors {
                     router: t("ffn_gate_inp.weight")?,
-                    shexp_gate: t("ffn_gate_inp_shexp.weight")?,
+                    exp_probs_b: if desc.has_exp_probs_b {
+                        Some(t("exp_probs_b.bias")?)
+                    } else {
+                        None
+                    },
+                    shexp_gate: if desc.has_shexp_gate {
+                        Some(t("ffn_gate_inp_shexp.weight")?)
+                    } else {
+                        None
+                    },
                     gate_exps: t("ffn_gate_exps.weight")?,
                     up_exps: t("ffn_up_exps.weight")?,
                     down_exps: t("ffn_down_exps.weight")?,
@@ -343,9 +387,14 @@ impl Plan {
                     down_shexp: t("ffn_down_shexp.weight")?,
                 })
             };
+            let post_norm = if desc.arch == "minicpm5_moe" {
+                t("ffn_norm.weight")?
+            } else {
+                t("post_attention_norm.weight")?
+            };
             layers.push(LayerTensors {
                 attn_norm: t("attn_norm.weight")?,
-                post_norm: t("post_attention_norm.weight")?,
+                post_norm,
                 mixer,
                 ffn,
             });
@@ -419,7 +468,7 @@ impl Plan {
                     });
                 }
             }
-            if d.is_dense() {
+            if d.layer_is_dense(il) {
                 // gate/up in whole 256-row blocks: each thread quantises the h blocks it wrote
                 // for the down projection before the barrier (one phase less than the MoE)
                 let work = split(d.ff_dense / kernels_sys::QK_K, n)

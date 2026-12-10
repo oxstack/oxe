@@ -324,8 +324,14 @@ pub unsafe fn scores_q8(
     out: *mut f32,
     oy: usize,
     sc: &mut Kv8Scratch,
+    kq_f32: bool,
 ) {
     let rb = row_bytes(hd);
+    let dot_fn = if kq_f32 {
+        ffi::oxe_dot_f16_tile_f32
+    } else {
+        ffi::oxe_dot_f16_tile
+    };
     let mut p = p0;
     while p < p1 {
         let pe = (p + K_ROWS).min(p1);
@@ -333,7 +339,7 @@ pub unsafe fn scores_q8(
         // rows of one KV head are contiguous: one dequantisation run for the chunk
         let src = std::slice::from_raw_parts(krows.add(p * rb), (pe - p) * rb);
         deq_f16(src, n, &mut sc.f32s, &mut sc.f16s);
-        ffi::oxe_dot_f16_tile(
+        dot_fn(
             hd as i32,
             sc.f16s.as_ptr(),
             hd as i64,

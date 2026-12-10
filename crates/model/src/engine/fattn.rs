@@ -147,6 +147,22 @@ impl Fa {
         scr: &mut FaScratch,
         stats: Option<&[AtomicU64; 3]>,
     ) {
+        self.chunks_stats_kq_f32(tid, nth, scr, stats, false)
+    }
+
+    /// [`Self::chunks_stats`] with optional f32 accumulation for KQ scores (`kq_f32 = true` for
+    /// architectures without QK-norm).
+    ///
+    /// # Safety
+    /// As [`Self::chunks`].
+    pub unsafe fn chunks_stats_kq_f32(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        stats: Option<&[AtomicU64; 3]>,
+        kq_f32: bool,
+    ) {
         let (hd, group, nl, pos0) = (self.hd, self.group, self.nl, self.pos0);
         let ncol = self.ncol();
         let last = self.last();
@@ -163,6 +179,11 @@ impl Fa {
         if scr.nv.len() < ncol {
             scr.nv.resize(ncol, 0);
         }
+        let dot_fn = if kq_f32 {
+            ffi::oxe_dot_f16_tile_f32
+        } else {
+            ffi::oxe_dot_f16_tile
+        };
         let s = scr.s.as_mut_ptr();
         for it in items * tid / nth..items * (tid + 1) / nth {
             let (kvh, ch) = (it / nch, it % nch);
@@ -173,7 +194,7 @@ impl Fa {
             // cache rows (< pos0): every lane attends to them
             let ce = e.min(pos0);
             if s0 < ce {
-                ffi::oxe_dot_f16_tile(
+                dot_fn(
                     hd as i32,
                     self.k.add((kvh * self.n_ctx + s0) * hd),
                     hd as i64,
@@ -190,7 +211,7 @@ impl Fa {
             // this run's rows: row pos0+i is seen by lanes i..nl (their columns are contiguous)
             for p in s0.max(pos0)..e.min(last + 1) {
                 let i = p - pos0;
-                ffi::oxe_dot_f16_tile(
+                dot_fn(
                     hd as i32,
                     self.k_local[i].add(kvh * hd),
                     hd as i64,
