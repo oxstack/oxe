@@ -551,6 +551,10 @@ fn load_phases(info: &model::weights::LoadInfo) -> serde_json::Value {
 fn setup(a: &Args, n_ctx: usize) -> Setup {
     let cpus = a.cpus();
     let t0 = Instant::now();
+    #[cfg_attr(
+        not(any(feature = "npu-device", feature = "npu-prefill")),
+        allow(unused_mut)
+    )]
     let mut loaded =
         open(&a.model(), cpus.len(), n_ctx, &a.load_opts()).unwrap_or_else(|e| die(&e));
     if let Some(mode) = a.get("shared-experts") {
@@ -3292,9 +3296,20 @@ fn maybe_npu_prefill(a: &Args, eng: &mut Engine) {
     }
     #[cfg(feature = "npu-prefill")]
     {
-        if !["device", "emu"].contains(&mode) {
-            die("--npu-prefill must be device or emu");
+        let (backend_mode, fmt_override) = match mode.split_once(':') {
+            Some((m, f)) => (m, Some(f)),
+            None => (mode, None),
+        };
+        if !["device", "emu"].contains(&backend_mode) {
+            die("--npu-prefill must be device|device:w8|device:fp16|emu|emu:w8|emu:fp16");
         }
+        let weights = match fmt_override {
+            None | Some("w8") => oxn::wfmt::WFmt::W8,
+            Some("fp16") => oxn::wfmt::WFmt::Fp16,
+            Some(other) => die(&format!(
+                "--npu-prefill: unsupported weight format {other:?} (expected w8 or fp16)"
+            )),
+        };
         let g = gguf::Gguf::open(a.model()).unwrap_or_else(|e| die(&e.to_string()));
         let dir = model::weights::cache_dir(a.load_opts().cache_dir.as_deref())
             .unwrap_or_else(|e| die(&e));
@@ -3307,26 +3322,27 @@ fn maybe_npu_prefill(a: &Args, eng: &mut Engine) {
             g.release_range(t, 0, t.bytes() as usize);
             g.drop_cache(t);
         }
-        let backend: Box<dyn oxn::Backend> = if mode == "emu" {
+        let backend: Box<dyn oxn::Backend> = if backend_mode == "emu" {
             Box::new(oxn::emu::Emu::new(8 << 20, 1))
         } else {
             if !cfg!(feature = "npu-device") {
                 die("build with the npu-device feature");
             }
-            let go = a
-                .get("npu-go-file")
-                .unwrap_or_else(|| die("device prefill needs --npu-go-file for guard handshake"));
-            println!(
-                "{}",
-                json!({"event":"ready_before_device","pid":std::process::id()})
-            );
-            std::io::stdout().flush().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !Path::new(go).is_file() {
-                if Instant::now() > deadline {
-                    die("guard handshake timeout; no NPU opened");
+            if let Some(go) = a.get("npu-go-file") {
+                println!(
+                    "{}",
+                    json!({"event":"ready_before_device","pid":std::process::id()})
+                );
+                std::io::stdout().flush().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !Path::new(go).is_file() {
+                    if Instant::now() > deadline {
+                        die("guard handshake timeout; no NPU opened");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+            } else if std::env::var("OXN_ATTENDED").as_deref() != Ok("1") {
+                die("device prefill needs --npu-go-file or OXN_ATTENDED=1");
             }
             #[cfg(feature = "npu-device")]
             {
@@ -3343,6 +3359,7 @@ fn maybe_npu_prefill(a: &Args, eng: &mut Engine) {
                 &sha,
                 backend,
                 model::npu_prefill::Config {
+                    weights,
                     audit_original: a.get("npu-audit") == Some("1"),
                     recurrent: model::npu_prefill::RecurrentMode::parse(
                         a.get("npu-recurrent").unwrap_or("native"),

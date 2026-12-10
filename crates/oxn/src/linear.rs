@@ -337,6 +337,14 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// True if the underlying backend advertises `MOE_KIND_Q6K_8X8` (`kind = 6`) support.
+    pub fn supports_moe_ffn_q6k(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.supports_moe_ffn_q6k())
+            .unwrap_or(false)
+    }
+
     /// True if the underlying backend advertises `OXN_OP_HC_CHAIN` support and weights are W8.
     pub fn supports_hc_chain(&self) -> bool {
         self.cfg.weights == WFmt::W8
