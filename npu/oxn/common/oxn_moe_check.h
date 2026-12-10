@@ -24,16 +24,28 @@ enum oxn_moe_kind {
 };
 
 /* Flags (a[13]) */
-#define OXN_MOE_F_FULL      0u  /* gate + up + SwiGLU + down -> Y[R_e*32, K] */
-#define OXN_MOE_F_GATE_ONLY 1u  /* probe/test: gate only -> Y[R_e*32, FF] */
+#define OXN_MOE_F_FULL             0u  /* gate + up + SwiGLU + down -> Y[R_e*32, K] */
+#define OXN_MOE_F_GATE_ONLY        1u  /* probe/test: gate only -> Y[R_e*32, FF] */
+#define OXN_MOE_F_PER_EXPERT_WSLOT 2u  /* high 16 bits of desc.r_tiles carry per-expert w_slot */
+#define OXN_MOE_F_KNOWN            (OXN_MOE_F_GATE_ONLY | OXN_MOE_F_PER_EXPERT_WSLOT)
 
-/* Per-expert descriptor (16 bytes, array of E entries in desc_slot + desc_off) */
+/* Per-expert descriptor (16 bytes, array of E entries in desc_slot + desc_off).
+ * When OXN_MOE_F_PER_EXPERT_WSLOT is clear: r_tiles is R_e (1..16) and w_off is relative to a[2]/a[3].
+ * When OXN_MOE_F_PER_EXPERT_WSLOT is set:   low 16 bits = R_e (1..16), high 16 bits = w_slot (0..31),
+ *                                           and w_off is relative to slot[w_slot].va (a[3] ignored). */
 struct oxn_moe_desc {
     uint32_t x_off;    /* byte offset from x_base to expert X tiles [R_e][K/32], 128B aligned */
-    uint32_t w_off;    /* byte offset from w_base to expert [gate|up|down], 128B aligned */
+    uint32_t w_off;    /* byte offset from w_base (or slot[w_slot].va) to [gate|up|down], 128B aligned */
     uint32_t y_off;    /* byte offset from y_base to expert Y tiles [R_e][O/32], 128B aligned */
-    uint32_t r_tiles;  /* padded row tiles R_e = ceil(T_e / 32), 1..16 */
+    uint32_t r_tiles;  /* padded row tiles R_e = ceil(T_e / 32), 1..16 (plus optional w_slot << 16) */
 };
+
+static inline uint32_t oxn_moe_desc_rtiles(uint32_t raw, uint32_t flags) {
+    return (flags & OXN_MOE_F_PER_EXPERT_WSLOT) ? (raw & 0xffffu) : raw;
+}
+static inline uint32_t oxn_moe_desc_wslot(uint32_t raw, uint32_t flags, uint32_t fallback_slot) {
+    return (flags & OXN_MOE_F_PER_EXPERT_WSLOT) ? (raw >> 16) : fallback_slot;
+}
 
 static inline uint32_t oxn_moe_kind_valid(uint32_t kind) {
     return kind == OXN_MOE_LUT4_IQ4_XS || kind == OXN_MOE_LUT4_IQ3_S ||
@@ -82,7 +94,7 @@ static inline int oxn_moe_ffn_check(const uint32_t *a, const struct oxn_slot_vie
     const uint32_t gk = a[11], dk = a[12], flags = a[13];
     if (!K || (K % 256u) || K > 4096u || !FF || (FF % 256u) || FF > 4096u ||
         !E || E > 256u || !oxn_moe_kind_valid(gk) || !oxn_moe_kind_valid(dk) ||
-        (flags != OXN_MOE_F_FULL && flags != OXN_MOE_F_GATE_ONLY)) {
+        (flags & ~OXN_MOE_F_KNOWN) != 0u) {
         *detail = K;
         return OXN_E_GEMM_DIMS;
     }

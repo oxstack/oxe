@@ -560,6 +560,37 @@ impl Device {
             Ok(())
         }
     }
+    fn query_info_caps(&mut self) -> u32 {
+        if self.failed() {
+            return 0;
+        }
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                0,
+                7, // OXN_OP_INFO
+                std::ptr::null(),
+                0,
+                &mut rsp,
+                std::ptr::null_mut(),
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc == 0 {
+            rsp.v[4]
+        } else {
+            0
+        }
+    }
 }
 
 impl Drop for Device {
@@ -739,30 +770,11 @@ impl Backend for Device {
     }
 
     fn supports_moe_ffn(&mut self) -> bool {
-        if self.failed() {
-            return false;
-        }
-        let mut rsp = OxnRsp {
-            status: 0,
-            op: 0,
-            v: [0; 12],
-            magic: 0,
-            pad: 0,
-        };
-        let mut err = [0 as c_char; ERR_LEN];
-        let rc = unsafe {
-            oxn_host_cmd(
-                self.h,
-                0,
-                7, // OXN_OP_INFO
-                std::ptr::null(),
-                0,
-                &mut rsp,
-                std::ptr::null_mut(),
-                err.as_mut_ptr(),
-                ERR_LEN,
-            )
-        };
-        rc == 0 && (rsp.v[4] & 1) != 0
+        (self.query_info_caps() & crate::MOE_CAP_FFN) != 0
+    }
+
+    fn supports_moe_ffn_slab(&mut self) -> bool {
+        let caps = self.query_info_caps();
+        (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::MOE_CAP_PER_EXPERT_WSLOT) != 0
     }
 }

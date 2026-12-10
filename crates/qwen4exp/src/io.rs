@@ -541,6 +541,7 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     let mut pf_inflight = 0u32;
     let mut idle = 0u32;
     let mut retry_q: Vec<Part> = Vec::new();
+    let mut efault_bounce: Option<crate::uring::Arena> = None;
     let c = &q.counters;
     loop {
         let busy0 = Instant::now();
@@ -604,22 +605,72 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             let mut f = flights[id].take().expect("known completion").part;
             free.push(id);
             if cq.res != f.len as i32 {
-                if !f.retried {
-                    // retry once, ahead of everything else this worker holds
-                    c.retried.fetch_add(1, Relaxed);
-                    f.retried = true;
-                    retry_q.push(f);
-                    return;
+                // `O_DIRECT` `get_user_pages` returns `-EFAULT` on `VM_PFNMAP` `dma-buf` mappings
+                // (e.g. FastRPC `rpcmem` system-heap hot-expert slabs). Bounce once through a
+                // lazily-allocated 4 KiB-aligned anonymous `Arena` via `O_DIRECT` `pread` so NVMe
+                // never pollutes page cache and cold loads into zero-copy slabs always succeed.
+                let mut bounced_ok = false;
+                if cq.res == -libc::EFAULT && (f.len as usize) % 4096 == 0 {
+                    let need = f.len as usize;
+                    let need_alloc = match efault_bounce {
+                        Some(ref b) => b.len < need,
+                        None => true,
+                    };
+                    if need_alloc {
+                        if let Ok(a) = crate::uring::Arena::new(need, false) {
+                            efault_bounce = Some(a);
+                        }
+                    }
+                    if let Some(ref b) = efault_bounce {
+                        let mut done = 0usize;
+                        let mut ok = true;
+                        while done < need {
+                            // SAFETY: `b.ptr + done` is 4 KiB-aligned anonymous RAM within `b.len`.
+                            let rd = unsafe {
+                                libc::pread(
+                                    f.fd,
+                                    b.ptr.add(done) as *mut libc::c_void,
+                                    need - done,
+                                    (f.off + done as u64) as libc::off_t,
+                                )
+                            };
+                            if rd > 0 {
+                                done += rd as usize;
+                            } else if rd < 0
+                                && std::io::Error::last_os_error().raw_os_error()
+                                    == Some(libc::EINTR)
+                            {
+                                continue;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && done == need {
+                            // SAFETY: `f.buf` is the caller-reserved PENDING slot of `need` bytes.
+                            unsafe { std::ptr::copy_nonoverlapping(b.ptr, f.buf, need) };
+                            bounced_ok = true;
+                        }
+                    }
                 }
-                c.failed.fetch_add(1, Relaxed);
-                let mut e = q.error.lock().unwrap();
-                if e.is_none() {
-                    *e = Some(format!(
-                        "expert/N-gram read failed twice: res {} (wanted {} bytes) at offset {}",
-                        cq.res, f.len, f.off
-                    ));
+                if !bounced_ok {
+                    if !f.retried {
+                        // retry once, ahead of everything else this worker holds
+                        c.retried.fetch_add(1, Relaxed);
+                        f.retried = true;
+                        retry_q.push(f);
+                        return;
+                    }
+                    c.failed.fetch_add(1, Relaxed);
+                    let mut e = q.error.lock().unwrap();
+                    if e.is_none() {
+                        *e = Some(format!(
+                            "expert/N-gram read failed twice: res {} (wanted {} bytes) at offset {}",
+                            cq.res, f.len, f.off
+                        ));
+                    }
+                    f.join.failed.store(true, Release);
                 }
-                f.join.failed.store(true, Release);
             }
             if f.class == ReqClass::Prefetch {
                 pf_inflight -= 1;

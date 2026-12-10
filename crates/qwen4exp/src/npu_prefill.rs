@@ -8,7 +8,7 @@
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use gguf::{GgmlType, TensorInfo};
@@ -23,12 +23,48 @@ pub const DEFAULT_MIN_TOKENS: usize = 32;
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 const MAX_PD_BYTES: usize = 7usize << 29;
 
+/// Safe per-PD cap when carving out the zero-copy hot-expert `rpcmem` tier (3.34 GiB = 3424 MiB,
+/// leaving 160 MiB safety headroom under `MAX_PD_BYTES` = 3.50 GiB).
+pub const HOT_TIER_PD_CAP: usize = 3424 << 20;
+
+/// Maximum single hot-expert `rpcmem` slab size (256 MiB <= `OXN_HOST_MAX_BYTES` = 512 MiB).
+/// Packing 7–9 contiguous layers per slab keeps all 40 layers within 4–5 FastRPC slots (<= 32 total).
+pub const MAX_HOT_SLAB_BYTES: usize = 256 << 20;
+
 /// Weight budget inside one PD (leaves headroom for act/out buffers and slab slack).
 const DEFAULT_WEIGHT_BUDGET: usize = 2560 << 20;
 
+struct PdUsage {
+    reserved: Vec<AtomicUsize>,
+    slots: Vec<AtomicUsize>,
+}
+
+impl PdUsage {
+    fn new(n_sessions: usize) -> Self {
+        Self {
+            reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+            slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    fn reserved_bytes(&self, session: usize) -> usize {
+        self.reserved
+            .get(session)
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    fn used_slots(&self, session: usize) -> usize {
+        self.slots
+            .get(session)
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+}
+
 struct BoundedBackend {
     inner: Box<dyn Backend>,
-    reserved: Vec<usize>,
+    usage: Arc<PdUsage>,
 }
 
 impl Backend for BoundedBackend {
@@ -42,10 +78,19 @@ impl Backend for BoundedBackend {
         self.inner.vtcm_bytes()
     }
     fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
-        let used = *self
+        let used = self
+            .usage
             .reserved
             .get(s)
-            .ok_or("qwen4-npu: bad allocation session")?;
+            .ok_or("qwen4-npu: bad allocation session")?
+            .load(Ordering::Acquire);
+        let used_slots = self.usage.slots[s].load(Ordering::Acquire);
+        if used_slots >= oxn::MAX_SLOTS {
+            return Err(format!(
+                "qwen4-npu: exceeded {}-slot per-PD FastRPC table",
+                oxn::MAX_SLOTS
+            ));
+        }
         let next = used
             .checked_add(bytes)
             .ok_or("qwen4-npu: reserved capacity overflow")?;
@@ -53,7 +98,8 @@ impl Backend for BoundedBackend {
             return Err("qwen4-npu: exceeded 3.5 GiB per-PD reserved-capacity bound".into());
         }
         let b = self.inner.alloc(s, bytes)?;
-        self.reserved[s] = next;
+        self.usage.reserved[s].store(next, Ordering::Release);
+        self.usage.slots[s].store(used_slots + 1, Ordering::Release);
         Ok(b)
     }
     fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
@@ -65,6 +111,77 @@ impl Backend for BoundedBackend {
     fn supports_moe_ffn(&mut self) -> bool {
         self.inner.supports_moe_ffn()
     }
+    fn supports_moe_ffn_slab(&mut self) -> bool {
+        self.inner.supports_moe_ffn_slab()
+    }
+}
+
+/// Pure slab bin-packer for the zero-copy hot-expert `rpcmem` tier.
+/// Returns `(hot_slots_per_layer, slabs)` where each slab entry is
+/// `(start_layer, end_layer, exact_slab_bytes)` with `exact_slab_bytes <= max_slab_bytes`,
+/// total bytes `<= avail_bytes`, and `slabs.len() <= avail_slots`.
+pub fn plan_hot_slabs(
+    layer_slot_bytes: &[usize],
+    max_slots_per_layer: usize,
+    avail_bytes: usize,
+    avail_slots: usize,
+    max_slab_bytes: usize,
+) -> (usize, Vec<(usize, usize, usize)>) {
+    if layer_slot_bytes.is_empty()
+        || max_slots_per_layer == 0
+        || avail_slots == 0
+        || max_slab_bytes == 0
+    {
+        return (0, Vec::new());
+    }
+    let sum_slot: usize = layer_slot_bytes.iter().copied().sum();
+    if sum_slot == 0 || avail_bytes < sum_slot {
+        return (0, Vec::new());
+    }
+    let upper = (avail_bytes / sum_slot).min(max_slots_per_layer);
+    for cand in (1..=upper).rev() {
+        let mut slabs = Vec::new();
+        let mut l = 0usize;
+        let mut ok = true;
+        while l < layer_slot_bytes.len() {
+            let first_bytes = match layer_slot_bytes[l].checked_mul(cand) {
+                Some(b) if b > 0 && b <= max_slab_bytes && b % 4096 == 0 => b,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            let start = l;
+            let mut acc = first_bytes;
+            l += 1;
+            while l < layer_slot_bytes.len() {
+                let next_b = match layer_slot_bytes[l].checked_mul(cand) {
+                    Some(b) if b > 0 && b % 4096 == 0 => b,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                if acc + next_b > max_slab_bytes {
+                    break;
+                }
+                acc += next_b;
+                l += 1;
+            }
+            if !ok {
+                break;
+            }
+            slabs.push((start, l, acc));
+            if slabs.len() > avail_slots {
+                ok = false;
+                break;
+            }
+        }
+        if ok && slabs.len() <= avail_slots {
+            return (cand, slabs);
+        }
+    }
+    (0, Vec::new())
 }
 
 struct GgufWeightRows<'a> {
@@ -285,6 +402,23 @@ pub struct MoeStaging {
     pub d: oxn::Buf,
 }
 
+/// Contiguous slice of a FastRPC-mapped `rpcmem` slab backing one layer's zero-copy hot-expert tier.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeHotSlice {
+    /// FastRPC buffer slot in session 0.
+    pub slab_slot: u32,
+    /// Byte offset of this layer's first hot slot within `slab_slot` (4096B aligned).
+    pub slab_off: u32,
+    /// Host-accessible CPU pointer to slot 0 of this layer's hot tier.
+    pub ptr: *mut u8,
+    /// Number of hot expert slots allocated for this layer.
+    pub slots: usize,
+    /// Byte stride per expert slot (multiple of 4096).
+    pub slot_bytes: usize,
+}
+unsafe impl Send for MoeHotSlice {}
+unsafe impl Sync for MoeHotSlice {}
+
 #[derive(Default)]
 struct AsyncSlot {
     job: Option<(NpuLinear, NpuAct)>,
@@ -298,8 +432,10 @@ struct AsyncSlot {
 
 pub struct Qwen4NpuPrefill {
     ctx: Arc<Mutex<NpuCtx>>,
+    pd_usage: Arc<PdUsage>,
     linears: HashMap<String, NpuLinear>,
     moe: Option<MoeStaging>,
+    moe_slab_supported: bool,
     mt_bar: SpinBarrier,
     mt_slot: UnsafeCell<MtSlot>,
     async_slot: Arc<Mutex<AsyncSlot>>,
@@ -312,6 +448,7 @@ pub struct Qwen4NpuPrefill {
     rows: AtomicU64,
     moe_calls: AtomicU64,
     moe_experts: AtomicU64,
+    moe_zero_copy_experts: AtomicU64,
     pub min_tokens: usize,
     pub fmt: WFmt,
     pub placed_bytes: usize,
@@ -408,9 +545,10 @@ impl Qwen4NpuPrefill {
         pack_threads: usize,
     ) -> Result<Box<Self>, String> {
         let ns = backend.sessions();
+        let pd_usage = Arc::new(PdUsage::new(ns));
         let bounded = Box::new(BoundedBackend {
             inner: backend,
-            reserved: vec![0; ns],
+            usage: Arc::clone(&pd_usage),
         });
         let mut ctx = NpuCtx::new(
             bounded,
@@ -571,6 +709,7 @@ impl Qwen4NpuPrefill {
             return Err("qwen4-npu: zero dense linears fit within NPU weight budget".into());
         }
 
+        let moe_slab_supported = ctx.supports_moe_ffn_slab();
         let moe = if ctx.supports_moe_ffn() {
             let alloc_res = (|| -> Result<MoeStaging, String> {
                 let x = ctx.alloc_aux_buf(0, 24 << 20)?;
@@ -582,7 +721,8 @@ impl Qwen4NpuPrefill {
             match alloc_res {
                 Ok(m) => {
                     eprintln!(
-                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 176 MiB staging)"
+                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 176 MiB staging, zero_copy_slab={})",
+                        moe_slab_supported
                     );
                     Some(m)
                 }
@@ -599,8 +739,10 @@ impl Qwen4NpuPrefill {
         let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
         Ok(Box::new(Self {
             ctx,
+            pd_usage,
             linears,
             moe,
+            moe_slab_supported,
             mt_bar: SpinBarrier::default(),
             mt_slot: UnsafeCell::new(MtSlot::default()),
             async_slot,
@@ -613,6 +755,7 @@ impl Qwen4NpuPrefill {
             rows: AtomicU64::new(0),
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
             min_tokens: min_tokens.max(1),
             fmt,
             placed_bytes,
@@ -701,6 +844,110 @@ impl Qwen4NpuPrefill {
         self.moe
     }
 
+    /// True when the loaded accelerator skeleton supports `MOE_F_PER_EXPERT_WSLOT` (zero-copy
+    /// multi-slab hot-expert weights) and MoE staging is active.
+    pub fn supports_moe_ffn_slab(&self) -> bool {
+        !self.failed.load(Ordering::Acquire) && self.moe.is_some() && self.moe_slab_supported
+    }
+
+    /// Current FastRPC PD reserved bytes in session 0.
+    pub fn pd_reserved_bytes(&self) -> usize {
+        self.pd_usage.reserved_bytes(0)
+    }
+
+    /// Current FastRPC mapped slot count in session 0 (out of `oxn::MAX_SLOTS = 32`).
+    pub fn pd_used_slots(&self) -> usize {
+        self.pd_usage.used_slots(0)
+    }
+
+    /// Allocate FastRPC-mapped `rpcmem` slabs for the zero-copy hot-expert tier across all layers
+    /// within `HOT_TIER_PD_CAP` (3.34 GiB) and remaining FastRPC slots. Returns `Ok(Vec::new())` if
+    /// the skeleton lacks `MOE_F_PER_EXPERT_WSLOT` or no hot slots fit within the PD cap.
+    pub fn alloc_moe_hot_tier(
+        &self,
+        layer_slot_bytes: &[usize],
+        max_slots_per_layer: usize,
+    ) -> Result<Vec<MoeHotSlice>, String> {
+        self.alloc_moe_hot_tier_with_cap(
+            layer_slot_bytes,
+            max_slots_per_layer,
+            HOT_TIER_PD_CAP,
+            MAX_HOT_SLAB_BYTES,
+        )
+    }
+
+    pub fn alloc_moe_hot_tier_with_cap(
+        &self,
+        layer_slot_bytes: &[usize],
+        max_slots_per_layer: usize,
+        pd_cap: usize,
+        max_slab_bytes: usize,
+    ) -> Result<Vec<MoeHotSlice>, String> {
+        if !self.supports_moe_ffn_slab() || layer_slot_bytes.is_empty() || max_slots_per_layer == 0
+        {
+            return Ok(Vec::new());
+        }
+        let pd_cap = pd_cap.min(MAX_PD_BYTES);
+        let reserved = self.pd_reserved_bytes();
+        let used_slots = self.pd_used_slots();
+        let avail_bytes = pd_cap.saturating_sub(reserved);
+        let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+        let (hot_n, slabs) = plan_hot_slabs(
+            layer_slot_bytes,
+            max_slots_per_layer,
+            avail_bytes,
+            avail_slots,
+            max_slab_bytes.min(oxn::MAX_SLOT_BYTES),
+        );
+        if hot_n == 0 || slabs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| "qwen4-npu: ctx mutex poisoned")?;
+        let mut slices = Vec::with_capacity(layer_slot_bytes.len());
+        let mut total_hot_bytes = 0usize;
+        for &(l0, l1, slab_bytes) in &slabs {
+            let buf = match ctx.alloc_aux_buf(0, slab_bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.failed.store(true, Ordering::Release);
+                    return Err(format!(
+                        "qwen4-npu: hot-expert rpcmem slab ({slab_bytes} B for layers {l0}..{l1}) failed: {e}"
+                    ));
+                }
+            };
+            total_hot_bytes += slab_bytes;
+            let mut off = 0usize;
+            for &slot_bytes in &layer_slot_bytes[l0..l1] {
+                let layer_bytes = hot_n * slot_bytes;
+                // SAFETY: `off + layer_bytes <= slab_bytes == buf.len`.
+                let ptr = unsafe { buf.ptr.add(off) };
+                slices.push(MoeHotSlice {
+                    slab_slot: buf.slot,
+                    slab_off: off as u32,
+                    ptr,
+                    slots: hot_n,
+                    slot_bytes,
+                });
+                off += layer_bytes;
+            }
+            debug_assert_eq!(off, slab_bytes);
+        }
+        eprintln!(
+            "qwen4-npu: zero-copy hot-expert rpcmem tier enabled ({hot_n} slots/layer x {} layers = {:.2} GiB in {} slabs, PD {:.2}/{:.2} GiB, {}/{} slots)",
+            layer_slot_bytes.len(),
+            total_hot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            slabs.len(),
+            self.pd_reserved_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            MAX_PD_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+            self.pd_used_slots(),
+            oxn::MAX_SLOTS,
+        );
+        Ok(slices)
+    }
+
     pub fn launch_moe_ffn(&self, args: oxn::MoeFfnArgs) -> Result<(), String> {
         if self.failed.load(Ordering::Acquire) {
             return Err("qwen4-npu: fault latched".into());
@@ -743,12 +990,80 @@ impl Qwen4NpuPrefill {
         self.moe_experts.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub fn record_moe_zero_copy_experts(&self, n: u64) {
+        self.moe_zero_copy_experts.fetch_add(n, Ordering::Relaxed);
+    }
+
     pub fn moe_calls(&self) -> u64 {
         self.moe_calls.load(Ordering::Relaxed)
     }
 
     pub fn moe_experts(&self) -> u64 {
         self.moe_experts.load(Ordering::Relaxed)
+    }
+
+    pub fn moe_zero_copy_experts(&self) -> u64 {
+        self.moe_zero_copy_experts.load(Ordering::Relaxed)
+    }
+
+    /// Construct an emulated `Qwen4NpuPrefill` with MoE staging for crate-internal unit tests.
+    #[cfg(test)]
+    pub(crate) fn open_for_moe_test(caps: u32, staging_w_bytes: usize) -> Box<Self> {
+        let pd_usage = Arc::new(PdUsage::new(1));
+        let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+            inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+            usage: Arc::clone(&pd_usage),
+        });
+        let ctx = NpuCtx::new(
+            backend,
+            NpuConfig {
+                budget_bytes: 32 << 20,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 1,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 32 << 20,
+                audit: false,
+            },
+        )
+        .unwrap();
+        let moe_slab_supported = ctx.supports_moe_ffn_slab();
+        let moe = if ctx.supports_moe_ffn() {
+            Some(MoeStaging {
+                x: ctx.alloc_aux_buf(0, 16 << 20).unwrap(),
+                w: ctx.alloc_aux_buf(0, staging_w_bytes).unwrap(),
+                y: ctx.alloc_aux_buf(0, 16 << 20).unwrap(),
+                d: ctx.alloc_aux_buf(0, 64 << 10).unwrap(),
+            })
+        } else {
+            None
+        };
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
+        Box::new(Self {
+            ctx,
+            pd_usage,
+            linears: HashMap::new(),
+            moe,
+            moe_slab_supported,
+            mt_bar: SpinBarrier::default(),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
+            pack_err: AtomicBool::new(false),
+            unpack_err: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
+            min_tokens: 64,
+            fmt: WFmt::W8,
+            placed_bytes: 0,
+        })
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
@@ -1432,7 +1747,11 @@ mod tests {
     fn qwen4_npu_prefill_emu_matches_f32_and_fault_latches() {
         let (k, o, t) = (256usize, 128usize, 67usize);
         let (raw, f32_w) = make_q8_0_matrix(o, k);
-        let backend: Box<dyn Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+        let pd_usage = Arc::new(PdUsage::new(1));
+        let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+            inner: Box::new(oxn::emu::Emu::new(8 << 20, 1)),
+            usage: Arc::clone(&pd_usage),
+        });
         let mut ctx = NpuCtx::new(
             backend,
             NpuConfig {
@@ -1458,6 +1777,7 @@ mod tests {
             Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
         let npu = Qwen4NpuPrefill {
             ctx,
+            pd_usage,
             linears,
             mt_bar: SpinBarrier::default(),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -1473,8 +1793,10 @@ mod tests {
             fmt: WFmt::W8,
             placed_bytes: o * k,
             moe: None,
+            moe_slab_supported: false,
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
         };
 
         let mut x = vec![0.0f32; t * k];
@@ -1615,5 +1937,150 @@ mod tests {
             }
         });
         assert!(npu.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn plan_hot_slabs_respects_pd_cap_and_slot_budget() {
+        // Real Qwen4-35B-A3B Lut4 geometry: 40 layers * 1,720,320 B (1.640625 MiB) = 65.625 MiB/slot.
+        let lut4_layers = vec![1_720_320usize; 40];
+        // Dense W8 (15 slabs = 1920 MiB) + act/out (256 MiB) + MoE staging (176 MiB + 64 KiB) = 2352 MiB, 22 slots used.
+        let used_bytes = (256 + 1920 + 176) << 20;
+        let avail_bytes = HOT_TIER_PD_CAP - used_bytes; // 1072 MiB
+        let avail_slots = oxn::MAX_SLOTS - 22; // 10 slots
+        let (hot_n, slabs) = plan_hot_slabs(
+            &lut4_layers,
+            256,
+            avail_bytes,
+            avail_slots,
+            MAX_HOT_SLAB_BYTES,
+        );
+        assert_eq!(hot_n, 16);
+        assert_eq!(slabs.len(), 5);
+        let total: usize = slabs.iter().map(|&(_, _, b)| b).sum();
+        assert_eq!(total, 16 * 40 * 1_720_320);
+        assert!(used_bytes + total <= HOT_TIER_PD_CAP);
+        assert!(22 + slabs.len() <= oxn::MAX_SLOTS);
+        // Verify contiguous full-layer coverage 0..40 and exact 4 KiB alignment
+        let mut cursor = 0usize;
+        for &(l0, l1, b) in &slabs {
+            assert_eq!(l0, cursor);
+            assert!(l1 > l0);
+            assert!(b <= MAX_HOT_SLAB_BYTES);
+            assert_eq!(b % 4096, 0);
+            assert_eq!(b, (l1 - l0) * hot_n * 1_720_320);
+            cursor = l1;
+        }
+        assert_eq!(cursor, 40);
+
+        // Tight slot budget (only 2 slots left) forces smaller hot_n that fits in <= 2 slabs.
+        let (hot_tight, slabs_tight) =
+            plan_hot_slabs(&lut4_layers, 256, avail_bytes, 2, MAX_HOT_SLAB_BYTES);
+        assert!(hot_tight > 0 && hot_tight < hot_n);
+        assert!(slabs_tight.len() <= 2);
+
+        // Zero available bytes or zero slots returns (0, []).
+        assert_eq!(
+            plan_hot_slabs(&lut4_layers, 256, 0, 10, MAX_HOT_SLAB_BYTES).0,
+            0
+        );
+        assert_eq!(
+            plan_hot_slabs(&lut4_layers, 256, avail_bytes, 0, MAX_HOT_SLAB_BYTES).0,
+            0
+        );
+    }
+
+    #[test]
+    fn alloc_moe_hot_tier_capabilities_and_legacy_fallback() {
+        let make_npu = |caps: u32| -> Qwen4NpuPrefill {
+            let pd_usage = Arc::new(PdUsage::new(1));
+            let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+                inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+                usage: Arc::clone(&pd_usage),
+            });
+            let ctx = NpuCtx::new(
+                backend,
+                NpuConfig {
+                    budget_bytes: 32 << 20,
+                    kc_max: 0,
+                    ycol: true,
+                    pack_threads: 1,
+                    cpu_rows_pct: 0,
+                    weights: WFmt::W8,
+                    max_blob_bytes: 32 << 20,
+                    audit: false,
+                },
+            )
+            .unwrap();
+            let moe_slab_supported = ctx.supports_moe_ffn_slab();
+            let moe = if ctx.supports_moe_ffn() {
+                Some(MoeStaging {
+                    x: ctx.alloc_aux_buf(0, 4 << 20).unwrap(),
+                    w: ctx.alloc_aux_buf(0, 8 << 20).unwrap(),
+                    y: ctx.alloc_aux_buf(0, 4 << 20).unwrap(),
+                    d: ctx.alloc_aux_buf(0, 64 << 10).unwrap(),
+                })
+            } else {
+                None
+            };
+            let ctx = Arc::new(Mutex::new(ctx));
+            let (async_slot, async_cv, async_thread) =
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill {
+                ctx,
+                pd_usage,
+                linears: HashMap::new(),
+                moe,
+                moe_slab_supported,
+                mt_bar: SpinBarrier::default(),
+                mt_slot: UnsafeCell::new(MtSlot::default()),
+                async_slot,
+                async_cv,
+                async_thread: Some(async_thread),
+                pack_err: AtomicBool::new(false),
+                unpack_err: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                calls: AtomicU64::new(0),
+                rows: AtomicU64::new(0),
+                moe_calls: AtomicU64::new(0),
+                moe_experts: AtomicU64::new(0),
+                moe_zero_copy_experts: AtomicU64::new(0),
+                min_tokens: 64,
+                fmt: WFmt::W8,
+                placed_bytes: 0,
+            }
+        };
+
+        // 1. Legacy v0.4.0 skeleton (MOE_CAP_FFN only): gracefully returns empty hot tier.
+        let legacy = make_npu(oxn::MOE_CAP_FFN);
+        assert!(legacy.moe_staging().is_some());
+        assert!(!legacy.supports_moe_ffn_slab());
+        let slots_before = legacy.pd_used_slots();
+        let res_before = legacy.pd_reserved_bytes();
+        let slices = legacy.alloc_moe_hot_tier(&[64 << 10; 4], 8).unwrap();
+        assert!(slices.is_empty());
+        assert_eq!(legacy.pd_used_slots(), slots_before);
+        assert_eq!(legacy.pd_reserved_bytes(), res_before);
+
+        // 2. v0.4.1 skeleton (MOE_CAP_FFN | MOE_CAP_PER_EXPERT_WSLOT): allocates packed slabs.
+        let v041 = make_npu(oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT);
+        assert!(v041.supports_moe_ffn_slab());
+        let base_bytes = v041.pd_reserved_bytes();
+        let base_slots = v041.pd_used_slots();
+        // 4 layers * 64 KiB * 4 slots = 1 MiB total; cap slab at 512 KiB -> 2 slabs of 512 KiB.
+        let slices = v041
+            .alloc_moe_hot_tier_with_cap(&[64 << 10; 4], 4, base_bytes + (1 << 20), 512 << 10)
+            .unwrap();
+        assert_eq!(slices.len(), 4);
+        for s in &slices {
+            assert_eq!(s.slots, 4);
+            assert_eq!(s.slot_bytes, 64 << 10);
+            assert_eq!(s.slab_off % 4096, 0);
+        }
+        assert_eq!(slices[0].slab_slot, slices[1].slab_slot);
+        assert_eq!(slices[1].slab_off, (4 * 64) << 10);
+        assert_ne!(slices[1].slab_slot, slices[2].slab_slot);
+        assert_eq!(slices[2].slab_slot, slices[3].slab_slot);
+        assert_eq!(v041.pd_used_slots(), base_slots + 2);
+        assert_eq!(v041.pd_reserved_bytes(), base_bytes + (1 << 20));
     }
 }

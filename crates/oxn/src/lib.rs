@@ -28,13 +28,90 @@ pub const MOE_KIND_LUT4_IQ3_XXS: u32 = 2;
 pub const MOE_KIND_Q4K_8X8: u32 = 4;
 pub const MOE_KIND_Q5K_8X8: u32 = 5;
 
+/// `OXN_OP_MOE_FFN` flags (`MoeFfnArgs::flags`).
+pub const MOE_F_FULL: u32 = 0;
+pub const MOE_F_GATE_ONLY: u32 = 1;
+/// High 16 bits of `MoeDesc::r_tiles` carry per-expert `w_slot` (zero-copy multi-slab weights).
+pub const MOE_F_PER_EXPERT_WSLOT: u32 = 2;
+pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT;
+
+/// `OXN_OP_INFO` capability bits in `rsp.v[4]`.
+pub const MOE_CAP_FFN: u32 = 1 << 0;
+pub const MOE_CAP_PER_EXPERT_WSLOT: u32 = 1 << 1;
+
+/// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
+pub const MAX_SLOTS: usize = 32;
+/// Maximum single buffer allocation size (`OXN_HOST_MAX_BYTES`).
+pub const MAX_SLOT_BYTES: usize = 512 << 20;
+
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoeDesc {
     pub x_off: u32,
     pub w_off: u32,
     pub y_off: u32,
     pub r_tiles: u32,
+}
+
+impl MoeDesc {
+    /// Legacy single-`w_slot` descriptor (v0.4.0 compatible).
+    #[inline]
+    pub const fn new(x_off: u32, w_off: u32, y_off: u32, r_tiles: u32) -> Self {
+        Self {
+            x_off,
+            w_off,
+            y_off,
+            r_tiles,
+        }
+    }
+
+    /// Multi-slab descriptor packing per-expert `w_slot` into the upper 16 bits of `r_tiles`
+    /// (requires `MOE_F_PER_EXPERT_WSLOT` in `MoeFfnArgs::flags`).
+    #[inline]
+    pub const fn with_wslot(x_off: u32, w_slot: u32, w_off: u32, y_off: u32, r_tiles: u32) -> Self {
+        Self {
+            x_off,
+            w_off,
+            y_off,
+            r_tiles: (r_tiles & 0xffff) | ((w_slot & 0xffff) << 16),
+        }
+    }
+
+    #[inline]
+    pub const fn r_tiles_val(self, flags: u32) -> u32 {
+        if (flags & MOE_F_PER_EXPERT_WSLOT) != 0 {
+            self.r_tiles & 0xffff
+        } else {
+            self.r_tiles
+        }
+    }
+
+    #[inline]
+    pub const fn w_slot_val(self, flags: u32, fallback_slot: u32) -> u32 {
+        if (flags & MOE_F_PER_EXPERT_WSLOT) != 0 {
+            self.r_tiles >> 16
+        } else {
+            fallback_slot
+        }
+    }
+}
+
+/// Bytes for 32 output rows across `k` columns (multiple of 256) in native MoE expert layout.
+#[inline]
+pub const fn moe_strip32_bytes(kind: u32, k: u32) -> u32 {
+    let nb = k / 256;
+    match kind {
+        MOE_KIND_LUT4_IQ4_XS | MOE_KIND_LUT4_IQ3_S | MOE_KIND_LUT4_IQ3_XXS => 8 * nb * 560,
+        MOE_KIND_Q4K_8X8 => 4 * nb * 1152,
+        MOE_KIND_Q5K_8X8 => 4 * nb * 1408,
+        _ => 0,
+    }
+}
+
+/// Bytes for one `[o, k]` matrix in native MoE expert layout.
+#[inline]
+pub const fn moe_matrix_bytes(kind: u32, o: u32, k: u32) -> usize {
+    (o / 32) as usize * moe_strip32_bytes(kind, k) as usize
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,7 +180,7 @@ pub trait Backend: Send {
     fn sessions(&self) -> usize;
     /// VTCM bytes of session 0.
     fn vtcm_bytes(&self) -> u32;
-    /// Zero-filled buffer in `session`. bytes: multiple of 4096, <= 128 MiB.
+    /// Zero-filled buffer in `session`. bytes: multiple of 4096, <= 512 MiB.
     fn alloc(&mut self, session: usize, bytes: usize) -> Result<Buf, String>;
     /// Y[T,O] = X[T,K] * W[O,K]^T in the tile layouts of npu/oxn/common/oxn_tiles.h (W: fp16 tiles, or W8 records with GF_W8).
     /// The three slots in `a` are slots of `session`.
@@ -114,6 +191,11 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_OP_MOE_FFN` support via `OXN_OP_INFO`.
     fn supports_moe_ffn(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton also advertises `MOE_F_PER_EXPERT_WSLOT` (bit 1 of
+    /// `OXN_OP_INFO` `v[4]`) for zero-copy multi-slab expert weight descriptors.
+    fn supports_moe_ffn_slab(&mut self) -> bool {
         false
     }
 }
