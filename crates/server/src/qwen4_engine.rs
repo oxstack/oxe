@@ -790,7 +790,16 @@ impl Qwen4Engine {
             };
             let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(512u64 << 20);
             let extra_buf = base_scratch.saturating_add(kv_reserve);
-            match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf) {
+            #[cfg(feature = "flash-npu")]
+            let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu(
+                &weights,
+                path,
+                extra_buf,
+                npu.as_deref(),
+            );
+            #[cfg(not(feature = "flash-npu"))]
+            let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf);
+            match exp_res {
                 Ok(mut exp) => {
                     #[cfg(feature = "flash-npu")]
                     if let Some(ref npu) = npu {

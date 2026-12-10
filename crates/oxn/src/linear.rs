@@ -296,6 +296,14 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// True if the underlying backend advertises `MOE_F_PER_EXPERT_WSLOT` zero-copy slab support.
+    pub fn supports_moe_ffn_slab(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.supports_moe_ffn_slab())
+            .unwrap_or(false)
+    }
+
     /// Allocate an auxiliary shared DMA buffer in `session` (e.g. for fused MoE staging).
     pub fn alloc_aux_buf(&self, session: usize, bytes: usize) -> Result<Buf, String> {
         let mut b = self
