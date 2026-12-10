@@ -520,6 +520,103 @@ pub const DEC_ATT_PAD: usize = 208;
 pub type AttnRef =
     fn(q: &[f32], k: &[f32], v: &[f32], n: usize, hd: usize, scale: f32, out: &mut [f32]);
 
+/// Optional multi-layer hidden-state tap (DFlash / DSpark): records post-layer residual `x2`
+/// (`l_out`) for a set of 0-based target layer indices during `step`, `verify`, and `prefill`.
+/// Zero overhead when `layers` is empty.
+struct HiddenTap {
+    layers: Vec<usize>,
+    layer_to_slot: Vec<Option<usize>>,
+    n_embd: usize,
+    /// `[MAX_LANES][layers.len() * n_embd]` written disjointly per `(lane, rows)` in decode/verify.
+    lane_buf: UnsafeCell<Vec<f32>>,
+    /// `[n_tok][layers.len() * n_embd]` written disjointly per `token` in prefill.
+    prefill_buf: UnsafeCell<Vec<f32>>,
+}
+
+// SAFETY: reconfigured only under `&mut Engine`, written only to disjoint per-thread/per-row slices
+// inside a synchronous `pool.run_job`, and read only after the job completes.
+unsafe impl Sync for HiddenTap {}
+
+impl HiddenTap {
+    fn empty(n_layer: usize, n_embd: usize) -> Self {
+        Self {
+            layers: Vec::new(),
+            layer_to_slot: vec![None; n_layer],
+            n_embd,
+            lane_buf: UnsafeCell::new(Vec::new()),
+            prefill_buf: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    fn set(&mut self, layers: &[usize]) {
+        self.layer_to_slot.fill(None);
+        for (slot, &l) in layers.iter().enumerate() {
+            assert!(
+                l < self.layer_to_slot.len(),
+                "hidden tap layer {l} >= n_layer {}",
+                self.layer_to_slot.len()
+            );
+            assert!(
+                self.layer_to_slot[l].is_none(),
+                "duplicate hidden tap layer {l}"
+            );
+            self.layer_to_slot[l] = Some(slot);
+        }
+        self.layers.clear();
+        self.layers.extend_from_slice(layers);
+        let lane_cap = MAX_LANES * self.layers.len() * self.n_embd;
+        self.lane_buf.get_mut().resize(lane_cap, 0.0);
+        self.prefill_buf.get_mut().clear();
+    }
+
+    #[inline]
+    pub(super) fn is_active(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn slot(&self, l: usize) -> Option<usize> {
+        if self.layers.is_empty() {
+            return None;
+        }
+        self.layer_to_slot.get(l).copied().flatten()
+    }
+
+    #[inline]
+    pub(super) fn has_layer(&self, l: usize) -> bool {
+        self.slot(l).is_some()
+    }
+
+    #[inline]
+    fn stride(&self) -> usize {
+        self.layers.len() * self.n_embd
+    }
+
+    /// # Safety
+    /// Caller exclusively owns `(ln, slot, row_start..row_start + src.len())` in `lane_buf`.
+    #[inline]
+    unsafe fn write_lane_rows(&self, ln: usize, slot: usize, row_start: usize, src: &[f32]) {
+        let base = ln * self.stride() + slot * self.n_embd + row_start;
+        let ptr = (*self.lane_buf.get()).as_mut_ptr().add(base);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+    }
+
+    /// # Safety
+    /// No prefill job is in flight (caller holds the `pf` mutex).
+    pub(super) unsafe fn resize_prefill(&self, n_tok: usize) {
+        (*self.prefill_buf.get()).resize(n_tok * self.stride(), 0.0);
+    }
+
+    /// # Safety
+    /// Caller exclusively owns `(tok, slot)` in `prefill_buf`; `src.len() == self.n_embd`.
+    #[inline]
+    pub(super) unsafe fn write_prefill_tok(&self, tok: usize, slot: usize, src: &[f32]) {
+        let base = tok * self.stride() + slot * self.n_embd;
+        let ptr = (*self.prefill_buf.get()).as_mut_ptr().add(base);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, self.n_embd);
+    }
+}
+
 pub struct Engine<'a> {
     pub plan: &'a Plan,
     ws: &'a WeightStore,
@@ -670,6 +767,7 @@ pub struct Engine<'a> {
     /// last verify run: (pos0, slot of lane 0, lanes, lanes committed so far or 0)
     pend: [AtomicUsize; 4],
     mtp: Option<MtpRt<'a>>,
+    hidden_tap: HiddenTap,
     conv_len_all: usize,
     ssm_len_all: usize,
     /// batched-prefill scratch, allocated on the first [`Engine::prefill`]
@@ -1542,6 +1640,7 @@ impl<'a> Engine<'a> {
             cur_slot: AtomicUsize::new(0),
             pend: Default::default(),
             mtp,
+            hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
             pf: [Mutex::new(None), Mutex::new(None)],
@@ -2592,6 +2691,40 @@ impl<'a> Engine<'a> {
         unsafe { self.hout.at(ln, 0..self.plan.desc.n_embd) }
     }
 
+    /// Read-only access to the target model's weight store (used by shared-embedding/head drafters
+    /// such as DSpark).
+    pub fn weights(&self) -> &'a WeightStore {
+        self.ws
+    }
+
+    /// Configure the optional multi-layer hidden-state tap (0-based post-layer residual `x2`
+    /// indices, in output concatenation order). Pass `&[]` to disable with zero runtime overhead.
+    pub fn set_hidden_tap(&mut self, layers: &[usize]) {
+        self.hidden_tap.set(layers);
+    }
+
+    /// Currently configured 0-based tapped layer indices.
+    pub fn hidden_tap_layers(&self) -> &[usize] {
+        &self.hidden_tap.layers
+    }
+
+    /// Concatenated tapped hidden states `[n_taps * n_embd]` of lane `ln` from the last
+    /// `step` or `verify` call.
+    pub fn tapped_lane(&self, ln: usize) -> &[f32] {
+        let stride = self.hidden_tap.stride();
+        assert!(ln < MAX_LANES && stride > 0);
+        // SAFETY: last decode/verify run is complete.
+        let buf = unsafe { &*self.hidden_tap.lane_buf.get() };
+        &buf[ln * stride..(ln + 1) * stride]
+    }
+
+    /// Concatenated tapped hidden states `[n_tok * n_taps * n_embd]` from the last batched
+    /// `prefill` / `prefill_ext` / `prefill_state_only` call.
+    pub fn tapped_prefill(&self) -> &[f32] {
+        // SAFETY: last prefill run is complete.
+        unsafe { &*self.hidden_tap.prefill_buf.get() }
+    }
+
     fn rope_init(&self, ln: usize, pos: usize) {
         let d = &self.plan.desc;
         // SAFETY: no run in flight; lane ln's rope cache of head_dim floats.
@@ -2850,7 +2983,7 @@ impl<'a> Engine<'a> {
             match (phase.kind, w) {
                 (PhaseKind::RecMix, Work::RecMix { kheads }) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l);
+                        self.moe_reduce_into_xin(tss, prev_l, tid);
                     } else {
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             self.layer_entry(ts, l, run.toks[ln], ln);
@@ -2870,7 +3003,7 @@ impl<'a> Engine<'a> {
                     },
                 ) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l);
+                        self.moe_reduce_into_xin(tss, prev_l, tid);
                     } else {
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             self.layer_entry(ts, l, run.toks[ln], ln);
@@ -2915,7 +3048,7 @@ impl<'a> Engine<'a> {
                 }
                 (PhaseKind::Head, Work::Head { rows }) => {
                     let xin_ready = if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l);
+                        self.moe_reduce_into_xin(tss, prev_l, tid);
                         true
                     } else {
                         false
@@ -4954,11 +5087,16 @@ impl<'a> Engine<'a> {
     /// Deterministic slot-order reduction of `self.epart` + `self.x1` directly into `ts.xin`
     /// (bit-identical to `moe_down`'s sequential reduction + `layer_entry`/`head` copy, with
     /// zero extra barrier).
-    fn moe_reduce_into_xin(&self, tss: &mut [ThreadState], l: usize) {
+    fn moe_reduce_into_xin(&self, tss: &mut [ThreadState], l: usize, tid: usize) {
         let d = &self.plan.desc;
         let ne = d.n_embd;
         let k = d.n_expert_used;
         let has_sh_gate = self.layer(l).moe().shexp_gate.is_some();
+        let tap_slot = if tid == 0 {
+            self.hidden_tap.slot(l)
+        } else {
+            None
+        };
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: epart[ln][0..(k+1)*ne] complete (MoeFused barrier); x1 read-only here.
             let ep = unsafe { self.epart.at(ln, 0..(k + 1) * ne) };
@@ -4985,6 +5123,10 @@ impl<'a> Engine<'a> {
                 for i in 0..ne {
                     ts.xin[i] = (ts.xin[i] + esh[i]) + x1[i];
                 }
+            }
+            if let Some(slot) = tap_slot {
+                // SAFETY: tid == 0 is the sole writer for (ln, slot) across the team.
+                unsafe { self.hidden_tap.write_lane_rows(ln, slot, 0, &ts.xin[..ne]) };
             }
         }
     }
@@ -5219,6 +5361,10 @@ impl<'a> Engine<'a> {
                 let f = m + s; // ffn_out
                 x2[i] = f + x1[i]; // post_moe / l_out
             }
+            if let Some(slot) = self.hidden_tap.slot(l) {
+                // SAFETY: this thread owns `rows` of lane `ln` in this phase.
+                unsafe { self.hidden_tap.write_lane_rows(ln, slot, rows.start, x2) };
+            }
             if self.trace.is_some() {
                 let mut moe = vec![0f32; nr];
                 let mut sh = vec![0f32; nr];
@@ -5323,6 +5469,10 @@ impl<'a> Engine<'a> {
             let x2 = unsafe { self.x2.at(ln, rows.clone()) };
             for i in 0..nr {
                 x2[i] = ts.dtmp[i] + x1[i]; // ffn_out + residual (l_out)
+            }
+            if let Some(slot) = self.hidden_tap.slot(l) {
+                // SAFETY: this thread owns `rows` of lane `ln` in this phase.
+                unsafe { self.hidden_tap.write_lane_rows(ln, slot, rows.start, x2) };
             }
             if self.trace.is_some() {
                 self.tr(

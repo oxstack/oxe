@@ -15,7 +15,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant q8_0|q4_0 (Qwen4 KV cache quant: default q8_0; q4_0 keeps K in Q8_0 and quantizes V to Q4_0 to halve V-cache RAM)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
-  [--spec-type draft-mtp|none] [--spec-draft-n-max N (1-3)] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
+  [--spec-type draft-mtp|draft-dspark|none] [--spec-draft-n-max N (1-3 mtp, 1-7 dspark)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
   [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
@@ -206,6 +206,9 @@ fn main() {
     // --mtp-head GGUF: the MTP block from a sidecar GGUF (tools/extract_mtp_head.py), e.g. Qwen3.6's
     // head for Ornith; default: `<model>.mtp-head.gguf` next to the model if it exists
     let mut mtp_head: Option<String> = None;
+    // --draft-model / -md / --oxe-dspark GGUF: external DFlash/DSpark draft model (auto-detected via
+    // general.architecture == "dflash")
+    let mut draft_model: Option<String> = None;
     // --mtp-tune FILE: measured MTP depth per context bucket (tools/mtp_tune.py); default:
     // `<model>.mtp-tune.json` next to the model if present
     let mut mtp_tune: Option<String> = None;
@@ -642,15 +645,21 @@ fn main() {
             "--spec-type" => {
                 for t in need(i).split(',') {
                     match t {
-                        "draft-mtp" => spec_mtp = Some(true),
+                        "draft-mtp" | "draft-dspark" | "draft-dflash" => spec_mtp = Some(true),
                         "none" => spec_mtp = Some(false),
                         // prompt-lookup drafting (WP-D2) was removed in v0.2.0 (dead code: <= +3.4%)
                         "lookup" | "ngram-simple" => {
-                            eprintln!("--spec-type {t}: prompt-lookup drafting was removed in v0.2.0; use draft-mtp or none");
+                            eprintln!("--spec-type {t}: prompt-lookup drafting was removed in v0.2.0; use draft-mtp, draft-dspark, or none");
                             std::process::exit(2)
                         }
-                        x => eprintln!("--spec-type {x}: not supported by oxe-server (draft-mtp, none); ignored"),
+                        x => eprintln!("--spec-type {x}: not supported by oxe-server (draft-mtp, draft-dspark, none); ignored"),
                     }
+                }
+            }
+            "--draft-model" | "-md" | "--oxe-dspark" => {
+                draft_model = Some(need(i));
+                if spec_mtp.is_none() {
+                    spec_mtp = Some(true);
                 }
             }
             "--spec-draft-n-max" => {
@@ -1065,14 +1074,20 @@ fn main() {
             };
             let cpus = clamp("--oxe-cpus", cpus);
             let pcpus = pcpus.map(|l| clamp("--oxe-prefill-cpus", l));
+            let explicit_head = draft_model.as_deref().or(mtp_head.as_deref());
             let head = server::oxe_engine::mtp_head_path(
                 std::path::Path::new(&model),
-                mtp_head.as_deref().map(std::path::Path::new),
+                explicit_head.map(std::path::Path::new),
             );
-            let model_default = server::oxe_engine::default_mtp_depth(
-                std::path::Path::new(&model),
-                head.as_deref(),
-            );
+            let is_dspark = head
+                .as_deref()
+                .map(model::dflash::is_dflash_gguf)
+                .unwrap_or(false);
+            let model_default = if is_dspark {
+                7
+            } else {
+                server::oxe_engine::default_mtp_depth(std::path::Path::new(&model), head.as_deref())
+            };
             let tune_path = mtp_tune.map(std::path::PathBuf::from).or_else(|| {
                 let p = std::path::Path::new(&model).with_extension("mtp-tune.json");
                 p.exists().then_some(p)
@@ -1105,22 +1120,38 @@ fn main() {
                     t.buckets
                 );
             }
-            if depth > 3 {
-                eprintln!("--spec-draft-n-max must be 1..3 for draft-mtp");
+            let max_allowed_depth = if is_dspark {
+                model::engine::MAX_LANES - 1
+            } else {
+                3
+            };
+            if depth > max_allowed_depth {
+                eprintln!(
+                    "--spec-draft-n-max must be 1..{max_allowed_depth} for {}",
+                    if is_dspark {
+                        "draft-dspark"
+                    } else {
+                        "draft-mtp"
+                    }
+                );
                 std::process::exit(2)
             }
-            eprintln!(
-                "oxe-server: MTP speculative decoding {} (model default {model_default})",
+            if !is_dspark {
+                eprintln!(
+                    "oxe-server: MTP speculative decoding {} (model default {model_default})",
+                    if depth > 0 {
+                        format!("on, {depth} draft tokens (greedy requests)")
+                    } else {
+                        "off".into()
+                    }
+                );
                 if depth > 0 {
-                    format!("on, {depth} draft tokens (greedy requests)")
-                } else {
-                    "off".into()
+                    if let Some(h) = &head {
+                        eprintln!("oxe-server: MTP head from {}", h.display());
+                    }
                 }
-            );
-            if depth > 0 {
-                if let Some(h) = &head {
-                    eprintln!("oxe-server: MTP head from {}", h.display());
-                }
+            } else if depth == 0 {
+                eprintln!("oxe-server: DSpark speculative decoding off");
             }
             // O-13 int8 KV: --cache-type-k/-v q8_0 -> the engine's KV type (set before the engine opens)
             let kv = match (cache_k.as_str(), cache_v.as_str()) {
