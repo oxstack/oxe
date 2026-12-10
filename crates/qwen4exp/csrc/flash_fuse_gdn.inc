@@ -200,6 +200,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         };
 
         // 1. wqkv + conv1d + SiLU + Q/K L2-norm per 4-head L1 tile (512 rows, 12 KiB stack -> zero DRAM roundtrip)
+        const bool is_tree = (bar && bar->tree_active && *bar->tree_active && bar->tree_conv_tap);
         const int64_t n_heads = 2 * SSM_KH + vh;
         const float eps_l2 = EPS / (float) SSM_D;
         const float inv_l2 = 1.0f / sqrtf((float) SSM_D);
@@ -231,24 +232,49 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             cb[0] = a0[k]; cb[1] = a1[k]; cb[2] = a2[k];
                         }
                     }
-                    for (int64_t t = 0; t < nt; ++t) {
-                        const float32x4_t x = vld1q_f32(qkv_loc + t * ldo + hi_l * SSM_D + d);
-                        if (save_cin) {
-                            alignas(16) float xv[4];
-                            vst1q_f32(xv, x);
-                            for (int k = 0; k < 4; ++k) cin_buf[(ch + k) * ncs + GDN_NS + t] = xv[k];
+                    if (is_tree) {
+                        float32x4_t cwin[GDN_NS + 6];
+                        cwin[0] = s0; cwin[1] = s1; cwin[2] = s2;
+                        for (int64_t t = 0; t < nt; ++t) {
+                            const float32x4_t x = vld1q_f32(qkv_loc + t * ldo + hi_l * SSM_D + d);
+                            cwin[GDN_NS + t] = x;
+                            if (save_cin) {
+                                alignas(16) float xv[4];
+                                vst1q_f32(xv, x);
+                                for (int k = 0; k < 4; ++k) cin_buf[(ch + k) * ncs + GDN_NS + t] = xv[k];
+                            }
+                            const int32_t * tp = bar->tree_conv_tap[t];
+                            float32x4_t acc = vmulq_f32(cwin[tp[0]], w4.val[0]);
+                            acc = vfmaq_f32(acc, cwin[tp[1]], w4.val[1]);
+                            acc = vfmaq_f32(acc, cwin[tp[2]], w4.val[2]);
+                            acc = vfmaq_f32(acc, cwin[tp[3]], w4.val[3]);
+                            const float32x4_t y = vmulq_f32(acc, fg_neon_sigmoid_f32x4(acc));
+                            if (is_qk) {
+                                vst1q_f32(hbuf + t * SSM_D + d, y);
+                            } else {
+                                vst1q_f32(out + L.conv + t * conv_ch + ch, y);
+                            }
                         }
-                        float32x4_t acc = vmulq_f32(s0, w4.val[0]);
-                        acc = vfmaq_f32(acc, s1, w4.val[1]);
-                        acc = vfmaq_f32(acc, s2, w4.val[2]);
-                        acc = vfmaq_f32(acc, x,  w4.val[3]);
-                        const float32x4_t y = vmulq_f32(acc, fg_neon_sigmoid_f32x4(acc));
-                        if (is_qk) {
-                            vst1q_f32(hbuf + t * SSM_D + d, y);
-                        } else {
-                            vst1q_f32(out + L.conv + t * conv_ch + ch, y);
+                    } else {
+                        for (int64_t t = 0; t < nt; ++t) {
+                            const float32x4_t x = vld1q_f32(qkv_loc + t * ldo + hi_l * SSM_D + d);
+                            if (save_cin) {
+                                alignas(16) float xv[4];
+                                vst1q_f32(xv, x);
+                                for (int k = 0; k < 4; ++k) cin_buf[(ch + k) * ncs + GDN_NS + t] = xv[k];
+                            }
+                            float32x4_t acc = vmulq_f32(s0, w4.val[0]);
+                            acc = vfmaq_f32(acc, s1, w4.val[1]);
+                            acc = vfmaq_f32(acc, s2, w4.val[2]);
+                            acc = vfmaq_f32(acc, x,  w4.val[3]);
+                            const float32x4_t y = vmulq_f32(acc, fg_neon_sigmoid_f32x4(acc));
+                            if (is_qk) {
+                                vst1q_f32(hbuf + t * SSM_D + d, y);
+                            } else {
+                                vst1q_f32(out + L.conv + t * conv_ch + ch, y);
+                            }
+                            s0 = s1; s1 = s2; s2 = x;
                         }
-                        s0 = s1; s1 = s2; s2 = x;
                     }
                     if (!save_cin) {
                         float32x4x3_t st_out;
@@ -362,14 +388,22 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // S3: ssm_conv (ggml_compute_forward_ssm_conv_f32: sumf = fma(s, c, sumf) from 0.0f, taps in order), and the
     // conv state write (GDN.20) when !save_cin: state[ch][j] = cin[ch][nt + j].
+    const bool is_tree_sc = (bar && bar->tree_active && *bar->tree_active && bar->tree_conv_tap);
     fuse_split(conv_ch, ith, nth, 1, lo, hi);
     for (int64_t ch = lo; ch < hi; ++ch) {
         const float * c  = cin_buf + ch * ncs;
         const float * wt = cwf + ch * SSM_CONV;
         for (int64_t t = 0; t < nt; ++t) {
             float sumf = 0.0f;
-            for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
-                sumf = fmaf(c[t + i0], wt[i0], sumf);
+            if (is_tree_sc) {
+                const int32_t * tp = bar->tree_conv_tap[t];
+                for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
+                    sumf = fmaf(c[tp[i0]], wt[i0], sumf);
+                }
+            } else {
+                for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
+                    sumf = fmaf(c[t + i0], wt[i0], sumf);
+                }
             }
             g_gdn_craw[t * conv_ch + ch] = sumf;
         }

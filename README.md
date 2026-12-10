@@ -229,26 +229,24 @@ Linux aarch64:
    - `device` (or `device:w8`): fuses GDN `attn_qkv + attn_gate` and shared-expert
      `ffn_gate_shexp + ffn_up_shexp`, packs 320 dense trunk / HyperConnection / shared-expert
      projections in W8 (~1.80 GiB DMA-buf), and token-splits every dense prefill linear
-     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.3.3` builds
-     on `v0.3.2` with 4-row pre-interleaved SMMLA `block_lut4_r4` (`SIDECAR_VERSION = 4`, zero RAM
-     increase, lossless bitwise-exact for `IQ4_XS` / `IQ3_S` / `IQ3_XXS`), ARM64 NEON
-     register-spill elimination across 2–6 lane `Q4_K` / `Q5_K` / `Q6_K` verify kernels plus a
-     dedicated 8-row 1-lane `Q6_K` SDOT kernel, `MaybeUninit` stack scratch (eliminating 9.4 MiB
-     of zero-init per verify step) and `np > 96` hot-expert prefill splitting, online EWMA
-     `SpecCostModel` + standalone `PromptLookup` (works even without `blk.40` MTP), and
-     ready-compiled BYO-SDK `flash-npu-device` host support in GitHub Releases. Measured on Purwa
-     (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
+     simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). `v0.3.4` builds
+     on `v0.3.3` with full GDN + conv1d + PLE + QSA speculative tree verification (`fg_verify_tree*`
+     / `fg_commit_tree` with zero-copy `tree_primary_leaf` bank flip and compact KV/pool rebuild),
+     batched top-K `blk.40` sibling drafting (`fg_mtp_step_topk` / `fg_mtp_step_batch_topk`), and
+     Hybrid `PromptLookup + MTP` speculative trees (verifying both the N-gram branch and the neural
+     MTP backup branch simultaneously on edit points, plus zero-draft-cost high-confidence splits).
+     Measured on Purwa (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
      - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-IQ3_S` with `block_lut4_r4`)**:
-       **`~261.4 tok/s`** prefill, **`~44–50.8 tok/s`** 6.8K decode, **`~41.6–45.2 tok/s`**
-       thinking prose, **`~66.1 tok/s`** edit/copy at **`19.9 GiB`** RSS (`2.0 GiB` less RAM than
-       `UD-Q4_K_S` while beating it across prefill, decode, and edits).
+       **`~261.4 tok/s`** prefill, **`~44–50.8 tok/s`** 6.8K decode, **`~49.4 tok/s`** Rust code
+       (`+13.4%` vs `v0.3.3`), **`~38.9–45.2 tok/s`** thinking prose, **`~70.5–71.8 tok/s`**
+       edit/copy at **`19.9 GiB`** RSS.
      - **CPU + Hexagon HMX (`--oxe-npu-prefill device`, `UD-Q4_K_S`)**: **`~245.5 tok/s`** prefill,
-       **`~44.0 tok/s`** 6.8K decode, **`~38.7–39.3 tok/s`** code/prose, **`~63.6 tok/s`**
-       edit/copy, **`~43.8 tok/s`** cross-turn recall (idle arena drops `21.97 → 4.06 GiB`,
-       freeing `17.91 GiB`).
-     - **CPU-only (`UD-Q4_K_S`)**: **`~198.2 tok/s`** prefill, **`~40.7–45.1 tok/s`** 6.8K decode,
-       **`~36.6–38.0 tok/s`** prose, **`~41.7 tok/s`** Rust code, **`~62.3 tok/s`** edit/copy,
-       **`~42.3–50.3 tok/s`** cross-turn recall.
+       **`~40–44.0 tok/s`** 6.8K decode, **`~46.0 tok/s`** Rust code, **`~71.6 tok/s`** edit/copy
+       (`+24.7%` vs `v0.3.3`), **`~53.1 tok/s`** cross-turn recall (`+23.4%` vs `v0.3.3`; idle arena
+       drops `21.97 → 4.06 GiB`, freeing `17.91 GiB`).
+     - **CPU-only (`UD-Q4_K_S`)**: **`~198.2 tok/s`** prefill, **`~39.9 tok/s`** 6.8K decode,
+       **`~46.0 tok/s`** Rust code, **`~71.6 tok/s`** edit/copy, **`~53.1 tok/s`** cross-turn
+       recall.
    - `device:fp16`: stores priority trunk projections in FP16 (up to 3.0 GiB budget) for slightly
      higher prefill throughput at ~1 GiB less expert-cache headroom.
    - **Licensing note for end users**: `oxe-server` and `crates/oxn` are MIT-licensed and use only
