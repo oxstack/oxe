@@ -105,6 +105,20 @@ pub type NpuMmFn = unsafe extern "C" fn(
     ud: *mut c_void,
 ) -> c_int;
 
+pub type NpuHcMixFn = unsafe extern "C" fn(
+    w_name: *const c_char,
+    k: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    lo: *const f32,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
 kernel_decls! {
     fn fg_model_new(
         refs: *const FgTensorRef,
@@ -148,6 +162,7 @@ kernel_decls! {
     fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     // PREFILL (csrc/flash_dense.cpp): multi-column dense matmul
@@ -964,6 +979,12 @@ impl GraphCtx {
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
+    }
+    /// Attach an optional fused `hc_up` + `hc_pre_gated` NPU callback (eliminates 16 MiB F32 `gate` in DRAM).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_hc_mix_fn(&mut self, f: Option<NpuHcMixFn>, ud: *mut c_void) {
+        fg_ctx_set_npu_hc_mix_fn(self.c, f, ud)
     }
     /// Attach an optional Vulkan GPU dense prefill offload callback (e.g. Adreno X1-45).
     /// # Safety

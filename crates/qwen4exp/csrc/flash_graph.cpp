@@ -387,6 +387,8 @@ struct fg_ctx {
     Qwen4AttnShared * qwen4_attn = nullptr;
     fg_npu_mm_fn npu_mm_fn = nullptr;
     void * npu_mm_ud = nullptr;
+    fg_npu_hc_mix_fn npu_hc_mix_fn = nullptr;
+    void * npu_hc_mix_ud = nullptr;
     int npu_min_tokens = 64;
     bool npu_failed = false;
     fg_npu_mm_fn gpu_mm_fn = nullptr;
@@ -3220,6 +3222,167 @@ static void fg_tok_embd_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
+// Fused L2-hot CPU `hc_up` + `hc_pre_gated` for hybrid CPU+HMX tail `[t_npu..T)` and CPU fallback:
+// computes `w_up [K, 4*embd] @ lo [K, T_cnt]` in 4-token L2-hot strips (128 KiB) and immediately
+// reduces `mixed[d, t] = 0.25 * sum_{s=0..3} xn[d, s, t] * sigmoid(gate[s*embd + d, t])` without
+// materializing the full `[4*embd, T_cnt]` gate tensor in DRAM.
+static inline void fg_hc4_reduce_rows(
+    const float * xn_base, const float * gate_base, float * mixed_base,
+    int64_t embd, int64_t t_cnt) {
+    const int64_t O = 4 * embd;
+    for (int64_t t = 0; t < t_cnt; ++t) {
+        const float * xb = xn_base + (size_t) t * (size_t) O;
+        const float * gb = gate_base + (size_t) t * (size_t) O;
+        float * yp = mixed_base + (size_t) t * (size_t) embd;
+        const float * x0 = xb + 0 * embd, * x1 = xb + 1 * embd, * x2 = xb + 2 * embd, * x3 = xb + 3 * embd;
+        const float * g0 = gb + 0 * embd, * g1 = gb + 1 * embd, * g2 = gb + 2 * embd, * g3 = gb + 3 * embd;
+        int64_t i = 0;
+#if defined(__ARM_NEON)
+        const float32x4_t vinv = vdupq_n_f32(0.25f);
+        for (; i + 4 <= embd; i += 4) {
+            float32x4_t acc = vmulq_f32(vld1q_f32(x0 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g0 + i)));
+            acc = vfmaq_f32(acc, vld1q_f32(x1 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g1 + i)));
+            acc = vfmaq_f32(acc, vld1q_f32(x2 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g2 + i)));
+            acc = vfmaq_f32(acc, vld1q_f32(x3 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g3 + i)));
+            vst1q_f32(yp + i, vmulq_f32(acc, vinv));
+        }
+#endif
+        for (; i < embd; ++i) {
+            const float s0 = 1.0f / (1.0f + expf(-g0[i]));
+            const float s1 = 1.0f / (1.0f + expf(-g1[i]));
+            const float s2 = 1.0f / (1.0f + expf(-g2[i]));
+            const float s3 = 1.0f / (1.0f + expf(-g3[i]));
+            yp[i] = 0.25f * (x0[i] * s0 + x1[i] * s1 + x2[i] * s2 + x3[i] * s3);
+        }
+    }
+}
+
+static inline void repack_hc_up_mix_slice_f32(
+    const ggml_tensor * w_up, const float * lo, const float * xn, float * mixed,
+    int64_t embd, int64_t T_cnt, int ith, int nth) {
+    if (T_cnt <= 0) return;
+    const ggml_type wty = w_up->type;
+    const bool is_q80 = (wty == GGML_TYPE_Q8_0);
+    const int64_t K = w_up->ne[0], O = w_up->ne[1];
+    const size_t act_rb = repack_act_row_bytes(wty, K);
+    const uint8_t * wp = (const uint8_t *) w_up->data;
+    const int64_t n_t4 = T_cnt / 4;
+    const int64_t tb0 = n_t4 * ith / nth;
+    const int64_t tb1 = n_t4 * (ith + 1) / nth;
+    thread_local std::vector<uint8_t> pk;
+    thread_local std::vector<float> gate_tmp;
+    if (tb0 < tb1) {
+        const size_t need_pk = 4u * act_rb;
+        const size_t need_g = (size_t) (4 * O);
+        if (pk.size() < need_pk) pk.resize(need_pk);
+        if (gate_tmp.size() < need_g) gate_tmp.resize(need_g);
+        for (int64_t b = tb0; b < tb1; ++b) {
+            const int64_t t_start = b * 4;
+            const float * x4 = lo + (size_t) t_start * (size_t) K;
+            if (is_q80) g_repack_ops.quant_mat4_q80(x4, pk.data(), K);
+            else        g_repack_ops.quant_mat4_q8k(x4, pk.data(), K);
+            repack_gemm(wty, (int) K, gate_tmp.data(), (size_t) O, wp, pk.data(), 4, (int) O);
+            fg_hc4_reduce_rows(xn + (size_t) t_start * (size_t) O, gate_tmp.data(),
+                               mixed + (size_t) t_start * (size_t) embd, embd, 4);
+        }
+    }
+    const int64_t T4 = n_t4 * 4;
+    const int64_t rem = T_cnt - T4;
+    if (rem > 0 && ith == 0) {
+        const size_t need_pk = (size_t) rem * act_rb;
+        const size_t need_g = (size_t) (rem * O);
+        if (pk.size() < need_pk) pk.resize(need_pk);
+        if (gate_tmp.size() < need_g) gate_tmp.resize(need_g);
+        float * outs[4];
+        const void * acts[4];
+        for (int l = 0; l < (int) rem; ++l) {
+            uint8_t * dst_q = pk.data() + (size_t) l * act_rb;
+            repack_quant_row(wty, lo + (size_t) (T4 + l) * (size_t) K, dst_q, K);
+            outs[l] = gate_tmp.data() + (size_t) l * (size_t) O;
+            acts[l] = dst_q;
+        }
+        const int vl_ty = repack_vl_ty(wty);
+        if (rem == 1 && wty != GGML_TYPE_Q6_K) {
+            repack_gemv(wty, (int) K, outs[0], wp, acts[0], (int) O);
+        } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wp, acts, (int) rem, (int) O)) {
+            for (int l = 0; l < (int) rem; ++l) repack_gemv(wty, (int) K, outs[l], wp, acts[l], (int) O);
+        }
+        fg_hc4_reduce_rows(xn + (size_t) T4 * (size_t) O, gate_tmp.data(),
+                           mixed + (size_t) T4 * (size_t) embd, embd, rem);
+    }
+}
+
+// Fused `hc_up` + `hc_pre_gated` NPU prefill op (src = {w_up [K, 4*embd], lo [K, T], xn [4*embd, T]} -> dst [embd, T]):
+// Runs Hexagon HMX on [0..t_npu) and unpacks FP16 gate tiles directly into L1-resident 32x32 strips -> mixed,
+// overlapped with L2-hot CPU `repack_hc_up_mix_slice_f32` on [t_npu..T). Never materializes 16 MiB gate in DRAM.
+void npu_hc_up_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * lo = dst->src[1];
+    const ggml_tensor * xn = dst->src[2];
+    const int64_t K = w->ne[0], O = w->ne[1];
+    const int64_t embd = dst->ne[0], T = dst->ne[1];
+    const bool can_cpu = fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type);
+    const float * lo_f = (const float *) lo->data;
+    const float * xn_f = (const float *) xn->data;
+    float * dst_f = (float *) dst->data;
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_hc_mix_fn) {
+        const int64_t t_npu = npu_cpu_split_tokens(c, K, O, T, nth, can_cpu, false);
+        if (t_npu < T) {
+            rc = c->npu_hc_mix_fn(w->name, K, embd, HC, t_npu, lo_f, nullptr, nullptr, ith, nth, c->npu_hc_mix_ud);
+            if (rc >= 0) {
+                const bool do_cal = (ith == 0 && T >= 256);
+                const auto t0 = do_cal ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                repack_hc_up_mix_slice_f32(w, lo_f + (size_t) t_npu * (size_t) K,
+                                           xn_f + (size_t) t_npu * (size_t) O,
+                                           dst_f + (size_t) t_npu * (size_t) embd,
+                                           embd, T - t_npu, ith, nth);
+                const auto t1 = do_cal ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                rc = c->npu_hc_mix_fn(w->name, K, embd, HC, t_npu, nullptr, xn_f, dst_f, ith, nth, c->npu_hc_mix_ud);
+                if (do_cal && rc >= 0) {
+                    const double cpu_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+                    c->observe_npu_cal(K, O, false, T, t_npu, cpu_us, (double) rc);
+                }
+            }
+        } else {
+            rc = c->npu_hc_mix_fn(w->name, K, embd, HC, T, lo_f, xn_f, dst_f, ith, nth, c->npu_hc_mix_ud);
+        }
+    }
+    if (rc < 0) {
+        if (c && ith == 0) c->npu_failed = true;
+        if (can_cpu) {
+            repack_hc_up_mix_slice_f32(w, lo_f, xn_f, dst_f, embd, T, ith, nth);
+        } else {
+            // Generic un-repacked fallback: per-token vec_dot into tiny L2-hot gate row -> hc_pre_gated.
+            const auto * tr = ggml_get_type_traits_cpu(w->type);
+            const ggml_type vdt = tr->vec_dot_type;
+            const size_t qrb = ggml_row_size(vdt, K);
+            thread_local std::vector<uint8_t> qrow;
+            thread_local std::vector<float> grow;
+            if (qrow.size() < qrb) qrow.resize(qrb);
+            if ((int64_t) grow.size() < O) grow.resize((size_t) O);
+            const int64_t t0 = T * ith / nth;
+            const int64_t t1 = T * (ith + 1) / nth;
+            for (int64_t t = t0; t < t1; ++t) {
+                const float * lt = lo_f + (size_t) t * (size_t) K;
+                const void * qin = lt;
+                if (vdt != GGML_TYPE_F32) {
+                    ggml_get_type_traits_cpu(vdt)->from_float(lt, qrow.data(), K);
+                    qin = qrow.data();
+                }
+                for (int64_t r = 0; r < O; ++r) {
+                    float s = 0.0f;
+                    tr->vec_dot((int) K, &s, 0, (const char *) w->data + (size_t) r * w->nb[1], 0, qin, 0, 1);
+                    grow[(size_t) r] = s;
+                }
+                fg_hc4_reduce_rows(xn_f + (size_t) t * (size_t) O, grow.data(),
+                                   dst_f + (size_t) t * (size_t) embd, embd, 1);
+            }
+        }
+    }
+}
+
 // Optional dense prefill offload op (simultaneous Tri-Heterogeneous Oryon CPU + Hexagon HMX + Adreno GPU
 // or Hybrid CPU + Hexagon HMX split for T >= 64; fault-latched CPU fallback).
 void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
@@ -3710,6 +3873,39 @@ static void fg_l2_norm_op(ggml_tensor * dst, int ith, int nth, void *) {
             vst1q_f32(yp + i, vmulq_f32(vld1q_f32(xp + i), vs));
         }
         for (; i < ne0; ++i) yp[i] = xp[i] * scale;
+    }
+}
+
+// Fused NEON scale + SiLU: dst[i] = (x[i] * scale) * sigmoid(x[i] * scale) in one streaming pass.
+// Replaces ggml_scale(lo_raw, 1/HC) + ggml_silu in build_hc_mix (eliminates 80+ graph barriers/chunk).
+static void fg_scale_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const ggml_tensor * x = dst->src[0];
+    uint32_t sb = (uint32_t) (uintptr_t) ud;
+    float scale = 1.0f;
+    std::memcpy(&scale, &sb, sizeof(float));
+    const int64_t n = ggml_nelements(dst);
+    const int64_t n4 = n / 4;
+    const int64_t g0 = n4 * ith / nth;
+    const int64_t g1 = n4 * (ith + 1) / nth;
+    const float * xp = (const float *) x->data;
+    float * yp = (float *) dst->data;
+    const float32x4_t vs = vdupq_n_f32(scale);
+    int64_t g = g0;
+    for (; g + 2 <= g1; g += 2) {
+        const float32x4_t v0 = vmulq_f32(vld1q_f32(xp + (g + 0) * 4), vs);
+        const float32x4_t v1 = vmulq_f32(vld1q_f32(xp + (g + 1) * 4), vs);
+        vst1q_f32(yp + (g + 0) * 4, vmulq_f32(v0, fg_neon_sigmoid_f32x4(v0)));
+        vst1q_f32(yp + (g + 1) * 4, vmulq_f32(v1, fg_neon_sigmoid_f32x4(v1)));
+    }
+    for (; g < g1; ++g) {
+        const float32x4_t v = vmulq_f32(vld1q_f32(xp + g * 4), vs);
+        vst1q_f32(yp + g * 4, vmulq_f32(v, fg_neon_sigmoid_f32x4(v)));
+    }
+    if (ith == nth - 1) {
+        for (int64_t i = n4 * 4; i < n; ++i) {
+            const float v = xp[i] * scale;
+            yp[i] = v / (1.0f + expf(-v));
+        }
     }
 }
 
@@ -5665,44 +5861,76 @@ struct G {
         } else {
             lo_raw = mm(w_down, xn);
         }
-        ggml_tensor * lo = ggml_scale(ctx0, lo_raw, 1.0f / (float) HC);
-        lo = ggml_silu(ctx0, lo);
-        ggml_tensor * gate = mm(w_up, lo);
-        cb(gate, "hc_gate", il);
-        ggml_tensor * mixed = nullptr;
-        if (il >= 0) {
-            ggml_tensor * xn3 = ggml_reshape_3d(ctx0, xn, m.shape.embedding, HC, nt);
-            ggml_tensor * gate3 = ggml_reshape_3d(ctx0, gate, m.shape.embedding, HC, nt);
+        ggml_tensor * lo = nullptr;
 #if defined(__ARM_NEON)
-            if (m.shape.layers == qwen4_35b_shape.layers) {
-                ggml_tensor * ha[2] = {xn3, gate3};
-                mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1, ha, 2, fg_hc_pre_gated_op, GGML_N_TASKS_MAX, nullptr);
-            }
+        if (!cols_exact && m.shape.layers == qwen4_35b_shape.layers &&
+            lo_raw->type == GGML_TYPE_F32 && ggml_is_contiguous(lo_raw)) {
+            const float inv_hc = 1.0f / (float) HC;
+            uint32_t sb = 0;
+            std::memcpy(&sb, &inv_hc, sizeof(float));
+            ggml_tensor * sa[1] = {lo_raw};
+            lo = ggml_custom_4d(ctx0, GGML_TYPE_F32, lo_raw->ne[0], lo_raw->ne[1], lo_raw->ne[2], lo_raw->ne[3],
+                                sa, 1, fg_scale_silu_op, GGML_N_TASKS_MAX, (void *) (uintptr_t) sb);
+            cb(lo, "hc_lo_silu", il);
+        }
 #endif
-            if (!mixed) mixed = ggml_dsv4_hc_pre_gated(ctx0, xn3, gate3, 1.0f / (float) HC);
+        if (!lo) {
+            lo = ggml_scale(ctx0, lo_raw, 1.0f / (float) HC);
+            lo = ggml_silu(ctx0, lo);
+        }
+        ggml_tensor * mixed = nullptr;
+        const int64_t nt_pad = (nt + 31) & ~31LL;
+        if (!cols_exact && c.npu_hc_mix_fn && !c.npu_failed &&
+            m.npu_tensors.count(w_up) &&
+            lo->type == GGML_TYPE_F32 && ggml_is_contiguous(lo) &&
+            xn->type == GGML_TYPE_F32 && ggml_is_contiguous(xn) &&
+            w_up->ne[2] == 1 && w_up->ne[3] == 1 &&
+            w_up->ne[1] == hc_dim && (m.shape.embedding % 32) == 0 &&
+            nt >= c.npu_min_tokens &&
+            nt_pad * w_up->ne[0] * 2 <= (64LL << 20) &&
+            nt_pad * w_up->ne[1] * 2 <= (128LL << 20)) {
+            // Fused Hexagon HMX hc_up + L1-hot hc_pre_gated unpack (zero 16 MiB gate tensor in DRAM!).
+            ggml_tensor * ha[3] = {w_up, lo, xn};
+            mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
+                                   ha, 3, npu_hc_up_mix_op, GGML_N_TASKS_MAX, &c);
+            cb(mixed, "hc_up_mixed", il);
         } else {
-#if defined(__ARM_NEON)
-            if (m.shape.layers == qwen4_35b_shape.layers) {
+            ggml_tensor * gate = mm(w_up, lo);
+            cb(gate, "hc_gate", il);
+            if (il >= 0) {
                 ggml_tensor * xn3 = ggml_reshape_3d(ctx0, xn, m.shape.embedding, HC, nt);
                 ggml_tensor * gate3 = ggml_reshape_3d(ctx0, gate, m.shape.embedding, HC, nt);
-                ggml_tensor * ha[2] = {xn3, gate3};
-                mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1, ha, 2, fg_hc_pre_gated_op, GGML_N_TASKS_MAX, nullptr);
-            }
-#endif
-            if (!mixed) {
-                ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
-                gated = ggml_reshape_3d(ctx0, gated, m.shape.embedding, HC, nt);
-                mixed = ggml_view_2d(ctx0, gated, m.shape.embedding, nt, ggml_row_size(gated->type, m.shape.embedding) * HC, 0);
-                mixed = ggml_cont(ctx0, mixed);
-                for (int64_t s = 1; s < HC; ++s) {
-                    ggml_tensor * v = ggml_view_2d(ctx0, gated, m.shape.embedding, nt, ggml_row_size(gated->type, m.shape.embedding) * HC,
-                                                   ggml_row_size(gated->type, m.shape.embedding) * s);
-                    mixed = ggml_add(ctx0, mixed, v);
+#if defined(__ARM_NEON)
+                if (m.shape.layers == qwen4_35b_shape.layers) {
+                    ggml_tensor * ha[2] = {xn3, gate3};
+                    mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1, ha, 2, fg_hc_pre_gated_op, GGML_N_TASKS_MAX, nullptr);
                 }
-                mixed = ggml_scale(ctx0, mixed, 1.0f / (float) HC);
+#endif
+                if (!mixed) mixed = ggml_dsv4_hc_pre_gated(ctx0, xn3, gate3, 1.0f / (float) HC);
+            } else {
+#if defined(__ARM_NEON)
+                if (m.shape.layers == qwen4_35b_shape.layers) {
+                    ggml_tensor * xn3 = ggml_reshape_3d(ctx0, xn, m.shape.embedding, HC, nt);
+                    ggml_tensor * gate3 = ggml_reshape_3d(ctx0, gate, m.shape.embedding, HC, nt);
+                    ggml_tensor * ha[2] = {xn3, gate3};
+                    mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1, ha, 2, fg_hc_pre_gated_op, GGML_N_TASKS_MAX, nullptr);
+                }
+#endif
+                if (!mixed) {
+                    ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
+                    gated = ggml_reshape_3d(ctx0, gated, m.shape.embedding, HC, nt);
+                    mixed = ggml_view_2d(ctx0, gated, m.shape.embedding, nt, ggml_row_size(gated->type, m.shape.embedding) * HC, 0);
+                    mixed = ggml_cont(ctx0, mixed);
+                    for (int64_t s = 1; s < HC; ++s) {
+                        ggml_tensor * v = ggml_view_2d(ctx0, gated, m.shape.embedding, nt, ggml_row_size(gated->type, m.shape.embedding) * HC,
+                                                       ggml_row_size(gated->type, m.shape.embedding) * s);
+                        mixed = ggml_add(ctx0, mixed, v);
+                    }
+                    mixed = ggml_scale(ctx0, mixed, 1.0f / (float) HC);
+                }
             }
+            cb(mixed, "hc_mixed", il);
         }
-        cb(mixed, "hc_mixed", il);
         if (w_inject && !inject) {
             inject = ggml_scale(ctx0, mm(w_inject, xn), 1.0f / (float) HC);
             cb(inject, "hc_inject", il);
@@ -9004,6 +9232,12 @@ void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
     c->npu_failed = false;
 }
 
+void fg_ctx_set_npu_hc_mix_fn(fg_ctx * c, fg_npu_hc_mix_fn fn, void * userdata) {
+    if (!c) return;
+    c->npu_hc_mix_fn = fn;
+    c->npu_hc_mix_ud = userdata;
+}
+
 int fg_model_mark_gpu(fg_model * m, const char * name) {
     if (!m || !name) return -1;
     auto it = m->by_name.find(name);
@@ -9459,6 +9693,78 @@ int fg_selftest_fast_ops(int nth) {
         check("hc_pre_gated", ref_pre, got_pre, 5e-6f);
         check("hc_post",      ref_post, got_post, 5e-6f);
         check("moe_combine",  ref_moe, got_moe, 5e-6f);
+
+        // 3b. Parity of fg_scale_silu_op vs ggml_silu(ggml_scale(x, 0.25)) and npu_hc_up_mix_op
+        // (both CPU fallback & hybrid mock NPU+CPU split) vs ggml_mul_mat + ggml_dsv4_hc_pre_gated.
+        {
+            const float sc = 0.25f;
+            uint32_t sb = 0;
+            std::memcpy(&sb, &sc, sizeof(float));
+            ggml_tensor * ref_ss = ggml_silu(ctx, ggml_scale(ctx, z, sc));
+            ggml_tensor * ssa[1] = {z};
+            ggml_tensor * got_ss = ggml_custom_4d(ctx, GGML_TYPE_F32, D, H, T, 1, ssa, 1,
+                                                  fg_scale_silu_op, GGML_N_TASKS_MAX, (void *) (uintptr_t) sb);
+            ggml_cgraph * gf_ss = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf_ss, ref_ss);
+            ggml_build_forward_expand(gf_ss, got_ss);
+            ggml_graph_compute_with_ctx(ctx, gf_ss, nth);
+            check("scale_silu", ref_ss, got_ss, 2e-6f);
+
+            const int64_t HK = 256, HE = 64, HO = 4 * HE, HT = 67;
+            ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HK, HO);
+            ggml_tensor * lo_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HK, HT);
+            ggml_tensor * xn_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HO, HT);
+            for (int64_t i = 0; i < ggml_nelements(w_up); ++i) ((float *) w_up->data)[i] = rnd() * 0.1f;
+            for (int64_t i = 0; i < ggml_nelements(lo_t); ++i) ((float *) lo_t->data)[i] = rnd() * 0.5f;
+            for (int64_t i = 0; i < ggml_nelements(xn_t); ++i) ((float *) xn_t->data)[i] = rnd() * 1.0f;
+
+            ggml_tensor * ref_g = ggml_mul_mat(ctx, w_up, lo_t);
+            ggml_tensor * ref_m = ggml_dsv4_hc_pre_gated(
+                ctx, ggml_reshape_3d(ctx, xn_t, HE, 4, HT),
+                ggml_reshape_3d(ctx, ref_g, HE, 4, HT), 0.25f);
+
+            struct MockHcNpu { const float * w; int64_t K, O; } mock{ (const float *) w_up->data, HK, HO };
+            auto mock_cb = [](const char *, int64_t K, int64_t embd, int64_t hc, int64_t T_n,
+                              const float * lo_p, const float * xn_p, float * mix_p,
+                              int ith_m, int nth_m, void * ud_m) -> int {
+                if (hc != 4 || !ud_m) return -1;
+                if (!mix_p) return 0; // async launch ack
+                const auto * mk = (const MockHcNpu *) ud_m;
+                const int64_t O_m = 4 * embd;
+                const int64_t r0 = T_n * ith_m / nth_m;
+                const int64_t r1 = T_n * (ith_m + 1) / nth_m;
+                std::vector<float> grow((size_t) O_m);
+                for (int64_t t = r0; t < r1; ++t) {
+                    const float * lp = lo_p + (size_t) t * (size_t) K;
+                    for (int64_t r = 0; r < O_m; ++r) {
+                        const float * wr = mk->w + (size_t) r * (size_t) K;
+                        float s = 0.0f;
+                        for (int64_t k = 0; k < K; ++k) s += lp[k] * wr[k];
+                        grow[(size_t) r] = s;
+                    }
+                    fg_hc4_reduce_rows(xn_p + (size_t) t * (size_t) O_m, grow.data(),
+                                       mix_p + (size_t) t * (size_t) embd, embd, 1);
+                }
+                return 0;
+            };
+            fg_ctx fake_c{};
+            fake_c.npu_hc_mix_fn = mock_cb;
+            fake_c.npu_hc_mix_ud = &mock;
+            ggml_tensor * ha_n[3] = {w_up, lo_t, xn_t};
+            ggml_tensor * got_m = ggml_custom_4d(ctx, GGML_TYPE_F32, HE, HT, 1, 1, ha_n, 3,
+                                                 npu_hc_up_mix_op, GGML_N_TASKS_MAX, &fake_c);
+            // Also test fallback path (npu_hc_mix_fn = nullptr) on the same inputs.
+            fg_ctx fake_fb{};
+            ggml_tensor * got_fb = ggml_custom_4d(ctx, GGML_TYPE_F32, HE, HT, 1, 1, ha_n, 3,
+                                                  npu_hc_up_mix_op, GGML_N_TASKS_MAX, &fake_fb);
+            ggml_cgraph * gf_hc = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf_hc, ref_m);
+            ggml_build_forward_expand(gf_hc, got_m);
+            ggml_build_forward_expand(gf_hc, got_fb);
+            ggml_graph_compute_with_ctx(ctx, gf_hc, nth);
+            check("npu_hc_up_mix",    ref_m, got_m,  1e-5f);
+            check("npu_hc_up_mix_fb", ref_m, got_fb, 1e-5f);
+        }
 
         // 4. Parity of K-blocked F32 router_fused (nt = 32) vs ggml_mul_mat + soft_max + top_k.
         const int64_t R_E = 512, R_EXP = 64, R_USED = 8, R_NT = 32;
