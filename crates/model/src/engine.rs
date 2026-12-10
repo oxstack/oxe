@@ -1157,9 +1157,7 @@ pub fn ctx_mem_with_auto(
                 pfattn::PfPath::TILED
             } else {
                 let mut p = pf_attn.path(n_ctx, auto);
-                if !d.has_qk_norm
-                    && matches!(p.kernel, pfattn::PfKernel::Fa2x | pfattn::PfKernel::Pfg)
-                {
+                if !d.has_qk_norm && p.kernel == pfattn::PfKernel::Fa2x {
                     p.kernel = pfattn::PfKernel::Fa2;
                 }
                 p

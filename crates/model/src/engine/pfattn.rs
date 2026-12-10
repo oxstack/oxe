@@ -843,6 +843,21 @@ impl Tile {
     /// As [`Tile::run`] for K / V^T / q16 (V^T rows need only be readable up to `last()`);
     /// `scr` built by [`Scratch::new_pfg`] for at least `ncol` columns of `hd`; `hd % 32 == 0`.
     pub unsafe fn run_g(&self, scr: &mut Scratch, gp: GParams, prof: Option<&mut [u64; 5]>) {
+        self.run_g_kq_f32(scr, gp, prof, false);
+    }
+
+    /// [`Self::run_g`] with optional overflow-proof F32 accumulation for KQ scores
+    /// (`kq_f32 = true` for architectures without QK-norm such as `minicpm5_moe`).
+    ///
+    /// # Safety
+    /// As [`Self::run_g`].
+    pub unsafe fn run_g_kq_f32(
+        &self,
+        scr: &mut Scratch,
+        gp: GParams,
+        prof: Option<&mut [u64; 5]>,
+        kq_f32: bool,
+    ) {
         let (hd, ncol) = (self.hd, self.ncol);
         assert!(
             ncol >= 1
@@ -853,7 +868,12 @@ impl Tile {
                 && !scr.gs.is_empty()
         );
         assert!(self.n_ctx % 32 == 0 && self.last() < self.n_ctx);
-        let rc = ffi::oxe_pfg_unit(
+        let pfg_fn = if kq_f32 {
+            ffi::oxe_pfg_unit_kq_f32
+        } else {
+            ffi::oxe_pfg_unit
+        };
+        let rc = pfg_fn(
             hd as i32,
             ncol as i32,
             self.group as i32,

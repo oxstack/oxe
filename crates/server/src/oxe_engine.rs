@@ -414,7 +414,8 @@ impl OxeEngine {
             npu_prefill_identity: None,
         })
     }
-    /// Guarded W2 experiment only, explicit CLI opt-in; never auto-enabled by env.
+    /// Opt-in Hexagon HMX prefill offload (`device`, `device:w8`, `device:fp16`, `emu`, `emu:w8`, `emu:fp16`).
+    /// For `device`, `--oxe-npu-go-file` is optional when `OXN_ATTENDED=1` is set (kept working if passed).
     #[cfg(feature = "npu-prefill")]
     pub fn enable_npu_prefill(
         &mut self,
@@ -426,9 +427,24 @@ impl OxeEngine {
         if self.mtp.is_some() {
             return Err("W2 initial proof requires --spec-type none".into());
         }
-        if !["device", "emu"].contains(&mode) {
-            return Err("--oxe-npu-prefill device|emu".into());
+        let (backend_mode, fmt_override) = match mode.split_once(':') {
+            Some((m, f)) => (m, Some(f)),
+            None => (mode, None),
+        };
+        if !["device", "emu"].contains(&backend_mode) {
+            return Err(
+                "--oxe-npu-prefill device|device:w8|device:fp16|emu|emu:w8|emu:fp16".into(),
+            );
         }
+        let weights = match fmt_override {
+            None | Some("w8") => oxn::wfmt::WFmt::W8,
+            Some("fp16") => oxn::wfmt::WFmt::Fp16,
+            Some(other) => {
+                return Err(format!(
+                    "--oxe-npu-prefill: unsupported weight format {other:?} (expected w8 or fp16)"
+                ))
+            }
+        };
         let g = gguf::Gguf::open(model).map_err(|e| e.to_string())?;
         let dir = model::weights::cache_dir(None)?;
         let sha = model::weights::model_sha256_opt(model, &dir, false)?;
@@ -436,17 +452,23 @@ impl OxeEngine {
             g.release_range(t, 0, t.bytes() as usize);
             g.drop_cache(t);
         }
-        let backend: Box<dyn oxn::Backend> = if mode == "emu" {
+        let backend: Box<dyn oxn::Backend> = if backend_mode == "emu" {
             Box::new(oxn::emu::Emu::new(8 << 20, 1))
         } else {
-            let go = go.ok_or("W2 device proof requires --oxe-npu-go-file guard handshake")?;
-            eprintln!("oxe-server: ready_before_device pid={}", std::process::id());
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !go.is_file() {
-                if std::time::Instant::now() > deadline {
-                    return Err("NPU guard handshake timeout; device unopened".into());
+            if let Some(go) = go {
+                eprintln!("oxe-server: ready_before_device pid={}", std::process::id());
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !go.is_file() {
+                    if std::time::Instant::now() > deadline {
+                        return Err("NPU guard handshake timeout; device unopened".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+            } else if std::env::var("OXN_ATTENDED").as_deref() != Ok("1") {
+                return Err(
+                    "device prefill requires --oxe-npu-go-file guard handshake or OXN_ATTENDED=1"
+                        .into(),
+                );
             }
             #[cfg(feature = "npu-device")]
             {
@@ -461,12 +483,15 @@ impl OxeEngine {
             &g,
             &sha,
             backend,
-            model::npu_prefill::Config::default(),
+            model::npu_prefill::Config {
+                weights,
+                ..Default::default()
+            },
             pack_cpus,
         )?;
         self.npu_prefill_identity = Some(format!(
-            "fp16-v2-rec-{}-mask{:016x}-rows32-1024",
-            stats.recurrent_mode, stats.recurrent_mask
+            "{}-v3-rec-{}-mask{:016x}-rows32-1024",
+            stats.weights_fmt, stats.recurrent_mode, stats.recurrent_mask
         ));
         self.log_npu_prefill();
         Ok(())
@@ -476,7 +501,21 @@ impl OxeEngine {
         if let Some(s) = self.eng.npu_prefill_stats() {
             eprintln!(
                 "oxe-server: npu-prefill {}",
-                serde_json::json!({"prepared":s.prepared,"calls":s.calls,"rows":s.rows,"reserved_dma_bytes":s.reserved_dma_bytes,"first_error":s.first_error})
+                serde_json::json!({
+                    "fmt": s.weights_fmt,
+                    "prepared": s.prepared,
+                    "calls": s.calls,
+                    "rows": s.rows,
+                    "moe_enabled": s.moe_enabled,
+                    "moe_calls": s.moe_calls,
+                    "moe_experts": s.moe_experts,
+                    "moe_zero_copy_experts": s.moe_zero_copy_experts,
+                    "moe_hot_slots_per_layer": s.moe_hot_slots_per_layer,
+                    "moe_hot_slabs": s.moe_hot_slabs,
+                    "reserved_dma_bytes": s.reserved_dma_bytes,
+                    "pd_used_slots": s.pd_used_slots,
+                    "first_error": s.first_error
+                })
             );
         }
     }
