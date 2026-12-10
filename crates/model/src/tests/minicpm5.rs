@@ -542,3 +542,242 @@ fn minicpm5_f16_kq_f32_avoids_fp16_product_overflow() {
         aout[0]
     );
 }
+
+/// P1a + P1b: on MiniCPM5, `OXE_VL` default (`VL_MV | VL_HEAD | VL_Q6K_ONE`), 8-lane verify,
+/// and L1-fused expert-parallel `MoeFused` (`set_moe_fused(true)`) are 100% bit-identical to
+/// `OXE_VL=0` + `set_moe_fused(false)` across 1/2/3/4 threads, and `MoeFused` eliminates
+/// 1 barrier per MoE layer.
+#[test]
+fn minicpm5_moe_fused_and_vl_default_bitwise() {
+    let (dir, path) = mcpm_paths("moefused");
+    let opt = mini_opts(&dir);
+    let toks: Vec<u32> = (0..16).map(|i| (i * 9 + 5) % 64).collect();
+
+    // Baseline: OXE_VL=0, MoeFused=false, 2 threads
+    let (plan, ws, pool) = mini_engine_parts(&path, &opt, 2);
+    let mut base = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    base.set_verify_lane_kernels(0);
+    base.set_moe_fused(false);
+    let b0 = pool.barrier_episodes();
+    let mut ref_logits = Vec::new();
+    for &t in &toks {
+        base.step(&pool, t);
+        ref_logits.push(base.logits().to_vec());
+    }
+    let base_barriers = (pool.barrier_episodes() - b0) / toks.len() as u64;
+
+    // Candidate: default VL (VL_MV | VL_HEAD | VL_Q6K_ONE) + MoeFused=true across 1, 2, 3, 4 threads
+    for nth in [1usize, 2, 3, 4] {
+        let (plan_n, ws_n, pool_n) = mini_engine_parts(&path, &opt, nth);
+        let eng = Engine::new(&plan_n, &ws_n, cfg(false)).unwrap();
+        assert_eq!(eng.verify_lane_kernels(), crate::engine::VL_DEFAULT);
+        assert!(eng.moe_fused());
+        let b0 = pool_n.barrier_episodes();
+        for (i, &t) in toks.iter().enumerate() {
+            eng.step(&pool_n, t);
+            assert!(
+                same_bits(eng.logits(), &ref_logits[i]),
+                "minicpm5 MoeFused+VL {nth}t step {i} differs from unfused VL=0"
+            );
+        }
+        let fused_barriers = (pool_n.barrier_episodes() - b0) / toks.len() as u64;
+        // MiniCPM5 synthetic has 1 dense + 2 MoE layers -> 2 fewer barriers/token
+        assert_eq!(
+            fused_barriers + 2,
+            base_barriers,
+            "minicpm5 MoeFused {nth}t barrier savings mismatch"
+        );
+        assert_eq!(eng.barriers_per_token() as u64, fused_barriers);
+
+        // Multi-lane verify up to 8 lanes (exercises VL_MAX_LANES=8 + MoeFused work-stealing!)
+        eng.reset();
+        let mut v = Engine::with_options(
+            &plan_n,
+            &ws_n,
+            cfg(false),
+            EngineOptions {
+                verify_lanes: 8,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        v.set_moe_fused(true);
+        v.verify(&pool_n, &toks[..8]);
+        for ln in 0..8 {
+            assert!(
+                same_bits(v.logits_lane(ln), &ref_logits[ln]),
+                "minicpm5 8-lane verify MoeFused {nth}t lane {ln} differs"
+            );
+        }
+        v.commit(5);
+        v.verify(&pool_n, &toks[5..12]); // 7 lanes (DSpark block_size=7!)
+        for ln in 0..7 {
+            assert!(
+                same_bits(v.logits_lane(ln), &ref_logits[5 + ln]),
+                "minicpm5 7-lane verify MoeFused {nth}t lane {ln} differs"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// P1c: single-pass `fattn_q8` (`KvType::KV8` + `set_attn_fused(true)`) on MiniCPM5:
+/// - `attn_fused()` is enabled for KV8
+/// - saves 2 internal barriers per attention layer vs tiled KV8 (1 internal barrier instead of 3)
+/// - thread-count invariant (1 vs 2 vs 3 threads bit-identical)
+/// - batch invariant (`verify` lanes equal 1-lane `step` bit-for-bit across chunk boundaries)
+/// - closely matches tiled KV8 attention
+#[test]
+fn minicpm5_kv8_fattn_q8_parity_and_invariance() {
+    let (dir, path) = mcpm_paths("kv8fattn");
+    let opt = mini_opts(&dir);
+    let steps = 150usize; // crosses chunk=128 boundary
+    let toks: Vec<u32> = (0..steps).map(|i| (i as u32 * 13 + 7) % 64).collect();
+
+    // Tiled KV8 reference (2 threads)
+    let (plan2, ws2, pool2) = mini_engine_parts(&path, &opt, 2);
+    let mut tiled = Engine::with_options(
+        &plan2,
+        &ws2,
+        cfg(false),
+        EngineOptions {
+            verify_lanes: 1,
+            mtp: None,
+            kv_type: Some(KvType::KV8),
+        },
+    )
+    .unwrap();
+    tiled.set_attn_tiled_min_kv(0);
+    tiled.set_attn_fused(false);
+    let b0 = pool2.barrier_episodes();
+    let mut tiled_logits = Vec::new();
+    for &t in &toks {
+        tiled.step(&pool2, t);
+        tiled_logits.push(tiled.logits().to_vec());
+    }
+    let tiled_barriers = (pool2.barrier_episodes() - b0) / steps as u64;
+    // Measure tiled KV8 attention error directly against exact f32 attention ref (separate pass
+    // so attn_check's internal barrier does not affect tiled_barriers).
+    tiled.reset();
+    tiled.set_attn_check(true);
+    for &t in &toks {
+        tiled.step(&pool2, t);
+    }
+    let (te2, tr2) = tiled.take_attn_check().unwrap();
+    let tiled_attn_err = (te2 / tr2.max(1e-30)).sqrt();
+
+    // Fused single-pass KV8 (`fattn_q8`) across 1, 2, 3 threads
+    let mut fused_ref: Option<Vec<Vec<f32>>> = None;
+    let mut fused_barriers = 0u64;
+    let mut fused_attn_err = 0.0f64;
+    for nth in [1usize, 2, 3] {
+        let (plan_n, ws_n, pool_n) = mini_engine_parts(&path, &opt, nth);
+        let mut eng = Engine::with_options(
+            &plan_n,
+            &ws_n,
+            cfg(false),
+            EngineOptions {
+                verify_lanes: 4,
+                mtp: None,
+                kv_type: Some(KvType::KV8),
+            },
+        )
+        .unwrap();
+        eng.set_attn_tiled_min_kv(0);
+        eng.set_attn_fused(true);
+        eng.set_attn_fused_min_kv(0, 0);
+        eng.set_attn_fused_chunk(128);
+        assert!(eng.attn_fused(), "KV8 fused attention must be active");
+        let b0 = pool_n.barrier_episodes();
+        let mut lg = Vec::new();
+        for &t in &toks {
+            eng.step(&pool_n, t);
+            let cur = eng.logits().to_vec();
+            assert!(cur.iter().all(|v| v.is_finite()));
+            lg.push(cur);
+        }
+        let b = (pool_n.barrier_episodes() - b0) / steps as u64;
+        assert_eq!(eng.barriers_per_token() as u64, b);
+        if nth == 1 {
+            eng.reset();
+            eng.set_attn_check(true);
+            for &t in &toks {
+                eng.step(&pool_n, t);
+            }
+            let (fe2, fr2) = eng.take_attn_check().unwrap();
+            fused_attn_err = (fe2 / fr2.max(1e-30)).sqrt();
+        }
+        match &fused_ref {
+            None => {
+                fused_ref = Some(lg);
+                fused_barriers = b;
+            }
+            Some(want) => {
+                assert_eq!(b, fused_barriers);
+                for (s, (a, w)) in lg.iter().zip(want).enumerate() {
+                    assert!(
+                        same_bits(a, w),
+                        "fattn_q8 {nth}t step {s} differs from 1 thread"
+                    );
+                }
+            }
+        }
+    }
+    // 3 attention layers x 2 fewer internal barriers per layer = 6 barriers saved!
+    assert_eq!(
+        fused_barriers + 2 * 3,
+        tiled_barriers,
+        "fattn_q8 must save 2 barriers per attention layer vs tiled kv8"
+    );
+    // Attention-level accuracy vs exact f32 ref must match tiled KV8 (no MoE routing tie-flip noise).
+    assert!(
+        fused_attn_err < 5e-3 && fused_attn_err <= tiled_attn_err * 1.25 + 5e-4,
+        "fattn_q8 attn rel_L2 {fused_attn_err:.3e} worse than tiled kv8 {tiled_attn_err:.3e}"
+    );
+    // Step 0 (single token, no cache ambiguity) is bit-identical to tiled KV8.
+    let fused_ref = fused_ref.unwrap();
+    assert!(
+        same_bits(&fused_ref[0], &tiled_logits[0]),
+        "fattn_q8 step 0 should be bit-identical to tiled kv8"
+    );
+
+    // Batch invariance across chunk=128 boundary (pos 125..131 with rollback)
+    let mut ver = Engine::with_options(
+        &plan2,
+        &ws2,
+        cfg(false),
+        EngineOptions {
+            verify_lanes: 4,
+            mtp: None,
+            kv_type: Some(KvType::KV8),
+        },
+    )
+    .unwrap();
+    ver.set_attn_tiled_min_kv(0);
+    ver.set_attn_fused(true);
+    ver.set_attn_fused_min_kv(0, 0);
+    ver.set_attn_fused_chunk(128);
+    let mut p = 0usize;
+    let mut it = 0usize;
+    while p < steps {
+        let n = (1 + (it * 3) % 4).min(steps - p);
+        let m = 1 + (it * 5 + 1) % n;
+        let mut batch: Vec<u32> = toks[p..p + n].to_vec();
+        for (i, t) in batch.iter_mut().enumerate().skip(m) {
+            *t = ((it * 19 + i * 7 + 1) % 64) as u32;
+        }
+        ver.verify(&pool2, &batch);
+        for ln in 0..m {
+            assert!(
+                same_bits(ver.logits_lane(ln), &fused_ref[p + ln]),
+                "fattn_q8 verify lane {ln} at pos {} differs from 1-lane step",
+                p + ln
+            );
+        }
+        ver.commit(m);
+        p += m;
+        it += 1;
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

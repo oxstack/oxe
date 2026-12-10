@@ -434,6 +434,12 @@ struct ThreadState {
     w: Vec<f32>,
     sh_gate: f32,
     dtmp: Vec<f32>,
+    /// L1-fused expert-parallel MoE scratch: SwiGLU output + quantized act for routed & shared expert
+    moe_h: Vec<f32>,
+    moe_hq: Vec<u8>,
+    sh_hq: Vec<u8>,
+    /// multi-lane / dynamic MoE: (expert_id, lane_count) sorted by lane_count descending
+    moe_tasks: Vec<(u32, u8)>,
     /// MTP entry: [enorm(embd); hnorm(h)] (empty without MTP)
     cat: Vec<f32>,
     /// multi-lane MoE: union of the lanes' experts, and of their (expert, block) units
@@ -529,6 +535,13 @@ pub struct Engine<'a> {
     hsh_q: LBuf<u8>,
     h: LBuf<f32>,
     hq: LBuf<u8>,
+    /// L1-fused expert-parallel MoE partials: per lane, (k_used + 1) x n_embd f32
+    /// (slots 0..k_used = routed experts in slot order, slot k_used = shared expert).
+    epart: LBuf<f32>,
+    /// Dynamic work-stealing counter for MoeFused (reset by tid 0 before MoeRouter barrier).
+    moe_next: AtomicUsize,
+    /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables for A/B; default ON).
+    moe_fused: bool,
     logits: LBuf<f32>,
     argmax: LBuf<(f32, u32)>,
     rope: LBuf<f32>,
@@ -774,6 +787,12 @@ pub fn dec_fused_dn_default() -> bool {
         .map(|v| v.trim() != "0")
         .unwrap_or(true)
 }
+/// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables; default ON). Bit-identical.
+pub fn moe_fused_default() -> bool {
+    std::env::var("OXE_MOE_FUSED")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
 /// One line with the switches in effect for engines built now, and every OXE_* variable of the
 /// environment (W4-5: goes into every result row and the server's start-up log).
 pub fn effective_switches() -> String {
@@ -795,12 +814,13 @@ pub fn effective_switches() -> String {
         .collect();
     env.sort();
     format!(
-        "pf_tiles={} pf_group={group} pf_group_unaligned={} dec_attn_pad={} dec_fused_dn={} dec_vl={} kv_vpad={} kv_v_thp={} env=[{}]",
+        "pf_tiles={} pf_group={group} pf_group_unaligned={} dec_attn_pad={} dec_fused_dn={} moe_fused={} dec_vl={} kv_vpad={} kv_v_thp={} env=[{}]",
         pf_tiles(),
         pf_group_unaligned() as u8,
         dec_attn_pad_default() as u8,
         dec_fused_dn_default() as u8,
-        std::env::var("OXE_VL").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+        moe_fused_default() as u8,
+        dec_vl_default(),
         kv_vpad(),
         kv_v_thp() as u8,
         env.join(" ")
@@ -1054,13 +1074,23 @@ pub fn ctx_mem_with_auto(
 pub const VL_MV: u32 = 1;
 /// `OXE_VL` bit: lane GEMVs for the output head of a verify run.
 pub const VL_HEAD: u32 = 2;
-/// `OXE_VL` bit: every ONE-lane Q6_K GEMV (plain steps too: the output head and the shared experts
-/// of Ornith / Qwen) through the lane kernel with one lane. Bitwise equal; the Q6_K lane kernel
-/// folds the -32 offset into the codes and is faster than the reference GEMV even for one lane.
+/// `OXE_VL` bit: every ONE-lane Q6_K and Q4_K GEMV (plain steps too: the output head, shared experts,
+/// and routed experts) through the dedicated 1-lane kernels (`oxe_vl_q6k_1lane` / `oxe_vl_q4k_1lane`).
+/// Bitwise equal to the reference GEMVs.
 pub const VL_Q6K_ONE: u32 = 4;
 /// `OXE_VL` bit: a verify lane's delta-net step reads the previous lane's state slot directly
 /// (`oxe_gated_delta_net_step_f32*_from`) instead of copying the state into its slot first. Bitwise equal.
 pub const VL_DN_FROM: u32 = 8;
+/// Default `OXE_VL` mask when unset: fast 1-lane Q6_K/Q4_K + multi-lane verify GEMVs & head.
+/// `OXE_VL=0` turns all of them off for A/B comparison.
+pub const VL_DEFAULT: u32 = VL_MV | VL_HEAD | VL_Q6K_ONE;
+
+pub fn dec_vl_default() -> u32 {
+    std::env::var("OXE_VL")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(VL_DEFAULT)
+}
 
 /// Rows per lane-interleaved GEMV chunk: about 24 KiB of weights (stays in L1 across lanes).
 #[inline]
@@ -1237,6 +1267,14 @@ impl<'a> Engine<'a> {
         let hsh_q = c.lanes::<u8>(ff_row / QK_K * hsh_blk, lanes);
         let h = c.lanes::<f32>(k_used * d.ff_exp, lanes);
         let hq = c.lanes::<u8>(k_used * d.ff_exp / QK_K * hq_blk, lanes);
+        let epart = c.lanes::<f32>(
+            if k_used > 0 {
+                (k_used + 1) * d.n_embd
+            } else {
+                0
+            },
+            lanes,
+        );
         let logits = c.lanes::<f32>(if cfg.logits { d.n_vocab } else { 0 }, lanes);
         let argmax = c.lanes::<(f32, u32)>(n * 16, lanes);
         let rope = c.lanes::<f32>(hd, lanes);
@@ -1274,13 +1312,14 @@ impl<'a> Engine<'a> {
         } else {
             0
         });
-        // O-70 fused attention partials (after every other buffer; untouched pages unless fused runs)
-        let fpart = c.take::<f32>(if kv.any8() {
+        // O-70 / kv8 fused attention partials (after every other buffer; untouched pages unless fused runs)
+        let fused_kv_ok = !kv.any8() || kv == KvType::KV8;
+        let fpart = c.take::<f32>(if !fused_kv_ok {
             0
         } else {
             fattn::part_len(n_ctx, d.n_head_kv, group, hd, lanes)
         });
-        let fml = c.take::<f32>(if kv.any8() {
+        let fml = c.take::<f32>(if !fused_kv_ok {
             0
         } else {
             fattn::ml_len(n_ctx, d.n_head_kv, group, lanes)
@@ -1373,8 +1412,8 @@ impl<'a> Engine<'a> {
                     .max(2 * att_width)
                     .max(d.ssm_conv_channels())
             ],
-            g: vec![0.0; QK_K.max(ff_row)],
-            u: vec![0.0; QK_K.max(ff_row)],
+            g: vec![0.0; QK_K.max(ff_row).max(d.ff_exp)],
+            u: vec![0.0; QK_K.max(ff_row).max(d.ff_exp)],
             probs: vec![0.0; d.n_expert],
             pwp: vec![0.0; d.n_expert],
             ids: vec![0; k_used],
@@ -1382,6 +1421,10 @@ impl<'a> Engine<'a> {
             w: vec![0.0; k_used],
             sh_gate: 0.0,
             dtmp: vec![0.0; (k_used + 1) * d.n_embd],
+            moe_h: vec![0.0; d.ff_exp.max(d.ff_shexp)],
+            moe_hq: vec![0; (d.ff_exp / QK_K) * hq_blk],
+            sh_hq: vec![0; (d.ff_shexp / QK_K) * hsh_blk],
+            moe_tasks: Vec::with_capacity(MAX_LANES * k_used),
             cat: vec![0.0; mtp_width],
             uni_e: Vec::with_capacity(MAX_LANES * k_used),
             uni_u: Vec::with_capacity(MAX_LANES * k_used * (d.ff_exp / QK_K)),
@@ -1448,6 +1491,9 @@ impl<'a> Engine<'a> {
             hsh_q: lu(hsh_q),
             h: lf(h),
             hq: lu(hq),
+            epart: lf(epart),
+            moe_next: AtomicUsize::new(0),
+            moe_fused: moe_fused_default(),
             logits: lf(logits),
             argmax: LBuf {
                 raw: Raw::new(&state, argmax.0, argmax.1),
@@ -1472,10 +1518,7 @@ impl<'a> Engine<'a> {
                 .unwrap_or(true),
             attn_out: AttnOut::from_env(),
             dec_fused_dn: dec_fused_dn_default(),
-            dec_vl: std::env::var("OXE_VL")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+            dec_vl: dec_vl_default(),
             attn_min_kv: std::env::var("OXE_ATTN_TILED_MIN_KV")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1534,7 +1577,7 @@ impl<'a> Engine<'a> {
     }
 
     pub fn attn_fused(&self) -> bool {
-        self.attn_fused && !self.kv.any8()
+        self.attn_fused && (!self.kv.any8() || (self.kv == KvType::KV8 && self.kv8_fused))
     }
 
     /// O-70: positions per fused work item (multiple of 32 in [128, 4096]; `OXE_ATTN_FUSED_CH`,
@@ -1683,6 +1726,16 @@ impl<'a> Engine<'a> {
         self.dec_fused_dn
     }
 
+    /// L1-fused expert-parallel MoE decode (bit-identical, eliminates 1 barrier per MoE layer).
+    /// Default on at construction (`OXE_MOE_FUSED=0` = off).
+    pub fn set_moe_fused(&mut self, on: bool) {
+        self.moe_fused = on;
+    }
+
+    pub fn moe_fused(&self) -> bool {
+        self.moe_fused
+    }
+
     /// OD-6b: lane GEMVs for verify runs of 2+ lanes ([`VL_MV`] | [`VL_HEAD`]) and for one-lane Q6_K
     /// GEMVs ([`VL_Q6K_ONE`]); bit-identical.
     /// Also selected by `OXE_VL=<mask>` at construction (default 0).
@@ -1753,7 +1806,14 @@ impl<'a> Engine<'a> {
         } else {
             0
         };
-        self.plan.barriers_per_token() + per * n_att
+        let moe_saved = if self.moe_fused && self.trace.is_none() {
+            (0..self.plan.desc.n_layer)
+                .filter(|&il| !self.plan.desc.layer_is_dense(il))
+                .count()
+        } else {
+            0
+        };
+        self.plan.barriers_per_token() + per * n_att - moe_saved
     }
 
     /// Test hook: run the int8 decode attention through `f` (a straightforward f32 reference
@@ -2771,7 +2831,12 @@ impl<'a> Engine<'a> {
             self.write_k(tss, l, run.pos0, qheads.clone());
             return;
         }
+        let use_moe_fused = self.moe_fused && self.trace.is_none();
+        let mut pending_moe_reduce: Option<usize> = None;
         for phase in run.phases {
+            if phase.kind == PhaseKind::MoeDown && use_moe_fused {
+                continue;
+            }
             let t0 = if prof { ticks() } else { 0 };
             let w = &phase.work[tid];
             let l = phase.layer;
@@ -2784,8 +2849,12 @@ impl<'a> Engine<'a> {
             }
             match (phase.kind, w) {
                 (PhaseKind::RecMix, Work::RecMix { kheads }) => {
-                    for (ln, ts) in tss.iter_mut().enumerate() {
-                        self.layer_entry(ts, l, run.toks[ln], ln);
+                    if let Some(prev_l) = pending_moe_reduce.take() {
+                        self.moe_reduce_into_xin(tss, prev_l);
+                    } else {
+                        for (ln, ts) in tss.iter_mut().enumerate() {
+                            self.layer_entry(ts, l, run.toks[ln], ln);
+                        }
                     }
                     self.rec_mix(tss, l, tid, kheads.clone());
                 }
@@ -2800,8 +2869,12 @@ impl<'a> Engine<'a> {
                         v_rows,
                     },
                 ) => {
-                    for (ln, ts) in tss.iter_mut().enumerate() {
-                        self.layer_entry(ts, l, run.toks[ln], ln);
+                    if let Some(prev_l) = pending_moe_reduce.take() {
+                        self.moe_reduce_into_xin(tss, prev_l);
+                    } else {
+                        for (ln, ts) in tss.iter_mut().enumerate() {
+                            self.layer_entry(ts, l, run.toks[ln], ln);
+                        }
                     }
                     self.attn_qkv(
                         tss,
@@ -2820,10 +2893,18 @@ impl<'a> Engine<'a> {
                     self.mixer_out(tss, l, tid, rows.clone())
                 }
                 (PhaseKind::MoeRouter, Work::MoeRouter { rows, sh_rows }) => {
+                    if use_moe_fused && tid == 0 {
+                        self.moe_next.store(0, Relaxed);
+                    }
                     self.moe_router(tss, l, tid, rows.clone(), sh_rows.clone())
                 }
                 (PhaseKind::MoeGateUp, Work::MoeGateUp { units }) => {
-                    self.moe_gate_up(tss, l, tid, units.clone())
+                    if use_moe_fused {
+                        self.moe_fused_run(tss, l, tid);
+                        pending_moe_reduce = Some(l);
+                    } else {
+                        self.moe_gate_up(tss, l, tid, units.clone());
+                    }
                 }
                 (PhaseKind::MoeDown, Work::MoeDown { rows }) => self.moe_down(tss, l, rows.clone()),
                 (PhaseKind::DenseGateUp, Work::DenseGateUp { rows }) => {
@@ -2832,14 +2913,23 @@ impl<'a> Engine<'a> {
                 (PhaseKind::DenseDown, Work::DenseDown { rows }) => {
                     self.dense_down(tss, l, rows.clone())
                 }
-                (PhaseKind::Head, Work::Head { rows }) => self.head(
-                    tss,
-                    tid,
-                    rows.clone(),
-                    run.head_mask,
-                    run.head_norm,
-                    run.mtp,
-                ),
+                (PhaseKind::Head, Work::Head { rows }) => {
+                    let xin_ready = if let Some(prev_l) = pending_moe_reduce.take() {
+                        self.moe_reduce_into_xin(tss, prev_l);
+                        true
+                    } else {
+                        false
+                    };
+                    self.head(
+                        tss,
+                        tid,
+                        rows.clone(),
+                        run.head_mask,
+                        run.head_norm,
+                        run.mtp,
+                        xin_ready,
+                    );
+                }
                 (k, w) => panic!("plan mismatch: {k:?} with {w:?}"),
             }
             if prof {
@@ -2983,12 +3073,10 @@ impl<'a> Engine<'a> {
             return;
         }
         if w.is_f32() {
-            for (i, r) in rows.enumerate() {
-                // SAFETY: row r of expert e of a k-wide f32 tensor; x has k floats; out has rows.len() floats.
-                unsafe {
-                    let row = w.f32().add((e * w.rows + r) * w.k);
-                    *out.add(i) = ffi::oxe_vec_dot_f32(w.k as i32, row, x);
-                }
+            // SAFETY: rows of expert e of a k-wide f32 tensor; x has k floats; out has rows.len() floats.
+            unsafe {
+                let base = w.f32().add((e * w.rows + rows.start) * w.k);
+                ffi::oxe_gemv_f32_4r(w.k as i32, rows.len() as i32, base, x, out);
             }
         } else {
             let q = w.qtype();
@@ -2996,7 +3084,7 @@ impl<'a> Engine<'a> {
             // activation holds k values in q's activation format; out has rows.len() floats.
             unsafe {
                 if self.dec_vl & VL_Q6K_ONE != 0
-                    && q == QType::Q6K
+                    && matches!(q, QType::Q6K | QType::Q4K)
                     && kernels_sys::gemv_lanes_raw(
                         q,
                         w.k,
@@ -4268,15 +4356,58 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// O-70: the fused single-pass attention ([`fattn::Fa`]) after the tiled prologue (this run's
-    /// K rows normalised, roped and kept locally per lane; the designated writers stored them).
-    /// One barrier inside the phase (the phase's own barrier ends it).
+    /// O-70 / P1c: fused single-pass attention ([`fattn::Fa`] for f16 KV, [`fattn::FaQ8`] for
+    /// Q8_0 KV) after the tiled prologue (this run's K rows normalised, roped and kept locally per
+    /// lane; the designated writers stored K and V). One barrier inside the phase (the phase's own
+    /// barrier ends it).
     fn attn_core_fused(&self, ctx: &mut Ctx, tss: &mut [ThreadState], ai: usize, pos0: usize) {
         let d = &self.plan.desc;
         let hd = d.head_dim;
         let nkv = d.n_head_kv;
         let group = d.n_head / nkv;
         let nl = tss.len();
+        let (tid, nth) = (ctx.tid, ctx.nthreads);
+        if self.kv == KvType::KV8 {
+            let mut k_local = [std::ptr::null::<u8>(); MAX_LANES];
+            let mut vraw = [std::ptr::null::<f32>(); MAX_LANES];
+            for (i, ts) in tss.iter().enumerate() {
+                k_local[i] = ts.kq8.as_ptr();
+                vraw[i] = self.vraw.ptr_at(i, 0);
+            }
+            let fa = fattn::FaQ8 {
+                hd,
+                nkv,
+                group,
+                nl,
+                pos0,
+                ch: self.attn_fused_ch,
+                scale: 1.0 / (hd as f32).sqrt(),
+                k: self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                n_ctx: self.n_ctx,
+                k_local,
+                v: self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                vraw,
+                q8: self.aq8.ptr_at(0),
+                gate: self.agate.ptr_at(0),
+                cpk: self.lanes * group,
+                part: self.fpart.ptr_at(0),
+                ml: self.fml.ptr_at(0),
+                out: self.o.ptr_at(0, 0),
+                out_ls: self.o.stride,
+            };
+            let scr = &mut tss[0].fa;
+            // SAFETY: cached K/V rows < pos0 complete and read-only; local K rows and vraw complete
+            // and read-only; aq8/agate complete since AttnQkv barrier; partial slots disjoint per
+            // thread; after the single internal barrier every partial is complete.
+            unsafe {
+                fa.chunks_stats(tid, nth, scr, self.att_stats.as_ref());
+            }
+            self.ibar(ctx);
+            unsafe {
+                fa.merge(tid, nth, scr);
+            }
+            return;
+        }
         let mut k_local = [std::ptr::null::<u16>(); MAX_LANES];
         for (i, ts) in tss.iter().enumerate() {
             k_local[i] = ts.k16.as_ptr();
@@ -4302,7 +4433,6 @@ impl<'a> Engine<'a> {
             out: self.o.ptr_at(0, 0),
             out_ls: self.o.stride,
         };
-        let (tid, nth) = (ctx.tid, ctx.nthreads);
         let scr = &mut tss[0].fa;
         // SAFETY: cache rows < pos0 complete and read-only; the local K rows are this thread's
         // (k16 is not written in this phase); V^T rows of this run written before the AttnQkv
@@ -4634,6 +4764,229 @@ impl<'a> Engine<'a> {
     #[inline]
     fn slot_of(ts: &ThreadState, e: u32) -> Option<usize> {
         ts.ids.iter().position(|&x| x as u32 == e)
+    }
+
+    /// L1-fused expert-parallel MoE: execute one complete routed expert `e` across all lanes
+    /// `users = [(ln, slot_j), ...]`: gate(ff_exp) + up(ff_exp) -> SwiGLU (L1) -> quantize (L1) ->
+    /// full contiguous down(n_embd) -> slot-indexed `self.epart[ln][slot_j * n_embd..]`.
+    fn moe_fused_one_expert(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        e: usize,
+        users: &[(usize, usize)],
+    ) {
+        let d = &self.plan.desc;
+        let lt = self.layer(l).moe();
+        let (wg, wu, wd) = (
+            *self.w(lt.gate_exps),
+            *self.w(lt.up_exps),
+            *self.w(lt.down_exps),
+        );
+        let ff_exp = d.ff_exp;
+        let ne = d.n_embd;
+        let down_at = wd.qtype().act();
+        let hq_bytes = down_at.bytes(ff_exp);
+        let nu = users.len();
+
+        let mut og = [std::ptr::null_mut(); MAX_LANES];
+        let mut ou = [std::ptr::null_mut(); MAX_LANES];
+        let mut xs = [std::ptr::null(); MAX_LANES];
+        let mut ag = [std::ptr::null(); MAX_LANES];
+        let mut au = [std::ptr::null(); MAX_LANES];
+        for (i, &(ln, _)) in users.iter().enumerate() {
+            let ts = &mut tss[ln];
+            ag[i] = if wg.is_f32() {
+                std::ptr::null()
+            } else {
+                ts.acts.get(wg.qtype(), &ts.xn)
+            };
+            au[i] = if wu.is_f32() {
+                std::ptr::null()
+            } else {
+                ts.acts.get(wu.qtype(), &ts.xn)
+            };
+            xs[i] = ts.xn.as_ptr();
+            og[i] = ts.g.as_mut_ptr();
+            ou[i] = ts.u.as_mut_ptr();
+        }
+        self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
+        self.mv_lanes(&wu, e, 0..ff_exp, nu, &ou[..nu], &xs[..nu], &au[..nu]);
+
+        let mut od = [std::ptr::null_mut(); MAX_LANES];
+        let mut ad = [std::ptr::null(); MAX_LANES];
+        let nulls = [std::ptr::null(); MAX_LANES];
+        for (i, &(ln, j)) in users.iter().enumerate() {
+            let ts = &mut tss[ln];
+            ops::swiglu(&ts.g[..ff_exp], &ts.u[..ff_exp], &mut ts.moe_h[..ff_exp]);
+            quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
+            ad[i] = ts.moe_hq.as_ptr();
+            od[i] = self.epart.ptr_at(ln, j * ne);
+        }
+        self.mv_lanes(&wd, e, 0..ne, nu, &od[..nu], &nulls[..nu], &ad[..nu]);
+    }
+
+    /// L1-fused MoE shared-expert down chunk: quantizes `self.hsh` once per thread into `sh_hq`
+    /// and computes `down_shexp[rows]` into `self.epart[ln][k * n_embd + rows.start..]`.
+    fn moe_fused_shexp_chunk(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        rows: Range<usize>,
+        sh_quantized: &mut bool,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let d = &self.plan.desc;
+        let lt = self.layer(l).moe();
+        let wsd = *self.w(lt.down_shexp);
+        let sh_at = wsd.qtype().act();
+        let ff_sh = d.ff_shexp;
+        let hsh_bytes = sh_at.bytes(ff_sh);
+        let ne = d.n_embd;
+        let k = d.n_expert_used;
+        let n = tss.len();
+        if !*sh_quantized {
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                // SAFETY: hsh complete since the MoeRouter barrier, read-only here.
+                let hs = unsafe { self.hsh.at(ln, 0..ff_sh) };
+                quantize_act(sh_at, hs, &mut ts.sh_hq[..hsh_bytes]);
+            }
+            *sh_quantized = true;
+        }
+        let mut outs = [std::ptr::null_mut(); MAX_LANES];
+        let mut acts = [std::ptr::null(); MAX_LANES];
+        let nulls = [std::ptr::null(); MAX_LANES];
+        for (ln, ts) in tss.iter().enumerate() {
+            outs[ln] = self.epart.ptr_at(ln, k * ne + rows.start);
+            acts[ln] = ts.sh_hq.as_ptr();
+        }
+        self.mv_lanes(&wsd, 0, rows, n, &outs[..n], &nulls[..n], &acts[..n]);
+    }
+
+    /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=1`):
+    /// - 1-lane with `k % nthreads == 0`: static expert partitioning + static `down_shexp` row split.
+    /// - 1-lane with `k % nthreads != 0` or multi-lane verify: atomic work-stealing over routed
+    ///   experts (sorted largest-`nu` first) + `down_shexp` row chunks.
+    /// Writes slot-indexed partials into `self.epart`; reduced deterministically in slot order
+    /// after ONE barrier in the next phase entry (`moe_reduce_into_xin`).
+    fn moe_fused_run(&self, tss: &mut [ThreadState], l: usize, tid: usize) {
+        let d = &self.plan.desc;
+        let n = tss.len();
+        let k = d.n_expert_used;
+        let ne = d.n_embd;
+        let nt = self.plan.nthreads;
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            self.route(ts, l, ln);
+        }
+        let mut sh_quantized = false;
+        if n == 1 && k % nt == 0 {
+            let j0 = k * tid / nt;
+            let j1 = k * (tid + 1) / nt;
+            for j in j0..j1 {
+                let e = tss[0].ids[j] as usize;
+                self.moe_fused_one_expert(tss, l, e, &[(0, j)]);
+            }
+            let ng = ne / 8;
+            let r0 = (ng * tid / nt) * 8;
+            let r1 = (ng * (tid + 1) / nt) * 8;
+            self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
+            return;
+        }
+        // Build deterministic task list of active experts sorted by lane-count `nu` descending
+        // (LPT scheduling: heavy multi-lane experts start first, 1-lane experts & shexp fill tail).
+        if n == 1 {
+            let t0 = &mut tss[0];
+            t0.moe_tasks.clear();
+            for j in 0..k {
+                t0.moe_tasks.push((t0.ids[j] as u32, 1));
+            }
+        } else {
+            let (t0, rest) = tss.split_at_mut(1);
+            let t0 = &mut t0[0];
+            t0.moe_tasks.clear();
+            for ln in 0..n {
+                for j in 0..k {
+                    let e = if ln == 0 {
+                        t0.ids[j]
+                    } else {
+                        rest[ln - 1].ids[j]
+                    } as u32;
+                    if let Some(entry) = t0.moe_tasks.iter_mut().find(|x| x.0 == e) {
+                        entry.1 += 1;
+                    } else {
+                        t0.moe_tasks.push((e, 1));
+                    }
+                }
+            }
+            t0.moe_tasks.sort_by(|a, b| b.1.cmp(&a.1));
+        }
+        let n_exp = tss[0].moe_tasks.len();
+        let sh_chunks = 4usize.min(ne / 8).max(1);
+        let total_tasks = n_exp + sh_chunks;
+        let ng = ne / 8;
+        loop {
+            let task = self.moe_next.fetch_add(1, Relaxed);
+            if task >= total_tasks {
+                break;
+            }
+            if task < n_exp {
+                let e = tss[0].moe_tasks[task].0;
+                let mut users = [(0usize, 0usize); MAX_LANES];
+                let mut nu = 0;
+                for (ln, ts) in tss.iter().enumerate() {
+                    if let Some(j) = Self::slot_of(ts, e) {
+                        users[nu] = (ln, j);
+                        nu += 1;
+                    }
+                }
+                self.moe_fused_one_expert(tss, l, e as usize, &users[..nu]);
+            } else {
+                let ci = task - n_exp;
+                let r0 = (ng * ci / sh_chunks) * 8;
+                let r1 = (ng * (ci + 1) / sh_chunks) * 8;
+                self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
+            }
+        }
+    }
+
+    /// Deterministic slot-order reduction of `self.epart` + `self.x1` directly into `ts.xin`
+    /// (bit-identical to `moe_down`'s sequential reduction + `layer_entry`/`head` copy, with
+    /// zero extra barrier).
+    fn moe_reduce_into_xin(&self, tss: &mut [ThreadState], l: usize) {
+        let d = &self.plan.desc;
+        let ne = d.n_embd;
+        let k = d.n_expert_used;
+        let has_sh_gate = self.layer(l).moe().shexp_gate.is_some();
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            // SAFETY: epart[ln][0..(k+1)*ne] complete (MoeFused barrier); x1 read-only here.
+            let ep = unsafe { self.epart.at(ln, 0..(k + 1) * ne) };
+            let x1 = unsafe { self.x1.at(ln, 0..ne) };
+            let sg = ts.sh_gate;
+            let w0 = ts.w[0];
+            let e0 = &ep[0..ne];
+            for i in 0..ne {
+                ts.xin[i] = e0[i] * w0;
+            }
+            for j in 1..k {
+                let wj = ts.w[j];
+                let ej = &ep[j * ne..(j + 1) * ne];
+                for i in 0..ne {
+                    ts.xin[i] += ej[i] * wj;
+                }
+            }
+            let esh = &ep[k * ne..(k + 1) * ne];
+            if has_sh_gate {
+                for i in 0..ne {
+                    ts.xin[i] = (ts.xin[i] + esh[i] * sg) + x1[i];
+                }
+            } else {
+                for i in 0..ne {
+                    ts.xin[i] = (ts.xin[i] + esh[i]) + x1[i];
+                }
+            }
+        }
     }
 
     fn moe_gate_up(&self, tss: &mut [ThreadState], l: usize, tid: usize, units: Range<usize>) {
@@ -4996,12 +5349,15 @@ impl<'a> Engine<'a> {
         mask: u32,
         norm: Tid,
         mtp: bool,
+        xin_ready: bool,
     ) {
         let d = &self.plan.desc;
         for (ln, ts) in tss.iter_mut().enumerate() {
-            // SAFETY: x2 of the last layer complete (MoeDown barrier).
-            ts.xin
-                .copy_from_slice(unsafe { self.x2.at(ln, 0..d.n_embd) });
+            if !xin_ready {
+                // SAFETY: x2 of the last layer complete (MoeDown/DenseDown barrier).
+                ts.xin
+                    .copy_from_slice(unsafe { self.x2.at(ln, 0..d.n_embd) });
+            }
             self.norm(ts, None, norm);
             if tid == 0 {
                 // SAFETY: thread 0 writes h_nextn; read only between runs.

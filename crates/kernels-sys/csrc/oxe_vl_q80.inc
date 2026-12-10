@@ -85,7 +85,9 @@ static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const vo
         oxe_vl_q80_run<1>(n, s, vx, vy, nl, nc);
     } else if (nl <= 4) {
         oxe_vl_q80_run<2>(n, s, vx, vy, nl, nc);
-    } else {
+    } else if (nl <= 6) {
         oxe_vl_q80_run<3>(n, s, vx, vy, nl, nc);
+    } else {
+        oxe_vl_q80_run<4>(n, s, vx, vy, nl, nc);
     }
 }
