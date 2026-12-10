@@ -1126,12 +1126,17 @@ impl<'a> Engine<'a> {
             h.resize(tokens.len() * de, 0.0);
         }
         let all_rows = hidden.is_some();
+        if self.hidden_tap.is_active() {
+            // SAFETY: pf mutex is held and no run is in flight.
+            unsafe { self.hidden_tap.resize_prefill(tokens.len()) };
+        }
         let mut best = None;
         let mut p = pos0;
         for (i, chunk) in tokens.chunks(gsz).enumerate() {
             // state_only: no output row at all (as a non-final ubatch)
             let last = (i + 1) * gsz >= tokens.len() && !state_only;
-            best = self.prefill_ubatch(pool, pf, chunk, p, last, all_rows, redo_last);
+            let tap_off = p - pos0;
+            best = self.prefill_ubatch(pool, pf, chunk, p, tap_off, last, all_rows, redo_last);
             if let Some(h) = hidden.as_mut() {
                 let o = (p - pos0) * de;
                 // SAFETY: run finished; hid rows 0..chunk.len() complete.
@@ -1145,12 +1150,14 @@ impl<'a> Engine<'a> {
         best
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prefill_ubatch<P: Team + ?Sized>(
         &self,
         pool: &P,
         pf: &Pf,
         toks: &[u32],
         p0: usize,
+        tap_off: usize,
         last: bool,
         all_rows: bool,
         redo_last: bool,
@@ -1188,7 +1195,9 @@ impl<'a> Engine<'a> {
         }
         #[cfg(any(test, feature = "f32-reference"))]
         self.pf_count_pass(n);
-        pool.run_job(&|ctx: &mut Ctx| self.pf_thread(ctx, pf, toks, p0, last, all_rows, redo_last));
+        pool.run_job(&|ctx: &mut Ctx| {
+            self.pf_thread(ctx, pf, toks, p0, tap_off, last, all_rows, redo_last)
+        });
         if !last {
             return None;
         }
@@ -1211,6 +1220,7 @@ impl<'a> Engine<'a> {
         pf: &Pf,
         toks: &[u32],
         p0: usize,
+        tap_off: usize,
         last: bool,
         all_rows: bool,
         redo_last: bool,
@@ -1233,17 +1243,31 @@ impl<'a> Engine<'a> {
         }
         self.bar(ctx, pf, PH_EMBED);
         let nl = d.n_layer;
+        let tap_last = self.hidden_tap.has_layer(nl - 1);
         for l in 0..nl {
             let lt = &self.plan.layers[l];
             match lt.mixer {
                 Mixer::Recurrent { .. } => self.pf_recurrent(ctx, pf, ts, l, n),
                 Mixer::Attention { .. } => self.pf_attention(ctx, pf, ts, l, n, p0),
             }
-            if l + 1 < nl || all_rows {
+            if l + 1 < nl || all_rows || tap_last {
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
             } else if last {
                 // crop_before_nextn: only the output row continues (logits for the last token)
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: n - 1, n: 1 });
+            }
+            if let Some(slot) = self.hidden_tap.slot(l) {
+                let t0 = tid * n / pf.nth;
+                let t1 = (tid + 1) * n / pf.nth;
+                for t in t0..t1 {
+                    // SAFETY: pf_ffn ended with PH_MOE_SUM_RESIDUAL barrier; pf.x is read-only
+                    // until the next layer's pf_ffn (after multiple barriers) or job end; each
+                    // thread writes disjoint token rows [t0..t1).
+                    unsafe {
+                        let x = pf.x.s(t * de..(t + 1) * de);
+                        self.hidden_tap.write_prefill_tok(tap_off + t, slot, x);
+                    }
+                }
             }
         }
         if all_rows {
