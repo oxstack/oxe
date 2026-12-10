@@ -187,11 +187,41 @@ pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
     k >= 2048 && o >= 2048 && k.saturating_mul(o) >= 2048 * 4096
 }
 
+/// Whether a 2-D `blk.40` MTP head projection should be offloaded to the NPU during large
+/// catch-up (`want == 0`, `n >= npu_min_tokens`) passes.
+/// Selects only the 5 dense projections executed in `blk.40` catch-up (`eh_proj`, `hc_attn_down`,
+/// `hc_attn_up`, `attn_k`, `attn_v` — ~14.9 MiB W8 total), leaving draft-only `n=1` projections
+/// on CPU to avoid wasting DMA-heap or startup packing time.
+pub fn is_mtp_catchup_candidate(t: &TensorInfo) -> bool {
+    if t.shape.len() != 2 || !t.name.starts_with("blk.40.") {
+        return false;
+    }
+    if !matches!(
+        t.ty,
+        GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    ) {
+        return false;
+    }
+    let k = t.shape[0] as usize;
+    let o = t.shape[1] as usize;
+    if k % 32 != 0 || o % 32 != 0 {
+        return false;
+    }
+    matches!(
+        t.name.as_str(),
+        "blk.40.nextn.eh_proj.weight"
+            | "blk.40.hc_attn_down.weight"
+            | "blk.40.hc_attn_up.weight"
+            | "blk.40.attn_k.weight"
+            | "blk.40.attn_v.weight"
+    )
+}
+
 fn candidate_priority(t: &TensorInfo) -> u8 {
     let k = t.shape[0] as usize;
     let o = t.shape[1] as usize;
     if k >= 2048 && o >= 2048 {
-        0 // largest trunk projections first
+        0 // largest trunk projections + blk.40.nextn.eh_proj first
     } else if t.name.ends_with(".ffn_gate_shexp.weight") || t.name.ends_with(".ffn_up_shexp.weight")
     {
         1 // fused shared-expert gate+up (overlapped with CPU MoE)
@@ -199,8 +229,10 @@ fn candidate_priority(t: &TensorInfo) -> u8 {
         || t.name.ends_with(".hc_attn_up.weight")
         || t.name.ends_with(".hc_ffn_down.weight")
         || t.name.ends_with(".hc_ffn_up.weight")
+        || t.name == "blk.40.attn_k.weight"
+        || t.name == "blk.40.attn_v.weight"
     {
-        2 // HyperConnection down/up (343.6 GFLOPs / 512 tok)
+        2 // HyperConnection down/up (343.6 GFLOPs / 512 tok) + blk.40 catch-up K/V
     } else {
         3 // ffn_down_shexp (42.9 GFLOPs / 512 tok)
     }
@@ -336,11 +368,23 @@ impl Drop for Qwen4NpuPrefill {
 
 impl Qwen4NpuPrefill {
     /// Open an `oxn` backend (`"emu"` or `"device"`, optionally suffixed with `:fp16` or `:w8`)
-    /// and pack eligible Qwen4-35B-A3B dense trunk matrices for prefill offload.
+    /// and pack eligible Qwen4-35B-A3B dense trunk matrices (plus `blk.40` MTP catch-up
+    /// projections when present) for prefill offload.
     pub fn open(
         weights: &gguf::qwen4::Weights,
         mode: &str,
         min_tokens: usize,
+    ) -> Result<Box<Self>, String> {
+        Self::open_with_mtp(weights, mode, min_tokens, !weights.mtp_tensors.is_empty())
+    }
+
+    /// Like [`Self::open`], with explicit control over whether `blk.40` MTP catch-up projections
+    /// (`eh_proj`, `hc_attn_down`, `hc_attn_up`, `attn_k`, `attn_v`) are packed onto the NPU.
+    pub fn open_with_mtp(
+        weights: &gguf::qwen4::Weights,
+        mode: &str,
+        min_tokens: usize,
+        include_mtp: bool,
     ) -> Result<Box<Self>, String> {
         let (backend_mode, fmt_override) = match mode.split_once(':') {
             Some((m, f)) => (m, Some(f)),
@@ -362,6 +406,15 @@ impl Qwen4NpuPrefill {
             .filter(|(_, t)| is_candidate_tensor(t))
             .map(|(s, t)| (*s, t))
             .collect();
+        if include_mtp {
+            candidates.extend(
+                weights
+                    .mtp_tensors
+                    .iter()
+                    .filter(|(_, t)| is_mtp_catchup_candidate(t))
+                    .map(|(s, t)| (*s, t)),
+            );
+        }
         candidates.sort_by_key(|(_, t)| candidate_priority(t));
         if candidates.is_empty() {
             return Err("qwen4-npu: no eligible dense trunk tensors found".into());
@@ -1615,5 +1668,71 @@ mod tests {
             }
         });
         assert!(npu.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mtp_catchup_candidate_filter_selects_only_catchup_dense_projections() {
+        let mk = |name: &str, shape: &[u64], ty: GgmlType| TensorInfo {
+            name: name.to_string(),
+            shape: shape.to_vec(),
+            ty,
+            offset: 0,
+        };
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.nextn.eh_proj.weight",
+            &[4096, 2048],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_down.weight",
+            &[8192, 256],
+            GgmlType::Q4_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_up.weight",
+            &[256, 8192],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_k.weight",
+            &[2048, 512],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_v.weight",
+            &[2048, 512],
+            GgmlType::Q4_K
+        )));
+        // Draft-only / tiny / unsupported quant tensors must be excluded.
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_inject.weight",
+            &[8192, 4],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_q.weight",
+            &[2048, 8192],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_output.weight",
+            &[4096, 2048],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_ffn_down.weight",
+            &[8192, 256],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.ffn_gate_exps.weight",
+            &[2048, 512, 256],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.indexer.k_proj.weight",
+            &[2048, 128],
+            GgmlType(30)
+        )));
     }
 }

@@ -185,6 +185,53 @@ static void fuse_router_token(const float * lg, float * pr, int32_t * sel, float
     for (int64_t j = 0; j < n_used; ++j) wn[j] = w[j] / c;
 }
 
+// Fast O(n_exp) top-k selection for prefill (nt >= 4): identical softmax + normalization as fuse_router_token,
+// replacing full O(n_exp log n_exp) std::sort over all 256 experts with a single linear scan for the top n_used.
+static void fuse_router_token_fast(const float * lg, float * pr, int32_t * sel, float * wn, int64_t n_exp, int64_t n_used) {
+    float mx = -INFINITY;
+    for (int64_t i = 0; i < n_exp; ++i) mx = mx > lg[i] ? mx : lg[i];
+    const double s0 = ggml_vec_soft_max_f32((int) n_exp, pr, lg, mx);
+    const float v = (float) (1.0 / s0);
+    for (int64_t i = 0; i < n_exp; ++i) pr[i] = pr[i] * v;
+
+    float top_p[N_USED];
+    int32_t top_i[N_USED];
+    int64_t filled = 0;
+    for (int64_t i = 0; i < n_exp; ++i) {
+        const float p = pr[i];
+        if (filled < n_used) {
+            int64_t pos = filled++;
+            while (pos > 0 && p > top_p[pos - 1]) {
+                top_p[pos] = top_p[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                --pos;
+            }
+            top_p[pos] = p;
+            top_i[pos] = (int32_t) i;
+        } else if (p > top_p[n_used - 1]) {
+            int64_t pos = n_used - 1;
+            while (pos > 0 && p > top_p[pos - 1]) {
+                top_p[pos] = top_p[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                --pos;
+            }
+            top_p[pos] = p;
+            top_i[pos] = (int32_t) i;
+        }
+    }
+
+    double s = 0.0;
+    for (int64_t j = 0; j < n_used; ++j) {
+        sel[j] = top_i[j];
+        s += (double) top_p[j];
+    }
+    const float fs = (float) s;
+    const float lo = 6.103515625e-5f;
+    float c = fs < INFINITY ? fs : INFINITY;
+    c = c > lo ? c : lo;
+    for (int64_t j = 0; j < n_used; ++j) wn[j] = top_p[j] / c;
+}
+
 // dst: F32 custom node. dst->src = {cur [embd, nt], w_gate_inp}. ud = FuseBarrier *.
 void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     FuseBarrier * bar = (FuseBarrier *) ud;
@@ -204,83 +251,94 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     char * q = base + L.o_q;
     const size_t qs = ggml_row_size(vdt, embd);
 
-    // S0 + S1: fast 4x4 NEON F32 SGEMM when weights are F32 and nt >= 4 (prefill);
-    // avoids copying cur and reads each weight row 4x fewer times per tile instead of nt times.
+    // S0 + S1: L1 K-blocked 4x4 NEON F32 SGEMM when weights are F32 and nt >= 4 (prefill);
+    // keeps 32x256 X (32 KiB) + 4x256 W (4 KiB) = 36 KiB 100% L1-resident across every tile.
 #if defined(__ARM_NEON)
     if (w->type == GGML_TYPE_F32 && nt >= 4 && (embd % 4) == 0 && (n_exp % 4) == 0 &&
         ggml_is_contiguous(cur) && ggml_is_contiguous(w)) {
+        auto hred4 = [](float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d) -> float32x4_t {
+            return vpaddq_f32(vpaddq_f32(a, b), vpaddq_f32(c, d));
+        };
         int64_t r0 = 0, r1 = 0;
         fuse_split(n_exp, ith, nth, 4, r0, r1);
         const float * xp = (const float *) cur->data;
         const float * wp = (const float *) w->data;
+        constexpr int64_t KBLK = 256;
         for (int64_t t_blk = 0; t_blk < nt; t_blk += 32) {
             const int64_t t_end = (t_blk + 32 < nt) ? (t_blk + 32) : nt;
-            for (int64_t r = r0; r < r1; r += 4) {
-                const float * wr0 = wp + (size_t) (r + 0) * (size_t) embd;
-                const float * wr1 = wp + (size_t) (r + 1) * (size_t) embd;
-                const float * wr2 = wp + (size_t) (r + 2) * (size_t) embd;
-                const float * wr3 = wp + (size_t) (r + 3) * (size_t) embd;
-                int64_t t = t_blk;
-                for (; t + 4 <= t_end; t += 4) {
-                    const float * xt0 = xp + (size_t) (t + 0) * (size_t) embd;
-                    const float * xt1 = xp + (size_t) (t + 1) * (size_t) embd;
-                    const float * xt2 = xp + (size_t) (t + 2) * (size_t) embd;
-                    const float * xt3 = xp + (size_t) (t + 3) * (size_t) embd;
-                    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
-                    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
-                    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
-                    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
-                    for (int64_t k = 0; k < embd; k += 4) {
-                        const float32x4_t w0 = vld1q_f32(wr0 + k);
-                        const float32x4_t w1 = vld1q_f32(wr1 + k);
-                        const float32x4_t w2 = vld1q_f32(wr2 + k);
-                        const float32x4_t w3 = vld1q_f32(wr3 + k);
-                        const float32x4_t x0 = vld1q_f32(xt0 + k);
-                        const float32x4_t x1 = vld1q_f32(xt1 + k);
-                        const float32x4_t x2 = vld1q_f32(xt2 + k);
-                        const float32x4_t x3 = vld1q_f32(xt3 + k);
-                        c00 = vfmaq_f32(c00, w0, x0); c01 = vfmaq_f32(c01, w0, x1); c02 = vfmaq_f32(c02, w0, x2); c03 = vfmaq_f32(c03, w0, x3);
-                        c10 = vfmaq_f32(c10, w1, x0); c11 = vfmaq_f32(c11, w1, x1); c12 = vfmaq_f32(c12, w1, x2); c13 = vfmaq_f32(c13, w1, x3);
-                        c20 = vfmaq_f32(c20, w2, x0); c21 = vfmaq_f32(c21, w2, x1); c22 = vfmaq_f32(c22, w2, x2); c23 = vfmaq_f32(c23, w2, x3);
-                        c30 = vfmaq_f32(c30, w3, x0); c31 = vfmaq_f32(c31, w3, x1); c32 = vfmaq_f32(c32, w3, x2); c33 = vfmaq_f32(c33, w3, x3);
+            for (int64_t k0 = 0; k0 < embd; k0 += KBLK) {
+                const int64_t k1 = (k0 + KBLK < embd) ? (k0 + KBLK) : embd;
+                const bool first_k = (k0 == 0);
+                for (int64_t r = r0; r < r1; r += 4) {
+                    const float * wr0 = wp + (size_t) (r + 0) * (size_t) embd;
+                    const float * wr1 = wp + (size_t) (r + 1) * (size_t) embd;
+                    const float * wr2 = wp + (size_t) (r + 2) * (size_t) embd;
+                    const float * wr3 = wp + (size_t) (r + 3) * (size_t) embd;
+                    int64_t t = t_blk;
+                    for (; t + 4 <= t_end; t += 4) {
+                        const float * xt0 = xp + (size_t) (t + 0) * (size_t) embd;
+                        const float * xt1 = xp + (size_t) (t + 1) * (size_t) embd;
+                        const float * xt2 = xp + (size_t) (t + 2) * (size_t) embd;
+                        const float * xt3 = xp + (size_t) (t + 3) * (size_t) embd;
+                        float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+                        float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+                        float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+                        float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+                        for (int64_t k = k0; k < k1; k += 4) {
+                            const float32x4_t w0 = vld1q_f32(wr0 + k);
+                            const float32x4_t w1 = vld1q_f32(wr1 + k);
+                            const float32x4_t w2 = vld1q_f32(wr2 + k);
+                            const float32x4_t w3 = vld1q_f32(wr3 + k);
+                            const float32x4_t x0 = vld1q_f32(xt0 + k);
+                            const float32x4_t x1 = vld1q_f32(xt1 + k);
+                            const float32x4_t x2 = vld1q_f32(xt2 + k);
+                            const float32x4_t x3 = vld1q_f32(xt3 + k);
+                            c00 = vfmaq_f32(c00, w0, x0); c01 = vfmaq_f32(c01, w0, x1); c02 = vfmaq_f32(c02, w0, x2); c03 = vfmaq_f32(c03, w0, x3);
+                            c10 = vfmaq_f32(c10, w1, x0); c11 = vfmaq_f32(c11, w1, x1); c12 = vfmaq_f32(c12, w1, x2); c13 = vfmaq_f32(c13, w1, x3);
+                            c20 = vfmaq_f32(c20, w2, x0); c21 = vfmaq_f32(c21, w2, x1); c22 = vfmaq_f32(c22, w2, x2); c23 = vfmaq_f32(c23, w2, x3);
+                            c30 = vfmaq_f32(c30, w3, x0); c31 = vfmaq_f32(c31, w3, x1); c32 = vfmaq_f32(c32, w3, x2); c33 = vfmaq_f32(c33, w3, x3);
+                        }
+                        float32x4_t v0 = hred4(c00, c10, c20, c30);
+                        float32x4_t v1 = hred4(c01, c11, c21, c31);
+                        float32x4_t v2 = hred4(c02, c12, c22, c32);
+                        float32x4_t v3 = hred4(c03, c13, c23, c33);
+                        float * l0 = logit + (t + 0) * n_exp + r;
+                        float * l1 = logit + (t + 1) * n_exp + r;
+                        float * l2 = logit + (t + 2) * n_exp + r;
+                        float * l3 = logit + (t + 3) * n_exp + r;
+                        if (first_k) {
+                            vst1q_f32(l0, v0);
+                            vst1q_f32(l1, v1);
+                            vst1q_f32(l2, v2);
+                            vst1q_f32(l3, v3);
+                        } else {
+                            vst1q_f32(l0, vaddq_f32(vld1q_f32(l0), v0));
+                            vst1q_f32(l1, vaddq_f32(vld1q_f32(l1), v1));
+                            vst1q_f32(l2, vaddq_f32(vld1q_f32(l2), v2));
+                            vst1q_f32(l3, vaddq_f32(vld1q_f32(l3), v3));
+                        }
                     }
-                    logit[(t + 0) * n_exp + r + 0] = vaddvq_f32(c00);
-                    logit[(t + 0) * n_exp + r + 1] = vaddvq_f32(c10);
-                    logit[(t + 0) * n_exp + r + 2] = vaddvq_f32(c20);
-                    logit[(t + 0) * n_exp + r + 3] = vaddvq_f32(c30);
-                    logit[(t + 1) * n_exp + r + 0] = vaddvq_f32(c01);
-                    logit[(t + 1) * n_exp + r + 1] = vaddvq_f32(c11);
-                    logit[(t + 1) * n_exp + r + 2] = vaddvq_f32(c21);
-                    logit[(t + 1) * n_exp + r + 3] = vaddvq_f32(c31);
-                    logit[(t + 2) * n_exp + r + 0] = vaddvq_f32(c02);
-                    logit[(t + 2) * n_exp + r + 1] = vaddvq_f32(c12);
-                    logit[(t + 2) * n_exp + r + 2] = vaddvq_f32(c22);
-                    logit[(t + 2) * n_exp + r + 3] = vaddvq_f32(c32);
-                    logit[(t + 3) * n_exp + r + 0] = vaddvq_f32(c03);
-                    logit[(t + 3) * n_exp + r + 1] = vaddvq_f32(c13);
-                    logit[(t + 3) * n_exp + r + 2] = vaddvq_f32(c23);
-                    logit[(t + 3) * n_exp + r + 3] = vaddvq_f32(c33);
-                }
-                for (; t < t_end; ++t) {
-                    const float * xt = xp + (size_t) t * (size_t) embd;
-                    float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f), c3 = vdupq_n_f32(0.0f);
-                    for (int64_t k = 0; k < embd; k += 4) {
-                        const float32x4_t x = vld1q_f32(xt + k);
-                        c0 = vfmaq_f32(c0, vld1q_f32(wr0 + k), x);
-                        c1 = vfmaq_f32(c1, vld1q_f32(wr1 + k), x);
-                        c2 = vfmaq_f32(c2, vld1q_f32(wr2 + k), x);
-                        c3 = vfmaq_f32(c3, vld1q_f32(wr3 + k), x);
+                    for (; t < t_end; ++t) {
+                        const float * xt = xp + (size_t) t * (size_t) embd;
+                        float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f), c3 = vdupq_n_f32(0.0f);
+                        for (int64_t k = k0; k < k1; k += 4) {
+                            const float32x4_t x = vld1q_f32(xt + k);
+                            c0 = vfmaq_f32(c0, vld1q_f32(wr0 + k), x);
+                            c1 = vfmaq_f32(c1, vld1q_f32(wr1 + k), x);
+                            c2 = vfmaq_f32(c2, vld1q_f32(wr2 + k), x);
+                            c3 = vfmaq_f32(c3, vld1q_f32(wr3 + k), x);
+                        }
+                        float32x4_t vt = hred4(c0, c1, c2, c3);
+                        float * lt = logit + t * n_exp + r;
+                        if (first_k) vst1q_f32(lt, vt);
+                        else vst1q_f32(lt, vaddq_f32(vld1q_f32(lt), vt));
                     }
-                    logit[t * n_exp + r + 0] = vaddvq_f32(c0);
-                    logit[t * n_exp + r + 1] = vaddvq_f32(c1);
-                    logit[t * n_exp + r + 2] = vaddvq_f32(c2);
-                    logit[t * n_exp + r + 3] = vaddvq_f32(c3);
                 }
             }
         }
         bar->wait(nth);
         for (int64_t t = ith; t < nt; t += nth) {
-            fuse_router_token(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
+            fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
         }
         return;
     }

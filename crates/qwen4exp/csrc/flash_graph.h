@@ -176,8 +176,10 @@ typedef struct {
 
 void fg_set_repack_ops(const fg_repack_ops * ops);
 int fg_model_mark_repacked(fg_model * m, const char * name);
+int fg_model_init_tok_cache(fg_model * m, int fd, uint64_t file_off, int32_t n_prefix);
 int fg_selftest_repack(int nth);
 int fg_selftest_fast_ops(int nth);
+int fg_selftest_tok_embd(int nth);
 
 // Optional dense prefill offload callback (e.g. Hexagon HMX via oxn).
 // Computes Y [O, T] = X [K, T] * W^T [K, O] (F32 contiguous). Returns 0 on success;

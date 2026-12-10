@@ -71,6 +71,12 @@ static void fg_mtp_model_free(fg_model * m) {
     m->mtp = nullptr;
 }
 
+static ggml_tensor * fg_mtp_find_tensor(const fg_model * m, const char * name) {
+    if (!m || !m->mtp || !name) return nullptr;
+    auto it = m->mtp->by_name.find(name);
+    return (it != m->mtp->by_name.end()) ? it->second : nullptr;
+}
+
 static void fg_mtp_ctx_free(fg_ctx * c) {
     if (!c->mtp) return;
     for (auto & sl : c->mtp->slots) {
@@ -849,6 +855,14 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         // the head's experts are resident tensors (repack_moe_op or production mul_mat_id): no streaming callback here
         const fg_expert_fn saved_fn = c->expert_fn;
         c->expert_fn = nullptr;
+        // Offload blk.40 dense catch-up projections (eh_proj, hc_attn_down/up, attn_k/v) to NPU only when
+        // !want && n >= npu_min_tokens so all draft / verify / small catch-up steps stay 100% exact CPU.
+        const fg_npu_mm_fn saved_npu_fn = c->npu_mm_fn;
+        const fg_npu_mm_fn saved_gpu_fn = c->gpu_mm_fn;
+        if (want || n < c->npu_min_tokens) {
+            c->npu_mm_fn = nullptr;
+            c->gpu_mm_fn = nullptr;
+        }
         std::deque<FuseBarrier> * prev_bars = c->cur_bars;
         if (sl) {
             c->cur_bars = &sl->dc.bars;
@@ -891,7 +905,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         g.v_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
 
         // graph_mtp: [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream (the trunk's token table, as the merged load)
-        ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
+        ggml_tensor * e = g.build_tok_embd(g.inp_tokens);
         g.cb(e, "mtp_tok_embd", il);
         ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
         g.cb(h_norm, "mtp_hnorm", il);
@@ -945,6 +959,8 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
             ggml_build_forward_expand(gf, out);
         }
         c->expert_fn = saved_fn;
+        c->npu_mm_fn = saved_npu_fn;
+        c->gpu_mm_fn = saved_gpu_fn;
         c->opts.fuse = saved_fuse;
         c->cur_bars = prev_bars;
     };
@@ -1092,6 +1108,10 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         g.rs_z = -1;
         const fg_expert_fn saved_fn = c->expert_fn;
         c->expert_fn = nullptr;
+        const fg_npu_mm_fn saved_npu_fn = c->npu_mm_fn;
+        const fg_npu_mm_fn saved_gpu_fn = c->gpu_mm_fn;
+        c->npu_mm_fn = nullptr;
+        c->gpu_mm_fn = nullptr;
         std::deque<FuseBarrier> * prev_bars = c->cur_bars;
         if (sl) {
             c->cur_bars = &sl->dc.bars;
@@ -1122,7 +1142,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         g.k_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
         g.v_idxs = input(ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n));
 
-        ggml_tensor * e = ggml_get_rows(ctx0, m.tok_embd, g.inp_tokens);
+        ggml_tensor * e = g.build_tok_embd(g.inp_tokens);
         ggml_tensor * h_norm = g.build_norm(ggml_reshape_3d(ctx0, h_in, embd, HC, n), H.hnorm, il);
         ggml_tensor * e_norm = g.build_norm(e, H.enorm, il);
         e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, embd, 1, n), embd, HC, n, 1);
@@ -1147,6 +1167,8 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         ggml_build_forward_expand(gf, out);
 
         c->expert_fn = saved_fn;
+        c->npu_mm_fn = saved_npu_fn;
+        c->gpu_mm_fn = saved_gpu_fn;
         c->opts.fuse = saved_fuse;
         c->cur_bars = prev_bars;
     };

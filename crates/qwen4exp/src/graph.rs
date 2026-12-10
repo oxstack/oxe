@@ -137,8 +137,15 @@ kernel_decls! {
     fn fg_selftest_attn(n_kv: c_int, n_rows: c_int) -> c_int;
     fn fg_set_repack_ops(ops: *const FgRepackOps);
     fn fg_model_mark_repacked(m: *mut FgModel, name: *const c_char) -> c_int;
+    fn fg_model_init_tok_cache(
+        m: *mut FgModel,
+        fd: c_int,
+        file_off: u64,
+        n_prefix: i32,
+    ) -> c_int;
     fn fg_selftest_repack(nth: c_int) -> c_int;
     fn fg_selftest_fast_ops(nth: c_int) -> c_int;
+    fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
@@ -561,6 +568,23 @@ impl GraphModel {
             // SAFETY: valid model and CString owned by model._names.
             let rc = unsafe { fg_model_mark_repacked(model.m, model._names[*name_idx].as_ptr()) };
             assert_eq!(rc, 0, "fg_model_mark_repacked failed");
+        }
+        // Pre-warm the hot BPE prefix (0..8192) + 4096-slot dynamic raw-row cache (~13.5-16.5 MiB)
+        // for `token_embd.weight` so both trunk `model.input_embed` and `blk.40` `mtp_tok_embd`
+        // avoid MADV_RANDOM mmap page faults while staying 100% bitwise identical to ggml_get_rows.
+        #[cfg(target_arch = "aarch64")]
+        if let Some((shard, t)) = weights
+            .tensors
+            .iter()
+            .find(|(_, t)| t.name == "token_embd.weight")
+        {
+            let file_off = weights.files[*shard].header.data_offset + t.offset;
+            let fd = weights.files[*shard].file().as_raw_fd();
+            // SAFETY: valid model and open shard fd (C side dup()s fd and owns its duplicate).
+            let rc = unsafe { fg_model_init_tok_cache(model.m, fd, file_off, 8192) };
+            if rc != 0 {
+                eprintln!("qwen4-embd: tok_cache init skipped (rc={rc}); using mmap get_rows");
+            }
         }
         Ok(model)
     }
@@ -1188,6 +1212,14 @@ pub fn selftest_fast_ops(nth: usize) -> bool {
     unsafe { fg_selftest_fast_ops(nth as c_int) == 0 }
 }
 
+/// Model-free bitwise parity test of `fg_tok_embd_op` (hot BPE prefix + 4096-slot dynamic cache
+/// + parallel pread) vs `ggml_get_rows` across F32/Q4_K/Q5_K/IQ4_NL and intra-batch slot collisions.
+#[cfg(target_arch = "aarch64")]
+pub fn selftest_tok_embd(nth: usize) -> bool {
+    // SAFETY: self-contained model-free check.
+    unsafe { fg_selftest_tok_embd(nth as c_int) == 0 }
+}
+
 /// Multi-column dense matmul self-test (synthetic, no model): tiles == scalar definitions, op bitwise == ggml_mul_mat.
 pub fn selftest_dense(nth: usize) -> bool {
     // SAFETY: self-contained.
@@ -1318,6 +1350,21 @@ mod s1_tests {
     fn fast_neon_ops_selftest() {
         assert!(super::selftest_fast_ops(1));
         assert!(super::selftest_fast_ops(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn tok_embd_cache_selftest() {
+        assert!(super::selftest_tok_embd(1));
+        assert!(super::selftest_tok_embd(4));
+        assert!(super::selftest_tok_embd(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fuse_ffn_router_selftest() {
+        assert!(unsafe { super::fg_selftest_fuse_ffn(1) == 0 });
+        assert!(unsafe { super::fg_selftest_fuse_ffn(8) == 0 });
     }
 
     #[cfg(target_arch = "aarch64")]
