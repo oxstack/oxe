@@ -388,6 +388,28 @@ pub mod ffi {
             out: *mut f32,
             prof: *mut u64,
         ) -> c_int;
+        /// Same as `oxe_pfg_unit`, using overflow-proof F32 accumulation for KQ scores
+        /// (for architectures without QK-norm such as `minicpm5_moe`).
+        pub fn oxe_pfg_unit_kq_f32(
+            hd: c_int,
+            ncol: c_int,
+            group: c_int,
+            pos0: c_int,
+            scale: f32,
+            k: *const u16,
+            vt: *const u16,
+            v_stride: i64,
+            n_ctx: c_int,
+            q16: *const u16,
+            ch: c_int,
+            fold_qk: c_int,
+            fold_pv: c_int,
+            mk: c_int,
+            scratch: *mut u8,
+            scratch_bytes: i64,
+            out: *mut f32,
+            prof: *mut u64,
+        ) -> c_int;
         /// O-70: merge one column's chunk partials (part + ch*ps, m/l at ch*mls) for dims [d0, d1):
         /// out[d] = (sum_ch exp(m_ch - M) part[ch][d]) / (sum_ch exp(m_ch - M) l_ch) * gate[d], in
         /// chunk order (independent of the dim range and of trailing empty chunks).
