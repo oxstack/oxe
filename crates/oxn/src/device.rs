@@ -778,6 +778,11 @@ impl Backend for Device {
         (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::MOE_CAP_PER_EXPERT_WSLOT) != 0
     }
 
+    fn supports_moe_ffn_q6k(&mut self) -> bool {
+        let caps = self.query_info_caps();
+        (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::MOE_CAP_Q6K_8X8) != 0
+    }
+
     fn hc_chain(&mut self, session: usize, h: &HcChainArgs) -> Result<GemmStats, String> {
         if self.failed() {
             return Err("device failed or closed".into());

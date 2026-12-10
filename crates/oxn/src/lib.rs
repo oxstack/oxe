@@ -27,6 +27,7 @@ pub const MOE_KIND_LUT4_IQ3_S: u32 = 1;
 pub const MOE_KIND_LUT4_IQ3_XXS: u32 = 2;
 pub const MOE_KIND_Q4K_8X8: u32 = 4;
 pub const MOE_KIND_Q5K_8X8: u32 = 5;
+pub const MOE_KIND_Q6K_8X8: u32 = 6;
 
 /// `OXN_OP_MOE_FFN` flags (`MoeFfnArgs::flags`).
 pub const MOE_F_FULL: u32 = 0;
@@ -39,6 +40,7 @@ pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT;
 pub const MOE_CAP_FFN: u32 = 1 << 0;
 pub const MOE_CAP_PER_EXPERT_WSLOT: u32 = 1 << 1;
 pub const HC_CAP_CHAIN: u32 = 1 << 2;
+pub const MOE_CAP_Q6K_8X8: u32 = 1 << 3;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -109,6 +111,7 @@ pub const fn moe_strip32_bytes(kind: u32, k: u32) -> u32 {
         MOE_KIND_LUT4_IQ4_XS | MOE_KIND_LUT4_IQ3_S | MOE_KIND_LUT4_IQ3_XXS => 8 * nb * 560,
         MOE_KIND_Q4K_8X8 => 4 * nb * 1152,
         MOE_KIND_Q5K_8X8 => 4 * nb * 1408,
+        MOE_KIND_Q6K_8X8 => 4 * nb * 1680,
         _ => 0,
     }
 }
@@ -219,6 +222,11 @@ pub trait Backend: Send {
     /// True when the loaded accelerator skeleton also advertises `MOE_F_PER_EXPERT_WSLOT` (bit 1 of
     /// `OXN_OP_INFO` `v[4]`) for zero-copy multi-slab expert weight descriptors.
     fn supports_moe_ffn_slab(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `MOE_KIND_Q6K_8X8` (`kind = 6`, bit 3 of
+    /// `OXN_OP_INFO` `v[4]`) for native `block_q6_Kx8` MoE experts.
+    fn supports_moe_ffn_q6k(&mut self) -> bool {
         false
     }
     /// Fused in-VTCM HyperConnections chain (`hc_down -> scale -> HVX SiLU -> hc_up`, `OXN_OP_HC_CHAIN = 16`).
