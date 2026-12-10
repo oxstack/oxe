@@ -791,7 +791,14 @@ impl Qwen4Engine {
             let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(512u64 << 20);
             let extra_buf = base_scratch.saturating_add(kv_reserve);
             match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf) {
-                Ok(exp) => {
+                Ok(mut exp) => {
+                    #[cfg(feature = "flash-npu")]
+                    if let Some(ref npu) = npu {
+                        // SAFETY: `_experts` is declared before `_npu` on `Qwen4Engine` and dropped first.
+                        unsafe {
+                            exp.set_npu(&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill);
+                        }
+                    }
                     let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
                         as *mut std::ffi::c_void;
                     // SAFETY: `_experts` is boxed (stable heap address) and dropped after `ctx`.

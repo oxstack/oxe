@@ -265,7 +265,7 @@ impl GraphModel {
             let n_workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .clamp(1, 8)
+                .clamp(1, 16)
                 .min(slices.len().max(1));
             let next = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|sc| {

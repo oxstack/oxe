@@ -6,7 +6,7 @@
 //! CPU fallback for the lifetime of the context (never retries, never crashes).
 
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -58,6 +58,12 @@ impl Backend for BoundedBackend {
     }
     fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
         self.inner.gemm(s, a)
+    }
+    fn moe_ffn(&mut self, s: usize, a: &oxn::MoeFfnArgs) -> Result<oxn::GemmStats, String> {
+        self.inner.moe_ffn(s, a)
+    }
+    fn supports_moe_ffn(&mut self) -> bool {
+        self.inner.supports_moe_ffn()
     }
 }
 
@@ -271,17 +277,29 @@ struct MtSlot {
     err: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MoeStaging {
+    pub x: oxn::Buf,
+    pub w: oxn::Buf,
+    pub y: oxn::Buf,
+    pub d: oxn::Buf,
+}
+
 #[derive(Default)]
 struct AsyncSlot {
     job: Option<(NpuLinear, NpuAct)>,
     in_flight: bool,
     result: Option<Result<NpuOut, String>>,
+    moe_queue: VecDeque<oxn::MoeFfnArgs>,
+    moe_in_flight: usize,
+    moe_results: VecDeque<Result<oxn::GemmStats, String>>,
     shutdown: bool,
 }
 
 pub struct Qwen4NpuPrefill {
     ctx: Arc<Mutex<NpuCtx>>,
     linears: HashMap<String, NpuLinear>,
+    moe: Option<MoeStaging>,
     mt_bar: SpinBarrier,
     mt_slot: UnsafeCell<MtSlot>,
     async_slot: Arc<Mutex<AsyncSlot>>,
@@ -292,6 +310,8 @@ pub struct Qwen4NpuPrefill {
     failed: AtomicBool,
     calls: AtomicU64,
     rows: AtomicU64,
+    moe_calls: AtomicU64,
+    moe_experts: AtomicU64,
     pub min_tokens: usize,
     pub fmt: WFmt,
     pub placed_bytes: usize,
@@ -360,7 +380,7 @@ impl Qwen4NpuPrefill {
         let pack_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8);
+            .clamp(1, 16);
         let budget_bytes = if fmt == WFmt::Fp16 {
             3072 << 20
         } else {
@@ -551,11 +571,36 @@ impl Qwen4NpuPrefill {
             return Err("qwen4-npu: zero dense linears fit within NPU weight budget".into());
         }
 
+        let moe = if ctx.supports_moe_ffn() {
+            let alloc_res = (|| -> Result<MoeStaging, String> {
+                let x = ctx.alloc_aux_buf(0, 24 << 20)?;
+                let w = ctx.alloc_aux_buf(0, 128 << 20)?;
+                let y = ctx.alloc_aux_buf(0, 24 << 20)?;
+                let d = ctx.alloc_aux_buf(0, 64 << 10)?;
+                Ok(MoeStaging { x, w, y, d })
+            })();
+            match alloc_res {
+                Ok(m) => {
+                    eprintln!(
+                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 176 MiB staging)"
+                    );
+                    Some(m)
+                }
+                Err(e) => {
+                    eprintln!("qwen4-npu: MoE staging alloc skipped ({e}); dense-only NPU");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
         Ok(Box::new(Self {
             ctx,
             linears,
+            moe,
             mt_bar: SpinBarrier::default(),
             mt_slot: UnsafeCell::new(MtSlot::default()),
             async_slot,
@@ -566,6 +611,8 @@ impl Qwen4NpuPrefill {
             failed: AtomicBool::new(false),
             calls: AtomicU64::new(0),
             rows: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
             min_tokens: min_tokens.max(1),
             fmt,
             placed_bytes,
@@ -586,24 +633,50 @@ impl Qwen4NpuPrefill {
         let handle = std::thread::Builder::new()
             .name("qwen4-npu-rpc".into())
             .spawn(move || loop {
-                let (lin, act) = {
+                enum Work {
+                    Dense(NpuLinear, NpuAct),
+                    Moe(oxn::MoeFfnArgs),
+                }
+                let work = {
                     let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
-                    while s.job.is_none() && !s.shutdown {
+                    while s.job.is_none() && s.moe_queue.is_empty() && !s.shutdown {
                         s = cv_bg.wait(s).expect("qwen4-npu: async_cv poisoned");
                     }
                     if s.shutdown {
                         break;
                     }
-                    s.job.take().expect("job checked Some")
+                    if let Some((lin, act)) = s.job.take() {
+                        Work::Dense(lin, act)
+                    } else {
+                        Work::Moe(
+                            s.moe_queue
+                                .pop_front()
+                                .expect("moe_queue checked non-empty"),
+                        )
+                    }
                 };
-                let res = match ctx.lock() {
-                    Ok(guard) => guard.run(&lin, &act),
-                    Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
-                };
-                let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
-                s.in_flight = false;
-                s.result = Some(res);
-                cv_bg.notify_all();
+                match work {
+                    Work::Dense(lin, act) => {
+                        let res = match ctx.lock() {
+                            Ok(guard) => guard.run(&lin, &act),
+                            Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
+                        };
+                        let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
+                        s.in_flight = false;
+                        s.result = Some(res);
+                        cv_bg.notify_all();
+                    }
+                    Work::Moe(args) => {
+                        let res = match ctx.lock() {
+                            Ok(guard) => guard.run_moe_ffn(0, &args),
+                            Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
+                        };
+                        let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
+                        s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
+                        s.moe_results.push_back(res);
+                        cv_bg.notify_all();
+                    }
+                }
             })
             .expect("qwen4-npu: failed to spawn async rpc worker");
         (slot, cv, handle)
@@ -614,10 +687,68 @@ impl Qwen4NpuPrefill {
             .async_slot
             .lock()
             .expect("qwen4-npu: async_slot poisoned");
-        while s.in_flight || s.job.is_some() {
+        while s.in_flight || s.job.is_some() || s.moe_in_flight > 0 || !s.moe_queue.is_empty() {
             s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
         }
         s.result = None;
+        s.moe_results.clear();
+    }
+
+    pub fn moe_staging(&self) -> Option<MoeStaging> {
+        if self.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.moe
+    }
+
+    pub fn launch_moe_ffn(&self, args: oxn::MoeFfnArgs) -> Result<(), String> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err("qwen4-npu: fault latched".into());
+        }
+        let mut s = self
+            .async_slot
+            .lock()
+            .expect("qwen4-npu: async_slot poisoned");
+        s.moe_in_flight += 1;
+        s.moe_queue.push_back(args);
+        self.async_cv.notify_all();
+        Ok(())
+    }
+
+    pub fn wait_moe_ffn(&self) -> Result<oxn::GemmStats, String> {
+        let mut s = self
+            .async_slot
+            .lock()
+            .expect("qwen4-npu: async_slot poisoned");
+        while s.moe_results.is_empty() {
+            if s.moe_in_flight == 0 && s.moe_queue.is_empty() {
+                return Err("qwen4-npu: wait_moe_ffn without pending launch".into());
+            }
+            s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+        }
+        let res = s.moe_results.pop_front().expect("moe_results non-empty");
+        match res {
+            Ok(st) => {
+                self.moe_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(st)
+            }
+            Err(e) => {
+                self.failed.store(true, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn record_moe_experts(&self, n: u64) {
+        self.moe_experts.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn moe_calls(&self) -> u64 {
+        self.moe_calls.load(Ordering::Relaxed)
+    }
+
+    pub fn moe_experts(&self) -> u64 {
+        self.moe_experts.load(Ordering::Relaxed)
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
@@ -1341,6 +1472,9 @@ mod tests {
             min_tokens: 64,
             fmt: WFmt::W8,
             placed_bytes: o * k,
+            moe: None,
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
         };
 
         let mut x = vec![0.0f32; t * k];

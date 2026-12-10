@@ -85,6 +85,19 @@ impl ExpertLayout {
             _ => w.row_bytes(k),
         }
     }
+
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    fn npu_moe_kind(self) -> Option<u32> {
+        match self {
+            Self::Lut4(0) => Some(oxn::MOE_KIND_LUT4_IQ4_XS),
+            Self::Lut4(1) => Some(oxn::MOE_KIND_LUT4_IQ3_S),
+            Self::Lut4(2) => Some(oxn::MOE_KIND_LUT4_IQ3_XXS),
+            Self::Repack8x8(kernels_sys::QType::Q4K) => Some(oxn::MOE_KIND_Q4K_8X8),
+            Self::Repack8x8(kernels_sys::QType::Q5K) => Some(oxn::MOE_KIND_Q5K_8X8),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -514,6 +527,43 @@ struct Shared {
     fetched_layer: usize,
     fetched_nt: usize,
     fetched_stamp: u64,
+    // Parallel Hexagon HMX hot-expert offload state (OXN_OP_MOE_FFN, 2-batch pipelined)
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_e: usize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_ea: usize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_ta: usize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_ok_a: bool,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_ok_b: bool,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_stage_err: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_stage_err_b: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_args_a: oxn::MoeFfnArgs,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_args_b: oxn::MoeFfnArgs,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_descs: Vec<oxn::MoeDesc>,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_tiles: Vec<(u16, u16)>, // (local expert idx, rt tile idx) for dynamic work-stealing
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_next_w: AtomicUsize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_next_t: AtomicUsize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_next_u: AtomicUsize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_next_w2: AtomicUsize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_next_t2: AtomicUsize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_next_u2: AtomicUsize,
+    #[cfg(feature = "npu-prefill")]
+    npu_moe_staging: Option<crate::npu_prefill::MoeStaging>,
 }
 
 #[derive(Default)]
@@ -542,6 +592,8 @@ pub struct Qwen4Experts {
     sh: UnsafeCell<Shared>,
     scratch: Vec<Line<UnsafeCell<ThreadScratch>>>,
     barrier: SpinBarrier,
+    #[cfg(feature = "npu-prefill")]
+    npu: Option<*const crate::npu_prefill::Qwen4NpuPrefill>,
     pub quota_per_layer: usize,
     pub total_sidecar_bytes: u64,
     pub cache_bytes: usize,
@@ -715,7 +767,7 @@ fn build_sidecar(
     let mut src_u = Vec::<u8>::new();
     let mut src_d = Vec::<u8>::new();
     let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
+        .map(|n| n.get().min(16))
         .unwrap_or(4);
 
     eprintln!(
@@ -1108,9 +1160,47 @@ impl Qwen4Experts {
                 fetched_layer: usize::MAX,
                 fetched_nt: 0,
                 fetched_stamp: 0,
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_e: 0,
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_ea: 0,
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_ta: 0,
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_ok_a: false,
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_ok_b: false,
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_stage_err: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_stage_err_b: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_args_a: oxn::MoeFfnArgs::default(),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_args_b: oxn::MoeFfnArgs::default(),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_descs: Vec::with_capacity(EXPERTS),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_tiles: Vec::with_capacity(256),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_next_w: AtomicUsize::new(0),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_next_t: AtomicUsize::new(0),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_next_u: AtomicUsize::new(0),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_next_w2: AtomicUsize::new(0),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_next_t2: AtomicUsize::new(0),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_next_u2: AtomicUsize::new(0),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_staging: None,
             }),
             scratch,
             barrier: SpinBarrier::default(),
+            #[cfg(feature = "npu-prefill")]
+            npu: None,
             quota_per_layer: quota,
             total_sidecar_bytes,
             cache_bytes,
@@ -1119,6 +1209,332 @@ impl Qwen4Experts {
 
     pub fn is_fully_resident(&self) -> bool {
         self.quota_per_layer >= EXPERTS
+    }
+
+    /// Attach a live `Qwen4NpuPrefill` handle so batched prefill (`FG_EXP_BATCH`) can offload hot
+    /// routed experts to Hexagon HMX (`OXN_OP_MOE_FFN`) in parallel with CPU cold experts.
+    ///
+    /// # Safety
+    /// `npu` must remain valid and pinned in memory for the entire lifetime of `self`.
+    #[cfg(feature = "npu-prefill")]
+    pub unsafe fn set_npu(&mut self, npu: *const crate::npu_prefill::Qwen4NpuPrefill) {
+        self.npu = Some(npu);
+    }
+
+    /// Pack one 32-row tile `rt` of `pairs` from `c.src` directly into row-major fp16 HMX tile
+    /// `dst_x + rt * (N_EMBD/32) * 1024` in a single NEON pass (zero stack buffer, zero scalar scan).
+    #[cfg(feature = "npu-prefill")]
+    unsafe fn pack_expert_x_tile(
+        src_base: *const f32,
+        src_nb2: usize,
+        pairs: &[(u32, u32)],
+        rt: usize,
+        dst_x: *mut u16,
+    ) -> bool {
+        const NKT: usize = N_EMBD / 32;
+        let np = pairs.len();
+        let m_base = rt * 32;
+        let tile_rt = dst_x.add(rt * NKT * 1024);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::{
+                uint16x8_t, uint16x8x2_t, vandq_u16, vceqq_u16, vdupq_n_u16, vld1q_f32, vmaxvq_u16,
+                vorrq_u16, vst2q_u16,
+            };
+            let exp_m = vdupq_n_u16(0x7c00);
+            let zero = vdupq_n_u16(0);
+            let mut bad = zero;
+            for p in 0..16 {
+                let m0 = m_base + 2 * p;
+                let m1 = m0 + 1;
+                if m0 >= np {
+                    for kt in 0..NKT {
+                        let tp = tile_rt.add(kt * 1024 + p * 64);
+                        for c in 0..4 {
+                            vst2q_u16(tp.add(c * 16), uint16x8x2_t(zero, zero));
+                        }
+                    }
+                    continue;
+                }
+                let r0 = (src_base as *const u8).add(pairs[m0].0 as usize * src_nb2) as *const f32;
+                let r1 = if m1 < np {
+                    (src_base as *const u8).add(pairs[m1].0 as usize * src_nb2) as *const f32
+                } else {
+                    std::ptr::null()
+                };
+                if !r1.is_null() {
+                    for kt in 0..NKT {
+                        let tp = tile_rt.add(kt * 1024 + p * 64);
+                        let k0 = kt * 32;
+                        for c in 0..4 {
+                            let off = k0 + c * 8;
+                            let a0 = vld1q_f32(r0.add(off));
+                            let a1 = vld1q_f32(r0.add(off + 4));
+                            let b0 = vld1q_f32(r1.add(off));
+                            let b1 = vld1q_f32(r1.add(off + 4));
+                            let ha: uint16x8_t;
+                            let hb: uint16x8_t;
+                            core::arch::asm!(
+                                "fcvtn  {0:v}.4h, {2:v}.4s",
+                                "fcvtn2 {0:v}.8h, {3:v}.4s",
+                                "fcvtn  {1:v}.4h, {4:v}.4s",
+                                "fcvtn2 {1:v}.8h, {5:v}.4s",
+                                out(vreg) ha,
+                                out(vreg) hb,
+                                in(vreg) a0,
+                                in(vreg) a1,
+                                in(vreg) b0,
+                                in(vreg) b1,
+                                options(pure, nomem, nostack),
+                            );
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(ha, exp_m), exp_m));
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(hb, exp_m), exp_m));
+                            vst2q_u16(tp.add(c * 16), uint16x8x2_t(ha, hb));
+                        }
+                    }
+                } else {
+                    for kt in 0..NKT {
+                        let tp = tile_rt.add(kt * 1024 + p * 64);
+                        let k0 = kt * 32;
+                        for c in 0..4 {
+                            let off = k0 + c * 8;
+                            let a0 = vld1q_f32(r0.add(off));
+                            let a1 = vld1q_f32(r0.add(off + 4));
+                            let ha: uint16x8_t;
+                            core::arch::asm!(
+                                "fcvtn  {0:v}.4h, {1:v}.4s",
+                                "fcvtn2 {0:v}.8h, {2:v}.4s",
+                                out(vreg) ha,
+                                in(vreg) a0,
+                                in(vreg) a1,
+                                options(pure, nomem, nostack),
+                            );
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(ha, exp_m), exp_m));
+                            vst2q_u16(tp.add(c * 16), uint16x8x2_t(ha, zero));
+                        }
+                    }
+                }
+            }
+            vmaxvq_u16(bad) == 0
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut h0 = [0u16; N_EMBD];
+            let mut h1 = [0u16; N_EMBD];
+            for p in 0..16 {
+                let m0 = m_base + 2 * p;
+                let m1 = m0 + 1;
+                if m0 < np {
+                    let r0 = std::slice::from_raw_parts(
+                        (src_base as *const u8).add(pairs[m0].0 as usize * src_nb2) as *const f32,
+                        N_EMBD,
+                    );
+                    oxn::tiles::f32s_to_halfs(r0, &mut h0);
+                    if h0.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                        return false;
+                    }
+                } else {
+                    h0.fill(0);
+                }
+                if m1 < np {
+                    let r1 = std::slice::from_raw_parts(
+                        (src_base as *const u8).add(pairs[m1].0 as usize * src_nb2) as *const f32,
+                        N_EMBD,
+                    );
+                    oxn::tiles::f32s_to_halfs(r1, &mut h1);
+                    if h1.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                        return false;
+                    }
+                } else {
+                    h1.fill(0);
+                }
+                for kt in 0..NKT {
+                    let tile_p = tile_rt.add(kt * 1024 + p * 64);
+                    let k0 = kt * 32;
+                    for k in 0..32 {
+                        *tile_p.add(2 * k) = h0[k0 + k];
+                        *tile_p.add(2 * k + 1) = h1[k0 + k];
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    /// Pack all `r_tiles` of `pairs` into `dst_x` (used by unit tests).
+    #[cfg(all(test, feature = "npu-prefill"))]
+    unsafe fn pack_expert_x_tiles(
+        src_base: *const f32,
+        src_nb2: usize,
+        pairs: &[(u32, u32)],
+        dst_x: *mut u16,
+    ) -> bool {
+        let r_tiles = pairs.len().div_ceil(32);
+        for rt in 0..r_tiles {
+            if !Self::pack_expert_x_tile(src_base, src_nb2, pairs, rt, dst_x) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Unpack one 32-row fp16 HMX output tile `rt` directly to `c.dst[tok, slot]` in a single
+    /// NEON pass (zero stack buffer, zero scalar scan).
+    #[cfg(feature = "npu-prefill")]
+    unsafe fn unpack_expert_y_tile(
+        src_y: *const u16,
+        pairs: &[(u32, u32)],
+        rt: usize,
+        dst_base: *mut u8,
+        dst_nb1: usize,
+        dst_nb2: usize,
+    ) -> bool {
+        const NKT: usize = N_EMBD / 32;
+        let np = pairs.len();
+        let m_base = rt * 32;
+        let tile_rt = src_y.add(rt * NKT * 1024);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::{
+                float32x4_t, vandq_u16, vceqq_u16, vdupq_n_u16, vld2q_u16, vmaxvq_u16, vorrq_u16,
+                vst1q_f32,
+            };
+            let exp_m = vdupq_n_u16(0x7c00);
+            let mut bad = vdupq_n_u16(0);
+            for p in 0..16 {
+                let m0 = m_base + 2 * p;
+                if m0 >= np {
+                    break;
+                }
+                let m1 = m0 + 1;
+                let (tok0, slot0) = pairs[m0];
+                let d0 =
+                    dst_base.add(tok0 as usize * dst_nb2 + slot0 as usize * dst_nb1) as *mut f32;
+                if m1 < np {
+                    let (tok1, slot1) = pairs[m1];
+                    let d1 = dst_base.add(tok1 as usize * dst_nb2 + slot1 as usize * dst_nb1)
+                        as *mut f32;
+                    for kt in 0..NKT {
+                        let tp = tile_rt.add(kt * 1024 + p * 64);
+                        let k0 = kt * 32;
+                        for c in 0..4 {
+                            let pair = vld2q_u16(tp.add(c * 16));
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.0, exp_m), exp_m));
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.1, exp_m), exp_m));
+                            let a0: float32x4_t;
+                            let a1: float32x4_t;
+                            let b0: float32x4_t;
+                            let b1: float32x4_t;
+                            core::arch::asm!(
+                                "fcvtl  {0:v}.4s, {4:v}.4h",
+                                "fcvtl2 {1:v}.4s, {4:v}.8h",
+                                "fcvtl  {2:v}.4s, {5:v}.4h",
+                                "fcvtl2 {3:v}.4s, {5:v}.8h",
+                                out(vreg) a0,
+                                out(vreg) a1,
+                                out(vreg) b0,
+                                out(vreg) b1,
+                                in(vreg) pair.0,
+                                in(vreg) pair.1,
+                                options(pure, nomem, nostack),
+                            );
+                            let off = k0 + c * 8;
+                            vst1q_f32(d0.add(off), a0);
+                            vst1q_f32(d0.add(off + 4), a1);
+                            vst1q_f32(d1.add(off), b0);
+                            vst1q_f32(d1.add(off + 4), b1);
+                        }
+                    }
+                } else {
+                    for kt in 0..NKT {
+                        let tp = tile_rt.add(kt * 1024 + p * 64);
+                        let k0 = kt * 32;
+                        for c in 0..4 {
+                            let pair = vld2q_u16(tp.add(c * 16));
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.0, exp_m), exp_m));
+                            let a0: float32x4_t;
+                            let a1: float32x4_t;
+                            core::arch::asm!(
+                                "fcvtl  {0:v}.4s, {2:v}.4h",
+                                "fcvtl2 {1:v}.4s, {2:v}.8h",
+                                out(vreg) a0,
+                                out(vreg) a1,
+                                in(vreg) pair.0,
+                                options(pure, nomem, nostack),
+                            );
+                            let off = k0 + c * 8;
+                            vst1q_f32(d0.add(off), a0);
+                            vst1q_f32(d0.add(off + 4), a1);
+                        }
+                    }
+                }
+            }
+            vmaxvq_u16(bad) == 0
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut h0 = [0u16; N_EMBD];
+            let mut h1 = [0u16; N_EMBD];
+            for p in 0..16 {
+                let m0 = m_base + 2 * p;
+                if m0 >= np {
+                    break;
+                }
+                let m1 = m0 + 1;
+                for kt in 0..NKT {
+                    let tile_p = tile_rt.add(kt * 1024 + p * 64);
+                    let k0 = kt * 32;
+                    for k in 0..32 {
+                        h0[k0 + k] = *tile_p.add(2 * k);
+                        if m1 < np {
+                            h1[k0 + k] = *tile_p.add(2 * k + 1);
+                        }
+                    }
+                }
+                if h0.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                    return false;
+                }
+                let (tok0, slot0) = pairs[m0];
+                let d0 = std::slice::from_raw_parts_mut(
+                    dst_base.add(tok0 as usize * dst_nb2 + slot0 as usize * dst_nb1) as *mut f32,
+                    N_EMBD,
+                );
+                oxn::tiles::halfs_to_f32s(&h0, d0);
+                if m1 < np {
+                    if h1.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                        return false;
+                    }
+                    let (tok1, slot1) = pairs[m1];
+                    let d1 = std::slice::from_raw_parts_mut(
+                        dst_base.add(tok1 as usize * dst_nb2 + slot1 as usize * dst_nb1)
+                            as *mut f32,
+                        N_EMBD,
+                    );
+                    oxn::tiles::halfs_to_f32s(&h1, d1);
+                }
+            }
+            true
+        }
+    }
+
+    /// Unpack all `r_tiles` of `pairs` (used by unit tests).
+    #[cfg(all(test, feature = "npu-prefill"))]
+    unsafe fn unpack_expert_y_tiles(
+        src_y: *const u16,
+        pairs: &[(u32, u32)],
+        dst_base: *mut u8,
+        dst_nb1: usize,
+        dst_nb2: usize,
+    ) -> bool {
+        let r_tiles = pairs.len().div_ceil(32);
+        for rt in 0..r_tiles {
+            if !Self::unpack_expert_y_tile(src_y, pairs, rt, dst_base, dst_nb1, dst_nb2) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Drop physical pages backing the anonymous expert arena via `MADV_DONTNEED` when idle,
@@ -2840,15 +3256,17 @@ impl Qwen4Experts {
                         if pool.n == EXPERTS || nd <= pool.n {
                             sh.b_wave_bounds.push((0, nd));
                         } else if bypass && pool.window_slots() > 0 {
-                            // Wave 0 = all resident experts (0 NVMe misses, 0 evictions);
-                            // remaining missing experts stream in double-buffered Window waves of <= win_n/2
+                            // Wave 0 = resident experts (capped so Wave 1 prefetch always has >= miss_wave
+                            // evictable slots and can never exhaust the pool when n_res == pool.n);
+                            // remaining experts stream in double-buffered Window waves of <= win_n/2
                             // so prefill NEVER evicts the Main decode hotset.
+                            let miss_wave = (pool.window_slots() / 2).max(8).min(pool.n / 2);
                             let n_res = sh.b_resident.len();
-                            if n_res > 0 {
-                                sh.b_wave_bounds.push((0, n_res));
+                            let w0_res = n_res.min(pool.n.saturating_sub(miss_wave).max(1));
+                            if w0_res > 0 {
+                                sh.b_wave_bounds.push((0, w0_res));
                             }
-                            let miss_wave = (pool.window_slots() / 2).max(8);
-                            let mut pos = n_res;
+                            let mut pos = w0_res;
                             while pos < nd {
                                 let end = (pos + miss_wave).min(nd);
                                 sh.b_wave_bounds.push((pos, end));
@@ -2877,6 +3295,7 @@ impl Qwen4Experts {
 
                     // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps
                     let mut w0_all_ready = n_waves > 0;
+                    let mut w0_ready_prefix = 0usize;
                     if n_waves > 0 {
                         let s0 = if pre_fetched && n_waves == 1 {
                             sh.fetched_stamp
@@ -2902,19 +3321,156 @@ impl Qwen4Experts {
                             );
                             if !ent.ready() {
                                 w0_all_ready = false;
+                            } else if w0_all_ready {
+                                w0_ready_prefix += 1;
                             }
                             sh.b_wave_entries[0].push(ent);
                         }
                     }
                     sh.b_w0_all_ready = w0_all_ready;
                     pool.refresh_all_warm();
+                    // Select hottest already-resident prefix experts in wave 0 for 2-batch pipelined
+                    // Hexagon HMX offload (OXN_OP_MOE_FFN) even while cold experts stream from NVMe.
+                    let mut npu_moe_e = 0usize;
+                    #[cfg(feature = "npu-prefill")]
+                    {
+                        sh.npu_moe_e = 0;
+                        sh.npu_moe_ea = 0;
+                        sh.npu_moe_ta = 0;
+                        sh.npu_moe_ok_a = false;
+                        sh.npu_moe_ok_b = false;
+                        sh.npu_moe_descs.clear();
+                        sh.npu_moe_tiles.clear();
+                        sh.npu_moe_next_w.store(0, Relaxed);
+                        sh.npu_moe_next_t.store(0, Relaxed);
+                        sh.npu_moe_next_u.store(0, Relaxed);
+                        sh.npu_moe_next_w2.store(0, Relaxed);
+                        sh.npu_moe_next_t2.store(0, Relaxed);
+                        sh.npu_moe_next_u2.store(0, Relaxed);
+                        sh.npu_moe_staging = None;
+                        sh.npu_moe_stage_err.store(false, Relaxed);
+                        sh.npu_moe_stage_err_b.store(false, Relaxed);
+                        if w0_ready_prefix >= 4 && nt >= 64 && n_waves > 0 {
+                            if let (Some(npu_ptr), Some(gk), Some(dk)) = (
+                                self.npu,
+                                g.gate_layout.npu_moe_kind(),
+                                g.down_layout.npu_moe_kind(),
+                            ) {
+                                let npu = &*npu_ptr;
+                                if let Some(staging) = npu.moe_staging() {
+                                    let (w0_start, w0_end) = sh.b_wave_bounds[0];
+                                    let w0_len = w0_end - w0_start;
+                                    let exp_w_bytes = 2 * g.gate_bytes + g.down_bytes;
+                                    let w_stride = (exp_w_bytes + 127) & !127;
+                                    let r_tile_bytes = (N_EMBD / 32) * 2048; // 128 KiB
+                                    let max_r_tiles =
+                                        (staging.x.len.min(staging.y.len)) / r_tile_bytes;
+                                    let max_e_w = staging.w.len / w_stride;
+                                    let max_e = max_e_w
+                                        .min(108)
+                                        .min(w0_ready_prefix)
+                                        .min(w0_len.saturating_sub(1));
+                                    let total_pairs: usize =
+                                        (w0_start..w0_end).map(|idx| sh.b_pairs[idx].len()).sum();
+                                    // Empirically balanced Hexagon HMX vs Oryon CPU split:
+                                    // 68% of routed pairs on <=8 cores (Purwa), 55% on 12+ cores (X Elite).
+                                    let pct = if nth <= 8 { 68 } else { 55 };
+                                    const MIN_NP: usize = 4;
+                                    let target_pairs = total_pairs * pct / 100;
+                                    let mut r_sum = 0usize;
+                                    let mut p_sum = 0usize;
+                                    let mut x_off = 0usize;
+                                    let mut w_off = 0usize;
+                                    for local in 0..max_e {
+                                        let np = sh.b_pairs[w0_start + local].len();
+                                        if np < MIN_NP {
+                                            break;
+                                        }
+                                        let r_e = np.div_ceil(32);
+                                        if r_e > 16 || r_sum + r_e > max_r_tiles {
+                                            break;
+                                        }
+                                        sh.npu_moe_descs.push(oxn::MoeDesc {
+                                            x_off: x_off as u32,
+                                            w_off: w_off as u32,
+                                            y_off: x_off as u32,
+                                            r_tiles: r_e as u32,
+                                        });
+                                        for rt in 0..r_e {
+                                            sh.npu_moe_tiles.push((local as u16, rt as u16));
+                                        }
+                                        x_off += r_e * r_tile_bytes;
+                                        w_off += w_stride;
+                                        r_sum += r_e;
+                                        p_sum += np;
+                                        if p_sum >= target_pairs && sh.npu_moe_descs.len() >= 4 {
+                                            break;
+                                        }
+                                    }
+                                    if sh.npu_moe_descs.len() >= 4 {
+                                        npu_moe_e = sh.npu_moe_descs.len();
+                                        // Split into pipelined Batch A (quick ~0.9ms stage -> immediate
+                                        // Hexagon launch) + Batch B (staged while Hexagon executes A).
+                                        let ea = if npu_moe_e >= 12 {
+                                            (npu_moe_e / 4).clamp(4, 14)
+                                        } else {
+                                            npu_moe_e
+                                        };
+                                        let ta: usize = sh.npu_moe_descs[..ea]
+                                            .iter()
+                                            .map(|d| d.r_tiles as usize)
+                                            .sum();
+                                        sh.npu_moe_e = npu_moe_e;
+                                        sh.npu_moe_ea = ea;
+                                        sh.npu_moe_ta = ta;
+                                        sh.npu_moe_staging = Some(staging);
+                                        sh.npu_moe_args_a = oxn::MoeFfnArgs {
+                                            x_slot: staging.x.slot,
+                                            x_off: 0,
+                                            w_slot: staging.w.slot,
+                                            w_off: 0,
+                                            y_slot: staging.y.slot,
+                                            y_off: 0,
+                                            d_slot: staging.d.slot,
+                                            d_off: 0,
+                                            k: N_EMBD as u32,
+                                            ff: FF_EXP as u32,
+                                            experts: ea as u32,
+                                            gate_kind: gk,
+                                            down_kind: dk,
+                                            flags: 0,
+                                        };
+                                        sh.npu_moe_args_b = oxn::MoeFfnArgs {
+                                            x_slot: staging.x.slot,
+                                            x_off: 0,
+                                            w_slot: staging.w.slot,
+                                            w_off: 0,
+                                            y_slot: staging.y.slot,
+                                            y_off: 0,
+                                            d_slot: staging.d.slot,
+                                            d_off: 4096, // 128B aligned second descriptor table
+                                            k: N_EMBD as u32,
+                                            ff: FF_EXP as u32,
+                                            experts: (npu_moe_e - ea) as u32,
+                                            gate_kind: gk,
+                                            down_kind: dk,
+                                            flags: 0,
+                                        };
+                                    } else {
+                                        sh.npu_moe_descs.clear();
+                                        sh.npu_moe_tiles.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // For all-resident wave 0 during prefill (nt > 6), split only extreme hot experts
                     // (np > 96) into balanced multiple-of-8 token chunks so no single core stalls at
                     // the wave barrier without doubling weight bandwidth on medium experts.
                     sh.b_work.clear();
                     if w0_all_ready && nt > 6 && n_waves > 0 {
                         let (w0_start, w0_end) = sh.b_wave_bounds[0];
-                        for local in 0..(w0_end - w0_start) {
+                        for local in npu_moe_e..(w0_end - w0_start) {
                             let np = sh.b_pairs[w0_start + local].len();
                             if np > 96 {
                                 let k = np.div_ceil(48);
@@ -2962,8 +3518,9 @@ impl Qwen4Experts {
                     sh.b_next_idx.store(0, Relaxed);
                     sh.b_next_dn.store(0, Relaxed);
                     if !w0_all_ready {
-                        for f in &sh.b_claimed[..sh.b_wave_entries[0].len()] {
-                            f.store(0, Relaxed);
+                        let w0_len = sh.b_wave_entries[0].len();
+                        for (idx, f) in sh.b_claimed[..w0_len].iter().enumerate() {
+                            f.store(u8::from(idx < npu_moe_e), Relaxed);
                         }
                     }
                     // For small verify batches (nt <= 6), quantizing <= 6 input rows on thread 0
@@ -2982,9 +3539,89 @@ impl Qwen4Experts {
                 }
                 self.barrier.wait(nth);
 
-                // Parallel activation quantization of input tokens for larger batches (nt > 6)
+                // Parallel activation quantization of input tokens for larger batches (nt > 6),
+                // pipelined with 2-batch Hexagon HMX MoE staging so Batch A fires in <1ms and
+                // overlaps with Q8_K quantization + Batch B staging!
                 let xq_base = (*self.sh.get()).b_xq.as_mut_ptr();
                 if nt > 6 {
+                    #[cfg(feature = "npu-prefill")]
+                    let has_npu_moe = (*self.sh.get()).npu_moe_e > 0;
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let has_npu_moe = false;
+
+                    #[cfg(feature = "npu-prefill")]
+                    if has_npu_moe {
+                        let sh = &*self.sh.get();
+                        let ea = sh.npu_moe_ea;
+                        let ta = sh.npu_moe_ta;
+                        if let Some(staging) = sh.npu_moe_staging {
+                            let (w0_start, _) = sh.b_wave_bounds[0];
+                            let entries = &sh.b_wave_entries[0];
+                            let exp_w_bytes = 2 * g.gate_bytes + g.down_bytes;
+                            const W_CHUNKS: usize = 4;
+                            // Phase 1: Stage Batch A (top `ea` experts) -> immediate Hexagon launch
+                            let total_wa = ea * W_CHUNKS;
+                            loop {
+                                let idx = sh.npu_moe_next_w.fetch_add(1, Relaxed);
+                                if idx >= total_wa {
+                                    break;
+                                }
+                                let local = idx / W_CHUNKS;
+                                let ch = idx % W_CHUNKS;
+                                let b0 = exp_w_bytes * ch / W_CHUNKS;
+                                let b1 = exp_w_bytes * (ch + 1) / W_CHUNKS;
+                                let desc = sh.npu_moe_descs[local];
+                                std::ptr::copy_nonoverlapping(
+                                    entries[local].ptr.add(b0),
+                                    staging.w.ptr.add(desc.w_off as usize + b0),
+                                    b1 - b0,
+                                );
+                            }
+                            let mut local_ok = true;
+                            loop {
+                                let ti = sh.npu_moe_next_t.fetch_add(1, Relaxed);
+                                if ti >= ta {
+                                    break;
+                                }
+                                let (local, rt) = sh.npu_moe_tiles[ti];
+                                let desc = sh.npu_moe_descs[local as usize];
+                                let pairs = &sh.b_pairs[w0_start + local as usize];
+                                if !Self::pack_expert_x_tile(
+                                    c.src,
+                                    c.src_nb2,
+                                    pairs,
+                                    rt as usize,
+                                    staging.x.ptr.add(desc.x_off as usize) as *mut u16,
+                                ) {
+                                    local_ok = false;
+                                    break;
+                                }
+                            }
+                            if !local_ok {
+                                sh.npu_moe_stage_err.store(true, Release);
+                            }
+                        }
+                        self.barrier.wait(nth);
+                        if ith == 0 {
+                            let sh = &mut *self.sh.get();
+                            if !sh.npu_moe_stage_err.load(Acquire) {
+                                if let (Some(npu_ptr), Some(staging)) =
+                                    (self.npu, sh.npu_moe_staging)
+                                {
+                                    std::ptr::copy_nonoverlapping(
+                                        sh.npu_moe_descs.as_ptr(),
+                                        staging.d.ptr as *mut oxn::MoeDesc,
+                                        ea,
+                                    );
+                                    if (&*npu_ptr).launch_moe_ffn(sh.npu_moe_args_a).is_ok() {
+                                        sh.npu_moe_ok_a = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Quantize all input rows to Q8_K (overlapped with Hexagon executing Batch A!)
                     let t0 = nt * ith / nth;
                     let t1 = nt * (ith + 1) / nth;
                     for t in t0..t1 {
@@ -2996,7 +3633,83 @@ impl Qwen4Experts {
                             N_EMBD,
                         );
                     }
+
+                    #[cfg(feature = "npu-prefill")]
+                    if has_npu_moe {
+                        let sh = &*self.sh.get();
+                        let ea = sh.npu_moe_ea;
+                        let eb = sh.npu_moe_e - ea;
+                        if eb > 0 {
+                            if let Some(staging) = sh.npu_moe_staging {
+                                let (w0_start, _) = sh.b_wave_bounds[0];
+                                let entries = &sh.b_wave_entries[0];
+                                let exp_w_bytes = 2 * g.gate_bytes + g.down_bytes;
+                                const W_CHUNKS: usize = 4;
+                                // Phase 2: Stage Batch B while Hexagon is already executing Batch A!
+                                let total_wb = eb * W_CHUNKS;
+                                loop {
+                                    let idx = sh.npu_moe_next_w2.fetch_add(1, Relaxed);
+                                    if idx >= total_wb {
+                                        break;
+                                    }
+                                    let local = ea + idx / W_CHUNKS;
+                                    let ch = idx % W_CHUNKS;
+                                    let b0 = exp_w_bytes * ch / W_CHUNKS;
+                                    let b1 = exp_w_bytes * (ch + 1) / W_CHUNKS;
+                                    let desc = sh.npu_moe_descs[local];
+                                    std::ptr::copy_nonoverlapping(
+                                        entries[local].ptr.add(b0),
+                                        staging.w.ptr.add(desc.w_off as usize + b0),
+                                        b1 - b0,
+                                    );
+                                }
+                                let ta = sh.npu_moe_ta;
+                                let tb = sh.npu_moe_tiles.len() - ta;
+                                let mut local_ok = true;
+                                loop {
+                                    let ti = sh.npu_moe_next_t2.fetch_add(1, Relaxed);
+                                    if ti >= tb {
+                                        break;
+                                    }
+                                    let (local, rt) = sh.npu_moe_tiles[ta + ti];
+                                    let desc = sh.npu_moe_descs[local as usize];
+                                    let pairs = &sh.b_pairs[w0_start + local as usize];
+                                    if !Self::pack_expert_x_tile(
+                                        c.src,
+                                        c.src_nb2,
+                                        pairs,
+                                        rt as usize,
+                                        staging.x.ptr.add(desc.x_off as usize) as *mut u16,
+                                    ) {
+                                        local_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !local_ok {
+                                    sh.npu_moe_stage_err_b.store(true, Release);
+                                }
+                            }
+                        }
+                    }
                     self.barrier.wait(nth);
+                    #[cfg(feature = "npu-prefill")]
+                    if has_npu_moe && ith == 0 {
+                        let sh = &mut *self.sh.get();
+                        let ea = sh.npu_moe_ea;
+                        let eb = sh.npu_moe_e - ea;
+                        if eb > 0 && sh.npu_moe_ok_a && !sh.npu_moe_stage_err_b.load(Acquire) {
+                            if let (Some(npu_ptr), Some(staging)) = (self.npu, sh.npu_moe_staging) {
+                                std::ptr::copy_nonoverlapping(
+                                    sh.npu_moe_descs.as_ptr().add(ea),
+                                    staging.d.ptr.add(4096) as *mut oxn::MoeDesc,
+                                    eb,
+                                );
+                                if (&*npu_ptr).launch_moe_ffn(sh.npu_moe_args_b).is_ok() {
+                                    sh.npu_moe_ok_b = true;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let n_waves = (*self.sh.get()).b_n_waves;
@@ -3333,6 +4046,193 @@ impl Qwen4Experts {
                         self.barrier.wait(nth);
                     }
                 }
+
+                // Collect pipelined Hexagon HMX hot-expert results (Batch A then Batch B, so CPU
+                // unpacks Batch A while Hexagon finishes Batch B) with transparent CPU fallback.
+                #[cfg(feature = "npu-prefill")]
+                {
+                    let npu_moe_e = (*self.sh.get()).npu_moe_e;
+                    if npu_moe_e > 0 {
+                        let ea = (*self.sh.get()).npu_moe_ea;
+                        let ta = (*self.sh.get()).npu_moe_ta;
+                        let eb = npu_moe_e - ea;
+                        // Wait for Batch A (almost always 0.00ms since Batch A ran during Stage B + CPU!)
+                        if ith == 0 {
+                            let sh = &mut *self.sh.get();
+                            if sh.npu_moe_ok_a {
+                                if let Some(npu_ptr) = self.npu {
+                                    let npu = &*npu_ptr;
+                                    match npu.wait_moe_ffn() {
+                                        Ok(_) => npu.record_moe_experts(ea as u64),
+                                        Err(e) => {
+                                            eprintln!("qwen4-npu: moe_ffn(A) fallback to CPU: {e}");
+                                            sh.npu_moe_ok_a = false;
+                                        }
+                                    }
+                                } else {
+                                    sh.npu_moe_ok_a = false;
+                                }
+                            }
+                            sh.npu_moe_stage_err.store(false, Relaxed);
+                            sh.npu_moe_stage_err_b.store(false, Relaxed);
+                        }
+                        self.barrier.wait(nth);
+                        let (w0_start, _) = (&(*self.sh.get()).b_wave_bounds)[0];
+                        // Unpack Batch A tiles (overlapped with Hexagon finishing Batch B!)
+                        if (*self.sh.get()).npu_moe_ok_a {
+                            let sh = &*self.sh.get();
+                            if let Some(staging) = sh.npu_moe_staging {
+                                loop {
+                                    let ti = sh.npu_moe_next_u.fetch_add(1, Relaxed);
+                                    if ti >= ta {
+                                        break;
+                                    }
+                                    let (local, rt) = sh.npu_moe_tiles[ti];
+                                    let desc = sh.npu_moe_descs[local as usize];
+                                    let pairs = &sh.b_pairs[w0_start + local as usize];
+                                    if !Self::unpack_expert_y_tile(
+                                        staging.y.ptr.add(desc.y_off as usize) as *const u16,
+                                        pairs,
+                                        rt as usize,
+                                        c.dst as *mut u8,
+                                        c.dst_nb1,
+                                        c.dst_nb2,
+                                    ) {
+                                        sh.npu_moe_stage_err.store(true, Release);
+                                    }
+                                }
+                            }
+                        }
+                        if eb > 0 {
+                            self.barrier.wait(nth);
+                            if ith == 0 {
+                                let sh = &mut *self.sh.get();
+                                if sh.npu_moe_ok_b {
+                                    if let Some(npu_ptr) = self.npu {
+                                        let npu = &*npu_ptr;
+                                        match npu.wait_moe_ffn() {
+                                            Ok(_) => npu.record_moe_experts(eb as u64),
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "qwen4-npu: moe_ffn(B) fallback to CPU: {e}"
+                                                );
+                                                sh.npu_moe_ok_b = false;
+                                            }
+                                        }
+                                    } else {
+                                        sh.npu_moe_ok_b = false;
+                                    }
+                                }
+                            }
+                            self.barrier.wait(nth);
+                            if (*self.sh.get()).npu_moe_ok_b {
+                                let sh = &*self.sh.get();
+                                if let Some(staging) = sh.npu_moe_staging {
+                                    let tb = sh.npu_moe_tiles.len() - ta;
+                                    loop {
+                                        let ti = sh.npu_moe_next_u2.fetch_add(1, Relaxed);
+                                        if ti >= tb {
+                                            break;
+                                        }
+                                        let (local, rt) = sh.npu_moe_tiles[ta + ti];
+                                        let desc = sh.npu_moe_descs[local as usize];
+                                        let pairs = &sh.b_pairs[w0_start + local as usize];
+                                        if !Self::unpack_expert_y_tile(
+                                            staging.y.ptr.add(desc.y_off as usize) as *const u16,
+                                            pairs,
+                                            rt as usize,
+                                            c.dst as *mut u8,
+                                            c.dst_nb1,
+                                            c.dst_nb2,
+                                        ) {
+                                            sh.npu_moe_stage_err.store(true, Release);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.barrier.wait(nth);
+                        let sh = &*self.sh.get();
+                        let all_ok = sh.npu_moe_ok_a
+                            && (eb == 0 || sh.npu_moe_ok_b)
+                            && !sh.npu_moe_stage_err.load(Acquire);
+                        if !all_ok {
+                            let e0 = npu_moe_e * ith / nth;
+                            let e1 = npu_moe_e * (ith + 1) / nth;
+                            let entries = &sh.b_wave_entries[0];
+                            for local in e0..e1 {
+                                let ent = entries[local];
+                                let pairs = &sh.b_pairs[w0_start + local];
+                                let np = pairs.len();
+                                if ts.gate.len() < np * FF_EXP {
+                                    ts.gate.resize(np * FF_EXP, 0.0);
+                                    ts.up.resize(np * FF_EXP, 0.0);
+                                    ts.act.resize(FF_EXP, 0.0);
+                                    ts.aq.resize(np * aq_rb, 0);
+                                }
+                                ts.act_ptrs.clear();
+                                ts.gate_ptrs.clear();
+                                ts.up_ptrs.clear();
+                                ts.down_out_ptrs.clear();
+                                for (i, &(tok, slot)) in pairs.iter().enumerate() {
+                                    ts.act_ptrs.push(xq_base.add(tok as usize * xq_rb));
+                                    ts.gate_ptrs.push(ts.gate.as_mut_ptr().add(i * FF_EXP));
+                                    ts.up_ptrs.push(ts.up.as_mut_ptr().add(i * FF_EXP));
+                                    ts.down_out_ptrs.push(
+                                        (c.dst as *mut u8).add(
+                                            tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1,
+                                        ) as *mut f32,
+                                    );
+                                }
+                                Self::matmul_expert_gate_up(
+                                    g.gate_w,
+                                    g.gate_layout,
+                                    N_EMBD,
+                                    FF_EXP,
+                                    ent.ptr,
+                                    ent.ptr.add(g.gate_bytes),
+                                    &ts.act_ptrs,
+                                    &ts.gate_ptrs,
+                                    &ts.up_ptrs,
+                                    &mut ts.xc,
+                                    &mut ts.xd,
+                                    &mut ts.pf_scratch,
+                                    &mut ts.sp,
+                                );
+                                ts.act_ptrs.clear();
+                                for i in 0..np {
+                                    fg_vec_swiglu(
+                                        FF_EXP as c_int,
+                                        ts.act.as_mut_ptr(),
+                                        ts.gate.as_ptr().add(i * FF_EXP),
+                                        ts.up.as_ptr().add(i * FF_EXP),
+                                    );
+                                    let dst_q = ts.aq.as_mut_ptr().add(i * aq_rb);
+                                    kernels_sys::quantize_row_raw(
+                                        kernels_sys::ActType::Q8K,
+                                        ts.act.as_ptr(),
+                                        dst_q,
+                                        FF_EXP,
+                                    );
+                                    ts.act_ptrs.push(dst_q);
+                                }
+                                Self::matmul_expert(
+                                    g.down_w,
+                                    g.down_layout,
+                                    FF_EXP,
+                                    N_EMBD,
+                                    ent.ptr.add(2 * g.gate_bytes),
+                                    &ts.act_ptrs,
+                                    &ts.down_out_ptrs,
+                                    &mut ts.xc,
+                                    &mut ts.xd,
+                                    &mut ts.pf_scratch,
+                                    &mut ts.sp,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             other => panic!("qwen4_experts: unknown FgExpertCall kind {other}"),
         }
@@ -3589,5 +4489,128 @@ mod tests {
             );
         }
         assert!(pool.map[200] as usize >= pool.main_n);
+
+        // 3. When n_res == pool.n (all 64 slots resident) and nd > pool.n, Wave 0 must leave
+        // >= miss_wave evictable slots so Wave 1 prefetch can never exhaust the pool.
+        let mut pool_full = LayerPool::new(64, 64, backing.as_mut_ptr());
+        let mut st2 = 1u64;
+        for e in 0..64 {
+            pool_full.lookup(e, st2, st2, ReqClass::Demand, false, false, -1, &geom, &io);
+        }
+        mark_all_ready(&pool_full);
+        let miss_wave = (pool_full.window_slots() / 2).max(8).min(pool_full.n / 2);
+        let w0_res = 64usize.min(pool_full.n.saturating_sub(miss_wave).max(1));
+        assert!(w0_res < 64 && 64 - w0_res >= miss_wave);
+        st2 += 1;
+        let s0 = st2;
+        for e in 0..w0_res {
+            pool_full.lookup(e, s0, s0, ReqClass::Demand, true, false, -1, &geom, &io);
+        }
+        st2 += 1;
+        let s1 = st2;
+        // Prefetching `miss_wave` experts with keep=s0 must succeed without exhausting the pool!
+        for e in w0_res..(w0_res + miss_wave) {
+            pool_full.lookup(e, s1, s0, ReqClass::Prefetch, true, false, -1, &geom, &io);
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn pack_unpack_expert_tiles_roundtrip() {
+        for &np in &[1usize, 17, 32, 37, 64] {
+            let nt = np + 5;
+            let mut src = vec![0.0f32; nt * N_EMBD];
+            for t in 0..nt {
+                for k in 0..N_EMBD {
+                    // Exact fp16-representable values (multiples of 1/16)
+                    let v = (((t * 13 + k * 7) % 127) as f32 - 63.0) * 0.0625;
+                    src[t * N_EMBD + k] = v;
+                }
+            }
+            let pairs: Vec<(u32, u32)> = (0..np)
+                .map(|i| (((i * 3 + 1) % nt) as u32, (i % TOP_K) as u32))
+                .collect();
+            let r_tiles = np.div_ceil(32);
+            let mut tiled = vec![0xbeefu16; r_tiles * (N_EMBD / 32) * 1024];
+            let ok = unsafe {
+                Qwen4Experts::pack_expert_x_tiles(
+                    src.as_ptr(),
+                    N_EMBD * std::mem::size_of::<f32>(),
+                    &pairs,
+                    tiled.as_mut_ptr(),
+                )
+            };
+            assert!(ok, "pack failed for np={np}");
+
+            // Check exact tile interleaving against oxn::tiles::f32s_to_halfs and zero-padding tail.
+            let mut ref_h = vec![0u16; N_EMBD];
+            for m in 0..(r_tiles * 32) {
+                let rt = m / 32;
+                let rm = m % 32;
+                let p = rm / 2;
+                let lane = rm % 2;
+                if m < np {
+                    let tok = pairs[m].0 as usize;
+                    oxn::tiles::f32s_to_halfs(&src[tok * N_EMBD..(tok + 1) * N_EMBD], &mut ref_h);
+                } else {
+                    ref_h.fill(0);
+                }
+                for kt in 0..(N_EMBD / 32) {
+                    let base = (rt * (N_EMBD / 32) + kt) * 1024 + p * 64;
+                    for kk in 0..32 {
+                        assert_eq!(
+                            tiled[base + 2 * kk + lane],
+                            ref_h[kt * 32 + kk],
+                            "tile mismatch np={np} m={m} kt={kt} kk={kk}"
+                        );
+                    }
+                }
+            }
+
+            // Unpack back to [nt, TOP_K, N_EMBD] and verify exact values.
+            let mut dst = vec![-999.0f32; nt * TOP_K * N_EMBD];
+            let dst_nb1 = N_EMBD * std::mem::size_of::<f32>();
+            let dst_nb2 = TOP_K * dst_nb1;
+            let uok = unsafe {
+                Qwen4Experts::unpack_expert_y_tiles(
+                    tiled.as_ptr(),
+                    &pairs,
+                    dst.as_mut_ptr() as *mut u8,
+                    dst_nb1,
+                    dst_nb2,
+                )
+            };
+            assert!(uok, "unpack failed for np={np}");
+            for &(tok, slot) in &pairs {
+                let s_row = &src[tok as usize * N_EMBD..(tok as usize + 1) * N_EMBD];
+                let d_off = (tok as usize * TOP_K + slot as usize) * N_EMBD;
+                assert_eq!(&dst[d_off..d_off + N_EMBD], s_row);
+            }
+        }
+
+        // Verify NaN/overflow rejection in both pack and unpack.
+        let mut bad_src = vec![0.0f32; N_EMBD];
+        bad_src[123] = 1e9;
+        let pairs = [(0u32, 0u32)];
+        let mut tiled = vec![0u16; (N_EMBD / 32) * 1024];
+        assert!(unsafe {
+            !Qwen4Experts::pack_expert_x_tiles(
+                bad_src.as_ptr(),
+                N_EMBD * std::mem::size_of::<f32>(),
+                &pairs,
+                tiled.as_mut_ptr(),
+            )
+        });
+        tiled[10] = 0x7e00; // fp16 NaN
+        let mut dst = vec![0.0f32; TOP_K * N_EMBD];
+        assert!(unsafe {
+            !Qwen4Experts::unpack_expert_y_tiles(
+                tiled.as_ptr(),
+                &pairs,
+                dst.as_mut_ptr() as *mut u8,
+                N_EMBD * 4,
+                TOP_K * N_EMBD * 4,
+            )
+        });
     }
 }

@@ -1228,7 +1228,7 @@ mod imp {
             let n_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .clamp(1, 8);
+                .clamp(1, 16);
             let mut raw = Vec::<u8>::new();
 
             for (shard, t, b_off, bs_off) in selected {
