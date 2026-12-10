@@ -88,13 +88,16 @@ jobs:
         run: echo "Rust cache exact hit = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Build the pinned ggml CPU libraries
         run: tools/ci/build_ggml_prod.sh "$RUNNER_TEMP/ggml-source"
+      - name: Fetch pinned BSD-3 FastRPC ABI headers
+        run: tools/ci/fetch_fastrpc_inc.sh "$RUNNER_TEMP/fastrpc"
       - name: Check native Qwen4 attention
         run: cargo test --release --locked -p qwen4exp --lib graph::s1_tests::qwen4_grouped_attention_matches_f64_with_a_sparse_mask -- --exact
       - name: Build the release binaries
         env:
           OX_BUILD_VERSION: ${{ steps.v.outputs.stamp }}
+          FASTRPC_INC: ${{ runner.temp }}/fastrpc/inc
         run: |
-          cargo build --release --locked -p server --bin oxe-server --features flash
+          cargo build --release --locked -p server --bin oxe-server --features flash,flash-npu-device
           cargo build --release --locked -p oxe-cli --bin oxe
           cargo build --release --locked --bin local-ai-memlat-boot
       - name: Binaries report the packaged version
@@ -110,6 +113,7 @@ jobs:
           VERSION: ${{ steps.v.outputs.file_version }}
           DIST: ${{ github.workspace }}/dist
           TARGET: ${{ github.workspace }}/target
+          FASTRPC_LICENSE: ${{ runner.temp }}/fastrpc/LICENSE.txt
         run: tools/ci/package.sh oxe "$VERSION" "$DIST" "$TARGET" oxe oxe-server local-ai-memlat-boot
       - name: SHA256SUMS
         working-directory: dist

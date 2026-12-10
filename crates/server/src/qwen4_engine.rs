@@ -17,8 +17,117 @@ const PL_MAX_DEPTH: usize = 5; // T = 6 (matches MAX_VERIFY)
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];
-const MTP_VERIFY_COST: [f32; 5] = [1.00, 1.16, 1.30, 1.44, 1.58];
-const MTP_DRAFT_COST: f32 = 0.04;
+const VERIFY_COST_PRIOR: [f32; 6] = [1.00, 1.16, 1.30, 1.44, 1.58, 1.72];
+const MTP_DRAFT_COST_PRIOR: f32 = 0.04;
+
+/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=6`
+/// and per-token `blk.40` draft cost. Picks `argmax(E[tokens] / ms)` across MTP depths and arbitrates
+/// PromptLookup vs MTP on real hardware timings rather than static constants.
+struct SpecCostModel {
+    verify_ms: [f32; 6],
+    draft_ms: f32,
+    calibrated: bool,
+    draft_calibrated: bool,
+}
+
+impl SpecCostModel {
+    fn new() -> Self {
+        Self {
+            verify_ms: VERIFY_COST_PRIOR,
+            draft_ms: MTP_DRAFT_COST_PRIOR,
+            calibrated: false,
+            draft_calibrated: false,
+        }
+    }
+
+    fn observe_verify(&mut self, width: usize, wall_ms: f32) {
+        if width == 0 || width > self.verify_ms.len() || !wall_ms.is_finite() || wall_ms <= 0.0 {
+            return;
+        }
+        let idx = width - 1;
+        if !self.calibrated {
+            let base = wall_ms / VERIFY_COST_PRIOR[idx];
+            for (i, &ratio) in VERIFY_COST_PRIOR.iter().enumerate() {
+                self.verify_ms[i] = (base * ratio).max(0.05);
+            }
+            if !self.draft_calibrated {
+                self.draft_ms = (base * MTP_DRAFT_COST_PRIOR).max(0.01);
+            }
+            self.calibrated = true;
+        } else {
+            self.verify_ms[idx] = (0.80 * self.verify_ms[idx] + 0.20 * wall_ms).max(0.05);
+            // Keep cost curve monotonically non-decreasing around the updated width.
+            for i in (idx + 1)..self.verify_ms.len() {
+                if self.verify_ms[i] < self.verify_ms[i - 1] {
+                    self.verify_ms[i] = self.verify_ms[i - 1];
+                }
+            }
+            for i in (0..idx).rev() {
+                if self.verify_ms[i] > self.verify_ms[i + 1] {
+                    self.verify_ms[i] = self.verify_ms[i + 1];
+                }
+            }
+        }
+    }
+
+    fn observe_draft(&mut self, wall_ms: f32) {
+        if !wall_ms.is_finite() || wall_ms <= 0.0 {
+            return;
+        }
+        if !self.draft_calibrated {
+            self.draft_ms = wall_ms.max(0.01);
+            self.draft_calibrated = true;
+        } else {
+            self.draft_ms = (0.80 * self.draft_ms + 0.20 * wall_ms).max(0.01);
+        }
+    }
+
+    /// Return `(best_depth, expected_tokens_per_ms)` for MTP depth `1..=cap`.
+    fn best_mtp(&self, cum_accept: &[f32; 4], cap: usize) -> (usize, f32) {
+        let cap = cap.min(cum_accept.len()).min(self.verify_ms.len() - 1);
+        if cap == 0 {
+            return (0, 1.0 / self.verify_ms[0]);
+        }
+        let mut best_k = 1usize;
+        let mut best_tps = 0.0f32;
+        let mut expected = 1.0f32;
+        for k in 1..=cap {
+            expected += cum_accept[k - 1];
+            let cost = self.verify_ms[k] + self.draft_ms * (k as f32);
+            let tps = expected / cost;
+            if tps > best_tps {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        (best_k, best_tps)
+    }
+
+    /// Choose the optimal PromptLookup draft length `2..=pl_max` maximizing `E[tokens] / verify_ms[l]`.
+    /// A multi-token N-gram match (already past `PromptLookup`'s own miss cooldown) is never suppressed
+    /// by a stale prose `hit_ewma`; on flat resident curves this keeps full `pl_max` (up to 5 tokens),
+    /// while on steep SSD-streaming curves it trims to the fastest verify width.
+    fn best_pl(&self, pl_max: usize, pl_hit_ewma: f32) -> Option<usize> {
+        let cap = pl_max.min(self.verify_ms.len().saturating_sub(1));
+        if cap < 2 {
+            return None;
+        }
+        // Floor effective hit rate at 0.70 so transitions from prose into verbatim code/edit blocks
+        // immediately exploit full N-gram matches instead of being starved by prior non-matching turns.
+        let eff_hit = pl_hit_ewma.clamp(0.70, 0.98);
+        let mut best_l = 2usize;
+        let mut best_tps = 0.0f32;
+        for l in 2..=cap {
+            let pl_expected = 1.0 + (l as f32) * eff_hit;
+            let tps = pl_expected / self.verify_ms[l];
+            if tps >= best_tps {
+                best_tps = tps;
+                best_l = l;
+            }
+        }
+        Some(best_l)
+    }
+}
 
 /// O(1) multi-occurrence prompt-lookup N-gram drafter (stores up to 4 recent positions per key and
 /// picks the candidate with the longest exact left-context match up to 12 tokens back), plus a
@@ -364,15 +473,12 @@ struct Qwen4Mtp {
     depth: usize,
     max_depth: usize,
     pending_h: Vec<f32>,
+    h_in: Vec<f32>,
     synced: bool,
     pending_catchup: Option<(usize, Vec<i32>, Vec<f32>)>,
     last_toks: Vec<i32>,
-    lbuf: Vec<f32>,
-    hbuf: Vec<f32>,
     chain: Vec<f32>,
     cum_accept: [f32; 4],
-    drafted: u64,
-    accepted: u64,
 }
 
 impl Qwen4Mtp {
@@ -382,36 +488,18 @@ impl Qwen4Mtp {
             depth: depth.clamp(1, max_depth),
             max_depth,
             pending_h: vec![0.0; h_dim],
+            h_in: vec![0.0; h_dim],
             synced: true,
             pending_catchup: None,
             last_toks: Vec::new(),
-            lbuf: Vec::new(),
-            hbuf: Vec::new(),
             chain: vec![0.0; h_dim],
             cum_accept: MTP_CUM_PRIOR,
-            drafted: 0,
-            accepted: 0,
         }
     }
 
-    fn effective_depth(&self, cap: usize) -> usize {
-        let cap = cap.min(self.cum_accept.len());
-        if cap <= 1 {
-            return cap;
-        }
-        let mut best_k = 1usize;
-        let mut best_tps = 0.0f32;
-        let mut expected = 1.0f32;
-        for k in 1..=cap {
-            expected += self.cum_accept[k - 1];
-            let cost = MTP_VERIFY_COST[k] + MTP_DRAFT_COST * (k as f32);
-            let tps = expected / cost;
-            if tps > best_tps {
-                best_tps = tps;
-                best_k = k;
-            }
-        }
-        best_k
+    #[cfg(test)]
+    fn effective_depth(&self, cap: usize, cost: &SpecCostModel) -> usize {
+        cost.best_mtp(&self.cum_accept, cap).0
     }
 
     fn observe(&mut self, drafted: usize, accepted: usize) {
@@ -448,8 +536,15 @@ pub struct Qwen4Engine {
     logits: Vec<f32>,
     logits_dirty_row: Option<usize>,
     state_id: Option<String>,
+    spec_enabled: bool,
     mtp: Option<Qwen4Mtp>,
     lookup: PromptLookup,
+    spec_lbuf: Vec<f32>,
+    spec_hbuf: Vec<f32>,
+    spec_last_len: usize,
+    spec_drafted: u64,
+    spec_accepted: u64,
+    spec_cost: SpecCostModel,
 }
 
 impl Qwen4Engine {
@@ -744,6 +839,12 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
+        if spec_depth > 0 && mtp.is_none() {
+            qwen4exp::mtp_graph::set_verify_cache(true);
+            eprintln!(
+                "qwen4-spec: standalone prompt-lookup enabled (max_depth={PL_MAX_DEPTH}, no blk.40 MTP head)"
+            );
+        }
         Ok(Self {
             ctx,
             _experts: experts,
@@ -757,9 +858,26 @@ impl Qwen4Engine {
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
             state_id,
+            spec_enabled: spec_depth > 0,
             mtp,
             lookup: PromptLookup::new(),
+            spec_lbuf: Vec::new(),
+            spec_hbuf: Vec::new(),
+            spec_last_len: 0,
+            spec_drafted: 0,
+            spec_accepted: 0,
+            spec_cost: SpecCostModel::new(),
         })
+    }
+
+    /// Maximum total verify tokens `T` supported by the expert pool without cache thrashing.
+    #[inline]
+    fn verify_cap(&self) -> usize {
+        let cap = self
+            ._experts
+            .as_ref()
+            .map_or(PL_MAX_DEPTH + 1, |e| e.per_token_cap());
+        cap.clamp(1, (PL_MAX_DEPTH + 1).min(qwen4exp::mtp_graph::MAX_VERIFY))
     }
 
     /// Flush any deferred blk.40 prefill/prompt-lookup catch-up pass.
@@ -814,23 +932,26 @@ impl Qwen4Engine {
                 let pos0 = self.ctx.pos();
                 let n = ids.len();
                 let h_dim = m.h_dim;
-                m.hbuf.resize(n * h_dim, 0.0);
+                self.spec_hbuf.resize(n * h_dim, 0.0);
                 if quiet {
                     self.ctx
-                        .decode_h_quiet(&ids, n_threads, &mut m.hbuf)
+                        .decode_h_quiet(&ids, n_threads, &mut self.spec_hbuf)
                         .map_err(EngineError)?;
                 } else if n == 1 {
                     // Width-1 verify is graph-cached and runs via ex_run (unlike uncached decode_h).
                     let n_vocab = self.logits.len();
-                    m.lbuf.resize(n_vocab, 0.0);
+                    self.spec_lbuf.resize(n_vocab, 0.0);
+                    let tv = std::time::Instant::now();
                     self.ctx
-                        .verify(&ids, n_threads, &mut m.lbuf, &mut m.hbuf)
+                        .verify(&ids, n_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
                         .map_err(EngineError)?;
+                    self.spec_cost
+                        .observe_verify(1, tv.elapsed().as_secs_f32() * 1e3);
                     self.ctx.commit(1).map_err(EngineError)?;
-                    self.logits.copy_from_slice(&m.lbuf[..n_vocab]);
+                    self.logits.copy_from_slice(&self.spec_lbuf[..n_vocab]);
                 } else {
                     self.ctx
-                        .decode_h(&ids, n_threads, &mut self.logits, &mut m.hbuf)
+                        .decode_h(&ids, n_threads, &mut self.logits, &mut self.spec_hbuf)
                         .map_err(EngineError)?;
                 }
                 self.lookup.extend(tokens);
@@ -844,18 +965,18 @@ impl Qwen4Engine {
                     old_hh.reserve(n * h_dim);
                     old_hh.extend_from_slice(&m.pending_h);
                     if n > 1 {
-                        old_hh.extend_from_slice(&m.hbuf[..(n - 1) * h_dim]);
+                        old_hh.extend_from_slice(&self.spec_hbuf[..(n - 1) * h_dim]);
                     }
                 } else {
                     let mut hh = Vec::with_capacity(n * h_dim);
                     hh.extend_from_slice(&m.pending_h);
                     if n > 1 {
-                        hh.extend_from_slice(&m.hbuf[..(n - 1) * h_dim]);
+                        hh.extend_from_slice(&self.spec_hbuf[..(n - 1) * h_dim]);
                     }
                     m.pending_catchup = Some((pos0, ids, hh));
                 }
                 m.pending_h
-                    .copy_from_slice(&m.hbuf[(n - 1) * h_dim..n * h_dim]);
+                    .copy_from_slice(&self.spec_hbuf[(n - 1) * h_dim..n * h_dim]);
                 return Ok(());
             }
         }
@@ -872,39 +993,61 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Run one speculative cycle: first tries O(1) prompt-lookup N-gram drafting (up to 5 tokens,
-    /// ~5 us, skipping blk.40 drafting completely); otherwise drafts with built-in blk.40 MTP head
-    /// using adaptive EWMA depth. Verifies `[token, d_1..d_r]`, commits `1 + accepted`, and keeps
-    /// blk.40 KV synced (deferring catch-up during prompt-lookup bursts).
+    /// Run one speculative cycle: arbitrates between O(1) prompt-lookup N-gram drafting (up to 5
+    /// tokens, ~5 us, works even without a `blk.40` MTP head) and the built-in `blk.40` MTP head
+    /// using online EWMA wall-clock verify/draft timings (`SpecCostModel`). Verifies `[token, d_1..d_r]`,
+    /// commits `1 + accepted`, and keeps `blk.40` KV synced (deferring catch-up during PL bursts).
     fn run_spec_cycle(
         &mut self,
         token: u32,
         need_all_logits: bool,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
-        let pos = self.ctx.pos();
-        let avail = self.context.saturating_sub(pos + 1);
-        if avail == 0 {
+        if !self.spec_enabled {
             return Ok(None);
         }
-        let (h_dim, mtp_synced, mtp_cap) = match &self.mtp {
-            Some(m) => (m.h_dim, m.synced, m.depth.min(m.max_depth).min(avail)),
-            None => return Ok(None),
-        };
+        let pos = self.ctx.pos();
+        let avail = self.context.saturating_sub(pos + 1);
+        let max_draft = self.verify_cap().saturating_sub(1).min(avail);
+        if max_draft == 0 {
+            return Ok(None);
+        }
         if token as usize >= self.logits.len() {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
 
-        // Fast path: O(1) prompt-lookup N-gram draft (up to PL_MAX_DEPTH=5 tokens, T=6 verify).
-        let pl_max = avail.min(PL_MAX_DEPTH);
-        let pl_drafts = self.lookup.propose(token, pl_max);
-        let used_pl = pl_drafts.len() >= 2;
-
-        let drafts = if used_pl {
-            pl_drafts
-        } else {
-            if !mtp_synced || mtp_cap == 0 {
-                return Ok(None);
+        let mtp_info = self
+            .mtp
+            .as_ref()
+            .filter(|m| m.synced)
+            .map(|m| (m.h_dim, m.depth.min(m.max_depth).min(max_draft)));
+        let mtp_best = mtp_info.and_then(|(_, cap)| {
+            if cap > 0 {
+                let m = self.mtp.as_ref().unwrap();
+                Some(self.spec_cost.best_mtp(&m.cum_accept, cap))
+            } else {
+                None
             }
+        });
+
+        // Fast path: O(1) prompt-lookup N-gram draft (up to PL_MAX_DEPTH=5 tokens, T=6 verify).
+        let pl_max = max_draft.min(PL_MAX_DEPTH);
+        let pl_drafts = self.lookup.propose(token, pl_max);
+        let pl_chosen = self
+            .spec_cost
+            .best_pl(pl_drafts.len(), self.lookup.hit_ewma);
+        let used_pl = pl_chosen.is_some();
+
+        let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        vtoks[0] = token as i32;
+        let n_drafts: usize;
+
+        if let Some(pl_n) = pl_chosen {
+            n_drafts = pl_n;
+            vtoks[1..=n_drafts].copy_from_slice(&pl_drafts[..n_drafts]);
+        } else {
+            let Some((k, _)) = mtp_best else {
+                return Ok(None);
+            };
             // If pending blk.40 catch-up ends right at `pos` and fits in the cached fused
             // `want == 1` slot (catch_n + 1 <= 6), fuse catch-up + draft step i=0 into ONE
             // blk.40 call (saving an entire blk.40 pass on every accepted cycle!).
@@ -924,32 +1067,31 @@ impl Qwen4Engine {
                 self.flush_mtp_catchup()?;
             }
             let m = self.mtp.as_mut().unwrap();
-            let k = m.effective_depth(mtp_cap);
-            // Propose up to `k` high-confidence draft tokens with the blk.40 head.
-            // Low-confidence drafts (< MTP_PROB_FLOOR) are dropped before verify so we don't pay
-            // MoE unique-expert bandwidth for unlikely guesses.
-            let mut drafts = Vec::<i32>::with_capacity(k);
+            m.h_in.copy_from_slice(&m.pending_h);
             let mut tok = token as i32;
-            let mut h_in = m.pending_h.clone();
             let mut cum_p = 1.0f32;
             let mut fused_opt = fused_i0;
+            let mut count = 0usize;
             for i in 0..k {
+                let td = std::time::Instant::now();
                 let mut h_out = std::mem::take(&mut m.chain);
                 let res = if i == 0 {
                     if let Some((p0, mut fids, mut fhh)) = fused_opt.take() {
                         fids.push(tok);
-                        fhh.extend_from_slice(&h_in);
+                        fhh.extend_from_slice(&m.h_in);
                         self.ctx
                             .mtp_step(&fids, &fhh, p0, self.threads, true, &mut h_out)
                     } else {
                         self.ctx
-                            .mtp_step(&[tok], &h_in, pos, self.threads, true, &mut h_out)
+                            .mtp_step(&[tok], &m.h_in, pos, self.threads, true, &mut h_out)
                     }
                 } else {
                     self.ctx
-                        .mtp_step(&[tok], &h_in, pos + i, self.threads, true, &mut h_out)
+                        .mtp_step(&[tok], &m.h_in, pos + i, self.threads, true, &mut h_out)
                 };
                 m.chain = h_out;
+                self.spec_cost
+                    .observe_draft(td.elapsed().as_secs_f32() * 1e3);
                 let (d, prob) = res
                     .map_err(EngineError)?
                     .ok_or_else(|| EngineError("mtp_step returned no draft".into()))?;
@@ -957,32 +1099,39 @@ impl Qwen4Engine {
                 if prob < MTP_PROB_FLOOR || cum_p < MTP_CUM_PROB_FLOOR {
                     break;
                 }
-                drafts.push(d);
+                count += 1;
+                vtoks[count] = d;
                 tok = d;
-                h_in.copy_from_slice(&m.chain);
+                m.h_in.copy_from_slice(&m.chain);
             }
-            drafts
-        };
-
-        let m = self.mtp.as_mut().unwrap();
+            n_drafts = count;
+        }
 
         // Verify `[token, d_1..d_r]` in one batched pass
-        let mut vtoks = Vec::<i32>::with_capacity(1 + drafts.len());
-        vtoks.push(token as i32);
-        vtoks.extend_from_slice(&drafts);
-        let n = vtoks.len();
+        let n = 1 + n_drafts;
+        let vslice = &vtoks[..n];
+        let drafts = &vtoks[1..n];
         let n_vocab = self.logits.len();
-        m.hbuf.resize(n * h_dim, 0.0);
+        let h_dim = self.ctx.h_dim();
+        self.spec_hbuf.resize(n * h_dim, 0.0);
 
         let mut accepted = 0usize;
         let mut argmaxes = Vec::<u32>::with_capacity(n);
+        let tv = std::time::Instant::now();
         if need_all_logits {
-            m.lbuf.resize(n * n_vocab, 0.0);
+            self.spec_lbuf.resize(n * n_vocab, 0.0);
             self.ctx
-                .verify(&vtoks, self.threads, &mut m.lbuf, &mut m.hbuf)
+                .verify(
+                    vslice,
+                    self.threads,
+                    &mut self.spec_lbuf,
+                    &mut self.spec_hbuf,
+                )
                 .map_err(EngineError)?;
+            self.spec_cost
+                .observe_verify(n, tv.elapsed().as_secs_f32() * 1e3);
             for (i, &d) in drafts.iter().enumerate() {
-                let row = &m.lbuf[i * n_vocab..(i + 1) * n_vocab];
+                let row = &self.spec_lbuf[i * n_vocab..(i + 1) * n_vocab];
                 let g = crate::sampling::argmax(row);
                 argmaxes.push(g);
                 if g == d as u32 {
@@ -993,17 +1142,19 @@ impl Qwen4Engine {
             }
             let commit_m = 1 + accepted;
             if argmaxes.len() < commit_m {
-                let last_row = &m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab];
+                let last_row = &self.spec_lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab];
                 argmaxes.push(crate::sampling::argmax(last_row));
             }
             self.logits
-                .copy_from_slice(&m.lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
+                .copy_from_slice(&self.spec_lbuf[(commit_m - 1) * n_vocab..commit_m * n_vocab]);
             self.logits_dirty_row = None;
         } else {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             self.ctx
-                .verify_argmax(&vtoks, self.threads, &mut am[..n], &mut m.hbuf)
+                .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
                 .map_err(EngineError)?;
+            self.spec_cost
+                .observe_verify(n, tv.elapsed().as_secs_f32() * 1e3);
             for (i, &d) in drafts.iter().enumerate() {
                 let g = am[i] as u32;
                 argmaxes.push(g);
@@ -1022,59 +1173,64 @@ impl Qwen4Engine {
         }
         let commit_m = 1 + accepted;
         self.ctx.commit(commit_m).map_err(EngineError)?;
-        m.drafted += drafts.len() as u64;
-        m.accepted += accepted as u64;
+        self.spec_drafted += n_drafts as u64;
+        self.spec_accepted += accepted as u64;
+        self.spec_last_len = commit_m;
         for &t in &vtoks[..commit_m] {
             self.lookup.push(t as u32);
         }
 
         if used_pl {
-            self.lookup.observe(drafts.len(), accepted);
-            if m.synced {
-                // Defer blk.40 catch-up for all `commit_m` positions (including `pos`, since blk.40
-                // drafting was skipped); consecutive prompt-lookup hits batch into a single pass.
-                let append_existing = matches!(
-                    &m.pending_catchup,
-                    Some((p0, ids, _)) if *p0 + ids.len() == pos
-                );
-                if append_existing {
-                    let (_, ids, hh) = m.pending_catchup.as_mut().unwrap();
-                    ids.extend_from_slice(&vtoks[..commit_m]);
-                    hh.extend_from_slice(&m.pending_h);
-                    if commit_m > 1 {
-                        hh.extend_from_slice(&m.hbuf[..(commit_m - 1) * h_dim]);
+            self.lookup.observe(n_drafts, accepted);
+        }
+        if let Some(m) = &mut self.mtp {
+            if used_pl {
+                if m.synced {
+                    // Defer blk.40 catch-up for all `commit_m` positions (including `pos`, since blk.40
+                    // drafting was skipped); consecutive prompt-lookup hits batch into a single pass.
+                    let append_existing = matches!(
+                        &m.pending_catchup,
+                        Some((p0, ids, _)) if *p0 + ids.len() == pos
+                    );
+                    if append_existing {
+                        let (_, ids, hh) = m.pending_catchup.as_mut().unwrap();
+                        ids.extend_from_slice(&vtoks[..commit_m]);
+                        hh.extend_from_slice(&m.pending_h);
+                        if commit_m > 1 {
+                            hh.extend_from_slice(&self.spec_hbuf[..(commit_m - 1) * h_dim]);
+                        }
+                    } else {
+                        let mut hh = Vec::with_capacity(commit_m * h_dim);
+                        hh.extend_from_slice(&m.pending_h);
+                        if commit_m > 1 {
+                            hh.extend_from_slice(&self.spec_hbuf[..(commit_m - 1) * h_dim]);
+                        }
+                        m.pending_catchup = Some((pos, vtoks[..commit_m].to_vec(), hh));
                     }
-                } else {
-                    let mut hh = Vec::with_capacity(commit_m * h_dim);
-                    hh.extend_from_slice(&m.pending_h);
-                    if commit_m > 1 {
-                        hh.extend_from_slice(&m.hbuf[..(commit_m - 1) * h_dim]);
-                    }
-                    m.pending_catchup = Some((pos, vtoks[..commit_m].to_vec(), hh));
+                }
+            } else {
+                m.observe(n_drafts, accepted);
+                // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
+                // Defer catch-up for committed draft positions `pos + 1 .. pos + commit_m` so the next
+                // cycle's draft step i=0 fuses catch-up + drafting into one single blk.40 call!
+                if commit_m > 1 {
+                    let catch_n = commit_m - 1;
+                    let hh = self.spec_hbuf[..catch_n * h_dim].to_vec();
+                    m.pending_catchup = Some((pos + 1, vtoks[1..commit_m].to_vec(), hh));
                 }
             }
-        } else {
-            m.observe(drafts.len(), accepted);
-            // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
-            // Defer catch-up for committed draft positions `pos + 1 .. pos + commit_m` so the next
-            // cycle's draft step i=0 fuses catch-up + drafting into one single blk.40 call!
-            if commit_m > 1 {
-                let catch_n = commit_m - 1;
-                let hh = m.hbuf[..catch_n * h_dim].to_vec();
-                m.pending_catchup = Some((pos + 1, vtoks[1..commit_m].to_vec(), hh));
-            }
-        }
-        m.pending_h
-            .copy_from_slice(&m.hbuf[(commit_m - 1) * h_dim..commit_m * h_dim]);
-        m.last_toks.clear();
-        m.last_toks.extend_from_slice(&vtoks[..commit_m]);
+            m.pending_h
+                .copy_from_slice(&self.spec_hbuf[(commit_m - 1) * h_dim..commit_m * h_dim]);
+            m.last_toks.clear();
+            m.last_toks.extend_from_slice(&vtoks[..commit_m]);
 
-        // Cap deferred catch-up buffer during very long verbatim copies.
-        if m.pending_catchup
-            .as_ref()
-            .is_some_and(|(_, ids, _)| ids.len() >= 256)
-        {
-            self.flush_mtp_catchup()?;
+            // Cap deferred catch-up buffer during very long verbatim copies.
+            if m.pending_catchup
+                .as_ref()
+                .is_some_and(|(_, ids, _)| ids.len() >= 256)
+            {
+                self.flush_mtp_catchup()?;
+            }
         }
 
         let extra: Vec<u32> = drafts[..accepted].iter().map(|&d| d as u32).collect();
@@ -1125,9 +1281,8 @@ impl Engine for Qwen4Engine {
             return Ok(None);
         };
         let n_vocab = self.logits.len();
-        let m = self.mtp.as_ref().unwrap();
         let rows = (0..commit_m)
-            .map(|i| m.lbuf[i * n_vocab..(i + 1) * n_vocab].to_vec())
+            .map(|i| self.spec_lbuf[i * n_vocab..(i + 1) * n_vocab].to_vec())
             .collect();
         Ok(Some((extra, rows)))
     }
@@ -1138,47 +1293,55 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
-        let Some(m) = &mut self.mtp else {
-            return Ok(());
-        };
-        if keep == 0 || keep >= m.last_toks.len() {
+        if keep == 0 || keep >= self.spec_last_len {
             return Ok(());
         }
-        let drop_n = m.last_toks.len() - keep;
+        let drop_n = self.spec_last_len - keep;
         let cur_pos = self.ctx.pos();
-        let h_dim = m.h_dim;
-        // If the dropped tail is still deferred in pending_catchup, just trim it without flushing.
-        let trimmed_deferred = if let Some((p0, ids, hh)) = &mut m.pending_catchup {
-            if *p0 + ids.len() == cur_pos && ids.len() >= drop_n {
-                let new_len = ids.len() - drop_n;
-                ids.truncate(new_len);
-                hh.truncate(new_len * h_dim);
-                if new_len == 0 {
-                    m.pending_catchup = None;
+        if let Some(m) = &mut self.mtp {
+            let h_dim = m.h_dim;
+            // If the dropped tail is still deferred in pending_catchup, just trim it without flushing.
+            let trimmed_deferred = if let Some((p0, ids, hh)) = &mut m.pending_catchup {
+                if *p0 + ids.len() == cur_pos && ids.len() >= drop_n {
+                    let new_len = ids.len() - drop_n;
+                    ids.truncate(new_len);
+                    hh.truncate(new_len * h_dim);
+                    if new_len == 0 {
+                        m.pending_catchup = None;
+                    }
+                    true
+                } else {
+                    false
                 }
-                true
             } else {
                 false
+            };
+            if !trimmed_deferred {
+                self.flush_mtp_catchup()?;
             }
-        } else {
-            false
-        };
-        if !trimmed_deferred {
-            self.flush_mtp_catchup()?;
         }
         self.ctx.rewind(keep).map_err(EngineError)?;
         if self.logits_dirty_row.is_some() {
             self.logits_dirty_row = Some(keep - 1);
         }
         self.lookup.truncate(self.ctx.pos());
-        let m = self.mtp.as_mut().unwrap();
-        m.pending_h
-            .copy_from_slice(&m.hbuf[(keep - 1) * h_dim..keep * h_dim]);
-        m.last_toks.truncate(keep);
+        self.spec_last_len = keep;
+        if let Some(m) = &mut self.mtp {
+            let h_dim = m.h_dim;
+            m.pending_h
+                .copy_from_slice(&self.spec_hbuf[(keep - 1) * h_dim..keep * h_dim]);
+            m.last_toks.truncate(keep);
+        }
         Ok(())
     }
     fn spec_max_depth(&self) -> usize {
-        self.mtp.as_ref().map_or(0, |m| m.max_depth)
+        if !self.spec_enabled {
+            return 0;
+        }
+        match &self.mtp {
+            Some(m) => m.max_depth,
+            None => PL_MAX_DEPTH.min(self.verify_cap().saturating_sub(1)),
+        }
     }
     fn spec_set_depth(&mut self, depth: usize) {
         if let Some(m) = &mut self.mtp {
@@ -1186,9 +1349,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn spec_counters(&self) -> (u64, u64) {
-        self.mtp
-            .as_ref()
-            .map_or((0, 0), |m| (m.drafted, m.accepted))
+        (self.spec_drafted, self.spec_accepted)
     }
     fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.ctx.set_abort(flag);
@@ -1244,10 +1405,7 @@ impl Engine for Qwen4Engine {
                 .map_err(EngineError)?;
         }
         self.ctx.save_compact_to(w).map_err(state_io_error)?;
-        for chunk in self.logits.chunks(16_384) {
-            let bytes: Vec<u8> = chunk.iter().flat_map(|x| x.to_le_bytes()).collect();
-            w.write_all(&bytes).map_err(state_io_error)?;
-        }
+        write_f32_le(w, &self.logits).map_err(state_io_error)?;
         if let Some(m) = &self.mtp {
             if m.synced {
                 let mtp_buf = self
@@ -1258,8 +1416,7 @@ impl Engine for Qwen4Engine {
                 w.write_all(&(mtp_buf.len() as u64).to_le_bytes())
                     .map_err(state_io_error)?;
                 w.write_all(&mtp_buf).map_err(state_io_error)?;
-                let h_bytes: Vec<u8> = m.pending_h.iter().flat_map(|x| x.to_le_bytes()).collect();
-                w.write_all(&h_bytes).map_err(state_io_error)?;
+                write_f32_le(w, &m.pending_h).map_err(state_io_error)?;
             }
         }
         Ok(())
@@ -1334,6 +1491,25 @@ impl Engine for Qwen4Engine {
     }
 }
 
+fn write_f32_le(w: &mut dyn Write, xs: &[f32]) -> std::io::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` has no padding bytes and target is little-endian.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(xs.as_ptr() as *const u8, std::mem::size_of_val(xs))
+        };
+        w.write_all(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for chunk in xs.chunks(16_384) {
+            let bytes: Vec<u8> = chunk.iter().flat_map(|x| x.to_le_bytes()).collect();
+            w.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+}
+
 fn state_io_error(error: std::io::Error) -> EngineError {
     EngineError(format!("Qwen4 cache state: {error}"))
 }
@@ -1394,19 +1570,47 @@ mod tests {
 
     #[test]
     fn mtp_adaptive_depth_responds_to_acceptance() {
+        let cost = SpecCostModel::new();
         let mut m = Qwen4Mtp::new(16, 4, 4);
         // Prior selects depth 3.
-        assert_eq!(m.effective_depth(4), 3);
+        assert_eq!(m.effective_depth(4, &cost), 3);
         // Repeated full acceptance at depth 4 unlocks depth 4.
         for _ in 0..20 {
             m.observe(4, 4);
         }
-        assert_eq!(m.effective_depth(4), 4);
+        assert_eq!(m.effective_depth(4, &cost), 4);
         // Repeated rejections shrink depth to 1.
         for _ in 0..30 {
             m.observe(4, 0);
         }
-        assert_eq!(m.effective_depth(4), 1);
+        assert_eq!(m.effective_depth(4, &cost), 1);
+    }
+
+    #[test]
+    fn spec_cost_model_calibrates_and_arbitrates_pl_vs_mtp() {
+        let mut cost = SpecCostModel::new();
+        // First verify at T=4 (40 ms) scales the entire curve monotonically.
+        cost.observe_verify(4, 40.0);
+        assert!(cost.calibrated);
+        for i in 1..cost.verify_ms.len() {
+            assert!(cost.verify_ms[i] >= cost.verify_ms[i - 1]);
+        }
+        // Steep extra-lane verify cost shrinks MTP depth.
+        for _ in 0..20 {
+            cost.observe_verify(2, 30.0);
+            cost.observe_verify(3, 45.0);
+            cost.observe_verify(4, 65.0);
+            cost.observe_verify(5, 85.0);
+        }
+        let m = Qwen4Mtp::new(16, 4, 4);
+        let (k_steep, _mtp_tps) = cost.best_mtp(&m.cum_accept, 4);
+        assert_eq!(k_steep, 1);
+        // PL trims depth on steep verify curves, refuses <2 matches, and keeps full 5-token depth on flat curves.
+        assert_eq!(cost.best_pl(3, 0.0), Some(2));
+        assert_eq!(cost.best_pl(1, 0.9), None);
+        assert_eq!(cost.best_pl(4, 0.85), Some(2));
+        let flat = SpecCostModel::new();
+        assert_eq!(flat.best_pl(5, 0.15), Some(5));
     }
 
     #[test]
