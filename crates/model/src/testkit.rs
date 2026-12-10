@@ -419,3 +419,75 @@ pub fn mini_minicpm5_model_vocab(path: &std::path::Path, vocab: u64) {
     }
     w.write(path);
 }
+
+/// Synthetic `general.architecture = "dflash"` (DSpark) draft GGUF paired with [`mini_minicpm5_model`]
+/// (2 layers, `n_embd=256`, `block_size=7`, `target_layers=[1, 3]`, `markov_rank=32`, `vocab=64`,
+/// confidence head included).
+pub fn mini_dspark_model(path: &std::path::Path) {
+    let mut w = GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    let n_layer = 2u64;
+    let e = 256u64;
+    let ff = 512u64;
+    let nh = 4u64;
+    let nkvh = 2u64;
+    let hd = 64u64;
+    let rank = 32u64;
+    let vocab = 64u64;
+    let taps = [1i32, 3i32];
+
+    w.str("general.architecture", "dflash");
+    w.u32("general.alignment", 32);
+    w.u32("dflash.block_count", n_layer as u32);
+    w.u32("dflash.context_length", 4096);
+    w.u32("dflash.embedding_length", e as u32);
+    w.u32("dflash.feed_forward_length", ff as u32);
+    w.u32("dflash.attention.head_count", nh as u32);
+    w.u32("dflash.attention.head_count_kv", nkvh as u32);
+    w.u32("dflash.attention.key_length", hd as u32);
+    w.f32("dflash.rope.freq_base", 5_000_000.0);
+    w.f32("dflash.attention.layer_norm_rms_epsilon", 1e-6);
+    w.u32("dflash.block_size", 7);
+    w.arr_i32("dflash.target_layers", &taps);
+    w.bool("dflash.sample_from_anchor", true);
+    w.bool("dflash.has_confidence_head", true);
+    w.u32("tokenizer.ggml.mask_token_id", 5);
+
+    let bf16 = GgmlType(30);
+    let f32_ = GgmlType::F32;
+    w.tensor("fc.weight", &[taps.len() as u64 * e, e], bf16, 10);
+    w.tensor("enc.output_norm.weight", &[e], f32_, 11);
+    let q_dim = nh * hd;
+    let kv_dim = nkvh * hd;
+    for l in 0..n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let s = 100 * (l + 1);
+        w.tensor(&p("attn_norm.weight"), &[e], f32_, s);
+        w.tensor(&p("ffn_norm.weight"), &[e], f32_, s + 1);
+        w.tensor(&p("attn_q_norm.weight"), &[hd], f32_, s + 2);
+        w.tensor(&p("attn_k_norm.weight"), &[hd], f32_, s + 3);
+        w.tensor(&p("attn_q.weight"), &[e, q_dim], bf16, s + 4);
+        w.tensor(&p("attn_k.weight"), &[e, kv_dim], bf16, s + 5);
+        w.tensor(&p("attn_v.weight"), &[e, kv_dim], bf16, s + 6);
+        w.tensor(&p("attn_output.weight"), &[q_dim, e], bf16, s + 7);
+        w.tensor(&p("ffn_gate.weight"), &[e, ff], bf16, s + 8);
+        w.tensor(&p("ffn_up.weight"), &[e, ff], bf16, s + 9);
+        w.tensor(&p("ffn_down.weight"), &[ff, e], bf16, s + 10);
+    }
+    w.tensor("output_norm.weight", &[e], f32_, 500);
+    w.tensor("markov_w1.weight", &[rank, vocab], bf16, 501);
+    w.tensor("markov_w2.weight", &[rank, vocab], bf16, 502);
+    w.tensor("conf_proj.weight", &[e + rank, 1], bf16, 503);
+    // Positive bias (+2.0 -> sigmoid ~0.88) so the synthetic random model drafts tokens above
+    // default_conf_thresh (0.65) in unit tests.
+    w.tensors.push((
+        "conf_proj.bias".into(),
+        vec![1],
+        f32_,
+        2.0f32.to_le_bytes().to_vec(),
+    ));
+    w.write(path);
+}

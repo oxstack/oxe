@@ -4,6 +4,7 @@
 pub mod admission;
 pub mod check;
 pub mod desc;
+pub mod dflash;
 pub mod engine;
 #[cfg(feature = "f32-reference")]
 pub mod f32_reference;

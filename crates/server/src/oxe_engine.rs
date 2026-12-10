@@ -17,6 +17,7 @@
 //!   [`Engine::decode_spec`]; output is bit-identical to MTP off.
 
 use crate::engine::{Engine, EngineError, Result};
+use model::dflash::{is_dflash_gguf, DsparkDriver, DsparkModel};
 use model::engine::{Engine as Core, EngineConfig, EngineOptions, RecurrentSnapshot};
 use model::mtp::{MtpDriver, MtpWeights};
 use model::weights::LoadOptions;
@@ -33,7 +34,9 @@ pub struct OxeEngine {
     n_vocab: usize,
     /// MTP speculation (None = off)
     mtp: Option<MtpDriver>,
-    /// identity of the MTP head (its weight cache file name: source sha + layout), for state_id
+    /// DFlash / DSpark block-diffusion speculation (None = off; mutually exclusive with `mtp`)
+    dspark: Option<DsparkDriver>,
+    /// identity of the MTP/DSpark head (its weight cache file name: source sha + layout), for state_id
     mtp_id: Option<String>,
     /// MTP depth the engine was built for (verify lanes - 1); per-request depths are <= this
     mtp_max_depth: usize,
@@ -272,72 +275,129 @@ impl OxeEngine {
         let mut mtp_id = None;
         let mut spec_fallback = None;
         let mut depth = depth;
-        // CI-TRUTH: draft-mtp on a model without an MTP block (and no usable sidecar head) is not a
-        // load failure: warn and run without speculation (the output is the same, only slower)
-        let mtp_weights = if depth > 0 {
-            // OXE_MTP_FROM=<gguf> (experiment, WP-D5): the MTP block from another GGUF of the same
-            // shape; output is unchanged (exact verify), only acceptance can differ
-            let src = std::env::var_os("OXE_MTP_FROM")
-                .map(std::path::PathBuf::from)
-                .or_else(|| head.map(Path::to_path_buf))
-                .unwrap_or_else(|| model.to_path_buf());
-            // W4-4 b: a sidecar head is hashed from its own bytes (OXE_MODEL_SHA256 names the model)
-            let head_opt = LoadOptions {
-                sha_from_env: src == model,
-                ..opt.clone()
-            };
-            match MtpWeights::load(&src, plan, &head_opt) {
-                Ok(w) => Some((src, w)),
-                Err(e) => {
-                    let why = format!("no usable MTP block in {}: {e}", src.display());
-                    eprintln!("oxe-server: WARNING: MTP speculative decoding (draft-mtp, depth {depth}) requested, but {why}; running without speculative decoding (--spec-type none behaviour)");
-                    spec_fallback = Some(why);
-                    depth = 0;
-                    None
-                }
-            }
+
+        // Auto-detect DFlash/DSpark draft GGUF (`general.architecture == "dflash"`) from `head`
+        // (`--draft-model` / `--oxe-dspark` / `--mtp-head`) or `OXE_DSPARK_MODEL`.
+        let dspark_src = if depth > 0 {
+            head.filter(|p| is_dflash_gguf(p))
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    std::env::var_os("OXE_DSPARK_MODEL")
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| is_dflash_gguf(p))
+                })
         } else {
             None
         };
-        let (eng, mtp) = if let Some((src, mut mwl)) = mtp_weights {
-            // restricted-vocabulary draft head (WP-D3b): the sidecar's stored vocabulary, or
-            // OXE_MTP_DRAFT_VOCAB=<ranking> [OXE_MTP_DRAFT_K=<k>] for experiments
-            let rk = std::env::var_os("OXE_MTP_DRAFT_VOCAB").map(std::path::PathBuf::from);
-            let k = std::env::var("OXE_MTP_DRAFT_K")
-                .ok()
-                .and_then(|v| v.parse().ok());
-            if let Some(rows) = mwl.apply_draft_vocab(&src, model, rk.as_deref(), k)? {
-                eprintln!("oxe-server: MTP draft head restricted to {rows} rows");
+
+        let (eng, mtp, dspark) = if let Some(src) = dspark_src {
+            let mut dmodel = DsparkModel::load(
+                &src,
+                plan.desc.n_layer,
+                plan.desc.n_embd,
+                plan.desc.n_vocab,
+                n_ctx,
+                opt.threads,
+            )?;
+            if let Some(rows) = dmodel.apply_draft_vocab_from_env(model)? {
+                eprintln!("oxe-server: DSpark draft vocab restricted to {rows} rows");
             }
-            let mw: &'static MtpWeights = Box::leak(Box::new(mwl));
-            // own head: "true" (unchanged state id, existing prefix-store entries stay valid);
-            // a foreign head: its weight cache name (source sha + layout)
-            mtp_id = Some(if src == model {
-                "true".to_string()
-            } else {
-                let c = &mw.store.info.cache_path;
-                format!(
-                    "head:{}",
-                    Path::new(c)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| c.clone())
-                )
-            });
-            let eng = Core::with_options(
+            let max_d = dmodel.cfg.max_draft_tokens();
+            depth = if depth == 0 { max_d } else { depth.min(max_d) };
+            let fname = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| src.display().to_string());
+            mtp_id = Some(format!("dspark:{fname}:{}", dmodel.quant.name()));
+            let mut eng = Core::with_options(
                 plan,
                 ws,
                 cfg,
                 EngineOptions {
                     verify_lanes: depth + 1,
-                    mtp: Some(mw),
+                    mtp: None,
                     kv_type: None,
                 },
             )?;
-            let d = MtpDriver::new(&eng, depth)?;
-            (eng, Some(d))
+            let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
+            eprintln!(
+                "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, quant {}, conf_thresh {:.2}, taps {:?})",
+                drv.model.cfg.n_layer,
+                drv.model.cfg.block_size,
+                drv.depth,
+                drv.model.quant.name(),
+                drv.conf_thresh,
+                drv.model.cfg.tap_layers,
+            );
+            (eng, None, Some(drv))
         } else {
-            (Core::new(plan, ws, cfg)?, None)
+            // CI-TRUTH: draft-mtp on a model without an MTP block (and no usable sidecar head) is not a
+            // load failure: warn and run without speculation (the output is the same, only slower)
+            let mtp_weights = if depth > 0 {
+                // OXE_MTP_FROM=<gguf> (experiment, WP-D5): the MTP block from another GGUF of the same
+                // shape; output is unchanged (exact verify), only acceptance can differ
+                let src = std::env::var_os("OXE_MTP_FROM")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| head.map(Path::to_path_buf))
+                    .unwrap_or_else(|| model.to_path_buf());
+                // W4-4 b: a sidecar head is hashed from its own bytes (OXE_MODEL_SHA256 names the model)
+                let head_opt = LoadOptions {
+                    sha_from_env: src == model,
+                    ..opt.clone()
+                };
+                match MtpWeights::load(&src, plan, &head_opt) {
+                    Ok(w) => Some((src, w)),
+                    Err(e) => {
+                        let why = format!("no usable MTP block in {}: {e}", src.display());
+                        eprintln!("oxe-server: WARNING: MTP speculative decoding (draft-mtp, depth {depth}) requested, but {why}; running without speculative decoding (--spec-type none behaviour)");
+                        spec_fallback = Some(why);
+                        depth = 0;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some((src, mut mwl)) = mtp_weights {
+                // restricted-vocabulary draft head (WP-D3b): the sidecar's stored vocabulary, or
+                // OXE_MTP_DRAFT_VOCAB=<ranking> [OXE_MTP_DRAFT_K=<k>] for experiments
+                let rk = std::env::var_os("OXE_MTP_DRAFT_VOCAB").map(std::path::PathBuf::from);
+                let k = std::env::var("OXE_MTP_DRAFT_K")
+                    .ok()
+                    .and_then(|v| v.parse().ok());
+                if let Some(rows) = mwl.apply_draft_vocab(&src, model, rk.as_deref(), k)? {
+                    eprintln!("oxe-server: MTP draft head restricted to {rows} rows");
+                }
+                let mw: &'static MtpWeights = Box::leak(Box::new(mwl));
+                // own head: "true" (unchanged state id, existing prefix-store entries stay valid);
+                // a foreign head: its weight cache name (source sha + layout)
+                mtp_id = Some(if src == model {
+                    "true".to_string()
+                } else {
+                    let c = &mw.store.info.cache_path;
+                    format!(
+                        "head:{}",
+                        Path::new(c)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| c.clone())
+                    )
+                });
+                let eng = Core::with_options(
+                    plan,
+                    ws,
+                    cfg,
+                    EngineOptions {
+                        verify_lanes: depth + 1,
+                        mtp: Some(mw),
+                        kv_type: None,
+                    },
+                )?;
+                let d = MtpDriver::new(&eng, depth)?;
+                (eng, Some(d), None)
+            } else {
+                (Core::new(plan, ws, cfg)?, None, None)
+            }
         };
         Ok(OxeEngine {
             n_vocab: plan.desc.n_vocab,
@@ -346,6 +406,7 @@ impl OxeEngine {
             prefill_pool,
             ubatch: ubatch.max(1),
             mtp,
+            dspark,
             mtp_id,
             mtp_max_depth: depth,
             spec_fallback,
@@ -505,6 +566,9 @@ impl Engine for OxeEngine {
         if let Some(d) = &mut self.mtp {
             d.sync(&self.eng, None);
         }
+        if let Some(d) = &mut self.dspark {
+            d.reset();
+        }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         if tokens.is_empty() {
@@ -517,19 +581,28 @@ impl Engine for OxeEngine {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
-        match &mut self.mtp {
-            Some(d) if tokens.len() == 1 => {
+        if let Some(d) = &mut self.dspark {
+            if tokens.len() == 1 {
                 let mut out = Vec::new();
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
-            }
-            Some(d) => {
+            } else {
                 d.prefill_batched(&self.eng, team, &self.pool, tokens, self.ubatch);
             }
-            None if tokens.len() == 1 => {
-                self.eng.step(&self.pool, tokens[0]);
-            }
-            None => {
-                self.eng.prefill(team, tokens, self.ubatch);
+        } else {
+            match &mut self.mtp {
+                Some(d) if tokens.len() == 1 => {
+                    let mut out = Vec::new();
+                    d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
+                }
+                Some(d) => {
+                    d.prefill_batched(&self.eng, team, &self.pool, tokens, self.ubatch);
+                }
+                None if tokens.len() == 1 => {
+                    self.eng.step(&self.pool, tokens[0]);
+                }
+                None => {
+                    self.eng.prefill(team, tokens, self.ubatch);
+                }
             }
         }
         #[cfg(feature = "npu-prefill")]
@@ -537,10 +610,10 @@ impl Engine for OxeEngine {
         Ok(self.eng.logits())
     }
     /// MAGIC-PLAN MP-5: with `OXE_PREFILL_QUIET=1` a multi-token segment whose logits are not read
-    /// skips the output head (`Core::prefill_state_only`: same KV and recurrent state). MTP engines
-    /// keep the normal path (their prefill also seeds the MTP head).
+    /// skips the output head (`Core::prefill_state_only`: same KV and recurrent state). MTP/DSpark
+    /// engines keep the normal path (their prefill also seeds the draft KV).
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
-        if self.mtp.is_some() || tokens.len() < 2 || !quiet_prefill() {
+        if self.mtp.is_some() || self.dspark.is_some() || tokens.len() < 2 || !quiet_prefill() {
             return self.prefill(tokens).map(|_| ());
         }
         if self.eng.pos() + tokens.len() > self.eng.n_ctx {
@@ -584,6 +657,9 @@ impl Engine for OxeEngine {
         }
         self.eng.restore_recurrent(&s.rec);
         self.restore_mtp(s.mtp.as_ref());
+        if let Some(d) = &mut self.dspark {
+            d.sync(self.eng.pos());
+        }
         Ok(())
     }
     fn snapshot_bytes(s: &OxeSnapshot) -> usize {
@@ -744,9 +820,9 @@ impl Engine for OxeEngine {
         Ok(())
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some(d) = &mut self.mtp else {
+        if self.mtp.is_none() && self.dspark.is_none() {
             return Ok(None);
-        };
+        }
         if token as usize >= self.n_vocab {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
@@ -754,7 +830,11 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
-        d.step(&self.eng, &self.pool, token, &mut out);
+        if let Some(d) = &mut self.dspark {
+            d.step(&self.eng, &self.pool, token, &mut out);
+        } else if let Some(d) = &mut self.mtp {
+            d.step(&self.eng, &self.pool, token, &mut out);
+        }
         let rows = (0..out.len())
             .map(|i| self.eng.logits_lane(i).to_vec())
             .collect();
@@ -770,6 +850,11 @@ impl Engine for OxeEngine {
         }
         // the head's argmax (model::Engine::step): first maximum in row order, the same
         // values the logits row holds, so it equals sampling::argmax of that row
+        if let Some(d) = &mut self.dspark {
+            let mut out = Vec::with_capacity(1);
+            d.step_plain(&self.eng, &self.pool, token, &mut out);
+            return Ok(out[0]);
+        }
         Ok(match &mut self.mtp {
             Some(d) => {
                 let mut out = Vec::with_capacity(1);
@@ -780,9 +865,9 @@ impl Engine for OxeEngine {
         })
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some(d) = &mut self.mtp else {
+        if self.mtp.is_none() && self.dspark.is_none() {
             return Ok(None);
-        };
+        }
         if token as usize >= self.n_vocab {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
@@ -790,7 +875,11 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
-        d.step(&self.eng, &self.pool, token, &mut out);
+        if let Some(d) = &mut self.dspark {
+            d.step(&self.eng, &self.pool, token, &mut out);
+        } else if let Some(d) = &mut self.mtp {
+            d.step(&self.eng, &self.pool, token, &mut out);
+        }
         // out[i] = argmax of committed row i (accepted drafts equal the argmax of the row
         // before them; the last is the bonus token)
         let g = out.clone();
@@ -798,7 +887,9 @@ impl Engine for OxeEngine {
         Ok(Some((out, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
-        if let Some(d) = &mut self.mtp {
+        if let Some(d) = &mut self.dspark {
+            d.rewind(&self.eng, keep);
+        } else if let Some(d) = &mut self.mtp {
             d.rewind(&self.eng, keep);
         }
         Ok(())
@@ -810,11 +901,16 @@ impl Engine for OxeEngine {
         self.spec_fallback.clone()
     }
     fn spec_set_depth(&mut self, depth: usize) {
-        if let Some(d) = &mut self.mtp {
+        if let Some(d) = &mut self.dspark {
+            d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
+        } else if let Some(d) = &mut self.mtp {
             d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
         }
     }
     fn spec_counters(&self) -> (u64, u64) {
+        if let Some(d) = &self.dspark {
+            return (d.stats.drafted, d.stats.accepted);
+        }
         self.mtp
             .as_ref()
             .map(|d| (d.stats.drafted, d.stats.accepted))
