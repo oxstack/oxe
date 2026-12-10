@@ -336,7 +336,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
             }
         }
-        bar->wait(nth);
+        bar->wait(ith, nth);
         for (int64_t t = ith; t < nt; t += nth) {
             fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
         }
@@ -349,7 +349,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     size_t q_stride = cur->nb[1];
     if (vdt != GGML_TYPE_F32) {
         fuse_quant_rows(vdt, (const char *) cur->data, cur->nb[1], nt, embd, q, qs, ith, nth);
-        bar->wait(nth);
+        bar->wait(ith, nth);
         q_in = q;
         q_stride = qs;
     }
@@ -359,7 +359,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t align = fg_is_repacked(w) ? repack_nr_group(w->type) : 1;
     fuse_split(n_exp, ith, nth, align, r0, r1);
     fuse_matvec_rows(w, q_in, q_stride, nt, logit, n_exp, r0, r1);
-    bar->wait(nth);
+    bar->wait(ith, nth);
 
     // S2: one token per thread (reductions must keep production's order)
     for (int64_t t = ith; t < nt; t += nth) {
@@ -484,7 +484,7 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         fuse_quant_rows(L.vt[s], (const char *) cur->data, cur->nb[1], nt, embd, base + L.o_q[s],
                         ggml_row_size(L.vt[s], embd), ith, nth);
     }
-    bar->wait(nth);
+    bar->wait(ith, nth);
 
     // S2: gate and up (F rows each, split), gate_inp (one row, thread 0)
     int64_t r0 = 0, r1 = 0;
@@ -500,7 +500,7 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     if (ith == 0) {
         fuse_matvec_rows(wsg, base + L.o_q[L.slot_sg], ggml_row_size(L.vt[L.slot_sg], embd), nt, sg, 1, 0, 1);
     }
-    bar->wait(nth);
+    bar->wait(ith, nth);
 
     // S3+S4: fused swiglu(F=512) + sigmoid(sg) + quantise for w_down per token in ONE barrier (saves 40 barriers/step)
     const auto * tr_vd = ggml_get_type_traits_cpu(L.vd);
@@ -509,7 +509,7 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         sg[t] = 1.0f / (1.0f + expf(-sg[t]));
         tr_vd->from_float(A + t * F, qa + t * qa_stride, F);
     }
-    bar->wait(nth);
+    bar->wait(ith, nth);
 
     // S5: element range [e0, e1) of embd owned by this thread: down rows, gating, then the routed sum in graph order
     //     (acc = ev0; acc = acc + ev_j for j = 1..n_used-1; ffn_out = acc + shexp_gated), all on the owned elements only.

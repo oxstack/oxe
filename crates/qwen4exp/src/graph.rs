@@ -144,6 +144,7 @@ kernel_decls! {
     fn fg_selftest_fuse_hcpost(nth: c_int) -> c_int;
     fn fg_selftest_fuse_gdn(nth: c_int) -> c_int;
     fn fg_selftest_fuse_attn(nth: c_int) -> c_int;
+    fn fg_selftest_fuse_barrier() -> c_int;
     fn fg_bench_dense(nth: c_int, copies: c_int, reps: c_int);
     fn fg_ctx_exec_stats(c: *const FgCtx, out3: *mut f64);
     fn fg_ctx_set_trace(c: *mut FgCtx, on: c_int);
@@ -1423,6 +1424,10 @@ pub fn selftest_fuse_attn(nth: usize) -> bool {
     unsafe { fg_selftest_fuse_attn(nth as c_int) == 0 }
 }
 
+pub fn selftest_fuse_barrier() -> bool {
+    unsafe { fg_selftest_fuse_barrier() == 0 }
+}
+
 /// Model-free dense matvec bandwidth bench (Flash shapes): ggml graph vs static rows vs raw read.
 pub fn bench_dense(nth: usize, copies: usize, reps: usize) {
     unsafe { fg_bench_dense(nth as c_int, copies as c_int, reps as c_int) }
@@ -1671,22 +1676,35 @@ mod s1_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn fuse_barrier_hierarchical_stress_selftest() {
+        assert!(super::selftest_fuse_barrier());
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn fuse_ffn_router_selftest() {
-        assert!(unsafe { super::fg_selftest_fuse_ffn(1) == 0 });
-        assert!(unsafe { super::fg_selftest_fuse_ffn(8) == 0 });
+        for nth in [1, 6, 8, 12] {
+            let (hc, ffn, hcpost) = super::selftest_fuse(nth);
+            assert!(hc, "selftest_fuse_hc failed at nth={nth}");
+            assert!(ffn, "selftest_fuse_ffn failed at nth={nth}");
+            assert!(hcpost, "selftest_fuse_hcpost failed at nth={nth}");
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn fuse_gdn_and_attn_selftest() {
-        assert!(super::selftest_fuse_gdn(1));
-        assert!(super::selftest_fuse_gdn(6));
-        assert!(super::selftest_fuse_gdn(8));
-        assert!(super::selftest_fuse_attn(1));
-        assert!(super::selftest_fuse_attn(6));
-        assert!(super::selftest_fuse_attn(8));
+        for nth in [1, 6, 8, 12] {
+            assert!(
+                super::selftest_fuse_gdn(nth),
+                "selftest_fuse_gdn failed at nth={nth}"
+            );
+            assert!(
+                super::selftest_fuse_attn(nth),
+                "selftest_fuse_attn failed at nth={nth}"
+            );
+        }
     }
 
     /// The real Flash shards (headers only; skipped when absent) pass the parser limits and

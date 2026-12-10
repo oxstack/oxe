@@ -67,6 +67,7 @@ extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tenso
 #include <vector>
 #include <array>
 #include <deque>
+#include <thread>
 #include <omp.h>
 #include <unordered_map>
 
@@ -1834,7 +1835,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             const size_t need = (size_t) nt * (size_t) n_pool;
             if (sh->qsa_scores.size() < need) sh->qsa_scores.resize(need);
         }
-        sh->bar.wait(nth);
+        sh->bar.wait(ith, nth);
 
         const float * qs[FG_GRAPH_SLOTS][IDX_H];
         const uint16_t * pm_raw[FG_GRAPH_SLOTS];
@@ -1918,7 +1919,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
 #endif
         }
-        sh->bar.wait(nth);
+        sh->bar.wait(ith, nth);
 
         for (int64_t t = ith; t < nt; t += nth) {
             int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) t * dst->nb[1]);
@@ -2071,7 +2072,7 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
             sh->part_S.resize(nslots);
             sh->part_O.resize(nslots * HEAD_D);
         }
-        sh->bar.wait(nth);
+        sh->bar.wait(ith, nth);
         int64_t max_nb = 1;
         for (int64_t t = 0; t < n_rows; ++t) {
             const int64_t nb = (sh->n_active[t] + BLK - 1) / BLK;
@@ -2105,7 +2106,7 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
                 sh->part_S[base + (size_t) qi * (size_t) max_nb] = bS[qi];
             }
         }
-        sh->bar.wait(nth);
+        sh->bar.wait(ith, nth);
         // Merge blocks in deterministic ascending block order per (token, head)
         const int64_t nh_tot = n_rows * heads;
         for (int64_t uh = ith; uh < nh_tot; uh += nth) {
@@ -3174,7 +3175,7 @@ static void fg_tok_embd_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         tc->cur_n_miss = tc->misses.size();
     }
-    tc->bar.wait(nth);
+    tc->bar.wait(ith, nth);
 
     // Phase 1: all threads fetch unique cold misses in parallel (ascending offsets, zero mmap_lock).
     const size_t n_miss = tc->cur_n_miss;
@@ -3184,7 +3185,7 @@ static void fg_tok_embd_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         for (size_t i = m0; i < m1; ++i) {
             fetch_row(tc->misses[i], tc->batch_raw.data() + i * rb);
         }
-        tc->bar.wait(nth);
+        tc->bar.wait(ith, nth);
     }
 
     // Phase 2: all threads dequantize their token slice in parallel straight from anonymous RAM.
@@ -3211,7 +3212,7 @@ static void fg_tok_embd_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // Phase 3: commit fetched misses into the persistent 4096-slot cache so blk.40 & decode hit RAM.
     if (n_miss > 0) {
-        tc->bar.wait(nth);
+        tc->bar.wait(ith, nth);
         if (ith == 0) {
             for (size_t i = 0; i < n_miss; ++i) {
                 const int32_t tok = tc->misses[i];
@@ -3220,7 +3221,7 @@ static void fg_tok_embd_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 tc->dyn_tag[slot] = tok;
             }
         }
-        tc->bar.wait(nth);
+        tc->bar.wait(ith, nth);
     }
 }
 
@@ -4379,7 +4380,7 @@ static void fg_qsa_k_write_and_pool_op(ggml_tensor * dst, int ith, int nth, void
     }
     const int64_t t0 = nt * ith / nth, t1 = nt * (ith + 1) / nth;
     for (int64_t t = t0; t < t1; ++t) write_k_row(t);
-    bar->wait(nth);
+    bar->wait(ith, nth);
     const int64_t g0 = n_new_g * ith / nth, g1 = n_new_g * (ith + 1) / nth;
     for (int64_t g = g0; g < g1; ++g) pool_norm_row(g);
 }
@@ -10213,6 +10214,60 @@ int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, c
     ggml_free(wctx);
     ggml_free(ctx);
     return exact ? 0 : 1;
+}
+
+int fg_selftest_fuse_barrier(void) {
+    constexpr int kIters = 10000;
+    const int nths[] = {1, 4, 5, 6, 8, 12};
+    FuseBarrier shared_bar;
+
+    auto run_case = [](FuseBarrier & bar, int nth, int iters) -> int {
+        std::vector<uint64_t> slots((size_t) nth, 0);
+        std::atomic<int> errs{0};
+        auto worker = [&](int ith) {
+            for (int it = 0; it < iters; ++it) {
+                slots[(size_t) ith] = (uint64_t) it * 131u + (uint64_t) ith + 1u;
+                bar.wait(ith, nth);
+                for (int j = 0; j < nth; ++j) {
+                    const uint64_t want = (uint64_t) it * 131u + (uint64_t) j + 1u;
+                    if (slots[(size_t) j] != want) {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                bar.wait(ith, nth);
+            }
+        };
+        if (nth == 1) {
+            worker(0);
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve((size_t) nth);
+            for (int i = 0; i < nth; ++i) {
+                ts.emplace_back(worker, i);
+            }
+            for (auto & t : ts) t.join();
+        }
+        return errs.load(std::memory_order_relaxed);
+    };
+
+    for (int nth : nths) {
+        FuseBarrier bar;
+        const int e = run_case(bar, nth, kIters);
+        if (e != 0) {
+            std::fprintf(stderr, "fg_selftest_fuse_barrier FAIL nth=%d errs=%d\n", nth, e);
+            return 1;
+        }
+    }
+    // Reuse a single FuseBarrier across varying nth (switching between flat <=4 and hierarchical >4).
+    const int reuse_seq[] = {12, 4, 8, 5, 6, 1, 12};
+    for (int nth : reuse_seq) {
+        const int e = run_case(shared_bar, nth, 1000);
+        if (e != 0) {
+            std::fprintf(stderr, "fg_selftest_fuse_barrier REUSE FAIL nth=%d errs=%d\n", nth, e);
+            return 2;
+        }
+    }
+    return 0;
 }
 } // extern "C"
 

@@ -30,6 +30,9 @@ const PAGE_USIZE: usize = 4096;
 const DMA_QD: usize = 128;
 const RING_ENTRIES: u32 = 256;
 const EMPTY_SLOT: u32 = u32::MAX;
+/// Max rows eligible for the inline decode/verify cache-hit fast path (`T = 1..=6` × 16 PLE heads).
+/// Larger batches (prefill) always go to the background worker so `O_DIRECT` `io_uring` overlaps Layer 0.
+const INLINE_HIT_MAX_ROWS: usize = 96;
 
 /// Default row-cache memory budget (64 MiB; override via `OXE_PLE_CACHE_MB`).
 pub const DEFAULT_CACHE_BYTES: usize = 64 << 20;
@@ -55,6 +58,8 @@ pub struct PleStats {
     pub hits: u64,
     pub unique_misses: u64,
     pub pages_read: u64,
+    pub inline_batches: u64,
+    pub worker_wakeups: u64,
     pub cache_cap_rows: usize,
     pub cache_bytes: usize,
 }
@@ -233,6 +238,9 @@ struct BatchState {
     batch_err: bool,
     req_rows: Vec<i32>,
     raw_buf: Vec<u8>,
+    /// Shared Clock row cache: resident here whenever the worker is idle (`done_gen == req_gen`),
+    /// taken by the worker during background `io_uring` batches and returned on completion.
+    cache: Option<RowCache>,
 }
 
 struct PleShared {
@@ -247,6 +255,8 @@ struct PleShared {
     hits: AtomicU64,
     unique_misses: AtomicU64,
     pages_read: AtomicU64,
+    inline_batches: AtomicU64,
+    worker_wakeups: AtomicU64,
 }
 
 struct MissRow {
@@ -614,6 +624,7 @@ impl PleIo {
                 batch_err: false,
                 req_rows: Vec::new(),
                 raw_buf: Vec::new(),
+                cache: Some(cache),
             }),
             cv_worker: Condvar::new(),
             cv_done: Condvar::new(),
@@ -621,6 +632,8 @@ impl PleIo {
             hits: AtomicU64::new(0),
             unique_misses: AtomicU64::new(0),
             pages_read: AtomicU64::new(0),
+            inline_batches: AtomicU64::new(0),
+            worker_wakeups: AtomicU64::new(0),
         });
 
         let w_shared = shared.clone();
@@ -629,10 +642,9 @@ impl PleIo {
             .spawn(move || {
                 let mut ring = ring;
                 let dma = dma;
-                let mut cache = cache;
                 let mut scratch = WorkerScratch::new();
                 loop {
-                    let (gen, req_rows, mut raw_buf) = {
+                    let (gen, req_rows, mut raw_buf, mut cache) = {
                         let mut st = w_shared.mu.lock().unwrap();
                         while !st.stop && st.req_gen == st.done_gen {
                             st = w_shared.cv_worker.wait(st).unwrap();
@@ -643,7 +655,8 @@ impl PleIo {
                         let gen = st.req_gen;
                         let req_rows = std::mem::take(&mut st.req_rows);
                         let raw_buf = std::mem::take(&mut st.raw_buf);
-                        (gen, req_rows, raw_buf)
+                        let cache = st.cache.take().expect("PLE RowCache missing in worker");
+                        (gen, req_rows, raw_buf, cache)
                     };
 
                     let err = scratch.process_batch(
@@ -661,6 +674,7 @@ impl PleIo {
                     let mut st = w_shared.mu.lock().unwrap();
                     st.req_rows = req_rows;
                     st.raw_buf = raw_buf;
+                    st.cache = Some(cache);
                     st.batch_err = err;
                     st.done_gen = gen;
                     let ptr = st.raw_buf.as_ptr() as usize;
@@ -693,12 +707,20 @@ impl PleIo {
             hits: self.shared.hits.load(Relaxed),
             unique_misses: self.shared.unique_misses.load(Relaxed),
             pages_read: self.shared.pages_read.load(Relaxed),
+            inline_batches: self.shared.inline_batches.load(Relaxed),
+            worker_wakeups: self.shared.worker_wakeups.load(Relaxed),
             cache_cap_rows: self.cache_cap_rows,
             cache_bytes: self.cache_bytes,
         }
     }
 
     /// Submit `rows` for async prefetch (called by `ith == 0` before Layer 0).
+    ///
+    /// For small decode/verify batches (`rows.len() <= INLINE_HIT_MAX_ROWS`, i.e., `T <= 6` × 16
+    /// PLE heads) when no prior I/O is in flight, probes the Clock row cache inline on the calling
+    /// thread. If 100% of rows hit cache, copies directly into `raw_buf` and publishes completion
+    /// atomically with zero futex wake / zero background worker wakeup. On any miss (or larger
+    /// prefill batches), hands off to the `oxe-ple-io` worker to overlap `io_uring` with Layer 0.
     pub fn launch(&self, rows: &[i32]) -> c_int {
         if rows.is_empty() {
             return 0;
@@ -717,14 +739,49 @@ impl PleIo {
         while st.done_gen < st.req_gen {
             st = self.shared.cv_done.wait(st).unwrap();
         }
-        st.req_rows.clear();
-        st.req_rows.extend_from_slice(rows);
-        if st.raw_buf.len() < need_bytes {
-            st.raw_buf.resize(need_bytes, 0);
+        let bs = &mut *st;
+        if bs.raw_buf.len() < need_bytes {
+            bs.raw_buf.resize(need_bytes, 0);
         }
-        st.req_gen += 1;
-        let gen = st.req_gen;
+        if rows.len() <= INLINE_HIT_MAX_ROWS {
+            let mut all_hit = false;
+            if let Some(cache) = bs.cache.as_mut() {
+                if cache.capacity() > 0 {
+                    all_hit = true;
+                    for (out_idx, &r_i32) in rows.iter().enumerate() {
+                        if let Some(cached) = cache.get(r_i32 as u32) {
+                            let dst = out_idx * self.row_bytes;
+                            bs.raw_buf[dst..dst + self.row_bytes].copy_from_slice(cached);
+                        } else {
+                            all_hit = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if all_hit {
+                let n = rows.len() as u64;
+                self.shared.lookups.fetch_add(n, Relaxed);
+                self.shared.hits.fetch_add(n, Relaxed);
+                self.shared.inline_batches.fetch_add(1, Relaxed);
+                bs.req_gen += 1;
+                let gen = bs.req_gen;
+                bs.done_gen = gen;
+                bs.batch_err = false;
+                let ptr = bs.raw_buf.as_ptr() as usize;
+                self.shared.raw_ptr_atomic.store(ptr, Relaxed);
+                self.shared.batch_err_atomic.store(false, Relaxed);
+                self.shared.done_gen_atomic.store(gen, Release);
+                self.shared.cur_gen_atomic.store(gen, Release);
+                return 0;
+            }
+        }
+        bs.req_rows.clear();
+        bs.req_rows.extend_from_slice(rows);
+        bs.req_gen += 1;
+        let gen = bs.req_gen;
         self.shared.cur_gen_atomic.store(gen, Release);
+        self.shared.worker_wakeups.fetch_add(1, Relaxed);
         self.shared.cv_worker.notify_one();
         0
     }
@@ -945,7 +1002,13 @@ mod tests {
         // Batch 2: two unseen rows (1001, 1002) each repeated twice -> guaranteed 2 unique misses
         // (deduplicated from 4 lookups), regardless of async io_uring completion order in batch1.
         let s1 = ple.stats();
-        let batch2 = vec![1001i32, 1002i32, 1001i32, 1002i32, (n_rows_total - 1) as i32];
+        let batch2 = vec![
+            1001i32,
+            1002i32,
+            1001i32,
+            1002i32,
+            (n_rows_total - 1) as i32,
+        ];
         assert_eq!(ple.launch(&batch2), 0);
         assert_eq!(unsafe { ple.wait_ready(batch2.len(), &mut raw_ptr) }, 0);
         let got2 = unsafe { std::slice::from_raw_parts(raw_ptr, batch2.len() * row_bytes) };
@@ -1009,5 +1072,132 @@ mod tests {
                 "unexpected error: {e}"
             );
         }
+    }
+
+    #[test]
+    fn ple_io_inline_decode_hit_zero_wakeups_and_mixed_parity() {
+        let dir = direct_scratch_dir("inline-fastpath");
+        let path = dir.join("ple_inline.bin");
+        let base_offset = 137u64;
+        let row_bytes = 72usize;
+        let n_rows_total = 1024u64;
+        let total_len = base_offset as usize + (n_rows_total as usize) * row_bytes;
+        let mut file_data = vec![0u8; total_len];
+        for (i, b) in file_data.iter_mut().enumerate() {
+            *b = ((i as u64).wrapping_mul(2862933555777941757) >> 56) as u8;
+        }
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&file_data)
+            .unwrap();
+
+        // 256 KiB cache easily holds all 256+ warmed rows without evicting them.
+        let ple = match PleIo::open(
+            &path,
+            base_offset,
+            total_len as u64,
+            row_bytes,
+            n_rows_total,
+            256 << 10,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("O_DIRECT/io_uring unsupported here ({e}); skipping");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+
+        let check_parity = |ple: &PleIo, batch: &[i32], label: &str| {
+            assert_eq!(ple.launch(batch), 0, "{label}: launch failed");
+            let mut raw_ptr: *const u8 = std::ptr::null();
+            assert_eq!(
+                unsafe { ple.wait_ready(batch.len(), &mut raw_ptr) },
+                0,
+                "{label}: wait_ready failed"
+            );
+            let got = unsafe { std::slice::from_raw_parts(raw_ptr, batch.len() * row_bytes) };
+            for (i, &r) in batch.iter().enumerate() {
+                let exp_off = base_offset as usize + (r as usize) * row_bytes;
+                assert_eq!(
+                    &got[i * row_bytes..(i + 1) * row_bytes],
+                    &file_data[exp_off..exp_off + row_bytes],
+                    "{label}: bitwise mismatch at idx={i} row={r}"
+                );
+            }
+        };
+
+        // 1. Warm rows 0..160 via a prefill-sized batch (> INLINE_HIT_MAX_ROWS).
+        let warm_batch: Vec<i32> = (0..160).collect();
+        check_parity(&ple, &warm_batch, "warm_prefill");
+        let s0 = ple.stats();
+        assert_eq!(s0.worker_wakeups, 1);
+        assert_eq!(s0.inline_batches, 0);
+
+        // 2. Warm small decode/verify batches (T=1 -> 16 rows, T=3 -> 48 rows, T=6 -> 96 rows):
+        //    must hit 100% inline with ZERO worker wakeups and ZERO NVMe page reads!
+        for &len in &[1usize, 16, 48, INLINE_HIT_MAX_ROWS] {
+            let before = ple.stats();
+            let batch: Vec<i32> = (0..len as i32).map(|i| (i * 3) % 160).collect();
+            check_parity(&ple, &batch, &format!("warm_inline_{len}"));
+            let after = ple.stats();
+            assert_eq!(
+                after.worker_wakeups, before.worker_wakeups,
+                "warm small batch len={len} must not wake background worker"
+            );
+            assert_eq!(
+                after.inline_batches,
+                before.inline_batches + 1,
+                "warm small batch len={len} must take inline fast path"
+            );
+            assert_eq!(
+                after.pages_read, before.pages_read,
+                "warm small batch len={len} must do 0 NVMe reads"
+            );
+            assert_eq!(after.lookups - before.lookups, len as u64);
+            assert_eq!(after.hits - before.hits, len as u64);
+        }
+
+        // 3. Mixed hit/miss small decode batch (15 warm hits + 1 cold miss at index 10):
+        //    must hand off to background worker (1 wakeup), preserve exact stats & bitwise parity,
+        //    and warm the missed row so the immediately following repeat hits inline with 0 wakeups.
+        let s_before_mixed = ple.stats();
+        let mut mixed: Vec<i32> = (0..16).collect();
+        mixed[10] = 777; // cold miss straddling/distant row
+        check_parity(&ple, &mixed, "mixed_decode");
+        let s_after_mixed = ple.stats();
+        assert_eq!(
+            s_after_mixed.worker_wakeups,
+            s_before_mixed.worker_wakeups + 1,
+            "mixed hit/miss batch must wake background worker"
+        );
+        assert_eq!(s_after_mixed.inline_batches, s_before_mixed.inline_batches);
+        assert_eq!(s_after_mixed.lookups - s_before_mixed.lookups, 16);
+        assert_eq!(s_after_mixed.hits - s_before_mixed.hits, 15);
+        assert_eq!(
+            s_after_mixed.unique_misses - s_before_mixed.unique_misses,
+            1
+        );
+
+        // Repeat same mixed batch -> now 100% warm -> 0 worker wakeups!
+        check_parity(&ple, &mixed, "mixed_repeat_inline");
+        let s_after_repeat = ple.stats();
+        assert_eq!(s_after_repeat.worker_wakeups, s_after_mixed.worker_wakeups);
+        assert_eq!(
+            s_after_repeat.inline_batches,
+            s_after_mixed.inline_batches + 1
+        );
+
+        // 4. Warm prefill batch (> INLINE_HIT_MAX_ROWS, e.g. 97 rows): stays on worker path, 0 NVMe reads.
+        let s_before_pf = ple.stats();
+        let pf_warm: Vec<i32> = (0..(INLINE_HIT_MAX_ROWS + 1) as i32).collect();
+        check_parity(&ple, &pf_warm, "warm_prefill_97");
+        let s_after_pf = ple.stats();
+        assert_eq!(s_after_pf.worker_wakeups, s_before_pf.worker_wakeups + 1);
+        assert_eq!(s_after_pf.inline_batches, s_before_pf.inline_batches);
+        assert_eq!(s_after_pf.pages_read, s_before_pf.pages_read);
+
+        drop(ple);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

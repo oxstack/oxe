@@ -207,7 +207,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 tvi->from_float(yr, g_fuse_qi + t * qi_row_sz + hc * qi_hc_sz, embd);
             }
         }
-        bar->wait(nth); // barrier 1
+        bar->wait(ith, nth); // barrier 1
     } else if (folded && nt == 1) {
         // nt == 1: 4 threads compute NEON rms scale (0.3 us), then ALL 8 threads fuse scale+quantise (1024 floats/core).
         fuse_split(HC, ith, nth, 1, lo, hi);
@@ -216,7 +216,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             const double mean = fg_neon_sum_sq_f64(xr, embd) / (double) embd;
             g_fuse_rs[hc] = 1.0f / sqrtf((float) mean + EPS);
         }
-        bar->wait(nth); // barrier 1
+        bar->wait(ith, nth); // barrier 1
         const int64_t bs_d = vd != GGML_TYPE_F32 ? ggml_blck_size(vd) : 4;
         const int64_t bs_i = (ti && !inj_shares_d && vi != GGML_TYPE_F32) ? ggml_blck_size(vi) : 4;
         const int64_t blk = std::max<int64_t>(bs_d, bs_i);
@@ -240,7 +240,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 tvi->from_float(yr, g_fuse_qi + ggml_row_size(vi, k), kn);
             }
         }
-        bar->wait(nth); // barrier 2
+        bar->wait(ith, nth); // barrier 2
     } else
 #endif
     {
@@ -257,7 +257,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             const float mean = sum / embd;
             g_fuse_rs[r] = 1.0f / sqrtf(mean + EPS);
         }
-        bar->wait(nth); // barrier 1
+        bar->wait(ith, nth); // barrier 1
 
         // (a2) xn = (x * scale) * w_norm, element-wise; w_norm[hc * embd + i0] (ggml_mul broadcast over tokens)
         fuse_split(nt * D, ith, nth, 1, lo, hi);
@@ -269,7 +269,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             const float xv = *(const float *) ((const char *) x->data + t * x->nb[2] + hc * x->nb[1] + i0 * x->nb[0]);
             xn_buf[t * xn_stride + k] = xv * g_fuse_rs[t * HC + hc] * wnf[k];
         }
-        bar->wait(nth); // barrier 2
+        bar->wait(ith, nth); // barrier 2
 
         // (b) quantise xn for the matvec operands that are not F32 (must use vec_dot_type's from_float, e.g. Q8_K for Q4_K/Q5_K/Q6_K!)
         if (vd != GGML_TYPE_F32) {
@@ -278,7 +278,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
             fuse_quant_part(vi, tvi->from_float, xn_buf, xn_stride, g_fuse_qi, D, nt, ith, nth);
         }
-        bar->wait(nth); // barrier 3
+        bar->wait(ith, nth); // barrier 3
     }
 
     // (c) down rows (R, scaled by 1/HC into g_fuse_pre) and inject rows (n_inj, assigned to last thread to avoid thread-0 stall)
@@ -290,7 +290,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const int64_t inj_stride = folded ? n_inj : OUT_W;
         hc_matvec(wi, ti, D, [&](int64_t t) { return xq_row(vi, qbuf_i, t); }, inj_dst, inj_stride, 0, n_inj, sc);
     }
-    bar->wait(nth); // barrier 4 (2 in folded mode)
+    bar->wait(ith, nth); // barrier 4 (2 in folded mode)
 
     // (d)+(e) lo = silu(pre) + quantise lo for w_up in a single barrier (R = 256 floats/token):
     // each thread processes whole tokens it owns, eliminating one 80x/step spin barrier.
@@ -301,7 +301,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             tvu->from_float(g_fuse_lo + t * R, g_fuse_qu + t * qu_stride, R);
         }
     }
-    bar->wait(nth); // barrier 5 (3 in folded mode)
+    bar->wait(ith, nth); // barrier 5 (3 in folded mode)
 
     // (f) gate rows (or folded gate + hc_pre_gated directly into contiguous mixed [embd, nt])
     const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 4;
@@ -422,9 +422,10 @@ int fg_selftest_fuse_hc(int nth) {
         {3, GGML_TYPE_F32,  GGML_TYPE_F32,  GGML_TYPE_F32},
         {3, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, // not supported at 3 tokens (llamafile route): must be skipped
     };
-    const int64_t D = FUSE_D, R = HC_LR, NI = HC;
+    const int64_t D = FUSE_D, NI = HC;
     int fails = 0;
     for (const Case & cs : cases) {
+        const int64_t R = (ggml_blck_size(cs.t_up) > 32) ? 256 : HC_LR;
         const int64_t nt = cs.nt;
         const size_t mem = 128u << 20;
         std::vector<uint8_t> buf(mem);

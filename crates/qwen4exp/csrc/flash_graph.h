@@ -111,6 +111,7 @@ int fg_selftest_fuse_ffn(int nth);
 int fg_selftest_fuse_hcpost(int nth);
 int fg_selftest_fuse_gdn(int nth);
 int fg_selftest_fuse_attn(int nth);
+int fg_selftest_fuse_barrier(void);
 // chunked-prefill split test: which components differ between one chunk and split chunks (flash_split_test.inc)
 int fg_selftest_split(int nth);
 // F87: per (type, width) bitwise columns of a w-column mul_mat vs 1-column calls (flash_mmcols_test.inc)
