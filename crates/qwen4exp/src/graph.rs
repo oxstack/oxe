@@ -477,7 +477,7 @@ impl GraphModel {
             ensure_repack_ops();
             let base = dense_arena.as_ref().unwrap().ptr as usize;
             let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
+                .map(|n| n.get().min(16))
                 .unwrap_or(4);
             let next = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|sc| {

@@ -27,6 +27,28 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
         oa[p] = s[la];
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
+    // Hoist activation-pair interleaving + bsum reduction out of the nc/8 row-group loop
+    // (<= 24 KiB L1D for nb <= 16): eliminates per-row-group oxe_vl_x zips & vpaddq_s16.
+    alignas(64) int8_t  x_pre[16][4][NP][8][16];
+    alignas(64) int32_t bsz_pre[16][NP][8];
+    const bool use_pre = (nb <= 16);
+    if (use_pre) {
+        for (int b = 0; b < nb; b++) {
+            for (int p = 0; p < NP; p++) {
+                const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
+                const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
+                vst1q_s32(bsz_pre[b][p],     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
+                vst1q_s32(bsz_pre[b][p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                for (int sb = 0; sb < QK_K / 64; sb++) {
+                    const int8_t * qa = ya[p][b].qs + sb * 64;
+                    const int8_t * qb = yb[p][b].qs + sb * 64;
+                    for (int k = 0; k < 8; k++) {
+                        vst1q_s8(x_pre[b][sb][p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                    }
+                }
+            }
+        }
+    }
     for (int x = 0; x < nc / 8; x++) {
         const block_q4_Kx8 * w = (const block_q4_Kx8 *) vx + (size_t) x * nb;
         float32x4_t accf[NP][4];
@@ -36,6 +58,11 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
             }
         }
         for (int b = 0; b < nb; b++) {
+            if (b + 1 < nb) {
+                __builtin_prefetch(&w[b + 1], 0, 1);
+            } else if (x + 1 < nc / 8) {
+                __builtin_prefetch((const block_q4_Kx8 *) vx + (size_t) (x + 1) * nb, 0, 1);
+            }
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));         // d of rows 0..3
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));     // rows 4..7
             const float32x4_t wdq[4] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0), oxe_vl_rr_lo(wd1), oxe_vl_rr_hi(wd1) };
@@ -64,15 +91,18 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
                 const int32x4_t sc_lo[4] = { vmovl_s16(vget_low_s16(sl0)), vmovl_high_s16(sl0), vmovl_s16(vget_low_s16(sl1)), vmovl_high_s16(sl1) };
                 const int32x4_t sc_hi[4] = { vmovl_s16(vget_low_s16(sh0)), vmovl_high_s16(sh0), vmovl_s16(vget_low_s16(sh1)), vmovl_high_s16(sh1) };
 
-                // Pack activation pairs once per sb into a 128 B/pair L1 stack tile (reused by all 4 q).
-                alignas(16) int8_t xp[NP][8][16];
-                for (int p = 0; p < NP; p++) {
-                    const int8_t * qa = ya[p][b].qs + sb * 64;
-                    const int8_t * qb = yb[p][b].qs + sb * 64;
-                    for (int k = 0; k < 8; k++) {
-                        vst1q_s8(xp[p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                // Reuse hoisted activation pairs when nb <= 16, else stage into L1 stack tile.
+                alignas(16) int8_t xp_local[NP][8][16];
+                if (!use_pre) {
+                    for (int p = 0; p < NP; p++) {
+                        const int8_t * qa = ya[p][b].qs + sb * 64;
+                        const int8_t * qb = yb[p][b].qs + sb * 64;
+                        for (int k = 0; k < 8; k++) {
+                            vst1q_s8(xp_local[p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                        }
                     }
                 }
+                const int8_t (*xp)[8][16] = use_pre ? x_pre[b][sb] : xp_local;
 
                 const uint8_t * q4 = w[b].qs + sb * QK_K;
                 for (int q = 0; q < 4; q++) {
@@ -113,11 +143,17 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
             const float32x4_t wm1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin + 4));
             const float32x4_t wmq[4] = { oxe_vl_rr_lo(wm0), oxe_vl_rr_hi(wm0), oxe_vl_rr_lo(wm1), oxe_vl_rr_hi(wm1) };
             for (int p = 0; p < NP; p++) {
-                const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
-                const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
-                int32_t bsz[8];
-                vst1q_s32(bsz,     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
-                vst1q_s32(bsz + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                int32_t bsz_local[8];
+                const int32_t * bsz;
+                if (use_pre) {
+                    bsz = bsz_pre[b][p];
+                } else {
+                    const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
+                    const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
+                    vst1q_s32(bsz_local,     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
+                    vst1q_s32(bsz_local + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                    bsz = bsz_local;
+                }
                 int32x4_t bias0 = vdupq_n_s32(0), bias1 = vdupq_n_s32(0);
                 int32x4_t bias2 = vdupq_n_s32(0), bias3 = vdupq_n_s32(0);
                 for (int j = 0; j < 8; j++) {

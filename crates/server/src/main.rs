@@ -1248,12 +1248,15 @@ fn main() {
             let qwen4_threads = if flash_threads_set {
                 flash_threads
             } else {
+                // Keep decode/verify within <=8 cores (2 Oryon clusters on 12-core X Elite) to
+                // avoid cross-cluster barrier overhead on memory-bound T=1..6 steps, while batched
+                // prefill scales across all available cores (up to 16).
                 cpus.saturating_sub(2).clamp(4, 8)
             };
             let qwen4_threads_batch = if flash_threads_batch_set {
                 flash_threads_batch
             } else {
-                cpus.min(8)
+                cpus.min(16)
             };
             let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
             let qwen4_spec_depth = match spec_mtp {

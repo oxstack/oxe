@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use crate::tiles::{self, ActLayout, OutLayout};
 use crate::wfmt::{self, WFmt};
-use crate::{Backend, Buf, GemmArgs, GF_YCOL};
+use crate::{Backend, Buf, GemmArgs, GemmStats, MoeFfnArgs, GF_YCOL};
 
 const ACT_BYTES: usize = 64 << 20;
 const OUT_BYTES: usize = 128 << 20;
@@ -286,6 +286,32 @@ impl NpuCtx {
     pub fn with_pack_cpus(mut self, cpus: &[usize]) -> Self {
         self.pack_cpus = cpus.to_vec();
         self
+    }
+
+    /// True if the underlying backend advertises `OXN_OP_MOE_FFN` support.
+    pub fn supports_moe_ffn(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.supports_moe_ffn())
+            .unwrap_or(false)
+    }
+
+    /// Allocate an auxiliary shared DMA buffer in `session` (e.g. for fused MoE staging).
+    pub fn alloc_aux_buf(&self, session: usize, bytes: usize) -> Result<Buf, String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        b.alloc(session, bytes)
+    }
+
+    /// Execute fused routed-MoE FFN (`OXN_OP_MOE_FFN`) on `session`.
+    pub fn run_moe_ffn(&self, session: usize, args: &MoeFfnArgs) -> Result<GemmStats, String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        b.moe_ffn(session, args)
     }
 
     /// K chunk of a linear with reduction size `k`: the largest multiple of 32 that divides `k` and is at most

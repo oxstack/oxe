@@ -10,7 +10,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Mutex;
 
-use crate::{Backend, Buf, GemmArgs, GemmStats};
+use crate::{Backend, Buf, GemmArgs, GemmStats, MoeFfnArgs};
 
 #[repr(C)]
 struct Opaque {
@@ -670,5 +670,99 @@ impl Backend for Device {
             r: v[GV_ROWBLK],
             c: v[GV_COLBLK],
         })
+    }
+
+    fn moe_ffn(&mut self, session: usize, m: &MoeFfnArgs) -> Result<GemmStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("moe_ffn session out of range".into());
+        }
+        if self.imports.is_readonly(session as u32, m.y_slot) {
+            return Err("moe_ffn output is read-only weight slot".into());
+        }
+        let a = [
+            m.x_slot,
+            m.x_off,
+            m.w_slot,
+            m.w_off,
+            m.y_slot,
+            m.y_off,
+            m.d_slot,
+            m.d_off,
+            m.k,
+            m.ff,
+            m.experts,
+            m.gate_kind,
+            m.down_kind,
+            m.flags,
+        ];
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                15,
+                a.as_ptr(),
+                14,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn MOE_FFN: {}", err_text(&err.map(|c| c as u8))));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s: wall,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[GV_DEQ] as u64,
+            steps: v[GV_STEPS],
+            r: v[GV_ROWBLK],
+            c: v[GV_COLBLK],
+        })
+    }
+
+    fn supports_moe_ffn(&mut self) -> bool {
+        if self.failed() {
+            return false;
+        }
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                0,
+                7, // OXN_OP_INFO
+                std::ptr::null(),
+                0,
+                &mut rsp,
+                std::ptr::null_mut(),
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        rc == 0 && (rsp.v[4] & 1) != 0
     }
 }

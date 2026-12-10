@@ -260,7 +260,8 @@ static void fg_gdn_replay_two_bank_path(fg_ctx * c, const int32_t * path, int m,
     if (ng == 0 || m <= 0) return;
     const int64_t H_v = c->m->shape.value_heads;
     const int64_t total = (int64_t) ng * H_v;
-#pragma omp parallel for schedule(static) num_threads(total < 8 ? (int) total : 8)
+    const int max_t = std::min<int>(16, std::max<int>(1, omp_get_max_threads()));
+#pragma omp parallel for schedule(static) num_threads(total < max_t ? (int) total : max_t)
     for (int64_t idx = 0; idx < total; ++idx) {
         const int il = layers[(size_t) (idx / H_v)];
         const int64_t h = idx % H_v;
@@ -271,16 +272,31 @@ static void fg_gdn_replay_two_bank_path(fg_ctx * c, const int32_t * path, int m,
         const size_t state_elems = (size_t) (S_v * S_v);
         const float * st_in = c->gdn_bank_ptr(il, src_bank) + (size_t) h * state_elems;
         float * st_out = c->gdn_bank_ptr(il, dst_bank) + (size_t) h * state_elems;
-        alignas(64) float l1_state[128 * 128];
-        for (int r = 0; r < m; ++r) {
-            const int t = path ? path[r] : r;
-            const float * kp = pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) hk) * (size_t) S_v;
-            const float * vp = pq.v.data() + ((size_t) t * (size_t) H_v + (size_t) h) * (size_t) S_v;
-            const float gv   = pq.g[(size_t) t * (size_t) H_v + (size_t) h];
-            const float bv   = pq.b[(size_t) t * (size_t) H_v + (size_t) h];
-            const float * sin_t = (r == 0) ? st_in : l1_state;
-            float * sout_t = (r == m - 1) ? st_out : l1_state;
-            fg_gdn_step_x4_from(sout_t, sin_t, nullptr, kp, vp, gv, bv, S_v, nullptr, /*stage_tmp=*/(r == m - 1));
+        if (m <= 16 && S_v <= 128) {
+            const float * k_ptrs[16];
+            const float * v_ptrs[16];
+            float g_vals[16];
+            float b_vals[16];
+            for (int r = 0; r < m; ++r) {
+                const int t = path ? path[r] : r;
+                k_ptrs[r] = pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) hk) * (size_t) S_v;
+                v_ptrs[r] = pq.v.data() + ((size_t) t * (size_t) H_v + (size_t) h) * (size_t) S_v;
+                g_vals[r] = pq.g[(size_t) t * (size_t) H_v + (size_t) h];
+                b_vals[r] = pq.b[(size_t) t * (size_t) H_v + (size_t) h];
+            }
+            fg_gdn_steps_x4_linear(st_out, st_in, nullptr, k_ptrs, v_ptrs, g_vals, b_vals, nullptr, m, S_v);
+        } else {
+            alignas(64) float l1_state[128 * 128];
+            for (int r = 0; r < m; ++r) {
+                const int t = path ? path[r] : r;
+                const float * kp = pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) hk) * (size_t) S_v;
+                const float * vp = pq.v.data() + ((size_t) t * (size_t) H_v + (size_t) h) * (size_t) S_v;
+                const float gv   = pq.g[(size_t) t * (size_t) H_v + (size_t) h];
+                const float bv   = pq.b[(size_t) t * (size_t) H_v + (size_t) h];
+                const float * sin_t = (r == 0) ? st_in : l1_state;
+                float * sout_t = (r == m - 1) ? st_out : l1_state;
+                fg_gdn_step_x4_from(sout_t, sin_t, nullptr, kp, vp, gv, bv, S_v, nullptr, /*stage_tmp=*/(r == m - 1));
+            }
         }
     }
 }
@@ -409,7 +425,8 @@ static void fg_apply_pend_slot(fg_ctx * c, int m) {
     const int slot = p.n - m;
     const int ng = (int) p.gdn.size();
     const size_t ssm_elems = (size_t) c->m->shape.ssm_state();
-#pragma omp parallel for schedule(static) num_threads(ng < 8 ? (ng > 0 ? ng : 1) : 8)
+    const int max_t = std::min<int>(16, std::max<int>(1, omp_get_max_threads()));
+#pragma omp parallel for schedule(static) num_threads(ng < max_t ? (ng > 0 ? ng : 1) : max_t)
     for (int i = 0; i < ng; ++i) std::memcpy(p.gdn[i].state, p.gdn[i].snaps + (size_t) slot * ssm_elems, sizeof(float) * ssm_elems);
     fg_apply_pend_conv_and_toks(c, m);
 }

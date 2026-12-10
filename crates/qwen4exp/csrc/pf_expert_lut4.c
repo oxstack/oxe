@@ -281,6 +281,30 @@ static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
     const int32x4_t vz = vdupq_n_s32(0);
     const int odd_l = n_pairs * 2;
 
+    // Hoist activation-pair interleaving out of the row-group loop (<= 12 KiB in L1D for nb <= 8):
+    // eliminates ng * nb * 8 * n_pairs redundant vzip1/vzip2 ops across gate/up/down matmuls.
+    _Alignas(64) int8_t xp_buf[3][8][8][64];
+    const int use_pre = (nb <= 8);
+    if (use_pre) {
+        for (int p = 0; p < n_pairs; ++p) {
+            for (int64_t ibl = 0; ibl < nb; ++ibl) {
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    const int8_t * qa = y[2 * p + 0][ibl].qs + ib32 * 32;
+                    const int8_t * qb = y[2 * p + 1][ibl].qs + ib32 * 32;
+                    const int64x2_t ta0 = vreinterpretq_s64_s8(vld1q_s8(qa +  0));
+                    const int64x2_t tb0 = vreinterpretq_s64_s8(vld1q_s8(qb +  0));
+                    const int64x2_t ta1 = vreinterpretq_s64_s8(vld1q_s8(qa + 16));
+                    const int64x2_t tb1 = vreinterpretq_s64_s8(vld1q_s8(qb + 16));
+                    int8_t * dst = xp_buf[p][ibl][ib32];
+                    vst1q_s8(dst +  0, vreinterpretq_s8_s64(vzip1q_s64(ta0, tb0)));
+                    vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(ta0, tb0)));
+                    vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(ta1, tb1)));
+                    vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(ta1, tb1)));
+                }
+            }
+        }
+    }
+
     for (int64_t g = 0; g < ng; ++g) {
         const block_lut4_r4 * grp = bx + g * nb;
         float32x4_t sf01[3] = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) };
@@ -289,6 +313,11 @@ static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
 
         for (int64_t ibl = 0; ibl < nb; ++ibl) {
             const block_lut4_r4 * blk = grp + ibl;
+            if (ibl + 1 < nb) {
+                __builtin_prefetch(blk + 1, 0, 1);
+            } else if (g + 1 < ng) {
+                __builtin_prefetch(bx + (g + 1) * nb, 0, 1);
+            }
             int32x4_t sum01[3] = { vz, vz, vz };
             int32x4_t sum23[3] = { vz, vz, vz };
             int32x4_t sum_odd  = vz;
@@ -314,17 +343,25 @@ static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
                 const int32x4_t vs23 = vzip2q_s32(sc4, sc4);
 
                 for (int p = 0; p < n_pairs; ++p) {
-                    const int8_t * qa = y[2 * p + 0][ibl].qs + ib32 * 32;
-                    const int8_t * qb = y[2 * p + 1][ibl].qs + ib32 * 32;
-                    const int64x2_t ta0 = vreinterpretq_s64_s8(vld1q_s8(qa +  0));
-                    const int64x2_t tb0 = vreinterpretq_s64_s8(vld1q_s8(qb +  0));
-                    const int64x2_t ta1 = vreinterpretq_s64_s8(vld1q_s8(qa + 16));
-                    const int64x2_t tb1 = vreinterpretq_s64_s8(vld1q_s8(qb + 16));
-
-                    const int8x16_t X0 = vreinterpretq_s8_s64(vzip1q_s64(ta0, tb0));
-                    const int8x16_t X1 = vreinterpretq_s8_s64(vzip2q_s64(ta0, tb0));
-                    const int8x16_t X2 = vreinterpretq_s8_s64(vzip1q_s64(ta1, tb1));
-                    const int8x16_t X3 = vreinterpretq_s8_s64(vzip2q_s64(ta1, tb1));
+                    int8x16_t X0, X1, X2, X3;
+                    if (use_pre) {
+                        const int8_t * xp = xp_buf[p][ibl][ib32];
+                        X0 = vld1q_s8(xp +  0);
+                        X1 = vld1q_s8(xp + 16);
+                        X2 = vld1q_s8(xp + 32);
+                        X3 = vld1q_s8(xp + 48);
+                    } else {
+                        const int8_t * qa = y[2 * p + 0][ibl].qs + ib32 * 32;
+                        const int8_t * qb = y[2 * p + 1][ibl].qs + ib32 * 32;
+                        const int64x2_t ta0 = vreinterpretq_s64_s8(vld1q_s8(qa +  0));
+                        const int64x2_t tb0 = vreinterpretq_s64_s8(vld1q_s8(qb +  0));
+                        const int64x2_t ta1 = vreinterpretq_s64_s8(vld1q_s8(qa + 16));
+                        const int64x2_t tb1 = vreinterpretq_s64_s8(vld1q_s8(qb + 16));
+                        X0 = vreinterpretq_s8_s64(vzip1q_s64(ta0, tb0));
+                        X1 = vreinterpretq_s8_s64(vzip2q_s64(ta0, tb0));
+                        X2 = vreinterpretq_s8_s64(vzip1q_s64(ta1, tb1));
+                        X3 = vreinterpretq_s8_s64(vzip2q_s64(ta1, tb1));
+                    }
 
                     int32x4_t p01 = vmmlaq_s32(vz,  A01_0, X0);
                     int32x4_t p23 = vmmlaq_s32(vz,  A23_0, X0);
@@ -407,6 +444,11 @@ void pf_expert_lut4_vl(int kind, int64_t ne00, const void * vx, int64_t nrows,
             float32x4_t sf = vdupq_n_f32(0.0f);
             for (int64_t ibl = 0; ibl < nb; ++ibl) {
                 const block_lut4_r4 * blk = grp + ibl;
+                if (ibl + 1 < nb) {
+                    __builtin_prefetch(blk + 1, 0, 1);
+                } else if (g + 1 < ng) {
+                    __builtin_prefetch(bx + (g + 1) * nb, 0, 1);
+                }
                 int32x4_t sumi = vz;
                 const int8_t * q8_blk = y0[ibl].qs;
                 for (int ib32 = 0; ib32 < 8; ++ib32) {

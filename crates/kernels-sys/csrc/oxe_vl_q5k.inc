@@ -22,6 +22,7 @@ static inline void oxe_vl_q5k_sb(const block_q5_Kx8 & wb,
                                  const float32x4_t wmq[4],
                                  const float32x4_t xd[NP],
                                  const int32_t bsz[NP][8],
+                                 const int8_t (*xp_pre)[8][16],
                                  const block_q8_K * const ya[NP],
                                  const block_q8_K * const yb[NP],
                                  int b,
@@ -46,14 +47,17 @@ static inline void oxe_vl_q5k_sb(const block_q5_Kx8 & wb,
     const int16x4_t mn_lo[4] = { vget_low_s16(ml0), vget_high_s16(ml0), vget_low_s16(ml1), vget_high_s16(ml1) };
     const int16x4_t mn_hi[4] = { vget_low_s16(mh0), vget_high_s16(mh0), vget_low_s16(mh1), vget_high_s16(mh1) };
 
-    alignas(16) int8_t xp[NP][8][16];
-    for (int p = 0; p < NP; p++) {
-        const int8_t * qa = ya[p][b].qs + SB * 64;
-        const int8_t * qb = yb[p][b].qs + SB * 64;
-        for (int k = 0; k < 8; k++) {
-            vst1q_s8(xp[p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+    alignas(16) int8_t xp_local[NP][8][16];
+    if (!xp_pre) {
+        for (int p = 0; p < NP; p++) {
+            const int8_t * qa = ya[p][b].qs + SB * 64;
+            const int8_t * qb = yb[p][b].qs + SB * 64;
+            for (int k = 0; k < 8; k++) {
+                vst1q_s8(xp_local[p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+            }
         }
     }
+    const int8_t (*xp)[8][16] = xp_pre ? xp_pre : xp_local;
 
     const uint8_t * qs = wb.qs + SB * QK_K;
     for (int q = 0; q < 4; q++) {
@@ -114,6 +118,27 @@ static void oxe_vl_q5k_run(int n, float * const * s, const void * vx, const void
         oa[p] = s[la];
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
+    // Hoist activation-pair interleaving + bsum reduction out of the nc/8 row-group loop.
+    alignas(64) int8_t  x_pre[16][4][NP][8][16];
+    alignas(64) int32_t bsz_pre[16][NP][8];
+    const bool use_pre = (nb <= 16);
+    if (use_pre) {
+        for (int b = 0; b < nb; b++) {
+            for (int p = 0; p < NP; p++) {
+                const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
+                const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
+                vst1q_s32(bsz_pre[b][p],     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
+                vst1q_s32(bsz_pre[b][p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                for (int sb = 0; sb < 4; sb++) {
+                    const int8_t * qa = ya[p][b].qs + sb * 64;
+                    const int8_t * qb = yb[p][b].qs + sb * 64;
+                    for (int k = 0; k < 8; k++) {
+                        vst1q_s8(x_pre[b][sb][p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                    }
+                }
+            }
+        }
+    }
     for (int x = 0; x < nc / 8; x++) {
         const block_q5_Kx8 * w = (const block_q5_Kx8 *) vx + (size_t) x * nb;
         float32x4_t accf[NP][4];
@@ -123,6 +148,11 @@ static void oxe_vl_q5k_run(int n, float * const * s, const void * vx, const void
             }
         }
         for (int b = 0; b < nb; b++) {
+            if (b + 1 < nb) {
+                __builtin_prefetch(&w[b + 1], 0, 1);
+            } else if (x + 1 < nc / 8) {
+                __builtin_prefetch((const block_q5_Kx8 *) vx + (size_t) (x + 1) * nb, 0, 1);
+            }
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));         // d of rows 0..3
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));     // rows 4..7
             const float32x4_t wm0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin));
@@ -130,19 +160,22 @@ static void oxe_vl_q5k_run(int n, float * const * s, const void * vx, const void
             const float32x4_t wdq[4] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0), oxe_vl_rr_lo(wd1), oxe_vl_rr_hi(wd1) };
             const float32x4_t wmq[4] = { oxe_vl_rr_lo(wm0), oxe_vl_rr_hi(wm0), oxe_vl_rr_lo(wm1), oxe_vl_rr_hi(wm1) };
             float32x4_t xd[NP];
-            int32_t     bsz[NP][8];   // [sub-block j]: int16 pair (bsum_a[j], bsum_b[j])
+            int32_t     bsz_local[NP][8];
             for (int p = 0; p < NP; p++) {
                 const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
                 xd[p] = vcombine_f32(dab, dab);
-                const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
-                const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
-                vst1q_s32(bsz[p], vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
-                vst1q_s32(bsz[p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                if (!use_pre) {
+                    const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
+                    const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
+                    vst1q_s32(bsz_local[p], vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
+                    vst1q_s32(bsz_local[p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                }
             }
-            oxe_vl_q5k_sb<NP, 0>(w[b], wdq, wmq, xd, bsz, ya, yb, b, accf);
-            oxe_vl_q5k_sb<NP, 1>(w[b], wdq, wmq, xd, bsz, ya, yb, b, accf);
-            oxe_vl_q5k_sb<NP, 2>(w[b], wdq, wmq, xd, bsz, ya, yb, b, accf);
-            oxe_vl_q5k_sb<NP, 3>(w[b], wdq, wmq, xd, bsz, ya, yb, b, accf);
+            const int32_t (*bsz)[8] = use_pre ? bsz_pre[b] : bsz_local;
+            oxe_vl_q5k_sb<NP, 0>(w[b], wdq, wmq, xd, bsz, use_pre ? x_pre[b][0] : nullptr, ya, yb, b, accf);
+            oxe_vl_q5k_sb<NP, 1>(w[b], wdq, wmq, xd, bsz, use_pre ? x_pre[b][1] : nullptr, ya, yb, b, accf);
+            oxe_vl_q5k_sb<NP, 2>(w[b], wdq, wmq, xd, bsz, use_pre ? x_pre[b][2] : nullptr, ya, yb, b, accf);
+            oxe_vl_q5k_sb<NP, 3>(w[b], wdq, wmq, xd, bsz, use_pre ? x_pre[b][3] : nullptr, ya, yb, b, accf);
         }
         for (int p = 0; p < NP; p++) {
             oxe_vl_store8(accf[p], oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);

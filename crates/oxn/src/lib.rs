@@ -22,6 +22,39 @@ pub const GF_NO_YWRITE: u32 = 0x04;
 pub const GF_NO_HMX: u32 = 0x08;
 pub const GF_W8: u32 = 0x10;
 
+pub const MOE_KIND_LUT4_IQ4_XS: u32 = 0;
+pub const MOE_KIND_LUT4_IQ3_S: u32 = 1;
+pub const MOE_KIND_LUT4_IQ3_XXS: u32 = 2;
+pub const MOE_KIND_Q4K_8X8: u32 = 4;
+pub const MOE_KIND_Q5K_8X8: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeDesc {
+    pub x_off: u32,
+    pub w_off: u32,
+    pub y_off: u32,
+    pub r_tiles: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoeFfnArgs {
+    pub x_slot: u32,
+    pub x_off: u32,
+    pub w_slot: u32,
+    pub w_off: u32,
+    pub y_slot: u32,
+    pub y_off: u32,
+    pub d_slot: u32,
+    pub d_off: u32,
+    pub k: u32,
+    pub ff: u32,
+    pub experts: u32,
+    pub gate_kind: u32,
+    pub down_kind: u32,
+    pub flags: u32,
+}
+
 /// A buffer shared with the accelerator. `ptr` stays valid until the backend is dropped.
 /// `session` and `slot` name it in the backend: slots count from 0 in each session.
 #[derive(Clone, Copy, Debug)]
@@ -75,4 +108,12 @@ pub trait Backend: Send {
     /// Y[T,O] = X[T,K] * W[O,K]^T in the tile layouts of npu/oxn/common/oxn_tiles.h (W: fp16 tiles, or W8 records with GF_W8).
     /// The three slots in `a` are slots of `session`.
     fn gemm(&mut self, session: usize, a: &GemmArgs) -> Result<GemmStats, String>;
+    /// Fused routed-MoE FFN (gate + up + HVX SwiGLU + down) on native 4/5-bit expert layouts (`OXN_OP_MOE_FFN = 15`).
+    fn moe_ffn(&mut self, _session: usize, _a: &MoeFfnArgs) -> Result<GemmStats, String> {
+        Err("oxn: moe_ffn unsupported by backend".into())
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_OP_MOE_FFN` support via `OXN_OP_INFO`.
+    fn supports_moe_ffn(&mut self) -> bool {
+        false
+    }
 }
