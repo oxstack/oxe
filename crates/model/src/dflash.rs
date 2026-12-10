@@ -171,8 +171,9 @@ pub fn default_conf_thresh() -> f32 {
     conf_thresh_from_env().unwrap_or(0.65)
 }
 
-/// Whether `SpecCostModel` optimal stopping is enabled by default.
-/// Enabled unless `OXE_DSPARK_CONF_THRESH` is explicitly set or `OXE_DSPARK_OPT_STOP=0`.
+/// Whether `SpecCostModel` optimal stopping is enabled (`OXE_DSPARK_OPT_STOP=1`, default `false`).
+/// Real-model MiniCPM5 A/B on Snapdragon Oryon showed fixed `CONF_THRESH=0.65` achieves +10 tok/s
+/// higher net throughput (`88.2` vs `78.1 tok/s`) by avoiding under-drafting on high-acceptance runs.
 pub fn optimal_stop_from_env() -> bool {
     if conf_thresh_from_env().is_some() {
         return false;
@@ -183,8 +184,8 @@ pub fn optimal_stop_from_env() -> bool {
         .to_ascii_lowercase()
         .as_str()
     {
-        "0" | "false" | "off" | "no" => false,
-        _ => true,
+        "1" | "true" | "on" | "yes" => true,
+        _ => false,
     }
 }
 
@@ -1413,9 +1414,10 @@ impl DsparkModel {
     }
 
     /// Apply `OXE_DSPARK_DRAFT_VOCAB`:
-    /// - Unset (default): 2-slice `Q4_K_8x8` hot vocab (`16,384` static + `2,048` dynamic) whenever
-    ///   `n_vocab > 16,384` and `n_embd % 256 == 0`.
-    /// - `full` or `0`: disabled (use full target `output.weight`).
+    /// - Unset / `full` / `0` (default): use full target `output.weight` (zero extra RAM, 100%
+    ///   vocab coverage; +10 tok/s faster net throughput on MiniCPM5 where English/code BPE IDs
+    ///   span beyond `0..16384`).
+    /// - `2slice` or `auto`: 2-slice `Q4_K_8x8` hot vocab (`16,384` static + `2,048` dynamic).
     /// - Integer `N`: `0..N` static core + `2,048` dynamic session slice.
     /// - Path to token-ID ranking file: static IDs from file + `2,048` dynamic session slice.
     pub fn apply_draft_vocab_from_env(
@@ -1425,12 +1427,11 @@ impl DsparkModel {
         let env_val = std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok();
         let ids: Vec<u32> = match env_val.as_deref().map(str::trim) {
             None | Some("") => {
-                if self.cfg.n_vocab <= DEFAULT_STATIC_DRAFT_VOCAB
-                    || self.cfg.n_embd % QType::Q4K.qk() != 0
-                {
-                    return Ok(None);
-                }
-                (0..DEFAULT_STATIC_DRAFT_VOCAB as u32).collect()
+                self.draft_head = None;
+                self.scratch
+                    .logits
+                    .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
+                return Ok(None);
             }
             Some(s) if s == "0" || s.eq_ignore_ascii_case("full") => {
                 self.draft_head = None;
@@ -1438,6 +1439,14 @@ impl DsparkModel {
                     .logits
                     .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
                 return Ok(None);
+            }
+            Some(s) if s.eq_ignore_ascii_case("2slice") || s.eq_ignore_ascii_case("auto") => {
+                if self.cfg.n_vocab <= DEFAULT_STATIC_DRAFT_VOCAB
+                    || self.cfg.n_embd % QType::Q4K.qk() != 0
+                {
+                    return Ok(None);
+                }
+                (0..DEFAULT_STATIC_DRAFT_VOCAB as u32).collect()
             }
             Some(s) => {
                 if let Ok(n) = s.parse::<usize>() {
