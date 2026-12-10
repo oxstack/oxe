@@ -118,6 +118,82 @@ float oxe_vec_dot_f16(int n, const ggml_fp16_t * x, const ggml_fp16_t * y) {
     return s;
 }
 
+// Fast BF16 x BF16 -> F32 dot product using ARMv8.6-A NEON vbfdotq_f32 (used by DSpark Markov rerank).
+float oxe_vec_dot_bf16_bf16(int n, const uint16_t * x, const uint16_t * y) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        bfloat16x8_t a0 = vld1q_bf16(reinterpret_cast<const bfloat16_t *>(x + i));
+        bfloat16x8_t b0 = vld1q_bf16(reinterpret_cast<const bfloat16_t *>(y + i));
+        bfloat16x8_t a1 = vld1q_bf16(reinterpret_cast<const bfloat16_t *>(x + i + 8));
+        bfloat16x8_t b1 = vld1q_bf16(reinterpret_cast<const bfloat16_t *>(y + i + 8));
+        acc0 = vbfdotq_f32(acc0, a0, b0);
+        acc1 = vbfdotq_f32(acc1, a1, b1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        bfloat16x8_t a0 = vld1q_bf16(reinterpret_cast<const bfloat16_t *>(x + i));
+        bfloat16x8_t b0 = vld1q_bf16(reinterpret_cast<const bfloat16_t *>(y + i));
+        acc0 = vbfdotq_f32(acc0, a0, b0);
+    }
+    float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) {
+        uint32_t ua = static_cast<uint32_t>(x[i]) << 16;
+        uint32_t ub = static_cast<uint32_t>(y[i]) << 16;
+        float fa, fb;
+        memcpy(&fa, &ua, 4);
+        memcpy(&fb, &ub, 4);
+        s += fa * fb;
+    }
+    return s;
+#else
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        uint32_t ua = static_cast<uint32_t>(x[i]) << 16;
+        uint32_t ub = static_cast<uint32_t>(y[i]) << 16;
+        float fa, fb;
+        memcpy(&fa, &ua, 4);
+        memcpy(&fb, &ub, 4);
+        s += fa * fb;
+    }
+    return s;
+#endif
+}
+
+// Fast BF16 x F32 -> F32 dot product using NEON shift-widen + FMA.
+float oxe_vec_dot_bf16_f32(int n, const uint16_t * x, const float * y) {
+#if defined(__ARM_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint16x8_t xb = vld1q_u16(x + i);
+        float32x4_t xf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(xb), 16));
+        float32x4_t xf1 = vreinterpretq_f32_u32(vshll_high_n_u16(xb, 16));
+        acc0 = vfmaq_f32(acc0, xf0, vld1q_f32(y + i));
+        acc1 = vfmaq_f32(acc1, xf1, vld1q_f32(y + i + 4));
+    }
+    float s = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) {
+        uint32_t ua = static_cast<uint32_t>(x[i]) << 16;
+        float fa;
+        memcpy(&fa, &ua, 4);
+        s += fa * y[i];
+    }
+    return s;
+#else
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        uint32_t ua = static_cast<uint32_t>(x[i]) << 16;
+        float fa;
+        memcpy(&fa, &ua, 4);
+        s += fa * y[i];
+    }
+    return s;
+#endif
+}
+
 // ggml_cpu_fp32_to_fp16 (from_float of GGML_TYPE_F16; also the f32 -> f16 KV-cache copy)
 void oxe_fp32_to_fp16_row(const float * x, ggml_fp16_t * y, int64_t n) {
     for (int64_t i = 0; i < n; i++) {

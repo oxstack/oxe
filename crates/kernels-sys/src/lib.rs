@@ -149,6 +149,8 @@ pub mod ffi {
         pub fn oxe_vec_dot_f32(n: c_int, x: *const f32, y: *const f32) -> f32;
         pub fn oxe_gemv_f32_4r(n: c_int, nrows: c_int, w: *const f32, x: *const f32, out: *mut f32);
         pub fn oxe_vec_dot_f16(n: c_int, x: *const u16, y: *const u16) -> f32;
+        pub fn oxe_vec_dot_bf16_bf16(n: c_int, x: *const u16, y: *const u16) -> f32;
+        pub fn oxe_vec_dot_bf16_f32(n: c_int, x: *const u16, y: *const f32) -> f32;
         pub fn oxe_fp32_to_fp16_row(x: *const f32, y: *mut u16, n: i64);
         pub fn oxe_silu_f32(n: c_int, y: *mut f32, x: *const f32);
         pub fn oxe_swiglu_f32(n: c_int, y: *mut f32, gate: *const f32, up: *const f32);
@@ -1032,6 +1034,14 @@ pub mod ops {
     pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
         assert!(y.len() >= x.len());
         unsafe { ffi::oxe_vec_dot_f32(x.len() as i32, x.as_ptr(), y.as_ptr()) }
+    }
+    pub fn dot_bf16_bf16(x: &[u16], y: &[u16]) -> f32 {
+        assert!(y.len() >= x.len());
+        unsafe { ffi::oxe_vec_dot_bf16_bf16(x.len() as i32, x.as_ptr(), y.as_ptr()) }
+    }
+    pub fn dot_bf16_f32(x: &[u16], y: &[f32]) -> f32 {
+        assert!(y.len() >= x.len());
+        unsafe { ffi::oxe_vec_dot_bf16_f32(x.len() as i32, x.as_ptr(), y.as_ptr()) }
     }
     pub fn fp32_to_fp16(x: &[f32], y: &mut [u16]) {
         assert!(y.len() >= x.len());
