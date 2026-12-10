@@ -644,12 +644,26 @@ impl Qwen4Engine {
         }
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
+        // Attach blk.40 MTP head before NPU registration so blk.40 catch-up dense projections
+        // (eh_proj, hc_attn_down/up, attn_k/v) can be marked in m.npu_tensors when spec_depth > 0.
+        let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
+            match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
+                Ok(attached) => attached,
+                Err(e) => {
+                    eprintln!("qwen4-mtp: disabled ({e})");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         #[cfg(feature = "flash-npu")]
         let npu = if let Some(mode) = npu_mode {
-            let npu = qwen4exp::npu_prefill::Qwen4NpuPrefill::open(
+            let npu = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
                 &weights,
                 mode,
                 qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
+                mtp_attached,
             )
             .map_err(EngineError)?;
             for name in npu.tensor_names() {
@@ -715,17 +729,6 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
-            match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
-                Ok(attached) => attached,
-                Err(e) => {
-                    eprintln!("qwen4-mtp: disabled ({e})");
-                    false
-                }
-            }
-        } else {
-            false
-        };
         // The graph pads visible attention cells to 256 positions.
         let padded_ctx = context.next_multiple_of(256) as u32;
         let mut ctx = GraphCtx::try_new_kv(&model, padded_ctx, kv_v_q4).map_err(EngineError)?;
@@ -742,7 +745,11 @@ impl Qwen4Engine {
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::callback()),
                     ud,
                     npu.min_tokens,
-                )
+                );
+                ctx.set_npu_hc_mix_fn(
+                    Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
+                    ud,
+                );
             };
         }
         if let Some(ref gpu) = gpu {
@@ -911,20 +918,36 @@ impl Qwen4Engine {
         let Some(m) = &mut self.mtp else {
             return Ok(());
         };
+        let h_dim = m.h_dim;
         let Some((pos0, ids, hh)) = m.pending_catchup.take() else {
             return Ok(());
         };
         if !m.synced || ids.is_empty() {
             return Ok(());
         }
-        let n_threads = if ids.len() == 1 {
-            self.threads
-        } else {
-            self.threads_batch
-        };
-        self.ctx
-            .mtp_step(&ids, &hh, pos0, n_threads, false, &mut [])
-            .map_err(EngineError)?;
+        // Bound each catch-up call to 1024 tokens so blk.40.nextn.eh_proj (4*n rows x 4096)
+        // stays <= 32 MiB in oxn's 64 MiB activation buffer and peak scratch remains bounded.
+        const MTP_CATCHUP_CHUNK: usize = 1024;
+        let mut off = 0usize;
+        while off < ids.len() {
+            let chunk = (ids.len() - off).min(MTP_CATCHUP_CHUNK);
+            let n_threads = if chunk == 1 {
+                self.threads
+            } else {
+                self.threads_batch
+            };
+            self.ctx
+                .mtp_step(
+                    &ids[off..off + chunk],
+                    &hh[off * h_dim..(off + chunk) * h_dim],
+                    pos0 + off,
+                    n_threads,
+                    false,
+                    &mut [],
+                )
+                .map_err(EngineError)?;
+            off += chunk;
+        }
         Ok(())
     }
 

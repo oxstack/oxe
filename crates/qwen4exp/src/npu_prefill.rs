@@ -304,11 +304,41 @@ pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
     k >= 2048 && o >= 2048 && k.saturating_mul(o) >= 2048 * 4096
 }
 
+/// Whether a 2-D `blk.40` MTP head projection should be offloaded to the NPU during large
+/// catch-up (`want == 0`, `n >= npu_min_tokens`) passes.
+/// Selects only the 5 dense projections executed in `blk.40` catch-up (`eh_proj`, `hc_attn_down`,
+/// `hc_attn_up`, `attn_k`, `attn_v` — ~14.9 MiB W8 total), leaving draft-only `n=1` projections
+/// on CPU to avoid wasting DMA-heap or startup packing time.
+pub fn is_mtp_catchup_candidate(t: &TensorInfo) -> bool {
+    if t.shape.len() != 2 || !t.name.starts_with("blk.40.") {
+        return false;
+    }
+    if !matches!(
+        t.ty,
+        GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+    ) {
+        return false;
+    }
+    let k = t.shape[0] as usize;
+    let o = t.shape[1] as usize;
+    if k % 32 != 0 || o % 32 != 0 {
+        return false;
+    }
+    matches!(
+        t.name.as_str(),
+        "blk.40.nextn.eh_proj.weight"
+            | "blk.40.hc_attn_down.weight"
+            | "blk.40.hc_attn_up.weight"
+            | "blk.40.attn_k.weight"
+            | "blk.40.attn_v.weight"
+    )
+}
+
 fn candidate_priority(t: &TensorInfo) -> u8 {
     let k = t.shape[0] as usize;
     let o = t.shape[1] as usize;
     if k >= 2048 && o >= 2048 {
-        0 // largest trunk projections first
+        0 // largest trunk projections + blk.40.nextn.eh_proj first
     } else if t.name.ends_with(".ffn_gate_shexp.weight") || t.name.ends_with(".ffn_up_shexp.weight")
     {
         1 // fused shared-expert gate+up (overlapped with CPU MoE)
@@ -316,8 +346,10 @@ fn candidate_priority(t: &TensorInfo) -> u8 {
         || t.name.ends_with(".hc_attn_up.weight")
         || t.name.ends_with(".hc_ffn_down.weight")
         || t.name.ends_with(".hc_ffn_up.weight")
+        || t.name == "blk.40.attn_k.weight"
+        || t.name == "blk.40.attn_v.weight"
     {
-        2 // HyperConnection down/up (343.6 GFLOPs / 512 tok)
+        2 // HyperConnection down/up (343.6 GFLOPs / 512 tok) + blk.40 catch-up K/V
     } else {
         3 // ffn_down_shexp (42.9 GFLOPs / 512 tok)
     }
@@ -473,11 +505,23 @@ impl Drop for Qwen4NpuPrefill {
 
 impl Qwen4NpuPrefill {
     /// Open an `oxn` backend (`"emu"` or `"device"`, optionally suffixed with `:fp16` or `:w8`)
-    /// and pack eligible Qwen4-35B-A3B dense trunk matrices for prefill offload.
+    /// and pack eligible Qwen4-35B-A3B dense trunk matrices (plus `blk.40` MTP catch-up
+    /// projections when present) for prefill offload.
     pub fn open(
         weights: &gguf::qwen4::Weights,
         mode: &str,
         min_tokens: usize,
+    ) -> Result<Box<Self>, String> {
+        Self::open_with_mtp(weights, mode, min_tokens, !weights.mtp_tensors.is_empty())
+    }
+
+    /// Like [`Self::open`], with explicit control over whether `blk.40` MTP catch-up projections
+    /// (`eh_proj`, `hc_attn_down`, `hc_attn_up`, `attn_k`, `attn_v`) are packed onto the NPU.
+    pub fn open_with_mtp(
+        weights: &gguf::qwen4::Weights,
+        mode: &str,
+        min_tokens: usize,
+        include_mtp: bool,
     ) -> Result<Box<Self>, String> {
         let (backend_mode, fmt_override) = match mode.split_once(':') {
             Some((m, f)) => (m, Some(f)),
@@ -499,6 +543,15 @@ impl Qwen4NpuPrefill {
             .filter(|(_, t)| is_candidate_tensor(t))
             .map(|(s, t)| (*s, t))
             .collect();
+        if include_mtp {
+            candidates.extend(
+                weights
+                    .mtp_tensors
+                    .iter()
+                    .filter(|(_, t)| is_mtp_catchup_candidate(t))
+                    .map(|(s, t)| (*s, t)),
+            );
+        }
         candidates.sort_by_key(|(_, t)| candidate_priority(t));
         if candidates.is_empty() {
             return Err("qwen4-npu: no eligible dense trunk tensors found".into());
@@ -1086,6 +1139,211 @@ impl Qwen4NpuPrefill {
         npu_mm_cb
     }
 
+    pub fn hc_mix_callback() -> crate::graph::NpuHcMixFn {
+        npu_hc_mix_cb
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn neon_sigmoid_f32x4(
+        x: core::arch::aarch64::float32x4_t,
+    ) -> core::arch::aarch64::float32x4_t {
+        use core::arch::aarch64::*;
+        let one = vdupq_n_f32(1.0);
+        let z = vminq_f32(
+            vmaxq_f32(vnegq_f32(x), vdupq_n_f32(-80.0)),
+            vdupq_n_f32(80.0),
+        );
+        let n = vrndnq_f32(vmulq_f32(z, vdupq_n_f32(1.4426950408889634)));
+        let r = vfmsq_f32(
+            vfmsq_f32(z, n, vdupq_n_f32(0.693145751953125)),
+            n,
+            vdupq_n_f32(1.428606765330187e-6),
+        );
+        let mut p = vdupq_n_f32(1.0 / 120.0);
+        p = vfmaq_f32(vdupq_n_f32(1.0 / 24.0), p, r);
+        p = vfmaq_f32(vdupq_n_f32(1.0 / 6.0), p, r);
+        p = vfmaq_f32(vdupq_n_f32(0.5), p, r);
+        p = vfmaq_f32(one, p, r);
+        p = vfmaq_f32(one, p, r);
+        let ni = vcvtq_s32_f32(n);
+        let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ni, vdupq_n_s32(127))));
+        let d = vfmaq_f32(one, p, pow2n);
+        let mut inv = vrecpeq_f32(d);
+        inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+        inv = vmulq_f32(inv, vrecpsq_f32(d, inv));
+        inv
+    }
+
+    #[inline(always)]
+    unsafe fn fuse_hc4_strip(
+        x0: *const f32,
+        x1: *const f32,
+        x2: *const f32,
+        x3: *const f32,
+        g0: *const f32,
+        g1: *const f32,
+        g2: *const f32,
+        g3: *const f32,
+        dst: *mut f32,
+        len: usize,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let vinv = vdupq_n_f32(0.25);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let mut acc = vmulq_f32(
+                    vld1q_f32(x0.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g0.add(i))),
+                );
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(x1.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g1.add(i))),
+                );
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(x2.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g2.add(i))),
+                );
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(x3.add(i)),
+                    Self::neon_sigmoid_f32x4(vld1q_f32(g3.add(i))),
+                );
+                vst1q_f32(dst.add(i), vmulq_f32(acc, vinv));
+                i += 4;
+            }
+            while i < len {
+                let s0 = 1.0f32 / (1.0f32 + (-*g0.add(i)).exp());
+                let s1 = 1.0f32 / (1.0f32 + (-*g1.add(i)).exp());
+                let s2 = 1.0f32 / (1.0f32 + (-*g2.add(i)).exp());
+                let s3 = 1.0f32 / (1.0f32 + (-*g3.add(i)).exp());
+                *dst.add(i) = 0.25f32
+                    * (*x0.add(i) * s0 + *x1.add(i) * s1 + *x2.add(i) * s2 + *x3.add(i) * s3);
+                i += 1;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..len {
+                let s0 = 1.0f32 / (1.0f32 + (-*g0.add(i)).exp());
+                let s1 = 1.0f32 / (1.0f32 + (-*g1.add(i)).exp());
+                let s2 = 1.0f32 / (1.0f32 + (-*g2.add(i)).exp());
+                let s3 = 1.0f32 / (1.0f32 + (-*g3.add(i)).exp());
+                *dst.add(i) = 0.25f32
+                    * (*x0.add(i) * s0 + *x1.add(i) * s1 + *x2.add(i) * s2 + *x3.add(i) * s3);
+            }
+        }
+    }
+
+    /// Fused L1-hot unpack of `NpuOut` (`[4 * embd, t]`) directly into
+    /// `mixed[d, tok] = 0.25 * sum_{s=0..4} xn[d, s, tok] * sigmoid(gate[s * embd + d, tok])`.
+    /// Unpacks 4 × 32×32 tiles (16 KiB total) inside L1 cache so the 16 MiB `gate` tensor
+    /// is never materialized in DRAM.
+    fn unpack_hc_mix_slice(
+        out: &NpuOut,
+        embd: usize,
+        t: usize,
+        xn: *const f32,
+        mixed: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> bool {
+        if embd == 0 || embd % 32 != 0 {
+            return false;
+        }
+        let n_full = t / 32;
+        let rt0 = n_full * ith / nth;
+        let rt1 = n_full * (ith + 1) / nth;
+        let mut g0 = [0.0f32; 32 * 32];
+        let mut g1 = [0.0f32; 32 * 32];
+        let mut g2 = [0.0f32; 32 * 32];
+        let mut g3 = [0.0f32; 32 * 32];
+        for rt in rt0..rt1 {
+            let tok_base = rt * 32;
+            let mut d0 = 0usize;
+            while d0 < embd {
+                // SAFETY: `out` is valid between barriers; `rt` ranges are disjoint across threads.
+                let ok = unsafe {
+                    out.tile_rows_checked(rt, d0, 32, &mut g0)
+                        && out.tile_rows_checked(rt, embd + d0, 32, &mut g1)
+                        && out.tile_rows_checked(rt, 2 * embd + d0, 32, &mut g2)
+                        && out.tile_rows_checked(rt, 3 * embd + d0, 32, &mut g3)
+                };
+                if !ok {
+                    return false;
+                }
+                for r in 0..32 {
+                    let tok = tok_base + r;
+                    let roff = r * 32;
+                    // SAFETY: disjoint token rows `tok` across threads; `xn` is `[4 * embd, t]`, `mixed` is `[embd, t]`.
+                    unsafe {
+                        let xb = xn.add(tok * 4 * embd + d0);
+                        Self::fuse_hc4_strip(
+                            xb,
+                            xb.add(embd),
+                            xb.add(2 * embd),
+                            xb.add(3 * embd),
+                            g0.as_ptr().add(roff),
+                            g1.as_ptr().add(roff),
+                            g2.as_ptr().add(roff),
+                            g3.as_ptr().add(roff),
+                            mixed.add(tok * embd + d0),
+                            32,
+                        );
+                    }
+                }
+                d0 += 32;
+            }
+        }
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        if tail_n > 0 {
+            let tr0 = tail_start + tail_n * ith / nth;
+            let tr1 = tail_start + tail_n * (ith + 1) / nth;
+            let mut r0 = [0.0f32; 32];
+            let mut r1 = [0.0f32; 32];
+            let mut r2 = [0.0f32; 32];
+            let mut r3 = [0.0f32; 32];
+            for row in tr0..tr1 {
+                let mut d0 = 0usize;
+                while d0 < embd {
+                    // SAFETY: `out` is valid between barriers; tail rows are disjoint across threads.
+                    let ok = unsafe {
+                        out.row_checked(row, d0, &mut r0)
+                            && out.row_checked(row, embd + d0, &mut r1)
+                            && out.row_checked(row, 2 * embd + d0, &mut r2)
+                            && out.row_checked(row, 3 * embd + d0, &mut r3)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    // SAFETY: disjoint tail rows across threads.
+                    unsafe {
+                        let xb = xn.add(row * 4 * embd + d0);
+                        Self::fuse_hc4_strip(
+                            xb,
+                            xb.add(embd),
+                            xb.add(2 * embd),
+                            xb.add(3 * embd),
+                            r0.as_ptr(),
+                            r1.as_ptr(),
+                            r2.as_ptr(),
+                            r3.as_ptr(),
+                            mixed.add(row * embd + d0),
+                            32,
+                        );
+                    }
+                    d0 += 32;
+                }
+            }
+        }
+        true
+    }
+
     fn pack_slice(act: &NpuAct, k: usize, t: usize, x: &[f32], ith: usize, nth: usize) -> bool {
         let n_full = t / 32;
         let rt0 = n_full * ith / nth;
@@ -1645,6 +1903,292 @@ impl Qwen4NpuPrefill {
             Err("qwen4-npu: wait failed".into())
         }
     }
+
+    /// Synchronous fused `hc_up` + `hc_pre_gated` across `nth` threads without materializing `gate`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_hc_mix_mt(
+        &self,
+        name: &str,
+        k: usize,
+        embd: usize,
+        t: usize,
+        lo: &[f32],
+        xn: *const f32,
+        mixed: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> Result<(), String> {
+        let o = 4 * embd;
+        if nth <= 1 {
+            if self.failed.load(Ordering::Acquire) {
+                return Err("qwen4-npu: fault latched".into());
+            }
+            self.drain_async();
+            let Some(lin) = self.linears.get(name) else {
+                return Err(format!("qwen4-npu: unplaced tensor {name}"));
+            };
+            if lin.k != k || lin.o != o || lo.len() != t * k {
+                return Err(format!(
+                    "qwen4-npu: shape mismatch for {name} (got {k}x{o}x{t}, placed {}x{})",
+                    lin.k, lin.o
+                ));
+            }
+            let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+            let act = ctx.act_zero_pad(lin.session, 0, t, lin.k, lin.kc)?;
+            if !Self::pack_slice(&act, k, t, lo, 0, 1) {
+                return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
+            }
+            let out = ctx.run(lin, &act)?;
+            if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, 0, 1) {
+                return Err("qwen4-npu: nonfinite output".into());
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut ctx_guard = None;
+        let mut lin_opt: Option<&NpuLinear> = None;
+        if ith == 0 {
+            self.pack_err.store(false, Ordering::Relaxed);
+            self.unpack_err.store(false, Ordering::Relaxed);
+            let setup: Result<(&NpuLinear, NpuAct), String> = (|| {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err("qwen4-npu: fault latched".into());
+                }
+                self.drain_async();
+                let lin = self
+                    .linears
+                    .get(name)
+                    .ok_or_else(|| format!("qwen4-npu: unplaced tensor {name}"))?;
+                if lin.k != k || lin.o != o || lo.len() != t * k {
+                    return Err(format!(
+                        "qwen4-npu: shape mismatch for {name} (got {k}x{o}x{t}, placed {}x{})",
+                        lin.k, lin.o
+                    ));
+                }
+                let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
+                let act = guard.act_zero_pad(lin.session, 0, t, lin.k, lin.kc)?;
+                ctx_guard = Some(guard);
+                Ok((lin, act))
+            })();
+            // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match setup {
+                Ok((lin, act)) => {
+                    lin_opt = Some(lin);
+                    st.ok = true;
+                    st.act = Some(act);
+                    st.out = None;
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.act = None;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let (ok_pack, act_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.act)
+        };
+        if ok_pack {
+            if let Some(act) = act_opt {
+                if !Self::pack_slice(&act, k, t, lo, ith, nth) {
+                    self.pack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        if ith == 0 {
+            let run_res: Result<Option<NpuOut>, String> = if !ok_pack {
+                Ok(None)
+            } else if self.pack_err.load(Ordering::Acquire) {
+                Err("qwen4-npu: nonfinite or fp16-overflow activation".into())
+            } else {
+                let guard = ctx_guard.as_ref().expect("ctx_guard present when ok");
+                let lin = lin_opt.expect("lin present when ok");
+                let act = act_opt.expect("act present when ok");
+                guard.run(lin, &act).map(Some)
+            };
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match run_res {
+                Ok(Some(out)) => {
+                    st.out = Some(out);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    st.ok = false;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait_yield(nth);
+
+        let (ok_unpack, out_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.out)
+        };
+        if ok_unpack {
+            if let Some(out) = out_opt {
+                if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, ith, nth) {
+                    self.unpack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        if ith == 0 {
+            drop(ctx_guard);
+            let st = unsafe { &mut *self.mt_slot.get() };
+            if st.ok && self.unpack_err.load(Ordering::Acquire) {
+                st.ok = false;
+                st.err = Some("qwen4-npu: nonfinite output".into());
+            }
+            if st.ok {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let res = {
+            let st = unsafe { &*self.mt_slot.get() };
+            if st.ok {
+                Ok(())
+            } else if ith == 0 {
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: eval_hc_mix failed".into()))
+            } else {
+                Err("qwen4-npu: eval_hc_mix failed".into())
+            }
+        };
+        self.mt_bar.wait(nth);
+        res
+    }
+
+    /// Cooperative async wait + fused `hc_pre_gated` unpack: awaits the in-flight Hexagon HMX
+    /// `hc_up` result and unpacks directly into `mixed` inside L1 without materializing `gate`.
+    /// Returns exact pure-wait microseconds on `ith == 0`.
+    fn wait_hc_mix_mt(
+        &self,
+        embd: usize,
+        t: usize,
+        xn: *const f32,
+        mixed: *mut f32,
+        ith: usize,
+        nth: usize,
+    ) -> Result<c_int, String> {
+        if nth <= 1 {
+            let (run_res, wait_us) = {
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                let wait_us = if s.result.is_some() {
+                    0u32
+                } else {
+                    let tw = std::time::Instant::now();
+                    while s.result.is_none() {
+                        if !s.in_flight && s.job.is_none() {
+                            return Err("qwen4-npu: wait_hc_mix without pending launch".into());
+                        }
+                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                    }
+                    tw.elapsed().as_micros().min(1_000_000) as u32
+                };
+                (s.result.take().expect("result checked Some"), wait_us)
+            };
+            let out = run_res?;
+            if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, 0, 1) {
+                return Err("qwen4-npu: nonfinite output".into());
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            return Ok(wait_us as c_int);
+        }
+
+        let mut wait_us: u32 = 0;
+        if ith == 0 {
+            self.unpack_err.store(false, Ordering::Relaxed);
+            let run_res: Result<NpuOut, String> = {
+                let mut s = self
+                    .async_slot
+                    .lock()
+                    .expect("qwen4-npu: async_slot poisoned");
+                if s.result.is_none() {
+                    let tw = std::time::Instant::now();
+                    while s.result.is_none() {
+                        if !s.in_flight && s.job.is_none() {
+                            break;
+                        }
+                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+                    }
+                    wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
+                }
+                s.result
+                    .take()
+                    .unwrap_or_else(|| Err("qwen4-npu: wait_hc_mix without pending launch".into()))
+            };
+            let st = unsafe { &mut *self.mt_slot.get() };
+            match run_res {
+                Ok(out) => {
+                    st.ok = true;
+                    st.out = Some(out);
+                    st.err = None;
+                }
+                Err(e) => {
+                    st.ok = false;
+                    st.out = None;
+                    st.err = Some(e);
+                }
+            }
+        }
+        self.mt_bar.wait_yield(nth);
+
+        let (ok_unpack, out_opt) = {
+            let st = unsafe { &*self.mt_slot.get() };
+            (st.ok, st.out)
+        };
+        if ok_unpack {
+            if let Some(out) = out_opt {
+                if !Self::unpack_hc_mix_slice(&out, embd, t, xn, mixed, ith, nth) {
+                    self.unpack_err.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.mt_bar.wait(nth);
+
+        let unpack_failed = self.unpack_err.load(Ordering::Acquire);
+        if ok_unpack && !unpack_failed {
+            if ith == 0 {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(t as u64, Ordering::Relaxed);
+            }
+            return Ok(if ith == 0 { wait_us as c_int } else { 0 });
+        }
+        if ith == 0 {
+            if unpack_failed {
+                Err("qwen4-npu: nonfinite output".into())
+            } else {
+                let st = unsafe { &*self.mt_slot.get() };
+                Err(st
+                    .err
+                    .clone()
+                    .unwrap_or_else(|| "qwen4-npu: wait_hc_mix failed".into()))
+            }
+        } else {
+            Err("qwen4-npu: wait_hc_mix failed".into())
+        }
+    }
 }
 
 #[cfg(feature = "npu-device")]
@@ -1705,6 +2249,67 @@ unsafe extern "C" fn npu_mm_cb(
         Err(e) => {
             if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
                 eprintln!("qwen4-npu: disabled after error ({e}); falling back to CPU");
+            }
+            -1
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn npu_hc_mix_cb(
+    w_name: *const c_char,
+    k: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    lo: *const f32,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int {
+    if w_name.is_null()
+        || (lo.is_null() && mixed.is_null())
+        || ud.is_null()
+        || k <= 0
+        || embd <= 0
+        || hc != 4
+        || t <= 0
+        || ith < 0
+        || nth <= 0
+        || ith >= nth
+    {
+        return -1;
+    }
+    let npu = &*(ud as *const Qwen4NpuPrefill);
+    let Ok(name) = CStr::from_ptr(w_name).to_str() else {
+        npu.failed.store(true, Ordering::Release);
+        return -1;
+    };
+    let (ku, eu, tu) = (k as usize, embd as usize, t as usize);
+    let res: Result<c_int, String> = if mixed.is_null() {
+        let ls = std::slice::from_raw_parts(lo, tu * ku);
+        npu.launch_mt(name, ku, 4 * eu, tu, ls, ith as usize, nth as usize)
+            .map(|()| 0)
+    } else if lo.is_null() {
+        if xn.is_null() {
+            return -1;
+        }
+        npu.wait_hc_mix_mt(eu, tu, xn, mixed, ith as usize, nth as usize)
+    } else {
+        if xn.is_null() {
+            return -1;
+        }
+        let ls = std::slice::from_raw_parts(lo, tu * ku);
+        npu.eval_hc_mix_mt(name, ku, eu, tu, ls, xn, mixed, ith as usize, nth as usize)
+            .map(|()| 0)
+    };
+    match res {
+        Ok(rc) => rc,
+        Err(e) => {
+            if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
+                eprintln!("qwen4-npu: hc_mix disabled after error ({e}); falling back to CPU");
             }
             -1
         }
@@ -2082,5 +2687,290 @@ mod tests {
         assert_eq!(slices[2].slab_slot, slices[3].slab_slot);
         assert_eq!(v041.pd_used_slots(), base_slots + 2);
         assert_eq!(v041.pd_reserved_bytes(), base_bytes + (1 << 20));
+    }
+
+    #[test]
+    fn mtp_catchup_candidate_filter_selects_only_catchup_dense_projections() {
+        let mk = |name: &str, shape: &[u64], ty: GgmlType| TensorInfo {
+            name: name.to_string(),
+            shape: shape.to_vec(),
+            ty,
+            offset: 0,
+        };
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.nextn.eh_proj.weight",
+            &[4096, 2048],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_down.weight",
+            &[8192, 256],
+            GgmlType::Q4_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_up.weight",
+            &[256, 8192],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_k.weight",
+            &[2048, 512],
+            GgmlType::Q5_K
+        )));
+        assert!(is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_v.weight",
+            &[2048, 512],
+            GgmlType::Q4_K
+        )));
+        // Draft-only / tiny / unsupported quant tensors must be excluded.
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_attn_inject.weight",
+            &[8192, 4],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_q.weight",
+            &[2048, 8192],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.attn_output.weight",
+            &[4096, 2048],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.hc_ffn_down.weight",
+            &[8192, 256],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.ffn_gate_exps.weight",
+            &[2048, 512, 256],
+            GgmlType::Q5_K
+        )));
+        assert!(!is_mtp_catchup_candidate(&mk(
+            "blk.40.indexer.k_proj.weight",
+            &[2048, 128],
+            GgmlType(30)
+        )));
+    }
+
+    #[test]
+    fn qwen4_npu_hc_mix_matches_f32_gate_reference() {
+        // Non-multiple-of-32 T exercises both 32-token L1 tile strips and tail rows.
+        let (k, embd, hc, t) = (256usize, 128usize, 4usize, 67usize);
+        let o = hc * embd;
+        let (raw, _f32_w) = make_q8_0_matrix(o, k);
+        let backend: Box<dyn Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+        let mut ctx = NpuCtx::new(
+            backend,
+            NpuConfig {
+                budget_bytes: 64 << 20,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 2,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 32 << 20,
+                audit: false,
+            },
+        )
+        .unwrap();
+        let lin = ctx
+            .add_linear("blk.0.hc_attn_up.weight", &raw, o, k, None)
+            .unwrap()
+            .unwrap();
+        let mut linears = HashMap::new();
+        linears.insert("blk.0.hc_attn_up.weight".to_string(), lin);
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_thread) =
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+        let npu = Qwen4NpuPrefill {
+            ctx,
+            pd_usage: Arc::new(PdUsage::new(1)),
+            linears,
+            mt_bar: SpinBarrier::default(),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
+            pack_err: AtomicBool::new(false),
+            unpack_err: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            min_tokens: 32,
+            fmt: WFmt::W8,
+            placed_bytes: o * k,
+            moe: None,
+            moe_slab_supported: false,
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
+        };
+
+        let mut lo = vec![0.0f32; t * k];
+        for (i, v) in lo.iter_mut().enumerate() {
+            *v = ((i * 29) % 113) as f32 * 0.015 - 0.85;
+        }
+        let mut xn = vec![0.0f32; t * o];
+        for (i, v) in xn.iter_mut().enumerate() {
+            *v = ((i * 19) % 89) as f32 * 0.02 - 0.88;
+        }
+
+        // Reference: materialize full F32 `gate` via npu.eval, then exact f64 hc_pre_gated.
+        let mut gate_ref = vec![0.0f32; t * o];
+        npu.eval("blk.0.hc_attn_up.weight", k, o, t, &lo, &mut gate_ref)
+            .unwrap();
+        let mut mixed_ref = vec![0.0f32; t * embd];
+        for tok in 0..t {
+            for d in 0..embd {
+                let mut acc = 0.0f64;
+                for s in 0..hc {
+                    let xv = xn[(tok * hc + s) * embd + d] as f64;
+                    let gv = gate_ref[tok * o + s * embd + d] as f64;
+                    acc += xv / (1.0 + (-gv).exp());
+                }
+                mixed_ref[tok * embd + d] = (0.25 * acc) as f32;
+            }
+        }
+
+        let cname = std::ffi::CString::new("blk.0.hc_attn_up.weight").unwrap();
+        let mut first_fused = Vec::new();
+        for &nth in &[1usize, 8usize] {
+            // 1. Synchronous fused eval_hc_mix_mt
+            let mut mixed_sync = vec![0.0f32; t * embd];
+            let m_addr = mixed_sync.as_mut_ptr() as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let lo_ref = &lo;
+                    let xn_ref = &xn;
+                    let cname_ref = &cname;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_mix_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                lo_ref.as_ptr(),
+                                xn_ref.as_ptr(),
+                                m_addr as *mut f32,
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0, "sync hc_mix failed rc={rc}");
+                    });
+                }
+            });
+            let max_d = mixed_sync
+                .iter()
+                .zip(mixed_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_d < 1e-5,
+                "sync hc_mix max_d={max_d:.3e} exceeds 1e-5 (nth={nth})"
+            );
+            if first_fused.is_empty() {
+                first_fused = mixed_sync.clone();
+            } else {
+                assert_eq!(mixed_sync, first_fused, "nth={nth} sync must match nth=1 bit-for-bit");
+            }
+
+            // 2. Async launch + wait_hc_mix_mt
+            let mut mixed_async = vec![0.0f32; t * embd];
+            let ma_addr = mixed_async.as_mut_ptr() as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let lo_ref = &lo;
+                    let cname_ref = &cname;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_mix_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                lo_ref.as_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert_eq!(rc, 0, "async launch hc_mix failed rc={rc}");
+                    });
+                }
+            });
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let npu_ref = &npu;
+                    let xn_ref = &xn;
+                    let cname_ref = &cname;
+                    sc.spawn(move || {
+                        let rc = unsafe {
+                            npu_hc_mix_cb(
+                                cname_ref.as_ptr(),
+                                k as i64,
+                                embd as i64,
+                                hc as i64,
+                                t as i64,
+                                std::ptr::null(),
+                                xn_ref.as_ptr(),
+                                ma_addr as *mut f32,
+                                ith as c_int,
+                                nth as c_int,
+                                (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                            )
+                        };
+                        assert!(rc >= 0, "async wait hc_mix failed rc={rc}");
+                    });
+                }
+            });
+            assert_eq!(
+                mixed_async, first_fused,
+                "nth={nth} async hc_mix must match sync bit-for-bit"
+            );
+        }
+
+        // Nonfinite activation must fail cleanly and latch fallback.
+        lo[0] = f32::NAN;
+        let mut mixed_bad = vec![0.0f32; t * embd];
+        let mb_addr = mixed_bad.as_mut_ptr() as usize;
+        std::thread::scope(|sc| {
+            for ith in 0..4usize {
+                let npu_ref = &npu;
+                let lo_ref = &lo;
+                let xn_ref = &xn;
+                let cname_ref = &cname;
+                sc.spawn(move || {
+                    let rc = unsafe {
+                        npu_hc_mix_cb(
+                            cname_ref.as_ptr(),
+                            k as i64,
+                            embd as i64,
+                            hc as i64,
+                            t as i64,
+                            lo_ref.as_ptr(),
+                            xn_ref.as_ptr(),
+                            mb_addr as *mut f32,
+                            ith as c_int,
+                            4,
+                            (npu_ref as *const Qwen4NpuPrefill).cast_mut().cast(),
+                        )
+                    };
+                    assert_ne!(rc, 0);
+                });
+            }
+        });
+        assert!(npu.failed.load(Ordering::Acquire));
     }
 }

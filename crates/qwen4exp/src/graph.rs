@@ -105,6 +105,20 @@ pub type NpuMmFn = unsafe extern "C" fn(
     ud: *mut c_void,
 ) -> c_int;
 
+pub type NpuHcMixFn = unsafe extern "C" fn(
+    w_name: *const c_char,
+    k: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    lo: *const f32,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
 kernel_decls! {
     fn fg_model_new(
         refs: *const FgTensorRef,
@@ -137,10 +151,18 @@ kernel_decls! {
     fn fg_selftest_attn(n_kv: c_int, n_rows: c_int) -> c_int;
     fn fg_set_repack_ops(ops: *const FgRepackOps);
     fn fg_model_mark_repacked(m: *mut FgModel, name: *const c_char) -> c_int;
+    fn fg_model_init_tok_cache(
+        m: *mut FgModel,
+        fd: c_int,
+        file_off: u64,
+        n_prefix: i32,
+    ) -> c_int;
     fn fg_selftest_repack(nth: c_int) -> c_int;
     fn fg_selftest_fast_ops(nth: c_int) -> c_int;
+    fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
@@ -621,6 +643,23 @@ impl GraphModel {
         if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
             model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
         }
+        // Pre-warm the hot BPE prefix (0..8192) + 4096-slot dynamic raw-row cache (~13.5-16.5 MiB)
+        // for `token_embd.weight` so both trunk `model.input_embed` and `blk.40` `mtp_tok_embd`
+        // avoid MADV_RANDOM mmap page faults while staying 100% bitwise identical to ggml_get_rows.
+        #[cfg(target_arch = "aarch64")]
+        if let Some((shard, t)) = weights
+            .tensors
+            .iter()
+            .find(|(_, t)| t.name == "token_embd.weight")
+        {
+            let file_off = weights.files[*shard].header.data_offset + t.offset;
+            let fd = weights.files[*shard].file().as_raw_fd();
+            // SAFETY: valid model and open shard fd (C side dup()s fd and owns its duplicate).
+            let rc = unsafe { fg_model_init_tok_cache(model.m, fd, file_off, 8192) };
+            if rc != 0 {
+                eprintln!("qwen4-embd: tok_cache init skipped (rc={rc}); using mmap get_rows");
+            }
+        }
         Ok(model)
     }
 
@@ -1041,6 +1080,12 @@ impl GraphCtx {
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
+    /// Attach an optional fused `hc_up` + `hc_pre_gated` NPU callback (eliminates 16 MiB F32 `gate` in DRAM).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_hc_mix_fn(&mut self, f: Option<NpuHcMixFn>, ud: *mut c_void) {
+        fg_ctx_set_npu_hc_mix_fn(self.c, f, ud)
+    }
     /// Attach an optional Vulkan GPU dense prefill offload callback (e.g. Adreno X1-45).
     /// # Safety
     /// `ud` must stay valid while the context evaluates.
@@ -1296,6 +1341,14 @@ pub fn selftest_ple_conv(nth: usize) -> bool {
     unsafe { fg_selftest_ple_conv(nth as c_int) == 0 }
 }
 
+/// Model-free bitwise parity test of `fg_tok_embd_op` (hot BPE prefix + 4096-slot dynamic cache
+/// + parallel pread) vs `ggml_get_rows` across F32/Q4_K/Q5_K/IQ4_NL and intra-batch slot collisions.
+#[cfg(target_arch = "aarch64")]
+pub fn selftest_tok_embd(nth: usize) -> bool {
+    // SAFETY: self-contained model-free check.
+    unsafe { fg_selftest_tok_embd(nth as c_int) == 0 }
+}
+
 /// Multi-column dense matmul self-test (synthetic, no model): tiles == scalar definitions, op bitwise == ggml_mul_mat.
 pub fn selftest_dense(nth: usize) -> bool {
     // SAFETY: self-contained.
@@ -1433,6 +1486,14 @@ mod s1_tests {
     fn ple_conv_silu_prefill_parity() {
         assert!(super::selftest_ple_conv(1));
         assert!(super::selftest_ple_conv(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn tok_embd_cache_selftest() {
+        assert!(super::selftest_tok_embd(1));
+        assert!(super::selftest_tok_embd(4));
+        assert!(super::selftest_tok_embd(8));
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1608,6 +1669,13 @@ mod s1_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fuse_ffn_router_selftest() {
+        assert!(unsafe { super::fg_selftest_fuse_ffn(1) == 0 });
+        assert!(unsafe { super::fg_selftest_fuse_ffn(8) == 0 });
     }
 
     #[cfg(target_arch = "aarch64")]
