@@ -10,7 +10,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Mutex;
 
-use crate::{Backend, Buf, GemmArgs, GemmStats, MoeFfnArgs};
+use crate::{Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeFfnArgs};
 
 #[repr(C)]
 struct Opaque {
@@ -776,5 +776,75 @@ impl Backend for Device {
     fn supports_moe_ffn_slab(&mut self) -> bool {
         let caps = self.query_info_caps();
         (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::MOE_CAP_PER_EXPERT_WSLOT) != 0
+    }
+
+    fn hc_chain(&mut self, session: usize, h: &HcChainArgs) -> Result<GemmStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("hc_chain session out of range".into());
+        }
+        if self.imports.is_readonly(session as u32, h.y_slot) {
+            return Err("hc_chain output is read-only weight slot".into());
+        }
+        let a = [
+            h.x_slot,
+            h.x_off,
+            h.wd_slot,
+            h.wd_off,
+            h.wu_slot,
+            h.wu_off,
+            h.y_slot,
+            h.y_off,
+            h.r_tot,
+            h.k,
+            h.m,
+            h.o,
+            h.scale_f32_bits,
+            h.flags,
+        ];
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                16,
+                a.as_ptr(),
+                14,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn HC_CHAIN: {}", err_text(&err.map(|c| c as u8))));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s: wall,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[GV_DEQ] as u64,
+            steps: v[GV_STEPS],
+            r: v[GV_ROWBLK],
+            c: v[GV_COLBLK],
+        })
+    }
+
+    fn supports_hc_chain(&mut self) -> bool {
+        (self.query_info_caps() & crate::HC_CAP_CHAIN) != 0
     }
 }

@@ -398,6 +398,8 @@ struct fg_ctx {
     void * npu_mm_ud = nullptr;
     fg_npu_hc_mix_fn npu_hc_mix_fn = nullptr;
     void * npu_hc_mix_ud = nullptr;
+    fg_npu_hc_chain_fn npu_hc_chain_fn = nullptr;
+    void * npu_hc_chain_ud = nullptr;
     int npu_min_tokens = 64;
     int64_t npu_max_act_bytes = 32LL << 20;
     int64_t npu_max_out_bytes = 64LL << 20;
@@ -3472,6 +3474,159 @@ void npu_hc_up_mix_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                                    dst_f + (size_t) t * (size_t) embd, embd, 1);
             }
         }
+    }
+}
+
+// L2-hot CPU fallback for fused `hc_down -> scale(0.25)*SiLU -> hc_up -> hc_pre_gated`:
+// computes `lo [M, T]` (tiny, 1 KiB/token) and feeds straight into `repack_hc_up_mix_slice_f32` or generic vec_dot.
+static void cpu_hc_chain_mix_slice_f32(
+    const ggml_tensor * w_down, const ggml_tensor * w_up,
+    const float * xn_f, float * dst_f, int64_t embd, int64_t T, int ith, int nth) {
+    const int64_t K = w_down->ne[0], M = w_down->ne[1], O = w_up->ne[1];
+    const float inv_hc = 1.0f / (float) HC;
+    const int64_t t0 = T * ith / nth;
+    const int64_t t1 = T * (ith + 1) / nth;
+    if (t0 >= t1) return;
+    const int64_t nt = t1 - t0;
+    const bool dn_rep = fg_is_repacked(w_down) && g_repack_ops.gemv_q4k && repack_type_ok(w_down->type);
+    const bool up_rep = fg_is_repacked(w_up) && g_repack_ops.gemv_q4k && repack_type_ok(w_up->type);
+    thread_local std::vector<float> lo_buf;
+    if ((int64_t) lo_buf.size() < nt * M) lo_buf.resize((size_t) (nt * M));
+
+    // Stage 1 + 2: per-thread slice of lo = SiLU(0.25 * (xn * w_down^T))
+    if (dn_rep) {
+        const ggml_type wty = w_down->type;
+        const bool is_q80 = (wty == GGML_TYPE_Q8_0);
+        const size_t qrb = repack_act_row_bytes(wty, K);
+        const auto * wp = (const uint8_t *) w_down->data;
+        thread_local std::vector<uint8_t> qrow;
+        if (qrow.size() < qrb) qrow.resize(qrb);
+        for (int64_t i = 0; i < nt; ++i) {
+            const float * xt = xn_f + (size_t) (t0 + i) * (size_t) K;
+            if (is_q80) g_repack_ops.quant_row_q80(xt, qrow.data(), K);
+            else        g_repack_ops.quant_row_q8k(xt, qrow.data(), K);
+            repack_gemv(wty, (int) K, lo_buf.data() + (size_t) i * (size_t) M, wp, qrow.data(), (int) M);
+        }
+    } else {
+        const auto * tr = ggml_get_type_traits_cpu(w_down->type);
+        const ggml_type vdt = tr->vec_dot_type;
+        const size_t qrb = ggml_row_size(vdt, K);
+        thread_local std::vector<uint8_t> qrow;
+        if (qrow.size() < qrb) qrow.resize(qrb);
+        for (int64_t i = 0; i < nt; ++i) {
+            const float * xt = xn_f + (size_t) (t0 + i) * (size_t) K;
+            const void * qin = xt;
+            if (vdt != GGML_TYPE_F32) {
+                ggml_get_type_traits_cpu(vdt)->from_float(xt, qrow.data(), K);
+                qin = qrow.data();
+            }
+            float * lr = lo_buf.data() + (size_t) i * (size_t) M;
+            for (int64_t r = 0; r < M; ++r) {
+                float s = 0.0f;
+                tr->vec_dot((int) K, &s, 0, (const char *) w_down->data + (size_t) r * w_down->nb[1], 0, qin, 0, 1);
+                lr[r] = s;
+            }
+        }
+    }
+    for (int64_t i = 0; i < nt * M; ++i) {
+        const float g = lo_buf[(size_t) i] * inv_hc;
+        lo_buf[(size_t) i] = g / (1.0f + std::exp(-g));
+    }
+
+    // Stage 3: hc_up + hc_pre_gated on this thread's slice [t0..t1)
+    if (up_rep) {
+        repack_hc_up_mix_slice_f32(w_up, lo_buf.data(), xn_f + (size_t) t0 * (size_t) O,
+                                   dst_f + (size_t) t0 * (size_t) embd, embd, nt, 0, 1);
+    } else {
+        const auto * tr = ggml_get_type_traits_cpu(w_up->type);
+        const ggml_type vdt = tr->vec_dot_type;
+        const size_t qrb = ggml_row_size(vdt, M);
+        thread_local std::vector<uint8_t> qrow;
+        thread_local std::vector<float> grow;
+        if (qrow.size() < qrb) qrow.resize(qrb);
+        if ((int64_t) grow.size() < O) grow.resize((size_t) O);
+        for (int64_t i = 0; i < nt; ++i) {
+            const float * lt = lo_buf.data() + (size_t) i * (size_t) M;
+            const void * qin = lt;
+            if (vdt != GGML_TYPE_F32) {
+                ggml_get_type_traits_cpu(vdt)->from_float(lt, qrow.data(), M);
+                qin = qrow.data();
+            }
+            for (int64_t r = 0; r < O; ++r) {
+                float s = 0.0f;
+                tr->vec_dot((int) M, &s, 0, (const char *) w_up->data + (size_t) r * w_up->nb[1], 0, qin, 0, 1);
+                grow[(size_t) r] = s;
+            }
+            fg_hc4_reduce_rows(xn_f + (size_t) (t0 + i) * (size_t) O, grow.data(),
+                               dst_f + (size_t) (t0 + i) * (size_t) embd, embd, 1);
+        }
+    }
+}
+
+// Synchronous fused in-VTCM `OXN_OP_HC_CHAIN` + L1-hot `hc_pre_gated` op:
+// src = {w_down [K, M], w_up [M, 4*embd], xn [4*embd, T]} -> dst [embd, T].
+void npu_hc_chain_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w_down = dst->src[0];
+    const ggml_tensor * w_up   = dst->src[1];
+    const ggml_tensor * xn     = dst->src[2];
+    const int64_t K = w_down->ne[0], M = w_down->ne[1];
+    const int64_t embd = dst->ne[0], T = dst->ne[1];
+    const float * xn_f = (const float *) xn->data;
+    float * dst_f = (float *) dst->data;
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_hc_chain_fn) {
+        rc = c->npu_hc_chain_fn(FG_HC_CHAIN_SYNC, w_down->name, w_up->name, K, M, embd, HC, T,
+                                xn_f, dst_f, ith, nth, c->npu_hc_chain_ud);
+    }
+    if (rc < 0) {
+        if (c && ith == 0) c->npu_failed = true;
+        cpu_hc_chain_mix_slice_f32(w_down, w_up, xn_f, dst_f, embd, T, ith, nth);
+    }
+}
+
+// Async launch half of `npu_hc_chain_mix_op`: packs `xn [K, T]` on all `nth` threads and kicks off
+// Hexagon `OXN_OP_HC_CHAIN` (`hc_down -> scale(0.25)*SiLU -> hc_up` in VTCM).
+void npu_hc_chain_mix_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w_down = dst->src[0];
+    const ggml_tensor * w_up   = dst->src[1];
+    const ggml_tensor * xn     = dst->src[2];
+    const int64_t K = w_down->ne[0], M = w_down->ne[1], embd = w_up->ne[1] / HC;
+    const int64_t T = ggml_nelements(xn) / K;
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_hc_chain_fn) {
+        rc = c->npu_hc_chain_fn(FG_HC_CHAIN_LAUNCH, w_down->name, w_up->name, K, M, embd, HC, T,
+                                (const float *) xn->data, nullptr, ith, nth, c->npu_hc_chain_ud);
+    }
+    if (ith == 0) {
+        ((float *) dst->data)[0] = (rc == 0) ? (float) T : -1.0f;
+        if (rc != 0 && c) c->npu_failed = true;
+    }
+}
+
+// Async wait half of `npu_hc_chain_mix_op`: awaits `OXN_OP_HC_CHAIN` and performs L1-hot fused unpack
+// into `mixed`, with fault-latched CPU fallback.
+void npu_hc_chain_mix_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w_down = dst->src[0];
+    const ggml_tensor * w_up   = dst->src[1];
+    const ggml_tensor * xn     = dst->src[2];
+    const ggml_tensor * tok    = dst->src[3];
+    const int64_t K = w_down->ne[0], M = w_down->ne[1];
+    const int64_t embd = dst->ne[0], T = dst->ne[1];
+    const float tok_v = ((const float *) tok->data)[0];
+    const int64_t t_npu = (tok_v >= 0.0f) ? (int64_t) tok_v : -1;
+    const float * xn_f = (const float *) xn->data;
+    float * dst_f = (float *) dst->data;
+    int rc = -1;
+    if (t_npu == T && c && !c->npu_failed && c->npu_hc_chain_fn) {
+        rc = c->npu_hc_chain_fn(FG_HC_CHAIN_WAIT, w_down->name, w_up->name, K, M, embd, HC, T,
+                                xn_f, dst_f, ith, nth, c->npu_hc_chain_ud);
+    }
+    if (rc < 0) {
+        if (c && ith == 0) c->npu_failed = true;
+        cpu_hc_chain_mix_slice_f32(w_down, w_up, xn_f, dst_f, embd, T, ith, nth);
     }
 }
 
@@ -6631,6 +6786,32 @@ struct G {
             xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
             cb(xn, "hc_norm", il);
         }
+        if (can_npu_hc_chain(w_down, w_up, xn)) {
+            if (w_inject && !inject) {
+                // Single-RPC in-VTCM `hc_down -> scale*SiLU -> hc_up` overlapped with CPU `w_inject`!
+                ggml_tensor * la[3] = {w_down, w_up, xn};
+                ggml_tensor * c_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3,
+                                                     npu_hc_chain_mix_launch_op, GGML_N_TASKS_MAX, &c);
+                cb(c_tok, "npu_hc_chain_launch", il);
+                ggml_build_forward_expand(gf, c_tok);
+                ggml_tensor * inj_mm = mm(w_inject, xn);
+                cb(inj_mm, "hc_inject_mm", il);
+                inject = ggml_scale(ctx0, inj_mm, 1.0f / (float) HC);
+                cb(inject, "hc_inject", il);
+                ggml_build_forward_expand(gf, inject);
+                ggml_tensor * wa[4] = {w_down, w_up, xn, c_tok};
+                ggml_tensor * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
+                                                     wa, 4, npu_hc_chain_mix_wait_op, GGML_N_TASKS_MAX, &c);
+                cb(mixed, "hc_chain_mixed", il);
+                return {mixed, inject};
+            } else {
+                ggml_tensor * ca[3] = {w_down, w_up, xn};
+                ggml_tensor * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
+                                                     ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
+                cb(mixed, "hc_chain_mixed", il);
+                return {mixed, inject};
+            }
+        }
         ggml_tensor * lo_raw = nullptr;
         if (!inject && !cols_exact && c.npu_mm_fn && !c.npu_failed && w_inject &&
             m.npu_tensors.count(w_down) && xn->type == GGML_TYPE_F32 && ggml_is_contiguous(xn) &&
@@ -7966,6 +8147,41 @@ struct G {
         return mixed;
     }
 
+    bool can_npu_hc_chain(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+        const int64_t hc_dim = HC * m.shape.embedding;
+        if (cols_exact || !c.npu_hc_chain_fn || c.npu_failed ||
+            !m.npu_tensors.count(w_down) || !m.npu_tensors.count(w_up) ||
+            xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn) ||
+            w_down->ne[2] != 1 || w_down->ne[3] != 1 ||
+            w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
+            w_down->ne[0] != hc_dim || w_up->ne[0] != w_down->ne[1] || w_up->ne[1] != hc_dim ||
+            w_down->ne[1] <= 0 || w_down->ne[1] > 512 || (w_down->ne[1] % 32) != 0 ||
+            (m.shape.embedding % 32) != 0) {
+            return false;
+        }
+        return npu_fits(xn->ne[1], hc_dim, hc_dim);
+    }
+
+    NpuAsyncOp launch_hc_chain_full(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn,
+                                    const char * name, int il) {
+        ggml_tensor * la[3] = {w_down, w_up, xn};
+        ggml_tensor * tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3,
+                                           npu_hc_chain_mix_launch_op, GGML_N_TASKS_MAX, &c);
+        cb(tok, name, il);
+        ggml_build_forward_expand(gf, tok);
+        return {true, true, w_down, w_up, xn, tok, nullptr};
+    }
+
+    ggml_tensor * wait_hc_chain_full(const NpuAsyncOp & op, ggml_tensor * xn, const char * name, int il) {
+        const int64_t nt = xn->ne[1];
+        ggml_tensor * wa[4] = {op.w, op.w2, xn, op.tok};
+        ggml_tensor * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
+                                             wa, 4, npu_hc_chain_mix_wait_op, GGML_N_TASKS_MAX, &c);
+        cb(mixed, name, il);
+        ggml_build_forward_expand(gf, mixed);
+        return mixed;
+    }
+
     NpuAsyncOp launch_qkv_gate_full(const Layer & L, ggml_tensor * cur, int il) {
         const int64_t K = L.wqkv->ne[0], O = L.wqkv->ne[1] + L.wqkv_gate->ne[1];
         const int64_t nt = cur->ne[1];
@@ -8462,22 +8678,43 @@ struct G {
         const int64_t hc_dim = HC * m.shape.embedding;
         ggml_tensor * xn = nullptr;
         ggml_tensor * inject = nullptr;
-        ggml_tensor * lo_raw = nullptr;
-        if (try_build_hc_norm_inject(res, L.hc_attn_norm, L.hc_attn_inject, s.nt, il, "hc_norm", "hc_inject", xn, inject)) {
-            lo_raw = mm(L.hc_attn_down, xn);
-        } else {
+        ggml_tensor * attn_in = nullptr;
+        const bool fused_inj = try_build_hc_norm_inject(
+            res, L.hc_attn_norm, L.hc_attn_inject, s.nt, il, "hc_norm", "hc_inject", xn, inject);
+        if (!fused_inj) {
             xn = ggml_reshape_2d(ctx0, build_norm(res, L.hc_attn_norm, -1), hc_dim, s.nt);
             cb(xn, "hc_norm", il);
-            NpuAsyncOp dn_op = launch_mm_full(L.hc_attn_down, xn, "npu_hc_down_launch", il);
-            inject = ggml_scale(ctx0, mm(L.hc_attn_inject, xn), 1.0f / (float) HC);
-            cb(inject, "hc_inject", il);
-            ggml_build_forward_expand(gf, inject);
-            lo_raw = wait_mm_full(dn_op, "npu_hc_down_wait", il);
         }
-        ggml_tensor * lo = build_scale_silu(lo_raw, il);
-        NpuAsyncOp up_op = launch_hc_up_full(L.hc_attn_up, lo, "npu_hc_up_launch", il);
-        ggml_tensor * attn_in = wait_hc_up_full(up_op, xn, "hc_up_mixed", il);
-        ggml_build_forward_expand(gf, attn_in);
+        if (can_npu_hc_chain(L.hc_attn_down, L.hc_attn_up, xn)) {
+            if (!fused_inj) {
+                NpuAsyncOp ch_op = launch_hc_chain_full(L.hc_attn_down, L.hc_attn_up, xn, "npu_hc_chain_launch", il);
+                inject = ggml_scale(ctx0, mm(L.hc_attn_inject, xn), 1.0f / (float) HC);
+                cb(inject, "hc_inject", il);
+                ggml_build_forward_expand(gf, inject);
+                attn_in = wait_hc_chain_full(ch_op, xn, "hc_chain_mixed", il);
+            } else {
+                ggml_tensor * ca[3] = {L.hc_attn_down, L.hc_attn_up, xn};
+                attn_in = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, s.nt, 1, 1,
+                                         ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
+                cb(attn_in, "hc_chain_mixed", il);
+                ggml_build_forward_expand(gf, attn_in);
+            }
+        } else {
+            ggml_tensor * lo_raw = nullptr;
+            if (fused_inj) {
+                lo_raw = mm(L.hc_attn_down, xn);
+            } else {
+                NpuAsyncOp dn_op = launch_mm_full(L.hc_attn_down, xn, "npu_hc_down_launch", il);
+                inject = ggml_scale(ctx0, mm(L.hc_attn_inject, xn), 1.0f / (float) HC);
+                cb(inject, "hc_inject", il);
+                ggml_build_forward_expand(gf, inject);
+                lo_raw = wait_mm_full(dn_op, "npu_hc_down_wait", il);
+            }
+            ggml_tensor * lo = build_scale_silu(lo_raw, il);
+            NpuAsyncOp up_op = launch_hc_up_full(L.hc_attn_up, lo, "npu_hc_up_launch", il);
+            attn_in = wait_hc_up_full(up_op, xn, "hc_up_mixed", il);
+            ggml_build_forward_expand(gf, attn_in);
+        }
 
         ggml_tensor * attn_out = nullptr;
         if (is_recr(il)) {
@@ -8559,19 +8796,39 @@ struct G {
         const int64_t hc_dim = HC * m.shape.embedding;
         ggml_tensor * xn = nullptr;
         ggml_tensor * inject = nullptr;
-        ggml_tensor * lo_raw = nullptr;
-        if (try_build_hc_norm_inject(res, L.hc_ffn_norm, L.hc_ffn_inject, s.nt, il, "hc_norm", "hc_inject", xn, inject)) {
-            lo_raw = mm(L.hc_ffn_down, xn);
-        } else {
+        ggml_tensor * ffn_in = nullptr;
+        const bool fused_inj = try_build_hc_norm_inject(
+            res, L.hc_ffn_norm, L.hc_ffn_inject, s.nt, il, "hc_norm", "hc_inject", xn, inject);
+        if (!fused_inj) {
             xn = ggml_reshape_2d(ctx0, build_norm(res, L.hc_ffn_norm, -1), hc_dim, s.nt);
-            NpuAsyncOp dn_op = launch_mm_full(L.hc_ffn_down, xn, "npu_hc_down_launch", il);
-            inject = ggml_scale(ctx0, mm(L.hc_ffn_inject, xn), 1.0f / (float) HC);
-            ggml_build_forward_expand(gf, inject);
-            lo_raw = wait_mm_full(dn_op, "npu_hc_down_wait", il);
         }
-        ggml_tensor * lo = build_scale_silu(lo_raw, il);
-        NpuAsyncOp up_op = launch_hc_up_full(L.hc_ffn_up, lo, "npu_hc_up_launch", il);
-        ggml_tensor * ffn_in = wait_hc_up_full(up_op, xn, "hc_up_mixed", il);
+        if (can_npu_hc_chain(L.hc_ffn_down, L.hc_ffn_up, xn)) {
+            if (!fused_inj) {
+                NpuAsyncOp ch_op = launch_hc_chain_full(L.hc_ffn_down, L.hc_ffn_up, xn, "npu_hc_chain_launch", il);
+                inject = ggml_scale(ctx0, mm(L.hc_ffn_inject, xn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inject);
+                ffn_in = wait_hc_chain_full(ch_op, xn, "hc_chain_mixed", il);
+            } else {
+                ggml_tensor * ca[3] = {L.hc_ffn_down, L.hc_ffn_up, xn};
+                ffn_in = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, s.nt, 1, 1,
+                                        ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
+                cb(ffn_in, "hc_chain_mixed", il);
+                ggml_build_forward_expand(gf, ffn_in);
+            }
+        } else {
+            ggml_tensor * lo_raw = nullptr;
+            if (fused_inj) {
+                lo_raw = mm(L.hc_ffn_down, xn);
+            } else {
+                NpuAsyncOp dn_op = launch_mm_full(L.hc_ffn_down, xn, "npu_hc_down_launch", il);
+                inject = ggml_scale(ctx0, mm(L.hc_ffn_inject, xn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inject);
+                lo_raw = wait_mm_full(dn_op, "npu_hc_down_wait", il);
+            }
+            ggml_tensor * lo = build_scale_silu(lo_raw, il);
+            NpuAsyncOp up_op = launch_hc_up_full(L.hc_ffn_up, lo, "npu_hc_up_launch", il);
+            ffn_in = wait_hc_up_full(up_op, xn, "hc_up_mixed", il);
+        }
         NpuAsyncOp sh_op = launch_shexp_gu_full(L, ffn_in, il);
         auto [sel, weights] = build_router_slice(ffn_in, s.nt, il);
         ggml_tensor * cur3 = ggml_reshape_3d(ctx0, ffn_in, m.shape.embedding, 1, s.nt);
@@ -8610,45 +8867,85 @@ struct G {
             cb(xn_ffn, "hc_norm_ffn", il_ffn);
         }
 
-        // HMX: hc_ffn_down(M_ffn) || CPU: [hc_ffn_inject if unfused] + fused hc_attn_norm_inject(M_attn)
-        NpuAsyncOp hdn_ffn_op = launch_mm_full(Lf.hc_ffn_down, xn_ffn, "npu_hc_ffn_dn_launch", il_ffn);
-        if (!fused_ffn_inj) {
-            inj_ffn = ggml_scale(ctx0, mm(Lf.hc_ffn_inject, xn_ffn), 1.0f / (float) HC);
-            ggml_build_forward_expand(gf, inj_ffn);
-        }
-        ggml_tensor * xn_attn = nullptr;
         ggml_tensor * inj_attn = nullptr;
-        const bool fused_attn_inj = try_build_hc_norm_inject(
-            res_attn, La.hc_attn_norm, La.hc_attn_inject, s_attn.nt, il_attn, "hc_norm_attn", "hc_inject_attn", xn_attn, inj_attn);
-        if (!fused_attn_inj) {
-            xn_attn = ggml_reshape_2d(ctx0, build_norm(res_attn, La.hc_attn_norm, -1), hc_dim, s_attn.nt);
-            cb(xn_attn, "hc_norm_attn", il_attn);
+        ggml_tensor * ffn_in = nullptr, * attn_in = nullptr;
+        ggml_tensor * sel_ffn = nullptr, * w_ffn = nullptr;
+        if (can_npu_hc_chain(Lf.hc_ffn_down, Lf.hc_ffn_up, xn_ffn) &&
+            c.npu_hc_chain_fn && !c.npu_failed &&
+            m.npu_tensors.count(La.hc_attn_down) && m.npu_tensors.count(La.hc_attn_up) &&
+            npu_fits(s_attn.nt, hc_dim, hc_dim)) {
+            // Wave 3C + 3A: 2 single-RPC in-VTCM `OXN_OP_HC_CHAIN` calls + zero-repack fused `hc_norm_inject`!
+            // HMX #1: hc_ffn_chain(M_ffn) || CPU: [hc_ffn_inject if unfused] + fused hc_attn_norm_inject(M_attn)
+            NpuAsyncOp hch_ffn_op = launch_hc_chain_full(Lf.hc_ffn_down, Lf.hc_ffn_up, xn_ffn, "npu_hc_ffn_chain_launch", il_ffn);
+            if (!fused_ffn_inj) {
+                inj_ffn = ggml_scale(ctx0, mm(Lf.hc_ffn_inject, xn_ffn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inj_ffn);
+            }
+            ggml_tensor * xn_attn = nullptr;
+            const bool fused_attn_inj = try_build_hc_norm_inject(
+                res_attn, La.hc_attn_norm, La.hc_attn_inject, s_attn.nt, il_attn, "hc_norm_attn", "hc_inject_attn", xn_attn, inj_attn);
+            if (!fused_attn_inj) {
+                xn_attn = ggml_reshape_2d(ctx0, build_norm(res_attn, La.hc_attn_norm, -1), hc_dim, s_attn.nt);
+                cb(xn_attn, "hc_norm_attn", il_attn);
+                ggml_build_forward_expand(gf, xn_attn);
+                inj_attn = ggml_scale(ctx0, mm(La.hc_attn_inject, xn_attn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inj_attn);
+            } else {
+                ggml_build_forward_expand(gf, xn_attn);
+            }
+            ffn_in = wait_hc_chain_full(hch_ffn_op, xn_ffn, "hc_ffn_mixed", il_ffn);
+
+            // HMX #2: hc_attn_chain(M_attn) || CPU: router(M_ffn) (~70 ms/1K hides hc_attn_chain 100%!)
+            NpuAsyncOp hch_attn_op = launch_hc_chain_full(La.hc_attn_down, La.hc_attn_up, xn_attn, "npu_hc_attn_chain_launch", il_attn);
+            auto [s_r, w_r] = build_router_slice(ffn_in, s_ffn.nt, il_ffn);
+            sel_ffn = s_r;
+            w_ffn = w_r;
+            ggml_build_forward_expand(gf, sel_ffn);
+            ggml_build_forward_expand(gf, w_ffn);
+            attn_in = wait_hc_chain_full(hch_attn_op, xn_attn, "hc_attn_mixed", il_attn);
+        } else {
+            // Legacy 2-op HC path (backward-compatible with pre-HC_CHAIN skels):
+            // HMX: hc_ffn_down(M_ffn) || CPU: [hc_ffn_inject if unfused] + fused hc_attn_norm_inject(M_attn)
+            NpuAsyncOp hdn_ffn_op = launch_mm_full(Lf.hc_ffn_down, xn_ffn, "npu_hc_ffn_dn_launch", il_ffn);
+            if (!fused_ffn_inj) {
+                inj_ffn = ggml_scale(ctx0, mm(Lf.hc_ffn_inject, xn_ffn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inj_ffn);
+            }
+            ggml_tensor * xn_attn = nullptr;
+            const bool fused_attn_inj = try_build_hc_norm_inject(
+                res_attn, La.hc_attn_norm, La.hc_attn_inject, s_attn.nt, il_attn, "hc_norm_attn", "hc_inject_attn", xn_attn, inj_attn);
+            if (!fused_attn_inj) {
+                xn_attn = ggml_reshape_2d(ctx0, build_norm(res_attn, La.hc_attn_norm, -1), hc_dim, s_attn.nt);
+                cb(xn_attn, "hc_norm_attn", il_attn);
+            }
+            ggml_build_forward_expand(gf, xn_attn);
+            ggml_tensor * lo_ffn_raw = wait_mm_full(hdn_ffn_op, "npu_hc_ffn_dn_wait", il_ffn);
+
+            // HMX: hc_attn_down(M_attn) || CPU: scale_silu(lo_ffn) + [hc_attn_inject if unfused]
+            NpuAsyncOp hdn_attn_op = launch_mm_full(La.hc_attn_down, xn_attn, "npu_hc_attn_dn_launch", il_attn);
+            ggml_tensor * lo_ffn = build_scale_silu(lo_ffn_raw, il_ffn);
+            ggml_build_forward_expand(gf, lo_ffn);
+            if (!fused_attn_inj) {
+                inj_attn = ggml_scale(ctx0, mm(La.hc_attn_inject, xn_attn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inj_attn);
+            }
+            ggml_tensor * lo_attn_raw = wait_mm_full(hdn_attn_op, "npu_hc_attn_dn_wait", il_attn);
+
+            // HMX: hc_ffn_up_mix(M_ffn) || CPU: scale_silu(lo_attn)
+            NpuAsyncOp hup_ffn_op = launch_hc_up_full(Lf.hc_ffn_up, lo_ffn, "npu_hc_ffn_up_launch", il_ffn);
+            ggml_tensor * lo_attn = build_scale_silu(lo_attn_raw, il_attn);
+            ggml_build_forward_expand(gf, lo_attn);
+            ffn_in = wait_hc_up_full(hup_ffn_op, xn_ffn, "hc_ffn_mixed", il_ffn);
+
+            // HMX: hc_attn_up_mix(M_attn) || CPU: router(M_ffn) (~70 ms/1K hides hc_attn_up 100%!)
+            NpuAsyncOp hup_attn_op = launch_hc_up_full(La.hc_attn_up, lo_attn, "npu_hc_attn_up_launch", il_attn);
+            auto [s_r, w_r] = build_router_slice(ffn_in, s_ffn.nt, il_ffn);
+            sel_ffn = s_r;
+            w_ffn = w_r;
+            ggml_build_forward_expand(gf, sel_ffn);
+            ggml_build_forward_expand(gf, w_ffn);
+            attn_in = wait_hc_up_full(hup_attn_op, xn_attn, "hc_attn_mixed", il_attn);
         }
-        ggml_build_forward_expand(gf, xn_attn);
-        ggml_tensor * lo_ffn_raw = wait_mm_full(hdn_ffn_op, "npu_hc_ffn_dn_wait", il_ffn);
-
-        // HMX: hc_attn_down(M_attn) || CPU: scale_silu(lo_ffn) + [hc_attn_inject if unfused]
-        NpuAsyncOp hdn_attn_op = launch_mm_full(La.hc_attn_down, xn_attn, "npu_hc_attn_dn_launch", il_attn);
-        ggml_tensor * lo_ffn = build_scale_silu(lo_ffn_raw, il_ffn);
-        ggml_build_forward_expand(gf, lo_ffn);
-        if (!fused_attn_inj) {
-            inj_attn = ggml_scale(ctx0, mm(La.hc_attn_inject, xn_attn), 1.0f / (float) HC);
-            ggml_build_forward_expand(gf, inj_attn);
-        }
-        ggml_tensor * lo_attn_raw = wait_mm_full(hdn_attn_op, "npu_hc_attn_dn_wait", il_attn);
-
-        // HMX: hc_ffn_up_mix(M_ffn) || CPU: scale_silu(lo_attn)
-        NpuAsyncOp hup_ffn_op = launch_hc_up_full(Lf.hc_ffn_up, lo_ffn, "npu_hc_ffn_up_launch", il_ffn);
-        ggml_tensor * lo_attn = build_scale_silu(lo_attn_raw, il_attn);
-        ggml_build_forward_expand(gf, lo_attn);
-        ggml_tensor * ffn_in = wait_hc_up_full(hup_ffn_op, xn_ffn, "hc_ffn_mixed", il_ffn);
-
-        // HMX: hc_attn_up_mix(M_attn) || CPU: router(M_ffn) (~70 ms/1K hides hc_attn_up 100%!)
-        NpuAsyncOp hup_attn_op = launch_hc_up_full(La.hc_attn_up, lo_attn, "npu_hc_attn_up_launch", il_attn);
-        auto [sel_ffn, w_ffn] = build_router_slice(ffn_in, s_ffn.nt, il_ffn);
-        ggml_build_forward_expand(gf, sel_ffn);
-        ggml_build_forward_expand(gf, w_ffn);
-        ggml_tensor * attn_in = wait_hc_up_full(hup_attn_op, xn_attn, "hc_attn_mixed", il_attn);
 
         // HMX: qkv_gate / wq (M_attn) || CPU: beta+alpha (GDN) OR qsa_sel+K+V (QSA) + sh_gate(M_ffn)
         ggml_tensor * sh_gate_ffn = nullptr;
@@ -11206,6 +11503,12 @@ void fg_ctx_set_npu_hc_mix_fn(fg_ctx * c, fg_npu_hc_mix_fn fn, void * userdata) 
     c->npu_hc_mix_ud = userdata;
 }
 
+void fg_ctx_set_npu_hc_chain_fn(fg_ctx * c, fg_npu_hc_chain_fn fn, void * userdata) {
+    if (!c) return;
+    c->npu_hc_chain_fn = fn;
+    c->npu_hc_chain_ud = userdata;
+}
+
 int fg_model_mark_gpu(fg_model * m, const char * name) {
     if (!m || !name) return -1;
     auto it = m->by_name.find(name);
@@ -12237,6 +12540,7 @@ int fg_selftest_dual_microbatch(int nth) {
         std::vector<float> pending_out;
         int64_t n_dense_launches = 0;
         int64_t n_hc_launches = 0;
+        int64_t n_hc_chain_launches = 0;
         int64_t n_moe_async = 0;
         // Pending async MoE result staged between FG_EXP_BATCH_LAUNCH and FG_EXP_BATCH_WAIT
         int pending_moe_il = -1;
@@ -12364,6 +12668,57 @@ int fg_selftest_dual_microbatch(int nth) {
         return npu->protocol_err ? -1 : 0;
     };
 
+    auto mock_hc_chain_cb = [](int phase, const char * w_down_name, const char * w_up_name,
+                               int64_t K, int64_t M, int64_t embd, int64_t hc, int64_t T,
+                               const float * xn, float * mixed,
+                               int ith, int nth, void * ud) -> int {
+        auto * npu = (MockNpu *) ud;
+        const int64_t O = hc * embd;
+        const float inv_hc = 1.0f / (float) hc;
+        if (ith == 0) {
+            auto run_chain = [&](std::vector<float> & gate_out) -> bool {
+                std::vector<float> lo((size_t) (M * T));
+                if (!npu->compute_mm(w_down_name, K, M, T, xn, lo.data())) return false;
+                for (float & v : lo) {
+                    const float g = v * inv_hc;
+                    v = g / (1.0f + std::exp(-g));
+                }
+                gate_out.resize((size_t) (O * T));
+                return npu->compute_mm(w_up_name, M, O, T, lo.data(), gate_out.data());
+            };
+            if (phase == FG_HC_CHAIN_LAUNCH) {
+                if (npu->dense_in_flight || npu->moe_in_flight) {
+                    std::fprintf(stderr, "fg_selftest_dual_microbatch FAIL protocol violation on hc_chain launch %s\n", w_down_name);
+                    npu->protocol_err = true;
+                }
+                npu->pending_name = w_down_name;
+                npu->pending_K = K;
+                npu->pending_O = O;
+                npu->pending_T = T;
+                if (!run_chain(npu->pending_out)) npu->protocol_err = true;
+                npu->dense_in_flight = true;
+                npu->n_hc_chain_launches++;
+            } else if (phase == FG_HC_CHAIN_WAIT) {
+                if (!npu->dense_in_flight || npu->pending_O != O || npu->pending_T != T) {
+                    npu->protocol_err = true;
+                } else {
+                    fg_hc4_reduce_rows(xn, npu->pending_out.data(), mixed, embd, T);
+                }
+                npu->dense_in_flight = false;
+            } else if (phase == FG_HC_CHAIN_SYNC) {
+                if (npu->dense_in_flight || npu->moe_in_flight) npu->protocol_err = true;
+                std::vector<float> gate;
+                if (!run_chain(gate)) npu->protocol_err = true;
+                else fg_hc4_reduce_rows(xn, gate.data(), mixed, embd, T);
+                npu->n_hc_chain_launches++;
+            } else {
+                npu->protocol_err = true;
+            }
+        }
+        npu->bar.wait(nth);
+        return npu->protocol_err ? -1 : 0;
+    };
+
     auto mock_expert_cb = [](const fg_expert_call * call, void * ud) {
         auto * npu = (MockNpu *) ud;
         if (call->kind == FG_EXP_CAP) {
@@ -12444,14 +12799,16 @@ int fg_selftest_dual_microbatch(int nth) {
 
     fg_ctx * ctx_ref = fg_ctx_new(m, N_CTX);
     fg_ctx * ctx_dual = fg_ctx_new(m, N_CTX);
+    fg_ctx * ctx_chain = fg_ctx_new(m, N_CTX);
     fg_options opts{};
     opts.rs_view = 1;
     opts.batch_min_tokens = 1;
     opts.fuse = 0;
     fg_ctx_set_options(ctx_ref, &opts);
     fg_ctx_set_options(ctx_dual, &opts);
+    fg_ctx_set_options(ctx_chain, &opts);
 
-    MockNpu npu_ref{m}, npu_dual{m};
+    MockNpu npu_ref{m}, npu_dual{m}, npu_chain{m};
     fg_ctx_set_npu_mm_fn(ctx_ref, mock_mm_cb, &npu_ref, 32);
     fg_ctx_set_npu_hc_mix_fn(ctx_ref, mock_hc_cb, &npu_ref);
     fg_ctx_set_expert_fn(ctx_ref, mock_expert_cb, &npu_ref);
@@ -12462,6 +12819,13 @@ int fg_selftest_dual_microbatch(int nth) {
     fg_ctx_set_expert_fn(ctx_dual, mock_expert_cb, &npu_dual);
     fg_ctx_set_expert_async(ctx_dual, 1);
     fg_ctx_set_dual_microbatch(ctx_dual, 1);
+
+    fg_ctx_set_npu_mm_fn(ctx_chain, mock_mm_cb, &npu_chain, 32);
+    fg_ctx_set_npu_hc_mix_fn(ctx_chain, mock_hc_cb, &npu_chain);
+    fg_ctx_set_npu_hc_chain_fn(ctx_chain, mock_hc_chain_cb, &npu_chain);
+    fg_ctx_set_expert_fn(ctx_chain, mock_expert_cb, &npu_chain);
+    fg_ctx_set_expert_async(ctx_chain, 1);
+    fg_ctx_set_dual_microbatch(ctx_chain, 1);
 
     auto max_diff_f32 = [](const float * a, const float * b, size_t n) -> double {
         double md = 0.0;
@@ -12631,8 +12995,43 @@ int fg_selftest_dual_microbatch(int nth) {
         }
     }
 
+    // Pass 5: Wave 3C `OXN_OP_HC_CHAIN` active on `ctx_chain` vs exact `ctx_ref` fresh pass!
+    if (ok) {
+        fg_ctx_free(ctx_ref);
+        ctx_ref = fg_ctx_new(m, N_CTX);
+        fg_ctx_set_options(ctx_ref, &opts);
+        MockNpu npu_ref2{m};
+        fg_ctx_set_npu_mm_fn(ctx_ref, mock_mm_cb, &npu_ref2, 32);
+        fg_ctx_set_npu_hc_mix_fn(ctx_ref, mock_hc_cb, &npu_ref2);
+        fg_ctx_set_expert_fn(ctx_ref, mock_expert_cb, &npu_ref2);
+        fg_ctx_set_dual_microbatch(ctx_ref, 0);
+
+        constexpr int NT5 = 131;
+        std::vector<int32_t> toks(NT5);
+        for (int i = 0; i < NT5; ++i) toks[i] = (int32_t) ((i * 37 + 11) % VOC_TOK);
+        std::vector<float> h_ref((size_t) NT5 * HC_DIM), h_chain((size_t) NT5 * HC_DIM);
+        std::vector<float> logits_chain((size_t) N_VOCAB);
+        fg_ext ext_ref{2, nullptr, h_ref.data(), nullptr, nullptr};
+        fg_ext ext_chain{2, nullptr, h_chain.data(), nullptr, nullptr};
+        const int r1 = fg_decode_impl(ctx_ref, toks.data(), NT5, nth, logits_ref.data(), nullptr, &ext_ref);
+        const int r2 = fg_decode_impl(ctx_chain, toks.data(), NT5, nth, logits_chain.data(), nullptr, &ext_chain);
+        const double dh = max_diff_f32(h_ref.data(), h_chain.data(), h_ref.size());
+        const double dl = max_diff_f32(logits_ref.data(), logits_chain.data(), (size_t) N_VOCAB);
+        const int32_t am1 = fg_row_argmax_neon(logits_ref.data(), N_VOCAB);
+        const int32_t am2 = fg_row_argmax_neon(logits_chain.data(), N_VOCAB);
+        if (r1 != 0 || r2 != 0 || npu_ref2.protocol_err || npu_chain.protocol_err ||
+            dh > 1e-4 || dl > 5e-4 || am1 != am2 ||
+            npu_chain.n_hc_chain_launches == 0 || npu_chain.n_hc_launches != 0 ||
+            npu_chain.dense_in_flight || npu_chain.moe_in_flight) {
+            std::fprintf(stderr, "fg_selftest_dual_microbatch FAIL hc_chain rc=(%d,%d) dh=%.3e dl=%.3e am=(%d,%d) hc_chain=%lld hc_legacy=%lld\n",
+                         r1, r2, dh, dl, am1, am2, (long long) npu_chain.n_hc_chain_launches, (long long) npu_chain.n_hc_launches);
+            ok = false;
+        }
+    }
+
     fg_ctx_free(ctx_ref);
     fg_ctx_free(ctx_dual);
+    fg_ctx_free(ctx_chain);
     fg_model_free(m);
     return ok ? 0 : 1;
 }
