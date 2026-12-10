@@ -175,6 +175,16 @@ kernel_decls! {
         s: *const *mut f32,
         scratch: *mut c_void,
     );
+    /// Dedicated 4-row x 2-token SMMLA kernel for IQ3_S R4 (half the work of gemm4 on np == 2).
+    pub fn pf_expert_iq3s_vl2(
+        ne00: i64,
+        vx: *const u8,
+        nrows: i64,
+        vy0: *const u8,
+        vy1: *const u8,
+        s0: *mut f32,
+        s1: *mut f32,
+    );
     pub fn pf_expert_iq4xs_scratch(ne00: i64, nrows: i64) -> usize;
     /// 8-token SMMLA tiles for raw IQ4_XS expert matrices.
     pub fn pf_expert_iq4xs_rows(
@@ -943,6 +953,29 @@ mod tests {
                     .collect::<Vec<_>>(),
                 got4[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "IQ3_S R4 gemm4 token {t} must be bitwise equal"
+            );
+        }
+        // pf_expert_iq3s_vl2 on first 2 tokens
+        let mut got2 = [vec![0f32; rows], vec![0f32; rows]];
+        unsafe {
+            pf_expert_iq3s_vl2(
+                k as i64,
+                r4.as_ptr(),
+                rows as i64,
+                acts[0..].as_ptr(),
+                acts[ab..].as_ptr(),
+                got2[0].as_mut_ptr(),
+                got2[1].as_mut_ptr(),
+            );
+        }
+        for t in 0..2 {
+            assert_eq!(
+                want[t * rows..(t + 1) * rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                got2[t].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "IQ3_S R4 pf_expert_iq3s_vl2 token {t} must be bitwise equal"
             );
         }
         // pf_expert_iq3s_rows on all 19 tokens

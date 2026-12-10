@@ -50,7 +50,7 @@ struct fg_mtp_ctx {
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
     ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 6)
-    fg_mtp_slot slots[7];            // [0]: want==1, n==1; [1..6]: want==0, n==1..6
+    fg_mtp_slot slots[12];           // [0..5]: want==1, n==1..6; [6..11]: want==0, n==1..6
 };
 
 static void fg_mtp_sub_free(fg_mtp_model * mm) {
@@ -582,7 +582,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1);
 
     const size_t graph_size = 2048;
-    const int slot_idx = (c->reuse_graph && ((want && n == 1) || (!want && n >= 1 && n <= 6))) ? (want ? 0 : n) : -1;
+    const int slot_idx = (c->reuse_graph && n >= 1 && n <= 6) ? (want ? (n - 1) : (5 + n)) : -1;
     const uint64_t key[6] = {
         (uint64_t) n | ((uint64_t) (want != 0) << 32),
         (uint64_t) n_kv | ((uint64_t) n_pool << 32),
@@ -662,14 +662,31 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
         if (!want) {
             g.build_layer_attn_kv_only(cur, il); // writes the head's K / V / indexer cells of these positions
         } else {
-            cur = g.build_layer_attn(cur, il); // writes the head's K / V / indexer cells of these positions
+            cur = g.build_layer_attn(cur, il); // writes the head's K / V / indexer cells of all n positions
             ggml_build_forward_expand(gf, cur);
+            if (n > 1) {
+                // Fused catch-up + draft: rows 0..n-2 only needed their blk.40 K/V/indexer cells
+                // updated above; slice to the last token (n - 1) so FFN + lm_head run on 1 token!
+                const size_t off_res = (size_t) (n - 1) * res_hc->nb[2];
+                res_hc = ggml_view_3d(ctx0, res_hc, res_hc->ne[0], res_hc->ne[1], 1,
+                                      res_hc->nb[1], res_hc->nb[2], off_res);
+                const size_t off_cur = (size_t) (n - 1) * cur->nb[1];
+                cur = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], off_cur);
+                if (attn_mix.inject) {
+                    const size_t off_inj = (size_t) (n - 1) * attn_mix.inject->nb[1];
+                    attn_mix.inject = ggml_view_2d(ctx0, attn_mix.inject, attn_mix.inject->ne[0], 1,
+                                                   attn_mix.inject->nb[1], off_inj);
+                }
+                g.n_tokens = 1;
+                c->opts.fuse = saved_fuse & (FG_FUSE_HC | FG_FUSE_ROUTER | FG_FUSE_HCPOST | FG_FUSE_COMB);
+            }
             res_hc = g.build_hc_combine(res_hc, cur, attn_mix.inject, il);
             G::hc_mix ffn_mix = g.build_hc_mix(res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, il);
             cur = g.build_layer_ffn(ffn_mix.cur, il);
             res_hc = g.build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+            g.n_tokens = n;
             // the next draft step reads the last row's residual as its h
-            ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, embd * HC, n);
+            ggml_tensor * flat = ggml_reshape_2d(ctx0, res_hc, embd * HC, 1);
             hrow = ggml_get_rows(ctx0, flat, g.inp_out_ids);
             g.cb(hrow, "h_nextn", il);
             ggml_set_output(hrow);
@@ -725,7 +742,7 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
     G & g = *gp;
     std::memcpy(g.inp_tokens->data, tokens, sizeof(int32_t) * n);
     std::memcpy(h_in->data, h, sizeof(float) * (size_t) embd * HC * (size_t) n);
-    if (g.inp_out_ids) ((int32_t *) g.inp_out_ids->data)[0] = n - 1;
+    if (g.inp_out_ids) ((int32_t *) g.inp_out_ids->data)[0] = 0;
     mtp_fill_attn_inputs(g, n, pos0, n_kv, n_pool, n_pool_real, new_pools, n_new_g);
 
     ggml_status st = GGML_STATUS_SUCCESS;

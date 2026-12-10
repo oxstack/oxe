@@ -14,18 +14,23 @@ const MTP_PROB_FLOOR: f32 = 0.45;
 const MTP_CUM_PROB_FLOOR: f32 = 0.35;
 const MTP_STATE_MAGIC: &[u8; 4] = b"MTP4";
 const PL_MAX_DEPTH: usize = 5; // T = 6 (matches MAX_VERIFY)
+const PL_HISTORY_CAP: usize = 32_768;
+const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];
 const MTP_VERIFY_COST: [f32; 5] = [1.00, 1.16, 1.30, 1.44, 1.58];
 const MTP_DRAFT_COST: f32 = 0.04;
 
 /// O(1) prompt-lookup N-gram drafter (5-gram when cold to avoid false positives on prose/system
-/// prompts; drops to 4-gram/3-gram once hit EWMA warms up in copy/edit/RAG stretches).
+/// prompts; drops to 4-gram/3-gram once hit EWMA warms up in copy/edit/RAG stretches), plus a
+/// persistent 32K-token cross-turn 5-gram history ring that survives `reset()`.
 /// Proposes up to `PL_MAX_DEPTH` (5) tokens in ~5 us with zero neural draft cost.
 struct PromptLookup {
     toks: Vec<u32>,
     idx5: HashMap<u64, u32>,
     idx4: HashMap<u64, u32>,
     idx3: HashMap<u64, u32>,
+    hist_toks: Vec<u32>,
+    hist_idx5: HashMap<u64, u32>,
     hit_ewma: f32,
     cooldown: u8,
 }
@@ -37,6 +42,8 @@ impl PromptLookup {
             idx5: HashMap::new(),
             idx4: HashMap::new(),
             idx3: HashMap::new(),
+            hist_toks: Vec::new(),
+            hist_idx5: HashMap::new(),
             hit_ewma: 0.0,
             cooldown: 0,
         }
@@ -67,7 +74,46 @@ impl PromptLookup {
         h ^ (c as u64)
     }
 
+    fn archive_to_history(&mut self) {
+        if self.toks.len() < 7 {
+            return;
+        }
+        // Append a sentinel boundary (`u32::MAX`) so cross-turn 5-grams never span two unrelated turns.
+        if !self.hist_toks.is_empty() {
+            self.hist_toks.push(u32::MAX);
+        }
+        let start = self.hist_toks.len();
+        self.hist_toks.extend_from_slice(&self.toks);
+        let n = self.hist_toks.len();
+        if n > PL_HISTORY_COMPACT {
+            let drop_n = n - PL_HISTORY_CAP;
+            self.hist_toks.drain(..drop_n);
+            self.hist_idx5.clear();
+            let hn = self.hist_toks.len();
+            if hn >= 7 {
+                for end in 5..=hn - 2 {
+                    let s = &self.hist_toks[end - 5..end];
+                    if s.contains(&u32::MAX) || self.hist_toks[end] == u32::MAX {
+                        continue;
+                    }
+                    self.hist_idx5
+                        .insert(Self::pack5(s[0], s[1], s[2], s[3], s[4]), end as u32);
+                }
+            }
+        } else if n >= start + 7 {
+            for end in (start + 5)..=(n - 2) {
+                let s = &self.hist_toks[end - 5..end];
+                if s.contains(&u32::MAX) || self.hist_toks[end] == u32::MAX {
+                    continue;
+                }
+                self.hist_idx5
+                    .insert(Self::pack5(s[0], s[1], s[2], s[3], s[4]), end as u32);
+            }
+        }
+    }
+
     fn clear(&mut self) {
+        self.archive_to_history();
         self.toks.clear();
         self.idx5.clear();
         self.idx4.clear();
@@ -198,6 +244,30 @@ impl PromptLookup {
                         .iter()
                         .map(|&t| t as i32)
                         .collect();
+                }
+            }
+        }
+        // Cross-turn fallback: strict 5-gram match against recent archived session turns.
+        if let Some(&end_u32) = self.hist_idx5.get(&Self::pack5(
+            tail5[0], tail5[1], tail5[2], tail5[3], tail5[4],
+        )) {
+            let end = end_u32 as usize;
+            let hn = self.hist_toks.len();
+            if end >= 5 && end + 2 <= hn && self.hist_toks[end - 5..end] == tail5 {
+                let cap = if self.hit_ewma >= 0.35 {
+                    max_k
+                } else {
+                    max_k.min(4)
+                };
+                let mut out = Vec::with_capacity(cap);
+                for &t in &self.hist_toks[end..hn.min(end + cap)] {
+                    if t == u32::MAX {
+                        break;
+                    }
+                    out.push(t as i32);
+                }
+                if out.len() >= 2 {
+                    return out;
                 }
             }
         }
@@ -637,7 +707,24 @@ impl Qwen4Engine {
             if !mtp_synced || mtp_cap == 0 {
                 return Ok(None);
             }
-            self.flush_mtp_catchup()?;
+            // If pending blk.40 catch-up ends right at `pos` and fits in the cached fused
+            // `want == 1` slot (catch_n + 1 <= 6), fuse catch-up + draft step i=0 into ONE
+            // blk.40 call (saving an entire blk.40 pass on every accepted cycle!).
+            let fused_i0 = {
+                let m = self.mtp.as_mut().unwrap();
+                let can_fuse = matches!(
+                    &m.pending_catchup,
+                    Some((p0, ids, _)) if *p0 + ids.len() == pos && !ids.is_empty() && ids.len() + 1 <= 6
+                );
+                if can_fuse {
+                    m.pending_catchup.take()
+                } else {
+                    None
+                }
+            };
+            if fused_i0.is_none() {
+                self.flush_mtp_catchup()?;
+            }
             let m = self.mtp.as_mut().unwrap();
             let k = m.effective_depth(mtp_cap);
             // Propose up to `k` high-confidence draft tokens with the blk.40 head.
@@ -647,11 +734,23 @@ impl Qwen4Engine {
             let mut tok = token as i32;
             let mut h_in = m.pending_h.clone();
             let mut cum_p = 1.0f32;
+            let mut fused_opt = fused_i0;
             for i in 0..k {
                 let mut h_out = std::mem::take(&mut m.chain);
-                let res = self
-                    .ctx
-                    .mtp_step(&[tok], &h_in, pos + i, self.threads, true, &mut h_out);
+                let res = if i == 0 {
+                    if let Some((p0, mut fids, mut fhh)) = fused_opt.take() {
+                        fids.push(tok);
+                        fhh.extend_from_slice(&h_in);
+                        self.ctx
+                            .mtp_step(&fids, &fhh, p0, self.threads, true, &mut h_out)
+                    } else {
+                        self.ctx
+                            .mtp_step(&[tok], &h_in, pos, self.threads, true, &mut h_out)
+                    }
+                } else {
+                    self.ctx
+                        .mtp_step(&[tok], &h_in, pos + i, self.threads, true, &mut h_out)
+                };
                 m.chain = h_out;
                 let (d, prob) = res
                     .map_err(EngineError)?
@@ -759,20 +858,12 @@ impl Qwen4Engine {
         } else {
             m.observe(drafts.len(), accepted);
             // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
-            // Catch up head KV/indexer cells for committed draft positions `pos + 1 .. pos + commit_m`.
+            // Defer catch-up for committed draft positions `pos + 1 .. pos + commit_m` so the next
+            // cycle's draft step i=0 fuses catch-up + drafting into one single blk.40 call!
             if commit_m > 1 {
                 let catch_n = commit_m - 1;
-                let hh = &m.hbuf[..catch_n * h_dim];
-                self.ctx
-                    .mtp_step(
-                        &vtoks[1..commit_m],
-                        hh,
-                        pos + 1,
-                        self.threads,
-                        false,
-                        &mut [],
-                    )
-                    .map_err(EngineError)?;
+                let hh = m.hbuf[..catch_n * h_dim].to_vec();
+                m.pending_catchup = Some((pos + 1, vtoks[1..commit_m].to_vec(), hh));
             }
         }
         m.pending_h
@@ -1099,6 +1190,18 @@ mod tests {
         // Rebuild restores fresh 5-gram matching.
         pl.rebuild(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4]);
         assert_eq!(pl.propose(5, 5), vec![6, 7, 8, 1]);
+    }
+
+    #[test]
+    fn prompt_lookup_cross_turn_history() {
+        let mut pl = PromptLookup::new();
+        // Turn 1: agent sees a code block.
+        pl.extend(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109]);
+        // Reset for Turn 2: archives Turn 1 into persistent history ring.
+        pl.clear();
+        // Turn 2 only has the prefix [100..103] and emits 104 -> matches Turn 1 history!
+        pl.extend(&[100, 101, 102, 103]);
+        assert_eq!(pl.propose(104, 5), vec![105, 106, 107, 108]);
     }
 
     #[test]
