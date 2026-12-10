@@ -12,20 +12,32 @@ use std::path::Path;
 // cumulative joint probability >= 0.35 across chained drafts.
 const MTP_PROB_FLOOR: f32 = 0.45;
 const MTP_CUM_PROB_FLOOR: f32 = 0.35;
-const MTP_STATE_MAGIC: &[u8; 4] = b"MTP4";
+const MTP_SIBLING_PROB_FLOOR: f32 = 0.25;
+// Bumped to MTP5 when Qwen4-35B replaced dead 512 B/tok ik_l with compact pk_l + ik_tail.
+const MTP_STATE_MAGIC: &[u8; 4] = b"MTP5";
 const PL_MAX_DEPTH: usize = 5; // T = 6 (keeps verify graph pool RAM compact for 256/256 Q4 residency)
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];
 const VERIFY_COST_PRIOR: [f32; 6] = [1.00, 1.16, 1.30, 1.44, 1.58, 1.72];
 const MTP_DRAFT_COST_PRIOR: f32 = 0.04;
+const MOE_N_EXPERTS: f32 = 256.0;
+const MOE_TOP_K: f32 = 8.0;
+const SIBLING_EXPERT_ALPHA_PRIOR: f32 = 0.65;
+const SIBLING_EXPERT_ALPHA_MIN: f32 = 0.45;
+const SIBLING_EXPERT_ALPHA_MAX: f32 = 0.90;
 
-/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=6`
-/// and per-token `blk.40` draft cost. Picks `argmax(E[tokens] / ms)` across MTP depths and arbitrates
-/// PromptLookup vs MTP on real hardware timings rather than static constants.
+/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=6`,
+/// per-token `blk.40` draft cost, and an expert-union sibling overlap discount (`sibling_alpha`)
+/// grounded in the 256-expert / top-8 MoE occupancy curve `256 * (1 - (1 - 8/256)^n_eff)`.
+///
+/// Picks `argmax(E[tokens] / ms)` across MTP depths, arbitrates PromptLookup vs MTP on real
+/// hardware timings, and distinguishes zero-draft-cost sibling branches (higher shared-prefix MoE
+/// expert overlap) from depth extensions (new position + serial `blk.40` draft cost).
 struct SpecCostModel {
     verify_ms: [f32; 6],
     draft_ms: f32,
+    sibling_alpha: f32,
     calibrated: bool,
     draft_calibrated: bool,
 }
@@ -35,18 +47,66 @@ impl SpecCostModel {
         Self {
             verify_ms: VERIFY_COST_PRIOR,
             draft_ms: MTP_DRAFT_COST_PRIOR,
+            sibling_alpha: SIBLING_EXPERT_ALPHA_PRIOR,
             calibrated: false,
             draft_calibrated: false,
         }
     }
 
+    /// Analytical expected number of distinct routed experts activated across `n_eff` effective
+    /// independent tokens in a 256-expert / top-8 MoE layer: `256 * (1 - (1 - 8/256)^n_eff)`.
+    #[inline]
+    fn expected_expert_union(n_eff: f32) -> f32 {
+        if n_eff <= 0.0 {
+            return 0.0;
+        }
+        let p_miss = 1.0 - (MOE_TOP_K / MOE_N_EXPERTS);
+        MOE_N_EXPERTS * (1.0 - p_miss.powf(n_eff))
+    }
+
+    /// Count sibling branches in a rooted verify tree (`parents[0] == -1`, `0 <= parents[i] < i`).
+    /// Each parent's first child is a depth continuation; additional children are sibling branches.
+    #[inline]
+    fn count_tree_siblings(parents: &[i32]) -> usize {
+        if parents.len() <= 2 {
+            return 0;
+        }
+        let mut seen_parents = 0u32;
+        let mut distinct_parents = 0usize;
+        for &p in &parents[1..] {
+            if p >= 0 && (p as u32) < 32 {
+                let bit = 1u32 << (p as u32);
+                if (seen_parents & bit) == 0 {
+                    seen_parents |= bit;
+                    distinct_parents += 1;
+                }
+            }
+        }
+        (parents.len() - 1).saturating_sub(distinct_parents)
+    }
+
     fn observe_verify(&mut self, width: usize, wall_ms: f32) {
+        self.observe_verify_tree(width, 0, wall_ms);
+    }
+
+    fn observe_verify_tree(&mut self, width: usize, n_siblings: usize, wall_ms: f32) {
         if width == 0 || width > self.verify_ms.len() || !wall_ms.is_finite() || wall_ms <= 0.0 {
             return;
         }
         let idx = width - 1;
+        let s = n_siblings.min(width.saturating_sub(2));
         if !self.calibrated {
-            let base = wall_ms / VERIFY_COST_PRIOR[idx];
+            let base_ratio = if s > 0 {
+                let n_eff = (width - s) as f32 + (s as f32) * self.sibling_alpha;
+                let u1 = Self::expected_expert_union(1.0);
+                let un = Self::expected_expert_union(width as f32);
+                let ue = Self::expected_expert_union(n_eff);
+                let frac = ((ue - u1) / (un - u1).max(1e-3)).clamp(0.40, 1.0);
+                VERIFY_COST_PRIOR[0] + (VERIFY_COST_PRIOR[idx] - VERIFY_COST_PRIOR[0]) * frac
+            } else {
+                VERIFY_COST_PRIOR[idx]
+            };
+            let base = wall_ms / base_ratio;
             for (i, &ratio) in VERIFY_COST_PRIOR.iter().enumerate() {
                 self.verify_ms[i] = (base * ratio).max(0.05);
             }
@@ -54,7 +114,9 @@ impl SpecCostModel {
                 self.draft_ms = (base * MTP_DRAFT_COST_PRIOR).max(0.01);
             }
             self.calibrated = true;
-        } else {
+            return;
+        }
+        if s == 0 {
             self.verify_ms[idx] = (0.80 * self.verify_ms[idx] + 0.20 * wall_ms).max(0.05);
             // Keep cost curve monotonically non-decreasing around the updated width.
             for i in (idx + 1)..self.verify_ms.len() {
@@ -67,7 +129,83 @@ impl SpecCostModel {
                     self.verify_ms[i] = self.verify_ms[i + 1];
                 }
             }
+        } else {
+            // Tree verify with `s` sibling branches: invert the MoE occupancy curve against the
+            // calibrated chain curve to update `sibling_alpha` cleanly via bounded EMA.
+            let v0 = self.verify_ms[0];
+            let chain_inc = self.verify_ms[idx] - v0;
+            if chain_inc > 0.05 * v0 {
+                let u1 = Self::expected_expert_union(1.0);
+                let un = Self::expected_expert_union(width as f32);
+                let tree_inc = (wall_ms - v0).max(0.0);
+                let u_target = u1 + (un - u1) * (tree_inc / chain_inc);
+                let p_miss = 1.0 - (MOE_TOP_K / MOE_N_EXPERTS);
+                let ratio = (1.0 - u_target / MOE_N_EXPERTS).clamp(0.01, 0.99);
+                let n_eff_obs = ratio.ln() / p_miss.ln();
+                let n_chain_nodes = (width - s) as f32;
+                let alpha_obs = ((n_eff_obs - n_chain_nodes) / (s as f32))
+                    .clamp(SIBLING_EXPERT_ALPHA_MIN, SIBLING_EXPERT_ALPHA_MAX);
+                self.sibling_alpha = (0.85 * self.sibling_alpha + 0.15 * alpha_obs)
+                    .clamp(SIBLING_EXPERT_ALPHA_MIN, SIBLING_EXPERT_ALPHA_MAX);
+            }
         }
+    }
+
+    /// Marginal verify latency (ms) of adding one node to a tree currently containing `cur_n`
+    /// nodes (`cur_n_eff` effective independent MoE tokens). Sibling branches share parent prefix
+    /// context and add fewer novel MoE experts across the 40 layers (`delta_eff = sibling_alpha`).
+    fn marginal_verify_ms(&self, cur_n: usize, cur_n_eff: f32, is_sibling: bool) -> f32 {
+        if cur_n == 0 {
+            return self.verify_ms[0];
+        }
+        let idx = cur_n.min(self.verify_ms.len() - 1);
+        let prev = idx.saturating_sub(1);
+        let chain_step = (self.verify_ms[idx] - self.verify_ms[prev]).max(0.05 * self.verify_ms[0]);
+        let delta_eff = if is_sibling { self.sibling_alpha } else { 1.0 };
+        let du_ref = (Self::expected_expert_union(cur_n as f32 + 1.0)
+            - Self::expected_expert_union(cur_n as f32))
+        .max(1e-3);
+        let du_cand = (Self::expected_expert_union(cur_n_eff + delta_eff)
+            - Self::expected_expert_union(cur_n_eff))
+        .max(1e-3);
+        let scale = (du_cand / du_ref).clamp(0.40, 1.15);
+        (chain_step * scale).max(0.02 * self.verify_ms[0])
+    }
+
+    /// Total marginal wall-time cost (ms) of adding a candidate node, including serial `blk.40`
+    /// draft latency for depth extensions (`needs_draft = true`) and zero draft cost for siblings.
+    fn marginal_node_ms(
+        &self,
+        cur_n: usize,
+        cur_n_eff: f32,
+        is_sibling: bool,
+        needs_draft: bool,
+    ) -> f32 {
+        let v_ms = self.marginal_verify_ms(cur_n, cur_n_eff, is_sibling);
+        if needs_draft {
+            v_ms + self.draft_ms
+        } else {
+            v_ms
+        }
+    }
+
+    /// Expected throughput delta (`tok/ms`) from adding a node with acceptance probability `cum_p`.
+    #[allow(clippy::too_many_arguments)]
+    fn marginal_value_gain(
+        &self,
+        exp_tokens: f32,
+        exp_ms: f32,
+        cur_n: usize,
+        cur_n_eff: f32,
+        cum_p: f32,
+        is_sibling: bool,
+        needs_draft: bool,
+    ) -> f32 {
+        let base_ms = exp_ms.max(1e-3);
+        let cur_rate = exp_tokens / base_ms;
+        let m_ms = self.marginal_node_ms(cur_n, cur_n_eff, is_sibling, needs_draft);
+        let new_rate = (exp_tokens + cum_p) / (base_ms + m_ms);
+        new_rate - cur_rate
     }
 
     fn observe_draft(&mut self, wall_ms: f32) {
@@ -468,9 +606,60 @@ impl PromptLookup {
     }
 }
 
-const MTP_TREE_BRANCH_FLOOR: f32 = 0.42;
 const MTP_TREE_MAX_NODES: usize = 6;
 const MTP_TREE_TOPK: usize = 3;
+
+/// Tracks the active speculative verify rewind window (`last_len` and committed tree path).
+/// Any non-speculative engine mutation (`prefill`, `decode`, `reset`, `restore`, `load_state`)
+/// or the start of a new speculative cycle invalidates the window so a stale `spec_rewind` is a
+/// safe no-op rather than calling `fg_rewind` with `!p.rewind_ok` and dropping session state.
+struct SpecRewindWindow {
+    last_len: usize,
+    last_path: [usize; qwen4exp::mtp_graph::MAX_VERIFY],
+}
+
+impl SpecRewindWindow {
+    fn new() -> Self {
+        Self {
+            last_len: 0,
+            last_path: [0; qwen4exp::mtp_graph::MAX_VERIFY],
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.last_len = 0;
+    }
+
+    #[inline]
+    fn record_commit(&mut self, commit_m: usize, path: &[i32]) {
+        debug_assert!(commit_m <= self.last_path.len() && commit_m <= path.len());
+        for (dst, &src) in self.last_path[..commit_m].iter_mut().zip(&path[..commit_m]) {
+            *dst = src as usize;
+        }
+        self.last_len = commit_m;
+    }
+
+    /// If `keep` is strictly inside `(0, last_len)`, returns `Some((drop_n, keep_node_idx))`.
+    /// Otherwise returns `None` (no-op: nothing to rewind, must not call `fg_rewind`).
+    #[inline]
+    fn plan_rewind(&self, keep: usize) -> Option<(usize, usize)> {
+        if keep == 0 || keep >= self.last_len {
+            return None;
+        }
+        Some((self.last_len - keep, self.last_path[keep - 1]))
+    }
+
+    #[inline]
+    fn complete_rewind(&mut self, keep: usize) {
+        self.last_len = keep;
+    }
+
+    #[inline]
+    fn node_at(&self, r: usize) -> usize {
+        self.last_path[r]
+    }
+}
 
 struct Qwen4Mtp {
     h_dim: usize,
@@ -549,8 +738,7 @@ pub struct Qwen4Engine {
     lookup: PromptLookup,
     spec_lbuf: Vec<f32>,
     spec_hbuf: Vec<f32>,
-    spec_last_len: usize,
-    spec_last_path: [usize; qwen4exp::mtp_graph::MAX_VERIFY],
+    spec_win: SpecRewindWindow,
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: SpecCostModel,
@@ -644,12 +832,26 @@ impl Qwen4Engine {
         }
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
+        // Attach blk.40 MTP head before NPU registration so blk.40 catch-up dense projections
+        // (eh_proj, hc_attn_down/up, attn_k/v) can be marked in m.npu_tensors when spec_depth > 0.
+        let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
+            match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
+                Ok(attached) => attached,
+                Err(e) => {
+                    eprintln!("qwen4-mtp: disabled ({e})");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         #[cfg(feature = "flash-npu")]
         let npu = if let Some(mode) = npu_mode {
-            let npu = qwen4exp::npu_prefill::Qwen4NpuPrefill::open(
+            let npu = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
                 &weights,
                 mode,
                 qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
+                mtp_attached,
             )
             .map_err(EngineError)?;
             for name in npu.tensor_names() {
@@ -715,17 +917,6 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
-            match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
-                Ok(attached) => attached,
-                Err(e) => {
-                    eprintln!("qwen4-mtp: disabled ({e})");
-                    false
-                }
-            }
-        } else {
-            false
-        };
         // The graph pads visible attention cells to 256 positions.
         let padded_ctx = context.next_multiple_of(256) as u32;
         let mut ctx = GraphCtx::try_new_kv(&model, padded_ctx, kv_v_q4).map_err(EngineError)?;
@@ -742,7 +933,18 @@ impl Qwen4Engine {
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::callback()),
                     ud,
                     npu.min_tokens,
-                )
+                );
+                ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
+                ctx.set_npu_hc_mix_fn(
+                    Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
+                    ud,
+                );
+                if npu.supports_hc_chain() {
+                    ctx.set_npu_hc_chain_fn(
+                        Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_chain_mix_callback()),
+                        ud,
+                    );
+                }
             };
         }
         if let Some(ref gpu) = gpu {
@@ -790,7 +992,16 @@ impl Qwen4Engine {
             };
             let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(512u64 << 20);
             let extra_buf = base_scratch.saturating_add(kv_reserve);
-            match qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf) {
+            #[cfg(feature = "flash-npu")]
+            let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu(
+                &weights,
+                path,
+                extra_buf,
+                npu.as_deref(),
+            );
+            #[cfg(not(feature = "flash-npu"))]
+            let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf);
+            match exp_res {
                 Ok(mut exp) => {
                     #[cfg(feature = "flash-npu")]
                     if let Some(ref npu) = npu {
@@ -806,8 +1017,9 @@ impl Qwen4Engine {
                         ctx.set_expert_fn(
                             Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()),
                             ud,
-                        )
-                    };
+                        );
+                    }
+                    ctx.set_expert_async(true);
                     Some(exp)
                 }
                 Err(e) => {
@@ -837,7 +1049,7 @@ impl Qwen4Engine {
         let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
         let state_id = weights.files.iter().try_fold(
             format!(
-                "qwen4-compact-v3 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}"
+                "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}"
             ),
             |mut id, shard| {
                 let m = shard.file().metadata().ok()?;
@@ -879,8 +1091,7 @@ impl Qwen4Engine {
             lookup: PromptLookup::new(),
             spec_lbuf: Vec::new(),
             spec_hbuf: Vec::new(),
-            spec_last_len: 0,
-            spec_last_path: [0; qwen4exp::mtp_graph::MAX_VERIFY],
+            spec_win: SpecRewindWindow::new(),
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost: SpecCostModel::new(),
@@ -902,20 +1113,36 @@ impl Qwen4Engine {
         let Some(m) = &mut self.mtp else {
             return Ok(());
         };
+        let h_dim = m.h_dim;
         let Some((pos0, ids, hh)) = m.pending_catchup.take() else {
             return Ok(());
         };
         if !m.synced || ids.is_empty() {
             return Ok(());
         }
-        let n_threads = if ids.len() == 1 {
-            self.threads
-        } else {
-            self.threads_batch
-        };
-        self.ctx
-            .mtp_step(&ids, &hh, pos0, n_threads, false, &mut [])
-            .map_err(EngineError)?;
+        // Bound each catch-up call to 1024 tokens so blk.40.nextn.eh_proj (4*n rows x 4096)
+        // stays <= 32 MiB in oxn's 64 MiB activation buffer and peak scratch remains bounded.
+        const MTP_CATCHUP_CHUNK: usize = 1024;
+        let mut off = 0usize;
+        while off < ids.len() {
+            let chunk = (ids.len() - off).min(MTP_CATCHUP_CHUNK);
+            let n_threads = if chunk == 1 {
+                self.threads
+            } else {
+                self.threads_batch
+            };
+            self.ctx
+                .mtp_step(
+                    &ids[off..off + chunk],
+                    &hh[off * h_dim..(off + chunk) * h_dim],
+                    pos0 + off,
+                    n_threads,
+                    false,
+                    &mut [],
+                )
+                .map_err(EngineError)?;
+            off += chunk;
+        }
         Ok(())
     }
 
@@ -926,6 +1153,8 @@ impl Qwen4Engine {
         {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
+        // Any plain decode or prefill invalidates the prior speculative verify rewind window.
+        self.spec_win.invalidate();
         let cur_pos = self.ctx.pos();
         // Keep deferred blk.40 catch-up bounded (~32 MiB) across multi-chunk quiet prefills,
         // and flush if any non-contiguous catch-up exists.
@@ -994,6 +1223,9 @@ impl Qwen4Engine {
                 }
                 m.pending_h
                     .copy_from_slice(&self.spec_hbuf[(n - 1) * h_dim..n * h_dim]);
+                if !quiet {
+                    self.ctx.release_prefill_scratch();
+                }
                 return Ok(());
             }
         }
@@ -1005,6 +1237,7 @@ impl Qwen4Engine {
             self.ctx
                 .decode(&ids, n_threads, &mut self.logits, None)
                 .map_err(EngineError)?;
+            self.ctx.release_prefill_scratch();
         }
         self.lookup.extend(tokens);
         Ok(())
@@ -1018,6 +1251,7 @@ impl Qwen4Engine {
         token: u32,
         need_all_logits: bool,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+        self.spec_win.invalidate();
         if !self.spec_enabled {
             return Ok(None);
         }
@@ -1066,14 +1300,6 @@ impl Qwen4Engine {
         let mut pl_branch_len = 0usize;
         let mut max_tree_depth = 0usize;
 
-        // MoE marginal-value helper: adding a node at total size `new_n` improves tok/s iff
-        // `cum_p > cur_rate * marginal_verify_ms(new_n)`.
-        let marg_verify_ms = |new_n: usize, cost: &SpecCostModel| -> f32 {
-            let idx = new_n.saturating_sub(1).min(cost.verify_ms.len() - 1);
-            let prev = idx.saturating_sub(1);
-            (cost.verify_ms[idx] - cost.verify_ms[prev]).max(1.5)
-        };
-
         // Helper closure-free inline step 0 (fused catch-up + top-K root draft in blk.40).
         let run_mtp_root = |this: &mut Self,
                             root_tok: i32,
@@ -1094,6 +1320,7 @@ impl Qwen4Engine {
             };
             if fused_i0.is_none() {
                 this.flush_mtp_catchup()?;
+                this.ctx.release_prefill_scratch();
             }
             let h_dim = this.mtp.as_ref().unwrap().h_dim;
             let td = std::time::Instant::now();
@@ -1159,10 +1386,24 @@ impl Qwen4Engine {
                         parents[1 + i] = i as i32;
                     }
                     n_nodes = 1 + pl_take;
-                    if n_nodes < max_nodes && rprobs[1] >= MTP_TREE_BRANCH_FLOOR {
-                        vtoks[n_nodes] = rtoks[1];
-                        parents[n_nodes] = 0;
-                        n_nodes += 1;
+                    if n_nodes < max_nodes && rprobs[1] >= MTP_SIBLING_PROB_FLOOR {
+                        let exp_pl_toks =
+                            1.0 + (pl_take as f32) * self.lookup.hit_ewma.clamp(0.70, 0.98);
+                        let base_ms = self.spec_cost.verify_ms[n_nodes - 1];
+                        if self.spec_cost.marginal_value_gain(
+                            exp_pl_toks,
+                            base_ms,
+                            n_nodes,
+                            n_nodes as f32,
+                            rprobs[1],
+                            true,
+                            false,
+                        ) > 0.0
+                        {
+                            vtoks[n_nodes] = rtoks[1];
+                            parents[n_nodes] = 0;
+                            n_nodes += 1;
+                        }
                     }
                 } else {
                     // Disagree: if MTP is strongly confident (>= 0.65), split 3 PL + up to 2 MTP;
@@ -1231,17 +1472,59 @@ impl Qwen4Engine {
             run_mtp_root(self, token as i32, &mut rtoks, &mut rprobs)?;
             ran_mtp_root = true;
 
-            // Step 1: Build the exact v0.3.3 backbone chain (0..k_chain) using fast cached `slots[0]`
-            // `mtp_step_topk` calls, while collecting ZERO-COST runner-up leaf candidates `(tok, parent, cum_p)`.
+            // Step 1: Build the backbone chain (0..k_chain) using fast cached `slots[0]`
+            // `mtp_step_topk` calls, while collecting ZERO-COST runner-up sibling candidates
+            // `(tok, parent, cum_p)`. Expert-aware marginal verify cost accounts for both serial
+            // `blk.40` draft cost and higher MoE expert overlap on sibling branches.
             let mut alt_cands = [(0i32, 0usize, 0.0f32); 12];
             let mut alt_len = 0usize;
             let mut exp_tokens = 1.0f32;
             let mut exp_ms = self.spec_cost.verify_ms[0] + self.spec_cost.draft_ms;
+            let mut cur_n_eff = 1.0f32;
             let mut cur_tok = token as i32;
             let mut cur_cum_p = 1.0f32;
             let mut prev_node = 0usize;
 
             for i in 0..k_chain {
+                if n_nodes >= max_nodes {
+                    break;
+                }
+                if i > 0 {
+                    // Upper-bound check before paying for another serial blk.40 draft call.
+                    if cur_cum_p < MTP_CUM_PROB_FLOOR {
+                        break;
+                    }
+                    // If only one verify slot remains and a zero-draft-cost sibling already beats
+                    // an optimistic depth extension on marginal tok/ms, skip the serial draft call
+                    // and let Step 2 claim the slot with the sibling.
+                    if n_nodes + 1 == max_nodes && alt_len > 0 {
+                        let best_sib_cp = alt_cands[..alt_len]
+                            .iter()
+                            .map(|c| c.2)
+                            .fold(0.0f32, f32::max);
+                        let sib_gain = self.spec_cost.marginal_value_gain(
+                            exp_tokens,
+                            exp_ms,
+                            n_nodes,
+                            cur_n_eff,
+                            best_sib_cp,
+                            true,
+                            false,
+                        );
+                        let depth_gain = self.spec_cost.marginal_value_gain(
+                            exp_tokens,
+                            exp_ms,
+                            n_nodes,
+                            cur_n_eff,
+                            cur_cum_p * 0.85,
+                            false,
+                            true,
+                        );
+                        if sib_gain > depth_gain && sib_gain > 0.0 {
+                            break;
+                        }
+                    }
+                }
                 let (toks_i, probs_i) = if i == 0 {
                     (rtoks, rprobs)
                 } else {
@@ -1272,16 +1555,19 @@ impl Qwen4Engine {
 
                 let p0_step = probs_i[0];
                 let next_cum = cur_cum_p * p0_step;
-                if p0_step < MTP_PROB_FLOOR || next_cum < MTP_CUM_PROB_FLOOR || n_nodes >= max_nodes
+                let m_depth_ms = self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, false);
+                let cur_rate = exp_tokens / exp_ms.max(1e-3);
+                if p0_step < MTP_PROB_FLOOR
+                    || next_cum < MTP_CUM_PROB_FLOOR
+                    || (i > 0 && next_cum < cur_rate * m_depth_ms)
                 {
                     break;
                 }
-                // Record zero-cost runner-up leaf ONLY on genuine ~50/50 splits where both top-1
-                // and runner-up clear the MoE marginal verify hurdle (`>= 0.42`).
+                // Record zero-draft-cost sibling candidates that clear the sibling probability floor.
                 for r in 1..MTP_TREE_TOPK {
                     let cp_alt = cur_cum_p * probs_i[r];
-                    if probs_i[r] >= MTP_TREE_BRANCH_FLOOR
-                        && cp_alt >= MTP_TREE_BRANCH_FLOOR
+                    if probs_i[r] >= MTP_SIBLING_PROB_FLOOR
+                        && cp_alt >= MTP_SIBLING_PROB_FLOOR
                         && alt_len < alt_cands.len()
                     {
                         alt_cands[alt_len] = (toks_i[r], prev_node, cp_alt);
@@ -1293,7 +1579,8 @@ impl Qwen4Engine {
                 parents[node_idx] = prev_node as i32;
                 cum_ps[node_idx] = next_cum;
                 exp_tokens += next_cum;
-                exp_ms += marg_verify_ms(n_nodes + 1, &self.spec_cost);
+                exp_ms += m_depth_ms;
+                cur_n_eff += 1.0;
                 n_nodes += 1;
                 max_tree_depth = i + 1;
                 prev_node = node_idx;
@@ -1301,8 +1588,8 @@ impl Qwen4Engine {
                 cur_cum_p = next_cum;
             }
 
-            // Step 2: Fill remaining verify slots ONLY with zero-draft-cost runner-up branches whose
-            // exact `cum_p` strictly beats MoE marginal verify cost (`cur_rate * marg_verify_ms`).
+            // Step 2: Fill remaining verify slots with zero-draft-cost sibling branches whose exact
+            // `cum_p` strictly beats the expert-union-discounted sibling marginal verify cost.
             if n_nodes < max_nodes && alt_len > 0 {
                 alt_cands[..alt_len]
                     .sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
@@ -1315,9 +1602,9 @@ impl Qwen4Engine {
                     if dup {
                         continue;
                     }
-                    let m_ms = marg_verify_ms(n_nodes + 1, &self.spec_cost);
-                    let cur_rate = exp_tokens / exp_ms.max(1.0);
-                    if cp < (cur_rate * m_ms).max(MTP_TREE_BRANCH_FLOOR) {
+                    let m_sib_ms = self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, true);
+                    let cur_rate = exp_tokens / exp_ms.max(1e-3);
+                    if cp < (cur_rate * m_sib_ms).max(MTP_SIBLING_PROB_FLOOR) {
                         break;
                     }
                     let idx = n_nodes;
@@ -1325,7 +1612,8 @@ impl Qwen4Engine {
                     parents[idx] = par_u as i32;
                     cum_ps[idx] = cp;
                     exp_tokens += cp;
-                    exp_ms += m_ms;
+                    exp_ms += m_sib_ms;
+                    cur_n_eff += self.spec_cost.sibling_alpha;
                     n_nodes += 1;
                 }
             }
@@ -1334,6 +1622,7 @@ impl Qwen4Engine {
         // Determine if the verified topology is a branching tree or a simple linear chain.
         let n = n_nodes;
         let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
+        let n_siblings = SpecCostModel::count_tree_siblings(&parents[..n]);
         let n_drafts = n - 1;
         let vslice = &vtoks[..n];
         let n_vocab = self.logits.len();
@@ -1369,7 +1658,7 @@ impl Qwen4Engine {
                     .map_err(EngineError)?;
             }
             self.spec_cost
-                .observe_verify(n, tv.elapsed().as_secs_f32() * 1e3);
+                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f32() * 1e3);
             let mut cur = 0usize;
             loop {
                 let row = &self.spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab];
@@ -1412,7 +1701,7 @@ impl Qwen4Engine {
                     .map_err(EngineError)?;
             }
             self.spec_cost
-                .observe_verify(n, tv.elapsed().as_secs_f32() * 1e3);
+                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f32() * 1e3);
             let mut cur = 0usize;
             loop {
                 let g = am[cur] as u32;
@@ -1449,14 +1738,13 @@ impl Qwen4Engine {
         let mut committed_toks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
         for r in 0..commit_m {
             let idx = path[r] as usize;
-            self.spec_last_path[r] = idx;
             committed_toks[r] = vtoks[idx];
             self.lookup.push(vtoks[idx] as u32);
         }
 
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
-        self.spec_last_len = commit_m;
+        self.spec_win.record_commit(commit_m, &path);
 
         if used_pl {
             let pl_acc = if commit_m > 1 && path[1] == 1 {
@@ -1519,6 +1807,7 @@ impl Qwen4Engine {
                 .is_some_and(|(_, ids, _)| ids.len() >= 256)
             {
                 self.flush_mtp_catchup()?;
+                self.ctx.release_prefill_scratch();
             }
         }
 
@@ -1543,7 +1832,9 @@ impl Engine for Qwen4Engine {
     }
     fn reset(&mut self) {
         self.ctx.clear();
+        self.ctx.release_prefill_scratch();
         self.lookup.clear();
+        self.spec_win.invalidate();
         self.logits_dirty_row = None;
         if let Some(m) = &mut self.mtp {
             m.pending_h.fill(0.0);
@@ -1560,11 +1851,20 @@ impl Engine for Qwen4Engine {
         self.prefill_inner(tokens, true)
     }
     fn on_idle(&mut self) {
+        let freed_scratch = self.ctx.release_prefill_scratch();
+        if freed_scratch > 0 {
+            eprintln!(
+                "qwen4: released idle prefill scratch ({:.1} MiB)",
+                freed_scratch as f64 / (1024.0 * 1024.0)
+            );
+        }
         if let Some(exp) = &self._experts {
             exp.release_pages();
+            let cpu_gib = exp.cache_bytes.saturating_sub(exp.hot_tier_bytes) as f64
+                / (1024.0 * 1024.0 * 1024.0);
+            let hot_gib = exp.hot_tier_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             eprintln!(
-                "qwen4-r4: released idle expert arena ({:.2} GiB MADV_DONTNEED)",
-                exp.cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                "qwen4-r4: released idle CPU expert arena ({cpu_gib:.2} GiB MADV_DONTNEED; retained {hot_gib:.2} GiB hot rpcmem)"
             );
         }
     }
@@ -1575,7 +1875,7 @@ impl Engine for Qwen4Engine {
         let n_vocab = self.logits.len();
         let rows = (0..commit_m)
             .map(|i| {
-                let idx = self.spec_last_path[i];
+                let idx = self.spec_win.node_at(i);
                 self.spec_lbuf[idx * n_vocab..(idx + 1) * n_vocab].to_vec()
             })
             .collect();
@@ -1588,10 +1888,9 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
-        if keep == 0 || keep >= self.spec_last_len {
+        let Some((drop_n, keep_idx)) = self.spec_win.plan_rewind(keep) else {
             return Ok(());
-        }
-        let drop_n = self.spec_last_len - keep;
+        };
         let cur_pos = self.ctx.pos();
         if let Some(m) = &mut self.mtp {
             let h_dim = m.h_dim;
@@ -1616,12 +1915,11 @@ impl Engine for Qwen4Engine {
             }
         }
         self.ctx.rewind(keep).map_err(EngineError)?;
-        let keep_idx = self.spec_last_path[keep - 1];
         if self.logits_dirty_row.is_some() {
             self.logits_dirty_row = Some(keep_idx);
         }
         self.lookup.truncate(self.ctx.pos());
-        self.spec_last_len = keep;
+        self.spec_win.complete_rewind(keep);
         if let Some(m) = &mut self.mtp {
             let h_dim = m.h_dim;
             m.pending_h
@@ -1663,6 +1961,7 @@ impl Engine for Qwen4Engine {
         })
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        self.spec_win.invalidate();
         self.logits_dirty_row = None;
         self.ctx
             .restore_recurrent(s.pos, &s.rec)
@@ -1746,6 +2045,7 @@ impl Engine for Qwen4Engine {
         for (value, bytes) in self.logits.iter_mut().zip(logits.chunks_exact(4)) {
             *value = f32::from_le_bytes(bytes.try_into().unwrap());
         }
+        self.spec_win.invalidate();
         self.logits_dirty_row = None;
         let u32_toks: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         self.lookup.rebuild(&u32_toks);
@@ -1907,6 +2207,295 @@ mod tests {
         assert_eq!(cost.best_pl(4, 0.85), Some(2));
         let flat = SpecCostModel::new();
         assert_eq!(flat.best_pl(5, 0.15), Some(5));
+    }
+
+    #[test]
+    fn spec_cost_model_prefers_high_prob_sibling_over_low_prob_depth() {
+        let mut cost = SpecCostModel::new();
+        // Calibrate to realistic 12-core X Elite verify timings (ms) and blk.40 draft latency.
+        cost.observe_verify(1, 30.0);
+        for _ in 0..20 {
+            cost.observe_verify(2, 40.0);
+            cost.observe_verify(3, 50.0);
+            cost.observe_verify(4, 60.0);
+            cost.observe_verify(5, 70.0);
+            cost.observe_verify(6, 80.0);
+        }
+        cost.observe_draft(2.0);
+
+        // Analytical occupancy curve: u(1) == 8, strictly increasing and concave (diminishing marginal).
+        let u1 = SpecCostModel::expected_expert_union(1.0);
+        let u2 = SpecCostModel::expected_expert_union(2.0);
+        let u3 = SpecCostModel::expected_expert_union(3.0);
+        assert!((u1 - 8.0).abs() < 1e-4);
+        assert!(u2 > u1 && u3 > u2);
+        assert!((u3 - u2) < (u2 - u1));
+
+        // Sibling marginal verify cost is strictly discounted vs depth extension, and even more
+        // advantageous once serial blk.40 draft latency is counted on depth extensions.
+        let m_sib = cost.marginal_verify_ms(2, 2.0, true);
+        let m_dep = cost.marginal_verify_ms(2, 2.0, false);
+        assert!(
+            m_sib < m_dep * 0.80,
+            "expected sibling discount: m_sib={m_sib}, m_dep={m_dep}"
+        );
+        assert!(
+            cost.marginal_node_ms(2, 2.0, true, false) < cost.marginal_node_ms(2, 2.0, false, true)
+        );
+
+        // After root + 1 depth node (p=0.55): exp_tokens=1.55, exp_ms=42.0 -> cur_rate ~ 0.0369 tok/ms.
+        // Compare a high-probability zero-draft sibling (cp=0.40) against a lower-probability
+        // depth extension (cp=0.36, needs serial blk.40 draft):
+        // - sibling improves tok/ms (gain > 0)
+        // - depth extension hurts tok/ms (gain < 0)
+        let exp_tokens = 1.55f32;
+        let exp_ms = 42.0f32;
+        let sib_gain = cost.marginal_value_gain(exp_tokens, exp_ms, 2, 2.0, 0.40, true, false);
+        let dep_gain = cost.marginal_value_gain(exp_tokens, exp_ms, 2, 2.0, 0.36, false, true);
+        assert!(
+            sib_gain > 0.0 && dep_gain < 0.0 && sib_gain > dep_gain,
+            "sibling should strictly beat low-prob depth: sib_gain={sib_gain}, dep_gain={dep_gain}"
+        );
+    }
+
+    #[test]
+    fn spec_cost_model_tree_ema_converges_and_stays_bounded() {
+        // Case 1: true sibling alpha = 0.52 (strong shared-prefix expert overlap).
+        let mut cost = SpecCostModel::new();
+        let v0 = 25.0f32;
+        let v4_chain = 40.0f32;
+        cost.observe_verify(1, v0);
+        for _ in 0..30 {
+            cost.observe_verify(4, v4_chain);
+        }
+        let u1 = SpecCostModel::expected_expert_union(1.0);
+        let u4 = SpecCostModel::expected_expert_union(4.0);
+        let true_alpha = 0.52f32;
+        let u_tree = SpecCostModel::expected_expert_union(3.0 + true_alpha); // width=4, 1 sibling
+        let tree_ms = v0 + (v4_chain - v0) * ((u_tree - u1) / (u4 - u1));
+        for _ in 0..40 {
+            cost.observe_verify_tree(4, 1, tree_ms);
+        }
+        assert!(
+            (cost.sibling_alpha - true_alpha).abs() < 0.03,
+            "sibling_alpha failed to converge to {true_alpha}: got {}",
+            cost.sibling_alpha
+        );
+
+        // Extreme outliers and non-finite inputs must keep sibling_alpha strictly within bounds.
+        for &bad in &[f32::NAN, f32::INFINITY, -10.0, 0.0, 0.001, 50_000.0] {
+            cost.observe_verify_tree(4, 1, bad);
+            assert!(
+                cost.sibling_alpha.is_finite()
+                    && cost.sibling_alpha >= SIBLING_EXPERT_ALPHA_MIN
+                    && cost.sibling_alpha <= SIBLING_EXPERT_ALPHA_MAX
+            );
+        }
+
+        // Verify sibling topology counting.
+        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 1, 2, 3]), 0);
+        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 0]), 1);
+        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 1, 2, 0, 1]), 2);
+        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 0, 0]), 2);
+    }
+
+    #[test]
+    fn spec_rewind_window_invalidates_on_plain_decode_and_never_rewinds_stale() {
+        let mut win = SpecRewindWindow::new();
+        assert_eq!(win.plan_rewind(1), None);
+
+        // Spec cycle commits 4 tokens along tree path [0, 1, 3, 5].
+        win.record_commit(4, &[0, 1, 3, 5]);
+        assert_eq!(win.plan_rewind(2), Some((2, 1)));
+        win.complete_rewind(2);
+        assert_eq!(win.plan_rewind(2), None); // keep >= last_len is a no-op
+        assert_eq!(win.plan_rewind(3), None);
+        assert_eq!(win.plan_rewind(1), Some((1, 0))); // smaller keep still valid
+
+        // Plain decode / prefill / reset / restore / load_state invalidates the window:
+        // a subsequent spec_rewind MUST return None (no-op) so fg_rewind is never called stale!
+        win.record_commit(4, &[0, 1, 2, 3]);
+        win.invalidate();
+        assert_eq!(win.plan_rewind(1), None);
+        assert_eq!(win.plan_rewind(2), None);
+        assert_eq!(win.plan_rewind(0), None);
+    }
+
+    #[test]
+    fn spec_rewind_after_plain_decode_never_drops_worker_session() {
+        use crate::engine::{StubEngine, StubSnapshot};
+        use crate::generate::{GenParams, Worker};
+        use crate::tests_hotfix::synthetic_tokenizer;
+
+        /// Strict engine modeling Qwen4Engine + C++ `fg_rewind`'s `rewind_ok` contract:
+        /// any call to `fg_rewind` after plain `decode`/`prefill`/`reset`/`restore` returns Err
+        /// (which would trigger `Worker::gen_failed` and drop the live session state!).
+        struct StrictSpecEngine {
+            inner: StubEngine,
+            win: SpecRewindWindow,
+            rewind_ok: bool,
+            before_spec: Option<StubSnapshot>,
+            spec_tokens: Vec<u32>,
+            spec_calls: usize,
+            plain_calls: usize,
+            rewind_calls: usize,
+        }
+
+        impl StrictSpecEngine {
+            fn new(inner: StubEngine) -> Self {
+                Self {
+                    inner,
+                    win: SpecRewindWindow::new(),
+                    rewind_ok: false,
+                    before_spec: None,
+                    spec_tokens: Vec::new(),
+                    spec_calls: 0,
+                    plain_calls: 0,
+                    rewind_calls: 0,
+                }
+            }
+        }
+
+        impl Engine for StrictSpecEngine {
+            type Snapshot = StubSnapshot;
+            fn n_ctx(&self) -> usize {
+                self.inner.n_ctx()
+            }
+            fn n_vocab(&self) -> usize {
+                self.inner.n_vocab()
+            }
+            fn n_past(&self) -> usize {
+                self.inner.n_past()
+            }
+            fn reset(&mut self) {
+                self.win.invalidate();
+                self.rewind_ok = false;
+                self.inner.reset();
+            }
+            fn prefill(&mut self, t: &[u32]) -> Result<&[f32]> {
+                self.win.invalidate();
+                self.rewind_ok = false;
+                self.plain_calls += 1;
+                self.inner.prefill(t)
+            }
+            fn decode(&mut self, t: u32) -> Result<&[f32]> {
+                self.win.invalidate();
+                self.rewind_ok = false;
+                self.plain_calls += 1;
+                self.inner.decode(t)
+            }
+            fn snapshot(&mut self) -> Result<StubSnapshot> {
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, s: &StubSnapshot) -> Result<()> {
+                self.win.invalidate();
+                self.rewind_ok = false;
+                self.inner.restore(s)
+            }
+            fn spec_max_depth(&self) -> usize {
+                3
+            }
+            fn decode_spec(&mut self, t: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+                self.win.invalidate();
+                self.spec_calls += 1;
+                // Alternate between speculative cycles (3 drafts) and returning None (plain decode fallback).
+                if self.spec_calls % 2 == 0 {
+                    return Ok(None);
+                }
+                self.before_spec = Some(self.inner.snapshot()?);
+                let mut rows = vec![self.inner.decode(t)?.to_vec()];
+                let mut extra = Vec::new();
+                self.spec_tokens = vec![t];
+                for _ in 0..3 {
+                    if self.inner.n_past() + 1 >= self.inner.n_ctx() {
+                        break;
+                    }
+                    let d = crate::sampling::argmax(rows.last().unwrap());
+                    rows.push(self.inner.decode(d)?.to_vec());
+                    extra.push(d);
+                    self.spec_tokens.push(d);
+                }
+                let commit_m = self.spec_tokens.len();
+                let path = [0i32, 1, 2, 3];
+                self.win.record_commit(commit_m, &path);
+                self.rewind_ok = true;
+                Ok(Some((extra, rows)))
+            }
+            fn spec_rewind(&mut self, keep: usize) -> Result<()> {
+                // Exact Qwen4Engine guard: must short-circuit cleanly when window is invalidated.
+                let Some((_drop_n, _keep_idx)) = self.win.plan_rewind(keep) else {
+                    return Ok(());
+                };
+                if !self.rewind_ok {
+                    return Err(EngineError(format!("fg_rewind({keep}): -1 (stale window)")));
+                }
+                self.rewind_calls += 1;
+                let snap = self.before_spec.as_ref().unwrap();
+                self.inner.restore(snap)?;
+                for &tok in &self.spec_tokens[..keep] {
+                    self.inner.decode(tok)?;
+                }
+                self.win.complete_rewind(keep);
+                Ok(())
+            }
+        }
+
+        let tok = synthetic_tokenizer();
+        let script = tok.encode("abcdefghijklmno", false, false);
+        let prompt = tok.encode("hello", false, false);
+        let mut eng = StrictSpecEngine::new(StubEngine::new(
+            256,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            script.clone(),
+        ));
+
+        // Direct sequence: spec cycle -> plain decode -> stale spec_rewind -> plain prefill -> spec_rewind.
+        eng.prefill(&prompt).unwrap();
+        let (extra, _rows) = eng.decode_spec(script[0]).unwrap().unwrap();
+        assert_eq!(extra.len(), 3);
+        let pos_after_spec = eng.n_past();
+        eng.decode(script[4]).unwrap();
+        assert_eq!(eng.n_past(), pos_after_spec + 1);
+        // Must be a clean no-op (not Err("fg_rewind: -1") and must not alter n_past)!
+        eng.spec_rewind(1).unwrap();
+        assert_eq!(eng.n_past(), pos_after_spec + 1);
+        eng.prefill(&[script[5], script[6]]).unwrap();
+        eng.spec_rewind(1).unwrap();
+        assert_eq!(eng.n_past(), pos_after_spec + 3);
+
+        // Full Worker::generate multi-turn run mixing spec cycles, plain-decode fallbacks, and
+        // mid-spec-queue stop limit (`gen_end` calls `spec_rewind`), verifying session stays alive.
+        eng.reset();
+        eng.spec_calls = 0;
+        eng.plain_calls = 0;
+        eng.rewind_calls = 0;
+        let mut w = Worker::new(eng, 4);
+        let gp = GenParams {
+            n_predict: 7,
+            ignore_eos: true,
+            sampling: crate::sampling::SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r1 = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        assert_eq!(r1.n_decoded, 7);
+        assert!(w.engine.spec_calls >= 3);
+        assert!(w.engine.plain_calls >= 2);
+        assert!(w.engine.rewind_calls >= 1);
+        assert_eq!(w.engine.n_past(), prompt.len() + r1.n_decoded - 1);
+
+        // Turn 2 reusing prefix cache (extends prompt with generated tokens): must hit cache cleanly.
+        let mut prompt2 = prompt.clone();
+        prompt2.extend_from_slice(&r1.tokens);
+        let r2 = w.generate(&tok, &prompt2, &gp, &mut |_| true).unwrap();
+        assert_eq!(r2.n_decoded, 7);
+        assert!(
+            r2.timings.cache_n > 0,
+            "session state must survive spec_rewind + plain decode without being dropped"
+        );
     }
 
     #[test]

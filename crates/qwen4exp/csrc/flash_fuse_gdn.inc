@@ -343,7 +343,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             ggml_row_size(vd[i], embd), ith, nth);
         }
     }
-    bar->wait(nth); // barrier 1
+    bar->wait(ith, nth); // barrier 1
 
     // S1: matvec rows over the combined row space: qkv | z | beta | alpha (aligned to 8 for repacked i8mm)
     const int64_t gs[5] = {0, conv_ch, conv_ch + v_dim, conv_ch + v_dim + vh, conv_ch + v_dim + 2 * vh};
@@ -365,7 +365,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         fuse_matvec_rows(w[g], qin, qst, nt, o, ldo, a0 - gs[g], a1 - gs[g]);
     }
-    bar->wait(nth); // barrier 2
+    bar->wait(ith, nth); // barrier 2
 
     // S2a: conv input. Reads the OLD conv state (rows st), which S3 overwrites after barrier 3 (unless save_cin/verify).
     fuse_split(conv_ch, ith, nth, 1, lo, hi);
@@ -384,7 +384,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float sp = (ab > 20.0f) ? ab : log1pf(expf(ab));           // ggml softplus
         out[L.g + e] = sp * av[h];                                        // ggml mul (* ssm_a)
     }
-    bar->wait(nth); // barrier 3
+    bar->wait(ith, nth); // barrier 3
 
     // S3: ssm_conv (ggml_compute_forward_ssm_conv_f32: sumf = fma(s, c, sumf) from 0.0f, taps in order), and the
     // conv state write (GDN.20) when !save_cin: state[ch][j] = cin[ch][nt + j].
@@ -413,7 +413,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
     }
-    bar->wait(nth); // barrier 4
+    bar->wait(ith, nth); // barrier 4
 
     // S4: silu over the flat [nt, conv_ch] array (ggml_vec_silu_f32 per row in production; conv_ch % 4 == 0, so the
     // chunk bounds on multiples of 4 give the same NEON groups and no scalar tail)
@@ -421,7 +421,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     if (hi > lo) {
         ggml_vec_silu_f32((int) (hi - lo), out + L.conv + lo, g_gdn_craw + lo);
     }
-    bar->wait(nth); // barrier 5
+    bar->wait(ith, nth); // barrier 5
 
     // S5: q and k. build_gdn_l2_norm: rms_norm(x, EPS / n) then ggml_scale by 1 / sqrtf(n) (two float products).
     // Row r: kind = r / (SSM_KH * nt) (0 = q, 1 = k), then token and head.
@@ -493,7 +493,7 @@ void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 tv->from_float(tmp, g_gdn_qo + t * qo_stride + (size_t) p * blk_bytes, 256);
             }
         }
-        bar->wait(nth); // single barrier!
+        bar->wait(ith, nth); // single barrier!
         fuse_split(embd, ith, nth, 8, lo, hi);
         fuse_matvec_rows(wo, (const char *) g_gdn_qo, qo_stride, nt, out, embd, lo, hi);
         return;
@@ -517,7 +517,7 @@ void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             std::memcpy(sdst + q * SSM_D, (const char *) ns->data + h * ns->nb[2] + j * ns->nb[1], SSM_D * sizeof(float));
         }
     }
-    bar->wait(nth); // barrier 1
+    bar->wait(ith, nth); // barrier 1
 
     // S1: gated[t][h][d] = ((attn * rs) * ssm_norm[d]) * sigmoid(z[t][h][d]), graph order
     fuse_split(nt * v_dim, ith, nth, 1, lo, hi);
@@ -532,14 +532,14 @@ void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float gate = 1.f / (1.f + expf(-zv));
         g_gdn_gated[e] = normalized * gate;
     }
-    bar->wait(nth); // barrier 2
+    bar->wait(ith, nth); // barrier 2
 
     // S2: quantise gated (block-split) to vec_dot_type(ssm_out)
     if (vd != GGML_TYPE_F32) {
         fuse_quant_rows(vd, (const char *) g_gdn_gated, (size_t) v_dim * sizeof(float), nt, v_dim, (char *) g_gdn_qo,
                         ggml_row_size(vd, v_dim), ith, nth);
     }
-    bar->wait(nth); // barrier 3
+    bar->wait(ith, nth); // barrier 3
 
     // S3: ssm_out rows (embd) per token into dst [embd, nt], aligned to 8 for repacked i8mm
     const bool f32 = vd == GGML_TYPE_F32;

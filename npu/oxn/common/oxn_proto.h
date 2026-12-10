@@ -47,6 +47,7 @@ enum oxn_op {
     OXN_OP_HMXCLK  = 12,/* a[0] = 1: explicit HMX clock vote at the highest corner; 0: back to the plain HMX
                            power-on vote -> v[0] = return code of the vote (data, not an op failure) */
     OXN_OP_K1     = 13, /* synthetic gathered quantized matvec; oxn_k1_check.h defines the arguments */
+    OXN_OP_HC_CHAIN = 16, /* fused in-VTCM HyperConnections chain (hc_down -> scale*SiLU -> hc_up); oxn_hc_check.h */
 };
 /* Resource modes. HOLD: acquire_cached once at START, kept for the whole session (one session
  * owns the NPU). PEROP: every GEMM/DMATEST does acquire_cached -> work -> release_cached, so

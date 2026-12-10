@@ -105,6 +105,40 @@ pub type NpuMmFn = unsafe extern "C" fn(
     ud: *mut c_void,
 ) -> c_int;
 
+pub type NpuHcMixFn = unsafe extern "C" fn(
+    w_name: *const c_char,
+    k: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    lo: *const f32,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
+pub const FG_HC_CHAIN_SYNC: c_int = 0;
+pub const FG_HC_CHAIN_LAUNCH: c_int = 1;
+pub const FG_HC_CHAIN_WAIT: c_int = 2;
+
+pub type NpuHcChainFn = unsafe extern "C" fn(
+    phase: c_int,
+    w_down_name: *const c_char,
+    w_up_name: *const c_char,
+    k: i64,
+    m: i64,
+    embd: i64,
+    hc: i64,
+    t: i64,
+    xn: *const f32,
+    mixed: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
 kernel_decls! {
     fn fg_model_new(
         refs: *const FgTensorRef,
@@ -117,8 +151,11 @@ kernel_decls! {
     fn fg_ctx_new_kv(m: *mut FgModel, n_ctx: u32, kv_v_q4: c_int) -> *mut FgCtx;
     fn fg_ctx_free(c: *mut FgCtx);
     fn fg_ctx_clear(c: *mut FgCtx);
+    fn fg_ctx_release_prefill_scratch(c: *mut FgCtx) -> usize;
     fn fg_ctx_state_bytes(c: *const FgCtx) -> usize;
     fn fg_ctx_set_expert_fn(c: *mut FgCtx, f: Option<ExpertFn>, ud: *mut c_void);
+    fn fg_ctx_set_expert_async(c: *mut FgCtx, on: c_int);
+    fn fg_ctx_set_dual_microbatch(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_options(c: *mut FgCtx, o: *const FgOptions);
     fn fg_ctx_profile_text(c: *const FgCtx, buf: *mut c_char, cap: usize) -> usize;
     fn fg_ctx_profile_reset(c: *mut FgCtx);
@@ -130,6 +167,7 @@ kernel_decls! {
     fn fg_selftest_fuse_hcpost(nth: c_int) -> c_int;
     fn fg_selftest_fuse_gdn(nth: c_int) -> c_int;
     fn fg_selftest_fuse_attn(nth: c_int) -> c_int;
+    fn fg_selftest_fuse_barrier() -> c_int;
     fn fg_bench_dense(nth: c_int, copies: c_int, reps: c_int);
     fn fg_ctx_exec_stats(c: *const FgCtx, out3: *mut f64);
     fn fg_ctx_set_trace(c: *mut FgCtx, on: c_int);
@@ -137,12 +175,52 @@ kernel_decls! {
     fn fg_selftest_attn(n_kv: c_int, n_rows: c_int) -> c_int;
     fn fg_set_repack_ops(ops: *const FgRepackOps);
     fn fg_model_mark_repacked(m: *mut FgModel, name: *const c_char) -> c_int;
+    fn fg_model_init_tok_cache(
+        m: *mut FgModel,
+        fd: c_int,
+        file_off: u64,
+        n_prefix: i32,
+    ) -> c_int;
     fn fg_selftest_repack(nth: c_int) -> c_int;
     fn fg_selftest_fast_ops(nth: c_int) -> c_int;
+    fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_ctx_set_npu_limits(c: *mut FgCtx, max_act_bytes: usize, max_out_bytes: usize);
+    fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
+    fn fg_ctx_set_npu_hc_chain_fn(c: *mut FgCtx, f: Option<NpuHcChainFn>, ud: *mut c_void);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
+    fn fg_selftest_ple_conv(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_dual_microbatch(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_hc_norm_inject(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_compact_idx(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_quantize_test_rows(
+        ggml_ty: i32,
+        src: *const f32,
+        dst: *mut c_void,
+        n_rows: i64,
+        ne0: i64,
+    ) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_ple_gather(
+        ggml_ty: i32,
+        ne0: i64,
+        n_rows_total: i64,
+        weight_data: *const c_void,
+        row_ids: *const i32,
+        n_lookup: i64,
+        nth: c_int,
+        ple_fn: Option<crate::ple_io::PleIoFn>,
+        ple_ud: *mut c_void,
+    ) -> c_int;
+    #[allow(dead_code)]
+    fn fg_row_size(ty: i32, n: i64) -> usize;
     // PREFILL (csrc/flash_dense.cpp): multi-column dense matmul
     fn fg_pf_set_dense(mode: c_int);
     // FP-9 (csrc/pf_phase.cpp): per-phase clocks of the prefill custom ops
@@ -267,6 +345,7 @@ pub struct GraphModel {
     pub maps: Vec<Mapped>,
     _dense_arena: Option<crate::uring::Arena>,
     pub(crate) _mtp_arena: Option<crate::uring::Arena>,
+    _ple_io: Option<Box<crate::ple_io::PleIo>>,
     _names: Vec<CString>,
     pub(crate) _mtp_names: Vec<CString>,
 }
@@ -290,6 +369,7 @@ impl GraphModel {
         }
         let mut names = Vec::new();
         let mut refs = Vec::new();
+        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
         for t in &s.tensors {
             let is_exp = t.name.contains("_exps.");
             let (data, region) = if let Some(m) = d.mats.get(&t.name) {
@@ -304,6 +384,18 @@ impl GraphModel {
                     .ok_or_else(|| format!("{}: shard {} not mapped", t.name, t.shard))?;
                 tensor_in_mapping(t.off, t.bytes, mp.len)
                     .map_err(|e| format!("{}: {e}", t.name))?;
+                if t.name == "per_layer_token_embd.weight" && t.shape.len() >= 2 && t.shape[1] > 0 {
+                    let n_rows = t.shape[1];
+                    if t.bytes % n_rows == 0 {
+                        ple_backing = Some((
+                            s.files[t.shard].path.clone(),
+                            t.off,
+                            mp.len as u64,
+                            (t.bytes / n_rows) as usize,
+                            n_rows,
+                        ));
+                    }
+                }
                 // SAFETY: [off, off + bytes) lies inside the mapping of its shard (checked above).
                 (
                     unsafe { mp.ptr.add(t.off as usize) } as *mut c_void,
@@ -349,7 +441,11 @@ impl GraphModel {
         ple.eos = s
             .meta_u64_pub("qwen4exp.ple.eos_token_id")
             .ok_or("ple eos")? as i32;
-        Self::from_refs(maps, None, names, &refs, &regions, &ple)
+        let mut model = Self::from_refs(maps, None, names, &refs, &regions, &ple)?;
+        if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
+            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
+        }
+        Ok(model)
     }
 
     pub fn qwen4_35b(path: &std::path::Path) -> Result<Self, String> {
@@ -412,11 +508,25 @@ impl GraphModel {
         let mut refs = Vec::with_capacity(weights.tensors.len());
         let mut names = Vec::with_capacity(weights.tensors.len());
         let mut repack_jobs: Vec<(usize, u32, usize, usize, usize)> = Vec::new();
+        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
         let mut dense_off = 0usize;
         for (shard, t) in &weights.tensors {
             let off = weights.files[*shard].header.data_offset + t.offset;
             let mp = &maps[*shard];
             tensor_in_mapping(off, t.bytes(), mp.len)?;
+            if t.name == "per_layer_token_embd.weight" && t.shape.len() >= 2 && t.shape[1] > 0 {
+                let n_rows = t.shape[1];
+                let tbytes = t.bytes();
+                if tbytes % n_rows == 0 {
+                    ple_backing = Some((
+                        weights.files[*shard].path.clone(),
+                        off,
+                        mp.len as u64,
+                        (tbytes / n_rows) as usize,
+                        n_rows,
+                    ));
+                }
+            }
             let mut ne = [1; 4];
             for (dim, size) in ne.iter_mut().zip(&t.shape) {
                 *dim = *size as i64;
@@ -555,14 +665,74 @@ impl GraphModel {
             eos: weights.eos,
             qwen4_35b: 1,
         };
-        let model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
+        let mut model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
         #[cfg(target_arch = "aarch64")]
         for (name_idx, _, _, _, _) in &repack_jobs {
             // SAFETY: valid model and CString owned by model._names.
             let rc = unsafe { fg_model_mark_repacked(model.m, model._names[*name_idx].as_ptr()) };
             assert_eq!(rc, 0, "fg_model_mark_repacked failed");
         }
+        if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
+            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
+        }
+        // Pre-warm the hot BPE prefix (0..8192) + 4096-slot dynamic raw-row cache (~13.5-16.5 MiB)
+        // for `token_embd.weight` so both trunk `model.input_embed` and `blk.40` `mtp_tok_embd`
+        // avoid MADV_RANDOM mmap page faults while staying 100% bitwise identical to ggml_get_rows.
+        #[cfg(target_arch = "aarch64")]
+        if let Some((shard, t)) = weights
+            .tensors
+            .iter()
+            .find(|(_, t)| t.name == "token_embd.weight")
+        {
+            let file_off = weights.files[*shard].header.data_offset + t.offset;
+            let fd = weights.files[*shard].file().as_raw_fd();
+            // SAFETY: valid model and open shard fd (C side dup()s fd and owns its duplicate).
+            let rc = unsafe { fg_model_init_tok_cache(model.m, fd, file_off, 8192) };
+            if rc != 0 {
+                eprintln!("qwen4-embd: tok_cache init skipped (rc={rc}); using mmap get_rows");
+            }
+        }
         Ok(model)
+    }
+
+    fn try_attach_ple_io(
+        &mut self,
+        path: &std::path::Path,
+        off: u64,
+        file_len: u64,
+        row_bytes: usize,
+        n_rows: u64,
+    ) {
+        match crate::ple_io::PleIo::open(
+            path,
+            off,
+            file_len,
+            row_bytes,
+            n_rows,
+            crate::ple_io::DEFAULT_CACHE_BYTES,
+        ) {
+            Ok(ple_io) => {
+                let st = ple_io.stats();
+                let ud = (&*ple_io as *const crate::ple_io::PleIo) as *mut c_void;
+                // SAFETY: `_ple_io` is boxed (stable heap address) and dropped after `fg_model_free`.
+                unsafe {
+                    fg_model_set_ple_fn(self.m, Some(crate::ple_io::PleIo::callback()), ud);
+                }
+                self._ple_io = Some(ple_io);
+                eprintln!(
+                    "qwen4-ple: async io_uring O_DIRECT enabled (row_bytes={row_bytes}, cache={:.1} MiB, {} rows)",
+                    st.cache_bytes as f64 / (1024.0 * 1024.0),
+                    st.cache_cap_rows,
+                );
+            }
+            Err(e) => {
+                eprintln!("qwen4-ple: fallback to mmap get_rows ({e})");
+            }
+        }
+    }
+
+    pub fn ple_stats(&self) -> Option<crate::ple_io::PleStats> {
+        self._ple_io.as_ref().map(|p| p.stats())
     }
 
     /// Mark a named 2-D dense trunk tensor as eligible for the optional NPU prefill callback.
@@ -612,6 +782,7 @@ impl GraphModel {
             maps,
             _dense_arena: dense_arena,
             _mtp_arena: None,
+            _ple_io: None,
             _names: names,
             _mtp_names: Vec::new(),
         })
@@ -660,10 +831,21 @@ impl GraphCtx {
                 "fg_ctx_new_kv failed (n_ctx {n_ctx}, kv_v_q4 {kv_v_q4}): context allocation"
             ));
         }
+        let dual_mb = std::env::var("OXE_DUAL_MICROBATCH")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        // SAFETY: `c` is a newly allocated, non-null context.
+        unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
         Ok(GraphCtx { c, abort: None })
     }
     pub fn clear(&mut self) {
         unsafe { fg_ctx_clear(self.c) }
+    }
+    /// Release the uncached prefill scratch allocator(s) (`c->galloc` and `c->mtp->galloc`) while
+    /// leaving cached decode/verify `dslot` allocations intact. Returns the freed byte count.
+    pub fn release_prefill_scratch(&mut self) -> usize {
+        // SAFETY: valid context; only frees & recreates uncached prefill gallocr buffers.
+        unsafe { fg_ctx_release_prefill_scratch(self.c) }
     }
     /// Profile table (kind, calls, ms) accumulated since the last reset (options.profile).
     pub fn profile(&self) -> Vec<(String, u64, f64)> {
@@ -935,11 +1117,37 @@ impl GraphCtx {
     pub unsafe fn set_expert_fn(&mut self, f: Option<ExpertFn>, ud: *mut c_void) {
         fg_ctx_set_expert_fn(self.c, f, ud)
     }
+    /// Enable async `FG_EXP_BATCH_LAUNCH`/`FG_EXP_BATCH_WAIT` overlap for the attached expert callback.
+    pub fn set_expert_async(&mut self, on: bool) {
+        unsafe { fg_ctx_set_expert_async(self.c, c_int::from(on)) }
+    }
+    /// Enable or disable two-microbatch CPU↔HMX prefill pipelining (`OXE_DUAL_MICROBATCH`).
+    pub fn set_dual_microbatch(&mut self, on: bool) {
+        unsafe { fg_ctx_set_dual_microbatch(self.c, c_int::from(on)) }
+    }
     /// Attach an optional dense prefill offload callback (e.g. Hexagon HMX via `oxn`).
     /// # Safety
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
+    }
+    /// Set the NPU activation and output staging buffer size limits (bytes) used to guard dispatch.
+    pub fn set_npu_limits(&mut self, max_act_bytes: usize, max_out_bytes: usize) {
+        // SAFETY: valid context; plain scalar limit update.
+        unsafe { fg_ctx_set_npu_limits(self.c, max_act_bytes, max_out_bytes) }
+    }
+    /// Attach an optional fused `hc_up` + `hc_pre_gated` NPU callback (eliminates 16 MiB F32 `gate` in DRAM).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_hc_mix_fn(&mut self, f: Option<NpuHcMixFn>, ud: *mut c_void) {
+        fg_ctx_set_npu_hc_mix_fn(self.c, f, ud)
+    }
+    /// Attach an optional fused in-VTCM `hc_down -> scale -> SiLU -> hc_up` + `hc_pre_gated` NPU callback
+    /// (`OXN_OP_HC_CHAIN`, halves HyperConnections FastRPC calls and eliminates DDR `lo` round-trip).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_hc_chain_fn(&mut self, f: Option<NpuHcChainFn>, ud: *mut c_void) {
+        fg_ctx_set_npu_hc_chain_fn(self.c, f, ud)
     }
     /// Attach an optional Vulkan GPU dense prefill offload callback (e.g. Adreno X1-45).
     /// # Safety
@@ -1188,6 +1396,22 @@ pub fn selftest_fast_ops(nth: usize) -> bool {
     unsafe { fg_selftest_fast_ops(nth as c_int) == 0 }
 }
 
+/// Model-free parity test of `fg_ple_conv_silu_op` vs reference `im2col + mul_mat + permute + silu`
+/// for `nt = 1, 5, 64, 512` across F32, F16, and BF16 weights.
+#[cfg(target_arch = "aarch64")]
+pub fn selftest_ple_conv(nth: usize) -> bool {
+    // SAFETY: self-contained model-free check.
+    unsafe { fg_selftest_ple_conv(nth as c_int) == 0 }
+}
+
+/// Model-free bitwise parity test of `fg_tok_embd_op` (hot BPE prefix + 4096-slot dynamic cache
+/// + parallel pread) vs `ggml_get_rows` across F32/Q4_K/Q5_K/IQ4_NL and intra-batch slot collisions.
+#[cfg(target_arch = "aarch64")]
+pub fn selftest_tok_embd(nth: usize) -> bool {
+    // SAFETY: self-contained model-free check.
+    unsafe { fg_selftest_tok_embd(nth as c_int) == 0 }
+}
+
 /// Multi-column dense matmul self-test (synthetic, no model): tiles == scalar definitions, op bitwise == ggml_mul_mat.
 pub fn selftest_dense(nth: usize) -> bool {
     // SAFETY: self-contained.
@@ -1262,6 +1486,10 @@ pub fn selftest_fuse_attn(nth: usize) -> bool {
     unsafe { fg_selftest_fuse_attn(nth as c_int) == 0 }
 }
 
+pub fn selftest_fuse_barrier() -> bool {
+    unsafe { fg_selftest_fuse_barrier() == 0 }
+}
+
 /// Model-free dense matvec bandwidth bench (Flash shapes): ggml graph vs static rows vs raw read.
 pub fn bench_dense(nth: usize, copies: usize, reps: usize) {
     unsafe { fg_bench_dense(nth as c_int, copies as c_int, reps as c_int) }
@@ -1322,13 +1550,267 @@ mod s1_tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    fn ple_conv_silu_prefill_parity() {
+        assert!(super::selftest_ple_conv(1));
+        assert!(super::selftest_ple_conv(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn tok_embd_cache_selftest() {
+        assert!(super::selftest_tok_embd(1));
+        assert!(super::selftest_tok_embd(4));
+        assert!(super::selftest_tok_embd(8));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn ple_gather_bitwise_parity_all_quant_types() {
+        use std::io::Write;
+        use std::path::{Path, PathBuf};
+
+        unsafe extern "C" fn always_fail_ple(
+            _phase: std::ffi::c_int,
+            _rows: *const i32,
+            _n_rows: i64,
+            _raw_out: *mut *const u8,
+            _ith: std::ffi::c_int,
+            _nth: std::ffi::c_int,
+            _ud: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            -1
+        }
+
+        let base_dir = if Path::new("/var/tmp").is_dir() {
+            PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_dir.join(format!("oxe-ple-gather-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Test IQ4_NL (Qwen4-35B 128 & Flash 160), Q4_0, Q4_K, Q8_0, F16, BF16, and F32.
+        let cases: &[(i32, i64, &str)] = &[
+            (20, 128, "IQ4_NL_128"),
+            (20, 160, "IQ4_NL_160"),
+            (2, 128, "Q4_0_128"),
+            (12, 256, "Q4_K_256"),
+            (8, 128, "Q8_0_128"),
+            (1, 128, "F16_128"),
+            (30, 128, "BF16_128"),
+            (0, 128, "F32_128"),
+        ];
+
+        let mut rng = 0x1234_5678u32;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((rng >> 8) as i32 as f32 / 8388608.0) - 1.0
+        };
+
+        for &(ty, ne0, label) in cases {
+            let n_rows_total = 512i64;
+            let row_bytes = unsafe { super::fg_row_size(ty, ne0) };
+            assert!(row_bytes > 0, "{label}: invalid row_bytes");
+            let mut src_f32 = vec![0.0f32; (n_rows_total * ne0) as usize];
+            for v in &mut src_f32 {
+                *v = next_f32() * 1.5;
+            }
+            let mut weight_buf = vec![0u8; (n_rows_total as usize) * row_bytes];
+            let qrc = unsafe {
+                super::fg_quantize_test_rows(
+                    ty,
+                    src_f32.as_ptr(),
+                    weight_buf.as_mut_ptr().cast(),
+                    n_rows_total,
+                    ne0,
+                )
+            };
+            assert_eq!(qrc, 0, "{label}: quantize failed");
+
+            // Non-4096 base offset so rows straddle 4 KiB page boundaries & EOF is unaligned.
+            let base_offset = 173u64;
+            let path = dir.join(format!("{label}.bin"));
+            {
+                let mut f = std::fs::File::create(&path).unwrap();
+                f.write_all(&vec![0xA5u8; base_offset as usize]).unwrap();
+                f.write_all(&weight_buf).unwrap();
+            }
+            let file_len = base_offset + weight_buf.len() as u64;
+
+            // Build a lookup batch containing straddling rows, EOF row, row 0, and duplicates.
+            let mut row_ids: Vec<i32> = Vec::new();
+            let mut n_straddlers = 0usize;
+            for r in 0..n_rows_total as i32 {
+                let off = base_offset + (r as u64) * (row_bytes as u64);
+                if off / 4096 != (off + row_bytes as u64 - 1) / 4096 {
+                    row_ids.push(r);
+                    n_straddlers += 1;
+                }
+            }
+            assert!(n_straddlers > 0, "{label}: expected straddling rows");
+            row_ids.push(0);
+            row_ids.push((n_rows_total - 1) as i32);
+            row_ids.push(row_ids[0]); // duplicate straddling row
+            for r in (1..200).step_by(5) {
+                row_ids.push(r);
+                row_ids.push(r); // duplicate in-batch
+            }
+
+            // 1. Test real async io_uring + O_DIRECT + small Clock row cache (misses, hits, evictions).
+            if let Ok(ple) = crate::ple_io::PleIo::open(
+                &path,
+                base_offset,
+                file_len,
+                row_bytes,
+                n_rows_total as u64,
+                8192, // small cache to force evictions too
+            ) {
+                let ud = (&*ple as *const crate::ple_io::PleIo) as *mut std::ffi::c_void;
+                for nth in [1usize, 8usize] {
+                    // Cold / mixed batch
+                    let rc = unsafe {
+                        super::fg_selftest_ple_gather(
+                            ty,
+                            ne0,
+                            n_rows_total,
+                            weight_buf.as_ptr().cast(),
+                            row_ids.as_ptr(),
+                            row_ids.len() as i64,
+                            nth as std::ffi::c_int,
+                            Some(crate::ple_io::PleIo::callback()),
+                            ud,
+                        )
+                    };
+                    assert_eq!(rc, 0, "{label} nth={nth} batch1 bitwise mismatch");
+
+                    // Hot cache-hit batch (recent rows including straddler + EOF)
+                    let hot = [0i32, (n_rows_total - 1) as i32, row_ids[0], 0i32];
+                    let rc2 = unsafe {
+                        super::fg_selftest_ple_gather(
+                            ty,
+                            ne0,
+                            n_rows_total,
+                            weight_buf.as_ptr().cast(),
+                            hot.as_ptr(),
+                            hot.len() as i64,
+                            nth as std::ffi::c_int,
+                            Some(crate::ple_io::PleIo::callback()),
+                            ud,
+                        )
+                    };
+                    assert_eq!(rc2, 0, "{label} nth={nth} hot-cache bitwise mismatch");
+                }
+                assert!(ple.stats().hits > 0, "{label}: expected cache hits");
+            }
+
+            // 2. Test explicit non-O_DIRECT / error fallback path (bitwise identical to ggml_get_rows).
+            let rc_none = unsafe {
+                super::fg_selftest_ple_gather(
+                    ty,
+                    ne0,
+                    n_rows_total,
+                    weight_buf.as_ptr().cast(),
+                    row_ids.as_ptr(),
+                    row_ids.len() as i64,
+                    4,
+                    None,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc_none, 0, "{label} fallback(None) bitwise mismatch");
+
+            let rc_err = unsafe {
+                super::fg_selftest_ple_gather(
+                    ty,
+                    ne0,
+                    n_rows_total,
+                    weight_buf.as_ptr().cast(),
+                    row_ids.as_ptr(),
+                    row_ids.len() as i64,
+                    4,
+                    Some(always_fail_ple),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc_err, 0, "{label} fallback(err) bitwise mismatch");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuse_barrier_hierarchical_stress_selftest() {
+        assert!(super::selftest_fuse_barrier());
+    }
+
+    #[test]
+    fn dual_microbatch_parity_1t_and_8t() {
+        assert_eq!(
+            unsafe { super::fg_selftest_dual_microbatch(1) },
+            0,
+            "dual-microbatch parity failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_dual_microbatch(8) },
+            0,
+            "dual-microbatch parity failed at nth=8"
+        );
+    }
+
+    #[test]
+    fn compact_idx_and_scratch_release_1t_and_8t() {
+        assert_eq!(
+            unsafe { super::fg_selftest_compact_idx(1) },
+            0,
+            "compact indexer + scratch release selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_compact_idx(8) },
+            0,
+            "compact indexer + scratch release selftest failed at nth=8"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn hc_norm_inject_selftest() {
+        super::ensure_repack_ops();
+        assert_eq!(
+            unsafe { super::fg_selftest_hc_norm_inject(1) },
+            0,
+            "hc_norm_inject parity failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_hc_norm_inject(8) },
+            0,
+            "hc_norm_inject parity failed at nth=8"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fuse_ffn_router_selftest() {
+        for nth in [1, 6, 8, 12] {
+            let (hc, ffn, hcpost) = super::selftest_fuse(nth);
+            assert!(hc, "selftest_fuse_hc failed at nth={nth}");
+            assert!(ffn, "selftest_fuse_ffn failed at nth={nth}");
+            assert!(hcpost, "selftest_fuse_hcpost failed at nth={nth}");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
     fn fuse_gdn_and_attn_selftest() {
-        assert!(super::selftest_fuse_gdn(1));
-        assert!(super::selftest_fuse_gdn(6));
-        assert!(super::selftest_fuse_gdn(8));
-        assert!(super::selftest_fuse_attn(1));
-        assert!(super::selftest_fuse_attn(6));
-        assert!(super::selftest_fuse_attn(8));
+        for nth in [1, 6, 8, 12] {
+            assert!(
+                super::selftest_fuse_gdn(nth),
+                "selftest_fuse_gdn failed at nth={nth}"
+            );
+            assert!(
+                super::selftest_fuse_attn(nth),
+                "selftest_fuse_attn failed at nth={nth}"
+            );
+        }
     }
 
     /// The real Flash shards (headers only; skipped when absent) pass the parser limits and

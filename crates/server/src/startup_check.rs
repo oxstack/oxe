@@ -223,6 +223,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TIMING_DIAG_WARMUP", Kind::Uint(0, u64::MAX)),
     // Flash (lane G v0.1.3): F123 hot-resident protection in batched prefill ops (default off)
     ("OXE_FLASH_PF_PROTECT_HOT", Kind::Bool01),
+    // Qwen4 prefill: two-microbatch CPU<->HMX pipelining (default on when NPU prefill active)
+    ("OXE_DUAL_MICROBATCH", Kind::Bool01),
     ("OXE_MLOCK", Kind::Any),
     ("OXE_API_KEY_FILE", Kind::Any),
     ("OXE_MODEL_SHA256", Kind::Any),
