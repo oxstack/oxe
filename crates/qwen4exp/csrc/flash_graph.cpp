@@ -59,6 +59,7 @@ extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tenso
 #include <cstdio>
 #include <cstring>
 #include <chrono>
+#include <ctime>
 #include <cctype>
 #include <functional>
 #include <map>
@@ -80,13 +81,21 @@ namespace {
 
 // Thread zero of the CPU backend runs on the submitting thread. Keep each
 // request's counters there, including nested Rust callbacks on the same thread.
-enum Phase { HC_CHAIN, GDN, QSA, QKV, WQ, SHEXP, MOE, PLE, DENSE, MTP, N_PHASE };
+enum Phase { HC_CHAIN, GDN, QSA, QKV, WQ, SHEXP, MOE, PLE, DENSE, N_PHASE };
 static const bool phase_enabled = [] {
     const char *v = std::getenv("OXE_PHASE_PROF");
     return v && std::strcmp(v, "1") == 0;
 }();
 using PhaseClock = std::chrono::steady_clock;
-struct PhaseRow { int calls = 0; double wall = 0, wait = 0, barrier = 0; };
+static uint64_t phase_cpu_ns() {
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+}
+struct PhaseRow {
+    int calls = 0;
+    double wall = 0, cpu = 0, wait = 0, barrier = 0, blocked_cpu = 0;
+};
 struct PhaseChunk;
 static thread_local PhaseChunk *phase_chunk;
 static thread_local PhaseRow *phase_row;
@@ -95,41 +104,48 @@ struct PhaseChunk {
     const char *tag;
     int tokens;
     PhaseClock::time_point start;
+    uint64_t cpu_start;
     PhaseChunk(const char *name, int n) : tag(name), tokens(n) {
         start = PhaseClock::now();
+        cpu_start = phase_cpu_ns();
         phase_chunk = this;
     }
     ~PhaseChunk() {
-        static constexpr const char *names[] = {"hc_chain","gdn_x4","qsa","qkv_gate","wq","shexp","moe_cpu","ple","dense","mtp"};
+        static constexpr const char *names[] = {"hc_chain","gdn_x4","qsa","qkv_gate","wq","shexp","moe_cpu","ple","dense"};
         double wall = std::chrono::duration<double,std::milli>(PhaseClock::now()-start).count();
-        double barriers = 0, accounted = 0;
-        std::fprintf(stderr, "oxe-phase chunk=%s tokens=%d wall_ms=%.3f", tag, tokens, wall);
+        const double cpu = (phase_cpu_ns()-cpu_start)*1e-6;
+        double barriers = 0, accounted = 0, measured_cpu = 0;
+        std::fprintf(stderr, "oxe-phase chunk=%s tokens=%d wall_ms=%.3f leader_cpu_ms=%.3f fields=calls/busy_ms/dsp_wait_ms", tag, tokens, wall, cpu);
         for (int i = 0; i < N_PHASE; ++i) {
             auto &r = rows[i];
             if (!r.calls) continue;
-            std::fprintf(stderr, " %s=%d/%.3f/%.3f", names[i], r.calls, r.wall-r.wait-r.barrier, i == MOE ? 0.0 : r.wait);
+            std::fprintf(stderr, " %s=%d/%.3f/%.3f", names[i], r.calls, r.cpu-r.blocked_cpu, i == MOE ? 0.0 : r.wait);
             barriers += r.barrier;
             accounted += r.wall;
+            measured_cpu += r.cpu;
         }
-        std::fprintf(stderr, " moe_hmx_wait_ms=%.3f barrier_ms=%.3f other_ms=%.3f\n",
-                     rows[MOE].wait, barriers, wall-accounted);
+        std::fprintf(stderr, " moe_hmx_wait_ms=%.3f barrier_ms=%.3f other_ms=%.3f other_cpu_ms=%.3f\n",
+                     rows[MOE].wait, barriers, wall-accounted, cpu-measured_cpu);
         phase_chunk = nullptr;
     }
 };
 struct PhaseScope {
     PhaseRow *row = nullptr;
     PhaseClock::time_point start;
+    uint64_t cpu_start;
     PhaseScope(int ith, Phase phase, const char *weight = nullptr) {
         if (!phase_enabled || ith || !phase_chunk) return;
         if (weight && std::strstr(weight, "shexp")) phase = SHEXP;
         else if (weight && std::strstr(weight, "attn_q.weight")) phase = WQ;
         row = &phase_chunk->rows[phase];
         phase_row = row;
+        cpu_start = phase_cpu_ns();
         start = PhaseClock::now();
     }
     ~PhaseScope() {
         if (!row) return;
         row->wall += std::chrono::duration<double,std::milli>(PhaseClock::now()-start).count();
+        row->cpu += (phase_cpu_ns()-cpu_start)*1e-6;
         ++row->calls;
         phase_row = nullptr;
     }
@@ -9421,8 +9437,11 @@ ggml_custom_op_t fg_attn_merge_op_ptr() { return attn_merge_op; }
 
 extern "C" {
 
-void fg_phase_blocked(bool barrier, uint64_t ns) {
-    if (phase_row) (barrier ? phase_row->barrier : phase_row->wait) += ns * 1e-6;
+void fg_phase_blocked(bool barrier, uint64_t ns, uint64_t cpu_ns) {
+    if (phase_row) {
+        (barrier ? phase_row->barrier : phase_row->wait) += ns * 1e-6;
+        phase_row->blocked_cpu += cpu_ns * 1e-6;
+    }
 }
 
 fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * regions, int n_regions, const fg_ple_params * ple) {
@@ -11411,6 +11430,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         }
     }
     lap(3, tt);
+    if (phase && c->npu_failed) std::fprintf(stderr, "oxe-phase dense_fallback=1\n");
     phase.reset();
     c->tim[4] += 1;
     c->fresh = false;

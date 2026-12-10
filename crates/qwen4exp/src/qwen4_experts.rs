@@ -3924,7 +3924,15 @@ impl Qwen4Experts {
                                                     .iter()
                                                     .map(Vec::len)
                                                     .sum();
-                                                eprintln!("oxe-phase moe layer={} tokens={nt} experts={} staged={} pairs={pairs}/{}", c.il, p.total_e, sh.npu_moe_stage_list.len(), nt * TOP_K);
+                                                let tiles=sh.npu_moe_tiles.len();
+                                                let next=w0_start+p.total_e;
+                                                let bytes=2*g.gate_bytes+g.down_bytes;
+                                                let staged=sh.npu_moe_stage_list.len();
+                                                let next_weight=sh.b_wave_entries[0].get(p.total_e).is_some_and(|e| !npu.supports_moe_ffn_slab() || !e.is_npu_zero_copy());
+                                                let cap_w=next_weight && staged*bytes.div_ceil(128)*128+bytes>staging.w.len;
+                                                let cap_xy=next<w0_end && (tiles+sh.b_pairs[next].len().div_ceil(32))*N_EMBD*32*2>staging.x.len.min(staging.y.len);
+                                                eprintln!("oxe-phase moe layer={} tokens={nt} experts={} staged={staged} pairs={pairs}/{} tiles={tiles} next_w_over={} next_xy_over={}", c.il,p.total_e,nt*TOP_K,cap_w as u8,cap_xy as u8);
+
                                             }
                                             npu_moe_e = p.total_e;
                                             sh.npu_moe_e = p.total_e;
