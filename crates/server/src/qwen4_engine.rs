@@ -474,23 +474,28 @@ impl Qwen4Engine {
                     "qwen4-gpu: unsupported mode {mode:?} (expected vulkan or auto)"
                 )));
             }
-            // Keep budget modest so 256/256 experts stay resident on 32 GiB unified-memory hosts.
-            let budget = if npu_mode.is_some() {
-                768usize << 20
+            // W8 block-32 weights take only 1.0625 B/weight (~1.9x smaller than FP16):
+            // - TRI mode: all 40 `ssm_out` + `attn_output` linears fit in ~340 MiB (budget 360 MiB),
+            //   keeping 256/256 experts 100% resident with >20 GiB free.
+            // - Standalone Vulkan mode: all 40 largest `[2048, 8192]` linears fit in ~680 MiB (budget 720 MiB).
+            let tri_mode = npu_mode.is_some();
+            let budget = if tri_mode {
+                360usize << 20
             } else {
-                1024usize << 20
+                720usize << 20
             };
             match qwen4exp::vk_prefill::Qwen4VkPrefill::open(
                 &weights,
                 budget,
                 qwen4exp::vk_prefill::DEFAULT_MIN_TOKENS,
+                tri_mode,
             ) {
                 Ok(g) => {
                     for name in g.tensor_names() {
                         model.mark_gpu(name).map_err(EngineError)?;
                     }
                     eprintln!(
-                        "qwen4-gpu: enabled Vulkan FP16 prefill ({} dense linears, {:.2} GiB FP16, min_tokens={})",
+                        "qwen4-gpu: enabled Vulkan W8 prefill ({} dense linears, {:.2} GiB W8, min_tokens={})",
                         g.num_linears(),
                         g.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                         g.min_tokens,

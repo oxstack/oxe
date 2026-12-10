@@ -36,9 +36,9 @@ and `tools/openai-contract` use it.
   bf16. The Snapdragon X Elite (X1E80100) is the original performance baseline. Native
   Qwen4-35B-A3B text inference at 16K context is also verified on the Lenovo IdeaCentre Mini
   01Q8X10 (Snapdragon X Plus X1P42100).
-- CPU by default. The release binaries also include an opt-in zero-dependency Vulkan 1.2 FP16
-  prefill path (`--oxe-gpu-prefill vulkan`, dynamically loading `libvulkan.so.1`) for Adreno GPUs;
-  Hexagon NPU offload remains opt-in at build time (no SDK files in the repo).
+- CPU by default. The release binaries also include an opt-in zero-dependency Vulkan 1.2 W8
+  block-32 prefill path (`--oxe-gpu-prefill vulkan`, dynamically loading `libvulkan.so.1`) for
+  Adreno GPUs; Hexagon NPU offload remains opt-in at build time (no SDK files in the repo).
 - Model weights are not part of this repository: bring your own GGUF files.
 
 ## Install from a release tarball
@@ -153,10 +153,11 @@ Linux aarch64:
 3. **Register `UD-Q4_K_S` (or `UD-IQ3_S` / `UD-IQ2_M`) with `--engine qwen4`.**
    The `qwen4` engine stores K/V in `Q8_0` (`kv_bytes_per_position = 16000`, saving ~660 MiB at
    64K context vs F16), auto-sizes an in-RAM routed-expert LFU cache (with zero-barrier L1-fused
-   decode, LPT-sorted lock-free prefill waves, and `io_uring` `O_DIRECT` reads for misses), and
-   enables built-in `blk.40` MTP speculative decoding (with EWMA adaptive depth, O(1) prompt-lookup
-   drafting for edit/copy tasks, and persisted `blk.40` KV inside SSD prefix-cache snapshots) by
-   default. Register the GGUF with `oxe models add` (see
+   decode, LPT-sorted lock-free prefill waves, ARMv8.6 `i8mm` `SMMLA` kernels for `Q4_K`/`Q5_K`/
+   `IQ4_XS`/`IQ3_S`, and `io_uring` `O_DIRECT` reads for misses), and enables built-in `blk.40`
+   MTP speculative decoding (with fused catch-up + draft `i=0`, EWMA adaptive depth, O(1) live +
+   32K cross-turn prompt-lookup drafting, and persisted `blk.40` KV inside SSD prefix-cache
+   snapshots) by default. Register the GGUF with `oxe models add` (see
    [docs/SERVE.md](docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)), use `--ubatch-size 512` plus
    `--prefix-cache` for fast repeat TTFT, and start the service:
 
@@ -164,13 +165,18 @@ Linux aarch64:
    systemctl --user enable --now oxe.service
    ```
 
-4. **Optional: enable Adreno Vulkan FP16 prefill (`--oxe-gpu-prefill vulkan`).**
+4. **Optional: enable Adreno Vulkan W8 prefill (`--oxe-gpu-prefill vulkan`).**
    Built into the public `flash` binary with zero build-time Vulkan SDK dependencies (dynamically
-   loads `libvulkan.so.1`, embeds its SPIR-V shader, and uses `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC`
-   so every linear stays within Adreno Turnip's 128 MiB `maxStorageBufferRange`). Pass
-   `--oxe-gpu-prefill vulkan` (or `auto`) to run Adreno X1-45 concurrently with the 8 Oryon CPU
-   cores — or combine with `--oxe-npu-prefill device` for simultaneous **tri-heterogeneous
-   CPU + Hexagon HMX + Adreno Vulkan** prefill. Any Vulkan error latches permanent CPU fallback.
+   loads `libvulkan.so.1`, embeds its SPIR-V W8 block-32 shader at `1.0625 B/weight` — 1.9× less
+   RAM than FP16, zero-dequant direct `Q8_0` transpose — and uses
+   `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC` so every linear stays within Adreno Turnip's 128 MiB
+   `maxStorageBufferRange`). Pass `--oxe-gpu-prefill vulkan` (or `auto`) to run Adreno concurrently
+   with the Oryon CPU cores — or combine with `--oxe-npu-prefill device` for simultaneous
+   **tri-heterogeneous CPU + Hexagon HMX + Adreno Vulkan** prefill while keeping 256/256 experts
+   100% resident (`0.33 GiB` W8 in TRI mode, `0.66 GiB` standalone). Note that on smaller Adreno
+   X1-45 parts (Purwa X1P-42-100), `--oxe-npu-prefill device` alone is typically fastest due to
+   shared LPDDR5X/TDP contention with Oryon + Hexagon HMX. Any Vulkan error latches permanent CPU
+   fallback.
 
 5. **Optional: enable Hexagon v73 HMX prefill offload (`--oxe-npu-prefill`).**
    The public release tarball does not ship Qualcomm SDK files. For the CPU emulator test path (no SDK needed):
@@ -217,12 +223,11 @@ Linux aarch64:
      projections in W8 (~1.80 GiB DMA-buf), and token-splits every dense prefill linear
      simultaneously across Hexagon HMX + Oryon CPU (and optionally Adreno Vulkan). Measured on
      Purwa (X1P-42-100, 32 GiB LPDDR5X-8448 w/ MEMLAT, 6.8K prompt):
-     - **CPU-only (`UD-Q4_K_S`)**: `~197.5 tok/s` prefill, `~38–43 tok/s` decode (`~60.5 tok/s` on
-       edit/copy prompts via prompt-lookup drafting, `~34–36 tok/s` after SSD prefix-cache restore).
-     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`)**: `~247.5 tok/s` prefill on `UD-Q4_K_S`
-       (`~243.9 tok/s` on `UD-IQ3_S`), `~38–41 tok/s` decode (`~60.7 tok/s` edit/copy).
-     - **Tri-Heterogeneous CPU + Hexagon HMX + Adreno Vulkan (`--oxe-npu-prefill device --oxe-gpu-prefill vulkan`)**:
-       `~250.6 tok/s` prefill, `~42.1 tok/s` decode at 6.8K context.
+     - **CPU-only (`UD-Q4_K_S`)**: `~197 tok/s` prefill, `~36–43 tok/s` decode (`~64.3 tok/s` on
+       edit/copy prompts and `~45.9 tok/s` on cross-turn code recall via 32K prompt-lookup history).
+     - **CPU + Hexagon HMX (`--oxe-npu-prefill device`)**: `~247 tok/s` prefill on `UD-Q4_K_S`
+       (`~244 tok/s` on `UD-IQ3_S`), `~37–42 tok/s` decode (`~61.2 tok/s` edit/copy, `~46.3 tok/s`
+       cross-turn recall on `UD-Q4_K_S`; `~49.2 tok/s` edit/copy on `UD-IQ3_S`).
    - `device:fp16`: stores priority trunk projections in FP16 (up to 3.0 GiB budget) for slightly
      higher prefill throughput at ~1 GiB less expert-cache headroom.
    - Any CDSP/FastRPC error latches permanent CPU fallback for that session without failing

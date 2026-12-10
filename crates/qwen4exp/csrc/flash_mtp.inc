@@ -614,9 +614,9 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
             c->cur_bars = &c->fuse_bars;
         }
         const int saved_fuse = c->opts.fuse;
-        // Enable P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), P2 hc_post (8), P7 attn (32) for blk.40 draft steps;
-        // flash_fuse_*.inc dispatch repacked weights through i8mm repack_gemv/vl_gemv.
-        c->opts.fuse = (want && n == 1)
+        // Enable P1 hc_mix (1), P5 router (2), P6 shexp+combine (4), P2 hc_post (8), P7 attn (32) for blk.40 draft steps
+        // (including fused catch-up + draft i=0 when n in 2..=6); flash_fuse_*.inc dispatch repacked weights through i8mm vl_gemv.
+        c->opts.fuse = want
             ? (saved_fuse & (FG_FUSE_HC | FG_FUSE_ROUTER | FG_FUSE_HCPOST | FG_FUSE_COMB | FG_FUSE_ATTN))
             : 0;
 
@@ -678,7 +678,6 @@ int fg_mtp_step(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint
                                                    attn_mix.inject->nb[1], off_inj);
                 }
                 g.n_tokens = 1;
-                c->opts.fuse = saved_fuse & (FG_FUSE_HC | FG_FUSE_ROUTER | FG_FUSE_HCPOST | FG_FUSE_COMB);
             }
             res_hc = g.build_hc_combine(res_hc, cur, attn_mix.inject, il);
             G::hc_mix ffn_mix = g.build_hc_mix(res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, il);
