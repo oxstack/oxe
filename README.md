@@ -6,14 +6,23 @@ Flash SSD-streamed MoE execution.
 
 ## Snapdragon X `v0.4.1` Performance (`Qwen4-35B-A3B`)
 
-Measured on real 6.8K–6.9K-token Rust source prompts (`--ctx-size 65536`, `--oxe-npu-prefill device`,
-`--ubatch-size 2048`, SCMI MEMLAT active, zero quality loss, zero fallbacks, zero errors):
+Measured on real 6.8K–6.9K-token Rust source prompts (**CPU + Hexagon v73 HMX NPU prefill** via
+`--oxe-npu-prefill device`, `--ctx-size 65536`, `--ubatch-size 2048`, SCMI MEMLAT active, zero
+quality loss, zero fallbacks, zero errors):
 
 | Machine (Snapdragon X) | Quant | `v0.4.0` Prefill (`ub=512`) | **`v0.4.1` Prefill (`ub=2048`)** | **Steady RSS (64K ctx)** | **Decode (6.8K / Code / Edit)** | **128K ctx Free RAM** |
 |---|---|---:|---:|---:|---|---:|
 | **Yoga Slim 7x** *(12c X Elite X1E80100, 32 GiB)* | `UD-Q4_K_S` | 327.7 tok/s | **373.8 tok/s** *(peak **377.4**, +14.1%)* | **21.10 GiB** *(−1.29 GiB)* | **54.2** / 59–66 / 50 tok/s | **10.9 GiB free** |
 | **IdeaCentre Mini** *(8c X Plus X1P42100, 32 GiB)* | `UD-Q4_K_S` | 263.8 tok/s | **308.7 tok/s** *(peak **310.0**, +17.0%)* | **21.05 GiB** *(−0.51 GiB)* | **45–52** / **53.0** *(peak 84.5)* / **55.7** *(peak 71.8)* tok/s | **11.2 GiB free** |
 | **IdeaCentre Mini** *(8c X Plus X1P42100, 32 GiB)* | `UD-IQ3_S` | 289.5 tok/s | **322.7 tok/s** *(peak **323.4**, +11.5%)* | **18.85 GiB** *(−1.28 GiB)* | 42.7 / 48.5 / 54.4 tok/s | — |
+
+> **NPU activation (BYO-SDK, no rebuild required):** The public `linux-aarch64` release tarball
+> already ships with Hexagon NPU host support compiled in (`--oxe-npu-prefill device`), and works
+> CPU-only out of the box. To unlock the Hexagon HMX NPU prefill numbers above, users must download
+> the [Qualcomm Hexagon SDK](https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexagon_SDK/Linux/Debian/6.7.0.0/Hexagon_SDK_Linux_6.7.0.zip)
+> themselves under Qualcomm's licence and activate it with [`tools/setup-hexagon-npu.sh`](tools/setup-hexagon-npu.sh)
+> (see [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x)
+> below—no Qualcomm SDK files are bundled in this repo or its releases).
 
 **Why `oxe` runs 3–4× faster than generic CPU engines on Snapdragon X:**
 - **DualPipe two-microbatch CPU↔Hexagon HMX pipelining (`OXE_DUAL_MICROBATCH=1`)**: splits `ub=2048` into `1024 + 1024` halves across Layers 2..39, overlapping Hexagon HMX dense + routed-MoE batches directly against Oryon CPU GDN/QSA attention (+19% over unpipelined `ub=2048`).
