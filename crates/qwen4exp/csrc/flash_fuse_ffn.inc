@@ -68,10 +68,10 @@ __attribute__((noinline)) static void fuse_scale_inplace(float * a, float s, int
 }
 
 // A type can take this path when production would call its vec_dot with nrc = 1 for the given column count
-// (or when the weight is 8x8/4x8 i8mm repacked and nt <= 5).
+// (or when the weight is 8x8/4x8 i8mm repacked and nt <= 8).
 static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt) {
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 6;
+        return nt >= 1 && nt <= 8;
     }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     if (!tr || !tr->vec_dot || !tr->from_float) return false;
@@ -82,14 +82,16 @@ static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt) {
 // src[t] (row stride src_stride bytes, K floats per row) quantised to vt into q (row stride q_stride bytes).
 // Split by whole quant blocks over the threads; per block the result is the same as production's from_float.
 static void fuse_quant_rows(ggml_type vt, const char * src, size_t src_stride, int64_t nt, int64_t K,
-                            char * q, size_t q_stride, int ith, int nth) {
+                            char * q, size_t q_stride, int ith, int nth, bool use_repack_q8k = false) {
     const auto * tr = ggml_get_type_traits_cpu(vt);
+    const ggml_from_float_t qfn = (use_repack_q8k && vt == GGML_TYPE_Q8_K && g_repack_ops.quant_row_q8k)
+        ? (ggml_from_float_t) g_repack_ops.quant_row_q8k : tr->from_float;
     int64_t lo = 0, hi = 0;
     fuse_split(K, ith, nth, ggml_blck_size(vt), lo, hi);
     if (hi <= lo) return;
     for (int64_t t = 0; t < nt; ++t) {
         const float * x = (const float *) (src + t * src_stride) + lo;
-        tr->from_float(x, q + t * q_stride + ggml_row_size(vt, lo), hi - lo);
+        qfn(x, q + t * q_stride + ggml_row_size(vt, lo), hi - lo);
     }
 }
 
@@ -100,13 +102,13 @@ static void fuse_matvec_rows_at(const ggml_tensor * w, const char * qin, size_t 
     const int K = (int) w->ne[0];
     if (fg_is_repacked(w)) {
         const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
-        for (int64_t t0 = 0; t0 < nt; t0 += 6) {
-            const int64_t gn = std::min<int64_t>(6, nt - t0);
-            if (gn == 1 && w->type != GGML_TYPE_Q6_K) {
+        for (int64_t t0 = 0; t0 < nt; t0 += 8) {
+            const int64_t gn = std::min<int64_t>(8, nt - t0);
+            if (gn == 1 && w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q4_K) {
                 repack_gemv(w->type, K, out + t0 * ldo, wp, qin + (size_t) t0 * qin_stride, (int) nc);
             } else {
-                float * outs[6];
-                const void * acts[6];
+                float * outs[8];
+                const void * acts[8];
                 for (int64_t i = 0; i < gn; ++i) {
                     outs[i] = out + (t0 + i) * ldo;
                     acts[i] = qin + (size_t) (t0 + i) * qin_stride;
@@ -238,11 +240,14 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * cur = dst->src[0];
     const ggml_tensor * w = dst->src[1];
     const int64_t embd = cur->ne[0];
-    const int64_t nt = cur->ne[1];
+    const int64_t nt_full = cur->ne[1];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
     const int64_t n_exp = w->ne[1];
     const int64_t n_used = bar->param > 0 ? bar->param : N_USED;
     const ggml_type vdt = ggml_get_type_traits_cpu(w->type)->vec_dot_type;
-    const FuseRouterLayout L = fuse_router_layout(nt, vdt, embd, n_exp, n_used);
+    const FuseRouterLayout L = fuse_router_layout(nt_full, vdt, embd, n_exp, n_used);
     char * base = (char *) dst->data;
     int32_t * ids = (int32_t *) base;
     float * wout = (float *) (base + L.o_w);
@@ -251,10 +256,11 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     char * q = base + L.o_q;
     const size_t qs = ggml_row_size(vdt, embd);
 
-    // S0 + S1: L1 K-blocked 4x4 NEON F32 SGEMM when weights are F32 and nt >= 4 (prefill);
+    // S0 + S1: L1 K-blocked 4x4 NEON F32 SGEMM when weights are F32 and nt >= 9 (prefill);
     // keeps 32x256 X (32 KiB) + 4x256 W (4 KiB) = 36 KiB 100% L1-resident across every tile.
+    // Decode/verify widths nt = 1..8 stay on the exact vec_dot path for bit-identical parity with T=1.
 #if defined(__ARM_NEON)
-    if (w->type == GGML_TYPE_F32 && nt >= 4 && (embd % 4) == 0 && (n_exp % 4) == 0 &&
+    if (w->type == GGML_TYPE_F32 && nt >= 9 && (embd % 4) == 0 && (n_exp % 4) == 0 &&
         ggml_is_contiguous(cur) && ggml_is_contiguous(w)) {
         auto hred4 = [](float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d) -> float32x4_t {
             return vpaddq_f32(vpaddq_f32(a, b), vpaddq_f32(c, d));
@@ -464,9 +470,12 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * wd = dst->src[5];
     const ggml_tensor * wsg = dst->src[6];
     const int64_t embd = cur->ne[0];
-    const int64_t nt = cur->ne[1];
+    const int64_t nt_full = cur->ne[1];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
     const int64_t n_used = md->ne[1];
-    const FuseCombLayout L = fuse_comb_layout(nt, wg, wu, wd, wsg);
+    const FuseCombLayout L = fuse_comb_layout(nt_full, wg, wu, wd, wsg);
     const int64_t F = L.F;
 
     char * base = (char *) dst->data;
@@ -480,9 +489,10 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const size_t qa_stride = ggml_row_size(L.vd, F);
 
     // S1: quantise cur once per distinct input type
+    const bool rp_in = fg_is_repacked(wg) || fg_is_repacked(wu) || fg_is_repacked(wsg);
     for (int s = 0; s < L.nslot; ++s) {
         fuse_quant_rows(L.vt[s], (const char *) cur->data, cur->nb[1], nt, embd, base + L.o_q[s],
-                        ggml_row_size(L.vt[s], embd), ith, nth);
+                        ggml_row_size(L.vt[s], embd), ith, nth, rp_in);
     }
     bar->wait(ith, nth);
 
@@ -504,10 +514,12 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // S3+S4: fused swiglu(F=512) + sigmoid(sg) + quantise for w_down per token in ONE barrier (saves 40 barriers/step)
     const auto * tr_vd = ggml_get_type_traits_cpu(L.vd);
+    const ggml_from_float_t qfn_d = (L.vd == GGML_TYPE_Q8_K && fg_is_repacked(wd) && g_repack_ops.quant_row_q8k)
+        ? (ggml_from_float_t) g_repack_ops.quant_row_q8k : tr_vd->from_float;
     for (int64_t t = ith; t < nt; t += nth) {
         ggml_vec_swiglu_f32((int) F, A + t * F, G + t * F, U + t * F);
         sg[t] = 1.0f / (1.0f + expf(-sg[t]));
-        tr_vd->from_float(A + t * F, qa + t * qa_stride, F);
+        qfn_d(A + t * F, qa + t * qa_stride, F);
     }
     bar->wait(ith, nth);
 
