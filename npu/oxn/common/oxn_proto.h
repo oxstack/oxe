@@ -48,7 +48,33 @@ enum oxn_op {
                            power-on vote -> v[0] = return code of the vote (data, not an op failure) */
     OXN_OP_K1     = 13, /* synthetic gathered quantized matvec; oxn_k1_check.h defines the arguments */
     OXN_OP_HC_CHAIN = 16, /* fused in-VTCM HyperConnections chain (hc_down -> scale*SiLU -> hc_up); oxn_hc_check.h */
+    OXN_OP_BATCH  = 17, /* multi-op command list: a[0]=cmd_slot, a[1]=cmd_off, a[2]=count (1..64), a[3]=flags(0) */
+    OXN_OP_GEMM_W8A8 = 18, /* 45 TOPS INT8xINT8 HMX GEMM; see common/oxn_w8a8.h */
 };
+
+/* Capability bits reported in OXN_OP_INFO rsp.v[4] and OXN_OP_START rsp.v[6]. */
+#define OXN_CAP_MOE_FFN              (1u << 0) /* OXN_OP_MOE_FFN */
+#define OXN_CAP_MOE_PER_EXPERT_WSLOT (1u << 1) /* OXN_MOE_F_PER_EXPERT_WSLOT */
+#define OXN_CAP_HC_CHAIN             (1u << 2) /* OXN_OP_HC_CHAIN */
+#define OXN_CAP_MOE_Q6K_8X8          (1u << 3) /* OXN_MOE_Q6K_8X8 */
+#define OXN_CAP_HC_PRE_GATED         (1u << 4) /* OXN_HC_F_PRE_GATED */
+#define OXN_CAP_HC_SWIGLU            (1u << 5) /* OXN_HC_F_SWIGLU */
+#define OXN_CAP_GEMM_NATIVE_QUANT    (1u << 6) /* OXN_GF_Q4K/Q5K/Q6K/LUT4_* + cb-outer loop */
+#define OXN_CAP_BATCH                (1u << 7) /* OXN_OP_BATCH multi-op command list */
+#define OXN_CAP_GEMM_W8A8            (1u << 8) /* OXN_OP_GEMM_W8A8 45 TOPS INT8 HMX */
+#define OXN_CAP_HC_OUT_ACT           (1u << 9) /* OXN_HC_F_OUT_ACT + abuf[2] inter-slice overlap */
+#define OXN_CAPS_ALL                 0x3ffu
+
+/* OXN_OP_BATCH arguments */
+enum {
+    OXN_BATCH_CMD_SLOT = 0,
+    OXN_BATCH_CMD_OFF,
+    OXN_BATCH_COUNT,
+    OXN_BATCH_FLAGS,
+    OXN_BATCH_NARGS
+};
+#define OXN_BATCH_MAX     64u
+#define OXN_BATCH_F_KNOWN 0u
 /* Resource modes. HOLD: acquire_cached once at START, kept for the whole session (one session
  * owns the NPU). PEROP: every GEMM/DMATEST does acquire_cached -> work -> release_cached, so
  * several sessions (PDs) can take turns on the one HMX unit; VTCM content does not survive
@@ -74,9 +100,17 @@ enum {
 #define OXN_GF_NO_WFETCH 0x02u  /* PROBE: fetch only the first weight block and reuse it (outputs are wrong) */
 #define OXN_GF_NO_YWRITE 0x04u  /* PROBE: no output write-back (Y is not written) */
 #define OXN_GF_NO_HMX    0x08u  /* PROBE: skip the HMX compute (DMA streaming only; Y gets stale VTCM data) */
-#define OXN_GF_W8        0x10u  /* weights are W8 records (common/oxn_w8.h), expanded to fp16 on the DSP */
-#define OXN_GF_KNOWN     0x1fu
-#define OXN_GF_PROBES    (OXN_GF_NO_WFETCH | OXN_GF_NO_YWRITE | OXN_GF_NO_HMX)
+#define OXN_GF_W8           0x10u  /* weights are W8 records (common/oxn_w8.h), expanded to fp16 on the DSP */
+#define OXN_GF_Q4K          0x20u  /* native block_q4_Kx8  (1152 B / 8 rows x 256 K), requires K % 256 == 0 */
+#define OXN_GF_Q5K          0x40u  /* native block_q5_Kx8  (1408 B / 8 rows x 256 K), requires K % 256 == 0 */
+#define OXN_GF_Q6K          0x80u  /* native block_q6_Kx8  (1680 B / 8 rows x 256 K), requires K % 256 == 0 */
+#define OXN_GF_LUT4_IQ4_XS  0x100u /* native block_lut4_r4 IQ4_XS  (560 B / 4 rows x 256 K), K % 256 == 0 */
+#define OXN_GF_LUT4_IQ3_S   0x200u /* native block_lut4_r4 IQ3_S   (560 B / 4 rows x 256 K), K % 256 == 0 */
+#define OXN_GF_LUT4_IQ3_XXS 0x400u /* native block_lut4_r4 IQ3_XXS (560 B / 4 rows x 256 K), K % 256 == 0 */
+#define OXN_GF_NATIVE_MASK  (OXN_GF_Q4K | OXN_GF_Q5K | OXN_GF_Q6K | OXN_GF_LUT4_IQ4_XS | OXN_GF_LUT4_IQ3_S | OXN_GF_LUT4_IQ3_XXS)
+#define OXN_GF_WFMT_MASK    (OXN_GF_W8 | OXN_GF_NATIVE_MASK)
+#define OXN_GF_KNOWN        (0x1fu | OXN_GF_NATIVE_MASK)
+#define OXN_GF_PROBES       (OXN_GF_NO_WFETCH | OXN_GF_NO_YWRITE | OXN_GF_NO_HMX)
 enum {
     OXN_GV_PCYCLES = 0,  /* total UPCYCLE delta inside the DSP op (lo/hi in v[0], v[1]) */
     OXN_GV_PCYCLES_HI,
@@ -143,6 +177,7 @@ enum oxn_err {
     OXN_E_DMATEST_FAIL    = OXN_E_BASE + 0x51, /* oxn_dmatest returned an error             detail: its rc (negative) */
     OXN_E_K1_ARGS         = OXN_E_BASE + 0x60, /* synthetic matvec request rejected */
     OXN_E_K1_KERNEL       = OXN_E_BASE + 0x61, /* synthetic matvec worker failed */
+    OXN_E_BATCH_ARGS      = OXN_E_BASE + 0x70, /* bad batch slot/bounds/count/flags/sub-op */
 };
 
 struct oxn_cmd {

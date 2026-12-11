@@ -498,7 +498,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     if (pool && pool->n_workers > 0) {
         if (oxn_hvx_pool_enter(pool) > 0) use_pool = 1;
     }
-    int t0_hvx = (qurt_hvx_lock(QURT_HVX_MODE_128B) == 0) ? 1 : 0;
+    int t0_hvx = oxn_hvx_t0_lock(pool);
     const uint32_t pool_nw  = use_pool ? pool->active_workers : 0u;
     const uint32_t total_nw = pool_nw + (t0_hvx ? 1u : 0u);
 
@@ -655,7 +655,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     }
 
     if (popped < pushed) st->wait_pcycles += moe_wait(dq, &popped, pushed - 1u);
-    if (t0_hvx) qurt_hvx_unlock();
+    if (t0_hvx) oxn_hvx_t0_unlock(pool);
     if (use_pool) oxn_hvx_pool_leave(pool);
 
     st->rblk = R_cap;

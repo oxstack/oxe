@@ -35,9 +35,11 @@
 #include "oxn_native.h"
 #include "oxn_moe_ffn.h"
 #include "oxn_hc_chain.h"
+#include "oxn_hmx_w8a8.h"
 #include "../common/oxn_native_check.h"
 #include "../common/oxn_moe_check.h"
 #include "../common/oxn_hc_check.h"
+#include "../common/oxn_w8a8.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -68,6 +70,7 @@ static struct {
     struct oxn_hvx_pool pool;
     int        power_voted;
     struct oxn_slot slot[OXN_MAX_SLOTS];
+    struct oxn_cmd  batch_cmds[OXN_BATCH_MAX];
     int        opened;
 } g;
 
@@ -185,6 +188,7 @@ static int op_start(const struct oxn_cmd * c, struct oxn_rsp * r) {
     r->v[3] = OXN_PROTO_VER;
     r->v[4] = (uint32_t) g.res.v1;
     r->v[5] = (uint32_t) (uintptr_t) g.res.vtcm;
+    r->v[6] = OXN_CAPS_ALL;
     return 0;
 }
 
@@ -205,6 +209,229 @@ static int op_munmap(const struct oxn_cmd * c, struct oxn_rsp * r) {
     int rc=HAP_munmap((void *) (uintptr_t) g.slot[s].va, (int) g.slot[s].bytes);
     if(rc) return fail(r,OXN_E_MUNMAP_FAIL,(uint32_t)rc);
     memset(&g.slot[s], 0, sizeof(g.slot[s]));
+    return 0;
+}
+
+static int exec_gemm_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
+    const uint16_t * x = (const uint16_t *) (uintptr_t) (g.slot[c->a[OXN_GEMM_X_SLOT]].va + c->a[OXN_GEMM_X_OFF]);
+    const uint16_t * w = (const uint16_t *) (uintptr_t) (g.slot[c->a[OXN_GEMM_W_SLOT]].va + c->a[OXN_GEMM_W_OFF]);
+    uint16_t * y       = (uint16_t *)       (uintptr_t) (g.slot[c->a[OXN_GEMM_Y_SLOT]].va + c->a[OXN_GEMM_Y_OFF]);
+    const uint32_t T = c->a[OXN_GEMM_T], K = c->a[OXN_GEMM_K], O = c->a[OXN_GEMM_O];
+    uint32_t cap = c->a[OXN_GEMM_VTCM_CAP];
+    if (!cap || cap > g.res.vtcm_bytes) cap = g.res.vtcm_bytes;
+    struct oxn_gemm_opts opt = { c->a[OXN_GEMM_FLAGS], c->a[OXN_GEMM_R], c->a[OXN_GEMM_C] };
+    return oxn_gemm_hmx3(g.res.vtcm, cap, g.dq, x, w, y, T, K, O, &opt, &g.pool, st);
+}
+
+static int exec_moe_ffn_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
+    const uint32_t E = c->a[10];
+    const uint8_t *d_ptr  = (const uint8_t *)(uintptr_t)(g.slot[c->a[6]].va + c->a[7]);
+    const uint8_t *x_base = (const uint8_t *)(uintptr_t)(g.slot[c->a[0]].va + c->a[1]);
+    const uint32_t x_cap  = g.slot[c->a[0]].bytes - c->a[1];
+    const uint8_t *w_base = (const uint8_t *)(uintptr_t)(g.slot[c->a[2]].va + c->a[3]);
+    const uint32_t w_cap  = g.slot[c->a[2]].bytes - c->a[3];
+    uint8_t       *y_base = (uint8_t *)(uintptr_t)(g.slot[c->a[4]].va + c->a[5]);
+    const uint32_t y_cap  = g.slot[c->a[4]].bytes - c->a[5];
+
+    struct oxn_moe_slot mslots[OXN_MAX_SLOTS];
+    for (unsigned i = 0; i < OXN_MAX_SLOTS; i++) {
+        mslots[i].va    = g.slot[i].bytes ? (const uint8_t *)(uintptr_t)g.slot[i].va : NULL;
+        mslots[i].bytes = g.slot[i].bytes;
+    }
+    return oxn_moe_ffn_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
+                           x_base, x_cap, w_base, w_cap, mslots, OXN_MAX_SLOTS, y_base, y_cap,
+                           d_ptr, c->a[8], c->a[9], E, c->a[11], c->a[12], c->a[13], st);
+}
+
+static int exec_hc_chain_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
+    const uint16_t *x  = (const uint16_t *)(uintptr_t)(g.slot[c->a[OXN_HC_X_SLOT]].va  + c->a[OXN_HC_X_OFF]);
+    const uint8_t  *wd = (const uint8_t  *)(uintptr_t)(g.slot[c->a[OXN_HC_WD_SLOT]].va + c->a[OXN_HC_WD_OFF]);
+    const uint8_t  *wu = (const uint8_t  *)(uintptr_t)(g.slot[c->a[OXN_HC_WU_SLOT]].va + c->a[OXN_HC_WU_OFF]);
+    uint16_t       *y  = (uint16_t       *)(uintptr_t)(g.slot[c->a[OXN_HC_Y_SLOT]].va  + c->a[OXN_HC_Y_OFF]);
+    return oxn_hc_chain_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
+                            x, wd, wu, y,
+                            c->a[OXN_HC_RTOT], c->a[OXN_HC_K], c->a[OXN_HC_M], c->a[OXN_HC_O],
+                            c->a[OXN_HC_SCALE_BITS], c->a[OXN_HC_FLAGS], st);
+}
+
+static int exec_native_batch_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
+    uint32_t cap = c->a[11] ? c->a[11] : g.res.vtcm_bytes;
+    if (cap > g.res.vtcm_bytes) cap = g.res.vtcm_bytes;
+    return oxn_native_batch(g.res.vtcm, cap, g.dq,
+                            (const uint16_t *)(uintptr_t)(g.slot[c->a[0]].va + c->a[1]),
+                            (const uint8_t  *)(uintptr_t)(g.slot[c->a[2]].va + c->a[3]),
+                            (uint16_t       *)(uintptr_t)(g.slot[c->a[4]].va + c->a[5]),
+                            c->a[6], c->a[7], c->a[8], c->a[9], c->a[10], st);
+}
+
+static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
+    const uint16_t *x = (const uint16_t *)(uintptr_t)(g.slot[c->a[OXN_W8A8_X_SLOT]].va + c->a[OXN_W8A8_X_OFF]);
+    const uint8_t  *w = (const uint8_t  *)(uintptr_t)(g.slot[c->a[OXN_W8A8_W_SLOT]].va + c->a[OXN_W8A8_W_OFF]);
+    uint16_t       *y = (uint16_t       *)(uintptr_t)(g.slot[c->a[OXN_W8A8_Y_SLOT]].va + c->a[OXN_W8A8_Y_OFF]);
+    uint32_t cap = c->a[OXN_W8A8_VTCM_CAP];
+    if (!cap || cap > g.res.vtcm_bytes) cap = g.res.vtcm_bytes;
+    return oxn_gemm_w8a8_hmx(g.res.vtcm, cap, g.dq, &g.pool, x, w, y,
+                             c->a[OXN_W8A8_T], c->a[OXN_W8A8_K], c->a[OXN_W8A8_O],
+                             c->a[OXN_W8A8_K_BLK], c->a[OXN_W8A8_FLAGS],
+                             c->a[OXN_W8A8_SHIFT_PLUS_1], st);
+}
+
+static int op_gemm_w8a8(const struct oxn_cmd * c, struct oxn_rsp * r) {
+    if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
+    if (!g.res.rctx || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
+
+    struct oxn_slot_view sv[OXN_MAX_SLOTS];
+    for (int i = 0; i < OXN_MAX_SLOTS; i++) sv[i].bytes = g.slot[i].bytes;
+    uint32_t detail = 0;
+    int e = oxn_w8a8_check(c->a, sv, g.res.vtcm_bytes, &detail);
+    if (e) return fail(r, e, detail);
+
+    uint64_t q0 = HAP_perf_get_qtimer_count();
+    if (g.perop) {
+        uint32_t d2 = 0;
+        int pe = oxn_res_op_begin(&g.res, &d2);
+        if (pe) return fail(r, pe, d2);
+    }
+    int le = HAP_compute_res_hmx_lock(g.res.rctx);
+    if (le != 0) { if (g.perop) oxn_res_op_end(&g.res); return fail(r, OXN_E_HMX_LOCK, (uint32_t) le); }
+    struct oxn_gemm_stats st;
+    int rc = exec_gemm_w8a8_locked(c, &st);
+    HAP_compute_res_hmx_unlock(g.res.rctx);
+    if (g.perop) oxn_res_op_end(&g.res);
+    uint64_t q1 = HAP_perf_get_qtimer_count();
+    if (rc) return fail(r, OXN_E_GEMM_KERNEL, (uint32_t) rc);
+
+    r->v[OXN_GV_PCYCLES]         = (uint32_t) st.pcycles;
+    r->v[OXN_GV_PCYCLES_HI]      = (uint32_t) (st.pcycles >> 32);
+    r->v[OXN_GV_WAIT_PCYCLES]    = (uint32_t) st.wait_pcycles;
+    r->v[OXN_GV_WAIT_PCYCLES_HI] = (uint32_t) (st.wait_pcycles >> 32);
+    r->v[OXN_GV_QTIMER_US]       = (uint32_t) HAP_perf_qtimer_count_to_us(q1 - q0);
+    r->v[OXN_GV_STEPS]           = st.steps;
+    r->v[OXN_GV_ROWBLK_TILES]    = st.rblk;
+    r->v[OXN_GV_COLBLK_TILES]    = st.cblk;
+    r->v[8]                      = st.vtcm_used;
+    r->v[9]                      = (uint32_t) st.hmx_pcycles;
+    r->v[10]                     = (uint32_t) (st.hmx_pcycles >> 32);
+    r->v[OXN_V_DETAIL]           = (uint32_t) st.deq_pcycles;
+    return 0;
+}
+
+static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
+    if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
+    if (!g.res.rctx || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
+
+    struct oxn_slot_view sv[OXN_MAX_SLOTS];
+    for (int i = 0; i < OXN_MAX_SLOTS; i++) sv[i].bytes = g.slot[i].bytes;
+    uint32_t detail = 0;
+    int rc = oxn_batch_check(c->a, sv, &detail);
+    if (rc) return fail(r, rc, detail);
+
+    const uint32_t n_cmds = c->a[OXN_BATCH_COUNT];
+    const uint8_t * cmd_ddr = (const uint8_t *)(uintptr_t)(g.slot[c->a[OXN_BATCH_CMD_SLOT]].va + c->a[OXN_BATCH_CMD_OFF]);
+    const uint32_t dma_bytes = ((n_cmds * (uint32_t)sizeof(struct oxn_cmd)) + 127u) & ~127u;
+
+    uint64_t q0 = HAP_perf_get_qtimer_count();
+    if (g.perop) {
+        rc = oxn_res_op_begin(&g.res, &detail);
+        if (rc) return fail(r, rc, detail);
+    }
+
+    /* UDMA command list DDR -> VTCM (100% ARM64-coherent!), then copy into g.batch_cmds so all VTCM is free. */
+    if (!dma_queue_push(g.dq, dma_make_data(g.res.vtcm, cmd_ddr), dma_bytes, dma_bytes, dma_bytes, 1)) {
+        if (g.perop) oxn_res_op_end(&g.res);
+        return fail(r, OXN_E_GEMM_KERNEL, (uint32_t)OXN_GEMM_EDMA);
+    }
+    dma_queue_pop(g.dq);
+    memcpy(g.batch_cmds, g.res.vtcm, (size_t)n_cmds * sizeof(struct oxn_cmd));
+
+    /* Pre-validate every sub-op BEFORE acquiring HMX/HVX or executing op 0. */
+    for (uint32_t i = 0; i < n_cmds; i++) {
+        const struct oxn_cmd * sub = &g.batch_cmds[i];
+        if (sub->ver != OXN_PROTO_VER) {
+            if (g.perop) oxn_res_op_end(&g.res);
+            r->v[6] = i;
+            return fail(r, OXN_E_PROTO_VER, sub->ver);
+        }
+        uint32_t sub_detail = 0;
+        int chk = 0;
+        switch (sub->op) {
+            case OXN_OP_GEMM:         chk = oxn_gemm_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
+            case OXN_OP_NATIVE_BATCH: chk = oxn_native_batch_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
+            case OXN_OP_MOE_FFN:      chk = oxn_moe_ffn_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
+            case OXN_OP_HC_CHAIN:     chk = oxn_hc_chain_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
+            case OXN_OP_GEMM_W8A8:    chk = oxn_w8a8_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
+            default:                  chk = OXN_E_BATCH_ARGS; sub_detail = sub->op; break;
+        }
+        if (chk) {
+            if (g.perop) oxn_res_op_end(&g.res);
+            r->v[6] = i;
+            return fail(r, chk, sub_detail);
+        }
+    }
+
+    int le = HAP_compute_res_hmx_lock(g.res.rctx);
+    if (le != 0) {
+        if (g.perop) oxn_res_op_end(&g.res);
+        return fail(r, OXN_E_HMX_LOCK, (uint32_t) le);
+    }
+
+    /* Acquire HVX worker pool and Thread-0 HVX ONCE for the entire batch! */
+    int batch_pool = (oxn_hvx_pool_enter(&g.pool) > 0u) ? 1 : 0;
+    int batch_t0   = oxn_hvx_t0_lock(&g.pool);
+
+    uint64_t tot_pc = 0, tot_wait = 0, tot_hmx = 0, tot_deq = 0;
+    uint32_t tot_steps = 0, max_vtcm = 0, last_rblk = 0;
+    uint32_t fail_idx = 0;
+    int run_rc = 0;
+
+    for (uint32_t i = 0; i < n_cmds; i++) {
+        const struct oxn_cmd * sub = &g.batch_cmds[i];
+        struct oxn_gemm_stats st;
+        memset(&st, 0, sizeof(st));
+        switch (sub->op) {
+            case OXN_OP_GEMM:         run_rc = exec_gemm_locked(sub, &st); break;
+            case OXN_OP_NATIVE_BATCH: run_rc = exec_native_batch_locked(sub, &st); break;
+            case OXN_OP_MOE_FFN:      run_rc = exec_moe_ffn_locked(sub, &st); break;
+            case OXN_OP_HC_CHAIN:     run_rc = exec_hc_chain_locked(sub, &st); break;
+            case OXN_OP_GEMM_W8A8:    run_rc = exec_gemm_w8a8_locked(sub, &st); break;
+            default:                  run_rc = OXN_GEMM_EDIM; break;
+        }
+        if (run_rc) {
+            fail_idx = i;
+            break;
+        }
+        tot_pc    += st.pcycles;
+        tot_wait  += st.wait_pcycles;
+        tot_hmx   += st.hmx_pcycles;
+        tot_deq   += st.deq_pcycles;
+        tot_steps += st.steps;
+        last_rblk  = st.rblk;
+        if (st.vtcm_used > max_vtcm) max_vtcm = st.vtcm_used;
+    }
+
+    if (batch_t0) oxn_hvx_t0_unlock(&g.pool);
+    if (batch_pool) oxn_hvx_pool_leave(&g.pool);
+    HAP_compute_res_hmx_unlock(g.res.rctx);
+    if (g.perop) oxn_res_op_end(&g.res);
+    uint64_t q1 = HAP_perf_get_qtimer_count();
+
+    if (run_rc) {
+        r->v[6] = fail_idx;
+        return fail(r, OXN_E_GEMM_KERNEL, (uint32_t) run_rc);
+    }
+
+    r->v[OXN_GV_PCYCLES]         = (uint32_t) tot_pc;
+    r->v[OXN_GV_PCYCLES_HI]      = (uint32_t) (tot_pc >> 32);
+    r->v[OXN_GV_WAIT_PCYCLES]    = (uint32_t) tot_wait;
+    r->v[OXN_GV_WAIT_PCYCLES_HI] = (uint32_t) (tot_wait >> 32);
+    r->v[OXN_GV_QTIMER_US]       = (uint32_t) HAP_perf_qtimer_count_to_us(q1 - q0);
+    r->v[OXN_GV_STEPS]           = tot_steps;
+    r->v[OXN_GV_ROWBLK_TILES]    = n_cmds;
+    r->v[OXN_GV_COLBLK_TILES]    = last_rblk;
+    r->v[8]                      = max_vtcm;
+    r->v[9]                      = (uint32_t) tot_hmx;
+    r->v[10]                     = (uint32_t) (tot_hmx >> 32);
+    r->v[OXN_V_DETAIL]           = (uint32_t) tot_deq;
     return 0;
 }
 
@@ -562,6 +789,8 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_NATIVE_BATCH: rc=op_native_batch(c,r);break;
         case OXN_OP_MOE_FFN:      rc = op_moe_ffn(c, r); break;
         case OXN_OP_HC_CHAIN:     rc = op_hc_chain(c, r); break;
+        case OXN_OP_BATCH:        rc = op_batch(c, r); break;
+        case OXN_OP_GEMM_W8A8:    rc = op_gemm_w8a8(c, r); break;
         case OXN_OP_DMATEST: rc = op_dmatest(c, r); break;
         case OXN_OP_POWER:  rc = op_power(c, r); break;
         case OXN_OP_RESMODE: rc = op_resmode(c, r); break;
@@ -571,7 +800,7 @@ static int do_cmd(oxn_remote_arg * pra) {
             uint32_t n = 0;
             for (int i = 0; i < OXN_MAX_SLOTS; i++) n += g.slot[i].bytes ? 1u : 0u;
             r->v[0] = g.res.vtcm_bytes; r->v[1] = (uint32_t) g.started; r->v[2] = n; r->v[3] = OXN_PROTO_VER;
-            r->v[4] = 0x3fu; /* bit 0: OXN_OP_MOE_FFN; bit 1: OXN_MOE_F_PER_EXPERT_WSLOT; bit 2: OXN_OP_HC_CHAIN; bit 3: OXN_MOE_Q6K_8X8; bit 4: OXN_CAP_HC_PRE_GATED; bit 5: OXN_CAP_HC_SWIGLU */
+            r->v[4] = OXN_CAPS_ALL;
             rc = 0; break;
         }
         default: rc = fail(r, OXN_E_BAD_OP, c->op); break;

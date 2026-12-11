@@ -8,12 +8,18 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::time::Instant;
 
 use crate::{
-    moe_matrix_bytes, Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeDesc, MoeFfnArgs,
-    GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_W8, GF_YCOL, HC_CAP_CHAIN, HC_CAP_PRE_GATED,
-    HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES,
-    MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY, MOE_F_KNOWN,
-    MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS,
-    MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8,
+    moe_matrix_bytes, w8a8_auto_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
+    wfmt::{fwht64_inplace, w8a8_wt_byte_idx},
+    Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeDesc,
+    MoeFfnArgs, BATCH_F_KNOWN, BATCH_MAX, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_W8A8,
+    GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX, GF_NO_WFETCH,
+    GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_W8, GF_WFMT_MASK, GF_YCOL, HC_CAP_CHAIN,
+    HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT, HC_F_PRE_GATED,
+    HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT,
+    MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY, MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S,
+    MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
+    MOE_KIND_Q6K_8X8, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN, OXN_PROTO_VER, W8A8_F_2PASS,
+    W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
 };
 
 const ALIGN: usize = 4096;
@@ -21,7 +27,7 @@ const MAX_BYTES: usize = MAX_SLOT_BYTES;
 const TILE_ELMS: usize = 1024;
 const W8_TILE_BYTES: usize = 1152;
 const W8_SCALE_OFF: usize = 1024;
-const KNOWN: u32 = GF_YCOL | GF_NO_WFETCH | GF_NO_YWRITE | GF_NO_HMX | GF_W8;
+const KNOWN: u32 = GF_KNOWN;
 const PROBES: u32 = GF_NO_WFETCH | GF_NO_YWRITE | GF_NO_HMX;
 
 struct Slot {
@@ -248,12 +254,76 @@ fn deq_q6k_matrix_f32(src: &[u8], o: usize, k: usize) -> Vec<f32> {
     out
 }
 
+/// Exact scalar dequantization of `block_lut4_r4` (560 B / 4 rows x 256 K)
+/// into row-major `[o, k]` f32 weights, matching `oxn_moe_lut4_k256_hvx`.
+fn deq_lut4_matrix_f32(kind: u32, src: &[u8], o: usize, k: usize) -> Vec<f32> {
+    const T0: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+    const T1: [i8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15];
+    const T2: [i8; 16] = [
+        4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
+    ];
+    let lut = match kind {
+        MOE_KIND_LUT4_IQ4_XS => &T0,
+        MOE_KIND_LUT4_IQ3_S => &T1,
+        _ => &T2,
+    };
+    let no = o / 32;
+    let nb = k / 256;
+    let strip_bytes = 8 * nb * 560;
+    let mut out = vec![0f32; o * k];
+    for ot in 0..no {
+        let strip = &src[ot * strip_bytes..(ot + 1) * strip_bytes];
+        for g in 0..8 {
+            for kb in 0..nb {
+                let b = &strip[(g * nb + kb) * 560..(g * nb + kb + 1) * 560];
+                let mut df = [0f32; 4];
+                for r in 0..4 {
+                    df[r] = f32::from_le_bytes(b[r * 4..(r + 1) * 4].try_into().unwrap());
+                }
+                for ib in 0..8 {
+                    for r in 0..4 {
+                        let row = ot * 32 + g * 4 + r;
+                        let sc = df[r] * (b[16 + ib * 4 + r] as i8) as f32;
+                        let hi = r >= 2;
+                        let pair = r & 1;
+                        for kl in 0..32 {
+                            let chunk = kl >> 3;
+                            let pos = kl & 7;
+                            let qbyte = b[48 + ib * 64 + chunk * 16 + pair * 8 + pos];
+                            let nib = if hi { qbyte >> 4 } else { qbyte & 0x0f } as usize;
+                            out[row * k + kb * 256 + ib * 32 + kl] = sc * lut[nib] as f32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn deq_kquant_matrix_f32(kind: u32, src: &[u8], o: usize, k: usize) -> Vec<f32> {
     match kind {
+        MOE_KIND_LUT4_IQ4_XS | MOE_KIND_LUT4_IQ3_S | MOE_KIND_LUT4_IQ3_XXS => {
+            deq_lut4_matrix_f32(kind, src, o, k)
+        }
         MOE_KIND_Q4K_8X8 => deq_q45k_matrix_f32(src, o, k, false),
         MOE_KIND_Q5K_8X8 => deq_q45k_matrix_f32(src, o, k, true),
         MOE_KIND_Q6K_8X8 => deq_q6k_matrix_f32(src, o, k),
         _ => unreachable!("non-kquant kind {kind}"),
+    }
+}
+
+fn gf_native_to_moe_kind(wf: u32) -> Option<u32> {
+    match wf {
+        GF_Q4K => Some(MOE_KIND_Q4K_8X8),
+        GF_Q5K => Some(MOE_KIND_Q5K_8X8),
+        GF_Q6K => Some(MOE_KIND_Q6K_8X8),
+        GF_LUT4_IQ4_XS => Some(MOE_KIND_LUT4_IQ4_XS),
+        GF_LUT4_IQ3_S => Some(MOE_KIND_LUT4_IQ3_S),
+        GF_LUT4_IQ3_XXS => Some(MOE_KIND_LUT4_IQ3_XXS),
+        _ => None,
     }
 }
 
@@ -320,10 +390,15 @@ impl Backend for Emu {
                 ));
             }
         }
-        if a.flags & !KNOWN != 0 {
+        let allowed = if (self.moe_caps & CAP_GEMM_NATIVE_QUANT) != 0 {
+            KNOWN
+        } else {
+            0x1f
+        };
+        if a.flags & !allowed != 0 {
             return Err(format!(
                 "GEMM_FLAGS: unknown flag bits 0x{:x}",
-                a.flags & !KNOWN
+                a.flags & !allowed
             ));
         }
         if a.flags & PROBES != 0 {
@@ -335,9 +410,25 @@ impl Backend for Emu {
                 a.r, a.c
             ));
         }
-        let w8 = a.flags & GF_W8 != 0;
+        let wf = a.flags & GF_WFMT_MASK;
+        if wf != 0 && (wf & (wf - 1)) != 0 {
+            return Err(format!(
+                "GEMM_FLAGS: multiple weight format bits set 0x{:x}",
+                wf
+            ));
+        }
+        let native_kind = gf_native_to_moe_kind(wf);
+        if native_kind.is_some() && (a.k % 256 != 0) {
+            return Err(format!(
+                "GEMM_DIMS: native quant requires K % 256 == 0 (K={})",
+                a.k
+            ));
+        }
+        let w8 = wf == GF_W8;
         let nkt = (k / 32) as u64;
-        let wlen: u64 = if w8 {
+        let wlen: u64 = if let Some(kind) = native_kind {
+            moe_matrix_bytes(kind, a.o, a.k) as u64
+        } else if w8 {
             (o / 32) as u64 * nkt * W8_TILE_BYTES as u64
         } else {
             2 * o as u64 * k as u64
@@ -402,8 +493,16 @@ impl Backend for Emu {
                 }
             }
         }
-        let mut w = vec![0f32; o * k];
-        {
+        let w = if let Some(kind) = native_kind {
+            let wb = unsafe {
+                std::slice::from_raw_parts(
+                    tab[a.w_slot as usize].ptr.add(off[1] as usize),
+                    len[1] as usize,
+                )
+            };
+            deq_kquant_matrix_f32(kind, wb, o, k)
+        } else {
+            let mut w = vec![0f32; o * k];
             let wb = unsafe {
                 std::slice::from_raw_parts(
                     tab[a.w_slot as usize].ptr.add(off[1] as usize),
@@ -424,7 +523,8 @@ impl Backend for Emu {
                     };
                 }
             }
-        }
+            w
+        };
 
         // accumulate and round to half, logical [T][O]
         let mut y = vec![0u16; t * o];
@@ -488,6 +588,22 @@ impl Backend for Emu {
         (self.moe_caps & (HC_CAP_CHAIN | HC_CAP_SWIGLU)) == (HC_CAP_CHAIN | HC_CAP_SWIGLU)
     }
 
+    fn supports_gemm_native_quant(&mut self) -> bool {
+        (self.moe_caps & CAP_GEMM_NATIVE_QUANT) != 0
+    }
+
+    fn supports_batch(&mut self) -> bool {
+        (self.moe_caps & CAP_BATCH) != 0
+    }
+
+    fn supports_w8a8(&mut self) -> bool {
+        (self.moe_caps & CAP_GEMM_W8A8) != 0
+    }
+
+    fn supports_hc_out_act(&mut self) -> bool {
+        (self.moe_caps & (HC_CAP_CHAIN | HC_CAP_OUT_ACT)) == (HC_CAP_CHAIN | HC_CAP_OUT_ACT)
+    }
+
     fn hc_chain(&mut self, session: usize, a: &HcChainArgs) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & HC_CAP_CHAIN) == 0 {
@@ -528,6 +644,7 @@ impl Backend for Emu {
         }
         let pre_gated = (a.flags & HC_F_PRE_GATED) != 0;
         let swiglu = (a.flags & HC_F_SWIGLU) != 0;
+        let out_act = (a.flags & HC_F_OUT_ACT) != 0;
         if pre_gated && swiglu {
             return Err("HC_FLAGS: HC_F_PRE_GATED and HC_F_SWIGLU are mutually exclusive".into());
         }
@@ -536,6 +653,9 @@ impl Backend for Emu {
         }
         if swiglu && (self.moe_caps & HC_CAP_SWIGLU) == 0 {
             return Err("HC_FLAGS: HC_F_SWIGLU unsupported by skeleton".into());
+        }
+        if out_act && (self.moe_caps & HC_CAP_OUT_ACT) == 0 {
+            return Err("HC_FLAGS: HC_F_OUT_ACT unsupported by skeleton".into());
         }
         if pre_gated && (a.k != a.o || a.o % 128 != 0) {
             return Err(format!(
@@ -708,7 +828,7 @@ impl Backend for Emu {
             }
         }
 
-        // Stage 3: write Y in ycol=1 fp16 tiles
+        // Stage 3: write Y in ycol=1 ([ot][rt]) or HC_F_OUT_ACT ([rt][ot]) fp16 tiles
         let yb = tab[a.y_slot as usize].ptr;
         if pre_gated {
             let embd = o / 4;
@@ -729,7 +849,11 @@ impl Backend for Emu {
                         sum += xr[oo] * sig;
                     }
                     let yh = f32_to_half(0.25f32 * sum);
-                    let tile = (d / 32) * r_tot + row / 32;
+                    let tile = if out_act {
+                        (row / 32) * y_not + d / 32
+                    } else {
+                        (d / 32) * r_tot + row / 32
+                    };
                     let pos = off[3] as usize + (tile * TILE_ELMS + tile_idx(row, d)) * 2;
                     let bytes = yh.to_le_bytes();
                     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
@@ -745,7 +869,11 @@ impl Backend for Emu {
                         acc += lr[mm] * wr[mm];
                     }
                     let yh = f32_to_half(acc);
-                    let tile = (oo / 32) * r_tot + row / 32;
+                    let tile = if out_act {
+                        (row / 32) * y_not + oo / 32
+                    } else {
+                        (oo / 32) * r_tot + row / 32
+                    };
                     let pos = off[3] as usize + (tile * TILE_ELMS + tile_idx(row, oo)) * 2;
                     let bytes = yh.to_le_bytes();
                     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
@@ -1024,6 +1152,359 @@ impl Backend for Emu {
         Ok(GemmStats {
             wall_s: t0.elapsed().as_secs_f64(),
             steps: m.experts,
+            ..Default::default()
+        })
+    }
+
+    fn batch(&mut self, session: usize, b: &BatchArgs) -> Result<GemmStats, String> {
+        let t0 = Instant::now();
+        if (self.moe_caps & CAP_BATCH) == 0 {
+            return Err("oxn: batch unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "BATCH_SESSION: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        if b.count == 0 || b.count > BATCH_MAX {
+            return Err(format!(
+                "BATCH_ARGS: count {} must be in 1..={BATCH_MAX}",
+                b.count
+            ));
+        }
+        if (b.flags & !BATCH_F_KNOWN) != 0 {
+            return Err(format!("BATCH_ARGS: unknown flags 0x{:x}", b.flags));
+        }
+        if b.cmd_off % 128 != 0 {
+            return Err(format!(
+                "BATCH_ARGS: cmd_off {} not 128B aligned",
+                b.cmd_off
+            ));
+        }
+        let tab = &self.sessions[session];
+        let slot = b.cmd_slot as usize;
+        if slot >= tab.len() {
+            return Err(format!("BATCH_ARGS: cmd_slot {} not mapped", b.cmd_slot));
+        }
+        let need_bytes = b.count as usize * std::mem::size_of::<BatchCmd>();
+        if b.cmd_off as usize + need_bytes > tab[slot].len {
+            return Err(format!(
+                "BATCH_ARGS: cmd buffer {} + {} past slot len {}",
+                b.cmd_off, need_bytes, tab[slot].len
+            ));
+        }
+        let cmds: Vec<BatchCmd> = (0..b.count as usize)
+            .map(|i| unsafe {
+                let p = tab[slot]
+                    .ptr
+                    .add(b.cmd_off as usize + i * std::mem::size_of::<BatchCmd>())
+                    as *const BatchCmd;
+                std::ptr::read_unaligned(p)
+            })
+            .collect();
+        for (i, c) in cmds.iter().enumerate() {
+            if c.ver != OXN_PROTO_VER {
+                return Err(format!("BATCH[{i}]: bad proto ver {}", c.ver));
+            }
+            if !matches!(c.op, OP_GEMM | OP_MOE_FFN | OP_HC_CHAIN | OP_GEMM_W8A8) {
+                return Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op));
+            }
+        }
+        let mut tot = GemmStats::default();
+        for (i, c) in cmds.iter().enumerate() {
+            let st = match c.op {
+                OP_GEMM => self.gemm(
+                    session,
+                    &GemmArgs {
+                        x_slot: c.a[0],
+                        x_off: c.a[1],
+                        w_slot: c.a[2],
+                        w_off: c.a[3],
+                        y_slot: c.a[4],
+                        y_off: c.a[5],
+                        t: c.a[6],
+                        k: c.a[7],
+                        o: c.a[8],
+                        flags: c.a[10],
+                        r: c.a[11],
+                        c: c.a[12],
+                    },
+                ),
+                OP_MOE_FFN => self.moe_ffn(
+                    session,
+                    &MoeFfnArgs {
+                        x_slot: c.a[0],
+                        x_off: c.a[1],
+                        w_slot: c.a[2],
+                        w_off: c.a[3],
+                        y_slot: c.a[4],
+                        y_off: c.a[5],
+                        d_slot: c.a[6],
+                        d_off: c.a[7],
+                        k: c.a[8],
+                        ff: c.a[9],
+                        experts: c.a[10],
+                        gate_kind: c.a[11],
+                        down_kind: c.a[12],
+                        flags: c.a[13],
+                    },
+                ),
+                OP_HC_CHAIN => self.hc_chain(
+                    session,
+                    &HcChainArgs {
+                        x_slot: c.a[0],
+                        x_off: c.a[1],
+                        wd_slot: c.a[2],
+                        wd_off: c.a[3],
+                        wu_slot: c.a[4],
+                        wu_off: c.a[5],
+                        y_slot: c.a[6],
+                        y_off: c.a[7],
+                        r_tot: c.a[8],
+                        k: c.a[9],
+                        m: c.a[10],
+                        o: c.a[11],
+                        scale_f32_bits: c.a[12],
+                        flags: c.a[13],
+                    },
+                ),
+                OP_GEMM_W8A8 => self.gemm_w8a8(
+                    session,
+                    &GemmW8a8Args {
+                        x_slot: c.a[0],
+                        x_off: c.a[1],
+                        w_slot: c.a[2],
+                        w_off: c.a[3],
+                        y_slot: c.a[4],
+                        y_off: c.a[5],
+                        t: c.a[6],
+                        k: c.a[7],
+                        o: c.a[8],
+                        k_blk: c.a[9],
+                        flags: c.a[10],
+                        shift_plus_1: c.a[11],
+                        vtcm_cap: c.a[12],
+                    },
+                ),
+                _ => Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op)),
+            }
+            .map_err(|e| format!("BATCH[{i}]: {e}"))?;
+            tot.steps += st.steps.max(1);
+            tot.pcycles += st.pcycles;
+            tot.wait_pcycles += st.wait_pcycles;
+            tot.hmx_pcycles += st.hmx_pcycles;
+            tot.deq_pcycles += st.deq_pcycles;
+        }
+        tot.wall_s = t0.elapsed().as_secs_f64();
+        tot.r = b.count;
+        Ok(tot)
+    }
+
+    fn gemm_w8a8(&mut self, session: usize, a: &GemmW8a8Args) -> Result<GemmStats, String> {
+        let t0 = Instant::now();
+        if (self.moe_caps & CAP_GEMM_W8A8) == 0 {
+            return Err("oxn: gemm_w8a8 unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "W8A8_SESSION: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        if a.t == 0 || a.t % 32 != 0 || a.t > 65536 {
+            return Err(format!("W8A8_DIMS: invalid T={}", a.t));
+        }
+        if a.k == 0 || a.k % 64 != 0 || a.k > 65536 {
+            return Err(format!("W8A8_DIMS: invalid K={}", a.k));
+        }
+        if a.o == 0 || a.o % 32 != 0 || a.o > 65536 {
+            return Err(format!("W8A8_DIMS: invalid O={}", a.o));
+        }
+        if a.k_blk == 0 || a.k_blk % 64 != 0 || a.k_blk > W8A8_MAX_K_BLK || a.k % a.k_blk != 0 {
+            return Err(format!(
+                "W8A8_DIMS: invalid K_blk={} for K={}",
+                a.k_blk, a.k
+            ));
+        }
+        if (a.flags & !W8A8_F_KNOWN) != 0 {
+            return Err(format!("W8A8_FLAGS: unknown flags 0x{:x}", a.flags));
+        }
+        if a.shift_plus_1 > 9 {
+            return Err(format!("W8A8_FLAGS: shift_plus_1 {} > 9", a.shift_plus_1));
+        }
+
+        let tab = &self.sessions[session];
+        let (t, k, o, k_blk) = (a.t as usize, a.k as usize, a.o as usize, a.k_blk as usize);
+        let wlen = w8a8_weight_bytes(a.o, a.k, a.k_blk) as u64;
+        let len = [2 * t as u64 * k as u64, wlen, 2 * t as u64 * o as u64];
+        let slot = [a.x_slot, a.w_slot, a.y_slot];
+        let off = [a.x_off as u64, a.w_off as u64, a.y_off as u64];
+        let names = ["X", "W", "Y"];
+        for i in 0..3 {
+            let s = slot[i] as usize;
+            if s >= tab.len() {
+                return Err(format!(
+                    "W8A8_SLOT_{}: slot {} not mapped",
+                    names[i], slot[i]
+                ));
+            }
+            if off[i] % 128 != 0 {
+                return Err(format!(
+                    "W8A8_ALIGN: {} offset {} not 128B aligned",
+                    names[i], off[i]
+                ));
+            }
+            let cap = tab[s].len as u64;
+            if off[i] + len[i] > cap {
+                return Err(format!(
+                    "W8A8_BOUNDS_{}: {} + {} past slot len {}",
+                    names[i], off[i], len[i], cap
+                ));
+            }
+        }
+        for i in 0..2 {
+            if slot[i] == slot[2] && off[i] < off[2] + len[2] && off[2] < off[i] + len[i] {
+                return Err(format!("W8A8_OVERLAP: Y overlaps {}", names[i]));
+            }
+        }
+
+        let ycol = (a.flags & W8A8_F_YCOL) != 0;
+        let use_fwht = (a.flags & W8A8_F_FWHT64) != 0;
+        let two_pass = (a.flags & W8A8_F_2PASS) != 0;
+        let x_tiles = (a.flags & W8A8_F_X_TILES) != 0;
+        let shift = if a.shift_plus_1 != 0 {
+            a.shift_plus_1 - 1
+        } else {
+            w8a8_auto_shift(a.k_blk)
+        };
+
+        let nkt = k / 32;
+        let nkb = k / k_blk;
+        let nkt_blk = k_blk / 32;
+        let not = o / 32;
+        let nrt = t / 32;
+        let rec_bytes = w8a8_kblk_col_bytes(a.k_blk);
+        let wt_bytes = nkt_blk * W8A8_WT_TILE_BYTES;
+
+        // Decode X[t][k] to FP32 (from HMX activation tiles or row-major FP16)
+        let mut x = vec![0f32; t * k];
+        {
+            let xb = unsafe {
+                std::slice::from_raw_parts(
+                    tab[a.x_slot as usize].ptr.add(off[0] as usize),
+                    len[0] as usize,
+                )
+            };
+            if x_tiles {
+                for m in 0..t {
+                    for kk in 0..k {
+                        let tile = (m / 32) * nkt + kk / 32;
+                        let pos = (tile * TILE_ELMS + tile_idx(m, kk)) * 2;
+                        x[m * k + kk] = half_to_f32(u16_at(xb, pos));
+                    }
+                }
+            } else {
+                for i in 0..t * k {
+                    x[i] = half_to_f32(u16_at(xb, i * 2));
+                }
+            }
+        }
+        if use_fwht {
+            for row in x.chunks_exact_mut(k) {
+                for chunk in row.chunks_exact_mut(64) {
+                    let arr: &mut [f32; 64] = chunk.try_into().unwrap();
+                    fwht64_inplace(arr);
+                }
+            }
+        }
+
+        let wb = unsafe {
+            std::slice::from_raw_parts(
+                tab[a.w_slot as usize].ptr.add(off[1] as usize),
+                len[1] as usize,
+            )
+        };
+
+        let mut acc_f32 = vec![0f32; t * o];
+        let mut qa = vec![0i32; t * k_blk];
+        let mut sa = vec![0f32; t];
+        let mut qw = vec![0i32; o * k_blk];
+        let mut sw = vec![0f32; o];
+
+        for kb in 0..nkb {
+            // Dynamic per-row activation quantization matching oxn_hvx_w8a8_quant_pack_act_64
+            for m in 0..t {
+                let xr = &x[m * k + kb * k_blk..m * k + (kb + 1) * k_blk];
+                let amax = xr.iter().fold(0f32, |acc, &v| acc.max(v.abs()));
+                let (scale, inv) = if amax > 1e-30 {
+                    (amax * (1.0 / 127.0), 127.0 / amax)
+                } else {
+                    (0.0, 0.0)
+                };
+                sa[m] = scale;
+                for kk in 0..k_blk {
+                    let q_u8 = ((xr[kk] * inv + 128.5) as i32).clamp(1, 255);
+                    qa[m * k_blk + kk] = q_u8 - 128;
+                }
+            }
+            // Decode W[o][k_blk] croutons + scales for this K-block
+            for ot in 0..not {
+                let rec = &wb[(kb * not + ot) * rec_bytes..(kb * not + ot + 1) * rec_bytes];
+                for nl in 0..32 {
+                    let n = ot * 32 + nl;
+                    sw[n] = f32::from_le_bytes(
+                        rec[wt_bytes + nl * 4..wt_bytes + (nl + 1) * 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    for kk in 0..k_blk {
+                        let idx = (kk / 32) * W8A8_WT_TILE_BYTES + w8a8_wt_byte_idx(kk % 32, nl);
+                        qw[n * k_blk + kk] = (rec[idx] as i8) as i32;
+                    }
+                }
+            }
+            // Exact INT8xINT8 HMX accumulate + 2-pass/3-pass readout + FP32 scale-accumulate
+            for m in 0..t {
+                let qar = &qa[m * k_blk..(m + 1) * k_blk];
+                let s_a = sa[m];
+                for n in 0..o {
+                    let qwr = &qw[n * k_blk..(n + 1) * k_blk];
+                    let mut sum: i32 = 0;
+                    for kk in 0..k_blk {
+                        sum += qar[kk] * qwr[kk];
+                    }
+                    let eff = if two_pass {
+                        let shifted = (sum >> shift) as i16 as i32;
+                        (shifted as f32) * ((1u32 << shift) as f32)
+                    } else {
+                        // 3-pass exact 24-bit signed
+                        ((sum << 8) >> 8) as f32
+                    };
+                    acc_f32[m * o + n] += eff * (s_a * sw[n]);
+                }
+            }
+        }
+
+        // Store FP16 HMX tiles in ycol or row-major order
+        let yb = tab[a.y_slot as usize].ptr;
+        for m in 0..t {
+            for n in 0..o {
+                let yh = f32_to_half(acc_f32[m * o + n]);
+                let tile = if ycol {
+                    (n / 32) * nrt + m / 32
+                } else {
+                    (m / 32) * not + n / 32
+                };
+                let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, n)) * 2;
+                let bytes = yh.to_le_bytes();
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+            }
+        }
+
+        Ok(GemmStats {
+            wall_s: t0.elapsed().as_secs_f64(),
+            steps: (nkb * not) as u32,
             ..Default::default()
         })
     }
@@ -2304,5 +2785,428 @@ mod tests {
             read_u16(&y_sw_ref, 0, t * o),
             "HC_F_SWIGLU must match 2-GEMM + SwiGLU bit-for-bit in Emu"
         );
+    }
+
+    #[test]
+    fn native_quant_dense_gemm_all_six_formats_and_validation() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_gemm_native_quant());
+        let (t, k, o) = (64usize, 256usize, 64usize);
+        let mut seed = 0x3141_5926u32;
+
+        let x_buf = emu.alloc(0, round_up(t * k * 2)).unwrap();
+        let mut x_f32 = vec![0f32; t * k];
+        let mut x_tiles = vec![0u16; t * k];
+        for m in 0..t {
+            for kk in 0..k {
+                let h = f32_to_half(rand_f(&mut seed, 1.0));
+                x_f32[m * k + kk] = half_to_f32(h);
+                let tile = (m / 32) * (k / 32) + kk / 32;
+                x_tiles[tile * TILE_ELMS + tile_idx(m, kk)] = h;
+            }
+        }
+        write_u16(&x_buf, 0, &x_tiles);
+        let y_buf = emu.alloc(0, round_up(t * o * 2)).unwrap();
+
+        let cases: &[(u32, u32)] = &[
+            (GF_Q4K, MOE_KIND_Q4K_8X8),
+            (GF_Q5K, MOE_KIND_Q5K_8X8),
+            (GF_Q6K, MOE_KIND_Q6K_8X8),
+            (GF_LUT4_IQ4_XS, MOE_KIND_LUT4_IQ4_XS),
+            (GF_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_S),
+            (GF_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ3_XXS),
+        ];
+
+        for &(flag, kind) in cases {
+            let wlen = moe_matrix_bytes(kind, o as u32, k as u32);
+            let w_buf = emu.alloc(0, round_up(wlen)).unwrap();
+            let mut raw = vec![0u8; wlen];
+            // Populate valid finite scales and deterministic quant bytes.
+            match kind {
+                MOE_KIND_Q4K_8X8 | MOE_KIND_Q5K_8X8 => {
+                    let blk_b = if kind == MOE_KIND_Q5K_8X8 { 1408 } else { 1152 };
+                    for blk in raw.chunks_exact_mut(blk_b) {
+                        for j in 0..8 {
+                            let d = f32_to_half(0.002 * (1 + j) as f32).to_le_bytes();
+                            let dm = f32_to_half(0.001 * (1 + j) as f32).to_le_bytes();
+                            blk[2 * j..2 * j + 2].copy_from_slice(&d);
+                            blk[16 + 2 * j..16 + 2 * j + 2].copy_from_slice(&dm);
+                        }
+                        for b in &mut blk[32..] {
+                            *b = (rng(&mut seed) & 0xff) as u8;
+                        }
+                    }
+                }
+                MOE_KIND_Q6K_8X8 => {
+                    for blk in raw.chunks_exact_mut(1680) {
+                        for j in 0..8 {
+                            let d = f32_to_half(0.001 * (1 + j) as f32).to_le_bytes();
+                            blk[2 * j..2 * j + 2].copy_from_slice(&d);
+                        }
+                        for b in &mut blk[16..144] {
+                            *b = ((rng(&mut seed) % 31) as i8 - 15) as u8;
+                        }
+                        for b in &mut blk[144..] {
+                            *b = (rng(&mut seed) & 0xff) as u8;
+                        }
+                    }
+                }
+                _ => {
+                    for blk in raw.chunks_exact_mut(560) {
+                        for j in 0..4 {
+                            let d = (0.0005 * (1 + j) as f32).to_le_bytes();
+                            blk[4 * j..4 * j + 4].copy_from_slice(&d);
+                        }
+                        for b in &mut blk[16..48] {
+                            *b = ((rng(&mut seed) % 17) as i8 - 8) as u8;
+                        }
+                        for b in &mut blk[48..] {
+                            *b = (rng(&mut seed) & 0xff) as u8;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), w_buf.ptr, wlen);
+            }
+            emu.gemm(
+                0,
+                &GemmArgs {
+                    x_slot: x_buf.slot,
+                    w_slot: w_buf.slot,
+                    y_slot: y_buf.slot,
+                    t: t as u32,
+                    k: k as u32,
+                    o: o as u32,
+                    flags: flag | GF_YCOL,
+                    ..Default::default()
+                },
+            )
+            .expect("native quant dense gemm");
+
+            let w_ref = deq_kquant_matrix_f32(kind, &raw, o, k);
+            let y_got = read_u16(&y_buf, 0, t * o);
+            let nrt = t / 32;
+            for m in 0..t {
+                for n in 0..o {
+                    let mut acc = 0f32;
+                    for kk in 0..k {
+                        acc += x_f32[m * k + kk] * w_ref[n * k + kk];
+                    }
+                    let tile = (n / 32) * nrt + m / 32;
+                    let got = y_got[tile * TILE_ELMS + tile_idx(m, n)];
+                    assert_eq!(got, f32_to_half(acc), "mismatch kind={kind} m={m} n={n}");
+                }
+            }
+        }
+
+        // Reject mutually-exclusive weight formats and K % 256 != 0.
+        assert!(emu
+            .gemm(
+                0,
+                &GemmArgs {
+                    x_slot: x_buf.slot,
+                    w_slot: x_buf.slot,
+                    y_slot: y_buf.slot,
+                    t: 32,
+                    k: 256,
+                    o: 32,
+                    flags: GF_W8 | GF_Q4K,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(emu
+            .gemm(
+                0,
+                &GemmArgs {
+                    x_slot: x_buf.slot,
+                    w_slot: x_buf.slot,
+                    y_slot: y_buf.slot,
+                    t: 32,
+                    k: 128,
+                    o: 32,
+                    flags: GF_Q4K,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn w8a8_emu_reference_parity_3pass_2pass_fwht_tiles_and_odd_t() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_w8a8());
+        let (k, o, k_blk) = (512usize, 64usize, 256usize);
+        let mut seed = 0x55aa_1234u32;
+
+        // Random W[o][k]
+        let ws = 1.0f32 / (k as f32).sqrt();
+        let w_f32: Vec<f32> = (0..o * k).map(|_| rand_f(&mut seed, ws)).collect();
+        let wlen = w8a8_weight_bytes(o as u32, k as u32, k_blk as u32);
+
+        for &(t, apply_fwht, two_pass, x_tiles, ycol) in &[
+            (64usize, true, false, false, false),
+            (64, true, true, true, true),
+            (32, true, true, true, true),    // odd T/32 = 1!
+            (96, false, false, true, false), // odd T/32 = 3, no FWHT!
+        ] {
+            let mut packed_w = vec![0u8; wlen];
+            crate::wfmt::pack_w8a8_from_f32(&mut packed_w, &w_f32, o, k, k_blk, apply_fwht);
+            let w_buf = emu.alloc(0, round_up(wlen)).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(packed_w.as_ptr(), w_buf.ptr, wlen) };
+
+            let x_buf = emu.alloc(0, round_up(t * k * 2)).unwrap();
+            let y_buf = emu.alloc(0, round_up(t * o * 2)).unwrap();
+            let mut x_ref = vec![0f32; t * k];
+            let mut x_u16 = vec![0u16; t * k];
+            for m in 0..t {
+                for kk in 0..k {
+                    let mut v = rand_f(&mut seed, 1.5);
+                    if apply_fwht && kk % 100 == 0 {
+                        v *= 20.0; // 1% 20x outlier channels!
+                    }
+                    let h = f32_to_half(v);
+                    x_ref[m * k + kk] = half_to_f32(h);
+                    if x_tiles {
+                        let tile = (m / 32) * (k / 32) + kk / 32;
+                        x_u16[tile * TILE_ELMS + tile_idx(m, kk)] = h;
+                    } else {
+                        x_u16[m * k + kk] = h;
+                    }
+                }
+            }
+            write_u16(&x_buf, 0, &x_u16);
+
+            let mut flags = 0u32;
+            if ycol {
+                flags |= W8A8_F_YCOL;
+            }
+            if apply_fwht {
+                flags |= W8A8_F_FWHT64;
+            }
+            if two_pass {
+                flags |= W8A8_F_2PASS;
+            }
+            if x_tiles {
+                flags |= W8A8_F_X_TILES;
+            }
+            emu.gemm_w8a8(
+                0,
+                &GemmW8a8Args {
+                    x_slot: x_buf.slot,
+                    w_slot: w_buf.slot,
+                    y_slot: y_buf.slot,
+                    t: t as u32,
+                    k: k as u32,
+                    o: o as u32,
+                    k_blk: k_blk as u32,
+                    flags,
+                    shift_plus_1: 0,
+                    vtcm_cap: 0,
+                    ..Default::default()
+                },
+            )
+            .expect("gemm_w8a8");
+
+            let y_u16 = read_u16(&y_buf, 0, t * o);
+            let (nrt, not) = (t / 32, o / 32);
+            let (mut se, mut sr, mut dot, mut g2) = (0f64, 0f64, 0f64, 0f64);
+            for m in 0..t {
+                for n in 0..o {
+                    let mut ref_v = 0f64;
+                    for kk in 0..k {
+                        ref_v += x_ref[m * k + kk] as f64 * w_f32[n * k + kk] as f64;
+                    }
+                    let tile = if ycol {
+                        (n / 32) * nrt + m / 32
+                    } else {
+                        (m / 32) * not + n / 32
+                    };
+                    let got = half_to_f32(y_u16[tile * TILE_ELMS + tile_idx(m, n)]) as f64;
+                    se += (got - ref_v).powi(2);
+                    sr += ref_v.powi(2);
+                    dot += got * ref_v;
+                    g2 += got.powi(2);
+                }
+            }
+            let rel_rmse = (se / sr).sqrt();
+            let cos = dot / (g2 * sr).sqrt();
+            assert!(
+                cos > 0.9995 && rel_rmse < 0.02,
+                "W8A8 parity failed (t={t}, fwht={apply_fwht}, 2p={two_pass}, xt={x_tiles}, yc={ycol}): cos={cos:.6} rel_rmse={rel_rmse:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_multi_op_and_hc_out_act_chaining_bit_exact() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_batch());
+        assert!(emu.supports_hc_out_act());
+
+        let (r_tot, k, m, o) = (2usize, 128usize, 64usize, 128usize);
+        let t = r_tot * 32;
+        let mut seed = 0xfeed_faceu32;
+
+        let x_buf = emu.alloc(0, round_up(t * k * 2)).unwrap();
+        let wd_buf = emu
+            .alloc(0, round_up((m / 32) * (k / 32) * W8_TILE_BYTES))
+            .unwrap();
+        let wu_buf = emu
+            .alloc(0, round_up((o / 32) * (m / 32) * W8_TILE_BYTES))
+            .unwrap();
+        let w2_buf = emu
+            .alloc(0, round_up((o / 32) * (o / 32) * W8_TILE_BYTES))
+            .unwrap();
+        let mid_act_ref = emu.alloc(0, round_up(t * o * 2)).unwrap();
+        let mid_ycol_ref = emu.alloc(0, round_up(t * o * 2)).unwrap();
+        let mid_act_batch = emu.alloc(0, round_up(t * o * 2)).unwrap();
+        let out_ref = emu.alloc(0, round_up(t * o * 2)).unwrap();
+        let out_batch = emu.alloc(0, round_up(t * o * 2)).unwrap();
+        let cmd_buf = emu.alloc(0, 4096).unwrap();
+
+        let x_tiles: Vec<u16> = (0..t * k)
+            .map(|_| f32_to_half(rand_f(&mut seed, 0.5)))
+            .collect();
+        write_u16(&x_buf, 0, &x_tiles);
+        for (buf, rows, cols) in [(&wd_buf, m, k), (&wu_buf, o, m), (&w2_buf, o, o)] {
+            let mut raw = vec![0u8; (rows / 32) * (cols / 32) * W8_TILE_BYTES];
+            for tile in raw.chunks_exact_mut(W8_TILE_BYTES) {
+                for b in &mut tile[..1024] {
+                    *b = ((rng(&mut seed) % 127) as i8 - 63) as u8;
+                }
+                let s = f32_to_half(0.005).to_le_bytes();
+                for j in 0..32 {
+                    tile[1024 + 2 * j] = s[0];
+                    tile[1024 + 2 * j + 1] = s[1];
+                }
+            }
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), buf.ptr, raw.len()) };
+        }
+
+        // 1. Verify HC_F_OUT_ACT is bit-exact tile-transpose of default ycol=1 output!
+        let hc_ycol = HcChainArgs {
+            x_slot: x_buf.slot,
+            wd_slot: wd_buf.slot,
+            wu_slot: wu_buf.slot,
+            y_slot: mid_ycol_ref.slot,
+            r_tot: r_tot as u32,
+            k: k as u32,
+            m: m as u32,
+            o: o as u32,
+            scale_f32_bits: 0.5f32.to_bits(),
+            flags: 0,
+            ..Default::default()
+        };
+        let hc_out_act = HcChainArgs {
+            y_slot: mid_act_ref.slot,
+            flags: HC_F_OUT_ACT,
+            ..hc_ycol
+        };
+        emu.hc_chain(0, &hc_ycol).unwrap();
+        emu.hc_chain(0, &hc_out_act).unwrap();
+        let yc = read_u16(&mid_ycol_ref, 0, t * o);
+        let oa = read_u16(&mid_act_ref, 0, t * o);
+        let not = o / 32;
+        for rt in 0..r_tot {
+            for ot in 0..not {
+                let s_yc = &yc[(ot * r_tot + rt) * TILE_ELMS..(ot * r_tot + rt + 1) * TILE_ELMS];
+                let s_oa = &oa[(rt * not + ot) * TILE_ELMS..(rt * not + ot + 1) * TILE_ELMS];
+                assert_eq!(s_oa, s_yc, "HC_F_OUT_ACT tile ({rt},{ot}) mismatch");
+            }
+        }
+
+        // 2. Chain HC_CHAIN (HC_F_OUT_ACT) -> GEMM directly via OXN_OP_BATCH and compare bit-exact!
+        let gemm_ref = GemmArgs {
+            x_slot: mid_act_ref.slot,
+            w_slot: w2_buf.slot,
+            y_slot: out_ref.slot,
+            t: t as u32,
+            k: o as u32,
+            o: o as u32,
+            flags: GF_W8 | GF_YCOL,
+            ..Default::default()
+        };
+        emu.gemm(0, &gemm_ref).unwrap();
+
+        let cmds = [
+            BatchCmd::hc_chain(&HcChainArgs {
+                y_slot: mid_act_batch.slot,
+                ..hc_out_act
+            }),
+            BatchCmd::gemm(&GemmArgs {
+                x_slot: mid_act_batch.slot,
+                y_slot: out_batch.slot,
+                ..gemm_ref
+            }),
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cmds.as_ptr() as *const u8,
+                cmd_buf.ptr,
+                std::mem::size_of_val(&cmds),
+            );
+        }
+        let st = emu
+            .batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cmd_buf.slot,
+                    cmd_off: 0,
+                    count: cmds.len() as u32,
+                    flags: 0,
+                },
+            )
+            .expect("batch");
+        assert_eq!(st.r, 2);
+        assert_eq!(read_u16(&out_batch, 0, t * o), read_u16(&out_ref, 0, t * o));
+
+        // 3. Batch validation rejections: count=0, count>64, misaligned offset, bad ver, nested OP_BATCH.
+        assert!(emu
+            .batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cmd_buf.slot,
+                    cmd_off: 0,
+                    count: 0,
+                    flags: 0,
+                }
+            )
+            .is_err());
+        assert!(emu
+            .batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cmd_buf.slot,
+                    cmd_off: 64,
+                    count: 1,
+                    flags: 0,
+                }
+            )
+            .is_err());
+        let bad_cmd = BatchCmd {
+            op: crate::OP_BATCH,
+            ver: OXN_PROTO_VER,
+            a: [0; 14],
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &bad_cmd as *const BatchCmd as *const u8,
+                cmd_buf.ptr.add(256),
+                std::mem::size_of::<BatchCmd>(),
+            );
+        }
+        assert!(emu
+            .batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cmd_buf.slot,
+                    cmd_off: 256,
+                    count: 1,
+                    flags: 0,
+                }
+            )
+            .is_err());
     }
 }
