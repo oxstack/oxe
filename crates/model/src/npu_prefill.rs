@@ -420,6 +420,22 @@ impl Backend for BoundedBackend {
     fn supports_hc_out_act(&mut self) -> bool {
         self.inner.supports_hc_out_act()
     }
+    fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
+        self.inner.set_resmode(s, hold)
+    }
+    fn free_last(&mut self, buf: oxn::Buf) -> Result<(), String> {
+        self.inner.free_last(buf)?;
+        let s = buf.session;
+        if let Some(res) = self.usage.reserved.get(s) {
+            let cur = res.load(Ordering::Acquire);
+            res.store(cur.saturating_sub(buf.len), Ordering::Release);
+        }
+        if let Some(sl) = self.usage.slots.get(s) {
+            let cur = sl.load(Ordering::Acquire);
+            sl.store(cur.saturating_sub(1), Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 /// FastRPC staging buffers for `OXN_OP_MOE_FFN`.
