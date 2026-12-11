@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel and falls back to CPU cleanly; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
@@ -919,9 +919,9 @@ fn main() {
                     engine = "qwen4".to_owned();
                 } else if let Err(error) = model::desc::ModelDesc::from_header(&gguf.header) {
                     let supported = if cfg!(feature = "flash") {
-                        "qwen35moe, qwen35 and Qwen4-35B-A3B"
+                        "qwen35moe, qwen35, minicpm5_moe, nanbeige and Qwen4-35B-A3B"
                     } else {
-                        "qwen35moe and qwen35"
+                        "qwen35moe, qwen35, minicpm5_moe and nanbeige"
                     };
                     eprintln!(
                         "oxe-server: {error}\n\

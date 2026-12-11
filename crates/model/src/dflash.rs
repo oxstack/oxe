@@ -227,6 +227,23 @@ pub fn dspark_max_ctx_from_env() -> usize {
     }
 }
 
+/// Whether lossless best-first pairwise tree drafting is enabled for DSpark
+/// (`OXE_DSPARK_TREE=1|0`, default ON `1`). Setting `0` falls back to linear chain drafting.
+pub fn dspark_tree_enabled_from_env() -> bool {
+    match std::env::var("OXE_DSPARK_TREE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "0" | "false" | "off" | "no" => false,
+        _ => true,
+    }
+}
+
+/// Default survival floor for DSpark best-first tree expansion stopping (`tau_stop`).
+pub const DEFAULT_DSPARK_TREE_TAU_STOP: f32 = 0.05;
+
 /// Whether lossless best-first pairwise tree drafting is enabled for DFlash2
 /// (`OXE_DFLASH2_TREE=1|0`, default ON `1`). Setting `0` falls back to linear chain drafting.
 pub fn dflash2_tree_enabled_from_env() -> bool {
@@ -571,7 +588,9 @@ struct ThpBytes {
     #[cfg(target_os = "linux")]
     len: usize,
     #[cfg(not(target_os = "linux"))]
-    buf: Box<[u8]>,
+    buf: Box<[u64]>,
+    #[cfg(not(target_os = "linux"))]
+    len: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -614,21 +633,15 @@ impl ThpBytes {
         #[cfg(not(target_os = "linux"))]
         {
             Self {
-                buf: vec![0u8; len].into_boxed_slice(),
+                buf: vec![0u64; len.div_ceil(8)].into_boxed_slice(),
+                len,
             }
         }
     }
 
     #[inline]
     fn len(&self) -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            self.len
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.buf.len()
-        }
+        self.len
     }
 
     #[inline]
@@ -639,24 +652,57 @@ impl ThpBytes {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.buf.as_ptr()
+            self.buf.as_ptr() as *const u8
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        #[cfg(target_os = "linux")]
+        {
+            self.ptr
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.buf.as_mut_ptr() as *mut u8
         }
     }
 
     #[inline]
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        #[cfg(target_os = "linux")]
-        {
-            if self.len == 0 {
-                &mut []
-            } else {
-                // SAFETY: self.ptr is valid for self.len bytes.
-                unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-            }
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: backing buffer is valid for self.len bytes.
+            unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            &mut self.buf
+    }
+
+    #[inline]
+    fn as_u16_mut_ptr(&mut self) -> *mut u16 {
+        // SAFETY: backing buffer is >= 8-byte aligned (64B/2MiB on Linux, u64 on non-Linux).
+        self.as_mut_ptr() as *mut u16
+    }
+
+    #[inline]
+    fn as_u16_slice(&self) -> &[u16] {
+        let n = self.len / 2;
+        if n == 0 {
+            &[]
+        } else {
+            // SAFETY: backing buffer is >= 8-byte aligned and valid for `n * 2 <= self.len` bytes.
+            unsafe { std::slice::from_raw_parts(self.as_ptr() as *const u16, n) }
+        }
+    }
+
+    #[inline]
+    fn as_u16_mut_slice(&mut self) -> &mut [u16] {
+        let n = self.len / 2;
+        if n == 0 {
+            &mut []
+        } else {
+            // SAFETY: backing buffer is >= 8-byte aligned and valid for `n * 2 <= self.len` bytes.
+            unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut u16, n) }
         }
     }
 }
@@ -1212,8 +1258,8 @@ struct DraftKvCache {
     v_stride: usize,
     start: usize,
     len: usize,
-    k: Vec<u16>,
-    vt: Vec<u16>,
+    k: ThpBytes,
+    vt: ThpBytes,
 }
 
 impl DraftKvCache {
@@ -1229,8 +1275,8 @@ impl DraftKvCache {
             v_stride,
             start: 0,
             len: 0,
-            k: vec![0u16; k_len],
-            vt: vec![0u16; v_len],
+            k: ThpBytes::zeroed(k_len * 2),
+            vt: ThpBytes::zeroed(v_len * 2),
         }
     }
 
@@ -1251,7 +1297,7 @@ impl DraftKvCache {
     }
 
     fn bytes(&self) -> usize {
-        (self.k.len() + self.vt.len()) * 2
+        self.k.len() + self.vt.len()
     }
 
     /// Serialize DSpark FP16 K and V rows for positions `[a, b)` (exact `row_bytes()` per pos).
@@ -1263,6 +1309,8 @@ impl DraftKvCache {
             ));
         }
         let hd = self.head_dim;
+        let k_sl = self.k.as_u16_slice();
+        let vt_sl = self.vt.as_u16_slice();
         let mut row_buf = vec![0u8; self.row_bytes()];
         for pos in a..b {
             let mut off = 0usize;
@@ -1270,14 +1318,14 @@ impl DraftKvCache {
                 for kvh in 0..self.n_head_kv {
                     let k_off = self.k_head_off(l, kvh) + pos * hd;
                     for d in 0..hd {
-                        let bytes = self.k[k_off + d].to_le_bytes();
+                        let bytes = k_sl[k_off + d].to_le_bytes();
                         row_buf[off] = bytes[0];
                         row_buf[off + 1] = bytes[1];
                         off += 2;
                     }
                     let v_base = self.v_head_off(l, kvh);
                     for d in 0..hd {
-                        let bytes = self.vt[v_base + d * self.v_stride + pos].to_le_bytes();
+                        let bytes = vt_sl[v_base + d * self.v_stride + pos].to_le_bytes();
                         row_buf[off] = bytes[0];
                         row_buf[off + 1] = bytes[1];
                         off += 2;
@@ -1298,20 +1346,26 @@ impl DraftKvCache {
             ));
         }
         let hd = self.head_dim;
+        let n_layer = self.n_layer;
+        let n_head_kv = self.n_head_kv;
+        let n_ctx = self.n_ctx;
+        let v_stride = self.v_stride;
         let mut row_buf = vec![0u8; self.row_bytes()];
+        let k_sl = self.k.as_u16_mut_slice();
+        let vt_sl = self.vt.as_u16_mut_slice();
         for pos in a..b {
             r.read_exact(&mut row_buf)?;
             let mut off = 0usize;
-            for l in 0..self.n_layer {
-                for kvh in 0..self.n_head_kv {
-                    let k_off = self.k_head_off(l, kvh) + pos * hd;
+            for l in 0..n_layer {
+                for kvh in 0..n_head_kv {
+                    let k_off = (l * n_head_kv + kvh) * n_ctx * hd + pos * hd;
                     for d in 0..hd {
-                        self.k[k_off + d] = u16::from_le_bytes([row_buf[off], row_buf[off + 1]]);
+                        k_sl[k_off + d] = u16::from_le_bytes([row_buf[off], row_buf[off + 1]]);
                         off += 2;
                     }
-                    let v_base = self.v_head_off(l, kvh);
+                    let v_base = (l * n_head_kv + kvh) * hd * v_stride;
                     for d in 0..hd {
-                        self.vt[v_base + d * self.v_stride + pos] =
+                        vt_sl[v_base + d * v_stride + pos] =
                             u16::from_le_bytes([row_buf[off], row_buf[off + 1]]);
                         off += 2;
                     }
@@ -2074,8 +2128,8 @@ impl DsparkModel {
             let fc = &self.fc;
             let enc_norm = &self.enc_output_norm;
             let layers = &self.layers;
-            let kv_k_ptr = self.kv.k.as_mut_ptr() as usize;
-            let kv_vt_ptr = self.kv.vt.as_mut_ptr() as usize;
+            let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
+            let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
             let kv_n_ctx = self.kv.n_ctx;
             let kv_v_stride = self.kv.v_stride;
 
@@ -2148,6 +2202,60 @@ impl DsparkModel {
         conf_thresh: f32,
         conf_mode: ConfMode,
     ) -> (Vec<u32>, Vec<f32>) {
+        self.draft_block_impl(
+            pool,
+            target,
+            x_anchor,
+            pos,
+            max_drafts,
+            conf_thresh,
+            conf_mode,
+            None,
+        )
+    }
+
+    /// Run ONE single-job fused bidirectional block forward + 2-slice `lm_head` + parallel Top-64
+    /// + best-first pairwise tree expansion (`DsparkTreeDraft`, `len <= max_nodes <= 8`).
+    pub fn draft_block_tree<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        target: &Engine,
+        x_anchor: u32,
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+    ) -> DsparkTreeDraft {
+        let max_nodes = max_nodes.clamp(1, MAX_LANES);
+        let max_d = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
+        let mut tree = DsparkTreeDraft::root_only(x_anchor);
+        if max_d == 0 {
+            return tree;
+        }
+        let _ = self.draft_block_impl(
+            pool,
+            target,
+            x_anchor,
+            pos,
+            max_d,
+            0.0,
+            ConfMode::PerToken,
+            Some((&mut tree, max_nodes, tau_stop)),
+        );
+        tree
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_block_impl<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        target: &Engine,
+        x_anchor: u32,
+        pos: usize,
+        max_drafts: usize,
+        conf_thresh: f32,
+        conf_mode: ConfMode,
+        tree_req: Option<(&mut DsparkTreeDraft, usize, f32)>,
+    ) -> (Vec<u32>, Vec<f32>) {
         let max_d = max_drafts.min(self.cfg.max_draft_tokens());
         if max_d == 0 {
             return (Vec::new(), Vec::new());
@@ -2206,7 +2314,11 @@ impl DsparkModel {
         }
 
         let i_beg = if self.cfg.sample_from_anchor { 0 } else { 1 };
-        let use_top64 = self.markov_mode == MarkovMode::Top64;
+        let use_top64 = self.markov_mode == MarkovMode::Top64 || tree_req.is_some();
+        let (tree_out_ptr, tree_max_nodes, tree_tau_stop) = match tree_req {
+            Some((t, mn, ts)) => ((t as *mut DsparkTreeDraft) as usize, mn, ts),
+            None => (0usize, 0usize, 0.0f32),
+        };
         let embd_ref = *target.weights().get(target.plan.embd);
         let full_lm_head = *target.weights().get(target.plan.output);
 
@@ -2230,8 +2342,8 @@ impl DsparkModel {
             let conf_proj_b = self.conf_proj_b;
             let draft_head = self.draft_head.as_ref();
 
-            let kv_k_ptr = self.kv.k.as_mut_ptr() as usize;
-            let kv_vt_ptr = self.kv.vt.as_mut_ptr() as usize;
+            let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
+            let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
             let kv_n_ctx = self.kv.n_ctx;
             let kv_v_stride = self.kv.v_stride;
             let kv_start = self.kv.start;
@@ -3015,81 +3127,122 @@ impl DsparkModel {
                         None
                     };
 
-                    // Phase 4: Thread 0 runs sequential confidence + Top-64 NEON vbfdotq_f32 Markov!
+                    // Phase 4: Thread 0 runs best-first Tree-DSpark OR linear Top-64 NEON Markov!
                     if tid == 0 {
                         let rank = cfg.markov_rank;
-                        let mut prev = x_anchor;
-                        let mut survival = 1.0f32;
-                        let mut len = 0usize;
-                        let mut evals = 0u64;
-                        // SAFETY: tid 0 exclusively owns `w1_f32`, `out_drafts`, `out_confs`, `out_len`.
+                        // SAFETY: tid 0 exclusively owns `w1_f32`, `out_drafts`, `out_confs`, `out_len`, `tree_out_ptr`.
                         unsafe {
                             let w1_f32 =
                                 std::slice::from_raw_parts_mut(w1_f32_ptr as *mut f32, rank);
-                            for k in i_beg..n_blk {
-                                let w1_off = (prev as usize) * rank;
-                                let w1_bf16 = &markov_w1[w1_off..w1_off + rank];
-
-                                let conf = if let Some(cw) = conf_proj_w {
-                                    for r in 0..rank {
-                                        w1_f32[r] = bf16_to_f32_scalar(w1_bf16[r]);
-                                    }
-                                    let uk = std::slice::from_raw_parts(
-                                        (u_norm_ptr as *const f32).add(k * de),
-                                        de,
-                                    );
-                                    let z = dot_f32_slice(&cw[..de], uk)
-                                        + dot_f32_slice(&cw[de..de + rank], w1_f32)
-                                        + conf_proj_b;
-                                    1.0 / (1.0 + (-z).exp())
-                                } else {
-                                    1.0
-                                };
-                                survival *= conf;
-                                if conf_thresh > 0.0 && conf_proj_w.is_some() {
-                                    let metric = match conf_mode {
-                                        ConfMode::PerToken => conf,
-                                        ConfMode::Survival => survival,
-                                    };
-                                    if metric < conf_thresh {
-                                        break;
-                                    }
-                                }
-
-                                let cnt = *(top64_cnt_ptr as *const usize).add(k);
-                                let cands = std::slice::from_raw_parts(
-                                    (top64_glob_ptr as *const (u32, f32)).add(k * MARKOV_TOP_K),
-                                    cnt,
+                            if tree_out_ptr != 0 {
+                                let top64_glob = std::slice::from_raw_parts(
+                                    top64_glob_ptr as *const (u32, f32),
+                                    n_blk * MARKOV_TOP_K,
                                 );
-                                let mut best_row = 0usize;
-                                let mut best_score = f32::NEG_INFINITY;
-                                for &(r_u32, base_lv) in cands {
-                                    let r = r_u32 as usize;
-                                    let w2_row = match draft_head {
-                                        Some(dh) => dh.row_w2(r),
-                                        None => &markov_w2[r * rank..(r + 1) * rank],
-                                    };
-                                    let s = base_lv + dot_bf16_bf16(w2_row, w1_bf16);
-                                    if s > best_score || (s == best_score && r < best_row) {
-                                        best_score = s;
-                                        best_row = r;
-                                    }
+                                let top64_cnts = std::slice::from_raw_parts(
+                                    top64_cnt_ptr as *const usize,
+                                    n_blk,
+                                );
+                                let u_norm_sl = std::slice::from_raw_parts(
+                                    u_norm_ptr as *const f32,
+                                    n_blk * de,
+                                );
+                                let (tree, evals) = dspark_select_tree(
+                                    x_anchor,
+                                    tree_max_nodes,
+                                    i_beg,
+                                    n_blk - i_beg,
+                                    de,
+                                    rank,
+                                    top64_glob,
+                                    top64_cnts,
+                                    u_norm_sl,
+                                    markov_w1,
+                                    markov_w2,
+                                    draft_head,
+                                    conf_proj_w,
+                                    conf_proj_b,
+                                    tree_tau_stop,
+                                    w1_f32,
+                                );
+                                *(out_len_ptr as *mut usize) = tree.len.saturating_sub(1);
+                                *(tree_out_ptr as *mut DsparkTreeDraft) = tree;
+                                *(top64_evals_ptr as *mut u64) = evals;
+                                if let Some(t4) = t_p4 {
+                                    *(prof_ptr as *mut u64).add(5) =
+                                        t4.elapsed().as_micros() as u64;
                                 }
-                                evals += cnt as u64;
+                            } else {
+                                let mut prev = x_anchor;
+                                let mut survival = 1.0f32;
+                                let mut len = 0usize;
+                                let mut evals = 0u64;
+                                for k in i_beg..n_blk {
+                                    let w1_off = (prev as usize) * rank;
+                                    let w1_bf16 = &markov_w1[w1_off..w1_off + rank];
 
-                                let tok = match draft_head {
-                                    Some(dh) => dh.row_to_token(best_row),
-                                    None => best_row as u32,
-                                };
-                                *(out_drafts_ptr as *mut u32).add(len) = tok;
-                                *(out_confs_ptr as *mut f32).add(len) = conf;
-                                len += 1;
-                                prev = tok;
-                            }
-                            *(out_len_ptr as *mut usize) = len;
-                            *(top64_evals_ptr as *mut u64) = evals;
-                            if let Some(t4) = t_p4 {
-                                *(prof_ptr as *mut u64).add(5) = t4.elapsed().as_micros() as u64;
+                                    let conf = if let Some(cw) = conf_proj_w {
+                                        for r in 0..rank {
+                                            w1_f32[r] = bf16_to_f32_scalar(w1_bf16[r]);
+                                        }
+                                        let uk = std::slice::from_raw_parts(
+                                            (u_norm_ptr as *const f32).add(k * de),
+                                            de,
+                                        );
+                                        let z = dot_f32_slice(&cw[..de], uk)
+                                            + dot_f32_slice(&cw[de..de + rank], w1_f32)
+                                            + conf_proj_b;
+                                        1.0 / (1.0 + (-z).exp())
+                                    } else {
+                                        1.0
+                                    };
+                                    survival *= conf;
+                                    if conf_thresh > 0.0 && conf_proj_w.is_some() {
+                                        let metric = match conf_mode {
+                                            ConfMode::PerToken => conf,
+                                            ConfMode::Survival => survival,
+                                        };
+                                        if metric < conf_thresh {
+                                            break;
+                                        }
+                                    }
+
+                                    let cnt = *(top64_cnt_ptr as *const usize).add(k);
+                                    let cands = std::slice::from_raw_parts(
+                                        (top64_glob_ptr as *const (u32, f32)).add(k * MARKOV_TOP_K),
+                                        cnt,
+                                    );
+                                    let mut best_row = 0usize;
+                                    let mut best_score = f32::NEG_INFINITY;
+                                    for &(r_u32, base_lv) in cands {
+                                        let r = r_u32 as usize;
+                                        let w2_row = match draft_head {
+                                            Some(dh) => dh.row_w2(r),
+                                            None => &markov_w2[r * rank..(r + 1) * rank],
+                                        };
+                                        let s = base_lv + dot_bf16_bf16(w2_row, w1_bf16);
+                                        if s > best_score || (s == best_score && r < best_row) {
+                                            best_score = s;
+                                            best_row = r;
+                                        }
+                                    }
+                                    evals += cnt as u64;
+
+                                    let tok = match draft_head {
+                                        Some(dh) => dh.row_to_token(best_row),
+                                        None => best_row as u32,
+                                    };
+                                    *(out_drafts_ptr as *mut u32).add(len) = tok;
+                                    *(out_confs_ptr as *mut f32).add(len) = conf;
+                                    len += 1;
+                                    prev = tok;
+                                }
+                                *(out_len_ptr as *mut usize) = len;
+                                *(top64_evals_ptr as *mut u64) = evals;
+                                if let Some(t4) = t_p4 {
+                                    *(prof_ptr as *mut u64).add(5) =
+                                        t4.elapsed().as_micros() as u64;
+                                }
                             }
                         }
                     }
@@ -3184,6 +3337,296 @@ impl DsparkModel {
 
         (drafts, confs)
     }
+}
+
+/// Lossless speculative draft tree for DSpark (`len <= MAX_LANES = 8`).
+///
+/// Node `0` is always the anchor token (`parents[0] = -1, depth[0] = 0, survivals[0] = 1.0`).
+/// Nodes `1..len` are strictly topological (`parents[i] < i`) with strictly non-increasing
+/// survival probabilities (`survivals[0] >= survivals[1] >= ... >= survivals[len - 1]`).
+#[derive(Clone, Debug)]
+pub struct DsparkTreeDraft {
+    pub tokens: [u32; MAX_LANES],
+    pub parents: [i32; MAX_LANES],
+    pub depth: [u8; MAX_LANES],
+    pub survivals: [f32; MAX_LANES],
+    pub len: usize,
+}
+
+impl Default for DsparkTreeDraft {
+    fn default() -> Self {
+        Self {
+            tokens: [0; MAX_LANES],
+            parents: [-1; MAX_LANES],
+            depth: [0; MAX_LANES],
+            survivals: [0.0; MAX_LANES],
+            len: 0,
+        }
+    }
+}
+
+impl DsparkTreeDraft {
+    #[inline]
+    pub fn root_only(x_anchor: u32) -> Self {
+        let mut out = Self::default();
+        out.tokens[0] = x_anchor;
+        out.parents[0] = -1;
+        out.depth[0] = 0;
+        out.survivals[0] = 1.0;
+        out.len = 1;
+        out
+    }
+}
+
+/// Lossless best-first pairwise tree expansion over DSpark's already-computed Top-64 base logits
+/// + NEON `dot_bf16_bf16(w2, w1)` Markov transition scores + `conf_proj` confidence head
+/// (zero heap allocations):
+/// - Root `0 = (x_anchor, parent = -1, depth = 0, S = 1.0)`.
+/// - Expands top-4 children of root and top-3 children of subsequent popped nodes, incorporating
+///   `SIBLING_COST_BONUS = 1.15` for siblings while strictly preserving `prio(child) <= prio(parent)`
+///   and non-increasing `survivals[0] >= survivals[1] >= ... >= survivals[len - 1]`.
+/// - Guarantees strictly topological order (`parents[i] < i`) and deduplicates under each parent.
+#[allow(clippy::too_many_arguments)]
+fn dspark_select_tree(
+    x_anchor: u32,
+    max_nodes: usize,
+    i_beg: usize,
+    n_draft: usize,
+    de: usize,
+    rank: usize,
+    top64_glob: &[(u32, f32)],
+    top64_cnts: &[usize],
+    u_norm: &[f32],
+    markov_w1: &[u16],
+    markov_w2: &[u16],
+    draft_head: Option<&DraftVocabHead>,
+    conf_proj_w: Option<&[f32]>,
+    conf_proj_b: f32,
+    tau_stop: f32,
+    w1_f32: &mut [f32],
+) -> (DsparkTreeDraft, u64) {
+    const ROOT_BRANCH_K: usize = 4;
+    const CHILD_BRANCH_K: usize = 3;
+    // Siblings share parent context & MoE experts; 1.15 * 0.5 = 0.575 < 1.0 guarantees
+    // `prio(child) <= prio(parent)` for every child, preserving strictly non-increasing survival!
+    const SIBLING_COST_BONUS: f32 = 1.15;
+    const FRONTIER_CAP: usize = 32;
+
+    #[derive(Clone, Copy)]
+    struct FrontierNode {
+        tok: u32,
+        parent: i32,
+        depth: u8,
+        raw_s: f32,
+        prio: f32,
+    }
+
+    let max_nodes = max_nodes.clamp(1, MAX_LANES);
+    let mut out = DsparkTreeDraft::root_only(x_anchor);
+    if max_nodes <= 1 || n_draft == 0 {
+        return (out, 0);
+    }
+
+    let mut frontier = [FrontierNode {
+        tok: 0,
+        parent: -1,
+        depth: 0,
+        raw_s: 0.0,
+        prio: 0.0,
+    }; FRONTIER_CAP];
+    let mut f_len = 0usize;
+    let mut evals = 0u64;
+    let mut scores = [f32::NEG_INFINITY; MARKOV_TOP_K];
+    let mut probs = [0.0f32; MARKOV_TOP_K];
+
+    let mut expand = |parent_idx: usize,
+                      parent_tok: u32,
+                      slot_depth: usize,
+                      parent_raw_s: f32,
+                      parent_prio: f32,
+                      branch_k: usize,
+                      frontier: &mut [FrontierNode; FRONTIER_CAP],
+                      f_len: &mut usize,
+                      evals: &mut u64| {
+        if slot_depth >= n_draft {
+            return;
+        }
+        let k = i_beg + slot_depth;
+        if k >= top64_cnts.len() {
+            return;
+        }
+        let cnt = top64_cnts[k].min(MARKOV_TOP_K);
+        if cnt == 0 {
+            return;
+        }
+        let w1_off = (parent_tok as usize) * rank;
+        if w1_off + rank > markov_w1.len() {
+            return;
+        }
+        let w1_bf16 = &markov_w1[w1_off..w1_off + rank];
+
+        let conf = if let Some(cw) = conf_proj_w {
+            for r in 0..rank {
+                w1_f32[r] = bf16_to_f32_scalar(w1_bf16[r]);
+            }
+            let uk = &u_norm[k * de..(k + 1) * de];
+            let z = dot_f32_slice(&cw[..de], uk)
+                + dot_f32_slice(&cw[de..de + rank], &w1_f32[..rank])
+                + conf_proj_b;
+            (1.0 / (1.0 + (-z).exp())).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let cands = &top64_glob[k * MARKOV_TOP_K..k * MARKOV_TOP_K + cnt];
+        let mut mx = f32::NEG_INFINITY;
+        for (j, &(r_u32, base_lv)) in cands.iter().enumerate() {
+            let r = r_u32 as usize;
+            let w2_row = match draft_head {
+                Some(dh) => dh.row_w2(r),
+                None => &markov_w2[r * rank..(r + 1) * rank],
+            };
+            let sc = base_lv + dot_bf16_bf16(w2_row, w1_bf16);
+            scores[j] = sc;
+            if sc > mx {
+                mx = sc;
+            }
+        }
+        *evals += cnt as u64;
+
+        let mut sum_exp = 0.0f32;
+        for j in 0..cnt {
+            let e = (scores[j] - mx).exp();
+            probs[j] = e;
+            sum_exp += e;
+        }
+        if sum_exp <= 0.0 || !sum_exp.is_finite() {
+            return;
+        }
+        let inv_sum = 1.0f32 / sum_exp;
+        for j in 0..cnt {
+            probs[j] = (probs[j] * inv_sum * conf).clamp(0.0, 1.0);
+        }
+
+        // Select top-`branch_k` distinct candidate tokens in descending probability order.
+        let take = branch_k.min(cnt);
+        let mut used_mask = 0u64;
+        let mut pushed_toks = [0u32; 4];
+        let mut n_pushed = 0usize;
+        for _ in 0..take {
+            let mut best_j = usize::MAX;
+            let mut best_p = f32::NEG_INFINITY;
+            for j in 0..cnt {
+                if (used_mask & (1u64 << j)) != 0 {
+                    continue;
+                }
+                let p = probs[j];
+                if p > best_p {
+                    best_p = p;
+                    best_j = j;
+                }
+            }
+            if best_j == usize::MAX {
+                break;
+            }
+            used_mask |= 1u64 << best_j;
+            let row = cands[best_j].0 as usize;
+            let tok = match draft_head {
+                Some(dh) => dh.row_to_token(row),
+                None => row as u32,
+            };
+            if pushed_toks[..n_pushed].contains(&tok) {
+                continue;
+            }
+            let raw_s = (parent_raw_s * best_p).clamp(0.0, parent_raw_s);
+            let bonus = if n_pushed == 0 {
+                1.0f32
+            } else {
+                SIBLING_COST_BONUS
+            };
+            let prio = (raw_s * bonus).min(parent_prio);
+            if *f_len < FRONTIER_CAP {
+                frontier[*f_len] = FrontierNode {
+                    tok,
+                    parent: parent_idx as i32,
+                    depth: (slot_depth + 1) as u8,
+                    raw_s,
+                    prio,
+                };
+                *f_len += 1;
+            }
+            if n_pushed < pushed_toks.len() {
+                pushed_toks[n_pushed] = tok;
+            }
+            n_pushed += 1;
+        }
+    };
+
+    // Expand root 0 -> top-4 depth-1 children.
+    expand(
+        0,
+        x_anchor,
+        0,
+        1.0,
+        1.0,
+        ROOT_BRANCH_K,
+        &mut frontier,
+        &mut f_len,
+        &mut evals,
+    );
+
+    while out.len < max_nodes && f_len > 0 {
+        let mut best_i = 0usize;
+        for i in 1..f_len {
+            let a = frontier[i];
+            let b = frontier[best_i];
+            let better = if a.prio != b.prio {
+                a.prio > b.prio
+            } else if a.depth != b.depth {
+                a.depth < b.depth
+            } else if a.parent != b.parent {
+                a.parent < b.parent
+            } else {
+                a.tok < b.tok
+            };
+            if better {
+                best_i = i;
+            }
+        }
+        let v = frontier[best_i];
+        f_len -= 1;
+        frontier[best_i] = frontier[f_len];
+
+        if out.len > 1 && v.prio < tau_stop {
+            break;
+        }
+        // Deduplicate under the same parent.
+        if (1..out.len).any(|j| out.parents[j] == v.parent && out.tokens[j] == v.tok) {
+            continue;
+        }
+        let idx = out.len;
+        let surv = v.prio.min(out.survivals[idx - 1]);
+        out.tokens[idx] = v.tok;
+        out.parents[idx] = v.parent;
+        out.depth[idx] = v.depth;
+        out.survivals[idx] = surv;
+        out.len = idx + 1;
+
+        if out.len < max_nodes && (v.depth as usize) < n_draft {
+            expand(
+                idx,
+                v.tok,
+                v.depth as usize,
+                v.raw_s,
+                surv,
+                CHILD_BRANCH_K,
+                &mut frontier,
+                &mut f_len,
+                &mut evals,
+            );
+        }
+    }
+    (out, evals)
 }
 
 /// Exact Cauchy-Schwarz branch-and-bound over a 2-slice `DraftVocabHead` (debug mode).
@@ -4121,11 +4564,16 @@ pub struct DsparkDriver {
     pub conf_mode: ConfMode,
     pub use_optimal_stop: bool,
     pub sam_enabled: bool,
+    pub tree_enabled: bool,
     pub cost_model: SpecCostModel,
     pub sam: SuffixAutomaton,
     pub stats: DsparkStats,
     /// Last speculative step `(pos0, committed_count)` for `rewind()`.
     last: Option<(usize, usize)>,
+    /// Lane indices of the accepted root-to-node path from the last step (`0..last_path_len`),
+    /// so callers reading target logits (e.g. `OxeEngine::decode_spec`) index `logits_lane(path[i])`.
+    last_path: [usize; MAX_LANES],
+    last_path_len: usize,
     /// Reusable buffer for packing `a + 1` committed lanes' tapped features.
     commit_taps: Vec<f32>,
     /// Reusable buffer for SAM bypass drafts.
@@ -4154,13 +4602,34 @@ impl DsparkDriver {
             conf_mode: ConfMode::from_env(),
             use_optimal_stop,
             sam_enabled: sam_enabled_from_env(),
+            tree_enabled: dspark_tree_enabled_from_env(),
             cost_model: SpecCostModel::new(),
             sam: SuffixAutomaton::new(),
             stats: DsparkStats::default(),
             last: None,
+            last_path: [0; MAX_LANES],
+            last_path_len: 0,
             commit_taps: Vec::with_capacity(MAX_LANES * tap_dim),
             sam_draft_buf: Vec::with_capacity(MAX_LANES),
         })
+    }
+
+    /// Accepted target verify lane indices `[path[0], ..., path[commit_m - 1]]` from the last
+    /// `step` / `step_tree` / `step_plain` / `step_sampled` call. For linear or plain steps this
+    /// is `[0, 1, ..., commit_m - 1]`; for branching tree steps it holds the non-linear lane IDs
+    /// whose logits live in `eng.logits_lane(path[i])`.
+    #[inline]
+    pub fn last_path(&self) -> &[usize] {
+        &self.last_path[..self.last_path_len]
+    }
+
+    #[inline]
+    fn set_linear_last_path(&mut self, len: usize) {
+        let n = len.min(MAX_LANES);
+        for i in 0..n {
+            self.last_path[i] = i;
+        }
+        self.last_path_len = n;
     }
 
     pub fn stop_policy_summary(&self) -> String {
@@ -4362,16 +4831,205 @@ impl DsparkDriver {
         self.stats.inject_s += t1.elapsed().as_secs_f64();
         self.stats.plain_steps += 1;
         self.last = Some((p, 1));
+        self.set_linear_last_path(1);
         out.push(g);
     }
 
+    /// One 100% lossless greedy speculative step using best-first pairwise tree drafting
+    /// (`DsparkTreeDraft`), `Engine::verify_with_survivals` (with mid-verify lane dropping),
+    /// and `Engine::commit_tree`, gathering tapped features strictly along the accepted path!
+    pub fn step_tree<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let p = eng.pos();
+        let k_max = self
+            .depth
+            .min(self.model.cfg.max_draft_tokens())
+            .min(eng.verify_lanes().saturating_sub(1))
+            .min(eng.n_ctx.saturating_sub(p + 1));
+        if k_max == 0 || self.model.kv_len() != p {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+
+        self.model.observe_tokens(&[x]);
+
+        // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
+        if self.sam_enabled
+            && k_max >= SAM_MIN_AVAIL
+            && self.sam.len() == p
+            && self.sam.try_draft(
+                x,
+                SAM_MIN_MATCH,
+                SAM_MIN_AVAIL,
+                k_max,
+                &mut self.sam_draft_buf,
+            )
+        {
+            let k = self.sam_draft_buf.len();
+            let t1 = Instant::now();
+            let mut vt = [0u32; MAX_LANES];
+            vt[0] = x;
+            vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
+            let g = eng.verify(pool, &vt[..=k]);
+            let mut a = 0usize;
+            while a < k && self.sam_draft_buf[a] == g[a] {
+                a += 1;
+            }
+            eng.commit(a + 1);
+            let t2 = Instant::now();
+            let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            self.cost_model.observe_verify(k + 1, verify_ms);
+
+            self.commit_taps.clear();
+            for ln in 0..=a {
+                self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+            }
+            self.model
+                .queue_target_features(&self.commit_taps, p, a + 1);
+            self.sam.extend(x);
+            for i in 0..a {
+                self.sam.extend(self.sam_draft_buf[i]);
+            }
+            self.model.observe_tokens(&g[..=a]);
+            let t3 = Instant::now();
+
+            self.last = Some((p, a + 1));
+            self.set_linear_last_path(a + 1);
+            let s = &mut self.stats;
+            s.steps += 1;
+            s.drafted += k as u64;
+            s.accepted += a as u64;
+            s.sam_steps += 1;
+            s.sam_drafted += k as u64;
+            s.sam_accepted += a as u64;
+            for i in 0..a {
+                s.accepted_at[i] += 1;
+            }
+            s.tokens_out += a as u64 + 1;
+            s.verify_s += (t2 - t1).as_secs_f64();
+            s.inject_s += (t3 - t2).as_secs_f64();
+
+            out.extend_from_slice(&g[..=a]);
+            return;
+        }
+
+        // 2. Neural fused single-job Tree-DSpark draft (lazily flushes pending_taps!).
+        let t0 = Instant::now();
+        let max_nodes = (k_max + 1).min(MAX_LANES);
+        let tree =
+            self.model
+                .draft_block_tree(pool, eng, x, p, max_nodes, DEFAULT_DSPARK_TREE_TAU_STOP);
+        let t1 = Instant::now();
+        let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
+        self.cost_model.observe_draft(draft_ms);
+
+        if tree.len <= 1 {
+            self.stats.draft_s += (t1 - t0).as_secs_f64();
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+
+        // 3. Target tree verification with mid-verify lane dropping!
+        let n = tree.len;
+        let (g, active) = eng.verify_with_survivals(
+            pool,
+            &tree.tokens[..n],
+            Some(&tree.parents[..n]),
+            &tree.survivals[..n],
+        );
+
+        // Walk accepted root-to-node path strictly within surviving lanes `0..active`.
+        let mut path = [0usize; MAX_LANES];
+        let mut commit_m = 1usize;
+        path[0] = 0;
+        let mut cur = 0usize;
+        loop {
+            let pred = g[cur];
+            out.push(pred);
+            let mut next_lane = None;
+            for ln in (cur + 1)..active {
+                if tree.parents[ln] == cur as i32 && tree.tokens[ln] == pred {
+                    next_lane = Some(ln);
+                    break;
+                }
+            }
+            match next_lane {
+                Some(ln) => {
+                    path[commit_m] = ln;
+                    commit_m += 1;
+                    cur = ln;
+                }
+                None => break,
+            }
+        }
+        let a = commit_m - 1;
+        eng.commit_tree(&path[..commit_m]);
+        let t2 = Instant::now();
+        let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+        self.cost_model.observe_verify(active, verify_ms);
+
+        // Gather tapped hidden states STRICTLY along `path[0..commit_m]`!
+        self.commit_taps.clear();
+        for &ln in &path[..commit_m] {
+            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        }
+        self.model
+            .queue_target_features(&self.commit_taps, p, commit_m);
+        if self.sam.len() == p {
+            self.sam.extend(x);
+            for &tok in &out[..a] {
+                self.sam.extend(tok);
+            }
+        }
+        self.model.observe_tokens(out);
+        let t3 = Instant::now();
+
+        self.last = Some((p, commit_m));
+        self.last_path[..commit_m].copy_from_slice(&path[..commit_m]);
+        self.last_path_len = commit_m;
+
+        let s = &mut self.stats;
+        s.steps += 1;
+        s.drafted += (n - 1) as u64;
+        s.accepted += a as u64;
+        for i in 0..a {
+            s.accepted_at[i] += 1;
+        }
+        s.tokens_out += commit_m as u64;
+        s.draft_s += (t1 - t0).as_secs_f64();
+        s.verify_s += (t2 - t1).as_secs_f64();
+        s.inject_s += (t3 - t2).as_secs_f64();
+
+        if std::env::var_os("OXE_DSPARK_TRACE").is_some() {
+            eprintln!(
+                "oxe dspark tree step: pos={p} x={x} nodes={n} active={active} parents={:?} path={:?} accept={a}/{} draft={:.2}ms verify={:.2}ms",
+                &tree.parents[..n],
+                &path[..commit_m],
+                n - 1,
+                draft_ms,
+                verify_ms,
+            );
+        }
+    }
+
     /// One 100% lossless greedy speculative step:
-    /// - Fast-path: O(1) SAM bypass (`0.00 ms` draft, `0.00 ms` neural inject) on repeated spans.
-    /// - Neural path: single persistent `pool.run_job` flushing `pending_taps` + 5 layers +
-    ///   2-slice `Q4_K_8x8` `lm_head` + Top-64 NEON Markov + `SpecCostModel` optimal stopping.
-    /// - Verifies `[x, d_0..d_{k-1}]` in one batch-invariant target `Engine::verify` pass,
-    ///   commits `a + 1` tokens, lazily queues their tapped hidden states, and returns `[g_0..=g_a]`.
+    /// - When `tree_enabled` is on (default, `OXE_DSPARK_TREE=1`) and the target is pure-attention,
+    ///   delegates to [`DsparkDriver::step_tree`] (best-first pairwise tree + mid-verify lane drop).
+    /// - Otherwise runs linear chain drafting with O(1) SAM bypass + `SpecCostModel` / `conf_thresh`.
     pub fn step<P: Team + ?Sized>(&mut self, eng: &Engine, pool: &P, x: u32, out: &mut Vec<u32>) {
+        if self.tree_enabled
+            && eng.plan.desc.n_recurrent() == 0
+            && self.model.markov_mode == MarkovMode::Top64
+        {
+            self.step_tree(eng, pool, x, out);
+            return;
+        }
         out.clear();
         let p = eng.pos();
         let k_max = self
@@ -4428,6 +5086,7 @@ impl DsparkDriver {
             let t3 = Instant::now();
 
             self.last = Some((p, a + 1));
+            self.set_linear_last_path(a + 1);
             let s = &mut self.stats;
             s.steps += 1;
             s.drafted += k as u64;
@@ -4516,6 +5175,7 @@ impl DsparkDriver {
         let t3 = Instant::now();
 
         self.last = Some((p, a + 1));
+        self.set_linear_last_path(a + 1);
         let s = &mut self.stats;
         s.steps += 1;
         s.drafted += k as u64;
@@ -4578,6 +5238,7 @@ impl DsparkDriver {
             self.model.observe_tokens(&[x, tok]);
             self.stats.plain_steps += 1;
             self.last = Some((p, 1));
+            self.set_linear_last_path(1);
             out.push(tok);
             return;
         }
@@ -4615,6 +5276,7 @@ impl DsparkDriver {
             self.stats.draft_s += (t1 - t0).as_secs_f64();
             self.stats.plain_steps += 1;
             self.last = Some((p, 1));
+            self.set_linear_last_path(1);
             out.push(tok);
             return;
         }
@@ -4669,6 +5331,7 @@ impl DsparkDriver {
         let t3 = Instant::now();
 
         self.last = Some((p, a + 1));
+        self.set_linear_last_path(a + 1);
         let s = &mut self.stats;
         s.steps += 1;
         s.drafted += k as u64;
@@ -4694,6 +5357,7 @@ impl DsparkDriver {
         self.model.rewind(p0 + m);
         self.sam.rewind(p0 + m);
         self.last = Some((p0, m));
+        self.last_path_len = m.min(self.last_path_len);
     }
 }
 
@@ -6558,8 +7222,8 @@ struct DFlash2KvRing {
     v_stride: usize,
     logical_len: usize,
     valid_start: usize,
-    k: Vec<u16>,
-    vt: Vec<u16>,
+    k: ThpBytes,
+    vt: ThpBytes,
 }
 
 impl DFlash2KvRing {
@@ -6573,13 +7237,13 @@ impl DFlash2KvRing {
             v_stride,
             logical_len: 0,
             valid_start: 0,
-            k: vec![0u16; k_len],
-            vt: vec![0u16; v_len],
+            k: ThpBytes::zeroed(k_len * 2),
+            vt: ThpBytes::zeroed(v_len * 2),
         }
     }
 
     fn bytes(&self) -> usize {
-        (self.k.len() + self.vt.len()) * 2
+        self.k.len() + self.vt.len()
     }
 
     fn reset(&mut self) {
@@ -7277,8 +7941,8 @@ impl DFlash2Model {
             let fc = &self.fc;
             let enc_norm = &self.enc_output_norm;
             let layers = &self.layers;
-            let kv_k_ptr = self.kv.k.as_mut_ptr() as usize;
-            let kv_vt_ptr = self.kv.vt.as_mut_ptr() as usize;
+            let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
+            let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
             let kv_cap = self.kv.cap;
             let kv_v_stride = self.kv.v_stride;
             let inj_in_ptr = self.scratch.inj_in.as_ptr() as usize;
@@ -7515,8 +8179,8 @@ impl DFlash2Model {
             let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
             let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
 
-            let kv_k_ptr = self.kv.k.as_mut_ptr() as usize;
-            let kv_vt_ptr = self.kv.vt.as_mut_ptr() as usize;
+            let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
+            let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
             let kv_cap = self.kv.cap;
             let kv_v_stride = self.kv.v_stride;
 
@@ -9861,27 +10525,29 @@ mod tests {
             let mut saved = Vec::new();
             driver.save_kv(&mut saved).unwrap();
             let snap_pos = eng.pos();
-            let kv_k_before = driver.model.kv.k.clone();
-            let kv_vt_before = driver.model.kv.vt.clone();
+            let kv_k_before = driver.model.kv.k.as_u16_slice().to_vec();
+            let kv_vt_before = driver.model.kv.vt.as_u16_slice().to_vec();
             driver.reset();
             assert_eq!(driver.model.kv_len(), 0);
             driver.load_kv(&mut &saved[..], snap_pos).unwrap();
             assert_eq!(driver.model.kv_len(), snap_pos);
             assert_eq!(driver.sam.len(), snap_pos);
             // Verify loaded positions `[0..snap_pos)` match bit-for-bit!
+            let kv_k_after = driver.model.kv.k.as_u16_slice();
+            let kv_vt_after = driver.model.kv.vt.as_u16_slice();
             for l in 0..driver.model.cfg.n_layer {
                 for kvh in 0..driver.model.cfg.n_head_kv {
                     let hd = driver.model.cfg.head_dim;
                     let k_off = driver.model.kv.k_head_off(l, kvh);
                     assert_eq!(
-                        &driver.model.kv.k[k_off..k_off + snap_pos * hd],
+                        &kv_k_after[k_off..k_off + snap_pos * hd],
                         &kv_k_before[k_off..k_off + snap_pos * hd]
                     );
                     let v_base = driver.model.kv.v_head_off(l, kvh);
                     for d in 0..hd {
                         let off = v_base + d * driver.model.kv.v_stride;
                         assert_eq!(
-                            &driver.model.kv.vt[off..off + snap_pos],
+                            &kv_vt_after[off..off + snap_pos],
                             &kv_vt_before[off..off + snap_pos]
                         );
                     }
@@ -10147,17 +10813,21 @@ mod tests {
             let mut ring = DFlash2KvRing::new(1, n_head_kv, hd, cap);
             let mut k_hist = vec![0.0f32; kv_end * n_head_kv * hd];
             let mut v_hist = vec![0.0f32; kv_end * n_head_kv * hd];
-            for pos in 0..kv_end {
-                let slot = pos % cap;
-                for kvh in 0..n_head_kv {
-                    for d in 0..hd {
-                        let kv = f16_bits_to_f32(f32_to_f16_bits(nxt()));
-                        let vv = f16_bits_to_f32(f32_to_f16_bits(nxt()));
-                        k_hist[(pos * n_head_kv + kvh) * hd + d] = kv;
-                        v_hist[(pos * n_head_kv + kvh) * hd + d] = vv;
-                        ring.k[kvh * cap * hd + slot * hd + d] = f32_to_f16_bits(kv);
-                        ring.vt[kvh * hd * ring.v_stride + d * ring.v_stride + slot] =
-                            f32_to_f16_bits(vv);
+            let v_stride = ring.v_stride;
+            {
+                let rk = ring.k.as_u16_mut_slice();
+                let rvt = ring.vt.as_u16_mut_slice();
+                for pos in 0..kv_end {
+                    let slot = pos % cap;
+                    for kvh in 0..n_head_kv {
+                        for d in 0..hd {
+                            let kv = f16_bits_to_f32(f32_to_f16_bits(nxt()));
+                            let vv = f16_bits_to_f32(f32_to_f16_bits(nxt()));
+                            k_hist[(pos * n_head_kv + kvh) * hd + d] = kv;
+                            v_hist[(pos * n_head_kv + kvh) * hd + d] = vv;
+                            rk[kvh * cap * hd + slot * hd + d] = f32_to_f16_bits(kv);
+                            rvt[kvh * hd * v_stride + d * v_stride + slot] = f32_to_f16_bits(vv);
+                        }
                     }
                 }
             }
@@ -10178,8 +10848,8 @@ mod tests {
                     n_head_kv,
                     hd,
                     true,
-                    ring.k.as_ptr(),
-                    ring.vt.as_ptr(),
+                    ring.k.as_u16_slice().as_ptr(),
+                    ring.vt.as_u16_slice().as_ptr(),
                     cap,
                     ring.v_stride,
                     0,
@@ -10345,17 +11015,22 @@ mod tests {
         kv.start = kv_start;
         kv.len = kv_end;
         // Fill garbage in [0..kv_start) and valid values in [kv_start..kv_end).
-        for pos in 0..kv_start {
-            for d in 0..16 {
-                kv.k[pos * 16 + d] = f32_to_f16_bits(100.0);
-                kv.vt[d * kv.v_stride + pos] = f32_to_f16_bits(100.0);
+        let v_stride = kv.v_stride;
+        {
+            let kk = kv.k.as_u16_mut_slice();
+            let kvt = kv.vt.as_u16_mut_slice();
+            for pos in 0..kv_start {
+                for d in 0..16 {
+                    kk[pos * 16 + d] = f32_to_f16_bits(100.0);
+                    kvt[d * v_stride + pos] = f32_to_f16_bits(100.0);
+                }
             }
-        }
-        for pos in kv_start..kv_end {
-            for d in 0..16 {
-                let v = ((pos - kv_start) as f32 + 1.0) * 0.05;
-                kv.k[pos * 16 + d] = f32_to_f16_bits(v);
-                kv.vt[d * kv.v_stride + pos] = f32_to_f16_bits(0.25);
+            for pos in kv_start..kv_end {
+                for d in 0..16 {
+                    let v = ((pos - kv_start) as f32 + 1.0) * 0.05;
+                    kk[pos * 16 + d] = f32_to_f16_bits(v);
+                    kvt[d * v_stride + pos] = f32_to_f16_bits(0.25);
+                }
             }
         }
         let q = vec![0.1f32; 4 * 32];
@@ -10368,8 +11043,8 @@ mod tests {
                 0,
                 1,
                 &cfg,
-                kv.k.as_ptr(),
-                kv.vt.as_ptr(),
+                kv.k.as_u16_slice().as_ptr(),
+                kv.vt.as_u16_slice().as_ptr(),
                 kv.n_ctx,
                 kv.v_stride,
                 0,
@@ -10699,5 +11374,255 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dspark_tree_selector_invariants_and_branching() {
+        let de = 16usize;
+        let rank = 16usize;
+        let n_draft = 4usize;
+        let vocab = 32usize;
+
+        // Deterministic BF16 Markov embeddings: w1[tok] and w2[tok]
+        let mut markov_w1 = vec![0u16; vocab * rank];
+        let mut markov_w2 = vec![0u16; vocab * rank];
+        for tok in 0..vocab {
+            let v = det_vec(rank, 900 + tok as u64, 0.05);
+            for r in 0..rank {
+                markov_w1[tok * rank + r] = f32_to_bf16(v[r]);
+                markov_w2[tok * rank + r] = f32_to_bf16(v[r]);
+            }
+        }
+
+        // Slot 0 has two nearly tied candidates (tokens 10 & 11) so tree MUST branch at root!
+        let mut top64_glob = vec![(u32::MAX, f32::NEG_INFINITY); n_draft * MARKOV_TOP_K];
+        let mut top64_cnts = [4usize; 4];
+        top64_glob[0] = (10, 4.0);
+        top64_glob[1] = (11, 3.95);
+        top64_glob[2] = (12, 1.0);
+        top64_glob[3] = (13, 0.5);
+        for s in 1..n_draft {
+            top64_glob[s * MARKOV_TOP_K] = ((14 + s) as u32, 3.5);
+            top64_glob[s * MARKOV_TOP_K + 1] = ((20 + s) as u32, 3.4);
+            top64_glob[s * MARKOV_TOP_K + 2] = ((24 + s) as u32, 0.2);
+            top64_glob[s * MARKOV_TOP_K + 3] = ((28 + s) as u32, 0.1);
+        }
+        let u_norm = vec![0.1f32; n_draft * de];
+        let conf_w = vec![0.0f32; de + rank];
+        let mut w1_f32 = vec![0.0f32; rank];
+
+        // High confidence (sigmoid(2.0) ~= 0.88): should build branching tree up to max_nodes = 8!
+        let (tree, evals) = dspark_select_tree(
+            7,
+            MAX_LANES,
+            0,
+            n_draft,
+            de,
+            rank,
+            &top64_glob,
+            &top64_cnts,
+            &u_norm,
+            &markov_w1,
+            &markov_w2,
+            None,
+            Some(&conf_w),
+            2.0,
+            DEFAULT_DSPARK_TREE_TAU_STOP,
+            &mut w1_f32,
+        );
+        assert!(evals > 0);
+        assert_eq!(tree.tokens[0], 7);
+        assert_eq!(tree.parents[0], -1);
+        assert_eq!(tree.depth[0], 0);
+        assert_eq!(tree.survivals[0], 1.0);
+        assert!(tree.len >= 4 && tree.len <= MAX_LANES);
+
+        // Verify strict topological order, valid depth, non-increasing survival, and parent dedup!
+        let mut root_children = 0usize;
+        for i in 1..tree.len {
+            let p = tree.parents[i];
+            assert!(p >= 0 && (p as usize) < i, "non-topological parent at {i}");
+            assert_eq!(tree.depth[i], tree.depth[p as usize] + 1);
+            assert!(
+                tree.survivals[i] <= tree.survivals[i - 1],
+                "survivals not non-increasing at {i}: {} > {}",
+                tree.survivals[i],
+                tree.survivals[i - 1]
+            );
+            if p == 0 {
+                root_children += 1;
+            }
+            for j in 1..i {
+                assert!(
+                    !(tree.parents[j] == p && tree.tokens[j] == tree.tokens[i]),
+                    "duplicate sibling token {} under parent {p}",
+                    tree.tokens[i]
+                );
+            }
+        }
+        assert!(
+            root_children >= 2,
+            "expected bimodal slot 0 to branch at root, got {root_children} children"
+        );
+
+        // Very low confidence (sigmoid(-5.0) ~= 0.0067 < tau_stop=0.05): prunes to root + 1 child!
+        let (pruned, _) = dspark_select_tree(
+            7,
+            MAX_LANES,
+            0,
+            n_draft,
+            de,
+            rank,
+            &top64_glob,
+            &top64_cnts,
+            &u_norm,
+            &markov_w1,
+            &markov_w2,
+            None,
+            Some(&conf_w),
+            -5.0,
+            DEFAULT_DSPARK_TREE_TAU_STOP,
+            &mut w1_f32,
+        );
+        assert_eq!(
+            pruned.len, 2,
+            "low conf_proj should prune tree after 1st child"
+        );
+
+        // Empty candidates -> root only
+        top64_cnts[0] = 0;
+        let (root_only, _) = dspark_select_tree(
+            7,
+            MAX_LANES,
+            0,
+            n_draft,
+            de,
+            rank,
+            &top64_glob,
+            &top64_cnts,
+            &u_norm,
+            &markov_w1,
+            &markov_w2,
+            None,
+            None,
+            0.0,
+            DEFAULT_DSPARK_TREE_TAU_STOP,
+            &mut w1_f32,
+        );
+        assert_eq!(root_only.len, 1);
+    }
+
+    #[test]
+    fn dspark_tree_lossless_parity_vs_plain_and_rewind() {
+        let dir = std::env::temp_dir().join(format!("oxe-dspark-tree-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.gguf");
+        let draft_path = dir.join("draft.gguf");
+        mini_minicpm5_model(&target_path);
+        write_synthetic_dspark(&draft_path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+
+        let prompt: Vec<u32> = vec![1, 7, 13, 19, 23, 31, 41, 11];
+        let n_gen = 24usize;
+
+        // Reference plain greedy decode (tokens + full logits at every step)
+        let plain_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let mut plain_logits = Vec::with_capacity(n_gen);
+        let mut next = plain_eng.prefill(&pool, &prompt, 8).unwrap();
+        plain_toks.push(next);
+        plain_logits.push(plain_eng.logits().to_vec());
+        while plain_toks.len() < n_gen {
+            next = plain_eng.step(&pool, next);
+            plain_toks.push(next);
+            plain_logits.push(plain_eng.logits().to_vec());
+        }
+
+        // Tree-DSpark speculative decode
+        let mut eng = Engine::with_options(
+            plan,
+            ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let draft = DsparkModel::load_with_quant(
+            &draft_path,
+            plan.desc.n_layer,
+            plan.desc.n_embd,
+            plan.desc.n_vocab,
+            256,
+            2,
+            DsparkQuant::Q8_0,
+        )
+        .unwrap();
+        // Verify THP-backed KV alignment (at least 64-byte aligned on Linux; 2 MiB for >=2 MiB)
+        assert_eq!((draft.kv.k.as_ptr() as usize) % 64, 0);
+        assert_eq!((draft.kv.vt.as_ptr() as usize) % 64, 0);
+
+        let mut driver = DsparkDriver::new(&mut eng, draft, 7).unwrap();
+        driver.tree_enabled = true;
+        driver.sam_enabled = false; // Force neural Tree-DSpark on every step!
+
+        let mut tree_toks = Vec::with_capacity(n_gen);
+        let mut tree_logits = Vec::with_capacity(n_gen);
+        let mut cur = driver.prefill_batched(&eng, &pool, &pool, &prompt, 8);
+        tree_toks.push(cur);
+        tree_logits.push(eng.logits().to_vec());
+        let mut step_out = Vec::new();
+        while tree_toks.len() < n_gen {
+            driver.step_tree(&eng, &pool, cur, &mut step_out);
+            let path = driver.last_path();
+            assert_eq!(path.len(), step_out.len());
+            assert_eq!(path[0], 0);
+            for (i, &ln) in path.iter().enumerate() {
+                if tree_toks.len() < n_gen {
+                    tree_toks.push(step_out[i]);
+                    tree_logits.push(eng.logits_lane(ln).to_vec());
+                }
+            }
+            cur = *step_out.last().unwrap();
+        }
+
+        assert_eq!(
+            tree_toks, plain_toks,
+            "Tree-DSpark MUST be 100% bit-identical to plain greedy decode"
+        );
+        for i in 0..n_gen {
+            assert_eq!(
+                tree_logits[i], plain_logits[i],
+                "Tree-DSpark logits_lane(path[i]) diverged at step {i}"
+            );
+        }
+
+        // Verify rewind() after a tree step keeps engine, KV, SAM, and last_path consistent!
+        let pos_before = eng.pos();
+        driver.step_tree(&eng, &pool, cur, &mut step_out);
+        driver.rewind(&eng, 1);
+        assert_eq!(eng.pos(), pos_before + 1);
+        assert_eq!(driver.model.kv_len(), pos_before + 1);
+        assert_eq!(driver.sam.len(), pos_before + 1);
+        assert_eq!(driver.last_path(), &[0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

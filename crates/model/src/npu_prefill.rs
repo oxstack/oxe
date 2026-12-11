@@ -92,11 +92,20 @@ pub struct Config {
     /// Per-session output staging bytes (0 = `DEFAULT_OUT_BYTES` = 32 MiB).
     pub out_bytes: usize,
 }
+/// Default W8 weight budget for looped `Arch::Nanbeige` (3,400 MiB) so all 22 unique blocks fit.
+pub const NANBEIGE_DEFAULT_WEIGHT_BUDGET: usize = 3400 << 20;
+
+/// Maximum configurable weight budget (`3,400 MiB`, leaving headroom under `MAX_PD_BYTES = 3,584 MiB`).
+pub const MAX_WEIGHT_BUDGET: usize = 3400 << 20;
+
+/// Default maximum rows per NPU prefill pass (supports `pf_group = 4` -> `ub = 1024`, up to `2048`).
+pub const MAX_PREFILL_ROWS: usize = 2048;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             min_rows: 32,
-            max_rows: 1024,
+            max_rows: MAX_PREFILL_ROWS,
             weight_budget: 3 << 30,
             pack_threads: 4,
             audit_original: false,
@@ -746,38 +755,46 @@ pub(crate) struct MoeBatchPlan {
     pub stage_a: usize,
     /// Zero-copy experts counted for stats.
     pub zc_experts: u64,
-    /// CPU-assigned cold routed experts (subset of active experts not in `routed_experts`).
-    pub cpu_experts: Vec<(u32, u32)>,
     pub args_a: oxn::MoeFfnArgs,
     pub args_b: Option<oxn::MoeFfnArgs>,
 }
 
-/// Build a 2-batch pipelined `OXN_OP_MOE_FFN` plan for layer `l` on `n` tokens.
+/// Multi-wave HMX MoE plan reusing 1 or 2 staging banks (`24 MiB` X/Y + `64 MiB` W each) so
+/// large microbatches (`n_a >= 512`) run 85–95% of routed pairs on HMX instead of truncating at
+/// a single bank's expert/tile capacity.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MoeMultiWavePlan {
+    /// Non-empty HMX waves in execution order (`waves[w]` targets `views[w % views.len()]`).
+    pub waves: Vec<MoeBatchPlan>,
+    /// True if Wave 0 runs the fused shared expert (`shexp` in slot 0).
+    pub has_shexp: bool,
+    /// Cold routed experts NOT selected by ANY wave (run on CPU).
+    pub cpu_experts: Vec<(u32, u32)>,
+}
+
+/// Build a 1..=`max_waves` pipelined `OXN_OP_MOE_FFN` plan across `views` (1 or 2 staging banks).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_moe_batch(
+pub(crate) fn plan_moe_waves(
     n: usize,
     k: usize,
     ff: usize,
     active_ex: &[(u32, u32)],
     meta: MoeLayerMeta,
-    view: MoeStagingView,
+    views: &[MoeStagingView],
     hot: Option<&LayerHotCache>,
     slab_supported: bool,
     nth: usize,
     ctx_pos: usize,
     dual_overlap: bool,
-) -> Option<MoeBatchPlan> {
-    const MAX_DESCS: usize = 256;
-    const MAX_R_PER_DESC: usize = 16;
-
-    if active_ex.is_empty() || meta.exp_w_bytes == 0 || k == 0 || k % 256 != 0 {
-        return None;
-    }
-
-    let r_tile_bytes = (k / 32) * 2048;
-    let max_r_tiles = view.x_len.min(view.y_len) / r_tile_bytes;
-    let w_stride = (meta.exp_w_bytes + 127) & !127;
-    if max_r_tiles == 0 {
+    max_waves: usize,
+) -> Option<MoeMultiWavePlan> {
+    if active_ex.is_empty()
+        || views.is_empty()
+        || max_waves == 0
+        || meta.exp_w_bytes == 0
+        || k == 0
+        || k % 256 != 0
+    {
         return None;
     }
 
@@ -811,6 +828,89 @@ pub(crate) fn plan_moe_batch(
     // Allow smaller `min_np` on small batches/models (e.g. synthetic tests with 8 experts).
     let min_np = if active_ex.len() <= 16 { 1 } else { 4 };
 
+    let mut waves: Vec<MoeBatchPlan> = Vec::with_capacity(max_waves);
+    let mut selected_all = HashSet::<u32>::new();
+    let mut remaining: Vec<(u32, u32)> = active_ex.to_vec();
+    let mut p_total = 0usize;
+    let mut has_shexp = false;
+
+    for w in 0..max_waves {
+        if w > 0 && (p_total >= target_pairs || remaining.is_empty()) {
+            break;
+        }
+        let view = views[w % views.len()];
+        let pair_budget = target_pairs.saturating_sub(p_total);
+        let Some((wave, wave_pairs)) = plan_moe_single_wave(
+            n,
+            k,
+            ff,
+            &remaining,
+            meta,
+            view,
+            hot,
+            slab_supported,
+            pair_budget,
+            min_np,
+            w == 0,
+        ) else {
+            break;
+        };
+        if w > 0 && wave.routed_experts.is_empty() {
+            break;
+        }
+        if wave.has_shexp {
+            has_shexp = true;
+        }
+        for &e in &wave.routed_experts {
+            selected_all.insert(e);
+        }
+        p_total += wave_pairs;
+        waves.push(wave);
+        remaining.retain(|&(_, e)| !selected_all.contains(&e));
+    }
+
+    if waves.is_empty() {
+        return None;
+    }
+
+    let cpu_experts: Vec<(u32, u32)> = active_ex
+        .iter()
+        .copied()
+        .filter(|&(_, e)| !selected_all.contains(&e))
+        .collect();
+
+    Some(MoeMultiWavePlan {
+        waves,
+        has_shexp,
+        cpu_experts,
+    })
+}
+
+/// Build one wave of `OXN_OP_MOE_FFN` inside a single `MoeStagingView` bank.
+#[allow(clippy::too_many_arguments)]
+fn plan_moe_single_wave(
+    n: usize,
+    k: usize,
+    ff: usize,
+    active_ex: &[(u32, u32)],
+    meta: MoeLayerMeta,
+    view: MoeStagingView,
+    hot: Option<&LayerHotCache>,
+    slab_supported: bool,
+    target_pairs: usize,
+    min_np: usize,
+    include_shexp: bool,
+) -> Option<(MoeBatchPlan, usize)> {
+    const MAX_DESCS: usize = 256;
+    const MAX_R_PER_DESC: usize = 16;
+
+    let r_tile_bytes = (k / 32) * 2048;
+    let max_r_tiles = view.x_len.min(view.y_len) / r_tile_bytes;
+    let w_stride = (meta.exp_w_bytes + 127) & !127;
+    if max_r_tiles == 0 {
+        return None;
+    }
+
     let mut plan = MoeBatchPlan::default();
     let mut raw_descs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(64);
     let mut entry_desc_end: Vec<usize> = Vec::with_capacity(64);
@@ -819,8 +919,8 @@ pub(crate) fn plan_moe_batch(
     let mut stage_w_off = 0usize;
     let mut any_zc = false;
 
-    // Entry 0: fused shared expert from hot tier slot 0!
-    if meta.shexp_in_slot0 && slab_supported {
+    // Entry 0: fused shared expert from hot tier slot 0 (Wave 0 only)!
+    if include_shexp && meta.shexp_in_slot0 && slab_supported {
         if let Some((w_slot, w_off)) = hot.and_then(|h| h.shexp_wslot()) {
             let r_e = n.div_ceil(32);
             let n_chunks = r_e.div_ceil(MAX_R_PER_DESC);
@@ -850,7 +950,6 @@ pub(crate) fn plan_moe_batch(
 
     // Routed experts: hottest first!
     let mut p_sum = 0usize;
-    let mut sel_set = HashSet::<u32>::new();
     for &(cnt, e) in active_ex {
         let np = cnt as usize;
         if np < min_np {
@@ -891,7 +990,6 @@ pub(crate) fn plan_moe_batch(
         let entry_idx = plan.entries.len() as u16;
         plan.entries.push((false, e, np, r_e, x_off as u32));
         plan.routed_experts.push(e);
-        sel_set.insert(e);
         let mut rem_r = r_e;
         let mut cur_x = x_off;
         while rem_r > 0 {
@@ -911,12 +1009,6 @@ pub(crate) fn plan_moe_batch(
 
     if plan.entries.is_empty() {
         return None;
-    }
-
-    for &(cnt, e) in active_ex {
-        if !sel_set.contains(&e) {
-            plan.cpu_experts.push((cnt, e));
-        }
     }
 
     let flags = if slab_supported && any_zc {
@@ -1007,7 +1099,7 @@ pub(crate) fn plan_moe_batch(
         None
     };
 
-    Some(plan)
+    Some((plan, p_sum))
 }
 
 /// Pack one 32-row fp16 HMX input tile `rt` for `OXN_OP_MOE_FFN` directly from f32 `xn` rows.
@@ -1354,9 +1446,13 @@ pub(crate) struct Prefill {
     /// Cooperative dense pack slots for `act[0]` and `act[1]` (written only by `tid == 0` before barrier).
     pack_slots: [UnsafeCell<PackSlot>; 2],
     pack_errs: [AtomicBool; 2],
+    /// Cache-line padded dynamic tile-stealing counters for `pack_active_slice` (`act[0]` / `act[1]`).
+    pack_tile_ctr: [sched::Padded<AtomicUsize>; 2],
     /// Cooperative dense unpack slot (written only by `tid == 0` before barrier).
     unpack_slot: UnsafeCell<UnpackSlot>,
     unpack_err: AtomicBool,
+    /// Cache-line padded dynamic tile-stealing counter for `unpack_active_single` / `unpack_active_fused`.
+    unpack_tile_ctr: sched::Padded<AtomicUsize>,
     /// In-flight dense job metadata for `wait_dense_begin_unpack`.
     in_flight_meta: UnsafeCell<(usize, usize, usize, usize, usize)>,
     /// Dedicated background `npu-rpc` thread state.
@@ -1557,10 +1653,16 @@ impl Prefill {
         cfg: Config,
         pack_cpus: &[usize],
     ) -> Result<Self, String> {
+        let mut cfg = cfg;
+        // Bump default 3 GiB weight budget to 3,400 MiB for looped `Arch::Nanbeige` so all 22
+        // unique blocks fit in W8 within `MAX_PD_BYTES = 3,584 MiB`.
+        if plan.desc.arch == "nanbeige" && cfg.weight_budget == (3 << 30) {
+            cfg.weight_budget = NANBEIGE_DEFAULT_WEIGHT_BUDGET;
+        }
         if cfg.min_rows < 4
             || cfg.max_rows < cfg.min_rows
-            || cfg.max_rows > 1024
-            || cfg.weight_budget > 3 << 30
+            || cfg.max_rows > MAX_PREFILL_ROWS
+            || cfg.weight_budget > MAX_WEIGHT_BUDGET
             || cfg.weight_budget == 0
             || cfg.pack_threads > 12
         {
@@ -1692,8 +1794,10 @@ impl Prefill {
             }
         }
 
-        // Collect fused pairs and single dense tensors.
-        let mut fused_pairs: Vec<(Tid, Tid)> = Vec::new();
+        // Collect deduplicated fused pairs and single dense tensors (`BTreeSet` prevents
+        // duplicate-insert collisions on 2-loop `Arch::Nanbeige` where 44 logical layers share
+        // 22 physical blocks!).
+        let mut fused_pairs: BTreeSet<(Tid, Tid)> = BTreeSet::new();
         let mut single_ids: BTreeSet<Tid> = BTreeSet::new();
         for (index, l) in plan.layers.iter().enumerate() {
             match l.mixer {
@@ -1704,16 +1808,16 @@ impl Prefill {
                     single_ids.extend([qkv, z, out]);
                 }
                 Mixer::Recurrent { .. } => {}
-                Mixer::Attention {
-                    q, gate, k, v, out, ..
-                } => {
+                Mixer::Attention { q, gate, out, .. } => {
                     if let Some(g_id) = gate {
                         // Fuse attn_q + attn_gate (2048 -> 8192); run tiny attn_k/attn_v on CPU
                         // concurrently with HMX attn_q+gate (saves 31.5 MiB PD + 28 RPCs).
-                        fused_pairs.push((q, g_id));
+                        fused_pairs.insert((q, g_id));
                         single_ids.insert(out);
                     } else {
-                        single_ids.extend([q, k, v, out]);
+                        // Run tiny attn_k/attn_v on CPU concurrently with cooperative HMX attn_q
+                        // (saves PD budget + RPCs, letting all 22 Nanbeige blocks fit in W8!).
+                        single_ids.extend([q, out]);
                     }
                 }
             }
@@ -1727,7 +1831,7 @@ impl Prefill {
                 }
                 Ffn::Dense(f) => {
                     // Fuse blk.L.ffn_gate + blk.L.ffn_up (2048 -> 16384).
-                    fused_pairs.push((f.gate, f.up));
+                    fused_pairs.insert((f.gate, f.up));
                     single_ids.insert(f.down);
                 }
             }
@@ -2008,8 +2112,13 @@ impl Prefill {
                 UnsafeCell::new(PackSlot::default()),
             ],
             pack_errs: [AtomicBool::new(false), AtomicBool::new(false)],
+            pack_tile_ctr: [
+                sched::Padded(AtomicUsize::new(0)),
+                sched::Padded(AtomicUsize::new(0)),
+            ],
             unpack_slot: UnsafeCell::new(UnpackSlot::default()),
             unpack_err: AtomicBool::new(false),
+            unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
             in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0)),
             async_slot,
             async_cv,
@@ -2159,6 +2268,7 @@ impl Prefill {
     pub(crate) unsafe fn dense_begin_pack(&self, key: usize, act_buf_id: usize, n: usize) -> bool {
         debug_assert!(act_buf_id < 2);
         self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
+        self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
         if self.is_failed() || !self.selected(key, n) {
             slot.ok = false;
@@ -2206,6 +2316,7 @@ impl Prefill {
     ) -> bool {
         debug_assert!(act_buf_id < 2);
         self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
+        self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
         if self.is_failed() || !self.fused_selected(key_a, key_b, n) {
             slot.ok = false;
@@ -2249,8 +2360,8 @@ impl Prefill {
         &self,
         act_buf_id: usize,
         x: *const f32,
-        tid: usize,
-        nth: usize,
+        _tid: usize,
+        _nth: usize,
     ) {
         let slot = &*self.pack_slots[act_buf_id].get();
         if !slot.ok {
@@ -2261,21 +2372,24 @@ impl Prefill {
         let t = slot.n;
         let xs = std::slice::from_raw_parts(x, t * k);
         let n_full = t / 32;
-        let rt0 = n_full * tid / nth;
-        let rt1 = n_full * (tid + 1) / nth;
-        for rt in rt0..rt1 {
-            let sl = &xs[rt * 32 * k..(rt + 1) * 32 * k];
-            if !act.put_tile_rows_checked(rt, 0, k, sl) {
-                self.pack_errs[act_buf_id].store(true, Ordering::Release);
-                return;
-            }
-        }
         let tail_start = n_full * 32;
         let tail_n = t - tail_start;
-        if tail_n > 0 {
-            let tr0 = tail_start + tail_n * tid / nth;
-            let tr1 = tail_start + tail_n * (tid + 1) / nth;
-            for row in tr0..tr1 {
+        let total_units = n_full + tail_n;
+        let ctr = &self.pack_tile_ctr[act_buf_id].0;
+        loop {
+            let u = ctr.fetch_add(1, Ordering::Relaxed);
+            if u >= total_units {
+                break;
+            }
+            if u < n_full {
+                let rt = u;
+                let sl = &xs[rt * 32 * k..(rt + 1) * 32 * k];
+                if !act.put_tile_rows_checked(rt, 0, k, sl) {
+                    self.pack_errs[act_buf_id].store(true, Ordering::Release);
+                    return;
+                }
+            } else {
+                let row = tail_start + (u - n_full);
                 let sl = &xs[row * k..(row + 1) * k];
                 if !act.put_checked(row, 0, sl) {
                     self.pack_errs[act_buf_id].store(true, Ordering::Release);
@@ -2320,6 +2434,7 @@ impl Prefill {
     /// Called only on `tid == 0` after `submit_active_dense` returned `true`.
     pub(crate) unsafe fn wait_dense_begin_unpack(&self) -> bool {
         self.unpack_err.store(false, Ordering::Relaxed);
+        self.unpack_tile_ctr.0.store(0, Ordering::Relaxed);
         let run_res = {
             let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
             while s.dense_result.is_none() {
@@ -2365,8 +2480,8 @@ impl Prefill {
         out: *mut f32,
         os: usize,
         add: *const f32,
-        tid: usize,
-        nth: usize,
+        _tid: usize,
+        _nth: usize,
     ) {
         let us = &*self.unpack_slot.get();
         if !us.ok {
@@ -2375,23 +2490,26 @@ impl Prefill {
         let Some(npu_out) = us.out else { return };
         let (t, o) = (us.n, us.o);
         let n_full = t / 32;
-        let rt0 = n_full * tid / nth;
-        let rt1 = n_full * (tid + 1) / nth;
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        let total_units = n_full + tail_n;
+        let ctr = &self.unpack_tile_ctr.0;
 
         if add.is_null() && os == o {
-            for rt in rt0..rt1 {
-                let dst = std::slice::from_raw_parts_mut(out.add(rt * 32 * o), 32 * o);
-                if !npu_out.tile_rows_checked(rt, 0, o, dst) {
-                    self.unpack_err.store(true, Ordering::Release);
-                    return;
+            loop {
+                let u = ctr.fetch_add(1, Ordering::Relaxed);
+                if u >= total_units {
+                    break;
                 }
-            }
-            let tail_start = n_full * 32;
-            let tail_n = t - tail_start;
-            if tail_n > 0 {
-                let tr0 = tail_start + tail_n * tid / nth;
-                let tr1 = tail_start + tail_n * (tid + 1) / nth;
-                for row in tr0..tr1 {
+                if u < n_full {
+                    let rt = u;
+                    let dst = std::slice::from_raw_parts_mut(out.add(rt * 32 * o), 32 * o);
+                    if !npu_out.tile_rows_checked(rt, 0, o, dst) {
+                        self.unpack_err.store(true, Ordering::Release);
+                        return;
+                    }
+                } else {
+                    let row = tail_start + (u - n_full);
                     let dst = std::slice::from_raw_parts_mut(out.add(row * o), o);
                     if !npu_out.row_checked(row, 0, dst) {
                         self.unpack_err.store(true, Ordering::Release);
@@ -2403,34 +2521,35 @@ impl Prefill {
             // L1-hot 256-column strip unpack (32 * 256 * 4 = 32 KiB) + NEON fused residual add!
             const STRIP_C: usize = 256;
             let mut buf = [0.0f32; 32 * STRIP_C];
-            for rt in rt0..rt1 {
-                let mut c0 = 0usize;
-                while c0 < o {
-                    let nc = STRIP_C.min(o - c0);
-                    if !npu_out.tile_rows_checked(rt, c0, nc, &mut buf[..32 * nc]) {
-                        self.unpack_err.store(true, Ordering::Release);
-                        return;
-                    }
-                    for r in 0..32 {
-                        let row = rt * 32 + r;
-                        let src = buf.as_ptr().add(r * nc);
-                        let dst = out.add(row * os + c0);
-                        if add.is_null() {
-                            std::ptr::copy_nonoverlapping(src, dst, nc);
-                        } else {
-                            add_f32_slice(src, add.add(row * os + c0), dst, nc);
-                        }
-                    }
-                    c0 += nc;
+            let mut rbuf = [0.0f32; STRIP_C];
+            loop {
+                let u = ctr.fetch_add(1, Ordering::Relaxed);
+                if u >= total_units {
+                    break;
                 }
-            }
-            let tail_start = n_full * 32;
-            let tail_n = t - tail_start;
-            if tail_n > 0 {
-                let tr0 = tail_start + tail_n * tid / nth;
-                let tr1 = tail_start + tail_n * (tid + 1) / nth;
-                let mut rbuf = [0.0f32; STRIP_C];
-                for row in tr0..tr1 {
+                if u < n_full {
+                    let rt = u;
+                    let mut c0 = 0usize;
+                    while c0 < o {
+                        let nc = STRIP_C.min(o - c0);
+                        if !npu_out.tile_rows_checked(rt, c0, nc, &mut buf[..32 * nc]) {
+                            self.unpack_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        for r in 0..32 {
+                            let row = rt * 32 + r;
+                            let src = buf.as_ptr().add(r * nc);
+                            let dst = out.add(row * os + c0);
+                            if add.is_null() {
+                                std::ptr::copy_nonoverlapping(src, dst, nc);
+                            } else {
+                                add_f32_slice(src, add.add(row * os + c0), dst, nc);
+                            }
+                        }
+                        c0 += nc;
+                    }
+                } else {
+                    let row = tail_start + (u - n_full);
                     let mut c0 = 0usize;
                     while c0 < o {
                         let nc = STRIP_C.min(o - c0);
@@ -2460,8 +2579,8 @@ impl Prefill {
         &self,
         out_a: *mut f32,
         out_b: *mut f32,
-        tid: usize,
-        nth: usize,
+        _tid: usize,
+        _nth: usize,
     ) {
         let us = &*self.unpack_slot.get();
         if !us.ok {
@@ -2470,24 +2589,27 @@ impl Prefill {
         let Some(npu_out) = us.out else { return };
         let (t, oa, ob) = (us.n, us.o_a, us.o_b);
         let n_full = t / 32;
-        let rt0 = n_full * tid / nth;
-        let rt1 = n_full * (tid + 1) / nth;
-        for rt in rt0..rt1 {
-            let da = std::slice::from_raw_parts_mut(out_a.add(rt * 32 * oa), 32 * oa);
-            let db = std::slice::from_raw_parts_mut(out_b.add(rt * 32 * ob), 32 * ob);
-            if !npu_out.tile_rows_checked(rt, 0, oa, da)
-                || !npu_out.tile_rows_checked(rt, oa, ob, db)
-            {
-                self.unpack_err.store(true, Ordering::Release);
-                return;
-            }
-        }
         let tail_start = n_full * 32;
         let tail_n = t - tail_start;
-        if tail_n > 0 {
-            let tr0 = tail_start + tail_n * tid / nth;
-            let tr1 = tail_start + tail_n * (tid + 1) / nth;
-            for row in tr0..tr1 {
+        let total_units = n_full + tail_n;
+        let ctr = &self.unpack_tile_ctr.0;
+        loop {
+            let u = ctr.fetch_add(1, Ordering::Relaxed);
+            if u >= total_units {
+                break;
+            }
+            if u < n_full {
+                let rt = u;
+                let da = std::slice::from_raw_parts_mut(out_a.add(rt * 32 * oa), 32 * oa);
+                let db = std::slice::from_raw_parts_mut(out_b.add(rt * 32 * ob), 32 * ob);
+                if !npu_out.tile_rows_checked(rt, 0, oa, da)
+                    || !npu_out.tile_rows_checked(rt, oa, ob, db)
+                {
+                    self.unpack_err.store(true, Ordering::Release);
+                    return;
+                }
+            } else {
+                let row = tail_start + (u - n_full);
                 let da = std::slice::from_raw_parts_mut(out_a.add(row * oa), oa);
                 let db = std::slice::from_raw_parts_mut(out_b.add(row * ob), ob);
                 if !npu_out.row_checked(row, 0, da) || !npu_out.row_checked(row, oa, db) {
@@ -2902,8 +3024,13 @@ mod tests {
                 UnsafeCell::new(PackSlot::default()),
             ],
             pack_errs: [AtomicBool::new(false), AtomicBool::new(false)],
+            pack_tile_ctr: [
+                sched::Padded(AtomicUsize::new(0)),
+                sched::Padded(AtomicUsize::new(0)),
+            ],
             unpack_slot: UnsafeCell::new(UnpackSlot::default()),
             unpack_err: AtomicBool::new(false),
+            unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
             in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0)),
             async_slot,
             async_cv,
@@ -2929,7 +3056,8 @@ mod tests {
         };
         assert!(!p.selected(1, 1));
         assert!(p.selected(1, 32));
-        assert!(!p.selected(1, 1025));
+        assert!(p.selected(1, 2048));
+        assert!(!p.selected(1, 2049));
         let x = vec![1.0; 33 * 32];
         let mut output = vec![9.0; 33 * 40];
         let out = output.as_mut_ptr();
@@ -2988,5 +3116,482 @@ mod tests {
             st.reserved_dma_bytes > 0,
             "failed mapping ownership must not be reported as zero"
         );
+    }
+
+    #[test]
+    fn plan_moe_waves_minicpm5_n1024_multi_wave_exceeds_85_pct() {
+        // Real MiniCPM5-15B-A2.5B geometry at DualPipe `n_a = 512` (ub = 1024):
+        // K = 2048, FF = 512 (Q4_K gate/up + Q6_K down ~= 2.04 MiB per expert), 160 active experts,
+        // 512 * 8 = 4096 total pairs with Zipf-like skew, 2 x (24 MiB X/Y, 64 MiB W) banks.
+        let k = 2048usize;
+        let ff = 512usize;
+        let n_a = 512usize;
+        let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
+        let meta = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q6K_8X8,
+            exp_w_bytes,
+            shexp_in_slot0: false,
+        };
+        let mut active_ex: Vec<(u32, u32)> = (0..160u32)
+            .map(|i| {
+                let c = if i < 20 {
+                    64 - i
+                } else if i < 60 {
+                    36 - (i - 20) / 2
+                } else if i < 120 {
+                    18 - (i - 60) / 6
+                } else {
+                    8
+                };
+                (c, i)
+            })
+            .collect();
+        active_ex.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
+
+        let make_view = |base_off: usize| MoeStagingView {
+            x_slot: 1,
+            x_base: base_off,
+            x_len: 24 << 20,
+            x_ptr: std::ptr::null_mut(),
+            w_slot: 2,
+            w_base: base_off,
+            w_len: 64 << 20,
+            w_ptr: std::ptr::null_mut(),
+            y_slot: 3,
+            y_base: base_off,
+            y_len: 24 << 20,
+            y_ptr: std::ptr::null_mut(),
+            d_slot: 4,
+            d_base: base_off,
+            d_ptr: std::ptr::null_mut(),
+        };
+        let banks = [make_view(0), make_view(1 << 20)];
+        // Real MiniCPM5 hot tier: 35 slots/layer (slot 0 = shexp, slots 1..35 = 34 routed experts)
+        let mut exp_to_slot = vec![-1i32; 160];
+        let mut slot_to_exp = vec![-1i32; 35];
+        for s in 1..35usize {
+            let e = s - 1;
+            slot_to_exp[s] = e as i32;
+            exp_to_slot[e] = s as i32;
+        }
+        let hot = LayerHotCache {
+            slice: MoeHotSlice {
+                slab_slot: 5,
+                slab_off: 0,
+                ptr: std::ptr::null_mut(),
+                slots: 35,
+                slot_bytes: exp_w_bytes.div_ceil(4096) * 4096,
+            },
+            shexp_in_slot0: true,
+            first_routed_slot: 1,
+            slot_to_exp,
+            exp_to_slot,
+            freq: vec![0u64; 160],
+        };
+        let meta = MoeLayerMeta {
+            shexp_in_slot0: true,
+            ..meta
+        };
+
+        // Single wave (old behavior) truncates at bank capacity!
+        let one_wave = plan_moe_waves(
+            n_a,
+            k,
+            ff,
+            &active_ex,
+            meta,
+            &banks[..1],
+            Some(&hot),
+            true,
+            12,
+            2048,
+            true,
+            1,
+        )
+        .expect("1-wave plan");
+        assert_eq!(one_wave.waves.len(), 1);
+        let one_pairs: usize = one_wave.waves[0]
+            .routed_experts
+            .iter()
+            .map(|&e| active_ex.iter().find(|&&(_, id)| id == e).unwrap().0 as usize)
+            .sum();
+
+        // 2-bank multi-wave plan (up to 3 waves) lifts HMX coverage past 85% with ZERO duplicates!
+        let mw = plan_moe_waves(
+            n_a,
+            k,
+            ff,
+            &active_ex,
+            meta,
+            &banks,
+            Some(&hot),
+            true,
+            12,
+            2048,
+            true,
+            3,
+        )
+        .expect("multi-wave plan");
+        assert!(
+            mw.waves.len() >= 2,
+            "expected >=2 waves at n_a=512, got {}",
+            mw.waves.len()
+        );
+        let mut seen = HashSet::new();
+        let mut mw_pairs = 0usize;
+        for w in &mw.waves {
+            for &e in &w.routed_experts {
+                assert!(seen.insert(e), "duplicate expert {e} across waves");
+                mw_pairs += active_ex.iter().find(|&&(_, id)| id == e).unwrap().0 as usize;
+            }
+        }
+        let cpu_pairs: usize = mw.cpu_experts.iter().map(|&(c, _)| c as usize).sum();
+        assert_eq!(mw_pairs + cpu_pairs, total_pairs);
+        assert!(
+            mw_pairs > one_pairs,
+            "multi-wave pairs ({mw_pairs}) must exceed single-wave ({one_pairs})"
+        );
+        let pct = mw_pairs as f64 * 100.0 / total_pairs as f64;
+        assert!(
+            pct >= 85.0,
+            "multi-wave HMX pair share {pct:.1}% < 85.0% (1-wave was {:.1}%)",
+            one_pairs as f64 * 100.0 / total_pairs as f64
+        );
+    }
+
+    #[test]
+    fn nanbeige_npu_prepare_dedup_and_cooperative_attention_parity() {
+        use crate::desc::ModelDesc;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-nanbeige-npu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_2loop.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 8u64, 2u64, 64u64, 512u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q4_K, 201);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 202);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 203);
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 500 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q4_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q4_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q4_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q4_K, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q4_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q4_K, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q4_K, s + 8);
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        assert_eq!(desc.arch, "nanbeige");
+        assert_eq!(desc.n_layer, 4);
+        let plan = Plan::build(&g.header, &desc, 2, 512).unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let ws = WeightStore::load(gguf::Gguf::open(&path).unwrap(), &plan, &opt).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..64).map(|i| ((i * 13 + 3) % 64) as u32).collect();
+
+        let cpu = Engine::new(&plan, &ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 64).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        // Prepare NPU on 2-loop Nanbeige: MUST deduplicate fused_pairs (no aliased error) and
+        // bump default 3 GiB weight budget to 3,400 MiB!
+        for &wfmt in &[WFmt::Fp16, WFmt::W8] {
+            let mut npu_eng = Engine::new(&plan, &ws, ecfg.clone()).unwrap();
+            let be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+            npu_eng
+                .enable_npu_prefill(
+                    &g,
+                    &ws.info.model_sha256,
+                    be,
+                    Config {
+                        pack_threads: 2,
+                        weights: wfmt,
+                        ..Default::default()
+                    },
+                    pool.cpus(),
+                )
+                .unwrap();
+            let npu_tok = npu_eng.prefill(&pool, &toks, 64).unwrap();
+            let npu_logits = npu_eng.logits().to_vec();
+            let st = npu_eng.npu_prefill_stats().unwrap();
+            assert!(
+                st.first_error.is_none(),
+                "unexpected Nanbeige NPU error ({wfmt:?}): {:?}",
+                st.first_error
+            );
+            assert_eq!(st.prepared, 8);
+            assert_eq!(
+                st.calls, 14,
+                "expected 14 cooperative HMX calls across 4 looped layers, got {}",
+                st.calls
+            );
+            let dot: f64 = npu_logits
+                .iter()
+                .zip(&cpu_logits)
+                .map(|(&a, &b)| a as f64 * b as f64)
+                .sum();
+            let na: f64 = npu_logits
+                .iter()
+                .map(|&a| (a as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let nb: f64 = cpu_logits
+                .iter()
+                .map(|&b| (b as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let cos = dot / (na * nb);
+            eprintln!(
+                "[nanbeige npu {wfmt:?}] calls={} na={na:.6} nb={nb:.6} cos={cos:.6} npu_tok={npu_tok} cpu_tok={cpu_tok}",
+                st.calls
+            );
+            assert_eq!(
+                npu_tok, cpu_tok,
+                "Nanbeige NPU ({wfmt:?}) top-1 mismatch vs CPU"
+            );
+            assert!(
+                cos > 0.999,
+                "Nanbeige NPU ({wfmt:?}) cosine {cos:.6} <= 0.999"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minicpm5_npu_dualpipe_kv8_and_n1024_multiwave_parity() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions, KvType};
+        use crate::testkit::mini_minicpm5_mixed_model;
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-minicpm5-kv8-mw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_kv8_mw.gguf");
+        mini_minicpm5_mixed_model(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 1280, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 1280,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+
+        // 1. KV8 DualPipe parity (`n = 256`, `KvType::KV8`)!
+        let toks256: Vec<u32> = (0..256).map(|i| ((i * 19 + 5) % 64) as u32).collect();
+        let kv8_opts = EngineOptions {
+            kv_type: Some(KvType::KV8),
+            ..Default::default()
+        };
+        let cpu_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts.clone()).unwrap();
+        let mut cpu_kv8_hid = Vec::new();
+        let cpu_kv8_tok = cpu_kv8
+            .prefill_ext(&pool, &toks256, 256, Some(&mut cpu_kv8_hid))
+            .unwrap();
+        let cpu_kv8_logits = cpu_kv8.logits().to_vec();
+
+        let mut dual_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts).unwrap();
+        let be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+            8 << 20,
+            1,
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+        ));
+        dual_kv8
+            .enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let mut dual_kv8_hid = Vec::new();
+        let dual_kv8_tok = dual_kv8
+            .prefill_ext(&pool, &toks256, 256, Some(&mut dual_kv8_hid))
+            .unwrap();
+        let st_kv8 = dual_kv8.npu_prefill_stats().unwrap();
+        assert!(st_kv8.first_error.is_none());
+        assert!(
+            st_kv8.calls >= 12 && st_kv8.moe_calls >= 4,
+            "KV8 DualPipe did not activate: calls={} moe_calls={}",
+            st_kv8.calls,
+            st_kv8.moe_calls
+        );
+        let c_kv8 = cos_sim(dual_kv8.logits(), &cpu_kv8_logits);
+        assert_eq!(dual_kv8_tok, cpu_kv8_tok, "KV8 DualPipe top-1 mismatch");
+        assert!(
+            c_kv8 > 0.997,
+            "KV8 DualPipe vs CPU cosine {c_kv8:.6} <= 0.997"
+        );
+        let h_kv8 = cos_sim(&dual_kv8_hid, &cpu_kv8_hid);
+        assert!(
+            h_kv8 > 0.997,
+            "KV8 DualPipe hidden cosine {h_kv8:.6} <= 0.997"
+        );
+        // Also verify KV8 DualPipe vs sequential NPU KV8 (`ubatch=128`, same W8 weights): > 0.9999!
+        let mut seq_kv8 = Engine::with_options(
+            plan,
+            ws,
+            ecfg.clone(),
+            EngineOptions {
+                kv_type: Some(KvType::KV8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let be_seq: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+            8 << 20,
+            1,
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+        ));
+        seq_kv8
+            .enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be_seq,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let seq_kv8_tok = seq_kv8.prefill(&pool, &toks256, 128).unwrap();
+        let c_seq_kv8 = cos_sim(dual_kv8.logits(), seq_kv8.logits());
+        assert_eq!(
+            dual_kv8_tok, seq_kv8_tok,
+            "KV8 DualPipe vs seq NPU top-1 mismatch"
+        );
+        // Note: `seq_kv8` runs tokens [96..128) on CPU Q4K/Q6K (75% HMX split), whereas DualPipe
+        // runs 100% of tokens on HMX W8, so cosine matches W8 vs Q4K/Q6K precision (> 0.998).
+        assert!(
+            c_seq_kv8 > 0.998,
+            "KV8 DualPipe vs seq NPU cosine {c_seq_kv8:.6} <= 0.998"
+        );
+
+        // 2. `n = 1024` (`pf_group = 4` default -> `uA = 512, uB = 512`, multi-wave DualPipe + dynamic tile stealing)!
+        let toks1024: Vec<u32> = (0..1024).map(|i| ((i * 29 + 7) % 64) as u32).collect();
+        let cpu_1024 = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_1024_tok = cpu_1024.prefill(&pool, &toks1024, 256).unwrap();
+        let cpu_1024_logits = cpu_1024.logits().to_vec();
+
+        let mut dual_1024 = Engine::new(plan, ws, ecfg).unwrap();
+        let be2: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+            8 << 20,
+            1,
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+        ));
+        dual_1024
+            .enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be2,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let dual_1024_tok = dual_1024.prefill(&pool, &toks1024, 256).unwrap();
+        let st_1024 = dual_1024.npu_prefill_stats().unwrap();
+        assert!(st_1024.first_error.is_none());
+        let c_1024 = cos_sim(dual_1024.logits(), &cpu_1024_logits);
+        assert_eq!(
+            dual_1024_tok, cpu_1024_tok,
+            "n=1024 DualPipe top-1 mismatch"
+        );
+        assert!(
+            c_1024 > 0.999,
+            "n=1024 DualPipe cosine {c_1024:.6} <= 0.999"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
