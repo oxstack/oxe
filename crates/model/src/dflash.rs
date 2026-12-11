@@ -202,12 +202,48 @@ pub fn sam_enabled_from_env() -> bool {
     }
 }
 
+/// Default maximum prompt tokens injected into MiniCPM5 DSpark KV on a single prefill
+/// (`OXE_DSPARK_MAX_CTX`, default `2048`; set `0` for unlimited). Prevents 5K+ prompts with
+/// short outputs from paying full-prompt DSpark KV injection latency.
+pub const DEFAULT_DSPARK_MAX_CTX: usize = 2048;
+
+/// Read `OXE_DSPARK_MAX_CTX` (default `2048`; `"0"` or `"unlimited"` disables the cap).
+pub fn dspark_max_ctx_from_env() -> usize {
+    match std::env::var("OXE_DSPARK_MAX_CTX") {
+        Ok(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                DEFAULT_DSPARK_MAX_CTX
+            } else if t == "0" || t.eq_ignore_ascii_case("unlimited") {
+                usize::MAX
+            } else {
+                t.parse::<usize>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(DEFAULT_DSPARK_MAX_CTX)
+            }
+        }
+        Err(_) => DEFAULT_DSPARK_MAX_CTX,
+    }
+}
+
 /// Returns `true` if `path` is a GGUF file with `general.architecture == "dflash"`.
 pub fn is_dflash_gguf(path: &Path) -> bool {
     let Ok(g) = Gguf::open(path) else {
         return false;
     };
     g.header.get("general.architecture").and_then(Value::as_str) == Some("dflash")
+}
+
+/// Returns `true` if `path` is a DFlash2 GGUF (`general.architecture == "dflash"` with
+/// `blk.0.attn_conv_base` and `selector_hidden.weight` present, e.g. `Qwen4-35B-A3B-DFlash2`).
+pub fn is_dflash2_gguf(path: &Path) -> bool {
+    let Ok(g) = Gguf::open(path) else {
+        return false;
+    };
+    g.header.get("general.architecture").and_then(Value::as_str) == Some("dflash")
+        && g.header.tensor("blk.0.attn_conv_base").is_some()
+        && g.header.tensor("selector_hidden.weight").is_some()
 }
 
 /// Metadata parsed from a DFlash / DSpark GGUF file.
@@ -244,11 +280,119 @@ impl DsparkConfig {
     }
 }
 
-/// Dense matrix weight stored either as repacked `Q8_0_4x8` / `Q4_K_8x8` or raw row-major BF16.
+/// 2 MiB THP-backed byte buffer (`posix_memalign(2 MiB)` + `madvise(MADV_HUGEPAGE)` on Linux)
+/// so repacked draft backbone weights minimize dTLB misses.
+struct ThpBytes {
+    #[cfg(target_os = "linux")]
+    ptr: *mut u8,
+    #[cfg(target_os = "linux")]
+    len: usize,
+    #[cfg(not(target_os = "linux"))]
+    buf: Box<[u8]>,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for ThpBytes {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for ThpBytes {}
+
+impl ThpBytes {
+    fn zeroed(len: usize) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if len == 0 {
+                return Self {
+                    ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                    len: 0,
+                };
+            }
+            const THP_ALIGN: usize = 2 << 20;
+            let align = if len >= THP_ALIGN { THP_ALIGN } else { 64 };
+            let alloc_len = (len + align - 1) & !(align - 1);
+            let mut p: *mut libc::c_void = std::ptr::null_mut();
+            // SAFETY: align is a power of two >= sizeof(void*) and alloc_len > 0.
+            let rc = unsafe { libc::posix_memalign(&mut p, align, alloc_len) };
+            assert!(
+                rc == 0 && !p.is_null(),
+                "ThpBytes posix_memalign({alloc_len}, align={align}) failed: {rc}"
+            );
+            // SAFETY: p is valid for alloc_len bytes.
+            unsafe {
+                if len >= THP_ALIGN {
+                    libc::madvise(p, alloc_len, libc::MADV_HUGEPAGE);
+                }
+                std::ptr::write_bytes(p as *mut u8, 0, len);
+            }
+            Self {
+                ptr: p as *mut u8,
+                len,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                buf: vec![0u8; len].into_boxed_slice(),
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.len
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.buf.len()
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        #[cfg(target_os = "linux")]
+        {
+            self.ptr
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.buf.as_ptr()
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        #[cfg(target_os = "linux")]
+        {
+            if self.len == 0 {
+                &mut []
+            } else {
+                // SAFETY: self.ptr is valid for self.len bytes.
+                unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            &mut self.buf
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ThpBytes {
+    fn drop(&mut self) {
+        if self.len > 0 && !self.ptr.is_null() {
+            // SAFETY: allocated by posix_memalign.
+            unsafe { libc::free(self.ptr as *mut libc::c_void) };
+        }
+    }
+}
+
+/// Dense matrix weight stored either as repacked `Q8_0_4x8` / `Q4_K_8x8` (2 MiB THP-backed) or BF16.
 enum DsparkWeight {
     Packed {
         ty: QType,
-        data: Box<[u8]>,
+        data: ThpBytes,
         k: usize,
         rows: usize,
     },
@@ -783,6 +927,7 @@ struct DraftKvCache {
     head_dim: usize,
     n_ctx: usize,
     v_stride: usize,
+    start: usize,
     len: usize,
     k: Vec<u16>,
     vt: Vec<u16>,
@@ -799,6 +944,7 @@ impl DraftKvCache {
             head_dim,
             n_ctx,
             v_stride,
+            start: 0,
             len: 0,
             k: vec![0u16; k_len],
             vt: vec![0u16; v_len],
@@ -1535,10 +1681,14 @@ impl DsparkModel {
             self.pending_taps.clear();
             self.pending_count = 0;
             self.kv.len = pos;
+            if self.kv.start > pos {
+                self.kv.start = pos;
+            }
         }
     }
 
     pub fn reset(&mut self) {
+        self.kv.start = 0;
         self.kv.len = 0;
         self.pending_taps.clear();
         self.pending_count = 0;
@@ -1691,6 +1841,12 @@ impl DsparkModel {
 
             off += n;
         }
+        if start_pos > self.kv.len {
+            // Prompt injection cap skipped earlier prefix positions `[0..start_pos)`.
+            self.kv.start = start_pos;
+        } else if start_pos < self.kv.start {
+            self.kv.start = start_pos;
+        }
         self.kv.len = start_pos + count;
     }
 
@@ -1795,6 +1951,7 @@ impl DsparkModel {
             let kv_vt_ptr = self.kv.vt.as_mut_ptr() as usize;
             let kv_n_ctx = self.kv.n_ctx;
             let kv_v_stride = self.kv.v_stride;
+            let kv_start = self.kv.start;
 
             let h_ptr = self.scratch.h.as_mut_ptr() as usize;
             let norm_ptr = self.scratch.norm.as_mut_ptr() as usize;
@@ -2119,6 +2276,7 @@ impl DsparkModel {
                             kv_n_ctx,
                             kv_v_stride,
                             l,
+                            kv_start,
                             pos,
                             n_blk,
                             std::slice::from_raw_parts(q_ptr as *const f32, n_blk * q_dim),
@@ -3871,8 +4029,16 @@ impl DsparkDriver {
             .expect("non-empty DSpark prefill");
         let t1 = Instant::now();
         let tapped = eng.tapped_prefill();
-        self.model
-            .push_target_features(team, tapped, p0, toks.len());
+        let max_ctx = dspark_max_ctx_from_env();
+        if toks.len() > max_ctx {
+            let skip = toks.len() - max_ctx;
+            let tap_dim = self.model.fc.k();
+            self.model
+                .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
+        } else {
+            self.model
+                .push_target_features(team, tapped, p0, toks.len());
+        }
         self.sam.extend_slice(toks);
         self.model.observe_tokens(toks);
         self.model.observe_tokens(&[g]);
@@ -4709,7 +4875,8 @@ unsafe fn bidirectional_attention_in_job(
     kv_n_ctx: usize,
     kv_v_stride: usize,
     layer: usize,
-    n_ctx_kv: usize,
+    kv_start: usize,
+    kv_end: usize,
     n_blk: usize,
     q: &[f32],
     k_blk: &[f32],
@@ -4724,6 +4891,7 @@ unsafe fn bidirectional_attention_in_job(
     let q_dim = n_head * hd;
     let kv_dim = n_head_kv * hd;
     let scale = 1.0 / (hd as f32).sqrt();
+    let n_ctx_kv = kv_end.saturating_sub(kv_start);
     let total_kv = n_ctx_kv + n_blk;
     let p_pad = (n_ctx_kv + 7) & !7;
 
@@ -4761,8 +4929,8 @@ unsafe fn bidirectional_attention_in_job(
             if ts.ctx_scores.len() < ncols * n_ctx_kv {
                 ts.ctx_scores.resize(ncols * n_ctx_kv, 0.0);
             }
-            let k_off = (layer * n_head_kv + kvh) * kv_n_ctx * hd;
-            let k_ctx = std::slice::from_raw_parts(kv_k.add(k_off), kv_n_ctx * hd);
+            let k_off = (layer * n_head_kv + kvh) * kv_n_ctx * hd + kv_start * hd;
+            let k_ctx = std::slice::from_raw_parts(kv_k.add(k_off), (kv_n_ctx - kv_start) * hd);
             dot_f16_tile_f32_compat(
                 hd,
                 k_ctx,
@@ -4832,8 +5000,8 @@ unsafe fn bidirectional_attention_in_job(
             ts.ctx_out.resize(ncols * hd, 0.0);
         }
         if n_ctx_kv > 0 {
-            let v_off = (layer * n_head_kv + kvh) * hd * kv_v_stride;
-            let vt_ctx = std::slice::from_raw_parts(kv_vt.add(v_off), hd * kv_v_stride);
+            let v_off = (layer * n_head_kv + kvh) * hd * kv_v_stride + kv_start;
+            let vt_ctx = std::slice::from_raw_parts(kv_vt.add(v_off), hd * kv_v_stride - kv_start);
             dot_f16_tile_f32_compat(
                 p_pad,
                 vt_ctx,
@@ -5339,8 +5507,8 @@ fn load_dense_weight(
 
     if let Some(q) = qtype(ti.ty) {
         if rows % q.nr() == 0 && k % q.qk() == 0 {
-            let mut packed = vec![0u8; rows * q.row_bytes(k)].into_boxed_slice();
-            kernels_sys::repack(q, src, &mut packed, rows, k);
+            let mut packed = ThpBytes::zeroed(rows * q.row_bytes(k));
+            kernels_sys::repack(q, src, packed.as_mut_slice(), rows, k);
             return Ok(DsparkWeight::Packed {
                 ty: q,
                 data: packed,
@@ -5427,8 +5595,114 @@ fn load_dense_weight(
         }
     }
 
-    let mut packed = vec![0u8; rows * rb].into_boxed_slice();
-    kernels_sys::repack(target_q, &raw, &mut packed, rows, k);
+    let mut packed = ThpBytes::zeroed(rows * rb);
+    kernels_sys::repack(target_q, &raw, packed.as_mut_slice(), rows, k);
+    Ok(DsparkWeight::Packed {
+        ty: target_q,
+        data: packed,
+        k,
+        rows,
+    })
+}
+
+/// Parallel dense weight loader into 2 MiB THP-backed `Q4_K_8x8` / `Q8_0_4x8` (or BF16).
+fn load_dense_weight_par(
+    g: &Gguf,
+    ti: &TensorInfo,
+    quant: DsparkQuant,
+    nth: usize,
+) -> Result<DsparkWeight, String> {
+    if nth <= 1 || ti.shape.len() != 2 {
+        return load_dense_weight(g, ti, quant);
+    }
+    let k = ti.shape[0] as usize;
+    let rows = ti.shape[1] as usize;
+    let src = g.tensor_data(ti);
+    if qtype(ti.ty).is_some() || quant == DsparkQuant::Bf16 {
+        return load_dense_weight(g, ti, quant);
+    }
+    let target_q = match quant {
+        DsparkQuant::Q8_0 => QType::Q8_0,
+        DsparkQuant::Q4K => QType::Q4K,
+        DsparkQuant::Bf16 => unreachable!(),
+    };
+    if rows % target_q.nr() != 0 || k % target_q.qk() != 0 || rows < target_q.nr() * 4 {
+        return load_dense_weight(g, ti, quant);
+    }
+    if target_q == QType::Q8_0 && !cfg!(target_arch = "aarch64") {
+        return load_dense_weight(g, ti, quant);
+    }
+    if ti.ty != GgmlType(30) && ti.ty != GgmlType::F32 {
+        return load_dense_weight(g, ti, quant);
+    }
+
+    let nr = target_q.nr();
+    let rb = target_q.row_bytes(k);
+    let n_groups = rows / nr;
+    let mut packed = ThpBytes::zeroed(rows * rb);
+    let p_ptr = packed.as_mut_slice().as_mut_ptr() as usize;
+    let ty = ti.ty;
+    let workers = nth.clamp(1, n_groups);
+    std::thread::scope(|s| {
+        for tid in 0..workers {
+            let g0 = tid * n_groups / workers;
+            let g1 = (tid + 1) * n_groups / workers;
+            if g0 >= g1 {
+                continue;
+            }
+            s.spawn(move || {
+                let mut row_f32 = vec![0.0f32; k];
+                let mut grp_raw = vec![0u8; nr * rb];
+                for grp in g0..g1 {
+                    let r_base = grp * nr;
+                    for j in 0..nr {
+                        let r = r_base + j;
+                        match ty {
+                            GgmlType(30) => {
+                                let slice = &src[r * k * 2..(r + 1) * k * 2];
+                                for c in 0..k {
+                                    row_f32[c] = bf16_to_f32_scalar(u16::from_le_bytes([
+                                        slice[2 * c],
+                                        slice[2 * c + 1],
+                                    ]));
+                                }
+                            }
+                            GgmlType::F32 => {
+                                let slice = &src[r * k * 4..(r + 1) * k * 4];
+                                for c in 0..k {
+                                    row_f32[c] = f32::from_le_bytes(
+                                        slice[4 * c..4 * c + 4].try_into().unwrap(),
+                                    );
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        let dst = &mut grp_raw[j * rb..(j + 1) * rb];
+                        match target_q {
+                            QType::Q8_0 => {
+                                #[cfg(target_arch = "aarch64")]
+                                unsafe {
+                                    kernels_sys::quantize_row_raw(
+                                        ActType::Q8_0,
+                                        row_f32.as_ptr(),
+                                        dst.as_mut_ptr(),
+                                        k,
+                                    );
+                                }
+                            }
+                            QType::Q4K => quantize_row_q4_k(&row_f32, dst),
+                            _ => unreachable!(),
+                        }
+                    }
+                    // SAFETY: each worker owns disjoint `[g0..g1)` groups.
+                    let dst_grp = unsafe {
+                        std::slice::from_raw_parts_mut((p_ptr as *mut u8).add(r_base * rb), nr * rb)
+                    };
+                    kernels_sys::repack(target_q, &grp_raw, dst_grp, nr, k);
+                }
+            });
+        }
+    });
     Ok(DsparkWeight::Packed {
         ty: target_q,
         data: packed,
@@ -5533,6 +5807,2861 @@ fn sample_residual(probs: &[f32], exclude: usize, u: f32) -> u32 {
         }
     }
     last as u32
+}
+
+// ===========================================================================
+// Unified DFlash2 Engine (Qwen4-35B-A3B-DFlash2: 2-Tap GroupedDynamicCausalConv
+// + Causal SWA-2048 Fixed Ring KV + Rank-256 Top-16 Greedy Selector)
+// ===========================================================================
+
+/// Maximum draft tokens per DFlash2 block (`block_size - 1 = 7`, skipping anchor slot 0).
+pub const DFLASH2_MAX_DRAFT: usize = 7;
+/// Maximum block width for DFlash2 (`anchor + 7 masks = 8`).
+pub const DFLASH2_MAX_BLOCK: usize = 8;
+/// Maximum selector top-K candidates per draft slot.
+const DFLASH2_MAX_TOPK: usize = 32;
+/// Default static core size for `DFlash2VocabHead` (`32,768` + `2,048` dynamic).
+pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 32_768;
+
+/// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q4_k|q8_0|bf16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DFlash2Quant {
+    Q4K,
+    Q8_0,
+    Bf16,
+}
+
+impl DFlash2Quant {
+    pub fn from_env() -> Self {
+        match std::env::var("OXE_DFLASH2_QUANT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "q8_0" | "q80" | "q8" => DFlash2Quant::Q8_0,
+            "bf16" | "f32" => DFlash2Quant::Bf16,
+            "q4_k" | "q4k" | "q4" => DFlash2Quant::Q4K,
+            _ => DFlash2Quant::Q4K,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DFlash2Quant::Q4K => "q4_k",
+            DFlash2Quant::Q8_0 => "q8_0",
+            DFlash2Quant::Bf16 => "bf16",
+        }
+    }
+
+    fn to_dspark_quant(self) -> DsparkQuant {
+        match self {
+            DFlash2Quant::Q4K => DsparkQuant::Q4K,
+            DFlash2Quant::Q8_0 => DsparkQuant::Q8_0,
+            DFlash2Quant::Bf16 => DsparkQuant::Bf16,
+        }
+    }
+}
+
+/// Draft LM head vocabulary mode for DFlash2 (`OXE_DFLASH2_VOCAB=32768|16384|full`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DFlash2Vocab {
+    /// 2-slice `Q4_K_8x8` hot vocab (`static_rows` + `2,048` dynamic session slice).
+    Static(usize),
+    /// Full target repacked `output.weight` (zero extra RAM).
+    Full,
+}
+
+impl DFlash2Vocab {
+    pub fn from_env() -> Self {
+        match std::env::var("OXE_DFLASH2_VOCAB")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "full" | "0" => DFlash2Vocab::Full,
+            s => {
+                if let Ok(n) = s.parse::<usize>() {
+                    if n == 0 {
+                        DFlash2Vocab::Full
+                    } else {
+                        DFlash2Vocab::Static(n)
+                    }
+                } else {
+                    DFlash2Vocab::Full
+                }
+            }
+        }
+    }
+}
+
+/// Zero-copy handle to an externally owned repacked `output.weight` (e.g. `GraphModel`'s
+/// `Q6_K_8x8` in 2 MiB THP `dense_arena`) for `DFlash2Vocab::Full`.
+#[derive(Clone, Copy)]
+pub struct ExternalLmHead {
+    pub ty: QType,
+    pub ptr: *const u8,
+    pub k: usize,
+    pub rows: usize,
+}
+
+// SAFETY: `ExternalLmHead` points to an immutable repacked weight table owned by the caller
+// for the duration of `draft_block`.
+unsafe impl Send for ExternalLmHead {}
+unsafe impl Sync for ExternalLmHead {}
+
+/// Metadata parsed from a DFlash2 GGUF file (e.g. `Qwen4-35B-A3B-DFlash2-BF16.gguf`).
+#[derive(Clone, Debug)]
+pub struct DFlash2Config {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub n_ctx_train: usize,
+    pub rms_eps: f32,
+    pub rope_freq_base: f32,
+    pub causal: bool,
+    pub sliding_window: usize,
+    pub block_size: usize,
+    pub conv_kernel_size: usize,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    /// Layer IDs from `dflash.target_layers` (`[20, 24, 28, 32, 36]`).
+    pub target_layers_raw: Vec<usize>,
+    /// 0-based layer indices to tap on target:
+    /// - `tap_hc_mixed == true`: pre-attention `attn_mix.cur` of layers `[20, 24, 28, 32, 36]` (`Qwen4-35B-A3B-DFlash2`).
+    /// - `tap_hc_mixed == false`: post-FFN `hc_stream_mean` of layers `[19, 23, 27, 31, 35]`.
+    pub tap_layers: Vec<usize>,
+    pub tap_hc_mixed: bool,
+    pub mask_token_id: u32,
+    pub n_vocab: usize,
+}
+
+impl DFlash2Config {
+    #[inline]
+    pub fn max_draft_tokens(&self) -> usize {
+        self.block_size.saturating_sub(1).min(DFLASH2_MAX_DRAFT)
+    }
+
+    #[inline]
+    pub fn n_conv_groups(&self) -> usize {
+        self.n_embd / self.conv_group_size
+    }
+}
+
+/// Output of one `DFlash2Model::draft_block` call.
+#[derive(Clone, Copy, Debug)]
+pub struct DFlash2Draft {
+    /// Drafted token IDs for positions `pos+1 ..= pos+len`.
+    pub tokens: [u32; DFLASH2_MAX_DRAFT],
+    /// Per-slot softmax survival probabilities `p_1 .. p_len` over the top-K selector candidates.
+    pub probs: [f32; DFLASH2_MAX_DRAFT],
+    /// Cumulative survival probabilities `[1.0, S_1, S_2, ..., S_len]` aligned to verify lanes `0..=len`.
+    pub survivals: [f32; DFLASH2_MAX_BLOCK],
+    /// Number of drafted tokens (`0..=7`).
+    pub len: usize,
+}
+
+impl Default for DFlash2Draft {
+    fn default() -> Self {
+        let mut survivals = [0.0f32; DFLASH2_MAX_BLOCK];
+        survivals[0] = 1.0;
+        Self {
+            tokens: [0; DFLASH2_MAX_DRAFT],
+            probs: [0.0; DFLASH2_MAX_DRAFT],
+            survivals,
+            len: 0,
+        }
+    }
+}
+
+/// 2-Slice `Q4_K_8x8` hot vocabulary head for DFlash2 (static core + dynamic session slice).
+/// Unlike `DraftVocabHead`, does NOT copy `selector_successor` rows (DFlash2 only probes `top_k=16`
+/// rows directly from the mmap-backed GGUF).
+struct DFlash2VocabHead {
+    k: usize,
+    q4k_rb: usize,
+    static_ids: Vec<u32>,
+    static_prefix_len: usize,
+    static_set: HashSet<u32>,
+    static_w: ThpBytes,
+    max_dyn: usize,
+    dyn_len: usize,
+    dyn_rows_padded: usize,
+    dyn_cursor: usize,
+    dyn_ids: Vec<u32>,
+    dyn_seen: HashSet<u32>,
+    dyn_raw_q4k: Vec<u8>,
+    dyn_w: ThpBytes,
+    src: OutputWeightSource,
+}
+
+impl DFlash2VocabHead {
+    fn build(
+        target_gguf: &Path,
+        static_count: usize,
+        max_dyn_in: usize,
+        load_threads: usize,
+    ) -> Result<Self, String> {
+        let src = OutputWeightSource::open(target_gguf)?;
+        let k = src.k;
+        let n_vocab = src.n_vocab;
+        if k % QType::Q4K.qk() != 0 {
+            return Err(format!(
+                "output.weight k={k} not divisible by Q4_K block size {}",
+                QType::Q4K.qk()
+            ));
+        }
+        let nr = QType::Q4K.nr(); // 8
+        let q4k_rb = QType::Q4K.row_bytes(k);
+        let unique_static = static_count.min(n_vocab).max(nr);
+        let n_static = ((unique_static + nr - 1) / nr) * nr;
+        let mut static_ids: Vec<u32> = (0..unique_static as u32).collect();
+        while static_ids.len() < n_static {
+            static_ids.push(*static_ids.last().unwrap());
+        }
+        let n_groups = n_static / nr;
+        let mut static_w = ThpBytes::zeroed(n_static * q4k_rb);
+
+        let raw_src = src.gguf.tensor_data(&src.ti);
+        let src_ty = src.ty;
+        let src_rb = src.src_row_bytes;
+        let nth = load_threads.clamp(1, n_groups.max(1));
+        std::thread::scope(|s| {
+            let sw_ptr = static_w.as_mut_slice().as_mut_ptr() as usize;
+            let ids_ref = &static_ids;
+            for tid in 0..nth {
+                let g0 = tid * n_groups / nth;
+                let g1 = (tid + 1) * n_groups / nth;
+                if g0 >= g1 {
+                    continue;
+                }
+                s.spawn(move || {
+                    let mut f32_buf = vec![0.0f32; k];
+                    let mut grp_raw = vec![0u8; nr * q4k_rb];
+                    for g in g0..g1 {
+                        let r_base = g * nr;
+                        for j in 0..nr {
+                            let uid = ids_ref[r_base + j] as usize;
+                            quantize_output_row_q4k_raw(
+                                raw_src,
+                                src_ty,
+                                uid,
+                                k,
+                                src_rb,
+                                &mut f32_buf,
+                                &mut grp_raw[j * q4k_rb..(j + 1) * q4k_rb],
+                            );
+                        }
+                        // SAFETY: disjoint group byte range per thread.
+                        let dst_grp = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (sw_ptr as *mut u8).add(r_base * q4k_rb),
+                                nr * q4k_rb,
+                            )
+                        };
+                        kernels_sys::repack(QType::Q4K, &grp_raw, dst_grp, nr, k);
+                    }
+                });
+            }
+        });
+
+        let remaining_vocab = n_vocab.saturating_sub(unique_static);
+        let max_dyn = ((max_dyn_in.min(remaining_vocab) + nr - 1) / nr) * nr;
+        Ok(Self {
+            k,
+            q4k_rb,
+            static_ids,
+            static_prefix_len: unique_static,
+            static_set: HashSet::new(),
+            static_w,
+            max_dyn,
+            dyn_len: 0,
+            dyn_rows_padded: 0,
+            dyn_cursor: 0,
+            dyn_ids: vec![0u32; max_dyn],
+            dyn_seen: HashSet::with_capacity(max_dyn.min(2048)),
+            dyn_raw_q4k: vec![0u8; max_dyn * q4k_rb],
+            dyn_w: ThpBytes::zeroed(max_dyn * q4k_rb),
+            src,
+        })
+    }
+
+    #[inline]
+    fn static_rows(&self) -> usize {
+        self.static_ids.len()
+    }
+
+    #[inline]
+    fn dyn_rows(&self) -> usize {
+        self.dyn_rows_padded
+    }
+
+    #[inline]
+    fn active_rows(&self) -> usize {
+        self.static_ids.len() + self.dyn_rows_padded
+    }
+
+    #[inline]
+    fn max_total_rows(&self) -> usize {
+        self.static_ids.len() + self.max_dyn
+    }
+
+    #[inline]
+    fn in_static(&self, id: u32) -> bool {
+        if self.static_prefix_len > 0 {
+            (id as usize) < self.static_prefix_len
+        } else {
+            self.static_set.contains(&id)
+        }
+    }
+
+    #[inline]
+    fn row_to_token(&self, row: usize) -> u32 {
+        let n_static = self.static_ids.len();
+        if row < n_static {
+            self.static_ids[row]
+        } else {
+            self.dyn_ids[row - n_static]
+        }
+    }
+
+    fn reset_dynamic(&mut self) {
+        self.dyn_len = 0;
+        self.dyn_rows_padded = 0;
+        self.dyn_cursor = 0;
+        self.dyn_seen.clear();
+    }
+
+    fn observe_tokens(&mut self, toks: &[u32]) -> usize {
+        if self.max_dyn == 0 || toks.is_empty() {
+            return 0;
+        }
+        let nr = QType::Q4K.nr();
+        let rb = self.q4k_rb;
+        let n_vocab = self.src.n_vocab;
+        let n_max_groups = self.max_dyn / nr;
+        let mut dirty_inline = [0u64; 8];
+        let mut dirty_extra: Vec<bool> = if n_max_groups > 512 {
+            vec![false; n_max_groups]
+        } else {
+            Vec::new()
+        };
+        let mut added = 0usize;
+
+        for &tok in toks {
+            if (tok as usize) >= n_vocab || self.in_static(tok) || self.dyn_seen.contains(&tok) {
+                continue;
+            }
+            let slot = if self.dyn_len < self.max_dyn {
+                let s = self.dyn_len;
+                self.dyn_len += 1;
+                s
+            } else {
+                let s = self.dyn_cursor;
+                let old = self.dyn_ids[s];
+                self.dyn_seen.remove(&old);
+                self.dyn_cursor = (self.dyn_cursor + 1) % self.max_dyn;
+                s
+            };
+            self.dyn_ids[slot] = tok;
+            self.dyn_seen.insert(tok);
+            self.src.quantize_row_to_q4k(
+                tok as usize,
+                &mut self.dyn_raw_q4k[slot * rb..(slot + 1) * rb],
+            );
+            let g = slot / nr;
+            if g < 512 {
+                dirty_inline[g / 64] |= 1u64 << (g % 64);
+            } else {
+                dirty_extra[g] = true;
+            }
+            added += 1;
+        }
+        if added == 0 {
+            return 0;
+        }
+        self.dyn_rows_padded = ((self.dyn_len + nr - 1) / nr) * nr;
+        if self.dyn_len < self.dyn_rows_padded && self.dyn_len > 0 {
+            let last_slot = self.dyn_len - 1;
+            let last_tok = self.dyn_ids[last_slot];
+            for pad in self.dyn_len..self.dyn_rows_padded {
+                self.dyn_ids[pad] = last_tok;
+                self.dyn_raw_q4k
+                    .copy_within(last_slot * rb..(last_slot + 1) * rb, pad * rb);
+            }
+            let lg = (self.dyn_rows_padded / nr) - 1;
+            if lg < 512 {
+                dirty_inline[lg / 64] |= 1u64 << (lg % 64);
+            } else {
+                dirty_extra[lg] = true;
+            }
+        }
+        let active_groups = self.dyn_rows_padded / nr;
+        let dyn_w_slice = self.dyn_w.as_mut_slice();
+        for g in 0..active_groups {
+            let is_dirty = if g < 512 {
+                (dirty_inline[g / 64] & (1u64 << (g % 64))) != 0
+            } else {
+                dirty_extra[g]
+            };
+            if is_dirty {
+                let off = g * nr * rb;
+                kernels_sys::repack(
+                    QType::Q4K,
+                    &self.dyn_raw_q4k[off..off + nr * rb],
+                    &mut dyn_w_slice[off..off + nr * rb],
+                    nr,
+                    self.k,
+                );
+            }
+        }
+        added
+    }
+
+    fn bytes(&self) -> usize {
+        self.static_w.len() + self.dyn_w.len() + self.dyn_raw_q4k.len()
+    }
+}
+
+/// Fixed-capacity FP16 SWA ring buffer KV cache (`cap = sliding_window = 2048`, `~10.0 MiB` even
+/// at 256K context!). Logical position `pos` maps to physical slot `pos % cap`.
+struct DFlash2KvRing {
+    cap: usize,
+    v_stride: usize,
+    logical_len: usize,
+    valid_start: usize,
+    k: Vec<u16>,
+    vt: Vec<u16>,
+}
+
+impl DFlash2KvRing {
+    fn new(n_layer: usize, n_head_kv: usize, head_dim: usize, cap: usize) -> Self {
+        let cap = cap.max(8);
+        let v_stride = ((cap + 8 + 7) & !7).max(cap);
+        let k_len = n_layer * n_head_kv * cap * head_dim;
+        let v_len = n_layer * n_head_kv * head_dim * v_stride;
+        Self {
+            cap,
+            v_stride,
+            logical_len: 0,
+            valid_start: 0,
+            k: vec![0u16; k_len],
+            vt: vec![0u16; v_len],
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        (self.k.len() + self.vt.len()) * 2
+    }
+
+    fn reset(&mut self) {
+        self.logical_len = 0;
+        self.valid_start = 0;
+    }
+
+    fn rewind(&mut self, pos: usize) {
+        self.logical_len = pos;
+        if self.valid_start > pos {
+            self.valid_start = pos;
+        }
+    }
+
+    fn invalidate_keep_pos(&mut self, pos: usize) {
+        self.logical_len = pos;
+        self.valid_start = pos;
+    }
+}
+
+struct DFlash2Layer {
+    attn_norm: Box<[f32]>,
+    attn_conv_base: Box<[f32]>, // [4 * de]: (side=0,tap=0), (0,1), (1,0), (1,1)
+    attn_conv_proj: DsparkWeight,
+    attn_q: DsparkWeight,
+    attn_k: DsparkWeight,
+    attn_v: DsparkWeight,
+    attn_q_norm: Option<Box<[f32]>>,
+    attn_k_norm: Option<Box<[f32]>>,
+    attn_out: DsparkWeight,
+    ffn_norm: Box<[f32]>,
+    ffn_conv_base: Box<[f32]>, // [4 * de]
+    ffn_conv_proj: DsparkWeight,
+    ffn_gate: DsparkWeight,
+    ffn_up: DsparkWeight,
+    ffn_down: DsparkWeight,
+}
+
+struct DFlash2Scratch {
+    h: Vec<f32>,
+    norm: Vec<f32>,
+    conv_d: Vec<f32>,  // [max_m_pad * 4 * n_groups]
+    x_tilde: Vec<f32>, // [max_m_pad * de]
+    q: Vec<f32>,
+    k_blk: Vec<f32>,
+    v_blk: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj_out: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    swiglu: Vec<f32>,
+    u_norm: Vec<f32>,     // [DFLASH2_MAX_DRAFT * de]
+    sel_g: Vec<f32>,      // [DFLASH2_MAX_DRAFT * rank]
+    logits: Vec<f32>,     // [DFLASH2_MAX_DRAFT * max_vocab_rows]
+    rope_cache: Vec<f32>, // [DFLASH2_MAX_BLOCK * hd]
+    act4: Vec<u8>,
+    act1: Vec<u8>,
+    // Injection chunk buffers
+    inj_in: Vec<f32>,
+    inj_fc: Vec<f32>,
+    inj_g: Vec<f32>,
+    inj_k: Vec<f32>,
+    inj_v: Vec<f32>,
+    inj_rope: Vec<f32>,
+    inj_tmp16: Vec<u16>,
+    // Attention + Top-K per-thread scratch
+    attn: Vec<AttnThreadScratch>,
+    topk_partials: Vec<(u32, f32)>,
+    topk_global: Vec<(u32, f32)>,
+    topk_counts: Vec<usize>,
+    cond_f32: Vec<f32>,
+}
+
+impl DFlash2Scratch {
+    const INJ_CHUNK_MAX: usize = 64;
+
+    fn new(cfg: &DFlash2Config, fc_k: usize, max_vocab_rows: usize) -> Self {
+        let max_m_pad = DFLASH2_MAX_BLOCK;
+        let de = cfg.n_embd;
+        let q_dim = cfg.n_head * cfg.head_dim;
+        let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        let ff = cfg.n_ff;
+        let hd = cfg.head_dim;
+        let n_groups = cfg.n_conv_groups();
+        let max_k = fc_k.max(ff).max(q_dim).max(de);
+        let max_act_rb = ActType::Q8K.bytes(max_k).max(ActType::Q8_0.bytes(max_k));
+        let act4_cap = Self::INJ_CHUNK_MAX * max_act_rb;
+        let act1_cap = DFLASH2_MAX_BLOCK * max_act_rb;
+        Self {
+            h: vec![0.0; max_m_pad * de],
+            norm: vec![0.0; max_m_pad * de],
+            conv_d: vec![0.0; max_m_pad * 4 * n_groups],
+            x_tilde: vec![0.0; max_m_pad * de],
+            q: vec![0.0; max_m_pad * q_dim],
+            k_blk: vec![0.0; max_m_pad * kv_dim],
+            v_blk: vec![0.0; max_m_pad * kv_dim],
+            attn_out: vec![0.0; max_m_pad * q_dim],
+            proj_out: vec![0.0; max_m_pad * de],
+            gate: vec![0.0; max_m_pad * ff],
+            up: vec![0.0; max_m_pad * ff],
+            swiglu: vec![0.0; max_m_pad * ff],
+            u_norm: vec![0.0; DFLASH2_MAX_DRAFT * de],
+            sel_g: vec![0.0; DFLASH2_MAX_DRAFT * cfg.selector_rank],
+            logits: vec![0.0; DFLASH2_MAX_DRAFT * max_vocab_rows],
+            rope_cache: vec![0.0; max_m_pad * hd],
+            act4: vec![0u8; act4_cap],
+            act1: vec![0u8; act1_cap],
+            inj_in: vec![0.0; Self::INJ_CHUNK_MAX * fc_k],
+            inj_fc: vec![0.0; Self::INJ_CHUNK_MAX * de],
+            inj_g: vec![0.0; Self::INJ_CHUNK_MAX * de],
+            inj_k: vec![0.0; Self::INJ_CHUNK_MAX * kv_dim],
+            inj_v: vec![0.0; Self::INJ_CHUNK_MAX * kv_dim],
+            inj_rope: vec![0.0; Self::INJ_CHUNK_MAX * hd],
+            inj_tmp16: vec![0u16; Self::INJ_CHUNK_MAX * cfg.n_head_kv * hd],
+            attn: Vec::new(),
+            topk_partials: Vec::new(),
+            topk_global: vec![(0, f32::NEG_INFINITY); DFLASH2_MAX_DRAFT * DFLASH2_MAX_TOPK],
+            topk_counts: vec![0; DFLASH2_MAX_DRAFT],
+            cond_f32: vec![0.0; cfg.selector_rank],
+        }
+    }
+
+    fn ensure_threads(&mut self, nth: usize) {
+        if self.attn.len() < nth {
+            self.attn.resize_with(nth, AttnThreadScratch::default);
+        }
+        let need = nth * DFLASH2_MAX_DRAFT * DFLASH2_MAX_TOPK;
+        if self.topk_partials.len() < need {
+            self.topk_partials.resize(need, (0, f32::NEG_INFINITY));
+        }
+    }
+}
+
+/// Complete native DFlash2 speculative drafter (2-tap `GroupedDynamicCausalConv`, Causal SWA-2048
+/// fixed ring KV cache, Rank-256 `top_k=16` greedy selector, 2 MiB THP backbone, mmap-backed
+/// selector tables).
+pub struct DFlash2Model {
+    pub cfg: DFlash2Config,
+    pub quant: DFlash2Quant,
+    pub vocab_mode: DFlash2Vocab,
+    /// Mmap-backed DFlash2 GGUF holding `selector_predecessor.weight` and `selector_successor.weight`
+    /// with ZERO heap copy (~254 MiB RAM saved vs copying into Vec).
+    draft_gguf: Gguf,
+    pred_ti: TensorInfo,
+    succ_ti: TensorInfo,
+    fc: DsparkWeight,
+    enc_output_norm: Box<[f32]>,
+    layers: Vec<DFlash2Layer>,
+    output_norm: Box<[f32]>,
+    selector_hidden: DsparkWeight,
+    mask_emb: Box<[f32]>,
+    vocab_head: Option<DFlash2VocabHead>,
+    kv: DFlash2KvRing,
+    pending_taps: Vec<f32>,
+    pending_count: usize,
+    pending_start_pos: usize,
+    scratch: DFlash2Scratch,
+}
+
+impl DFlash2Model {
+    /// Load a DFlash2 GGUF drafter (`Qwen4-35B-A3B-DFlash2-BF16.gguf`).
+    /// `embed_token` embeds a single target token ID into `out[0..target_n_embd]` (used once to
+    /// cache `mask_token_id`'s embedding at load time).
+    pub fn load(
+        draft_path: &Path,
+        target_gguf: &Path,
+        target_n_layer: usize,
+        target_n_embd: usize,
+        target_n_vocab: usize,
+        load_threads: usize,
+        has_external_lm_head: bool,
+        mut embed_token: impl FnMut(u32, &mut [f32]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let g = Gguf::open(draft_path).map_err(|e| format!("open DFlash2 GGUF: {e}"))?;
+        let h = &g.header;
+        if h.get("general.architecture").and_then(Value::as_str) != Some("dflash") {
+            return Err("not a dflash GGUF".into());
+        }
+        let u_req = |k: &str| -> Result<usize, String> {
+            h.get(k)
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("DFlash2 GGUF missing u64 key {k}"))
+        };
+        let f_req = |k: &str| -> Result<f32, String> {
+            h.get(k)
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .ok_or_else(|| format!("DFlash2 GGUF missing f32 key {k}"))
+        };
+
+        let n_layer = u_req("dflash.block_count")?;
+        let n_embd = u_req("dflash.embedding_length")?;
+        let n_ff = u_req("dflash.feed_forward_length")?;
+        let n_head = u_req("dflash.attention.head_count")?;
+        let n_head_kv = u_req("dflash.attention.head_count_kv")?;
+        let head_dim = h
+            .get("dflash.attention.key_length")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(n_embd / n_head);
+        let n_ctx_train = h
+            .get("dflash.context_length")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(1_048_576);
+        let rms_eps = f_req("dflash.attention.layer_norm_rms_epsilon")?;
+        let rope_freq_base = h
+            .get("dflash.rope.freq_base")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(10_000_000.0);
+        let causal = h
+            .get("dflash.attention.causal")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let sliding_window = h
+            .get("dflash.attention.sliding_window")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(2048);
+        let block_size = h
+            .get("dflash.block_size")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(8);
+        let conv_kernel_size = h
+            .get("dflash.conv_kernel_size")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(2);
+        let conv_group_size = h
+            .get("dflash.conv_group_size")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(16);
+        let selector_rank = h
+            .get("dflash.selector_rank")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(256);
+        let selector_top_k = h
+            .get("dflash.selector_top_k")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(16);
+        let mask_token_id = h
+            .get("tokenizer.ggml.mask_token_id")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .ok_or("DFlash2 GGUF missing tokenizer.ggml.mask_token_id")?;
+
+        if conv_kernel_size != 2 {
+            return Err(format!(
+                "DFlash2 unsupported conv_kernel_size={conv_kernel_size} (expected 2)"
+            ));
+        }
+        if conv_group_size == 0 || n_embd % conv_group_size != 0 {
+            return Err(format!(
+                "DFlash2 invalid conv_group_size={conv_group_size} for n_embd={n_embd}"
+            ));
+        }
+        if selector_top_k == 0 || selector_top_k > DFLASH2_MAX_TOPK {
+            return Err(format!(
+                "DFlash2 selector_top_k={selector_top_k} outside 1..={DFLASH2_MAX_TOPK}"
+            ));
+        }
+        if block_size < 2 || block_size > DFLASH2_MAX_BLOCK {
+            return Err(format!(
+                "DFlash2 block_size={block_size} outside 2..={DFLASH2_MAX_BLOCK}"
+            ));
+        }
+        if n_embd != target_n_embd {
+            return Err(format!(
+                "DFlash2 n_embd {n_embd} != target n_embd {target_n_embd}"
+            ));
+        }
+
+        let target_layers_raw: Vec<usize> = match h.get("dflash.target_layers") {
+            Some(Value::Array(items)) if !items.is_empty() => items
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .map(|x| x as usize)
+                        .ok_or_else(|| "dflash.target_layers non-integer".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("DFlash2 GGUF missing dflash.target_layers".into()),
+        };
+        let target_feature = h
+            .get("dflash.target_feature")
+            .and_then(Value::as_str)
+            .unwrap_or("hc_stream_mean");
+        // Qwen4-35B-A3B-DFlash2 (`dflash.target_feature = "hc_mixed"`, `draftReadsNextMix = true`)
+        // taps `attn_mix.cur` entering 0-based layers `dflash.target_layers = [20, 24, 28, 32, 36]`.
+        // Models with `hc_stream_mean` tap `0.25 * sum res_hc` after FFN of `lid - 1`.
+        let tap_hc_mixed = match std::env::var("OXE_DFLASH2_TAP_FEATURE").as_deref() {
+            Ok("hc_mixed") => true,
+            Ok("hc_stream_mean") => false,
+            _ => target_feature == "hc_mixed",
+        };
+        let mut tap_layers = Vec::with_capacity(target_layers_raw.len());
+        for &lid in &target_layers_raw {
+            if tap_hc_mixed {
+                if lid >= target_n_layer {
+                    return Err(format!(
+                        "dflash.target_layers hc_mixed entry {lid} out of range 0..{target_n_layer}"
+                    ));
+                }
+                tap_layers.push(lid);
+            } else {
+                if lid == 0 || lid > target_n_layer {
+                    return Err(format!(
+                        "dflash.target_layers entry {lid} out of range 1..={target_n_layer}"
+                    ));
+                }
+                tap_layers.push(lid - 1);
+            }
+        }
+
+        let tensor = |name: &str| -> Result<&TensorInfo, String> {
+            h.tensor(name)
+                .ok_or_else(|| format!("DFlash2 GGUF missing tensor {name}"))
+        };
+
+        let pred_ti = tensor("selector_predecessor.weight")?.clone();
+        let succ_ti = tensor("selector_successor.weight")?.clone();
+        if pred_ti.ty != GgmlType(30) || succ_ti.ty != GgmlType(30) {
+            return Err(format!(
+                "DFlash2 selector tables expected BF16, got {} / {}",
+                pred_ti.ty.name(),
+                succ_ti.ty.name()
+            ));
+        }
+        if pred_ti.shape != vec![selector_rank as u64, target_n_vocab as u64]
+            || succ_ti.shape != vec![selector_rank as u64, target_n_vocab as u64]
+        {
+            return Err(format!(
+                "DFlash2 selector table shape mismatch: pred={:?} succ={:?} expected=[{selector_rank}, {target_n_vocab}]",
+                pred_ti.shape, succ_ti.shape
+            ));
+        }
+
+        let cfg = DFlash2Config {
+            n_layer,
+            n_embd,
+            n_ff,
+            n_head,
+            n_head_kv,
+            head_dim,
+            n_ctx_train,
+            rms_eps,
+            rope_freq_base,
+            causal,
+            sliding_window,
+            block_size,
+            conv_kernel_size,
+            conv_group_size,
+            selector_rank,
+            selector_top_k,
+            target_layers_raw,
+            tap_layers,
+            tap_hc_mixed,
+            mask_token_id,
+            n_vocab: target_n_vocab,
+        };
+
+        let quant = DFlash2Quant::from_env();
+        let dsq = quant.to_dspark_quant();
+        let vocab_mode = match DFlash2Vocab::from_env() {
+            DFlash2Vocab::Full if !has_external_lm_head => {
+                DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+            }
+            m => m,
+        };
+        let nth = load_threads.max(1);
+
+        let fc = load_dense_weight_par(&g, tensor("fc.weight")?, dsq, nth)?;
+        let enc_output_norm = load_f32_vec(&g, tensor("enc.output_norm.weight")?)?;
+        let output_norm = load_f32_vec(&g, tensor("output_norm.weight")?)?;
+        let selector_hidden =
+            load_dense_weight_par(&g, tensor("selector_hidden.weight")?, dsq, nth)?;
+
+        let mut layers = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let attn_conv_base = load_f32_vec(&g, tensor(&p("attn_conv_base"))?)?;
+            let ffn_conv_base = load_f32_vec(&g, tensor(&p("ffn_conv_base"))?)?;
+            if attn_conv_base.len() != 4 * n_embd || ffn_conv_base.len() != 4 * n_embd {
+                return Err(format!(
+                    "DFlash2 blk.{l} conv_base length mismatch (expected {})",
+                    4 * n_embd
+                ));
+            }
+            layers.push(DFlash2Layer {
+                attn_norm: load_f32_vec(&g, tensor(&p("attn_norm.weight"))?)?,
+                attn_conv_base,
+                attn_conv_proj: load_dense_weight_par(
+                    &g,
+                    tensor(&p("attn_conv_proj.weight"))?,
+                    dsq,
+                    nth,
+                )?,
+                attn_q: load_dense_weight_par(&g, tensor(&p("attn_q.weight"))?, dsq, nth)?,
+                attn_k: load_dense_weight_par(&g, tensor(&p("attn_k.weight"))?, dsq, nth)?,
+                attn_v: load_dense_weight_par(&g, tensor(&p("attn_v.weight"))?, dsq, nth)?,
+                attn_q_norm: h
+                    .tensor(&p("attn_q_norm.weight"))
+                    .map(|ti| load_f32_vec(&g, ti))
+                    .transpose()?,
+                attn_k_norm: h
+                    .tensor(&p("attn_k_norm.weight"))
+                    .map(|ti| load_f32_vec(&g, ti))
+                    .transpose()?,
+                attn_out: load_dense_weight_par(&g, tensor(&p("attn_output.weight"))?, dsq, nth)?,
+                ffn_norm: load_f32_vec(&g, tensor(&p("ffn_norm.weight"))?)?,
+                ffn_conv_base,
+                ffn_conv_proj: load_dense_weight_par(
+                    &g,
+                    tensor(&p("ffn_conv_proj.weight"))?,
+                    dsq,
+                    nth,
+                )?,
+                ffn_gate: load_dense_weight_par(&g, tensor(&p("ffn_gate.weight"))?, dsq, nth)?,
+                ffn_up: load_dense_weight_par(&g, tensor(&p("ffn_up.weight"))?, dsq, nth)?,
+                ffn_down: load_dense_weight_par(&g, tensor(&p("ffn_down.weight"))?, dsq, nth)?,
+            });
+        }
+
+        let mut mask_emb = vec![0.0f32; n_embd].into_boxed_slice();
+        embed_token(mask_token_id, &mut mask_emb)?;
+
+        let vocab_head = match vocab_mode {
+            DFlash2Vocab::Full => None,
+            DFlash2Vocab::Static(n) if n >= target_n_vocab => None,
+            DFlash2Vocab::Static(n) => Some(DFlash2VocabHead::build(
+                target_gguf,
+                n,
+                DEFAULT_DYNAMIC_DRAFT_VOCAB,
+                nth,
+            )?),
+        };
+        let max_vocab_rows = vocab_head
+            .as_ref()
+            .map_or(target_n_vocab, DFlash2VocabHead::max_total_rows);
+        let fc_k = fc.k();
+        let kv = DFlash2KvRing::new(n_layer, n_head_kv, head_dim, sliding_window);
+        let scratch = DFlash2Scratch::new(&cfg, fc_k, max_vocab_rows);
+
+        Ok(Self {
+            cfg,
+            quant,
+            vocab_mode,
+            draft_gguf: g,
+            pred_ti,
+            succ_ti,
+            fc,
+            enc_output_norm,
+            layers,
+            output_norm,
+            selector_hidden,
+            mask_emb,
+            vocab_head,
+            kv,
+            pending_taps: Vec::with_capacity(DFLASH2_MAX_BLOCK * fc_k),
+            pending_count: 0,
+            pending_start_pos: 0,
+            scratch,
+        })
+    }
+
+    #[inline]
+    pub fn kv_len(&self) -> usize {
+        self.kv.logical_len + self.pending_count
+    }
+
+    #[inline]
+    pub fn tap_dim(&self) -> usize {
+        self.fc.k()
+    }
+
+    pub fn weight_bytes(&self) -> usize {
+        let layer_b: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                l.attn_q.bytes()
+                    + l.attn_k.bytes()
+                    + l.attn_v.bytes()
+                    + l.attn_out.bytes()
+                    + l.attn_conv_proj.bytes()
+                    + l.ffn_conv_proj.bytes()
+                    + l.ffn_gate.bytes()
+                    + l.ffn_up.bytes()
+                    + l.ffn_down.bytes()
+                    + (l.attn_norm.len()
+                        + l.ffn_norm.len()
+                        + l.attn_conv_base.len()
+                        + l.ffn_conv_base.len())
+                        * 4
+            })
+            .sum();
+        self.fc.bytes()
+            + self.selector_hidden.bytes()
+            + layer_b
+            + self.vocab_head.as_ref().map_or(0, DFlash2VocabHead::bytes)
+            + self.kv.bytes()
+    }
+
+    pub fn vocab_desc(&self) -> String {
+        match &self.vocab_head {
+            Some(vh) => format!("{}+{}dyn", vh.static_rows(), vh.max_dyn),
+            None => format!("full({})", self.cfg.n_vocab),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.kv.reset();
+        self.pending_taps.clear();
+        self.pending_count = 0;
+        self.pending_start_pos = 0;
+        if let Some(vh) = &mut self.vocab_head {
+            vh.reset_dynamic();
+        }
+    }
+
+    pub fn rewind(&mut self, pos: usize) {
+        if pos >= self.kv.logical_len && self.pending_count > 0 {
+            let keep = (pos - self.kv.logical_len).min(self.pending_count);
+            self.pending_count = keep;
+            self.pending_taps.truncate(keep * self.fc.k());
+        } else {
+            self.pending_taps.clear();
+            self.pending_count = 0;
+            self.kv.rewind(pos);
+        }
+    }
+
+    pub fn invalidate_kv_keep_pos(&mut self, pos: usize) {
+        self.pending_taps.clear();
+        self.pending_count = 0;
+        self.pending_start_pos = pos;
+        self.kv.invalidate_keep_pos(pos);
+    }
+
+    #[inline]
+    pub fn observe_tokens(&mut self, toks: &[u32]) -> usize {
+        if let Some(vh) = &mut self.vocab_head {
+            vh.observe_tokens(toks)
+        } else {
+            0
+        }
+    }
+
+    /// Queue tapped hidden states lazily (`~2 us` memcpy) so consecutive SAM bypass steps pay
+    /// `0.00 ms` neural KV injection; flushed inline in `draft_block`.
+    pub fn queue_target_features(&mut self, taps: &[f32], start_pos: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let in_dim = self.fc.k();
+        assert_eq!(taps.len(), count * in_dim);
+        if self.pending_count == 0 {
+            if start_pos != self.kv.logical_len {
+                self.kv.invalidate_keep_pos(start_pos);
+            }
+            self.pending_start_pos = start_pos;
+            self.pending_taps.clear();
+        } else if start_pos != self.pending_start_pos + self.pending_count {
+            self.pending_taps.clear();
+            self.pending_count = 0;
+            self.kv.invalidate_keep_pos(start_pos);
+            self.pending_start_pos = start_pos;
+        }
+        self.pending_taps.extend_from_slice(taps);
+        self.pending_count += count;
+        // Never keep more than sliding_window queued taps in RAM.
+        let cap = self.kv.cap;
+        if self.pending_count > cap {
+            let drop_n = self.pending_count - cap;
+            self.pending_taps.drain(..drop_n * in_dim);
+            self.pending_start_pos += drop_n;
+            self.pending_count = cap;
+            self.kv.invalidate_keep_pos(self.pending_start_pos);
+        }
+    }
+
+    pub fn flush_pending<P: Team + ?Sized>(&mut self, pool: &P) {
+        if self.pending_count == 0 {
+            return;
+        }
+        let count = self.pending_count;
+        let start_pos = self.pending_start_pos;
+        let taps = std::mem::take(&mut self.pending_taps);
+        self.pending_count = 0;
+        self.push_target_features(pool, &taps, start_pos, count);
+        self.pending_taps = taps;
+        self.pending_taps.clear();
+    }
+
+    /// Encode tapped hidden states `[count, n_taps * n_embd]` into the fixed 2048-slot ring KV.
+    /// Automatically skips any prefix tokens outside the trailing `sliding_window` (`2048`)!
+    pub fn push_target_features<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        taps: &[f32],
+        start_pos: usize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let in_dim = self.fc.k();
+        assert_eq!(taps.len(), count * in_dim);
+        if self.pending_count > 0 {
+            if start_pos == self.pending_start_pos + self.pending_count {
+                self.flush_pending(pool);
+            } else {
+                self.pending_taps.clear();
+                self.pending_count = 0;
+            }
+        }
+        let cap = self.kv.cap;
+        let (eff_taps, eff_start, eff_count) = if count > cap {
+            let skip = count - cap;
+            (&taps[skip * in_dim..], start_pos + skip, cap)
+        } else {
+            (taps, start_pos, count)
+        };
+        if eff_start > self.kv.logical_len {
+            self.kv.valid_start = eff_start;
+        } else if eff_start < self.kv.valid_start {
+            self.kv.valid_start = eff_start;
+        }
+
+        let de = self.cfg.n_embd;
+        let chunk_max = DFlash2Scratch::INJ_CHUNK_MAX;
+        let nth = pool.nthreads();
+        let mut off = 0usize;
+        while off < eff_count {
+            let n = (eff_count - off).min(chunk_max);
+            let x_in = &eff_taps[off * in_dim..(off + n) * in_dim];
+            let (m4, rem) = split_m_pad(n);
+            let m_pad = if m4 > 0 { m4 } else { n };
+            self.scratch.inj_in[..n * in_dim].copy_from_slice(x_in);
+            if n < m_pad {
+                self.scratch.inj_in[n * in_dim..m_pad * in_dim].fill(0.0);
+                self.scratch.inj_g[n * de..m_pad * de].fill(0.0);
+            }
+
+            let cfg = &self.cfg;
+            let fc = &self.fc;
+            let enc_norm = &self.enc_output_norm;
+            let layers = &self.layers;
+            let kv_k_ptr = self.kv.k.as_mut_ptr() as usize;
+            let kv_vt_ptr = self.kv.vt.as_mut_ptr() as usize;
+            let kv_cap = self.kv.cap;
+            let kv_v_stride = self.kv.v_stride;
+            let inj_in_ptr = self.scratch.inj_in.as_ptr() as usize;
+            let inj_fc_ptr = self.scratch.inj_fc.as_mut_ptr() as usize;
+            let inj_g_ptr = self.scratch.inj_g.as_mut_ptr() as usize;
+            let inj_k_ptr = self.scratch.inj_k.as_mut_ptr() as usize;
+            let inj_v_ptr = self.scratch.inj_v.as_mut_ptr() as usize;
+            let inj_rope_ptr = self.scratch.inj_rope.as_mut_ptr() as usize;
+            let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
+            let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
+            let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
+            let chunk_start = eff_start + off;
+
+            pool.run_job(&|ctx: &mut Ctx| {
+                // SAFETY: all pointers remain live for `run_job`; phases write disjoint slices.
+                unsafe {
+                    inject_dflash2_chunk_in_job(
+                        ctx,
+                        nth,
+                        cfg,
+                        fc,
+                        enc_norm,
+                        layers,
+                        kv_k_ptr as *mut u16,
+                        kv_vt_ptr as *mut u16,
+                        kv_cap,
+                        kv_v_stride,
+                        chunk_start,
+                        n,
+                        m4,
+                        rem,
+                        inj_in_ptr as *const f32,
+                        inj_fc_ptr as *mut f32,
+                        inj_g_ptr as *mut f32,
+                        inj_k_ptr as *mut f32,
+                        inj_v_ptr as *mut f32,
+                        inj_rope_ptr as *mut f32,
+                        inj_tmp16_ptr as *mut u16,
+                        act4_ptr as *mut u8,
+                        act1_ptr as *mut u8,
+                    );
+                }
+            });
+            off += n;
+        }
+        self.kv.logical_len = eff_start + eff_count;
+        let min_valid = self.kv.logical_len.saturating_sub(cap);
+        if self.kv.valid_start < min_valid {
+            self.kv.valid_start = min_valid;
+        }
+    }
+
+    /// Run ONE single-job zero-alloc DFlash2 draft block (`B = 1 + n_draft <= 8`):
+    /// - Phase 0: inline lazy KV ring injection (`1..=8` pending taps)
+    /// - Phase 1: embed `[anchor_emb, mask_emb * n_draft]` + NeoX RoPE cache
+    /// - Phase 2: 5 layers with 2-tap `GroupedDynamicCausalConv` wrapping Causal SWA-2048 Attn & FFN
+    /// - Phase 3: skip slot 0 -> `output_norm` + `selector_hidden` + single-pass `lm_head` + Top-16
+    /// - Phase 4: Rank-256 `top_k=16` greedy sequential selector + survival probabilities `S_1..S_k`
+    pub fn draft_block<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_drafts: usize,
+        external_lm_head: Option<ExternalLmHead>,
+    ) -> DFlash2Draft {
+        let mut out = DFlash2Draft::default();
+        let n_draft = max_drafts
+            .min(self.cfg.max_draft_tokens())
+            .min(DFLASH2_MAX_DRAFT);
+        if n_draft == 0 {
+            return out;
+        }
+        if self.pending_count > DFLASH2_MAX_BLOCK {
+            self.flush_pending(pool);
+        }
+        let n_pend = self.pending_count;
+        let pend_start_pos = self.pending_start_pos;
+        let fc_k = self.fc.k();
+        let (pend_m4, pend_rem) = if n_pend > 0 {
+            let (m4, rem) = split_m_pad(n_pend);
+            let m_pad = if m4 > 0 { m4 } else { n_pend };
+            self.scratch.inj_in[..n_pend * fc_k]
+                .copy_from_slice(&self.pending_taps[..n_pend * fc_k]);
+            if n_pend < m_pad {
+                self.scratch.inj_in[n_pend * fc_k..m_pad * fc_k].fill(0.0);
+                self.scratch.inj_g[n_pend * self.cfg.n_embd..m_pad * self.cfg.n_embd].fill(0.0);
+            }
+            (m4, rem)
+        } else {
+            (0, 0)
+        };
+
+        let n_blk = n_draft + 1; // slot 0 = anchor, slots 1..=n_draft = masks
+        let (m4, rem) = split_m_pad(n_blk);
+        let de = self.cfg.n_embd;
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let ff = self.cfg.n_ff;
+        let hd = self.cfg.head_dim;
+        let eps = self.cfg.rms_eps;
+        let rank = self.cfg.selector_rank;
+        let top_k = self.cfg.selector_top_k;
+        let n_groups = self.cfg.n_conv_groups();
+        let conv_d_dim = 4 * n_groups;
+        let group_size = self.cfg.conv_group_size;
+        let nth = pool.nthreads();
+        self.scratch.ensure_threads(nth);
+
+        // Determine active LM head (2-slice Q4_K_8x8 vs zero-copy external full output.weight).
+        let (n_rows, has_vocab_head, n_static, n_dyn, ext_lm) = match &self.vocab_head {
+            Some(vh) => (
+                vh.active_rows(),
+                true,
+                vh.static_rows(),
+                vh.dyn_rows(),
+                ExternalLmHead {
+                    ty: QType::Q4K,
+                    ptr: std::ptr::null(),
+                    k: de,
+                    rows: 0,
+                },
+            ),
+            None => {
+                let ext = external_lm_head
+                    .expect("DFlash2Vocab::Full requires external repacked output.weight");
+                (ext.rows, false, ext.rows, 0, ext)
+            }
+        };
+        if self.scratch.logits.len() < n_draft * n_rows {
+            self.scratch.logits.resize(n_draft * n_rows, 0.0);
+        }
+
+        // Fill Phase 1 embeddings on caller thread before launching the single job (~3 us).
+        self.scratch.h[..de].copy_from_slice(&anchor_emb[..de]);
+        for b in 1..n_blk {
+            self.scratch.h[b * de..(b + 1) * de].copy_from_slice(&self.mask_emb[..de]);
+        }
+
+        let kv_end_after_pend = if n_pend > 0 {
+            pend_start_pos + n_pend
+        } else {
+            self.kv.logical_len
+        };
+        let kv_valid_start = {
+            let min_v = kv_end_after_pend.saturating_sub(self.kv.cap);
+            self.kv.valid_start.max(min_v).min(kv_end_after_pend)
+        };
+
+        {
+            let cfg = &self.cfg;
+            let fc = &self.fc;
+            let enc_norm = &self.enc_output_norm;
+            let layers = &self.layers;
+            let output_norm = &self.output_norm;
+            let selector_hidden = &self.selector_hidden;
+            let vocab_head = self.vocab_head.as_ref();
+            let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
+            let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
+
+            let kv_k_ptr = self.kv.k.as_mut_ptr() as usize;
+            let kv_vt_ptr = self.kv.vt.as_mut_ptr() as usize;
+            let kv_cap = self.kv.cap;
+            let kv_v_stride = self.kv.v_stride;
+
+            let h_ptr = self.scratch.h.as_mut_ptr() as usize;
+            let norm_ptr = self.scratch.norm.as_mut_ptr() as usize;
+            let conv_d_ptr = self.scratch.conv_d.as_mut_ptr() as usize;
+            let x_tilde_ptr = self.scratch.x_tilde.as_mut_ptr() as usize;
+            let q_ptr = self.scratch.q.as_mut_ptr() as usize;
+            let k_blk_ptr = self.scratch.k_blk.as_mut_ptr() as usize;
+            let v_blk_ptr = self.scratch.v_blk.as_mut_ptr() as usize;
+            let attn_out_ptr = self.scratch.attn_out.as_mut_ptr() as usize;
+            let proj_out_ptr = self.scratch.proj_out.as_mut_ptr() as usize;
+            let gate_ptr = self.scratch.gate.as_mut_ptr() as usize;
+            let up_ptr = self.scratch.up.as_mut_ptr() as usize;
+            let swiglu_ptr = self.scratch.swiglu.as_mut_ptr() as usize;
+            let u_norm_ptr = self.scratch.u_norm.as_mut_ptr() as usize;
+            let sel_g_ptr = self.scratch.sel_g.as_mut_ptr() as usize;
+            let logits_ptr = self.scratch.logits.as_mut_ptr() as usize;
+            let rope_ptr = self.scratch.rope_cache.as_mut_ptr() as usize;
+            let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
+            let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
+
+            let inj_in_ptr = self.scratch.inj_in.as_ptr() as usize;
+            let inj_fc_ptr = self.scratch.inj_fc.as_mut_ptr() as usize;
+            let inj_g_ptr = self.scratch.inj_g.as_mut_ptr() as usize;
+            let inj_k_ptr = self.scratch.inj_k.as_mut_ptr() as usize;
+            let inj_v_ptr = self.scratch.inj_v.as_mut_ptr() as usize;
+            let inj_rope_ptr = self.scratch.inj_rope.as_mut_ptr() as usize;
+            let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
+
+            let attn_scratch_ptr = self.scratch.attn.as_mut_ptr() as usize;
+            let topk_part_ptr = self.scratch.topk_partials.as_mut_ptr() as usize;
+            let topk_glob_ptr = self.scratch.topk_global.as_mut_ptr() as usize;
+            let topk_cnt_ptr = self.scratch.topk_counts.as_mut_ptr() as usize;
+            let cond_ptr = self.scratch.cond_f32.as_mut_ptr() as usize;
+            let out_ptr = (&mut out as *mut DFlash2Draft) as usize;
+            let ext_lm_ptr = ext_lm.ptr as usize;
+            let ext_lm_ty = ext_lm.ty;
+            let ext_lm_k = ext_lm.k;
+            let ext_lm_rows = ext_lm.rows;
+
+            pool.run_job(&|ctx: &mut Ctx| {
+                let tid = ctx.tid;
+
+                // Phase 0: inline lazy KV ring injection (1..=8 pending tokens)
+                if n_pend > 0 {
+                    unsafe {
+                        inject_dflash2_chunk_in_job(
+                            ctx,
+                            nth,
+                            cfg,
+                            fc,
+                            enc_norm,
+                            layers,
+                            kv_k_ptr as *mut u16,
+                            kv_vt_ptr as *mut u16,
+                            kv_cap,
+                            kv_v_stride,
+                            pend_start_pos,
+                            n_pend,
+                            pend_m4,
+                            pend_rem,
+                            inj_in_ptr as *const f32,
+                            inj_fc_ptr as *mut f32,
+                            inj_g_ptr as *mut f32,
+                            inj_k_ptr as *mut f32,
+                            inj_v_ptr as *mut f32,
+                            inj_rope_ptr as *mut f32,
+                            inj_tmp16_ptr as *mut u16,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                }
+
+                // Phase 1: NeoX RoPE cache for block positions `pos..pos+n_blk`
+                let mut b = tid;
+                while b < n_blk {
+                    unsafe {
+                        let rc =
+                            std::slice::from_raw_parts_mut((rope_ptr as *mut f32).add(b * hd), hd);
+                        rope_neox_cache_init(pos + b, hd, cfg.rope_freq_base, cfg.n_ctx_train, rc);
+                    }
+                    b += nth;
+                }
+                ctx.barrier();
+
+                // Phase 2: 5 DFlash2 layers (GroupedDynamicCausalConv + Causal SWA-2048 Attn + FFN)
+                for (l, layer) in layers.iter().enumerate() {
+                    // 2a. Pre-attention RMSNorm -> norm[0..n_blk]
+                    let mut b = tid;
+                    while b < n_blk {
+                        unsafe {
+                            let h_row =
+                                std::slice::from_raw_parts((h_ptr as *const f32).add(b * de), de);
+                            let n_row = std::slice::from_raw_parts_mut(
+                                (norm_ptr as *mut f32).add(b * de),
+                                de,
+                            );
+                            rms_norm_mul_slice(h_row, &layer.attn_norm, n_row, eps);
+                        }
+                        b += nth;
+                    }
+                    ctx.barrier();
+
+                    // 2b. Attn GroupedDynamicCausalConv projection: D = attn_conv_proj @ norm
+                    unsafe {
+                        quantize_input_in_job(
+                            tid,
+                            nth,
+                            layer.attn_conv_proj.act_type(),
+                            norm_ptr as *const f32,
+                            de,
+                            m4,
+                            rem,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+                    unsafe {
+                        matmul_dspark_in_job(
+                            tid,
+                            nth,
+                            &layer.attn_conv_proj,
+                            norm_ptr as *const f32,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            conv_d_ptr as *mut f32,
+                            conv_d_dim,
+                            0,
+                            n_blk,
+                            m4,
+                            rem,
+                        );
+                    }
+                    ctx.barrier();
+
+                    // 2c. Pre-conv (side=0): x_tilde = conv_pre(norm, D, attn_conv_base)
+                    let mut b = tid;
+                    while b < n_blk {
+                        unsafe {
+                            apply_grouped_dynamic_causal_conv_pre(
+                                std::slice::from_raw_parts(norm_ptr as *const f32, n_blk * de),
+                                std::slice::from_raw_parts(
+                                    conv_d_ptr as *const f32,
+                                    n_blk * conv_d_dim,
+                                ),
+                                &layer.attn_conv_base,
+                                std::slice::from_raw_parts_mut(
+                                    (x_tilde_ptr as *mut f32).add(b * de),
+                                    de,
+                                ),
+                                b,
+                                de,
+                                group_size,
+                            );
+                        }
+                        b += nth;
+                    }
+                    ctx.barrier();
+
+                    // 2d. Fused Q, K, V projections on x_tilde (1 quantize + 0 barriers between Q/K/V)
+                    let q_act = layer.attn_q.act_type();
+                    let qkv_same =
+                        q_act == layer.attn_k.act_type() && q_act == layer.attn_v.act_type();
+                    if qkv_same {
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                q_act,
+                                x_tilde_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_q,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                q_ptr as *mut f32,
+                                q_dim,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_k,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                k_blk_ptr as *mut f32,
+                                kv_dim,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_v,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                v_blk_ptr as *mut f32,
+                                kv_dim,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
+                    } else {
+                        for (w, dst, stride) in [
+                            (&layer.attn_q, q_ptr, q_dim),
+                            (&layer.attn_k, k_blk_ptr, kv_dim),
+                            (&layer.attn_v, v_blk_ptr, kv_dim),
+                        ] {
+                            unsafe {
+                                quantize_input_in_job(
+                                    tid,
+                                    nth,
+                                    w.act_type(),
+                                    x_tilde_ptr as *const f32,
+                                    de,
+                                    m4,
+                                    rem,
+                                    act4_ptr as *mut u8,
+                                    act1_ptr as *mut u8,
+                                );
+                            }
+                            ctx.barrier();
+                            unsafe {
+                                matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    w,
+                                    x_tilde_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    dst as *mut f32,
+                                    stride,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                );
+                            }
+                            ctx.barrier();
+                        }
+                    }
+
+                    // 2e. QK-norm + NeoX RoPE
+                    let total_qk = n_blk * (cfg.n_head + cfg.n_head_kv);
+                    let mut idx = tid;
+                    while idx < total_qk {
+                        let b = idx / (cfg.n_head + cfg.n_head_kv);
+                        let rem_h = idx % (cfg.n_head + cfg.n_head_kv);
+                        unsafe {
+                            let rc = std::slice::from_raw_parts(
+                                (rope_ptr as *const f32).add(b * hd),
+                                hd,
+                            );
+                            if rem_h < cfg.n_head {
+                                let qh = std::slice::from_raw_parts_mut(
+                                    (q_ptr as *mut f32).add(b * q_dim + rem_h * hd),
+                                    hd,
+                                );
+                                if let Some(qn) = &layer.attn_q_norm {
+                                    rms_norm_mul_inplace(qh, qn, eps);
+                                }
+                                rope_neox_apply_inplace(qh, rc);
+                            } else {
+                                let kvh = rem_h - cfg.n_head;
+                                let kh = std::slice::from_raw_parts_mut(
+                                    (k_blk_ptr as *mut f32).add(b * kv_dim + kvh * hd),
+                                    hd,
+                                );
+                                if let Some(kn) = &layer.attn_k_norm {
+                                    rms_norm_mul_inplace(kh, kn, eps);
+                                }
+                                rope_neox_apply_inplace(kh, rc);
+                            }
+                        }
+                        idx += nth;
+                    }
+                    ctx.barrier();
+
+                    // 2f. Causal SWA-2048 Ring Attention
+                    unsafe {
+                        let ts = &mut *(attn_scratch_ptr as *mut AttnThreadScratch).add(tid);
+                        causal_swa_ring_attention_in_job(
+                            tid,
+                            nth,
+                            cfg.n_head,
+                            cfg.n_head_kv,
+                            hd,
+                            cfg.causal,
+                            kv_k_ptr as *const u16,
+                            kv_vt_ptr as *const u16,
+                            kv_cap,
+                            kv_v_stride,
+                            l,
+                            kv_valid_start,
+                            kv_end_after_pend,
+                            n_blk,
+                            std::slice::from_raw_parts(q_ptr as *const f32, n_blk * q_dim),
+                            std::slice::from_raw_parts(k_blk_ptr as *const f32, n_blk * kv_dim),
+                            std::slice::from_raw_parts(v_blk_ptr as *const f32, n_blk * kv_dim),
+                            attn_out_ptr as *mut f32,
+                            ts,
+                        );
+                    }
+                    ctx.barrier();
+
+                    // 2g. Attention output projection -> proj_out
+                    unsafe {
+                        quantize_input_in_job(
+                            tid,
+                            nth,
+                            layer.attn_out.act_type(),
+                            attn_out_ptr as *const f32,
+                            q_dim,
+                            m4,
+                            rem,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+                    unsafe {
+                        matmul_dspark_in_job(
+                            tid,
+                            nth,
+                            &layer.attn_out,
+                            attn_out_ptr as *const f32,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            proj_out_ptr as *mut f32,
+                            de,
+                            0,
+                            n_blk,
+                            m4,
+                            rem,
+                        );
+                    }
+                    ctx.barrier();
+
+                    // 2h. Fused Post-conv (side=1, reusing D!) + Residual Add + Pre-FFN RMSNorm!
+                    let mut b = tid;
+                    while b < n_blk {
+                        unsafe {
+                            let h_row =
+                                std::slice::from_raw_parts_mut((h_ptr as *mut f32).add(b * de), de);
+                            apply_grouped_dynamic_causal_conv_post_add(
+                                std::slice::from_raw_parts(proj_out_ptr as *const f32, n_blk * de),
+                                std::slice::from_raw_parts(
+                                    conv_d_ptr as *const f32,
+                                    n_blk * conv_d_dim,
+                                ),
+                                &layer.attn_conv_base,
+                                h_row,
+                                b,
+                                de,
+                                group_size,
+                            );
+                            let n_row = std::slice::from_raw_parts_mut(
+                                (norm_ptr as *mut f32).add(b * de),
+                                de,
+                            );
+                            rms_norm_mul_slice(h_row, &layer.ffn_norm, n_row, eps);
+                        }
+                        b += nth;
+                    }
+                    ctx.barrier();
+
+                    // 2i. FFN GroupedDynamicCausalConv projection: D = ffn_conv_proj @ norm
+                    unsafe {
+                        quantize_input_in_job(
+                            tid,
+                            nth,
+                            layer.ffn_conv_proj.act_type(),
+                            norm_ptr as *const f32,
+                            de,
+                            m4,
+                            rem,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+                    unsafe {
+                        matmul_dspark_in_job(
+                            tid,
+                            nth,
+                            &layer.ffn_conv_proj,
+                            norm_ptr as *const f32,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            conv_d_ptr as *mut f32,
+                            conv_d_dim,
+                            0,
+                            n_blk,
+                            m4,
+                            rem,
+                        );
+                    }
+                    ctx.barrier();
+
+                    // 2j. FFN Pre-conv (side=0) -> x_tilde
+                    let mut b = tid;
+                    while b < n_blk {
+                        unsafe {
+                            apply_grouped_dynamic_causal_conv_pre(
+                                std::slice::from_raw_parts(norm_ptr as *const f32, n_blk * de),
+                                std::slice::from_raw_parts(
+                                    conv_d_ptr as *const f32,
+                                    n_blk * conv_d_dim,
+                                ),
+                                &layer.ffn_conv_base,
+                                std::slice::from_raw_parts_mut(
+                                    (x_tilde_ptr as *mut f32).add(b * de),
+                                    de,
+                                ),
+                                b,
+                                de,
+                                group_size,
+                            );
+                        }
+                        b += nth;
+                    }
+                    ctx.barrier();
+
+                    // 2k. Fused Gate + Up + L1-hot SwiGLU on x_tilde
+                    let g_act = layer.ffn_gate.act_type();
+                    let gu_same = g_act == layer.ffn_up.act_type();
+                    let (g_range, u_range) = if gu_same {
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                g_act,
+                                x_tilde_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            let gr = matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.ffn_gate,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                gate_ptr as *mut f32,
+                                ff,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                            let ur = matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.ffn_up,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                up_ptr as *mut f32,
+                                ff,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                            (gr, ur)
+                        }
+                    } else {
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                g_act,
+                                x_tilde_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        let gr = unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.ffn_gate,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                gate_ptr as *mut f32,
+                                ff,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            )
+                        };
+                        ctx.barrier();
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                layer.ffn_up.act_type(),
+                                x_tilde_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        let ur = unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.ffn_up,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                up_ptr as *mut f32,
+                                ff,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            )
+                        };
+                        (gr, ur)
+                    };
+                    if g_range == u_range {
+                        let (r0, r1) = g_range;
+                        if r1 > r0 {
+                            for b in 0..n_blk {
+                                unsafe {
+                                    let g_s = std::slice::from_raw_parts(
+                                        (gate_ptr as *const f32).add(b * ff + r0),
+                                        r1 - r0,
+                                    );
+                                    let u_s = std::slice::from_raw_parts(
+                                        (up_ptr as *const f32).add(b * ff + r0),
+                                        r1 - r0,
+                                    );
+                                    let o_s = std::slice::from_raw_parts_mut(
+                                        (swiglu_ptr as *mut f32).add(b * ff + r0),
+                                        r1 - r0,
+                                    );
+                                    swiglu_slice(g_s, u_s, o_s);
+                                }
+                            }
+                        }
+                        ctx.barrier();
+                    } else {
+                        ctx.barrier();
+                        let c0 = tid * ff / nth;
+                        let c1 = (tid + 1) * ff / nth;
+                        if c1 > c0 {
+                            for b in 0..n_blk {
+                                unsafe {
+                                    let g_s = std::slice::from_raw_parts(
+                                        (gate_ptr as *const f32).add(b * ff + c0),
+                                        c1 - c0,
+                                    );
+                                    let u_s = std::slice::from_raw_parts(
+                                        (up_ptr as *const f32).add(b * ff + c0),
+                                        c1 - c0,
+                                    );
+                                    let o_s = std::slice::from_raw_parts_mut(
+                                        (swiglu_ptr as *mut f32).add(b * ff + c0),
+                                        c1 - c0,
+                                    );
+                                    swiglu_slice(g_s, u_s, o_s);
+                                }
+                            }
+                        }
+                        ctx.barrier();
+                    }
+
+                    // 2l. FFN Down projection -> proj_out
+                    unsafe {
+                        quantize_input_in_job(
+                            tid,
+                            nth,
+                            layer.ffn_down.act_type(),
+                            swiglu_ptr as *const f32,
+                            ff,
+                            m4,
+                            rem,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+                    unsafe {
+                        matmul_dspark_in_job(
+                            tid,
+                            nth,
+                            &layer.ffn_down,
+                            swiglu_ptr as *const f32,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            proj_out_ptr as *mut f32,
+                            de,
+                            0,
+                            n_blk,
+                            m4,
+                            rem,
+                        );
+                    }
+                    ctx.barrier();
+
+                    // 2m. FFN Post-conv (side=1, reusing D!) + Residual Add (`h += y_tilde`)
+                    let mut b = tid;
+                    while b < n_blk {
+                        unsafe {
+                            let h_row =
+                                std::slice::from_raw_parts_mut((h_ptr as *mut f32).add(b * de), de);
+                            apply_grouped_dynamic_causal_conv_post_add(
+                                std::slice::from_raw_parts(proj_out_ptr as *const f32, n_blk * de),
+                                std::slice::from_raw_parts(
+                                    conv_d_ptr as *const f32,
+                                    n_blk * conv_d_dim,
+                                ),
+                                &layer.ffn_conv_base,
+                                h_row,
+                                b,
+                                de,
+                                group_size,
+                            );
+                        }
+                        b += nth;
+                    }
+                    ctx.barrier();
+                }
+
+                // Phase 3: Skip slot 0 completely! Only run output_norm + selector_hidden + lm_head
+                // on draft slots `s = 0..n_draft` (corresponding to block slots `b = s + 1`).
+                let mut s = tid;
+                while s < n_draft {
+                    unsafe {
+                        let h_row =
+                            std::slice::from_raw_parts((h_ptr as *const f32).add((s + 1) * de), de);
+                        let u_row = std::slice::from_raw_parts_mut(
+                            (u_norm_ptr as *mut f32).add(s * de),
+                            de,
+                        );
+                        rms_norm_mul_slice(h_row, output_norm, u_row, eps);
+                    }
+                    s += nth;
+                }
+                ctx.barrier();
+
+                // Single-pass `m4 = 0, rem = n_draft` (`<= 7`) hits `gemv_lanes_raw`, reading
+                // `lm_head` and `selector_hidden` weights ONCE from DRAM across all 7 slots!
+                let lm_act = if has_vocab_head {
+                    Some(QType::Q4K.act())
+                } else {
+                    Some(ext_lm.ty.act())
+                };
+                let sel_act = selector_hidden.act_type();
+                if sel_act == lm_act {
+                    unsafe {
+                        quantize_input_in_job(
+                            tid,
+                            nth,
+                            lm_act,
+                            u_norm_ptr as *const f32,
+                            de,
+                            0,
+                            n_draft,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+                    unsafe {
+                        matmul_dspark_in_job(
+                            tid,
+                            nth,
+                            selector_hidden,
+                            u_norm_ptr as *const f32,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            sel_g_ptr as *mut f32,
+                            rank,
+                            0,
+                            n_draft,
+                            0,
+                            n_draft,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        quantize_input_in_job(
+                            tid,
+                            nth,
+                            sel_act,
+                            u_norm_ptr as *const f32,
+                            de,
+                            0,
+                            n_draft,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+                    unsafe {
+                        matmul_dspark_in_job(
+                            tid,
+                            nth,
+                            selector_hidden,
+                            u_norm_ptr as *const f32,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            sel_g_ptr as *mut f32,
+                            rank,
+                            0,
+                            n_draft,
+                            0,
+                            n_draft,
+                        );
+                    }
+                    ctx.barrier();
+                    unsafe {
+                        quantize_input_in_job(
+                            tid,
+                            nth,
+                            lm_act,
+                            u_norm_ptr as *const f32,
+                            de,
+                            0,
+                            n_draft,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+                }
+
+                let (s0, s1, d0, d1) = if let Some(vh) = vocab_head {
+                    let (sr0, sr1) = unsafe {
+                        matmul_packed_in_job(
+                            tid,
+                            nth,
+                            QType::Q4K,
+                            vh.static_w.as_ptr(),
+                            de,
+                            n_static,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            logits_ptr as *mut f32,
+                            n_rows,
+                            0,
+                            0,
+                            n_draft,
+                        )
+                    };
+                    let (dr0, dr1) = if n_dyn > 0 {
+                        unsafe {
+                            matmul_packed_in_job(
+                                tid,
+                                nth,
+                                QType::Q4K,
+                                vh.dyn_w.as_ptr(),
+                                de,
+                                n_dyn,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                logits_ptr as *mut f32,
+                                n_rows,
+                                n_static,
+                                0,
+                                n_draft,
+                            )
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    (sr0, sr1, n_static + dr0, n_static + dr1)
+                } else {
+                    let (r0, r1) = unsafe {
+                        matmul_packed_in_job(
+                            tid,
+                            nth,
+                            ext_lm_ty,
+                            ext_lm_ptr as *const u8,
+                            ext_lm_k,
+                            ext_lm_rows,
+                            act4_ptr as *const u8,
+                            act1_ptr as *const u8,
+                            logits_ptr as *mut f32,
+                            n_rows,
+                            0,
+                            0,
+                            n_draft,
+                        )
+                    };
+                    (r0, r1, 0, 0)
+                };
+
+                // Parallel L1/L2-hot Top-K (`top_k = 16`) extraction across threads
+                for slot in 0..n_draft {
+                    let dst_off = (tid * DFLASH2_MAX_DRAFT + slot) * DFLASH2_MAX_TOPK;
+                    unsafe {
+                        let dst = std::slice::from_raw_parts_mut(
+                            (topk_part_ptr as *mut (u32, f32)).add(dst_off),
+                            top_k,
+                        );
+                        let row = std::slice::from_raw_parts(
+                            (logits_ptr as *const f32).add(slot * n_rows),
+                            n_rows,
+                        );
+                        extract_topk_two_ranges(row, s0..s1, d0..d1, dst);
+                    }
+                }
+                ctx.barrier();
+
+                // Parallel merge across slots `0..n_draft` (1 thread per slot!)
+                let mut slot = tid;
+                while slot < n_draft {
+                    unsafe {
+                        let g_dst = std::slice::from_raw_parts_mut(
+                            (topk_glob_ptr as *mut (u32, f32)).add(slot * DFLASH2_MAX_TOPK),
+                            top_k,
+                        );
+                        let cnt = merge_topk_partials(
+                            topk_part_ptr as *const (u32, f32),
+                            nth,
+                            slot,
+                            top_k,
+                            g_dst,
+                        );
+                        *(topk_cnt_ptr as *mut usize).add(slot) = cnt;
+                    }
+                    slot += nth;
+                }
+                ctx.barrier();
+
+                // Phase 4: Thread 0 runs Rank-256 `top_k=16` greedy sequential selector!
+                if tid == 0 {
+                    unsafe {
+                        let g_all =
+                            std::slice::from_raw_parts(sel_g_ptr as *const f32, n_draft * rank);
+                        let cond = std::slice::from_raw_parts_mut(cond_ptr as *mut f32, rank);
+                        let mut cand_toks = [[0u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+                        let mut cand_unary =
+                            [[f32::NEG_INFINITY; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+                        let mut cand_lens = [0usize; DFLASH2_MAX_DRAFT];
+                        for s_idx in 0..n_draft {
+                            let raw_cnt = *(topk_cnt_ptr as *const usize).add(s_idx);
+                            let g_slice = std::slice::from_raw_parts(
+                                (topk_glob_ptr as *const (u32, f32)).add(s_idx * DFLASH2_MAX_TOPK),
+                                raw_cnt,
+                            );
+                            let mut n_u = 0usize;
+                            for &(row_id, val) in g_slice {
+                                let tok = match vocab_head {
+                                    Some(vh) => vh.row_to_token(row_id as usize),
+                                    None => row_id,
+                                };
+                                // Deduplicate padded/dynamic alias rows if any.
+                                if cand_toks[s_idx][..n_u].contains(&tok) {
+                                    continue;
+                                }
+                                cand_toks[s_idx][n_u] = tok;
+                                cand_unary[s_idx][n_u] = val;
+                                n_u += 1;
+                                if n_u >= top_k {
+                                    break;
+                                }
+                            }
+                            cand_lens[s_idx] = n_u;
+                        }
+                        let row_bytes = rank * 2;
+                        let draft = dflash2_select_greedy(
+                            x_anchor,
+                            n_draft,
+                            rank,
+                            &cand_toks,
+                            &cand_unary,
+                            &cand_lens,
+                            g_all,
+                            cond,
+                            |tok, dst| {
+                                let off = (tok as usize) * row_bytes;
+                                let src = &pred_raw[off..off + row_bytes];
+                                for r in 0..rank {
+                                    dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
+                                }
+                            },
+                            |tok, dst| {
+                                let off = (tok as usize) * row_bytes;
+                                let src = &succ_raw[off..off + row_bytes];
+                                for r in 0..rank {
+                                    dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
+                                }
+                            },
+                        );
+                        *(out_ptr as *mut DFlash2Draft) = draft;
+                    }
+                }
+            });
+        }
+
+        if n_pend > 0 {
+            self.kv.logical_len = kv_end_after_pend;
+            self.kv.valid_start = kv_valid_start;
+            self.pending_count = 0;
+            self.pending_taps.clear();
+        }
+        out
+    }
+}
+
+/// 2-tap `GroupedDynamicCausalConv` Pre-Conv (`side = 0`):
+/// `W_0[b, tap, c] = base[tap * de + c] + D[b, 0, tap, c / group_size]`
+/// `x_tilde[b, c] = W_0[b, 0, c] * x_in[b, c] + (b >= 1 ? W_0[b, 1, c] * x_in[b - 1, c] : 0)`
+#[inline]
+fn apply_grouped_dynamic_causal_conv_pre(
+    x_in_all: &[f32],
+    d_all: &[f32],
+    base: &[f32],
+    x_tilde_row: &mut [f32],
+    b: usize,
+    de: usize,
+    group_size: usize,
+) {
+    let n_groups = de / group_size;
+    let d_base = b * 4 * n_groups;
+    let d0 = &d_all[d_base..d_base + n_groups];
+    let d1 = &d_all[d_base + n_groups..d_base + 2 * n_groups];
+    let b0 = &base[0..de];
+    let b1 = &base[de..2 * de];
+    let x_cur = &x_in_all[b * de..(b + 1) * de];
+    if b == 0 {
+        for g in 0..n_groups {
+            let dg0 = d0[g];
+            let c0 = g * group_size;
+            for j in 0..group_size {
+                let c = c0 + j;
+                x_tilde_row[c] = (b0[c] + dg0) * x_cur[c];
+            }
+        }
+    } else {
+        let x_prev = &x_in_all[(b - 1) * de..b * de];
+        for g in 0..n_groups {
+            let dg0 = d0[g];
+            let dg1 = d1[g];
+            let c0 = g * group_size;
+            for j in 0..group_size {
+                let c = c0 + j;
+                x_tilde_row[c] = (b0[c] + dg0) * x_cur[c] + (b1[c] + dg1) * x_prev[c];
+            }
+        }
+    }
+}
+
+/// 2-tap `GroupedDynamicCausalConv` Post-Conv (`side = 1`, reusing `D`) fused with residual add:
+/// `W_1[b, tap, c] = base[(2 + tap) * de + c] + D[b, 1, tap, c / group_size]`
+/// `h[b, c] += W_1[b, 0, c] * y_sub[b, c] + (b >= 1 ? W_1[b, 1, c] * y_sub[b - 1, c] : 0)`
+#[inline]
+fn apply_grouped_dynamic_causal_conv_post_add(
+    y_sub_all: &[f32],
+    d_all: &[f32],
+    base: &[f32],
+    h_row: &mut [f32],
+    b: usize,
+    de: usize,
+    group_size: usize,
+) {
+    let n_groups = de / group_size;
+    let d_base = b * 4 * n_groups;
+    let d0 = &d_all[d_base + 2 * n_groups..d_base + 3 * n_groups];
+    let d1 = &d_all[d_base + 3 * n_groups..d_base + 4 * n_groups];
+    let b0 = &base[2 * de..3 * de];
+    let b1 = &base[3 * de..4 * de];
+    let y_cur = &y_sub_all[b * de..(b + 1) * de];
+    if b == 0 {
+        for g in 0..n_groups {
+            let dg0 = d0[g];
+            let c0 = g * group_size;
+            for j in 0..group_size {
+                let c = c0 + j;
+                h_row[c] += (b0[c] + dg0) * y_cur[c];
+            }
+        }
+    } else {
+        let y_prev = &y_sub_all[(b - 1) * de..b * de];
+        for g in 0..n_groups {
+            let dg0 = d0[g];
+            let dg1 = d1[g];
+            let c0 = g * group_size;
+            for j in 0..group_size {
+                let c = c0 + j;
+                h_row[c] += (b0[c] + dg0) * y_cur[c] + (b1[c] + dg1) * y_prev[c];
+            }
+        }
+    }
+}
+
+/// DFlash2 context KV injection into the fixed 2048-slot ring buffer inside an active `run_job`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn inject_dflash2_chunk_in_job(
+    ctx: &mut Ctx,
+    nth: usize,
+    cfg: &DFlash2Config,
+    fc: &DsparkWeight,
+    enc_output_norm: &[f32],
+    layers: &[DFlash2Layer],
+    kv_k: *mut u16,
+    kv_vt: *mut u16,
+    kv_cap: usize,
+    kv_v_stride: usize,
+    start_pos: usize,
+    n: usize,
+    m4: usize,
+    rem: usize,
+    inj_in: *const f32,
+    inj_fc: *mut f32,
+    inj_g: *mut f32,
+    inj_k: *mut f32,
+    inj_v: *mut f32,
+    inj_rope: *mut f32,
+    inj_tmp16: *mut u16,
+    act4: *mut u8,
+    act1: *mut u8,
+) {
+    let tid = ctx.tid;
+    let de = cfg.n_embd;
+    let in_dim = fc.k();
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    let hd = cfg.head_dim;
+    let n_head_kv = cfg.n_head_kv;
+    let eps = cfg.rms_eps;
+
+    quantize_input_in_job(tid, nth, fc.act_type(), inj_in, in_dim, m4, rem, act4, act1);
+    ctx.barrier();
+    matmul_dspark_in_job(tid, nth, fc, inj_in, act4, act1, inj_fc, de, 0, n, m4, rem);
+    ctx.barrier();
+
+    let mut t = tid;
+    while t < n {
+        let src = std::slice::from_raw_parts(inj_fc.add(t * de), de);
+        let dst = std::slice::from_raw_parts_mut(inj_g.add(t * de), de);
+        rms_norm_mul_slice(src, enc_output_norm, dst, eps);
+        let rc = std::slice::from_raw_parts_mut(inj_rope.add(t * hd), hd);
+        rope_neox_cache_init(start_pos + t, hd, cfg.rope_freq_base, cfg.n_ctx_train, rc);
+        t += nth;
+    }
+    ctx.barrier();
+
+    let shared_kv_act = layers[0].attn_k.act_type();
+    let all_same_kv_act = layers
+        .iter()
+        .all(|l| l.attn_k.act_type() == shared_kv_act && l.attn_v.act_type() == shared_kv_act);
+    if all_same_kv_act {
+        quantize_input_in_job(tid, nth, shared_kv_act, inj_g, de, m4, rem, act4, act1);
+        ctx.barrier();
+    }
+
+    let total_tk = n * n_head_kv;
+    for (l, layer) in layers.iter().enumerate() {
+        if all_same_kv_act {
+            matmul_dspark_in_job(
+                tid,
+                nth,
+                &layer.attn_k,
+                inj_g,
+                act4,
+                act1,
+                inj_k,
+                kv_dim,
+                0,
+                n,
+                m4,
+                rem,
+            );
+            matmul_dspark_in_job(
+                tid,
+                nth,
+                &layer.attn_v,
+                inj_g,
+                act4,
+                act1,
+                inj_v,
+                kv_dim,
+                0,
+                n,
+                m4,
+                rem,
+            );
+            ctx.barrier();
+        } else {
+            quantize_input_in_job(
+                tid,
+                nth,
+                layer.attn_k.act_type(),
+                inj_g,
+                de,
+                m4,
+                rem,
+                act4,
+                act1,
+            );
+            ctx.barrier();
+            matmul_dspark_in_job(
+                tid,
+                nth,
+                &layer.attn_k,
+                inj_g,
+                act4,
+                act1,
+                inj_k,
+                kv_dim,
+                0,
+                n,
+                m4,
+                rem,
+            );
+            ctx.barrier();
+            quantize_input_in_job(
+                tid,
+                nth,
+                layer.attn_v.act_type(),
+                inj_g,
+                de,
+                m4,
+                rem,
+                act4,
+                act1,
+            );
+            ctx.barrier();
+            matmul_dspark_in_job(
+                tid,
+                nth,
+                &layer.attn_v,
+                inj_g,
+                act4,
+                act1,
+                inj_v,
+                kv_dim,
+                0,
+                n,
+                m4,
+                rem,
+            );
+            ctx.barrier();
+        }
+
+        let mut idx = tid;
+        while idx < total_tk {
+            let t = idx / n_head_kv;
+            let kvh = idx % n_head_kv;
+            let pos = start_pos + t;
+            let slot = pos % kv_cap;
+            let h_off = t * kv_dim + kvh * hd;
+            let k_head = std::slice::from_raw_parts_mut(inj_k.add(h_off), hd);
+            if let Some(kn) = &layer.attn_k_norm {
+                rms_norm_mul_inplace(k_head, kn, eps);
+            }
+            let rc = std::slice::from_raw_parts(inj_rope.add(t * hd), hd);
+            rope_neox_apply_inplace(k_head, rc);
+
+            let k_off = (l * n_head_kv + kvh) * kv_cap * hd + slot * hd;
+            let k_dst = std::slice::from_raw_parts_mut(kv_k.add(k_off), hd);
+            f32_to_f16_slice(k_head, k_dst);
+
+            let v_head = std::slice::from_raw_parts(inj_v.add(h_off), hd);
+            let tmp16 = std::slice::from_raw_parts_mut(inj_tmp16.add(idx * hd), hd);
+            f32_to_f16_slice(v_head, tmp16);
+            let v_base = (l * n_head_kv + kvh) * hd * kv_v_stride;
+            for d in 0..hd {
+                *kv_vt.add(v_base + d * kv_v_stride + slot) = tmp16[d];
+            }
+            idx += nth;
+        }
+        ctx.barrier();
+    }
+}
+
+/// Zero-allocation Causal SWA Ring GQA Attention:
+/// - Context keys live in a fixed `kv_cap`-slot ring buffer (`slot = pos % kv_cap`).
+/// - Block slot `b` at logical pos `kv_end + b` attends context positions
+///   `[max(kv_valid_start, kv_end + b + 1 - kv_cap) .. kv_end)` PLUS block slots `0..=b`
+///   (if `causal`, else `0..n_blk`).
+/// - Runs ONE `Q @ K^T` GEMM and ONE `V^T @ P` GEMM in both unwrapped and wrapped ring regimes!
+#[allow(clippy::too_many_arguments)]
+unsafe fn causal_swa_ring_attention_in_job(
+    tid: usize,
+    nth: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    hd: usize,
+    causal: bool,
+    kv_k: *const u16,
+    kv_vt: *const u16,
+    kv_cap: usize,
+    kv_v_stride: usize,
+    layer: usize,
+    kv_valid_start: usize,
+    kv_end: usize,
+    n_blk: usize,
+    q: &[f32],
+    k_blk: &[f32],
+    v_blk: &[f32],
+    out_ptr: *mut f32,
+    ts: &mut AttnThreadScratch,
+) {
+    let group = n_head / n_head_kv;
+    let q_dim = n_head * hd;
+    let kv_dim = n_head_kv * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let wrapped = kv_end > kv_cap;
+    let (phys_start, n_ctx_phys) = if kv_end <= kv_valid_start {
+        (0, 0)
+    } else if wrapped {
+        (0, kv_cap)
+    } else {
+        (kv_valid_start, kv_end - kv_valid_start)
+    };
+    let p_mod = kv_end % kv_cap;
+    let total_kv = n_ctx_phys + n_blk;
+    let p_pad = (n_ctx_phys + 7) & !7;
+
+    let h0 = tid * n_head / nth;
+    let h1 = (tid + 1) * n_head / nth;
+    if h0 >= h1 {
+        return;
+    }
+
+    if ts.scores.len() < total_kv {
+        ts.scores.resize(total_kv, 0.0);
+    }
+    if ts.probs.len() < total_kv {
+        ts.probs.resize(total_kv, 0.0);
+    }
+
+    let mut h = h0;
+    while h < h1 {
+        let kvh = h / group;
+        let h_end = ((kvh + 1) * group).min(h1);
+        let nh = h_end - h;
+        let ncols = nh * n_blk;
+
+        if n_ctx_phys > 0 {
+            if ts.q16.len() < ncols * hd {
+                ts.q16.resize(ncols * hd, 0);
+            }
+            for (hi, head) in (h..h_end).enumerate() {
+                for b in 0..n_blk {
+                    let col = hi * n_blk + b;
+                    let q_src = &q[b * q_dim + head * hd..b * q_dim + (head + 1) * hd];
+                    f32_to_f16_slice(q_src, &mut ts.q16[col * hd..(col + 1) * hd]);
+                }
+            }
+            if ts.ctx_scores.len() < ncols * n_ctx_phys {
+                ts.ctx_scores.resize(ncols * n_ctx_phys, 0.0);
+            }
+            let k_off = (layer * n_head_kv + kvh) * kv_cap * hd + phys_start * hd;
+            let k_ctx = std::slice::from_raw_parts(kv_k.add(k_off), n_ctx_phys * hd);
+            dot_f16_tile_f32_compat(
+                hd,
+                k_ctx,
+                hd,
+                n_ctx_phys,
+                &ts.q16[..ncols * hd],
+                hd,
+                ncols,
+                &mut ts.ctx_scores[..ncols * n_ctx_phys],
+                1,
+                n_ctx_phys,
+            );
+            if ts.p16.len() < ncols * p_pad {
+                ts.p16.resize(ncols * p_pad, 0);
+            }
+        }
+
+        if ts.blk_probs.len() < ncols * n_blk {
+            ts.blk_probs.resize(ncols * n_blk, 0.0);
+        }
+        for (hi, head) in (h..h_end).enumerate() {
+            for b in 0..n_blk {
+                let col = hi * n_blk + b;
+                let q_src = &q[b * q_dim + head * hd..b * q_dim + (head + 1) * hd];
+                let p_b = kv_end + b;
+                let win_start = (p_b + 1).saturating_sub(kv_cap).max(kv_valid_start);
+                let blk_end = if causal { b + 1 } else { n_blk };
+                let mut max_s = f32::NEG_INFINITY;
+
+                if n_ctx_phys > 0 {
+                    let cs = &ts.ctx_scores[col * n_ctx_phys..(col + 1) * n_ctx_phys];
+                    if !wrapped {
+                        let skip = win_start.saturating_sub(phys_start).min(n_ctx_phys);
+                        for i in 0..skip {
+                            ts.scores[i] = f32::NEG_INFINITY;
+                        }
+                        for i in skip..n_ctx_phys {
+                            let s = cs[i] * scale;
+                            ts.scores[i] = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
+                        }
+                    } else {
+                        for s_idx in 0..n_ctx_phys {
+                            let t_log = if s_idx < p_mod {
+                                kv_end - p_mod + s_idx
+                            } else {
+                                kv_end - p_mod + s_idx - kv_cap
+                            };
+                            if t_log < win_start {
+                                ts.scores[s_idx] = f32::NEG_INFINITY;
+                            } else {
+                                let sc = cs[s_idx] * scale;
+                                ts.scores[s_idx] = sc;
+                                if sc > max_s {
+                                    max_s = sc;
+                                }
+                            }
+                        }
+                    }
+                }
+                for b2 in 0..blk_end {
+                    let kb = &k_blk[b2 * kv_dim + kvh * hd..b2 * kv_dim + (kvh + 1) * hd];
+                    let s = dot_f32_slice(q_src, kb) * scale;
+                    ts.scores[n_ctx_phys + b2] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                for b2 in blk_end..n_blk {
+                    ts.scores[n_ctx_phys + b2] = f32::NEG_INFINITY;
+                }
+
+                let mut sum = 0.0f32;
+                for t in 0..n_ctx_phys {
+                    let sc = ts.scores[t];
+                    if sc == f32::NEG_INFINITY {
+                        ts.probs[t] = 0.0;
+                    } else {
+                        let e = (sc - max_s).exp();
+                        ts.probs[t] = e;
+                        sum += e;
+                    }
+                }
+                for b2 in 0..blk_end {
+                    let e = (ts.scores[n_ctx_phys + b2] - max_s).exp();
+                    ts.probs[n_ctx_phys + b2] = e;
+                    sum += e;
+                }
+                for b2 in blk_end..n_blk {
+                    ts.probs[n_ctx_phys + b2] = 0.0;
+                }
+                let inv = 1.0 / sum;
+                for t in 0..total_kv {
+                    ts.probs[t] *= inv;
+                }
+                if n_ctx_phys > 0 {
+                    let p_row = &mut ts.p16[col * p_pad..(col + 1) * p_pad];
+                    f32_to_f16_slice(&ts.probs[..n_ctx_phys], &mut p_row[..n_ctx_phys]);
+                    for z in &mut p_row[n_ctx_phys..p_pad] {
+                        *z = 0;
+                    }
+                }
+                ts.blk_probs[col * n_blk..(col + 1) * n_blk]
+                    .copy_from_slice(&ts.probs[n_ctx_phys..total_kv]);
+            }
+        }
+
+        if ts.ctx_out.len() < ncols * hd {
+            ts.ctx_out.resize(ncols * hd, 0.0);
+        }
+        if n_ctx_phys > 0 {
+            let v_off = (layer * n_head_kv + kvh) * hd * kv_v_stride + phys_start;
+            let vt_ctx =
+                std::slice::from_raw_parts(kv_vt.add(v_off), hd * kv_v_stride - phys_start);
+            dot_f16_tile_f32_compat(
+                p_pad,
+                vt_ctx,
+                kv_v_stride,
+                hd,
+                &ts.p16[..ncols * p_pad],
+                p_pad,
+                ncols,
+                &mut ts.ctx_out[..ncols * hd],
+                1,
+                hd,
+            );
+        } else {
+            ts.ctx_out[..ncols * hd].fill(0.0);
+        }
+
+        for (hi, head) in (h..h_end).enumerate() {
+            for b in 0..n_blk {
+                let col = hi * n_blk + b;
+                let acc = &mut ts.ctx_out[col * hd..(col + 1) * hd];
+                let bp = &ts.blk_probs[col * n_blk..(col + 1) * n_blk];
+                let blk_end = if causal { b + 1 } else { n_blk };
+                for b2 in 0..blk_end {
+                    let w = bp[b2];
+                    let vb = &v_blk[b2 * kv_dim + kvh * hd..b2 * kv_dim + (kvh + 1) * hd];
+                    for d in 0..hd {
+                        acc[d] += w * vb[d];
+                    }
+                }
+                let dst = std::slice::from_raw_parts_mut(out_ptr.add(b * q_dim + head * hd), hd);
+                dst.copy_from_slice(acc);
+            }
+        }
+        h = h_end;
+    }
+}
+
+/// Extract top-`dst.len()` `(index, value)` pairs over up to two index ranges (static + dynamic).
+fn extract_topk_two_ranges(
+    row: &[f32],
+    r0: std::ops::Range<usize>,
+    r1: std::ops::Range<usize>,
+    dst: &mut [(u32, f32)],
+) {
+    let k = dst.len();
+    dst.fill((u32::MAX, f32::NEG_INFINITY));
+    if k == 0 {
+        return;
+    }
+    let mut min_val = f32::NEG_INFINITY;
+    let mut min_idx = 0usize;
+    let mut scan = |range: std::ops::Range<usize>| {
+        for idx in range {
+            let v = row[idx];
+            if v > min_val {
+                dst[min_idx] = (idx as u32, v);
+                let mut new_min = dst[0].1;
+                let mut new_pos = 0usize;
+                for j in 1..k {
+                    if dst[j].1 < new_min {
+                        new_min = dst[j].1;
+                        new_pos = j;
+                    }
+                }
+                min_val = new_min;
+                min_idx = new_pos;
+            }
+        }
+    };
+    scan(r0);
+    if r1.end > r1.start {
+        scan(r1);
+    }
+}
+
+unsafe fn merge_topk_partials(
+    partials: *const (u32, f32),
+    nth: usize,
+    slot: usize,
+    top_k: usize,
+    dst: &mut [(u32, f32)],
+) -> usize {
+    let mut n = 0usize;
+    let mut min_val = f32::NEG_INFINITY;
+    let mut min_pos = 0usize;
+    for t in 0..nth {
+        let base = (t * DFLASH2_MAX_DRAFT + slot) * DFLASH2_MAX_TOPK;
+        let sl = std::slice::from_raw_parts(partials.add(base), top_k);
+        for &(id, val) in sl {
+            if id == u32::MAX || val == f32::NEG_INFINITY {
+                continue;
+            }
+            if n < top_k {
+                dst[n] = (id, val);
+                n += 1;
+                if n == top_k {
+                    min_val = dst[0].1;
+                    min_pos = 0;
+                    for j in 1..top_k {
+                        if dst[j].1 < min_val {
+                            min_val = dst[j].1;
+                            min_pos = j;
+                        }
+                    }
+                }
+            } else if val > min_val {
+                dst[min_pos] = (id, val);
+                min_val = dst[0].1;
+                min_pos = 0;
+                for j in 1..top_k {
+                    if dst[j].1 < min_val {
+                        min_val = dst[j].1;
+                        min_pos = j;
+                    }
+                }
+            }
+        }
+    }
+    dst[..n].sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    n
+}
+
+/// Pure Rank-256 `top_k=16` sequential greedy selector + softmax survival probabilities `S_1..S_k`.
+#[allow(clippy::too_many_arguments)]
+fn dflash2_select_greedy(
+    x_anchor: u32,
+    n_draft: usize,
+    rank: usize,
+    cand_toks: &[[u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT],
+    cand_unary: &[[f32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT],
+    cand_lens: &[usize; DFLASH2_MAX_DRAFT],
+    g_all: &[f32],
+    cond: &mut [f32],
+    mut pred_row_fn: impl FnMut(u32, &mut [u16]),
+    mut succ_row_fn: impl FnMut(u32, &mut [u16]),
+) -> DFlash2Draft {
+    let mut out = DFlash2Draft::default();
+    let mut prev = x_anchor;
+    let mut survival = 1.0f32;
+    let mut scores = [f32::NEG_INFINITY; DFLASH2_MAX_TOPK];
+    let mut pred_buf = [0u16; 512];
+    let mut succ_buf = [0u16; 512];
+    let pred_sl = &mut pred_buf[..rank];
+    let succ_sl = &mut succ_buf[..rank];
+    for s in 0..n_draft {
+        let n_c = cand_lens[s];
+        if n_c == 0 {
+            break;
+        }
+        let g_s = &g_all[s * rank..(s + 1) * rank];
+        pred_row_fn(prev, pred_sl);
+        for r in 0..rank {
+            cond[r] = bf16_to_f32_scalar(pred_sl[r]) * g_s[r];
+        }
+        let mut best_k = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for k in 0..n_c {
+            succ_row_fn(cand_toks[s][k], succ_sl);
+            let sc = cand_unary[s][k] + dot_bf16_f32(succ_sl, &cond[..rank]);
+            scores[k] = sc;
+            if sc > best_score {
+                best_score = sc;
+                best_k = k;
+            }
+        }
+        let mut sum_exp = 0.0f32;
+        for k in 0..n_c {
+            sum_exp += (scores[k] - best_score).exp();
+        }
+        let p_s = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+        survival *= p_s;
+        let tok = cand_toks[s][best_k];
+        out.tokens[s] = tok;
+        out.probs[s] = p_s;
+        out.survivals[s + 1] = survival;
+        out.len = s + 1;
+        prev = tok;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -6230,5 +9359,338 @@ mod tests {
             "DSpark acceptance too low ({:.2} < 2.0)",
             st.mean_accept()
         );
+    }
+
+    #[test]
+    fn dflash2_grouped_dynamic_causal_conv_exact() {
+        let b_len = 8usize;
+        let de = 64usize;
+        let gs = 16usize;
+        let ng = de / gs;
+        let mut x_in = vec![0.0f32; b_len * de];
+        let mut d_all = vec![0.0f32; b_len * 4 * ng];
+        let mut base = vec![0.0f32; 4 * de];
+        let mut y_sub = vec![0.0f32; b_len * de];
+        let mut h_init = vec![0.0f32; b_len * de];
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut nxt = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0
+        };
+        for v in &mut x_in {
+            *v = nxt();
+        }
+        for v in &mut d_all {
+            *v = nxt() * 0.25;
+        }
+        for v in &mut base {
+            *v = nxt();
+        }
+        for v in &mut y_sub {
+            *v = nxt();
+        }
+        for v in &mut h_init {
+            *v = nxt();
+        }
+
+        for b in 0..b_len {
+            let mut got_pre = vec![0.0f32; de];
+            apply_grouped_dynamic_causal_conv_pre(&x_in, &d_all, &base, &mut got_pre, b, de, gs);
+            for c in 0..de {
+                let g = c / gs;
+                let w0 = base[c] + d_all[((b * 2) * 2) * ng + g];
+                let w1 = base[de + c] + d_all[((b * 2) * 2 + 1) * ng + g];
+                let want = w0 * x_in[b * de + c]
+                    + if b >= 1 {
+                        w1 * x_in[(b - 1) * de + c]
+                    } else {
+                        0.0
+                    };
+                assert!((got_pre[c] - want).abs() < 1e-6, "pre mismatch b={b} c={c}");
+            }
+
+            let mut got_h = h_init[b * de..(b + 1) * de].to_vec();
+            apply_grouped_dynamic_causal_conv_post_add(
+                &y_sub, &d_all, &base, &mut got_h, b, de, gs,
+            );
+            for c in 0..de {
+                let g = c / gs;
+                let w0 = base[2 * de + c] + d_all[((b * 2 + 1) * 2) * ng + g];
+                let w1 = base[3 * de + c] + d_all[((b * 2 + 1) * 2 + 1) * ng + g];
+                let want = h_init[b * de + c]
+                    + w0 * y_sub[b * de + c]
+                    + if b >= 1 {
+                        w1 * y_sub[(b - 1) * de + c]
+                    } else {
+                        0.0
+                    };
+                assert!((got_h[c] - want).abs() < 1e-6, "post mismatch b={b} c={c}");
+            }
+        }
+    }
+
+    #[test]
+    fn dflash2_swa_ring_causal_attention_exact_and_wrap() {
+        let n_head = 4usize;
+        let n_head_kv = 2usize;
+        let hd = 16usize;
+        let cap = 16usize;
+        let n_blk = 8usize;
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut nxt = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 11) as f64 / (1u64 << 53) as f64) as f32 * 0.5 - 0.25
+        };
+
+        // Test BOTH unwrapped (kv_end = 10 < cap=16) and wrapped (kv_end = 25 > cap=16)!
+        for &kv_end in &[10usize, 25usize] {
+            let mut ring = DFlash2KvRing::new(1, n_head_kv, hd, cap);
+            let mut k_hist = vec![0.0f32; kv_end * n_head_kv * hd];
+            let mut v_hist = vec![0.0f32; kv_end * n_head_kv * hd];
+            for pos in 0..kv_end {
+                let slot = pos % cap;
+                for kvh in 0..n_head_kv {
+                    for d in 0..hd {
+                        let kv = f16_bits_to_f32(f32_to_f16_bits(nxt()));
+                        let vv = f16_bits_to_f32(f32_to_f16_bits(nxt()));
+                        k_hist[(pos * n_head_kv + kvh) * hd + d] = kv;
+                        v_hist[(pos * n_head_kv + kvh) * hd + d] = vv;
+                        ring.k[kvh * cap * hd + slot * hd + d] = f32_to_f16_bits(kv);
+                        ring.vt[kvh * hd * ring.v_stride + d * ring.v_stride + slot] =
+                            f32_to_f16_bits(vv);
+                    }
+                }
+            }
+            ring.logical_len = kv_end;
+            ring.valid_start = kv_end.saturating_sub(cap);
+
+            let q: Vec<f32> = (0..n_blk * n_head * hd).map(|_| nxt()).collect();
+            let k_blk: Vec<f32> = (0..n_blk * n_head_kv * hd).map(|_| nxt()).collect();
+            let v_blk: Vec<f32> = (0..n_blk * n_head_kv * hd).map(|_| nxt()).collect();
+
+            let mut got = vec![0.0f32; n_blk * n_head * hd];
+            let mut ts = AttnThreadScratch::default();
+            unsafe {
+                causal_swa_ring_attention_in_job(
+                    0,
+                    1,
+                    n_head,
+                    n_head_kv,
+                    hd,
+                    true,
+                    ring.k.as_ptr(),
+                    ring.vt.as_ptr(),
+                    cap,
+                    ring.v_stride,
+                    0,
+                    ring.valid_start,
+                    kv_end,
+                    n_blk,
+                    &q,
+                    &k_blk,
+                    &v_blk,
+                    got.as_mut_ptr(),
+                    &mut ts,
+                );
+            }
+
+            // Scalar reference over exact causal SWA window `[max(0, kv_end+b+1-cap)..kv_end)` + `[0..=b]`
+            let scale = 1.0 / (hd as f32).sqrt();
+            let group = n_head / n_head_kv;
+            for head in 0..n_head {
+                let kvh = head / group;
+                for b in 0..n_blk {
+                    let qh = &q[b * n_head * hd + head * hd..b * n_head * hd + (head + 1) * hd];
+                    let win_start = (kv_end + b + 1).saturating_sub(cap).max(ring.valid_start);
+                    let mut sc = Vec::new();
+                    for t in win_start..kv_end {
+                        let kh =
+                            &k_hist[(t * n_head_kv + kvh) * hd..(t * n_head_kv + kvh + 1) * hd];
+                        sc.push(dot_f32_slice(qh, kh) * scale);
+                    }
+                    for b2 in 0..=b {
+                        let kh = &k_blk
+                            [b2 * n_head_kv * hd + kvh * hd..b2 * n_head_kv * hd + (kvh + 1) * hd];
+                        sc.push(dot_f32_slice(qh, kh) * scale);
+                    }
+                    let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = sc.iter().map(|&v| (v - mx).exp()).collect();
+                    let sum: f32 = exps.iter().sum();
+                    let mut want = vec![0.0f32; hd];
+                    for (i, t) in (win_start..kv_end).enumerate() {
+                        let p = exps[i] / sum;
+                        let vh =
+                            &v_hist[(t * n_head_kv + kvh) * hd..(t * n_head_kv + kvh + 1) * hd];
+                        for d in 0..hd {
+                            want[d] += p * vh[d];
+                        }
+                    }
+                    let n_ctx_w = kv_end - win_start;
+                    for b2 in 0..=b {
+                        let p = exps[n_ctx_w + b2] / sum;
+                        let vh = &v_blk
+                            [b2 * n_head_kv * hd + kvh * hd..b2 * n_head_kv * hd + (kvh + 1) * hd];
+                        for d in 0..hd {
+                            want[d] += p * vh[d];
+                        }
+                    }
+                    let got_h =
+                        &got[b * n_head * hd + head * hd..b * n_head * hd + (head + 1) * hd];
+                    for d in 0..hd {
+                        assert!(
+                            (got_h[d] - want[d]).abs() < 2e-3,
+                            "SWA ring mismatch kv_end={kv_end} head={head} b={b} d={d}: got={} want={}",
+                            got_h[d],
+                            want[d]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dflash2_rank256_top16_greedy_selector_exact() {
+        let rank = 256usize;
+        let n_vocab = 64usize;
+        let n_draft = 7usize;
+        let top_k = 16usize;
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut nxt = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 11) as f64 / (1u64 << 53) as f64) as f32 * 0.4 - 0.2
+        };
+        let pred_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
+        let succ_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
+        let g_all: Vec<f32> = (0..n_draft * rank).map(|_| nxt()).collect();
+        let mut cand_toks = [[0u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+        let mut cand_unary = [[f32::NEG_INFINITY; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+        let cand_lens = [top_k; DFLASH2_MAX_DRAFT];
+        for s in 0..n_draft {
+            for k in 0..top_k {
+                cand_toks[s][k] = ((s * 7 + k * 3) % n_vocab) as u32;
+                cand_unary[s][k] = nxt() * 3.0;
+            }
+        }
+        let mut cond = vec![0.0f32; rank];
+        let got = dflash2_select_greedy(
+            5,
+            n_draft,
+            rank,
+            &cand_toks,
+            &cand_unary,
+            &cand_lens,
+            &g_all,
+            &mut cond,
+            |t, dst| dst.copy_from_slice(&pred_tbl[t as usize * rank..(t as usize + 1) * rank]),
+            |t, dst| dst.copy_from_slice(&succ_tbl[t as usize * rank..(t as usize + 1) * rank]),
+        );
+        assert_eq!(got.len, n_draft);
+        assert_eq!(got.survivals[0], 1.0);
+
+        let mut prev = 5u32;
+        let mut surv = 1.0f32;
+        for s in 0..n_draft {
+            let mut sc = Vec::with_capacity(top_k);
+            for k in 0..top_k {
+                let mut dot = 0.0f32;
+                for r in 0..rank {
+                    let p = bf16_to_f32_scalar(pred_tbl[prev as usize * rank + r]);
+                    let su = bf16_to_f32_scalar(succ_tbl[cand_toks[s][k] as usize * rank + r]);
+                    dot += p * g_all[s * rank + r] * su;
+                }
+                sc.push(cand_unary[s][k] + dot);
+            }
+            let (bk, &mx) = sc
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            let sum: f32 = sc.iter().map(|&v| (v - mx).exp()).sum();
+            let prob = 1.0 / sum;
+            surv *= prob;
+            assert_eq!(got.tokens[s], cand_toks[s][bk]);
+            assert!((got.probs[s] - prob).abs() < 1e-5);
+            assert!((got.survivals[s + 1] - surv).abs() < 1e-5);
+            prev = cand_toks[s][bk];
+        }
+    }
+
+    #[test]
+    fn dspark_max_ctx_window_attention_exact() {
+        let cfg = DsparkConfig {
+            n_layer: 1,
+            n_embd: 32,
+            n_ff: 64,
+            n_head: 2,
+            n_head_kv: 1,
+            head_dim: 16,
+            n_ctx_train: 64,
+            rms_eps: 1e-6,
+            rope_freq_base: 10000.0,
+            block_size: 4,
+            target_layers_raw: vec![1],
+            tap_layers: vec![0],
+            sample_from_anchor: true,
+            has_confidence_head: false,
+            mask_token_id: 0,
+            markov_rank: 4,
+            n_vocab: 32,
+        };
+        let mut kv = DraftKvCache::new(1, 1, 16, 32);
+        let kv_start = 8usize;
+        let kv_end = 16usize;
+        kv.start = kv_start;
+        kv.len = kv_end;
+        // Fill garbage in [0..kv_start) and valid values in [kv_start..kv_end).
+        for pos in 0..kv_start {
+            for d in 0..16 {
+                kv.k[pos * 16 + d] = f32_to_f16_bits(100.0);
+                kv.vt[d * kv.v_stride + pos] = f32_to_f16_bits(100.0);
+            }
+        }
+        for pos in kv_start..kv_end {
+            for d in 0..16 {
+                let v = ((pos - kv_start) as f32 + 1.0) * 0.05;
+                kv.k[pos * 16 + d] = f32_to_f16_bits(v);
+                kv.vt[d * kv.v_stride + pos] = f32_to_f16_bits(0.25);
+            }
+        }
+        let q = vec![0.1f32; 4 * 32];
+        let k_blk = vec![0.1f32; 4 * 16];
+        let v_blk = vec![0.25f32; 4 * 16];
+        let mut out = vec![0.0f32; 4 * 32];
+        let mut ts = AttnThreadScratch::default();
+        unsafe {
+            bidirectional_attention_in_job(
+                0,
+                1,
+                &cfg,
+                kv.k.as_ptr(),
+                kv.vt.as_ptr(),
+                kv.n_ctx,
+                kv.v_stride,
+                0,
+                kv_start,
+                kv_end,
+                4,
+                &q,
+                &k_blk,
+                &v_blk,
+                out.as_mut_ptr(),
+                &mut ts,
+            );
+        }
+        // Because all valid values in [kv_start..kv_end) and block are 0.25 (while skipped [0..8) are 100.0),
+        // every output element MUST be ~0.25, proving skipped prefix positions were completely ignored!
+        for &v in &out {
+            assert!((v - 0.25).abs() < 2e-3, "leaked skipped prefix KV: got {v}");
+        }
     }
 }

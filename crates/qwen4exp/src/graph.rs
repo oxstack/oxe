@@ -181,6 +181,21 @@ kernel_decls! {
         file_off: u64,
         n_prefix: i32,
     ) -> c_int;
+    fn fg_model_embed_token(m: *mut FgModel, tok: i32, out: *mut f32) -> c_int;
+    fn fg_ctx_set_dflash_taps_mode(
+        c: *mut FgCtx,
+        layers: *const i32,
+        n_layers: c_int,
+        mode: c_int,
+    ) -> c_int;
+    fn fg_ctx_dflash_taps_n(c: *const FgCtx) -> c_int;
+    fn fg_ctx_dflash_taps_dim(c: *const FgCtx) -> c_int;
+    fn fg_ctx_dflash_taps_ptr(c: *const FgCtx) -> *const f32;
+    fn fg_ctx_set_verify_survival(c: *mut FgCtx, surv: *const f32, n: c_int);
+    fn fg_ctx_active_lanes(c: *const FgCtx) -> c_int;
+    fn fg_ctx_active_lanes_ptr(c: *mut FgCtx) -> *mut i32;
+    fn fg_ctx_lane_surv_ptr(c: *const FgCtx) -> *const f32;
+    fn fg_ctx_lane_drop_enabled_ptr(c: *const FgCtx) -> *const u8;
     fn fg_selftest_repack(nth: c_int) -> c_int;
     fn fg_selftest_fast_ops(nth: c_int) -> c_int;
     fn fg_selftest_tok_embd(nth: c_int) -> c_int;
@@ -348,6 +363,11 @@ pub struct GraphModel {
     _ple_io: Option<Box<crate::ple_io::PleIo>>,
     _names: Vec<CString>,
     pub(crate) _mtp_names: Vec<CString>,
+    /// Read-only shard mmap ranges (`(addr, len)`) shadowed by `PleIo`/`fg_tok_cache` that can be
+    /// safely released via page-aligned `madvise(MADV_DONTNEED)` post-prefill / periodically.
+    cold_mmap_ranges: Vec<(usize, usize)>,
+    /// Repacked `output.weight` view in `_dense_arena` (`(QType, byte_off, k, rows)`), if eligible.
+    repacked_output: Option<(kernels_sys::QType, usize, usize, usize)>,
 }
 unsafe impl Send for GraphModel {}
 unsafe impl Sync for GraphModel {}
@@ -509,6 +529,8 @@ impl GraphModel {
         let mut names = Vec::with_capacity(weights.tensors.len());
         let mut repack_jobs: Vec<(usize, u32, usize, usize, usize)> = Vec::new();
         let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
+        let mut cold_mmap_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut repacked_output: Option<(kernels_sys::QType, usize, usize, usize)> = None;
         let mut dense_off = 0usize;
         for (shard, t) in &weights.tensors {
             let off = weights.files[*shard].header.data_offset + t.offset;
@@ -526,6 +548,9 @@ impl GraphModel {
                         n_rows,
                     ));
                 }
+                cold_mmap_ranges.push(((mp.ptr as usize) + off as usize, t.bytes() as usize));
+            } else if t.name == "token_embd.weight" {
+                cold_mmap_ranges.push(((mp.ptr as usize) + off as usize, t.bytes() as usize));
             }
             let mut ne = [1; 4];
             for (dim, size) in ne.iter_mut().zip(&t.shape) {
@@ -560,6 +585,18 @@ impl GraphModel {
                     };
                     if eligible {
                         repack_jobs.push((names.len(), t.ty.0, dense_off, k, r));
+                        if t.name == "output.weight" {
+                            let qt = match t.ty.0 {
+                                12 => Some(kernels_sys::QType::Q4K),
+                                13 => Some(kernels_sys::QType::Q5K),
+                                14 => Some(kernels_sys::QType::Q6K),
+                                8 => Some(kernels_sys::QType::Q8_0),
+                                _ => None,
+                            };
+                            if let Some(qt) = qt {
+                                repacked_output = Some((qt, dense_off, k, r));
+                            }
+                        }
                     }
                 }
                 let ptr = dst.as_mut_ptr().cast();
@@ -666,6 +703,8 @@ impl GraphModel {
             qwen4_35b: 1,
         };
         let mut model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
+        model.cold_mmap_ranges = cold_mmap_ranges;
+        model.repacked_output = repacked_output;
         #[cfg(target_arch = "aarch64")]
         for (name_idx, _, _, _, _) in &repack_jobs {
             // SAFETY: valid model and CString owned by model._names.
@@ -785,7 +824,51 @@ impl GraphModel {
             _ple_io: None,
             _names: names,
             _mtp_names: Vec::new(),
+            cold_mmap_ranges: Vec::new(),
+            repacked_output: None,
         })
+    }
+
+    /// Release clean mmap PTEs on cold PLE / `token_embd.weight` shard mappings shadowed by
+    /// `PleIo` O_DIRECT and `fg_tok_cache` (read-only page-aligned `MADV_DONTNEED`).
+    pub fn release_cold_mmap_pages(&self) {
+        if self.cold_mmap_ranges.is_empty() {
+            return;
+        }
+        // SAFETY: page-aligned advisory MADV_DONTNEED on read-only shard mappings we own.
+        unsafe {
+            let ps = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let ps = if ps > 0 { ps } else { 4096 };
+            for &(addr, len) in &self.cold_mmap_ranges {
+                let p0 = addr;
+                let p1 = addr.saturating_add(len);
+                let a0 = (p0 + ps - 1) & !(ps - 1);
+                let a1 = p1 & !(ps - 1);
+                if a1 > a0 {
+                    libc::madvise(a0 as *mut c_void, a1 - a0, libc::MADV_DONTNEED);
+                }
+            }
+        }
+    }
+
+    /// Look up and dequantize one `token_embd.weight` row via `fg_tok_cache` (zero mmap faults).
+    pub fn embed_token(&self, tok: u32, out: &mut [f32]) -> Result<(), String> {
+        // SAFETY: valid model and output slice.
+        let rc = unsafe { fg_model_embed_token(self.m, tok as i32, out.as_mut_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("fg_model_embed_token({tok}): {rc}"))
+        }
+    }
+
+    /// Zero-copy view of repacked `output.weight` in `_dense_arena`, if available.
+    /// Returns `(QType, ptr, k, rows)`. Pointer is valid for the lifetime of `&self`.
+    pub fn repacked_output_weight(&self) -> Option<(kernels_sys::QType, *const u8, usize, usize)> {
+        let (qt, off, k, rows) = self.repacked_output?;
+        let arena = self._dense_arena.as_ref()?;
+        // SAFETY: `off` was placed inside `_dense_arena` when repacking `output.weight`.
+        Some((qt, unsafe { arena.ptr.add(off) }, k, rows))
     }
 }
 impl Drop for GraphModel {
@@ -843,6 +926,85 @@ impl GraphCtx {
     }
     /// Release the uncached prefill scratch allocator(s) (`c->galloc` and `c->mtp->galloc`) while
     /// leaving cached decode/verify `dslot` allocations intact. Returns the freed byte count.
+    /// Configure DFlash2 `hc_stream_mean` taps after 0-based layers `layers` (empty disables).
+    pub fn set_dflash_taps(&mut self, layers: &[i32]) -> Result<(), String> {
+        self.set_dflash_taps_mode(layers, false)
+    }
+
+    /// Configure DFlash2 target hidden-state taps (empty disables):
+    /// - `hc_mixed == false`: `hc_stream_mean` (`0.25 * sum res_hc`) after FFN of `layers[i]`.
+    /// - `hc_mixed == true`: `hc_mixed` (`attn_mix.cur`) entering attention of `layers[i]` (Qwen4-35B-A3B-DFlash2).
+    pub fn set_dflash_taps_mode(&mut self, layers: &[i32], hc_mixed: bool) -> Result<(), String> {
+        let ptr = if layers.is_empty() {
+            std::ptr::null()
+        } else {
+            layers.as_ptr()
+        };
+        let mode = i32::from(hc_mixed) as c_int;
+        // SAFETY: valid context and slice.
+        match unsafe { fg_ctx_set_dflash_taps_mode(self.c, ptr, layers.len() as c_int, mode) } {
+            0 => Ok(()),
+            r => Err(format!("fg_ctx_set_dflash_taps_mode: {r}")),
+        }
+    }
+
+    /// Number of trailing tokens captured into `dflash_taps` by the last decode/verify/prefill.
+    pub fn dflash_taps_n(&self) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_dflash_taps_n(self.c).max(0) as usize }
+    }
+
+    /// Flattened per-token tap dimension (`n_taps * embd`, e.g. `5 * 2048 = 10240`).
+    pub fn dflash_taps_dim(&self) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_dflash_taps_dim(self.c).max(0) as usize }
+    }
+
+    /// Borrow the contiguous tapped hidden states `[dflash_taps_n(), dflash_taps_dim()]` from the last run.
+    pub fn dflash_taps_slice(&self) -> &[f32] {
+        let n = self.dflash_taps_n();
+        let dim = self.dflash_taps_dim();
+        let len = n * dim;
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: valid context and buffer sized to at least `len` floats.
+        let ptr = unsafe { fg_ctx_dflash_taps_ptr(self.c) };
+        if ptr.is_null() {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+
+    /// Arm 100% lossless Progressive Mid-Verify Lane Dropping for the next linear verify call.
+    pub fn set_verify_survival(&mut self, surv: &[f32]) {
+        let ptr = if surv.is_empty() {
+            std::ptr::null()
+        } else {
+            surv.as_ptr()
+        };
+        // SAFETY: valid context and slice.
+        unsafe { fg_ctx_set_verify_survival(self.c, ptr, surv.len() as c_int) };
+    }
+
+    /// Number of verify lanes that actually survived mid-verify lane dropping in the last verify call.
+    pub fn active_lanes(&self) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_active_lanes(self.c).max(0) as usize }
+    }
+
+    /// Raw pointers for wiring `Qwen4Experts` mid-verify lane dropping directly to this `GraphCtx`.
+    pub fn verify_drop_handles(&mut self) -> (*mut i32, *const f32, *const u8) {
+        // SAFETY: valid context; pointers remain stable for the lifetime of `self`.
+        unsafe {
+            (
+                fg_ctx_active_lanes_ptr(self.c),
+                fg_ctx_lane_surv_ptr(self.c),
+                fg_ctx_lane_drop_enabled_ptr(self.c),
+            )
+        }
+    }
+
     pub fn release_prefill_scratch(&mut self) -> usize {
         // SAFETY: valid context; only frees & recreates uncached prefill gallocr buffers.
         unsafe { fg_ctx_release_prefill_scratch(self.c) }

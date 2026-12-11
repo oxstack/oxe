@@ -44,6 +44,10 @@ struct FuseBarrier {
     int64_t param = 0; // optional per-node geometry parameter (e.g. active experts for P5 router)
     const bool * tree_active = nullptr;           // non-null on P3 GDN verify nodes; true iff tree verify is running
     const int32_t (*tree_conv_tap)[4] = nullptr;  // [t][0..3] indices into [st0, st1, st2, qkv_0..qkv_{nt-1}]
+    const std::atomic<int> * active_lanes = nullptr; // non-null on verify nodes: mid-verify lane dropping cap
+    void * tap_ctx = nullptr;                     // non-null on tapped post-FFN hc_combine nodes (fg_ctx *)
+    int tap_slot = -1;                            // 0..n_taps-1 into fg_ctx::dflash_taps
+    int64_t tap_tok_off = 0;                      // token offset within ubatch for microbatch tapping
 
     static inline void spin_pause(uint32_t & spins) {
 #if defined(__aarch64__)
