@@ -1276,6 +1276,7 @@ fn minicpm5_npu_stage3_dualpipe_causality_parity() {
 
     // Stage 3 DualPipe (uA = [0..128), uB = [128..256)) on full Q4_K+Q6_K Emu!
     let mut dual = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    dual.set_dual_microbatch(Some(true));
     let backend: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
         8 << 20,
         1,

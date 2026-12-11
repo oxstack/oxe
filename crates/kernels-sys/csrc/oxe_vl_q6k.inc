@@ -14,7 +14,7 @@
 
 namespace {
 
-static void oxe_vl_q6k_1lane(int n, float * s0, const void * vx, const void * vy0, int nc) {
+static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void * vy0, int nc) {
     const int          nb      = n / QK_K;
     const uint8x16_t   m4b     = vdupq_n_u8(0x0f);
     const uint8x16_t   mask_lo = vdupq_n_u8(0x03);
@@ -264,7 +264,7 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
 
 static void oxe_vl_gemv_q6_K(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (nl == 1) {
-        oxe_vl_q6k_1lane(n, s[0], vx, vy[0], nc);
+        oxe_vl_q6k_1lane_impl(n, s[0], vx, vy[0], nc);
     } else if (nl <= 2) {
         oxe_vl_q6k_run<1>(n, s, vx, vy, nl, nc);
     } else if (nl <= 4) {
