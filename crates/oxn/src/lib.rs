@@ -41,9 +41,14 @@ pub const MOE_CAP_FFN: u32 = 1 << 0;
 pub const MOE_CAP_PER_EXPERT_WSLOT: u32 = 1 << 1;
 pub const HC_CAP_CHAIN: u32 = 1 << 2;
 pub const MOE_CAP_Q6K_8X8: u32 = 1 << 3;
+pub const HC_CAP_PRE_GATED: u32 = 1 << 4;
+pub const HC_CAP_SWIGLU: u32 = 1 << 5;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
+pub const HC_F_PRE_GATED: u32 = 0x01;
+pub const HC_F_SWIGLU: u32 = 0x02;
+pub const HC_F_KNOWN: u32 = HC_F_PRE_GATED | HC_F_SWIGLU;
 pub const HC_MAX_M: u32 = 512;
 
 /// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
@@ -235,6 +240,14 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_OP_HC_CHAIN` (bit 2 of `OXN_OP_INFO` `v[4]`).
     fn supports_hc_chain(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_HC_PRE_GATED` (bit 4 of `OXN_OP_INFO` `v[4]`).
+    fn supports_hc_pre_gated(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_HC_SWIGLU` (bit 5 of `OXN_OP_INFO` `v[4]`).
+    fn supports_hc_swiglu(&mut self) -> bool {
         false
     }
 }
