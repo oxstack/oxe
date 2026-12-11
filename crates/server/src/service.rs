@@ -85,6 +85,8 @@ pub struct State<E: Engine> {
     pub fair: crate::fair::Fair,
     /// the diagnostic env knobs, read once by the worker (`OXE_SERVER_LEGACY` ...)
     pub diag: crate::generate::DiagKnobs,
+    /// v0.5.4: tenant-scoped cross-turn Suffix Automaton LRU (`workspace_sam.rs`; `OXE_WORKSPACE_SAM`)
+    pub workspace_sam: Arc<crate::workspace_sam::WorkspaceSamStore>,
 }
 
 /// One unit of [`State::work`] (dropped = done with the worker).
@@ -184,7 +186,26 @@ impl<E: Engine> State<E> {
             echo_dir_off: Mutex::new(None),
             work: Default::default(),
             fair: crate::fair::Fair::from_env(),
+            workspace_sam: Arc::new(crate::workspace_sam::WorkspaceSamStore::from_env()),
         })
+    }
+
+    /// Build a tenant-scoped `WorkspaceSam` handle for this request, or `None` when `ephemeral`
+    /// is true or `WorkspaceSam` is disabled (`OXE_WORKSPACE_SAM=0`).
+    pub fn sam_scope(
+        &self,
+        api_key_hash: u64,
+        session: Option<&str>,
+        ephemeral: bool,
+    ) -> Option<crate::workspace_sam::WorkspaceSamScope> {
+        if ephemeral || !self.workspace_sam.is_enabled() {
+            return None;
+        }
+        let scope_key = session.unwrap_or(crate::workspace_sam::DEFAULT_SCOPE_KEY);
+        Some(crate::workspace_sam::WorkspaceSamScope::new(
+            crate::workspace_sam::WorkspaceSamKey::new(api_key_hash, scope_key),
+            self.workspace_sam.clone(),
+        ))
     }
 
     /// A request is starting: an idle re-prefill stops at its next chunk boundary (its partial
@@ -659,6 +680,27 @@ pub async fn handle_hints<E: Engine>(
     ephemeral: bool,
     hints: Hints,
 ) -> Reply {
+    handle_hints_with_key(
+        st, method, path, query, body, session, turn_kind, ephemeral, hints, 0,
+    )
+    .await
+}
+
+/// [`handle_hints`] with the authenticated API key's per-process tenant hash (`0` when no API
+/// key is configured) for strict multi-tenant `WorkspaceSam` isolation.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_hints_with_key<E: Engine>(
+    st: Arc<State<E>>,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    session: Option<String>,
+    turn_kind: Option<String>,
+    ephemeral: bool,
+    hints: Hints,
+    api_key_hash: u64,
+) -> Reply {
     // exact paths like llama-server (REVIEW S4: a trimmed `/v1/chat/completions/` ran as a chat
     // completion while the controller did not treat it as inference)
     let parse = || -> Result<Json, Reply> {
@@ -684,9 +726,9 @@ pub async fn handle_hints<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                v1_completion(st, b, None, true, false).await
+                v1_completion(st, b, None, true, false, 0).await
             } else {
-                v1_completion(st, b, session, false, hints.snapshot_keep).await
+                v1_completion(st, b, session, false, hints.snapshot_keep, api_key_hash).await
             }
         }
         ("GET", "/props") => Reply::Json(200, st.props()),
@@ -961,6 +1003,17 @@ pub async fn handle_hints<E: Engine>(
                         Some(h) if !s.hint_in_use(h) => echo.drop_hint_hash(h),
                         _ => 0,
                     };
+                    // v0.5.4: purge scoped WorkspaceSam alongside echo records
+                    st2.workspace_sam.purge_scope_key(&sid);
+                    match &hint {
+                        Some(h) if !s.hint_in_use(h) => {
+                            st2.workspace_sam.purge_hint_hash(h);
+                        }
+                        None => {
+                            st2.workspace_sam.purge_default_scopes();
+                        }
+                        _ => {}
+                    }
                     return Ok(json!({"freed_bytes": freed, "used_bytes": s.refresh_usage(), "ram_states": ram, "legacy_entries": legacy, "echo_records": echo_n}));
                 }
                 if scope == "hint" {
@@ -986,6 +1039,9 @@ pub async fn handle_hints<E: Engine>(
                     }
                     let s = w.states.as_ref().unwrap();
                     let echo_n = if s.hint_in_use(&h) { 0 } else { echo.drop_hint_hash(&h) };
+                    if !s.hint_in_use(&h) {
+                        st2.workspace_sam.purge_hint_hash(&h);
+                    }
                     return Ok(json!({"freed_bytes": freed, "used_bytes": s.refresh_usage(), "sessions": purged, "released": released, "ram_states": ram, "legacy_entries": legacy, "echo_records": echo_n}));
                 }
                 let freed = match (scope.as_str(), other_model) {
@@ -1010,6 +1066,7 @@ pub async fn handle_hints<E: Engine>(
                     w.live_blocks.clear();
                     w.preloaded = None;
                     echo.clear();
+                    st2.workspace_sam.clear_all();
                     let all = |_: &[u32]| true;
                     for ps in [w.store.as_mut(), w.sessions.as_mut()].into_iter().flatten() {
                         legacy += ps.remove_where(&all);
@@ -1084,6 +1141,7 @@ pub async fn handle_hints<E: Engine>(
                 if ephemeral { None } else { session },
                 ephemeral,
                 hints.snapshot_keep && !ephemeral,
+                if ephemeral { 0 } else { api_key_hash },
             )
             .await
         }
@@ -1093,9 +1151,18 @@ pub async fn handle_hints<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                chat_completion(st, b, None, None, true, false).await
+                chat_completion(st, b, None, None, true, false, 0).await
             } else {
-                chat_completion(st, b, session, turn_kind, false, hints.snapshot_keep).await
+                chat_completion(
+                    st,
+                    b,
+                    session,
+                    turn_kind,
+                    false,
+                    hints.snapshot_keep,
+                    api_key_hash,
+                )
+                .await
             }
         }
         _ => Reply::Json(404, api::error_json(404, "File Not Found")),
@@ -1668,6 +1735,7 @@ async fn completion<E: Engine>(
     session: Option<String>,
     ephemeral: bool,
     snapshot_keep: bool,
+    api_key_hash: u64,
 ) -> Reply {
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
@@ -1681,6 +1749,7 @@ async fn completion<E: Engine>(
     }
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
+    gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
     let prompt_json = b
         .get("prompt")
         .cloned()
@@ -1826,6 +1895,7 @@ async fn v1_completion<E: Engine>(
     session: Option<String>,
     ephemeral: bool,
     snapshot_keep: bool,
+    api_key_hash: u64,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -1904,6 +1974,7 @@ async fn v1_completion<E: Engine>(
     }
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
+    gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
     let t_tok = std::time::Instant::now();
     let prompt = match st.tokenize_prompt(&prompt_json, true) {
         Ok(p) => p,
@@ -2043,6 +2114,7 @@ async fn v1_completion<E: Engine>(
     Reply::Stream(rx)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn chat_completion<E: Engine>(
     st: Arc<State<E>>,
     mut b: Json,
@@ -2050,6 +2122,7 @@ async fn chat_completion<E: Engine>(
     turn_kind: Option<String>,
     ephemeral: bool,
     snapshot_keep: bool,
+    api_key_hash: u64,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -2107,6 +2180,7 @@ async fn chat_completion<E: Engine>(
     };
     gp.tokenize_ms = crate::generate::ms_since(t_tok);
     gp.ephemeral = ephemeral;
+    gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
     let echo_json = (echo.blocks > 0).then(|| echo.to_json());
     // HISTORY-REWRITE: the history turns fed as rendered, kept after the request (EchoStore::adopt)
     let adopt = (!echo.unspliced.is_empty()).then(|| {

@@ -21,10 +21,16 @@ const QWEN4_SNAP_MTP_UNSYNCED: u8 = 1;
 const QWEN4_SNAP_MTP_COMPACT: u8 = 2;
 const QWEN4_WARM_MAGIC: &[u8; 4] = b"QW4H";
 const PL_MAX_DEPTH: usize = 7; // T = 8 (matches 8-slot verify graph & DFlash2 block_size = 8)
+/// Runtime verify-graph slot cap supported by `qwen4exp::GraphCtx` (`FG_GRAPH_SLOTS`).
+/// Automatically widens to `16` once Track 2 exposes `GraphCtx::max_verify()` (replace this
+/// constant with `self.ctx.max_verify()` on merge).
+const DEFAULT_GRAPH_VERIFY_SLOTS: usize = 8;
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];
-const VERIFY_COST_PRIOR: [f32; 8] = [1.00, 1.16, 1.30, 1.44, 1.58, 1.72, 1.86, 2.00];
+const VERIFY_COST_PRIOR: [f32; qwen4exp::mtp_graph::MAX_VERIFY] = [
+    1.00, 1.16, 1.30, 1.44, 1.58, 1.72, 1.86, 2.00, 2.13, 2.25, 2.37, 2.48, 2.59, 2.70, 2.80, 2.90,
+];
 const MTP_DRAFT_COST_PRIOR: f32 = 0.04;
 const MOE_N_EXPERTS: f32 = 256.0;
 const MOE_TOP_K: f32 = 8.0;
@@ -32,7 +38,7 @@ const SIBLING_EXPERT_ALPHA_PRIOR: f32 = 0.65;
 const SIBLING_EXPERT_ALPHA_MIN: f32 = 0.45;
 const SIBLING_EXPERT_ALPHA_MAX: f32 = 0.90;
 
-/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=8`,
+/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=16`,
 /// per-token `blk.40` draft cost, and an expert-union sibling overlap discount (`sibling_alpha`)
 /// grounded in the 256-expert / top-8 MoE occupancy curve `256 * (1 - (1 - 8/256)^n_eff)`.
 ///
@@ -40,7 +46,7 @@ const SIBLING_EXPERT_ALPHA_MAX: f32 = 0.90;
 /// hardware timings, and distinguishes zero-draft-cost sibling branches (higher shared-prefix MoE
 /// expert overlap) from depth extensions (new position + serial `blk.40` draft cost).
 struct SpecCostModel {
-    verify_ms: [f32; 8],
+    verify_ms: [f32; qwen4exp::mtp_graph::MAX_VERIFY],
     draft_ms: f32,
     sibling_alpha: f32,
     calibrated: bool,
@@ -1003,34 +1009,85 @@ enum HybridHintSource {
     Ngram { gram: usize },
 }
 
-/// Merge a SAM (`min>=2`) or PromptLookup N-gram continuation chain into a DFlash2 verify tree
-/// (`<= max_nodes <= 8`), keeping the result strictly topological (`parents[i] < i`), strictly
-/// non-increasing in survival (`survivals[0] >= survivals[1] >= ...`), and duplicate-free.
-///
-/// - Matching prefix nodes already proposed by DFlash2 receive a confidence boost (`max(neural, prior)`).
-/// - Unmatched suffix tokens are grafted as a connected chain (extending a matching prefix or
-///   branching from root `0`), evicting only the lowest-survival non-ancestor leaves when full.
-/// - Returns `true` if the tree was modified (boosted or grafted).
-fn merge_history_into_dflash2_tree(
-    tree: &mut model::dflash::DFlash2TreeDraft,
+/// Unified verify tree holding up to `qwen4exp::mtp_graph::MAX_VERIFY` (16) topological nodes.
+/// Allows hybrid grafting (`live SAM` + `WorkspaceSam` + `PromptLookup`) to expand beyond
+/// `DFLASH2_MAX_BLOCK` (8) up to `MAX_VERIFY` (16) cleanly without evicting neural branches.
+#[derive(Clone, Debug)]
+struct VerifyTree {
+    len: usize,
+    tokens: [u32; qwen4exp::mtp_graph::MAX_VERIFY],
+    parents: [i32; qwen4exp::mtp_graph::MAX_VERIFY],
+    depth: [u8; qwen4exp::mtp_graph::MAX_VERIFY],
+    survivals: [f32; qwen4exp::mtp_graph::MAX_VERIFY],
+}
+
+impl Default for VerifyTree {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            tokens: [0; qwen4exp::mtp_graph::MAX_VERIFY],
+            parents: [-1; qwen4exp::mtp_graph::MAX_VERIFY],
+            depth: [0; qwen4exp::mtp_graph::MAX_VERIFY],
+            survivals: [0.0; qwen4exp::mtp_graph::MAX_VERIFY],
+        }
+    }
+}
+
+impl VerifyTree {
+    fn from_dflash2(tree: &model::dflash::DFlash2TreeDraft) -> Self {
+        let mut out = Self::default();
+        let n = tree.len.min(qwen4exp::mtp_graph::MAX_VERIFY);
+        out.len = n;
+        out.tokens[..n].copy_from_slice(&tree.tokens[..n]);
+        out.parents[..n].copy_from_slice(&tree.parents[..n]);
+        out.depth[..n].copy_from_slice(&tree.depth[..n]);
+        out.survivals[..n].copy_from_slice(&tree.survivals[..n]);
+        out
+    }
+
+    #[cfg(test)]
+    fn is_branching(&self) -> bool {
+        (1..self.len).any(|i| self.parents[i] != (i as i32) - 1)
+    }
+}
+
+/// Merge a SAM (`min>=2`), cross-turn `WorkspaceSam` (`min>=4`), or PromptLookup N-gram
+/// continuation chain into a [`VerifyTree`] (`<= max_nodes <= MAX_VERIFY = 16`), keeping the
+/// result strictly topological (`parents[i] < i`), strictly non-increasing in survival
+/// (`survivals[0] >= survivals[1] >= ...`), and duplicate-free.
+fn merge_history_into_verify_tree(
+    tree: &mut VerifyTree,
     hint_toks: &[u32],
     source: HybridHintSource,
     max_nodes: usize,
 ) -> bool {
-    const MAX_N: usize = model::dflash::DFLASH2_MAX_BLOCK;
+    const MAX_N: usize = qwen4exp::mtp_graph::MAX_VERIFY;
     let cap = max_nodes.clamp(1, MAX_N);
     if tree.len == 0 || hint_toks.is_empty() || cap <= 1 {
         return false;
     }
+    let wide = cap > model::dflash::DFLASH2_MAX_BLOCK;
     let (base_p, decay, max_graft) = match source {
-        HybridHintSource::Sam { min_match_tier } if min_match_tier >= 4 => {
-            (0.90f32, 0.92f32, 4usize.min(cap - 1))
-        }
-        HybridHintSource::Sam { min_match_tier } if min_match_tier == 3 => {
-            (0.80f32, 0.86f32, 4usize.min(cap - 1))
-        }
-        HybridHintSource::Sam { .. } => (0.68f32, 0.80f32, 3usize.min(cap - 1)),
-        HybridHintSource::Ngram { gram } if gram >= 5 => (0.85f32, 0.88f32, 4usize.min(cap - 1)),
+        HybridHintSource::Sam { min_match_tier } if min_match_tier >= 4 => (
+            0.90f32,
+            0.92f32,
+            (if wide { 8usize } else { 4usize }).min(cap - 1),
+        ),
+        HybridHintSource::Sam { min_match_tier } if min_match_tier == 3 => (
+            0.80f32,
+            0.86f32,
+            (if wide { 6usize } else { 4usize }).min(cap - 1),
+        ),
+        HybridHintSource::Sam { .. } => (
+            0.68f32,
+            0.80f32,
+            (if wide { 4usize } else { 3usize }).min(cap - 1),
+        ),
+        HybridHintSource::Ngram { gram } if gram >= 5 => (
+            0.85f32,
+            0.88f32,
+            (if wide { 6usize } else { 4usize }).min(cap - 1),
+        ),
         HybridHintSource::Ngram { gram } if gram == 4 => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
         HybridHintSource::Ngram { .. } => (0.62f32, 0.78f32, 2usize.min(cap - 1)),
     };
@@ -1132,7 +1189,7 @@ fn merge_history_into_dflash2_tree(
     // Re-emit in canonical topological (`parents[i] < i`) + monotonically non-increasing survival order.
     let mut emitted = [false; MAX_N];
     let mut old_to_new = [-1i32; MAX_N];
-    let mut out = model::dflash::DFlash2TreeDraft::default();
+    let mut out = VerifyTree::default();
     out.tokens[0] = toks[0];
     out.parents[0] = -1;
     out.depth[0] = 0;
@@ -1181,6 +1238,72 @@ fn merge_history_into_dflash2_tree(
     true
 }
 
+/// Build the trailing context slice `[..., anchor]` for `WorkspaceSam` queries without heap allocation.
+#[inline]
+fn build_workspace_sam_tail(
+    live_tokens: &[u32],
+    anchor: u32,
+    buf: &mut [u32; crate::workspace_sam::SAM_QUERY_WINDOW],
+) -> usize {
+    let max_hist = crate::workspace_sam::SAM_QUERY_WINDOW - 1;
+    let start = live_tokens.len().saturating_sub(max_hist);
+    let hist = &live_tokens[start..];
+    buf[..hist.len()].copy_from_slice(hist);
+    buf[hist.len()] = anchor;
+    hist.len() + 1
+}
+
+/// Arbitrate `0.00 ms` verbatim SAM bypass (`SAM-15`): query live `sam` first (`min_match >= 5`),
+/// then fall back to tenant-scoped `WorkspaceSam` (`min_match >= 6`). Returns `(hit, from_workspace)`.
+fn try_sam_bypass(
+    sam: &model::dflash::SuffixAutomaton,
+    sam_len_matches_pos: bool,
+    workspace_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    tail_slice: &[u32],
+    anchor: u32,
+    max_draft: usize,
+    out: &mut Vec<u32>,
+) -> (bool, bool) {
+    if max_draft < 4 {
+        out.clear();
+        return (false, false);
+    }
+    if sam_len_matches_pos && sam.try_draft(anchor, 5, 4, max_draft, out) {
+        return (true, false);
+    }
+    if let Some(scope) = workspace_scope {
+        if scope.try_draft_min_avail(tail_slice, 6, 4, max_draft, out) {
+            return (true, true);
+        }
+    }
+    (false, false)
+}
+
+/// Merge a SAM (`min>=2`) or PromptLookup N-gram continuation chain into a DFlash2 verify tree
+/// (`<= max_nodes <= DFLASH2_MAX_BLOCK`), keeping the result strictly topological and monotonic.
+#[cfg(test)]
+fn merge_history_into_dflash2_tree(
+    tree: &mut model::dflash::DFlash2TreeDraft,
+    hint_toks: &[u32],
+    source: HybridHintSource,
+    max_nodes: usize,
+) -> bool {
+    let cap = max_nodes.clamp(1, model::dflash::DFLASH2_MAX_BLOCK);
+    let mut vt = VerifyTree::from_dflash2(tree);
+    if !merge_history_into_verify_tree(&mut vt, hint_toks, source, cap) {
+        return false;
+    }
+    let n = vt.len.min(model::dflash::DFLASH2_MAX_BLOCK);
+    let mut out = model::dflash::DFlash2TreeDraft::default();
+    out.len = n;
+    out.tokens[..n].copy_from_slice(&vt.tokens[..n]);
+    out.parents[..n].copy_from_slice(&vt.parents[..n]);
+    out.depth[..n].copy_from_slice(&vt.depth[..n]);
+    out.survivals[..n].copy_from_slice(&vt.survivals[..n]);
+    *tree = out;
+    true
+}
+
 struct Qwen4DFlash2 {
     model: model::dflash::DFlash2Model,
     pool: sched::Pool,
@@ -1200,6 +1323,7 @@ struct Qwen4DFlash2 {
     tree_steps: u64,
     hybrid_steps: u64,
     sam_steps: u64,
+    workspace_sam_steps: u64,
     sam_drafted: u64,
     sam_accepted: u64,
     draft_s: f64,
@@ -1215,6 +1339,7 @@ pub struct Qwen4DFlash2Stats {
     pub tree_steps: u64,
     pub hybrid_steps: u64,
     pub sam_steps: u64,
+    pub workspace_sam_steps: u64,
     pub sam_drafted: u64,
     pub sam_accepted: u64,
     pub drafted: u64,
@@ -1368,6 +1493,8 @@ pub struct Qwen4Engine {
     spec_accepted: u64,
     spec_cost: SpecCostModel,
     cold_mmap_tick: u64,
+    sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
+    sam_scope_new_turn: bool,
 }
 
 impl Drop for Qwen4Engine {
@@ -1771,7 +1898,7 @@ impl Qwen4Engine {
                 tree_enabled,
                 hybrid_tree_enabled,
                 tree_tau_stop,
-                sam_draft_buf: Vec::with_capacity(PL_MAX_DEPTH),
+                sam_draft_buf: Vec::with_capacity(qwen4exp::mtp_graph::MAX_VERIFY),
                 tap_gather_buf: vec![0.0f32; qwen4exp::mtp_graph::MAX_VERIFY * tap_dim],
                 max_depth: max_d,
                 depth: max_d,
@@ -1780,6 +1907,7 @@ impl Qwen4Engine {
                 tree_steps: 0,
                 hybrid_steps: 0,
                 sam_steps: 0,
+                workspace_sam_steps: 0,
                 sam_drafted: 0,
                 sam_accepted: 0,
                 draft_s: 0.0,
@@ -1927,6 +2055,8 @@ impl Qwen4Engine {
             spec_accepted: 0,
             spec_cost: SpecCostModel::new(),
             cold_mmap_tick: 0,
+            sam_scope: None,
+            sam_scope_new_turn: false,
         })
     }
 
@@ -1936,6 +2066,7 @@ impl Qwen4Engine {
             tree_steps: df.tree_steps,
             hybrid_steps: df.hybrid_steps,
             sam_steps: df.sam_steps,
+            workspace_sam_steps: df.workspace_sam_steps,
             sam_drafted: df.sam_drafted,
             sam_accepted: df.sam_accepted,
             drafted: self.spec_drafted,
@@ -1963,14 +2094,33 @@ impl Qwen4Engine {
         }
     }
 
-    /// Maximum total verify tokens `T` supported by the expert pool without cache thrashing.
+    /// Clamp runtime verify width `T` to both the graph slot cap (`FG_GRAPH_SLOTS` -> `16` after
+    /// Track 2 lands), `qwen4exp::mtp_graph::MAX_VERIFY` (16), and the expert pool's `per_token_cap`.
+    #[inline]
+    fn verify_cap_with_graph_slots(expert_cap: Option<usize>, graph_max_verify: usize) -> usize {
+        let hw_cap = graph_max_verify.min(qwen4exp::mtp_graph::MAX_VERIFY);
+        let cap = expert_cap.unwrap_or(hw_cap);
+        cap.clamp(1, hw_cap)
+    }
+
+    /// Maximum total verify tokens `T` supported by the graph & expert pool without cache thrashing.
     #[inline]
     fn verify_cap(&self) -> usize {
-        let cap = self
-            ._experts
-            .as_ref()
-            .map_or(PL_MAX_DEPTH + 1, |e| e.per_token_cap());
-        cap.clamp(1, (PL_MAX_DEPTH + 1).min(qwen4exp::mtp_graph::MAX_VERIFY))
+        let expert_cap = self._experts.as_ref().map(|e| e.per_token_cap());
+        Self::verify_cap_with_graph_slots(expert_cap, DEFAULT_GRAPH_VERIFY_SLOTS)
+    }
+
+    /// Observe committed prompt or generated tokens into the active tenant-scoped `WorkspaceSam`.
+    /// No-op when `self.sam_scope` is `None` (ephemeral requests or `OXE_WORKSPACE_SAM=0`).
+    #[inline]
+    fn observe_workspace_sam(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        if let Some(scope) = &self.sam_scope {
+            scope.observe_stream(tokens, self.sam_scope_new_turn);
+            self.sam_scope_new_turn = false;
+        }
     }
 
     /// Flush any deferred blk.40 prefill/prompt-lookup catch-up pass.
@@ -2092,6 +2242,7 @@ impl Qwen4Engine {
                 if !quiet {
                     self.ctx.release_prefill_scratch();
                 }
+                self.observe_workspace_sam(tokens);
                 return Ok(());
             }
         }
@@ -2136,16 +2287,20 @@ impl Qwen4Engine {
             self._model.release_cold_mmap_pages();
         }
         self.lookup.extend(tokens);
+        self.observe_workspace_sam(tokens);
         Ok(())
     }
 
     /// Run one 100% lossless Qwen4 DFlash2 speculative cycle:
-    /// 1. O(1) Suffix Automaton (SAM) fast-path bypass (`0.00 ms` draft + lazy tap queue),
+    /// 1. O(1) Suffix Automaton (`live SAM` `min>=5`, fallback to scoped `WorkspaceSam` `min>=6`)
+    ///    fast-path bypass (`0.00 ms` draft, up to `SAM-15` when `MAX_VERIFY=16` + lazy tap queue),
     /// 2. Otherwise single-job `DFlash2Model::draft_tree_block` (default ON via `OXE_DFLASH2_TREE=1`,
-    ///    falling back to linear `draft_block` when `OXE_DFLASH2_TREE=0`),
-    /// 3. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run 8-slot tree/chain verify,
+    ///    falling back to linear `draft_block` when `OXE_DFLASH2_TREE=0`), grafting `live SAM`
+    ///    (`min>=2`), cross-turn `WorkspaceSam` (`min>=4`), or `PromptLookup` (`gram>=3`) into a
+    ///    unified `VerifyTree` up to `verify_max_nodes <= MAX_VERIFY` (16),
+    /// 3. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run tree/chain verify,
     /// 4. Walk accepted path within `0..n_active`, `commit_tree`/`commit`, gather `dflash_taps` along
-    ///    `path[0..commit_m]` (NEVER contiguous on trees!), and update SAM.
+    ///    `path[0..commit_m]` (NEVER contiguous on trees!), and update live SAM + `WorkspaceSam`.
     fn run_dflash2_cycle(
         &mut self,
         token: u32,
@@ -2154,13 +2309,15 @@ impl Qwen4Engine {
         let pos = self.ctx.pos();
         let avail = self.context.saturating_sub(pos + 1);
         let df_depth = self.dflash2.as_ref().unwrap().depth;
-        let max_draft = self
+        let verify_max_nodes = self
             .verify_cap()
-            .saturating_sub(1)
-            .min(avail)
-            .min(df_depth)
+            .min(qwen4exp::mtp_graph::MAX_VERIFY)
+            .min(1 + avail);
+        let sam_max_draft = verify_max_nodes.saturating_sub(1).min(df_depth);
+        let neural_max_draft = sam_max_draft
+            .min(self.dflash2.as_ref().unwrap().max_depth)
             .min(model::dflash::DFLASH2_MAX_DRAFT);
-        if max_draft == 0 {
+        if sam_max_draft == 0 {
             return Ok(None);
         }
         if token as usize >= self.logits.len() {
@@ -2172,10 +2329,14 @@ impl Qwen4Engine {
         vtoks[0] = token as i32;
         parents[0] = -1;
 
-        let (n_draft, used_sam, used_hybrid, surv_len, surv_arr) = {
+        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+        let (n_draft, used_sam, used_ws_sam, used_hybrid, surv_len, surv_arr) = {
             let df = self.dflash2.as_mut().unwrap();
             df.model.observe_tokens(&[token]);
             df.hot_vocab.observe(&[token]);
+
+            let tail_len = build_workspace_sam_tail(df.sam.tokens(), token, &mut tail_buf);
+            let tail_slice = &tail_buf[..tail_len];
 
             let ext_lm = self
                 ._model
@@ -2199,14 +2360,25 @@ impl Qwen4Engine {
                     }
                 });
 
-            if df.sam_enabled
-                && max_draft >= 4
-                && df.sam.len() == pos
-                && df
-                    .sam
-                    .try_draft(token, 5, 4, max_draft, &mut df.sam_draft_buf)
-            {
-                let k = df.sam_draft_buf.len();
+            let (sam_hit, ws_sam_hit) = if df.sam_enabled {
+                try_sam_bypass(
+                    &df.sam,
+                    df.sam.len() == pos,
+                    self.sam_scope.as_ref(),
+                    tail_slice,
+                    token,
+                    sam_max_draft,
+                    &mut df.sam_draft_buf,
+                )
+            } else {
+                (false, false)
+            };
+
+            if sam_hit {
+                let k = df
+                    .sam_draft_buf
+                    .len()
+                    .min(verify_max_nodes.saturating_sub(1));
                 for i in 0..k {
                     vtoks[1 + i] = df.sam_draft_buf[i] as i32;
                     parents[1 + i] = i as i32;
@@ -2214,25 +2386,27 @@ impl Qwen4Engine {
                 (
                     k,
                     true,
+                    ws_sam_hit,
                     false,
                     0usize,
-                    [1.0f32; model::dflash::DFLASH2_MAX_BLOCK],
+                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
                 )
-            } else if df.tree_enabled {
+            } else if df.tree_enabled && neural_max_draft > 0 {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
                     .map_err(EngineError)?;
-                let max_nodes = (1 + max_draft).min(model::dflash::DFLASH2_MAX_BLOCK);
+                let neural_max_nodes = (1 + neural_max_draft).min(model::dflash::DFLASH2_MAX_BLOCK);
+                let hybrid_max_nodes = verify_max_nodes.min(1 + sam_max_draft);
                 let tau_stop = df.tree_tau_stop;
                 let td = std::time::Instant::now();
-                let mut tree = {
+                let tree = {
                     let _pin = PinCpu0Guard::enter();
                     df.model.draft_tree_block(
                         &df.pool,
                         token,
                         &df.anchor_emb,
                         pos,
-                        max_nodes,
+                        neural_max_nodes,
                         tau_stop,
                         ext_lm,
                     )
@@ -2241,26 +2415,34 @@ impl Qwen4Engine {
                 df.draft_s += dt_s;
                 self.spec_cost.observe_draft((dt_s * 1e3) as f32);
 
-                // Hybrid `SAM (min>=2) + N-gram + DFlash2` unified verify tree:
-                // solves DFlash2's `swa=2048` blindness on 6K-64K prompts and injects high-ID
-                // prompt tokens directly into the tree verified losslessly against the target.
+                let mut vtree = VerifyTree::from_dflash2(&tree);
+
+                // Hybrid `live SAM (min>=2) + WorkspaceSam (min>=4) + N-gram + DFlash2` unified
+                // verify tree (expands cleanly up to `verify_max_nodes <= 16`): solves DFlash2's
+                // `swa=2048` blindness on 6K-64K prompts and multi-turn coding sessions.
                 let mut grafted_hybrid = false;
-                if df.hybrid_tree_enabled && max_nodes >= 2 {
-                    let hint_src = if df.sam_enabled && df.sam.len() == pos {
+                if df.hybrid_tree_enabled && hybrid_max_nodes >= 2 {
+                    let live_hint = if df.sam_enabled && df.sam.len() == pos {
                         if df
                             .sam
-                            .try_draft(token, 4, 1, max_draft, &mut df.sam_draft_buf)
+                            .try_draft(token, 4, 1, sam_max_draft, &mut df.sam_draft_buf)
                         {
                             Some(HybridHintSource::Sam { min_match_tier: 4 })
-                        } else if df
-                            .sam
-                            .try_draft(token, 3, 1, max_draft, &mut df.sam_draft_buf)
-                        {
+                        } else if df.sam.try_draft(
+                            token,
+                            3,
+                            1,
+                            sam_max_draft,
+                            &mut df.sam_draft_buf,
+                        ) {
                             Some(HybridHintSource::Sam { min_match_tier: 3 })
-                        } else if df
-                            .sam
-                            .try_draft(token, 2, 1, max_draft, &mut df.sam_draft_buf)
-                        {
+                        } else if df.sam.try_draft(
+                            token,
+                            2,
+                            1,
+                            sam_max_draft,
+                            &mut df.sam_draft_buf,
+                        ) {
                             Some(HybridHintSource::Sam { min_match_tier: 2 })
                         } else {
                             None
@@ -2268,28 +2450,71 @@ impl Qwen4Engine {
                     } else {
                         None
                     };
-                    let hint_src = hint_src.or_else(|| {
-                        let gram =
-                            self.lookup
-                                .propose_for_hybrid(token, max_draft, &mut df.sam_draft_buf);
-                        (gram >= 3).then_some(HybridHintSource::Ngram { gram })
-                    });
-                    if let Some(src) = hint_src {
-                        grafted_hybrid = merge_history_into_dflash2_tree(
-                            &mut tree,
+                    if let Some(src) = live_hint {
+                        grafted_hybrid = merge_history_into_verify_tree(
+                            &mut vtree,
                             &df.sam_draft_buf,
                             src,
-                            max_nodes,
+                            hybrid_max_nodes,
                         );
+                    } else if df.sam_enabled {
+                        // Cross-turn WorkspaceSam hybrid tree grafting (`min_match >= 4`).
+                        let ws_branches = self
+                            .sam_scope
+                            .as_ref()
+                            .map(|scope| scope.query_tree_branches(tail_slice, 4, 2, sam_max_draft))
+                            .unwrap_or_default();
+                        if !ws_branches.is_empty() {
+                            for (match_len, branch) in &ws_branches {
+                                if merge_history_into_verify_tree(
+                                    &mut vtree,
+                                    branch,
+                                    HybridHintSource::Sam {
+                                        min_match_tier: (*match_len).min(6),
+                                    },
+                                    hybrid_max_nodes,
+                                ) {
+                                    grafted_hybrid = true;
+                                }
+                            }
+                        } else {
+                            let gram = self.lookup.propose_for_hybrid(
+                                token,
+                                sam_max_draft,
+                                &mut df.sam_draft_buf,
+                            );
+                            if gram >= 3 {
+                                grafted_hybrid = merge_history_into_verify_tree(
+                                    &mut vtree,
+                                    &df.sam_draft_buf,
+                                    HybridHintSource::Ngram { gram },
+                                    hybrid_max_nodes,
+                                );
+                            }
+                        }
+                    } else {
+                        let gram = self.lookup.propose_for_hybrid(
+                            token,
+                            sam_max_draft,
+                            &mut df.sam_draft_buf,
+                        );
+                        if gram >= 3 {
+                            grafted_hybrid = merge_history_into_verify_tree(
+                                &mut vtree,
+                                &df.sam_draft_buf,
+                                HybridHintSource::Ngram { gram },
+                                hybrid_max_nodes,
+                            );
+                        }
                     }
                 }
 
-                let mut n_nodes = tree.len.min(max_nodes);
+                let mut n_nodes = vtree.len.min(hybrid_max_nodes);
                 if df.conf_thresh > 0.0 && n_nodes > 2 {
-                    // Because `tree.survivals` is monotonically non-increasing and topological,
+                    // Because `vtree.survivals` is monotonically non-increasing and topological,
                     // every prefix `0..keep` is a valid connected rooted subtree.
                     let mut keep = 2usize;
-                    while keep < n_nodes && tree.survivals[keep] >= df.conf_thresh {
+                    while keep < n_nodes && vtree.survivals[keep] >= df.conf_thresh {
                         keep += 1;
                     }
                     n_nodes = keep;
@@ -2298,16 +2523,16 @@ impl Qwen4Engine {
                     // wall-times and sibling MoE overlap while keeping 100% width on high-acceptance spans.
                     n_nodes = self.spec_cost.prune_dflash2_tree(
                         n_nodes,
-                        &tree.parents[..n_nodes],
-                        &tree.survivals[..n_nodes],
+                        &vtree.parents[..n_nodes],
+                        &vtree.survivals[..n_nodes],
                     );
                 }
                 for i in 0..n_nodes {
-                    vtoks[i] = tree.tokens[i] as i32;
-                    parents[i] = tree.parents[i];
+                    vtoks[i] = vtree.tokens[i] as i32;
+                    parents[i] = vtree.parents[i];
                 }
                 let k = n_nodes.saturating_sub(1);
-                (k, false, grafted_hybrid, n_nodes, tree.survivals)
+                (k, false, false, grafted_hybrid, n_nodes, vtree.survivals)
             } else {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
@@ -2315,8 +2540,14 @@ impl Qwen4Engine {
                 let td = std::time::Instant::now();
                 let draft = {
                     let _pin = PinCpu0Guard::enter();
-                    df.model
-                        .draft_block(&df.pool, token, &df.anchor_emb, pos, max_draft, ext_lm)
+                    df.model.draft_block(
+                        &df.pool,
+                        token,
+                        &df.anchor_emb,
+                        pos,
+                        neural_max_draft,
+                        ext_lm,
+                    )
                 };
                 let dt_s = td.elapsed().as_secs_f64();
                 df.draft_s += dt_s;
@@ -2330,8 +2561,8 @@ impl Qwen4Engine {
                     }
                     k = keep;
                 } else if k > 1 {
-                    const CHAIN_PARENTS: [i32; model::dflash::DFLASH2_MAX_BLOCK] =
-                        [-1, 0, 1, 2, 3, 4, 5, 6];
+                    const CHAIN_PARENTS: [i32; qwen4exp::mtp_graph::MAX_VERIFY] =
+                        [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
                     let n_nodes = (k + 1).min(model::dflash::DFLASH2_MAX_BLOCK);
                     let keep = self.spec_cost.prune_dflash2_tree(
                         n_nodes,
@@ -2344,13 +2575,16 @@ impl Qwen4Engine {
                     vtoks[1 + i] = draft.tokens[i] as i32;
                     parents[1 + i] = i as i32;
                 }
-                (k, false, false, k + 1, draft.survivals)
+                let mut surv_full = [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
+                let copy_n = (k + 1).min(draft.survivals.len());
+                surv_full[..copy_n].copy_from_slice(&draft.survivals[..copy_n]);
+                (k, false, false, false, copy_n, surv_full)
             }
         };
 
         if n_draft == 0 {
             eprintln!(
-                "qwen4-dflash2: empty draft at pos={pos} token={token} max_draft={max_draft} used_sam={used_sam} kv_len={}",
+                "qwen4-dflash2: empty draft at pos={pos} token={token} max_draft={sam_max_draft} used_sam={used_sam} kv_len={}",
                 self.dflash2.as_ref().unwrap().model.kv_len()
             );
             return Ok(None);
@@ -2506,10 +2740,14 @@ impl Qwen4Engine {
             }
             if used_sam {
                 df.sam_steps += 1;
+                if used_ws_sam {
+                    df.workspace_sam_steps += 1;
+                }
                 df.sam_drafted += n_draft as u64;
                 df.sam_accepted += accepted as u64;
             }
         }
+        self.observe_workspace_sam(&committed_toks[..commit_m]);
 
         self.cold_mmap_tick += 1;
         if self.cold_mmap_tick % 256 == 0 {
@@ -3017,11 +3255,14 @@ impl Qwen4Engine {
         }
 
         let mut committed_toks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut committed_u32 = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
         for r in 0..commit_m {
             let idx = path[r] as usize;
             committed_toks[r] = vtoks[idx];
+            committed_u32[r] = vtoks[idx] as u32;
             self.lookup.push(vtoks[idx] as u32);
         }
+        self.observe_workspace_sam(&committed_u32[..commit_m]);
 
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
@@ -3117,6 +3358,9 @@ impl Engine for Qwen4Engine {
         self.lookup.clear();
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
         if let Some(m) = &mut self.mtp {
             m.pending_h.fill(0.0);
             m.pending_catchup = None;
@@ -3225,7 +3469,12 @@ impl Engine for Qwen4Engine {
             return 0;
         }
         if let Some(df) = &self.dflash2 {
-            return df.max_depth.min(self.verify_cap().saturating_sub(1));
+            let hw_max = self.verify_cap().saturating_sub(1);
+            return if df.sam_enabled {
+                hw_max
+            } else {
+                df.max_depth.min(hw_max)
+            };
         }
         match &self.mtp {
             Some(m) => m.max_depth,
@@ -3233,8 +3482,14 @@ impl Engine for Qwen4Engine {
         }
     }
     fn spec_set_depth(&mut self, depth: usize) {
+        let hw_max = self.verify_cap().saturating_sub(1).max(1);
         if let Some(df) = &mut self.dflash2 {
-            df.depth = depth.clamp(1, df.max_depth);
+            let cap = if df.sam_enabled {
+                hw_max
+            } else {
+                df.max_depth.min(hw_max)
+            };
+            df.depth = depth.clamp(1, cap.max(1));
         }
         if let Some(m) = &mut self.mtp {
             m.depth = depth.clamp(1, m.max_depth);
@@ -3245,6 +3500,10 @@ impl Engine for Qwen4Engine {
     }
     fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.ctx.set_abort(flag);
+    }
+    fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
+        self.sam_scope_new_turn = scope.is_some();
+        self.sam_scope = scope;
     }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
         self.flush_mtp_catchup()?;
@@ -3261,6 +3520,9 @@ impl Engine for Qwen4Engine {
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
         self.ctx
             .restore_recurrent(s.pos, &s.rec)
             .map_err(EngineError)?;
@@ -3363,6 +3625,9 @@ impl Engine for Qwen4Engine {
             .map_err(EngineError)?;
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
         self.lookup.rebuild(&toks);
         if let Some(df) = &mut self.dflash2 {
             df.model.invalidate_kv_keep_pos(n_pos);
@@ -3465,6 +3730,9 @@ impl Engine for Qwen4Engine {
         }
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
         let u32_toks: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         self.lookup.rebuild(&u32_toks);
         if let Some(df) = &mut self.dflash2 {
@@ -4875,5 +5143,168 @@ mod tests {
             + 1;
         assert!(tree2.survivals[idx_500] >= 0.73);
         assert!(tree2.tokens[1..tree2.len].contains(&501));
+    }
+
+    #[test]
+    fn sam15_and_max_verify_16_path_and_runtime_cap_clamping() {
+        // 1. Runtime verify cap clamps cleanly across pre-Track-2 (8), Track-2 (16), oversized (32),
+        //    and small expert pool quotas.
+        assert_eq!(Qwen4Engine::verify_cap_with_graph_slots(None, 8), 8);
+        assert_eq!(Qwen4Engine::verify_cap_with_graph_slots(None, 16), 16);
+        assert_eq!(
+            Qwen4Engine::verify_cap_with_graph_slots(None, 32),
+            qwen4exp::mtp_graph::MAX_VERIFY
+        );
+        assert_eq!(Qwen4Engine::verify_cap_with_graph_slots(Some(6), 16), 6);
+        assert_eq!(Qwen4Engine::verify_cap_with_graph_slots(Some(24), 16), 16);
+
+        // 2. Live SAM drafts SAM-15 (15 verbatim tokens) when max_draft == 15.
+        let mut live_sam = model::dflash::SuffixAutomaton::new();
+        let span: Vec<u32> = (100..125).collect();
+        live_sam.extend_slice(&span);
+        // Append prefix [100..104] so anchor=104 completes a 5-token match with 15+ continuation.
+        live_sam.extend_slice(&[100, 101, 102, 103]);
+        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+        let tlen = build_workspace_sam_tail(live_sam.tokens(), 104, &mut tail_buf);
+        let mut draft_buf = Vec::new();
+        let (hit, from_ws) = try_sam_bypass(
+            &live_sam,
+            true,
+            None,
+            &tail_buf[..tlen],
+            104,
+            15,
+            &mut draft_buf,
+        );
+        assert!(hit && !from_ws);
+        assert_eq!(draft_buf.len(), 15);
+        assert_eq!(draft_buf, (105..120).collect::<Vec<u32>>());
+
+        // 3. After `reset()` wipes live SAM, cross-turn WorkspaceSam (`min_match >= 6`) recovers
+        //    SAM-15 (`0.00 ms` bypass) on non-ephemeral scope, while `None` (ephemeral) skips it!
+        let ws_store = std::sync::Arc::new(crate::workspace_sam::WorkspaceSamStore::new());
+        let ws_key = crate::workspace_sam::WorkspaceSamKey::new(42, "coding-sess");
+        ws_store.observe_tokens(&ws_key, &span);
+        let ws_scope = crate::workspace_sam::WorkspaceSamScope::new(ws_key, ws_store);
+
+        live_sam.reset();
+        live_sam.extend_slice(&[100, 101, 102, 103, 104]);
+        let tlen2 = build_workspace_sam_tail(live_sam.tokens(), 105, &mut tail_buf);
+
+        // Ephemeral (`None`): must NOT read WorkspaceSam.
+        let (hit_eph, from_ws_eph) = try_sam_bypass(
+            &live_sam,
+            true,
+            None,
+            &tail_buf[..tlen2],
+            105,
+            15,
+            &mut draft_buf,
+        );
+        assert!(!hit_eph && !from_ws_eph);
+
+        // Non-ephemeral (`Some(ws_scope)`): matches 6-token suffix [100..=105] -> drafts 15 tokens!
+        let (hit_ws, from_ws_ws) = try_sam_bypass(
+            &live_sam,
+            true,
+            Some(&ws_scope),
+            &tail_buf[..tlen2],
+            105,
+            15,
+            &mut draft_buf,
+        );
+        assert!(hit_ws && from_ws_ws);
+        assert_eq!(draft_buf.len(), 15);
+        assert_eq!(draft_buf, (106..121).collect::<Vec<u32>>());
+
+        // 4. Verify `walk_verified_tree_path` accepts all 16 nodes (1 anchor + 15 SAM drafts).
+        let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        vtoks[0] = 105;
+        for i in 0..15 {
+            vtoks[1 + i] = draft_buf[i] as i32;
+            parents[1 + i] = i as i32;
+        }
+        let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut argmaxes = Vec::new();
+        let cm = walk_verified_tree_path(
+            &vtoks,
+            &parents,
+            16,
+            |cur| (106 + cur) as u32,
+            &mut path,
+            &mut argmaxes,
+        );
+        assert_eq!(cm, 16);
+        assert_eq!(argmaxes.len(), 16);
+        assert_eq!(path[15], 15);
+    }
+
+    #[test]
+    fn hybrid_verify_tree_expands_to_16_nodes_with_workspace_sam() {
+        let ws_store = std::sync::Arc::new(crate::workspace_sam::WorkspaceSamStore::new());
+        let ws_key = crate::workspace_sam::WorkspaceSamKey::new(7, "workspace-16");
+        // Two prior turns sharing 4-token suffix [10, 11, 12, 13] with two distinct continuations.
+        ws_store.observe_tokens(&ws_key, &[10, 11, 12, 13, 801, 802, 803, 804, 805, 806]);
+        ws_store.observe_tokens(&ws_key, &[10, 11, 12, 13, 901, 902, 903, 904, 905, 906]);
+
+        let branches = ws_store.query_tree_branches(&ws_key, &[10, 11, 12, 13], 4, 2, 15);
+        assert_eq!(branches.len(), 2);
+
+        // Start from an 8-node DFlash2 neural tree and expand up to MAX_VERIFY = 16!
+        let mut neural = model::dflash::DFlash2TreeDraft::default();
+        neural.len = 8;
+        neural.tokens = [13, 20, 30, 40, 50, 60, 70, 80];
+        neural.parents = [-1, 0, 1, 2, 3, 4, 5, 6];
+        neural.depth = [0, 1, 2, 3, 4, 5, 6, 7];
+        neural.survivals = [1.0, 0.92, 0.85, 0.78, 0.70, 0.62, 0.55, 0.48];
+
+        let mut vtree = VerifyTree::from_dflash2(&neural);
+        for (mlen, seq) in &branches {
+            assert!(merge_history_into_verify_tree(
+                &mut vtree,
+                seq,
+                HybridHintSource::Sam {
+                    min_match_tier: (*mlen).min(6),
+                },
+                qwen4exp::mtp_graph::MAX_VERIFY,
+            ));
+        }
+
+        // Expanded cleanly to 16 nodes (retaining neural + cross-turn SAM branches!).
+        assert!(vtree.len > 8 && vtree.len <= qwen4exp::mtp_graph::MAX_VERIFY);
+        assert!(vtree.is_branching());
+        assert_eq!(vtree.tokens[0], 13);
+        assert_eq!(vtree.parents[0], -1);
+        assert!(vtree.tokens[1..vtree.len].contains(&901));
+        assert!(vtree.tokens[1..vtree.len].contains(&801));
+        assert!(vtree.tokens[1..vtree.len].contains(&20));
+
+        // Verify strict topological order, depth, monotonic survival, and no duplicate siblings.
+        for i in 1..vtree.len {
+            let p = vtree.parents[i];
+            assert!(p >= 0 && (p as usize) < i);
+            assert_eq!(vtree.depth[i], vtree.depth[p as usize] + 1);
+            assert!(vtree.survivals[i] <= vtree.survivals[i - 1] + 1e-6);
+            for j in (i + 1)..vtree.len {
+                if vtree.parents[j] == p {
+                    assert_ne!(vtree.tokens[i], vtree.tokens[j]);
+                }
+            }
+        }
+
+        // SpecCostModel calibrates and prunes cleanly up to 16 nodes!
+        let mut cost = SpecCostModel::new();
+        cost.observe_verify_tree(
+            16,
+            SpecCostModel::count_tree_siblings(&vtree.parents[..vtree.len]),
+            42.0,
+        );
+        let kept = cost.prune_dflash2_tree(
+            vtree.len,
+            &vtree.parents[..vtree.len],
+            &vtree.survivals[..vtree.len],
+        );
+        assert!(kept >= 8 && kept <= vtree.len);
     }
 }
