@@ -1,19 +1,52 @@
-//! Opt-in synchronous dense prefill. Immutable scheduling, original GGUF inputs,
-//! and a fault latch; decode never uses this module. No environment auto-enable.
+//! Opt-in Hexagon HMX dense + MoE prefill offload for `minicpm5_moe` / `qwen35moe` / `qwen35`.
+//!
+//! - Stage 1: W8 dense weights (~842–933 MiB in 7–8 × 128 MiB slabs), compact 64 MiB dense staging
+//!   (2×16 MiB act + 32 MiB out), prepare-time dense linear fusion (`attn_q+gate`, `ffn_gate+up`),
+//!   dedicated `npu-rpc` worker thread (`Arc<NpuCtx>` lock-free activation packing), cooperative
+//!   multi-thread NEON pack/unpack with L1-hot fused residual add, and concurrent CPU+HMX dense split.
+//! - Stage 2: Native `OXN_OP_MOE_FFN` (`Q4_K` / `Q5_K` / `Q6_K`), `MoeStaging` (224 MiB, 4 slots),
+//!   Best-Fit-Decreasing zero-copy `rpcmem` hot-expert tier within `HOT_TIER_PD_CAP = 3072 MiB` and
+//!   `<= 32` FastRPC slots, shared-expert fusion into slot 0, and 2-batch pipelined MoE execution.
+//! - Stage 3: Ping-pong double-buffered activation (`act[0]`/`act[1]`) and `MoeStaging` halves
+//!   supporting DualPipe two-microbatch (`uA + uB`) CPU↔HMX overlap in `engine/prefill.rs`.
+//! - Faults latch permanently to CPU fallback for the lifetime of the context; decode never uses
+//!   this module.
 use crate::{
     npu_rows::GgufRows,
-    plan::{Mixer, Plan, Tid},
-    weights::WeightStore,
+    plan::{Ffn, Mixer, Plan, Tid},
+    weights::{Layout, WeightRef, WeightStore},
 };
+use kernels_sys::QType;
 use oxn::{
-    linear::{NpuConfig, NpuCtx, NpuLinear, NpuStats, WeightRows},
+    linear::{NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, NpuStats, WeightRows},
     wfmt::WFmt,
     Backend,
 };
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::cell::UnsafeCell;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+
+/// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
+pub const MAX_PD_BYTES: usize = 7usize << 29;
+
+/// Safe per-PD cap when carving out the zero-copy hot-expert `rpcmem` tier (3.00 GiB = 3072 MiB,
+/// leaving 512 MiB safety headroom under `MAX_PD_BYTES` = 3.50 GiB).
+pub const HOT_TIER_PD_CAP: usize = 3072 << 20;
+
+/// Maximum single hot-expert `rpcmem` slab size (128 MiB).
+pub const MAX_HOT_SLAB_BYTES: usize = 128 << 20;
+
+/// Default compact per-session activation staging buffer size (two buffers `act[0]`, `act[1]`).
+pub const DEFAULT_ACT_BYTES: usize = 16 << 20;
+
+/// Default per-session output staging buffer size (64 MiB covers MiniCPM5 up to `T = 2048`
+/// and Nanbeige4.3 up to `T = 1024`).
+pub const DEFAULT_OUT_BYTES: usize = 64 << 20;
+
+/// Maximum hot-tier expert promotions per layer per prefill pass (pure in-RAM `memcpy`).
+const MAX_HOT_SWAPS_PER_CALL: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecurrentMode {
@@ -53,18 +86,36 @@ pub struct Config {
     pub recurrent: RecurrentMode,
     pub recurrent_mask: u64,
     pub overlap_shared: bool,
+    /// Dense weight format on Hexagon (`WFmt::W8` default, or `WFmt::Fp16`).
+    pub weights: WFmt,
+    /// Per-session activation staging bytes (0 = `DEFAULT_ACT_BYTES` = 16 MiB).
+    pub act_bytes: usize,
+    /// Per-session output staging bytes (0 = `DEFAULT_OUT_BYTES` = 32 MiB).
+    pub out_bytes: usize,
 }
+/// Default W8 weight budget for looped `Arch::Nanbeige` (3,400 MiB) so all 22 unique blocks fit.
+pub const NANBEIGE_DEFAULT_WEIGHT_BUDGET: usize = 3400 << 20;
+
+/// Maximum configurable weight budget (`3,400 MiB`, leaving headroom under `MAX_PD_BYTES = 3,584 MiB`).
+pub const MAX_WEIGHT_BUDGET: usize = 3400 << 20;
+
+/// Default maximum rows per NPU prefill pass (supports `pf_group = 4` -> `ub = 1024`, up to `2048`).
+pub const MAX_PREFILL_ROWS: usize = 2048;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             min_rows: 32,
-            max_rows: 1024,
+            max_rows: MAX_PREFILL_ROWS,
             weight_budget: 3 << 30,
             pack_threads: 4,
             audit_original: false,
             recurrent: RecurrentMode::Native,
             recurrent_mask: u64::MAX,
             overlap_shared: false,
+            weights: WFmt::W8,
+            act_bytes: DEFAULT_ACT_BYTES,
+            out_bytes: DEFAULT_OUT_BYTES,
         }
     }
 }
@@ -84,7 +135,7 @@ pub struct Stats {
     pub recurrent_mode: String,
     pub recurrent_mask: u64,
     pub cpu_f32_matrices: usize,
-    /// Logical fp16 GEMM operations (2 per MAC), successful accelerator calls only.
+    /// Logical GEMM operations (2 per MAC), successful accelerator calls only.
     pub gemm_flops: u64,
     /// Non-overlapping host wall phases, under the projection mutex. Includes failed attempts.
     pub input_s: f64,
@@ -98,6 +149,20 @@ pub struct Stats {
     pub shared_chain_units: u64,
     pub shared_chain_s: f64,
     pub expert_units_started_during_shared: u64,
+    /// Dense weight format (`"w8"` or `"fp16"`).
+    pub weights_fmt: String,
+    /// Number of FastRPC buffer slots used in session 0 (out of `oxn::MAX_SLOTS = 32`).
+    pub pd_used_slots: usize,
+    /// Routed MoE (`OXN_OP_MOE_FFN`) stats.
+    pub moe_enabled: bool,
+    pub moe_slab_supported: bool,
+    pub moe_q6k_supported: bool,
+    pub moe_hot_slots_per_layer: usize,
+    pub moe_hot_slabs: usize,
+    pub moe_hot_bytes: usize,
+    pub moe_calls: u64,
+    pub moe_experts: u64,
+    pub moe_zero_copy_experts: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -168,32 +233,69 @@ impl AuditRows {
     }
 }
 
-struct Inner {
-    ctx: Option<NpuCtx>,
-    output: Vec<f32>,
-    audit: HashMap<usize, AuditRows>,
-    stats: Stats,
-}
-pub(crate) struct Prefill {
-    cfg: Config,
-    // Keys are the immutable CPU WeightRef bases, not pointers into original GGUF.
-    // The same entry remains scheduled as one whole unit after a fault, with CPU
-    // fallback; no thread may see a different unit count within a phase.
-    linears: HashMap<usize, NpuLinear>,
-    cpu_f32: Option<crate::cpu_recurrent::Rows>,
-    shared_active: AtomicBool,
-    experts_during_shared: AtomicU64,
-    inner: Mutex<Inner>,
+struct ConcatWeightRows<'a> {
+    a: GgufRows<'a>,
+    b: GgufRows<'a>,
 }
 
-/// Bound reserved capacity, including slab slack and activation/output buffers,
-/// before forwarding an allocation to the device. Occupied tensor bytes alone
-/// do not bound the PD virtual-address footprint. No allocation is freed/reused
-/// during preparation, so this ledger is monotonic until the backend is dropped.
+impl WeightRows for ConcatWeightRows<'_> {
+    fn shape(&self) -> (usize, usize) {
+        let (oa, k) = self.a.shape();
+        let (ob, _) = self.b.shape();
+        (oa + ob, k)
+    }
+    fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        let (oa, _) = self.a.shape();
+        if row < oa {
+            self.a.read_row(row, dst)
+        } else {
+            self.b.read_row(row - oa, dst)
+        }
+    }
+}
+
+/// Fused two-output dense linear (`attn_q + attn_gate`, or `ffn_gate + ffn_up`).
+#[derive(Clone, Debug)]
+pub(crate) struct FusedLinear {
+    pub lin: NpuLinear,
+    pub o_a: usize,
+    pub o_b: usize,
+}
+
+struct PdUsage {
+    reserved: Vec<AtomicUsize>,
+    slots: Vec<AtomicUsize>,
+}
+
+impl PdUsage {
+    fn new(n_sessions: usize) -> Self {
+        Self {
+            reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+            slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    fn reserved_bytes(&self, session: usize) -> usize {
+        self.reserved
+            .get(session)
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    fn used_slots(&self, session: usize) -> usize {
+        self.slots
+            .get(session)
+            .map(|a| a.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+}
+
+/// Bound reserved capacity and FastRPC slot count before forwarding an allocation to the device.
 struct BoundedBackend {
     inner: Box<dyn Backend>,
-    reserved: Vec<usize>,
+    usage: Arc<PdUsage>,
 }
+
 impl Backend for BoundedBackend {
     fn name(&self) -> &'static str {
         self.inner.name()
@@ -205,44 +307,1188 @@ impl Backend for BoundedBackend {
         self.inner.vtcm_bytes()
     }
     fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
-        let used = *self
+        let used = self
+            .usage
             .reserved
             .get(s)
-            .ok_or("npu prefill: bad allocation session")?;
+            .ok_or("npu prefill: bad allocation session")?
+            .load(Ordering::Acquire);
+        let used_slots = self.usage.slots[s].load(Ordering::Acquire);
+        if used_slots >= oxn::MAX_SLOTS {
+            return Err(format!(
+                "npu prefill: exceeded {}-slot per-PD FastRPC table",
+                oxn::MAX_SLOTS
+            ));
+        }
         let next = used
             .checked_add(bytes)
             .ok_or("npu prefill: reserved capacity overflow")?;
-        if next > (7usize << 29) {
+        if next > MAX_PD_BYTES {
             return Err("npu prefill: local reserved-capacity limit3.5GiB/PD".into());
         }
         let b = self.inner.alloc(s, bytes)?;
-        self.reserved[s] = next;
+        self.usage.reserved[s].store(next, Ordering::Release);
+        self.usage.slots[s].store(used_slots + 1, Ordering::Release);
         Ok(b)
     }
     fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
         self.inner.gemm(s, a)
     }
+    fn moe_ffn(&mut self, s: usize, a: &oxn::MoeFfnArgs) -> Result<oxn::GemmStats, String> {
+        self.inner.moe_ffn(s, a)
+    }
+    fn supports_moe_ffn(&mut self) -> bool {
+        self.inner.supports_moe_ffn()
+    }
+    fn supports_moe_ffn_slab(&mut self) -> bool {
+        self.inner.supports_moe_ffn_slab()
+    }
+    fn supports_moe_ffn_q6k(&mut self) -> bool {
+        self.inner.supports_moe_ffn_q6k()
+    }
+    fn hc_chain(&mut self, s: usize, a: &oxn::HcChainArgs) -> Result<oxn::GemmStats, String> {
+        self.inner.hc_chain(s, a)
+    }
+    fn supports_hc_chain(&mut self) -> bool {
+        self.inner.supports_hc_chain()
+    }
 }
 
-fn candidates(plan: &Plan, cfg: Config) -> BTreeSet<Tid> {
-    let mut ids = BTreeSet::new();
-    for (index, l) in plan.layers.iter().enumerate() {
-        match l.mixer {
-            Mixer::Recurrent { qkv, z, out, .. }
-                if cfg.recurrent == RecurrentMode::Hmx
-                    || cfg.recurrent_mask & (1u64 << index) == 0 =>
-            {
-                ids.extend([qkv, z, out])
-            }
-            Mixer::Recurrent { .. } => {}
-            Mixer::Attention { q, k, v, out, .. } => ids.extend([q, k, v, out]),
-        }
-        match &l.ffn {
-            crate::plan::Ffn::Moe(m) => ids.extend([m.gate_shexp, m.up_shexp, m.down_shexp]),
-            crate::plan::Ffn::Dense(f) => ids.extend([f.gate, f.up, f.down]),
+/// FastRPC staging buffers for `OXN_OP_MOE_FFN`.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeStaging {
+    pub x: oxn::Buf,
+    pub w: oxn::Buf,
+    pub y: oxn::Buf,
+    pub d: oxn::Buf,
+}
+
+/// Slice view of `MoeStaging` (either full staging for single-batch, or half 0 / half 1 for
+/// ping-pong DualPipe overlap so `uB` packs while HMX runs `uA`, and `uA` unpacks while HMX runs `uB`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MoeStagingView {
+    pub x_slot: u32,
+    pub x_base: usize,
+    pub x_len: usize,
+    pub x_ptr: *mut u8,
+    pub w_slot: u32,
+    pub w_base: usize,
+    pub w_len: usize,
+    pub w_ptr: *mut u8,
+    pub y_slot: u32,
+    pub y_base: usize,
+    pub y_len: usize,
+    pub y_ptr: *mut u8,
+    pub d_slot: u32,
+    pub d_base: usize,
+    pub d_ptr: *mut u8,
+}
+unsafe impl Send for MoeStagingView {}
+unsafe impl Sync for MoeStagingView {}
+
+impl MoeStaging {
+    pub(crate) fn full_view(self) -> MoeStagingView {
+        MoeStagingView {
+            x_slot: self.x.slot,
+            x_base: 0,
+            x_len: self.x.len,
+            x_ptr: self.x.ptr,
+            w_slot: self.w.slot,
+            w_base: 0,
+            w_len: self.w.len,
+            w_ptr: self.w.ptr,
+            y_slot: self.y.slot,
+            y_base: 0,
+            y_len: self.y.len,
+            y_ptr: self.y.ptr,
+            d_slot: self.d.slot,
+            d_base: 0,
+            d_ptr: self.d.ptr,
         }
     }
-    ids
+
+    pub(crate) fn half_view(self, half: usize) -> MoeStagingView {
+        debug_assert!(half < 2);
+        let hx = (self.x.len / 2) & !4095;
+        let hw = (self.w.len / 2) & !4095;
+        let hy = (self.y.len / 2) & !4095;
+        let hd = (self.d.len / 2) & !4095;
+        let (xb, wb, yb, db) = if half == 0 {
+            (0, 0, 0, 0)
+        } else {
+            (hx, hw, hy, hd)
+        };
+        // SAFETY: offsets are in bounds of each owned staging buffer.
+        unsafe {
+            MoeStagingView {
+                x_slot: self.x.slot,
+                x_base: xb,
+                x_len: hx,
+                x_ptr: self.x.ptr.add(xb),
+                w_slot: self.w.slot,
+                w_base: wb,
+                w_len: hw,
+                w_ptr: self.w.ptr.add(wb),
+                y_slot: self.y.slot,
+                y_base: yb,
+                y_len: hy,
+                y_ptr: self.y.ptr.add(yb),
+                d_slot: self.d.slot,
+                d_base: db,
+                d_ptr: self.d.ptr.add(db),
+            }
+        }
+    }
+}
+
+/// Contiguous slice of a FastRPC-mapped `rpcmem` slab backing one layer's zero-copy hot-expert tier.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeHotSlice {
+    /// FastRPC buffer slot in session 0.
+    pub slab_slot: u32,
+    /// Byte offset of this layer's first hot slot within `slab_slot` (4096B aligned).
+    pub slab_off: u32,
+    /// Host-accessible CPU pointer to slot 0 of this layer's hot tier.
+    pub ptr: *mut u8,
+    /// Number of hot expert slots allocated for this layer.
+    pub slots: usize,
+    /// Byte stride per expert slot (multiple of 4096).
+    pub slot_bytes: usize,
+}
+unsafe impl Send for MoeHotSlice {}
+unsafe impl Sync for MoeHotSlice {}
+
+/// Best-Fit-Decreasing slab bin-packer for mixed-quant zero-copy hot-expert `rpcmem` tiers.
+///
+/// Given `(layer_idx, slot_bytes)` for each eligible MoE layer, finds the maximum uniform
+/// `hot_slots_per_layer` in `1..=max_slots_per_layer` such that all layers pack into at most
+/// `avail_slots` slabs of at most `max_slab_bytes` bytes each and total bytes `<= avail_bytes`.
+///
+/// Returns `(hot_slots_per_layer, slabs)` where each slab is `(slab_bytes, Vec<entry_index>)`.
+pub fn plan_hot_slabs_bfd(
+    layer_slot_bytes: &[usize],
+    max_slots_per_layer: usize,
+    avail_bytes: usize,
+    avail_slots: usize,
+    max_slab_bytes: usize,
+) -> (usize, Vec<(usize, Vec<usize>)>) {
+    if layer_slot_bytes.is_empty()
+        || max_slots_per_layer == 0
+        || avail_slots == 0
+        || max_slab_bytes == 0
+    {
+        return (0, Vec::new());
+    }
+    let sum_slot: usize = layer_slot_bytes.iter().copied().sum();
+    if sum_slot == 0 || avail_bytes < sum_slot {
+        return (0, Vec::new());
+    }
+    let upper = (avail_bytes / sum_slot).min(max_slots_per_layer);
+    let mut order: Vec<usize> = (0..layer_slot_bytes.len()).collect();
+    // Sort largest slot_bytes first (tie-break by layer index ascending for deterministic packing).
+    order.sort_by(|&a, &b| {
+        layer_slot_bytes[b]
+            .cmp(&layer_slot_bytes[a])
+            .then(a.cmp(&b))
+    });
+
+    for cand in (1..=upper).rev() {
+        let mut bins: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut ok = true;
+        let mut total_bytes = 0usize;
+        for &idx in &order {
+            let need = match layer_slot_bytes[idx].checked_mul(cand) {
+                Some(b) if b > 0 && b <= max_slab_bytes && b % 4096 == 0 => b,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            // Best-fit: choose the existing bin with the smallest remaining slack that fits `need`.
+            let mut best_bin: Option<(usize, usize)> = None;
+            for (bi, (used, _)) in bins.iter().enumerate() {
+                if used + need <= max_slab_bytes {
+                    let slack = max_slab_bytes - (used + need);
+                    if best_bin.map_or(true, |(_, bs)| slack < bs) {
+                        best_bin = Some((bi, slack));
+                    }
+                }
+            }
+            if let Some((bi, _)) = best_bin {
+                bins[bi].0 += need;
+                bins[bi].1.push(idx);
+            } else {
+                if bins.len() >= avail_slots {
+                    ok = false;
+                    break;
+                }
+                bins.push((need, vec![idx]));
+            }
+            total_bytes += need;
+            if total_bytes > avail_bytes {
+                ok = false;
+                break;
+            }
+        }
+        if ok && bins.len() <= avail_slots && total_bytes <= avail_bytes {
+            return (cand, bins);
+        }
+    }
+    (0, Vec::new())
+}
+
+/// Per-MoE-layer metadata for `OXN_OP_MOE_FFN`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MoeLayerMeta {
+    pub gate_kind: u32,
+    pub down_kind: u32,
+    pub exp_w_bytes: usize,
+    /// True when `shexp` is fused into slot 0 of this layer's hot `rpcmem` slice.
+    pub shexp_in_slot0: bool,
+}
+
+/// Dynamic hot-expert cache state for one MoE layer (mutated only by `tid == 0` when this layer
+/// has no in-flight `OXN_OP_MOE_FFN` call).
+pub(crate) struct LayerHotCache {
+    pub slice: MoeHotSlice,
+    pub shexp_in_slot0: bool,
+    pub first_routed_slot: usize,
+    /// `slot -> expert_id` (`-2` = pinned shexp, `-1` = empty, `>= 0` = routed expert).
+    pub slot_to_exp: Vec<i32>,
+    /// `expert_id -> slot` (`-1` = not in hot tier).
+    pub exp_to_slot: Vec<i32>,
+    /// Cumulative hit counts per routed expert across prefill passes.
+    pub freq: Vec<u64>,
+}
+
+impl LayerHotCache {
+    fn new(
+        slice: MoeHotSlice,
+        n_expert: usize,
+        shexp_in_slot0: bool,
+        wge: WeightRef,
+        wue: WeightRef,
+        wde: WeightRef,
+        shexp: Option<(WeightRef, WeightRef, WeightRef)>,
+    ) -> Self {
+        let first_routed_slot = if shexp_in_slot0 { 1 } else { 0 };
+        let mut slot_to_exp = vec![-1i32; slice.slots];
+        let mut exp_to_slot = vec![-1i32; n_expert];
+        if shexp_in_slot0 && slice.slots > 0 {
+            if let Some((wgs, wus, wds)) = shexp {
+                // SAFETY: slot 0 fits `2 * gate_bytes + down_bytes <= slice.slot_bytes`.
+                unsafe {
+                    copy_expert_weights(wgs, wus, wds, 0, slice.ptr);
+                }
+                slot_to_exp[0] = -2;
+            }
+        }
+        // Pre-populate routed slots with initial experts 0.. so even pass 0 hits zero-copy.
+        let mut s = first_routed_slot;
+        for e in 0..n_expert {
+            if s >= slice.slots {
+                break;
+            }
+            // SAFETY: slot `s` is within `slice.slots * slice.slot_bytes`.
+            unsafe {
+                copy_expert_weights(wge, wue, wde, e, slice.ptr.add(s * slice.slot_bytes));
+            }
+            slot_to_exp[s] = e as i32;
+            exp_to_slot[e] = s as i32;
+            s += 1;
+        }
+        Self {
+            slice,
+            shexp_in_slot0,
+            first_routed_slot,
+            slot_to_exp,
+            exp_to_slot,
+            freq: vec![0u64; n_expert],
+        }
+    }
+
+    /// Observe routed expert counts for this pass and promote up to `MAX_HOT_SWAPS_PER_CALL`
+    /// hotter non-resident experts into the coldest resident slots (pure in-RAM `memcpy`).
+    /// Must only be called when no HMX `OXN_OP_MOE_FFN` call is reading this layer's hot slice.
+    pub(crate) fn update_and_promote(
+        &mut self,
+        active_ex: &[(u32, u32)],
+        wge: WeightRef,
+        wue: WeightRef,
+        wde: WeightRef,
+    ) {
+        let routed_slots = self.slice.slots.saturating_sub(self.first_routed_slot);
+        if routed_slots == 0 || active_ex.is_empty() {
+            return;
+        }
+        for &(cnt, e) in active_ex {
+            let ei = e as usize;
+            if ei < self.freq.len() {
+                self.freq[ei] = self.freq[ei].saturating_add(cnt as u64);
+            }
+        }
+        // If all experts already fit in hot slots, nothing ever needs eviction.
+        if routed_slots >= self.exp_to_slot.len() {
+            return;
+        }
+        // Find top non-resident candidates from this batch (sorted by current count & freq).
+        let mut swaps = 0usize;
+        for &(cnt, e) in active_ex {
+            if swaps >= MAX_HOT_SWAPS_PER_CALL || cnt < 2 {
+                break;
+            }
+            let ei = e as usize;
+            if self.exp_to_slot[ei] >= 0 {
+                continue;
+            }
+            let cand_score = self.freq[ei];
+            // Pick the coldest resident routed slot whose score is strictly below `cand_score`.
+            let mut victim_slot: Option<(usize, u64)> = None;
+            for s in self.first_routed_slot..self.slice.slots {
+                let old_e = self.slot_to_exp[s];
+                if old_e < 0 {
+                    victim_slot = Some((s, 0));
+                    break;
+                }
+                let sc = self.freq[old_e as usize];
+                if sc < cand_score && victim_slot.map_or(true, |(_, bs)| sc < bs) {
+                    victim_slot = Some((s, sc));
+                }
+            }
+            let Some((vs, _)) = victim_slot else {
+                break;
+            };
+            let old_e = self.slot_to_exp[vs];
+            if old_e >= 0 {
+                self.exp_to_slot[old_e as usize] = -1;
+            }
+            // SAFETY: slot `vs` is within `self.slice`, and no HMX job reads this layer right now.
+            unsafe {
+                copy_expert_weights(
+                    wge,
+                    wue,
+                    wde,
+                    ei,
+                    self.slice.ptr.add(vs * self.slice.slot_bytes),
+                );
+            }
+            self.slot_to_exp[vs] = ei as i32;
+            self.exp_to_slot[ei] = vs as i32;
+            swaps += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn routed_wslot(&self, e: usize) -> Option<(u32, u32)> {
+        let s = *self.exp_to_slot.get(e)?;
+        if s >= 0 {
+            Some((
+                self.slice.slab_slot,
+                self.slice.slab_off + (s as usize * self.slice.slot_bytes) as u32,
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shexp_wslot(&self) -> Option<(u32, u32)> {
+        if self.shexp_in_slot0 && self.slice.slots > 0 {
+            Some((self.slice.slab_slot, self.slice.slab_off))
+        } else {
+            None
+        }
+    }
+}
+
+/// Copy one expert's `(gate | up | down)` repacked bytes directly from `WeightStore` into `dst`.
+///
+/// # Safety
+/// `dst` must be writable for `2 * wge.expert_bytes() + wde.expert_bytes()` bytes.
+#[inline]
+pub(crate) unsafe fn copy_expert_weights(
+    wge: WeightRef,
+    wue: WeightRef,
+    wde: WeightRef,
+    e: usize,
+    dst: *mut u8,
+) {
+    let gb = wge.expert_bytes();
+    let db = wde.expert_bytes();
+    debug_assert_eq!(gb, wue.expert_bytes());
+    std::ptr::copy_nonoverlapping(wge.rows_ptr(e, 0), dst, gb);
+    std::ptr::copy_nonoverlapping(wue.rows_ptr(e, 0), dst.add(gb), gb);
+    std::ptr::copy_nonoverlapping(wde.rows_ptr(e, 0), dst.add(2 * gb), db);
+}
+
+/// Map a repacked `Layout` to its `OXN_OP_MOE_FFN` kind constant, if supported by the backend.
+fn moe_kind_of(layout: Layout, supports_q6k: bool) -> Option<u32> {
+    match layout {
+        Layout::Packed(QType::Q4K) => Some(oxn::MOE_KIND_Q4K_8X8),
+        Layout::Packed(QType::Q5K) => Some(oxn::MOE_KIND_Q5K_8X8),
+        Layout::Packed(QType::Q6K) if supports_q6k => Some(oxn::MOE_KIND_Q6K_8X8),
+        _ => None,
+    }
+}
+
+/// Plan for a 2-batch pipelined `OXN_OP_MOE_FFN` pass (Batch A immediate, Batch B staged behind A).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MoeBatchPlan {
+    /// True if expert entry 0 is the fused shared expert (`shexp` in slot 0).
+    pub has_shexp: bool,
+    /// HMX-assigned routed expert IDs (length = `n_routed_hmx`).
+    pub routed_experts: Vec<u32>,
+    /// Per-entry `(is_shexp, expert_id, np, r_tiles, x_off_rel)` for all HMX entries (`0..total_entries`).
+    pub entries: Vec<(bool, u32, usize, usize, u32)>,
+    /// Flat list of `(entry_idx, rt)` tiles for parallel NEON pack/unpack.
+    pub tiles: Vec<(u16, u16)>,
+    /// Non-zero-copy experts needing weight staging: `(routed_expert_id, w_off_rel)`.
+    pub stage_list: Vec<(u32, u32)>,
+    /// FastRPC descriptors for Batch A + Batch B.
+    pub descs: Vec<oxn::MoeDesc>,
+    /// Number of entries in Batch A (includes shexp if present).
+    pub ea: usize,
+    /// Number of descriptors in Batch A.
+    pub da: usize,
+    /// Number of tiles in Batch A (`tiles[..ta]`).
+    pub ta: usize,
+    /// Number of staged weight copies in Batch A (`stage_list[..stage_a]`).
+    pub stage_a: usize,
+    /// Zero-copy experts counted for stats.
+    pub zc_experts: u64,
+    pub args_a: oxn::MoeFfnArgs,
+    pub args_b: Option<oxn::MoeFfnArgs>,
+}
+
+/// Multi-wave HMX MoE plan reusing 1 or 2 staging banks (`24 MiB` X/Y + `64 MiB` W each) so
+/// large microbatches (`n_a >= 512`) run 85–95% of routed pairs on HMX instead of truncating at
+/// a single bank's expert/tile capacity.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MoeMultiWavePlan {
+    /// Non-empty HMX waves in execution order (`waves[w]` targets `views[w % views.len()]`).
+    pub waves: Vec<MoeBatchPlan>,
+    /// True if Wave 0 runs the fused shared expert (`shexp` in slot 0).
+    pub has_shexp: bool,
+    /// Cold routed experts NOT selected by ANY wave (run on CPU).
+    pub cpu_experts: Vec<(u32, u32)>,
+}
+
+/// Build a 1..=`max_waves` pipelined `OXN_OP_MOE_FFN` plan across `views` (1 or 2 staging banks).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_moe_waves(
+    n: usize,
+    k: usize,
+    ff: usize,
+    active_ex: &[(u32, u32)],
+    meta: MoeLayerMeta,
+    views: &[MoeStagingView],
+    hot: Option<&LayerHotCache>,
+    slab_supported: bool,
+    nth: usize,
+    ctx_pos: usize,
+    dual_overlap: bool,
+    max_waves: usize,
+) -> Option<MoeMultiWavePlan> {
+    if active_ex.is_empty()
+        || views.is_empty()
+        || max_waves == 0
+        || meta.exp_w_bytes == 0
+        || k == 0
+        || k % 256 != 0
+    {
+        return None;
+    }
+
+    // Dynamic HMX vs CPU routed-expert share:
+    // - Env override `OXE_NPU_MOE_PCT` (1..=100)
+    // - DualPipe: 90% (95% when ctx >= 4096) since CPU overlaps the other microbatch
+    // - Sync: 75% on <=8c / 65% on >8c, +10% when ctx >= 4096 (capped at 90%)
+    let pct = std::env::var("OXE_NPU_MOE_PCT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|p| p.clamp(1, 100))
+        .unwrap_or_else(|| {
+            if dual_overlap {
+                if ctx_pos >= 4096 {
+                    95
+                } else {
+                    90
+                }
+            } else {
+                let base = if nth <= 8 { 75 } else { 65 };
+                if ctx_pos >= 4096 {
+                    (base + 10).min(90)
+                } else {
+                    base
+                }
+            }
+        });
+
+    let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
+    let target_pairs = total_pairs * pct / 100;
+    // Allow smaller `min_np` on small batches/models (e.g. synthetic tests with 8 experts).
+    let min_np = if active_ex.len() <= 16 { 1 } else { 4 };
+
+    let mut waves: Vec<MoeBatchPlan> = Vec::with_capacity(max_waves);
+    let mut selected_all = HashSet::<u32>::new();
+    let mut remaining: Vec<(u32, u32)> = active_ex.to_vec();
+    let mut p_total = 0usize;
+    let mut has_shexp = false;
+
+    for w in 0..max_waves {
+        if w > 0 && (p_total >= target_pairs || remaining.is_empty()) {
+            break;
+        }
+        let view = views[w % views.len()];
+        let pair_budget = target_pairs.saturating_sub(p_total);
+        let Some((wave, wave_pairs)) = plan_moe_single_wave(
+            n,
+            k,
+            ff,
+            &remaining,
+            meta,
+            view,
+            hot,
+            slab_supported,
+            pair_budget,
+            min_np,
+            w == 0,
+        ) else {
+            break;
+        };
+        if w > 0 && wave.routed_experts.is_empty() {
+            break;
+        }
+        if wave.has_shexp {
+            has_shexp = true;
+        }
+        for &e in &wave.routed_experts {
+            selected_all.insert(e);
+        }
+        p_total += wave_pairs;
+        waves.push(wave);
+        remaining.retain(|&(_, e)| !selected_all.contains(&e));
+    }
+
+    if waves.is_empty() {
+        return None;
+    }
+
+    let cpu_experts: Vec<(u32, u32)> = active_ex
+        .iter()
+        .copied()
+        .filter(|&(_, e)| !selected_all.contains(&e))
+        .collect();
+
+    Some(MoeMultiWavePlan {
+        waves,
+        has_shexp,
+        cpu_experts,
+    })
+}
+
+/// Build one wave of `OXN_OP_MOE_FFN` inside a single `MoeStagingView` bank.
+#[allow(clippy::too_many_arguments)]
+fn plan_moe_single_wave(
+    n: usize,
+    k: usize,
+    ff: usize,
+    active_ex: &[(u32, u32)],
+    meta: MoeLayerMeta,
+    view: MoeStagingView,
+    hot: Option<&LayerHotCache>,
+    slab_supported: bool,
+    target_pairs: usize,
+    min_np: usize,
+    include_shexp: bool,
+) -> Option<(MoeBatchPlan, usize)> {
+    const MAX_DESCS: usize = 256;
+    const MAX_R_PER_DESC: usize = 16;
+
+    let r_tile_bytes = (k / 32) * 2048;
+    let max_r_tiles = view.x_len.min(view.y_len) / r_tile_bytes;
+    let w_stride = (meta.exp_w_bytes + 127) & !127;
+    if max_r_tiles == 0 {
+        return None;
+    }
+
+    let mut plan = MoeBatchPlan::default();
+    let mut raw_descs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(64);
+    let mut entry_desc_end: Vec<usize> = Vec::with_capacity(64);
+    let mut r_sum = 0usize;
+    let mut x_off = 0usize;
+    let mut stage_w_off = 0usize;
+    let mut any_zc = false;
+
+    // Entry 0: fused shared expert from hot tier slot 0 (Wave 0 only)!
+    if include_shexp && meta.shexp_in_slot0 && slab_supported {
+        if let Some((w_slot, w_off)) = hot.and_then(|h| h.shexp_wslot()) {
+            let r_e = n.div_ceil(32);
+            let n_chunks = r_e.div_ceil(MAX_R_PER_DESC);
+            if r_e > 0 && r_sum + r_e <= max_r_tiles && raw_descs.len() + n_chunks <= MAX_DESCS {
+                any_zc = true;
+                plan.has_shexp = true;
+                plan.zc_experts += 1;
+                let entry_idx = plan.entries.len() as u16;
+                plan.entries.push((true, 0, n, r_e, x_off as u32));
+                let mut rem_r = r_e;
+                let mut cur_x = x_off;
+                while rem_r > 0 {
+                    let chunk_r = rem_r.min(MAX_R_PER_DESC);
+                    raw_descs.push((cur_x as u32, w_slot, w_off, chunk_r as u32));
+                    cur_x += chunk_r * r_tile_bytes;
+                    rem_r -= chunk_r;
+                }
+                entry_desc_end.push(raw_descs.len());
+                for rt in 0..r_e {
+                    plan.tiles.push((entry_idx, rt as u16));
+                }
+                x_off = cur_x;
+                r_sum += r_e;
+            }
+        }
+    }
+
+    // Routed experts: hottest first!
+    let mut p_sum = 0usize;
+    for &(cnt, e) in active_ex {
+        let np = cnt as usize;
+        if np < min_np {
+            break;
+        }
+        if p_sum >= target_pairs && !plan.routed_experts.is_empty() {
+            break;
+        }
+        let r_e = np.div_ceil(32);
+        let n_chunks = r_e.div_ceil(MAX_R_PER_DESC);
+        if r_sum + r_e > max_r_tiles || raw_descs.len() + n_chunks > MAX_DESCS {
+            break;
+        }
+        let (w_slot, w_off) = if slab_supported {
+            if let Some((hs, ho)) = hot.and_then(|h| h.routed_wslot(e as usize)) {
+                any_zc = true;
+                plan.zc_experts += 1;
+                (hs, ho)
+            } else {
+                if stage_w_off + meta.exp_w_bytes > view.w_len {
+                    continue;
+                }
+                let off_rel = stage_w_off as u32;
+                plan.stage_list.push((e, off_rel));
+                stage_w_off += w_stride;
+                (view.w_slot, (view.w_base + off_rel as usize) as u32)
+            }
+        } else {
+            if stage_w_off + meta.exp_w_bytes > view.w_len {
+                break;
+            }
+            let off_rel = stage_w_off as u32;
+            plan.stage_list.push((e, off_rel));
+            stage_w_off += w_stride;
+            (view.w_slot, (view.w_base + off_rel as usize) as u32)
+        };
+
+        let entry_idx = plan.entries.len() as u16;
+        plan.entries.push((false, e, np, r_e, x_off as u32));
+        plan.routed_experts.push(e);
+        let mut rem_r = r_e;
+        let mut cur_x = x_off;
+        while rem_r > 0 {
+            let chunk_r = rem_r.min(MAX_R_PER_DESC);
+            raw_descs.push((cur_x as u32, w_slot, w_off, chunk_r as u32));
+            cur_x += chunk_r * r_tile_bytes;
+            rem_r -= chunk_r;
+        }
+        entry_desc_end.push(raw_descs.len());
+        for rt in 0..r_e {
+            plan.tiles.push((entry_idx, rt as u16));
+        }
+        x_off = cur_x;
+        r_sum += r_e;
+        p_sum += np;
+    }
+
+    if plan.entries.is_empty() {
+        return None;
+    }
+
+    let flags = if slab_supported && any_zc {
+        oxn::MOE_F_PER_EXPERT_WSLOT
+    } else {
+        oxn::MOE_F_FULL
+    };
+    for &(dx_off, w_slot, w_off, r_c) in &raw_descs {
+        let desc = if flags == oxn::MOE_F_PER_EXPERT_WSLOT {
+            oxn::MoeDesc::with_wslot(dx_off, w_slot, w_off, dx_off, r_c)
+        } else {
+            // Legacy single-w_slot mode: `w_off` is relative to `args.w_off` (`view.w_base`).
+            oxn::MoeDesc::new(dx_off, w_off - view.w_base as u32, dx_off, r_c)
+        };
+        plan.descs.push(desc);
+    }
+
+    // Split into pipelined Batch A (4..=12 hottest + shexp, launch immediately!) and Batch B.
+    let n_entries = plan.entries.len();
+    let ea = if n_entries >= 10 {
+        (n_entries / 4).clamp(4, 12)
+    } else {
+        n_entries
+    };
+    let da = entry_desc_end[ea - 1];
+    let db = plan.descs.len() - da;
+    let ta: usize = plan.descs[..da]
+        .iter()
+        .map(|d| d.r_tiles_val(flags) as usize)
+        .sum();
+    // Partition `stage_list` by whether the routed expert belongs to Batch A entries `[0..ea)`.
+    let a_set: HashSet<u32> = plan.entries[..ea]
+        .iter()
+        .filter(|&&(is_sh, ..)| !is_sh)
+        .map(|&(_, e, ..)| e)
+        .collect();
+    let mut stage_a_vec = Vec::new();
+    let mut stage_b_vec = Vec::new();
+    for item in plan.stage_list.drain(..) {
+        if a_set.contains(&item.0) {
+            stage_a_vec.push(item);
+        } else {
+            stage_b_vec.push(item);
+        }
+    }
+    let stage_a = stage_a_vec.len();
+    plan.stage_list = stage_a_vec;
+    plan.stage_list.extend(stage_b_vec);
+
+    plan.ea = ea;
+    plan.da = da;
+    plan.ta = ta;
+    plan.stage_a = stage_a;
+    plan.args_a = oxn::MoeFfnArgs {
+        x_slot: view.x_slot,
+        x_off: view.x_base as u32,
+        w_slot: view.w_slot,
+        w_off: view.w_base as u32,
+        y_slot: view.y_slot,
+        y_off: view.y_base as u32,
+        d_slot: view.d_slot,
+        d_off: view.d_base as u32,
+        k: k as u32,
+        ff: ff as u32,
+        experts: da as u32,
+        gate_kind: meta.gate_kind,
+        down_kind: meta.down_kind,
+        flags,
+    };
+    plan.args_b = if db > 0 {
+        Some(oxn::MoeFfnArgs {
+            x_slot: view.x_slot,
+            x_off: view.x_base as u32,
+            w_slot: view.w_slot,
+            w_off: view.w_base as u32,
+            y_slot: view.y_slot,
+            y_off: view.y_base as u32,
+            d_slot: view.d_slot,
+            d_off: (view.d_base + 4096) as u32, // 128B aligned second descriptor table
+            k: k as u32,
+            ff: ff as u32,
+            experts: db as u32,
+            gate_kind: meta.gate_kind,
+            down_kind: meta.down_kind,
+            flags,
+        })
+    } else {
+        None
+    };
+
+    Some((plan, p_sum))
+}
+
+/// Pack one 32-row fp16 HMX input tile `rt` for `OXN_OP_MOE_FFN` directly from f32 `xn` rows.
+///
+/// # Safety
+/// `src_base` must be readable for `tok_of(m) * k .. (tok_of(m) + 1) * k` for all `m < np`.
+/// `dst_x` must be writable for `(rt + 1) * (k / 32) * 1024` u16 elements.
+pub(crate) unsafe fn pack_moe_x_tile(
+    src_base: *const f32,
+    k: usize,
+    np: usize,
+    rt: usize,
+    tok_of: impl Fn(usize) -> usize,
+    dst_x: *mut u16,
+) -> bool {
+    let nkt = k / 32;
+    let m_base = rt * 32;
+    let tile_rt = dst_x.add(rt * nkt * 1024);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            uint16x8_t, uint16x8x2_t, vandq_u16, vceqq_u16, vdupq_n_u16, vld1q_f32, vmaxvq_u16,
+            vorrq_u16, vst2q_u16,
+        };
+        let exp_m = vdupq_n_u16(0x7c00);
+        let zero = vdupq_n_u16(0);
+        let mut bad = zero;
+        for p in 0..16 {
+            let m0 = m_base + 2 * p;
+            let m1 = m0 + 1;
+            if m0 >= np {
+                for kt in 0..nkt {
+                    let tp = tile_rt.add(kt * 1024 + p * 64);
+                    for c in 0..4 {
+                        vst2q_u16(tp.add(c * 16), uint16x8x2_t(zero, zero));
+                    }
+                }
+                continue;
+            }
+            let r0 = src_base.add(tok_of(m0) * k);
+            let r1 = if m1 < np {
+                src_base.add(tok_of(m1) * k)
+            } else {
+                std::ptr::null()
+            };
+            if !r1.is_null() {
+                for kt in 0..nkt {
+                    let tp = tile_rt.add(kt * 1024 + p * 64);
+                    let k0 = kt * 32;
+                    for c in 0..4 {
+                        let off = k0 + c * 8;
+                        let a0 = vld1q_f32(r0.add(off));
+                        let a1 = vld1q_f32(r0.add(off + 4));
+                        let b0 = vld1q_f32(r1.add(off));
+                        let b1 = vld1q_f32(r1.add(off + 4));
+                        let ha: uint16x8_t;
+                        let hb: uint16x8_t;
+                        core::arch::asm!(
+                            "fcvtn  {0:v}.4h, {2:v}.4s",
+                            "fcvtn2 {0:v}.8h, {3:v}.4s",
+                            "fcvtn  {1:v}.4h, {4:v}.4s",
+                            "fcvtn2 {1:v}.8h, {5:v}.4s",
+                            out(vreg) ha,
+                            out(vreg) hb,
+                            in(vreg) a0,
+                            in(vreg) a1,
+                            in(vreg) b0,
+                            in(vreg) b1,
+                            options(pure, nomem, nostack),
+                        );
+                        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(ha, exp_m), exp_m));
+                        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(hb, exp_m), exp_m));
+                        vst2q_u16(tp.add(c * 16), uint16x8x2_t(ha, hb));
+                    }
+                }
+            } else {
+                for kt in 0..nkt {
+                    let tp = tile_rt.add(kt * 1024 + p * 64);
+                    let k0 = kt * 32;
+                    for c in 0..4 {
+                        let off = k0 + c * 8;
+                        let a0 = vld1q_f32(r0.add(off));
+                        let a1 = vld1q_f32(r0.add(off + 4));
+                        let ha: uint16x8_t;
+                        core::arch::asm!(
+                            "fcvtn  {0:v}.4h, {1:v}.4s",
+                            "fcvtn2 {0:v}.8h, {2:v}.4s",
+                            out(vreg) ha,
+                            in(vreg) a0,
+                            in(vreg) a1,
+                            options(pure, nomem, nostack),
+                        );
+                        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(ha, exp_m), exp_m));
+                        vst2q_u16(tp.add(c * 16), uint16x8x2_t(ha, zero));
+                    }
+                }
+            }
+        }
+        vmaxvq_u16(bad) == 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut h0 = vec![0u16; k];
+        let mut h1 = vec![0u16; k];
+        for p in 0..16 {
+            let m0 = m_base + 2 * p;
+            let m1 = m0 + 1;
+            if m0 < np {
+                let r0 = std::slice::from_raw_parts(src_base.add(tok_of(m0) * k), k);
+                oxn::tiles::f32s_to_halfs(r0, &mut h0);
+                if h0.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                    return false;
+                }
+            } else {
+                h0.fill(0);
+            }
+            if m1 < np {
+                let r1 = std::slice::from_raw_parts(src_base.add(tok_of(m1) * k), k);
+                oxn::tiles::f32s_to_halfs(r1, &mut h1);
+                if h1.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                    return false;
+                }
+            } else {
+                h1.fill(0);
+            }
+            for kt in 0..nkt {
+                let tile_p = tile_rt.add(kt * 1024 + p * 64);
+                let k0 = kt * 32;
+                for kk in 0..32 {
+                    *tile_p.add(2 * kk) = h0[k0 + kk];
+                    *tile_p.add(2 * kk + 1) = h1[k0 + kk];
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Unpack one 32-row fp16 HMX output tile `rt` from `OXN_OP_MOE_FFN` directly to destination f32 rows.
+///
+/// # Safety
+/// `src_y` must be readable for `(rt + 1) * (k / 32) * 1024` u16 elements.
+/// `dst_of(m)` must return a valid writable `*mut f32` of length `k` for each `m < np`.
+pub(crate) unsafe fn unpack_moe_y_tile(
+    src_y: *const u16,
+    k: usize,
+    np: usize,
+    rt: usize,
+    dst_of: impl Fn(usize) -> *mut f32,
+) -> bool {
+    let nkt = k / 32;
+    let m_base = rt * 32;
+    let tile_rt = src_y.add(rt * nkt * 1024);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            float32x4_t, vandq_u16, vceqq_u16, vdupq_n_u16, vld2q_u16, vmaxvq_u16, vorrq_u16,
+            vst1q_f32,
+        };
+        let exp_m = vdupq_n_u16(0x7c00);
+        let mut bad = vdupq_n_u16(0);
+        for p in 0..16 {
+            let m0 = m_base + 2 * p;
+            if m0 >= np {
+                break;
+            }
+            let m1 = m0 + 1;
+            let d0 = dst_of(m0);
+            if m1 < np {
+                let d1 = dst_of(m1);
+                for kt in 0..nkt {
+                    let tp = tile_rt.add(kt * 1024 + p * 64);
+                    let k0 = kt * 32;
+                    for c in 0..4 {
+                        let pair = vld2q_u16(tp.add(c * 16));
+                        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.0, exp_m), exp_m));
+                        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.1, exp_m), exp_m));
+                        let a0: float32x4_t;
+                        let a1: float32x4_t;
+                        let b0: float32x4_t;
+                        let b1: float32x4_t;
+                        core::arch::asm!(
+                            "fcvtl  {0:v}.4s, {4:v}.4h",
+                            "fcvtl2 {1:v}.4s, {4:v}.8h",
+                            "fcvtl  {2:v}.4s, {5:v}.4h",
+                            "fcvtl2 {3:v}.4s, {5:v}.8h",
+                            out(vreg) a0,
+                            out(vreg) a1,
+                            out(vreg) b0,
+                            out(vreg) b1,
+                            in(vreg) pair.0,
+                            in(vreg) pair.1,
+                            options(pure, nomem, nostack),
+                        );
+                        let off = k0 + c * 8;
+                        vst1q_f32(d0.add(off), a0);
+                        vst1q_f32(d0.add(off + 4), a1);
+                        vst1q_f32(d1.add(off), b0);
+                        vst1q_f32(d1.add(off + 4), b1);
+                    }
+                }
+            } else {
+                for kt in 0..nkt {
+                    let tp = tile_rt.add(kt * 1024 + p * 64);
+                    let k0 = kt * 32;
+                    for c in 0..4 {
+                        let pair = vld2q_u16(tp.add(c * 16));
+                        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.0, exp_m), exp_m));
+                        let a0: float32x4_t;
+                        let a1: float32x4_t;
+                        core::arch::asm!(
+                            "fcvtl  {0:v}.4s, {2:v}.4h",
+                            "fcvtl2 {1:v}.4s, {2:v}.8h",
+                            out(vreg) a0,
+                            out(vreg) a1,
+                            in(vreg) pair.0,
+                            options(pure, nomem, nostack),
+                        );
+                        let off = k0 + c * 8;
+                        vst1q_f32(d0.add(off), a0);
+                        vst1q_f32(d0.add(off + 4), a1);
+                    }
+                }
+            }
+        }
+        vmaxvq_u16(bad) == 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut h0 = vec![0u16; k];
+        let mut h1 = vec![0u16; k];
+        for p in 0..16 {
+            let m0 = m_base + 2 * p;
+            if m0 >= np {
+                break;
+            }
+            let m1 = m0 + 1;
+            for kt in 0..nkt {
+                let tile_p = tile_rt.add(kt * 1024 + p * 64);
+                let k0 = kt * 32;
+                for kk in 0..32 {
+                    h0[k0 + kk] = *tile_p.add(2 * kk);
+                    if m1 < np {
+                        h1[k0 + kk] = *tile_p.add(2 * kk + 1);
+                    }
+                }
+            }
+            if h0.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                return false;
+            }
+            oxn::tiles::halfs_to_f32s(&h0, std::slice::from_raw_parts_mut(dst_of(m0), k));
+            if m1 < np {
+                if h1.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                    return false;
+                }
+                oxn::tiles::halfs_to_f32s(&h1, std::slice::from_raw_parts_mut(dst_of(m1), k));
+            }
+        }
+        true
+    }
+}
+
+/// Fused NEON `dst[i] = src[i] + add[i]` over `len` floats.
+#[inline]
+unsafe fn add_f32_slice(src: *const f32, add: *const f32, dst: *mut f32, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vaddq_f32, vld1q_f32, vst1q_f32};
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let a = vld1q_f32(src.add(i));
+            let b = vld1q_f32(add.add(i));
+            vst1q_f32(dst.add(i), vaddq_f32(a, b));
+            i += 4;
+        }
+        while i < len {
+            *dst.add(i) = *src.add(i) + *add.add(i);
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for i in 0..len {
+            *dst.add(i) = *src.add(i) + *add.add(i);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PackSlot {
+    ok: bool,
+    lin: Option<NpuLinear>,
+    act: Option<NpuAct>,
+    n: usize,
+    o_a: usize,
+    o_b: usize,
+}
+
+#[derive(Default)]
+struct UnpackSlot {
+    ok: bool,
+    out: Option<NpuOut>,
+    n: usize,
+    k: usize,
+    o: usize,
+    o_a: usize,
+    o_b: usize,
+}
+
+#[derive(Default)]
+struct AsyncSlot {
+    dense_job: Option<(NpuLinear, NpuAct)>,
+    dense_in_flight: bool,
+    dense_result: Option<Result<NpuOut, String>>,
+    moe_queue: VecDeque<oxn::MoeFfnArgs>,
+    moe_in_flight: usize,
+    moe_results: VecDeque<Result<oxn::GemmStats, String>>,
+    shutdown: bool,
+}
+
+struct Inner {
+    output: Vec<f32>,
+    audit: HashMap<usize, AuditRows>,
+    stats: Stats,
+}
+
+pub(crate) struct Prefill {
+    cfg: Config,
+    ctx: Arc<NpuCtx>,
+    pd_usage: Arc<PdUsage>,
+    // Keys are the immutable CPU WeightRef bases, not pointers into original GGUF.
+    linears: HashMap<usize, NpuLinear>,
+    // Keys are `(w_a.ptr, w_b.ptr)` for fused dense pairs (`attn_q+gate`, `ffn_gate+up`).
+    fused_linears: HashMap<(usize, usize), FusedLinear>,
+    cpu_f32: Option<crate::cpu_recurrent::Rows>,
+    moe: Option<MoeStaging>,
+    moe_slab_supported: bool,
+    /// Per-layer MoE metadata (`None` for dense layers or unsupported quant layers).
+    moe_layers: Vec<Option<MoeLayerMeta>>,
+    /// Per-layer dynamic hot-expert cache (`None` if hot tier not allocated for that layer).
+    hot_caches: Vec<Option<UnsafeCell<LayerHotCache>>>,
+    /// Cooperative dense pack slots for `act[0]` and `act[1]` (written only by `tid == 0` before barrier).
+    pack_slots: [UnsafeCell<PackSlot>; 2],
+    pack_errs: [AtomicBool; 2],
+    /// Cache-line padded dynamic tile-stealing counters for `pack_active_slice` (`act[0]` / `act[1]`).
+    pack_tile_ctr: [sched::Padded<AtomicUsize>; 2],
+    /// Cooperative dense unpack slot (written only by `tid == 0` before barrier).
+    unpack_slot: UnsafeCell<UnpackSlot>,
+    unpack_err: AtomicBool,
+    /// Cache-line padded dynamic tile-stealing counter for `unpack_active_single` / `unpack_active_fused`.
+    unpack_tile_ctr: sched::Padded<AtomicUsize>,
+    /// In-flight dense job metadata for `wait_dense_begin_unpack`.
+    in_flight_meta: UnsafeCell<(usize, usize, usize, usize, usize)>,
+    /// Dedicated background `npu-rpc` thread state.
+    async_slot: Arc<Mutex<AsyncSlot>>,
+    async_cv: Arc<Condvar>,
+    async_thread: Option<std::thread::JoinHandle<()>>,
+    /// Sticky fault latch (mirrors `inner.stats.first_error.is_some()` for lock-free checks).
+    failed: AtomicBool,
+    calls: AtomicU64,
+    rows: AtomicU64,
+    gemm_flops: AtomicU64,
+    moe_calls: AtomicU64,
+    moe_experts: AtomicU64,
+    moe_zero_copy_experts: AtomicU64,
+    shared_active: AtomicBool,
+    experts_during_shared: AtomicU64,
+    inner: Mutex<Inner>,
+}
+
+// SAFETY: `pack_slots`, `unpack_slot`, `in_flight_meta`, and `hot_caches` are mutated solely by
+// `tid == 0` between team barriers (`ctx.barrier()`), and read by all workers only after a matching
+// barrier. All cross-thread atomics and `async_slot` use explicit synchronization.
+unsafe impl Send for Prefill {}
+unsafe impl Sync for Prefill {}
+
+impl Drop for Prefill {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.async_slot.lock() {
+            s.shutdown = true;
+            self.async_cv.notify_all();
+        }
+        if let Some(h) = self.async_thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 pub(crate) struct SharedOverlap<'a> {
@@ -257,7 +1503,129 @@ impl Drop for SharedOverlap<'_> {
         g.stats.shared_chain_s += self.start.elapsed().as_secs_f64();
     }
 }
+
+/// Read `OXE_NPU_MOE` env kill-switch (`"0"` disables MoE offload on NPU; default enabled).
+fn npu_moe_env_enabled() -> bool {
+    std::env::var("OXE_NPU_MOE")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// Compute how many tokens `[0..t_npu)` of an `n`-token dense projection go to Hexagon HMX
+/// while CPU threads concurrently process `[t_npu..n)`.
+pub(crate) fn dense_split_n(n: usize, nth: usize, dual: bool) -> usize {
+    if n < 32 {
+        return 0;
+    }
+    if dual || nth <= 1 || n <= 32 {
+        return n;
+    }
+    let pct = std::env::var("OXE_NPU_DENSE_PCT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|p| p.min(100))
+        .unwrap_or(if nth <= 8 { 75 } else { 65 });
+    if pct == 0 {
+        return 0;
+    }
+    if pct >= 100 {
+        return n;
+    }
+    ((n * pct / 100) & !31).max(32).min(n)
+}
+
 impl Prefill {
+    fn spawn_async_worker(
+        ctx: Arc<NpuCtx>,
+    ) -> (
+        Arc<Mutex<AsyncSlot>>,
+        Arc<Condvar>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let slot = Arc::new(Mutex::new(AsyncSlot::default()));
+        let cv = Arc::new(Condvar::new());
+        let slot_bg = Arc::clone(&slot);
+        let cv_bg = Arc::clone(&cv);
+        let handle = std::thread::Builder::new()
+            .name("oxe-npu-rpc".into())
+            .spawn(move || loop {
+                enum Work {
+                    Dense(NpuLinear, NpuAct),
+                    Moe(oxn::MoeFfnArgs),
+                }
+                let work = {
+                    let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    while s.dense_job.is_none() && s.moe_queue.is_empty() && !s.shutdown {
+                        s = cv_bg.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if s.shutdown {
+                        break;
+                    }
+                    if let Some((lin, act)) = s.dense_job.take() {
+                        Work::Dense(lin, act)
+                    } else {
+                        Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
+                    }
+                };
+                match work {
+                    Work::Dense(lin, act) => {
+                        let res = ctx.run(&lin, &act);
+                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        s.dense_in_flight = false;
+                        s.dense_result = Some(res);
+                        cv_bg.notify_all();
+                    }
+                    Work::Moe(args) => {
+                        let res = ctx.run_moe_ffn(0, &args);
+                        let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
+                        s.moe_results.push_back(res);
+                        cv_bg.notify_all();
+                    }
+                }
+            })
+            .expect("npu prefill: failed to spawn oxe-npu-rpc worker");
+        (slot, cv, handle)
+    }
+
+    fn drain_async(&self) {
+        let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+        while s.dense_in_flight
+            || s.dense_job.is_some()
+            || s.moe_in_flight > 0
+            || !s.moe_queue.is_empty()
+        {
+            s = self.async_cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.dense_result = None;
+        s.moe_results.clear();
+    }
+
+    fn latch_error(&self, err: String) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            eprintln!("oxe: npu-prefill disabled: {err}; overwrite projection on CPU");
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.stats.first_error.is_none() {
+                g.stats.first_error = Some(err);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn min_rows(&self) -> usize {
+        self.cfg.min_rows
+    }
+
+    #[inline]
+    pub(crate) fn max_rows(&self) -> usize {
+        self.cfg.max_rows
+    }
+
     pub(crate) fn shared_overlap(&self, keys: [usize; 3], n: usize) -> bool {
         self.cfg.overlap_shared && keys.into_iter().all(|k| self.selected(k, n))
     }
@@ -276,6 +1644,7 @@ impl Prefill {
             self.experts_during_shared.fetch_add(1, Ordering::Relaxed);
         }
     }
+
     pub(crate) fn prepare(
         plan: &Plan,
         ws: &WeightStore,
@@ -285,10 +1654,16 @@ impl Prefill {
         cfg: Config,
         pack_cpus: &[usize],
     ) -> Result<Self, String> {
+        let mut cfg = cfg;
+        // Bump default 3 GiB weight budget to 3,400 MiB for looped `Arch::Nanbeige` so all 22
+        // unique blocks fit in W8 within `MAX_PD_BYTES = 3,584 MiB`.
+        if plan.desc.arch == "nanbeige" && cfg.weight_budget == (3 << 30) {
+            cfg.weight_budget = NANBEIGE_DEFAULT_WEIGHT_BUDGET;
+        }
         if cfg.min_rows < 4
             || cfg.max_rows < cfg.min_rows
-            || cfg.max_rows > 1024
-            || cfg.weight_budget > 3 << 30
+            || cfg.max_rows > MAX_PREFILL_ROWS
+            || cfg.weight_budget > MAX_WEIGHT_BUDGET
             || cfg.weight_budget == 0
             || cfg.pack_threads > 12
         {
@@ -318,13 +1693,24 @@ impl Prefill {
         };
         let cpu_f32_matrices = cpu_f32.as_ref().map_or(0, |r| r.count());
         let ns = backend.sessions();
-        if ns != 1 {
-            return Err("npu prefill: initial proof supports exactly one PD".into());
+        if ns == 0 || ns > 8 {
+            return Err("npu prefill: backend session count must be 1..=8".into());
         }
+        let pd_usage = Arc::new(PdUsage::new(ns));
         let backend = Box::new(BoundedBackend {
             inner: backend,
-            reserved: vec![0; ns],
+            usage: Arc::clone(&pd_usage),
         });
+        let act_bytes = if cfg.act_bytes == 0 {
+            DEFAULT_ACT_BYTES
+        } else {
+            cfg.act_bytes
+        };
+        let out_bytes = if cfg.out_bytes == 0 {
+            DEFAULT_OUT_BYTES
+        } else {
+            cfg.out_bytes
+        };
         let mut ctx = NpuCtx::new(
             backend,
             NpuConfig {
@@ -333,18 +1719,198 @@ impl Prefill {
                 ycol: true,
                 pack_threads: cfg.pack_threads,
                 cpu_rows_pct: 0,
-                weights: WFmt::Fp16,
-                max_blob_bytes: 128 << 20,
+                weights: cfg.weights,
+                max_blob_bytes: if ns > 1 { 32 << 20 } else { 128 << 20 },
                 audit: false,
-                act_bytes: 0,
-                out_bytes: 0,
+                act_bytes,
+                out_bytes,
             },
         )?
         .with_pack_cpus(pack_cpus);
+
+        // Query MoE hardware capabilities upfront so we know which layers fuse `shexp` into slot 0.
+        let moe_want = npu_moe_env_enabled() && plan.desc.has_moe_ffn();
+        // Multi-session PDs use OXN_RES_PEROP where per-wave MoE VTCM acquire/release hurts
+        // throughput; keep MoE FFN offload for single-session OXN_RES_HOLD.
+        let moe_supported = moe_want && ns == 1 && ctx.supports_moe_ffn();
+        let moe_slab_supported = moe_supported && ctx.supports_moe_ffn_slab();
+        let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
+        let moe_dims_ok = plan.desc.n_embd > 0
+            && plan.desc.n_embd % 256 == 0
+            && plan.desc.n_embd <= 4096
+            && plan.desc.ff_exp > 0
+            && plan.desc.ff_exp % 256 == 0
+            && plan.desc.ff_exp <= 4096;
+
+        let mut moe_layers: Vec<Option<MoeLayerMeta>> = vec![None; plan.layers.len()];
+        if moe_supported && moe_dims_ok {
+            for (il, lt) in plan.layers.iter().enumerate() {
+                let Ffn::Moe(m) = &lt.ffn else { continue };
+                let wge = *ws.get(m.gate_exps);
+                let wue = *ws.get(m.up_exps);
+                let wde = *ws.get(m.down_exps);
+                if wge.layout != wue.layout {
+                    continue;
+                }
+                let Some(gate_kind) = moe_kind_of(wge.layout, moe_q6k_supported) else {
+                    continue;
+                };
+                let Some(down_kind) = moe_kind_of(wde.layout, moe_q6k_supported) else {
+                    continue;
+                };
+                let gate_bytes = wge.expert_bytes();
+                let down_bytes = wde.expert_bytes();
+                let exp_w_bytes = 2 * gate_bytes + down_bytes;
+                if gate_bytes
+                    != oxn::moe_matrix_bytes(
+                        gate_kind,
+                        plan.desc.ff_exp as u32,
+                        plan.desc.n_embd as u32,
+                    )
+                    || down_bytes
+                        != oxn::moe_matrix_bytes(
+                            down_kind,
+                            plan.desc.n_embd as u32,
+                            plan.desc.ff_exp as u32,
+                        )
+                {
+                    continue;
+                }
+                let wgs = *ws.get(m.gate_shexp);
+                let wus = *ws.get(m.up_shexp);
+                let wds = *ws.get(m.down_shexp);
+                let shexp_in_slot0 = moe_slab_supported
+                    && m.shexp_gate.is_none()
+                    && plan.desc.ff_shexp == plan.desc.ff_exp
+                    && wgs.layout == wge.layout
+                    && wus.layout == wue.layout
+                    && wds.layout == wde.layout
+                    && wgs.expert_bytes() == gate_bytes
+                    && wus.expert_bytes() == gate_bytes
+                    && wds.expert_bytes() == down_bytes;
+                moe_layers[il] = Some(MoeLayerMeta {
+                    gate_kind,
+                    down_kind,
+                    exp_w_bytes,
+                    shexp_in_slot0,
+                });
+            }
+        }
+
+        // Collect deduplicated fused pairs and single dense tensors (`BTreeSet` prevents
+        // duplicate-insert collisions on 2-loop `Arch::Nanbeige` where 44 logical layers share
+        // 22 physical blocks!).
+        let mut fused_pairs: BTreeSet<(Tid, Tid)> = BTreeSet::new();
+        let mut single_ids: BTreeSet<Tid> = BTreeSet::new();
+        for (index, l) in plan.layers.iter().enumerate() {
+            match l.mixer {
+                Mixer::Recurrent { qkv, z, out, .. }
+                    if cfg.recurrent == RecurrentMode::Hmx
+                        || cfg.recurrent_mask & (1u64 << index) == 0 =>
+                {
+                    single_ids.extend([qkv, z, out]);
+                }
+                Mixer::Recurrent { .. } => {}
+                Mixer::Attention { q, gate, out, .. } => {
+                    if let Some(g_id) = gate {
+                        // Fuse attn_q + attn_gate (2048 -> 8192); run tiny attn_k/attn_v on CPU
+                        // concurrently with HMX attn_q+gate (saves 31.5 MiB PD + 28 RPCs).
+                        fused_pairs.insert((q, g_id));
+                        single_ids.insert(out);
+                    } else {
+                        // Run tiny attn_k/attn_v on CPU concurrently with cooperative HMX attn_q
+                        // (saves PD budget + RPCs, letting all 22 Nanbeige blocks fit in W8!).
+                        single_ids.extend([q, out]);
+                    }
+                }
+            }
+            match &l.ffn {
+                Ffn::Moe(m) => {
+                    // Skip dense placement of shexp when fused into MoE slot 0 (saves ~86 MiB + 81 RPCs).
+                    let fused_sh = moe_layers[index].is_some_and(|ml| ml.shexp_in_slot0);
+                    if !fused_sh {
+                        single_ids.extend([m.gate_shexp, m.up_shexp, m.down_shexp]);
+                    }
+                }
+                Ffn::Dense(f) => {
+                    // Fuse blk.L.ffn_gate + blk.L.ffn_up (2048 -> 16384).
+                    fused_pairs.insert((f.gate, f.up));
+                    single_ids.insert(f.down);
+                }
+            }
+        }
+
         let mut linears = HashMap::new();
+        let mut fused_linears = HashMap::new();
         let mut audit = HashMap::new();
-        let mut skipped = 0;
-        for id in candidates(plan, cfg) {
+        let mut skipped = 0usize;
+        let mut fallback_singles: Vec<Tid> = Vec::new();
+
+        // Place fused pairs first.
+        for (id_a, id_b) in fused_pairs {
+            let ta = g
+                .header
+                .tensors
+                .get(id_a)
+                .ok_or("npu prefill: tensor index outside source")?;
+            let tb = g
+                .header
+                .tensors
+                .get(id_b)
+                .ok_or("npu prefill: tensor index outside source")?;
+            let wa = ws.get(id_a);
+            let wb = ws.get(id_b);
+            if ta.shape.len() != 2
+                || tb.shape.len() != 2
+                || wa.n_expert != 1
+                || wb.n_expert != 1
+                || wa.is_f32()
+                || wb.is_f32()
+                || wa.k != wb.k
+            {
+                fallback_singles.extend([id_a, id_b]);
+                continue;
+            }
+            if ta.shape[0] != wa.k as u64
+                || ta.shape[1] != wa.rows as u64
+                || tb.shape[0] != wb.k as u64
+                || tb.shape[1] != wb.rows as u64
+            {
+                return Err("npu prefill: source shape mismatch".into());
+            }
+            let rows = ConcatWeightRows {
+                a: GgufRows::new(ta, g.tensor_data(ta))?,
+                b: GgufRows::new(tb, g.tensor_data(tb))?,
+            };
+            let fused_name = format!("{}+{}.fused", ta.name, tb.name);
+            match ctx.add_linear_rows(&fused_name, &rows)? {
+                Some(lin) => {
+                    if fused_linears
+                        .insert(
+                            (wa.ptr, wb.ptr),
+                            FusedLinear {
+                                lin,
+                                o_a: wa.rows,
+                                o_b: wb.rows,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err("npu prefill: aliased fused CPU tensors".into());
+                    }
+                }
+                None => {
+                    skipped += 2;
+                }
+            }
+            g.release_range(ta, 0, ta.bytes() as usize);
+            g.drop_cache(ta);
+            g.release_range(tb, 0, tb.bytes() as usize);
+            g.drop_cache(tb);
+        }
+
+        single_ids.extend(fallback_singles);
+        for id in single_ids {
             let t = g
                 .header
                 .tensors
@@ -373,18 +1939,203 @@ impl Prefill {
             g.release_range(t, 0, t.bytes() as usize);
             g.drop_cache(t);
         }
-        if linears.is_empty() {
+        if linears.is_empty() && fused_linears.is_empty() {
             return Err("npu prefill: no eligible linears".into());
         }
+
+        // Stage 2: Allocate `MoeStaging` and optional zero-copy `rpcmem` hot-expert tier.
+        // Refusal of optional MoE or hot-tier buffers NEVER poisons the dense NPU session!
+        let any_moe_layer = moe_layers.iter().any(|m| m.is_some());
+        let moe = if moe_supported && any_moe_layer {
+            let (xy_bytes, w_bytes) = if plan.desc.n_embd >= 2048 {
+                (48usize << 20, 128usize << 20)
+            } else {
+                (4usize << 20, 16usize << 20)
+            };
+            let alloc_res = (|| -> Result<MoeStaging, String> {
+                let x = ctx.alloc_aux_buf(0, xy_bytes)?;
+                let w = ctx.alloc_aux_buf(0, w_bytes)?;
+                let y = ctx.alloc_aux_buf(0, xy_bytes)?;
+                let d = ctx.alloc_aux_buf(0, 64 << 10)?;
+                Ok(MoeStaging { x, w, y, d })
+            })();
+            match alloc_res {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    eprintln!("oxe: npu-prefill MoE staging skipped ({e}); dense-only NPU");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut hot_caches: Vec<Option<UnsafeCell<LayerHotCache>>> =
+            (0..plan.layers.len()).map(|_| None).collect();
+        let mut moe_hot_slots_per_layer = 0usize;
+        let mut moe_hot_slabs = 0usize;
+        let mut moe_hot_bytes = 0usize;
+
+        if moe.is_some() && moe_slab_supported {
+            let eligible: Vec<(usize, usize)> = moe_layers
+                .iter()
+                .enumerate()
+                .filter_map(|(il, meta)| meta.map(|m| (il, m.exp_w_bytes.div_ceil(4096) * 4096)))
+                .collect();
+            let slot_bytes_vec: Vec<usize> = eligible.iter().map(|&(_, b)| b).collect();
+            let reserved = pd_usage.reserved_bytes(0);
+            let used_slots = pd_usage.used_slots(0);
+            let avail_bytes = HOT_TIER_PD_CAP.saturating_sub(reserved);
+            let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+            let max_slots = plan.desc.n_expert + 1;
+            let (hot_n, slabs) = plan_hot_slabs_bfd(
+                &slot_bytes_vec,
+                max_slots,
+                avail_bytes,
+                avail_slots,
+                MAX_HOT_SLAB_BYTES.min(oxn::MAX_SLOT_BYTES),
+            );
+            if hot_n > 0 && !slabs.is_empty() {
+                let mut alloc_ok = true;
+                let mut allocated_slices: Vec<(usize, MoeHotSlice)> =
+                    Vec::with_capacity(eligible.len());
+                let mut total_bytes = 0usize;
+                let mut slabs_ok = 0usize;
+                for (slab_bytes, members) in &slabs {
+                    match ctx.alloc_aux_buf(0, *slab_bytes) {
+                        Ok(buf) => {
+                            slabs_ok += 1;
+                            total_bytes += *slab_bytes;
+                            let mut off = 0usize;
+                            for &ei in members {
+                                let (il, sb) = eligible[ei];
+                                let layer_bytes = hot_n * sb;
+                                // SAFETY: `off + layer_bytes <= *slab_bytes == buf.len`.
+                                let ptr = unsafe { buf.ptr.add(off) };
+                                allocated_slices.push((
+                                    il,
+                                    MoeHotSlice {
+                                        slab_slot: buf.slot,
+                                        slab_off: off as u32,
+                                        ptr,
+                                        slots: hot_n,
+                                        slot_bytes: sb,
+                                    },
+                                ));
+                                off += layer_bytes;
+                            }
+                            debug_assert_eq!(off, *slab_bytes);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "oxe: npu-prefill hot-expert rpcmem slab ({slab_bytes} B) skipped ({e}); continuing with staged MoE"
+                            );
+                            alloc_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if alloc_ok && allocated_slices.len() == eligible.len() {
+                    moe_hot_slots_per_layer = hot_n;
+                    moe_hot_slabs = slabs_ok;
+                    moe_hot_bytes = total_bytes;
+                    for (il, slice) in allocated_slices {
+                        let m = plan.layers[il].moe();
+                        let meta = moe_layers[il].expect("eligible MoE layer");
+                        let wge = *ws.get(m.gate_exps);
+                        let wue = *ws.get(m.up_exps);
+                        let wde = *ws.get(m.down_exps);
+                        let shexp = if meta.shexp_in_slot0 {
+                            Some((
+                                *ws.get(m.gate_shexp),
+                                *ws.get(m.up_shexp),
+                                *ws.get(m.down_shexp),
+                            ))
+                        } else {
+                            None
+                        };
+                        hot_caches[il] = Some(UnsafeCell::new(LayerHotCache::new(
+                            slice,
+                            plan.desc.n_expert,
+                            meta.shexp_in_slot0,
+                            wge,
+                            wue,
+                            wde,
+                            shexp,
+                        )));
+                    }
+                }
+            }
+        }
+
+        // If any layer wanted `shexp_in_slot0` but did NOT get a hot slice (e.g. staging/hot-tier
+        // skipped), clear `shexp_in_slot0` so `pf_moe` runs `shexp` cleanly on CPU!
+        for il in 0..plan.layers.len() {
+            if let Some(meta) = &mut moe_layers[il] {
+                if meta.shexp_in_slot0 && hot_caches[il].is_none() {
+                    meta.shexp_in_slot0 = false;
+                }
+            }
+        }
+
         let s = ctx.stats();
+        let reserved_pd = pd_usage.reserved_bytes(0);
+        let used_slots = pd_usage.used_slots(0);
+        if moe.is_some() {
+            eprintln!(
+                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                cfg.weights,
+                linears.len(),
+                fused_linears.len(),
+                moe_q6k_supported,
+                moe_hot_slots_per_layer,
+                moe_hot_slabs,
+                reserved_pd as f64 / (1024.0 * 1024.0),
+                MAX_PD_BYTES as f64 / (1024.0 * 1024.0),
+                used_slots,
+                oxn::MAX_SLOTS,
+            );
+        }
+
+        let ctx = Arc::new(ctx);
+        let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
         Ok(Self {
             cfg,
+            ctx,
+            pd_usage,
             linears,
+            fused_linears,
             cpu_f32,
+            moe,
+            moe_slab_supported,
+            moe_layers,
+            hot_caches,
+            pack_slots: [
+                UnsafeCell::new(PackSlot::default()),
+                UnsafeCell::new(PackSlot::default()),
+            ],
+            pack_errs: [AtomicBool::new(false), AtomicBool::new(false)],
+            pack_tile_ctr: [
+                sched::Padded(AtomicUsize::new(0)),
+                sched::Padded(AtomicUsize::new(0)),
+            ],
+            unpack_slot: UnsafeCell::new(UnpackSlot::default()),
+            unpack_err: AtomicBool::new(false),
+            unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
+            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0)),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            gemm_flops: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
             shared_active: AtomicBool::new(false),
             experts_during_shared: AtomicU64::new(0),
             inner: Mutex::new(Inner {
-                ctx: Some(ctx),
                 output: Vec::new(),
                 audit,
                 stats: Stats {
@@ -394,17 +2145,534 @@ impl Prefill {
                     cpu_f32_matrices,
                     prepared: s.linears,
                     skipped,
-                    reserved_dma_bytes: s.allocated_bytes,
+                    reserved_dma_bytes: reserved_pd,
                     occupied_weight_bytes: s.weights_bytes,
+                    weights_fmt: match cfg.weights {
+                        WFmt::W8 => "w8".into(),
+                        WFmt::Fp16 => "fp16".into(),
+                    },
+                    pd_used_slots: used_slots,
+                    moe_enabled: moe.is_some(),
+                    moe_slab_supported,
+                    moe_q6k_supported,
+                    moe_hot_slots_per_layer,
+                    moe_hot_slabs,
+                    moe_hot_bytes,
                     ..Default::default()
                 },
             }),
         })
     }
 
-    pub(crate) fn selected(&self, key: usize, n: usize) -> bool {
-        n >= self.cfg.min_rows && n <= self.cfg.max_rows && self.linears.contains_key(&key)
+    #[inline]
+    fn fits_staging(&self, lin: &NpuLinear, n: usize) -> bool {
+        let act_bytes = if self.cfg.act_bytes == 0 {
+            DEFAULT_ACT_BYTES
+        } else {
+            self.cfg.act_bytes
+        };
+        let out_bytes = if self.cfg.out_bytes == 0 {
+            DEFAULT_OUT_BYTES
+        } else {
+            self.cfg.out_bytes
+        };
+        let n_pad = (n + 31) & !31;
+        n_pad.saturating_mul(lin.k).saturating_mul(2) <= act_bytes
+            && n_pad.saturating_mul(lin.o).saturating_mul(2) <= out_bytes
     }
+
+    pub(crate) fn selected(&self, key: usize, n: usize) -> bool {
+        n >= self.cfg.min_rows
+            && n <= self.cfg.max_rows
+            && self
+                .linears
+                .get(&key)
+                .is_some_and(|l| self.fits_staging(l, n))
+    }
+
+    pub(crate) fn fused_selected(&self, key_a: usize, key_b: usize, n: usize) -> bool {
+        n >= self.cfg.min_rows
+            && n <= self.cfg.max_rows
+            && self
+                .fused_linears
+                .get(&(key_a, key_b))
+                .is_some_and(|l| self.fits_staging(&l.lin, n))
+    }
+
+    #[inline]
+    pub(crate) fn moe_enabled(&self) -> bool {
+        !self.is_failed() && self.moe.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn moe_staging(&self) -> Option<MoeStaging> {
+        if self.is_failed() {
+            return None;
+        }
+        self.moe
+    }
+
+    #[inline]
+    pub(crate) fn moe_layer_meta(&self, l: usize) -> Option<MoeLayerMeta> {
+        if self.is_failed() || self.moe.is_none() {
+            return None;
+        }
+        self.moe_layers.get(l).copied().flatten()
+    }
+
+    #[inline]
+    pub(crate) fn moe_slab_supported(&self) -> bool {
+        !self.is_failed() && self.moe.is_some() && self.moe_slab_supported
+    }
+
+    /// Borrow mutable hot-cache state for layer `l`.
+    ///
+    /// # Safety
+    /// Caller must be `tid == 0` with no concurrent reader or in-flight HMX job for layer `l`.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn hot_cache_mut(&self, l: usize) -> Option<&mut LayerHotCache> {
+        self.hot_caches
+            .get(l)
+            .and_then(|o| o.as_ref())
+            .map(|c| &mut *c.get())
+    }
+
+    /// Borrow read-only hot-cache state for layer `l`.
+    ///
+    /// # Safety
+    /// No concurrent mutable borrow of layer `l`'s hot cache may be active.
+    pub(crate) unsafe fn hot_cache_ref(&self, l: usize) -> Option<&LayerHotCache> {
+        self.hot_caches
+            .get(l)
+            .and_then(|o| o.as_ref())
+            .map(|c| &*c.get())
+    }
+
+    pub(crate) fn launch_moe_ffn(&self, args: oxn::MoeFfnArgs) -> Result<(), String> {
+        if self.is_failed() {
+            return Err("npu prefill: fault latched".into());
+        }
+        let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+        s.moe_in_flight += 1;
+        s.moe_queue.push_back(args);
+        self.async_cv.notify_all();
+        Ok(())
+    }
+
+    pub(crate) fn wait_moe_ffn(&self) -> Result<oxn::GemmStats, String> {
+        let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+        while s.moe_results.is_empty() {
+            if s.moe_in_flight == 0 && s.moe_queue.is_empty() {
+                return Err("npu prefill: wait_moe_ffn without pending launch".into());
+            }
+            s = self.async_cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        let res = s.moe_results.pop_front().expect("moe_results non-empty");
+        drop(s);
+        match res {
+            Ok(st) => {
+                self.moe_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(st)
+            }
+            Err(e) => {
+                self.latch_error(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn record_moe_experts(&self, n: u64, zc: u64) {
+        self.moe_experts.fetch_add(n, Ordering::Relaxed);
+        self.moe_zero_copy_experts.fetch_add(zc, Ordering::Relaxed);
+    }
+
+    // ------------------------------------------------------------ cooperative async dense API
+
+    /// Thread-0 setup before barrier: prepare `act[act_buf_id]` for single dense linear `key`.
+    /// Lock-free against an in-flight HMX run on the other activation buffer `1 - act_buf_id`!
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` while `act[act_buf_id]` is not read by an in-flight HMX job.
+    pub(crate) unsafe fn dense_begin_pack(&self, key: usize, act_buf_id: usize, n: usize) -> bool {
+        debug_assert!(act_buf_id < 2);
+        self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
+        self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
+        let slot = &mut *self.pack_slots[act_buf_id].get();
+        if self.is_failed() || !self.selected(key, n) {
+            slot.ok = false;
+            slot.lin = None;
+            slot.act = None;
+            return false;
+        }
+        let Some(lin) = self.linears.get(&key) else {
+            slot.ok = false;
+            return false;
+        };
+        match self
+            .ctx
+            .act_zero_pad(lin.session, act_buf_id, n, lin.k, lin.kc)
+        {
+            Ok(act) => {
+                slot.ok = true;
+                slot.lin = Some(lin.clone());
+                slot.act = Some(act);
+                slot.n = n;
+                slot.o_a = lin.o;
+                slot.o_b = 0;
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                slot.ok = false;
+                slot.lin = None;
+                slot.act = None;
+                false
+            }
+        }
+    }
+
+    /// Thread-0 setup before barrier: prepare `act[act_buf_id]` for fused pair `(key_a, key_b)`.
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` while `act[act_buf_id]` is not read by an in-flight HMX job.
+    pub(crate) unsafe fn fused_begin_pack(
+        &self,
+        key_a: usize,
+        key_b: usize,
+        act_buf_id: usize,
+        n: usize,
+    ) -> bool {
+        debug_assert!(act_buf_id < 2);
+        self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
+        self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
+        let slot = &mut *self.pack_slots[act_buf_id].get();
+        if self.is_failed() || !self.fused_selected(key_a, key_b, n) {
+            slot.ok = false;
+            slot.lin = None;
+            slot.act = None;
+            return false;
+        }
+        let Some(fl) = self.fused_linears.get(&(key_a, key_b)) else {
+            slot.ok = false;
+            return false;
+        };
+        match self
+            .ctx
+            .act_zero_pad(fl.lin.session, act_buf_id, n, fl.lin.k, fl.lin.kc)
+        {
+            Ok(act) => {
+                slot.ok = true;
+                slot.lin = Some(fl.lin.clone());
+                slot.act = Some(act);
+                slot.n = n;
+                slot.o_a = fl.o_a;
+                slot.o_b = fl.o_b;
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                slot.ok = false;
+                slot.lin = None;
+                slot.act = None;
+                false
+            }
+        }
+    }
+
+    /// All threads cooperatively pack their share of `x` (`n * k` floats) into `act[act_buf_id]`.
+    ///
+    /// # Safety
+    /// Called by all threads `0..nth` between the begin-pack barrier and submit barrier; `x` has
+    /// `slot.n * k` valid readable floats.
+    pub(crate) unsafe fn pack_active_slice(
+        &self,
+        act_buf_id: usize,
+        x: *const f32,
+        _tid: usize,
+        _nth: usize,
+    ) {
+        let slot = &*self.pack_slots[act_buf_id].get();
+        if !slot.ok {
+            return;
+        }
+        let Some(act) = slot.act else { return };
+        let k = act.lay.k;
+        let t = slot.n;
+        let xs = std::slice::from_raw_parts(x, t * k);
+        let n_full = t / 32;
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        let total_units = n_full + tail_n;
+        let ctr = &self.pack_tile_ctr[act_buf_id].0;
+        loop {
+            let u = ctr.fetch_add(1, Ordering::Relaxed);
+            if u >= total_units {
+                break;
+            }
+            if u < n_full {
+                let rt = u;
+                let sl = &xs[rt * 32 * k..(rt + 1) * 32 * k];
+                if !act.put_tile_rows_checked(rt, 0, k, sl) {
+                    self.pack_errs[act_buf_id].store(true, Ordering::Release);
+                    return;
+                }
+            } else {
+                let row = tail_start + (u - n_full);
+                let sl = &xs[row * k..(row + 1) * k];
+                if !act.put_checked(row, 0, sl) {
+                    self.pack_errs[act_buf_id].store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Thread-0 after pack barrier: submit `act[act_buf_id]` to the background `npu-rpc` thread.
+    /// Returns immediately so CPU threads can overlap with Hexagon HMX!
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` after the pack barrier and after any previous dense job's output
+    /// has finished unpacking (single output buffer `out`).
+    pub(crate) unsafe fn submit_active_dense(&self, act_buf_id: usize) -> bool {
+        let slot = &mut *self.pack_slots[act_buf_id].get();
+        if !slot.ok || self.is_failed() {
+            return false;
+        }
+        if self.pack_errs[act_buf_id].load(Ordering::Acquire) {
+            self.latch_error("npu prefill: nonfinite/fp16-range input".into());
+            slot.ok = false;
+            return false;
+        }
+        let (Some(lin), Some(act)) = (slot.lin.take(), slot.act.take()) else {
+            return false;
+        };
+        *self.in_flight_meta.get() = (slot.n, lin.k, lin.o, slot.o_a, slot.o_b);
+        let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(!s.dense_in_flight && s.dense_job.is_none());
+        s.dense_result = None;
+        s.dense_in_flight = true;
+        s.dense_job = Some((lin, act));
+        self.async_cv.notify_all();
+        true
+    }
+
+    /// Thread-0 before unpack barrier: await the in-flight dense job from `npu-rpc`.
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` after `submit_active_dense` returned `true`.
+    pub(crate) unsafe fn wait_dense_begin_unpack(&self) -> bool {
+        self.unpack_err.store(false, Ordering::Relaxed);
+        self.unpack_tile_ctr.0.store(0, Ordering::Relaxed);
+        let run_res = {
+            let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+            while s.dense_result.is_none() {
+                if !s.dense_in_flight && s.dense_job.is_none() {
+                    break;
+                }
+                s = self.async_cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            s.dense_result
+                .take()
+                .unwrap_or_else(|| Err("npu prefill: wait without pending dense launch".into()))
+        };
+        let (n, k, o, o_a, o_b) = *self.in_flight_meta.get();
+        let us = &mut *self.unpack_slot.get();
+        match run_res {
+            Ok(out) => {
+                us.ok = true;
+                us.out = Some(out);
+                us.n = n;
+                us.k = k;
+                us.o = o;
+                us.o_a = o_a;
+                us.o_b = o_b;
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                us.ok = false;
+                us.out = None;
+                false
+            }
+        }
+    }
+
+    /// All threads cooperatively unpack a single dense linear's `NpuOut` into `out` (stride `os`),
+    /// with L1-hot fused NEON residual add when `add` is non-null.
+    ///
+    /// # Safety
+    /// Called by all threads `0..nth` after `wait_dense_begin_unpack` + barrier. `out` must not
+    /// alias `add` (so a non-finite fault never corrupts `add` before CPU fallback).
+    pub(crate) unsafe fn unpack_active_single(
+        &self,
+        out: *mut f32,
+        os: usize,
+        add: *const f32,
+        _tid: usize,
+        _nth: usize,
+    ) {
+        let us = &*self.unpack_slot.get();
+        if !us.ok {
+            return;
+        }
+        let Some(npu_out) = us.out else { return };
+        let (t, o) = (us.n, us.o);
+        let n_full = t / 32;
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        let total_units = n_full + tail_n;
+        let ctr = &self.unpack_tile_ctr.0;
+
+        if add.is_null() && os == o {
+            loop {
+                let u = ctr.fetch_add(1, Ordering::Relaxed);
+                if u >= total_units {
+                    break;
+                }
+                if u < n_full {
+                    let rt = u;
+                    let dst = std::slice::from_raw_parts_mut(out.add(rt * 32 * o), 32 * o);
+                    if !npu_out.tile_rows_checked(rt, 0, o, dst) {
+                        self.unpack_err.store(true, Ordering::Release);
+                        return;
+                    }
+                } else {
+                    let row = tail_start + (u - n_full);
+                    let dst = std::slice::from_raw_parts_mut(out.add(row * o), o);
+                    if !npu_out.row_checked(row, 0, dst) {
+                        self.unpack_err.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+        } else {
+            // L1-hot 256-column strip unpack (32 * 256 * 4 = 32 KiB) + NEON fused residual add!
+            const STRIP_C: usize = 256;
+            let mut buf = [0.0f32; 32 * STRIP_C];
+            let mut rbuf = [0.0f32; STRIP_C];
+            loop {
+                let u = ctr.fetch_add(1, Ordering::Relaxed);
+                if u >= total_units {
+                    break;
+                }
+                if u < n_full {
+                    let rt = u;
+                    let mut c0 = 0usize;
+                    while c0 < o {
+                        let nc = STRIP_C.min(o - c0);
+                        if !npu_out.tile_rows_checked(rt, c0, nc, &mut buf[..32 * nc]) {
+                            self.unpack_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        for r in 0..32 {
+                            let row = rt * 32 + r;
+                            let src = buf.as_ptr().add(r * nc);
+                            let dst = out.add(row * os + c0);
+                            if add.is_null() {
+                                std::ptr::copy_nonoverlapping(src, dst, nc);
+                            } else {
+                                add_f32_slice(src, add.add(row * os + c0), dst, nc);
+                            }
+                        }
+                        c0 += nc;
+                    }
+                } else {
+                    let row = tail_start + (u - n_full);
+                    let mut c0 = 0usize;
+                    while c0 < o {
+                        let nc = STRIP_C.min(o - c0);
+                        if !npu_out.row_checked(row, c0, &mut rbuf[..nc]) {
+                            self.unpack_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        let dst = out.add(row * os + c0);
+                        if add.is_null() {
+                            std::ptr::copy_nonoverlapping(rbuf.as_ptr(), dst, nc);
+                        } else {
+                            add_f32_slice(rbuf.as_ptr(), add.add(row * os + c0), dst, nc);
+                        }
+                        c0 += nc;
+                    }
+                }
+            }
+        }
+    }
+
+    /// All threads cooperatively unpack a fused two-output linear's `NpuOut` directly into
+    /// `out_a` (`[0..o_a)`) and `out_b` (`[o_a..o_a+o_b)`) with zero extra copy!
+    ///
+    /// # Safety
+    /// Called by all threads `0..nth` after `wait_dense_begin_unpack` + barrier.
+    pub(crate) unsafe fn unpack_active_fused(
+        &self,
+        out_a: *mut f32,
+        out_b: *mut f32,
+        _tid: usize,
+        _nth: usize,
+    ) {
+        let us = &*self.unpack_slot.get();
+        if !us.ok {
+            return;
+        }
+        let Some(npu_out) = us.out else { return };
+        let (t, oa, ob) = (us.n, us.o_a, us.o_b);
+        let n_full = t / 32;
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        let total_units = n_full + tail_n;
+        let ctr = &self.unpack_tile_ctr.0;
+        loop {
+            let u = ctr.fetch_add(1, Ordering::Relaxed);
+            if u >= total_units {
+                break;
+            }
+            if u < n_full {
+                let rt = u;
+                let da = std::slice::from_raw_parts_mut(out_a.add(rt * 32 * oa), 32 * oa);
+                let db = std::slice::from_raw_parts_mut(out_b.add(rt * 32 * ob), 32 * ob);
+                if !npu_out.tile_rows_checked(rt, 0, oa, da)
+                    || !npu_out.tile_rows_checked(rt, oa, ob, db)
+                {
+                    self.unpack_err.store(true, Ordering::Release);
+                    return;
+                }
+            } else {
+                let row = tail_start + (u - n_full);
+                let da = std::slice::from_raw_parts_mut(out_a.add(row * oa), oa);
+                let db = std::slice::from_raw_parts_mut(out_b.add(row * ob), ob);
+                if !npu_out.row_checked(row, 0, da) || !npu_out.row_checked(row, oa, db) {
+                    self.unpack_err.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Finalize dense unpack after the unpack barrier (returns `true` if succeeded, `false` if CPU
+    /// fallback must overwrite the projection).
+    pub(crate) unsafe fn finish_unpack_dense(&self, tid: usize) -> bool {
+        let us = &*self.unpack_slot.get();
+        if !us.ok {
+            return false;
+        }
+        if self.unpack_err.load(Ordering::Acquire) {
+            if tid == 0 {
+                self.latch_error("npu prefill: nonfinite output".into());
+            }
+            return false;
+        }
+        if tid == 0 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(us.n as u64, Ordering::Relaxed);
+            self.gemm_flops.fetch_add(
+                2 * us.n as u64 * us.k as u64 * us.o as u64,
+                Ordering::Relaxed,
+            );
+        }
+        true
+    }
+
+    // ------------------------------------------------------------ legacy sync + cpu_f32 paths
 
     pub(crate) fn cpu_f32_selected(&self, key: usize, decode: bool) -> bool {
         (!decode || self.cfg.recurrent == RecurrentMode::F32Both)
@@ -431,14 +2699,13 @@ impl Prefill {
                 .project(key, n, c0, c1, x, out, os, add)
     }
 
-    /// This is a full projection transaction: output is checked before committing
-    /// any row (important when residual `add` aliases the destination). The next
-    /// phase barrier is outside this call and cannot consume a partial result.
+    /// Single-thread synchronous projection transaction (used by `pf_shared_overlap`, `qwen35moe`
+    /// dense units, and unit tests). Checks finiteness before committing any row (important when
+    /// residual `add` aliases `out`).
     ///
     /// # Safety
-    /// Caller owns all n output rows at stride os and keeps n*K input values and
-    /// optional n output-width residual rows immutable until return. No other
-    /// projection writes these output elements. Selection must be stable per phase.
+    /// Caller owns all `n` output rows at stride `os` and keeps `n * K` input values and optional
+    /// `n` output-width residual rows immutable until return.
     pub(crate) unsafe fn run(
         &self,
         key: usize,
@@ -456,32 +2723,36 @@ impl Prefill {
         inner.stats.lock_wait_s += wait_start.elapsed().as_secs_f64();
         let projection_start = Instant::now();
         let mut phase = [0f64; 4];
-        if inner.ctx.is_none() || inner.stats.first_error.is_some() {
+        if self.is_failed() || inner.stats.first_error.is_some() {
             return false;
         }
+        self.drain_async();
         let result = (|| -> Result<(), String> {
-            let Inner {
-                ctx, output, audit, ..
-            } = &mut *inner;
-            let ctx = ctx.as_ref().ok_or("npu prefill: context inactive")?;
+            let Inner { output, audit, .. } = &mut *inner;
             if !self.selected(key, n) || os < lin.o {
                 return Err("npu prefill: projection bounds".into());
             }
             let t = Instant::now();
-            let act = ctx.act(lin.session, 0, n, lin.k, lin.kc)?;
+            let act = self.ctx.act_zero_pad(lin.session, 0, n, lin.k, lin.kc)?;
             let input = std::slice::from_raw_parts(x, n * lin.k);
-            if input.iter().any(|v| !v.is_finite() || v.abs() > 65504.0) {
-                return Err("npu prefill: nonfinite/fp16-range input".into());
-            }
             for rt in 0..n / 32 {
-                act.put_tile_rows(rt, 0, lin.k, &input[rt * 32 * lin.k..(rt + 1) * 32 * lin.k]);
+                if !act.put_tile_rows_checked(
+                    rt,
+                    0,
+                    lin.k,
+                    &input[rt * 32 * lin.k..(rt + 1) * 32 * lin.k],
+                ) {
+                    return Err("npu prefill: nonfinite/fp16-range input".into());
+                }
             }
-            for t in n / 32 * 32..n {
-                act.put(t, 0, &input[t * lin.k..(t + 1) * lin.k]);
+            for row in n / 32 * 32..n {
+                if !act.put_checked(row, 0, &input[row * lin.k..(row + 1) * lin.k]) {
+                    return Err("npu prefill: nonfinite/fp16-range input".into());
+                }
             }
             phase[0] = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            let y = ctx.run(lin, &act)?;
+            let y = self.ctx.run(lin, &act)?;
             phase[1] = t.elapsed().as_secs_f64();
             let t = Instant::now();
             output.resize(
@@ -490,36 +2761,39 @@ impl Prefill {
                 0.0,
             );
             for rt in 0..n / 32 {
-                y.tile_rows(
+                if !y.tile_rows_checked(
                     rt,
                     0,
                     lin.o,
                     &mut output[rt * 32 * lin.o..(rt + 1) * 32 * lin.o],
-                );
+                ) {
+                    return Err("npu prefill: nonfinite output".into());
+                }
             }
-            for t in n / 32 * 32..n {
-                y.row(t, 0, &mut output[t * lin.o..(t + 1) * lin.o]);
-            }
-            if output.iter().any(|v| !v.is_finite()) {
-                return Err("npu prefill: nonfinite output".into());
+            for row in n / 32 * 32..n {
+                if !y.row_checked(row, 0, &mut output[row * lin.o..(row + 1) * lin.o]) {
+                    return Err("npu prefill: nonfinite output".into());
+                }
             }
             if let Some(a) = audit.get_mut(&key) {
                 a.observe(n, x, output);
             }
             phase[2] = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            // All checks have passed; these stores cannot fail halfway through.
-            for t in 0..n {
+            for row in 0..n {
                 if add.is_null() {
                     std::ptr::copy_nonoverlapping(
-                        output.as_ptr().add(t * lin.o),
-                        out.add(t * os),
+                        output.as_ptr().add(row * lin.o),
+                        out.add(row * os),
                         lin.o,
                     );
                 } else {
-                    for c in 0..lin.o {
-                        *out.add(t * os + c) = output[t * lin.o + c] + *add.add(t * os + c);
-                    }
+                    add_f32_slice(
+                        output.as_ptr().add(row * lin.o),
+                        add.add(row * os),
+                        out.add(row * os),
+                        lin.o,
+                    );
                 }
             }
             phase[3] = t.elapsed().as_secs_f64();
@@ -533,17 +2807,18 @@ impl Prefill {
         inner.stats.host_scratch_bytes = inner.output.capacity() * std::mem::size_of::<f32>();
         match result {
             Ok(()) => {
-                inner.stats.gemm_flops += 2 * n as u64 * lin.k as u64 * lin.o as u64;
-                inner.stats.calls += 1;
-                inner.stats.rows += n as u64;
+                self.gemm_flops.fetch_add(
+                    2 * n as u64 * lin.k as u64 * lin.o as u64,
+                    Ordering::Relaxed,
+                );
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(n as u64, Ordering::Relaxed);
                 true
             }
             Err(e) => {
                 eprintln!("oxe: npu-prefill disabled: {e}; overwrite projection on CPU");
                 inner.stats.first_error = Some(e);
-                // Backend errors are sticky. Keep ownership and conservative DMA
-                // accounting until the exclusive engine owner explicitly releases
-                // the context. No retry, recovery or unproven DMA=0 claim.
+                self.failed.store(true, Ordering::Release);
                 false
             }
         }
@@ -552,8 +2827,16 @@ impl Prefill {
     pub(crate) fn stats(&self) -> Stats {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = g.stats.clone();
+        s.calls += self.calls.load(Ordering::Relaxed);
+        s.rows += self.rows.load(Ordering::Relaxed);
+        s.gemm_flops += self.gemm_flops.load(Ordering::Relaxed);
+        s.moe_calls = self.moe_calls.load(Ordering::Relaxed);
+        s.moe_experts = self.moe_experts.load(Ordering::Relaxed);
+        s.moe_zero_copy_experts = self.moe_zero_copy_experts.load(Ordering::Relaxed);
+        s.reserved_dma_bytes = self.pd_usage.reserved_bytes(0);
+        s.pd_used_slots = self.pd_usage.used_slots(0);
         s.expert_units_started_during_shared = self.experts_during_shared.load(Ordering::Relaxed);
-        s.accelerator = g.ctx.as_ref().map(|c| c.stats());
+        s.accelerator = Some(self.ctx.stats());
         s.original_audit = g.audit.values().map(|a| a.stat.clone()).collect();
         s.original_audit.sort_by(|a, b| a.tensor.cmp(&b.tensor));
         s.host_scratch_bytes += g
@@ -633,15 +2916,65 @@ mod tests {
     }
     #[test]
     fn reserved_capacity_is_refused_before_backend_or_mapping() {
+        let usage = Arc::new(PdUsage::new(1));
+        usage.reserved[0].store(7usize << 29, Ordering::Release);
         let mut b = BoundedBackend {
             inner: Box::new(NoCalls),
-            reserved: vec![7usize << 29],
+            usage: Arc::clone(&usage),
         };
         assert!(b.alloc(0, 4096).unwrap_err().contains("reserved-capacity"));
         assert!(b.alloc(0, usize::MAX).unwrap_err().contains("overflow"));
         assert!(b.alloc(1, 4096).unwrap_err().contains("session"));
-        assert_eq!(b.reserved, vec![7usize << 29]);
+        assert_eq!(usage.reserved_bytes(0), 7usize << 29);
+        // Also verify FastRPC 32-slot cap refusal.
+        usage.reserved[0].store(0, Ordering::Release);
+        usage.slots[0].store(oxn::MAX_SLOTS, Ordering::Release);
+        assert!(b.alloc(0, 4096).unwrap_err().contains("slot"));
     }
+
+    #[test]
+    fn bfd_hot_tier_packs_minicpm5_mixed_q4k_q6k_layers_into_35_slots_14_slabs() {
+        // Real MiniCPM5-15B-A2.5B geometry: 27 MoE layers, K=2048, FF=512.
+        // Q4_K gate/up + Q4_K down: 1,769,472 B (1.6875 MiB)
+        // Q4_K gate/up + Q6_K down: 2,039,808 B (1.9453125 MiB)
+        let q4_slot = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, 512, 2048)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, 2048, 512);
+        let q6_slot = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, 512, 2048)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, 2048, 512);
+        assert_eq!(q4_slot, 1_769_472);
+        assert_eq!(q6_slot, 2_039_808);
+        assert_eq!(q4_slot % 4096, 0);
+        assert_eq!(q6_slot % 4096, 0);
+
+        // 13 Q6_K layers + 14 Q4_K layers (worst-case consecutive Q6_K layers that sequential
+        // packing would fail to pair, while BFD pairs Q6_K + Q4_K cleanly into 127.15 MiB <= 128 MiB!).
+        let mut layers = vec![q6_slot; 13];
+        layers.extend(vec![q4_slot; 14]);
+        assert_eq!(layers.len(), 27);
+
+        // Dense W8 (7 * 128 MiB = 896 MiB, 7 slots) + Dense staging (64 MiB, 3 slots) +
+        // MoeStaging (224 MiB + 64 KiB, 4 slots) = 1184.0625 MiB, 14 slots.
+        let used_bytes = (896 + 64 + 224) * (1 << 20) + (64 << 10);
+        let used_slots = 14usize;
+        let avail_bytes = HOT_TIER_PD_CAP - used_bytes;
+        let avail_slots = oxn::MAX_SLOTS - used_slots;
+
+        let (hot_n, slabs) =
+            plan_hot_slabs_bfd(&layers, 129, avail_bytes, avail_slots, MAX_HOT_SLAB_BYTES);
+        assert_eq!(
+            hot_n, 35,
+            "expected 35 hot slots/layer (1 shared + 34 routed)"
+        );
+        assert_eq!(slabs.len(), 14, "expected 14 BFD slabs for 27 mixed layers");
+        let hot_bytes: usize = slabs.iter().map(|(b, _)| *b).sum();
+        assert!(used_bytes + hot_bytes <= HOT_TIER_PD_CAP);
+        assert!(used_slots + slabs.len() <= oxn::MAX_SLOTS);
+        for &(sb, _) in &slabs {
+            assert!(sb <= MAX_HOT_SLAB_BYTES);
+            assert_eq!(sb % 4096, 0);
+        }
+    }
+
     struct FaultBackend {
         emu: oxn::emu::Emu,
         fail: Arc<AtomicBool>,
@@ -663,8 +2996,6 @@ mod tests {
         fn gemm(&mut self, s: usize, a: &GemmArgs) -> Result<GemmStats, String> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let result = self.emu.gemm(s, a)?;
-            // The backend wrote its private output before failing: committing it
-            // to live engine state would be a partial-result bug.
             if self.fail.load(Ordering::Relaxed) {
                 Err("injected post-write backend failure".into())
             } else {
@@ -676,10 +3007,14 @@ mod tests {
     fn projection_commits_atomically_then_latches_without_changing_schedule() {
         let fail = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(AtomicUsize::new(0));
-        let backend = FaultBackend {
-            emu: oxn::emu::Emu::new(8 << 20, 1),
-            fail: fail.clone(),
-            calls: calls.clone(),
+        let pd_usage = Arc::new(PdUsage::new(1));
+        let backend = BoundedBackend {
+            inner: Box::new(FaultBackend {
+                emu: oxn::emu::Emu::new(8 << 20, 1),
+                fail: fail.clone(),
+                calls: calls.clone(),
+            }),
+            usage: Arc::clone(&pd_usage),
         };
         let mut ctx = NpuCtx::new(
             Box::new(backend),
@@ -692,21 +3027,52 @@ mod tests {
                 weights: WFmt::Fp16,
                 max_blob_bytes: 0,
                 audit: false,
-                act_bytes: 0,
-                out_bytes: 0,
+                act_bytes: DEFAULT_ACT_BYTES,
+                out_bytes: DEFAULT_OUT_BYTES,
             },
         )
         .unwrap();
         let linear = ctx.add_linear_rows("fixture", &Rows).unwrap().unwrap();
         let st = ctx.stats();
+        let ctx = Arc::new(ctx);
+        let (async_slot, async_cv, async_thread) = Prefill::spawn_async_worker(Arc::clone(&ctx));
         let p = Prefill {
             cfg: Config::default(),
+            ctx,
+            pd_usage,
             linears: HashMap::from([(1, linear)]),
+            fused_linears: HashMap::new(),
             cpu_f32: None,
+            moe: None,
+            moe_slab_supported: false,
+            moe_layers: Vec::new(),
+            hot_caches: Vec::new(),
+            pack_slots: [
+                UnsafeCell::new(PackSlot::default()),
+                UnsafeCell::new(PackSlot::default()),
+            ],
+            pack_errs: [AtomicBool::new(false), AtomicBool::new(false)],
+            pack_tile_ctr: [
+                sched::Padded(AtomicUsize::new(0)),
+                sched::Padded(AtomicUsize::new(0)),
+            ],
+            unpack_slot: UnsafeCell::new(UnpackSlot::default()),
+            unpack_err: AtomicBool::new(false),
+            unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
+            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0)),
+            async_slot,
+            async_cv,
+            async_thread: Some(async_thread),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            gemm_flops: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
             shared_active: AtomicBool::new(false),
             experts_during_shared: AtomicU64::new(0),
             inner: Mutex::new(Inner {
-                ctx: Some(ctx),
                 output: Vec::new(),
                 audit: HashMap::new(),
                 stats: Stats {
@@ -718,7 +3084,8 @@ mod tests {
         };
         assert!(!p.selected(1, 1));
         assert!(p.selected(1, 32));
-        assert!(!p.selected(1, 1025));
+        assert!(p.selected(1, 2048));
+        assert!(!p.selected(1, 2049));
         let x = vec![1.0; 33 * 32];
         let mut output = vec![9.0; 33 * 40];
         let out = output.as_mut_ptr();
@@ -738,7 +3105,6 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         let mut out = vec![0.0; 32 * 40];
-                        // SAFETY: distinct local output per worker; shared input is immutable.
                         assert!(unsafe {
                             p.run(1, 32, x.as_ptr(), out.as_mut_ptr(), 40, std::ptr::null())
                         });
@@ -778,5 +3144,482 @@ mod tests {
             st.reserved_dma_bytes > 0,
             "failed mapping ownership must not be reported as zero"
         );
+    }
+
+    #[test]
+    fn plan_moe_waves_minicpm5_n1024_multi_wave_exceeds_85_pct() {
+        // Real MiniCPM5-15B-A2.5B geometry at DualPipe `n_a = 512` (ub = 1024):
+        // K = 2048, FF = 512 (Q4_K gate/up + Q6_K down ~= 2.04 MiB per expert), 160 active experts,
+        // 512 * 8 = 4096 total pairs with Zipf-like skew, 2 x (24 MiB X/Y, 64 MiB W) banks.
+        let k = 2048usize;
+        let ff = 512usize;
+        let n_a = 512usize;
+        let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
+        let meta = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q6K_8X8,
+            exp_w_bytes,
+            shexp_in_slot0: false,
+        };
+        let mut active_ex: Vec<(u32, u32)> = (0..160u32)
+            .map(|i| {
+                let c = if i < 20 {
+                    64 - i
+                } else if i < 60 {
+                    36 - (i - 20) / 2
+                } else if i < 120 {
+                    18 - (i - 60) / 6
+                } else {
+                    8
+                };
+                (c, i)
+            })
+            .collect();
+        active_ex.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
+
+        let make_view = |base_off: usize| MoeStagingView {
+            x_slot: 1,
+            x_base: base_off,
+            x_len: 24 << 20,
+            x_ptr: std::ptr::null_mut(),
+            w_slot: 2,
+            w_base: base_off,
+            w_len: 64 << 20,
+            w_ptr: std::ptr::null_mut(),
+            y_slot: 3,
+            y_base: base_off,
+            y_len: 24 << 20,
+            y_ptr: std::ptr::null_mut(),
+            d_slot: 4,
+            d_base: base_off,
+            d_ptr: std::ptr::null_mut(),
+        };
+        let banks = [make_view(0), make_view(1 << 20)];
+        // Real MiniCPM5 hot tier: 35 slots/layer (slot 0 = shexp, slots 1..35 = 34 routed experts)
+        let mut exp_to_slot = vec![-1i32; 160];
+        let mut slot_to_exp = vec![-1i32; 35];
+        for s in 1..35usize {
+            let e = s - 1;
+            slot_to_exp[s] = e as i32;
+            exp_to_slot[e] = s as i32;
+        }
+        let hot = LayerHotCache {
+            slice: MoeHotSlice {
+                slab_slot: 5,
+                slab_off: 0,
+                ptr: std::ptr::null_mut(),
+                slots: 35,
+                slot_bytes: exp_w_bytes.div_ceil(4096) * 4096,
+            },
+            shexp_in_slot0: true,
+            first_routed_slot: 1,
+            slot_to_exp,
+            exp_to_slot,
+            freq: vec![0u64; 160],
+        };
+        let meta = MoeLayerMeta {
+            shexp_in_slot0: true,
+            ..meta
+        };
+
+        // Single wave (old behavior) truncates at bank capacity!
+        let one_wave = plan_moe_waves(
+            n_a,
+            k,
+            ff,
+            &active_ex,
+            meta,
+            &banks[..1],
+            Some(&hot),
+            true,
+            12,
+            2048,
+            true,
+            1,
+        )
+        .expect("1-wave plan");
+        assert_eq!(one_wave.waves.len(), 1);
+        let one_pairs: usize = one_wave.waves[0]
+            .routed_experts
+            .iter()
+            .map(|&e| active_ex.iter().find(|&&(_, id)| id == e).unwrap().0 as usize)
+            .sum();
+
+        // 2-bank multi-wave plan (up to 3 waves) lifts HMX coverage past 85% with ZERO duplicates!
+        let mw = plan_moe_waves(
+            n_a,
+            k,
+            ff,
+            &active_ex,
+            meta,
+            &banks,
+            Some(&hot),
+            true,
+            12,
+            2048,
+            true,
+            3,
+        )
+        .expect("multi-wave plan");
+        assert!(
+            mw.waves.len() >= 2,
+            "expected >=2 waves at n_a=512, got {}",
+            mw.waves.len()
+        );
+        let mut seen = HashSet::new();
+        let mut mw_pairs = 0usize;
+        for w in &mw.waves {
+            for &e in &w.routed_experts {
+                assert!(seen.insert(e), "duplicate expert {e} across waves");
+                mw_pairs += active_ex.iter().find(|&&(_, id)| id == e).unwrap().0 as usize;
+            }
+        }
+        let cpu_pairs: usize = mw.cpu_experts.iter().map(|&(c, _)| c as usize).sum();
+        assert_eq!(mw_pairs + cpu_pairs, total_pairs);
+        assert!(
+            mw_pairs > one_pairs,
+            "multi-wave pairs ({mw_pairs}) must exceed single-wave ({one_pairs})"
+        );
+        let pct = mw_pairs as f64 * 100.0 / total_pairs as f64;
+        assert!(
+            pct >= 85.0,
+            "multi-wave HMX pair share {pct:.1}% < 85.0% (1-wave was {:.1}%)",
+            one_pairs as f64 * 100.0 / total_pairs as f64
+        );
+    }
+
+    #[test]
+    fn nanbeige_npu_prepare_dedup_and_cooperative_attention_parity() {
+        use crate::desc::ModelDesc;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-nanbeige-npu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_2loop.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 8u64, 2u64, 64u64, 512u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q4_K, 201);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 202);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 203);
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 500 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q4_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q4_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q4_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q4_K, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q4_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q4_K, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q4_K, s + 8);
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        assert_eq!(desc.arch, "nanbeige");
+        assert_eq!(desc.n_layer, 4);
+        let plan = Plan::build(&g.header, &desc, 2, 512).unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let ws = WeightStore::load(gguf::Gguf::open(&path).unwrap(), &plan, &opt).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..64).map(|i| ((i * 13 + 3) % 64) as u32).collect();
+
+        let cpu = Engine::new(&plan, &ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 64).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        // Prepare NPU on 2-loop Nanbeige: MUST deduplicate fused_pairs (no aliased error) and
+        // bump default 3 GiB weight budget to 3,400 MiB!
+        for &wfmt in &[WFmt::Fp16, WFmt::W8] {
+            let mut npu_eng = Engine::new(&plan, &ws, ecfg.clone()).unwrap();
+            let be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+            npu_eng
+                .enable_npu_prefill(
+                    &g,
+                    &ws.info.model_sha256,
+                    be,
+                    Config {
+                        pack_threads: 2,
+                        weights: wfmt,
+                        ..Default::default()
+                    },
+                    pool.cpus(),
+                )
+                .unwrap();
+            let npu_tok = npu_eng.prefill(&pool, &toks, 64).unwrap();
+            let npu_logits = npu_eng.logits().to_vec();
+            let st = npu_eng.npu_prefill_stats().unwrap();
+            assert!(
+                st.first_error.is_none(),
+                "unexpected Nanbeige NPU error ({wfmt:?}): {:?}",
+                st.first_error
+            );
+            assert_eq!(st.prepared, 8);
+            assert_eq!(
+                st.calls, 14,
+                "expected 14 cooperative HMX calls across 4 looped layers, got {}",
+                st.calls
+            );
+            let dot: f64 = npu_logits
+                .iter()
+                .zip(&cpu_logits)
+                .map(|(&a, &b)| a as f64 * b as f64)
+                .sum();
+            let na: f64 = npu_logits
+                .iter()
+                .map(|&a| (a as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let nb: f64 = cpu_logits
+                .iter()
+                .map(|&b| (b as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let cos = dot / (na * nb);
+            eprintln!(
+                "[nanbeige npu {wfmt:?}] calls={} na={na:.6} nb={nb:.6} cos={cos:.6} npu_tok={npu_tok} cpu_tok={cpu_tok}",
+                st.calls
+            );
+            assert_eq!(
+                npu_tok, cpu_tok,
+                "Nanbeige NPU ({wfmt:?}) top-1 mismatch vs CPU"
+            );
+            assert!(
+                cos > 0.999,
+                "Nanbeige NPU ({wfmt:?}) cosine {cos:.6} <= 0.999"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minicpm5_npu_dualpipe_kv8_and_n1024_multiwave_parity() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions, KvType};
+        use crate::testkit::mini_minicpm5_mixed_model;
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-minicpm5-kv8-mw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_kv8_mw.gguf");
+        mini_minicpm5_mixed_model(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 1280, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 1280,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+
+        // 1. KV8 DualPipe parity (`n = 256`, `KvType::KV8`)!
+        let toks256: Vec<u32> = (0..256).map(|i| ((i * 19 + 5) % 64) as u32).collect();
+        let kv8_opts = EngineOptions {
+            kv_type: Some(KvType::KV8),
+            ..Default::default()
+        };
+        let cpu_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts.clone()).unwrap();
+        let mut cpu_kv8_hid = Vec::new();
+        let cpu_kv8_tok = cpu_kv8
+            .prefill_ext(&pool, &toks256, 256, Some(&mut cpu_kv8_hid))
+            .unwrap();
+        let cpu_kv8_logits = cpu_kv8.logits().to_vec();
+
+        let mut dual_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts).unwrap();
+        let be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+            8 << 20,
+            1,
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+        ));
+        dual_kv8
+            .enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let mut dual_kv8_hid = Vec::new();
+        let dual_kv8_tok = dual_kv8
+            .prefill_ext(&pool, &toks256, 256, Some(&mut dual_kv8_hid))
+            .unwrap();
+        let st_kv8 = dual_kv8.npu_prefill_stats().unwrap();
+        assert!(st_kv8.first_error.is_none());
+        assert!(
+            st_kv8.calls >= 12 && st_kv8.moe_calls >= 4,
+            "KV8 DualPipe did not activate: calls={} moe_calls={}",
+            st_kv8.calls,
+            st_kv8.moe_calls
+        );
+        let c_kv8 = cos_sim(dual_kv8.logits(), &cpu_kv8_logits);
+        assert_eq!(dual_kv8_tok, cpu_kv8_tok, "KV8 DualPipe top-1 mismatch");
+        assert!(
+            c_kv8 > 0.997,
+            "KV8 DualPipe vs CPU cosine {c_kv8:.6} <= 0.997"
+        );
+        let h_kv8 = cos_sim(&dual_kv8_hid, &cpu_kv8_hid);
+        assert!(
+            h_kv8 > 0.997,
+            "KV8 DualPipe hidden cosine {h_kv8:.6} <= 0.997"
+        );
+        // Also verify KV8 DualPipe vs sequential NPU KV8 (`ubatch=128`, same W8 weights): > 0.9999!
+        let mut seq_kv8 = Engine::with_options(
+            plan,
+            ws,
+            ecfg.clone(),
+            EngineOptions {
+                kv_type: Some(KvType::KV8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let be_seq: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+            8 << 20,
+            1,
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+        ));
+        seq_kv8
+            .enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be_seq,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let seq_kv8_tok = seq_kv8.prefill(&pool, &toks256, 128).unwrap();
+        let c_seq_kv8 = cos_sim(dual_kv8.logits(), seq_kv8.logits());
+        assert_eq!(
+            dual_kv8_tok, seq_kv8_tok,
+            "KV8 DualPipe vs seq NPU top-1 mismatch"
+        );
+        // Note: `seq_kv8` runs tokens [96..128) on CPU Q4K/Q6K (75% HMX split), whereas DualPipe
+        // runs 100% of tokens on HMX W8, so cosine matches W8 vs Q4K/Q6K precision (> 0.998).
+        assert!(
+            c_seq_kv8 > 0.998,
+            "KV8 DualPipe vs seq NPU cosine {c_seq_kv8:.6} <= 0.998"
+        );
+
+        // 2. `n = 1024` (`pf_group = 4` default -> `uA = 512, uB = 512`, multi-wave DualPipe + dynamic tile stealing)!
+        let toks1024: Vec<u32> = (0..1024).map(|i| ((i * 29 + 7) % 64) as u32).collect();
+        let cpu_1024 = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_1024_tok = cpu_1024.prefill(&pool, &toks1024, 256).unwrap();
+        let cpu_1024_logits = cpu_1024.logits().to_vec();
+
+        let mut dual_1024 = Engine::new(plan, ws, ecfg).unwrap();
+        let be2: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+            8 << 20,
+            1,
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+        ));
+        dual_1024
+            .enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be2,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let dual_1024_tok = dual_1024.prefill(&pool, &toks1024, 256).unwrap();
+        let st_1024 = dual_1024.npu_prefill_stats().unwrap();
+        assert!(st_1024.first_error.is_none());
+        let c_1024 = cos_sim(dual_1024.logits(), &cpu_1024_logits);
+        assert_eq!(
+            dual_1024_tok, cpu_1024_tok,
+            "n=1024 DualPipe top-1 mismatch"
+        );
+        assert!(
+            c_1024 > 0.999,
+            "n=1024 DualPipe cosine {c_1024:.6} <= 0.999"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

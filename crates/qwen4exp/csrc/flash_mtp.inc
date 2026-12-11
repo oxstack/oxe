@@ -316,6 +316,55 @@ static void fg_gdn_replay_two_bank_path(fg_ctx * c, const int32_t * path, int m,
     }
 }
 
+static void fg_gdn_commit_two_bank(fg_ctx * c, int m, int src_bank, int dst_bank) {
+    const auto & layers = c->pend.gdn_layers;
+    const int ng = (int) layers.size();
+    if (ng == 0 || m <= 0) return;
+    const int64_t H_v = c->m->shape.value_heads;
+    const int64_t total = (int64_t) ng * H_v;
+    const int max_t = std::min<int>(16, std::max<int>(1, omp_get_max_threads()));
+#pragma omp parallel for schedule(static) num_threads(total < max_t ? (int) total : max_t)
+    for (int64_t idx = 0; idx < total; ++idx) {
+        const int il = layers[(size_t) (idx / H_v)];
+        if (c->pend.layer_n[il] == m) {
+            // Layer `il` already evaluated exactly `m` tokens into `dst_bank`: 0-byte bank flip!
+            continue;
+        }
+        const int64_t h = idx % H_v;
+        const auto & pq = c->pend_qkv[il];
+        const int64_t H_k = pq.H_k;
+        const int64_t S_v = pq.S_v;
+        const int64_t hk = h % H_k;
+        const size_t state_elems = (size_t) (S_v * S_v);
+        const float * st_in = c->gdn_bank_ptr(il, src_bank) + (size_t) h * state_elems;
+        float * st_out = c->gdn_bank_ptr(il, dst_bank) + (size_t) h * state_elems;
+        if (m <= 16 && S_v <= 128) {
+            const float * k_ptrs[16];
+            const float * v_ptrs[16];
+            float g_vals[16];
+            float b_vals[16];
+            for (int r = 0; r < m; ++r) {
+                k_ptrs[r] = pq.k.data() + ((size_t) r * (size_t) H_k + (size_t) hk) * (size_t) S_v;
+                v_ptrs[r] = pq.v.data() + ((size_t) r * (size_t) H_v + (size_t) h) * (size_t) S_v;
+                g_vals[r] = pq.g[(size_t) r * (size_t) H_v + (size_t) h];
+                b_vals[r] = pq.b[(size_t) r * (size_t) H_v + (size_t) h];
+            }
+            fg_gdn_steps_x4_linear(st_out, st_in, nullptr, k_ptrs, v_ptrs, g_vals, b_vals, nullptr, m, S_v);
+        } else {
+            alignas(64) float l1_state[128 * 128];
+            for (int r = 0; r < m; ++r) {
+                const float * kp = pq.k.data() + ((size_t) r * (size_t) H_k + (size_t) hk) * (size_t) S_v;
+                const float * vp = pq.v.data() + ((size_t) r * (size_t) H_v + (size_t) h) * (size_t) S_v;
+                const float gv   = pq.g[(size_t) r * (size_t) H_v + (size_t) h];
+                const float bv   = pq.b[(size_t) r * (size_t) H_v + (size_t) h];
+                const float * sin_t = (r == 0) ? st_in : l1_state;
+                float * sout_t = (r == m - 1) ? st_out : l1_state;
+                fg_gdn_step_x4_from(sout_t, sin_t, nullptr, kp, vp, gv, bv, S_v, nullptr, /*stage_tmp=*/(r == m - 1));
+            }
+        }
+    }
+}
+
 static void fg_gdn_replay_two_bank(fg_ctx * c, int m, int src_bank, int dst_bank) {
     fg_gdn_replay_two_bank_path(c, nullptr, m, src_bank, dst_bank);
 }
@@ -461,7 +510,8 @@ static void fg_apply_pend_slot(fg_ctx * c, int m) {
 int fg_commit(fg_ctx * c, int m) {
     auto & p = c->pend;
     if (!p.active) return -1;
-    if (m < 1 || m > p.n) return -2;
+    const int max_m = p.active_n > 0 ? p.active_n : p.n;
+    if (m < 1 || m > max_m) return -2;
     if (p.tree_mode) {
         int32_t lin[FG_GRAPH_SLOTS];
         for (int r = 0; r < m; ++r) lin[r] = r;
@@ -469,10 +519,17 @@ int fg_commit(fg_ctx * c, int m) {
     }
     if (p.two_bank) {
 #if defined(__ARM_NEON)
-        // Full accept (m == p.n): 0-byte bank flip! Pre-verify state remains in c->gdn_bank ^ 1 for fg_rewind.
-        // Partial accept (m < p.n): replay tokens [0..m) from pre-verify bank -> alt bank, then flip.
-        if (m < p.n) {
-            fg_gdn_replay_two_bank(c, m, c->gdn_bank, c->gdn_bank ^ 1);
+        // Per-layer exact check: if `m == pend.layer_n[il]`, `bank ^ 1` already has exact state after `m`
+        // tokens (0-byte bank flip); otherwise replay tokens `[0..m)` from pre-verify bank -> alt bank.
+        bool any_replay = false;
+        for (int il : p.gdn_layers) {
+            if (p.layer_n[il] != m) {
+                any_replay = true;
+                break;
+            }
+        }
+        if (any_replay) {
+            fg_gdn_commit_two_bank(c, m, c->gdn_bank, c->gdn_bank ^ 1);
         }
         c->gdn_bank ^= 1;
 #endif
@@ -1313,8 +1370,11 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         Qwen4AttnShared * sh;
         ~MtTreeGuard() { if (sh) sh->tree_active = false; }
     } mt_guard{c->qwen4_attn};
-    if (c->qwen4_attn) c->qwen4_attn->tree_active = true;
     const uint32_t pre_start = n_pool_real * KPOOL;
+    if (c->qwen4_attn) {
+        c->qwen4_attn->tree_active = true;
+        c->qwen4_attn->tree_pre_start = pre_start;
+    }
     for (int j = 0; j < n; ++j) {
         ggml_fp16_t * row = pm + (size_t) j * n_pool;
         std::fill(row, row + n_pool, drop);
@@ -1391,11 +1451,11 @@ int fg_selftest_tree(int nth) {
         return (float) ((rng >> 11) * (1.0 / 9007199254740992.0)) * 0.4f - 0.2f;
     };
 #if defined(__ARM_NEON)
-    // (a) GDN tree branching parity on 6-node tree: 0 -> {1, 2}, 1 -> {3, 4}, 2 -> {5}.
+    // (a) GDN tree branching parity on 8-node tree: 0 -> {1, 2}, 1 -> {3, 4}, 2 -> {5, 6}, 3 -> {7}.
     {
-        const int T = 6;
-        const int32_t parent[T] = {-1, 0, 0, 1, 1, 2};
-        const int32_t branch_slot[T] = {0, 1, 2, -1, -1, -1};
+        const int T = 8;
+        const int32_t parent[T] = {-1, 0, 0, 1, 1, 2, 2, 3};
+        const int32_t branch_slot[T] = {0, 1, 2, 3, -1, -1, -1, -1};
         const int64_t S_v = 128;
         std::vector<float> st0(S_v * S_v), q(T * S_v), k(T * S_v), v(T * S_v), g(T), b(T);
         for (auto & x : st0) x = rnd();
@@ -1403,17 +1463,17 @@ int fg_selftest_tree(int nth) {
         for (auto & x : k) x = rnd();
         for (auto & x : v) x = rnd();
         for (int t = 0; t < T; ++t) { g[t] = -0.2f - 0.1f * t; b[t] = 0.2f + 0.05f * t; }
-        std::vector<float> branch_buf(3 * S_v * S_v), l1(S_v * S_v), out_tree(T * S_v);
+        std::vector<float> branch_buf(4 * S_v * S_v), l1(S_v * S_v), out_tree(T * S_v);
         for (int t = 0; t < T; ++t) {
             const float * sin_t = (parent[t] < 0) ? st0.data() : (branch_buf.data() + (size_t) branch_slot[parent[t]] * (S_v * S_v));
             float * sout_t = (branch_slot[t] >= 0) ? (branch_buf.data() + (size_t) branch_slot[t] * (S_v * S_v)) : l1.data();
             fg_gdn_step_x4_from(sout_t, sin_t, q.data() + t * S_v, k.data() + t * S_v, v.data() + t * S_v, g[t], b[t], S_v,
                                 out_tree.data() + t * S_v, false);
         }
-        const int paths[3][3] = {{0, 1, 3}, {0, 1, 4}, {0, 2, 5}};
-        for (int p = 0; p < 3; ++p) {
+        const int paths[4][4] = {{0, 1, 3, 7}, {0, 1, 4, -1}, {0, 2, 5, -1}, {0, 2, 6, -1}};
+        for (int p = 0; p < 4; ++p) {
             std::vector<float> s_ref = st0, s_tmp(S_v * S_v), a_ref(S_v);
-            for (int r = 0; r < 3; ++r) {
+            for (int r = 0; r < 4 && paths[p][r] >= 0; ++r) {
                 const int t = paths[p][r];
                 fg_gdn_step_x4_from(s_tmp.data(), s_ref.data(), q.data() + t * S_v, k.data() + t * S_v, v.data() + t * S_v,
                                     g[t], b[t], S_v, a_ref.data(), false);
@@ -1515,48 +1575,81 @@ int fg_selftest_mtp(int nth) {
             ok &= scores && state;
         }
 #if defined(__ARM_NEON)
-        // (b2) 2-bank zero-copy GDN verify + full commit (0-byte flip) + partial commit (replay) + rewind == bitwise identical!
+        // (b2) 2-bank zero-copy GDN verify at T=8 + mid-verify lane drop (layer 0 runs 8, layer 1 drops to 4)
+        //      + commit(4) (0-byte flip on layer 1, selective replay on layer 0) + rewind(2) == bitwise identical!
         {
+            const int64_t n8 = 8;
+            ggml_tensor * q8 = t4(S, HK, n8, 0.09f, 0.0f), * k8 = t4(S, HK, n8, 0.09f, 0.0f), * v8 = t4(S, HV, n8, 1.0f, 0.0f);
+            ggml_tensor * gt8 = t4(1, HV, n8, 0.05f, -0.06f), * beta8 = t4(1, HV, n8, 0.4f, 0.5f);
+            ggml_tensor * ref8 = ggml_gated_delta_net(ctx, q8, k8, v8, gt8, beta8, st, n8);
+            {
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, ref8);
+                ggml_graph_compute_with_ctx(ctx, gf, nth);
+            }
+            const float * fs8 = (const float *) ref8->data;
+
             fg_model dummy_m{};
             dummy_m.shape = flash_shape;
             fg_ctx dummy_c{};
             dummy_c.m = &dummy_m;
             dummy_c.fresh = false;
             dummy_c.s_l[0] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S * S * HV, 1);
+            dummy_c.s_l[1] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S * S * HV, 1);
             std::memcpy(dummy_c.s_l[0]->data, st->data, sizeof(float) * snap);
+            std::memcpy(dummy_c.s_l[1]->data, st->data, sizeof(float) * snap);
             dummy_c.ensure_s_alt();
+            // Layer 0 runs all 8 lanes; layer 1 simulates mid-verify drop to active_lanes = 4!
+            dummy_c.lane_drop_enabled = 1;
+            dummy_c.active_lanes = 8;
             dummy_c.gdn_ud_v[0] = {&dummy_c, 0, 1};
-            ggml_tensor * ga[6] = {q, k, v, gt, beta, st};
-            ggml_tensor * out_2b = ggml_custom_4d(ctx, GGML_TYPE_F32, S * HV * n, 1, 1, 1, ga, 6, fg_gdn_x4_op,
-                                                  GGML_N_TASKS_MAX, (void *) &dummy_c.gdn_ud_v[0]);
+            dummy_c.gdn_ud_v[1] = {&dummy_c, 1, 1};
+            ggml_tensor * ga0[6] = {q8, k8, v8, gt8, beta8, st};
+            ggml_tensor * out0 = ggml_custom_4d(ctx, GGML_TYPE_F32, S * HV * n8, 1, 1, 1, ga0, 6, fg_gdn_x4_op,
+                                                GGML_N_TASKS_MAX, (void *) &dummy_c.gdn_ud_v[0]);
             {
                 ggml_cgraph * gf = ggml_new_graph(ctx);
-                ggml_build_forward_expand(gf, out_2b);
+                ggml_build_forward_expand(gf, out0);
                 ggml_graph_compute_with_ctx(ctx, gf, nth);
             }
-            const bool scores_2b = std::memcmp(out_2b->data, fs, sizeof(float) * S * HV * n) == 0;
-            // Full commit (m == n): bank 1 must match slot 0 bitwise with zero copy
-            const bool full_2b = std::memcmp(dummy_c.gdn_bank_ptr(0, 1), fs + S * HV * n, sizeof(float) * snap) == 0;
+            dummy_c.active_lanes = 4;
+            ggml_tensor * out1 = ggml_custom_4d(ctx, GGML_TYPE_F32, S * HV * n8, 1, 1, 1, ga0, 6, fg_gdn_x4_op,
+                                                GGML_N_TASKS_MAX, (void *) &dummy_c.gdn_ud_v[1]);
+            {
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out1);
+                ggml_graph_compute_with_ctx(ctx, gf, nth);
+            }
+            const bool scores0 = std::memcmp(out0->data, fs8, sizeof(float) * S * HV * n8) == 0;
+            const bool scores1 = std::memcmp(out1->data, fs8, sizeof(float) * S * HV * 4) == 0;
+            const bool full_l0 = std::memcmp(dummy_c.gdn_bank_ptr(0, 1), fs8 + S * HV * n8, sizeof(float) * snap) == 0;
+            const bool drop_l1 = std::memcmp(dummy_c.gdn_bank_ptr(1, 1), fs8 + S * HV * n8 + (n8 - 4) * snap, sizeof(float) * snap) == 0;
             dummy_c.pend.two_bank = true;
-            dummy_c.pend.gdn_layers = {0};
-            dummy_c.pend.n = (int) n;
+            dummy_c.pend.gdn_layers = {0, 1};
+            dummy_c.pend.n = (int) n8;
+            dummy_c.pend.active_n = 4;
             dummy_c.pend.p0 = 0;
             dummy_c.pend.active = true;
             dummy_c.pend.rewind_ok = true;
-            // Partial commit (m == 2) + rewind (keep == 1)
-            bool partial_ok = true;
-            fg_commit(&dummy_c, 2);
-            partial_ok &= (dummy_c.gdn_bank == 1);
-            partial_ok &= std::memcmp(dummy_c.gdn_bank_ptr(0, dummy_c.gdn_bank), fs + S * HV * n + (n - 2) * snap, sizeof(float) * snap) == 0;
-            fg_rewind(&dummy_c, 1);
-            partial_ok &= std::memcmp(dummy_c.gdn_bank_ptr(0, dummy_c.gdn_bank), fs + S * HV * n + (n - 1) * snap, sizeof(float) * snap) == 0;
+            bool drop_commit_ok = (dummy_c.pend.layer_n[0] == 8 && dummy_c.pend.layer_n[1] == 4);
+            // Reject m > active_n (5 > 4)
+            drop_commit_ok &= (fg_commit(&dummy_c, 5) == -2);
+            // Commit m == 4: layer 1 flips 0-byte, layer 0 replays 4 tokens from bank 0 -> bank 1!
+            drop_commit_ok &= (fg_commit(&dummy_c, 4) == 0);
+            drop_commit_ok &= (dummy_c.gdn_bank == 1);
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(0, dummy_c.gdn_bank), fs8 + S * HV * n8 + (n8 - 4) * snap, sizeof(float) * snap) == 0;
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(1, dummy_c.gdn_bank), fs8 + S * HV * n8 + (n8 - 4) * snap, sizeof(float) * snap) == 0;
+            // Rewind to keep == 2: both layers must match snapshot for m=2 bitwise!
+            drop_commit_ok &= (fg_rewind(&dummy_c, 2) == 0);
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(0, dummy_c.gdn_bank), fs8 + S * HV * n8 + (n8 - 2) * snap, sizeof(float) * snap) == 0;
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(1, dummy_c.gdn_bank), fs8 + S * HV * n8 + (n8 - 2) * snap, sizeof(float) * snap) == 0;
             if (dummy_c.s_alt_mem) {
                 std::free(dummy_c.s_alt_mem);
                 dummy_c.s_alt_mem = nullptr;
             }
-            std::fprintf(stderr, "fg_selftest_mtp nth %d: 2-bank GDN: scores %d, full_flip %d, partial+rewind %d\n",
-                         nth, (int) scores_2b, (int) full_2b, (int) partial_ok);
-            ok &= scores_2b && full_2b && partial_ok;
+            std::fprintf(stderr, "fg_selftest_mtp nth %d: 2-bank GDN T=8 + mid-verify drop: scores=(%d,%d) full_l0=%d drop_l1=%d commit+rewind=%d\n",
+                         nth, (int) scores0, (int) scores1, (int) full_l0, (int) drop_l1, (int) drop_commit_ok);
+            ok &= scores0 && scores1 && full_l0 && drop_l1 && drop_commit_ok;
         }
 #endif
     }

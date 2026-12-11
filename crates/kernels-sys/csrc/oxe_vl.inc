@@ -28,9 +28,18 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
 
 #define OXE_VL_INLINE static inline __attribute__((always_inline))
-#define OXE_VL_MAX_LANES 6
+#define OXE_VL_MAX_LANES 8
 
 namespace {
+// Non-temporal streaming prefetch (AArch64 PRFM PLDL1STRM): streams cold weights into L1 without
+// evicting Oryon-1's shared 12 MiB L2 (KV cache, activations, hot experts).
+template <int BYTES, int STEP>
+OXE_VL_INLINE void oxe_vl_prfm_block_strm(const void * p) {
+    const uint8_t * b = (const uint8_t *) p;
+    for (int off = 0; off < BYTES; off += STEP) {
+        __builtin_prefetch(b + off, 0, 0);
+    }
+}
 // X operand of lane pair (a, b) for one 8-weight step: [a: 8 codes | b: 8 codes]
 OXE_VL_INLINE int8x16_t oxe_vl_x(const int8_t * a, const int8_t * b) { return vcombine_s8(vld1_s8(a), vld1_s8(b)); }
 // [v0, v0, v1, v1] and [v2, v2, v3, v3] of a 4-float vector (per-row values in the lane layout)
@@ -102,6 +111,14 @@ int oxe_vl_gemv(int type, int n, float * const * s, const void * vx, const void 
     }
 #else
     return 0;
+#endif
+}
+
+void oxe_vl_q4k_1lane(int n, float * s, const void * vx, const void * vy, int nc) {
+#ifdef OXE_VL_HAVE_Q4K
+    oxe_vl_q4k_1lane_impl(n, s, vx, vy, nc);
+#else
+    ggml_gemv_q4_K_8x8_q8_K(n, s, 0, vx, vy, 1, nc);
 #endif
 }
 }  // extern "C"

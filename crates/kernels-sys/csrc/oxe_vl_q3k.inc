@@ -34,6 +34,11 @@ static void oxe_vl_q3k_run(int n, float * const * s, const void * vx, const void
             }
         }
         for (int b = 0; b < nb; b++) {
+            if (b + 1 < nb) {
+                oxe_vl_prfm_block_strm<sizeof(block_q3_Kx8), 128>(&w[b + 1]);
+            } else if (x + 1 < nc / 8) {
+                oxe_vl_prfm_block_strm<sizeof(block_q3_Kx8), 128>((const block_q3_Kx8 *) vx + (size_t) (x + 1) * nb);
+            }
             // weight side, shared by all lanes
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));       // rows 0..3
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));   // rows 4..7
@@ -110,7 +115,9 @@ static void oxe_vl_gemv_q3_K(int n, float * const * s, const void * vx, const vo
         oxe_vl_q3k_run<1>(n, s, vx, vy, nl, nc);
     } else if (nl <= 4) {
         oxe_vl_q3k_run<2>(n, s, vx, vy, nl, nc);
-    } else {
+    } else if (nl <= 6) {
         oxe_vl_q3k_run<3>(n, s, vx, vy, nl, nc);
+    } else {
+        oxe_vl_q3k_run<4>(n, s, vx, vy, nl, nc);
     }
 }

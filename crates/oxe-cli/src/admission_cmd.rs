@@ -26,9 +26,11 @@ Print JSON allocation bounds from the model header without loading model weights
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
   --engine oxe|qwen4              Select a native CPU engine (default: detect from GGUF)
-  --spec-type TYPE                 Select draft-mtp or none
+  --spec-type TYPE                 Select draft-mtp, draft-dspark, draft-dflash2, or none
   --spec-draft-n-max N             Set the draft depth
-  --draft, --draft-max, --draft-n N  Enable MTP and set its draft depth
+  --draft, --draft-max, --draft-n N  Enable speculation and set its draft depth
+  --draft-model, -md PATH|none     Select a companion DFlash/DSpark draft GGUF (or none to disable auto-discovery)
+  --oxe-npu-prefill MODE           NPU prefill offload (auto, device, emu, none)
   --cache-type-k, -ctk TYPE         Set the key cache format (f16 or q8_0)
   --cache-type-v, -ctv TYPE         Set the value cache format (f16 or q8_0)
   --mtp-head PATH                  Select a separate MTP head
@@ -57,12 +59,40 @@ const NEUTRAL_WITH_VALUE: &[&str] = &[
     "-a",
     "--host",
     "--port",
-    "--ubatch-size",
-    "-ub",
     "--oxe-weights",
     "--mtp-max-ctx",
+    "--oxe-npu-go-file",
 ];
 const NEUTRAL_FLAGS: &[&str] = &["--mlock", "--mtp-sampled", "--json"];
+
+/// Qwen4 + DFlash2 skips loading `blk.40` MTP (`-593 MiB`) and adds DFlash2 (`+160 MiB`)
+/// for a net `-433 MiB` RSS savings in `allocation_budget`.
+pub const QWEN4_MTP_SKIP_BYTES: u64 = 593 << 20;
+pub const QWEN4_DFLASH2_RSS_BYTES: u64 = 160 << 20;
+pub const QWEN4_DFLASH2_NET_SAVINGS_BYTES: u64 = QWEN4_MTP_SKIP_BYTES - QWEN4_DFLASH2_RSS_BYTES;
+
+/// Dynamic CPU topology default: `"0-11"` on 12-core Yoga, `"0-7"` on 8-core Mini.
+pub fn default_cpu_list() -> String {
+    let n = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(8)
+        .clamp(1, 12);
+    if n <= 1 {
+        "0".to_string()
+    } else {
+        format!("0-{}", n - 1)
+    }
+}
+
+fn validate_npu_prefill_mode(v: &str) -> Result<(), String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" | "device" | "device:w8" | "device:fp16" | "emu" | "emu:w8" | "emu:fp16"
+        | "none" | "off" => Ok(()),
+        other => Err(format!(
+            "--oxe-npu-prefill {other}: expected auto, device, device:w8, device:fp16, emu, emu:w8, emu:fp16, or none"
+        )),
+    }
+}
 
 #[derive(Default)]
 struct Parsed {
@@ -73,6 +103,9 @@ struct Parsed {
     prefill_cpus: Option<String>,
     spec_mtp: Option<bool>,
     draft_n_max: Option<usize>,
+    draft_model: Option<String>,
+    npu_prefill: Option<String>,
+    ubatch: Option<usize>,
     cache_k: Option<String>,
     cache_v: Option<String>,
     mtp_head: Option<String>,
@@ -148,9 +181,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--spec-type" => {
                 for t in v.split(',') {
                     match t {
-                        "draft-mtp" => p.spec_mtp = Some(true),
+                        "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2" => {
+                            p.spec_mtp = Some(true)
+                        }
                         "none" => p.spec_mtp = Some(false),
-                        x => return Err(format!("--spec-type {x}: draft-mtp or none")),
+                        x => {
+                            return Err(format!(
+                                "--spec-type {x}: draft-mtp, draft-dspark, draft-dflash2, or none"
+                            ))
+                        }
                     }
                 }
             }
@@ -159,6 +198,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 p.draft_n_max = Some(number(flag, &v)?);
                 p.spec_mtp = Some(true);
             }
+            "--draft-model" | "-md" | "--oxe-dspark" => p.draft_model = Some(v),
+            "--oxe-npu-prefill" => {
+                validate_npu_prefill_mode(&v)?;
+                p.npu_prefill = Some(v);
+            }
+            "--ubatch-size" | "-ub" => p.ubatch = Some(number(flag, &v)?),
             "--cache-type-k" | "-ctk" => p.cache_k = Some(v),
             "--cache-type-v" | "-ctv" => p.cache_v = Some(v),
             "--mtp-head" => p.mtp_head = Some(v),
@@ -213,22 +258,64 @@ fn qwen4_report(
     ctx: Option<usize>,
     margin: Option<u64>,
 ) -> Result<Value, String> {
-    let mut ubatch: usize = 256;
+    let mut ubatch_opt: Option<usize> = None;
+    let mut draft_model: Option<String> = None;
+    let mut spec_disabled = false;
+    let mut npu_prefill: Option<String> = None;
     let mut options = args.iter();
     while let Some(flag) = options.next() {
         match flag.as_str() {
             "--json" => (),
-            "--model" | "-m" | "--ctx" | "--ctx-size" | "-c" | "--engine" | "--margin-bytes" => {
+            "--model" | "-m" | "--ctx" | "--ctx-size" | "-c" | "--engine" | "--margin-bytes"
+            | "--oxe-npu-go-file" => {
                 options.next();
             }
             "--ubatch-size" | "-ub" => {
                 let raw = options
                     .next()
                     .ok_or_else(|| format!("{flag} needs a value"))?;
-                ubatch = number(flag, raw)?;
-                if !(1..=4096).contains(&ubatch) {
+                let u: usize = number(flag, raw)?;
+                if !(1..=4096).contains(&u) {
                     return Err("Qwen4 --ubatch-size must be in 1..=4096".into());
                 }
+                ubatch_opt = Some(u);
+            }
+            "--draft-model" | "-md" | "--oxe-dspark" => {
+                let raw = options
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                draft_model = Some(raw.clone());
+            }
+            "--spec-type" => {
+                let raw = options
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                for t in raw.split(',') {
+                    match t {
+                        "none" => spec_disabled = true,
+                        "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2" => {
+                            spec_disabled = false
+                        }
+                        x => {
+                            return Err(format!(
+                                "--spec-type {x}: draft-mtp, draft-dspark, draft-dflash2, or none"
+                            ))
+                        }
+                    }
+                }
+            }
+            "--spec-draft-n-max" | "--draft" | "--draft-max" | "--draft-n" => {
+                let raw = options
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                let _: usize = number(flag, raw)?;
+            }
+            "--oxe-npu-prefill" => {
+                let raw = options
+                    .next()
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                validate_npu_prefill_mode(raw)?;
+                npu_prefill = Some(raw.clone());
             }
             "--ctx-checkpoints" | "--session-ram-bytes" => {
                 let expected = match flag.as_str() {
@@ -251,18 +338,56 @@ fn qwen4_report(
     if margin == 0 {
         return Err("Qwen4 margin must be positive".into());
     }
+    let companion_draft =
+        model::dflash::resolve_companion_draft(model, draft_model.as_deref(), spec_disabled);
+    let has_dflash2 = companion_draft
+        .as_deref()
+        .is_some_and(model::dflash::is_dflash2_gguf);
+    let resolved_npu: Option<String> = match npu_prefill.as_deref().map(str::trim) {
+        None => None,
+        Some(m) if m.eq_ignore_ascii_case("none") || m.eq_ignore_ascii_case("off") => None,
+        Some(m) if m.eq_ignore_ascii_case("auto") => {
+            model::dflash::probe_npu_device().map(|_| "auto".to_string())
+        }
+        Some(m) => Some(m.to_string()),
+    };
+    let ubatch = ubatch_opt.unwrap_or(if resolved_npu.is_some() { 2048 } else { 256 });
+
     // Ten attention layers: Q8_0 K and V (2 x 256 each, 34 B per 32-element block)
     // and compact pooled F16 indexer keys (128 * 2 / 4 = 64 B/pos; raw tail ring is 8 KiB/layer).
     // Reserve scratch for the bounded ubatch, attention mask and indexer, graph arenas,
-    // recurrent state and snapshots.
+    // recurrent state and snapshots. When DFlash2 is active, Qwen4 skips loading `blk.40` MTP
+    // (-593 MiB) and loads DFlash2 (+160 MiB) = net -433 MiB RSS savings.
     let kv = 10 * (2 * (2 * 256 / 32 * 34) + 128 * 2 / 4);
-    let workspace = (2u64 << 30) + 2048 * (ctx as u64).next_multiple_of(256);
+    let workspace = qwen4_workspace_bytes(ctx, has_dflash2);
     let admission_weights = weights.admission_resident_bytes();
-    let weights_note = if admission_weights < weights.resident_bytes {
+    let weights_note = if has_dflash2 {
+        "oxe serve counts dense backbone tensors plus the minimum auto-sized routed-expert LFU cache; DFlash2 skips blk.40 MTP (-593 MiB) and adds +160 MiB DFlash2 (net -433 MiB RSS)"
+    } else if admission_weights < weights.resident_bytes {
         "oxe serve counts dense backbone + MTP tensors plus the minimum auto-sized routed-expert LFU cache; remaining routed experts stream via O_DIRECT and the n-gram table is read by row"
     } else {
         "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row"
     };
+    let mut arguments = vec![
+        "--engine".to_string(),
+        "qwen4".to_string(),
+        "--ctx-size".to_string(),
+        ctx.to_string(),
+        "--ubatch-size".to_string(),
+        ubatch.to_string(),
+        "--ctx-checkpoints".to_string(),
+        "2".to_string(),
+        "--session-ram-bytes".to_string(),
+        "0".to_string(),
+    ];
+    if spec_disabled {
+        arguments.extend(["--spec-type".into(), "none".into()]);
+    } else if let Some(ref draft) = companion_draft {
+        arguments.extend(["--draft-model".into(), draft.display().to_string()]);
+    }
+    if let Some(ref npu_arg) = resolved_npu {
+        arguments.extend(["--oxe-npu-prefill".into(), npu_arg.clone()]);
+    }
     Ok(json!({
         "schema": SCHEMA,
         "engine": "qwen4",
@@ -274,10 +399,7 @@ fn qwen4_report(
             "architecture": "qwen4exp",
             "n_ctx_train": 1_048_576,
         },
-        "arguments": [
-            "--engine", "qwen4", "--ctx-size", ctx.to_string(),
-            "--ubatch-size", ubatch.to_string(), "--ctx-checkpoints", "2", "--session-ram-bytes", "0"
-        ],
+        "arguments": arguments,
         "limits": {
             "context_window": ctx,
             "max_output": ctx,
@@ -291,6 +413,15 @@ fn qwen4_report(
         "warnings": [],
         "weights_note": weights_note,
     }))
+}
+
+fn qwen4_workspace_bytes(ctx: usize, has_dflash2: bool) -> u64 {
+    let base = (2u64 << 30) + 2048 * (ctx as u64).next_multiple_of(256);
+    if has_dflash2 {
+        base.saturating_sub(QWEN4_DFLASH2_NET_SAVINGS_BYTES)
+    } else {
+        base
+    }
 }
 
 /// The whole command on an argument list (after `admission`): the report as JSON, or why not.
@@ -307,7 +438,7 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     if p.engine.as_deref() == Some("qwen4") {
         return Err("--engine qwen4 requires Qwen4-35B-A3B GGUF".into());
     }
-    let cpus_arg = p.cpus.unwrap_or_else(|| "0-7".to_string());
+    let cpus_arg = p.cpus.unwrap_or_else(default_cpu_list);
     let decode = cpu_count("--oxe-cpus", &cpus_arg)?;
     let prefill = match &p.prefill_cpus {
         // a separate prefill team exists only when its list differs (oxe_engine::open_cache)
@@ -373,6 +504,18 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     };
     let r = admission::report(&g.header, &rq)?;
 
+    let companion_draft = if p.mtp_head.is_none()
+        && !(p.spec_mtp == Some(true) && p.draft_model.is_none() && r.mtp_depth > 0)
+    {
+        model::dflash::resolve_companion_draft(
+            &model,
+            p.draft_model.as_deref(),
+            p.spec_mtp == Some(false),
+        )
+    } else {
+        None
+    };
+
     let mut arguments: Vec<String> = ["--engine", "oxe", "--ctx-size"]
         .into_iter()
         .map(String::from)
@@ -382,7 +525,9 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     if let Some(l) = &p.prefill_cpus {
         arguments.extend(["--oxe-prefill-cpus".into(), l.clone()]);
     }
-    if r.mtp_depth > 0 {
+    if let Some(draft) = &companion_draft {
+        arguments.extend(["--draft-model".into(), draft.display().to_string()]);
+    } else if r.mtp_depth > 0 {
         arguments.extend([
             "--spec-type".into(),
             "draft-mtp".into(),
@@ -394,6 +539,27 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         }
     } else {
         arguments.extend(["--spec-type".into(), "none".into()]);
+    }
+    let resolved_npu: Option<String> = match p.npu_prefill.as_deref().map(str::trim) {
+        None => None,
+        Some(m) if m.eq_ignore_ascii_case("none") || m.eq_ignore_ascii_case("off") => None,
+        Some(m) if m.eq_ignore_ascii_case("auto") => {
+            let npu_compatible = r.mtp_depth == 0 || companion_draft.is_some();
+            if npu_compatible && model::dflash::probe_npu_device().is_some() {
+                Some("auto".to_string())
+            } else {
+                None
+            }
+        }
+        Some(m) => Some(m.to_string()),
+    };
+    if let Some(npu_arg) = &resolved_npu {
+        arguments.extend(["--oxe-npu-prefill".into(), npu_arg.clone()]);
+    }
+    if let Some(ub) = p.ubatch {
+        arguments.extend(["--ubatch-size".into(), ub.to_string()]);
+    } else if resolved_npu.is_some() {
+        arguments.extend(["--ubatch-size".into(), "1024".into()]);
     }
     if kv != KvType::F16 {
         arguments.extend([
@@ -517,7 +683,10 @@ pub fn run(args: &[String]) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::default_session_ram_bytes as ram;
+    use super::{
+        default_cpu_list, default_session_ram_bytes as ram, qwen4_workspace_bytes,
+        validate_npu_prefill_mode, QWEN4_DFLASH2_NET_SAVINGS_BYTES,
+    };
 
     #[test]
     fn session_ram_scales_with_memory_and_has_no_upper_cap() {
@@ -527,5 +696,44 @@ mod tests {
         assert_eq!(ram(Some(256 * gib)), 8 * gib);
         assert_eq!(ram(None), gib);
         assert!(ram(Some(4 * gib)) >= 128 << 20);
+    }
+
+    #[test]
+    fn default_cpu_list_detects_parallelism_dynamically() {
+        let list = default_cpu_list();
+        let expected_n = std::thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(8)
+            .clamp(1, 12);
+        let expected = if expected_n <= 1 {
+            "0".to_string()
+        } else {
+            format!("0-{}", expected_n - 1)
+        };
+        assert_eq!(list, expected);
+    }
+
+    #[test]
+    fn qwen4_dflash2_budget_saves_433_mib() {
+        let without = qwen4_workspace_bytes(65_536, false);
+        let with_df2 = qwen4_workspace_bytes(65_536, true);
+        assert_eq!(QWEN4_DFLASH2_NET_SAVINGS_BYTES, 433u64 << 20);
+        assert_eq!(without - with_df2, 433u64 << 20);
+    }
+
+    #[test]
+    fn npu_prefill_mode_validation() {
+        for ok in [
+            "auto",
+            "device",
+            "device:w8",
+            "device:fp16",
+            "emu",
+            "none",
+            "off",
+        ] {
+            assert!(validate_npu_prefill_mode(ok).is_ok(), "mode {ok}");
+        }
+        assert!(validate_npu_prefill_mode("bogus").is_err());
     }
 }

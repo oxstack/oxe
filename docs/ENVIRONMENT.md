@@ -80,6 +80,34 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_PF_PFG_MK` | model/src/engine/pfattn.rs | `ld1r` (default) or `elem` (`--pf-pfg-mk`) | pfg micro-kernel form; read once | experiment |
 | `OXE_MTP_TRACE` | model/src/mtp.rs | any value enables; unset: off; read once | one stderr line per speculative step | tuning |
 | `OXE_MTP_LOG` | model/src/mtp.rs | any value enables; unset: off | one stderr line per MTP prefill seeding | tuning |
+| `OXE_CLUSTER_STRIDE` | sched/src/placement.rs | `0` disables; `1` or unset: on | 3-cluster strided CPU pinning on 12-core Snapdragon X Elite so 4–8 thread pools span all 3 L2 clusters | tuning |
+| `OXE_DFLASH2_CONF_THRESH` | server/src/qwen4_engine.rs | float in `0..1`; unset: built-in adaptive default | confidence threshold for early-stopping Qwen4 DFlash2 speculative drafts | tuning |
+| `OXE_DFLASH2_QUANT` | model/src/dflash.rs | `f16`, `q8`, or `auto`; default `q8` | weight precision of the Qwen4 DFlash2 drafter projections | experiment |
+| `OXE_DFLASH2_TAP_FEATURE` | model/src/dflash.rs | `1` / `0`; default `1` | toggle hidden-tap projection mode in Qwen4 DFlash2 | experiment |
+| `OXE_DFLASH2_TREE` | model/src/dflash.rs, server/src/qwen4_engine.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first tree verification for Qwen4 DFlash2 | experiment |
+| `OXE_DFLASH2_TREE_TAU` | model/src/dflash.rs | float in `0..1`; unset: built-in default | probability floor for expanding secondary tree branches in DFlash2 | tuning |
+| `OXE_DFLASH2_TREE_TAU_STOP` | server/src/qwen4_engine.rs | float in `0..1`; unset: built-in default | cumulative stopping threshold for DFlash2 tree expansion | tuning |
+| `OXE_DFLASH2_VOCAB` | model/src/dflash.rs | integer vocab shortlist size; unset: full/auto | optional draft vocabulary shortlist for Qwen4 DFlash2 | tuning |
+| `OXE_DSPARK_CONF_MODE` | model/src/dflash.rs | `margin`, `prob`, or `off`; default `prob` | confidence gating mode for MiniCPM5 DSpark drafts | tuning |
+| `OXE_DSPARK_CONF_THRESH` | model/src/dflash.rs | float in `0..1`; unset: built-in default | per-token confidence cutoff for DSpark dynamic draft truncation | tuning |
+| `OXE_DSPARK_DEFER_PREFILL` | server/src/oxe_engine.rs | `0` disables; `1` or unset: on | defers DSpark draft KV seeding until after target prefill completes | experiment |
+| `OXE_DSPARK_DRAFT_VOCAB` | model/src/dflash.rs | integer vocab shortlist size; unset: full/auto | optional draft vocabulary shortlist for MiniCPM5 DSpark | tuning |
+| `OXE_DSPARK_GEMM_MODE` | model/src/dflash.rs | `auto`, `dot`, or `gemm`; default `auto` | matrix kernel selection inside the DSpark drafter | experiment |
+| `OXE_DSPARK_LOG` | model/src/dflash.rs | any value enables; unset: off | per-request DSpark acceptance and timing summary on stderr | tuning |
+| `OXE_DSPARK_MARKOV` | model/src/dflash.rs | `0` disables; `1` or unset: on | Markov transition hint for DSpark draft confidence calibration | experiment |
+| `OXE_DSPARK_MAX_CTX` | model/src/dflash.rs | integer ring-buffer size; unset: built-in default | caps DSpark draft KV cache ring length | tuning |
+| `OXE_DSPARK_MODEL` | server/src/oxe_engine.rs | path to a DSpark GGUF | default DSpark draft model path when `--draft-model` is omitted | option |
+| `OXE_DSPARK_OPT_STOP` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables optimal speculative draft-length stopping in DSpark | experiment |
+| `OXE_DSPARK_PROF` | model/src/dflash.rs | any value enables; unset: off | per-phase DSpark draft timing breakdown on stderr | tuning |
+| `OXE_DSPARK_QUANT` | model/src/dflash.rs | `f16`, `q8`, or `auto`; default `q8` | weight precision of the MiniCPM5 DSpark drafter | experiment |
+| `OXE_DSPARK_SAM` | model/src/dflash.rs | `0` disables; `1` or unset: on | O(1) Suffix Automaton (SAM) lossless draft bypass ahead of DSpark | experiment |
+| `OXE_DSPARK_TRACE` | model/src/dflash.rs | any value enables; unset: off | per-step DSpark acceptance trace on stderr | tuning |
+| `OXE_DSPARK_TREE` | model/src/dflash.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first Tree-DSpark speculative verification | experiment |
+| `OXE_MOE_FUSED` | model/src/engine.rs | `0` disables; `1` or unset: on | fused gate/up/SwiGLU/down MoE path in the `model` engine | experiment |
+| `OXE_STRICT_T1_TAIL` | server/src/generate.rs | `1` enables; unset: off | forces single-token verification on final decode tail steps | experiment |
+| `OXE_THP` | model/src/weights.rs | `0` disables; `1` or unset: on | `MADV_HUGEPAGE` transparent huge pages on model weight and KV buffers | tuning |
+| `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables; `1` or unset: on | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`) | experiment |
+| `OXE_WEIGHTS_BACKING` | model/src/weights.rs | `mmap`, `anon`, or `auto`; default `auto` | backing memory strategy for repacked model weight buffers | tuning |
 
 ## Flash engine (`qwen4exp`)
 
@@ -89,6 +117,18 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_PLE_IO` | qwen4exp/src/ple_io.rs | `0` disables (falls back to mmap `ggml_get_rows`); unset or other: on | async `O_DIRECT` + `io_uring` + Clock row-cache loader for `per_layer_token_embd.weight` | experiment |
 | `OXE_PLE_CACHE_MB` | qwen4exp/src/ple_io.rs | integer MiB (`0` = uncached `io_uring`); unset or unparsable: `64` | bounded Clock row-cache budget for `per_layer_token_embd.weight` | tuning |
 | `OXE_DUAL_MICROBATCH` | qwen4exp/src/graph.rs | `0` disables; `1` or unset: on (when NPU prefill active and `nt >= 128`) | two-microbatch CPU↔HMX prefill pipelining (DeepSeek-style DualPipe overlap across Layers 2..39) | experiment |
+| `OXE_DIRECT_NPU_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | fuses RMSNorm directly into Hexagon NPU ping-pong `act` tiles on single-session prefill | experiment |
+| `OXE_MID_VERIFY_DROP` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | lossless progressive lane dropping during linear verify once an earlier draft token diverges | experiment |
+| `OXE_MOE_MULTIWAVE` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | multi-wave asynchronous HMX/CPU MoE batching during prefill | experiment |
+| `OXE_NPU_DENSE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | percentage of dense prefill rows dispatched to Hexagon HMX vs CPU | tuning |
+| `OXE_NPU_HC_PRE_GATED` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-DSP fused HyperConnections pre-gated reduction (`OXN_HC_F_PRE_GATED`) | experiment |
+| `OXE_NPU_MOE` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | Hexagon HMX routed-MoE FFN offload (`OXN_OP_MOE_FFN`) | experiment |
+| `OXE_NPU_MOE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | target share of prefill MoE experts offloaded to Hexagon HMX | tuning |
+| `OXE_NPU_SHEXP_CHAIN` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-VTCM fused shared-expert SwiGLU chain (`OXN_HC_F_SWIGLU`) | experiment |
+| `OXE_PREWARM` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | background expert pre-warming at startup for lower first-request TTFT | tuning |
+| `OXE_URING_SQPOLL` | qwen4exp/src/uring.rs | `0` disables; `1` or unset: on | enables Linux `io_uring` `IORING_SETUP_SQPOLL` + `READ_FIXED` for zero-syscall NVMe expert streaming | experiment |
+| `OXE_VK_QSA` | qwen4exp/src/vk_qsa.rs | `0` disables; `1` or unset: on | Adreno Vulkan QSA prefill attention offload for Qwen4 | experiment |
+| `OXN_DEVICE_SESSIONS` | qwen4exp/src/npu_prefill.rs | integer `1..=8`; unset: auto (`1`, auto-expanding to `3`/`4` on FastRPC PD exhaustion) | overrides the number of Hexagon CDSP FastRPC sessions opened by Qwen4 NPU prefill | tuning |
 | `OXF_EXPERT_TRACE` | qwen4exp/src/bin/flash-m0.rs | path to an expert-id CSV; unset: the cached fixed353 trace | trace file of the `flash-m0` tool (`--trace` overrides) | option |
 | `FLASH_ARENA_ALIGN2M` | qwen4exp/src/uring.rs | `1` arms; unset or other: off | aligns the IO arena to 2 MiB (A/B arm); not an `OX*` name, so not scanned | experiment |
 

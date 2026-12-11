@@ -4,6 +4,7 @@
 pub mod admission;
 pub mod check;
 pub mod desc;
+pub mod dflash;
 pub mod engine;
 #[cfg(feature = "f32-reference")]
 pub mod f32_reference;
@@ -18,6 +19,7 @@ pub mod npu_rows;
 pub mod plan;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
+pub mod vk_attn;
 pub mod weights;
 
 #[cfg(test)]

@@ -419,4 +419,16 @@ fn tied_head_aliases_the_embedding_only_where_the_architecture_ties_it() {
 
     let h = parse_header(&arch_header("qwen35moe", &[("token_embd.weight", 0)])).unwrap();
     assert!(h.tensor(OUTPUT_HEAD).is_none());
+
+    let h = parse_header(&arch_header("minicpm5_moe", &[("token_embd.weight", 4096)])).unwrap();
+    let e = h.tensor("token_embd.weight").unwrap();
+    let o = h.tensor(OUTPUT_HEAD).expect("tied head for minicpm5_moe");
+    assert_eq!((&o.shape, o.ty, o.offset), (&e.shape, e.ty, e.offset));
+
+    let h = parse_header(&arch_header("minicpm5_moe", &own)).unwrap();
+    assert_eq!(h.tensors.len(), 2);
+    assert_eq!(h.tensor(OUTPUT_HEAD).unwrap().offset, 4096);
+    assert_eq!(Value::Bool(true).as_bool(), Some(true));
+    assert_eq!(Value::Bool(false).as_bool(), Some(false));
+    assert_eq!(Value::U32(1).as_bool(), None);
 }

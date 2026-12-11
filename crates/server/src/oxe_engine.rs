@@ -17,6 +17,7 @@
 //!   [`Engine::decode_spec`]; output is bit-identical to MTP off.
 
 use crate::engine::{Engine, EngineError, Result};
+use model::dflash::{is_dflash_gguf, DsparkDriver, DsparkModel, DsparkSnapshot};
 use model::engine::{Engine as Core, EngineConfig, EngineOptions, RecurrentSnapshot};
 use model::mtp::{MtpDriver, MtpWeights};
 use model::weights::LoadOptions;
@@ -33,7 +34,9 @@ pub struct OxeEngine {
     n_vocab: usize,
     /// MTP speculation (None = off)
     mtp: Option<MtpDriver>,
-    /// identity of the MTP head (its weight cache file name: source sha + layout), for state_id
+    /// DFlash / DSpark block-diffusion speculation (None = off; mutually exclusive with `mtp`)
+    dspark: Option<DsparkDriver>,
+    /// identity of the MTP/DSpark head (its weight cache file name: source sha + layout), for state_id
     mtp_id: Option<String>,
     /// MTP depth the engine was built for (verify lanes - 1); per-request depths are <= this
     mtp_max_depth: usize,
@@ -53,6 +56,9 @@ pub struct OxeSnapshot {
     /// pairs (tokens + target h rows) and the target h_nextn of position pos-1 (the draft input).
     /// A restore imports it exactly, so a resumed MTP run has the uninterrupted run's draft state.
     mtp: Option<MtpState>,
+    /// DSpark driver state at the snapshot position (KV length + SAM token history; live DSpark KV
+    /// stays in place for RAM restore and is written/read via `kv_rows_*` for disk snapshots).
+    dspark: Option<DsparkSnapshot>,
 }
 
 /// [`MtpDriver::export_state`]: (q, catch-up tokens, their h rows, h_prev).
@@ -120,10 +126,11 @@ impl MtpState {
     }
 }
 
-/// Snapshot file tag after the recurrent part: no MTP / MTP driver state v2 (q + catch-up + h_prev).
+/// Snapshot file tag after the recurrent part: no spec / MTP driver state v2 / DSpark KV v1.
 /// (Tag 1, P2's h_prev only, is refused: the state store's format version moved with it.)
 const SNAP_NO_MTP: u8 = 0;
 const SNAP_MTP_V2: u8 = 2;
+const SNAP_DSPARK_V1: u8 = 3;
 
 impl OxeEngine {
     /// PREFILL-LONG: the prefill attention kernel choice of the model engine (default from
@@ -231,16 +238,15 @@ impl OxeEngine {
         depth: usize,
         cache_dir: Option<std::path::PathBuf>,
     ) -> std::result::Result<OxeEngine, String> {
-        // OXE_WEIGHTS=anon (--oxe-weights anon): chunked copy into a THP-advised anonymous arena;
+        // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
+        // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
+        // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
         // OXE_MLOCK=1 (--mlock): lock the arena, or fail to start
-        let backing = match std::env::var("OXE_WEIGHTS").as_deref() {
-            Ok("anon") => model::weights::Backing::Anon,
-            Ok("file") | Err(_) => model::weights::Backing::File,
-            Ok(x) => return Err(format!("--oxe-weights {x}: file|anon")),
-        };
+        let (backing, thp_collapse) = model::weights::resolve_thp_backing(model)?;
         let opt = LoadOptions {
             threads: cpus.len().max(1),
             backing,
+            thp_collapse,
             mlock: std::env::var_os("OXE_MLOCK").is_some(),
             progress: cache_dir.is_none(),
             cache_dir,
@@ -272,72 +278,131 @@ impl OxeEngine {
         let mut mtp_id = None;
         let mut spec_fallback = None;
         let mut depth = depth;
-        // CI-TRUTH: draft-mtp on a model without an MTP block (and no usable sidecar head) is not a
-        // load failure: warn and run without speculation (the output is the same, only slower)
-        let mtp_weights = if depth > 0 {
-            // OXE_MTP_FROM=<gguf> (experiment, WP-D5): the MTP block from another GGUF of the same
-            // shape; output is unchanged (exact verify), only acceptance can differ
-            let src = std::env::var_os("OXE_MTP_FROM")
-                .map(std::path::PathBuf::from)
-                .or_else(|| head.map(Path::to_path_buf))
-                .unwrap_or_else(|| model.to_path_buf());
-            // W4-4 b: a sidecar head is hashed from its own bytes (OXE_MODEL_SHA256 names the model)
-            let head_opt = LoadOptions {
-                sha_from_env: src == model,
-                ..opt.clone()
-            };
-            match MtpWeights::load(&src, plan, &head_opt) {
-                Ok(w) => Some((src, w)),
-                Err(e) => {
-                    let why = format!("no usable MTP block in {}: {e}", src.display());
-                    eprintln!("oxe-server: WARNING: MTP speculative decoding (draft-mtp, depth {depth}) requested, but {why}; running without speculative decoding (--spec-type none behaviour)");
-                    spec_fallback = Some(why);
-                    depth = 0;
-                    None
-                }
-            }
+
+        // Auto-detect DFlash/DSpark draft GGUF (`general.architecture == "dflash"`) from `head`
+        // (`--draft-model` / `--oxe-dspark` / `--mtp-head`) or `OXE_DSPARK_MODEL`.
+        let dspark_src = if depth > 0 {
+            head.filter(|p| is_dflash_gguf(p))
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    std::env::var_os("OXE_DSPARK_MODEL")
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| is_dflash_gguf(p))
+                })
         } else {
             None
         };
-        let (eng, mtp) = if let Some((src, mut mwl)) = mtp_weights {
-            // restricted-vocabulary draft head (WP-D3b): the sidecar's stored vocabulary, or
-            // OXE_MTP_DRAFT_VOCAB=<ranking> [OXE_MTP_DRAFT_K=<k>] for experiments
-            let rk = std::env::var_os("OXE_MTP_DRAFT_VOCAB").map(std::path::PathBuf::from);
-            let k = std::env::var("OXE_MTP_DRAFT_K")
-                .ok()
-                .and_then(|v| v.parse().ok());
-            if let Some(rows) = mwl.apply_draft_vocab(&src, model, rk.as_deref(), k)? {
-                eprintln!("oxe-server: MTP draft head restricted to {rows} rows");
+
+        let (eng, mtp, dspark) = if let Some(src) = dspark_src {
+            let mut dmodel = DsparkModel::load(
+                &src,
+                plan.desc.n_layer,
+                plan.desc.n_embd,
+                plan.desc.n_vocab,
+                n_ctx,
+                opt.threads,
+            )?;
+            if let Some(rows) = dmodel.apply_draft_vocab_from_env(model)? {
+                eprintln!("oxe-server: DSpark draft vocab restricted to {rows} rows");
             }
-            let mw: &'static MtpWeights = Box::leak(Box::new(mwl));
-            // own head: "true" (unchanged state id, existing prefix-store entries stay valid);
-            // a foreign head: its weight cache name (source sha + layout)
-            mtp_id = Some(if src == model {
-                "true".to_string()
-            } else {
-                let c = &mw.store.info.cache_path;
-                format!(
-                    "head:{}",
-                    Path::new(c)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| c.clone())
-                )
-            });
-            let eng = Core::with_options(
+            let max_d = dmodel.cfg.max_draft_tokens();
+            depth = if depth == 0 { max_d } else { depth.min(max_d) };
+            let fname = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| src.display().to_string());
+            mtp_id = Some(format!("dspark:{fname}:{}:kv1", dmodel.quant.name()));
+            let mut eng = Core::with_options(
                 plan,
                 ws,
                 cfg,
                 EngineOptions {
                     verify_lanes: depth + 1,
-                    mtp: Some(mw),
+                    mtp: None,
                     kv_type: None,
                 },
             )?;
-            let d = MtpDriver::new(&eng, depth)?;
-            (eng, Some(d))
+            let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
+            eprintln!(
+                "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, quant {}, markov {}, stop {}, sam={}, taps {:?})",
+                drv.model.cfg.n_layer,
+                drv.model.cfg.block_size,
+                drv.depth,
+                drv.model.quant.name(),
+                drv.model.markov_mode.name(),
+                drv.stop_policy_summary(),
+                drv.sam_enabled,
+                drv.model.cfg.tap_layers,
+            );
+            (eng, None, Some(drv))
         } else {
-            (Core::new(plan, ws, cfg)?, None)
+            // CI-TRUTH: draft-mtp on a model without an MTP block (and no usable sidecar head) is not a
+            // load failure: warn and run without speculation (the output is the same, only slower)
+            let mtp_weights = if depth > 0 {
+                // OXE_MTP_FROM=<gguf> (experiment, WP-D5): the MTP block from another GGUF of the same
+                // shape; output is unchanged (exact verify), only acceptance can differ
+                let src = std::env::var_os("OXE_MTP_FROM")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| head.map(Path::to_path_buf))
+                    .unwrap_or_else(|| model.to_path_buf());
+                // W4-4 b: a sidecar head is hashed from its own bytes (OXE_MODEL_SHA256 names the model)
+                let head_opt = LoadOptions {
+                    sha_from_env: src == model,
+                    ..opt.clone()
+                };
+                match MtpWeights::load(&src, plan, &head_opt) {
+                    Ok(w) => Some((src, w)),
+                    Err(e) => {
+                        let why = format!("no usable MTP block in {}: {e}", src.display());
+                        eprintln!("oxe-server: WARNING: MTP speculative decoding (draft-mtp, depth {depth}) requested, but {why}; running without speculative decoding (--spec-type none behaviour)");
+                        spec_fallback = Some(why);
+                        depth = 0;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some((src, mut mwl)) = mtp_weights {
+                // restricted-vocabulary draft head (WP-D3b): the sidecar's stored vocabulary, or
+                // OXE_MTP_DRAFT_VOCAB=<ranking> [OXE_MTP_DRAFT_K=<k>] for experiments
+                let rk = std::env::var_os("OXE_MTP_DRAFT_VOCAB").map(std::path::PathBuf::from);
+                let k = std::env::var("OXE_MTP_DRAFT_K")
+                    .ok()
+                    .and_then(|v| v.parse().ok());
+                if let Some(rows) = mwl.apply_draft_vocab(&src, model, rk.as_deref(), k)? {
+                    eprintln!("oxe-server: MTP draft head restricted to {rows} rows");
+                }
+                let mw: &'static MtpWeights = Box::leak(Box::new(mwl));
+                // own head: "true" (unchanged state id, existing prefix-store entries stay valid);
+                // a foreign head: its weight cache name (source sha + layout)
+                mtp_id = Some(if src == model {
+                    "true".to_string()
+                } else {
+                    let c = &mw.store.info.cache_path;
+                    format!(
+                        "head:{}",
+                        Path::new(c)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| c.clone())
+                    )
+                });
+                let eng = Core::with_options(
+                    plan,
+                    ws,
+                    cfg,
+                    EngineOptions {
+                        verify_lanes: depth + 1,
+                        mtp: Some(mw),
+                        kv_type: None,
+                    },
+                )?;
+                let d = MtpDriver::new(&eng, depth)?;
+                (eng, Some(d), None)
+            } else {
+                (Core::new(plan, ws, cfg)?, None, None)
+            }
         };
         Ok(OxeEngine {
             n_vocab: plan.desc.n_vocab,
@@ -346,6 +411,7 @@ impl OxeEngine {
             prefill_pool,
             ubatch: ubatch.max(1),
             mtp,
+            dspark,
             mtp_id,
             mtp_max_depth: depth,
             spec_fallback,
@@ -353,7 +419,8 @@ impl OxeEngine {
             npu_prefill_identity: None,
         })
     }
-    /// Guarded W2 experiment only, explicit CLI opt-in; never auto-enabled by env.
+    /// Opt-in Hexagon HMX prefill offload (`device`, `device:w8`, `device:fp16`, `emu`, `emu:w8`, `emu:fp16`).
+    /// For `device`, `--oxe-npu-go-file` is optional when `OXN_ATTENDED=1` is set (kept working if passed).
     #[cfg(feature = "npu-prefill")]
     pub fn enable_npu_prefill(
         &mut self,
@@ -365,9 +432,24 @@ impl OxeEngine {
         if self.mtp.is_some() {
             return Err("W2 initial proof requires --spec-type none".into());
         }
-        if !["device", "emu"].contains(&mode) {
-            return Err("--oxe-npu-prefill device|emu".into());
+        let (backend_mode, fmt_override) = match mode.split_once(':') {
+            Some((m, f)) => (m, Some(f)),
+            None => (mode, None),
+        };
+        if !["device", "emu"].contains(&backend_mode) {
+            return Err(
+                "--oxe-npu-prefill device|device:w8|device:fp16|emu|emu:w8|emu:fp16".into(),
+            );
         }
+        let weights = match fmt_override {
+            None | Some("w8") => oxn::wfmt::WFmt::W8,
+            Some("fp16") => oxn::wfmt::WFmt::Fp16,
+            Some(other) => {
+                return Err(format!(
+                    "--oxe-npu-prefill: unsupported weight format {other:?} (expected w8 or fp16)"
+                ))
+            }
+        };
         let g = gguf::Gguf::open(model).map_err(|e| e.to_string())?;
         let dir = model::weights::cache_dir(None)?;
         let sha = model::weights::model_sha256_opt(model, &dir, false)?;
@@ -375,37 +457,87 @@ impl OxeEngine {
             g.release_range(t, 0, t.bytes() as usize);
             g.drop_cache(t);
         }
-        let backend: Box<dyn oxn::Backend> = if mode == "emu" {
-            Box::new(oxn::emu::Emu::new(8 << 20, 1))
+        let stats = if backend_mode == "emu" {
+            let backend: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+            self.eng.enable_npu_prefill(
+                &g,
+                &sha,
+                backend,
+                model::npu_prefill::Config {
+                    weights,
+                    ..Default::default()
+                },
+                pack_cpus,
+            )?
         } else {
-            let go = go.ok_or("W2 device proof requires --oxe-npu-go-file guard handshake")?;
-            eprintln!("oxe-server: ready_before_device pid={}", std::process::id());
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !go.is_file() {
-                if std::time::Instant::now() > deadline {
-                    return Err("NPU guard handshake timeout; device unopened".into());
+            if let Some(go) = go {
+                eprintln!("oxe-server: ready_before_device pid={}", std::process::id());
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !go.is_file() {
+                    if std::time::Instant::now() > deadline {
+                        return Err("NPU guard handshake timeout; device unopened".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+            } else if std::env::var("OXN_ATTENDED").as_deref() != Ok("1") {
+                return Err(
+                    "device prefill requires --oxe-npu-go-file guard handshake or OXN_ATTENDED=1"
+                        .into(),
+                );
             }
             #[cfg(feature = "npu-device")]
             {
-                Box::new(oxn::device::Device::open(1)?)
+                let plan = [1usize, 3, 5];
+                let mut last_err = String::new();
+                let mut ok_stats = None;
+                for (attempt, &nsess) in plan.iter().enumerate() {
+                    let backend: Box<dyn oxn::Backend> =
+                        Box::new(oxn::device::Device::open(nsess)?);
+                    match self.eng.enable_npu_prefill(
+                        &g,
+                        &sha,
+                        backend,
+                        model::npu_prefill::Config {
+                            weights,
+                            ..Default::default()
+                        },
+                        pack_cpus,
+                    ) {
+                        Ok(s) => {
+                            if nsess > 1 {
+                                eprintln!(
+                                    "oxe-server: npu-prefill active across {nsess} CDSP sessions (32 MiB slabs — no reboot needed)"
+                                );
+                            }
+                            ok_stats = Some(s);
+                            break;
+                        }
+                        Err(e) => {
+                            let is_cap_err = e.contains("fastrpc_mmap")
+                                || e.contains("rpcmem_alloc")
+                                || e.contains("weight mappings exhausted")
+                                || e.contains("FastRPC table");
+                            last_err = e;
+                            if !is_cap_err || attempt + 1 >= plan.len() {
+                                return Err(last_err);
+                            }
+                            eprintln!(
+                                "oxe-server: {nsess}-session PD FastRPC window exhausted ({last_err}); auto-expanding to {} CDSP sessions (32 MiB slabs)",
+                                plan[attempt + 1]
+                            );
+                        }
+                    }
+                }
+                ok_stats.ok_or(last_err)?
             }
             #[cfg(not(feature = "npu-device"))]
             {
                 return Err("build with npu-device".into());
             }
         };
-        let stats = self.eng.enable_npu_prefill(
-            &g,
-            &sha,
-            backend,
-            model::npu_prefill::Config::default(),
-            pack_cpus,
-        )?;
         self.npu_prefill_identity = Some(format!(
-            "fp16-v2-rec-{}-mask{:016x}-rows32-1024",
-            stats.recurrent_mode, stats.recurrent_mask
+            "{}-v3-rec-{}-mask{:016x}-rows32-1024",
+            stats.weights_fmt, stats.recurrent_mode, stats.recurrent_mask
         ));
         self.log_npu_prefill();
         Ok(())
@@ -415,7 +547,21 @@ impl OxeEngine {
         if let Some(s) = self.eng.npu_prefill_stats() {
             eprintln!(
                 "oxe-server: npu-prefill {}",
-                serde_json::json!({"prepared":s.prepared,"calls":s.calls,"rows":s.rows,"reserved_dma_bytes":s.reserved_dma_bytes,"first_error":s.first_error})
+                serde_json::json!({
+                    "fmt": s.weights_fmt,
+                    "prepared": s.prepared,
+                    "calls": s.calls,
+                    "rows": s.rows,
+                    "moe_enabled": s.moe_enabled,
+                    "moe_calls": s.moe_calls,
+                    "moe_experts": s.moe_experts,
+                    "moe_zero_copy_experts": s.moe_zero_copy_experts,
+                    "moe_hot_slots_per_layer": s.moe_hot_slots_per_layer,
+                    "moe_hot_slabs": s.moe_hot_slabs,
+                    "reserved_dma_bytes": s.reserved_dma_bytes,
+                    "pd_used_slots": s.pd_used_slots,
+                    "first_error": s.first_error
+                })
             );
         }
     }
@@ -437,9 +583,80 @@ fn quiet_prefill() -> bool {
     static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *Q.get_or_init(|| {
         std::env::var("OXE_PREFILL_QUIET")
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false)
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
     })
+}
+
+/// Defer DSpark's 5-layer prompt K/V projection out of `prefill` into `queue_target_features`
+/// so Token #1 logits return with 0.0 ms speculative TTFT overhead (default ON; `=0` disables).
+fn dspark_defer_prefill() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("OXE_DSPARK_DEFER_PREFILL")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
+/// bounded in RAM while keeping the final prompt tail deferred past Token #1.
+const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
+
+/// Run batched target prefill (either `prefill_state_only` for intermediate chunks or full
+/// `prefill` for the final chunk) while capturing hidden taps for DSpark and deferring the
+/// 5-layer draft K/V projection via `queue_target_features` for zero-TTFT overhead.
+fn dspark_prefill_batched(
+    eng: &Core<'static>,
+    d: &mut DsparkDriver,
+    team: &DetachedPool,
+    tokens: &[u32],
+    ubatch: usize,
+    state_only: bool,
+) {
+    let p0 = eng.pos();
+    // No-op when kv_len == p0 && sam.len() == p0; clears any stale speculative rewind state.
+    d.sync(p0);
+    let t0 = std::time::Instant::now();
+    let g = if state_only {
+        eng.prefill_state_only(team, tokens, ubatch);
+        None
+    } else {
+        eng.prefill(team, tokens, ubatch)
+    };
+    let t1 = std::time::Instant::now();
+    let tapped = eng.tapped_prefill();
+    let max_ctx = model::dflash::dspark_max_ctx_from_env();
+    let tap_dim = if tokens.is_empty() {
+        0
+    } else {
+        tapped.len() / tokens.len()
+    };
+    if tokens.len() > max_ctx {
+        let skip = tokens.len() - max_ctx;
+        d.model
+            .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
+    } else if dspark_defer_prefill() && d.model.kv_len() == p0 {
+        let cur_pending = d
+            .model
+            .kv_len()
+            .saturating_sub(d.model.materialized_kv_len());
+        if cur_pending > 0 && cur_pending + tokens.len() > DSPARK_DEFER_MAX_TOKENS {
+            d.model.flush_pending(team);
+        }
+        d.model.queue_target_features(tapped, p0, tokens.len());
+    } else {
+        d.model.push_target_features(team, tapped, p0, tokens.len());
+    }
+    d.sam.extend_slice(tokens);
+    d.model.observe_tokens(tokens);
+    if let Some(tok) = g {
+        d.model.observe_tokens(&[tok]);
+    }
+    let t2 = std::time::Instant::now();
+    d.stats.prefill_s += (t1 - t0).as_secs_f64();
+    d.stats.prefill_inject_s += (t2 - t1).as_secs_f64();
+    d.stats.prefill_tokens += tokens.len() as u64;
 }
 
 /// The team for a prompt segment of `n_tokens` (fields, not `&self`: the caller also borrows `mtp`).
@@ -476,6 +693,12 @@ impl OxeEngine {
     pub fn mtp_identity(&self) -> Option<&str> {
         self.mtp_id.as_deref()
     }
+    #[cfg(test)]
+    pub(crate) fn dspark_kv_lens(&self) -> Option<(usize, usize)> {
+        self.dspark
+            .as_ref()
+            .map(|d| (d.model.materialized_kv_len(), d.model.kv_len()))
+    }
 }
 
 impl Engine for OxeEngine {
@@ -505,6 +728,9 @@ impl Engine for OxeEngine {
         if let Some(d) = &mut self.mtp {
             d.sync(&self.eng, None);
         }
+        if let Some(d) = &mut self.dspark {
+            d.reset();
+        }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         if tokens.is_empty() {
@@ -517,28 +743,38 @@ impl Engine for OxeEngine {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
-        match &mut self.mtp {
-            Some(d) if tokens.len() == 1 => {
+        if let Some(d) = &mut self.dspark {
+            if tokens.len() == 1 {
                 let mut out = Vec::new();
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
+            } else {
+                dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, false);
             }
-            Some(d) => {
-                d.prefill_batched(&self.eng, team, &self.pool, tokens, self.ubatch);
-            }
-            None if tokens.len() == 1 => {
-                self.eng.step(&self.pool, tokens[0]);
-            }
-            None => {
-                self.eng.prefill(team, tokens, self.ubatch);
+        } else {
+            match &mut self.mtp {
+                Some(d) if tokens.len() == 1 => {
+                    let mut out = Vec::new();
+                    d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
+                }
+                Some(d) => {
+                    d.prefill_batched(&self.eng, team, &self.pool, tokens, self.ubatch);
+                }
+                None if tokens.len() == 1 => {
+                    self.eng.step(&self.pool, tokens[0]);
+                }
+                None => {
+                    self.eng.prefill(team, tokens, self.ubatch);
+                }
             }
         }
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
         Ok(self.eng.logits())
     }
-    /// MAGIC-PLAN MP-5: with `OXE_PREFILL_QUIET=1` a multi-token segment whose logits are not read
-    /// skips the output head (`Core::prefill_state_only`: same KV and recurrent state). MTP engines
-    /// keep the normal path (their prefill also seeds the MTP head).
+    /// MAGIC-PLAN MP-5: a multi-token segment whose logits are not read skips the output head
+    /// (`Core::prefill_state_only`: same KV, recurrent state, and hidden taps; disable with
+    /// `OXE_PREFILL_QUIET=0`). DSpark stays on `prefill_state_only` (capturing hidden taps without
+    /// computing discarded intermediate logits) and queues taps lazily; MTP keeps the normal path.
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
         if self.mtp.is_some() || tokens.len() < 2 || !quiet_prefill() {
             return self.prefill(tokens).map(|_| ());
@@ -550,31 +786,43 @@ impl Engine for OxeEngine {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
-        self.eng.prefill_state_only(team, tokens, self.ubatch);
+        if let Some(d) = &mut self.dspark {
+            dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, true);
+        } else {
+            self.eng.prefill_state_only(team, tokens, self.ubatch);
+        }
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
         Ok(())
     }
     fn snapshot(&mut self) -> Result<OxeSnapshot> {
+        let pool = &self.pool;
         Ok(OxeSnapshot {
             rec: self.eng.save_recurrent(),
             mtp: self.mtp.as_ref().map(MtpState::of),
+            dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
         })
     }
     fn snapshot_reuse(&mut self, old: OxeSnapshot) -> Result<OxeSnapshot> {
         let rec = self.eng.save_recurrent_into(old.rec);
+        let pool = &self.pool;
         Ok(OxeSnapshot {
             rec,
             mtp: self.mtp.as_ref().map(MtpState::of),
+            dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
         })
     }
     fn state_size_hint(&self) -> usize {
-        // + MTP rows when on (h per position): a hint only
+        // + MTP rows / DSpark KV rows when on: a hint only
         self.eng.state_bytes()
             + self
                 .mtp
                 .as_ref()
                 .map_or(0, |_| self.eng.pos() * 4 * self.eng.plan.desc.n_embd)
+            + self
+                .dspark
+                .as_ref()
+                .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
     }
     fn restore(&mut self, s: &OxeSnapshot) -> Result<()> {
         if s.rec.pos > self.eng.pos() {
@@ -584,10 +832,19 @@ impl Engine for OxeEngine {
         }
         self.eng.restore_recurrent(&s.rec);
         self.restore_mtp(s.mtp.as_ref());
+        if let Some(d) = &mut self.dspark {
+            if let Some(ds) = &s.dspark {
+                d.restore_snapshot(ds);
+            } else {
+                d.sync(self.eng.pos());
+            }
+        }
         Ok(())
     }
     fn snapshot_bytes(s: &OxeSnapshot) -> usize {
-        s.rec.bytes() + s.mtp.as_ref().map_or(0, MtpState::bytes)
+        s.rec.bytes()
+            + s.mtp.as_ref().map_or(0, MtpState::bytes)
+            + s.dspark.as_ref().map_or(0, DsparkSnapshot::bytes)
     }
     fn state_id(&self) -> Option<String> {
         #[cfg(feature = "npu-prefill")]
@@ -606,39 +863,55 @@ impl Engine for OxeEngine {
         ))
     }
     fn kv_row_bytes(&self) -> usize {
-        self.eng.kv_row_bytes()
+        self.eng.kv_row_bytes() + self.dspark.as_ref().map_or(0, DsparkDriver::kv_row_bytes)
     }
     fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn std::io::Write) -> Result<()> {
         self.eng
             .write_kv_rows(a, b, w)
-            .map_err(|e| EngineError(format!("save kv rows: {e}")))
+            .map_err(|e| EngineError(format!("save kv rows: {e}")))?;
+        if let Some(d) = &mut self.dspark {
+            d.flush_pending(&self.pool);
+            d.write_kv_rows(a, b, w)
+                .map_err(|e| EngineError(format!("save dspark kv rows: {e}")))?;
+        }
+        Ok(())
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
         self.eng
             .read_kv_rows(a, b, r)
-            .map_err(|e| EngineError(format!("load kv rows: {e}")))
+            .map_err(|e| EngineError(format!("load kv rows: {e}")))?;
+        if let Some(d) = &mut self.dspark {
+            d.read_kv_rows(a, b, r)
+                .map_err(|e| EngineError(format!("load dspark kv rows: {e}")))?;
+        }
+        Ok(())
     }
     fn snap_save(&mut self, s: &OxeSnapshot, w: &mut dyn std::io::Write) -> Result<()> {
         let e = |e: std::io::Error| EngineError(format!("save snapshot: {e}"));
         s.rec.write_to(w).map_err(e)?;
-        match &s.mtp {
-            Some(m) => {
-                w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
-                m.write(w).map_err(e)
-            }
-            None => w.write_all(&[SNAP_NO_MTP]).map_err(e),
+        if let Some(m) = &s.mtp {
+            w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
+            m.write(w).map_err(e)
+        } else if let Some(ds) = &s.dspark {
+            w.write_all(&[SNAP_DSPARK_V1]).map_err(e)?;
+            ds.write(w).map_err(e)
+        } else {
+            w.write_all(&[SNAP_NO_MTP]).map_err(e)
         }
     }
     fn snap_save_live(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
         // straight from the live buffers: no 63 MiB snapshot copy (shutdown memory floor, M2)
         let e = |e: std::io::Error| EngineError(format!("save snapshot: {e}"));
         self.eng.write_recurrent(w).map_err(e)?;
-        match &self.mtp {
-            Some(d) => {
-                w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
-                MtpState::of(d).write(w).map_err(e)
-            }
-            None => w.write_all(&[SNAP_NO_MTP]).map_err(e),
+        if let Some(d) = &self.mtp {
+            w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
+            MtpState::of(d).write(w).map_err(e)
+        } else if let Some(d) = &mut self.dspark {
+            let ds = d.snapshot(&self.pool);
+            w.write_all(&[SNAP_DSPARK_V1]).map_err(e)?;
+            ds.write(w).map_err(e)
+        } else {
+            w.write_all(&[SNAP_NO_MTP]).map_err(e)
         }
     }
     fn snap_load(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
@@ -652,20 +925,30 @@ impl Engine for OxeEngine {
         }
         let mut b1 = [0u8; 1];
         r.read_exact(&mut b1).map_err(e)?;
-        let mtp = match (b1[0], self.mtp.is_some()) {
-            (SNAP_NO_MTP, false) => None,
-            (SNAP_MTP_V2, true) => {
-                Some(MtpState::read(r, self.eng.plan.desc.n_embd, n_pos).map_err(e)?)
+        match (b1[0], self.mtp.is_some(), self.dspark.is_some()) {
+            (SNAP_NO_MTP, false, false) => {
+                self.eng.restore_recurrent(&rec);
+                self.restore_mtp(None);
+                Ok(())
             }
-            _ => {
-                return Err(EngineError(
-                    "load snapshot: MTP state does not match this engine".into(),
-                ))
+            (SNAP_MTP_V2, true, false) => {
+                let mtp = MtpState::read(r, self.eng.plan.desc.n_embd, n_pos).map_err(e)?;
+                self.eng.restore_recurrent(&rec);
+                self.restore_mtp(Some(&mtp));
+                Ok(())
             }
-        };
-        self.eng.restore_recurrent(&rec);
-        self.restore_mtp(mtp.as_ref());
-        Ok(())
+            (SNAP_DSPARK_V1, false, true) => {
+                let ds = DsparkSnapshot::read(r, n_pos).map_err(e)?;
+                self.eng.restore_recurrent(&rec);
+                if let Some(d) = &mut self.dspark {
+                    d.restore_snapshot(&ds);
+                }
+                Ok(())
+            }
+            _ => Err(EngineError(
+                "load snapshot: speculative state does not match this engine".into(),
+            )),
+        }
     }
     fn arith_id(&self) -> String {
         // every env knob that selects an arithmetic path (attention, prefill tiling / grouping,
@@ -712,6 +995,10 @@ impl Engine for OxeEngine {
                 w.write_all(&x.to_le_bytes()).map_err(e)?;
             }
         }
+        if let Some(d) = &mut self.dspark {
+            d.flush_pending(&self.pool);
+            d.save_kv(w).map_err(e)?;
+        }
         Ok(())
     }
     fn load_state(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
@@ -741,12 +1028,15 @@ impl Engine for OxeEngine {
             d.import_state(&self.eng, q, toks, h.to_vec(), hl)
                 .map_err(EngineError)?;
         }
+        if let Some(d) = &mut self.dspark {
+            d.load_kv(r, n_pos).map_err(e)?;
+        }
         Ok(())
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some(d) = &mut self.mtp else {
+        if self.mtp.is_none() && self.dspark.is_none() {
             return Ok(None);
-        };
+        }
         if token as usize >= self.n_vocab {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
@@ -754,10 +1044,29 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
-        d.step(&self.eng, &self.pool, token, &mut out);
-        let rows = (0..out.len())
-            .map(|i| self.eng.logits_lane(i).to_vec())
-            .collect();
+        let rows: Vec<Vec<f32>> = if let Some(d) = &mut self.dspark {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            d.step(&self.eng, &self.pool, token, &mut out);
+            let path = d.last_path();
+            debug_assert_eq!(path.len(), out.len());
+            path.iter()
+                .map(|&ln| self.eng.logits_lane(ln).to_vec())
+                .collect()
+        } else if let Some(d) = &mut self.mtp {
+            d.step(&self.eng, &self.pool, token, &mut out);
+            (0..out.len())
+                .map(|i| self.eng.logits_lane(i).to_vec())
+                .collect()
+        } else {
+            unreachable!()
+        };
         out.pop(); // the bonus token is not in the state yet
         Ok(Some((out, rows)))
     }
@@ -770,6 +1079,11 @@ impl Engine for OxeEngine {
         }
         // the head's argmax (model::Engine::step): first maximum in row order, the same
         // values the logits row holds, so it equals sampling::argmax of that row
+        if let Some(d) = &mut self.dspark {
+            let mut out = Vec::with_capacity(1);
+            d.step_plain(&self.eng, &self.pool, token, &mut out);
+            return Ok(out[0]);
+        }
         Ok(match &mut self.mtp {
             Some(d) => {
                 let mut out = Vec::with_capacity(1);
@@ -780,9 +1094,9 @@ impl Engine for OxeEngine {
         })
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some(d) = &mut self.mtp else {
+        if self.mtp.is_none() && self.dspark.is_none() {
             return Ok(None);
-        };
+        }
         if token as usize >= self.n_vocab {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
@@ -790,7 +1104,19 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
-        d.step(&self.eng, &self.pool, token, &mut out);
+        if let Some(d) = &mut self.dspark {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            d.step(&self.eng, &self.pool, token, &mut out);
+        } else if let Some(d) = &mut self.mtp {
+            d.step(&self.eng, &self.pool, token, &mut out);
+        }
         // out[i] = argmax of committed row i (accepted drafts equal the argmax of the row
         // before them; the last is the bonus token)
         let g = out.clone();
@@ -798,7 +1124,9 @@ impl Engine for OxeEngine {
         Ok(Some((out, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
-        if let Some(d) = &mut self.mtp {
+        if let Some(d) = &mut self.dspark {
+            d.rewind(&self.eng, keep);
+        } else if let Some(d) = &mut self.mtp {
             d.rewind(&self.eng, keep);
         }
         Ok(())
@@ -810,11 +1138,16 @@ impl Engine for OxeEngine {
         self.spec_fallback.clone()
     }
     fn spec_set_depth(&mut self, depth: usize) {
-        if let Some(d) = &mut self.mtp {
+        if let Some(d) = &mut self.dspark {
+            d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
+        } else if let Some(d) = &mut self.mtp {
             d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
         }
     }
     fn spec_counters(&self) -> (u64, u64) {
+        if let Some(d) = &self.dspark {
+            return (d.stats.drafted, d.stats.accepted);
+        }
         self.mtp
             .as_ref()
             .map(|d| (d.stats.drafted, d.stats.accepted))

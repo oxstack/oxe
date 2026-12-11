@@ -344,9 +344,11 @@ impl ChatTemplate {
         });
         // Hugging Face generation blocks mark the assistant-token training mask.
         // During inference they render their body with the original whitespace.
+        // Python reverse-slice `[::-1]` (e.g. MiniCPM5 `messages[::-1]`) maps to `|reverse`.
         let render_source = source
             .replace("{%- generation -%}", "{%- if true -%}")
-            .replace("{%- endgeneration -%}", "{%- endif -%}");
+            .replace("{%- endgeneration -%}", "{%- endif -%}")
+            .replace("[::-1]", "|reverse");
         env.add_template_owned("chat", render_source)?;
         let format = if source.contains("<tool_call>")
             && source.contains("<function=")

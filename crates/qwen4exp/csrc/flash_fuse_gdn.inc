@@ -77,7 +77,7 @@
 namespace {
 
 constexpr int64_t GDN_MAX_TOK = 16;         // scratch sized for this many tokens
-constexpr int64_t GDN_MAX_NT = 7;           // matvec routing (see the header comment)
+constexpr int64_t GDN_MAX_NT = 8;           // matvec routing (repacked up to 8 lanes)
 constexpr int64_t GDN_QK = SSM_D * SSM_KH;  // 2048: q (and k) width inside the conv output
 constexpr int64_t GDN_V = SSM_D * SSM_VH;   // 6144: v width, z width, gated-output width
 constexpr int64_t GDN_NS = SSM_CONV - 1;    // 3: conv state columns per channel
@@ -138,19 +138,22 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * dtw = dst->src[7];
     const ggml_tensor * aw  = dst->src[8];
 
-    const int64_t nt = cur->ne[1];
+    const int64_t nt_full = cur->ne[1];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
     const int64_t embd = cur->ne[0];
     const int64_t vh = w[2]->ne[1];
     const int64_t v_dim = SSM_D * vh;
     const int64_t conv_ch = 2 * GDN_QK + v_dim;
-    const GdnPreLayout L = gdn_pre_layout(nt, vh);
+    const GdnPreLayout L = gdn_pre_layout(nt_full, vh);
     const bool save_cin = dst->ne[0] > L.total;
     float *       out  = (float *) dst->data;
     float *       st   = (float *) crow->data;   // conv state rows, state(j, ch) = st[ch * GDN_NS + j]
     const float * cwf  = (const float *) cw->data;
     const float * dtv  = (const float *) dtw->data;
     const float * av   = (const float *) aw->data;
-    const int64_t ncs  = GDN_NS + nt;
+    const int64_t ncs  = GDN_NS + nt_full;
     float *       cin_buf = save_cin ? (out + L.total) : g_gdn_cin;
     int64_t lo = 0, hi = 0;
 
@@ -169,7 +172,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 
 #if defined(__ARM_NEON)
-    if (bar && bar->param == 1 && nt <= 6) {
+    if (bar && bar->param == 1 && nt <= 8) {
         // ZERO-BARRIER NEON megakernel P3:
         // Each thread quantises cur [embd, nt] into L1 thread-local buffer, computes its own disjoint heads
         // of wqkv -> conv1d -> SiLU -> Q/K L2-norm completely inside L1 (zero g_gdn_qkv DRAM traffic!),
@@ -209,8 +212,8 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         size_t qst0 = 0;
         const char * qin0 = get_qin(0, qst0);
         constexpr int64_t HB = 4;
-        alignas(64) float qkv_loc[6 * HB * SSM_D];
-        alignas(64) float hbuf[6 * SSM_D];
+        alignas(64) float qkv_loc[8 * HB * SSM_D];
+        alignas(64) float hbuf[8 * SSM_D];
         for (int64_t hb = h0; hb < h1; hb += HB) {
             const int64_t hn = std::min<int64_t>(HB, h1 - hb);
             const int64_t ldo = hn * SSM_D;
@@ -233,7 +236,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         }
                     }
                     if (is_tree) {
-                        float32x4_t cwin[GDN_NS + 6];
+                        float32x4_t cwin[GDN_NS + 8];
                         cwin[0] = s0; cwin[1] = s1; cwin[2] = s2;
                         for (int64_t t = 0; t < nt; ++t) {
                             const float32x4_t x = vld1q_f32(qkv_loc + t * ldo + hi_l * SSM_D + d);
@@ -314,8 +317,8 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         fuse_split(vh, ith, nth, align_ba, lo, hi);
         if (hi > lo) {
             const int64_t nc = hi - lo;
-            alignas(64) float braw_l[6 * SSM_VH];
-            alignas(64) float araw_l[6 * SSM_VH];
+            alignas(64) float braw_l[8 * SSM_VH];
+            alignas(64) float araw_l[8 * SSM_VH];
             size_t qst2 = 0, qst3 = 0;
             const char * qin2 = get_qin(2, qst2);
             const char * qin3 = get_qin(3, qst3);
@@ -453,7 +456,10 @@ void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * ns  = dst->src[4];
     ggml_tensor *       sd  = dst->src[5];
 
-    const int64_t nt = att->ne[2];
+    const int64_t nt_full = att->ne[2];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
     const int64_t vh = att->ne[1];
     const int64_t v_dim = SSM_D * vh;
     const int64_t embd = dst->ne[0];
@@ -551,7 +557,8 @@ void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Gate for P3. Caller contract: use the fused node only when this returns true; otherwise keep the ggml nodes.
 bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, const ggml_tensor * w_qkv,
                             const ggml_tensor * w_z, const ggml_tensor * w_beta, const ggml_tensor * w_alpha,
-                            const ggml_tensor * conv1d, const ggml_tensor * dt, const ggml_tensor * a) {
+                            const ggml_tensor * conv1d, const ggml_tensor * dt, const ggml_tensor * a,
+                            bool exact = false) {
     const int64_t nt = cur->ne[1];
     const int64_t embd = cur->ne[0];
     if (nt < 1 || nt > GDN_MAX_NT) return false;
@@ -560,7 +567,7 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
         cur->nb[1] != (size_t) embd * sizeof(float)) {
         return false;
     }
-    if (!w_beta || !fuse_matvec_ok(w_beta, nt) || w_beta->ne[0] != embd) return false;
+    if (!w_beta || !fuse_matvec_ok(w_beta, nt, exact) || w_beta->ne[0] != embd) return false;
     const int64_t vh = w_beta->ne[1];
     if (vh <= 0 || vh > SSM_VH || (vh % 8) != 0) return false;
     const int64_t v_dim = SSM_D * vh;
@@ -568,9 +575,9 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
     if (crow->type != GGML_TYPE_F32 || crow->ne[0] != GDN_NS * conv_ch || crow->nb[0] != sizeof(float) || !ggml_is_contiguous(crow)) {
         return false;
     }
-    if (!w_qkv || !fuse_matvec_ok(w_qkv, nt) || w_qkv->ne[0] != embd || w_qkv->ne[1] != conv_ch) return false;
-    if (!w_z || !fuse_matvec_ok(w_z, nt) || w_z->ne[0] != embd || w_z->ne[1] != v_dim) return false;
-    if (!w_alpha || !fuse_matvec_ok(w_alpha, nt) || w_alpha->ne[0] != embd || w_alpha->ne[1] != vh) return false;
+    if (!w_qkv || !fuse_matvec_ok(w_qkv, nt, exact) || w_qkv->ne[0] != embd || w_qkv->ne[1] != conv_ch) return false;
+    if (!w_z || !fuse_matvec_ok(w_z, nt, exact) || w_z->ne[0] != embd || w_z->ne[1] != v_dim) return false;
+    if (!w_alpha || !fuse_matvec_ok(w_alpha, nt, exact) || w_alpha->ne[0] != embd || w_alpha->ne[1] != vh) return false;
     if (conv1d->type != GGML_TYPE_F32 || conv1d->ne[0] != SSM_CONV || conv1d->ne[1] != conv_ch ||
         conv1d->nb[0] != sizeof(float) || conv1d->nb[1] != SSM_CONV * sizeof(float)) {
         return false;
@@ -583,7 +590,8 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
 
 // Gate for P4. Same contract as fuse_gdn_pre_supported. ns and st may both be nullptr (MTP verify mode).
 bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, const ggml_tensor * z,
-                             const ggml_tensor * w_norm, const ggml_tensor * w_out, const ggml_tensor * st) {
+                             const ggml_tensor * w_norm, const ggml_tensor * w_out, const ggml_tensor * st,
+                             bool exact = false) {
     const int64_t nt = att->ne[2];
     const int64_t vh = att->ne[1];
     if (nt < 1 || nt > GDN_MAX_NT) return false;
@@ -603,7 +611,7 @@ bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, co
     }
     if (z->type != GGML_TYPE_F32 || z->ne[0] != v_dim || z->ne[1] != nt || z->nb[0] != sizeof(float)) return false;
     if (w_norm->type != GGML_TYPE_F32 || w_norm->ne[0] != SSM_D || !ggml_is_contiguous(w_norm)) return false;
-    if (!w_out || !fuse_matvec_ok(w_out, nt) || w_out->ne[0] != v_dim || w_out->ne[1] <= 0 || w_out->ne[1] > N_EMBD || (w_out->ne[1] % 8) != 0) return false;
+    if (!w_out || !fuse_matvec_ok(w_out, nt, exact) || w_out->ne[0] != v_dim || w_out->ne[1] <= 0 || w_out->ne[1] > N_EMBD || (w_out->ne[1] % 8) != 0) return false;
     return true;
 }
 
@@ -618,8 +626,9 @@ bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, co
 // appends conv_input [3+nt, conv_ch] to the output and leaves conv_rows untouched. Returns nullptr if unsupported.
 ggml_tensor * fuse_build_gdn_pre(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * conv_rows,
                                  ggml_tensor * w_qkv, ggml_tensor * w_z, ggml_tensor * w_beta, ggml_tensor * w_alpha,
-                                 ggml_tensor * conv1d, ggml_tensor * dt, ggml_tensor * a, bool save_cin = false) {
-    if (!fuse_gdn_pre_supported(cur, conv_rows, w_qkv, w_z, w_beta, w_alpha, conv1d, dt, a)) {
+                                 ggml_tensor * conv1d, ggml_tensor * dt, ggml_tensor * a, bool save_cin = false,
+                                 bool exact = false) {
+    if (!fuse_gdn_pre_supported(cur, conv_rows, w_qkv, w_z, w_beta, w_alpha, conv1d, dt, a, exact)) {
         return nullptr;
     }
     const int64_t nt = cur->ne[1];
@@ -701,8 +710,9 @@ ggml_tensor * fuse_gdn_state_target(ggml_context * ctx0, ggml_tensor * s_all, in
 // P4 node. att: [SSM_D, vh, nt], z: [v_dim, nt], w_norm: [SSM_D], w_out: [v_dim, embd];
 // ns / st optional (both null in MTP verify mode, both non-null in decode mode). Returns nullptr if unsupported.
 ggml_tensor * fuse_build_gdn_post(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * att, ggml_tensor * ns,
-                                  ggml_tensor * z, ggml_tensor * w_norm, ggml_tensor * w_out, ggml_tensor * st) {
-    if (!fuse_gdn_post_supported(att, ns, z, w_norm, w_out, st)) {
+                                  ggml_tensor * z, ggml_tensor * w_norm, ggml_tensor * w_out, ggml_tensor * st,
+                                  bool exact = false) {
+    if (!fuse_gdn_post_supported(att, ns, z, w_norm, w_out, st, exact)) {
         return nullptr;
     }
     const int64_t nt = att->ne[2];

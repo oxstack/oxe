@@ -864,7 +864,7 @@ fn numerics_epoch_golden_state() {
         // Snapdragon X Elite laptop (Oryon) AND the lab-arm64 helper (Apple M2, Asahi): the same kernel
         // path (dotprod+i8mm+fp16+bf16, built i8mm+dotprod, same libm probe) and the same golden
         // (ci-arm64 run 43208505724 enforced it: unknown keys fail since P2b)
-        ("4dbfb70103822fda", EPOCH, "fd48bb85e25c7a76"),
+        ("4dbfb70103822fda", EPOCH, "14e529514cc0ba4c"),
     ];
     let (dir, plan, ws, _, pool) = long_parts("golden", 2, false);
     let a: Vec<u32> = (0..600).map(|i| (i * 13 + 7) % 64).collect();

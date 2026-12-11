@@ -27,6 +27,7 @@ pub const MOE_KIND_LUT4_IQ3_S: u32 = 1;
 pub const MOE_KIND_LUT4_IQ3_XXS: u32 = 2;
 pub const MOE_KIND_Q4K_8X8: u32 = 4;
 pub const MOE_KIND_Q5K_8X8: u32 = 5;
+pub const MOE_KIND_Q6K_8X8: u32 = 6;
 
 /// `OXN_OP_MOE_FFN` flags (`MoeFfnArgs::flags`).
 pub const MOE_F_FULL: u32 = 0;
@@ -39,9 +40,15 @@ pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT;
 pub const MOE_CAP_FFN: u32 = 1 << 0;
 pub const MOE_CAP_PER_EXPERT_WSLOT: u32 = 1 << 1;
 pub const HC_CAP_CHAIN: u32 = 1 << 2;
+pub const MOE_CAP_Q6K_8X8: u32 = 1 << 3;
+pub const HC_CAP_PRE_GATED: u32 = 1 << 4;
+pub const HC_CAP_SWIGLU: u32 = 1 << 5;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
+pub const HC_F_PRE_GATED: u32 = 0x01;
+pub const HC_F_SWIGLU: u32 = 0x02;
+pub const HC_F_KNOWN: u32 = HC_F_PRE_GATED | HC_F_SWIGLU;
 pub const HC_MAX_M: u32 = 512;
 
 /// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
@@ -109,6 +116,7 @@ pub const fn moe_strip32_bytes(kind: u32, k: u32) -> u32 {
         MOE_KIND_LUT4_IQ4_XS | MOE_KIND_LUT4_IQ3_S | MOE_KIND_LUT4_IQ3_XXS => 8 * nb * 560,
         MOE_KIND_Q4K_8X8 => 4 * nb * 1152,
         MOE_KIND_Q5K_8X8 => 4 * nb * 1408,
+        MOE_KIND_Q6K_8X8 => 4 * nb * 1680,
         _ => 0,
     }
 }
@@ -221,12 +229,25 @@ pub trait Backend: Send {
     fn supports_moe_ffn_slab(&mut self) -> bool {
         false
     }
+    /// True when the loaded accelerator skeleton advertises `MOE_KIND_Q6K_8X8` (`kind = 6`, bit 3 of
+    /// `OXN_OP_INFO` `v[4]`) for native `block_q6_Kx8` MoE experts.
+    fn supports_moe_ffn_q6k(&mut self) -> bool {
+        false
+    }
     /// Fused in-VTCM HyperConnections chain (`hc_down -> scale -> HVX SiLU -> hc_up`, `OXN_OP_HC_CHAIN = 16`).
     fn hc_chain(&mut self, _session: usize, _a: &HcChainArgs) -> Result<GemmStats, String> {
         Err("oxn: hc_chain unsupported by backend".into())
     }
     /// True when the loaded accelerator skeleton advertises `OXN_OP_HC_CHAIN` (bit 2 of `OXN_OP_INFO` `v[4]`).
     fn supports_hc_chain(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_HC_PRE_GATED` (bit 4 of `OXN_OP_INFO` `v[4]`).
+    fn supports_hc_pre_gated(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_HC_SWIGLU` (bit 5 of `OXN_OP_INFO` `v[4]`).
+    fn supports_hc_swiglu(&mut self) -> bool {
         false
     }
 }

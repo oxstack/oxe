@@ -584,7 +584,7 @@ fn h4_keeps_the_newest_two_per_session() {
         (None, Some("inside_reused_prefix"))
     );
     // ... with one there: promoted, no new snapshot
-    let tail = next.len() - 1; // the previous request's n-1 checkpoint
+    let tail = next.len(); // the previous request's folded prompt-end checkpoint
     assert!(w.cache.snapshot_positions().contains(&tail));
     let mut again = w.cache.tokens.clone();
     again.extend([4, 4]);

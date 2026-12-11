@@ -31,6 +31,14 @@ impl Meta {
             _ => None,
         }
     }
+    pub fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Meta::Float(v) => Some(v),
+            Meta::Int(v) => Some(v as f64),
+            Meta::UInt(v) => Some(v as f64),
+            _ => None,
+        }
+    }
     pub fn as_bool(&self) -> Option<bool> {
         match *self {
             Meta::Bool(b) => Some(b),

@@ -762,7 +762,7 @@ fn cancel_while_suspended_ends_that_run_only_and_its_session_still_works() {
     let next = job(greedy(10));
     let r = spawn_job(&st, PA, &next).join().unwrap().unwrap();
     let pa = st.tok.encode(PA, false, false);
-    assert_eq!(r.timings.cache_n, pa.len() - 1, "A's prompt found again");
+    assert_eq!(r.timings.cache_n, pa.len(), "A's prompt found again");
     assert_eq!(r.tokens, alone_text(PA, &greedy(10)).tokens);
 }
 

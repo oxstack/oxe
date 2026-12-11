@@ -128,15 +128,17 @@ impl MtpWeights {
             post_norm: find("post_attention_norm.weight")?,
             mixer: Mixer::Attention {
                 q: find("attn_q.weight")?,
+                gate: None,
                 k: find("attn_k.weight")?,
                 v: find("attn_v.weight")?,
-                q_norm: find("attn_q_norm.weight")?,
-                k_norm: find("attn_k_norm.weight")?,
+                q_norm: Some(find("attn_q_norm.weight")?),
+                k_norm: Some(find("attn_k_norm.weight")?),
                 out: find("attn_output.weight")?,
             },
             ffn: Ffn::Moe(MoeTensors {
                 router: find("ffn_gate_inp.weight")?,
-                shexp_gate: find("ffn_gate_inp_shexp.weight")?,
+                exp_probs_b: None,
+                shexp_gate: Some(find("ffn_gate_inp_shexp.weight")?),
                 gate_exps: find("ffn_gate_exps.weight")?,
                 up_exps: find("ffn_up_exps.weight")?,
                 down_exps: find("ffn_down_exps.weight")?,
@@ -206,6 +208,7 @@ impl MtpWeights {
         let mixer = match layer.mixer {
             Mixer::Attention {
                 q,
+                gate,
                 k,
                 v,
                 q_norm,
@@ -213,10 +216,11 @@ impl MtpWeights {
                 out,
             } => Mixer::Attention {
                 q: q + b,
+                gate: gate.map(|x| x + b),
                 k: k + b,
                 v: v + b,
-                q_norm: q_norm + b,
-                k_norm: k_norm + b,
+                q_norm: q_norm.map(|x| x + b),
+                k_norm: k_norm.map(|x| x + b),
                 out: out + b,
             },
             Mixer::Recurrent { .. } => unreachable!("the MTP block is an attention layer"),
@@ -229,7 +233,8 @@ impl MtpWeights {
                 let m = layer.moe();
                 Ffn::Moe(MoeTensors {
                     router: m.router + b,
-                    shexp_gate: m.shexp_gate + b,
+                    exp_probs_b: m.exp_probs_b.map(|x| x + b),
+                    shexp_gate: m.shexp_gate.map(|x| x + b),
                     gate_exps: m.gate_exps + b,
                     up_exps: m.up_exps + b,
                     down_exps: m.down_exps + b,
