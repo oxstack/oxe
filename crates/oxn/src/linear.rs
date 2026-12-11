@@ -1299,23 +1299,43 @@ impl NpuCtx {
 }
 
 /// Column tiles per block for one GEMM: the largest C in {4, 2, 1} that needs the fewest weight
-/// passes (row blocks). It mirrors the kernel's VTCM budget (all VTCM minus a 4 KiB header; fp16
-/// weights double-buffered, W8 as one staging block plus one fp16 block). Wide K (9216, 12288)
-/// leaves room for only a few row tiles at C = 4, and every extra row block streams the whole
+/// passes (row blocks). It mirrors `dsp/oxn_gemm.c`'s VTCM budget (all VTCM minus a 4 KiB header;
+/// fp16 weights double-buffered, W8 pipelined (`w8_pipe`) with double-buffered staging + fp16
+/// `2 * (s_blk + w_blk)`, falling back to single-buffered `s_blk + w_blk` only when double-buffered
+/// W8 cannot fit even at C = 1). Wide K (6144, 8192, 9216, 12288) collapses R at C = 4 under
+/// `w8_pipe` (e.g. K = 8192 drops R from 9 to 3), and every extra row block streams the whole
 /// weight operand again (measured: 3.8 TOPS instead of 10 when the block choice is wrong).
 /// 0 = let the kernel decide.
-fn pick_c(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: crate::wfmt::WFmt) -> u32 {
+fn pick_c_with_r(
+    vtcm: usize,
+    t_pad: usize,
+    kc: usize,
+    o: usize,
+    fmt: crate::wfmt::WFmt,
+    w8_pipe: bool,
+) -> (u32, usize) {
     let (nrt, nkt, not) = (t_pad / 32, kc / 32, o / 32);
     let tk = nkt * 2048;
     let budget = vtcm.saturating_sub(4096);
-    let mut best = (usize::MAX, 0u32);
+    if nrt == 0 || budget == 0 {
+        return (0, 0);
+    }
+    let mut best = (usize::MAX, 0u32, 0usize); // (passes, c, r)
     for c in [4usize, 2, 1] {
         let c = c.min(not.max(1));
         let fixed = match fmt {
             crate::wfmt::WFmt::Fp16 => 2 * c * tk,
-            crate::wfmt::WFmt::W8 => (c * nkt * 1152).div_ceil(2048) * 2048 + c * tk,
+            crate::wfmt::WFmt::W8 => {
+                let s_blk = (c * nkt * 1152).div_ceil(2048) * 2048;
+                let w_blk = c * tk;
+                if w8_pipe {
+                    2 * (s_blk + w_blk)
+                } else {
+                    s_blk + w_blk
+                }
+            }
         };
-        if fixed >= budget || nrt == 0 {
+        if fixed >= budget {
             continue;
         }
         let r = ((budget - fixed) / (tk + 2 * c * 2048)).min(nrt);
@@ -1324,10 +1344,20 @@ fn pick_c(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: crate::wfmt::WFmt
         }
         let passes = nrt.div_ceil(r);
         if passes < best.0 {
-            best = (passes, c as u32);
+            best = (passes, c as u32, r);
         }
     }
-    best.1
+    (best.1, best.2)
+}
+
+fn pick_c(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: crate::wfmt::WFmt) -> u32 {
+    let (c, _) = pick_c_with_r(vtcm, t_pad, kc, o, fmt, true);
+    if c != 0 || fmt != crate::wfmt::WFmt::W8 {
+        return c;
+    }
+    // Mirror `dsp/oxn_gemm.c`: fall back to single-buffered W8 only if double-buffered `w8_pipe`
+    // cannot fit even at C = 1.
+    pick_c_with_r(vtcm, t_pad, kc, o, fmt, false).0
 }
 
 #[inline]
@@ -1808,11 +1838,81 @@ mod tests {
         assert_eq!(super::pick_c(v, 1024, 9216, 3072, Fp16), 1);
         // K = 12288, 48 row tiles: C = 4 -> 2 rows (24 passes), C = 1 -> 8 rows (6 passes)
         assert_eq!(super::pick_c(v, 1536, 12288, 3072, Fp16), 1);
-        // W8 staging is smaller than a second fp16 block: K = 3072, 1536 tokens stays at 4
+        // W8 pipelined double-buffer (`2 * (s_blk + w_blk)`): K = 3072, 1536 tokens stays at 4 (2 passes)
         assert_eq!(super::pick_c(v, 1536, 3072, 27648, W8), 4);
         // tiny shapes and a VTCM that fits nothing
         assert_eq!(super::pick_c(v, 32, 32, 32, Fp16), 1);
         assert_eq!(super::pick_c(4096, 32, 32, 32, Fp16), 0);
+    }
+
+    #[test]
+    fn pick_c_w8_pipe_double_buffer_avoids_r_collapse() {
+        use crate::wfmt::WFmt::W8;
+        let vtcm = 8 << 20;
+        let budget = vtcm - 4096;
+
+        // Helper matching `dsp/oxn_gemm.c` (`w8_pipe` double-buffered `2 * (s_blk + w_blk)`).
+        let dsp_w8_pipe_r = |kc: usize, c: usize, t_pad: usize| -> (usize, usize) {
+            let nkt = kc / 32;
+            let nrt = t_pad / 32;
+            let tk = nkt * 2048;
+            let s_blk = (c * nkt * 1152).div_ceil(2048) * 2048;
+            let w_blk = c * tk;
+            let fixed = 2 * (s_blk + w_blk);
+            let per_r = tk + 2 * c * 2048;
+            assert!(fixed < budget, "fixed {fixed} must fit within {budget}");
+            let r = ((budget - fixed) / per_r).min(nrt);
+            let used = 2048 + r * tk + fixed + 2 * r * c * 2048;
+            assert!(used <= vtcm, "VTCM overflow: used={used} > {vtcm}");
+            (r, nrt.div_ceil(r))
+        };
+
+        // K = 2048: C = 4 fits easily (R = 45 -> 1 pass for T=1024, 2 passes for T=2048)
+        assert_eq!(super::pick_c(vtcm, 1024, 2048, 4096, W8), 4);
+        let (r2k, p2k) = dsp_w8_pipe_r(2048, 4, 1024);
+        assert_eq!((r2k, p2k), (32, 1));
+        assert_eq!(super::pick_c(vtcm, 2048, 2048, 4096, W8), 4);
+        let (r2k_2k, p2k_2k) = dsp_w8_pipe_r(2048, 4, 2048);
+        assert_eq!((r2k_2k, p2k_2k), (45, 2));
+
+        // K = 4096: T=512/1024 stay at C = 4; T=2048 steps down to C = 2 (3 passes vs 4 at C = 4)
+        assert_eq!(super::pick_c(vtcm, 512, 4096, 4096, W8), 4);
+        assert_eq!(super::pick_c(vtcm, 1024, 4096, 4096, W8), 4);
+        assert_eq!(super::pick_c(vtcm, 2048, 4096, 4096, W8), 2);
+        let (r4k, p4k) = dsp_w8_pipe_r(4096, 2, 2048);
+        assert_eq!((r4k, p4k), (24, 3));
+
+        // K = 6144 (`attn_output`, `hc_down`): under `w8_pipe`, C=4 collapses to R=8 (8 passes @ T=2048),
+        // while C=1 achieves R=18 (1 pass @ T=512, 2 passes @ T=1024, 4 passes @ T=2048).
+        for &(t_pad, exp_c, exp_r, exp_passes) in &[
+            (512usize, 1u32, 16usize, 1usize),
+            (1024, 1, 18, 2),
+            (2048, 1, 18, 4),
+        ] {
+            let c = super::pick_c(vtcm, t_pad, 6144, 4096, W8);
+            assert_eq!(c, exp_c, "K=6144 T={t_pad}");
+            let (r, passes) = dsp_w8_pipe_r(6144, c as usize, t_pad);
+            assert_eq!((r, passes), (exp_r, exp_passes), "K=6144 T={t_pad}");
+        }
+
+        // K = 8192: old single-buf `pick_c` chose C=4 (thinking R=9), which collapsed to R=3 in DSP
+        // (6 passes @ T=512, 11 @ T=1024, 22 @ T=2048). Fixed `pick_c` chooses C=2 (R=9, 2 passes @ T=512)
+        // and C=1 (R=12, 3 passes @ T=1024, 6 passes @ T=2048) — zero R collapse!
+        let (r8k_c4, _) = dsp_w8_pipe_r(8192, 4, 512);
+        assert_eq!(r8k_c4, 3, "sanity: C=4 at K=8192 collapses R to 3");
+        for &(t_pad, exp_c, exp_r, exp_passes) in &[
+            (512usize, 2u32, 9usize, 2usize),
+            (1024, 1, 12, 3),
+            (2048, 1, 12, 6),
+        ] {
+            let c = super::pick_c(vtcm, t_pad, 8192, 4096, W8);
+            assert_eq!(c, exp_c, "K=8192 T={t_pad}");
+            let (r, passes) = dsp_w8_pipe_r(8192, c as usize, t_pad);
+            assert_eq!((r, passes), (exp_r, exp_passes), "K=8192 T={t_pad}");
+        }
+
+        // Fallback to single-buffered W8 when VTCM is too small for double-buffered `w8_pipe` even at C=1.
+        assert_eq!(super::pick_c(2 << 20, 32, 12288, 32, W8), 1);
     }
 
     use super::*;
