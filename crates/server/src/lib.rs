@@ -21,6 +21,7 @@ pub mod sampling;
 pub mod service;
 pub mod startup_check;
 pub mod state_store;
+pub mod workspace_sam;
 
 #[cfg(test)]
 mod tests;

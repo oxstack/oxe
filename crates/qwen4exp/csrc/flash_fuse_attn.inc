@@ -91,7 +91,7 @@ constexpr int64_t ATN_QW = 2 * ATN_D * ATN_NH;       // 12288: wq rows (per head
 constexpr int64_t ATN_KW = ATN_D * ATN_NKV;          // 512: wk / wv rows
 constexpr int64_t ATN_QD = ATN_D * ATN_NH;           // 6144: attention output / gate width
 constexpr int64_t ATN_MAX_TOK = 16;                  // scratch sized for this many tokens
-constexpr int64_t ATN_MAX_NT = 8;                    // matvec routing (repacked up to 8 lanes)
+constexpr int64_t ATN_MAX_NT = ATN_MAX_TOK;          // matvec routing (repacked up to 16 lanes in chunks of 8)
 
 static_assert(ATN_QD == 6144 && ATN_KW == 512 && ATN_QW == 12288, "production attention shapes");
 
@@ -165,7 +165,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 
 #if defined(__ARM_NEON)
-    if (bar && bar->param == 1 && nt <= 8) {
+    if (bar && bar->param == 1 && nt <= ATN_MAX_TOK) {
         // ZERO-BARRIER NEON megakernel P7 PRE:
         // Each thread quantises cur [embd, nt] in L1, computes its own query heads of wq -> immediate
         // L1 RMSNorm (Q) + gate split (zero g_attn_qraw DRAM traffic!), plus wk -> RMSNorm and wv.
@@ -199,7 +199,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         fuse_split(nh, ith, nth, 1, h0, h1);
         size_t qst0 = 0;
         const char * qin0 = get_qin(0, qst0);
-        alignas(64) float qraw_l[8 * 2 * ATN_D];
+        alignas(64) float qraw_l[ATN_MAX_TOK * 2 * ATN_D];
         for (int64_t h = h0; h < h1; ++h) {
             fuse_matvec_rows_at(w[0], qin0, qst0, nt, qraw_l, 2 * ATN_D, h * 2 * ATN_D, 2 * ATN_D);
             for (int64_t t = 0; t < nt; ++t) {
@@ -218,7 +218,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         // 2. wk (ATN_NKV heads -> RMSNorm) + wv (ATN_NKV heads -> L.v), 4 independent head-units
         int64_t kv0 = 0, kv1 = 0;
         fuse_split(2 * ATN_NKV, ith, nth, 1, kv0, kv1);
-        alignas(64) float kraw_l[8 * ATN_D];
+        alignas(64) float kraw_l[ATN_MAX_TOK * ATN_D];
         for (int64_t u = kv0; u < kv1; ++u) {
             if (u < ATN_NKV) {
                 size_t qst1 = 0;

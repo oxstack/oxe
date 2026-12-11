@@ -4,32 +4,41 @@ High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF mo
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
 Flash SSD-streamed MoE execution.
 
-## Snapdragon X `v0.5.3` Performance (100% Bit-Exact Lossless)
+## Snapdragon X `v0.5.4` Performance (100% Bit-Exact Lossless)
 
 Measured on real Rust source, code, prose, and edit workloads (**CPU + Hexagon v73 HMX NPU prefill** via `--oxe-npu-prefill device`, `--ctx-size 65536`, `--ubatch-size 2048`, SCMI MEMLAT active, **100% bit-exact Plain ↔ Speculative SHA-256 parity**, zero fallbacks, zero errors):
 
 | Machine (Snapdragon X) | Model & Quant | Lossless Speculation | **Prefill (`ub=2048`)** | **Decode (Code / Edit)** | **Decode (Prose / Long)** | **Steady RSS (64K ctx)** |
 |---|---|---|---:|---:|---:|---:|
-| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + Hybrid SAM`** | **424.4 tok/s** *(6K Rust, peak **430.5**)* | **57.7** / **100.0 tok/s** *(2.22× / **3.66×**)* | **32.0** / **28.9 tok/s** *(1.28× / 1.10×)* | **20.9 – 21.9 GiB** *(256/256 resident)* |
-| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + Hybrid SAM`** *(+ Adreno `vk_attn`)* | **401.6 tok/s** *(2K)* / **514.0** *(edit)* / **272.0** *(5.6K)* | **76.4** / **101.2 tok/s** *(1.41× / **2.07×**)* | **46.2 – 48.2** / **34.8 – 43.5 tok/s** | **10.6 – 12.0 GiB** *(16 GiB friendly!)* |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + Hybrid SAM`** | **308.7 tok/s** *(1-sess)* / **261.0** *(3-sess)* | **29.5** / **60.5 tok/s** *(**+21% / +57%** vs v0.5.1)* | **22.5 tok/s** *(**+18%** vs v0.5.1, +39% vs v0.5.0)* | **21.2 GiB** *(256/256 resident)* |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + Hybrid SAM`** *(+ Adreno `vk_attn`)* | **315.3 tok/s** *(2K)* / **370.2** *(edit)* / **218.1** *(5K)* | **67.4** / **115.1 tok/s** *(**+84%** edit vs v0.5.1!)* | **61.1** plain / **44.7 tok/s** *(2K Tree, **+8%**)* | **10.0 – 11.2 GiB** |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Nanbeige4.3-3B`** `Q6_K` | **Zero-RAM `SAM`** *(+ `KV8` + Adreno `GQA=6`)* | **110–147 tok/s** *(CPU)*; **95.6%** HMX offload @ `ub=2048` | **17.1** / **53.0 tok/s** *(**+7.5%** code, **3.53×** edit)* | **16.5** / **14.5 tok/s** *(**+17%** @ 2K, **-47% KV RAM**)* | **~5.6 GiB** *(Q6_K NPU native)* |
+| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM-15 + WorkspaceSam`** | **424.4 tok/s** *(6K Rust, peak **430.5**)* | **57.7** / **100.0 tok/s** *(v0.5.3 baseline; `T=16` fused in v0.5.4)* | **32.0** / **28.9 tok/s** *(1.28× / 1.10×)* | **20.9 – 21.9 GiB** *(256/256 resident)* |
+| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + SAM` + 2D Tree-DP** *(+ Adreno `vk_attn`)* | **401.6 tok/s** *(2K)* / **514.0** *(edit)* / **272.0** *(5.6K)* | **76.4** / **101.2 tok/s** *(1.41× / **2.07×**)* | **46.2 – 48.2** / **34.8 – 43.5 tok/s** | **10.6 – 12.0 GiB** *(16 GiB friendly!)* |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM-15 + WorkspaceSam`** | **308.7 tok/s** *(1-sess)* / **261.0** *(3-sess)* | **35.9** / **46.7–60.5 tok/s** *(**+12% code / +39% edit** vs v0.5.3 A/B!)* | **25.4 tok/s** *(**+18%** vs v0.5.3!)* | **21.2 GiB** *(anon-aware OOM-safe)* |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + SAM` + 2D Tree-DP + 2-Block** *(+ Adreno `vk_attn`)* | **315.3 tok/s** *(2K)* / **370.2** *(edit)* / **218.1** *(5K)* | **67.4** / **115.1 tok/s** *(61.3 tok/s CPU 2-block, 6/6 SHA-256)* | **61.3** / **44.7 tok/s** *(2K Tree)* | **10.0 – 11.2 GiB** |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Nanbeige4.3-3B`** `Q6_K` | **`Nanbeige4.3-3B-Dflash2` + `SAM`** *(+ `KV8` + Adreno `GQA=6`)* | **110–147 tok/s** *(CPU)*; **95.6%** HMX offload @ `ub=2048` | **28.3** / **58.2 tok/s** *(**+54% code**, **3.55×** edit, 3/3 SHA-256!)* | **20.6 tok/s** *(**+16%** prose vs v0.5.3!)* | **~5.8 GiB** *(Q6_K + DFlash2 Q4_K_M)* |
 
-> **Recommended standard lossless setup (Hexagon NPU + Lossless Speculation):**
+> **Recommended standard lossless setup (Hexagon NPU + Adreno GPU + Lossless Speculation):**
 > 1. **One-command BYO-SDK Hexagon NPU activation** (downloads Qualcomm's official Hexagon SDK 6.7.0.0 after you confirm Qualcomm's license, compiles our MIT `npu/oxn/dsp/` kernel locally into `liboxn_skel_v73.so`, and installs it — no Qualcomm files are ever redistributed by `oxe`):
 >    ```sh
 >    tools/setup-hexagon-npu.sh --download
 >    # Or, if you already unpacked the Qualcomm Hexagon SDK locally:
 >    tools/setup-hexagon-npu.sh --sdk /path/to/Hexagon_SDK
 >    ```
-> 2. **Place the companion draft GGUF next to your model** (or pass `--draft-model`):
->    - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: pair with `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`Tree-DFlash2 + SAM`, auto-discovered, skips `blk.40` MTP to save ~593 MiB RAM) + `--oxe-npu-prefill device --ubatch-size 2048`.
+>    *(Optional reversible Linux perf tuner for full Adreno + Oryon clocks: `sudo tools/snapdragon-perf-tune.sh --apply`.)*
+> 2. **Place the companion draft GGUF next to your model** (auto-discovered — or pass `--draft-model`):
+>    - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: pair with `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`Tree-DFlash2 + SAM-15 + WorkspaceSam`, auto-discovered, skips `blk.40` MTP to save ~593 MiB RAM) + `--oxe-npu-prefill device --ubatch-size 2048`.
 >    - **`MiniCPM5-15B-A2.5B` (`Q4_K_M`)**: pair with `MiniCPM5-15B-A2.5B-DSpark.gguf` (`Tree-DSpark + SAM`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 2048` + `OXE_VK_ATTN=1` (Adreno GPU GQA=16 attention).
+>    - **`Nanbeige4.3-3B` (`Q6_K`)**: pair with `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` (native `DFlash2 + SAM`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 2048` + `OXE_VK_ATTN=1`.
 >
-> *(The public `linux-aarch64` release tarball ships with `--oxe-npu-prefill device` host support already compiled in and also works CPU-only out of the box if you skip NPU activation. See [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x) below.)*
+> *(The public `linux-aarch64` release tarball ships with `--oxe-npu-prefill device` host support and Adreno Vulkan attention already compiled in, and also works CPU-only out of the box if you skip NPU activation. See [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x) below.)*
 
-**What's new in `oxe v0.5.3` (Wave 5 Hexagon v73 DSP microkernel, tri-heterogeneous async Adreno prefill & zero-failure CMA resilience):**
+**What's new in `oxe v0.5.4` (Lossless Speculative Ceiling — `T=16` Fused Verify, `SAM-15`, `WorkspaceSam`, Native `Nanbeige4.3-3B-Dflash2`, 2D OPT-Tree DP & OOM-Immune Residency):**
+- **Native `Nanbeige4.3-3B-Dflash2` + Unrolled Loop Taps (`+53.8%` code, `+16.4%` prose, `3.55×` edit, 3/3 bit-exact SHA-256)**: wired the 5-layer `dflash2` block-diffusion drafter (`Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`, auto-discovered) into `OxeEngine` with unrolled 44-layer tap capture `[0..44]` and fixed `inter_loop_norm_after` tap alignment.
+- **`MAX_VERIFY=16` Widening, `T=16` Fused Qwen4 Kernels & `SAM-15` (`+17.6%` prose, `+12.2%` code, `+39.0%` edit on Qwen4 A/B)**: widened `FG_GRAPH_SLOTS` / `MAX_VERIFY_T` / `MAX_LANES` and all four fused Qwen4 C++ kernels (`flash_fuse_{ffn,hc,attn,gdn}.inc`) from `8 → 16` slots with `VL_MAX_LANES`-safe 8-lane chunked draft commits, single-owner `DecCache::meta` reclamation, and `SAM-15` burst verification (`15` speculative tokens in a single verify step).
+- **Scoped Cross-Turn `WorkspaceSam` (`crates/server/src/workspace_sam.rs`)**: compact arena-packed Suffix Automaton LRU scoped strictly by `(api_key_hash, session)` (with `ephemeral` bypass and `/state-cache/clear` purge), unlocking `2×–4×` lossless bursts on multi-turn agentic code edits even across fresh prompts.
+- **Zero-Alloc Sequoia 2D Tree-DP, Concave `160E/top-16` MoE Cost Model & Conditional 2-Block Chaining**: exact `raw_survivals` tree probability propagation, `sibling_alpha` branching calibration, concave MoE unique-expert verify pricing, and opt-in `OXE_SPEC_2BLOCK=1` conditional 2-block DSpark/DFlash2 chaining (`6/6` bit-exact SHA-256 on MiniCPM5).
+- **Anon-Aware OOM-Immune Expert Residency (`qwen4_experts.rs`)**: caps `reclaimable_desktop` by actual swappable anonymous pages (`Active(anon) + Inactive(anon) - RssAnon`) so `oxe-server` stays 100% OOM-immune under `MemorySwapMax=0` even on hosts with large unswappable kernel/DMA footprints.
+
+**Previously in `oxe v0.5.3`:**
 - **Wave 5 Hexagon v73 DSP microkernel (`npu/oxn/dsp/`)**: wired 45 TOPS INT8 HMX (`OXN_OP_GEMM_W8A8` with 4-thread HVX FWHT-64 + dynamic INT8 quant, opt-in via `OXN_W8A8`), native `Q4_K`/`Q5_K`/`Q6_K`/`LUT4` dense GEMM on HMX + `cb`-outer weight-stationary loop (`2–4×` less weight DDR traffic on large-K projections), `OXN_OP_BATCH` multi-op command list (up to 64 chained ops in 1 FastRPC ioctl + 1 HMX/HVX lock), and `abuf[2]` inter-slice overlap + `OXN_HC_F_OUT_ACT` in `oxn_hc_chain.c`.
 - **Tri-heterogeneous async Adreno GPU prefill (`vk_attn.rs`, `vk_qsa.rs`)**: bank-conflict-free swizzled SPIR-V (**`1.184×`** faster live Adreno F16 / **`1.118×`** faster Q8_0 DP4A, `cos=1.00000000`), fused MiniCPM5 `attn_gate` epilogue (zero GPU overhead), 2-slot ping-pong async `VkGqaAttn` DualPipe overlapping Adreno GPU with Hexagon HMX + Oryon CPU, and fixed/upgraded async `Qwen4VkQsa` to 2-pass Q14 `OpSUDotAccSat` (`4.1×` lower error, `cos=0.99999997`, zero `SpinBarrier` stalls).
 - **Zero-failure CMA/FastRPC fallback & Snapdragon Linux perf tuner**: automatic graceful fallback to CPU prefill with actionable `cma=512M` diagnostics when Linux CMA is exhausted (`OXE_NPU_STRICT=1` for strict CI fail-fast), plus reversible [`tools/snapdragon-perf-tune.sh`](tools/snapdragon-perf-tune.sh) (`--status` / `--apply` / `--revert` for Adreno `280 → 1107 MHz` governor and CPU `boost=1`).

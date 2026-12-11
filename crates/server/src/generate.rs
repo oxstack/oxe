@@ -78,6 +78,8 @@ pub struct GenParams {
     pub queue_ms: f64,
     pub render_ms: f64,
     pub tokenize_ms: f64,
+    /// v0.5.4: scoped cross-turn Suffix Automaton handle (`None` for ephemeral requests or when off).
+    pub sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
 }
 
 /// LONG-APPEND (v0.1.3 #7): how far a request's prompt is in the engine state. `total` is 0 until
@@ -160,6 +162,7 @@ impl Default for GenParams {
             queue_ms: 0.0,
             render_ms: 0.0,
             tokenize_ms: 0.0,
+            sam_scope: None,
         }
     }
 }
@@ -2601,6 +2604,7 @@ impl<E: Engine> Worker<E> {
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
         if p.ephemeral {
+            self.engine.set_sam_scope(None);
             let local = self.enter_ephemeral();
             // nothing of the request may name or find a stored conversation
             let q = GenParams {
@@ -2609,15 +2613,19 @@ impl<E: Engine> Worker<E> {
                 turn_kind: None,
                 echo: None,
                 snap_at: None,
+                sam_scope: None,
                 ..p.clone()
             };
             let r = self.generate_inner(tok, prompt, &q, on_partial);
+            self.engine.set_sam_scope(None);
             self.engine.set_cancel(None);
             // whatever happened (an engine error too), its state is dropped here
             self.leave_ephemeral(local);
             return r;
         }
+        self.engine.set_sam_scope(p.sam_scope.clone());
         let r = self.generate_inner(tok, prompt, p, on_partial);
+        self.engine.set_sam_scope(None);
         self.engine.set_cancel(None);
         if let Err(GenError::Engine(e)) = &r {
             eprintln!(
@@ -2655,6 +2663,7 @@ impl<E: Engine> Worker<E> {
         }
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
+        self.engine.set_sam_scope(p.sam_scope.clone());
         match self.gen_begin(prompt, p) {
             Ok(run) => Ok(SlicedRun {
                 run: Some(run),
@@ -2699,6 +2708,7 @@ impl<E: Engine> Worker<E> {
                 };
             if done {
                 let r = self.gen_end(prompt, p, run);
+                self.engine.set_sam_scope(None);
                 self.engine.set_cancel(None);
                 return r.map(Some).map_err(|e| self.gen_failed(e));
             }
@@ -2736,6 +2746,7 @@ impl<E: Engine> Worker<E> {
     /// generate()'s exit rule for an error: the cancel flag cleared; an engine error drops the
     /// sequence state (engine and cache reset), a cancel keeps its consistent prefix.
     fn gen_failed(&mut self, e: GenError) -> GenError {
+        self.engine.set_sam_scope(None);
         self.engine.set_cancel(None);
         if let GenError::Engine(x) = &e {
             eprintln!(
@@ -2786,6 +2797,7 @@ impl<E: Engine> Worker<E> {
         self.state_dirty = false;
         self.snaps_pending = false;
         self.last_first_user = None;
+        self.engine.set_sam_scope(None);
         self.engine.set_cancel(None);
         let c = self.engine.spec_counters();
         run.draft_acc.0 += c.0.saturating_sub(run.spec0.0);
@@ -2855,6 +2867,11 @@ impl<E: Engine> Worker<E> {
         self.req_restore_ms = run.restore_ms;
         self.req_ckpt_ms = run.ckpt_ms;
         self.engine.set_cancel(p.cancel.clone());
+        self.engine.set_sam_scope(if p.ephemeral {
+            None
+        } else {
+            p.sam_scope.clone()
+        });
         run.cur_depth = usize::MAX;
         run.spec0 = self.engine.spec_counters();
         run.switch_ms += t.elapsed().as_secs_f64() * 1e3;

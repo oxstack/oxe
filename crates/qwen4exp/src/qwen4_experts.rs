@@ -1176,6 +1176,7 @@ struct MemInfo {
     total: u64,
     avail: u64,
     swap_free: u64,
+    anon_total: u64,
 }
 
 fn read_meminfo() -> MemInfo {
@@ -1183,6 +1184,7 @@ fn read_meminfo() -> MemInfo {
         total: 16u64 << 30,
         avail: 8u64 << 30,
         swap_free: 0,
+        anon_total: 0,
     };
     let Ok(s) = std::fs::read_to_string("/proc/meminfo") else {
         return info;
@@ -1202,15 +1204,21 @@ fn read_meminfo() -> MemInfo {
             info.avail = v;
         } else if let Some(v) = parse_kb("SwapFree:") {
             info.swap_free = v;
+        } else if let Some(v) = parse_kb("Active(anon):") {
+            info.anon_total = info.anon_total.saturating_add(v);
+        } else if let Some(v) = parse_kb("Inactive(anon):") {
+            info.anon_total = info.anon_total.saturating_add(v);
         }
     }
     info
 }
 
-fn self_rss_bytes() -> u64 {
+fn self_rss_and_anon_bytes() -> (u64, u64) {
     let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
-        return 0;
+        return (0, 0);
     };
+    let mut rss = 0u64;
+    let mut anon = 0u64;
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             if let Some(kb) = rest
@@ -1218,11 +1226,19 @@ fn self_rss_bytes() -> u64 {
                 .next()
                 .and_then(|v| v.parse::<u64>().ok())
             {
-                return kb * 1024;
+                rss = kb * 1024;
+            }
+        } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                anon = kb * 1024;
             }
         }
     }
-    0
+    (rss, anon)
 }
 
 fn sidecar_path_for(model_path: &Path) -> PathBuf {
@@ -1688,6 +1704,7 @@ impl Qwen4Experts {
         // SwapFree is plentiful. Cap strictly below `MemTotal - os_floor - self_rss` so the engine
         // never exceeds physical RAM.
         let mi = read_meminfo();
+        let (self_rss, self_anon) = self_rss_and_anon_bytes();
         let avail = mi.avail;
         let has_swap = mi.swap_free >= (2u64 << 30);
         let os_floor = if has_swap {
@@ -1697,21 +1714,17 @@ impl Qwen4Experts {
         } else {
             2560u64 << 20
         };
+        // Only anonymous pages held by *other* processes can actually be paged out to swap;
+        // unswappable kernel/DMA/slab memory cannot be reclaimed even when SwapFree is large.
+        let swappable_other = mi.anon_total.saturating_sub(self_anon);
         let reclaimable_desktop = if has_swap {
-            (mi.swap_free / 2).min(4u64 << 30)
+            (mi.swap_free / 2).min(swappable_other / 2).min(4u64 << 30)
         } else {
             0
         };
-        let phys_cap = mi
-            .total
-            .saturating_sub(os_floor)
-            .saturating_sub(self_rss_bytes());
+        let phys_cap = mi.total.saturating_sub(os_floor).saturating_sub(self_rss);
         let effective_avail = mi.avail.saturating_add(reclaimable_desktop).min(phys_cap);
-        let reserve = if has_swap {
-            kv_budget_bytes.saturating_add(512u64 << 20)
-        } else {
-            os_floor.saturating_add(kv_budget_bytes)
-        };
+        let reserve = os_floor.saturating_add(kv_budget_bytes);
         let budget = effective_avail
             .saturating_sub(reserve)
             .clamp(2u64 << 30, total_sidecar_bytes);

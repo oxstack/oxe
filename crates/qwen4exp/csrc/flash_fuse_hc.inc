@@ -367,16 +367,16 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 bool fuse_w_ok(int64_t nt, const ggml_tensor * w, bool exact = false) {
     if (!w) return true;
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 8;
+        return nt >= 1 && nt <= FUSE_MAX_TOK;
     }
     if (exact) {
-        if (nt < 1 || nt > 8) return false;
+        if (nt < 1 || nt > FUSE_MAX_TOK) return false;
         const auto * tr = ggml_get_type_traits_cpu(w->type);
         return tr && tr->vec_dot && (w->type == GGML_TYPE_F32 || tr->from_float != nullptr);
     }
     switch (w->type) {
         case GGML_TYPE_F32:
-            return nt <= 8;
+            return nt <= FUSE_MAX_TOK;
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
             return nt == 1;

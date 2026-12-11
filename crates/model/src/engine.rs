@@ -136,8 +136,8 @@ pub const ATTN_FUSED_MIN_KV: usize = 4096;
 /// while 2-lane verify gains 30-33% at 6-8K; so below 16K one lane stays on the tiled kernel.
 pub const ATTN_FUSED_1LANE_MIN_KV: usize = 16_384;
 
-/// Most tokens one run can carry (verify width; MTP catch-up + draft lane).
-pub const MAX_LANES: usize = 8;
+/// Most tokens one run can carry (verify width; MTP catch-up + draft lane; DFlash2 / SAM-15).
+pub const MAX_LANES: usize = 16;
 
 /// DEC-PB: positions per block of the position-blocked V^T . p kernel (`--attn-out pb`).
 pub const ATTN_OUT_PB_DEFAULT: usize = 256;
@@ -1482,6 +1482,23 @@ impl<'a> Engine<'a> {
         if !kv_v_thp() && vcache.1 > 0 {
             advise_no_thp(&state, vcache.0, vcache.1 * 2);
         }
+        // Keep decode/verify attention scratch 4 KiB demand-paged (no 2 MiB THP bloat on untouched
+        // rows/chunks when `attn_fused` runs or context < n_ctx, saving ~80-100 MiB RSS at 16 lanes).
+        if akq.1 > 0 {
+            advise_no_thp(&state, akq.0, akq.1 * 4);
+        }
+        if ap16.1 > 0 {
+            advise_no_thp(&state, ap16.0, ap16.1 * 2);
+        }
+        if vpart.1 > 0 {
+            advise_no_thp(&state, vpart.0, vpart.1 * 4);
+        }
+        if fpart.1 > 0 {
+            advise_no_thp(&state, fpart.0, fpart.1 * 4);
+        }
+        if fml.1 > 0 {
+            advise_no_thp(&state, fml.0, fml.1 * 4);
+        }
         let f = |p: (usize, usize)| Raw::<f32>::new(&state, p.0, p.1);
         let lf = |p: (usize, usize, usize)| LBuf {
             raw: Raw::<f32>::new(&state, p.0, p.1),
@@ -1510,7 +1527,7 @@ impl<'a> Engine<'a> {
                 entry_rows,
             }
         });
-        let new_ts = || ThreadState {
+        let new_ts = |is_lane0: bool| ThreadState {
             xin: vec![0.0; d.n_embd],
             xn: vec![0.0; d.n_embd],
             acts: Acts::new(wide),
@@ -1532,10 +1549,22 @@ impl<'a> Engine<'a> {
             kn: vec![0.0; hd],
             k16: vec![0; d.n_head_kv * hd],
             q16: vec![0; hd],
-            kq: vec![0.0; n_ctx],
-            mask: vec![0.0; n_ctx],
-            wp: vec![0.0; n_ctx],
-            p16: vec![0; n_ctx],
+            kq: if is_lane0 {
+                vec![0.0; n_ctx]
+            } else {
+                Vec::new()
+            },
+            mask: if is_lane0 {
+                vec![0.0; n_ctx]
+            } else {
+                Vec::new()
+            },
+            wp: if is_lane0 {
+                vec![0.0; n_ctx]
+            } else {
+                Vec::new()
+            },
+            p16: if is_lane0 { vec![0; n_ctx] } else { Vec::new() },
             aout: vec![0.0; hd],
             gsig: vec![0.0; hd],
             kq8: vec![
@@ -1546,21 +1575,22 @@ impl<'a> Engine<'a> {
                     0
                 }
             ],
-            kv8s: if kv.any8() {
+            kv8s: if is_lane0 && kv.any8() {
                 Kv8Scratch::new(hd, lanes * (d.n_head / d.n_head_kv))
             } else {
                 Kv8Scratch::empty()
             },
-            kv8acc: vec![
-                0.0;
-                if kv.v8() {
-                    kv8::QK * lanes * (d.n_head / d.n_head_kv)
-                } else {
-                    0
-                }
-            ],
+            kv8acc: if is_lane0 && kv.v8() {
+                vec![0.0; kv8::QK * lanes * (d.n_head / d.n_head_kv)]
+            } else {
+                Vec::new()
+            },
             fa: fattn::FaScratch::default(),
-            o_local: vec![0.0; att_width],
+            o_local: if is_lane0 {
+                vec![0.0; att_width]
+            } else {
+                Vec::new()
+            },
             pbst: Vec::new(),
             tree_q16: Vec::new(),
             tree_kq: Vec::new(),
@@ -1585,10 +1615,22 @@ impl<'a> Engine<'a> {
             moe_h: vec![0.0; d.ff_exp.max(d.ff_shexp)],
             moe_hq: vec![0; (d.ff_exp / QK_K) * hq_blk],
             sh_hq: vec![0; (d.ff_shexp / QK_K) * hsh_blk],
-            moe_tasks: Vec::with_capacity(MAX_LANES * k_used),
+            moe_tasks: if is_lane0 {
+                Vec::with_capacity(MAX_LANES * k_used)
+            } else {
+                Vec::new()
+            },
             cat: vec![0.0; mtp_width],
-            uni_e: Vec::with_capacity(MAX_LANES * k_used),
-            uni_u: Vec::with_capacity(MAX_LANES * k_used * (d.ff_exp / QK_K)),
+            uni_e: if is_lane0 {
+                Vec::with_capacity(MAX_LANES * k_used)
+            } else {
+                Vec::new()
+            },
+            uni_u: if is_lane0 {
+                Vec::with_capacity(MAX_LANES * k_used * (d.ff_exp / QK_K))
+            } else {
+                Vec::new()
+            },
             prof: Prof::default(),
         };
         let e = Engine {
@@ -1721,7 +1763,11 @@ impl<'a> Engine<'a> {
                 .unwrap_or(ATTN_TILED_MIN_KV),
             _state: state,
             threads: (0..n)
-                .map(|_| Box::new(UnsafeCell::new((0..lanes).map(|_| new_ts()).collect())))
+                .map(|_| {
+                    Box::new(UnsafeCell::new(
+                        (0..lanes).map(|ln| new_ts(ln == 0)).collect(),
+                    ))
+                })
                 .collect(),
             rec_index: index_of(d, LayerKind::Recurrent),
             att_index,
@@ -2865,9 +2911,27 @@ impl<'a> Engine<'a> {
     }
 
     /// Configure the optional multi-layer hidden-state tap (0-based post-layer residual `x2`
-    /// indices, in output concatenation order). Pass `&[]` to disable with zero runtime overhead.
+    /// indices, in output concatenation order). On looped transformers (`num_loops >= 2`, e.g.
+    /// `Arch::Nanbeige`), indices are unrolled layer indices `loop_idx * n_blocks + block_idx`
+    /// in `0..d.n_layer` (e.g. `[1, 10, 22, 32, 40]` for `Nanbeige4.3-3B-Dflash2`), captured
+    /// identically across `prefill`, `step`, `verify`, and `verify_tree` before any inter-loop
+    /// `output_norm`. Pass `&[]` to disable with zero runtime overhead.
     pub fn set_hidden_tap(&mut self, layers: &[usize]) {
         self.hidden_tap.set(layers);
+    }
+
+    /// Map `(loop_idx, block_idx)` to the unrolled layer index `loop_idx * n_blocks + block_idx`
+    /// used by [`Engine::set_hidden_tap`] on looped transformers (`num_loops >= 2`).
+    #[inline]
+    pub fn unrolled_layer_index(&self, loop_idx: usize, block_idx: usize) -> usize {
+        let d = &self.plan.desc;
+        assert!(
+            loop_idx < d.num_loops && block_idx < d.n_blocks,
+            "loop_idx={loop_idx} (num_loops={}) block_idx={block_idx} (n_blocks={})",
+            d.num_loops,
+            d.n_blocks
+        );
+        loop_idx * d.n_blocks + block_idx
     }
 
     /// Currently configured 0-based tapped layer indices.
@@ -4923,7 +4987,7 @@ impl<'a> Engine<'a> {
             };
             const RB: usize = 64;
             const DB: usize = 16;
-            const MAX_TAIL: usize = 64;
+            const MAX_TAIL: usize = (31 + MAX_LANES).div_ceil(32) * 32;
             let max_nh = (64 / nl).max(1);
             let (head_ts, tail_ts) = tss.split_at_mut(1);
             let ts0 = &mut head_ts[0];
@@ -5862,7 +5926,7 @@ impl<'a> Engine<'a> {
                     // (eliminates O(nl * pos0 * hd) V-cache memcpy and reads V[0..p_blk) ONCE
                     // across all `ncol = nl * group` columns; 100% bit-identical to sequential decode).
                     const TDB: usize = 16;
-                    const MAX_TAIL: usize = 64;
+                    const MAX_TAIL: usize = (31 + MAX_LANES).div_ceil(32) * 32;
                     let re = (r + TDB).min(b);
                     let nr = re - r;
                     let p_blk = pos0 & !31;
@@ -5958,6 +6022,9 @@ impl<'a> Engine<'a> {
                     }
                     r = re;
                     continue;
+                }
+                if ts0.tmp.len() < DB * ncol {
+                    ts0.tmp.resize(DB * ncol, 0.0);
                 }
                 let out = &mut ts0.tmp[..DB * ncol];
                 // SAFETY: V^T rows < pos0 complete since earlier runs, rows of this run written
@@ -6316,6 +6383,12 @@ impl<'a> Engine<'a> {
         } else {
             ffi::oxe_attn_head_f16_f32
         };
+        if ts.kq.len() < self.n_ctx {
+            ts.kq.resize(self.n_ctx, 0.0);
+            ts.mask.resize(self.n_ctx, 0.0);
+            ts.wp.resize(self.n_ctx, 0.0);
+            ts.p16.resize(self.n_ctx, 0);
+        }
         unsafe {
             head_fn(
                 ts.q[h * hd..].as_ptr(),
@@ -6924,6 +6997,11 @@ impl<'a> Engine<'a> {
             if let Some(slot) = tap_slot {
                 // SAFETY: tid == 0 is the sole writer for (ln, slot) across the team.
                 unsafe { self.hidden_tap.write_lane_rows(ln, slot, 0, &ts.xin[..ne]) };
+            }
+            if d.inter_loop_norm_after(l) {
+                let w = self.w(self.plan.out_norm).f32_slice();
+                ops::rms_norm_mul(&ts.xin[..ne], w, &mut ts.tmp[..ne], d.rms_eps);
+                ts.xin[..ne].copy_from_slice(&ts.tmp[..ne]);
             }
         }
     }
@@ -9190,5 +9268,277 @@ mod w5c_tests {
             plain_text.contains("def ") || plain_text.contains("fib") || plain_text.contains("Fib"),
             "expected coherent Python Fibonacci output, got: {plain_text:?}"
         );
+    }
+
+    #[test]
+    fn verify_and_verify_tree_t12_t16_bitwise_minicpm5_and_nanbeige() {
+        let dir = std::env::temp_dir().join(format!("oxe-v054-t16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mcpm_path = dir.join("mcpm5_t16.gguf");
+        write_minicpm5_6layer_model(&mcpm_path);
+        let nb_path = dir.join("nanbeige_t16.gguf");
+        write_nanbeige_mini_model(&nb_path, false);
+
+        let prefix = [3u32, 17, 29, 41, 55, 7, 13, 21];
+        let lin12 = [2u32, 5, 9, 14, 18, 22, 27, 31, 35, 39, 44, 48];
+        let lin16 = [
+            4u32, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 1,
+        ];
+        // 12-node branching tree: 0->{1,2}, 1->{3,4}, 2->{5,6}, 3->{7,8}, 5->{9,10}, 9->{11}
+        let p12 = [-1i32, 0, 0, 1, 1, 2, 2, 3, 3, 5, 5, 9];
+        // 16-node branching tree: 0->{1,2}, 1->{3,4}, 2->{5,6}, 3->{7,8}, 4->{9,10}, 5->{11,12}, 6->{13}, 7->{14}, 11->{15}
+        let p16 = [-1i32, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 11];
+        let spec12 = fattn::TreeSpec::from_parents(&p12).unwrap();
+        let spec16 = fattn::TreeSpec::from_parents(&p16).unwrap();
+        assert_eq!(
+            spec16.mask[15],
+            (1u16 << 0) | (1u16 << 2) | (1u16 << 5) | (1u16 << 11) | (1u16 << 15)
+        );
+        let follow_tok = 19u32;
+
+        for (tag, path) in [("minicpm5", &mcpm_path), ("nanbeige", &nb_path)] {
+            for &(kv_type, attn_fused) in &[
+                (None, false),
+                (None, true),
+                (Some(KvType::KV8), false),
+                (Some(KvType::KV8), true),
+            ] {
+                for nth in [1usize, 4] {
+                    let (plan, ws, pool) = load_test_parts(path, nth);
+                    let make_eng = || {
+                        let mut e = Engine::with_options(
+                            &plan,
+                            &ws,
+                            cfg512(),
+                            EngineOptions {
+                                verify_lanes: MAX_LANES,
+                                mtp: None,
+                                kv_type,
+                            },
+                        )
+                        .unwrap();
+                        e.set_attn_fused(attn_fused);
+                        if attn_fused {
+                            e.set_attn_fused_min_kv(0, 0);
+                        }
+                        e.attn_min_kv = 0;
+                        e
+                    };
+
+                    // 1) T=12 and T=16 linear verify + commit bit-exact vs sequential step()
+                    for (w_tag, toks, commit_n) in
+                        [("T12", &lin12[..], 9usize), ("T16", &lin16[..], 13usize)]
+                    {
+                        let eng = make_eng();
+                        let ref_eng = make_eng();
+                        for &t in &prefix {
+                            eng.step(&pool, t);
+                            ref_eng.step(&pool, t);
+                        }
+                        let got = eng.verify(&pool, toks);
+                        for (ln, &t) in toks.iter().enumerate() {
+                            let r_am = ref_eng.step(&pool, t);
+                            assert_eq!(
+                                got[ln], r_am,
+                                "{tag} {w_tag} linear argmax mismatch kv={kv_type:?} fused={attn_fused} nth={nth} ln={ln}"
+                            );
+                            assert!(
+                                same_bits(eng.logits_lane(ln), ref_eng.logits()),
+                                "{tag} {w_tag} linear logits not bit-exact kv={kv_type:?} fused={attn_fused} nth={nth} ln={ln}"
+                            );
+                        }
+                        eng.commit(commit_n);
+                        assert_eq!(eng.pos(), prefix.len() + commit_n);
+                        let follow_got = eng.step(&pool, follow_tok);
+                        let ref_post = make_eng();
+                        for &t in &prefix {
+                            ref_post.step(&pool, t);
+                        }
+                        for &t in &toks[..commit_n] {
+                            ref_post.step(&pool, t);
+                        }
+                        let follow_ref = ref_post.step(&pool, follow_tok);
+                        assert_eq!(follow_got, follow_ref);
+                        assert!(same_bits(eng.logits(), ref_post.logits()));
+                    }
+
+                    // 2) T=12 and T=16 branching verify_tree + commit_tree bit-exact vs sequential step()
+                    for (w_tag, toks, parents, spec, accept_path) in [
+                        (
+                            "T12",
+                            &lin12[..],
+                            &p12[..],
+                            &spec12,
+                            &[0usize, 2, 5, 9, 11][..],
+                        ),
+                        (
+                            "T16",
+                            &lin16[..],
+                            &p16[..],
+                            &spec16,
+                            &[0usize, 2, 5, 11, 15][..],
+                        ),
+                    ] {
+                        let eng = make_eng();
+                        for &t in &prefix {
+                            eng.step(&pool, t);
+                        }
+                        let got = eng.verify_tree(&pool, toks, parents);
+                        // Check root, mid-branch, and deep non-linear leaves (including lane 15!)
+                        for ln in 0..toks.len() {
+                            let ref_eng = make_eng();
+                            for &t in &prefix {
+                                ref_eng.step(&pool, t);
+                            }
+                            let d_ln = spec.depth[ln] as usize;
+                            let mut r_am = u32::MAX;
+                            for k in 0..=d_ln {
+                                let anc = spec.anc[ln][k] as usize;
+                                r_am = ref_eng.step(&pool, toks[anc]);
+                            }
+                            assert_eq!(
+                                got[ln], r_am,
+                                "{tag} {w_tag} tree argmax mismatch kv={kv_type:?} fused={attn_fused} nth={nth} ln={ln}"
+                            );
+                            assert!(
+                                same_bits(eng.logits_lane(ln), ref_eng.logits()),
+                                "{tag} {w_tag} tree logits not bit-exact kv={kv_type:?} fused={attn_fused} nth={nth} ln={ln}"
+                            );
+                        }
+                        eng.commit_tree(accept_path);
+                        assert_eq!(eng.pos(), prefix.len() + accept_path.len());
+                        let follow_got = eng.step(&pool, follow_tok);
+                        let ref_post = make_eng();
+                        for &t in &prefix {
+                            ref_post.step(&pool, t);
+                        }
+                        for &ln in accept_path {
+                            ref_post.step(&pool, toks[ln]);
+                        }
+                        let follow_ref = ref_post.step(&pool, follow_tok);
+                        assert_eq!(follow_got, follow_ref);
+                        assert!(
+                            same_bits(eng.logits(), ref_post.logits()),
+                            "{tag} {w_tag} post-commit_tree logits not bit-exact kv={kv_type:?} fused={attn_fused} nth={nth}"
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nanbeige_unrolled_loop_hidden_taps_prefill_step_verify_tree_parity() {
+        let dir = std::env::temp_dir().join(format!("oxe-v054-nb-taps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prompt = [2u32, 11, 25, 39, 51, 8];
+        let tree_toks = [4u32, 7, 15, 22, 33, 41, 47, 53, 59, 3, 9, 17];
+        let tree_parents = [-1i32, 0, 0, 1, 1, 2, 2, 3, 5, 5, 8, 9];
+        let spec = fattn::TreeSpec::from_parents(&tree_parents).unwrap();
+
+        for &skip_norm in &[false, true] {
+            let path = dir.join(format!("nb_taps_skip_{skip_norm}.gguf"));
+            write_nanbeige_mini_model(&path, skip_norm);
+            let (plan, ws, pool) = load_test_parts(&path, 4);
+            let ne = plan.desc.n_embd;
+
+            for taps in [&[1usize, 3usize][..], &[0usize, 1, 2, 3][..]] {
+                let make_eng = || {
+                    let mut e = Engine::with_options(
+                        &plan,
+                        &ws,
+                        cfg512(),
+                        EngineOptions {
+                            verify_lanes: MAX_LANES,
+                            mtp: None,
+                            kv_type: Some(KvType::KV8),
+                        },
+                    )
+                    .unwrap();
+                    e.set_attn_fused(true);
+                    e.set_attn_fused_min_kv(0, 0);
+                    e.set_hidden_tap(taps);
+                    e
+                };
+
+                // 2) Prefill vs sequential step() unrolled taps across all prompt tokens (both Loop 1 & Loop 2!)
+                //    Use tiled KV8 on both `prefill` and `step` so softmax arithmetic matches directly.
+                let mut eng_pf = make_eng();
+                eng_pf.set_attn_fused(false);
+                assert_eq!(eng_pf.unrolled_layer_index(0, 1), 1);
+                assert_eq!(eng_pf.unrolled_layer_index(1, 1), 3);
+                assert_eq!(eng_pf.hidden_tap_layers(), taps);
+
+                let _ = eng_pf.prefill(&pool, &prompt, 1).unwrap();
+                let pf_taps = eng_pf.tapped_prefill().to_vec();
+                let stride = taps.len() * ne;
+                assert_eq!(pf_taps.len(), prompt.len() * stride);
+
+                let mut eng_step = make_eng();
+                eng_step.set_attn_fused(false);
+                for (i, &tok) in prompt.iter().enumerate() {
+                    let _ = eng_step.step(&pool, tok);
+                    let step_tap = eng_step.tapped_lane(0);
+                    let pf_slice = &pf_taps[i * stride..(i + 1) * stride];
+                    let max_abs = step_tap
+                        .iter()
+                        .map(|v| v.abs())
+                        .fold(0.0f32, f32::max)
+                        .max(1.0);
+                    let max_d = step_tap
+                        .iter()
+                        .zip(pf_slice)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_d / max_abs < 1e-4,
+                        "Nanbeige unrolled tap prefill vs step max_d={max_d} max_abs={max_abs} rel={} (skip_norm={skip_norm}, tok={i}, taps={taps:?})",
+                        max_d / max_abs
+                    );
+                    // Verify Loop-1 tap (layer 1) != Loop-2 tap (layer 3) (distinct unrolled passes!)
+                    if taps == [1, 3] {
+                        let l1 = &step_tap[..ne];
+                        let l3 = &step_tap[ne..2 * ne];
+                        let diff_loops = l1
+                            .iter()
+                            .zip(l3)
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            diff_loops > 1e-3,
+                            "Loop-1 tap (l=1) and Loop-2 tap (l=3) must be distinct (diff={diff_loops})"
+                        );
+                    }
+                }
+
+                // 3) verify_tree (T=12) unrolled taps match sequential step() BIT-FOR-BIT on EVERY lane!
+                let eng_tree = make_eng();
+                for &tok in &prompt {
+                    eng_tree.step(&pool, tok);
+                }
+                let _ = eng_tree.verify_tree(&pool, &tree_toks, &tree_parents);
+                for ln in 0..tree_toks.len() {
+                    let ref_eng = make_eng();
+                    for &tok in &prompt {
+                        ref_eng.step(&pool, tok);
+                    }
+                    let d_ln = spec.depth[ln] as usize;
+                    for k in 0..=d_ln {
+                        let anc = spec.anc[ln][k] as usize;
+                        ref_eng.step(&pool, tree_toks[anc]);
+                    }
+                    assert!(
+                        same_bits(eng_tree.tapped_lane(ln), ref_eng.tapped_lane(0)),
+                        "Nanbeige unrolled verify_tree tap not bit-exact (skip_norm={skip_norm}, taps={taps:?}, ln={ln})"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
