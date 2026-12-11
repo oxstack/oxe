@@ -386,6 +386,16 @@ fn o70_fused_cutoffs_lane_policy_and_stats() {
         );
         lo.step(&pool, 7);
         assert!(bits_eq(lo.logits(), f1.logits()));
+        // Also verify enabling AttnCore+AttnOut fusion drops barriers by n_att with bit-identical logits.
+        lo.set_attn_out_fused(true);
+        load(&lo);
+        assert_eq!(
+            lo.barriers_per_token(),
+            base,
+            "fused AttnCore+AttnOut must save n_att barriers"
+        );
+        lo.step(&pool, 7);
+        assert!(bits_eq(lo.logits(), f1.logits()));
         let hi = mk(true, 1 << 30, 1 << 30);
         load(&hi);
         assert_eq!(hi.barriers_per_token(), base + 2 * n_att);
