@@ -930,23 +930,32 @@ fn main() {
     // #23: refuse an absent/unsupported architecture here, from the GGUF header alone, before
     // the tokenizer, the engine or any weight mapping. The stub stays available only when the
     // caller asks for it with --engine stub.
+    let mut is_nanbeige_looped = false;
     if engine == "oxe" {
         match gguf::Gguf::open(&model) {
             Ok(gguf) => {
                 if gguf::qwen4::is_35b(&gguf.header) {
                     engine = "qwen4".to_owned();
-                } else if let Err(error) = model::desc::ModelDesc::from_header(&gguf.header) {
-                    let supported = if cfg!(feature = "flash") {
-                        "qwen35moe, qwen35, minicpm5_moe, nanbeige and Qwen4-35B-A3B"
-                    } else {
-                        "qwen35moe, qwen35, minicpm5_moe and nanbeige"
-                    };
-                    eprintln!(
-                        "oxe-server: {error}\n\
-                         oxe-server: this build runs {supported} weights only; {model} cannot be served.\n\
-                         oxe-server: pass --engine stub (protocol/template tests only, no weights) to serve without a model."
-                    );
-                    std::process::exit(1)
+                } else {
+                    match model::desc::ModelDesc::from_header(&gguf.header) {
+                        Ok(desc) => {
+                            is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
+                                && desc.num_loops >= 2;
+                        }
+                        Err(error) => {
+                            let supported = if cfg!(feature = "flash") {
+                                "qwen35moe, qwen35, minicpm5_moe, nanbeige and Qwen4-35B-A3B"
+                            } else {
+                                "qwen35moe, qwen35, minicpm5_moe and nanbeige"
+                            };
+                            eprintln!(
+                                "oxe-server: {error}\n\
+                                 oxe-server: this build runs {supported} weights only; {model} cannot be served.\n\
+                                 oxe-server: pass --engine stub (protocol/template tests only, no weights) to serve without a model."
+                            );
+                            std::process::exit(1)
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -1193,8 +1202,12 @@ fn main() {
                 .as_deref()
                 .map(model::dflash::is_dflash_gguf)
                 .unwrap_or(false);
+            let is_nanbeige_self_spec =
+                is_nanbeige_looped && !is_dspark && model::engine::nanbeige_spec_env_enabled();
             let model_default = if is_dspark {
                 7
+            } else if is_nanbeige_self_spec {
+                3
             } else {
                 server::oxe_engine::default_mtp_depth(std::path::Path::new(&model), head.as_deref())
             };
@@ -1230,7 +1243,7 @@ fn main() {
                     t.buckets
                 );
             }
-            let max_allowed_depth = if is_dspark {
+            let max_allowed_depth = if is_dspark || is_nanbeige_self_spec {
                 model::engine::MAX_LANES - 1
             } else {
                 3
@@ -1240,13 +1253,19 @@ fn main() {
                     "--spec-draft-n-max must be 1..{max_allowed_depth} for {}",
                     if is_dspark {
                         "draft-dspark"
+                    } else if is_nanbeige_self_spec {
+                        "nanbeige self-spec"
                     } else {
                         "draft-mtp"
                     }
                 );
                 std::process::exit(2)
             }
-            if !is_dspark {
+            if is_nanbeige_self_spec {
+                if depth == 0 {
+                    eprintln!("oxe-server: Nanbeige self-speculation off");
+                }
+            } else if !is_dspark {
                 eprintln!(
                     "oxe-server: MTP speculative decoding {} (model default {model_default})",
                     if depth > 0 {
