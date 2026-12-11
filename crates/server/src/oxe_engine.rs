@@ -1003,7 +1003,7 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
-        if let Some(d) = &mut self.dspark {
+        let rows: Vec<Vec<f32>> = if let Some(d) = &mut self.dspark {
             let pending = d
                 .model
                 .kv_len()
@@ -1013,12 +1013,19 @@ impl Engine for OxeEngine {
                 d.flush_pending(team);
             }
             d.step(&self.eng, &self.pool, token, &mut out);
+            let path = d.last_path();
+            debug_assert_eq!(path.len(), out.len());
+            path.iter()
+                .map(|&ln| self.eng.logits_lane(ln).to_vec())
+                .collect()
         } else if let Some(d) = &mut self.mtp {
             d.step(&self.eng, &self.pool, token, &mut out);
-        }
-        let rows = (0..out.len())
-            .map(|i| self.eng.logits_lane(i).to_vec())
-            .collect();
+            (0..out.len())
+                .map(|i| self.eng.logits_lane(i).to_vec())
+                .collect()
+        } else {
+            unreachable!()
+        };
         out.pop(); // the bonus token is not in the state yet
         Ok(Some((out, rows)))
     }
