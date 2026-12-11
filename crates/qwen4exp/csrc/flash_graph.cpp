@@ -3592,7 +3592,12 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             b_val[t] = -INFINITY;
         }
         const int vl_ty = repack_vl_ty(wty);
-        const int64_t strip = (2048 / nr_grp) * nr_grp;
+        // For T_eff > 8 (e.g. T=9..16 verify), strip-mine in L2-resident 64/128-row slabs
+        // (~105-270 KiB/core) so both t0=0..8 and t0=8..16 passes hit L2 instead of re-reading
+        // `output.weight` from DRAM a second time (~417 MiB saved per verify step).
+        const int64_t strip = (T_eff > 8)
+            ? (((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)
+            : ((2048 / nr_grp) * nr_grp);
         for (int64_t s0 = 0; s0 < nc; s0 += strip) {
             const int64_t sc = std::min<int64_t>(strip, nc - s0);
             const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
@@ -3633,7 +3638,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     if (src1->type == GGML_TYPE_F32) {
         thread_local std::vector<uint8_t> qbuf;
-        const size_t need = (size_t) std::min<int64_t>(T_eff, 8) * act_rb;
+        const size_t need = (size_t) T_eff * act_rb;
         if (qbuf.size() < need) qbuf.resize(need);
         const float * xp = (const float *) src1->data;
         if (T_eff == 1) {
@@ -3647,21 +3652,32 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
             repack_gemv(wty, (int) K, Y + r0, wp, qbuf.data(), (int) nc);
         } else {
+            for (int64_t t = 0; t < T_eff; ++t) {
+                repack_quant_row(wty, xp + (size_t) t * K, qbuf.data() + (size_t) t * act_rb, K);
+            }
             const int vl_ty = repack_vl_ty(wty);
-            for (int64_t t0 = 0; t0 < T_eff; t0 += 8) {
-                const int nl = (int) std::min<int64_t>(8, T_eff - t0);
-                float * outs[8];
-                const void * acts[8];
-                for (int l = 0; l < nl; ++l) {
-                    uint8_t * dst_q = qbuf.data() + (size_t) l * act_rb;
-                    repack_quant_row(wty, xp + (size_t) (t0 + l) * K, dst_q, K);
-                    outs[l] = Y + (size_t) (t0 + l) * bs + r0;
-                    acts[l] = dst_q;
-                }
-                if (nl == 1 && wty != GGML_TYPE_Q6_K && wty != GGML_TYPE_Q4_K) {
-                    repack_gemv(wty, (int) K, outs[0], wp, acts[0], (int) nc);
-                } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wp, acts, nl, (int) nc)) {
-                    for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wp, acts[l], (int) nc);
+            // For T_eff > 8 (T=9..16 verify), strip-mine outer rows in L2-resident 64/128-row
+            // slabs (~105-270 KiB/core) so t0=0..8 and t0=8..16 share L2 weights instead of
+            // streaming every dense matrix from DRAM twice (~1.35 GB saved per verify step).
+            const int64_t strip = (T_eff > 8)
+                ? (((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)
+                : nc;
+            for (int64_t s0 = 0; s0 < nc; s0 += strip) {
+                const int64_t sc = std::min<int64_t>(strip, nc - s0);
+                const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
+                for (int64_t t0 = 0; t0 < T_eff; t0 += 8) {
+                    const int nl = (int) std::min<int64_t>(8, T_eff - t0);
+                    float * outs[8];
+                    const void * acts[8];
+                    for (int l = 0; l < nl; ++l) {
+                        outs[l] = Y + (size_t) (t0 + l) * bs + r0 + s0;
+                        acts[l] = qbuf.data() + (size_t) (t0 + l) * act_rb;
+                    }
+                    if (nl == 1 && wty != GGML_TYPE_Q6_K && wty != GGML_TYPE_Q4_K) {
+                        repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
+                    } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
+                        for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
+                    }
                 }
             }
         }

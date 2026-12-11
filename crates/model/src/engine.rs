@@ -3655,6 +3655,20 @@ impl<'a> Engine<'a> {
         let mut pending_moe_reduce: Option<usize> = None;
         let mut qkv_row_split = false;
         let mut skip_next_attn_out = false;
+        let mut skip_next_dense_down = false;
+        #[cfg(feature = "npu-prefill")]
+        let npu_dense_verify = self.plan.desc.n_expert == 0
+            && self.plan.desc.n_recurrent() == 0
+            && !run.mtp
+            && !run.seed
+            && self.trace.is_none()
+            && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
+            && self
+                .npu_prefill
+                .as_ref()
+                .is_some_and(|p| p.verify_enabled());
+        #[cfg(not(feature = "npu-prefill"))]
+        let npu_dense_verify = false;
         for (pi, phase) in run.phases.iter().enumerate() {
             if let Some(start_l) = run.start_at_layer {
                 if phase.kind != PhaseKind::Head && phase.layer < start_l {
@@ -3674,6 +3688,10 @@ impl<'a> Engine<'a> {
             }
             if phase.kind == PhaseKind::AttnOut && skip_next_attn_out {
                 skip_next_attn_out = false;
+                continue;
+            }
+            if phase.kind == PhaseKind::DenseDown && skip_next_dense_down {
+                skip_next_dense_down = false;
                 continue;
             }
             let tss = &mut all[..active];
@@ -3716,16 +3734,46 @@ impl<'a> Engine<'a> {
                             self.layer_entry(ts, l, run.toks[ln], ln);
                         }
                     }
-                    self.attn_qkv(
-                        tss,
-                        l,
-                        tid,
-                        run.pos0,
-                        qheads.clone(),
-                        k_rows.clone(),
-                        v_rows.clone(),
-                    );
-                    qkv_row_split = false;
+                    #[cfg(feature = "npu-prefill")]
+                    if npu_dense_verify
+                        && self.attn_qkv_npu_verify(
+                            ctx,
+                            tss,
+                            l,
+                            tid,
+                            run.pos0,
+                            qheads.clone(),
+                            k_rows.clone(),
+                            v_rows.clone(),
+                        )
+                    {
+                        qkv_row_split = false;
+                    } else {
+                        self.attn_qkv(
+                            tss,
+                            l,
+                            tid,
+                            run.pos0,
+                            qheads.clone(),
+                            k_rows.clone(),
+                            v_rows.clone(),
+                        );
+                        qkv_row_split = false;
+                    }
+                    #[cfg(not(feature = "npu-prefill"))]
+                    {
+                        let _ = npu_dense_verify;
+                        self.attn_qkv(
+                            tss,
+                            l,
+                            tid,
+                            run.pos0,
+                            qheads.clone(),
+                            k_rows.clone(),
+                            v_rows.clone(),
+                        );
+                        qkv_row_split = false;
+                    }
                 }
                 (
                     PhaseKind::AttnQkv,
@@ -3790,7 +3838,14 @@ impl<'a> Engine<'a> {
                     )
                 }
                 (PhaseKind::AttnOut, Work::AttnOut { rows }) => {
-                    self.mixer_out(tss, l, tid, rows.clone())
+                    #[cfg(feature = "npu-prefill")]
+                    if npu_dense_verify && self.mixer_out_npu_verify(ctx, tss, l, tid) {
+                        // Done on Hexagon HMX; `phase.barrier_after` publishes `self.x1`.
+                    } else {
+                        self.mixer_out(tss, l, tid, rows.clone());
+                    }
+                    #[cfg(not(feature = "npu-prefill"))]
+                    self.mixer_out(tss, l, tid, rows.clone());
                 }
                 (PhaseKind::MoeRouter, Work::MoeRouter { rows, sh_rows }) => {
                     if use_moe_fused && tid == 0 {
@@ -3808,7 +3863,14 @@ impl<'a> Engine<'a> {
                 }
                 (PhaseKind::MoeDown, Work::MoeDown { rows }) => self.moe_down(tss, l, rows.clone()),
                 (PhaseKind::DenseGateUp, Work::DenseGateUp { rows }) => {
-                    self.dense_gate_up(tss, l, tid, rows.clone())
+                    #[cfg(feature = "npu-prefill")]
+                    if npu_dense_verify && self.dense_ffn_npu_verify(ctx, tss, l, tid) {
+                        skip_next_dense_down = true;
+                    } else {
+                        self.dense_gate_up(tss, l, tid, rows.clone());
+                    }
+                    #[cfg(not(feature = "npu-prefill"))]
+                    self.dense_gate_up(tss, l, tid, rows.clone());
                 }
                 (PhaseKind::DenseDown, Work::DenseDown { rows }) => {
                     self.dense_down(tss, l, rows.clone())
@@ -3821,6 +3883,33 @@ impl<'a> Engine<'a> {
                         false
                     };
                     let mask = run.head_mask & ((1u32 << active) - 1);
+                    #[cfg(feature = "npu-prefill")]
+                    if npu_dense_verify
+                        && !run.mtp
+                        && mask.count_ones() as usize >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
+                        && self.head_npu_verify(
+                            ctx,
+                            tss,
+                            tid,
+                            rows.clone(),
+                            mask,
+                            run.head_norm,
+                            xin_ready,
+                        )
+                    {
+                        // Done on Hexagon HMX.
+                    } else {
+                        self.head(
+                            tss,
+                            tid,
+                            rows.clone(),
+                            mask,
+                            run.head_norm,
+                            run.mtp,
+                            xin_ready,
+                        );
+                    }
+                    #[cfg(not(feature = "npu-prefill"))]
                     self.head(
                         tss,
                         tid,
@@ -4865,6 +4954,175 @@ impl<'a> Engine<'a> {
         ((h / group) * self.lanes + ln) * group + h % group
     }
 
+    /// Adreno Vulkan Split-KV Flash-Decoding speculative tree/chain verify (`T = 8..16` auto at
+    /// `pos0 >= 4096`, or `T = 2..16` when `OXE_VK_ATTN=1`). Computes exact FP32 split partials
+    /// over the shared prefix `[0..pos0)` on Adreno, then merges them cooperatively on CPU with
+    /// the exact tree/causal local suffix `[pos0..pos0+T)` and optional `agate`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_vk_attn_verify(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        l: usize,
+        pos0: usize,
+        qheads: Range<usize>,
+        qkv_row_split: bool,
+        tree: Option<&fattn::TreeSpec>,
+    ) -> bool {
+        if self.trace.is_some() || pos0 == 0 || !matches!(self.kv, KvType::F16 | KvType::KV8) {
+            return false;
+        }
+        #[cfg(any(test, feature = "f32-reference"))]
+        if self.attn_check.is_some() || self.attn_ref.is_some() {
+            return false;
+        }
+        #[cfg(test)]
+        if self.fused_degrade != 0.0 {
+            return false;
+        }
+        let nl = tss.len();
+        let d = &self.plan.desc;
+        let hd = d.head_dim;
+        let nkv = d.n_head_kv;
+        let group = d.n_head / nkv;
+        let vk_mode = crate::vk_attn::VkAttnMode::from_env();
+        if !vk_mode.should_try_verify(nl, pos0, hd, group, !d.has_qk_norm) {
+            return false;
+        }
+        let (tid, nth) = (ctx.tid, ctx.nthreads);
+        let is_q8 = matches!(self.kv, KvType::KV8);
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        // Populate current lanes' K (and Q8 V) into the KV cache before the prepare barrier so
+        // both local-suffix reads and post-verify `commit_tree` see exact cache rows.
+        self.write_k(tss, l, pos0, qheads.clone());
+        if d.has_attn_gate && !self.attn_tiled && !self.kv.any8() {
+            for (ln, ts) in tss.iter().enumerate() {
+                for h in qheads.clone() {
+                    let c = self.acol(h, ln);
+                    let gslice = if qkv_row_split {
+                        &ts.qg[h * hd..(h + 1) * hd]
+                    } else {
+                        self.attn_gate_slice(&ts.qg, h)
+                    };
+                    // SAFETY: column (ln, h) owned by this thread; published by ibar below.
+                    unsafe {
+                        ops::sigmoid(gslice, self.agate.at(c * hd..(c + 1) * hd));
+                    }
+                }
+            }
+        }
+        if tid == 0 {
+            // SAFETY: tid == 0 owns Vulkan prepare; slot_ok published by ibar below.
+            unsafe {
+                crate::vk_attn::mt_verify_prepare(is_q8, nl, d.n_head, nkv, pos0, scale);
+            }
+        }
+        self.ibar(ctx);
+        if !crate::vk_attn::mt_slot_ok(0) {
+            return false;
+        }
+
+        // Stage exact FP32 Q for owned heads and cooperatively stage shared prefix KV [0..pos0).
+        for (ln, ts) in tss.iter().enumerate() {
+            for h in qheads.clone() {
+                // SAFETY: disjoint (ln, h) heads per thread; buf_q sized for T * H * 128.
+                unsafe {
+                    crate::vk_attn::mt_verify_stage_q_head(ln, h, ts.q[h * hd..].as_ptr());
+                }
+            }
+        }
+        let ai = self.att_index[l];
+        if !is_q8 {
+            // SAFETY: prefix KV [0..pos0) complete and read-only; threads write disjoint staging slices.
+            unsafe {
+                crate::vk_attn::mt_verify_stage_kv_f16_vt(
+                    self.kcache.ptr_at(ai * nkv * self.n_ctx * hd),
+                    self.n_ctx * hd,
+                    self.vcache.ptr_at(self.vrow(ai, 0)),
+                    self.v_stride,
+                    tid,
+                    nth,
+                );
+            }
+        } else {
+            let rb = kv8::row_bytes(hd);
+            // SAFETY: prefix Q8 KV [0..pos0) complete and read-only; threads write disjoint staging slices.
+            unsafe {
+                crate::vk_attn::mt_verify_stage_kv_q8(
+                    self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                    self.n_ctx * rb,
+                    self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                    self.n_ctx * rb,
+                    tid,
+                    nth,
+                );
+            }
+        }
+        self.ibar(ctx);
+
+        if tid == 0 {
+            // SAFETY: all Q and prefix KV staging complete; tid == 0 submits & waits on slot 0.
+            let ok = unsafe { crate::vk_attn::mt_verify_submit_and_wait() };
+            crate::vk_attn::set_last_ok(ok);
+        }
+        self.ibar(ctx);
+        if !crate::vk_attn::mt_slot_ok(0) {
+            return false;
+        }
+
+        let mut tree_masks = [0u16; MAX_LANES];
+        if let Some(tr) = tree {
+            tree_masks[..nl].copy_from_slice(&tr.mask[..nl]);
+        } else {
+            for (ln, m) in tree_masks.iter_mut().enumerate().take(nl) {
+                *m = ((1u32 << (ln + 1)) - 1) as u16;
+            }
+        }
+        let agate_ptr = if d.has_attn_gate {
+            self.agate.ptr_at(0)
+        } else {
+            std::ptr::null()
+        };
+        if !is_q8 {
+            // SAFETY: GPU partials & local KV [pos0..pos0+nl) complete; threads write disjoint (ln, h) outputs.
+            unsafe {
+                crate::vk_attn::mt_verify_merge_f16_vt(
+                    &tree_masks[..nl],
+                    self.kcache.ptr_at(ai * nkv * self.n_ctx * hd),
+                    self.n_ctx * hd,
+                    self.vcache.ptr_at(self.vrow(ai, 0)),
+                    self.v_stride,
+                    agate_ptr,
+                    self.lanes,
+                    self.o.ptr_at(0, 0),
+                    self.o.stride,
+                    tid,
+                    nth,
+                );
+            }
+        } else {
+            let rb = kv8::row_bytes(hd);
+            // SAFETY: GPU partials & local Q8 KV [pos0..pos0+nl) complete; threads write disjoint (ln, h) outputs.
+            unsafe {
+                crate::vk_attn::mt_verify_merge_q8(
+                    &tree_masks[..nl],
+                    self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                    self.n_ctx * rb,
+                    self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                    self.n_ctx * rb,
+                    agate_ptr,
+                    self.lanes,
+                    self.o.ptr_at(0, 0),
+                    self.o.stride,
+                    tid,
+                    nth,
+                );
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attn_core(
         &self,
@@ -4877,11 +5135,18 @@ impl<'a> Engine<'a> {
         tree: Option<&fattn::TreeSpec>,
         fused_out_rows: Option<Range<usize>>,
     ) {
+        let nl = tss.len();
+        if nl >= 2
+            && fused_out_rows.is_none()
+            && self.try_vk_attn_verify(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree)
+        {
+            return;
+        }
         // the same decision on every thread (same run); tiled and per-head are bit-identical,
         // fused (opt-in) is its own class with its own cutoffs
         let last = match tree {
-            Some(tr) => pos0 + tr.max_depth(tss.len()),
-            None => pos0 + tss.len() - 1,
+            Some(tr) => pos0 + tr.max_depth(nl),
+            None => pos0 + nl - 1,
         };
         if self.fused_at(last, tss.len()) || self.tiled_at(last) {
             #[cfg(any(test, feature = "f32-reference"))]
@@ -7541,6 +7806,324 @@ impl<'a> Engine<'a> {
             // SAFETY: argmax slot tid of lane ln is ours.
             unsafe { self.argmax.at(ln, tid * 16..tid * 16 + 1)[0] = b };
         }
+    }
+
+    // ---------------------------------------------------------------- NPU dense speculative verify
+
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn attn_qkv_npu_verify(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        l: usize,
+        tid: usize,
+        pos0: usize,
+        qheads: Range<usize>,
+        k_rows: Range<usize>,
+        v_rows: Range<usize>,
+    ) -> bool {
+        let Some(npu) = self.npu_prefill.as_ref() else {
+            return false;
+        };
+        if npu.is_failed() {
+            return false;
+        }
+        let d = &self.plan.desc;
+        let lt = self.layer(l);
+        let Mixer::Attention {
+            q,
+            k,
+            v,
+            gate,
+            q_norm,
+            ..
+        } = lt.mixer
+        else {
+            return false;
+        };
+        if gate.is_some() {
+            return false;
+        }
+        let wq = *self.w(q);
+        if !npu.has_linear(wq.ptr) {
+            return false;
+        }
+        for ts in tss.iter_mut() {
+            self.norm(ts, None, lt.attn_norm);
+        }
+        let wk = *self.w(k);
+        let wv = *self.w(v);
+        if tid == 0 {
+            // SAFETY: tid == 0 writes verify_scratch before ibar; all threads read after ibar.
+            unsafe {
+                npu.verify_attn_qkv(wq.ptr, wk.ptr, wv.ptr, tss.len(), |ln| tss[ln].xn.as_ptr());
+            }
+        }
+        self.ibar(ctx);
+        if !unsafe { npu.verify_ok() } {
+            return false;
+        }
+        let hd = d.head_dim;
+        let eps = d.rms_eps;
+        let q_stride = if d.has_attn_gate {
+            2 * d.n_head * hd
+        } else {
+            d.n_head * hd
+        };
+        let wqn = q_norm.map(|id| self.w(id).f32_slice());
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            // SAFETY: verify_scratch.q and rope cache are read-only until next verify call.
+            let q_row = unsafe { npu.verify_q_row(ln, q_stride) };
+            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            for h in qheads.clone() {
+                if !d.has_attn_gate {
+                    ts.q[h * hd..(h + 1) * hd].copy_from_slice(&q_row[h * hd..(h + 1) * hd]);
+                } else {
+                    let (a0, b0) = (h * 2 * hd, (h + 1) * 2 * hd);
+                    ts.qg[a0..b0].copy_from_slice(&q_row[a0..b0]);
+                }
+                if let Some(wqn) = wqn {
+                    if !d.has_attn_gate {
+                        ts.tmpn[..hd].copy_from_slice(&ts.q[h * hd..(h + 1) * hd]);
+                        ops::rms_norm_mul(
+                            &ts.tmpn[..hd],
+                            wqn,
+                            &mut ts.q[h * hd..(h + 1) * hd],
+                            eps,
+                        );
+                    } else {
+                        let (a0, b0) = (h * 2 * hd, h * 2 * hd + hd);
+                        ops::rms_norm_mul(
+                            &ts.qg[a0..b0],
+                            wqn,
+                            &mut ts.q[h * hd..(h + 1) * hd],
+                            eps,
+                        );
+                    }
+                } else if d.has_attn_gate {
+                    let (a0, b0) = (h * 2 * hd, h * 2 * hd + hd);
+                    ts.q[h * hd..(h + 1) * hd].copy_from_slice(&ts.qg[a0..b0]);
+                }
+                apply_rope_inplace(&mut ts.q[h * hd..(h + 1) * hd], d.n_rot, cache, d.rope_neox);
+                if self.attn_tiled || self.kv.any8() {
+                    let c = self.acol(h, ln);
+                    // SAFETY: column (lane ln, head h) owned by this thread.
+                    unsafe {
+                        ops::fp32_to_fp16(
+                            &ts.q[h * hd..(h + 1) * hd],
+                            self.aq16.at(c * hd..(c + 1) * hd),
+                        );
+                        if d.has_attn_gate {
+                            ops::sigmoid(
+                                self.attn_gate_slice(&ts.qg, h),
+                                self.agate.at(c * hd..(c + 1) * hd),
+                            );
+                        }
+                        if self.kv.k8() {
+                            let rb = kv8::row_bytes(hd);
+                            kv8::quant_row(
+                                &ts.q[h * hd..(h + 1) * hd],
+                                self.aq8.at(c * rb..(c + 1) * rb),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if unsafe { npu.verify_kv_done() } {
+            let kvw = d.n_head_kv * hd;
+            let ai = self.att_index[l];
+            let mut h16 = [0u16; 1];
+            for ln in 0..tss.len() {
+                if !k_rows.is_empty() {
+                    // SAFETY: verify_scratch.k read-only; this thread owns `k_rows` of `kraw`.
+                    unsafe {
+                        let kr = npu.verify_k_row(ln, kvw);
+                        self.kraw
+                            .at(ln, k_rows.clone())
+                            .copy_from_slice(&kr[k_rows.clone()]);
+                    }
+                }
+                if !v_rows.is_empty() {
+                    // SAFETY: verify_scratch.v read-only; this thread owns `v_rows` of `vraw`/`vcache`.
+                    unsafe {
+                        let vr = npu.verify_v_row(ln, kvw);
+                        if self.kv.v8() {
+                            self.vraw
+                                .at(ln, v_rows.clone())
+                                .copy_from_slice(&vr[v_rows.clone()]);
+                        } else {
+                            let pos = pos0 + ln;
+                            for r in v_rows.clone() {
+                                let (kvh, dim) = (r / hd, r % hd);
+                                ops::fp32_to_fp16(&vr[r..r + 1], &mut h16);
+                                *self.vcache.ptr_at(self.vrow(ai, kvh * hd + dim) + pos) = h16[0];
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.attn_kv(tss, l, pos0, k_rows, v_rows);
+        }
+        true
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    fn mixer_out_npu_verify(
+        &self,
+        ctx: &mut Ctx,
+        tss: &[ThreadState],
+        l: usize,
+        tid: usize,
+    ) -> bool {
+        let Some(npu) = self.npu_prefill.as_ref() else {
+            return false;
+        };
+        if npu.is_failed() {
+            return false;
+        }
+        let Mixer::Attention { out: wid, .. } = self.layer(l).mixer else {
+            return false;
+        };
+        let w = *self.w(wid);
+        if !npu.has_linear(w.ptr) {
+            return false;
+        }
+        if tid == 0 {
+            // SAFETY: self.o complete (AttnCore barrier); tid == 0 writes self.x1 before ibar.
+            unsafe {
+                npu.verify_dense_out(
+                    w.ptr,
+                    tss.len(),
+                    |ln| self.o.ptr_at(ln, 0),
+                    |ln| tss[ln].xin.as_ptr(),
+                    |ln| self.x1.ptr_at(ln, 0),
+                );
+            }
+        }
+        self.ibar(ctx);
+        unsafe { npu.verify_ok() }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    fn dense_ffn_npu_verify(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        l: usize,
+        tid: usize,
+    ) -> bool {
+        let Some(npu) = self.npu_prefill.as_ref() else {
+            return false;
+        };
+        if npu.is_failed() {
+            return false;
+        }
+        let Ffn::Dense(f) = &self.layer(l).ffn else {
+            return false;
+        };
+        let (wg, wu, wd) = (*self.w(f.gate), *self.w(f.up), *self.w(f.down));
+        let d = &self.plan.desc;
+        self.post_norm(tss, l, tid);
+        if tid == 0 {
+            // SAFETY: self.x1 complete; tid == 0 writes self.x2 + hidden_tap before ibar.
+            let ok = unsafe {
+                npu.verify_dense_ffn(
+                    wg.ptr,
+                    wu.ptr,
+                    wd.ptr,
+                    tss.len(),
+                    d.n_embd,
+                    d.ff_dense,
+                    |ln| tss[ln].xn.as_ptr(),
+                    |ln| self.x1.ptr_at(ln, 0),
+                    |ln| self.x2.ptr_at(ln, 0),
+                )
+            };
+            if ok {
+                if let Some(slot) = self.hidden_tap.slot(l) {
+                    for ln in 0..tss.len() {
+                        // SAFETY: tid == 0 just wrote full x2[ln][0..n_embd] before barrier.
+                        unsafe {
+                            let x2 = self.x2.at(ln, 0..d.n_embd);
+                            self.hidden_tap.write_lane_rows(ln, slot, 0, x2);
+                        }
+                    }
+                }
+            }
+        }
+        self.ibar(ctx);
+        unsafe { npu.verify_ok() }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn head_npu_verify(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        tid: usize,
+        rows: Range<usize>,
+        mask: u32,
+        norm: Tid,
+        xin_ready: bool,
+    ) -> bool {
+        let Some(npu) = self.npu_prefill.as_ref() else {
+            return false;
+        };
+        let w = *self.w(self.plan.output);
+        if !npu.has_linear(w.ptr) {
+            return false;
+        }
+        let d = &self.plan.desc;
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            if !xin_ready {
+                // SAFETY: x2 of last layer complete (barrier).
+                ts.xin
+                    .copy_from_slice(unsafe { self.x2.at(ln, 0..d.n_embd) });
+            }
+            self.norm(ts, None, norm);
+            if tid == 0 {
+                // SAFETY: tid == 0 writes hout; read only between runs.
+                unsafe { self.hout.at(ln, 0..d.n_embd).copy_from_slice(&ts.xn) };
+            }
+        }
+        if tid == 0 {
+            // SAFETY: tid == 0 writes verify_scratch.logits before ibar; all threads read after.
+            unsafe {
+                npu.verify_lm_head(w.ptr, tss.len(), |ln| tss[ln].xn.as_ptr());
+            }
+        }
+        self.ibar(ctx);
+        if !unsafe { npu.verify_ok() } {
+            return false;
+        }
+        let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
+        for ln in 0..tss.len() {
+            if mask & (1 << ln) == 0 {
+                continue;
+            }
+            // SAFETY: verify_scratch.logits complete and read-only.
+            let lg = unsafe { npu.verify_logits_row(ln, d.n_vocab) };
+            let slice = &lg[rows.clone()];
+            if self.cfg.logits {
+                // SAFETY: this thread owns logits[ln][rows].
+                unsafe { self.logits.at(ln, rows.clone()).copy_from_slice(slice) };
+            }
+            let b = &mut best[ln];
+            for (i, &val) in slice.iter().enumerate() {
+                if val > b.0 {
+                    *b = (val, (rows.start + i) as u32);
+                }
+            }
+        }
+        for (ln, b) in best.iter().enumerate().take(tss.len()) {
+            // SAFETY: argmax slot tid of lane ln is ours.
+            unsafe { self.argmax.at(ln, tid * 16..tid * 16 + 1)[0] = *b };
+        }
+        true
     }
 }
 

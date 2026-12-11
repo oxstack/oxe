@@ -114,6 +114,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_NANBEIGE_SPEC` | model/src/engine.rs | `0` disables; `1`/`sam` or unset: SAM-only; `loop1`: SAM + Loop-1 self-spec | enables zero-RAM lossless SAM (and optional Loop-1-cached self-speculation) for `Arch::Nanbeige` | option |
 | `OXE_MOE_FUSED` | model/src/engine.rs | `0` disables; `1` or unset: on | fused gate/up/SwiGLU/down MoE path in the `model` engine | experiment |
 | `OXE_SPEC_2BLOCK` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables conditional 2-block chained drafting (up to 14 drafts when `max_verify >= 12` and `S_7 >= 0.55`) | experiment |
+| `OXE_SPEC_COPYRO` | model/src/dflash.rs | `1`/`true`/`on` enables; unset/`0`: off | opt-in online-bandit-gated CoPyro non-`[MASK]` draft slot seeding | experiment |
 | `OXE_STRICT_T1_TAIL` | server/src/generate.rs | `1` enables; unset: off | forces single-token verification on final decode tail steps | experiment |
 | `OXE_THP` | model/src/weights.rs | `0` disables; `1` or unset: on | `MADV_HUGEPAGE` transparent huge pages on model weight and KV buffers | tuning |
 | `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables; `1` or unset: on | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`) | experiment |
@@ -136,11 +137,13 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_MID_VERIFY_DROP` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | lossless progressive lane dropping during linear verify once an earlier draft token diverges | experiment |
 | `OXE_MOE_MULTIWAVE` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | multi-wave asynchronous HMX/CPU MoE batching during prefill | experiment |
 | `OXE_NPU_DENSE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | percentage of dense prefill rows dispatched to Hexagon HMX vs CPU | tuning |
+| `OXE_NPU_HC_OUT_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on (when Wave 5 DSP supports `HC_F_OUT_ACT`) | keeps `hc_chain` output in pre-packed HMX activation tiles for zero-repack `OXN_OP_BATCH` chaining | experiment |
 | `OXE_NPU_HC_PRE_GATED` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-DSP fused HyperConnections pre-gated reduction (`OXN_HC_F_PRE_GATED`) | experiment |
 | `OXE_NPU_MOE` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | Hexagon HMX routed-MoE FFN offload (`OXN_OP_MOE_FFN`) | experiment |
 | `OXE_NPU_MOE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | target share of prefill MoE experts offloaded to Hexagon HMX | tuning |
 | `OXE_NPU_SHEXP_CHAIN` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-VTCM fused shared-expert SwiGLU chain (`OXN_HC_F_SWIGLU`) | experiment |
 | `OXE_NPU_STRICT` | server/src/oxe_engine.rs | `1`/`true`/`yes`/`on` fails fast; unset/`0`: fallback to CPU | aborts startup on Hexagon NPU init failure instead of falling back to CPU prefill | option |
+| `OXE_NPU_VERIFY` | model/src/npu_prefill.rs | `1`/`true`/`on` enables; unset/`0`: off | opt-in Hexagon HMX dense speculative verify (`T >= 6`) on pure-dense models (e.g. `Nanbeige4.3-3B`) | experiment |
 | `OXE_PREWARM` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | background expert pre-warming at startup for lower first-request TTFT | tuning |
 | `OXE_URING_SQPOLL` | qwen4exp/src/uring.rs | `0` disables; `1` or unset: on | enables Linux `io_uring` `IORING_SETUP_SQPOLL` + `READ_FIXED` for zero-syscall NVMe expert streaming | experiment |
 | `OXE_VK_QSA` | qwen4exp/src/vk_qsa.rs | `0` disables; `1` or unset: on | Adreno Vulkan QSA prefill attention offload for Qwen4 | experiment |

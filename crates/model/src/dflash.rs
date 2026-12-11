@@ -2376,6 +2376,7 @@ impl DsparkModel {
             max_drafts,
             conf_thresh,
             conf_mode,
+            &[],
             None,
         )
     }
@@ -2419,6 +2420,30 @@ impl DsparkModel {
         max_nodes: usize,
         tau_stop: f32,
     ) -> CandidateTree {
+        self.draft_block_candidate_tree_seeded(
+            pool,
+            target,
+            x_anchor,
+            pos,
+            max_nodes,
+            tau_stop,
+            &[],
+        )
+    }
+
+    /// Run ONE single-job fused bidirectional block forward with optional CoPyro prefix slot
+    /// seeding (`seed_toks` replaces `[MASK]` in slots `1..=s`) and emit a rich [`CandidateTree`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_candidate_tree_seeded<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        target: &Engine,
+        x_anchor: u32,
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        seed_toks: &[u32],
+    ) -> CandidateTree {
         let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
         let max_d = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
         let mut cand = CandidateTree::root_only(x_anchor);
@@ -2433,6 +2458,7 @@ impl DsparkModel {
             max_d,
             0.0,
             ConfMode::PerToken,
+            seed_toks,
             Some((&mut cand, max_nodes, tau_stop)),
         );
         cand
@@ -2448,6 +2474,7 @@ impl DsparkModel {
         max_drafts: usize,
         conf_thresh: f32,
         conf_mode: ConfMode,
+        seed_toks: &[u32],
         tree_req: Option<(&mut CandidateTree, usize, f32)>,
     ) -> (Vec<u32>, Vec<f32>) {
         let max_d = max_drafts.min(self.cfg.max_draft_tokens());
@@ -2515,6 +2542,13 @@ impl DsparkModel {
         };
         let embd_ref = *target.weights().get(target.plan.embd);
         let full_lm_head = *target.weights().get(target.plan.output);
+        let mut seed_arr = [0u32; MAX_LANES];
+        let n_seed = seed_toks
+            .len()
+            .min(n_blk.saturating_sub(1))
+            .min(COPYRO_MAX_SEED_SLOTS)
+            .min(MAX_LANES);
+        seed_arr[..n_seed].copy_from_slice(&seed_toks[..n_seed]);
 
         // Output slots written by thread 0 at the end of the single persistent job (in Top-64 mode).
         let mut out_drafts = [0u32; MAX_LANES];
@@ -2633,11 +2667,17 @@ impl DsparkModel {
                 };
 
                 // ---------------------------------------------------------------
-                // Phase 1: Parallel embed [x_anchor, mask, ...] + RoPE cache + zero pad rows
+                // Phase 1: Parallel embed [x_anchor, copyro_seeds..., mask, ...] + RoPE + zero pad
                 // ---------------------------------------------------------------
                 let mut b = tid;
                 while b < n_blk {
-                    let tok = if b == 0 { x_anchor } else { cfg.mask_token_id };
+                    let tok = if b == 0 {
+                        x_anchor
+                    } else if b <= n_seed {
+                        seed_arr[b - 1]
+                    } else {
+                        cfg.mask_token_id
+                    };
                     // SAFETY: each `b` owns disjoint `[b*de..(b+1)*de)` and `[b*hd..(b+1)*hd)`.
                     unsafe {
                         let h_row =
@@ -6027,6 +6067,705 @@ pub fn merge_sam_into_candidate_tree(
 }
 
 // ---------------------------------------------------------------------------
+// <2 MiB Token Recycling + Ouroboros Verified-Phrase Pool + CoPyro Bandit
+// ---------------------------------------------------------------------------
+
+/// Fixed bucket count for [`TokenRecycler`] (`65536 * 8 * 4 B = 2.00 MiB` exact).
+pub const TOKEN_RECYCLER_BUCKETS: usize = 65_536;
+/// Number of LRU-ordered next-token slots per bucket in [`TokenRecycler`].
+pub const TOKEN_RECYCLER_WAYS: usize = 8;
+/// Empty-slot sentinel inside [`TokenRecycler`].
+pub const TOKEN_RECYCLER_EMPTY: u32 = u32::MAX;
+/// Cap on per-bucket dirty tracking before `reset()` falls back to a bulk zero fill.
+const TOKEN_RECYCLER_DIRTY_CAP: usize = 8_192;
+
+/// Fixed-footprint (`2.0 MiB`) zero-allocation LRU adjacency table harvesting every active
+/// target-verified `(vtoks[i] -> argmax[i])` transition across both accepted and rejected lanes.
+///
+/// Keyed by `prev_tok & 0xFFFF` (collision-free for the 65,536 most frequent BPE IDs) with
+/// 8-way MRU-ordered next-token predictions (`< 2 us/step` update & lookup).
+pub struct TokenRecycler {
+    table: Box<[[u32; TOKEN_RECYCLER_WAYS]; TOKEN_RECYCLER_BUCKETS]>,
+    dirty: Vec<u16>,
+    dirty_overflow: bool,
+    updates: u64,
+}
+
+impl Default for TokenRecycler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokenRecycler {
+    pub fn new() -> Self {
+        let table: Box<[[u32; TOKEN_RECYCLER_WAYS]; TOKEN_RECYCLER_BUCKETS]> =
+            vec![[TOKEN_RECYCLER_EMPTY; TOKEN_RECYCLER_WAYS]; TOKEN_RECYCLER_BUCKETS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("TokenRecycler bucket dimensions");
+        Self {
+            table,
+            dirty: Vec::new(),
+            dirty_overflow: false,
+            updates: 0,
+        }
+    }
+
+    #[inline]
+    fn bucket_index(prev_tok: u32) -> usize {
+        (prev_tok as usize) & (TOKEN_RECYCLER_BUCKETS - 1)
+    }
+
+    /// Total heap memory footprint in bytes (`<= 2.1 MiB` guaranteed).
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<[[u32; TOKEN_RECYCLER_WAYS]; TOKEN_RECYCLER_BUCKETS]>()
+            + self.dirty.capacity() * std::mem::size_of::<u16>()
+    }
+
+    /// Number of observed transitions since the last [`reset`](Self::reset).
+    #[inline]
+    pub fn updates(&self) -> u64 {
+        self.updates
+    }
+
+    /// Record one target-verified `(prev_tok -> next_tok)` transition in MRU order.
+    #[inline]
+    pub fn observe(&mut self, prev_tok: u32, next_tok: u32) {
+        if prev_tok == TOKEN_RECYCLER_EMPTY || next_tok == TOKEN_RECYCLER_EMPTY {
+            return;
+        }
+        let b = Self::bucket_index(prev_tok);
+        let row = &mut self.table[b];
+        if !self.dirty_overflow && row[0] == TOKEN_RECYCLER_EMPTY {
+            if self.dirty.len() < TOKEN_RECYCLER_DIRTY_CAP {
+                self.dirty.push(b as u16);
+            } else {
+                self.dirty_overflow = true;
+                self.dirty.clear();
+            }
+        }
+        if row[0] == next_tok {
+            self.updates += 1;
+            return;
+        }
+        let pos = row.iter().position(|&t| t == next_tok);
+        let shift_end = pos.unwrap_or(TOKEN_RECYCLER_WAYS - 1);
+        row.copy_within(0..shift_end, 1);
+        row[0] = next_tok;
+        self.updates += 1;
+    }
+
+    /// Harvest all `n_active` verified `(vtoks[i] -> argmaxes[i])` transitions from a verify step.
+    #[inline]
+    pub fn observe_verify(&mut self, vtoks: &[u32], argmaxes: &[u32]) {
+        let n = vtoks.len().min(argmaxes.len());
+        for i in 0..n {
+            self.observe(vtoks[i], argmaxes[i]);
+        }
+    }
+
+    /// Lookup up to 8 MRU-ordered predicted next tokens for `prev_tok` (zero allocation).
+    #[inline]
+    pub fn lookup(&self, prev_tok: u32) -> &[u32] {
+        if prev_tok == TOKEN_RECYCLER_EMPTY {
+            return &[];
+        }
+        let row = &self.table[Self::bucket_index(prev_tok)];
+        let len = row
+            .iter()
+            .position(|&t| t == TOKEN_RECYCLER_EMPTY)
+            .unwrap_or(TOKEN_RECYCLER_WAYS);
+        &row[..len]
+    }
+
+    /// Follow top-1 MRU predictions from `anchor` up to `max_len` tokens (cycle-guarded).
+    pub fn propose_chain(&self, anchor: u32, max_len: usize, out: &mut Vec<u32>) -> usize {
+        out.clear();
+        if max_len == 0 {
+            return 0;
+        }
+        let mut cur = anchor;
+        for _ in 0..max_len {
+            let cands = self.lookup(cur);
+            let Some(&nxt) = cands.first() else {
+                break;
+            };
+            if nxt == anchor || out.contains(&nxt) {
+                break;
+            }
+            out.push(nxt);
+            cur = nxt;
+        }
+        out.len()
+    }
+
+    /// Clear all recycled transitions (session-scoped, zero cross-user leakage).
+    pub fn reset(&mut self) {
+        if self.dirty_overflow {
+            self.table.fill([TOKEN_RECYCLER_EMPTY; TOKEN_RECYCLER_WAYS]);
+        } else {
+            for &b in &self.dirty {
+                self.table[b as usize] = [TOKEN_RECYCLER_EMPTY; TOKEN_RECYCLER_WAYS];
+            }
+        }
+        self.dirty.clear();
+        self.dirty_overflow = false;
+        self.updates = 0;
+    }
+}
+
+/// Ring capacity (in tokens) for [`OuroborosPool`] (`16,384 * 4 B = 64 KiB`).
+pub const OUROBOROS_RING_CAP: usize = 16_384;
+const OUROBOROS_RING_MASK: usize = OUROBOROS_RING_CAP - 1;
+const OUROBOROS_IDX_CAP: usize = 8_192;
+const OUROBOROS_IDX_MASK: usize = OUROBOROS_IDX_CAP - 1;
+const OUROBOROS_SEP: u32 = u32::MAX;
+
+/// 16K-token ring buffer of target-verified multi-token continuations harvested whenever
+/// `parents[j] == i && argmax[i] == vtoks[j]` across accepted or rejected verify branches.
+///
+/// Indexed by direct-mapped bigram `(prev, anchor)` and unigram `(anchor)` tables for O(1)
+/// zero-allocation lookup (`192 KiB` fixed footprint).
+pub struct OuroborosPool {
+    ring: Box<[u32; OUROBOROS_RING_CAP]>,
+    write_pos: u64,
+    /// Maps `hash2(prev, tok)` -> `logical_pos(tok) + 1` (`0` = empty).
+    bigram_idx: Box<[u64; OUROBOROS_IDX_CAP]>,
+    /// Maps `hash1(tok)` -> `logical_pos(tok) + 1` (`0` = empty).
+    unigram_idx: Box<[u64; OUROBOROS_IDX_CAP]>,
+    phrases_harvested: u64,
+    tokens_harvested: u64,
+}
+
+impl Default for OuroborosPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OuroborosPool {
+    pub fn new() -> Self {
+        let ring: Box<[u32; OUROBOROS_RING_CAP]> = vec![OUROBOROS_SEP; OUROBOROS_RING_CAP]
+            .into_boxed_slice()
+            .try_into()
+            .expect("Ouroboros ring dimensions");
+        let bigram_idx: Box<[u64; OUROBOROS_IDX_CAP]> = vec![0u64; OUROBOROS_IDX_CAP]
+            .into_boxed_slice()
+            .try_into()
+            .expect("Ouroboros bigram index dimensions");
+        let unigram_idx: Box<[u64; OUROBOROS_IDX_CAP]> = vec![0u64; OUROBOROS_IDX_CAP]
+            .into_boxed_slice()
+            .try_into()
+            .expect("Ouroboros unigram index dimensions");
+        Self {
+            ring,
+            write_pos: 0,
+            bigram_idx,
+            unigram_idx,
+            phrases_harvested: 0,
+            tokens_harvested: 0,
+        }
+    }
+
+    #[inline]
+    fn hash1(a: u32) -> usize {
+        let x = a.wrapping_mul(0x9E37_79B1);
+        ((x ^ (x >> 16)) as usize) & OUROBOROS_IDX_MASK
+    }
+
+    #[inline]
+    fn hash2(a: u32, b: u32) -> usize {
+        let x = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
+        ((x ^ (x >> 15)) as usize) & OUROBOROS_IDX_MASK
+    }
+
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<[u32; OUROBOROS_RING_CAP]>()
+            + 2 * std::mem::size_of::<[u64; OUROBOROS_IDX_CAP]>()
+    }
+
+    #[inline]
+    pub fn phrases_harvested(&self) -> u64 {
+        self.phrases_harvested
+    }
+
+    #[inline]
+    pub fn tokens_harvested(&self) -> u64 {
+        self.tokens_harvested
+    }
+
+    /// Push one target-verified phrase (`len >= 2`) into the circular ring and index every
+    /// non-terminal position by unigram and bigram.
+    pub fn push_phrase(&mut self, phrase: &[u32]) {
+        if phrase.len() < 2 || phrase.contains(&OUROBOROS_SEP) {
+            return;
+        }
+        let last_idx = phrase.len() - 1;
+        for (i, &tok) in phrase.iter().enumerate() {
+            let pos = self.write_pos;
+            self.ring[(pos as usize) & OUROBOROS_RING_MASK] = tok;
+            self.write_pos = pos + 1;
+            if i < last_idx {
+                self.unigram_idx[Self::hash1(tok)] = pos + 1;
+                if i >= 1 {
+                    self.bigram_idx[Self::hash2(phrase[i - 1], tok)] = pos + 1;
+                }
+            }
+        }
+        let sep_pos = self.write_pos;
+        self.ring[(sep_pos as usize) & OUROBOROS_RING_MASK] = OUROBOROS_SEP;
+        self.write_pos = sep_pos + 1;
+        self.phrases_harvested += 1;
+        self.tokens_harvested += phrase.len() as u64;
+    }
+
+    /// Extract all maximal target-verified chains (`parents[j] == i && argmaxes[i] == vtoks[j]`)
+    /// from an active verify tree (`n <= MAX_LANES`), emitting `[vtoks[i0], ..., vtoks[im], argmax[im]]`
+    /// (`len >= 3`) into the ring. Returns the number of harvested phrases.
+    pub fn harvest_verify_tree(
+        &mut self,
+        vtoks: &[u32],
+        parents: &[i32],
+        argmaxes: &[u32],
+    ) -> usize {
+        let n = vtoks
+            .len()
+            .min(parents.len())
+            .min(argmaxes.len())
+            .min(MAX_LANES);
+        if n < 2 {
+            return 0;
+        }
+        let mut vchild = [None::<usize>; MAX_LANES];
+        let mut has_vparent = [false; MAX_LANES];
+        for j in 0..n {
+            let p = parents[j];
+            if p >= 0 && (p as usize) < n && (p as usize) != j {
+                let pi = p as usize;
+                if vchild[pi].is_none() && argmaxes[pi] == vtoks[j] {
+                    vchild[pi] = Some(j);
+                    has_vparent[j] = true;
+                }
+            }
+        }
+        let mut harvested = 0usize;
+        let mut phrase = [0u32; MAX_LANES + 1];
+        for start in 0..n {
+            if vchild[start].is_none() || has_vparent[start] {
+                continue;
+            }
+            let mut plen = 0usize;
+            let mut cur = start;
+            phrase[plen] = vtoks[cur];
+            plen += 1;
+            while let Some(nxt) = vchild[cur] {
+                if plen >= MAX_LANES {
+                    break;
+                }
+                phrase[plen] = vtoks[nxt];
+                plen += 1;
+                cur = nxt;
+            }
+            phrase[plen] = argmaxes[cur];
+            plen += 1;
+            self.push_phrase(&phrase[..plen]);
+            harvested += 1;
+        }
+        harvested
+    }
+
+    /// Extract all maximal target-verified chains from a linear verify sequence (`parents[i] = i - 1`).
+    #[inline]
+    pub fn harvest_verify_linear(&mut self, vtoks: &[u32], argmaxes: &[u32]) -> usize {
+        const LINEAR_PARENTS: [i32; MAX_LANES] =
+            [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        let n = vtoks.len().min(argmaxes.len()).min(MAX_LANES);
+        self.harvest_verify_tree(&vtoks[..n], &LINEAR_PARENTS[..n], &argmaxes[..n])
+    }
+
+    fn extract_after(&self, pos: u64, max_len: usize, out: &mut Vec<u32>) -> bool {
+        out.clear();
+        for k in 1..=(max_len as u64) {
+            let p = pos + k;
+            if p >= self.write_pos || self.write_pos - p > OUROBOROS_RING_CAP as u64 {
+                break;
+            }
+            let tok = self.ring[(p as usize) & OUROBOROS_RING_MASK];
+            if tok == OUROBOROS_SEP {
+                break;
+            }
+            out.push(tok);
+        }
+        !out.is_empty()
+    }
+
+    /// Query the latest target-verified continuation following `(prev_tok, anchor)` (returns `2`),
+    /// falling back to `(anchor)` (returns `1`), or `0` on miss.
+    pub fn query(
+        &self,
+        prev_tok: Option<u32>,
+        anchor: u32,
+        max_len: usize,
+        out: &mut Vec<u32>,
+    ) -> usize {
+        out.clear();
+        if max_len == 0 || self.write_pos == 0 || anchor == OUROBOROS_SEP {
+            return 0;
+        }
+        if let Some(p) = prev_tok {
+            if p != OUROBOROS_SEP {
+                let slot = self.bigram_idx[Self::hash2(p, anchor)];
+                if slot > 0 {
+                    let pos = slot - 1;
+                    if pos >= 1
+                        && pos < self.write_pos
+                        && self.write_pos - (pos - 1) <= OUROBOROS_RING_CAP as u64
+                        && self.ring[((pos - 1) as usize) & OUROBOROS_RING_MASK] == p
+                        && self.ring[(pos as usize) & OUROBOROS_RING_MASK] == anchor
+                        && self.extract_after(pos, max_len, out)
+                    {
+                        return 2;
+                    }
+                }
+            }
+        }
+        let slot = self.unigram_idx[Self::hash1(anchor)];
+        if slot > 0 {
+            let pos = slot - 1;
+            if pos < self.write_pos
+                && self.write_pos - pos <= OUROBOROS_RING_CAP as u64
+                && self.ring[(pos as usize) & OUROBOROS_RING_MASK] == anchor
+                && self.extract_after(pos, max_len, out)
+            {
+                return 1;
+            }
+        }
+        0
+    }
+
+    /// Clear all stored phrases and indices (session-scoped, zero cross-user leakage).
+    pub fn reset(&mut self) {
+        self.ring.fill(OUROBOROS_SEP);
+        self.write_pos = 0;
+        self.bigram_idx.fill(0);
+        self.unigram_idx.fill(0);
+        self.phrases_harvested = 0;
+        self.tokens_harvested = 0;
+    }
+}
+
+/// Graft top [`OuroborosPool`] verified phrases and [`TokenRecycler`] MRU continuations into a
+/// [`CandidateTree`] before Sequoia 2D Tree-DP (`select_optimal_subtree_2d`), adding zero-draft-cost
+/// candidate branches that are still strictly verified by the exact target model.
+/// Returns the number of newly added or boosted nodes.
+pub fn merge_recycled_into_candidate_tree(
+    ouroboros: &OuroborosPool,
+    recycler: &TokenRecycler,
+    prev_tok: Option<u32>,
+    x_anchor: u32,
+    max_nodes: usize,
+    tree: &mut CandidateTree,
+) -> usize {
+    let cap = max_nodes.min(TREE_DP_MAX_CAND);
+    if tree.len == 0 || cap <= 1 {
+        return 0;
+    }
+    let mut touched = 0usize;
+    let mut chain = Vec::with_capacity(8);
+
+    // 1. Ouroboros verified phrase continuation (higher prior on bigram match).
+    let tier = ouroboros.query(prev_tok, x_anchor, 8, &mut chain);
+    if tier > 0 {
+        let (base_p, decay) = if tier >= 2 {
+            (0.72f32, 0.85f32)
+        } else {
+            (0.50f32, 0.78f32)
+        };
+        let mut cur = 0usize;
+        let mut s = base_p;
+        for &tok in &chain {
+            let existing =
+                (1..tree.len).find(|&i| tree.parents[i] == cur as i32 && tree.tokens[i] == tok);
+            if let Some(idx) = existing {
+                let boosted = tree.raw_survivals[idx].max(s).min(tree.raw_survivals[cur]);
+                if boosted > tree.raw_survivals[idx] {
+                    tree.raw_survivals[idx] = boosted;
+                    touched += 1;
+                }
+                cur = idx;
+            } else if tree.len < cap {
+                if let Some(idx) = tree.push(cur, tok, s) {
+                    cur = idx;
+                    touched += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+            s *= decay;
+        }
+    }
+
+    // 2. TokenRecycler top-3 MRU direct children + 2-hop chain from MRU #0.
+    let direct = recycler.lookup(x_anchor);
+    const REC_PRIORS: [f32; 3] = [0.46, 0.30, 0.20];
+    for (rank, &tok) in direct.iter().take(3).enumerate() {
+        let p0 = REC_PRIORS[rank];
+        let existing = (1..tree.len).find(|&i| tree.parents[i] == 0 && tree.tokens[i] == tok);
+        let node_idx = if let Some(idx) = existing {
+            let boosted = tree.raw_survivals[idx].max(p0).min(1.0);
+            if boosted > tree.raw_survivals[idx] {
+                tree.raw_survivals[idx] = boosted;
+                touched += 1;
+            }
+            Some(idx)
+        } else if tree.len < cap {
+            let idx = tree.push(0, tok, p0);
+            if idx.is_some() {
+                touched += 1;
+            }
+            idx
+        } else {
+            None
+        };
+        if rank == 0 {
+            if let Some(mut cur) = node_idx {
+                let mut cur_tok = tok;
+                let mut s = tree.raw_survivals[cur] * 0.72;
+                for _ in 0..2 {
+                    let Some(&nxt) = recycler.lookup(cur_tok).first() else {
+                        break;
+                    };
+                    if nxt == x_anchor || nxt == cur_tok {
+                        break;
+                    }
+                    if let Some(idx) = (1..tree.len)
+                        .find(|&i| tree.parents[i] == cur as i32 && tree.tokens[i] == nxt)
+                    {
+                        cur = idx;
+                        cur_tok = nxt;
+                        s *= 0.72;
+                        continue;
+                    }
+                    if tree.len >= cap {
+                        break;
+                    }
+                    if let Some(idx) = tree.push(cur, nxt, s) {
+                        cur = idx;
+                        cur_tok = nxt;
+                        touched += 1;
+                        s *= 0.72;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    touched
+}
+
+/// Default per-arm exploration steps (`16 + 16`) for [`CoPyroBandit`].
+pub const COPYRO_EXPLORE_PER_ARM: u32 = 16;
+/// Maximum prefix draft slots seeded by CoPyro (leaving tail slots as `[MASK]` for continuation).
+pub const COPYRO_MAX_SEED_SLOTS: usize = 4;
+
+/// Arm selected by [`CoPyroBandit`] on a step with a short partial copy candidate (`len >= 2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoPyroArm {
+    MaskOnly,
+    Seeded,
+}
+
+/// Self-tuning online EWMA acceptance bandit gating CoPyro non-`[MASK]` draft slot seeding.
+///
+/// Runs a conservative paired A/B exploration window (`16 + 16` steps by default) comparing
+/// CoPyro-seeded vs pure-`[MASK]` mean acceptance on steps with short partial SAM/Ouroboros
+/// matches, and auto-disables CoPyro if seeded EWMA acceptance ever drops to or below pure-`[MASK]`.
+#[derive(Clone, Debug)]
+pub struct CoPyroBandit {
+    explore_per_arm: u32,
+    mask_steps: u32,
+    seeded_steps: u32,
+    mask_ewma: f32,
+    seeded_ewma: f32,
+    default_disabled: bool,
+    disabled: bool,
+    next_explore_seeded: bool,
+    pub seeded_applied: u64,
+}
+
+impl Default for CoPyroBandit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoPyroBandit {
+    pub fn new() -> Self {
+        let mut b = Self::with_explore_per_arm(COPYRO_EXPLORE_PER_ARM);
+        let enabled = std::env::var("OXE_SPEC_COPYRO")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+            .unwrap_or(false);
+        b.default_disabled = !enabled;
+        b.disabled = !enabled;
+        b
+    }
+
+    pub fn with_explore_per_arm(explore_per_arm: u32) -> Self {
+        Self {
+            explore_per_arm: explore_per_arm.max(1),
+            mask_steps: 0,
+            seeded_steps: 0,
+            mask_ewma: 0.0,
+            seeded_ewma: 0.0,
+            default_disabled: false,
+            disabled: false,
+            next_explore_seeded: false,
+            seeded_applied: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.mask_steps = 0;
+        self.seeded_steps = 0;
+        self.mask_ewma = 0.0;
+        self.seeded_ewma = 0.0;
+        self.disabled = self.default_disabled;
+        self.next_explore_seeded = false;
+        self.seeded_applied = 0;
+    }
+
+    #[inline]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    #[inline]
+    pub fn is_exploring(&self) -> bool {
+        !self.disabled
+            && (self.mask_steps < self.explore_per_arm || self.seeded_steps < self.explore_per_arm)
+    }
+
+    #[inline]
+    pub fn mask_ewma(&self) -> f32 {
+        self.mask_ewma
+    }
+
+    #[inline]
+    pub fn seeded_ewma(&self) -> f32 {
+        self.seeded_ewma
+    }
+
+    #[inline]
+    pub fn mask_steps(&self) -> u32 {
+        self.mask_steps
+    }
+
+    #[inline]
+    pub fn seeded_steps(&self) -> u32 {
+        self.seeded_steps
+    }
+
+    /// Choose whether to seed prefix draft slots with copy tokens or use pure `[MASK]`.
+    #[inline]
+    pub fn choose_arm(&self) -> CoPyroArm {
+        if self.disabled {
+            return CoPyroArm::MaskOnly;
+        }
+        if self.mask_steps < self.explore_per_arm || self.seeded_steps < self.explore_per_arm {
+            if (self.next_explore_seeded && self.seeded_steps < self.explore_per_arm)
+                || self.mask_steps >= self.explore_per_arm
+            {
+                return CoPyroArm::Seeded;
+            }
+            return CoPyroArm::MaskOnly;
+        }
+        if self.seeded_ewma <= self.mask_ewma {
+            return CoPyroArm::MaskOnly;
+        }
+        // Keep the pure-[MASK] baseline calibrated with a 1-in-16 control probe after exploration.
+        let post = self.seeded_steps.saturating_sub(self.explore_per_arm);
+        if post > 0 && post % 16 == 0 && self.mask_steps < self.explore_per_arm + (post / 16) {
+            return CoPyroArm::MaskOnly;
+        }
+        CoPyroArm::Seeded
+    }
+
+    /// Record exact target-verified accepted count for the chosen arm and update auto-disable gate.
+    #[inline]
+    pub fn observe(&mut self, arm: CoPyroArm, accepted: usize) {
+        let a = accepted as f32;
+        match arm {
+            CoPyroArm::MaskOnly => {
+                self.mask_steps = self.mask_steps.saturating_add(1);
+                if self.mask_steps <= self.explore_per_arm {
+                    self.mask_ewma += (a - self.mask_ewma) / self.mask_steps as f32;
+                } else {
+                    self.mask_ewma = 0.875 * self.mask_ewma + 0.125 * a;
+                }
+                self.next_explore_seeded = true;
+            }
+            CoPyroArm::Seeded => {
+                self.seeded_steps = self.seeded_steps.saturating_add(1);
+                self.seeded_applied = self.seeded_applied.saturating_add(1);
+                if self.seeded_steps <= self.explore_per_arm {
+                    self.seeded_ewma += (a - self.seeded_ewma) / self.seeded_steps as f32;
+                } else {
+                    self.seeded_ewma = 0.875 * self.seeded_ewma + 0.125 * a;
+                }
+                self.next_explore_seeded = false;
+            }
+        }
+        if self.mask_steps >= self.explore_per_arm
+            && self.seeded_steps >= self.explore_per_arm
+            && self.seeded_ewma <= self.mask_ewma
+        {
+            self.disabled = true;
+        }
+    }
+}
+
+/// Probe live SAM (`min_match >= 2`) or [`OuroborosPool`] for a short partial copy prefix
+/// (`2 <= len <= min(max_seed, COPYRO_MAX_SEED_SLOTS)`) suitable for CoPyro non-`[MASK]` seeding.
+pub fn query_copyro_seed(
+    sam: &SuffixAutomaton,
+    sam_aligned: bool,
+    ouroboros: &OuroborosPool,
+    prev_tok: Option<u32>,
+    anchor: u32,
+    max_seed: usize,
+    out: &mut Vec<u32>,
+) -> bool {
+    out.clear();
+    let cap = max_seed.min(COPYRO_MAX_SEED_SLOTS);
+    if cap < 2 {
+        return false;
+    }
+    if sam_aligned && sam.try_draft(anchor, 2, 2, cap, out) && out.len() >= 2 {
+        return true;
+    }
+    out.clear();
+    let tier = ouroboros.query(prev_tok, anchor, cap, out);
+    if tier >= 1 && out.len() >= 2 {
+        return true;
+    }
+    out.clear();
+    false
+}
+
+// ---------------------------------------------------------------------------
 // Snapshot & Persistence Metadata for DSparkDriver
 // ---------------------------------------------------------------------------
 
@@ -6138,6 +6877,9 @@ pub struct DsparkDriver {
     pub two_block_enabled: bool,
     pub cost_model: SpecCostModel,
     pub sam: SuffixAutomaton,
+    pub recycler: TokenRecycler,
+    pub ouroboros: OuroborosPool,
+    pub copyro_bandit: CoPyroBandit,
     pub stats: DsparkStats,
     /// Last speculative step `(pos0, committed_count)` for `rewind()`.
     last: Option<(usize, usize)>,
@@ -6149,6 +6891,8 @@ pub struct DsparkDriver {
     commit_taps: Vec<f32>,
     /// Reusable buffer for SAM bypass drafts.
     sam_draft_buf: Vec<u32>,
+    /// Reusable buffer for CoPyro non-`[MASK]` slot seed tokens.
+    copyro_seed_buf: Vec<u32>,
 }
 
 impl DsparkDriver {
@@ -6181,12 +6925,16 @@ impl DsparkDriver {
                 eng.plan.desc.n_expert_used,
             ),
             sam: SuffixAutomaton::new(),
+            recycler: TokenRecycler::new(),
+            ouroboros: OuroborosPool::new(),
+            copyro_bandit: CoPyroBandit::new(),
             stats: DsparkStats::default(),
             last: None,
             last_path: [0; MAX_LANES],
             last_path_len: 0,
             commit_taps: Vec::with_capacity(MAX_LANES * tap_dim),
             sam_draft_buf: Vec::with_capacity(MAX_LANES),
+            copyro_seed_buf: Vec::with_capacity(COPYRO_MAX_SEED_SLOTS),
         })
     }
 
@@ -6219,13 +6967,23 @@ impl DsparkDriver {
     pub fn reset(&mut self) {
         self.model.reset();
         self.sam.reset();
+        self.recycler.reset();
+        self.ouroboros.reset();
+        self.copyro_bandit.reset();
         self.last = None;
     }
 
     /// Re-sync draft KV position and SAM after an engine rewind or snapshot restore.
     pub fn sync(&mut self, pos: usize) {
+        let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
+        if prev > pos.saturating_add(256) || pos < 64 {
+            self.recycler.reset();
+            self.ouroboros.reset();
+            self.cost_model =
+                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        }
         self.last = None;
     }
 
@@ -6264,6 +7022,9 @@ impl DsparkDriver {
         self.model.pending_count = 0;
         self.model.kv.len = snap.kv_len;
         self.sam.rebuild_from(&snap.sam_tokens);
+        self.recycler.reset();
+        self.ouroboros.reset();
+        self.copyro_bandit.reset();
         self.model.observe_tokens(&snap.sam_tokens);
         self.last = None;
     }
@@ -6330,6 +7091,9 @@ impl DsparkDriver {
         self.model.pending_count = 0;
         self.model.kv.len = kv_len;
         self.sam.rebuild_from(&sam_tokens);
+        self.recycler.reset();
+        self.ouroboros.reset();
+        self.copyro_bandit.reset();
         self.model.observe_tokens(&sam_tokens);
         self.last = None;
         Ok(())
@@ -6459,6 +7223,8 @@ impl DsparkDriver {
             vt[0] = x;
             vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
             let g = eng.verify(pool, &vt[..=k]);
+            self.recycler.observe_verify(&vt[..=k], &g[..=k]);
+            self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
             let mut a = 0usize;
             while a < k && self.sam_draft_buf[a] == g[a] {
                 a += 1;
@@ -6502,6 +7268,25 @@ impl DsparkDriver {
         }
 
         // 2. Neural fused single-job Tree-DSpark candidate expansion (lazily flushes pending_taps!).
+        let prev_tok = self.sam.tokens().last().copied();
+        let copyro_arm = if query_copyro_seed(
+            &self.sam,
+            self.sam_enabled && self.sam.len() == p,
+            &self.ouroboros,
+            prev_tok,
+            x,
+            k_max.saturating_sub(1).max(2).min(k_max),
+            &mut self.copyro_seed_buf,
+        ) {
+            Some(self.copyro_bandit.choose_arm())
+        } else {
+            None
+        };
+        let seed_slice: &[u32] = if copyro_arm == Some(CoPyroArm::Seeded) {
+            &self.copyro_seed_buf
+        } else {
+            &[]
+        };
         let t0 = Instant::now();
         let budget = if self.depth >= single_cap {
             max_verify
@@ -6509,15 +7294,16 @@ impl DsparkDriver {
             (k_max + 1).min(max_verify)
         };
         let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
-        let mut cand = self.model.draft_block_candidate_tree(
+        let mut cand = self.model.draft_block_candidate_tree_seeded(
             pool,
             eng,
             x,
             p,
             cand_cap,
             DEFAULT_DSPARK_TREE_TAU_STOP,
+            seed_slice,
         );
-        // 2b. Unified Hybrid SAM (min>=2) + N-gram + DSpark candidate merge (0.00 ms on miss).
+        // 2b. Unified Hybrid SAM (min>=2) + N-gram + Ouroboros + TokenRecycling merge (0.00 ms).
         if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
             merge_sam_into_candidate_tree(
                 &self.sam,
@@ -6527,6 +7313,14 @@ impl DsparkDriver {
                 &mut cand,
             );
         }
+        merge_recycled_into_candidate_tree(
+            &self.ouroboros,
+            &self.recycler,
+            prev_tok,
+            x,
+            cand_cap,
+            &mut cand,
+        );
         let t1_b1 = Instant::now();
         let b1_draft_ms = (t1_b1 - t0).as_secs_f64() * 1e3;
         self.cost_model.observe_draft(b1_draft_ms);
@@ -6595,6 +7389,13 @@ impl DsparkDriver {
             Some(&tree.parents[..n]),
             &tree.survivals[..n],
         );
+        self.recycler
+            .observe_verify(&tree.tokens[..active], &g[..active]);
+        self.ouroboros.harvest_verify_tree(
+            &tree.tokens[..active],
+            &tree.parents[..active],
+            &g[..active],
+        );
 
         // Walk accepted root-to-node path strictly within surviving lanes `0..active`.
         let mut path = [0usize; MAX_LANES];
@@ -6621,6 +7422,9 @@ impl DsparkDriver {
             }
         }
         let a = commit_m - 1;
+        if let Some(arm) = copyro_arm {
+            self.copyro_bandit.observe(arm, a);
+        }
         eng.commit_tree(&path[..commit_m]);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -6722,6 +7526,8 @@ impl DsparkDriver {
             vt[0] = x;
             vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
             let g = eng.verify(pool, &vt[..=k]);
+            self.recycler.observe_verify(&vt[..=k], &g[..=k]);
+            self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
             let mut a = 0usize;
             while a < k && self.sam_draft_buf[a] == g[a] {
                 a += 1;
@@ -6807,6 +7613,8 @@ impl DsparkDriver {
         vt[0] = x;
         vt[1..=k].copy_from_slice(&drafts[..k]);
         let g = eng.verify(pool, &vt[..=k]);
+        self.recycler.observe_verify(&vt[..=k], &g[..=k]);
+        self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
         let mut a = 0usize;
         while a < k && drafts[a] == g[a] {
             a += 1;
@@ -10123,6 +10931,7 @@ impl DFlash2Model {
             pos,
             max_drafts,
             external_lm_head,
+            None,
             Some(&mut out),
             None,
             None,
@@ -10149,6 +10958,32 @@ impl DFlash2Model {
         tau_stop: f32,
         external_lm_head: Option<ExternalLmHead>,
     ) -> DFlash2TreeDraft {
+        self.draft_tree_block_seeded(
+            pool,
+            x_anchor,
+            anchor_emb,
+            pos,
+            max_nodes,
+            tau_stop,
+            external_lm_head,
+            None,
+        )
+    }
+
+    /// Variant of [`draft_tree_block`](Self::draft_tree_block) supporting optional CoPyro prefix
+    /// slot seeding (`seed_embs`: flat `[s * n_embd]` embeddings replacing `[MASK]` in slots `1..=s`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree_block_seeded<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        external_lm_head: Option<ExternalLmHead>,
+        seed_embs: Option<&[f32]>,
+    ) -> DFlash2TreeDraft {
         let max_nodes = max_nodes.clamp(1, DFLASH2_MAX_TREE);
         let max_drafts = max_nodes.saturating_sub(1);
         let mut out = DFlash2TreeDraft::default();
@@ -10169,6 +11004,7 @@ impl DFlash2Model {
             pos,
             max_drafts,
             external_lm_head,
+            seed_embs,
             None,
             Some(&mut out),
             None,
@@ -10192,6 +11028,32 @@ impl DFlash2Model {
         tau_stop: f32,
         external_lm_head: Option<ExternalLmHead>,
     ) -> CandidateTree {
+        self.draft_candidate_tree_seeded(
+            pool,
+            x_anchor,
+            anchor_emb,
+            pos,
+            max_nodes,
+            tau_stop,
+            external_lm_head,
+            None,
+        )
+    }
+
+    /// Variant of [`draft_candidate_tree`](Self::draft_candidate_tree) supporting optional CoPyro
+    /// prefix slot seeding (`seed_embs`: flat `[s * n_embd]` embeddings replacing `[MASK]` in slots `1..=s`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_candidate_tree_seeded<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        external_lm_head: Option<ExternalLmHead>,
+        seed_embs: Option<&[f32]>,
+    ) -> CandidateTree {
         let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
         let max_drafts = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
         let mut out = CandidateTree::root_only(x_anchor);
@@ -10206,6 +11068,7 @@ impl DFlash2Model {
             pos,
             max_drafts,
             external_lm_head,
+            seed_embs,
             None,
             None,
             Some(&mut out),
@@ -10225,6 +11088,7 @@ impl DFlash2Model {
         pos: usize,
         max_drafts: usize,
         external_lm_head: Option<ExternalLmHead>,
+        seed_embs: Option<&[f32]>,
         mut linear_out: Option<&mut DFlash2Draft>,
         mut tree_out: Option<&mut DFlash2TreeDraft>,
         mut cand_out: Option<&mut CandidateTree>,
@@ -10298,8 +11162,23 @@ impl DFlash2Model {
         }
 
         // Fill Phase 1 embeddings on caller thread before launching the single job (~3 us).
+        // When CoPyro prefix seeding is active (`seed_embs = Some(...)`), slots `1..=n_seed`
+        // receive the copied token embeddings instead of `[MASK]`.
         self.scratch.h[..de].copy_from_slice(&anchor_emb[..de]);
-        for b in 1..n_blk {
+        let n_seed = seed_embs
+            .map(|embs| {
+                (embs.len() / de)
+                    .min(n_blk.saturating_sub(1))
+                    .min(COPYRO_MAX_SEED_SLOTS)
+            })
+            .unwrap_or(0);
+        if let Some(embs) = seed_embs {
+            for b in 0..n_seed {
+                self.scratch.h[(b + 1) * de..(b + 2) * de]
+                    .copy_from_slice(&embs[b * de..(b + 1) * de]);
+            }
+        }
+        for b in (1 + n_seed)..n_blk {
             self.scratch.h[b * de..(b + 1) * de].copy_from_slice(&self.mask_emb[..de]);
         }
 
@@ -12293,6 +13172,9 @@ pub struct DFlash2Driver {
     pub two_block_enabled: bool,
     pub cost_model: SpecCostModel,
     pub sam: SuffixAutomaton,
+    pub recycler: TokenRecycler,
+    pub ouroboros: OuroborosPool,
+    pub copyro_bandit: CoPyroBandit,
     pub stats: DsparkStats,
     last: Option<(usize, usize)>,
     last_path: [usize; MAX_LANES],
@@ -12300,6 +13182,8 @@ pub struct DFlash2Driver {
     commit_taps: Vec<f32>,
     sam_draft_buf: Vec<u32>,
     anchor_emb_buf: Vec<f32>,
+    copyro_seed_buf: Vec<u32>,
+    copyro_emb_buf: Vec<f32>,
 }
 
 impl DFlash2Driver {
@@ -12328,6 +13212,9 @@ impl DFlash2Driver {
                 eng.plan.desc.n_expert_used,
             ),
             sam: SuffixAutomaton::new(),
+            recycler: TokenRecycler::new(),
+            ouroboros: OuroborosPool::new(),
+            copyro_bandit: CoPyroBandit::new(),
             stats: DsparkStats::default(),
             last: None,
             last_path: [0; MAX_LANES],
@@ -12335,6 +13222,8 @@ impl DFlash2Driver {
             commit_taps: Vec::with_capacity(MAX_LANES * tap_dim),
             sam_draft_buf: Vec::with_capacity(MAX_LANES),
             anchor_emb_buf: vec![0.0f32; de],
+            copyro_seed_buf: Vec::with_capacity(COPYRO_MAX_SEED_SLOTS),
+            copyro_emb_buf: vec![0.0f32; COPYRO_MAX_SEED_SLOTS * de],
         })
     }
 
@@ -12369,12 +13258,22 @@ impl DFlash2Driver {
     pub fn reset(&mut self) {
         self.model.reset();
         self.sam.reset();
+        self.recycler.reset();
+        self.ouroboros.reset();
+        self.copyro_bandit.reset();
         self.last = None;
     }
 
     pub fn sync(&mut self, pos: usize) {
+        let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
+        if prev > pos.saturating_add(256) || pos < 64 {
+            self.recycler.reset();
+            self.ouroboros.reset();
+            self.cost_model =
+                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        }
         self.last = None;
     }
 
@@ -12409,6 +13308,9 @@ impl DFlash2Driver {
         self.model.kv.logical_len = snap.kv_len;
         self.model.kv.valid_start = snap.kv_len.saturating_sub(self.model.kv.cap);
         self.sam.rebuild_from(&snap.sam_tokens);
+        self.recycler.reset();
+        self.ouroboros.reset();
+        self.copyro_bandit.reset();
         self.model.observe_tokens(&snap.sam_tokens);
         self.last = None;
     }
@@ -12478,6 +13380,9 @@ impl DFlash2Driver {
         self.model.kv.logical_len = kv_len;
         self.model.kv.valid_start = valid_start;
         self.sam.rebuild_from(&sam_tokens);
+        self.recycler.reset();
+        self.ouroboros.reset();
+        self.copyro_bandit.reset();
         self.model.observe_tokens(&sam_tokens);
         self.last = None;
         Ok(())
@@ -12589,6 +13494,8 @@ impl DFlash2Driver {
             vt[0] = x;
             vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
             let g = eng.verify(pool, &vt[..=k]);
+            self.recycler.observe_verify(&vt[..=k], &g[..=k]);
+            self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
             let mut a = 0usize;
             while a < k && self.sam_draft_buf[a] == g[a] {
                 a += 1;
@@ -12642,10 +13549,44 @@ impl DFlash2Driver {
         } else {
             (k_max + 1).min(max_verify)
         };
+        let prev_tok = self.sam.tokens().last().copied();
         let use_tree = self.tree_enabled && eng.plan.desc.n_recurrent() == 0;
+        let mut copyro_arm: Option<CoPyroArm> = None;
         let mut cand = if use_tree {
             let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
-            let mut c = self.model.draft_candidate_tree(
+            let de = self.model.cfg.n_embd;
+            let seed_embs: Option<&[f32]> = if query_copyro_seed(
+                &self.sam,
+                self.sam_enabled && self.sam.len() == p,
+                &self.ouroboros,
+                prev_tok,
+                x,
+                k_max.saturating_sub(1).max(2).min(k_max),
+                &mut self.copyro_seed_buf,
+            ) {
+                let arm = self.copyro_bandit.choose_arm();
+                copyro_arm = Some(arm);
+                if arm == CoPyroArm::Seeded {
+                    let n_seed = self.copyro_seed_buf.len().min(COPYRO_MAX_SEED_SLOTS);
+                    if self.copyro_emb_buf.len() < n_seed * de {
+                        self.copyro_emb_buf.resize(n_seed * de, 0.0);
+                    }
+                    for (i, &stok) in self.copyro_seed_buf[..n_seed].iter().enumerate() {
+                        embed_token(
+                            eng,
+                            &embd_ref,
+                            stok as usize,
+                            &mut self.copyro_emb_buf[i * de..(i + 1) * de],
+                        );
+                    }
+                    Some(&self.copyro_emb_buf[..n_seed * de])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut c = self.model.draft_candidate_tree_seeded(
                 pool,
                 x,
                 &self.anchor_emb_buf,
@@ -12653,6 +13594,7 @@ impl DFlash2Driver {
                 cand_cap,
                 DEFAULT_DFLASH2_TREE_TAU_STOP,
                 ext_lm,
+                seed_embs,
             );
             if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
                 merge_sam_into_candidate_tree(
@@ -12663,6 +13605,14 @@ impl DFlash2Driver {
                     &mut c,
                 );
             }
+            merge_recycled_into_candidate_tree(
+                &self.ouroboros,
+                &self.recycler,
+                prev_tok,
+                x,
+                cand_cap,
+                &mut c,
+            );
             c
         } else {
             let lin = self
@@ -12740,6 +13690,13 @@ impl DFlash2Driver {
             is_tree.then_some(&tree.parents[..n]),
             &tree.survivals[..n],
         );
+        self.recycler
+            .observe_verify(&tree.tokens[..active], &g[..active]);
+        self.ouroboros.harvest_verify_tree(
+            &tree.tokens[..active],
+            &tree.parents[..active],
+            &g[..active],
+        );
 
         let mut path = [0usize; MAX_LANES];
         let mut commit_m = 1usize;
@@ -12765,6 +13722,9 @@ impl DFlash2Driver {
             }
         }
         let a = commit_m - 1;
+        if let Some(arm) = copyro_arm {
+            self.copyro_bandit.observe(arm, a);
+        }
         if is_tree {
             eng.commit_tree(&path[..commit_m]);
         } else {
@@ -15512,5 +16472,237 @@ mod tests {
                 "split_m_pad({m}) under-covered: m4={m4} + rem={rem} < {m}"
             );
         }
+    }
+
+    #[test]
+    fn token_recycler_lru_lookup_reset_and_footprint() {
+        let mut rec = TokenRecycler::new();
+        assert!(
+            rec.memory_bytes() <= (21 * 1024 * 1024) / 10,
+            "TokenRecycler footprint {} exceeds 2.1 MiB",
+            rec.memory_bytes()
+        );
+        assert!(rec.lookup(42).is_empty());
+
+        // Insert 10 distinct targets under token 42; only latest 8 survive in MRU order.
+        for nxt in 100..110u32 {
+            rec.observe(42, nxt);
+        }
+        assert_eq!(rec.lookup(42), &[109, 108, 107, 106, 105, 104, 103, 102]);
+
+        // Re-observing an older entry promotes it to MRU slot 0 without duplicating.
+        rec.observe(42, 104);
+        assert_eq!(rec.lookup(42), &[104, 109, 108, 107, 106, 105, 103, 102]);
+
+        // observe_verify harvests all active transitions and propose_chain follows MRU with cycle guard.
+        rec.observe_verify(&[10, 20, 30, 40], &[20, 30, 40, 10]);
+        let mut chain = Vec::new();
+        assert_eq!(rec.propose_chain(10, 6, &mut chain), 3);
+        assert_eq!(chain, vec![20, 30, 40]);
+
+        // Reset via dirty-list fast path leaves zero stale entries.
+        rec.reset();
+        assert!(rec.lookup(42).is_empty());
+        assert!(rec.lookup(10).is_empty());
+        assert_eq!(rec.updates(), 0);
+
+        // Overflow dirty tracking (> 8192 buckets) and verify bulk reset clears every bucket.
+        for tok in 0..9_000u32 {
+            rec.observe(tok, tok + 1);
+        }
+        assert!(rec.memory_bytes() <= (21 * 1024 * 1024) / 10);
+        assert_eq!(rec.lookup(8_999), &[9_000]);
+        rec.reset();
+        assert!(rec.lookup(0).is_empty());
+        assert!(rec.lookup(8_999).is_empty());
+    }
+
+    #[test]
+    fn ouroboros_pool_harvests_rejected_subtree_chains_and_wraps_ring() {
+        let mut pool = OuroborosPool::new();
+        assert!(pool.memory_bytes() <= 256 * 1024);
+
+        // Tree: root 0 (tok=10) has two children:
+        //   - branch A (accepted): 1 (tok=11) -> 2 (tok=12)
+        //   - branch B (REJECTED): 3 (tok=20) -> 4 (tok=21) -> 5 (tok=22)
+        // Target argmaxes:
+        //   lane 0 -> 11 (matches branch A, rejects branch B!)
+        //   lane 1 -> 99 (stops branch A)
+        //   lane 2 -> 88
+        //   lane 3 -> 21 (matches lane 4 inside REJECTED branch B!)
+        //   lane 4 -> 22 (matches lane 5 inside REJECTED branch B!)
+        //   lane 5 -> 23 (verified tail of REJECTED branch B!)
+        let vtoks = [10u32, 11, 12, 20, 21, 22];
+        let parents = [-1i32, 0, 1, 0, 3, 4];
+        let argmaxes = [11u32, 99, 88, 21, 22, 23];
+
+        let n_phrases = pool.harvest_verify_tree(&vtoks, &parents, &argmaxes);
+        assert_eq!(n_phrases, 2); // accepted [10, 11, 99] + rejected [20, 21, 22, 23]
+
+        let mut out = Vec::new();
+        // Bigram query inside the rejected subtree recalls [22, 23].
+        assert_eq!(pool.query(Some(20), 21, 8, &mut out), 2);
+        assert_eq!(out, vec![22, 23]);
+
+        // Unigram query at the rejected branch root recalls [21, 22, 23].
+        assert_eq!(pool.query(None, 20, 8, &mut out), 1);
+        assert_eq!(out, vec![21, 22, 23]);
+
+        // Linear rejected suffix harvesting: lane 0 diverges, lanes 1..4 agree internally.
+        let lin_v = [50u32, 60, 61, 62, 63];
+        let lin_am = [999u32, 61, 62, 63, 64];
+        assert_eq!(pool.harvest_verify_linear(&lin_v, &lin_am), 1);
+        assert_eq!(pool.query(Some(60), 61, 8, &mut out), 2);
+        assert_eq!(out, vec![62, 63, 64]);
+
+        // Wrap the 16K ring completely so the initial [20, 21, 22, 23] phrase is overwritten.
+        for k in 0..5_000u32 {
+            let base = 10_000 + k * 4;
+            pool.push_phrase(&[base, base + 1, base + 2, base + 3]);
+        }
+        assert_eq!(
+            pool.query(Some(20), 21, 8, &mut out),
+            0,
+            "evicted ring entry must not match after wrap"
+        );
+        let recent = 10_000 + 4_999 * 4;
+        assert_eq!(pool.query(Some(recent), recent + 1, 8, &mut out), 2);
+        assert_eq!(out, vec![recent + 2, recent + 3]);
+
+        // Reset clears all harvested phrases cleanly.
+        pool.reset();
+        assert_eq!(pool.query(Some(recent), recent + 1, 8, &mut out), 0);
+        assert_eq!(pool.phrases_harvested(), 0);
+    }
+
+    #[test]
+    fn merge_recycled_into_candidate_tree_grafts_and_feeds_tree_dp() {
+        let mut ouro = OuroborosPool::new();
+        ouro.push_phrase(&[1, 2, 30, 31, 32]);
+        let mut rec = TokenRecycler::new();
+        rec.observe(2, 40);
+        rec.observe(40, 41);
+        rec.observe(2, 50);
+
+        let mut cand = CandidateTree::root_only(2);
+        let n1 = cand.push(0, 10, 0.85).unwrap();
+        let _n2 = cand.push(n1, 11, 0.70).unwrap();
+
+        let touched = merge_recycled_into_candidate_tree(&ouro, &rec, Some(1), 2, 16, &mut cand);
+        assert!(touched >= 4, "expected Ouroboros + recycled nodes grafted");
+
+        // Verify strict topological + duplicate-free + monotonic survival invariants.
+        for i in 1..cand.len {
+            let p = cand.parents[i];
+            assert!(p >= 0 && (p as usize) < i, "non-topological parent at {i}");
+            assert!(
+                cand.raw_survivals[i] <= cand.raw_survivals[p as usize] + 1e-6,
+                "survival increased at {i}"
+            );
+            for j in (i + 1)..cand.len {
+                assert!(
+                    !(cand.parents[j] == p && cand.tokens[j] == cand.tokens[i]),
+                    "duplicate child under parent {p}"
+                );
+            }
+        }
+        // Ouroboros chain [30, 31, 32] must be present in the candidate tree.
+        let idx30 = (1..cand.len)
+            .find(|&i| cand.parents[i] == 0 && cand.tokens[i] == 30)
+            .expect("Ouroboros root child 30 missing");
+        let idx31 = (1..cand.len)
+            .find(|&i| cand.parents[i] == idx30 as i32 && cand.tokens[i] == 31)
+            .expect("Ouroboros chain child 31 missing");
+        assert!(
+            (1..cand.len).any(|i| cand.parents[i] == idx31 as i32 && cand.tokens[i] == 32),
+            "Ouroboros chain child 32 missing"
+        );
+
+        // Must feed cleanly into exact Sequoia 2D Tree-DP.
+        let cost = SpecCostModel::for_model(0, 0);
+        let sel = cost.select_optimal_subtree_2d(&cand, 8, 1.0, 0.0);
+        let tree = sel.to_dspark_tree();
+        assert!(tree.len >= 2 && tree.len <= 8);
+        assert_eq!(tree.tokens[0], 2);
+        for i in 1..tree.len {
+            assert!(tree.parents[i] >= 0 && (tree.parents[i] as usize) < i);
+        }
+    }
+
+    #[test]
+    fn copyro_bandit_explores_enables_and_auto_disables_on_regression() {
+        // Case 1: CoPyro regresses during 16+16 exploration -> auto-disables immediately.
+        let mut b_reg = CoPyroBandit::with_explore_per_arm(COPYRO_EXPLORE_PER_ARM);
+        assert!(b_reg.is_exploring());
+        assert!(!b_reg.is_disabled());
+        for _ in 0..(COPYRO_EXPLORE_PER_ARM * 2) {
+            let arm = b_reg.choose_arm();
+            let acc = match arm {
+                CoPyroArm::MaskOnly => 3,
+                CoPyroArm::Seeded => 1,
+            };
+            b_reg.observe(arm, acc);
+        }
+        assert_eq!(b_reg.mask_steps(), COPYRO_EXPLORE_PER_ARM);
+        assert_eq!(b_reg.seeded_steps(), COPYRO_EXPLORE_PER_ARM);
+        assert!(
+            b_reg.is_disabled(),
+            "bandit must auto-disable when seeded acceptance regresses"
+        );
+        assert_eq!(b_reg.choose_arm(), CoPyroArm::MaskOnly);
+
+        // Case 2: CoPyro improves acceptance during 16+16 exploration -> stays enabled,
+        // then auto-disables if seeded acceptance later drops below pure-[MASK].
+        let mut b_win = CoPyroBandit::with_explore_per_arm(COPYRO_EXPLORE_PER_ARM);
+        for _ in 0..(COPYRO_EXPLORE_PER_ARM * 2) {
+            let arm = b_win.choose_arm();
+            let acc = match arm {
+                CoPyroArm::MaskOnly => 2,
+                CoPyroArm::Seeded => 4,
+            };
+            b_win.observe(arm, acc);
+        }
+        assert!(!b_win.is_exploring());
+        assert!(!b_win.is_disabled());
+        assert_eq!(b_win.choose_arm(), CoPyroArm::Seeded);
+
+        // Simulate domain shift where CoPyro drops to 0 accepted tokens.
+        for _ in 0..32 {
+            let arm = b_win.choose_arm();
+            if b_win.is_disabled() {
+                break;
+            }
+            let acc = match arm {
+                CoPyroArm::MaskOnly => 2,
+                CoPyroArm::Seeded => 0,
+            };
+            b_win.observe(arm, acc);
+        }
+        assert!(
+            b_win.is_disabled(),
+            "bandit must auto-disable after post-exploration regression"
+        );
+        assert_eq!(b_win.choose_arm(), CoPyroArm::MaskOnly);
+
+        // Reset restores clean exploration state.
+        b_win.reset();
+        assert!(b_win.is_exploring());
+        assert!(!b_win.is_disabled());
+
+        // Verify query_copyro_seed falls back cleanly to Ouroboros and respects COPYRO_MAX_SEED_SLOTS.
+        let sam = SuffixAutomaton::new();
+        let mut ouro = OuroborosPool::new();
+        ouro.push_phrase(&[7, 8, 9, 10, 11, 12, 13]);
+        let mut seed_buf = Vec::new();
+        assert!(query_copyro_seed(
+            &sam,
+            false,
+            &ouro,
+            Some(7),
+            8,
+            6,
+            &mut seed_buf
+        ));
+        assert_eq!(seed_buf, vec![9, 10, 11, 12]); // capped at COPYRO_MAX_SEED_SLOTS = 4
     }
 }

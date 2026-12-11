@@ -22,8 +22,8 @@ use std::time::Instant;
 use crate::tiles::{self, ActLayout, OutLayout};
 use crate::wfmt::{self, DenseWFmt, W8a8Mode, WFmt};
 use crate::{
-    Backend, BatchArgs, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeFfnArgs, GF_YCOL,
-    W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_X_TILES, W8A8_F_YCOL,
+    Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeFfnArgs,
+    BATCH_MAX, GF_YCOL, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_X_TILES, W8A8_F_YCOL,
 };
 
 /// Default activation buffer size per session (two buffers `a0`, `a1` are allocated per session).
@@ -241,8 +241,66 @@ struct Session {
     alloc_full: bool,
 }
 
+struct BackendState {
+    be: Box<dyn Backend>,
+    /// Lazily allocated 4 KiB command buffer per session for `OXN_OP_BATCH` (`BATCH_MAX * 64` bytes).
+    batch_cmd: Vec<Option<Buf>>,
+}
+
+impl BackendState {
+    fn batch_cmd_buf(&mut self, session: usize) -> Result<Buf, String> {
+        let slot = self
+            .batch_cmd
+            .get_mut(session)
+            .ok_or_else(|| format!("npu: no session {session}"))?;
+        if let Some(buf) = *slot {
+            return Ok(buf);
+        }
+        let buf = self.be.alloc(session, 4096)?;
+        *slot = Some(buf);
+        Ok(buf)
+    }
+
+    fn run_batch_cmds(&mut self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
+        if cmds.is_empty() {
+            return Err("npu: empty batch command list".into());
+        }
+        if !self.be.supports_batch() {
+            return Err("oxn: batch unsupported by backend".into());
+        }
+        let cmd_buf = self.batch_cmd_buf(session)?;
+        let mut tot = GemmStats::default();
+        for chunk in cmds.chunks(BATCH_MAX as usize) {
+            let bytes = std::mem::size_of_val(chunk);
+            debug_assert!(bytes <= cmd_buf.len);
+            // SAFETY: `cmd_buf.len == 4096 >= BATCH_MAX * 64 >= bytes` and `self` holds exclusive mutex access.
+            unsafe {
+                ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, cmd_buf.ptr, bytes);
+            }
+            let s = self.be.batch(
+                session,
+                &BatchArgs {
+                    cmd_slot: cmd_buf.slot,
+                    cmd_off: 0,
+                    count: chunk.len() as u32,
+                    flags: 0,
+                },
+            )?;
+            tot.wall_s += s.wall_s;
+            tot.dsp_us = tot.dsp_us.saturating_add(s.dsp_us);
+            tot.pcycles = tot.pcycles.saturating_add(s.pcycles);
+            tot.wait_pcycles = tot.wait_pcycles.saturating_add(s.wait_pcycles);
+            tot.hmx_pcycles = tot.hmx_pcycles.saturating_add(s.hmx_pcycles);
+            tot.deq_pcycles = tot.deq_pcycles.saturating_add(s.deq_pcycles);
+            tot.steps = tot.steps.saturating_add(s.steps);
+            tot.r = tot.r.saturating_add(s.r);
+        }
+        Ok(tot)
+    }
+}
+
 pub struct NpuCtx {
-    backend: Mutex<Box<dyn Backend>>,
+    backend: Mutex<BackendState>,
     cfg: NpuConfig,
     sess: Vec<Session>,
     stats: Mutex<NpuStats>,
@@ -316,7 +374,10 @@ impl NpuCtx {
             ..Default::default()
         };
         Ok(NpuCtx {
-            backend: Mutex::new(backend),
+            backend: Mutex::new(BackendState {
+                be: backend,
+                batch_cmd: vec![None; n],
+            }),
             cfg,
             sess,
             stats: Mutex::new(stats),
@@ -353,6 +414,15 @@ impl NpuCtx {
             .ok_or_else(|| format!("npu: no activation buffer {id}"))
     }
 
+    /// Raw output staging buffer descriptor for `session`.
+    pub fn out_buf_info(&self, session: usize) -> Result<Buf, String> {
+        let s = self
+            .sess
+            .get(session)
+            .ok_or_else(|| format!("npu: no session {session}"))?;
+        Ok(s.out)
+    }
+
     /// Per-session activation staging buffer size in bytes.
     pub fn act_bytes(&self) -> usize {
         self.sess.first().map_or(0, |s| s.act[0].len)
@@ -367,7 +437,7 @@ impl NpuCtx {
     pub fn supports_moe_ffn(&self) -> bool {
         self.backend
             .lock()
-            .map(|mut b| b.supports_moe_ffn())
+            .map(|mut b| b.be.supports_moe_ffn())
             .unwrap_or(false)
     }
 
@@ -375,7 +445,7 @@ impl NpuCtx {
     pub fn supports_moe_ffn_slab(&self) -> bool {
         self.backend
             .lock()
-            .map(|mut b| b.supports_moe_ffn_slab())
+            .map(|mut b| b.be.supports_moe_ffn_slab())
             .unwrap_or(false)
     }
 
@@ -383,7 +453,7 @@ impl NpuCtx {
     pub fn supports_moe_ffn_q6k(&self) -> bool {
         self.backend
             .lock()
-            .map(|mut b| b.supports_moe_ffn_q6k())
+            .map(|mut b| b.be.supports_moe_ffn_q6k())
             .unwrap_or(false)
     }
 
@@ -393,7 +463,7 @@ impl NpuCtx {
             && self
                 .backend
                 .lock()
-                .map(|mut b| b.supports_hc_chain())
+                .map(|mut b| b.be.supports_hc_chain())
                 .unwrap_or(false)
     }
 
@@ -403,7 +473,7 @@ impl NpuCtx {
             && self
                 .backend
                 .lock()
-                .map(|mut b| b.supports_hc_pre_gated())
+                .map(|mut b| b.be.supports_hc_pre_gated())
                 .unwrap_or(false)
     }
 
@@ -413,7 +483,7 @@ impl NpuCtx {
             && self
                 .backend
                 .lock()
-                .map(|mut b| b.supports_hc_swiglu())
+                .map(|mut b| b.be.supports_hc_swiglu())
                 .unwrap_or(false)
     }
 
@@ -422,7 +492,7 @@ impl NpuCtx {
     pub fn supports_gemm_native_quant(&self) -> bool {
         self.backend
             .lock()
-            .map(|mut b| b.supports_gemm_native_quant())
+            .map(|mut b| b.be.supports_gemm_native_quant())
             .unwrap_or(false)
     }
 
@@ -430,7 +500,7 @@ impl NpuCtx {
     pub fn supports_batch(&self) -> bool {
         self.backend
             .lock()
-            .map(|mut b| b.supports_batch())
+            .map(|mut b| b.be.supports_batch())
             .unwrap_or(false)
     }
 
@@ -438,7 +508,7 @@ impl NpuCtx {
     pub fn supports_w8a8(&self) -> bool {
         self.backend
             .lock()
-            .map(|mut b| b.supports_w8a8())
+            .map(|mut b| b.be.supports_w8a8())
             .unwrap_or(false)
     }
 
@@ -448,7 +518,7 @@ impl NpuCtx {
             && self
                 .backend
                 .lock()
-                .map(|mut b| b.supports_hc_out_act())
+                .map(|mut b| b.be.supports_hc_out_act())
                 .unwrap_or(false)
     }
 
@@ -477,24 +547,31 @@ impl NpuCtx {
         self.run_hc_chain_inner(down, up, x, scale, crate::HC_F_PRE_GATED)
     }
 
-    fn run_hc_chain_inner(
+    fn build_hc_chain_args(
         &self,
         down: &NpuLinear,
         up: &NpuLinear,
         x: &NpuAct,
         scale: f32,
         flags: u32,
-    ) -> Result<NpuOut, String> {
+        y_slot: u32,
+        y_off: u32,
+        y_cap: usize,
+    ) -> Result<(HcChainArgs, OutLayout), String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
         }
-        if self.cfg.weights != WFmt::W8 {
-            return Err("npu: hc_chain requires W8 weights".into());
+        if down.fmt != DenseWFmt::W8 || up.fmt != DenseWFmt::W8 {
+            return Err(format!(
+                "npu: hc_chain requires W8 weights (got down={:?}, up={:?})",
+                down.fmt, up.fmt
+            ));
         }
         if x.session != down.session || x.session != up.session {
             return Err("npu: hc_chain session mismatch".into());
         }
         let pre_gated = (flags & crate::HC_F_PRE_GATED) != 0;
+        let out_act = (flags & crate::HC_F_OUT_ACT) != 0;
         if down.k != down.kc
             || up.k != up.kc
             || down.blobs.len() != 1
@@ -517,20 +594,28 @@ impl NpuCtx {
                 flags
             ));
         }
-        let out = self.sess[down.session].out;
         let out_o = if pre_gated { up.o / 4 } else { up.o };
         let lay = OutLayout {
             t_pad: x.lay.t_pad,
             o: out_o,
             nchunks: 1,
-            ycol: true,
+            ycol: !out_act,
         };
-        if lay.bytes() > out.len {
+        if (y_off as usize) % ALIGN != 0 || y_off as usize + lay.bytes() > y_cap {
             return Err(format!(
-                "npu: hc_chain output of {} MiB does not fit the {} MiB buffer",
-                lay.bytes() >> 20,
-                out.len >> 20
+                "npu: hc_chain output ({} + {} B) does not fit destination buffer ({y_cap} B)",
+                y_off,
+                lay.bytes()
             ));
+        }
+        if x.slot == y_slot {
+            let x0 = x.buf_off as usize;
+            let x1 = x0 + x.lay.bytes();
+            let y0 = y_off as usize;
+            let y1 = y0 + lay.bytes();
+            if x0 < y1 && y0 < x1 {
+                return Err("npu: hc_chain input and output buffers overlap".into());
+            }
         }
         let wd = down.blobs[0];
         let wu = up.blobs[0];
@@ -541,8 +626,8 @@ impl NpuCtx {
             wd_off: wd.off,
             wu_slot: wu.slot,
             wu_off: wu.off,
-            y_slot: out.slot,
-            y_off: 0,
+            y_slot,
+            y_off,
             r_tot: (x.lay.t_pad / 32) as u32,
             k: down.k as u32,
             m: down.o as u32,
@@ -550,37 +635,94 @@ impl NpuCtx {
             scale_f32_bits: scale.to_bits(),
             flags,
         };
+        Ok((args, lay))
+    }
+
+    fn run_hc_chain_inner(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        flags: u32,
+    ) -> Result<NpuOut, String> {
+        let out = self.sess[down.session].out;
+        let (args, lay) =
+            self.build_hc_chain_args(down, up, x, scale, flags, out.slot, 0, out.len)?;
         let s = {
-            let mut be = self.backend.lock().expect("npu backend");
-            be.hc_chain(down.session, &args)?
+            let mut st = self.backend.lock().expect("npu backend");
+            st.be.hc_chain(down.session, &args)?
         };
-        let mut st = self.stats.lock().expect("npu stats");
-        st.calls += 1;
-        st.gemm_s += s.wall_s;
-        st.dsp_us += s.dsp_us as u64;
-        st.pcycles += s.pcycles;
-        st.hmx_pcycles += s.hmx_pcycles;
-        st.deq_cycles += s.deq_pcycles;
+        self.record_gemm_stats(1, &s);
         Ok(NpuOut {
             ptr: out.ptr as *const u16,
             lay,
         })
     }
 
-    /// Fused in-VTCM shared-expert FFN chain (`OXN_HC_F_SWIGLU`):
-    /// `Y[T, O] = (SiLU(X * W_gate^T) * (X * W_up^T)) * W_down^T`
-    /// where `gate_up` holds `[W_gate; W_up]` (`o == 2 * M`) and `down` holds `W_down` (`k == M, o == O`).
-    pub fn shexp_chain(
+    /// Fused in-VTCM HyperConnections chain writing `[rt][ot]` FP16 activation tiles directly into
+    /// `dst` (`OXN_HC_F_OUT_ACT`, optionally combined with `OXN_HC_F_PRE_GATED`), so subsequent
+    /// dense GEMM / `shexp_chain` ops can consume `dst` directly with zero CPU unpack/repack.
+    /// Also returns an `NpuOut` (`ycol = false`) over `dst` for callers that need CPU access to
+    /// the intermediate activations (e.g. Qwen4 router / `ssm_beta` / `qsa_sel`).
+    pub fn hc_chain_to_act(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        pre_gated: bool,
+        dst: &NpuAct,
+    ) -> Result<NpuOut, String> {
+        if dst.session != down.session {
+            return Err("npu: hc_chain_to_act destination session mismatch".into());
+        }
+        let out_o = if pre_gated { up.o / 4 } else { up.o };
+        if dst.lay.t_pad != x.lay.t_pad || dst.lay.k != out_o || dst.lay.kc != out_o {
+            return Err(format!(
+                "npu: hc_chain_to_act dst shape (t_pad={}, k={}, kc={}) != expected ({}, {}, {})",
+                dst.lay.t_pad, dst.lay.k, dst.lay.kc, x.lay.t_pad, out_o, out_o
+            ));
+        }
+        let flags = crate::HC_F_OUT_ACT | if pre_gated { crate::HC_F_PRE_GATED } else { 0 };
+        let (args, lay) = self.build_hc_chain_args(
+            down,
+            up,
+            x,
+            scale,
+            flags,
+            dst.slot,
+            dst.buf_off,
+            dst.buf_off as usize + dst.lay.bytes(),
+        )?;
+        let s = {
+            let mut st = self.backend.lock().expect("npu backend");
+            st.be.hc_chain(down.session, &args)?
+        };
+        self.record_gemm_stats(1, &s);
+        Ok(NpuOut {
+            ptr: dst.as_mut_ptr() as *const u16,
+            lay,
+        })
+    }
+
+    fn build_shexp_chain_args(
         &self,
         gate_up: &NpuLinear,
         down: &NpuLinear,
         x: &NpuAct,
-    ) -> Result<NpuOut, String> {
+        y_slot: u32,
+        y_off: u32,
+        y_cap: usize,
+    ) -> Result<(HcChainArgs, OutLayout), String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
         }
-        if self.cfg.weights != WFmt::W8 {
-            return Err("npu: shexp_chain requires W8 weights".into());
+        if gate_up.fmt != DenseWFmt::W8 || down.fmt != DenseWFmt::W8 {
+            return Err(format!(
+                "npu: shexp_chain requires W8 weights (got gate_up={:?}, down={:?})",
+                gate_up.fmt, down.fmt
+            ));
         }
         if x.session != gate_up.session || x.session != down.session {
             return Err("npu: shexp_chain session mismatch".into());
@@ -604,18 +746,17 @@ impl NpuCtx {
                 down.blobs.len()
             ));
         }
-        let out = self.sess[gate_up.session].out;
         let lay = OutLayout {
             t_pad: x.lay.t_pad,
             o: down.o,
             nchunks: 1,
             ycol: true,
         };
-        if lay.bytes() > out.len {
+        if (y_off as usize) % ALIGN != 0 || y_off as usize + lay.bytes() > y_cap {
             return Err(format!(
-                "npu: shexp_chain output of {} MiB does not fit the {} MiB buffer",
-                lay.bytes() >> 20,
-                out.len >> 20
+                "npu: shexp_chain output ({} + {} B) does not fit destination buffer ({y_cap} B)",
+                y_off,
+                lay.bytes()
             ));
         }
         let wgu = gate_up.blobs[0];
@@ -627,8 +768,8 @@ impl NpuCtx {
             wd_off: wgu.off,
             wu_slot: wd.slot,
             wu_off: wd.off,
-            y_slot: out.slot,
-            y_off: 0,
+            y_slot,
+            y_off,
             r_tot: (x.lay.t_pad / 32) as u32,
             k: gate_up.k as u32,
             m: down.k as u32,
@@ -636,21 +777,389 @@ impl NpuCtx {
             scale_f32_bits: 1.0f32.to_bits(),
             flags: crate::HC_F_SWIGLU,
         };
+        Ok((args, lay))
+    }
+
+    /// Fused in-VTCM shared-expert FFN chain (`OXN_HC_F_SWIGLU`):
+    /// `Y[T, O] = (SiLU(X * W_gate^T) * (X * W_up^T)) * W_down^T`
+    /// where `gate_up` holds `[W_gate; W_up]` (`o == 2 * M`) and `down` holds `W_down` (`k == M, o == O`).
+    pub fn shexp_chain(
+        &self,
+        gate_up: &NpuLinear,
+        down: &NpuLinear,
+        x: &NpuAct,
+    ) -> Result<NpuOut, String> {
+        let out = self.sess[gate_up.session].out;
+        let (args, lay) = self.build_shexp_chain_args(gate_up, down, x, out.slot, 0, out.len)?;
         let s = {
-            let mut be = self.backend.lock().expect("npu backend");
-            be.hc_chain(gate_up.session, &args)?
+            let mut st = self.backend.lock().expect("npu backend");
+            st.be.hc_chain(gate_up.session, &args)?
         };
+        self.record_gemm_stats(1, &s);
+        Ok(NpuOut {
+            ptr: out.ptr as *const u16,
+            lay,
+        })
+    }
+
+    fn record_gemm_stats(&self, calls: u64, s: &GemmStats) {
         let mut st = self.stats.lock().expect("npu stats");
-        st.calls += 1;
+        st.calls += calls;
         st.gemm_s += s.wall_s;
         st.dsp_us += s.dsp_us as u64;
         st.pcycles += s.pcycles;
         st.hmx_pcycles += s.hmx_pcycles;
         st.deq_cycles += s.deq_pcycles;
-        Ok(NpuOut {
-            ptr: out.ptr as *const u16,
-            lay,
-        })
+    }
+
+    fn push_linear_cmds(
+        lin: &NpuLinear,
+        x: &NpuAct,
+        y_slot: u32,
+        y_base_off: u32,
+        lay: &OutLayout,
+        vtcm_bytes: usize,
+        cmds: &mut Vec<BatchCmd>,
+    ) {
+        let col_bytes = (x.lay.t_pad / 32) * tiles::TILE_BYTES;
+        match lin.fmt {
+            DenseWFmt::W8A8 {
+                k_blk,
+                fwht64,
+                two_pass,
+            } => {
+                let mut flags = W8A8_F_YCOL | W8A8_F_X_TILES;
+                if fwht64 {
+                    flags |= W8A8_F_FWHT64;
+                }
+                if two_pass {
+                    flags |= W8A8_F_2PASS;
+                }
+                for b in &lin.blobs {
+                    let c = b.chunk as usize;
+                    let a = GemmW8a8Args {
+                        x_slot: x.slot,
+                        x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                        w_slot: b.slot,
+                        w_off: b.off,
+                        y_slot,
+                        y_off: y_base_off
+                            + (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                        t: x.lay.t_pad as u32,
+                        k: lin.kc as u32,
+                        o: 32 * b.nt,
+                        k_blk,
+                        flags,
+                        shift_plus_1: 0,
+                        vtcm_cap: 0,
+                    };
+                    cmds.push(BatchCmd::gemm_w8a8(&a));
+                }
+            }
+            fmt => {
+                let flags = fmt.gemm_flag() | GF_YCOL;
+                for b in &lin.blobs {
+                    let c = b.chunk as usize;
+                    let a = GemmArgs {
+                        x_slot: x.slot,
+                        x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                        w_slot: b.slot,
+                        w_off: b.off,
+                        y_slot,
+                        y_off: y_base_off
+                            + (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                        t: x.lay.t_pad as u32,
+                        k: lin.kc as u32,
+                        o: 32 * b.nt,
+                        flags,
+                        r: 0,
+                        c: pick_c_dense(vtcm_bytes, x.lay.t_pad, lin.kc, 32 * b.nt as usize, fmt),
+                    };
+                    cmds.push(BatchCmd::gemm(&a));
+                }
+            }
+        }
+    }
+
+    /// Execute a slice of [`BatchCmd`] descriptors on `session` in a single `OXN_OP_BATCH` ioctl
+    /// (splitting into chunks of `BATCH_MAX = 64` if longer), using the session's cached 4 KiB
+    /// command buffer.
+    pub fn run_batch_cmds(&self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        let s = {
+            let mut st = self
+                .backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            st.run_batch_cmds(session, cmds)?
+        };
+        let ioctls = cmds.len().div_ceil(BATCH_MAX as usize) as u64;
+        self.record_gemm_stats(ioctls, &s);
+        Ok(s)
+    }
+
+    /// Execute `HC_CHAIN` (`OXN_HC_F_OUT_ACT`, optionally `OXN_HC_F_PRE_GATED`) writing into
+    /// `mid_act`, immediately followed by `consumer` reading `mid_act` and writing into the
+    /// session's output buffer — all inside a **single `OXN_OP_BATCH` FastRPC ioctl** with zero
+    /// CPU unpack/repack between `hc_chain` and `consumer`.
+    /// Returns `(mid_out, consumer_out)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hc_chain_and_linear(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        pre_gated: bool,
+        consumer: &NpuLinear,
+        mid_act: &NpuAct,
+    ) -> Result<(NpuOut, NpuOut), String> {
+        let session = down.session;
+        if consumer.session != session || mid_act.session != session {
+            return Err("npu: batched hc_chain -> linear session mismatch".into());
+        }
+        let out_o = if pre_gated { up.o / 4 } else { up.o };
+        if mid_act.lay.t_pad != x.lay.t_pad
+            || mid_act.lay.k != out_o
+            || mid_act.lay.kc != out_o
+            || consumer.k != out_o
+            || consumer.kc != out_o
+        {
+            return Err(format!(
+                "npu: batched hc_chain -> linear incompatible shapes (out_o={out_o}, mid={}x{}/{}, consumer={}x{}/{})",
+                mid_act.lay.t_pad, mid_act.lay.k, mid_act.lay.kc, consumer.o, consumer.k, consumer.kc
+            ));
+        }
+        let flags = crate::HC_F_OUT_ACT | if pre_gated { crate::HC_F_PRE_GATED } else { 0 };
+        let (hc_args, mid_lay) = self.build_hc_chain_args(
+            down,
+            up,
+            x,
+            scale,
+            flags,
+            mid_act.slot,
+            mid_act.buf_off,
+            mid_act.buf_off as usize + mid_act.lay.bytes(),
+        )?;
+        let out = self.sess[session].out;
+        let out_lay = OutLayout {
+            t_pad: mid_act.lay.t_pad,
+            o: consumer.o,
+            nchunks: 1,
+            ycol: true,
+        };
+        if out_lay.bytes() > out.len {
+            return Err(format!(
+                "npu: batched consumer output of {} MiB does not fit the {} MiB buffer",
+                out_lay.bytes() >> 20,
+                out.len >> 20
+            ));
+        }
+        if mid_act.slot == out.slot {
+            let m0 = mid_act.buf_off as usize;
+            let m1 = m0 + mid_act.lay.bytes();
+            if m0 < out_lay.bytes() && 0 < m1 {
+                return Err("npu: batched mid_act overlaps session output buffer".into());
+            }
+        }
+        let (s, ioctls) = {
+            let mut st = self
+                .backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            let vtcm = st.be.vtcm_bytes() as usize;
+            let mut cmds = Vec::with_capacity(1 + consumer.blobs.len());
+            cmds.push(BatchCmd::hc_chain(&hc_args));
+            Self::push_linear_cmds(consumer, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
+            let s = st.run_batch_cmds(session, &cmds)?;
+            (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
+        };
+        self.record_gemm_stats(ioctls, &s);
+        Ok((
+            NpuOut {
+                ptr: mid_act.as_mut_ptr() as *const u16,
+                lay: mid_lay,
+            },
+            NpuOut {
+                ptr: out.ptr as *const u16,
+                lay: out_lay,
+            },
+        ))
+    }
+
+    /// Execute `HC_CHAIN` (`OXN_HC_F_OUT_ACT`, optionally `OXN_HC_F_PRE_GATED`) writing into
+    /// `mid_act`, immediately followed by two same-input consumers `c1` and `c2` (e.g. Qwen4 QSA
+    /// `attn_kv_index_qk` + `wq`) packed at disjoint offsets in the session output buffer — all
+    /// inside a **single `OXN_OP_BATCH` FastRPC ioctl** with zero CPU repack.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hc_chain_and_two_linears(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        pre_gated: bool,
+        c1: &NpuLinear,
+        c2: &NpuLinear,
+        mid_act: &NpuAct,
+    ) -> Result<(NpuOut, NpuOut, NpuOut), String> {
+        let session = down.session;
+        if c1.session != session || c2.session != session || mid_act.session != session {
+            return Err("npu: batched hc_chain -> 2 linears session mismatch".into());
+        }
+        let out_o = if pre_gated { up.o / 4 } else { up.o };
+        if mid_act.lay.t_pad != x.lay.t_pad
+            || mid_act.lay.k != out_o
+            || mid_act.lay.kc != out_o
+            || c1.k != out_o
+            || c1.kc != out_o
+            || c2.k != out_o
+            || c2.kc != out_o
+        {
+            return Err("npu: batched hc_chain -> 2 linears incompatible shapes".into());
+        }
+        let flags = crate::HC_F_OUT_ACT | if pre_gated { crate::HC_F_PRE_GATED } else { 0 };
+        let (hc_args, mid_lay) = self.build_hc_chain_args(
+            down,
+            up,
+            x,
+            scale,
+            flags,
+            mid_act.slot,
+            mid_act.buf_off,
+            mid_act.buf_off as usize + mid_act.lay.bytes(),
+        )?;
+        let out = self.sess[session].out;
+        let lay1 = OutLayout {
+            t_pad: mid_act.lay.t_pad,
+            o: c1.o,
+            nchunks: 1,
+            ycol: true,
+        };
+        let off2 = align_up(lay1.bytes());
+        let lay2 = OutLayout {
+            t_pad: mid_act.lay.t_pad,
+            o: c2.o,
+            nchunks: 1,
+            ycol: true,
+        };
+        let tot_out = off2
+            .checked_add(lay2.bytes())
+            .ok_or("npu: batched two-linear output overflow")?;
+        if tot_out > out.len {
+            return Err(format!(
+                "npu: batched 2-linear outputs ({} MiB) do not fit the {} MiB buffer",
+                tot_out >> 20,
+                out.len >> 20
+            ));
+        }
+        if mid_act.slot == out.slot {
+            let m0 = mid_act.buf_off as usize;
+            let m1 = m0 + mid_act.lay.bytes();
+            if m0 < tot_out && 0 < m1 {
+                return Err("npu: batched mid_act overlaps session output buffer".into());
+            }
+        }
+        let (s, ioctls) = {
+            let mut st = self
+                .backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            let vtcm = st.be.vtcm_bytes() as usize;
+            let mut cmds = Vec::with_capacity(1 + c1.blobs.len() + c2.blobs.len());
+            cmds.push(BatchCmd::hc_chain(&hc_args));
+            Self::push_linear_cmds(c1, mid_act, out.slot, 0, &lay1, vtcm, &mut cmds);
+            Self::push_linear_cmds(c2, mid_act, out.slot, off2 as u32, &lay2, vtcm, &mut cmds);
+            let s = st.run_batch_cmds(session, &cmds)?;
+            (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
+        };
+        self.record_gemm_stats(ioctls, &s);
+        // SAFETY: `off2` is 128-byte aligned and `off2 + lay2.bytes() <= out.len`.
+        let ptr2 = unsafe { out.ptr.add(off2) } as *const u16;
+        Ok((
+            NpuOut {
+                ptr: mid_act.as_mut_ptr() as *const u16,
+                lay: mid_lay,
+            },
+            NpuOut {
+                ptr: out.ptr as *const u16,
+                lay: lay1,
+            },
+            NpuOut {
+                ptr: ptr2,
+                lay: lay2,
+            },
+        ))
+    }
+
+    /// Execute `HC_CHAIN` (`OXN_HC_F_OUT_ACT`, optionally `OXN_HC_F_PRE_GATED`) writing into
+    /// `mid_act`, immediately followed by `SHEXP_CHAIN` (`OXN_HC_F_SWIGLU`, `mid_act -> sess.out`)
+    /// — all inside a **single `OXN_OP_BATCH` FastRPC ioctl** with zero CPU unpack/repack.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hc_chain_and_shexp(
+        &self,
+        hc_down: &NpuLinear,
+        hc_up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        pre_gated: bool,
+        shexp_gate_up: &NpuLinear,
+        shexp_down: &NpuLinear,
+        mid_act: &NpuAct,
+    ) -> Result<(NpuOut, NpuOut), String> {
+        let session = hc_down.session;
+        if shexp_gate_up.session != session
+            || shexp_down.session != session
+            || mid_act.session != session
+        {
+            return Err("npu: batched hc_chain -> shexp_chain session mismatch".into());
+        }
+        let out_o = if pre_gated { hc_up.o / 4 } else { hc_up.o };
+        if mid_act.lay.t_pad != x.lay.t_pad || mid_act.lay.k != out_o || mid_act.lay.kc != out_o {
+            return Err("npu: batched hc_chain -> shexp_chain mid_act shape mismatch".into());
+        }
+        let flags = crate::HC_F_OUT_ACT | if pre_gated { crate::HC_F_PRE_GATED } else { 0 };
+        let (hc_args, mid_lay) = self.build_hc_chain_args(
+            hc_down,
+            hc_up,
+            x,
+            scale,
+            flags,
+            mid_act.slot,
+            mid_act.buf_off,
+            mid_act.buf_off as usize + mid_act.lay.bytes(),
+        )?;
+        let out = self.sess[session].out;
+        let (se_args, se_lay) =
+            self.build_shexp_chain_args(shexp_gate_up, shexp_down, mid_act, out.slot, 0, out.len)?;
+        if mid_act.slot == out.slot {
+            let m0 = mid_act.buf_off as usize;
+            let m1 = m0 + mid_act.lay.bytes();
+            if m0 < se_lay.bytes() && 0 < m1 {
+                return Err("npu: batched mid_act overlaps session output buffer".into());
+            }
+        }
+        let cmds = [BatchCmd::hc_chain(&hc_args), BatchCmd::hc_chain(&se_args)];
+        let s = {
+            let mut st = self
+                .backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            st.run_batch_cmds(session, &cmds)?
+        };
+        self.record_gemm_stats(1, &s);
+        Ok((
+            NpuOut {
+                ptr: mid_act.as_mut_ptr() as *const u16,
+                lay: mid_lay,
+            },
+            NpuOut {
+                ptr: out.ptr as *const u16,
+                lay: se_lay,
+            },
+        ))
     }
 
     /// Allocate an auxiliary shared DMA buffer in `session` (e.g. for fused MoE staging).
@@ -659,7 +1168,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
-        b.alloc(session, bytes)
+        b.be.alloc(session, bytes)
     }
 
     /// Allocate an auxiliary shared DMA buffer in `session`, stepping down by halves from
@@ -677,7 +1186,7 @@ impl NpuCtx {
         let min_sz = align_up(min_bytes.max(ALIGN));
         let mut sz = align_up(preferred_bytes.max(min_sz));
         loop {
-            match b.alloc(session, sz) {
+            match b.be.alloc(session, sz) {
                 Ok(buf) => return Ok(buf),
                 Err(e) => {
                     if sz <= min_sz {
@@ -695,7 +1204,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
-        b.moe_ffn(session, args)
+        b.be.moe_ffn(session, args)
     }
 
     /// Execute a multi-op command list (`OXN_OP_BATCH = 17`) on `session`.
@@ -704,7 +1213,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
-        b.batch(session, args)
+        b.be.batch(session, args)
     }
 
     /// Execute a 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`) on `session`.
@@ -713,7 +1222,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
-        b.gemm_w8a8(session, args)
+        b.be.gemm_w8a8(session, args)
     }
 
     /// K chunk of a linear with reduction size `k`: the largest multiple of 32 that divides `k` and is at most
@@ -760,6 +1269,8 @@ impl NpuCtx {
 
     /// Like [`Self::add_linear`], preferring `preferred_session` when placing co-located op pairs
     /// (e.g. `hc_down`+`hc_up` or `ffn_gate_up_shexp`+`ffn_down_shexp`) across multi-session PDs.
+    /// Packs as W8A8 INT8×INT8 records when `OXN_W8A8` is enabled, `self.cfg.weights == WFmt::W8`,
+    /// dimensions divide `k_blk`, and the backend advertises `CAP_GEMM_W8A8`.
     pub fn add_linear_on_session(
         &mut self,
         name: &str,
@@ -768,6 +1279,43 @@ impl NpuCtx {
         k: usize,
         perm: Option<&[u32]>,
         preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_q8_inner(
+            name,
+            q8,
+            o,
+            k,
+            perm,
+            preferred_session,
+            Some(wfmt::w8a8_env_config()),
+        )
+    }
+
+    /// Like [`Self::add_linear_on_session`], but forces the configured `W8`/`Fp16` format without
+    /// promoting to `W8A8` (required for `OXN_OP_HC_CHAIN` / `shexp_chain` weights, whose in-VTCM
+    /// DSP kernel exclusively consumes `DenseWFmt::W8` records).
+    pub fn add_linear_w8_on_session(
+        &mut self,
+        name: &str,
+        q8: &[u8],
+        o: usize,
+        k: usize,
+        perm: Option<&[u32]>,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_q8_inner(name, q8, o, k, perm, preferred_session, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_linear_q8_inner(
+        &mut self,
+        name: &str,
+        q8: &[u8],
+        o: usize,
+        k: usize,
+        perm: Option<&[u32]>,
+        preferred_session: Option<usize>,
+        w8a8_cfg: Option<wfmt::W8a8Config>,
     ) -> Result<Option<NpuLinear>, String> {
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
@@ -786,6 +1334,47 @@ impl NpuCtx {
         if let Some(p) = perm {
             if p.iter().any(|&row| row as usize >= o) {
                 return Err(format!("npu: {name}: permutation row out of range"));
+            }
+        }
+        if let Some(w8a8) = w8a8_cfg {
+            if w8a8.mode != W8a8Mode::Off
+                && self.cfg.weights == WFmt::W8
+                && k % w8a8.k_blk as usize == 0
+                && self.kc_for(k) % w8a8.k_blk as usize == 0
+                && self.supports_w8a8()
+            {
+                struct Q8LinearRows<'a> {
+                    q8: &'a [u8],
+                    o: usize,
+                    k: usize,
+                    perm: Option<&'a [u32]>,
+                }
+                impl WeightRows for Q8LinearRows<'_> {
+                    fn shape(&self) -> (usize, usize) {
+                        (self.o, self.k)
+                    }
+                    fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+                        let src = self.perm.map_or(row, |p| p[row] as usize);
+                        let nb = self.k / 32;
+                        for (i, out) in dst.chunks_exact_mut(32).enumerate() {
+                            let b = &self.q8[(src * nb + i) * 34..][..34];
+                            let d = tiles::half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                            for (v, &q) in out.iter_mut().zip(&b[2..]) {
+                                *v = d * (q as i8) as f32;
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+                let rows = Q8LinearRows { q8, o, k, perm };
+                return self.add_linear_w8a8_rows_on_session(
+                    name,
+                    &rows,
+                    w8a8.k_blk,
+                    w8a8.fwht64,
+                    w8a8.two_pass,
+                    preferred_session,
+                );
             }
         }
         let fmt = self.cfg.weights;
@@ -821,25 +1410,48 @@ impl NpuCtx {
         rows: &dyn WeightRows,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_rows_inner(name, rows, preferred_session, true)
+    }
+
+    /// Like [`Self::add_linear_rows_on_session`], forcing `self.cfg.weights` (`W8`/`Fp16`) without
+    /// `W8A8` promotion (for `OXN_OP_HC_CHAIN` / `shexp_chain` weights).
+    pub fn add_linear_rows_w8_on_session(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_rows_inner(name, rows, preferred_session, false)
+    }
+
+    fn add_linear_rows_inner(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        preferred_session: Option<usize>,
+        allow_w8a8: bool,
+    ) -> Result<Option<NpuLinear>, String> {
         let (o, k) = rows.shape();
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
         }
-        let w8a8 = wfmt::w8a8_env_config();
-        if w8a8.mode != W8a8Mode::Off
-            && self.cfg.weights == WFmt::W8
-            && k % w8a8.k_blk as usize == 0
-            && self.kc_for(k) % w8a8.k_blk as usize == 0
-            && self.supports_w8a8()
-        {
-            return self.add_linear_w8a8_rows_on_session(
-                name,
-                rows,
-                w8a8.k_blk,
-                w8a8.fwht64,
-                w8a8.two_pass,
-                preferred_session,
-            );
+        if allow_w8a8 {
+            let w8a8 = wfmt::w8a8_env_config();
+            if w8a8.mode != W8a8Mode::Off
+                && self.cfg.weights == WFmt::W8
+                && k % w8a8.k_blk as usize == 0
+                && self.kc_for(k) % w8a8.k_blk as usize == 0
+                && self.supports_w8a8()
+            {
+                return self.add_linear_w8a8_rows_on_session(
+                    name,
+                    rows,
+                    w8a8.k_blk,
+                    w8a8.fwht64,
+                    w8a8.two_pass,
+                    preferred_session,
+                );
+            }
         }
         let fmt = self.cfg.weights;
         self.place_linear_fmt(
@@ -987,20 +1599,19 @@ impl NpuCtx {
             k,
             fmt,
             preferred_session,
-            |dst, kc, chunk, ot0, _threads, _cpus| {
-                let strip = fmt.strip_bytes(kc);
-                let nt = dst.len() / strip;
-                let o_part = nt * 32;
-                let mut part_f32 = vec![0f32; o_part * kc];
-                let mut full_row = vec![0f32; k];
-                let k0 = chunk * kc;
-                for local_row in 0..o_part {
-                    rows.read_row(ot0 * 32 + local_row, &mut full_row)?;
-                    part_f32[local_row * kc..(local_row + 1) * kc]
-                        .copy_from_slice(&full_row[k0..k0 + kc]);
-                }
-                wfmt::pack_w8a8_from_f32(dst, &part_f32, o_part, kc, k_blk as usize, fwht64);
-                Ok(1)
+            |dst, kc, chunk, ot0, threads, cpus| {
+                pack_w8a8_rows_blob(
+                    dst,
+                    rows,
+                    k,
+                    kc,
+                    k_blk as usize,
+                    fwht64,
+                    chunk,
+                    ot0,
+                    threads,
+                    cpus,
+                )
             },
         )
     }
@@ -1092,7 +1703,7 @@ impl NpuCtx {
                             let mut got = None;
                             let mut err_msg = String::new();
                             loop {
-                                match be.alloc(session, slab) {
+                                match be.be.alloc(session, slab) {
                                     Ok(buf) => {
                                         s.weight_slab_bytes = slab;
                                         got = Some(buf);
@@ -1330,77 +1941,96 @@ impl NpuCtx {
         let (mut wall, mut dsp) = (0.0f64, 0u64);
         let (mut pc, mut hmx, mut deq) = (0u64, 0u64, 0u64);
         {
-            let mut be = self.backend.lock().expect("npu backend");
-            match lin.fmt {
-                DenseWFmt::W8A8 {
-                    k_blk,
-                    fwht64,
-                    two_pass,
-                } => {
-                    let mut flags = W8A8_F_YCOL | W8A8_F_X_TILES;
-                    if fwht64 {
-                        flags |= W8A8_F_FWHT64;
-                    }
-                    if two_pass {
-                        flags |= W8A8_F_2PASS;
-                    }
-                    for b in &lin.blobs {
-                        let c = b.chunk as usize;
-                        let a = GemmW8a8Args {
-                            x_slot: x.slot,
-                            x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
-                            w_slot: b.slot,
-                            w_off: b.off,
-                            y_slot: out.slot,
-                            y_off: (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
-                            t: x.lay.t_pad as u32,
-                            k: lin.kc as u32,
-                            o: 32 * b.nt,
-                            k_blk,
-                            flags,
-                            shift_plus_1: 0,
-                            vtcm_cap: 0,
-                        };
-                        let s = be.gemm_w8a8(lin.session, &a)?;
-                        calls += 1;
-                        wall += s.wall_s;
-                        dsp += s.dsp_us as u64;
-                        pc += s.pcycles;
-                        hmx += s.hmx_pcycles;
-                        deq += s.deq_pcycles;
-                    }
+            let mut st = self.backend.lock().expect("npu backend");
+            let use_batch = lin.blobs.len() > 1 && st.be.supports_batch();
+            let mut batched_done = false;
+            if use_batch {
+                let vtcm = st.be.vtcm_bytes() as usize;
+                let mut cmds = Vec::with_capacity(lin.blobs.len());
+                Self::push_linear_cmds(lin, x, out.slot, 0, &lay, vtcm, &mut cmds);
+                if st.batch_cmd_buf(lin.session).is_ok() {
+                    let s = st.run_batch_cmds(lin.session, &cmds)?;
+                    calls = cmds.len().div_ceil(BATCH_MAX as usize) as u64;
+                    wall = s.wall_s;
+                    dsp = s.dsp_us as u64;
+                    pc = s.pcycles;
+                    hmx = s.hmx_pcycles;
+                    deq = s.deq_pcycles;
+                    batched_done = true;
                 }
-                fmt => {
-                    let flags = fmt.gemm_flag() | GF_YCOL;
-                    for b in &lin.blobs {
-                        let c = b.chunk as usize;
-                        let a = GemmArgs {
-                            x_slot: x.slot,
-                            x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
-                            w_slot: b.slot,
-                            w_off: b.off,
-                            y_slot: out.slot,
-                            y_off: (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
-                            t: x.lay.t_pad as u32,
-                            k: lin.kc as u32,
-                            o: 32 * b.nt,
-                            flags,
-                            r: 0,
-                            c: pick_c_dense(
-                                be.vtcm_bytes() as usize,
-                                x.lay.t_pad,
-                                lin.kc,
-                                32 * b.nt as usize,
-                                fmt,
-                            ),
-                        };
-                        let s = be.gemm(lin.session, &a)?;
-                        calls += 1;
-                        wall += s.wall_s;
-                        dsp += s.dsp_us as u64;
-                        pc += s.pcycles;
-                        hmx += s.hmx_pcycles;
-                        deq += s.deq_pcycles;
+            }
+            if !batched_done {
+                match lin.fmt {
+                    DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64,
+                        two_pass,
+                    } => {
+                        let mut flags = W8A8_F_YCOL | W8A8_F_X_TILES;
+                        if fwht64 {
+                            flags |= W8A8_F_FWHT64;
+                        }
+                        if two_pass {
+                            flags |= W8A8_F_2PASS;
+                        }
+                        for b in &lin.blobs {
+                            let c = b.chunk as usize;
+                            let a = GemmW8a8Args {
+                                x_slot: x.slot,
+                                x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                                w_slot: b.slot,
+                                w_off: b.off,
+                                y_slot: out.slot,
+                                y_off: (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                                t: x.lay.t_pad as u32,
+                                k: lin.kc as u32,
+                                o: 32 * b.nt,
+                                k_blk,
+                                flags,
+                                shift_plus_1: 0,
+                                vtcm_cap: 0,
+                            };
+                            let s = st.be.gemm_w8a8(lin.session, &a)?;
+                            calls += 1;
+                            wall += s.wall_s;
+                            dsp += s.dsp_us as u64;
+                            pc += s.pcycles;
+                            hmx += s.hmx_pcycles;
+                            deq += s.deq_pcycles;
+                        }
+                    }
+                    fmt => {
+                        let flags = fmt.gemm_flag() | GF_YCOL;
+                        for b in &lin.blobs {
+                            let c = b.chunk as usize;
+                            let a = GemmArgs {
+                                x_slot: x.slot,
+                                x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                                w_slot: b.slot,
+                                w_off: b.off,
+                                y_slot: out.slot,
+                                y_off: (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                                t: x.lay.t_pad as u32,
+                                k: lin.kc as u32,
+                                o: 32 * b.nt,
+                                flags,
+                                r: 0,
+                                c: pick_c_dense(
+                                    st.be.vtcm_bytes() as usize,
+                                    x.lay.t_pad,
+                                    lin.kc,
+                                    32 * b.nt as usize,
+                                    fmt,
+                                ),
+                            };
+                            let s = st.be.gemm(lin.session, &a)?;
+                            calls += 1;
+                            wall += s.wall_s;
+                            dsp += s.dsp_us as u64;
+                            pc += s.pcycles;
+                            hmx += s.hmx_pcycles;
+                            deq += s.deq_pcycles;
+                        }
                     }
                 }
             }
@@ -1529,6 +2159,11 @@ impl NpuCtx {
                 stats.weight_capacity_bytes =
                     stats.weight_capacity_bytes.saturating_add(weight.buf.len);
                 stats.allocated_bytes = stats.allocated_bytes.saturating_add(weight.buf.len);
+            }
+        }
+        if let Ok(be) = self.backend.lock() {
+            for cmd in be.batch_cmd.iter().flatten() {
+                stats.allocated_bytes = stats.allocated_bytes.saturating_add(cmd.len);
             }
         }
         stats
@@ -1848,6 +2483,88 @@ fn pack_blob(
     }
 }
 
+/// Pack W8A8 records (`[kc / k_blk][nt]` records) for one blob in parallel across output tiles,
+/// using only one reusable `k`-element row buffer and one `k_blk`-element scratch buffer per worker
+/// (zero full-blob FP32 temporary allocation). Produces bit-identical bytes to
+/// [`wfmt::pack_w8a8_from_f32`].
+#[allow(clippy::too_many_arguments)]
+fn pack_w8a8_rows_blob(
+    dst: &mut [u8],
+    rows: &dyn WeightRows,
+    k: usize,
+    kc: usize,
+    k_blk: usize,
+    fwht64: bool,
+    chunk: usize,
+    ot0: usize,
+    threads: usize,
+    cpus: &[usize],
+) -> Result<usize, String> {
+    let nkb = kc / k_blk;
+    let rec_bytes = crate::w8a8_kblk_col_bytes(k_blk as u32);
+    let strip = nkb * rec_bytes;
+    let nt = dst.len() / strip;
+    debug_assert_eq!(dst.len(), nt * strip);
+    let recs: Vec<Mutex<&mut [u8]>> = dst.chunks_exact_mut(rec_bytes).map(Mutex::new).collect();
+    debug_assert_eq!(recs.len(), nkb * nt);
+    let k0 = chunk * kc;
+    let next = AtomicUsize::new(0);
+    let worker = || -> Result<(), String> {
+        let mut full_row = vec![0f32; k];
+        let mut blk_buf = vec![0f32; k_blk];
+        loop {
+            let ot = next.fetch_add(1, Ordering::Relaxed);
+            if ot >= nt {
+                return Ok(());
+            }
+            let mut tile_recs = Vec::with_capacity(nkb);
+            for kb in 0..nkb {
+                let mut g = recs[kb * nt + ot]
+                    .lock()
+                    .map_err(|_| "npu: w8a8 record poisoned")?;
+                g.fill(0);
+                tile_recs.push(g);
+            }
+            for nl in 0..tiles::TILE {
+                rows.read_row((ot0 + ot) * tiles::TILE + nl, &mut full_row)?;
+                let chunk_row = &full_row[k0..k0 + kc];
+                if chunk_row.iter().any(|x| !x.is_finite()) {
+                    return Err("npu: row contains non-finite weight".into());
+                }
+                for (kb, rec) in tile_recs.iter_mut().enumerate() {
+                    let src = &chunk_row[kb * k_blk..(kb + 1) * k_blk];
+                    wfmt::pack_w8a8_record_row(rec, nl, src, k_blk, fwht64, &mut blk_buf);
+                }
+            }
+        }
+    };
+    let n = threads.clamp(1, nt.max(1));
+    if n == 1 && cpus.is_empty() {
+        worker()?;
+        return Ok(1);
+    }
+    std::thread::scope(|scope| {
+        let handles = (0..n)
+            .map(|i| {
+                let worker = &worker;
+                scope.spawn(move || {
+                    if !cpus.is_empty() {
+                        let cpu = cpus[i % cpus.len()];
+                        sched::pin_current_thread(cpu)
+                            .map_err(|e| format!("npu pack: pin CPU {cpu}: {e}"))?;
+                        if sched::allowed_cpus() != 1 {
+                            return Err(format!("npu pack: CPU {cpu} affinity was not applied"));
+                        }
+                    }
+                    worker()
+                })
+            })
+            .collect();
+        join_pack_workers(handles)?;
+        Ok(n)
+    })
+}
+
 /// Drain every scoped worker before returning an error. Early return would leave a
 /// later panic to `thread::scope`, which re-panics instead of returning our error.
 fn join_pack_workers<'scope>(
@@ -1940,21 +2657,45 @@ impl NpuAct {
         k: usize,
         kc: usize,
     ) -> Result<NpuAct, String> {
+        Self::from_raw_prepacked_at(buf, 0, session, n, k, kc)
+    }
+
+    /// Like [`NpuAct::from_raw_prepacked`], starting at a 128-byte-aligned byte offset `buf_off`
+    /// within `buf`.
+    ///
+    /// # Safety
+    /// Same as [`NpuAct::from_raw_prepacked`], for `[buf_off .. buf_off + lay.bytes())`.
+    pub unsafe fn from_raw_prepacked_at(
+        buf: Buf,
+        buf_off: u32,
+        session: usize,
+        n: usize,
+        k: usize,
+        kc: usize,
+    ) -> Result<NpuAct, String> {
+        if (buf_off as usize) % ALIGN != 0 {
+            return Err(format!(
+                "npu: buf_off {buf_off} is not {ALIGN}-byte aligned"
+            ));
+        }
         if n == 0 || k == 0 || k % 32 != 0 || kc == 0 || kc % 32 != 0 || k % kc != 0 {
             return Err(format!("npu: bad activation shape n {n}, k {k}, kc {kc}"));
         }
         let lay = ActLayout::new(n, k, kc);
-        if lay.bytes() > buf.len {
+        let end = (buf_off as usize)
+            .checked_add(lay.bytes())
+            .ok_or("npu: activation buffer offset overflow")?;
+        if end > buf.len {
             return Err(format!(
-                "npu: {n} tokens x {k} channels need {} MiB of activations, the buffer holds {} MiB",
-                lay.bytes() >> 20,
+                "npu: {n} tokens x {k} channels at offset {buf_off} need {} MiB, buffer holds {} MiB",
+                end >> 20,
                 buf.len >> 20
             ));
         }
         Ok(NpuAct {
             ptr: buf.ptr as *mut u16,
             lay,
-            buf_off: 0,
+            buf_off,
             slot: buf.slot,
             session,
         })
@@ -2857,5 +3598,431 @@ mod tests {
         let out_q4 = ctx_kc.run(&lin_q4, &act_q4).expect("run q4k");
         unsafe { out_q4.row(0, 0, &mut got_row) };
         assert!(got_row.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn w8a8_parallel_pack_matches_reference_and_hc_chain_rejects_w8a8() {
+        let (o, k, k_blk) = (128usize, 512usize, 256usize);
+        let mut r = Rng(0x5150_7788_1122_3344);
+        let sym = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0;
+        let w_data: Vec<f32> = (0..o * k).map(|_| sym(&mut r) * 0.1).collect();
+        let rows = MatRows {
+            o,
+            k,
+            data: w_data.clone(),
+        };
+        let fmt = DenseWFmt::W8A8 {
+            k_blk: k_blk as u32,
+            fwht64: true,
+            two_pass: false,
+        };
+        let sb = fmt.strip_bytes(256);
+        let mut ref_chunk0 = vec![0u8; crate::w8a8_weight_bytes(o as u32, 256, k_blk as u32)];
+        let mut ref_chunk1 = vec![0u8; crate::w8a8_weight_bytes(o as u32, 256, k_blk as u32)];
+        let mut c0_f32 = vec![0f32; o * 256];
+        let mut c1_f32 = vec![0f32; o * 256];
+        for row in 0..o {
+            c0_f32[row * 256..(row + 1) * 256].copy_from_slice(&w_data[row * k..row * k + 256]);
+            c1_f32[row * 256..(row + 1) * 256]
+                .copy_from_slice(&w_data[row * k + 256..row * k + 512]);
+        }
+        wfmt::pack_w8a8_from_f32(&mut ref_chunk0, &c0_f32, o, 256, k_blk, true);
+        wfmt::pack_w8a8_from_f32(&mut ref_chunk1, &c1_f32, o, 256, k_blk, true);
+
+        // Multi-chunk (kc = 256), multi-part (2 strips per blob), parallel (4 workers)
+        let cfg = NpuConfig {
+            kc_max: 256,
+            ..emu_cfg(1 << 30, 4, WFmt::W8, 2 * sb)
+        };
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            cfg,
+        )
+        .unwrap();
+        let lin_w8a8 = ctx
+            .add_linear_w8a8_rows("par_w8a8", &rows, k_blk as u32, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lin_w8a8.blobs.len(), 4);
+        assert_eq!(ctx.stats().pack_threads, 2); // 2 strips per part => min(4, 2) = 2 workers
+        let rec_b = crate::w8a8_kblk_col_bytes(k_blk as u32);
+        for b in &lin_w8a8.blobs {
+            let ref_c = if b.chunk == 0 {
+                &ref_chunk0
+            } else {
+                &ref_chunk1
+            };
+            let off = b.ot0 as usize * rec_b;
+            let len = b.nt as usize * rec_b;
+            assert_eq!(
+                blob_bytes(b, len),
+                ref_c[off..off + len],
+                "parallel W8A8 pack mismatch chunk={} ot0={}",
+                b.chunk,
+                b.ot0
+            );
+        }
+
+        // Single-chunk W8A8 vs W8: verify `run_hc_chain`, `hc_chain_pre_gated`, and `shexp_chain`
+        // reject W8A8 linears even though `self.cfg.weights == WFmt::W8`!
+        let mut ctx1 = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            NpuConfig {
+                kc_max: 0,
+                ..emu_cfg(1 << 30, 4, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        let w8a8_dn = ctx1
+            .add_linear_w8a8_rows("hc_dn_w8a8", &rows, k_blk as u32, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx1.stats().pack_threads, 4);
+        let q8_up = random_q8(&mut r, 512, 128);
+        let w8_up = ctx1
+            .add_linear_w8_on_session("hc_up_w8", &q8_up, 512, 128, None, None)
+            .unwrap()
+            .unwrap();
+        let act = ctx1.act(0, 0, 32, 512, 512).unwrap();
+        let err_hc = ctx1.run_hc_chain(&w8a8_dn, &w8_up, &act, 0.25).unwrap_err();
+        assert!(
+            err_hc.contains("requires W8 weights"),
+            "unexpected err: {err_hc}"
+        );
+        let err_pg = ctx1
+            .hc_chain_pre_gated(&w8a8_dn, &w8_up, &act, 0.25)
+            .unwrap_err();
+        assert!(
+            err_pg.contains("requires W8 weights"),
+            "unexpected err: {err_pg}"
+        );
+        let q8_se_dn = random_q8(&mut r, 512, 64);
+        let w8_se_dn = ctx1
+            .add_linear_w8_on_session("se_dn_w8", &q8_se_dn, 512, 64, None, None)
+            .unwrap()
+            .unwrap();
+        let err_se = ctx1.shexp_chain(&w8a8_dn, &w8_se_dn, &act).unwrap_err();
+        assert!(
+            err_se.contains("requires W8 weights"),
+            "unexpected err: {err_se}"
+        );
+
+        // Verify Q8_0 `add_linear_q8_inner` promotes to W8A8 (with `perm`) and runs accurately!
+        let q8_trunk = random_q8(&mut r, 64, 512);
+        let perm = random_perm(&mut r, 64);
+        let w8a8_cfg = wfmt::W8a8Config {
+            mode: W8a8Mode::On,
+            k_blk: 256,
+            fwht64: true,
+            two_pass: false,
+        };
+        let q8_w8a8_lin = ctx1
+            .add_linear_q8_inner(
+                "q8_trunk_w8a8",
+                &q8_trunk,
+                64,
+                512,
+                Some(&perm),
+                None,
+                Some(w8a8_cfg),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            q8_w8a8_lin.dense_fmt(),
+            DenseWFmt::W8A8 {
+                k_blk: 256,
+                fwht64: true,
+                two_pass: false,
+            }
+        );
+        let q8_w8_lin = ctx1
+            .add_linear_w8_on_session("q8_trunk_w8", &q8_trunk, 64, 512, Some(&perm), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(q8_w8_lin.dense_fmt(), DenseWFmt::W8);
+        let x_q8: Vec<f32> = (0..32 * 512)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 1e-3)
+            .collect();
+        let act_q8 = ctx1.act(0, 0, 32, 512, 512).unwrap();
+        for row in 0..32 {
+            unsafe { act_q8.put(row, 0, &x_q8[row * 512..(row + 1) * 512]) };
+        }
+        let out_w8a8 = ctx1.run(&q8_w8a8_lin, &act_q8).unwrap();
+        let mut y_w8a8 = vec![0f32; 32 * 64];
+        for row in 0..32 {
+            unsafe { out_w8a8.row(row, 0, &mut y_w8a8[row * 64..(row + 1) * 64]) };
+        }
+        let out_w8 = ctx1.run(&q8_w8_lin, &act_q8).unwrap();
+        let mut y_w8 = vec![0f32; 32 * 64];
+        for row in 0..32 {
+            unsafe { out_w8.row(row, 0, &mut y_w8[row * 64..(row + 1) * 64]) };
+        }
+        let (mut se, mut sr) = (0f64, 0f64);
+        for (&a, &b) in y_w8a8.iter().zip(y_w8.iter()) {
+            se += ((a - b) as f64).powi(2);
+            sr += (b as f64).powi(2);
+        }
+        let rel = (se / sr).sqrt();
+        assert!(rel < 0.02, "Q8->W8A8 rel RMSE {rel}");
+    }
+
+    #[test]
+    fn run_multi_blob_uses_single_op_batch_ioctl_bit_exact() {
+        let (t, o, k) = (45usize, 128usize, 256usize);
+        let mut r = Rng(0x1337_beef_cafe_4242);
+        let q8 = random_q8(&mut r, o, k);
+        let sb_w8 = WFmt::W8.strip_bytes(64);
+
+        let cfg_seq = NpuConfig {
+            kc_max: 64,
+            ..emu_cfg(1 << 30, 2, WFmt::W8, 2 * sb_w8)
+        };
+        let mut ctx_seq = NpuCtx::new(Box::new(Emu::new(8 << 20, 1)), cfg_seq).unwrap();
+        let mut ctx_bat = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            cfg_seq,
+        )
+        .unwrap();
+        let lin_seq = ctx_seq.add_linear("m", &q8, o, k, None).unwrap().unwrap();
+        let lin_bat = ctx_bat.add_linear("m", &q8, o, k, None).unwrap().unwrap();
+        assert_eq!(lin_seq.blobs.len(), 8); // 4 chunks x 2 parts
+        assert_eq!(lin_bat.blobs.len(), 8);
+
+        let x: Vec<f32> = (0..t * k)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 1e-3)
+            .collect();
+        let act_seq = ctx_seq.act_zero_pad(0, 0, t, k, lin_seq.kc).unwrap();
+        let act_bat = ctx_bat.act_zero_pad(0, 0, t, k, lin_bat.kc).unwrap();
+        for row in 0..t {
+            unsafe {
+                act_seq.put(row, 0, &x[row * k..(row + 1) * k]);
+                act_bat.put(row, 0, &x[row * k..(row + 1) * k]);
+            }
+        }
+        let out_seq = ctx_seq.run(&lin_seq, &act_seq).unwrap();
+        let out_bat = ctx_bat.run(&lin_bat, &act_bat).unwrap();
+        assert_eq!(ctx_seq.stats().calls, 8, "unbatched runs 8 ioctls");
+        assert_eq!(
+            ctx_bat.stats().calls,
+            1,
+            "batched runs 1 OXN_OP_BATCH ioctl"
+        );
+        let mut y_seq = vec![0f32; t * o];
+        let mut y_bat = vec![0f32; t * o];
+        for row in 0..t {
+            unsafe {
+                out_seq.row(row, 0, &mut y_seq[row * o..(row + 1) * o]);
+                out_bat.row(row, 0, &mut y_bat[row * o..(row + 1) * o]);
+            }
+        }
+        assert_eq!(y_bat, y_seq, "multi-blob OXN_OP_BATCH must match bit-exact");
+
+        // Also test multi-blob W8A8 batching (2 chunks x 2 parts = 4 blobs -> 1 batch ioctl).
+        let fmt_w8a8 = DenseWFmt::W8A8 {
+            k_blk: 128,
+            fwht64: true,
+            two_pass: false,
+        };
+        let sb_w8a8 = fmt_w8a8.strip_bytes(128);
+        let sym = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0;
+        let w_data: Vec<f32> = (0..o * k).map(|_| sym(&mut r) * 0.05).collect();
+        let rows = MatRows { o, k, data: w_data };
+        let cfg_w8a8 = NpuConfig {
+            kc_max: 128,
+            ..emu_cfg(1 << 30, 2, WFmt::W8, 2 * sb_w8a8)
+        };
+        let mut ctx_w8a8_seq = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAP_GEMM_W8A8)),
+            cfg_w8a8,
+        )
+        .unwrap();
+        let mut ctx_w8a8_bat = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(
+                8 << 20,
+                1,
+                crate::CAP_GEMM_W8A8 | crate::CAP_BATCH,
+            )),
+            cfg_w8a8,
+        )
+        .unwrap();
+        let lw_seq = ctx_w8a8_seq
+            .add_linear_w8a8_rows("w8a8_m", &rows, 128, true, false)
+            .unwrap()
+            .unwrap();
+        let lw_bat = ctx_w8a8_bat
+            .add_linear_w8a8_rows("w8a8_m", &rows, 128, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lw_seq.blobs.len(), 4);
+        assert_eq!(lw_bat.blobs.len(), 4);
+        let aw_seq = ctx_w8a8_seq.act_zero_pad(0, 0, t, k, lw_seq.kc).unwrap();
+        let aw_bat = ctx_w8a8_bat.act_zero_pad(0, 0, t, k, lw_bat.kc).unwrap();
+        for row in 0..t {
+            unsafe {
+                aw_seq.put(row, 0, &x[row * k..(row + 1) * k]);
+                aw_bat.put(row, 0, &x[row * k..(row + 1) * k]);
+            }
+        }
+        let ow_seq = ctx_w8a8_seq.run(&lw_seq, &aw_seq).unwrap();
+        let ow_bat = ctx_w8a8_bat.run(&lw_bat, &aw_bat).unwrap();
+        assert_eq!(ctx_w8a8_seq.stats().calls, 4);
+        assert_eq!(ctx_w8a8_bat.stats().calls, 1);
+        for row in 0..t {
+            unsafe {
+                ow_seq.row(row, 0, &mut y_seq[row * o..(row + 1) * o]);
+                ow_bat.row(row, 0, &mut y_bat[row * o..(row + 1) * o]);
+            }
+        }
+        assert_eq!(y_bat, y_seq, "multi-blob W8A8 batch must match bit-exact");
+    }
+
+    #[test]
+    fn hc_out_act_chained_batch_matches_unfused_exact_fp16() {
+        let (t, embd, m_hc, m_se) = (45usize, 64usize, 32usize, 32usize);
+        let k_hc = 4 * embd; // 256
+        let o1 = 96usize;
+        let o2 = 128usize;
+        let mut r = Rng(0x2026_55aa_9876_fedc);
+
+        let q8_hc_dn = random_q8(&mut r, m_hc, k_hc);
+        let q8_hc_up = random_q8(&mut r, k_hc, m_hc);
+        let q8_c1 = random_q8(&mut r, o1, embd);
+        let q8_c2 = random_q8(&mut r, o2, embd);
+        let q8_se_gu = random_q8(&mut r, 2 * m_se, embd);
+        let q8_se_dn = random_q8(&mut r, embd, m_se);
+
+        let cfg = NpuConfig {
+            kc_max: 0,
+            ..emu_cfg(1 << 30, 2, WFmt::W8, 0)
+        };
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            cfg,
+        )
+        .unwrap();
+        let hc_dn = ctx
+            .add_linear_w8_on_session("hc_dn", &q8_hc_dn, m_hc, k_hc, None, None)
+            .unwrap()
+            .unwrap();
+        let hc_up = ctx
+            .add_linear_w8_on_session("hc_up", &q8_hc_up, k_hc, m_hc, None, None)
+            .unwrap()
+            .unwrap();
+        let c1 = ctx
+            .add_linear_w8_on_session("c1", &q8_c1, o1, embd, None, None)
+            .unwrap()
+            .unwrap();
+        let c2 = ctx
+            .add_linear_w8_on_session("c2", &q8_c2, o2, embd, None, None)
+            .unwrap()
+            .unwrap();
+        let se_gu = ctx
+            .add_linear_w8_on_session("se_gu", &q8_se_gu, 2 * m_se, embd, None, None)
+            .unwrap()
+            .unwrap();
+        let se_dn = ctx
+            .add_linear_w8_on_session("se_dn", &q8_se_dn, embd, m_se, None, None)
+            .unwrap()
+            .unwrap();
+
+        let x: Vec<f32> = (0..t * k_hc)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 1e-3)
+            .collect();
+        let act0 = ctx.act_zero_pad(0, 0, t, k_hc, k_hc).unwrap();
+        for row in 0..t {
+            unsafe { act0.put(row, 0, &x[row * k_hc..(row + 1) * k_hc]) };
+        }
+
+        // Unfused reference: hc_chain_pre_gated -> CPU unpack -> CPU repack -> c1, c2, shexp_chain.
+        let mid_ref_out = ctx.hc_chain_pre_gated(&hc_dn, &hc_up, &act0, 0.25).unwrap();
+        let mut mid_ref = vec![0f32; t * embd];
+        for row in 0..t {
+            unsafe { mid_ref_out.row(row, 0, &mut mid_ref[row * embd..(row + 1) * embd]) };
+        }
+        let act1 = ctx.act_zero_pad(0, 1, t, embd, embd).unwrap();
+        for row in 0..t {
+            unsafe { act1.put(row, 0, &mid_ref[row * embd..(row + 1) * embd]) };
+        }
+        let y1_ref_out = ctx.run(&c1, &act1).unwrap();
+        let mut y1_ref = vec![0f32; t * o1];
+        for row in 0..t {
+            unsafe { y1_ref_out.row(row, 0, &mut y1_ref[row * o1..(row + 1) * o1]) };
+        }
+        let y2_ref_out = ctx.run(&c2, &act1).unwrap();
+        let mut y2_ref = vec![0f32; t * o2];
+        for row in 0..t {
+            unsafe { y2_ref_out.row(row, 0, &mut y2_ref[row * o2..(row + 1) * o2]) };
+        }
+        let yse_ref_out = ctx.shexp_chain(&se_gu, &se_dn, &act1).unwrap();
+        let mut yse_ref = vec![0f32; t * embd];
+        for row in 0..t {
+            unsafe { yse_ref_out.row(row, 0, &mut yse_ref[row * embd..(row + 1) * embd]) };
+        }
+
+        // 1. Batched hc_chain (HC_F_PRE_GATED | HC_F_OUT_ACT) -> c1 in 1 OXN_OP_BATCH ioctl!
+        let mid_buf = ctx.alloc_aux_buf(0, 64 << 10).unwrap();
+        let mid_act = unsafe { NpuAct::from_raw_prepacked(mid_buf, 0, t, embd, embd).unwrap() };
+        ctx.reset_step_stats();
+        let (mid_out_b, y1_out_b) = ctx
+            .run_hc_chain_and_linear(&hc_dn, &hc_up, &act0, 0.25, true, &c1, &mid_act)
+            .unwrap();
+        assert_eq!(
+            ctx.stats().calls,
+            1,
+            "hc_chain -> c1 must use 1 batch ioctl"
+        );
+        let mut mid_got = vec![0f32; t * embd];
+        let mut y1_got = vec![0f32; t * o1];
+        for row in 0..t {
+            unsafe {
+                mid_out_b.row(row, 0, &mut mid_got[row * embd..(row + 1) * embd]);
+                y1_out_b.row(row, 0, &mut y1_got[row * o1..(row + 1) * o1]);
+            }
+        }
+        assert_eq!(mid_got, mid_ref, "HC_F_OUT_ACT mid must match bit-exact");
+        assert_eq!(y1_got, y1_ref, "HC_F_OUT_ACT -> c1 must match bit-exact");
+
+        // 2. Batched hc_chain -> (c1 + c2) in 1 OXN_OP_BATCH ioctl!
+        ctx.reset_step_stats();
+        let (mid_out_2, y1_out_2, y2_out_2) = ctx
+            .run_hc_chain_and_two_linears(&hc_dn, &hc_up, &act0, 0.25, true, &c1, &c2, &mid_act)
+            .unwrap();
+        assert_eq!(
+            ctx.stats().calls,
+            1,
+            "hc_chain -> (c1+c2) must use 1 batch ioctl"
+        );
+        let mut y2_got = vec![0f32; t * o2];
+        for row in 0..t {
+            unsafe {
+                mid_out_2.row(row, 0, &mut mid_got[row * embd..(row + 1) * embd]);
+                y1_out_2.row(row, 0, &mut y1_got[row * o1..(row + 1) * o1]);
+                y2_out_2.row(row, 0, &mut y2_got[row * o2..(row + 1) * o2]);
+            }
+        }
+        assert_eq!(mid_got, mid_ref);
+        assert_eq!(y1_got, y1_ref);
+        assert_eq!(y2_got, y2_ref);
+
+        // 3. Batched hc_chain -> shexp_chain in 1 OXN_OP_BATCH ioctl!
+        ctx.reset_step_stats();
+        let (mid_out_se, yse_out_b) = ctx
+            .run_hc_chain_and_shexp(&hc_dn, &hc_up, &act0, 0.25, true, &se_gu, &se_dn, &mid_act)
+            .unwrap();
+        assert_eq!(
+            ctx.stats().calls,
+            1,
+            "hc_chain -> shexp_chain must use 1 batch ioctl"
+        );
+        let mut yse_got = vec![0f32; t * embd];
+        for row in 0..t {
+            unsafe {
+                mid_out_se.row(row, 0, &mut mid_got[row * embd..(row + 1) * embd]);
+                yse_out_b.row(row, 0, &mut yse_got[row * embd..(row + 1) * embd]);
+            }
+        }
+        assert_eq!(mid_got, mid_ref);
+        assert_eq!(yse_got, yse_ref);
     }
 }

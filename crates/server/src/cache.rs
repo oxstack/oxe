@@ -45,6 +45,18 @@ use std::sync::Arc;
 /// Block size of the unified radix tree (matches `state_store::BLOCK` = 256 tokens).
 pub const RADIX_BLOCK: usize = crate::state_store::BLOCK;
 
+/// Snapshot tag passed to [`Engine::snap_load`] for 1-token exact KV length truncation on
+/// pure-attention engines (`n_recurrent == 0`, e.g. MiniCPM5, Nanbeige).
+pub(crate) const SNAP_KV_TRUNCATE: u8 = 0xFE;
+
+/// Pure-attention engines (`n_recurrent == 0`) advertise `" conv=0 ssm=0 "` in `Engine::state_id()`
+/// and support 1-token exact KV truncation without snapping down to an earlier checkpoint.
+/// Never returns true for recurrent/GDN models (Qwen3.5/3.6/4, Ornith, Flash).
+fn supports_exact_kv_truncate<E: Engine>(eng: &E) -> bool {
+    eng.state_id()
+        .is_some_and(|id| id.contains(" conv=0 ssm=0 "))
+}
+
 /// Snapshot priority (eviction order: lowest first, then least recently used).
 pub const PRIO_TAIL: u8 = 0;
 pub const PRIO_TURN: u8 = 1;
@@ -1199,11 +1211,20 @@ impl<S> PrefixCache<S> {
             self.last_src = "live";
             return Ok(Some(logits));
         }
-        if self.tokens.len() > n && self.tokens[..n] == prompt[..] && self.has_snapshot_at(n) {
-            self.clock += 1;
-            self.restore_live(eng, n)?;
-            self.last_src = "checkpoint";
-            return Ok(Some(logits));
+        if self.tokens.len() > n && self.tokens[..n] == prompt[..] {
+            if self.has_snapshot_at(n) {
+                self.clock += 1;
+                self.restore_live(eng, n)?;
+                self.last_src = "checkpoint";
+                return Ok(Some(logits));
+            }
+            if supports_exact_kv_truncate(eng) {
+                self.clock += 1;
+                if self.truncate_live(eng, n).is_ok() {
+                    self.last_src = "kv-truncate";
+                    return Ok(Some(logits));
+                }
+            }
         }
         // Check parked sessions in the radix tree for an exact checkpoint/end at `n`.
         if let Some(m) = self.radix.longest_match(prompt, n).filter(|m| m.pos == n) {
@@ -1368,7 +1389,12 @@ impl<S> PrefixCache<S> {
             self.last_src = if limit > 0 { "live" } else { "none" };
             return Ok(limit);
         }
-        let live = deepest(&self.snaps, limit);
+        let live_snap = deepest(&self.snaps, limit);
+        // Never KV-truncate down to a tiny `< 64`-token shared chat header (e.g. 4 tokens after a
+        // 2K+ prompt), which would drop sliding-window drafter BOS KV rows (`kv.start > limit`)
+        // to save <0.1 ms; re-prefilling <64 tokens fresh keeps drafters 100% clean.
+        let can_truncate = limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng);
+        let live = if can_truncate { limit } else { live_snap };
         let best_parked = self.radix.longest_match(prompt, lim);
         // Take the parked session (and zero-copy Arcs to its KV blocks) out first: parking the
         // live session may evict other sessions.
@@ -1392,7 +1418,13 @@ impl<S> PrefixCache<S> {
             };
             return Ok(n);
         }
-        let n = self.restore_live(eng, live)?;
+        if can_truncate {
+            if let Ok(n) = self.truncate_live(eng, limit) {
+                self.last_src = if n > 0 { "kv-truncate" } else { "none" };
+                return Ok(n);
+            }
+        }
+        let n = self.restore_live(eng, live_snap)?;
         self.last_src = if n > 0 { "checkpoint" } else { "none" };
         Ok(n)
     }
@@ -1451,6 +1483,28 @@ impl<S> PrefixCache<S> {
             self.low_water = low_water.min(n);
         }
         Ok(got)
+    }
+
+    /// 1-token exact KV rewind for pure-attention engines (`n_recurrent == 0`): truncate the live
+    /// KV cache directly to `pos` without snapping down to an earlier checkpoint.
+    fn truncate_live<E: Engine<Snapshot = S>>(&mut self, eng: &mut E, pos: usize) -> Result<usize> {
+        if pos == 0 {
+            self.reset(eng);
+            return Ok(0);
+        }
+        let mut buf = [0u8; 25];
+        buf[0..8].copy_from_slice(&(pos as u64).to_le_bytes());
+        buf[24] = SNAP_KV_TRUNCATE;
+        let mut cur = std::io::Cursor::new(&buf[..]);
+        eng.snap_load(&mut cur, pos)?;
+        self.clean = false;
+        self.epoch += 1;
+        self.tokens.truncate(pos);
+        self.live_blocks.truncate(pos / RADIX_BLOCK);
+        self.low_water = self.low_water.min(pos);
+        self.prompt_len = self.prompt_len.min(pos);
+        self.snaps.retain(|s| s.pos <= pos);
+        Ok(pos)
     }
 
     /// Restore the live checkpoint at `pos` (0: start over).
@@ -2195,5 +2249,112 @@ impl<S> PrefixCache<S> {
             bytes,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod kv_truncate_tests {
+    use super::*;
+    use crate::engine::{EngineError, Result};
+
+    struct KvStub {
+        pure_attn: bool,
+        tokens: Vec<u32>,
+        logits: Vec<f32>,
+    }
+
+    impl KvStub {
+        fn new(pure_attn: bool) -> Self {
+            Self {
+                pure_attn,
+                tokens: Vec::new(),
+                logits: vec![0.0; 64],
+            }
+        }
+    }
+
+    impl Engine for KvStub {
+        type Snapshot = usize;
+        fn n_ctx(&self) -> usize {
+            1024
+        }
+        fn n_vocab(&self) -> usize {
+            64
+        }
+        fn n_past(&self) -> usize {
+            self.tokens.len()
+        }
+        fn reset(&mut self) {
+            self.tokens.clear();
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+            self.tokens.extend_from_slice(tokens);
+            Ok(&self.logits)
+        }
+        fn snapshot(&mut self) -> Result<usize> {
+            Ok(self.tokens.len())
+        }
+        fn restore(&mut self, snap: &usize) -> Result<()> {
+            self.tokens.truncate(*snap);
+            Ok(())
+        }
+        fn state_id(&self) -> Option<String> {
+            if self.pure_attn {
+                Some(
+                    "oxe-state-v1 att=40 kv_heads=8 head_dim=128 conv=0 ssm=0 f16kv mtp=false"
+                        .into(),
+                )
+            } else {
+                Some("oxe-state-v1 att=10 kv_heads=2 head_dim=256 conv=4096 ssm=65536 f16kv mtp=false".into())
+            }
+        }
+        fn snap_load(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
+            let mut b = [0u8; 25];
+            r.read_exact(&mut b)
+                .map_err(|e| EngineError(e.to_string()))?;
+            if b[24] != SNAP_KV_TRUNCATE || !self.pure_attn || n_pos > self.tokens.len() {
+                return Err(EngineError("kv truncate unsupported".into()));
+            }
+            let pos = u64::from_le_bytes(b[0..8].try_into().unwrap()) as usize;
+            assert_eq!(pos, n_pos);
+            self.tokens.truncate(n_pos);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pure_attention_rewinds_at_1_token_granularity_while_recurrent_snaps_to_checkpoint() {
+        let base: Vec<u32> = (1..=100).collect();
+        let mut diverged = base[..87].to_vec();
+        diverged.extend_from_slice(&[200, 201, 202]);
+
+        // Pure-attention (`conv=0 ssm=0`): truncates directly to exact LCP 87 instead of snapping to 32.
+        let mut pure_eng = KvStub::new(true);
+        let mut pure_cache = PrefixCache::new(8);
+        pure_eng.prefill(&base[..32]).unwrap();
+        pure_cache.appended(&base[..32]);
+        pure_cache.checkpoint(&mut pure_eng).unwrap();
+        pure_eng.prefill(&base[32..]).unwrap();
+        pure_cache.appended(&base[32..]);
+        let n_pure = pure_cache.prepare(&mut pure_eng, &diverged, true).unwrap();
+        assert_eq!(n_pure, 87);
+        assert_eq!(pure_cache.last_src, "kv-truncate");
+        assert_eq!(pure_eng.n_past(), 87);
+        assert_eq!(pure_cache.tokens, diverged[..87]);
+        assert!(!pure_cache.clean);
+
+        // Recurrent/GDN (`conv > 0, ssm > 0`): NEVER truncates; snaps safely to checkpoint at 32.
+        let mut rec_eng = KvStub::new(false);
+        let mut rec_cache = PrefixCache::new(8);
+        rec_eng.prefill(&base[..32]).unwrap();
+        rec_cache.appended(&base[..32]);
+        rec_cache.checkpoint(&mut rec_eng).unwrap();
+        rec_eng.prefill(&base[32..]).unwrap();
+        rec_cache.appended(&base[32..]);
+        let n_rec = rec_cache.prepare(&mut rec_eng, &diverged, true).unwrap();
+        assert_eq!(n_rec, 32);
+        assert_eq!(rec_cache.last_src, "checkpoint");
+        assert_eq!(rec_eng.n_past(), 32);
+        assert_eq!(rec_cache.tokens, base[..32]);
     }
 }
