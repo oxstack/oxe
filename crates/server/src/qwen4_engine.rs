@@ -717,12 +717,16 @@ struct Qwen4DFlash2 {
     pool: sched::Pool,
     sam: model::dflash::SuffixAutomaton,
     sam_enabled: bool,
+    tree_enabled: bool,
+    tree_tau_stop: f32,
     sam_draft_buf: Vec<u32>,
+    tap_gather_buf: Vec<f32>,
     anchor_emb: Vec<f32>,
     max_depth: usize,
     depth: usize,
     conf_thresh: f32,
     steps: u64,
+    tree_steps: u64,
     sam_steps: u64,
     sam_drafted: u64,
     sam_accepted: u64,
@@ -736,6 +740,7 @@ struct Qwen4DFlash2 {
 #[derive(Clone, Debug, Default)]
 pub struct Qwen4DFlash2Stats {
     pub steps: u64,
+    pub tree_steps: u64,
     pub sam_steps: u64,
     pub sam_drafted: u64,
     pub sam_accepted: u64,
@@ -746,6 +751,56 @@ pub struct Qwen4DFlash2Stats {
     pub dropped_steps: u64,
     pub total_lanes_planned: u64,
     pub total_lanes_active: u64,
+}
+
+/// Walk the accepted root-to-node path through a topological verify tree (or linear chain)
+/// considering only verified active lanes `0..n_active`. Writes `path_out[0..commit_m]` and
+/// appends each visited node's target argmax token into `argmaxes_out`. Returns `commit_m >= 1`.
+fn walk_verified_tree_path(
+    vtoks: &[i32],
+    parents: &[i32],
+    n_active: usize,
+    mut argmax_for_node: impl FnMut(usize) -> u32,
+    path_out: &mut [i32],
+    argmaxes_out: &mut Vec<u32>,
+) -> usize {
+    debug_assert!(n_active >= 1 && n_active <= vtoks.len() && n_active <= parents.len());
+    path_out[0] = 0;
+    let mut path_len = 1usize;
+    let mut cur = 0usize;
+    loop {
+        let g = argmax_for_node(cur);
+        argmaxes_out.push(g);
+        let mut next_node = None;
+        for v in (cur + 1)..n_active {
+            if parents[v] == cur as i32 && vtoks[v] == g as i32 {
+                next_node = Some(v);
+                break;
+            }
+        }
+        if let Some(v) = next_node {
+            path_out[path_len] = v as i32;
+            path_len += 1;
+            cur = v;
+        } else {
+            break;
+        }
+    }
+    path_len
+}
+
+/// Gather non-contiguous DFlash2 target hidden-state taps strictly along the committed tree
+/// `path[0..commit_m]` into `out[0..commit_m * tap_dim]`.
+fn gather_path_taps(taps: &[f32], path: &[i32], tap_dim: usize, out: &mut Vec<f32>) {
+    let need = path.len() * tap_dim;
+    if out.len() < need {
+        out.resize(need, 0.0);
+    }
+    for (r, &node) in path.iter().enumerate() {
+        let idx = node as usize;
+        let src = &taps[idx * tap_dim..(idx + 1) * tap_dim];
+        out[r * tap_dim..(r + 1) * tap_dim].copy_from_slice(src);
+    }
 }
 
 /// Temporarily pin the caller thread to CPU 0 while executing a `sched::Pool` job whose workers
@@ -1132,6 +1187,12 @@ impl Qwen4Engine {
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
             let sam_enabled = model::dflash::sam_enabled_from_env();
+            let tree_enabled = model::dflash::dflash2_tree_enabled_from_env();
+            let tree_tau_stop = std::env::var("OXE_DFLASH2_TREE_TAU_STOP")
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(model::dflash::DEFAULT_DFLASH2_TREE_TAU_STOP);
             let cpus: Vec<usize> = (0..threads).collect();
             // Short 100 us idle spin so DFlash2's worker threads park cleanly during ggml's verify!
             // `sched::Pool::new` pins the caller thread to `cpus[0]`; save & restore the caller's
@@ -1156,7 +1217,7 @@ impl Qwen4Engine {
                 }
             }
             eprintln!(
-                "qwen4-dflash2: enabled {} (quant={}, vocab={}, depth={max_d}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
+                "qwen4-dflash2: enabled {} (quant={}, vocab={}, depth={max_d}, tree={tree_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
                 draft_path.display(),
                 df_model.quant.name(),
                 df_model.vocab_desc(),
@@ -1168,17 +1229,22 @@ impl Qwen4Engine {
                 df_model.weight_bytes() as f64 / (1024.0 * 1024.0),
                 t_ld.elapsed().as_secs_f64() * 1e3,
             );
+            let tap_dim = df_model.tap_dim();
             Some(Qwen4DFlash2 {
                 anchor_emb: vec![0.0f32; df_model.cfg.n_embd],
                 model: df_model,
                 pool,
                 sam: model::dflash::SuffixAutomaton::new(),
                 sam_enabled,
+                tree_enabled,
+                tree_tau_stop,
                 sam_draft_buf: Vec::with_capacity(PL_MAX_DEPTH),
+                tap_gather_buf: vec![0.0f32; qwen4exp::mtp_graph::MAX_VERIFY * tap_dim],
                 max_depth: max_d,
                 depth: max_d,
                 conf_thresh,
                 steps: 0,
+                tree_steps: 0,
                 sam_steps: 0,
                 sam_drafted: 0,
                 sam_accepted: 0,
@@ -1322,6 +1388,7 @@ impl Qwen4Engine {
     pub fn dflash2_stats(&self) -> Option<Qwen4DFlash2Stats> {
         self.dflash2.as_ref().map(|df| Qwen4DFlash2Stats {
             steps: df.steps,
+            tree_steps: df.tree_steps,
             sam_steps: df.sam_steps,
             sam_drafted: df.sam_drafted,
             sam_accepted: df.sam_accepted,
@@ -1510,9 +1577,11 @@ impl Qwen4Engine {
 
     /// Run one 100% lossless Qwen4 DFlash2 speculative cycle:
     /// 1. O(1) Suffix Automaton (SAM) fast-path bypass (`0.00 ms` draft + lazy tap queue),
-    /// 2. Otherwise single-job `DFlash2Model::draft_block` (up to 7 draft tokens + survival probs),
-    /// 3. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run 8-slot verify,
-    /// 4. Check only `0..n_active`, `commit(a + 1)`, lazily queue `dflash_taps_slice`, update SAM.
+    /// 2. Otherwise single-job `DFlash2Model::draft_tree_block` (default ON via `OXE_DFLASH2_TREE=1`,
+    ///    falling back to linear `draft_block` when `OXE_DFLASH2_TREE=0`),
+    /// 3. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run 8-slot tree/chain verify,
+    /// 4. Walk accepted path within `0..n_active`, `commit_tree`/`commit`, gather `dflash_taps` along
+    ///    `path[0..commit_m]` (NEVER contiguous on trees!), and update SAM.
     fn run_dflash2_cycle(
         &mut self,
         token: u32,
@@ -1535,7 +1604,9 @@ impl Qwen4Engine {
         }
 
         let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
         vtoks[0] = token as i32;
+        parents[0] = -1;
 
         let ext_lm = self
             ._model
@@ -1556,8 +1627,48 @@ impl Qwen4Engine {
                 let k = df.sam_draft_buf.len();
                 for i in 0..k {
                     vtoks[1 + i] = df.sam_draft_buf[i] as i32;
+                    parents[1 + i] = i as i32;
                 }
                 (k, true, 0usize, [1.0f32; model::dflash::DFLASH2_MAX_BLOCK])
+            } else if df.tree_enabled {
+                self._model
+                    .embed_token(token, &mut df.anchor_emb)
+                    .map_err(EngineError)?;
+                let max_nodes = (1 + max_draft).min(model::dflash::DFLASH2_MAX_BLOCK);
+                let tau_stop = df.tree_tau_stop;
+                let td = std::time::Instant::now();
+                let tree = {
+                    let _pin = PinCpu0Guard::enter();
+                    df.model.draft_tree_block(
+                        &df.pool,
+                        token,
+                        &df.anchor_emb,
+                        pos,
+                        max_nodes,
+                        tau_stop,
+                        ext_lm,
+                    )
+                };
+                let dt_s = td.elapsed().as_secs_f64();
+                df.draft_s += dt_s;
+                self.spec_cost.observe_draft((dt_s * 1e3) as f32);
+
+                let mut n_nodes = tree.len.min(max_nodes);
+                if df.conf_thresh > 0.0 && n_nodes > 2 {
+                    // Because `tree.survivals` is monotonically non-increasing and topological,
+                    // every prefix `0..keep` is a valid connected rooted subtree.
+                    let mut keep = 2usize;
+                    while keep < n_nodes && tree.survivals[keep] >= df.conf_thresh {
+                        keep += 1;
+                    }
+                    n_nodes = keep;
+                }
+                for i in 0..n_nodes {
+                    vtoks[i] = tree.tokens[i] as i32;
+                    parents[i] = tree.parents[i];
+                }
+                let k = n_nodes.saturating_sub(1);
+                (k, false, n_nodes, tree.survivals)
             } else {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
@@ -1582,6 +1693,7 @@ impl Qwen4Engine {
                 }
                 for i in 0..k {
                     vtoks[1 + i] = draft.tokens[i] as i32;
+                    parents[1 + i] = i as i32;
                 }
                 (k, false, k + 1, draft.survivals)
             }
@@ -1595,7 +1707,9 @@ impl Qwen4Engine {
             return Ok(None);
         }
         let n = 1 + n_draft;
+        let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
         let vslice = &vtoks[..n];
+        let pslice = &parents[..n];
         let n_vocab = self.logits.len();
         let h_dim = self.ctx.h_dim();
         self.spec_hbuf.resize(n * h_dim, 0.0);
@@ -1606,65 +1720,96 @@ impl Qwen4Engine {
             self.ctx.set_verify_survival(&[]);
         }
 
+        let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
         let mut argmaxes = Vec::<u32>::with_capacity(n);
         let tv = std::time::Instant::now();
-        let n_active = if need_all_logits {
+        let (n_active, commit_m) = if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
-            self.ctx
-                .verify(
-                    vslice,
-                    self.threads,
-                    &mut self.spec_lbuf,
-                    &mut self.spec_hbuf,
-                )
-                .map_err(EngineError)?;
-            let na = self.ctx.active_lanes().clamp(1, n);
-            let mut a = 0usize;
-            loop {
-                let row = &self.spec_lbuf[a * n_vocab..(a + 1) * n_vocab];
-                let g = crate::sampling::argmax(row);
-                argmaxes.push(g);
-                if a + 1 < na && vtoks[a + 1] == g as i32 {
-                    a += 1;
-                } else {
-                    break;
-                }
+            if is_tree {
+                self.ctx
+                    .verify_tree(
+                        vslice,
+                        pslice,
+                        self.threads,
+                        &mut self.spec_lbuf,
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            } else {
+                self.ctx
+                    .verify(
+                        vslice,
+                        self.threads,
+                        &mut self.spec_lbuf,
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
             }
+            let na = self.ctx.active_lanes().clamp(1, n);
+            let spec_lbuf = &self.spec_lbuf;
+            let cm = walk_verified_tree_path(
+                vslice,
+                pslice,
+                na,
+                |cur| crate::sampling::argmax(&spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab]),
+                &mut path,
+                &mut argmaxes,
+            );
+            let last_node = path[cm - 1] as usize;
             self.logits
-                .copy_from_slice(&self.spec_lbuf[a * n_vocab..(a + 1) * n_vocab]);
+                .copy_from_slice(&self.spec_lbuf[last_node * n_vocab..(last_node + 1) * n_vocab]);
             self.logits_dirty_row = None;
-            na
+            (na, cm)
         } else {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-            self.ctx
-                .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
-                .map_err(EngineError)?;
-            let na = self.ctx.active_lanes().clamp(1, n);
-            let mut a = 0usize;
-            loop {
-                let g = am[a] as u32;
-                argmaxes.push(g);
-                if a + 1 < na && vtoks[a + 1] == g as i32 {
-                    a += 1;
-                } else {
-                    break;
-                }
+            if is_tree {
+                self.ctx
+                    .verify_tree_argmax(
+                        vslice,
+                        pslice,
+                        self.threads,
+                        &mut am[..n],
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            } else {
+                self.ctx
+                    .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
+                    .map_err(EngineError)?;
             }
-            self.logits_dirty_row = Some(a);
-            na
+            let na = self.ctx.active_lanes().clamp(1, n);
+            let cm = walk_verified_tree_path(
+                vslice,
+                pslice,
+                na,
+                |cur| am[cur] as u32,
+                &mut path,
+                &mut argmaxes,
+            );
+            let last_node = path[cm - 1] as usize;
+            self.logits_dirty_row = Some(last_node);
+            (na, cm)
         };
         let verify_s = tv.elapsed().as_secs_f64();
+        let n_siblings = SpecCostModel::count_tree_siblings(&parents[..n_active]);
         self.spec_cost
-            .observe_verify(n_active, (verify_s * 1e3) as f32);
+            .observe_verify_tree(n_active, n_siblings, (verify_s * 1e3) as f32);
 
-        let commit_m = argmaxes.len();
         let accepted = commit_m - 1;
-        self.ctx.commit(commit_m).map_err(EngineError)?;
+        if is_tree {
+            self.ctx
+                .commit_tree(&path[..commit_m])
+                .map_err(EngineError)?;
+        } else {
+            self.ctx.commit(commit_m).map_err(EngineError)?;
+        }
 
-        let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut committed_toks = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
         for r in 0..commit_m {
-            path[r] = r as i32;
-            self.lookup.push(vtoks[r] as u32);
+            let idx = path[r] as usize;
+            let tok_r = vtoks[idx] as u32;
+            committed_toks[r] = tok_r;
+            self.lookup.push(tok_r);
         }
         self.spec_win.record_commit(commit_m, &path);
         self.spec_drafted += n_draft as u64;
@@ -1674,15 +1819,32 @@ impl Qwen4Engine {
             let df = self.dflash2.as_mut().unwrap();
             let tap_dim = df.model.tap_dim();
             let taps = self.ctx.dflash_taps_slice();
-            if taps.len() >= commit_m * tap_dim {
-                df.model
-                    .queue_target_features(&taps[..commit_m * tap_dim], pos, commit_m);
+            let max_node_idx = path[..commit_m]
+                .iter()
+                .map(|&p| p as usize)
+                .max()
+                .unwrap_or(0);
+            if taps.len() >= (max_node_idx + 1) * tap_dim {
+                // CRITICAL: gather tapped hidden states strictly along `path[0..commit_m]`,
+                // NEVER contiguous `&taps[..commit_m * tap_dim]` on branching trees!
+                gather_path_taps(taps, &path[..commit_m], tap_dim, &mut df.tap_gather_buf);
+                df.model.queue_target_features(
+                    &df.tap_gather_buf[..commit_m * tap_dim],
+                    pos,
+                    commit_m,
+                );
             }
-            for r in 0..commit_m {
-                df.sam.extend(vtoks[r] as u32);
+            for &tok_r in &committed_toks[..commit_m] {
+                df.sam.extend(tok_r);
             }
             df.model.observe_tokens(&argmaxes);
+            if !used_sam && df.tree_enabled && n >= 2 {
+                df.model.observe_tree_calibration(surv_arr[1], commit_m > 1);
+            }
             df.steps += 1;
+            if is_tree {
+                df.tree_steps += 1;
+            }
             df.verify_s += verify_s;
             df.total_lanes_planned += n as u64;
             df.total_lanes_active += n_active as u64;
@@ -1701,7 +1863,7 @@ impl Qwen4Engine {
             self._model.release_cold_mmap_pages();
         }
 
-        let extra: Vec<u32> = vtoks[1..commit_m].iter().map(|&d| d as u32).collect();
+        let extra: Vec<u32> = committed_toks[1..commit_m].to_vec();
         Ok(Some((extra, commit_m, argmaxes)))
     }
 
@@ -3217,5 +3379,71 @@ mod tests {
                 df_tps / plain_tps
             );
         }
+    }
+
+    #[test]
+    fn dflash2_tree_path_walk_tap_gather_and_lane_drop_parity() {
+        // Topological branching verify tree (8 nodes):
+        //   0 (root, tok=100)
+        //   ├─ 1 (tok=201) -> 2 (tok=301) -> 5 (tok=401)
+        //   │              -> 7 (tok=302)
+        //   └─ 3 (tok=202) -> 4 (tok=303) -> 6 (tok=403)
+        let vtoks = [100i32, 201, 301, 202, 303, 401, 403, 302];
+        let parents = [-1i32, 0, 1, 0, 3, 2, 4, 1];
+        // Oracle greedy target argmaxes at each tree node:
+        //   node 0 -> 202 (matches sibling node 3!)
+        //   node 3 -> 303 (matches node 4!)
+        //   node 4 -> 403 (matches node 6!)
+        //   node 6 -> 999 (bonus token, no child)
+        let am = [202u32, 301, 401, 303, 403, 888, 999, 777];
+
+        let mut path = [0i32; 8];
+        let mut argmaxes = Vec::new();
+        let commit_m =
+            walk_verified_tree_path(&vtoks, &parents, 8, |u| am[u], &mut path, &mut argmaxes);
+        assert_eq!(commit_m, 4);
+        assert_eq!(&path[..commit_m], &[0, 3, 4, 6]);
+        // Accepted tokens + bonus match exact autoregressive oracle sequence [202, 303, 403, 999]!
+        assert_eq!(argmaxes, vec![202, 303, 403, 999]);
+        let committed_toks: Vec<i32> = path[..commit_m]
+            .iter()
+            .map(|&p| vtoks[p as usize])
+            .collect();
+        assert_eq!(committed_toks, vec![100, 202, 303, 403]);
+
+        // Verify non-contiguous `path`-gathered DFlash2 taps (NEVER contiguous `0..commit_m`!).
+        let tap_dim = 4usize;
+        let mut taps = vec![0.0f32; 8 * tap_dim];
+        for node in 0..8 {
+            for d in 0..tap_dim {
+                taps[node * tap_dim + d] = (node as f32) * 100.0 + (d as f32);
+            }
+        }
+        let mut gathered = Vec::new();
+        gather_path_taps(&taps, &path[..commit_m], tap_dim, &mut gathered);
+        assert_eq!(gathered.len(), commit_m * tap_dim);
+        for (r, &node) in path[..commit_m].iter().enumerate() {
+            assert_eq!(
+                &gathered[r * tap_dim..(r + 1) * tap_dim],
+                &taps[node as usize * tap_dim..(node as usize + 1) * tap_dim],
+                "tap gather mismatch at committed rank {r} (tree node {node})"
+            );
+        }
+
+        // Verify SpecRewindWindow maps rewind `keep` back to exact non-contiguous tree node.
+        let mut win = SpecRewindWindow::new();
+        win.record_commit(commit_m, &path);
+        assert_eq!(win.plan_rewind(2), Some((2, 3)));
+        assert_eq!(win.plan_rewind(3), Some((1, 4)));
+
+        // Verify Mid-Verify Lane Dropping (`n_active = 5`, prefix subtree `0..5`) stops cleanly
+        // at node 4 without touching dropped node 6, keeping 100% lossless oracle parity!
+        let mut path_drop = [0i32; 8];
+        let mut am_drop = Vec::new();
+        let cm_drop =
+            walk_verified_tree_path(&vtoks, &parents, 5, |u| am[u], &mut path_drop, &mut am_drop);
+        assert_eq!(cm_drop, 3);
+        assert_eq!(&path_drop[..cm_drop], &[0, 3, 4]);
+        assert_eq!(am_drop, vec![202, 303, 403]);
     }
 }
