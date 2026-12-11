@@ -400,6 +400,10 @@ pub struct Worker<E: Engine> {
     /// fair slicing: RAM of the sessions of suspended generations (held outside the parked list);
     /// a generation only yields while this plus its own state fits the park budget
     held_bytes: usize,
+    /// Escape hatch (`OXE_STRICT_T1_TAIL=1`, default `false`): when true, stops prefill at
+    /// `prompt[..n-1]` and runs a separate `T=1` pass on `prompt[n-1..]`; when false (default),
+    /// folds `prompt[start..n]` into ONE batched prefill pass when `n - start >= 2`.
+    pub strict_t1_tail: bool,
 }
 
 /// The local live session and its write bookkeeping, held across one ephemeral request.
@@ -889,6 +893,9 @@ impl<E: Engine> Worker<E> {
             test_optional_write_late: false,
             shutdown_file_grace: std::time::Duration::from_secs(5),
             held_bytes: 0,
+            strict_t1_tail: std::env::var("OXE_STRICT_T1_TAIL")
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false),
             restore_bps: (0.83e9, 0.64e9),
             restores: 0,
         }
@@ -1324,6 +1331,8 @@ impl<E: Engine> Worker<E> {
             }
         }
         self.cache.low_water = n;
+        self.cache.set_radix_identity(st.ident.hash.clone());
+        self.cache.attach_disk_refs(&tokens, &self.live_blocks);
         let now = crate::state_store::now_s();
         let (sid, absorbed, prev, kept0) =
             lineage(st, &hs, &tokens, &self.live_blocks, self.last_first_user);
@@ -1844,6 +1853,55 @@ impl<E: Engine> Worker<E> {
         Ok(())
     }
 
+    /// As [`Worker::prefill_chunks`], but evaluates the final chunk with [`Engine::prefill`] to
+    /// return Token #1 logits directly (folding the final `T=1` prompt pass into the last
+    /// batched prefill chunk). Returns `(logits, last_chunk_len)`.
+    fn prefill_chunks_logits(
+        &mut self,
+        seg: &[Token],
+        base: usize,
+        u: usize,
+        p: &GenParams,
+    ) -> Result<(Vec<f32>, usize), GenError> {
+        let mut i = 0;
+        let mut out_logits: Option<(Vec<f32>, usize)> = None;
+        p.note_progress(self.cache.tokens.len(), None);
+        while i < seg.len() {
+            if p.cancelled() {
+                return Err(GenError::Cancelled);
+            }
+            let step = u * chunk_ubatches(seg.len() - i, u);
+            let cur = self.cache.tokens.len();
+            let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
+            let take = (next - cur).min(seg.len() - i);
+            let chunk = &seg[i..i + take];
+            let is_last = i + take == seg.len();
+            if is_last {
+                match self.engine.prefill(chunk) {
+                    Ok(l) => out_logits = Some((l.to_vec(), chunk.len())),
+                    Err(e) if e.0.starts_with(crate::engine::CANCELLED_MARK) => {
+                        return Err(GenError::Cancelled)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                match self.engine.prefill_quiet(chunk) {
+                    Ok(()) => {}
+                    Err(e) if e.0.starts_with(crate::engine::CANCELLED_MARK) => {
+                        return Err(GenError::Cancelled)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            self.cache.appended(chunk);
+            self.cache.prompt_len = self.cache.tokens.len();
+            i += take;
+            p.note_progress(self.cache.tokens.len(), None);
+            self.persist_progress(p);
+        }
+        out_logits.ok_or_else(|| GenError::Engine(EngineError("empty folded prefill".into())))
+    }
+
     /// Write parked sessions evicted from RAM to the session cache.
     fn spill_sessions(&mut self) {
         let out = std::mem::take(&mut self.cache.spilled);
@@ -2090,8 +2148,10 @@ impl<E: Engine> Worker<E> {
         n: usize,
         aligned: bool,
         splits: &[(usize, Option<u8>)],
+        fold_tail: bool,
     ) -> Result<usize, &'static str> {
-        if m >= n - 1 {
+        let will_fold = fold_tail && n.saturating_sub(n_cached) >= 2;
+        if m >= n || (!will_fold && m >= n - 1) {
             return Ok(m.min(n));
         }
         let lo = p
@@ -2138,8 +2198,69 @@ impl<E: Engine> Worker<E> {
     }
 
     /// Bring the engine to `prompt[..n-1]` (prefix cache, disk stores, grid checkpoints, cancel
-    /// checks); returns n_cached. The caller evaluates the last token.
+    /// checks); returns n_cached. Used by `prefill_idle`.
     fn prefill_head(&mut self, prompt: &[Token], p: &GenParams) -> Result<usize, GenError> {
+        self.prefill_prompt(prompt, p, false).map(|(n, _)| n)
+    }
+
+    /// Bring the engine through the prompt prefix (cache/disk restore, scheduled checkpoints,
+    /// cancel checks). When `fold_tail` is true (default unless `OXE_STRICT_T1_TAIL=1`), folds
+    /// `prompt[start..n]` into ONE single final batched `engine.prefill(chunk)` when `n - start >= 2`
+    /// and `self.snap_chosen != Some(n - 1)`, returning `Some(logits)` and eliminating the separate
+    /// `T=1` prompt tail pass. Exact prompt repeats reuse `(last_prompt_hash, last_prompt_len, last_logits)`.
+    fn prefill_prompt(
+        &mut self,
+        prompt: &[Token],
+        p: &GenParams,
+        fold_tail: bool,
+    ) -> Result<(usize, Option<Vec<f32>>), GenError> {
+        if let Some(st) = &self.states {
+            self.cache.set_radix_identity(st.ident.hash.clone());
+        }
+        // Exact-prompt-repeat fast path when folded: reuse cached Token #1 logits directly
+        // without re-evaluating the last token when the live state or a live checkpoint sits at `n`.
+        if fold_tail && p.cache_prompt && !p.ephemeral {
+            let t_resume = Instant::now();
+            if let Some(logits) = self
+                .cache
+                .try_exact_prompt_repeat(&mut self.engine, prompt)?
+            {
+                let n = prompt.len();
+                self.live_hint = p.session.clone();
+                self.state_dirty = true;
+                self.snaps_pending = true;
+                self.req_ckpt_ms = 0.0;
+                self.req_restore_ms = t_resume.elapsed().as_secs_f64() * 1e3;
+                let src = match self.cache.last_src {
+                    "live" => "live",
+                    _ => "ram",
+                };
+                self.last_resume = (src, 0.0);
+                self.last_preload_ms = None;
+                self.progress_mark = n;
+                self.last_first_user = p.first_user;
+                self.snap_chosen = None;
+                self.snap_why = None;
+                if let Some(m) = p.snap_at {
+                    if m >= n {
+                        self.snap_chosen = Some(n);
+                        if !self.cache.promote_snap(n) {
+                            let clean = self.cache.clean;
+                            self.timed_checkpoint(crate::cache::PRIO_SNAP, clean)?;
+                        }
+                    } else {
+                        match self.snap_choice(p, m, n, n, self.cache.clean, &[], fold_tail) {
+                            Ok(c) => {
+                                self.snap_chosen = Some(c);
+                                self.cache.promote_snap(c);
+                            }
+                            Err(why) => self.snap_why = Some(why),
+                        }
+                    }
+                }
+                return Ok((n, Some(logits)));
+            }
+        }
         let park_ms = self.park_to_states(prompt, p);
         self.live_hint = p.session.clone();
         self.state_dirty = true;
@@ -2242,7 +2363,7 @@ impl<E: Engine> Worker<E> {
         self.snap_chosen = None;
         self.snap_why = None;
         if let Some(m) = p.snap_at {
-            match self.snap_choice(p, m, n_cached, n, aligned, &splits) {
+            match self.snap_choice(p, m, n_cached, n, aligned, &splits, fold_tail) {
                 Ok(c) if c == n_cached => {
                     self.snap_chosen = Some(c);
                     let clean = self.cache.clean;
@@ -2322,8 +2443,28 @@ impl<E: Engine> Worker<E> {
                 }
             }
         }
-        // evaluate up to the last prompt token, checkpoint at len-1, then the last token
+        // Fold the final `T=1` prompt pass into the last batched prefill chunk when eligible
+        // (`n - start >= 2`, not `OXE_STRICT_T1_TAIL=1`, and no client H4 snap pinned at `n - 1`).
         let start = self.cache.tokens.len();
+        let can_fold = fold_tail && n.saturating_sub(start) >= 2 && self.snap_chosen != Some(n - 1);
+        if can_fold {
+            let tail = &prompt[start..n];
+            let (logits, last_len) =
+                self.prefill_chunks_logits(tail, if msg_split { start } else { grid_base }, u, p)?;
+            let clean = aligned && !off_grid && last_len >= 2;
+            self.cache.clean = clean;
+            self.cache.prompt_len = n;
+            self.cache.record_last_prompt(prompt, &logits);
+            let prio = if self.snap_chosen == Some(n) {
+                crate::cache::PRIO_SNAP
+            } else {
+                crate::cache::PRIO_TAIL
+            };
+            self.timed_checkpoint(prio, clean)?;
+            return Ok((n_cached, Some(logits)));
+        }
+        // Strict T=1 tail path (or n - start <= 1, or H4 snap at n - 1, or prefill_idle):
+        // evaluate up to the last prompt token, checkpoint at len-1, then the last token.
         let head = &prompt[start..n - 1];
         if !head.is_empty() {
             self.prefill_chunks(head, if msg_split { start } else { grid_base }, u, p)?;
@@ -2336,7 +2477,7 @@ impl<E: Engine> Worker<E> {
             };
             self.timed_checkpoint(prio, aligned && !off_grid)?;
         }
-        Ok(n_cached)
+        Ok((n_cached, None))
     }
 
     /// v0.1.3 (lane B item 3): this request is about to cut the live session back (its prompt does
@@ -2448,6 +2589,7 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<GenResult, GenError> {
+        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
             return Err(GenError::Engine(EngineError("empty prompt".into())));
@@ -2498,6 +2640,7 @@ impl<E: Engine> Worker<E> {
         prompt: &[Token],
         p: &GenParams,
     ) -> Result<SlicedRun<E::Snapshot>, GenError> {
+        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
             return Err(GenError::Engine(EngineError("empty prompt".into())));
@@ -2536,6 +2679,7 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<Option<GenResult>, GenError> {
+        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let Some(mut run) = sr.run.take() else {
             return Err(GenError::Engine(EngineError(
                 "generation already finished".into(),
@@ -2796,21 +2940,28 @@ impl<E: Engine> Worker<E> {
     fn gen_begin(&mut self, prompt: &[Token], p: &GenParams) -> Result<GenRun, GenError> {
         let t0 = Instant::now();
         let stats0 = self.cache.stats.clone();
-        let n_cached = self.prefill_head(prompt, p)?;
+        let fold_tail = !self.strict_t1_tail;
+        let (n_cached, folded_logits) = self.prefill_prompt(prompt, p, fold_tail)?;
         self.state_dirty = true;
         self.snaps_pending = true;
         let n = prompt.len();
-        let last = &prompt[n - 1..];
-        let logits = self.engine.prefill(last)?.to_vec();
-        self.cache.appended(last);
-        self.cache.prompt_len = n;
-        // a single token goes through the decode step, not the batched prefill
-        self.cache.clean = false;
-        // H4 at the prompt end (an H6 prefill, a prompt without a generation opener, /completion):
-        // the state now, before anything is decoded
-        if self.snap_chosen == Some(n) {
-            self.timed_checkpoint(crate::cache::PRIO_SNAP, false)?;
-        }
+        let logits = if let Some(logits) = folded_logits {
+            logits
+        } else {
+            let last = &prompt[n - 1..];
+            let logits = self.engine.prefill(last)?.to_vec();
+            self.cache.appended(last);
+            self.cache.prompt_len = n;
+            // a single token goes through the decode step, not the batched prefill
+            self.cache.clean = false;
+            self.cache.record_last_prompt(prompt, &logits);
+            // H4 at the prompt end (an H6 prefill, a prompt without a generation opener, /completion):
+            // the state now, before anything is decoded
+            if self.snap_chosen == Some(n) {
+                self.timed_checkpoint(crate::cache::PRIO_SNAP, false)?;
+            }
+            logits
+        };
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         // v0.2.0 H6 (`max_tokens: 0`): prefill only. The prompt is in the state (and checkpointed at
         // the end below); nothing is sampled or decoded, no token is generated, the reply is empty

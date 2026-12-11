@@ -187,6 +187,121 @@ static void pg_mk(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
     }
 }
 
+// Overflow-proof F32-accumulated 8x16 micro-kernel for KQ scores on architectures without QK-norm
+// (e.g. minicpm5_moe), where K[d] * Q[d] can exceed FP16 max (65504) while K[d] and Q[d] fit in FP16.
+// Processes 8 rows x 8 cols per pass (16 float32x4 accumulators, zero spills) across the packed panels.
+static void pg_mk_f32_dup(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int chalf = 0; chalf < 2; chalf++) {
+        float32x4_t acc[PG_MR][2];
+        for (int i = 0; i < PG_MR; i++) {
+            acc[i][0] = zero;
+            acc[i][1] = zero;
+        }
+        const __fp16 * ap = Ap + chalf * 8;
+        const __fp16 * bp = Bp;
+        for (int k = 0; k < K; k++) {
+            const float16x8_t av = vld1q_f16(ap);
+            const float32x4_t a0 = vcvt_f32_f16(vget_low_f16(av));
+            const float32x4_t a1 = vcvt_high_f32_f16(av);
+            const float16x8_t bv = vld1q_f16(bp);
+            const float32x4_t b0 = vcvt_f32_f16(vget_low_f16(bv));
+            const float32x4_t b1 = vcvt_high_f32_f16(bv);
+            acc[0][0] = vfmaq_laneq_f32(acc[0][0], a0, b0, 0);
+            acc[0][1] = vfmaq_laneq_f32(acc[0][1], a1, b0, 0);
+            acc[1][0] = vfmaq_laneq_f32(acc[1][0], a0, b0, 1);
+            acc[1][1] = vfmaq_laneq_f32(acc[1][1], a1, b0, 1);
+            acc[2][0] = vfmaq_laneq_f32(acc[2][0], a0, b0, 2);
+            acc[2][1] = vfmaq_laneq_f32(acc[2][1], a1, b0, 2);
+            acc[3][0] = vfmaq_laneq_f32(acc[3][0], a0, b0, 3);
+            acc[3][1] = vfmaq_laneq_f32(acc[3][1], a1, b0, 3);
+            acc[4][0] = vfmaq_laneq_f32(acc[4][0], a0, b1, 0);
+            acc[4][1] = vfmaq_laneq_f32(acc[4][1], a1, b1, 0);
+            acc[5][0] = vfmaq_laneq_f32(acc[5][0], a0, b1, 1);
+            acc[5][1] = vfmaq_laneq_f32(acc[5][1], a1, b1, 1);
+            acc[6][0] = vfmaq_laneq_f32(acc[6][0], a0, b1, 2);
+            acc[6][1] = vfmaq_laneq_f32(acc[6][1], a1, b1, 2);
+            acc[7][0] = vfmaq_laneq_f32(acc[7][0], a0, b1, 3);
+            acc[7][1] = vfmaq_laneq_f32(acc[7][1], a1, b1, 3);
+            ap += PG_NR;
+            bp += 8;
+        }
+        for (int i = 0; i < PG_MR; i++) {
+            float * t = T + i * PG_NR + chalf * 8;
+            vst1q_f32(t, acc[i][0]);
+            vst1q_f32(t + 4, acc[i][1]);
+        }
+    }
+}
+
+static void pg_mk_f32_elem(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int chalf = 0; chalf < 2; chalf++) {
+        float32x4_t acc[PG_MR][2];
+        for (int i = 0; i < PG_MR; i++) {
+            acc[i][0] = zero;
+            acc[i][1] = zero;
+        }
+        for (int k0 = 0; k0 < K; k0 += 8) {
+            const __fp16 * bp = Bp + (int64_t) k0 * 8;
+            float32x4_t b[PG_MR];
+            // low 4 k (k0..k0+3)
+            for (int i = 0; i < PG_MR; i++) {
+                b[i] = vcvt_f32_f16(vld1_f16(bp + i * 8));
+            }
+            for (int l = 0; l < 4; l++) {
+                const float16x8_t av = vld1q_f16(Ap + (int64_t) (k0 + l) * PG_NR + chalf * 8);
+                const float32x4_t a0 = vcvt_f32_f16(vget_low_f16(av));
+                const float32x4_t a1 = vcvt_high_f32_f16(av);
+                for (int i = 0; i < PG_MR; i++) {
+                    if (l == 0) {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 0);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 0);
+                    } else if (l == 1) {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 1);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 1);
+                    } else if (l == 2) {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 2);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 2);
+                    } else {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 3);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 3);
+                    }
+                }
+            }
+            // high 4 k (k0+4..k0+7)
+            for (int i = 0; i < PG_MR; i++) {
+                b[i] = vcvt_f32_f16(vld1_f16(bp + i * 8 + 4));
+            }
+            for (int l = 0; l < 4; l++) {
+                const float16x8_t av = vld1q_f16(Ap + (int64_t) (k0 + 4 + l) * PG_NR + chalf * 8);
+                const float32x4_t a0 = vcvt_f32_f16(vget_low_f16(av));
+                const float32x4_t a1 = vcvt_high_f32_f16(av);
+                for (int i = 0; i < PG_MR; i++) {
+                    if (l == 0) {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 0);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 0);
+                    } else if (l == 1) {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 1);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 1);
+                    } else if (l == 2) {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 2);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 2);
+                    } else {
+                        acc[i][0] = vfmaq_laneq_f32(acc[i][0], a0, b[i], 3);
+                        acc[i][1] = vfmaq_laneq_f32(acc[i][1], a1, b[i], 3);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < PG_MR; i++) {
+            float * t = T + i * PG_NR + chalf * 8;
+            vst1q_f32(t, acc[i][0]);
+            vst1q_f32(t + 4, acc[i][1]);
+        }
+    }
+}
+
 typedef void (*pg_mk_fn)(int, const __fp16 *, const __fp16 *, float *);
 
 static pg_mk_fn pg_pick(int fold, int mk) {
@@ -194,6 +309,10 @@ static pg_mk_fn pg_pick(int fold, int mk) {
         return fold == 16 ? pg_mk<16, 0> : pg_mk<32, 0>;
     }
     return fold == 16 ? pg_mk<16, 1> : pg_mk<32, 1>;
+}
+
+static pg_mk_fn pg_pick_f32(int mk) {
+    return mk == 0 ? pg_mk_f32_dup : pg_mk_f32_elem;
 }
 
 // 8x8 transpose of f16 (as u16): r[i][j] -> r[j][i]
@@ -361,9 +480,10 @@ uint64_t oxe_pfg_tick_hz(void) {
 // fold_pv: 16 or 32; mk: 0 LD1R, 1 by element; prof: NULL or 5 tick counters (accumulated).
 // Requires hd % 32 == 0, n_ctx % 32 == 0, last < n_ctx, 1 <= ncol <= 256; returns 0, or -1 when
 // a requirement fails (nothing written).
-int oxe_pfg_unit(int hd, int ncol, int group, int pos0, float scale, const ggml_fp16_t * k, const ggml_fp16_t * vt,
-                 int64_t v_stride, int n_ctx, const ggml_fp16_t * q16, int ch, int fold_qk, int fold_pv, int mk,
-                 void * scratch, int64_t scratch_bytes, float * out, uint64_t * prof) {
+static int oxe_pfg_unit_impl(int hd, int ncol, int group, int pos0, float scale, const ggml_fp16_t * k,
+                             const ggml_fp16_t * vt, int64_t v_stride, int n_ctx, const ggml_fp16_t * q16, int ch,
+                             int fold_qk, int fold_pv, int mk, bool kq_f32, void * scratch, int64_t scratch_bytes,
+                             float * out, uint64_t * prof) {
     if (hd <= 0 || hd % 32 || ncol < 1 || ncol > PG_MAXCOL || group < 1 || pos0 < 0 || n_ctx <= 0 || n_ctx % 32 || ch < 32 ||
         ch % 32 || ch > PG_MAXCH || !(fold_qk == 16 || fold_qk == 32) || !(fold_pv == 16 || fold_pv == 32) ||
         !(mk == 0 || mk == 1)) {
@@ -402,8 +522,8 @@ int oxe_pfg_unit(int hd, int ncol, int group, int pos0, float scale, const ggml_
     int32_t * LIM = (int32_t *) (base + L.lim);
     float * T = (float *) (base + L.t);
 
-    const pg_mk_fn mk_qk = pg_pick(fold_qk, mk);
-    const pg_mk_fn mk_pv = pg_pick(fold_pv, mk);
+    const pg_mk_fn mk_qk = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_qk, mk);
+    const pg_mk_fn mk_pv = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_pv, mk);
 
     // Q^T panels in the QK head-dim order (pad columns 0), per-column position, running max /
     // sum, O = 0
@@ -540,6 +660,21 @@ int oxe_pfg_unit(int hd, int ncol, int group, int pos0, float scale, const ggml_
     }
     mark(4);
     return 0;
+}
+
+int oxe_pfg_unit(int hd, int ncol, int group, int pos0, float scale, const ggml_fp16_t * k, const ggml_fp16_t * vt,
+                 int64_t v_stride, int n_ctx, const ggml_fp16_t * q16, int ch, int fold_qk, int fold_pv, int mk,
+                 void * scratch, int64_t scratch_bytes, float * out, uint64_t * prof) {
+    return oxe_pfg_unit_impl(hd, ncol, group, pos0, scale, k, vt, v_stride, n_ctx, q16, ch, fold_qk, fold_pv, mk,
+                             false, scratch, scratch_bytes, out, prof);
+}
+
+int oxe_pfg_unit_kq_f32(int hd, int ncol, int group, int pos0, float scale, const ggml_fp16_t * k,
+                        const ggml_fp16_t * vt, int64_t v_stride, int n_ctx, const ggml_fp16_t * q16, int ch,
+                        int fold_qk, int fold_pv, int mk, void * scratch, int64_t scratch_bytes, float * out,
+                        uint64_t * prof) {
+    return oxe_pfg_unit_impl(hd, ncol, group, pos0, scale, k, vt, v_stride, n_ctx, q16, ch, fold_qk, fold_pv, mk,
+                             true, scratch, scratch_bytes, out, prof);
 }
 
 }  // extern "C"

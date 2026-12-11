@@ -893,6 +893,74 @@ pub enum Backing {
     Anon,
 }
 
+/// Minimum RAM headroom above the weight file size required before auto-selecting
+/// [`Backing::Anon`] (2 MiB `MADV_HUGEPAGE` anonymous arena) for THP TLB reach.
+pub const AUTO_THP_HEADROOM_BYTES: u64 = 2 << 30;
+
+/// Linux `MemAvailable` in bytes from `/proc/meminfo`, if readable.
+pub fn mem_available_bytes() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_mem_available_bytes(&txt)
+}
+
+fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Resolve `(Backing, thp_collapse)` for `model`:
+/// - Explicit `OXE_WEIGHTS` or `OXE_WEIGHTS_BACKING` (`file` | `anon`) always wins.
+/// - `OXE_THP=0` disables THP (`Backing::File`, `thp_collapse: false`).
+/// - Otherwise, when the model file is >= 2 MiB and `MemAvailable` has at least
+///   [`AUTO_THP_HEADROOM_BYTES`] (2 GiB) headroom above the file size, select [`Backing::Anon`]
+///   (chunked copy + `POSIX_FADV_DONTNEED` + `MADV_HUGEPAGE` -> 2 MiB `AnonHugePages` without
+///   double-counting page cache); else keep [`Backing::File`] with advisory `thp_collapse: true`.
+pub fn resolve_thp_backing(model: &Path) -> Result<(Backing, bool), String> {
+    let thp_on = std::env::var("OXE_THP")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true);
+    let explicit = std::env::var("OXE_WEIGHTS")
+        .ok()
+        .or_else(|| std::env::var("OXE_WEIGHTS_BACKING").ok());
+    let file_bytes = std::fs::metadata(model).map(|m| m.len()).unwrap_or(0);
+    resolve_thp_backing_with(
+        explicit.as_deref(),
+        thp_on,
+        file_bytes,
+        mem_available_bytes(),
+    )
+}
+
+pub fn resolve_thp_backing_with(
+    explicit: Option<&str>,
+    thp_on: bool,
+    file_bytes: u64,
+    mem_avail: Option<u64>,
+) -> Result<(Backing, bool), String> {
+    if let Some(raw) = explicit {
+        return match raw.trim() {
+            "anon" => Ok((Backing::Anon, false)),
+            "file" => Ok((Backing::File, thp_on)),
+            x => Err(format!("--oxe-weights {x}: file|anon")),
+        };
+    }
+    if !thp_on {
+        return Ok((Backing::File, false));
+    }
+    let enough_ram = file_bytes >= HUGE as u64
+        && mem_avail.is_some_and(|a| a >= file_bytes.saturating_add(AUTO_THP_HEADROOM_BYTES));
+    if enough_ram {
+        Ok((Backing::Anon, false))
+    } else {
+        Ok((Backing::File, true))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verify {
     /// header + a random sample of tensor checksums (default on a warm load).
@@ -1693,6 +1761,49 @@ mod s1_tests {
 
     /// REVIEW-v0.1.1 S1: the refs the kernels address by shape must have exactly that many bytes,
     /// and the arena layout must not wrap.
+    #[test]
+    fn thp_backing_policy_respects_headroom_and_overrides() {
+        let gib = 1u64 << 30;
+        // 8.5 GiB model with 24 GiB available -> auto-promotes to Backing::Anon (2 MiB THP).
+        assert_eq!(
+            resolve_thp_backing_with(None, true, 9 * gib, Some(24 * gib)).unwrap(),
+            (Backing::Anon, false)
+        );
+        // Tight RAM (< 2 GiB headroom over file) -> stays Backing::File + advisory thp_collapse.
+        assert_eq!(
+            resolve_thp_backing_with(None, true, 22 * gib, Some(23 * gib)).unwrap(),
+            (Backing::File, true)
+        );
+        // Tiny test model (< 2 MiB) -> stays Backing::File + advisory thp_collapse.
+        assert_eq!(
+            resolve_thp_backing_with(None, true, 512 << 10, Some(24 * gib)).unwrap(),
+            (Backing::File, true)
+        );
+        // OXE_THP=0 disables THP completely.
+        assert_eq!(
+            resolve_thp_backing_with(None, false, 9 * gib, Some(24 * gib)).unwrap(),
+            (Backing::File, false)
+        );
+        // Explicit OXE_WEIGHTS / OXE_WEIGHTS_BACKING override wins.
+        assert_eq!(
+            resolve_thp_backing_with(Some("file"), true, 9 * gib, Some(24 * gib)).unwrap(),
+            (Backing::File, true)
+        );
+        assert_eq!(
+            resolve_thp_backing_with(Some("file"), false, 9 * gib, Some(24 * gib)).unwrap(),
+            (Backing::File, false)
+        );
+        assert_eq!(
+            resolve_thp_backing_with(Some("anon"), false, 512 << 10, Some(1 * gib)).unwrap(),
+            (Backing::Anon, false)
+        );
+        assert!(resolve_thp_backing_with(Some("bogus"), true, 9 * gib, Some(24 * gib)).is_err());
+        assert_eq!(
+            parse_mem_available_bytes("MemTotal:       32213824 kB\nMemAvailable:   24853732 kB\n"),
+            Some(24_853_732 * 1024)
+        );
+    }
+
     #[test]
     fn geometry_and_arena_are_checked() {
         // normal 2-D / 3-D tensors pass

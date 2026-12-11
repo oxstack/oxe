@@ -67,6 +67,8 @@ fn a_cut_post_reply_write_keeps_the_deepest_point() {
     let dir = tmp("depth-cut");
     let mut w = worker(&dir);
     w.persist_every = 0;
+    // Test explicitly replays the exact prompt after a cold restart to verify n-1 disk depth.
+    w.strict_t1_tail = true;
     let prompt = toks(1500, 4);
     gen(&mut w, &prompt, &turn_params());
     let deep = deepest_ram_point(&w);
@@ -114,6 +116,8 @@ fn shutdown_writes_the_points_a_cut_reply_write_left() {
     let dir = tmp("depth-shutdown");
     let mut w = worker(&dir);
     w.persist_every = 0;
+    // Test explicitly replays the exact prompt after a cold restart to verify n-1 disk depth.
+    w.strict_t1_tail = true;
     let prompt = toks(1500, 5);
     gen(&mut w, &prompt, &turn_params());
     let deep = deepest_ram_point(&w);

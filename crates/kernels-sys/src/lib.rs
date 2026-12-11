@@ -139,6 +139,7 @@ pub mod ffi {
         pub fn oxe_pf_mmid_tile(ty: c_int, n: c_int, orow: *const *mut f32, vx: *const u8, xq: *const u8, nr: c_int, nc: c_int) -> c_int;
         // verify-lane GEMVs (csrc/oxe_vl.inc)
         pub fn oxe_vl_gemv(ty: c_int, n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
+        pub fn oxe_vl_q4k_1lane(n: c_int, s: *mut f32, vx: *const u8, vy: *const u8, nc: c_int);
 
         // csrc/oxe_ops.cpp
         pub fn oxe_rms_norm_f32(x: *const f32, y: *mut f32, n: i64, eps: f32);
@@ -146,7 +147,10 @@ pub mod ffi {
         pub fn oxe_gdn_l2_norm_f32(x: *mut f32, n: i64, eps: f32);
         pub fn oxe_vec_scale_f32(n: c_int, y: *mut f32, v: f32);
         pub fn oxe_vec_dot_f32(n: c_int, x: *const f32, y: *const f32) -> f32;
+        pub fn oxe_gemv_f32_4r(n: c_int, nrows: c_int, w: *const f32, x: *const f32, out: *mut f32);
         pub fn oxe_vec_dot_f16(n: c_int, x: *const u16, y: *const u16) -> f32;
+        pub fn oxe_vec_dot_bf16_bf16(n: c_int, x: *const u16, y: *const u16) -> f32;
+        pub fn oxe_vec_dot_bf16_f32(n: c_int, x: *const u16, y: *const f32) -> f32;
         pub fn oxe_fp32_to_fp16_row(x: *const f32, y: *mut u16, n: i64);
         pub fn oxe_silu_f32(n: c_int, y: *mut f32, x: *const f32);
         pub fn oxe_swiglu_f32(n: c_int, y: *mut f32, gate: *const f32, up: *const f32);
@@ -242,9 +246,42 @@ pub mod ffi {
             p16: *mut u16,
             out: *mut f32,
         );
+        /// Same as `oxe_attn_head_f16`, accumulating KQ dot products in f32 (for models without QK-norm).
+        pub fn oxe_attn_head_f16_f32(
+            q: *const f32,
+            k: *const u16,
+            k_stride: i64,
+            k_last: *const u16,
+            vt: *const u16,
+            v_stride: i64,
+            n_kv: c_int,
+            pos_last: c_int,
+            head_dim: c_int,
+            scale: f32,
+            q16: *mut u16,
+            kq: *mut f32,
+            mask: *mut f32,
+            wp: *mut f32,
+            p16: *mut u16,
+            out: *mut f32,
+        );
         /// Block of `ggml_vec_dot_f16` results, bit-identical per element (archived docs/lab-notes/M3-ATTN.md):
         /// out[r*ox + c*oy] = dot(n, x + r*xs, y + c*ys); optional per-column `n_full` tail rule.
         pub fn oxe_dot_f16_tile(
+            n: c_int,
+            x: *const u16,
+            xs: i64,
+            nx: c_int,
+            y: *const u16,
+            ys: i64,
+            ny: c_int,
+            out: *mut f32,
+            ox: i64,
+            oy: i64,
+            n_full: *const c_int,
+        );
+        /// Same interface as `oxe_dot_f16_tile`, accumulating in f32 (for KQ scores without QK-norm).
+        pub fn oxe_dot_f16_tile_f32(
             n: c_int,
             x: *const u16,
             xs: i64,
@@ -297,6 +334,27 @@ pub mod ffi {
             out: *mut f32,
             ml: *mut f32,
         );
+        /// Single-pass Q8_0 fused attention chunk (matching `oxe_attn_fchunk_f16`):
+        /// chunk-local softmax -> `oxe_pv_q8_fast` on cached V rows + local Q8_0 V rows.
+        pub fn oxe_attn_fchunk_q8(
+            s: *mut f32,
+            ss: i64,
+            ncol: c_int,
+            nvalid: *const c_int,
+            len: c_int,
+            scale: f32,
+            v_cached: *const u8,
+            n_cached: c_int,
+            v_local: *const *const u8,
+            local_off: c_int,
+            n_local: c_int,
+            vs: i64,
+            hd: c_int,
+            p16: *mut u16,
+            pv_scr: *mut f32,
+            out: *mut f32,
+            ml: *mut f32,
+        );
         /// v0.1.3 APPEND-PREFILL (fa2x): bytes of scratch for `oxe_pfa2x_unit` (ncol columns of hd
         /// dims, chunks of up to ch positions).
         pub fn oxe_pfa2x_scratch_bytes(hd: c_int, ncol: c_int, ch: c_int) -> i64;
@@ -336,6 +394,28 @@ pub mod ffi {
         /// PV, out), accumulated. Returns 0, or -1 when a requirement fails (hd % 32, n_ctx % 32,
         /// ch % 32 <= 256, folds 16 / 32, mk, 1 <= ncol <= 256, scratch size).
         pub fn oxe_pfg_unit(
+            hd: c_int,
+            ncol: c_int,
+            group: c_int,
+            pos0: c_int,
+            scale: f32,
+            k: *const u16,
+            vt: *const u16,
+            v_stride: i64,
+            n_ctx: c_int,
+            q16: *const u16,
+            ch: c_int,
+            fold_qk: c_int,
+            fold_pv: c_int,
+            mk: c_int,
+            scratch: *mut u8,
+            scratch_bytes: i64,
+            out: *mut f32,
+            prof: *mut u64,
+        ) -> c_int;
+        /// Same as `oxe_pfg_unit`, using overflow-proof F32 accumulation for KQ scores
+        /// (for architectures without QK-norm such as `minicpm5_moe`).
+        pub fn oxe_pfg_unit_kq_f32(
             hd: c_int,
             ncol: c_int,
             group: c_int,
@@ -794,7 +874,7 @@ pub unsafe fn gemm_generic_raw(
 }
 
 /// Most lanes one [`gemv_lanes_raw`] call takes.
-pub const VL_MAX_LANES: usize = 6;
+pub const VL_MAX_LANES: usize = 8;
 
 /// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for 2..=4 lanes over the
 /// same weight rows. The rows are read and unpacked once and dotted with the lanes in pairs (SMMLA).
@@ -954,6 +1034,14 @@ pub mod ops {
     pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
         assert!(y.len() >= x.len());
         unsafe { ffi::oxe_vec_dot_f32(x.len() as i32, x.as_ptr(), y.as_ptr()) }
+    }
+    pub fn dot_bf16_bf16(x: &[u16], y: &[u16]) -> f32 {
+        assert!(y.len() >= x.len());
+        unsafe { ffi::oxe_vec_dot_bf16_bf16(x.len() as i32, x.as_ptr(), y.as_ptr()) }
+    }
+    pub fn dot_bf16_f32(x: &[u16], y: &[f32]) -> f32 {
+        assert!(y.len() >= x.len());
+        unsafe { ffi::oxe_vec_dot_bf16_f32(x.len() as i32, x.as_ptr(), y.as_ptr()) }
     }
     pub fn fp32_to_fp16(x: &[f32], y: &mut [u16]) {
         assert!(y.len() >= x.len());

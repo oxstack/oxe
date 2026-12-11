@@ -23,19 +23,23 @@ pub enum Mixer {
     },
     Attention {
         q: Tid,
+        /// Separate attention output gate (`minicpm5_moe`: `attn_gate.weight`).
+        /// When `None`, the gate is interleaved per-head inside `q` (`qwen35moe`/`qwen35`).
+        gate: Option<Tid>,
         k: Tid,
         v: Tid,
-        q_norm: Tid,
-        k_norm: Tid,
+        q_norm: Option<Tid>,
+        k_norm: Option<Tid>,
         out: Tid,
     },
 }
 
-/// The MoE FFN of a layer: router, routed experts and the gated shared expert.
+/// The MoE FFN of a layer: router, optional selection bias, routed experts and shared expert.
 #[derive(Clone, Debug)]
 pub struct MoeTensors {
     pub router: Tid,
-    pub shexp_gate: Tid,
+    pub exp_probs_b: Option<Tid>,
+    pub shexp_gate: Option<Tid>,
     pub gate_exps: Tid,
     pub up_exps: Tid,
     pub down_exps: Tid,
@@ -45,17 +49,23 @@ pub struct MoeTensors {
 }
 
 impl MoeTensors {
-    pub fn all(&self) -> [Tid; 8] {
-        [
+    pub fn all(&self) -> Vec<Tid> {
+        let mut v = vec![
             self.router,
-            self.shexp_gate,
             self.gate_exps,
             self.up_exps,
             self.down_exps,
             self.gate_shexp,
             self.up_shexp,
             self.down_shexp,
-        ]
+        ];
+        if let Some(b) = self.exp_probs_b {
+            v.push(b);
+        }
+        if let Some(g) = self.shexp_gate {
+            v.push(g);
+        }
+        v
     }
 }
 
@@ -110,12 +120,24 @@ impl LayerTensors {
             } => v.extend([qkv, z, beta, alpha, conv1d, a, dt_bias, norm, out]),
             Mixer::Attention {
                 q,
+                gate,
                 k,
                 v: vv,
                 q_norm,
                 k_norm,
                 out,
-            } => v.extend([q, k, vv, q_norm, k_norm, out]),
+            } => {
+                v.extend([q, k, vv, out]);
+                if let Some(g) = gate {
+                    v.push(g);
+                }
+                if let Some(qn) = q_norm {
+                    v.push(qn);
+                }
+                if let Some(kn) = k_norm {
+                    v.push(kn);
+                }
+            }
         }
         v
     }
@@ -188,6 +210,15 @@ pub enum Work {
     /// q (+gate) rows of `qheads`; raw K rows `k_rows`; V rows `v_rows` (written to the cache).
     AttnQkv {
         qheads: Range<usize>,
+        k_rows: Range<usize>,
+        v_rows: Range<usize>,
+    },
+    /// Row-split `attn_q` + `attn_gate` (when `n_head % nthreads != 0 && attn_gate_separate`):
+    /// Q and gate GEMVs split evenly by 8-row groups `q_rows` into shared scratch, then RoPE +
+    /// pack run per `qheads` after the existing `AttnQkv` barrier.
+    AttnQkvRowSplit {
+        qheads: Range<usize>,
+        q_rows: Range<usize>,
         k_rows: Range<usize>,
         v_rows: Range<usize>,
     },
@@ -303,7 +334,8 @@ impl Plan {
         assert!(nthreads >= 1 && n_kv >= 1);
         let mut layers = Vec::new();
         for (il, kind) in desc.layers.iter().enumerate() {
-            let t = |s: &str| find(h, &format!("blk.{il}.{s}"));
+            let blk = desc.phys_block(il);
+            let t = |s: &str| find(h, &format!("blk.{blk}.{s}"));
             let mixer = match kind {
                 LayerKind::Recurrent => Mixer::Recurrent {
                     qkv: t("attn_qkv.weight")?,
@@ -318,14 +350,27 @@ impl Plan {
                 },
                 LayerKind::Attention => Mixer::Attention {
                     q: t("attn_q.weight")?,
+                    gate: if desc.has_attn_gate && desc.attn_gate_separate {
+                        Some(t("attn_gate.weight")?)
+                    } else {
+                        None
+                    },
                     k: t("attn_k.weight")?,
                     v: t("attn_v.weight")?,
-                    q_norm: t("attn_q_norm.weight")?,
-                    k_norm: t("attn_k_norm.weight")?,
+                    q_norm: if desc.has_qk_norm {
+                        Some(t("attn_q_norm.weight")?)
+                    } else {
+                        None
+                    },
+                    k_norm: if desc.has_qk_norm {
+                        Some(t("attn_k_norm.weight")?)
+                    } else {
+                        None
+                    },
                     out: t("attn_output.weight")?,
                 },
             };
-            let ffn = if desc.is_dense() {
+            let ffn = if desc.layer_is_dense(il) {
                 Ffn::Dense(DenseFfn {
                     gate: t("ffn_gate.weight")?,
                     up: t("ffn_up.weight")?,
@@ -334,7 +379,16 @@ impl Plan {
             } else {
                 Ffn::Moe(MoeTensors {
                     router: t("ffn_gate_inp.weight")?,
-                    shexp_gate: t("ffn_gate_inp_shexp.weight")?,
+                    exp_probs_b: if desc.has_exp_probs_b {
+                        Some(t("exp_probs_b.bias")?)
+                    } else {
+                        None
+                    },
+                    shexp_gate: if desc.has_shexp_gate {
+                        Some(t("ffn_gate_inp_shexp.weight")?)
+                    } else {
+                        None
+                    },
                     gate_exps: t("ffn_gate_exps.weight")?,
                     up_exps: t("ffn_up_exps.weight")?,
                     down_exps: t("ffn_down_exps.weight")?,
@@ -343,9 +397,14 @@ impl Plan {
                     down_shexp: t("ffn_down_shexp.weight")?,
                 })
             };
+            let post_norm = if desc.arch == "minicpm5_moe" || desc.arch == "nanbeige" {
+                t("ffn_norm.weight")?
+            } else {
+                t("post_attention_norm.weight")?
+            };
             layers.push(LayerTensors {
                 attn_norm: t("attn_norm.weight")?,
-                post_norm: t("post_attention_norm.weight")?,
+                post_norm,
                 mixer,
                 ffn,
             });
@@ -384,13 +443,25 @@ impl Plan {
                 LayerKind::Attention => {
                     let kv_rows = d.n_head_kv * d.head_dim;
                     let (ks, vs) = (split_rows(kv_rows, n), split_rows(kv_rows, n));
-                    let work = (0..n)
-                        .map(|t| Work::AttnQkv {
-                            qheads: qh_split[t].clone(),
-                            k_rows: ks[t].clone(),
-                            v_rows: vs[n - 1 - t].clone(),
-                        })
-                        .collect();
+                    let work = if d.has_attn_gate && d.attn_gate_separate && d.n_head % n != 0 {
+                        let qs = split_rows(d.n_head * d.head_dim, n);
+                        (0..n)
+                            .map(|t| Work::AttnQkvRowSplit {
+                                qheads: qh_split[t].clone(),
+                                q_rows: qs[t].clone(),
+                                k_rows: ks[t].clone(),
+                                v_rows: vs[n - 1 - t].clone(),
+                            })
+                            .collect()
+                    } else {
+                        (0..n)
+                            .map(|t| Work::AttnQkv {
+                                qheads: qh_split[t].clone(),
+                                k_rows: ks[t].clone(),
+                                v_rows: vs[n - 1 - t].clone(),
+                            })
+                            .collect()
+                    };
                     phases.push(Phase {
                         kind: PhaseKind::AttnQkv,
                         layer: il,
@@ -419,7 +490,7 @@ impl Plan {
                     });
                 }
             }
-            if d.is_dense() {
+            if d.layer_is_dense(il) {
                 // gate/up in whole 256-row blocks: each thread quantises the h blocks it wrote
                 // for the down projection before the barrier (one phase less than the MoE)
                 let work = split(d.ff_dense / kernels_sys::QK_K, n)
@@ -501,6 +572,13 @@ impl Plan {
             phases,
             head_chunk: 256,
         })
+    }
+
+    /// True if any attention phase uses row-split `AttnQkvRowSplit`.
+    pub fn has_row_split_qkv(&self) -> bool {
+        self.phases
+            .iter()
+            .any(|p| matches!(p.work.first(), Some(Work::AttnQkvRowSplit { .. })))
     }
 
     /// Barriers per token: one per phase with `barrier_after`, plus the pool join.
@@ -585,22 +663,38 @@ impl Plan {
                     exact(
                         &name,
                         &ranges(&|w| match w {
-                            Work::AttnQkv { qheads, .. } => qheads.clone(),
+                            Work::AttnQkv { qheads, .. } | Work::AttnQkvRowSplit { qheads, .. } => {
+                                qheads.clone()
+                            }
                             _ => 0..0,
                         }),
                         d.n_head,
                     )?;
+                    if matches!(p.work.first(), Some(Work::AttnQkvRowSplit { .. })) {
+                        exact(
+                            &name,
+                            &ranges(&|w| match w {
+                                Work::AttnQkvRowSplit { q_rows, .. } => q_rows.clone(),
+                                _ => 0..0,
+                            }),
+                            d.n_head * d.head_dim,
+                        )?;
+                    }
                     let kv = d.n_head_kv * d.head_dim;
                     exact(
                         &name,
                         &ranges(&|w| match w {
-                            Work::AttnQkv { k_rows, .. } => k_rows.clone(),
+                            Work::AttnQkv { k_rows, .. } | Work::AttnQkvRowSplit { k_rows, .. } => {
+                                k_rows.clone()
+                            }
                             _ => 0..0,
                         }),
                         kv,
                     )?;
                     let mut v = ranges(&|w| match w {
-                        Work::AttnQkv { v_rows, .. } => v_rows.clone(),
+                        Work::AttnQkv { v_rows, .. } | Work::AttnQkvRowSplit { v_rows, .. } => {
+                            v_rows.clone()
+                        }
                         _ => 0..0,
                     });
                     v.sort_by_key(|r| (r.start, r.end));

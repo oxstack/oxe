@@ -91,7 +91,7 @@ constexpr int64_t ATN_QW = 2 * ATN_D * ATN_NH;       // 12288: wq rows (per head
 constexpr int64_t ATN_KW = ATN_D * ATN_NKV;          // 512: wk / wv rows
 constexpr int64_t ATN_QD = ATN_D * ATN_NH;           // 6144: attention output / gate width
 constexpr int64_t ATN_MAX_TOK = 16;                  // scratch sized for this many tokens
-constexpr int64_t ATN_MAX_NT = 7;                    // matvec routing (see the header comment)
+constexpr int64_t ATN_MAX_NT = 8;                    // matvec routing (repacked up to 8 lanes)
 
 static_assert(ATN_QD == 6144 && ATN_KW == 512 && ATN_QW == 12288, "production attention shapes");
 
@@ -136,12 +136,15 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * qnw_t = dst->src[4];
     const ggml_tensor * knw_t = dst->src[5];
 
-    const int64_t nt = cur->ne[1];
+    const int64_t nt_full = cur->ne[1];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
     const int64_t embd = cur->ne[0];
     const int64_t qw = w[0]->ne[1];
     const int64_t qd = qw / 2;
     const int64_t nh = qd / ATN_D;
-    const AttnPreLayout L = attn_pre_layout(nt, nh);
+    const AttnPreLayout L = attn_pre_layout(nt_full, nh);
     float *       out = (float *) dst->data;
     const float * qnw = (const float *) qnw_t->data;
     const float * knw = (const float *) knw_t->data;
@@ -162,7 +165,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 
 #if defined(__ARM_NEON)
-    if (bar && bar->param == 1 && nt <= 6) {
+    if (bar && bar->param == 1 && nt <= 8) {
         // ZERO-BARRIER NEON megakernel P7 PRE:
         // Each thread quantises cur [embd, nt] in L1, computes its own query heads of wq -> immediate
         // L1 RMSNorm (Q) + gate split (zero g_attn_qraw DRAM traffic!), plus wk -> RMSNorm and wv.
@@ -196,7 +199,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         fuse_split(nh, ith, nth, 1, h0, h1);
         size_t qst0 = 0;
         const char * qin0 = get_qin(0, qst0);
-        alignas(64) float qraw_l[6 * 2 * ATN_D];
+        alignas(64) float qraw_l[8 * 2 * ATN_D];
         for (int64_t h = h0; h < h1; ++h) {
             fuse_matvec_rows_at(w[0], qin0, qst0, nt, qraw_l, 2 * ATN_D, h * 2 * ATN_D, 2 * ATN_D);
             for (int64_t t = 0; t < nt; ++t) {
@@ -215,7 +218,7 @@ void fuse_attn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         // 2. wk (ATN_NKV heads -> RMSNorm) + wv (ATN_NKV heads -> L.v), 4 independent head-units
         int64_t kv0 = 0, kv1 = 0;
         fuse_split(2 * ATN_NKV, ith, nth, 1, kv0, kv1);
-        alignas(64) float kraw_l[6 * ATN_D];
+        alignas(64) float kraw_l[8 * ATN_D];
         for (int64_t u = kv0; u < kv1; ++u) {
             if (u < ATN_NKV) {
                 size_t qst1 = 0;
@@ -332,7 +335,10 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * gt  = dst->src[1];
     const ggml_tensor * wo  = dst->src[2];
 
-    const int64_t nt = att->ne[1];
+    const int64_t nt_full = att->ne[1];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
     const int64_t qd = att->ne[0];
     const int64_t embd = dst->ne[0];
     float *       out = (float *) dst->data;
@@ -395,7 +401,8 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
 // Gate for PRE. Caller contract: use the fused node only when this returns true; otherwise keep the ggml nodes.
 bool fuse_attn_pre_supported(const ggml_tensor * cur, const ggml_tensor * w_q, const ggml_tensor * w_k,
-                             const ggml_tensor * w_v, const ggml_tensor * q_norm, const ggml_tensor * k_norm) {
+                             const ggml_tensor * w_v, const ggml_tensor * q_norm, const ggml_tensor * k_norm,
+                             bool exact = false) {
     const int64_t nt = cur->ne[1];
     const int64_t embd = cur->ne[0];
     if (nt < 1 || nt > ATN_MAX_NT) return false;
@@ -404,11 +411,11 @@ bool fuse_attn_pre_supported(const ggml_tensor * cur, const ggml_tensor * w_q, c
         cur->nb[0] != sizeof(float) || cur->nb[1] != (size_t) embd * sizeof(float)) {
         return false;
     }
-    if (!w_q || !fuse_matvec_ok(w_q, nt) || w_q->ne[0] != embd) return false;
+    if (!w_q || !fuse_matvec_ok(w_q, nt, exact) || w_q->ne[0] != embd) return false;
     const int64_t qw = w_q->ne[1];
     if (qw <= 0 || qw > ATN_QW || (qw % (2 * ATN_D)) != 0) return false;
-    if (!w_k || !fuse_matvec_ok(w_k, nt) || w_k->ne[0] != embd || w_k->ne[1] != ATN_KW) return false;
-    if (!w_v || !fuse_matvec_ok(w_v, nt) || w_v->ne[0] != embd || w_v->ne[1] != ATN_KW) return false;
+    if (!w_k || !fuse_matvec_ok(w_k, nt, exact) || w_k->ne[0] != embd || w_k->ne[1] != ATN_KW) return false;
+    if (!w_v || !fuse_matvec_ok(w_v, nt, exact) || w_v->ne[0] != embd || w_v->ne[1] != ATN_KW) return false;
     for (const ggml_tensor * n : {q_norm, k_norm}) {
         if (n->type != GGML_TYPE_F32 || n->ne[0] != ATN_D || !ggml_is_contiguous(n)) return false;
     }
@@ -416,7 +423,8 @@ bool fuse_attn_pre_supported(const ggml_tensor * cur, const ggml_tensor * w_q, c
 }
 
 // Gate for POST. Same contract as fuse_attn_pre_supported.
-bool fuse_attn_post_supported(const ggml_tensor * att, const ggml_tensor * gate, const ggml_tensor * w_o) {
+bool fuse_attn_post_supported(const ggml_tensor * att, const ggml_tensor * gate, const ggml_tensor * w_o,
+                              bool exact = false) {
     const int64_t nt = att->ne[1];
     const int64_t qd = att->ne[0];
     if (nt < 1 || nt > ATN_MAX_NT) return false;
@@ -429,7 +437,7 @@ bool fuse_attn_post_supported(const ggml_tensor * att, const ggml_tensor * gate,
         gate->nb[0] != sizeof(float) || gate->nb[1] != (size_t) qd * sizeof(float)) {
         return false;
     }
-    if (!w_o || !fuse_matvec_ok(w_o, nt) || w_o->ne[0] != qd || w_o->ne[1] <= 0 || w_o->ne[1] > N_EMBD || (w_o->ne[1] % 8) != 0) return false;
+    if (!w_o || !fuse_matvec_ok(w_o, nt, exact) || w_o->ne[0] != qd || w_o->ne[1] <= 0 || w_o->ne[1] > N_EMBD || (w_o->ne[1] % 8) != 0) return false;
     return true;
 }
 
@@ -442,8 +450,9 @@ bool fuse_attn_post_supported(const ggml_tensor * att, const ggml_tensor * gate,
 // PRE node. cur [embd, nt] F32, wq / wk / wv quantised [embd, 2*nh*256 / 512 / 512], q_norm / k_norm [HEAD_D] F32.
 // Returns nullptr if unsupported (the caller keeps the ggml nodes).
 ggml_tensor * fuse_build_attn_pre(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * w_q,
-                                  ggml_tensor * w_k, ggml_tensor * w_v, ggml_tensor * q_norm, ggml_tensor * k_norm) {
-    if (!fuse_attn_pre_supported(cur, w_q, w_k, w_v, q_norm, k_norm)) {
+                                  ggml_tensor * w_k, ggml_tensor * w_v, ggml_tensor * q_norm, ggml_tensor * k_norm,
+                                  bool exact = false) {
+    if (!fuse_attn_pre_supported(cur, w_q, w_k, w_v, q_norm, k_norm, exact)) {
         return nullptr;
     }
     const int64_t nt = cur->ne[1];
@@ -487,8 +496,8 @@ ggml_tensor * fuse_attn_pre_gate(ggml_context * ctx0, ggml_tensor * f, int64_t n
 // POST node. att: kqv_out [qd, nt] contiguous (AT.28), gate: fuse_attn_pre_gate, wo: attn_output weight
 // [qd, embd]. Returns nullptr if unsupported.
 ggml_tensor * fuse_build_attn_post(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * att, ggml_tensor * gate,
-                                   ggml_tensor * w_o) {
-    if (!fuse_attn_post_supported(att, gate, w_o)) {
+                                   ggml_tensor * w_o, bool exact = false) {
+    if (!fuse_attn_post_supported(att, gate, w_o, exact)) {
         return nullptr;
     }
     const int64_t nt = att->ne[1];

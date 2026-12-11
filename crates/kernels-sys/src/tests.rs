@@ -2040,3 +2040,216 @@ fn gdn_step_from_bitwise() {
         }
     }
 }
+
+/// P1a: dedicated 1-lane Q4_K 8x8 kernel (`oxe_vl_q4k_1lane`) is bit-identical to
+/// `ggml_gemv_q4_K_8x8_q8_K` across K = 512, 2048, 4096, 8192 with negative and outlier inputs.
+#[test]
+fn q4k_1lane_bitwise_matches_ggml() {
+    for &(ncols, k) in &[
+        (8usize, 512usize),
+        (64, 2048),
+        (32, 4096),
+        (16, 8192),
+        (16, 10240), // exercises !use_pre fallback (nb = 40 > 32)
+    ] {
+        let mut rng = Rng::new(0x41a0_0000 ^ (k as u64) ^ ((ncols as u64) << 20));
+        let mut rows = random_rows(QType::Q4K, ncols, k, &mut rng);
+        let rbw = QType::Q4K.row_bytes(k);
+        // Row 0: all-0xff quants/scales/mins (max positive codes + max min bias); row 1: all-0x00.
+        rows[4..QType::Q4K.block_bytes()].fill(0xff);
+        rows[rbw + 4..rbw + QType::Q4K.block_bytes()].fill(0x00);
+        let mut packed = vec![0u8; rows.len()];
+        repack(QType::Q4K, &rows, &mut packed, ncols, k);
+
+        // Non-trivial negative + sharp outlier activations.
+        let mut x: Vec<f32> = (0..k)
+            .map(|i| {
+                let v = rng.f32() * 6.0 - 3.5; // negative-biased
+                if i % 97 == 0 {
+                    -120.0
+                } else if i % 131 == 0 {
+                    95.0
+                } else {
+                    v
+                }
+            })
+            .collect();
+        // Also zero out one full super-block to test zero d_x / bsums.
+        if k >= 512 {
+            x[256..512].fill(0.0);
+        }
+        let mut act = vec![0u8; ActType::Q8K.bytes(k)];
+        quantize_act(ActType::Q8K, &x, &mut act);
+
+        let mut want = vec![f32::NAN; ncols];
+        let mut got_direct = vec![f32::NAN; ncols];
+        let mut got_vl = vec![f32::NAN; ncols];
+        gemv(QType::Q4K, k, &mut want, &packed, &act);
+        unsafe {
+            ffi::oxe_vl_q4k_1lane(
+                k as c_int,
+                got_direct.as_mut_ptr(),
+                packed.as_ptr(),
+                act.as_ptr(),
+                ncols as c_int,
+            );
+            assert!(gemv_lanes_raw(
+                QType::Q4K,
+                k,
+                &[got_vl.as_mut_ptr()],
+                packed.as_ptr(),
+                &[act.as_ptr()],
+                ncols
+            ));
+        }
+        for c in 0..ncols {
+            assert!(want[c].is_finite(), "k={k} c={c} non-finite");
+            assert_eq!(
+                got_direct[c].to_bits(),
+                want[c].to_bits(),
+                "oxe_vl_q4k_1lane mismatch at k={k} ncols={ncols} row={c}: {} vs {}",
+                got_direct[c],
+                want[c]
+            );
+            assert_eq!(
+                got_vl[c].to_bits(),
+                want[c].to_bits(),
+                "oxe_vl_gemv(nl=1) Q4_K mismatch at k={k} ncols={ncols} row={c}"
+            );
+        }
+    }
+}
+
+/// P1a: 4-row tiled F32 GEMV (`oxe_gemv_f32_4r`) is bit-identical to `oxe_vec_dot_f32` per row.
+#[test]
+fn gemv_f32_4r_bitwise_matches_vec_dot() {
+    for &(nrows, k) in &[
+        (1usize, 16usize),
+        (3, 63),
+        (4, 256),
+        (7, 513),
+        (64, 2048),
+        (128, 2048),
+    ] {
+        let mut rng = Rng::new(0xf320_0000 ^ ((nrows as u64) << 16) ^ k as u64);
+        let w: Vec<f32> = (0..nrows * k).map(|_| rng.f32() * 4.0 - 2.0).collect();
+        let x: Vec<f32> = (0..k).map(|_| rng.f32() * 4.0 - 2.0).collect();
+        let mut want = vec![0f32; nrows];
+        let mut got = vec![f32::NAN; nrows];
+        unsafe {
+            for r in 0..nrows {
+                want[r] = ffi::oxe_vec_dot_f32(k as c_int, w[r * k..].as_ptr(), x.as_ptr());
+            }
+            ffi::oxe_gemv_f32_4r(
+                k as c_int,
+                nrows as c_int,
+                w.as_ptr(),
+                x.as_ptr(),
+                got.as_mut_ptr(),
+            );
+        }
+        for r in 0..nrows {
+            assert_eq!(
+                got[r].to_bits(),
+                want[r].to_bits(),
+                "oxe_gemv_f32_4r mismatch at nrows={nrows} k={k} r={r}: {} vs {}",
+                got[r],
+                want[r]
+            );
+        }
+    }
+}
+
+/// P1c: `oxe_pv_q8_fast` with exact zero-probability position skipping matches `oxe_pv_q8`
+/// bit-for-bit across all-zero, sparse (95% zero), mixed +0/-0, and dense probability chunks.
+#[test]
+fn pv_q8_fast_sparse_zero_skip_bitwise() {
+    for &hd in &[64usize, 128, 256] {
+        let rb = (hd / 32) * 34;
+        let np = 256usize;
+        let mut rng = Rng::new(0x7058_0000 ^ hd as u64);
+        let mut v = vec![0u8; np * rb];
+        let mut vf = vec![0f32; hd];
+        for p in 0..np {
+            for x in &mut vf {
+                *x = rng.f32() * 4.0 - 2.0;
+            }
+            quantize_act(ActType::Q8_0, &vf, &mut v[p * rb..(p + 1) * rb]);
+        }
+        for &ncol in &[1usize, 3, 4, 8, 12, 16] {
+            let ps = np + 16;
+            let nc4 = ncol.div_ceil(4) * 4;
+            let mut scr_ref = vec![0f32; np * nc4];
+            let mut scr_fast = vec![0f32; 2 * np * nc4];
+            for mode in 0..4 {
+                let mut probs = vec![0u16; ncol * ps];
+                match mode {
+                    0 => {} // all-zero chunk (n_active == 0)
+                    1 => {
+                        // sparse: ~5% active positions across random columns
+                        for p in (0..np).step_by(23) {
+                            let c = p % ncol;
+                            let mut h = [0u16];
+                            f32_to_f16(&[0.01 + rng.f32()], &mut h);
+                            probs[c * ps + p] = h[0];
+                        }
+                    }
+                    2 => {
+                        // dense: every position active
+                        for c in 0..ncol {
+                            for p in 0..np {
+                                let mut h = [0u16];
+                                f32_to_f16(&[0.001 + rng.f32() * 0.1], &mut h);
+                                probs[c * ps + p] = h[0];
+                            }
+                        }
+                    }
+                    _ => {
+                        // sparse with -0.0 (0x8000) and +0.0 (0x0000)
+                        probs[17] = 0x8000;
+                        let mut h = [0u16];
+                        f32_to_f16(&[0.25], &mut h);
+                        probs[(ncol - 1) * ps + 100] = h[0];
+                    }
+                }
+                let mut out_ref = vec![f32::NAN; ncol * hd];
+                let mut out_fast = vec![f32::NAN; ncol * hd];
+                unsafe {
+                    ffi::oxe_pv_q8(
+                        hd as c_int,
+                        v.as_ptr(),
+                        rb as i64,
+                        0,
+                        np as c_int,
+                        probs.as_ptr(),
+                        ps as i64,
+                        ncol as c_int,
+                        out_ref.as_mut_ptr(),
+                        scr_ref.as_mut_ptr(),
+                    );
+                    ffi::oxe_pv_q8_fast(
+                        hd as c_int,
+                        v.as_ptr(),
+                        rb as i64,
+                        0,
+                        np as c_int,
+                        probs.as_ptr(),
+                        ps as i64,
+                        ncol as c_int,
+                        out_fast.as_mut_ptr(),
+                        scr_fast.as_mut_ptr(),
+                    );
+                }
+                for i in 0..ncol * hd {
+                    assert_eq!(
+                        out_fast[i].to_bits(),
+                        out_ref[i].to_bits(),
+                        "oxe_pv_q8_fast mismatch hd={hd} ncol={ncol} mode={mode} idx={i}: {} vs {}",
+                        out_fast[i],
+                        out_ref[i]
+                    );
+                }
+            }
+        }
+    }
+}

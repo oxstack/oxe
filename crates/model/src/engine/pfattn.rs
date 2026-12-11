@@ -65,8 +65,12 @@ use kernels_sys::ffi;
 /// Positions per chunk (a multiple of 32; the O-70 fused default).
 pub const PFA_CH: usize = 256;
 /// Units whose last token's padded n_kv is at most this keep the tiled kernel (bit-identical to
-/// today); with fa2 active the context-sized prefill scratch is sized for this many positions.
+/// today) under explicit `fa2|fa2x|pfg` and legacy `auto` modes.
 pub const PFA_MIN_KV: usize = 8192;
+/// Floor for explicit `OXE_PF_ATTN_AUTO_MIN_KV=N` overrides (one chunk of 256 positions).
+pub const PFA_EXPLICIT_MIN_KV: usize = 256;
+/// Default `auto` PFG (`oxe_pfg_unit_kq_f32`) cutoff for `minicpm5_moe` (f16 KV, no trace).
+pub const PFA_MINICPM5_AUTO_MIN_KV: usize = 1024;
 /// `OXE_PF_ATTN` unset / `auto`: fa2 only for engines with n_ctx above this (256K class).
 pub const PFA_AUTO_MIN_CTX: usize = 131_072;
 /// PREFILL-POLICY: `auto`'s KV cutoff when `OXE_PF_ATTN_AUTO_MIN_KV` is unset. PLACEHOLDER: None
@@ -220,12 +224,12 @@ impl AutoPolicy {
             .then_some(AutoPolicy { min_kv, kernel })
     }
 
-    /// The KV cutoff (positions): PFA_MIN_KV for the legacy rule, else min_kv clamped to
-    /// [PFA_MIN_KV, PFA_AUTO_MIN_CTX] (short prompts keep tiled bits; the tiled scratch, sized for
-    /// the cutoff, never exceeds the 128K-class size).
+    /// The KV cutoff (positions): [`PFA_MIN_KV`] for the legacy rule (`min_kv = None`), else
+    /// explicit `min_kv` clamped to `[PFA_EXPLICIT_MIN_KV, PFA_AUTO_MIN_CTX]` (`[256, 131072]`).
     pub fn cut(self) -> usize {
-        self.min_kv
-            .map_or(PFA_MIN_KV, |n| n.clamp(PFA_MIN_KV, PFA_AUTO_MIN_CTX))
+        self.min_kv.map_or(PFA_MIN_KV, |n| {
+            n.clamp(PFA_EXPLICIT_MIN_KV, PFA_AUTO_MIN_CTX)
+        })
     }
 
     /// `OXE_PF_ATTN_AUTO_MIN_KV` value: "legacy" = None (the lane-A rule, whatever the default),
@@ -317,6 +321,33 @@ impl PfPath {
             PfKernel::Pfg => "pfg",
         }
     }
+}
+
+/// Resolve the effective prefill attention path for model descriptor `d` at capacity `n_ctx`
+/// (assuming f16 KV and no trace/f32-reference; callers force [`PfPath::TILED`] otherwise).
+/// - On `minicpm5_moe`, when `pf_attn` is [`PfAttn::Auto`] and `auto.min_kv` is unset, enables
+///   [`PfKernel::Pfg`] (`oxe_pfg_unit_kq_f32`) beyond [`PFA_MINICPM5_AUTO_MIN_KV`] (1024).
+/// - Architectures without QK-norm (`!d.has_qk_norm`) downgrade `Fa2x` (f16 KQ) to `Fa2` (f32 KQ)
+///   while preserving `Pfg` (`oxe_pfg_unit_kq_f32`).
+pub fn resolve_for_desc(
+    d: &crate::desc::ModelDesc,
+    n_ctx: usize,
+    pf_attn: PfAttn,
+    auto: AutoPolicy,
+) -> PfPath {
+    let eff_auto = if pf_attn == PfAttn::Auto && auto.min_kv.is_none() && d.arch == "minicpm5_moe" {
+        AutoPolicy {
+            min_kv: Some(PFA_MINICPM5_AUTO_MIN_KV),
+            kernel: PfAttn::Pfg,
+        }
+    } else {
+        auto
+    };
+    let mut path = pf_attn.path(n_ctx, eff_auto);
+    if !d.has_qk_norm && path.kernel == PfKernel::Fa2x {
+        path.kernel = PfKernel::Fa2;
+    }
+    path
 }
 
 /// fa2x kernel parameters: f16 chain length before the f32 fold and chunk positions.
@@ -702,6 +733,15 @@ impl Tile {
     /// Pointers valid as documented on the fields; `scr` built for at least `ncol` columns of `hd`;
     /// `ncol <= PFA_MAX_COLS`, `n_ctx % 32 == 0`, `last() < n_ctx`.
     pub unsafe fn run(&self, scr: &mut Scratch) {
+        self.run_kq_f32(scr, false);
+    }
+
+    /// [`Self::run`] with optional f32 accumulation for KQ scores (`kq_f32 = true` for
+    /// architectures without QK-norm).
+    ///
+    /// # Safety
+    /// As [`Self::run`].
+    pub unsafe fn run_kq_f32(&self, scr: &mut Scratch, kq_f32: bool) {
         let (hd, ncol, group) = (self.hd, self.ncol, self.group);
         assert!(
             ncol >= 1 && ncol <= scr.ncol && hd == scr.hd && ncol <= PFA_MAX_COLS && group >= 1
@@ -713,13 +753,18 @@ impl Tile {
         acc.fill(0.0);
         scr.m[..ncol].fill(f32::NEG_INFINITY);
         scr.l[..ncol].fill(0.0);
+        let dot_fn = if kq_f32 {
+            ffi::oxe_dot_f16_tile_f32
+        } else {
+            ffi::oxe_dot_f16_tile
+        };
         let mut s0 = 0;
         while s0 < n32 {
             let e = (s0 + PFA_CH).min(n32);
             let len = e - s0;
             let kr = rows.min(e) - s0;
             // scores of the chunk's K rows (rows >= rows are masked for every column: not computed)
-            ffi::oxe_dot_f16_tile(
+            dot_fn(
                 hd as i32,
                 self.k.add(s0 * hd),
                 hd as i64,
@@ -829,6 +874,21 @@ impl Tile {
     /// As [`Tile::run`] for K / V^T / q16 (V^T rows need only be readable up to `last()`);
     /// `scr` built by [`Scratch::new_pfg`] for at least `ncol` columns of `hd`; `hd % 32 == 0`.
     pub unsafe fn run_g(&self, scr: &mut Scratch, gp: GParams, prof: Option<&mut [u64; 5]>) {
+        self.run_g_kq_f32(scr, gp, prof, false);
+    }
+
+    /// [`Self::run_g`] with optional overflow-proof F32 accumulation for KQ scores
+    /// (`kq_f32 = true` for architectures without QK-norm such as `minicpm5_moe`).
+    ///
+    /// # Safety
+    /// As [`Self::run_g`].
+    pub unsafe fn run_g_kq_f32(
+        &self,
+        scr: &mut Scratch,
+        gp: GParams,
+        prof: Option<&mut [u64; 5]>,
+        kq_f32: bool,
+    ) {
         let (hd, ncol) = (self.hd, self.ncol);
         assert!(
             ncol >= 1
@@ -839,7 +899,12 @@ impl Tile {
                 && !scr.gs.is_empty()
         );
         assert!(self.n_ctx % 32 == 0 && self.last() < self.n_ctx);
-        let rc = ffi::oxe_pfg_unit(
+        let pfg_fn = if kq_f32 {
+            ffi::oxe_pfg_unit_kq_f32
+        } else {
+            ffi::oxe_pfg_unit
+        };
+        let rc = pfg_fn(
             hd as i32,
             ncol as i32,
             self.group as i32,
@@ -952,12 +1017,24 @@ mod tests {
                 cut: 32_768
             }
         );
-        // clamps: below PFA_MIN_KV short prompts keep tiled bits; above PFA_AUTO_MIN_CTX the
-        // tiled scratch would outgrow the 128K class
+        // clamps: explicit min_kv is respected down to PFA_EXPLICIT_MIN_KV (256); above
+        // PFA_AUTO_MIN_CTX the tiled scratch would outgrow the 128K class
         let p0 = AutoPolicy::new(Some(0), PfAttn::Fa2).unwrap();
-        assert_eq!(p0.cut(), PFA_MIN_KV);
-        assert_eq!(PfAttn::Auto.path(PFA_MIN_KV, p0), PfPath::TILED);
-        assert_eq!(PfAttn::Auto.path(PFA_MIN_KV + 256, p0).cut, PFA_MIN_KV);
+        assert_eq!(p0.cut(), PFA_EXPLICIT_MIN_KV);
+        assert_eq!(PfAttn::Auto.path(PFA_EXPLICIT_MIN_KV, p0), PfPath::TILED);
+        assert_eq!(
+            PfAttn::Auto.path(PFA_EXPLICIT_MIN_KV + 256, p0).cut,
+            PFA_EXPLICIT_MIN_KV
+        );
+        let p256 = AutoPolicy::new(Some(256), PfAttn::Pfg).unwrap();
+        assert_eq!(p256.cut(), 256);
+        assert_eq!(
+            PfAttn::Auto.path(1024, p256),
+            PfPath {
+                kernel: PfKernel::Pfg,
+                cut: 256
+            }
+        );
         let pbig = AutoPolicy::new(Some(1 << 20), PfAttn::Fa2).unwrap();
         assert_eq!(pbig.cut(), PFA_AUTO_MIN_CTX);
         assert_eq!(PfAttn::Auto.path(131_072, pbig), PfPath::TILED);

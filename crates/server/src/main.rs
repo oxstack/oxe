@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35 and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
-  [--oxe-npu-prefill device|emu --oxe-npu-go-file PATH (guarded W2 experiment, optional build; off by default)]
+  [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel and falls back to CPU cleanly; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant q8_0|q4_0 (Qwen4 KV cache quant: default q8_0; q4_0 keeps K in Q8_0 and quantizes V to Q4_0 to halve V-cache RAM)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
-  [--spec-type draft-mtp|none] [--spec-draft-n-max N (1-3)] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
+  [--spec-type draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, 1-7 dspark/dflash2)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
   [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
@@ -115,6 +115,33 @@ fn build_version() -> &'static str {
     }
 }
 
+/// Dynamic default CPU list (`0-11` on 12-core Yoga, `0-7` on 8-core Mini).
+fn default_cpu_list() -> String {
+    let n = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(8)
+        .clamp(1, 12);
+    if n <= 1 {
+        "0".to_string()
+    } else {
+        format!("0-{}", n - 1)
+    }
+}
+
+/// Set NPU runtime environment defaults only when the user has not overridden them.
+/// Called single-threaded during server startup before opening the engine.
+fn apply_npu_env_defaults(info: &model::dflash::NpuDeviceInfo) {
+    if std::env::var_os("OXN_ATTENDED").is_none() {
+        std::env::set_var("OXN_ATTENDED", "1");
+    }
+    if std::env::var_os("FASTRPC_LIB").is_none() {
+        std::env::set_var("FASTRPC_LIB", &info.fastrpc_lib);
+    }
+    if std::env::var_os("DSP_LIBRARY_PATH").is_none() {
+        std::env::set_var("DSP_LIBRARY_PATH", &info.dsp_library_path);
+    }
+}
+
 fn main() {
     if std::env::args().skip(1).collect::<Vec<_>>() == ["--version"] {
         // Before any CPU, model or port work: a release check must work on any machine.
@@ -144,7 +171,7 @@ fn main() {
     let mut stub_reply = "Hello from the oxe stub engine.".to_string();
     let mut stub_prefill_us: u64 = 0;
     let mut stub_decode_us: u64 = 0;
-    let mut oxe_cpus = "0-7".to_string();
+    let mut oxe_cpus = default_cpu_list();
     let mut oxe_prefill_cpus: Option<String> = None;
     let mut oxe_npu_prefill: Option<String> = None;
     let mut oxe_npu_go_file: Option<String> = None;
@@ -206,6 +233,9 @@ fn main() {
     // --mtp-head GGUF: the MTP block from a sidecar GGUF (tools/extract_mtp_head.py), e.g. Qwen3.6's
     // head for Ornith; default: `<model>.mtp-head.gguf` next to the model if it exists
     let mut mtp_head: Option<String> = None;
+    // --draft-model / -md / --oxe-dspark GGUF: external DFlash/DSpark draft model (auto-detected via
+    // general.architecture == "dflash")
+    let mut draft_model: Option<String> = None;
     // --mtp-tune FILE: measured MTP depth per context bucket (tools/mtp_tune.py); default:
     // `<model>.mtp-tune.json` next to the model if present
     let mut mtp_tune: Option<String> = None;
@@ -542,7 +572,14 @@ fn main() {
                 let _ = v;
                 flash_cache_pref_set = true;
             }
-            "--oxe-npu-prefill" => oxe_npu_prefill = Some(need(i)),
+            "--oxe-npu-prefill" => {
+                let v = need(i);
+                if matches!(v.trim().to_ascii_lowercase().as_str(), "none" | "off") {
+                    oxe_npu_prefill = None;
+                } else {
+                    oxe_npu_prefill = Some(v);
+                }
+            }
             "--oxe-npu-go-file" => oxe_npu_go_file = Some(need(i)),
             "--oxe-gpu-prefill" => oxe_gpu_prefill = Some(need(i)),
             "--oxe-kv-quant" => {
@@ -642,14 +679,27 @@ fn main() {
             "--spec-type" => {
                 for t in need(i).split(',') {
                     match t {
-                        "draft-mtp" => spec_mtp = Some(true),
+                        "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2" => {
+                            spec_mtp = Some(true)
+                        }
                         "none" => spec_mtp = Some(false),
                         // prompt-lookup drafting (WP-D2) was removed in v0.2.0 (dead code: <= +3.4%)
                         "lookup" | "ngram-simple" => {
-                            eprintln!("--spec-type {t}: prompt-lookup drafting was removed in v0.2.0; use draft-mtp or none");
+                            eprintln!("--spec-type {t}: prompt-lookup drafting was removed in v0.2.0; use draft-mtp, draft-dspark, draft-dflash2, or none");
                             std::process::exit(2)
                         }
-                        x => eprintln!("--spec-type {x}: not supported by oxe-server (draft-mtp, none); ignored"),
+                        x => eprintln!("--spec-type {x}: not supported by oxe-server (draft-mtp, draft-dspark, draft-dflash2, none); ignored"),
+                    }
+                }
+            }
+            "--draft-model" | "-md" | "--oxe-dspark" => {
+                let v = need(i);
+                if v.trim().eq_ignore_ascii_case("none") {
+                    draft_model = Some("none".to_string());
+                } else {
+                    draft_model = Some(v);
+                    if spec_mtp.is_none() {
+                        spec_mtp = Some(true);
                     }
                 }
             }
@@ -758,10 +808,8 @@ fn main() {
         }
         i += used;
     }
-    if oxe_npu_prefill.is_some() {
-        let ok = (engine == "oxe" && cfg!(feature = "npu-prefill"))
-            || (engine == "qwen4" && cfg!(feature = "flash-npu"));
-        if !ok {
+    if let Some(mode) = oxe_npu_prefill.as_deref() {
+        if !mode.eq_ignore_ascii_case("auto") && engine != "oxe" && engine != "qwen4" {
             eprintln!(
                 "oxe-server: --oxe-npu-prefill needs engine=oxe (feature npu-prefill) or engine=qwen4 (feature flash-npu)"
             );
@@ -871,9 +919,9 @@ fn main() {
                     engine = "qwen4".to_owned();
                 } else if let Err(error) = model::desc::ModelDesc::from_header(&gguf.header) {
                     let supported = if cfg!(feature = "flash") {
-                        "qwen35moe, qwen35 and Qwen4-35B-A3B"
+                        "qwen35moe, qwen35, minicpm5_moe, nanbeige and Qwen4-35B-A3B"
                     } else {
-                        "qwen35moe and qwen35"
+                        "qwen35moe, qwen35, minicpm5_moe and nanbeige"
                     };
                     eprintln!(
                         "oxe-server: {error}\n\
@@ -896,6 +944,18 @@ fn main() {
     if engine == "qwen4" {
         eprintln!("Qwen4-35B-A3B needs oxe-server built with --features flash");
         std::process::exit(1);
+    }
+    if let Some(mode) = oxe_npu_prefill.as_deref() {
+        if !mode.eq_ignore_ascii_case("auto") {
+            let ok = (engine == "oxe" && cfg!(feature = "npu-prefill"))
+                || (engine == "qwen4" && cfg!(feature = "flash-npu"));
+            if !ok {
+                eprintln!(
+                    "oxe-server: --oxe-npu-prefill needs engine=oxe (feature npu-prefill) or engine=qwen4 (feature flash-npu)"
+                );
+                std::process::exit(2);
+            }
+        }
     }
     // O-27 / F122: the Flash cache tier is decided here, before anything of the model (tokenizer included) is read;
     // the engine then opens the chosen size, and /props reports the decision as engine_status.flash_cache
@@ -1065,14 +1125,37 @@ fn main() {
             };
             let cpus = clamp("--oxe-cpus", cpus);
             let pcpus = pcpus.map(|l| clamp("--oxe-prefill-cpus", l));
-            let head = server::oxe_engine::mtp_head_path(
-                std::path::Path::new(&model),
-                mtp_head.as_deref().map(std::path::Path::new),
-            );
-            let model_default = server::oxe_engine::default_mtp_depth(
-                std::path::Path::new(&model),
-                head.as_deref(),
-            );
+            let auto_draft =
+                if draft_model.is_none() && mtp_head.is_none() && spec_mtp != Some(false) {
+                    let found = model::dflash::find_companion_draft(std::path::Path::new(&model));
+                    if let Some(ref p) = found {
+                        eprintln!(
+                            "oxe-server: auto-discovered companion draft {}",
+                            p.display()
+                        );
+                    }
+                    found
+                } else {
+                    None
+                };
+            let explicit_draft = draft_model
+                .as_deref()
+                .filter(|v| !v.trim().eq_ignore_ascii_case("none"));
+            let explicit_head_path = explicit_draft
+                .map(std::path::Path::new)
+                .or_else(|| mtp_head.as_deref().map(std::path::Path::new))
+                .or(auto_draft.as_deref());
+            let head =
+                server::oxe_engine::mtp_head_path(std::path::Path::new(&model), explicit_head_path);
+            let is_dspark = head
+                .as_deref()
+                .map(model::dflash::is_dflash_gguf)
+                .unwrap_or(false);
+            let model_default = if is_dspark {
+                7
+            } else {
+                server::oxe_engine::default_mtp_depth(std::path::Path::new(&model), head.as_deref())
+            };
             let tune_path = mtp_tune.map(std::path::PathBuf::from).or_else(|| {
                 let p = std::path::Path::new(&model).with_extension("mtp-tune.json");
                 p.exists().then_some(p)
@@ -1105,22 +1188,38 @@ fn main() {
                     t.buckets
                 );
             }
-            if depth > 3 {
-                eprintln!("--spec-draft-n-max must be 1..3 for draft-mtp");
+            let max_allowed_depth = if is_dspark {
+                model::engine::MAX_LANES - 1
+            } else {
+                3
+            };
+            if depth > max_allowed_depth {
+                eprintln!(
+                    "--spec-draft-n-max must be 1..{max_allowed_depth} for {}",
+                    if is_dspark {
+                        "draft-dspark"
+                    } else {
+                        "draft-mtp"
+                    }
+                );
                 std::process::exit(2)
             }
-            eprintln!(
-                "oxe-server: MTP speculative decoding {} (model default {model_default})",
+            if !is_dspark {
+                eprintln!(
+                    "oxe-server: MTP speculative decoding {} (model default {model_default})",
+                    if depth > 0 {
+                        format!("on, {depth} draft tokens (greedy requests)")
+                    } else {
+                        "off".into()
+                    }
+                );
                 if depth > 0 {
-                    format!("on, {depth} draft tokens (greedy requests)")
-                } else {
-                    "off".into()
+                    if let Some(h) = &head {
+                        eprintln!("oxe-server: MTP head from {}", h.display());
+                    }
                 }
-            );
-            if depth > 0 {
-                if let Some(h) = &head {
-                    eprintln!("oxe-server: MTP head from {}", h.display());
-                }
+            } else if depth == 0 {
+                eprintln!("oxe-server: DSpark speculative decoding off");
             }
             // O-13 int8 KV: --cache-type-k/-v q8_0 -> the engine's KV type (set before the engine opens)
             let kv = match (cache_k.as_str(), cache_v.as_str()) {
@@ -1168,25 +1267,51 @@ fn main() {
                 "oxe-server: decode attention output kernel {}",
                 eng.attn_out().name()
             );
+            let mut oxe_ubatch = ubatch;
             if let Some(mode) = oxe_npu_prefill.as_deref() {
-                #[cfg(feature = "npu-prefill")]
-                eng.enable_npu_prefill(
-                    std::path::Path::new(&model),
-                    mode,
-                    oxe_npu_go_file.as_deref().map(std::path::Path::new),
-                    pcpus.as_deref().unwrap_or(&cpus),
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("oxe-server: NPU proof preparation failed: {e}");
-                    std::process::exit(1)
-                });
-                #[cfg(not(feature = "npu-prefill"))]
-                {
-                    let _ = mode;
-                    eprintln!(
-                        "oxe-server: build with npu-prefill/npu-device for this opt-in proof"
-                    );
-                    std::process::exit(2);
+                let is_auto = mode.eq_ignore_ascii_case("auto");
+                let resolved_mode: Option<&str> = if is_auto {
+                    if !cfg!(feature = "npu-prefill") || (depth > 0 && !is_dspark) {
+                        None
+                    } else if let Some(info) = model::dflash::probe_npu_device() {
+                        apply_npu_env_defaults(&info);
+                        if !ubatch_set {
+                            oxe_ubatch = 1024;
+                        }
+                        Some("device")
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(mode)
+                };
+                if let Some(eff_mode) = resolved_mode {
+                    #[cfg(feature = "npu-prefill")]
+                    match eng.enable_npu_prefill(
+                        std::path::Path::new(&model),
+                        eff_mode,
+                        oxe_npu_go_file.as_deref().map(std::path::Path::new),
+                        pcpus.as_deref().unwrap_or(&cpus),
+                    ) {
+                        Ok(()) => {}
+                        Err(e) if is_auto => {
+                            eprintln!(
+                                "oxe-server: --oxe-npu-prefill auto skipped ({e}); continuing on CPU"
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("oxe-server: NPU proof preparation failed: {e}");
+                            std::process::exit(1)
+                        }
+                    }
+                    #[cfg(not(feature = "npu-prefill"))]
+                    {
+                        let _ = eff_mode;
+                        eprintln!(
+                            "oxe-server: build with npu-prefill/npu-device for this opt-in proof"
+                        );
+                        std::process::exit(2);
+                    }
                 }
             }
             // W4-4 a: one stable, machine-checkable MTP line (the T1 gate checks it)
@@ -1227,7 +1352,7 @@ fn main() {
                 tok,
                 eng,
                 sess,
-                ubatch,
+                oxe_ubatch,
                 prefix,
                 host,
                 port,
@@ -1248,9 +1373,9 @@ fn main() {
             let qwen4_threads = if flash_threads_set {
                 flash_threads
             } else {
-                // Keep decode/verify within <=8 cores (2 Oryon clusters on 12-core X Elite) to
-                // avoid cross-cluster barrier overhead on memory-bound T=1..6 steps, while batched
-                // prefill scales across all available cores (up to 16).
+                // Keep decode/verify within <=8 cores (2 Oryon clusters on 12-core X Elite, 6 on
+                // 8-core X Plus) to avoid 3rd-cluster barrier overhead and OS/IO oversubscription
+                // on memory-bound T=1..8 steps, while batched prefill uses all cores (up to 16).
                 cpus.saturating_sub(2).clamp(4, 8)
             };
             let qwen4_threads_batch = if flash_threads_batch_set {
@@ -1258,9 +1383,46 @@ fn main() {
             } else {
                 cpus.min(16)
             };
-            let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
+            let qwen4_npu_auto = oxe_npu_prefill
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("auto"));
+            let qwen4_npu_mode: Option<&str> = if qwen4_npu_auto {
+                if !cfg!(feature = "flash-npu") {
+                    None
+                } else if let Some(info) = model::dflash::probe_npu_device() {
+                    apply_npu_env_defaults(&info);
+                    Some("device")
+                } else {
+                    None
+                }
+            } else {
+                oxe_npu_prefill.as_deref()
+            };
+            let qwen4_ubatch = if ubatch_set {
+                ubatch
+            } else if qwen4_npu_mode.is_some() {
+                2048
+            } else {
+                256
+            };
+            let qwen4_draft_owned = model::dflash::resolve_companion_draft(
+                std::path::Path::new(&model),
+                draft_model.as_deref(),
+                spec_mtp == Some(false),
+            );
+            if draft_model.is_none() {
+                if let Some(ref p) = qwen4_draft_owned {
+                    eprintln!(
+                        "oxe-server: auto-discovered companion draft {}",
+                        p.display()
+                    );
+                }
+            }
+            let qwen4_draft_path = qwen4_draft_owned.as_deref();
+            let qwen4_is_dflash2 = qwen4_draft_path.is_some_and(model::dflash::is_dflash2_gguf);
             let qwen4_spec_depth = match spec_mtp {
                 Some(false) => 0,
+                _ if qwen4_is_dflash2 => draft_n_max.unwrap_or(7).clamp(1, 7),
                 _ => draft_n_max.unwrap_or(4).min(4),
             };
             let mut extra_vocab_ids = Vec::<i32>::new();
@@ -1278,21 +1440,45 @@ fn main() {
             if let Some(eos) = tok.eos {
                 extra_vocab_ids.push(eos as i32);
             }
-            let eng = server::qwen4_engine::Qwen4Engine::open_with_options(
+            let eng = match server::qwen4_engine::Qwen4Engine::open_with_dflash(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
                 qwen4_threads_batch,
                 qwen4_spec_depth,
                 &extra_vocab_ids,
-                oxe_npu_prefill.as_deref(),
+                qwen4_npu_mode,
                 oxe_gpu_prefill.as_deref(),
                 oxe_kv_v_q4,
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("Qwen4 engine: {e}");
-                std::process::exit(1)
-            });
+                qwen4_draft_path,
+            ) {
+                Ok(eng) => eng,
+                Err(e) if qwen4_npu_auto && qwen4_npu_mode.is_some() => {
+                    eprintln!(
+                        "oxe-server: --oxe-npu-prefill auto skipped ({e}); falling back to CPU"
+                    );
+                    server::qwen4_engine::Qwen4Engine::open_with_dflash(
+                        std::path::Path::new(&model),
+                        n_ctx,
+                        qwen4_threads,
+                        qwen4_threads_batch,
+                        qwen4_spec_depth,
+                        &extra_vocab_ids,
+                        None,
+                        oxe_gpu_prefill.as_deref(),
+                        oxe_kv_v_q4,
+                        qwen4_draft_path,
+                    )
+                    .unwrap_or_else(|e2| {
+                        eprintln!("Qwen4 engine: {e2}");
+                        std::process::exit(1)
+                    })
+                }
+                Err(e) => {
+                    eprintln!("Qwen4 engine: {e}");
+                    std::process::exit(1)
+                }
+            };
             serve(
                 cfg,
                 tok,

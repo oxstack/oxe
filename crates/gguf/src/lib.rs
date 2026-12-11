@@ -40,6 +40,7 @@ impl GgmlType {
     pub const Q4_K: GgmlType = GgmlType(12);
     pub const Q5_K: GgmlType = GgmlType(13);
     pub const Q6_K: GgmlType = GgmlType(14);
+    pub const BF16: GgmlType = GgmlType(30);
 
     /// (name, block elements, block bytes); same table as model_inspect.py GGML_TYPES.
     pub fn info(self) -> Option<(&'static str, u64, u64)> {
@@ -142,6 +143,12 @@ impl Value {
             _ => None,
         }
     }
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Value::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,8 +239,8 @@ impl Header {
 /// Name of the output head tensor.
 pub const OUTPUT_HEAD: &str = "output.weight";
 /// Architectures whose files may omit `output.weight` and reuse `token_embd.weight` as the head
-/// (the dense Qwen3.5 small models). See [`Header::tie_output_head`].
-pub const TIED_HEAD_ARCHES: [&str; 1] = ["qwen35"];
+/// (the dense Qwen3.5 small models, MiniCPM5 MoE, Nanbeige). See [`Header::tie_output_head`].
+pub const TIED_HEAD_ARCHES: [&str; 3] = ["qwen35", "minicpm5_moe", "nanbeige"];
 
 struct Cursor<'a> {
     buf: &'a [u8],

@@ -377,6 +377,9 @@ fn add(args: &[String]) -> ! {
     let mut id = None;
     let mut ctx = None;
     let mut config = None;
+    let mut npu_prefill = Some("auto".to_string());
+    let mut draft_model = None;
+    let mut spec_type = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -396,6 +399,18 @@ fn add(args: &[String]) -> ! {
                 i += 1;
                 config = Some(PathBuf::from(value(args, i, "--config")));
             }
+            "--oxe-npu-prefill" => {
+                i += 1;
+                npu_prefill = Some(value(args, i, "--oxe-npu-prefill").to_string());
+            }
+            "--draft-model" | "-md" => {
+                i += 1;
+                draft_model = Some(value(args, i, "--draft-model").to_string());
+            }
+            "--spec-type" => {
+                i += 1;
+                spec_type = Some(value(args, i, "--spec-type").to_string());
+            }
             flag if flag.starts_with('-') => usage(&format!("unknown flag {flag}")),
             path if gguf.is_none() => gguf = Some(PathBuf::from(path)),
             extra => usage(&format!("unexpected argument {extra}")),
@@ -413,7 +428,14 @@ fn add(args: &[String]) -> ! {
     });
     let path = rest_config(config.as_deref());
     let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
-    let report = admission_report(&gguf, ctx).unwrap_or_else(|e| fail(&e));
+    let report = admission_report_with_opts(
+        &gguf,
+        ctx,
+        npu_prefill.as_deref(),
+        draft_model.as_deref(),
+        spec_type.as_deref(),
+    )
+    .unwrap_or_else(|e| fail(&e));
     let model = model_from_admission(&gguf, &report).unwrap_or_else(|e| fail(&e));
     if cfg.models.contains_key(&id) {
         eprintln!("oxe models: replacing existing model {id}");
@@ -462,14 +484,34 @@ fn rm(args: &[String]) -> ! {
     std::process::exit(0)
 }
 
-/// Run the engine's own allocation report (`oxe admission --json`). It reads the GGUF header
-/// only: no weights are mapped and no inference runs.
+/// Run the engine's own allocation report (`oxe admission --json`) with `--oxe-npu-prefill auto`
+/// by default. Reads the GGUF header only: no weights are mapped and no inference runs.
+#[allow(dead_code)]
 pub fn admission_report(gguf: &Path, ctx: Option<u32>) -> Result<Value, String> {
+    admission_report_with_opts(gguf, ctx, Some("auto"), None, None)
+}
+
+pub fn admission_report_with_opts(
+    gguf: &Path,
+    ctx: Option<u32>,
+    npu_prefill: Option<&str>,
+    draft_model: Option<&str>,
+    spec_type: Option<&str>,
+) -> Result<Value, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
     let mut command = Command::new(exe);
     command.arg("admission").arg("--model").arg(gguf);
     if let Some(ctx) = ctx {
         command.args(["--ctx", &ctx.to_string()]);
+    }
+    if let Some(npu) = npu_prefill {
+        command.args(["--oxe-npu-prefill", npu]);
+    }
+    if let Some(draft) = draft_model {
+        command.args(["--draft-model", draft]);
+    }
+    if let Some(spec) = spec_type {
+        command.args(["--spec-type", spec]);
     }
     command.arg("--json");
     let output = command

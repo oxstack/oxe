@@ -15,11 +15,16 @@ const MTP_CUM_PROB_FLOOR: f32 = 0.35;
 const MTP_SIBLING_PROB_FLOOR: f32 = 0.25;
 // Bumped to MTP5 when Qwen4-35B replaced dead 512 B/tok ik_l with compact pk_l + ik_tail.
 const MTP_STATE_MAGIC: &[u8; 4] = b"MTP5";
-const PL_MAX_DEPTH: usize = 5; // T = 6 (keeps verify graph pool RAM compact for 256/256 Q4 residency)
+const QWEN4_SNAP_MAGIC: &[u8; 4] = b"Q4S1";
+const QWEN4_SNAP_NO_MTP: u8 = 0;
+const QWEN4_SNAP_MTP_UNSYNCED: u8 = 1;
+const QWEN4_SNAP_MTP_COMPACT: u8 = 2;
+const QWEN4_WARM_MAGIC: &[u8; 4] = b"QW4H";
+const PL_MAX_DEPTH: usize = 7; // T = 8 (matches 8-slot verify graph & DFlash2 block_size = 8)
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];
-const VERIFY_COST_PRIOR: [f32; 6] = [1.00, 1.16, 1.30, 1.44, 1.58, 1.72];
+const VERIFY_COST_PRIOR: [f32; 8] = [1.00, 1.16, 1.30, 1.44, 1.58, 1.72, 1.86, 2.00];
 const MTP_DRAFT_COST_PRIOR: f32 = 0.04;
 const MOE_N_EXPERTS: f32 = 256.0;
 const MOE_TOP_K: f32 = 8.0;
@@ -27,7 +32,7 @@ const SIBLING_EXPERT_ALPHA_PRIOR: f32 = 0.65;
 const SIBLING_EXPERT_ALPHA_MIN: f32 = 0.45;
 const SIBLING_EXPERT_ALPHA_MAX: f32 = 0.90;
 
-/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=6`,
+/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=8`,
 /// per-token `blk.40` draft cost, and an expert-union sibling overlap discount (`sibling_alpha`)
 /// grounded in the 256-expert / top-8 MoE occupancy curve `256 * (1 - (1 - 8/256)^n_eff)`.
 ///
@@ -35,7 +40,7 @@ const SIBLING_EXPERT_ALPHA_MAX: f32 = 0.90;
 /// hardware timings, and distinguishes zero-draft-cost sibling branches (higher shared-prefix MoE
 /// expert overlap) from depth extensions (new position + serial `blk.40` draft cost).
 struct SpecCostModel {
-    verify_ms: [f32; 6],
+    verify_ms: [f32; 8],
     draft_ms: f32,
     sibling_alpha: f32,
     calibrated: bool,
@@ -606,7 +611,7 @@ impl PromptLookup {
     }
 }
 
-const MTP_TREE_MAX_NODES: usize = 6;
+const MTP_TREE_MAX_NODES: usize = 8;
 const MTP_TREE_TOPK: usize = 3;
 
 /// Tracks the active speculative verify rewind window (`last_len` and committed tree path).
@@ -712,6 +717,156 @@ impl Qwen4Mtp {
     }
 }
 
+struct Qwen4DFlash2 {
+    model: model::dflash::DFlash2Model,
+    pool: sched::Pool,
+    sam: model::dflash::SuffixAutomaton,
+    sam_enabled: bool,
+    tree_enabled: bool,
+    tree_tau_stop: f32,
+    sam_draft_buf: Vec<u32>,
+    tap_gather_buf: Vec<f32>,
+    anchor_emb: Vec<f32>,
+    max_depth: usize,
+    depth: usize,
+    conf_thresh: f32,
+    steps: u64,
+    tree_steps: u64,
+    sam_steps: u64,
+    sam_drafted: u64,
+    sam_accepted: u64,
+    draft_s: f64,
+    verify_s: f64,
+    dropped_steps: u64,
+    total_lanes_planned: u64,
+    total_lanes_active: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Qwen4DFlash2Stats {
+    pub steps: u64,
+    pub tree_steps: u64,
+    pub sam_steps: u64,
+    pub sam_drafted: u64,
+    pub sam_accepted: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+    pub draft_s: f64,
+    pub verify_s: f64,
+    pub dropped_steps: u64,
+    pub total_lanes_planned: u64,
+    pub total_lanes_active: u64,
+}
+
+/// Walk the accepted root-to-node path through a topological verify tree (or linear chain)
+/// considering only verified active lanes `0..n_active`. Writes `path_out[0..commit_m]` and
+/// appends each visited node's target argmax token into `argmaxes_out`. Returns `commit_m >= 1`.
+fn walk_verified_tree_path(
+    vtoks: &[i32],
+    parents: &[i32],
+    n_active: usize,
+    mut argmax_for_node: impl FnMut(usize) -> u32,
+    path_out: &mut [i32],
+    argmaxes_out: &mut Vec<u32>,
+) -> usize {
+    debug_assert!(n_active >= 1 && n_active <= vtoks.len() && n_active <= parents.len());
+    path_out[0] = 0;
+    let mut path_len = 1usize;
+    let mut cur = 0usize;
+    loop {
+        let g = argmax_for_node(cur);
+        argmaxes_out.push(g);
+        let mut next_node = None;
+        for v in (cur + 1)..n_active {
+            if parents[v] == cur as i32 && vtoks[v] == g as i32 {
+                next_node = Some(v);
+                break;
+            }
+        }
+        if let Some(v) = next_node {
+            path_out[path_len] = v as i32;
+            path_len += 1;
+            cur = v;
+        } else {
+            break;
+        }
+    }
+    path_len
+}
+
+/// Gather non-contiguous DFlash2 target hidden-state taps strictly along the committed tree
+/// `path[0..commit_m]` into `out[0..commit_m * tap_dim]`.
+fn gather_path_taps(taps: &[f32], path: &[i32], tap_dim: usize, out: &mut Vec<f32>) {
+    let need = path.len() * tap_dim;
+    if out.len() < need {
+        out.resize(need, 0.0);
+    }
+    for (r, &node) in path.iter().enumerate() {
+        let idx = node as usize;
+        let src = &taps[idx * tap_dim..(idx + 1) * tap_dim];
+        out[r * tap_dim..(r + 1) * tap_dim].copy_from_slice(src);
+    }
+}
+
+/// Trim a captured prompt-tail tap slice to the trailing `min(n_cap, sliding_window)` tokens so
+/// `prefill_inner()` can queue them lazily via `DFlash2Model::queue_target_features` (`<0.2 ms`
+/// memcpy, `0.0 ms` speculative TTFT tax on Token #1) and flush on the first `decode_spec` call.
+fn slice_dflash_prompt_tail(
+    taps: &[f32],
+    tap_start: usize,
+    n_cap: usize,
+    tap_dim: usize,
+    sliding_window: usize,
+) -> (&[f32], usize, usize) {
+    let swa = sliding_window.max(1);
+    if n_cap > swa {
+        let skip = n_cap - swa;
+        (&taps[skip * tap_dim..], tap_start + skip, swa)
+    } else {
+        (taps, tap_start, n_cap)
+    }
+}
+
+/// Temporarily pin the caller thread to CPU 0 while executing a `sched::Pool` job whose workers
+/// are pinned to CPUs `1..N`, preventing `tid = 0` from colliding on the same core as a worker
+/// thread while leaving the process's default affinity mask unpinned for OpenMP / ggml threads.
+struct PinCpu0Guard {
+    #[cfg(target_os = "linux")]
+    prev: Option<libc::cpu_set_t>,
+}
+
+impl PinCpu0Guard {
+    #[inline]
+    fn enter() -> Self {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let mut prev: libc::cpu_set_t = std::mem::zeroed();
+            let got =
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut prev) == 0;
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(0, &mut one);
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one);
+            Self {
+                prev: got.then_some(prev),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self {}
+    }
+}
+
+impl Drop for PinCpu0Guard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(prev) = self.prev {
+            unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &prev);
+            }
+        }
+    }
+}
+
 pub struct Qwen4Snapshot {
     pos: usize,
     rec: Vec<u8>,
@@ -733,8 +888,10 @@ pub struct Qwen4Engine {
     logits: Vec<f32>,
     logits_dirty_row: Option<usize>,
     state_id: Option<String>,
+    arith_id: String,
     spec_enabled: bool,
     mtp: Option<Qwen4Mtp>,
+    dflash2: Option<Qwen4DFlash2>,
     lookup: PromptLookup,
     spec_lbuf: Vec<f32>,
     spec_hbuf: Vec<f32>,
@@ -742,6 +899,24 @@ pub struct Qwen4Engine {
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: SpecCostModel,
+    cold_mmap_tick: u64,
+}
+
+impl Drop for Qwen4Engine {
+    fn drop(&mut self) {
+        if let Some(exp) = &mut self._experts {
+            // Stop and join the background pre-warm thread before clearing handles or dropping ctx.
+            exp.stop_prewarm();
+            // SAFETY: clear raw pointers into `self.ctx` before `self.ctx` drops.
+            unsafe {
+                exp.set_verify_drop_handles(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
 }
 
 impl Qwen4Engine {
@@ -825,16 +1000,47 @@ impl Qwen4Engine {
         gpu_mode: Option<&str>,
         kv_v_q4: bool,
     ) -> Result<Self> {
+        Self::open_with_dflash(
+            path,
+            context,
+            threads,
+            threads_batch,
+            spec_depth,
+            extra_vocab_ids,
+            npu_mode,
+            gpu_mode,
+            kv_v_q4,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_dflash(
+        path: &Path,
+        context: usize,
+        threads: usize,
+        threads_batch: usize,
+        spec_depth: usize,
+        extra_vocab_ids: &[i32],
+        npu_mode: Option<&str>,
+        gpu_mode: Option<&str>,
+        kv_v_q4: bool,
+        draft_model: Option<&Path>,
+    ) -> Result<Self> {
         if !(1..=1_048_576).contains(&context) || threads == 0 || threads_batch == 0 {
             return Err(EngineError(
                 "invalid Qwen4 context size or thread count".into(),
             ));
         }
+        let use_dflash2 = spec_depth > 0 && draft_model.is_some_and(model::dflash::is_dflash2_gguf);
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
-        // Attach blk.40 MTP head before NPU registration so blk.40 catch-up dense projections
-        // (eh_proj, hc_attn_down/up, attn_k/v) can be marked in m.npu_tensors when spec_depth > 0.
-        let mtp_attached = if spec_depth > 0 && cfg!(target_arch = "aarch64") {
+        // Drop clean mmap PTEs for `token_embd.weight` (already shadowed by `fg_tok_cache`)
+        // and cold PLE shard pages right after loading.
+        model.release_cold_mmap_pages();
+        // Skip loading blk.40 MTP completely when DFlash2 draft model is active (-593 MiB at 64K
+        // / -810 MiB at 256K!). Otherwise attach blk.40 MTP head before NPU registration.
+        let mtp_attached = if !use_dflash2 && spec_depth > 0 && cfg!(target_arch = "aarch64") {
             match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
                 Ok(attached) => attached,
                 Err(e) => {
@@ -978,19 +1184,120 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let experts = if cfg!(target_arch = "aarch64") {
-            // KV/indexer pages in `GraphCtx` and `mtp_init` are lazily zeroed via `MADV_DONTNEED`,
-            // so `MemAvailable` includes unfaulted KV headroom. Reserve graph scratch plus any
-            // state beyond a 512 MiB soft window so 128K+ contexts stay OOM-safe while 64K
-            // sessions gain extra resident-expert headroom.
-            // 2-bank zero-copy GDN eliminates the 600 MiB dcs[4..7] verify snapshots (replacing them
-            // with a single 60 MiB alt bank), freeing ~540 MiB for extra resident experts.
-            let base_scratch = if mtp.is_some() {
-                320u64 << 20
-            } else {
-                256u64 << 20
+        let dflash2 = if use_dflash2 {
+            let draft_path = draft_model.unwrap();
+            let t_ld = std::time::Instant::now();
+            let df_model = model::dflash::DFlash2Model::load(
+                draft_path,
+                path,
+                qwen4exp::qwen4_experts::LAYERS,
+                qwen4exp::qwen4_experts::N_EMBD,
+                qwen4exp::model::N_VOCAB,
+                threads_batch,
+                model.repacked_output_weight().is_some(),
+                |tok, out| model.embed_token(tok, out),
+            )
+            .map_err(EngineError)?;
+            let tap_layers_i32: Vec<i32> =
+                df_model.cfg.tap_layers.iter().map(|&l| l as i32).collect();
+            ctx.set_dflash_taps_mode(&tap_layers_i32, df_model.cfg.tap_hc_mixed)
+                .map_err(EngineError)?;
+            qwen4exp::mtp_graph::set_verify_cache(true);
+            let max_d = df_model
+                .cfg
+                .max_draft_tokens()
+                .min(PL_MAX_DEPTH)
+                .min(spec_depth.max(1));
+            let conf_thresh = std::env::var("OXE_DFLASH2_CONF_THRESH")
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let sam_enabled = model::dflash::sam_enabled_from_env();
+            let tree_enabled = model::dflash::dflash2_tree_enabled_from_env();
+            let tree_tau_stop = std::env::var("OXE_DFLASH2_TREE_TAU_STOP")
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(model::dflash::DEFAULT_DFLASH2_TREE_TAU_STOP);
+            let cpus: Vec<usize> = (0..threads).collect();
+            // Short 100 us idle spin so DFlash2's worker threads park cleanly during ggml's verify!
+            // `sched::Pool::new` pins the caller thread to `cpus[0]`; save & restore the caller's
+            // CPU affinity mask right after creation so ggml's OpenMP / `ex_tp` worker threads
+            // spawned later do NOT inherit a 1-core mask and pile onto CPU 0!
+            #[cfg(target_os = "linux")]
+            let saved_affinity = unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0
+                {
+                    Some(set)
+                } else {
+                    None
+                }
             };
-            let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(512u64 << 20);
+            let pool = sched::Pool::new(&cpus, std::time::Duration::ZERO)
+                .map_err(|e| EngineError(format!("dflash2 pool: {e}")))?;
+            #[cfg(target_os = "linux")]
+            if let Some(set) = saved_affinity {
+                unsafe {
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                }
+            }
+            eprintln!(
+                "qwen4-dflash2: enabled {} (quant={}, vocab={}, depth={max_d}, tree={tree_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
+                draft_path.display(),
+                df_model.quant.name(),
+                df_model.vocab_desc(),
+                if df_model.cfg.tap_hc_mixed { "hc_mixed" } else { "hc_stream_mean" },
+                df_model.cfg.tap_layers,
+                df_model.cfg.sliding_window,
+                df_model.cfg.causal,
+                sam_enabled,
+                df_model.weight_bytes() as f64 / (1024.0 * 1024.0),
+                t_ld.elapsed().as_secs_f64() * 1e3,
+            );
+            let tap_dim = df_model.tap_dim();
+            Some(Qwen4DFlash2 {
+                anchor_emb: vec![0.0f32; df_model.cfg.n_embd],
+                model: df_model,
+                pool,
+                sam: model::dflash::SuffixAutomaton::new(),
+                sam_enabled,
+                tree_enabled,
+                tree_tau_stop,
+                sam_draft_buf: Vec::with_capacity(PL_MAX_DEPTH),
+                tap_gather_buf: vec![0.0f32; qwen4exp::mtp_graph::MAX_VERIFY * tap_dim],
+                max_depth: max_d,
+                depth: max_d,
+                conf_thresh,
+                steps: 0,
+                tree_steps: 0,
+                sam_steps: 0,
+                sam_drafted: 0,
+                sam_accepted: 0,
+                draft_s: 0.0,
+                verify_s: 0.0,
+                dropped_steps: 0,
+                total_lanes_planned: 0,
+                total_lanes_active: 0,
+            })
+        } else {
+            None
+        };
+        let experts = if cfg!(target_arch = "aarch64") {
+            // 256K Context & Lower RAM Pack:
+            // - Collapsed redundant `dcs` gallocr arenas (-150..220 MiB)
+            // - Shrunk `ThreadScratch` 64 -> num_cpus (-40..80 MiB)
+            // - Skipped `blk.40` MTP when DFlash2 is active (-593..810 MiB)
+            // - `MADV_DONTNEED` on `token_embd` + cold PLE shard mmap pages (-150..300 MiB)
+            // Keep `kv_reserve` soft window at 768 MiB (lazily faulted KV/indexer pages) so
+            // 256K contexts cleanly retain 256/256 resident experts on 32 GiB RAM (~22.3 GiB RSS).
+            let base_scratch = if mtp.is_some() {
+                224u64 << 20
+            } else {
+                160u64 << 20
+            };
+            let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(768u64 << 20);
             let extra_buf = base_scratch.saturating_add(kv_reserve);
             #[cfg(feature = "flash-npu")]
             let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu(
@@ -1010,6 +1317,11 @@ impl Qwen4Engine {
                             exp.set_npu(&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill);
                         }
                     }
+                    let (al_ptr, surv_ptr, en_ptr) = ctx.verify_drop_handles();
+                    // SAFETY: cleared in `Drop for Qwen4Engine` before `ctx` drops.
+                    unsafe {
+                        exp.set_verify_drop_handles(al_ptr, surv_ptr, en_ptr);
+                    }
                     let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
                         as *mut std::ffi::c_void;
                     // SAFETY: `_experts` is boxed (stable heap address) and dropped after `ctx`.
@@ -1020,6 +1332,9 @@ impl Qwen4Engine {
                         );
                     }
                     ctx.set_expert_async(true);
+                    if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
+                        qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
+                    }
                     Some(exp)
                 }
                 Err(e) => {
@@ -1067,7 +1382,14 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
-        if spec_depth > 0 && mtp.is_none() {
+        let npu_tag = npu_mode.unwrap_or("none");
+        let gpu_tag = gpu_mode.unwrap_or("none");
+        let arith_id = format!(
+            "qwen4-seg-v1 arch={} npu={npu_tag} gpu={gpu_tag} kv_v_q4={}",
+            std::env::consts::ARCH,
+            usize::from(kv_v_q4),
+        );
+        if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
             eprintln!(
                 "qwen4-spec: standalone prompt-lookup enabled (max_depth={PL_MAX_DEPTH}, no blk.40 MTP head)"
@@ -1086,8 +1408,10 @@ impl Qwen4Engine {
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
             state_id,
+            arith_id,
             spec_enabled: spec_depth > 0,
             mtp,
+            dflash2,
             lookup: PromptLookup::new(),
             spec_lbuf: Vec::new(),
             spec_hbuf: Vec::new(),
@@ -1095,7 +1419,29 @@ impl Qwen4Engine {
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost: SpecCostModel::new(),
+            cold_mmap_tick: 0,
         })
+    }
+
+    pub fn dflash2_stats(&self) -> Option<Qwen4DFlash2Stats> {
+        self.dflash2.as_ref().map(|df| Qwen4DFlash2Stats {
+            steps: df.steps,
+            tree_steps: df.tree_steps,
+            sam_steps: df.sam_steps,
+            sam_drafted: df.sam_drafted,
+            sam_accepted: df.sam_accepted,
+            drafted: self.spec_drafted,
+            accepted: self.spec_accepted,
+            draft_s: df.draft_s,
+            verify_s: df.verify_s,
+            dropped_steps: df.dropped_steps,
+            total_lanes_planned: df.total_lanes_planned,
+            total_lanes_active: df.total_lanes_active,
+        })
+    }
+
+    pub fn expert_residency(&self) -> Option<(usize, usize)> {
+        self._experts.as_ref().map(|e| (e.quota_per_layer, 256))
     }
 
     /// Maximum total verify tokens `T` supported by the expert pool without cache thrashing.
@@ -1147,6 +1493,7 @@ impl Qwen4Engine {
     }
 
     fn prefill_inner(&mut self, tokens: &[u32], quiet: bool) -> Result<()> {
+        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         if tokens.is_empty()
             || tokens.len() > self.context.saturating_sub(self.n_past())
             || tokens.iter().any(|&t| t as usize >= self.n_vocab())
@@ -1237,10 +1584,330 @@ impl Qwen4Engine {
             self.ctx
                 .decode(&ids, n_threads, &mut self.logits, None)
                 .map_err(EngineError)?;
+        }
+        if let Some(df) = &mut self.dflash2 {
+            let n_cap = self.ctx.dflash_taps_n();
+            let taps = self.ctx.dflash_taps_slice();
+            let tap_dim = df.model.tap_dim();
+            if n_cap > 0 && taps.len() == n_cap * tap_dim {
+                let tap_start = cur_pos + tokens.len() - n_cap;
+                let (eff_taps, eff_start, eff_n) = slice_dflash_prompt_tail(
+                    taps,
+                    tap_start,
+                    n_cap,
+                    tap_dim,
+                    df.model.cfg.sliding_window,
+                );
+                // Zero-TTFT deferred DFlash2 prompt-tail injection: memcpy only the trailing
+                // `min(n_cap, sliding_window)` taps now (0.0 ms neural projection on Token #1);
+                // `draft_tree_block` / `draft_block` flushes `pending_taps` on Token #2!
+                df.model.queue_target_features(eff_taps, eff_start, eff_n);
+            }
+            df.sam.extend_slice(tokens);
+            df.model.observe_tokens(tokens);
+            if !quiet {
+                let g = crate::sampling::argmax(&self.logits);
+                df.model.observe_tokens(&[g]);
+            }
+        }
+        if !quiet {
             self.ctx.release_prefill_scratch();
+            self._model.release_cold_mmap_pages();
         }
         self.lookup.extend(tokens);
         Ok(())
+    }
+
+    /// Run one 100% lossless Qwen4 DFlash2 speculative cycle:
+    /// 1. O(1) Suffix Automaton (SAM) fast-path bypass (`0.00 ms` draft + lazy tap queue),
+    /// 2. Otherwise single-job `DFlash2Model::draft_tree_block` (default ON via `OXE_DFLASH2_TREE=1`,
+    ///    falling back to linear `draft_block` when `OXE_DFLASH2_TREE=0`),
+    /// 3. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run 8-slot tree/chain verify,
+    /// 4. Walk accepted path within `0..n_active`, `commit_tree`/`commit`, gather `dflash_taps` along
+    ///    `path[0..commit_m]` (NEVER contiguous on trees!), and update SAM.
+    fn run_dflash2_cycle(
+        &mut self,
+        token: u32,
+        need_all_logits: bool,
+    ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+        let pos = self.ctx.pos();
+        let avail = self.context.saturating_sub(pos + 1);
+        let df_depth = self.dflash2.as_ref().unwrap().depth;
+        let max_draft = self
+            .verify_cap()
+            .saturating_sub(1)
+            .min(avail)
+            .min(df_depth)
+            .min(model::dflash::DFLASH2_MAX_DRAFT);
+        if max_draft == 0 {
+            return Ok(None);
+        }
+        if token as usize >= self.logits.len() {
+            return Err(EngineError(format!("token {token} out of vocab")));
+        }
+
+        let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        vtoks[0] = token as i32;
+        parents[0] = -1;
+
+        let ext_lm = self
+            ._model
+            .repacked_output_weight()
+            .map(|(ty, ptr, k, rows)| model::dflash::ExternalLmHead { ty, ptr, k, rows });
+
+        let (n_draft, used_sam, surv_len, surv_arr) = {
+            let df = self.dflash2.as_mut().unwrap();
+            df.model.observe_tokens(&[token]);
+
+            if df.sam_enabled
+                && max_draft >= 4
+                && df.sam.len() == pos
+                && df
+                    .sam
+                    .try_draft(token, 6, 4, max_draft, &mut df.sam_draft_buf)
+            {
+                let k = df.sam_draft_buf.len();
+                for i in 0..k {
+                    vtoks[1 + i] = df.sam_draft_buf[i] as i32;
+                    parents[1 + i] = i as i32;
+                }
+                (k, true, 0usize, [1.0f32; model::dflash::DFLASH2_MAX_BLOCK])
+            } else if df.tree_enabled {
+                self._model
+                    .embed_token(token, &mut df.anchor_emb)
+                    .map_err(EngineError)?;
+                let max_nodes = (1 + max_draft).min(model::dflash::DFLASH2_MAX_BLOCK);
+                let tau_stop = df.tree_tau_stop;
+                let td = std::time::Instant::now();
+                let tree = {
+                    let _pin = PinCpu0Guard::enter();
+                    df.model.draft_tree_block(
+                        &df.pool,
+                        token,
+                        &df.anchor_emb,
+                        pos,
+                        max_nodes,
+                        tau_stop,
+                        ext_lm,
+                    )
+                };
+                let dt_s = td.elapsed().as_secs_f64();
+                df.draft_s += dt_s;
+                self.spec_cost.observe_draft((dt_s * 1e3) as f32);
+
+                let mut n_nodes = tree.len.min(max_nodes);
+                if df.conf_thresh > 0.0 && n_nodes > 2 {
+                    // Because `tree.survivals` is monotonically non-increasing and topological,
+                    // every prefix `0..keep` is a valid connected rooted subtree.
+                    let mut keep = 2usize;
+                    while keep < n_nodes && tree.survivals[keep] >= df.conf_thresh {
+                        keep += 1;
+                    }
+                    n_nodes = keep;
+                }
+                for i in 0..n_nodes {
+                    vtoks[i] = tree.tokens[i] as i32;
+                    parents[i] = tree.parents[i];
+                }
+                let k = n_nodes.saturating_sub(1);
+                (k, false, n_nodes, tree.survivals)
+            } else {
+                self._model
+                    .embed_token(token, &mut df.anchor_emb)
+                    .map_err(EngineError)?;
+                let td = std::time::Instant::now();
+                let draft = {
+                    let _pin = PinCpu0Guard::enter();
+                    df.model
+                        .draft_block(&df.pool, token, &df.anchor_emb, pos, max_draft, ext_lm)
+                };
+                let dt_s = td.elapsed().as_secs_f64();
+                df.draft_s += dt_s;
+                self.spec_cost.observe_draft((dt_s * 1e3) as f32);
+
+                let mut k = draft.len;
+                if df.conf_thresh > 0.0 && k > 1 {
+                    let mut keep = 1usize;
+                    while keep < k && draft.probs[keep] >= df.conf_thresh {
+                        keep += 1;
+                    }
+                    k = keep;
+                }
+                for i in 0..k {
+                    vtoks[1 + i] = draft.tokens[i] as i32;
+                    parents[1 + i] = i as i32;
+                }
+                (k, false, k + 1, draft.survivals)
+            }
+        };
+
+        if n_draft == 0 {
+            eprintln!(
+                "qwen4-dflash2: empty draft at pos={pos} token={token} max_draft={max_draft} used_sam={used_sam} kv_len={}",
+                self.dflash2.as_ref().unwrap().model.kv_len()
+            );
+            return Ok(None);
+        }
+        let n = 1 + n_draft;
+        let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
+        let vslice = &vtoks[..n];
+        let pslice = &parents[..n];
+        let n_vocab = self.logits.len();
+        let h_dim = self.ctx.h_dim();
+        self.spec_hbuf.resize(n * h_dim, 0.0);
+
+        if surv_len > 0 {
+            self.ctx.set_verify_survival(&surv_arr[..surv_len]);
+        } else {
+            self.ctx.set_verify_survival(&[]);
+        }
+
+        let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut argmaxes = Vec::<u32>::with_capacity(n);
+        let tv = std::time::Instant::now();
+        let (n_active, commit_m) = if need_all_logits {
+            self.spec_lbuf.resize(n * n_vocab, 0.0);
+            if is_tree {
+                self.ctx
+                    .verify_tree(
+                        vslice,
+                        pslice,
+                        self.threads,
+                        &mut self.spec_lbuf,
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            } else {
+                self.ctx
+                    .verify(
+                        vslice,
+                        self.threads,
+                        &mut self.spec_lbuf,
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            }
+            let na = self.ctx.active_lanes().clamp(1, n);
+            let spec_lbuf = &self.spec_lbuf;
+            let cm = walk_verified_tree_path(
+                vslice,
+                pslice,
+                na,
+                |cur| crate::sampling::argmax(&spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab]),
+                &mut path,
+                &mut argmaxes,
+            );
+            let last_node = path[cm - 1] as usize;
+            self.logits
+                .copy_from_slice(&self.spec_lbuf[last_node * n_vocab..(last_node + 1) * n_vocab]);
+            self.logits_dirty_row = None;
+            (na, cm)
+        } else {
+            let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+            if is_tree {
+                self.ctx
+                    .verify_tree_argmax(
+                        vslice,
+                        pslice,
+                        self.threads,
+                        &mut am[..n],
+                        &mut self.spec_hbuf,
+                    )
+                    .map_err(EngineError)?;
+            } else {
+                self.ctx
+                    .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
+                    .map_err(EngineError)?;
+            }
+            let na = self.ctx.active_lanes().clamp(1, n);
+            let cm = walk_verified_tree_path(
+                vslice,
+                pslice,
+                na,
+                |cur| am[cur] as u32,
+                &mut path,
+                &mut argmaxes,
+            );
+            let last_node = path[cm - 1] as usize;
+            self.logits_dirty_row = Some(last_node);
+            (na, cm)
+        };
+        let verify_s = tv.elapsed().as_secs_f64();
+        let n_siblings = SpecCostModel::count_tree_siblings(&parents[..n_active]);
+        self.spec_cost
+            .observe_verify_tree(n_active, n_siblings, (verify_s * 1e3) as f32);
+
+        let accepted = commit_m - 1;
+        if is_tree {
+            self.ctx
+                .commit_tree(&path[..commit_m])
+                .map_err(EngineError)?;
+        } else {
+            self.ctx.commit(commit_m).map_err(EngineError)?;
+        }
+
+        let mut committed_toks = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
+        for r in 0..commit_m {
+            let idx = path[r] as usize;
+            let tok_r = vtoks[idx] as u32;
+            committed_toks[r] = tok_r;
+            self.lookup.push(tok_r);
+        }
+        self.spec_win.record_commit(commit_m, &path);
+        self.spec_drafted += n_draft as u64;
+        self.spec_accepted += accepted as u64;
+
+        {
+            let df = self.dflash2.as_mut().unwrap();
+            let tap_dim = df.model.tap_dim();
+            let taps = self.ctx.dflash_taps_slice();
+            let max_node_idx = path[..commit_m]
+                .iter()
+                .map(|&p| p as usize)
+                .max()
+                .unwrap_or(0);
+            if taps.len() >= (max_node_idx + 1) * tap_dim {
+                // CRITICAL: gather tapped hidden states strictly along `path[0..commit_m]`,
+                // NEVER contiguous `&taps[..commit_m * tap_dim]` on branching trees!
+                gather_path_taps(taps, &path[..commit_m], tap_dim, &mut df.tap_gather_buf);
+                df.model.queue_target_features(
+                    &df.tap_gather_buf[..commit_m * tap_dim],
+                    pos,
+                    commit_m,
+                );
+            }
+            for &tok_r in &committed_toks[..commit_m] {
+                df.sam.extend(tok_r);
+            }
+            df.model.observe_tokens(&argmaxes);
+            if !used_sam && df.tree_enabled && n >= 2 {
+                df.model.observe_tree_calibration(surv_arr[1], commit_m > 1);
+            }
+            df.steps += 1;
+            if is_tree {
+                df.tree_steps += 1;
+            }
+            df.verify_s += verify_s;
+            df.total_lanes_planned += n as u64;
+            df.total_lanes_active += n_active as u64;
+            if n_active < n {
+                df.dropped_steps += 1;
+            }
+            if used_sam {
+                df.sam_steps += 1;
+                df.sam_drafted += n_draft as u64;
+                df.sam_accepted += accepted as u64;
+            }
+        }
+
+        self.cold_mmap_tick += 1;
+        if self.cold_mmap_tick % 256 == 0 {
+            self._model.release_cold_mmap_pages();
+        }
+
+        let extra: Vec<u32> = committed_toks[1..commit_m].to_vec();
+        Ok(Some((extra, commit_m, argmaxes)))
     }
 
     /// Run one speculative cycle: arbitrates between O(1) prompt-lookup N-gram drafting,
@@ -1251,9 +1918,13 @@ impl Qwen4Engine {
         token: u32,
         need_all_logits: bool,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         self.spec_win.invalidate();
         if !self.spec_enabled {
             return Ok(None);
+        }
+        if self.dflash2.is_some() {
+            return self.run_dflash2_cycle(token, need_all_logits);
         }
         let pos = self.ctx.pos();
         let avail = self.context.saturating_sub(pos + 1);
@@ -1842,6 +2513,10 @@ impl Engine for Qwen4Engine {
             m.cum_accept = MTP_CUM_PRIOR;
             m.synced = self.ctx.mtp_init().is_ok();
         }
+        if let Some(df) = &mut self.dflash2 {
+            df.model.reset();
+            df.sam.reset();
+        }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.prefill_inner(tokens, false)?;
@@ -1852,6 +2527,7 @@ impl Engine for Qwen4Engine {
     }
     fn on_idle(&mut self) {
         let freed_scratch = self.ctx.release_prefill_scratch();
+        self._model.release_cold_mmap_pages();
         if freed_scratch > 0 {
             eprintln!(
                 "qwen4: released idle prefill scratch ({:.1} MiB)",
@@ -1920,6 +2596,11 @@ impl Engine for Qwen4Engine {
         }
         self.lookup.truncate(self.ctx.pos());
         self.spec_win.complete_rewind(keep);
+        if let Some(df) = &mut self.dflash2 {
+            let new_pos = self.ctx.pos();
+            df.model.rewind(new_pos);
+            df.sam.rewind(new_pos);
+        }
         if let Some(m) = &mut self.mtp {
             let h_dim = m.h_dim;
             m.pending_h
@@ -1932,12 +2613,18 @@ impl Engine for Qwen4Engine {
         if !self.spec_enabled {
             return 0;
         }
+        if let Some(df) = &self.dflash2 {
+            return df.max_depth.min(self.verify_cap().saturating_sub(1));
+        }
         match &self.mtp {
             Some(m) => m.max_depth,
             None => PL_MAX_DEPTH.min(self.verify_cap().saturating_sub(1)),
         }
     }
     fn spec_set_depth(&mut self, depth: usize) {
+        if let Some(df) = &mut self.dflash2 {
+            df.depth = depth.clamp(1, df.max_depth);
+        }
         if let Some(m) = &mut self.mtp {
             m.depth = depth.clamp(1, m.max_depth);
         }
@@ -1952,7 +2639,7 @@ impl Engine for Qwen4Engine {
         self.flush_mtp_catchup()?;
         let (pos, rec) = self.ctx.save_recurrent();
         let mtp = self.mtp.as_ref().map(|m| (m.synced, m.pending_h.clone()));
-        let toks = self.lookup.toks.clone();
+        let toks = self.ctx.tokens_u32();
         Ok(Qwen4Snapshot {
             pos,
             rec,
@@ -1967,6 +2654,11 @@ impl Engine for Qwen4Engine {
             .restore_recurrent(s.pos, &s.rec)
             .map_err(EngineError)?;
         self.lookup.rebuild(&s.toks);
+        if let Some(df) = &mut self.dflash2 {
+            df.model.invalidate_kv_keep_pos(s.pos);
+            df.sam.rebuild_from(&s.toks);
+            df.model.observe_tokens(&s.toks);
+        }
         if let (Some(m), Some((synced, h))) = (&mut self.mtp, &s.mtp) {
             m.pending_catchup = None;
             m.synced = *synced;
@@ -1981,6 +2673,117 @@ impl Engine for Qwen4Engine {
     }
     fn state_id(&self) -> Option<String> {
         self.state_id.clone()
+    }
+    fn arith_id(&self) -> String {
+        self.arith_id.clone()
+    }
+    fn kv_row_bytes(&self) -> usize {
+        self.ctx.kv_row_bytes()
+    }
+    fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn Write) -> Result<()> {
+        self.ctx.kv_rows_save(a, b, w).map_err(state_io_error)
+    }
+    fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn Read) -> Result<()> {
+        self.ctx.kv_rows_load(a, b, r).map_err(state_io_error)
+    }
+    fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn Write) -> Result<()> {
+        if self.mtp.is_some() {
+            if s.pos == self.ctx.pos() {
+                if let Some((true, ref h)) = s.mtp {
+                    self.flush_mtp_catchup()?;
+                    let mtp_buf = self.ctx.mtp_save_compact(s.pos).map_err(EngineError)?;
+                    return write_qwen4_snap(
+                        w,
+                        s.pos,
+                        &s.rec,
+                        &s.toks,
+                        Qwen4SnapMtp::Compact(&mtp_buf, h),
+                    );
+                }
+            }
+            return write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::Unsynced);
+        }
+        write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::None)
+    }
+    fn snap_save_live(&mut self, w: &mut dyn Write) -> Result<()> {
+        self.flush_mtp_catchup()?;
+        let (pos, rec) = self.ctx.save_recurrent();
+        let toks = self.ctx.tokens_u32();
+        if let Some(m) = &self.mtp {
+            if m.synced {
+                let mtp_buf = self.ctx.mtp_save_compact(pos).map_err(EngineError)?;
+                return write_qwen4_snap(
+                    w,
+                    pos,
+                    &rec,
+                    &toks,
+                    Qwen4SnapMtp::Compact(&mtp_buf, &m.pending_h),
+                );
+            }
+            return write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::Unsynced);
+        }
+        write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::None)
+    }
+    fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        if n_pos > self.context {
+            return Err(EngineError(
+                "Qwen4 segmented snapshot exceeds context".into(),
+            ));
+        }
+        let expected_rec = self.ctx.recurrent_bytes();
+        let mtp_h_dim = self.mtp.as_ref().map(|m| m.h_dim);
+        let expected_mtp = self
+            .mtp
+            .as_ref()
+            .map(|_| self.ctx.mtp_compact_bytes_at(n_pos));
+        let (rec, toks, mtp_opt) = read_qwen4_snap(
+            r,
+            n_pos,
+            expected_rec,
+            self.n_vocab(),
+            mtp_h_dim,
+            expected_mtp,
+        )?;
+        let toks_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        self.ctx
+            .restore_segmented_snapshot(&toks_i32, &rec)
+            .map_err(EngineError)?;
+        self.spec_win.invalidate();
+        self.logits_dirty_row = None;
+        self.lookup.rebuild(&toks);
+        if let Some(df) = &mut self.dflash2 {
+            df.model.invalidate_kv_keep_pos(n_pos);
+            df.sam.rebuild_from(&toks);
+            df.model.observe_tokens(&toks);
+        }
+        if let Some(m) = &mut self.mtp {
+            m.pending_catchup = None;
+            m.synced = false;
+            if let Some((mtp_buf, h)) = mtp_opt {
+                self.ctx
+                    .mtp_load_compact(n_pos, &mtp_buf)
+                    .map_err(EngineError)?;
+                m.pending_h.copy_from_slice(&h);
+                m.synced = true;
+            }
+        }
+        Ok(())
+    }
+    fn warm_hint(&mut self) -> Option<Vec<u8>> {
+        let exp = self._experts.as_ref()?;
+        let list = exp.warm_hint_list();
+        (!list.is_empty()).then(|| warm_hint_bytes(&list))
+    }
+    fn apply_warm_hint(&mut self, hint: &[u8]) -> Result<String> {
+        let pairs = read_warm_hint_bytes(hint)?;
+        let Some(exp) = self._experts.as_ref() else {
+            return Ok("qwen4 hot-set restore skipped: expert streamer disabled".into());
+        };
+        let queued = exp.apply_warm_hint_list(&pairs);
+        Ok(format!(
+            "qwen4 hot-set restore: {queued} expert reads queued ({} listed)",
+            pairs.len()
+        ))
     }
     fn state_size_hint(&self) -> usize {
         let base = 8 + 4 * self.ctx.pos() + self.ctx.compact_bytes() + 4 * self.logits.len();
@@ -2049,6 +2852,11 @@ impl Engine for Qwen4Engine {
         self.logits_dirty_row = None;
         let u32_toks: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
         self.lookup.rebuild(&u32_toks);
+        if let Some(df) = &mut self.dflash2 {
+            df.model.invalidate_kv_keep_pos(n_pos);
+            df.sam.rebuild_from(&u32_toks);
+            df.model.observe_tokens(&u32_toks);
+        }
         if let Some(m) = &mut self.mtp {
             m.pending_catchup = None;
             m.synced = false;
@@ -2104,6 +2912,179 @@ fn write_f32_le(w: &mut dyn Write, xs: &[f32]) -> std::io::Result<()> {
         }
         Ok(())
     }
+}
+
+enum Qwen4SnapMtp<'a> {
+    None,
+    Unsynced,
+    Compact(&'a [u8], &'a [f32]),
+}
+
+fn write_qwen4_snap(
+    w: &mut dyn Write,
+    pos: usize,
+    rec: &[u8],
+    toks: &[u32],
+    mtp: Qwen4SnapMtp<'_>,
+) -> Result<()> {
+    if toks.len() != pos {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot token count mismatch: {} != {pos}",
+            toks.len()
+        )));
+    }
+    w.write_all(QWEN4_SNAP_MAGIC).map_err(state_io_error)?;
+    w.write_all(&(pos as u64).to_le_bytes())
+        .map_err(state_io_error)?;
+    w.write_all(&(rec.len() as u64).to_le_bytes())
+        .map_err(state_io_error)?;
+    w.write_all(rec).map_err(state_io_error)?;
+    w.write_all(&(toks.len() as u64).to_le_bytes())
+        .map_err(state_io_error)?;
+    for &t in toks {
+        w.write_all(&t.to_le_bytes()).map_err(state_io_error)?;
+    }
+    match mtp {
+        Qwen4SnapMtp::None => {
+            w.write_all(&[QWEN4_SNAP_NO_MTP]).map_err(state_io_error)?;
+        }
+        Qwen4SnapMtp::Unsynced => {
+            w.write_all(&[QWEN4_SNAP_MTP_UNSYNCED])
+                .map_err(state_io_error)?;
+        }
+        Qwen4SnapMtp::Compact(buf, h) => {
+            w.write_all(&[QWEN4_SNAP_MTP_COMPACT])
+                .map_err(state_io_error)?;
+            w.write_all(&(buf.len() as u64).to_le_bytes())
+                .map_err(state_io_error)?;
+            w.write_all(buf).map_err(state_io_error)?;
+            write_f32_le(w, h).map_err(state_io_error)?;
+        }
+    }
+    Ok(())
+}
+
+type Qwen4SnapRead = (Vec<u8>, Vec<u32>, Option<(Vec<u8>, Vec<f32>)>);
+
+fn read_qwen4_snap(
+    r: &mut dyn Read,
+    expected_pos: usize,
+    expected_rec_len: usize,
+    n_vocab: usize,
+    mtp_h_dim: Option<usize>,
+    expected_mtp_len: Option<usize>,
+) -> Result<Qwen4SnapRead> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(state_io_error)?;
+    if &magic != QWEN4_SNAP_MAGIC {
+        return Err(EngineError("Qwen4 segmented snapshot: bad magic".into()));
+    }
+    let mut u8b = [0u8; 8];
+    r.read_exact(&mut u8b).map_err(state_io_error)?;
+    let pos = u64::from_le_bytes(u8b) as usize;
+    if pos != expected_pos {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot position mismatch: got {pos}, expected {expected_pos}"
+        )));
+    }
+    r.read_exact(&mut u8b).map_err(state_io_error)?;
+    let rec_len = u64::from_le_bytes(u8b) as usize;
+    if rec_len != expected_rec_len {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot recurrent length mismatch: got {rec_len}, expected {expected_rec_len}"
+        )));
+    }
+    let mut rec = vec![0u8; rec_len];
+    r.read_exact(&mut rec).map_err(state_io_error)?;
+    r.read_exact(&mut u8b).map_err(state_io_error)?;
+    let toks_len = u64::from_le_bytes(u8b) as usize;
+    if toks_len != expected_pos {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot token length mismatch: got {toks_len}, expected {expected_pos}"
+        )));
+    }
+    let mut tok_bytes = vec![0u8; toks_len * 4];
+    r.read_exact(&mut tok_bytes).map_err(state_io_error)?;
+    let mut toks = Vec::with_capacity(toks_len);
+    for c in tok_bytes.chunks_exact(4) {
+        let t = u32::from_le_bytes(c.try_into().unwrap());
+        if t as usize >= n_vocab {
+            return Err(EngineError(format!(
+                "Qwen4 segmented snapshot invalid token id {t}"
+            )));
+        }
+        toks.push(t);
+    }
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag).map_err(state_io_error)?;
+    match tag[0] {
+        QWEN4_SNAP_NO_MTP | QWEN4_SNAP_MTP_UNSYNCED => Ok((rec, toks, None)),
+        QWEN4_SNAP_MTP_COMPACT => {
+            let (Some(h_dim), Some(exp_mtp)) = (mtp_h_dim, expected_mtp_len) else {
+                return Err(EngineError(
+                    "Qwen4 segmented snapshot carries MTP state for non-MTP engine".into(),
+                ));
+            };
+            r.read_exact(&mut u8b).map_err(state_io_error)?;
+            let mlen = u64::from_le_bytes(u8b) as usize;
+            if mlen != exp_mtp {
+                return Err(EngineError(format!(
+                    "Qwen4 segmented snapshot MTP length mismatch: got {mlen}, expected {exp_mtp}"
+                )));
+            }
+            let mut mtp_buf = vec![0u8; mlen];
+            r.read_exact(&mut mtp_buf).map_err(state_io_error)?;
+            let mut h_bytes = vec![0u8; h_dim * 4];
+            r.read_exact(&mut h_bytes).map_err(state_io_error)?;
+            let h = h_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            Ok((rec, toks, Some((mtp_buf, h))))
+        }
+        other => Err(EngineError(format!(
+            "Qwen4 segmented snapshot: unknown spec tag {other}"
+        ))),
+    }
+}
+
+fn warm_hint_bytes(pairs: &[(u16, u16)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + pairs.len() * 4);
+    out.extend_from_slice(QWEN4_WARM_MAGIC);
+    out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    for &(l, e) in pairs {
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    out
+}
+
+fn read_warm_hint_bytes(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
+    if bytes.len() < 8 || &bytes[..4] != QWEN4_WARM_MAGIC {
+        return Err(EngineError("Qwen4 warm hint: bad magic or header".into()));
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let max_pairs = qwen4exp::qwen4_experts::LAYERS * qwen4exp::qwen4_experts::EXPERTS;
+    if count > max_pairs || bytes.len() != 8 + count * 4 {
+        return Err(EngineError(format!(
+            "Qwen4 warm hint: invalid count {count} for {} bytes",
+            bytes.len()
+        )));
+    }
+    let mut pairs = Vec::with_capacity(count);
+    for c in bytes[8..].chunks_exact(4) {
+        let l = u16::from_le_bytes([c[0], c[1]]);
+        let e = u16::from_le_bytes([c[2], c[3]]);
+        if (l as usize) >= qwen4exp::qwen4_experts::LAYERS
+            || (e as usize) >= qwen4exp::qwen4_experts::EXPERTS
+        {
+            return Err(EngineError(format!(
+                "Qwen4 warm hint: out-of-range entry (layer={l}, expert={e})"
+            )));
+        }
+        pairs.push((l, e));
+    }
+    Ok(pairs)
 }
 
 fn state_io_error(error: std::io::Error) -> EngineError {
@@ -2534,5 +3515,560 @@ mod tests {
             .iter()
             .map(|v| v.to_bits())
             .eq(next_logits));
+    }
+
+    #[test]
+    fn dflash2_prompt_tail_slice_trims_to_sliding_window() {
+        let tap_dim = 4usize;
+        let taps: Vec<f32> = (0..10 * tap_dim).map(|i| i as f32).collect();
+        // Within sliding window: keep entire slice & start position.
+        let (s1, st1, n1) = slice_dflash_prompt_tail(&taps, 100, 10, tap_dim, 16);
+        assert_eq!((st1, n1), (100, 10));
+        assert_eq!(s1, &taps[..]);
+        // Exceeding sliding window: keep exact trailing `sliding_window` tokens.
+        let (s2, st2, n2) = slice_dflash_prompt_tail(&taps, 100, 10, tap_dim, 4);
+        assert_eq!((st2, n2), (106, 4));
+        assert_eq!(s2, &taps[6 * tap_dim..]);
+    }
+
+    #[test]
+    fn qwen4_warm_hint_wire_roundtrip_and_validation() {
+        let pairs = vec![(0u16, 42u16), (1, 7), (39, 255), (12, 0)];
+        let bytes = warm_hint_bytes(&pairs);
+        assert_eq!(read_warm_hint_bytes(&bytes).unwrap(), pairs);
+        // Reject bad magic, truncated buffer, trailing byte, and out-of-range layer/expert.
+        assert!(read_warm_hint_bytes(b"NOPE\x00\x00\x00\x00").is_err());
+        assert!(read_warm_hint_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(read_warm_hint_bytes(&trailing).is_err());
+        let bad_layer = warm_hint_bytes(&[(qwen4exp::qwen4_experts::LAYERS as u16, 0)]);
+        assert!(read_warm_hint_bytes(&bad_layer).is_err());
+        let bad_expert = warm_hint_bytes(&[(0, qwen4exp::qwen4_experts::EXPERTS as u16)]);
+        assert!(read_warm_hint_bytes(&bad_expert).is_err());
+    }
+
+    #[test]
+    fn qwen4_segmented_snap_roundtrip_and_state_store_e2e() {
+        use crate::state_store::{
+            chain, snap_key, Identity, Manifest, Plan, SnapRef, StateStore, BLOCK,
+        };
+
+        // 1. Direct wire roundtrip for NoMtp, Unsynced, and Compact MTP snapshot payloads.
+        let rec = vec![0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let toks = vec![10u32, 20, 30, 40];
+        let mut buf = Vec::new();
+        write_qwen4_snap(&mut buf, 4, &rec, &toks, Qwen4SnapMtp::None).unwrap();
+        let (r_rec, r_toks, r_mtp) =
+            read_qwen4_snap(&mut &buf[..], 4, rec.len(), 1000, None, None).unwrap();
+        assert_eq!(r_rec, rec);
+        assert_eq!(r_toks, toks);
+        assert!(r_mtp.is_none());
+        // Position mismatch and bad magic must fail cleanly before allocation.
+        assert!(read_qwen4_snap(&mut &buf[..], 5, rec.len(), 1000, None, None).is_err());
+        let mut bad = buf.clone();
+        bad[0] ^= 0xFF;
+        assert!(read_qwen4_snap(&mut &bad[..], 4, rec.len(), 1000, None, None).is_err());
+
+        let mtp_blob = vec![0xABu8; 32];
+        let mtp_h = vec![1.25f32, -0.5, 3.5, 0.0];
+        let mut mbuf = Vec::new();
+        write_qwen4_snap(
+            &mut mbuf,
+            4,
+            &rec,
+            &toks,
+            Qwen4SnapMtp::Compact(&mtp_blob, &mtp_h),
+        )
+        .unwrap();
+        let (mr_rec, mr_toks, mr_mtp) =
+            read_qwen4_snap(&mut &mbuf[..], 4, rec.len(), 1000, Some(4), Some(32)).unwrap();
+        assert_eq!(mr_rec, rec);
+        assert_eq!(mr_toks, toks);
+        let (got_mb, got_h) = mr_mtp.unwrap();
+        assert_eq!(got_mb, mtp_blob);
+        assert_eq!(
+            got_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            mtp_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // 2. End-to-end 256-token StateStore save + restore exercising Qwen4's exact `Q4S1` snap
+        // format across 2 full 256-token blocks + a 91-token partial block (pos = 603).
+        struct SegMockQwen4 {
+            kv: Vec<[u8; 16]>,
+            rec: Vec<u8>,
+            toks: Vec<u32>,
+            logits: Vec<f32>,
+        }
+        struct SegMockSnap {
+            pos: usize,
+            rec: Vec<u8>,
+            toks: Vec<u32>,
+        }
+        impl SegMockQwen4 {
+            fn new() -> Self {
+                Self {
+                    kv: vec![[0u8; 16]; 1024],
+                    rec: vec![0u8; 32],
+                    toks: Vec::new(),
+                    logits: vec![0.0; 128],
+                }
+            }
+            fn step(&mut self, t: u32) {
+                let p = self.toks.len();
+                for (i, b) in self.kv[p].iter_mut().enumerate() {
+                    *b = ((t as usize).wrapping_mul(31).wrapping_add(p * 7 + i)) as u8;
+                }
+                for (i, b) in self.rec.iter_mut().enumerate() {
+                    *b = b.wrapping_add(((t as u8).wrapping_mul(13)).wrapping_add(i as u8));
+                }
+                self.toks.push(t);
+                let next = ((self.rec[0] as usize) ^ (self.kv[p][0] as usize)) % self.logits.len();
+                self.logits.fill(0.0);
+                self.logits[next] = 10.0;
+            }
+        }
+        impl Engine for SegMockQwen4 {
+            type Snapshot = SegMockSnap;
+            fn n_ctx(&self) -> usize {
+                1024
+            }
+            fn n_vocab(&self) -> usize {
+                128
+            }
+            fn n_past(&self) -> usize {
+                self.toks.len()
+            }
+            fn reset(&mut self) {
+                self.kv.fill([0u8; 16]);
+                self.rec.fill(0);
+                self.toks.clear();
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+                for &t in tokens {
+                    self.step(t);
+                }
+                Ok(&self.logits)
+            }
+            fn snapshot(&mut self) -> Result<SegMockSnap> {
+                Ok(SegMockSnap {
+                    pos: self.toks.len(),
+                    rec: self.rec.clone(),
+                    toks: self.toks.clone(),
+                })
+            }
+            fn restore(&mut self, s: &SegMockSnap) -> Result<()> {
+                self.rec.clone_from(&s.rec);
+                self.toks.clone_from(&s.toks);
+                Ok(())
+            }
+            fn state_id(&self) -> Option<String> {
+                Some("qwen4-seg-mock-v1".into())
+            }
+            fn kv_row_bytes(&self) -> usize {
+                16
+            }
+            fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn Write) -> Result<()> {
+                for row in &self.kv[a..b] {
+                    w.write_all(row).map_err(state_io_error)?;
+                }
+                Ok(())
+            }
+            fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn Read) -> Result<()> {
+                for row in &mut self.kv[a..b] {
+                    r.read_exact(row).map_err(state_io_error)?;
+                }
+                Ok(())
+            }
+            fn snap_save(&mut self, s: &SegMockSnap, w: &mut dyn Write) -> Result<()> {
+                write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::None)
+            }
+            fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+                let (rec, toks, _) =
+                    read_qwen4_snap(r, n_pos, self.rec.len(), self.n_vocab(), None, None)?;
+                self.rec = rec;
+                self.toks = toks;
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("oxe-qwen4-seg-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = Identity::new(
+            "sha256:qwen4mock",
+            "qwen4-seg-mock-v1",
+            256,
+            "qwen4",
+            "b",
+            false,
+        );
+        let mut st = StateStore::open(&dir, id, 1 << 30, 3600, true).unwrap();
+        st.min_free_bytes = 0;
+        st.min_mem_bytes = 0;
+
+        let prompt: Vec<u32> = (0..603).map(|i| ((i * 17 + 5) % 128) as u32).collect();
+        let mut src = SegMockQwen4::new();
+        src.prefill(&prompt).unwrap();
+        let hs = chain(&st.ident.hash, &prompt);
+        let mut scratch = Vec::new();
+        let blocks: Vec<(String, String)> = (0..prompt.len() / BLOCK)
+            .map(|i| {
+                (
+                    hs[i].clone(),
+                    st.write_block(&mut src, &hs[i], i, &mut scratch).unwrap(),
+                )
+            })
+            .collect();
+        let sk = snap_key(&st.ident.hash, &hs, &prompt, prompt.len());
+        let (sc, sb) = st.write_snap(&mut src, &sk, prompt.len(), None).unwrap();
+        let snap_ref = SnapRef {
+            pos: prompt.len(),
+            class: "head".into(),
+            key: sk,
+            c: sc,
+            clean: true,
+            bytes: sb,
+        };
+        st.put_manifest(Manifest {
+            sid: "a".repeat(32),
+            hint: None,
+            owners: vec![],
+            created: 0,
+            atime: crate::state_store::now_s(),
+            n_tokens: prompt.len(),
+            blocks: blocks.clone(),
+            snaps: vec![snap_ref.clone()],
+        })
+        .unwrap();
+
+        let want_next: Vec<u32> = src
+            .prefill(&[77])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let mut dst = SegMockQwen4::new();
+        dst.prefill(&[1, 2, 3, 4, 5]).unwrap(); // dirty prior state
+        st.load(
+            &mut dst,
+            &Plan {
+                sid: "a".repeat(32),
+                blocks,
+                snap: snap_ref,
+            },
+        )
+        .unwrap();
+        assert_eq!(dst.n_past(), prompt.len());
+        assert_eq!(&dst.kv[..prompt.len()], &src.kv[..prompt.len()]);
+        assert_eq!(dst.toks, prompt);
+        let got_next: Vec<u32> = dst
+            .prefill(&[77])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(got_next, want_next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4_segmented_state_store_live_roundtrip() {
+        let Some(path) = std::env::var_os("OXE_MODEL_QWEN4") else {
+            return;
+        };
+        let path = Path::new(&path);
+        let mut original = Qwen4Engine::open(path, 512, 4, 6).unwrap();
+        let rb = original.kv_row_bytes();
+        assert!(rb > 0, "Qwen4Engine must expose positive kv_row_bytes()");
+        let prompt: Vec<u32> = (0..265).map(|i| (42 + i * 7) as u32).collect();
+        original.prefill(&prompt).unwrap();
+        let mut blk0 = Vec::new();
+        let mut part = Vec::new();
+        let mut snap = Vec::new();
+        original.kv_rows_save(0, 256, &mut blk0).unwrap();
+        original.kv_rows_save(256, prompt.len(), &mut part).unwrap();
+        original.snap_save_live(&mut snap).unwrap();
+        assert_eq!(blk0.len(), 256 * rb);
+        assert_eq!(part.len(), (prompt.len() - 256) * rb);
+        let want_logits: Vec<u32> = original
+            .prefill(&[69])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        drop(original);
+
+        let mut restored = Qwen4Engine::open(path, 512, 4, 6).unwrap();
+        restored.kv_rows_load(0, 256, &mut &blk0[..]).unwrap();
+        restored
+            .kv_rows_load(256, prompt.len(), &mut &part[..])
+            .unwrap();
+        restored.snap_load(&mut &snap[..], prompt.len()).unwrap();
+        assert_eq!(restored.n_past(), prompt.len());
+        let got_logits: Vec<u32> = restored
+            .prefill(&[69])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(got_logits, want_logits);
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen4-35B-A3B-UD-Q4_K_S and Qwen4-35B-A3B-DFlash2-BF16 GGUFs"]
+    fn real_qwen4_dflash2_lossless_parity_speed_and_rss() {
+        let target_path = std::env::var("OXE_MODEL_QWEN4").unwrap_or_else(|_| {
+            "/mnt/data/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+                .to_string()
+        });
+        let draft_path = std::env::var("OXE_DFLASH2_MODEL").unwrap_or_else(|_| {
+            "/mnt/data/models/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf"
+                .to_string()
+        });
+        let n_ctx: usize = std::env::var("OXE_TEST_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let n_gen: usize = std::env::var("OXE_TEST_NGEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let threads: usize = std::env::var("OXE_TEST_THREADS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8);
+
+        let read_vmrss_gib = || -> f64 {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                    {
+                        return kb / (1024.0 * 1024.0);
+                    }
+                }
+            }
+            0.0
+        };
+
+        let tok = tokenizer::Tokenizer::from_gguf(&target_path).expect("load tokenizer");
+
+        let prompts: [(&str, &str); 3] = [
+            (
+                "prose",
+                "<|im_start|>user\nExplain how speculative decoding with a draft model achieves lossless acceleration in large language models in one clear technical paragraph.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+            ),
+            (
+                "code",
+                "<|im_start|>user\nWrite a clean Rust implementation of an LRU cache with get and put methods using HashMap and Vec.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+            ),
+            (
+                "edit",
+                "<|im_start|>user\nRefactor this Rust function to add bounds checking and return Result<usize, &'static str> instead of panicking:\n```rust\nfn sum_range(xs: &[usize], start: usize, end: usize) -> usize {\n    let mut total = 0;\n    for i in start..end {\n        total += xs[i];\n    }\n    total\n}\n```<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+            ),
+        ];
+        let prompt_toks: Vec<(&str, Vec<u32>)> = prompts
+            .iter()
+            .map(|&(name, text)| (name, tok.encode(text, false, true)))
+            .collect();
+
+        // 1. Run DFlash2 speculative engine first (and measure RSS + residency).
+        let mut eng_df = Qwen4Engine::open_with_dflash(
+            Path::new(&target_path),
+            n_ctx,
+            threads,
+            threads,
+            7,
+            &[],
+            None,
+            None,
+            false,
+            Some(Path::new(&draft_path)),
+        )
+        .expect("open Qwen4 + DFlash2");
+        let rss_after_open = read_vmrss_gib();
+        eprintln!(
+            "DFlash2 open: ctx={n_ctx} threads={threads} residency={:?} VmRSS={rss_after_open:.2} GiB",
+            eng_df.expert_residency()
+        );
+
+        let mut df_outputs: Vec<Vec<u32>> = Vec::new();
+        let mut df_total_toks = 0usize;
+        let mut df_total_s = 0.0f64;
+
+        for (name, ptoks) in &prompt_toks {
+            eng_df.reset();
+            let logits = eng_df.prefill(ptoks).expect("dflash2 prefill");
+            let mut cur = crate::sampling::argmax(logits);
+            let mut gen = vec![cur];
+            let s0 = eng_df.dflash2_stats().unwrap();
+            let t0 = std::time::Instant::now();
+            while gen.len() < n_gen {
+                let (extra, g_out) = eng_df
+                    .decode_spec_argmax(cur)
+                    .expect("dflash2 decode_spec_argmax")
+                    .expect("dflash2 spec active");
+                for &t in &extra {
+                    if gen.len() < n_gen {
+                        gen.push(t);
+                    }
+                }
+                let last_g = *g_out.last().unwrap();
+                if gen.len() < n_gen {
+                    gen.push(last_g);
+                }
+                cur = last_g;
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let s1 = eng_df.dflash2_stats().unwrap();
+            let steps = s1.steps - s0.steps;
+            let sam_steps = s1.sam_steps - s0.sam_steps;
+            let neural_steps = steps.saturating_sub(sam_steps).max(1);
+            let drafted = s1.drafted - s0.drafted;
+            let accepted = s1.accepted - s0.accepted;
+            let draft_ms = (s1.draft_s - s0.draft_s) * 1e3 / neural_steps as f64;
+            let verify_ms = (s1.verify_s - s0.verify_s) * 1e3 / steps.max(1) as f64;
+            let mean_acc = accepted as f64 / steps.max(1) as f64;
+            let tps = (gen.len() - 1) as f64 / dt;
+            eprintln!(
+                "  [DFlash2 {name:5}] gen={} steps={steps} (sam={sam_steps}) drafted={drafted} accepted={accepted} mean_acc={mean_acc:.2} draft={draft_ms:.2}ms verify={verify_ms:.2}ms drops={} active/plan={:.2}/{:.2} => {tps:.1} tok/s",
+                gen.len(),
+                s1.dropped_steps - s0.dropped_steps,
+                (s1.total_lanes_active - s0.total_lanes_active) as f64 / steps.max(1) as f64,
+                (s1.total_lanes_planned - s0.total_lanes_planned) as f64 / steps.max(1) as f64,
+            );
+            df_total_toks += gen.len() - 1;
+            df_total_s += dt;
+            df_outputs.push(gen);
+        }
+        let rss_peak_df = read_vmrss_gib();
+        eprintln!(
+            "DFlash2 AGGREGATE: {:.1} tok/s | VmRSS={rss_peak_df:.2} GiB",
+            df_total_toks as f64 / df_total_s
+        );
+        drop(eng_df);
+
+        // 2. Run plain autoregressive Qwen4 baseline (spec_depth=0) and verify 100% greedy parity!
+        if std::env::var("OXE_SKIP_PLAIN").ok().as_deref() != Some("1") {
+            let mut eng_plain = Qwen4Engine::open_with_dflash(
+                Path::new(&target_path),
+                n_ctx,
+                threads,
+                threads,
+                0,
+                &[],
+                None,
+                None,
+                false,
+                None,
+            )
+            .expect("open plain Qwen4");
+            let mut plain_total_toks = 0usize;
+            let mut plain_total_s = 0.0f64;
+            for ((name, ptoks), df_gen) in prompt_toks.iter().zip(df_outputs.iter()) {
+                eng_plain.reset();
+                let logits = eng_plain.prefill(ptoks).expect("plain prefill");
+                let mut cur = crate::sampling::argmax(logits);
+                let mut gen = vec![cur];
+                let t0 = std::time::Instant::now();
+                while gen.len() < n_gen {
+                    let lg = eng_plain.prefill(&[cur]).expect("plain step");
+                    cur = crate::sampling::argmax(lg);
+                    gen.push(cur);
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                let tps = (gen.len() - 1) as f64 / dt;
+                eprintln!(
+                    "  [Plain   {name:5}] gen={} => {tps:.1} tok/s | parity={}",
+                    gen.len(),
+                    if &gen == df_gen {
+                        "100% EXACT"
+                    } else {
+                        "MISMATCH"
+                    }
+                );
+                assert_eq!(
+                    df_gen, &gen,
+                    "Qwen4 DFlash2 greedy parity FAILED on prompt {name}!"
+                );
+                plain_total_toks += gen.len() - 1;
+                plain_total_s += dt;
+            }
+            let plain_tps = plain_total_toks as f64 / plain_total_s;
+            let df_tps = df_total_toks as f64 / df_total_s;
+            eprintln!(
+                "SUMMARY: Plain={plain_tps:.1} tok/s -> DFlash2={df_tps:.1} tok/s ({:.2}x speedup) | VmRSS={rss_peak_df:.2} GiB",
+                df_tps / plain_tps
+            );
+        }
+    }
+
+    #[test]
+    fn dflash2_tree_path_walk_tap_gather_and_lane_drop_parity() {
+        // Topological branching verify tree (8 nodes):
+        //   0 (root, tok=100)
+        //   ├─ 1 (tok=201) -> 2 (tok=301) -> 5 (tok=401)
+        //   │              -> 7 (tok=302)
+        //   └─ 3 (tok=202) -> 4 (tok=303) -> 6 (tok=403)
+        let vtoks = [100i32, 201, 301, 202, 303, 401, 403, 302];
+        let parents = [-1i32, 0, 1, 0, 3, 2, 4, 1];
+        // Oracle greedy target argmaxes at each tree node:
+        //   node 0 -> 202 (matches sibling node 3!)
+        //   node 3 -> 303 (matches node 4!)
+        //   node 4 -> 403 (matches node 6!)
+        //   node 6 -> 999 (bonus token, no child)
+        let am = [202u32, 301, 401, 303, 403, 888, 999, 777];
+
+        let mut path = [0i32; 8];
+        let mut argmaxes = Vec::new();
+        let commit_m =
+            walk_verified_tree_path(&vtoks, &parents, 8, |u| am[u], &mut path, &mut argmaxes);
+        assert_eq!(commit_m, 4);
+        assert_eq!(&path[..commit_m], &[0, 3, 4, 6]);
+        // Accepted tokens + bonus match exact autoregressive oracle sequence [202, 303, 403, 999]!
+        assert_eq!(argmaxes, vec![202, 303, 403, 999]);
+        let committed_toks: Vec<i32> = path[..commit_m]
+            .iter()
+            .map(|&p| vtoks[p as usize])
+            .collect();
+        assert_eq!(committed_toks, vec![100, 202, 303, 403]);
+
+        // Verify non-contiguous `path`-gathered DFlash2 taps (NEVER contiguous `0..commit_m`!).
+        let tap_dim = 4usize;
+        let mut taps = vec![0.0f32; 8 * tap_dim];
+        for node in 0..8 {
+            for d in 0..tap_dim {
+                taps[node * tap_dim + d] = (node as f32) * 100.0 + (d as f32);
+            }
+        }
+        let mut gathered = Vec::new();
+        gather_path_taps(&taps, &path[..commit_m], tap_dim, &mut gathered);
+        assert_eq!(gathered.len(), commit_m * tap_dim);
+        for (r, &node) in path[..commit_m].iter().enumerate() {
+            assert_eq!(
+                &gathered[r * tap_dim..(r + 1) * tap_dim],
+                &taps[node as usize * tap_dim..(node as usize + 1) * tap_dim],
+                "tap gather mismatch at committed rank {r} (tree node {node})"
+            );
+        }
+
+        // Verify SpecRewindWindow maps rewind `keep` back to exact non-contiguous tree node.
+        let mut win = SpecRewindWindow::new();
+        win.record_commit(commit_m, &path);
+        assert_eq!(win.plan_rewind(2), Some((2, 3)));
+        assert_eq!(win.plan_rewind(3), Some((1, 4)));
+
+        // Verify Mid-Verify Lane Dropping (`n_active = 5`, prefix subtree `0..5`) stops cleanly
+        // at node 4 without touching dropped node 6, keeping 100% lossless oracle parity!
+        let mut path_drop = [0i32; 8];
+        let mut am_drop = Vec::new();
+        let cm_drop =
+            walk_verified_tree_path(&vtoks, &parents, 5, |u| am[u], &mut path_drop, &mut am_drop);
+        assert_eq!(cm_drop, 3);
+        assert_eq!(&path_drop[..cm_drop], &[0, 3, 4]);
+        assert_eq!(am_drop, vec![202, 303, 403]);
     }
 }
