@@ -11,7 +11,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--ctx-size N] [--ctx-checkpoints N] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
-  [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel and falls back to CPU cleanly; off by default)]
+  [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant q8_0|q4_0 (Qwen4 KV cache quant: default q8_0; q4_0 keeps K in Q8_0 and quantizes V to Q4_0 to halve V-cache RAM)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
@@ -1331,6 +1331,7 @@ fn main() {
             let mut oxe_ubatch = ubatch;
             if let Some(mode) = oxe_npu_prefill.as_deref() {
                 let is_auto = mode.eq_ignore_ascii_case("auto");
+                let npu_strict = server::oxe_engine::npu_strict_enabled();
                 let resolved_mode: Option<&str> = if is_auto {
                     if !cfg!(feature = "npu-prefill") || (depth > 0 && !is_dspark) {
                         None
@@ -1355,19 +1356,34 @@ fn main() {
                         pcpus.as_deref().unwrap_or(&cpus),
                     ) {
                         Ok(()) => {}
-                        Err(e) if is_auto => {
-                            eprintln!(
-                                "oxe-server: --oxe-npu-prefill auto skipped ({e}); continuing on CPU"
-                            );
+                        Err(e) if npu_strict => {
+                            let cma = server::oxe_engine::read_proc_cma_meminfo();
+                            if let Some(c) = cma {
+                                eprintln!(
+                                    "oxe-server: NPU prefill initialization failed (OXE_NPU_STRICT=1, mode={eff_mode}, CmaFree={} kB / {} kB): {e}",
+                                    c.free_kb, c.total_kb
+                                );
+                            } else {
+                                eprintln!(
+                                    "oxe-server: NPU prefill initialization failed (OXE_NPU_STRICT=1, mode={eff_mode}): {e}"
+                                );
+                            }
+                            std::process::exit(1)
                         }
                         Err(e) => {
-                            eprintln!("oxe-server: NPU proof preparation failed: {e}");
-                            std::process::exit(1)
+                            if !ubatch_set {
+                                oxe_ubatch = ubatch;
+                            }
+                            let cma = server::oxe_engine::read_proc_cma_meminfo();
+                            eprintln!(
+                                "{}",
+                                server::oxe_engine::format_npu_fallback_warning(eff_mode, &e, cma)
+                            );
                         }
                     }
                     #[cfg(not(feature = "npu-prefill"))]
                     {
-                        let _ = eff_mode;
+                        let _ = (eff_mode, npu_strict);
                         eprintln!(
                             "oxe-server: build with npu-prefill/npu-device for this opt-in proof"
                         );
@@ -1459,13 +1475,6 @@ fn main() {
             } else {
                 oxe_npu_prefill.as_deref()
             };
-            let qwen4_ubatch = if ubatch_set {
-                ubatch
-            } else if qwen4_npu_mode.is_some() {
-                2048
-            } else {
-                256
-            };
             let qwen4_draft_owned = model::dflash::resolve_companion_draft(
                 std::path::Path::new(&model),
                 draft_model.as_deref(),
@@ -1501,6 +1510,7 @@ fn main() {
             if let Some(eos) = tok.eos {
                 extra_vocab_ids.push(eos as i32);
             }
+            let npu_strict = server::oxe_engine::npu_strict_enabled();
             let eng = match server::qwen4_engine::Qwen4Engine::open_with_dflash(
                 std::path::Path::new(&model),
                 n_ctx,
@@ -1514,31 +1524,32 @@ fn main() {
                 qwen4_draft_path,
             ) {
                 Ok(eng) => eng,
-                Err(e) if qwen4_npu_auto && qwen4_npu_mode.is_some() => {
-                    eprintln!(
-                        "oxe-server: --oxe-npu-prefill auto skipped ({e}); falling back to CPU"
-                    );
-                    server::qwen4_engine::Qwen4Engine::open_with_dflash(
-                        std::path::Path::new(&model),
-                        n_ctx,
-                        qwen4_threads,
-                        qwen4_threads_batch,
-                        qwen4_spec_depth,
-                        &extra_vocab_ids,
-                        None,
-                        oxe_gpu_prefill.as_deref(),
-                        oxe_kv_v_q4,
-                        qwen4_draft_path,
-                    )
-                    .unwrap_or_else(|e2| {
-                        eprintln!("Qwen4 engine: {e2}");
-                        std::process::exit(1)
-                    })
+                Err(e) if qwen4_npu_mode.is_some() && npu_strict => {
+                    let eff_mode = qwen4_npu_mode.unwrap_or("device");
+                    let cma = server::oxe_engine::read_proc_cma_meminfo();
+                    if let Some(c) = cma {
+                        eprintln!(
+                            "oxe-server: Qwen4 NPU prefill initialization failed (OXE_NPU_STRICT=1, mode={eff_mode}, CmaFree={} kB / {} kB): {e}",
+                            c.free_kb, c.total_kb
+                        );
+                    } else {
+                        eprintln!(
+                            "oxe-server: Qwen4 NPU prefill initialization failed (OXE_NPU_STRICT=1, mode={eff_mode}): {e}"
+                        );
+                    }
+                    std::process::exit(1)
                 }
                 Err(e) => {
                     eprintln!("Qwen4 engine: {e}");
                     std::process::exit(1)
                 }
+            };
+            let qwen4_ubatch = if ubatch_set {
+                ubatch
+            } else if eng.npu_active() {
+                2048
+            } else {
+                256
             };
             serve(
                 cfg,
