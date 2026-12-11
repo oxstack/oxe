@@ -54,6 +54,19 @@ pub struct OxeEngine {
     /// MTP speculation was asked for (depth > 0) but the model has no usable MTP block: why. The
     /// engine then runs without speculation (`--spec-type none`), reported in /props.
     spec_fallback: Option<String>,
+    /// v0.5.5: tenant-scoped cross-turn Suffix Automaton handle (`None` for ephemeral requests or
+    /// when `OXE_WORKSPACE_SAM=0`).
+    sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
+    /// True at the start of a new turn/restore/reset so `WorkspaceSam` inserts `TURN_SENTINEL`
+    /// once before observing the next contiguous token stream.
+    sam_scope_new_turn: bool,
+    /// Reusable scratch buffer for cross-turn `WorkspaceSam` verbatim continuations.
+    ws_sam_draft_buf: Vec<u32>,
+    /// Reusable scratch buffer for gathering committed hidden taps on `WorkspaceSam` bypass steps.
+    ws_commit_taps: Vec<f32>,
+    /// `(pos0, committed_count)` when the last speculative step ran via `OxeEngine`'s cross-turn
+    /// `WorkspaceSam` bypass (so `spec_rewind` rewinds target + draft state cleanly).
+    ws_last_step: Option<(usize, usize)>,
 }
 
 // Moved to `model::mtp` so `oxe admission` resolves the very same defaults.
@@ -526,6 +539,11 @@ impl OxeEngine {
             spec_fallback,
             #[cfg(feature = "npu-prefill")]
             npu_prefill_identity: None,
+            sam_scope: None,
+            sam_scope_new_turn: false,
+            ws_sam_draft_buf: Vec::with_capacity(model::engine::MAX_LANES),
+            ws_commit_taps: Vec::new(),
+            ws_last_step: None,
         })
     }
     /// Opt-in Hexagon HMX prefill offload (`device`, `device:w8`, `device:fp16`, `emu`, `emu:w8`, `emu:fp16`).
@@ -839,7 +857,286 @@ fn team_for<'a>(
     }
 }
 
+/// Build the trailing context slice `[..., anchor]` for `WorkspaceSam` queries without heap alloc.
+#[inline]
+fn build_workspace_sam_tail(
+    live_tokens: &[u32],
+    anchor: u32,
+    buf: &mut [u32; crate::workspace_sam::SAM_QUERY_WINDOW],
+) -> usize {
+    let max_hist = crate::workspace_sam::SAM_QUERY_WINDOW - 1;
+    let start = live_tokens.len().saturating_sub(max_hist);
+    let hist = &live_tokens[start..];
+    buf[..hist.len()].copy_from_slice(hist);
+    buf[hist.len()] = anchor;
+    hist.len() + 1
+}
+
+/// Try a cross-turn `WorkspaceSam` verbatim continuation (`SAM-15`, `min_match >= 6`,
+/// `min_avail >= 4`) ONLY when the live session's own `SuffixAutomaton` does NOT match.
+fn try_workspace_sam_bypass(
+    live_sam: &model::dflash::SuffixAutomaton,
+    live_pos: usize,
+    live_min_match: usize,
+    live_min_avail: usize,
+    scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    anchor: u32,
+    max_draft: usize,
+    out: &mut Vec<u32>,
+) -> bool {
+    out.clear();
+    let Some(scope) = scope else {
+        return false;
+    };
+    if max_draft < 4 {
+        return false;
+    }
+    // Live session SAM always takes precedence when it has an active match.
+    if live_sam.len() == live_pos
+        && live_sam.try_draft(anchor, live_min_match, live_min_avail, max_draft, out)
+    {
+        out.clear();
+        return false;
+    }
+    let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+    let tail_len = build_workspace_sam_tail(live_sam.tokens(), anchor, &mut tail_buf);
+    scope.try_draft_min_avail(&tail_buf[..tail_len], 6, 4, max_draft, out)
+}
+
 impl OxeEngine {
+    /// Observe committed prompt or generated tokens into the active tenant-scoped `WorkspaceSam`.
+    /// No-op when `self.sam_scope` is `None` (ephemeral requests or `OXE_WORKSPACE_SAM=0`).
+    #[inline]
+    fn observe_sam_scope(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        if let Some(scope) = &self.sam_scope {
+            scope.observe_stream(tokens, self.sam_scope_new_turn);
+            self.sam_scope_new_turn = false;
+        }
+    }
+
+    /// Execute a 100% lossless `0.00 ms` draft cross-turn `WorkspaceSam` bypass verify step when
+    /// live SAM misses and `self.sam_scope` has a verbatim continuation (`min_match >= 6`,
+    /// `min_avail >= 4`). Returns `true` if handled (populating `out` with `accepted + 1` tokens
+    /// matching `DsparkDriver::step` / `DFlash2Driver::step` / `NanbeigeSpecDriver::step`).
+    fn try_ws_sam_step(&mut self, token: u32, out: &mut Vec<u32>) -> bool {
+        if self.sam_scope.is_none() {
+            return false;
+        }
+        let p = self.eng.pos();
+        let max_verify = self
+            .eng
+            .verify_lanes()
+            .min(model::engine::MAX_LANES)
+            .min(self.eng.n_ctx.saturating_sub(p));
+        if max_verify < 5 {
+            return false;
+        }
+        if let Some(d) = &mut self.dspark {
+            if !d.sam_enabled || d.model.kv_len() != p {
+                return false;
+            }
+            let single_cap = d.model.cfg.max_draft_tokens();
+            let sam_k_max = if d.depth >= single_cap {
+                max_verify.saturating_sub(1)
+            } else {
+                d.depth.min(max_verify.saturating_sub(1))
+            };
+            if !try_workspace_sam_bypass(
+                &d.sam,
+                p,
+                5,
+                4,
+                self.sam_scope.as_ref(),
+                token,
+                sam_k_max,
+                &mut self.ws_sam_draft_buf,
+            ) {
+                return false;
+            }
+            let k = self.ws_sam_draft_buf.len();
+            let mut vt = [0u32; model::engine::MAX_LANES];
+            vt[0] = token;
+            vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
+            let t1 = std::time::Instant::now();
+            let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let mut a = 0usize;
+            while a < k && self.ws_sam_draft_buf[a] == g[a] {
+                a += 1;
+            }
+            self.eng.commit(a + 1);
+            let t2 = std::time::Instant::now();
+            let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            d.cost_model.observe_verify(k + 1, verify_ms);
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 256 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            self.ws_commit_taps.clear();
+            for ln in 0..=a {
+                self.ws_commit_taps
+                    .extend_from_slice(self.eng.tapped_lane(ln));
+            }
+            d.model
+                .queue_target_features(&self.ws_commit_taps, p, a + 1);
+            if d.sam.len() == p {
+                d.sam.extend(token);
+                for &tok in &self.ws_sam_draft_buf[..a] {
+                    d.sam.extend(tok);
+                }
+            }
+            d.model.observe_tokens(&[token]);
+            d.model.observe_tokens(&g[..=a]);
+            let t3 = std::time::Instant::now();
+            let s = &mut d.stats;
+            s.steps += 1;
+            s.drafted += k as u64;
+            s.accepted += a as u64;
+            s.sam_steps += 1;
+            s.sam_drafted += k as u64;
+            s.sam_accepted += a as u64;
+            for i in 0..a.min(s.accepted_at.len()) {
+                s.accepted_at[i] += 1;
+            }
+            s.tokens_out += (a + 1) as u64;
+            s.verify_s += (t2 - t1).as_secs_f64();
+            s.inject_s += (t3 - t2).as_secs_f64();
+            self.ws_last_step = Some((p, a + 1));
+            out.clear();
+            out.extend_from_slice(&g[..=a]);
+            self.observe_sam_scope(&vt[..=a]);
+            return true;
+        }
+        if let Some(d) = &mut self.dflash2 {
+            if !d.sam_enabled || d.model.kv_len() != p {
+                return false;
+            }
+            let single_cap = d.model.cfg.max_draft_tokens();
+            let sam_k_max = if d.depth >= single_cap {
+                max_verify.saturating_sub(1)
+            } else {
+                d.depth.min(max_verify.saturating_sub(1))
+            };
+            if !try_workspace_sam_bypass(
+                &d.sam,
+                p,
+                5,
+                4,
+                self.sam_scope.as_ref(),
+                token,
+                sam_k_max,
+                &mut self.ws_sam_draft_buf,
+            ) {
+                return false;
+            }
+            let k = self.ws_sam_draft_buf.len();
+            let mut vt = [0u32; model::engine::MAX_LANES];
+            vt[0] = token;
+            vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
+            let t1 = std::time::Instant::now();
+            let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let mut a = 0usize;
+            while a < k && self.ws_sam_draft_buf[a] == g[a] {
+                a += 1;
+            }
+            self.eng.commit(a + 1);
+            let t2 = std::time::Instant::now();
+            let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            d.cost_model.observe_verify_tree(k + 1, 0, verify_ms);
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 256 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            self.ws_commit_taps.clear();
+            for ln in 0..=a {
+                self.ws_commit_taps
+                    .extend_from_slice(self.eng.tapped_lane(ln));
+            }
+            d.model
+                .queue_target_features(&self.ws_commit_taps, p, a + 1);
+            if d.sam.len() == p {
+                d.sam.extend(token);
+                for &tok in &self.ws_sam_draft_buf[..a] {
+                    d.sam.extend(tok);
+                }
+            }
+            d.model.observe_tokens(&[token]);
+            d.model.observe_tokens(&g[..=a]);
+            let t3 = std::time::Instant::now();
+            let s = &mut d.stats;
+            s.steps += 1;
+            s.drafted += k as u64;
+            s.accepted += a as u64;
+            s.sam_steps += 1;
+            s.sam_drafted += k as u64;
+            s.sam_accepted += a as u64;
+            for i in 0..a.min(s.accepted_at.len()) {
+                s.accepted_at[i] += 1;
+            }
+            s.tokens_out += (a + 1) as u64;
+            s.verify_s += (t2 - t1).as_secs_f64();
+            s.inject_s += (t3 - t2).as_secs_f64();
+            self.ws_last_step = Some((p, a + 1));
+            out.clear();
+            out.extend_from_slice(&g[..=a]);
+            self.observe_sam_scope(&vt[..=a]);
+            return true;
+        }
+        if let Some(d) = &mut self.nanbeige_spec {
+            if !d.sam_enabled {
+                return false;
+            }
+            d.sync(p);
+            let sam_k_max = d.max_sam_depth.min(max_verify.saturating_sub(1));
+            if !try_workspace_sam_bypass(
+                &d.sam,
+                p,
+                3,
+                1,
+                self.sam_scope.as_ref(),
+                token,
+                sam_k_max,
+                &mut self.ws_sam_draft_buf,
+            ) {
+                return false;
+            }
+            let k = self.ws_sam_draft_buf.len();
+            let mut vt = [0u32; model::engine::MAX_LANES];
+            vt[0] = token;
+            vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
+            let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let mut a = 0usize;
+            while a < k && self.ws_sam_draft_buf[a] == g[a] {
+                a += 1;
+            }
+            self.eng.commit(a + 1);
+            for &tok in &vt[..=a] {
+                d.sam.extend(tok);
+            }
+            d.stats.drafted += k as u64;
+            d.stats.accepted += a as u64;
+            d.stats.sam_steps += 1;
+            d.stats.sam_drafted += k as u64;
+            d.stats.sam_accepted += a as u64;
+            self.ws_last_step = Some((p, a + 1));
+            out.clear();
+            out.extend_from_slice(&g[..=a]);
+            self.observe_sam_scope(&vt[..=a]);
+            return true;
+        }
+        false
+    }
+
     /// The MTP head identity used in the session identity ("true" for the model's own head,
     /// "head:<weight cache name>" for a sidecar), None without MTP.
     /// LONG-CTX: the context-dependent memory of the engine (KV, recurrent slots, scratch).
@@ -891,7 +1188,15 @@ impl Engine for OxeEngine {
             );
         }
     }
+    fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
+        self.sam_scope_new_turn = scope.is_some();
+        self.sam_scope = scope;
+    }
     fn reset(&mut self) {
+        self.ws_last_step = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
         self.eng.reset();
         if let Some(d) = &mut self.mtp {
             d.sync(&self.eng, None);
@@ -916,6 +1221,7 @@ impl Engine for OxeEngine {
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.n_vocab) {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
+        self.ws_last_step = None;
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         if let Some(d) = &mut self.dspark {
             if tokens.len() == 1 {
@@ -956,6 +1262,7 @@ impl Engine for OxeEngine {
                 }
             }
         }
+        self.observe_sam_scope(tokens);
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
         Ok(self.eng.logits())
@@ -974,6 +1281,7 @@ impl Engine for OxeEngine {
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.n_vocab) {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
+        self.ws_last_step = None;
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         if let Some(d) = &mut self.dspark {
             dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, true);
@@ -986,6 +1294,7 @@ impl Engine for OxeEngine {
                 d.observe_prefill(p0, tokens);
             }
         }
+        self.observe_sam_scope(tokens);
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
         Ok(())
@@ -1038,6 +1347,10 @@ impl Engine for OxeEngine {
             return Err(EngineError(
                 "restore of a snapshot ahead of the current position".into(),
             ));
+        }
+        self.ws_last_step = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
         }
         self.eng.restore_recurrent(&s.rec);
         self.restore_mtp(s.mtp.as_ref());
@@ -1168,6 +1481,34 @@ impl Engine for OxeEngine {
         }
         let mut b1 = [0u8; 1];
         r.read_exact(&mut b1).map_err(e)?;
+        self.ws_last_step = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
+        // v0.5.5: 1-token exact KV length truncation for pure-attention models (`n_recurrent == 0`).
+        // Never permitted for recurrent/GDN models (`recurrent_lens() != (0, 0)`).
+        if b1[0] == crate::cache::SNAP_KV_TRUNCATE {
+            if self.eng.recurrent_lens() != (0, 0) {
+                return Err(EngineError(
+                    "kv truncate requires pure-attention model (n_recurrent == 0)".into(),
+                ));
+            }
+            if n_pos > self.eng.pos() {
+                return Err(EngineError("kv truncate ahead of current position".into()));
+            }
+            self.eng.restore_recurrent(&rec);
+            self.restore_mtp(None);
+            if let Some(d) = &mut self.dspark {
+                d.sync(n_pos);
+            }
+            if let Some(d) = &mut self.dflash2 {
+                d.sync(n_pos);
+            }
+            if let Some(d) = &mut self.nanbeige_spec {
+                d.sync(n_pos);
+            }
+            return Ok(());
+        }
         match (
             b1[0],
             self.mtp.is_some(),
@@ -1266,6 +1607,10 @@ impl Engine for OxeEngine {
     }
     fn load_state(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
         let e = |e: std::io::Error| EngineError(format!("load state: {e}"));
+        self.ws_last_step = None;
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
         self.eng.read_state(r, n_pos).map_err(e)?;
         if let Some(d) = &mut self.mtp {
             let mut u = [0u8; 8];
@@ -1314,6 +1659,14 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
+        if self.try_ws_sam_step(token, &mut out) {
+            let rows: Vec<Vec<f32>> = (0..out.len())
+                .map(|i| self.eng.logits_lane(i).to_vec())
+                .collect();
+            out.pop(); // the bonus token is not in the state yet
+            return Ok(Some((out, rows)));
+        }
+        self.ws_last_step = None;
         let rows: Vec<Vec<f32>> = if let Some(d) = &mut self.dspark {
             let pending = d
                 .model
@@ -1358,6 +1711,8 @@ impl Engine for OxeEngine {
             unreachable!()
         };
         out.pop(); // the bonus token is not in the state yet
+        self.observe_sam_scope(&[token]);
+        self.observe_sam_scope(&out);
         Ok(Some((out, rows)))
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
@@ -1367,29 +1722,31 @@ impl Engine for OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        self.ws_last_step = None;
         // the head's argmax (model::Engine::step): first maximum in row order, the same
         // values the logits row holds, so it equals sampling::argmax of that row
-        if let Some(d) = &mut self.dspark {
+        let next = if let Some(d) = &mut self.dspark {
             let mut out = Vec::with_capacity(1);
             d.step_plain(&self.eng, &self.pool, token, &mut out);
-            return Ok(out[0]);
-        }
-        if let Some(d) = &mut self.dflash2 {
+            out[0]
+        } else if let Some(d) = &mut self.dflash2 {
             let mut out = Vec::with_capacity(1);
             d.step_plain(&self.eng, &self.pool, token, &mut out);
-            return Ok(out[0]);
-        }
-        if let Some(d) = &mut self.nanbeige_spec {
-            return Ok(d.step_plain(&self.eng, &self.pool, token));
-        }
-        Ok(match &mut self.mtp {
-            Some(d) => {
-                let mut out = Vec::with_capacity(1);
-                d.step_plain(&self.eng, &self.pool, token, &mut out);
-                out[0]
+            out[0]
+        } else if let Some(d) = &mut self.nanbeige_spec {
+            d.step_plain(&self.eng, &self.pool, token)
+        } else {
+            match &mut self.mtp {
+                Some(d) => {
+                    let mut out = Vec::with_capacity(1);
+                    d.step_plain(&self.eng, &self.pool, token, &mut out);
+                    out[0]
+                }
+                None => self.eng.step(&self.pool, token),
             }
-            None => self.eng.step(&self.pool, token),
-        })
+        };
+        self.observe_sam_scope(&[token]);
+        Ok(next)
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         if self.mtp.is_none()
@@ -1406,6 +1763,12 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
+        if self.try_ws_sam_step(token, &mut out) {
+            let g = out.clone();
+            out.pop(); // the bonus token is not in the state yet
+            return Ok(Some((out, g)));
+        }
+        self.ws_last_step = None;
         if let Some(d) = &mut self.dspark {
             let pending = d
                 .model
@@ -1435,9 +1798,29 @@ impl Engine for OxeEngine {
         // before them; the last is the bonus token)
         let g = out.clone();
         out.pop(); // the bonus token is not in the state yet
+        self.observe_sam_scope(&[token]);
+        self.observe_sam_scope(&out);
         Ok(Some((out, g)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
+        if self.sam_scope.is_some() {
+            self.sam_scope_new_turn = true;
+        }
+        if let Some((p0, n)) = self.ws_last_step {
+            assert!(keep >= 1 && keep <= n);
+            if keep < n {
+                self.eng.commit(keep);
+                if let Some(d) = &mut self.dspark {
+                    d.sync(p0 + keep);
+                } else if let Some(d) = &mut self.dflash2 {
+                    d.sync(p0 + keep);
+                } else if let Some(d) = &mut self.nanbeige_spec {
+                    d.sync(p0 + keep);
+                }
+                self.ws_last_step = Some((p0, keep));
+            }
+            return Ok(());
+        }
         if let Some(d) = &mut self.dspark {
             d.rewind(&self.eng, keep);
         } else if let Some(d) = &mut self.dflash2 {
@@ -1637,6 +2020,68 @@ HugePages_Total:       0
         let no_cma = format_npu_fallback_warning("device", "no cdsp", None);
         assert!(no_cma.contains("falling back to CPU prefill"));
         assert!(no_cma.contains("no cdsp"));
+    }
+
+    #[test]
+    fn workspace_sam_bypass_recovers_after_live_sam_reset_and_respects_ephemeral() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(42, "oxe-sess"), store);
+
+        // Prior turn tokens stored in WorkspaceSam.
+        let prev_turn: Vec<u32> = (100..140).collect();
+        scope.observe_tokens(&prev_turn);
+
+        // Case 1: Live SAM ALSO has an active match -> live SAM takes precedence (`false`).
+        let mut live = model::dflash::SuffixAutomaton::new();
+        live.extend_slice(&prev_turn);
+        live.extend_slice(&prev_turn[..7]);
+        let mut out = Vec::new();
+        assert!(
+            !try_workspace_sam_bypass(
+                &live,
+                live.len(),
+                5,
+                4,
+                Some(&scope),
+                prev_turn[7],
+                15,
+                &mut out,
+            ),
+            "live SAM must take precedence when it matches"
+        );
+
+        // Case 2: After live SAM reset (new turn / compaction / cold restart), only a short
+        // recent suffix is in live SAM; WorkspaceSam recovers the verbatim continuation!
+        live.reset();
+        live.extend_slice(&prev_turn[10..17]);
+        assert!(
+            try_workspace_sam_bypass(
+                &live,
+                live.len(),
+                5,
+                4,
+                Some(&scope),
+                prev_turn[17],
+                15,
+                &mut out,
+            ),
+            "WorkspaceSam must bypass after live SAM reset"
+        );
+        assert_eq!(&out[..15], &prev_turn[18..33]);
+
+        // Case 3: Ephemeral request (`None` scope) never reads WorkspaceSam.
+        assert!(!try_workspace_sam_bypass(
+            &live,
+            live.len(),
+            5,
+            4,
+            None,
+            prev_turn[17],
+            15,
+            &mut out,
+        ));
     }
 }
 
