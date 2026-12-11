@@ -34,7 +34,7 @@ use sched::{Ctx, Team};
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
 pub mod fattn;
@@ -425,6 +425,10 @@ struct ThreadState {
     /// DEC-PB: accumulators of `oxe_dot_f16_tile_pb` (rows x columns x 4 vectors; grown on first
     /// use; lane 0's only)
     pbst: Vec<A16>,
+    /// Tree verification lazy scratch (0 bytes until branching `verify_tree` runs)
+    tree_k16: Vec<u16>,
+    tree_v16: Vec<u16>,
+    tree_v8: Vec<u8>,
     /// generic GEMV output scratch
     tmp: Vec<f32>,
     g: Vec<f32>,
@@ -481,6 +485,29 @@ pub struct EngineConfig {
     pub profile: bool,
 }
 
+/// Apply RoPE in-place to one head (`n_rot` rotated dims): NeoX split-half (`rope_neox = true`)
+/// or Llama interleaved pairs (`rope_neox = false`), sharing the same `(cos, sin)` cache.
+#[inline]
+pub(crate) fn apply_rope_inplace(x: &mut [f32], n_rot: usize, cache: &[f32], rope_neox: bool) {
+    if rope_neox {
+        // SAFETY: x and cache hold >= n_rot floats.
+        unsafe {
+            ffi::oxe_rope_neox_inplace(x.as_mut_ptr(), n_rot as i32, cache.as_ptr());
+        }
+    } else {
+        let mut i = 0usize;
+        while i < n_rot {
+            let c = cache[i];
+            let s = cache[i + 1];
+            let x0 = x[i];
+            let x1 = x[i + 1];
+            x[i] = x0 * c - x1 * s;
+            x[i + 1] = x0 * s + x1 * c;
+            i += 2;
+        }
+    }
+}
+
 /// Optional engine features beyond one-token decode (M3.1).
 #[derive(Clone, Copy, Default)]
 pub struct EngineOptions<'a> {
@@ -510,6 +537,14 @@ struct Run<'r> {
     mtp: bool,
     /// MTP KV seeding only (entry + K/V of the MTP layer; no attention, MoE or head)
     seed: bool,
+    /// Optional branching tree topology (`verify_tree`). `None` for linear chains (0 overhead).
+    tree: Option<fattn::TreeSpec>,
+    /// Live active lane count for Mid-Verify Lane Dropping (starts at `toks.len()`).
+    active_lanes: AtomicUsize,
+    /// Optional per-lane survival probabilities (`verify_with_survivals`).
+    survivals: Option<&'r [f32]>,
+    /// Optional early exit after logical layer `stop_after_layer` (e.g., Loop-1 self-spec draft).
+    stop_after_layer: Option<usize>,
 }
 
 /// Column padding of the decode attention scratch with OXE_DEC_ATTN_PAD=1 (elements; 13 cache
@@ -772,6 +807,8 @@ pub struct Engine<'a> {
     cur_slot: AtomicUsize,
     /// last verify run: (pos0, slot of lane 0, lanes, lanes committed so far or 0)
     pend: [AtomicUsize; 4],
+    /// parent indices of the last `verify_tree` run (for `commit_tree` validation)
+    pend_parents: [AtomicI32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
     hidden_tap: HiddenTap,
     conv_len_all: usize,
@@ -1508,6 +1545,9 @@ impl<'a> Engine<'a> {
             ],
             fa: fattn::FaScratch::default(),
             pbst: Vec::new(),
+            tree_k16: Vec::new(),
+            tree_v16: Vec::new(),
+            tree_v8: Vec::new(),
             tmp: vec![
                 0.0;
                 d.n_embd
@@ -1655,12 +1695,19 @@ impl<'a> Engine<'a> {
             n_slots,
             cur_slot: AtomicUsize::new(0),
             pend: Default::default(),
+            pend_parents: std::array::from_fn(|_| AtomicI32::new(-1)),
             mtp,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
             pf: [Mutex::new(None), Mutex::new(None)],
         };
+        if !d.has_attn_gate && att_width > 0 {
+            // Ungated attention (e.g. Nanbeige): fill agate once with 1.0f32 so tiled/fused
+            // `x * gate` kernels are bit-exact identity without per-token gate writes.
+            // SAFETY: exclusive ownership during construction.
+            unsafe { e.agate.at(0..lanes * att_width).fill(1.0) };
+        }
         Ok(e)
     }
 
@@ -2790,6 +2837,73 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Run only Loop 1 (`0..n_blocks`) + `output_norm` + `output.weight` for one token at `pos`
+    /// on a looped transformer (`num_loops >= 2`, e.g. `Arch::Nanbeige`), returning the Loop-1
+    /// argmax token (and populating `self.logits()` if enabled) without advancing `self.pos`.
+    /// Uses ZERO extra RAM beyond the model's existing weights and KV cache.
+    pub fn decode_loop1_logits<P: Team + ?Sized>(&self, pool: &P, token: u32) -> u32 {
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "decode_loop1_logits requires a looped architecture (num_loops >= 2, got {})",
+            d.num_loops
+        );
+        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let pos = self.pos.load(Relaxed);
+        assert!(pos < self.n_ctx, "context full ({} positions)", self.n_ctx);
+        self.note_kv(pos + 1);
+        self.rope_init(0, pos);
+        let toks = [token];
+        let run = Run {
+            phases: &self.plan.phases,
+            toks: &toks,
+            pos0: pos,
+            head_mask: 1,
+            head_norm: self.plan.out_norm,
+            mtp: false,
+            seed: false,
+            tree: None,
+            active_lanes: AtomicUsize::new(1),
+            survivals: None,
+            stop_after_layer: Some(d.n_blocks - 1),
+        };
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.gather_argmax(0)
+    }
+
+    /// Loop-1 Zero-RAM Self-Speculative Draft helper for looped transformers (`Arch::Nanbeige`):
+    /// autoregressively proposes `max_draft` draft tokens using only Loop 1 (`0..n_blocks`, 2x
+    /// faster, 0 extra RAM), then restores `pos` and zeroes the tentative Loop-1 draft V slots so
+    /// a subsequent full 2-loop `verify(&[token0, d0, d1, ...])` + `commit(accepted)` produces
+    /// 100% bit-identical output to sequential full-loop `step()`.
+    pub fn draft_loop1_self_spec<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        token0: u32,
+        max_draft: usize,
+    ) -> Vec<u32> {
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "draft_loop1_self_spec requires a looped architecture (num_loops >= 2)"
+        );
+        let pos0 = self.pos.load(Relaxed);
+        let max_k = max_draft.min(self.n_ctx.saturating_sub(pos0 + 1));
+        let mut drafts = Vec::with_capacity(max_k);
+        let mut cur_tok = token0;
+        for step in 0..max_k {
+            self.pos.store(pos0 + step, Relaxed);
+            let next_tok = self.decode_loop1_logits(pool, cur_tok);
+            drafts.push(next_tok);
+            cur_tok = next_tok;
+        }
+        self.pos.store(pos0, Relaxed);
+        if max_k > 0 {
+            self.zero_v(pos0, pos0 + max_k);
+        }
+        drafts
+    }
+
     /// Run one token at the current position on all workers; returns the greedy argmax
     /// (lowest index among equal maxima, like a first-max scan over the vocabulary).
     pub fn step<P: Team + ?Sized>(&self, pool: &P, token: u32) -> u32 {
@@ -2834,6 +2948,9 @@ impl<'a> Engine<'a> {
         self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
+        for ln in 0..n {
+            self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
+        }
         let run = Run {
             phases: &self.plan.phases,
             toks: tokens,
@@ -2842,6 +2959,10 @@ impl<'a> Engine<'a> {
             head_norm: self.plan.out_norm,
             mtp: false,
             seed: false,
+            tree: None,
+            active_lanes: AtomicUsize::new(n),
+            survivals: None,
+            stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         let mut out = [u32::MAX; MAX_LANES];
@@ -2849,6 +2970,235 @@ impl<'a> Engine<'a> {
             *o = self.gather_argmax(ln);
         }
         out
+    }
+
+    /// Run a speculative verification tree of up to `MAX_LANES` tokens on a pure-attention model
+    /// (`n_recurrent() == 0`, e.g. MiniCPM5 or Nanbeige). `parents` defines a rooted tree in
+    /// topological order (`parents[0] == -1`, `0 <= parents[ln] < ln` for `ln >= 1`).
+    ///
+    /// Every lane `ln` receives NeoX RoPE at `pos + depth[ln]` and attends to cached prefix
+    /// `0..pos` plus its exact ancestor chain `anc[ln][0..=depth[ln]]`, producing logits
+    /// bit-identical to sequential 1-token `step()` along the root-to-lane path.
+    /// Does not advance `pos` until [`Engine::commit_tree`] (or [`Engine::commit`] for a chain).
+    pub fn verify_tree<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        parents: &[i32],
+    ) -> [u32; MAX_LANES] {
+        let (out, _) = self.verify_impl(pool, tokens, Some(parents), None);
+        out
+    }
+
+    /// Like [`Engine::verify`] / [`Engine::verify_tree`] with optional **Mid-Verify Lane
+    /// Dropping**: at MoE layers `l >= 4`, if trailing lane `t >= 3` adds `>= 4` unique experts
+    /// over lanes `0..t` and `survivals[t] < 0.25`, `active_lanes` shrinks to `t` for remaining
+    /// layers `l..n_layer` and `Head`. 100% lossless for surviving lanes `0..active`.
+    /// Returns `(argmax_per_lane, active_lanes)` with `argmax[active..MAX_LANES] == u32::MAX`.
+    pub fn verify_with_survivals<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        parents: Option<&[i32]>,
+        survivals: &[f32],
+    ) -> ([u32; MAX_LANES], usize) {
+        assert_eq!(
+            survivals.len(),
+            tokens.len(),
+            "survivals len {} != tokens len {}",
+            survivals.len(),
+            tokens.len()
+        );
+        self.verify_impl(pool, tokens, parents, Some(survivals))
+    }
+
+    fn verify_impl<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        parents: Option<&[i32]>,
+        survivals: Option<&[f32]>,
+    ) -> ([u32; MAX_LANES], usize) {
+        #[cfg(feature = "f32-reference")]
+        assert!(
+            self.f32_reference.is_none(),
+            "f32 reference uses sequential prefill/step, not quantized verify"
+        );
+        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let n = tokens.len();
+        assert!(
+            n >= 1 && n <= self.n_slots,
+            "verify of {n} tokens (engine has {} lanes)",
+            self.n_slots
+        );
+        let spec = if let Some(p) = parents {
+            assert_eq!(
+                p.len(),
+                n,
+                "verify_tree parents len {} != tokens len {n}",
+                p.len()
+            );
+            let s = fattn::TreeSpec::from_parents(p).expect("invalid verify_tree parents");
+            if !s.is_all_linear() {
+                assert_eq!(
+                    self.plan.desc.n_recurrent(),
+                    0,
+                    "branching verify_tree requires a pure-attention model (n_recurrent == 0)"
+                );
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let pos = self.pos.load(Relaxed);
+        assert!(
+            pos + n <= self.n_ctx,
+            "context full ({} positions)",
+            self.n_ctx
+        );
+        self.note_kv(pos + n);
+        if let Some(ref s) = spec {
+            for ln in 0..n {
+                self.rope_init(ln, pos + s.depth[ln] as usize);
+                self.pend_parents[ln].store(s.parents[ln], Relaxed);
+            }
+        } else {
+            for ln in 0..n {
+                self.rope_init(ln, pos + ln);
+                self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
+            }
+        }
+        self.pend[0].store(pos, Relaxed);
+        self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
+        self.pend[2].store(n, Relaxed);
+        self.pend[3].store(0, Relaxed);
+        let tree = spec.filter(|s| !s.is_all_linear());
+        let run = Run {
+            phases: &self.plan.phases,
+            toks: tokens,
+            pos0: pos,
+            head_mask: (1u32 << n) - 1,
+            head_norm: self.plan.out_norm,
+            mtp: false,
+            seed: false,
+            tree,
+            active_lanes: AtomicUsize::new(n),
+            survivals,
+            stop_after_layer: None,
+        };
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        let active = run.active_lanes.load(Relaxed);
+        let mut out = [u32::MAX; MAX_LANES];
+        for (ln, o) in out.iter_mut().enumerate().take(active) {
+            *o = self.gather_argmax(ln);
+        }
+        (out, active)
+    }
+
+    /// Commit an accepted root-to-node `path` from the last [`Engine::verify_tree`] call on a
+    /// pure-attention model: compacts accepted KV rows `pos0 + path[r] -> pos0 + r` across all
+    /// attention layers (`r = 1..path.len()`), zeroes rejected tail V slots, and advances `pos`
+    /// by `path.len()`.
+    pub fn commit_tree(&self, path: &[usize]) {
+        assert_eq!(
+            self.plan.desc.n_recurrent(),
+            0,
+            "commit_tree requires a pure-attention model (n_recurrent == 0)"
+        );
+        let (pos0, _cur0, n, prev) = (
+            self.pend[0].load(Relaxed),
+            self.pend[1].load(Relaxed),
+            self.pend[2].load(Relaxed),
+            self.pend[3].load(Relaxed),
+        );
+        assert!(n > 0, "commit_tree without a pending verify_tree");
+        let hi = if prev == 0 { n } else { prev };
+        let m = path.len();
+        assert!(m >= 1 && m <= hi, "commit_tree len {m} out of 1..={hi}");
+        assert_eq!(path[0], 0, "commit_tree path must start at root lane 0");
+        for r in 1..m {
+            let src = path[r];
+            let par = path[r - 1];
+            assert!(
+                src > par && src < hi,
+                "commit_tree path[{r}] = {src} invalid after {par} (hi={hi})"
+            );
+            assert_eq!(
+                self.pend_parents[src].load(Relaxed),
+                par as i32,
+                "commit_tree path[{r}] = {src} is not a child of path[{}] = {par}",
+                r - 1
+            );
+        }
+        let d = &self.plan.desc;
+        let hd = d.head_dim;
+        let nkv = d.n_head_kv;
+        let n_att = d.n_attention();
+        let kv_len = nkv * self.n_ctx * hd;
+        let rb = kv8::row_bytes(hd);
+        // Since path is strictly increasing (r <= path[r]), ascending copies never overwrite an
+        // unread source slot.
+        for r in 1..m {
+            let src_ln = path[r];
+            if src_ln == r {
+                continue;
+            }
+            let src_pos = pos0 + src_ln;
+            let dst_pos = pos0 + r;
+            for ai in 0..n_att {
+                if self.kv.k8() {
+                    for kvh in 0..nkv {
+                        let s = self.k8row(ai, kvh, src_pos);
+                        let t = self.k8row(ai, kvh, dst_pos);
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            let mut tmp = [0u8; 512];
+                            debug_assert!(rb <= tmp.len());
+                            tmp[..rb].copy_from_slice(self.kcache8.at(s..s + rb));
+                            self.kcache8.at(t..t + rb).copy_from_slice(&tmp[..rb]);
+                        }
+                    }
+                } else {
+                    for kvh in 0..nkv {
+                        let s = ai * kv_len + (kvh * self.n_ctx + src_pos) * hd;
+                        let t = ai * kv_len + (kvh * self.n_ctx + dst_pos) * hd;
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                self.kcache.ptr_at(s),
+                                self.kcache.ptr_at(t),
+                                hd,
+                            );
+                        }
+                    }
+                }
+                if self.kv.v8() {
+                    for kvh in 0..nkv {
+                        let s = self.v8row(ai, kvh, src_pos);
+                        let t = self.v8row(ai, kvh, dst_pos);
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            let mut tmp = [0u8; 512];
+                            debug_assert!(rb <= tmp.len());
+                            tmp[..rb].copy_from_slice(self.vcache8.at(s..s + rb));
+                            self.vcache8.at(t..t + rb).copy_from_slice(&tmp[..rb]);
+                        }
+                    }
+                } else {
+                    for rv in 0..nkv * hd {
+                        let base = self.vrow(ai, rv);
+                        // SAFETY: between runs; own V^T row.
+                        unsafe {
+                            let v = *self.vcache.ptr_at(base + src_pos);
+                            *self.vcache.ptr_at(base + dst_pos) = v;
+                        }
+                    }
+                }
+            }
+        }
+        self.zero_v(pos0 + m, pos0 + hi);
+        self.pos.store(pos0 + m, Relaxed);
+        self.pend[3].store(m, Relaxed);
     }
 
     /// Keep the first `m` tokens of the last `verify` (m >= 1): the position becomes
@@ -2900,6 +3250,10 @@ impl<'a> Engine<'a> {
             head_norm: m.w.head_norm,
             mtp: true,
             seed: false,
+            tree: None,
+            active_lanes: AtomicUsize::new(n),
+            survivals: None,
+            stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         if head_last {
@@ -2933,6 +3287,10 @@ impl<'a> Engine<'a> {
             head_norm: m.w.head_norm,
             mtp: true,
             seed: true,
+            tree: None,
+            active_lanes: AtomicUsize::new(n),
+            survivals: None,
+            stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
     }
@@ -2962,13 +3320,14 @@ impl<'a> Engine<'a> {
         let tid = ctx.tid;
         // SAFETY: ThreadStates of `tid` are used only by this worker.
         let all = unsafe { &mut *self.threads[tid].get() };
-        let tss = &mut all[..run.toks.len()];
+        let mut active = run.toks.len();
         let prof = self.cfg.profile;
         if run.mtp {
-            self.mtp_entry(tss, tid, run.toks);
+            self.mtp_entry(&mut all[..active], tid, run.toks);
             ctx.barrier();
         }
         if run.seed {
+            let tss = &mut all[..active];
             // MTP KV seeding: the AttnQkv phase without Q, then the designated K writes
             let (Work::AttnQkv { k_rows, v_rows, .. }, Work::AttnCore { qheads }) =
                 (&run.phases[0].work[tid], &run.phases[1].work[tid])
@@ -2990,9 +3349,15 @@ impl<'a> Engine<'a> {
         let mut pending_moe_reduce: Option<usize> = None;
         let mut qkv_row_split = false;
         for phase in run.phases {
+            if let Some(stop_l) = run.stop_after_layer {
+                if phase.kind != PhaseKind::Head && phase.layer > stop_l {
+                    continue;
+                }
+            }
             if phase.kind == PhaseKind::MoeDown && use_moe_fused {
                 continue;
             }
+            let tss = &mut all[..active];
             let t0 = if prof { ticks() } else { 0 };
             let w = &phase.work[tid];
             let l = phase.layer;
@@ -3075,7 +3440,7 @@ impl<'a> Engine<'a> {
                     if rs {
                         self.attn_qkv_post(tss, l, qheads.clone());
                     }
-                    self.attn_core(ctx, tss, l, run.pos0, qheads.clone(), rs)
+                    self.attn_core(ctx, tss, l, run.pos0, qheads.clone(), rs, run.tree.as_ref())
                 }
                 (PhaseKind::AttnOut, Work::AttnOut { rows }) => {
                     self.mixer_out(tss, l, tid, rows.clone())
@@ -3088,10 +3453,10 @@ impl<'a> Engine<'a> {
                 }
                 (PhaseKind::MoeGateUp, Work::MoeGateUp { units }) => {
                     if use_moe_fused {
-                        self.moe_fused_run(ctx, tss, l, tid);
+                        active = self.moe_fused_run(ctx, tss, l, tid, run);
                         pending_moe_reduce = Some(l);
                     } else {
-                        self.moe_gate_up(tss, l, tid, units.clone());
+                        active = self.moe_gate_up(tss, l, tid, units.clone(), run);
                     }
                 }
                 (PhaseKind::MoeDown, Work::MoeDown { rows }) => self.moe_down(tss, l, rows.clone()),
@@ -3108,11 +3473,12 @@ impl<'a> Engine<'a> {
                     } else {
                         false
                     };
+                    let mask = run.head_mask & ((1u32 << active) - 1);
                     self.head(
                         tss,
                         tid,
                         rows.clone(),
-                        run.head_mask,
+                        mask,
                         run.head_norm,
                         run.mtp,
                         xin_ready,
@@ -3128,7 +3494,7 @@ impl<'a> Engine<'a> {
                 let t2 = ticks();
                 let k = phase.kind.index();
                 let iw = prof_take(&PROF_IWAIT).min(t1 - t0);
-                let p = &mut tss[0].prof;
+                let p = &mut all[0].prof;
                 p.phase_work[k] += t1 - t0 - iw;
                 p.phase_wait[k] += t2 - t1 + iw;
                 p.phase_bytes[k] += prof_take(&PROF_BYTES);
@@ -3141,7 +3507,7 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
             }
         }
-        tss[0].prof.tokens += 1;
+        all[0].prof.tokens += 1;
     }
 
     /// OD-1: a barrier inside a phase; its wait is counted as wait, not work, when profiling.
@@ -3196,7 +3562,8 @@ impl<'a> Engine<'a> {
         let _ = l;
     }
 
-    /// Layer input: the token embedding (layer 0) or the previous layer's output.
+    /// Layer input: the token embedding (layer 0) or the previous layer's output (applying
+    /// `output_norm` between loop passes on looped transformers when `!skip_loop_final_norm`).
     fn layer_entry(&self, ts: &mut ThreadState, l: usize, token: u32, ln: usize) {
         if l == 0 {
             self.embed(ts, token);
@@ -3204,9 +3571,14 @@ impl<'a> Engine<'a> {
                 self.tr("model.input_embed", None, ts.xin.len(), 0, &ts.xin.clone());
             }
         } else {
-            // SAFETY: x2 complete (MoeDown barrier) and read-only until the next MoeDown.
-            ts.xin
-                .copy_from_slice(unsafe { self.x2.at(ln, 0..self.plan.desc.n_embd) });
+            // SAFETY: x2 complete (MoeDown/DenseDown barrier) and read-only until the next Down.
+            let prev = unsafe { self.x2.at(ln, 0..self.plan.desc.n_embd) };
+            if self.plan.desc.inter_loop_norm_after(l - 1) {
+                let w = self.w(self.plan.out_norm).f32_slice();
+                ops::rms_norm_mul(prev, w, &mut ts.xin, self.plan.desc.rms_eps);
+            } else {
+                ts.xin.copy_from_slice(prev);
+            }
         }
     }
 
@@ -3806,6 +4178,9 @@ impl<'a> Engine<'a> {
             self.mv_xn_lanes(tss, &wg, 0, r.clone(), |_, ts| {
                 ts.qg[r.start..].as_mut_ptr()
             });
+        } else if !d.has_attn_gate {
+            let r = qheads.start * hd..qheads.end * hd;
+            self.mv_xn_lanes(tss, &wq, 0, r.clone(), |_, ts| ts.q[r.start..].as_mut_ptr());
         } else {
             let qr = qheads.start * 2 * hd..qheads.end * 2 * hd;
             self.mv_xn_lanes(tss, &wq, 0, qr.clone(), |_, ts| {
@@ -3818,7 +4193,7 @@ impl<'a> Engine<'a> {
             let cache = unsafe { self.rope.at(ln, 0..hd) };
             for h in qheads.clone() {
                 if let Some(wqn) = wqn {
-                    if gate.is_some() {
+                    if gate.is_some() || !d.has_attn_gate {
                         ts.tmpn[..hd].copy_from_slice(&ts.q[h * hd..(h + 1) * hd]);
                         ops::rms_norm_mul(
                             &ts.tmpn[..hd],
@@ -3844,18 +4219,11 @@ impl<'a> Engine<'a> {
                             &ts.q[h * hd..(h + 1) * hd].to_vec(),
                         );
                     }
-                } else if gate.is_none() {
+                } else if gate.is_none() && d.has_attn_gate {
                     let (a0, b0) = (h * 2 * hd, h * 2 * hd + hd);
                     ts.q[h * hd..(h + 1) * hd].copy_from_slice(&ts.qg[a0..b0]);
                 }
-                // SAFETY: q head of hd floats; cache of n_rot floats.
-                unsafe {
-                    ffi::oxe_rope_neox_inplace(
-                        ts.q[h * hd..].as_mut_ptr(),
-                        d.n_rot as i32,
-                        cache.as_ptr(),
-                    )
-                };
+                apply_rope_inplace(&mut ts.q[h * hd..(h + 1) * hd], d.n_rot, cache, d.rope_neox);
                 if self.attn_tiled || self.kv.any8() {
                     let c = self.acol(h, ln);
                     // SAFETY: column (lane ln, head h) is written only by the owner of query head h
@@ -3865,10 +4233,12 @@ impl<'a> Engine<'a> {
                             &ts.q[h * hd..(h + 1) * hd],
                             self.aq16.at(c * hd..(c + 1) * hd),
                         );
-                        ops::sigmoid(
-                            self.attn_gate_slice(&ts.qg, h),
-                            self.agate.at(c * hd..(c + 1) * hd),
-                        );
+                        if d.has_attn_gate {
+                            ops::sigmoid(
+                                self.attn_gate_slice(&ts.qg, h),
+                                self.agate.at(c * hd..(c + 1) * hd),
+                            );
+                        }
                         if self.kv.k8() {
                             // fused int8 scores: the query as Q8_0 (llama.cpp's q8_0 KV: the vec_dot_type)
                             let rb = kv8::row_bytes(hd);
@@ -3884,7 +4254,7 @@ impl<'a> Engine<'a> {
                 if gate.is_some() {
                     let r = qheads.start * hd..qheads.end * hd;
                     self.tr("attn_gate_proj", Some(l), d.n_head * hd, r.start, &ts.qg[r]);
-                } else {
+                } else if d.has_attn_gate {
                     let qr = qheads.start * 2 * hd..qheads.end * 2 * hd;
                     self.tr(
                         "Qcur_full",
@@ -3979,14 +4349,7 @@ impl<'a> Engine<'a> {
                 } else {
                     ts.q[h * hd..(h + 1) * hd].copy_from_slice(qr);
                 }
-                // SAFETY: q head of hd floats; cache of n_rot floats.
-                unsafe {
-                    ffi::oxe_rope_neox_inplace(
-                        ts.q[h * hd..].as_mut_ptr(),
-                        d.n_rot as i32,
-                        cache.as_ptr(),
-                    )
-                };
+                apply_rope_inplace(&mut ts.q[h * hd..(h + 1) * hd], d.n_rot, cache, d.rope_neox);
                 if self.attn_tiled || self.kv.any8() {
                     let c = self.acol(h, ln);
                     // SAFETY: column (lane ln, head h) of agate is written only by the owner of
@@ -4100,10 +4463,7 @@ impl<'a> Engine<'a> {
                 } else {
                     ts.kn.copy_from_slice(kr);
                 }
-                // SAFETY: hd floats; cache of n_rot floats.
-                unsafe {
-                    ffi::oxe_rope_neox_inplace(ts.kn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr())
-                };
+                apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
                 if self.kv.k8() {
                     self.k8_from(ts, kvh, Some(self.k8row(ai, kvh, pos0 + ln)));
                 } else {
@@ -4126,6 +4486,7 @@ impl<'a> Engine<'a> {
         ((h / group) * self.lanes + ln) * group + h % group
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attn_core(
         &self,
         ctx: &mut Ctx,
@@ -4134,14 +4495,18 @@ impl<'a> Engine<'a> {
         pos0: usize,
         qheads: Range<usize>,
         qkv_row_split: bool,
+        tree: Option<&fattn::TreeSpec>,
     ) {
         // the same decision on every thread (same run); tiled and per-head are bit-identical,
         // fused (opt-in) is its own class with its own cutoffs
-        let last = pos0 + tss.len() - 1;
+        let last = match tree {
+            Some(tr) => pos0 + tr.max_depth(tss.len()),
+            None => pos0 + tss.len() - 1,
+        };
         if self.fused_at(last, tss.len()) || self.tiled_at(last) {
             #[cfg(any(test, feature = "f32-reference"))]
             if self.attn_check.is_some() && self.attn_ref.is_none() {
-                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split);
+                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree);
                 #[cfg(test)]
                 if self.fused_degrade != 0.0 && self.attn_fused() {
                     self.degrade_fused(ctx, tss.len(), qheads.clone());
@@ -4150,10 +4515,10 @@ impl<'a> Engine<'a> {
             }
             #[cfg(test)]
             if self.fused_degrade != 0.0 && self.attn_fused() {
-                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split);
+                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree);
                 return self.degrade_fused(ctx, tss.len(), qheads);
             }
-            return self.attn_core_tiled(ctx, tss, l, pos0, qheads, qkv_row_split);
+            return self.attn_core_tiled(ctx, tss, l, pos0, qheads, qkv_row_split, tree);
         }
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -4193,14 +4558,7 @@ impl<'a> Engine<'a> {
                     } else {
                         ts.kn.copy_from_slice(kr);
                     }
-                    // SAFETY: hd floats; cache of n_rot floats.
-                    unsafe {
-                        ffi::oxe_rope_neox_inplace(
-                            ts.kn.as_mut_ptr(),
-                            d.n_rot as i32,
-                            cache.as_ptr(),
-                        )
-                    };
+                    apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
                     ops::fp32_to_fp16(&ts.kn, &mut ts.k16);
                     if qheads.contains(&(kvh * group)) {
                         // designated writer of this KV head's cache row at `pos`
@@ -4223,8 +4581,88 @@ impl<'a> Engine<'a> {
         self.write_k(tss, l, pos0, qheads.clone());
         self.ibar(ctx);
         for (ln, ts) in tss.iter_mut().enumerate() {
-            let pos = pos0 + ln;
+            let pos = match tree {
+                Some(tr) => pos0 + tr.depth[ln] as usize,
+                None => pos0 + ln,
+            };
             let n_kv = padded_n_kv(pos, self.n_ctx);
+            if let Some(tr) = tree.filter(|tr| !tr.linear[ln]) {
+                let d_ln = tr.depth[ln] as usize;
+                let head_fn = if d.has_qk_norm {
+                    ffi::oxe_attn_head_f16
+                } else {
+                    ffi::oxe_attn_head_f16_f32
+                };
+                if ts.tree_k16.len() < (pos + 1) * hd {
+                    ts.tree_k16.resize((pos + 1) * hd, 0);
+                }
+                if ts.tree_v16.len() < hd * n_kv {
+                    ts.tree_v16.resize(hd * n_kv, 0);
+                }
+                let mut cur_kvh = usize::MAX;
+                for h in qheads.clone() {
+                    let kvh = h / group;
+                    if kvh != cur_kvh {
+                        cur_kvh = kvh;
+                        let kbase = ai * kv_len + kvh * self.n_ctx * hd;
+                        let vbase = self.vrow(ai, kvh * hd);
+                        unsafe {
+                            if pos0 > 0 {
+                                ts.tree_k16[..pos0 * hd]
+                                    .copy_from_slice(self.kcache.at(kbase..kbase + pos0 * hd));
+                            }
+                            for k in 0..=d_ln {
+                                let anc_ln = tr.anc[ln][k] as usize;
+                                let src = kbase + (pos0 + anc_ln) * hd;
+                                ts.tree_k16[(pos0 + k) * hd..(pos0 + k + 1) * hd]
+                                    .copy_from_slice(self.kcache.at(src..src + hd));
+                            }
+                            for dim in 0..hd {
+                                let vsrc = vbase + dim * self.v_stride;
+                                let dst = &mut ts.tree_v16[dim * n_kv..(dim + 1) * n_kv];
+                                if pos0 > 0 {
+                                    dst[..pos0].copy_from_slice(self.vcache.at(vsrc..vsrc + pos0));
+                                }
+                                for k in 0..=d_ln {
+                                    let anc_ln = tr.anc[ln][k] as usize;
+                                    dst[pos0 + k] = *self.vcache.ptr_at(vsrc + pos0 + anc_ln);
+                                }
+                                dst[pos + 1..n_kv].fill(0);
+                            }
+                        }
+                    }
+                    unsafe {
+                        head_fn(
+                            ts.q[h * hd..].as_ptr(),
+                            ts.tree_k16.as_ptr(),
+                            hd as i64,
+                            ts.tree_k16[pos * hd..].as_ptr(),
+                            ts.tree_v16.as_ptr(),
+                            n_kv as i64,
+                            n_kv as i32,
+                            pos as i32,
+                            hd as i32,
+                            scale,
+                            ts.q16.as_mut_ptr(),
+                            ts.kq.as_mut_ptr(),
+                            ts.mask.as_mut_ptr(),
+                            ts.wp.as_mut_ptr(),
+                            ts.p16.as_mut_ptr(),
+                            ts.aout.as_mut_ptr(),
+                        );
+                    }
+                    let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
+                    if d.has_attn_gate {
+                        ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
+                        for j in 0..hd {
+                            o[j] = ts.aout[j] * ts.gsig[j];
+                        }
+                    } else {
+                        o.copy_from_slice(&ts.aout[..hd]);
+                    }
+                }
+                continue;
+            }
             for h in qheads.clone() {
                 let kvh = h / group;
                 let k_last = self
@@ -4242,6 +4680,7 @@ impl<'a> Engine<'a> {
     /// and by V^T row (outputs), with each K / V^T row loaded once for all query heads of its
     /// KV head and all lanes. Three steps separated by two barriers inside the phase:
     /// [1] scores K^T q, [2] softmax rows -> f16 probabilities, [3] V^T p (+ sigmoid gate) -> O.
+    #[allow(clippy::too_many_arguments)]
     fn attn_core_tiled(
         &self,
         ctx: &mut Ctx,
@@ -4250,6 +4689,7 @@ impl<'a> Engine<'a> {
         pos0: usize,
         qheads: Range<usize>,
         qkv_row_split: bool,
+        tree: Option<&fattn::TreeSpec>,
     ) {
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -4266,7 +4706,10 @@ impl<'a> Engine<'a> {
         let n_ctx = self.n_ctx;
         let scale = 1.0 / (hd as f32).sqrt();
         let wkn = k_norm.map(|id| self.w(id).f32_slice());
-        let last = pos0 + nl - 1;
+        let last = match tree {
+            Some(tr) => pos0 + tr.max_depth(nl),
+            None => pos0 + nl - 1,
+        };
         // Row-split AttnQkv: pack every thread's local Q columns (f16 + optional Q8_0) from shared
         // qraw (complete since the AttnQkv barrier), matching the per-thread K prologue below with
         // zero extra barrier and zero data races.
@@ -4297,14 +4740,7 @@ impl<'a> Engine<'a> {
                     } else {
                         qbuf.copy_from_slice(qr);
                     }
-                    // SAFETY: qbuf has hd floats; cache has n_rot floats.
-                    unsafe {
-                        ffi::oxe_rope_neox_inplace(
-                            qbuf.as_mut_ptr(),
-                            d.n_rot as i32,
-                            cache.as_ptr(),
-                        );
-                    }
+                    apply_rope_inplace(qbuf, d.n_rot, cache, d.rope_neox);
                     let c = self.acol(h, ln);
                     ops::fp32_to_fp16(qbuf, &mut ts0.aq16_local[c * hd..(c + 1) * hd]);
                     if need8 > 0 {
@@ -4327,10 +4763,7 @@ impl<'a> Engine<'a> {
                 } else {
                     ts.kn.copy_from_slice(kr);
                 }
-                // SAFETY: hd floats; cache of n_rot floats.
-                unsafe {
-                    ffi::oxe_rope_neox_inplace(ts.kn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr())
-                };
+                apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
                 let owner = qheads.contains(&(kvh * group));
                 if self.kv.k8() {
                     // int8: the local copy is what the cache row holds, f16(deq(quant(k)))
@@ -4366,7 +4799,7 @@ impl<'a> Engine<'a> {
             return self.attn_core_ref(ctx, tss, f, l, pos0, qheads);
         }
         if self.fused_at(last, nl) {
-            return self.attn_core_fused(ctx, tss, ai, pos0, qkv_row_split);
+            return self.attn_core_fused(ctx, tss, ai, pos0, qkv_row_split, tree);
         }
         // [1] scores: rows (kvh, p) for p <= last, split evenly over the threads
         let rows = last + 1;
@@ -4405,20 +4838,44 @@ impl<'a> Engine<'a> {
                         );
                     }
                     // this run's rows: the local Q8_0 copy (the bytes the cache row holds)
-                    for p in a.max(pos0)..b {
-                        let i = p - pos0;
-                        ffi::oxe_dot_q8_tile(
-                            hd as i32,
-                            tss[i].kq8[kvh * rb..].as_ptr(),
-                            rb as i64,
-                            1,
-                            aq8_base.add((c0 + i * group) * rb),
-                            rb as i64,
-                            ((nl - i) * group) as i32,
-                            self.akq.ptr_at((c0 + i * group) * self.acs + p),
-                            1,
-                            self.acs as i64,
-                        );
+                    if let Some(tr) = tree {
+                        for p in a.max(pos0)..b {
+                            let k = p - pos0;
+                            for ln in 0..nl {
+                                if (tr.depth[ln] as usize) < k {
+                                    continue;
+                                }
+                                let anc_ln = tr.anc[ln][k] as usize;
+                                ffi::oxe_dot_q8_tile(
+                                    hd as i32,
+                                    tss[anc_ln].kq8[kvh * rb..].as_ptr(),
+                                    rb as i64,
+                                    1,
+                                    aq8_base.add((c0 + ln * group) * rb),
+                                    rb as i64,
+                                    group as i32,
+                                    self.akq.ptr_at((c0 + ln * group) * self.acs + p),
+                                    1,
+                                    self.acs as i64,
+                                );
+                            }
+                        }
+                    } else {
+                        for p in a.max(pos0)..b {
+                            let i = p - pos0;
+                            ffi::oxe_dot_q8_tile(
+                                hd as i32,
+                                tss[i].kq8[kvh * rb..].as_ptr(),
+                                rb as i64,
+                                1,
+                                aq8_base.add((c0 + i * group) * rb),
+                                rb as i64,
+                                ((nl - i) * group) as i32,
+                                self.akq.ptr_at((c0 + i * group) * self.acs + p),
+                                1,
+                                self.acs as i64,
+                            );
+                        }
                     }
                 }
                 continue;
@@ -4482,24 +4939,52 @@ impl<'a> Engine<'a> {
                 }
                 p = pe;
             }
-            // this run's rows: row pos0+i is seen by lanes i..nl
-            for p in a.max(pos0)..b {
-                let i = p - pos0;
-                // SAFETY: as above; the row is this thread's local copy.
-                unsafe {
-                    dot_fn(
-                        hd as i32,
-                        tss[i].k16[kvh * hd..].as_ptr(),
-                        hd as i64,
-                        1,
-                        aq16_base.add((c0 + i * group) * hd),
-                        hd as i64,
-                        ((nl - i) * group) as i32,
-                        self.akq.ptr_at((c0 + i * group) * self.acs + p),
-                        1,
-                        self.acs as i64,
-                        std::ptr::null(),
-                    );
+            // this run's rows: row pos0+i is seen by lanes i..nl (or dense ancestors in tree mode)
+            if let Some(tr) = tree {
+                for p in a.max(pos0)..b {
+                    let k = p - pos0;
+                    for ln in 0..nl {
+                        if (tr.depth[ln] as usize) < k {
+                            continue;
+                        }
+                        let anc_ln = tr.anc[ln][k] as usize;
+                        // SAFETY: as above; the row is this thread's local copy.
+                        unsafe {
+                            dot_fn(
+                                hd as i32,
+                                tss[anc_ln].k16[kvh * hd..].as_ptr(),
+                                hd as i64,
+                                1,
+                                aq16_base.add((c0 + ln * group) * hd),
+                                hd as i64,
+                                group as i32,
+                                self.akq.ptr_at((c0 + ln * group) * self.acs + p),
+                                1,
+                                self.acs as i64,
+                                std::ptr::null(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                for p in a.max(pos0)..b {
+                    let i = p - pos0;
+                    // SAFETY: as above; the row is this thread's local copy.
+                    unsafe {
+                        dot_fn(
+                            hd as i32,
+                            tss[i].k16[kvh * hd..].as_ptr(),
+                            hd as i64,
+                            1,
+                            aq16_base.add((c0 + i * group) * hd),
+                            hd as i64,
+                            ((nl - i) * group) as i32,
+                            self.akq.ptr_at((c0 + i * group) * self.acs + p),
+                            1,
+                            self.acs as i64,
+                            std::ptr::null(),
+                        );
+                    }
                 }
             }
         }
@@ -4510,7 +4995,10 @@ impl<'a> Engine<'a> {
         let ts0 = &mut tss[0];
         for r in nrow * tid / nth..nrow * (tid + 1) / nth {
             let (ln, h) = (r / d.n_head, r % d.n_head);
-            let pos = pos0 + ln;
+            let pos = match tree {
+                Some(tr) => pos0 + tr.depth[ln] as usize,
+                None => pos0 + ln,
+            };
             let c = self.acol(h, ln);
             // SAFETY: scores of column c complete (barrier); probabilities of column c are
             // written only by this thread; wp / mask are this thread's scratch (>= n_ctx).
@@ -4560,6 +5048,67 @@ impl<'a> Engine<'a> {
                 let (kvh, ch) = (it / nch, it % nch);
                 let (q0, q1) = (ch * kv8::PV_CHUNK, ((ch + 1) * kv8::PV_CHUNK).min(n32));
                 let c0 = self.acol(kvh * group, 0);
+                if let Some(tr) = tree.filter(|_| q1 > pos0) {
+                    let rb = kv8::row_bytes(hd);
+                    let clen = q1 - q0;
+                    if ts0.tree_v8.len() < clen * rb {
+                        ts0.tree_v8.resize(clen * rb, 0);
+                    }
+                    let n_cached = q1.min(pos0).saturating_sub(q0);
+                    for ln in 0..nl {
+                        let col0 = ln * group;
+                        let dst = self.vpart.ptr_at((kvh * all + ch) * cap + col0 * hd);
+                        unsafe {
+                            if tr.linear[ln] {
+                                kv8::pv_chunk(
+                                    self.kv8_pv,
+                                    self.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
+                                    hd,
+                                    q0,
+                                    q1,
+                                    self.ap16.ptr_at((c0 + col0) * self.acs),
+                                    self.acs,
+                                    group,
+                                    dst,
+                                    &mut ts0.kv8s,
+                                );
+                            } else {
+                                if n_cached > 0 {
+                                    let s0 = self.v8row(ai, kvh, q0);
+                                    ts0.tree_v8[..n_cached * rb]
+                                        .copy_from_slice(self.vcache8.at(s0..s0 + n_cached * rb));
+                                }
+                                let d_ln = tr.depth[ln] as usize;
+                                let loc_end = q1.min(pos0 + d_ln + 1);
+                                for p in q0.max(pos0)..loc_end {
+                                    let k = p - pos0;
+                                    let anc_ln = tr.anc[ln][k] as usize;
+                                    let s = self.v8row(ai, kvh, pos0 + anc_ln);
+                                    let off = (p - q0) * rb;
+                                    ts0.tree_v8[off..off + rb]
+                                        .copy_from_slice(self.vcache8.at(s..s + rb));
+                                }
+                                let z0 = loc_end.saturating_sub(q0);
+                                if z0 < clen {
+                                    ts0.tree_v8[z0 * rb..clen * rb].fill(0);
+                                }
+                                kv8::pv_chunk(
+                                    self.kv8_pv,
+                                    ts0.tree_v8.as_ptr(),
+                                    hd,
+                                    0,
+                                    clen,
+                                    self.ap16.ptr_at((c0 + col0) * self.acs + q0),
+                                    self.acs,
+                                    group,
+                                    dst,
+                                    &mut ts0.kv8s,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // SAFETY: V rows < pos0 complete since earlier runs, rows of this run quantised before
                 // barrier [1], rows beyond pos finite with +0 probabilities; probabilities complete
                 // (barrier); partial slot (kvh, ch) is written only by this item.
@@ -4601,7 +5150,11 @@ impl<'a> Engine<'a> {
         }
         let mut nf = [0i32; MAX_LANES * 16];
         for (c, v) in nf.iter_mut().enumerate().take(nl * group) {
-            *v = padded_n_kv(pos0 + c / group, n_ctx) as i32;
+            let pos = match tree {
+                Some(tr) => pos0 + tr.depth[c / group] as usize,
+                None => pos0 + c / group,
+            };
+            *v = padded_n_kv(pos, n_ctx) as i32;
         }
         let my = nkv * hd * tid / nth..nkv * hd * (tid + 1) / nth;
         let ncol = nl * group;
@@ -4612,9 +5165,69 @@ impl<'a> Engine<'a> {
             let c0 = self.acol(kvh * group, 0);
             if self.kv.v8() {
                 // int8 V rows: per Q8_0 block of dims (at most 32 of them), positions [0, n32)
+                let rb = kv8::row_bytes(hd);
                 let mut r = a;
                 while r < b {
                     let re = b.min((r / kv8::QK + 1) * kv8::QK);
+                    if let Some(tr) = tree {
+                        if ts0.tree_v8.len() < n32 * rb {
+                            ts0.tree_v8.resize(n32 * rb, 0);
+                        }
+                        for ln in 0..nl {
+                            let col0 = ln * group;
+                            let vptr = if tr.linear[ln] {
+                                self.vcache8.ptr_at(self.v8row(ai, kvh, 0)) as *const u8
+                            } else {
+                                let d_ln = tr.depth[ln] as usize;
+                                unsafe {
+                                    if pos0 > 0 {
+                                        let s0 = self.v8row(ai, kvh, 0);
+                                        ts0.tree_v8[..pos0 * rb]
+                                            .copy_from_slice(self.vcache8.at(s0..s0 + pos0 * rb));
+                                    }
+                                    for k in 0..=d_ln {
+                                        let anc_ln = tr.anc[ln][k] as usize;
+                                        let s = self.v8row(ai, kvh, pos0 + anc_ln);
+                                        let off = (pos0 + k) * rb;
+                                        ts0.tree_v8[off..off + rb]
+                                            .copy_from_slice(self.vcache8.at(s..s + rb));
+                                    }
+                                    let z0 = (pos0 + d_ln + 1).min(n32);
+                                    if z0 < n32 {
+                                        ts0.tree_v8[z0 * rb..n32 * rb].fill(0);
+                                    }
+                                }
+                                ts0.tree_v8.as_ptr()
+                            };
+                            unsafe {
+                                kv8::outputs_q8(
+                                    vptr,
+                                    hd,
+                                    r,
+                                    re,
+                                    n32,
+                                    self.ap16.ptr_at((c0 + col0) * self.acs),
+                                    self.acs,
+                                    group,
+                                    ts0.kv8acc.as_mut_ptr(),
+                                    &mut ts0.kv8s,
+                                );
+                            }
+                            for g in 0..group {
+                                let h = kvh * group + g;
+                                let gc = c0 + col0 + g;
+                                for dd in r..re {
+                                    unsafe {
+                                        *self.o.ptr_at(ln, h * hd + dd) = ts0.kv8acc
+                                            [(dd - r) * group + g]
+                                            * *self.agate.ptr_at(gc * hd + dd)
+                                    };
+                                }
+                            }
+                        }
+                        r = re;
+                        continue;
+                    }
                     // SAFETY: V rows < pos0 complete since earlier runs, rows of this run quantised
                     // before barrier [1], rows beyond hold finite values (zero or quantised) with +0
                     // probabilities; the accumulators and scratch are this thread's.
@@ -4660,6 +5273,88 @@ impl<'a> Engine<'a> {
             let mut r = a;
             while r < b {
                 let re = (r + DB).min(b);
+                if let Some(tr) = tree {
+                    let out = &mut ts0.tmp[..DB * group];
+                    for ln in 0..nl {
+                        let col0 = ln * group;
+                        let d_ln = tr.depth[ln] as usize;
+                        let pos_ln = pos0 + d_ln;
+                        let len_ln = (pos_ln + 1).div_ceil(32) * 32;
+                        let n_full = padded_n_kv(pos_ln, n_ctx);
+                        let (vptr, vstr) = if tr.linear[ln] {
+                            (
+                                self.vcache.ptr_at(vbase + r * self.v_stride) as *const u16,
+                                self.v_stride,
+                            )
+                        } else {
+                            if ts0.tree_v16.len() < (re - r) * n_full {
+                                ts0.tree_v16.resize((re - r) * n_full, 0);
+                            }
+                            for dd in r..re {
+                                let dst =
+                                    &mut ts0.tree_v16[(dd - r) * n_full..(dd - r + 1) * n_full];
+                                let vsrc = vbase + dd * self.v_stride;
+                                unsafe {
+                                    if pos0 > 0 {
+                                        dst[..pos0]
+                                            .copy_from_slice(self.vcache.at(vsrc..vsrc + pos0));
+                                    }
+                                    for k in 0..=d_ln {
+                                        let anc_ln = tr.anc[ln][k] as usize;
+                                        dst[pos0 + k] = *self.vcache.ptr_at(vsrc + pos0 + anc_ln);
+                                    }
+                                }
+                                dst[pos_ln + 1..n_full].fill(0);
+                            }
+                            (ts0.tree_v16.as_ptr(), n_full)
+                        };
+                        unsafe {
+                            if pb > 0 {
+                                ffi::oxe_dot_f16_tile_pb(
+                                    len_ln as i32,
+                                    vptr,
+                                    vstr as i64,
+                                    (re - r) as i32,
+                                    self.ap16.ptr_at((c0 + col0) * self.acs),
+                                    self.acs as i64,
+                                    group as i32,
+                                    out.as_mut_ptr(),
+                                    group as i64,
+                                    1,
+                                    nf[col0..].as_ptr(),
+                                    pb as i32,
+                                    ts0.pbst.as_mut_ptr() as *mut u8,
+                                );
+                            } else {
+                                ffi::oxe_dot_f16_tile(
+                                    len_ln as i32,
+                                    vptr,
+                                    vstr as i64,
+                                    (re - r) as i32,
+                                    self.ap16.ptr_at((c0 + col0) * self.acs),
+                                    self.acs as i64,
+                                    group as i32,
+                                    out.as_mut_ptr(),
+                                    group as i64,
+                                    1,
+                                    nf[col0..].as_ptr(),
+                                );
+                            }
+                        }
+                        for g in 0..group {
+                            let h = kvh * group + g;
+                            let gc = c0 + col0 + g;
+                            for dd in r..re {
+                                unsafe {
+                                    *self.o.ptr_at(ln, h * hd + dd) =
+                                        out[(dd - r) * group + g] * *self.agate.ptr_at(gc * hd + dd)
+                                };
+                            }
+                        }
+                    }
+                    r = re;
+                    continue;
+                }
                 let out = &mut ts0.tmp[..DB * ncol];
                 // SAFETY: V^T rows < pos0 complete since earlier runs, rows of this run written
                 // before the AttnQkv barrier, rows beyond read only for the tail rule (finite);
@@ -4727,6 +5422,7 @@ impl<'a> Engine<'a> {
         ai: usize,
         pos0: usize,
         qkv_row_split: bool,
+        tree: Option<&fattn::TreeSpec>,
     ) {
         let d = &self.plan.desc;
         let hd = d.head_dim;
@@ -4773,11 +5469,11 @@ impl<'a> Engine<'a> {
             // and read-only; aq8 complete (AttnQkv barrier or local prologue); partial slots
             // disjoint per thread; after the single internal barrier every partial and agate are complete.
             unsafe {
-                fa.chunks_stats(tid, nth, scr, self.att_stats.as_ref());
+                fa.chunks_stats_tree(tid, nth, scr, self.att_stats.as_ref(), tree);
             }
             self.ibar(ctx);
             unsafe {
-                fa.merge(tid, nth, scr);
+                fa.merge_tree(tid, nth, scr, tree);
             }
             return;
         }
@@ -4819,12 +5515,19 @@ impl<'a> Engine<'a> {
         // item are written only by its thread; after the barrier each O element of (kvh, dim) rows
         // is written only by the owner of the row.
         unsafe {
-            fa.chunks_stats_kq_f32(tid, nth, scr, self.att_stats.as_ref(), !d.has_qk_norm);
+            fa.chunks_stats_kq_f32_tree(
+                tid,
+                nth,
+                scr,
+                self.att_stats.as_ref(),
+                !d.has_qk_norm,
+                tree,
+            );
         }
         self.ibar(ctx);
         // SAFETY: as above; every partial complete (barrier).
         unsafe {
-            fa.merge(tid, nth, scr);
+            fa.merge_tree(tid, nth, scr, tree);
         }
     }
 
@@ -4884,13 +5587,21 @@ impl<'a> Engine<'a> {
                     scale,
                     &mut out,
                 );
-                ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut gate);
                 // SAFETY: complete after the barrier; read only.
                 let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
-                for j in 0..hd {
-                    let r = (out[j] * gate[j]) as f64;
-                    e2 += (o[j] as f64 - r).powi(2);
-                    r2 += r * r;
+                if d.has_attn_gate {
+                    ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut gate);
+                    for j in 0..hd {
+                        let r = (out[j] * gate[j]) as f64;
+                        e2 += (o[j] as f64 - r).powi(2);
+                        r2 += r * r;
+                    }
+                } else {
+                    for j in 0..hd {
+                        let r = out[j] as f64;
+                        e2 += (o[j] as f64 - r).powi(2);
+                        r2 += r * r;
+                    }
                 }
             }
         }
@@ -4937,11 +5648,15 @@ impl<'a> Engine<'a> {
                     kv8::deq_f32(&qq, hd, &mut q);
                 }
                 f(&q, k, v, pos + 1, hd, scale, &mut ts.aout);
-                ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
                 // SAFETY: O rows of our query heads.
                 let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
-                for j in 0..hd {
-                    o[j] = ts.aout[j] * ts.gsig[j];
+                if d.has_attn_gate {
+                    ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
+                    for j in 0..hd {
+                        o[j] = ts.aout[j] * ts.gsig[j];
+                    }
+                } else {
+                    o.copy_from_slice(&ts.aout[..hd]);
                 }
             }
         }
@@ -5001,11 +5716,15 @@ impl<'a> Engine<'a> {
                 ts.aout.as_mut_ptr(),
             );
         }
-        ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
         // SAFETY: O rows of our query heads.
         let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
-        for j in 0..hd {
-            o[j] = ts.aout[j] * ts.gsig[j];
+        if d.has_attn_gate {
+            ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
+            for j in 0..hd {
+                o[j] = ts.aout[j] * ts.gsig[j];
+            }
+        } else {
+            o.copy_from_slice(&ts.aout[..hd]);
         }
         if l_trace {
             self.tr(
@@ -5244,6 +5963,45 @@ impl<'a> Engine<'a> {
         self.mv_lanes(&wsd, 0, rows, n, &outs[..n], &nulls[..n], &acts[..n]);
     }
 
+    /// Mid-Verify Lane Dropping: at MoE layers `l >= 4`, if trailing lane `t >= 3` has
+    /// `survivals[t] < 0.25` and adds `>= 4` unique experts over lanes `0..t`, shrink `active`
+    /// to `t` for this MoE layer and all remaining layers `l+1..n_layer` + `Head`.
+    /// Deterministic on every thread (all threads ran `route()` identically), zero extra barrier,
+    /// and 100% lossless because causal/tree prefixes `0..t` never depend on dropped tail lanes.
+    fn maybe_drop_lanes(&self, run: &Run, tss: &[ThreadState], l: usize, tid: usize) -> usize {
+        let cur = tss.len();
+        if l < 4 || cur <= 3 {
+            return cur;
+        }
+        let Some(surv) = run.survivals else {
+            return cur;
+        };
+        let k = self.plan.desc.n_expert_used;
+        let mut active = cur;
+        while active > 3 {
+            let t = active - 1;
+            if surv.get(t).copied().unwrap_or(1.0) >= 0.25 {
+                break;
+            }
+            let mut added = 0usize;
+            for j in 0..k {
+                let e = tss[t].ids[j];
+                if !(0..t).any(|p| tss[p].ids[..k].contains(&e)) {
+                    added += 1;
+                }
+            }
+            if added >= 4 {
+                active = t;
+            } else {
+                break;
+            }
+        }
+        if active < cur && tid == 0 {
+            run.active_lanes.store(active, Relaxed);
+        }
+        active
+    }
+
     /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=1`):
     /// - 1-lane with `k % nt == 0`: static expert partitioning + static `down_shexp` row split.
     /// - 1-lane with `k > nt && k % nt != 0`: hybrid Wave-1 L1-fused (`full = k - k % nt` whole
@@ -5254,15 +6012,23 @@ impl<'a> Engine<'a> {
     ///   `nu >= 5` token-half splitting and fine-grained `down_shexp` chunks.
     /// Writes slot-indexed partials into `self.epart`; reduced deterministically in slot order
     /// after ONE barrier in the next phase entry (`moe_reduce_into_xin`).
-    fn moe_fused_run(&self, ctx: &mut Ctx, tss: &mut [ThreadState], l: usize, tid: usize) {
+    fn moe_fused_run(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        l: usize,
+        tid: usize,
+        run: &Run,
+    ) -> usize {
         let d = &self.plan.desc;
-        let n = tss.len();
         let k = d.n_expert_used;
         let ne = d.n_embd;
         let nt = self.plan.nthreads;
         for (ln, ts) in tss.iter_mut().enumerate() {
             self.route(ts, l, ln);
         }
+        let n = self.maybe_drop_lanes(run, tss, l, tid);
+        let tss = &mut tss[..n];
         let mut sh_quantized = false;
         if n == 1 && k % nt == 0 {
             let j0 = k * tid / nt;
@@ -5275,7 +6041,7 @@ impl<'a> Engine<'a> {
             let r0 = (ng * tid / nt) * 8;
             let r1 = (ng * (tid + 1) / nt) * 8;
             self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
-            return;
+            return n;
         }
         if n == 1 && k > nt && k % nt != 0 {
             // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
@@ -5366,7 +6132,7 @@ impl<'a> Engine<'a> {
             if sa < sb {
                 self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized);
             }
-            return;
+            return n;
         }
         // Build deterministic task list of active experts bucketed by lane-count `nu` descending
         // (LPT scheduling: hot nu >= 5 experts split into 2 token-halves to eliminate straggler tail).
@@ -5481,6 +6247,7 @@ impl<'a> Engine<'a> {
                 self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
             }
         }
+        n
     }
 
     /// Deterministic slot-order reduction of `self.epart` + `self.x1` directly into `ts.xin`
@@ -5530,13 +6297,21 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn moe_gate_up(&self, tss: &mut [ThreadState], l: usize, tid: usize, units: Range<usize>) {
+    fn moe_gate_up(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        tid: usize,
+        units: Range<usize>,
+        run: &Run,
+    ) -> usize {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
-        let n = tss.len();
         for (ln, ts) in tss.iter_mut().enumerate() {
             self.route(ts, l, ln);
         }
+        let n = self.maybe_drop_lanes(run, tss, l, tid);
+        let tss = &mut tss[..n];
         if self.trace.is_some() && tid == 0 {
             let ts = &tss[0];
             self.tr("ffn_moe_probs", Some(l), d.n_expert, 0, &ts.probs.clone());
@@ -5675,6 +6450,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        n
     }
 
     fn moe_down(&self, tss: &mut [ThreadState], l: usize, rows: Range<usize>) {
@@ -6282,5 +7058,899 @@ mod w4c_oryon_tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod w5c_tests {
+    use super::*;
+    use crate::desc::{Arch, ModelDesc};
+    use crate::testkit::{GgufWriter, MINI_DENSE_FF};
+    use crate::weights::{Backing, LoadOptions, Verify, WeightStore};
+    use gguf::{GgmlType, Gguf};
+    use sched::Pool;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn same_bits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    fn write_minicpm5_6layer_model(path: &Path) {
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "minicpm5_moe";
+        let vocab = 64u64;
+        let e = 256u64;
+        let nh = 8u64;
+        let nkvh = 2u64;
+        let hd = 64u64;
+        let aw = nh * hd;
+        let kvw = nkvh * hd;
+        let n_exp = 128u64;
+        let k_used = 8u64;
+        let ff_exp = 256u64;
+        let n_layer = 6u64;
+
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_layer as u32),
+            ("leading_dense_block_count", 1),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", MINI_DENSE_FF as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 4096),
+            ("expert_count", n_exp as u32),
+            ("expert_used_count", k_used as u32),
+            ("expert_shared_count", 1),
+            ("expert_feed_forward_length", ff_exp as u32),
+            ("expert_gating_func", 2),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+        w.f32(&format!("{a}.rope.freq_base"), 5_000_000.0);
+        w.bool(&format!("{a}.expert_weights_norm"), true);
+        w.f32(&format!("{a}.expert_weights_scale"), 3.66);
+
+        let (q4, q6, f32_) = (GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::F32);
+        // Zero-mean signed Q8_0 embeddings so distinct tokens have near-orthogonal vectors and
+        // route to distinct experts at l >= 4 (unlike biased Q4_K testkit embeddings).
+        {
+            let blocks_per_row = (e / 32) as usize;
+            let mut emb = Vec::with_capacity(vocab as usize * blocks_per_row * 34);
+            let mut st = 0x1234_5678_9abc_def1u64;
+            let scale_f16: u16 = 0x2c00; // f16 0.0625
+            for _ in 0..(vocab as usize * blocks_per_row) {
+                emb.extend_from_slice(&scale_f16.to_le_bytes());
+                for _ in 0..32 {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    emb.push((st >> 56) as u8);
+                }
+            }
+            w.tensors.push((
+                "token_embd.weight".into(),
+                vec![e, vocab],
+                GgmlType::Q8_0,
+                emb,
+            ));
+        }
+        w.tensor("output_norm.weight", &[e], f32_, 102);
+        w.tensor("output.weight", &[e, vocab], q6, 103);
+
+        for il in 0..n_layer {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 400 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], f32_, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], q4, s + 1);
+            w.tensor(&p("attn_gate.weight"), &[e, aw], q4, s + 2);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], q4, s + 3);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], q6, s + 4);
+            w.tensor(&p("attn_output.weight"), &[aw, e], q4, s + 5);
+            w.tensor(&p("ffn_norm.weight"), &[e], f32_, s + 6);
+            if il == 0 {
+                w.tensor(&p("ffn_gate.weight"), &[e, MINI_DENSE_FF], q4, s + 7);
+                w.tensor(&p("ffn_up.weight"), &[e, MINI_DENSE_FF], q4, s + 8);
+                w.tensor(&p("ffn_down.weight"), &[MINI_DENSE_FF, e], q6, s + 9);
+            } else {
+                // Give router non-periodic pseudo-random weights and zero selection bias so
+                // distinct tokens route to diverse experts (exercising lane-drop >= 4 unique experts).
+                let r_elems = (e * n_exp) as usize;
+                let mut r_bytes = Vec::with_capacity(r_elems * 4);
+                let mut st = (s + 10).wrapping_mul(6364136223846793005).wrapping_add(1);
+                for _ in 0..r_elems {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let v = (((st >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0) * 0.5;
+                    r_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                w.tensors
+                    .push((p("ffn_gate_inp.weight"), vec![e, n_exp], f32_, r_bytes));
+                w.tensors.push((
+                    p("exp_probs_b.bias"),
+                    vec![n_exp],
+                    f32_,
+                    vec![0u8; (n_exp as usize) * 4],
+                ));
+                w.tensor(&p("ffn_gate_exps.weight"), &[e, ff_exp, n_exp], q4, s + 12);
+                w.tensor(&p("ffn_up_exps.weight"), &[e, ff_exp, n_exp], q4, s + 13);
+                w.tensor(&p("ffn_down_exps.weight"), &[ff_exp, e, n_exp], q6, s + 14);
+                w.tensor(&p("ffn_gate_shexp.weight"), &[e, ff_exp], q4, s + 15);
+                w.tensor(&p("ffn_up_shexp.weight"), &[e, ff_exp], q4, s + 16);
+                w.tensor(&p("ffn_down_shexp.weight"), &[ff_exp, e], q6, s + 17);
+            }
+        }
+        w.write(path);
+    }
+
+    fn write_nanbeige_mini_model(path: &Path, skip_loop_final_norm: bool) {
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let vocab = 64u64;
+        let e = 256u64;
+        let nh = 8u64;
+        let nkvh = 2u64;
+        let hd = 64u64;
+        let aw = nh * hd;
+        let kvw = nkvh * hd;
+        let ff = 512u64;
+        let n_blocks = 2u64;
+
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", u32::from(skip_loop_final_norm)),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 4096),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+
+        let (q6, q8, f32_) = (GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::F32);
+        w.tensor("token_embd.weight", &[e, vocab], q8, 201);
+        w.tensor("output_norm.weight", &[e], f32_, 202);
+        w.tensor("output.weight", &[e, vocab], q8, 203);
+
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 500 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], f32_, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], q8, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], q8, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], q8, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], q6, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], f32_, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], q6, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], q6, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], q6, s + 8);
+        }
+        w.write(path);
+    }
+
+    fn load_test_parts(path: &Path, nth: usize) -> (Plan, WeightStore, Pool) {
+        let g = Gguf::open(path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, nth, 512).unwrap();
+        plan.check_coverage().unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            cancel: None,
+        };
+        let ws = WeightStore::load(g, &plan, &opt).unwrap();
+        let avail = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
+        let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
+        (plan, ws, pool)
+    }
+
+    fn cfg512() -> EngineConfig {
+        EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        }
+    }
+
+    #[test]
+    fn minicpm5_verify_tree_commit_tree_bit_identical_f16_and_kv8() {
+        let dir = std::env::temp_dir().join(format!("oxe-w5c-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcpm5_6l.gguf");
+        write_minicpm5_6layer_model(&path);
+
+        let prefix = [3u32, 11, 27, 5, 42];
+        // Branching 8-node tree:
+        //        0
+        //      /   \
+        //     1     4
+        //    / \     \
+        //   2   6     5
+        //   |   |
+        //   3   7
+        let tree_toks = [7u32, 19, 31, 45, 12, 23, 51, 60];
+        let parents = [-1i32, 0, 1, 2, 0, 4, 1, 6];
+        let spec = fattn::TreeSpec::from_parents(&parents).unwrap();
+        let follow_tok = 9u32;
+
+        // Test linear chain AND branching 8-node tree across:
+        // - f16 per-head (min_kv = 1024), f16 tiled (min_kv = 0, fused = false), f16 fused (fused = true)
+        // - KV8 tiled (fused = false) and KV8 fused fattn_q8 (fused = true)
+        for &(kv_type, attn_fused, force_tiled) in &[
+            (None, false, false),             // f16 per-head
+            (None, false, true),              // f16 tiled
+            (None, true, true),               // f16 fused Fa
+            (Some(KvType::KV8), false, true), // KV8 tiled
+            (Some(KvType::KV8), true, true),  // KV8 fused FaQ8
+        ] {
+            for nth in [1usize, 4] {
+                let (plan, ws, pool) = load_test_parts(&path, nth);
+                let make_eng = || {
+                    let mut e = Engine::with_options(
+                        &plan,
+                        &ws,
+                        cfg512(),
+                        EngineOptions {
+                            verify_lanes: 8,
+                            mtp: None,
+                            kv_type,
+                        },
+                    )
+                    .unwrap();
+                    e.set_attn_fused(attn_fused);
+                    if attn_fused {
+                        e.set_attn_fused_min_kv(0, 0);
+                    }
+                    if force_tiled {
+                        e.attn_min_kv = 0;
+                    } else {
+                        e.attn_min_kv = 4096;
+                    }
+                    e
+                };
+
+                // 1) Branching 8-node tree verification after a non-empty prefix
+                let tree_eng = make_eng();
+                for &t in &prefix {
+                    tree_eng.step(&pool, t);
+                }
+                let got_am = tree_eng.verify_tree(&pool, &tree_toks, &parents);
+
+                // Compare EVERY single tree lane's logits bit-identically against sequential step()!
+                for ln in 0..tree_toks.len() {
+                    let ref_eng = make_eng();
+                    for &t in &prefix {
+                        ref_eng.step(&pool, t);
+                    }
+                    let d_ln = spec.depth[ln] as usize;
+                    let mut ref_am = u32::MAX;
+                    for k in 0..=d_ln {
+                        let anc_ln = spec.anc[ln][k] as usize;
+                        ref_am = ref_eng.step(&pool, tree_toks[anc_ln]);
+                    }
+                    assert_eq!(
+                        got_am[ln], ref_am,
+                        "verify_tree argmax mismatch kv={kv_type:?} fused={attn_fused} tiled={force_tiled} nt={nth} ln={ln}"
+                    );
+                    assert!(
+                        same_bits(tree_eng.logits_lane(ln), ref_eng.logits()),
+                        "verify_tree logits not bit-identical kv={kv_type:?} fused={attn_fused} tiled={force_tiled} nt={nth} ln={ln}"
+                    );
+                }
+
+                // 2) commit_tree on non-linear accepted branch [0, 1, 6, 7], then step(follow_tok)!
+                let accepted_path = [0usize, 1, 6, 7];
+                tree_eng.commit_tree(&accepted_path);
+                assert_eq!(tree_eng.pos(), prefix.len() + accepted_path.len());
+                let after_tree = tree_eng.step(&pool, follow_tok);
+
+                let ref_eng = make_eng();
+                for &t in &prefix {
+                    ref_eng.step(&pool, t);
+                }
+                for &ln in &accepted_path {
+                    ref_eng.step(&pool, tree_toks[ln]);
+                }
+                let after_ref = ref_eng.step(&pool, follow_tok);
+                assert_eq!(after_tree, after_ref);
+                assert!(
+                    same_bits(tree_eng.logits(), ref_eng.logits()),
+                    "post-commit_tree step logits not bit-identical kv={kv_type:?} fused={attn_fused} tiled={force_tiled} nt={nth}"
+                );
+
+                // 3) Linear chain via verify_tree matches sequential step() bit-identically!
+                let lin_parents = [-1i32, 0, 1, 2, 3, 4];
+                let lin_toks = [1u32, 2, 3, 4, 5, 6];
+                let lin_eng = make_eng();
+                let lin_am = lin_eng.verify_tree(&pool, &lin_toks, &lin_parents);
+                let seq_eng = make_eng();
+                for (ln, &t) in lin_toks.iter().enumerate() {
+                    let am = seq_eng.step(&pool, t);
+                    assert_eq!(lin_am[ln], am);
+                    assert!(same_bits(lin_eng.logits_lane(ln), seq_eng.logits()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn minicpm5_mid_verify_lane_dropping_lossless_parity() {
+        let dir = std::env::temp_dir().join(format!("oxe-w5c-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcpm5_6l_drop.gguf");
+        write_minicpm5_6layer_model(&path);
+
+        let (plan, ws, pool) = load_test_parts(&path, 4);
+        let toks = [3u32, 17, 29, 44, 58, 7];
+        let low_surv = [1.0f32, 0.9, 0.8, 0.1, 0.05, 0.01];
+        let high_surv = [1.0f32; 6];
+
+        for &moe_fused in &[true, false] {
+            let mut ref_eng = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            ref_eng.set_moe_fused(moe_fused);
+            let mut ref_logits = Vec::new();
+            let mut ref_am = Vec::new();
+            for &t in &toks {
+                ref_am.push(ref_eng.step(&pool, t));
+                ref_logits.push(ref_eng.logits().to_vec());
+            }
+
+            // High survival keeps all 6 lanes
+            let mut eng_hi = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            eng_hi.set_moe_fused(moe_fused);
+            let (am_hi, active_hi) = eng_hi.verify_with_survivals(&pool, &toks, None, &high_surv);
+            assert_eq!(active_hi, 6);
+            for ln in 0..6 {
+                assert_eq!(am_hi[ln], ref_am[ln]);
+                assert!(same_bits(eng_hi.logits_lane(ln), &ref_logits[ln]));
+            }
+
+            // Low trailing survivals drop tail lanes at MoE layers l >= 4 while staying 100%
+            // bit-identical for all surviving lanes 0..active!
+            let mut eng_lo = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            eng_lo.set_moe_fused(moe_fused);
+            let (am_lo, active_lo) = eng_lo.verify_with_survivals(&pool, &toks, None, &low_surv);
+            assert!(
+                (3..6).contains(&active_lo),
+                "expected mid-verify lane drop to shrink active from 6 into 3..6 (got {active_lo})"
+            );
+            for ln in 0..active_lo {
+                assert_eq!(am_lo[ln], ref_am[ln]);
+                assert!(
+                    same_bits(eng_lo.logits_lane(ln), &ref_logits[ln]),
+                    "surviving lane {ln} (active={active_lo}, moe_fused={moe_fused}) differs from step()"
+                );
+            }
+            for &dropped in &am_lo[active_lo..MAX_LANES] {
+                assert_eq!(dropped, u32::MAX);
+            }
+            // Committing surviving prefix and continuing step() stays 100% bit-identical!
+            eng_lo.commit(active_lo);
+            let next_tok = 15u32;
+            let got_next = eng_lo.step(&pool, next_tok);
+            let mut ref2 = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            ref2.set_moe_fused(moe_fused);
+            for &t in &toks[..active_lo] {
+                ref2.step(&pool, t);
+            }
+            let ref_next = ref2.step(&pool, next_tok);
+            assert_eq!(got_next, ref_next);
+            assert!(same_bits(eng_lo.logits(), ref2.logits()));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nanbeige_looped_transformer_prefill_verify_tree_and_loop1_self_spec_parity() {
+        let dir = std::env::temp_dir().join(format!("oxe-w5c-nb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for &skip_norm in &[false, true] {
+            let path = dir.join(format!("nanbeige_skip_{skip_norm}.gguf"));
+            write_nanbeige_mini_model(&path, skip_norm);
+            let (plan, ws, pool) = load_test_parts(&path, 4);
+            assert_eq!(plan.desc.arch_kind(), Arch::Nanbeige);
+            assert_eq!(plan.desc.n_blocks, 2);
+            assert_eq!(plan.desc.num_loops, 2);
+            assert_eq!(plan.desc.n_layer, 4);
+            assert_eq!(plan.desc.n_attention(), 4);
+            assert_eq!(plan.desc.skip_loop_final_norm, skip_norm);
+            assert!(!plan.desc.has_attn_gate);
+            // Weight deduplication check: 4 logical layers share 2 physical blocks (identical Tids)!
+            assert_eq!(plan.layers[0].attn_norm, plan.layers[2].attn_norm);
+            assert_eq!(plan.layers[1].post_norm, plan.layers[3].post_norm);
+
+            let prompt = [2u32, 11, 25, 39, 51, 8];
+            let eng_step = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            let mut step_tok = 0u32;
+            for &t in &prompt {
+                step_tok = eng_step.step(&pool, t);
+            }
+            let step_logits = eng_step.logits().to_vec();
+
+            // 1) Prefill matches sequential 1-token step()!
+            let eng_pf = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            let pf_tok = eng_pf.prefill(&pool, &prompt, 1).unwrap();
+            assert_eq!(pf_tok, step_tok);
+            let max_diff = eng_pf
+                .logits()
+                .iter()
+                .zip(&step_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "nanbeige prefill vs step max_diff={max_diff} (skip_norm={skip_norm})"
+            );
+
+            // 2) verify_tree + commit_tree matches sequential step() bit-identically!
+            let tree_toks = [step_tok, 4, 15, 22, 33];
+            let parents = [-1i32, 0, 1, 0, 3];
+            let eng_tree = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            for &t in &prompt {
+                eng_tree.step(&pool, t);
+            }
+            let am = eng_tree.verify_tree(&pool, &tree_toks, &parents);
+            // Check non-linear branch [0, 3, 4]
+            let ref_br = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            for &t in &prompt {
+                ref_br.step(&pool, t);
+            }
+            for &ln in &[0usize, 3, 4] {
+                let r_am = ref_br.step(&pool, tree_toks[ln]);
+                assert_eq!(am[ln], r_am);
+                assert!(same_bits(eng_tree.logits_lane(ln), ref_br.logits()));
+            }
+
+            // 3) Loop-1 zero-RAM self-speculative draft + 2-loop verify matches full 2-loop step()
+            //    100% bit-identically over 12 generated tokens!
+            let mut ref_gen = Vec::new();
+            let mut tok = step_tok;
+            for _ in 0..12 {
+                ref_gen.push(tok);
+                tok = eng_step.step(&pool, tok);
+            }
+
+            let eng_spec = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            for &t in &prompt {
+                eng_spec.step(&pool, t);
+            }
+            let mut spec_gen = Vec::new();
+            let mut cur = step_tok;
+            while spec_gen.len() < 12 {
+                let drafts = eng_spec.draft_loop1_self_spec(&pool, cur, 3);
+                let mut batch = Vec::with_capacity(1 + drafts.len());
+                batch.push(cur);
+                batch.extend_from_slice(&drafts);
+                let verified = eng_spec.verify(&pool, &batch);
+                let mut accepted = 0usize;
+                for i in 0..drafts.len() {
+                    if verified[i] == drafts[i] {
+                        accepted += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let emit_n = (accepted + 1).min(12 - spec_gen.len());
+                for &b in batch.iter().take(emit_n) {
+                    spec_gen.push(b);
+                }
+                eng_spec.commit(accepted + 1);
+                cur = verified[accepted];
+            }
+            assert_eq!(
+                spec_gen, ref_gen,
+                "Loop-1 self-spec greedy sequence must match full 2-loop decode bit-identically"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "live real-model benchmark against /mnt/data/models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q6_K.gguf"]
+    fn nanbeige_real_model_live_verify_and_self_spec() {
+        let model_path = Path::new("/mnt/data/models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q6_K.gguf");
+        assert!(
+            model_path.exists(),
+            "missing real model {}",
+            model_path.display()
+        );
+        let nthreads = 8usize;
+        let t_load = Instant::now();
+        let g = Gguf::open(model_path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        assert_eq!(desc.arch_kind(), Arch::Nanbeige);
+        assert_eq!(desc.n_blocks, 22);
+        assert_eq!(desc.num_loops, 2);
+        assert_eq!(desc.n_layer, 44);
+        assert!(!desc.skip_loop_final_norm);
+        let plan = Plan::build(&g.header, &desc, nthreads, 2048).unwrap();
+        plan.check_coverage().unwrap();
+        let opt = LoadOptions {
+            backing: Backing::File,
+            verify: Verify::Sample,
+            threads: nthreads,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            cancel: None,
+        };
+        let ws = WeightStore::load(g, &plan, &opt).unwrap();
+        let load_s = t_load.elapsed().as_secs_f64();
+
+        let avail = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let cpus: Vec<usize> = (0..nthreads).map(|i| avail - 1 - (i % avail)).collect();
+        let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
+
+        let cfg = EngineConfig {
+            n_ctx: 2048,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eng = Engine::with_options(
+            &plan,
+            &ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: 5,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+
+        // Read SPM token table directly from GGUF for human-readable output decoding.
+        let tok_strings: Vec<String> = {
+            use std::io::{BufReader, Read};
+            let f = std::fs::File::open(model_path).unwrap();
+            let mut r = BufReader::with_capacity(1 << 20, f);
+            let mut b4 = [0u8; 4];
+            let mut b8 = [0u8; 8];
+            r.read_exact(&mut b4).unwrap();
+            r.read_exact(&mut b4).unwrap();
+            r.read_exact(&mut b8).unwrap();
+            r.read_exact(&mut b8).unwrap();
+            let n_kv = u64::from_le_bytes(b8);
+            fn read_str(r: &mut impl Read) -> String {
+                let mut b8 = [0u8; 8];
+                r.read_exact(&mut b8).unwrap();
+                let n = u64::from_le_bytes(b8) as usize;
+                let mut v = vec![0u8; n];
+                r.read_exact(&mut v).unwrap();
+                String::from_utf8_lossy(&v).into_owned()
+            }
+            fn skip_val(r: &mut impl Read, ty: u32) {
+                match ty {
+                    0 | 1 | 7 => {
+                        let mut b = [0u8; 1];
+                        r.read_exact(&mut b).unwrap();
+                    }
+                    2 | 3 => {
+                        let mut b = [0u8; 2];
+                        r.read_exact(&mut b).unwrap();
+                    }
+                    4..=6 => {
+                        let mut b = [0u8; 4];
+                        r.read_exact(&mut b).unwrap();
+                    }
+                    10..=12 => {
+                        let mut b = [0u8; 8];
+                        r.read_exact(&mut b).unwrap();
+                    }
+                    8 => {
+                        let _ = read_str(r);
+                    }
+                    9 => {
+                        let mut b4 = [0u8; 4];
+                        let mut b8 = [0u8; 8];
+                        r.read_exact(&mut b4).unwrap();
+                        r.read_exact(&mut b8).unwrap();
+                        let at = u32::from_le_bytes(b4);
+                        let an = u64::from_le_bytes(b8);
+                        for _ in 0..an {
+                            skip_val(r, at);
+                        }
+                    }
+                    _ => panic!("unknown gguf type {ty}"),
+                }
+            }
+            let mut out = Vec::new();
+            for _ in 0..n_kv {
+                let k = read_str(&mut r);
+                r.read_exact(&mut b4).unwrap();
+                let ty = u32::from_le_bytes(b4);
+                if k == "tokenizer.ggml.tokens" && ty == 9 {
+                    r.read_exact(&mut b4).unwrap();
+                    r.read_exact(&mut b8).unwrap();
+                    let an = u64::from_le_bytes(b8) as usize;
+                    out.reserve(an);
+                    for _ in 0..an {
+                        out.push(read_str(&mut r));
+                    }
+                    break;
+                } else {
+                    skip_val(&mut r, ty);
+                }
+            }
+            out
+        };
+        let lookup = |s: &str| -> u32 {
+            tok_strings
+                .iter()
+                .position(|t| t == s)
+                .unwrap_or_else(|| panic!("token {s:?} not found")) as u32
+        };
+        let decode_toks = |ids: &[u32]| -> String {
+            let mut s = String::new();
+            for &id in ids {
+                if let Some(p) = tok_strings.get(id as usize) {
+                    if let Some(h) = p.strip_prefix("<0x").and_then(|x| x.strip_suffix('>')) {
+                        if let Ok(b) = u8::from_str_radix(h, 16) {
+                            s.push(b as char);
+                            continue;
+                        }
+                    }
+                    s.push_str(&p.replace('\u{2581}', " "));
+                }
+            }
+            s
+        };
+
+        // Construct a clean chat prompt using exact Nanbeige4.3 tokens (no thinking for direct answer):
+        // <|im_start|>user\nWrite a short Python function to compute Fibonacci numbers.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+        let nl = lookup("<0x0A>");
+        let prompt: Vec<u32> = vec![
+            lookup("<|im_start|>"),
+            lookup("user"),
+            nl,
+            lookup("\u{2581}Write"),
+            lookup("\u{2581}a"),
+            lookup("\u{2581}short"),
+            lookup("\u{2581}Python"),
+            lookup("\u{2581}function"),
+            lookup("\u{2581}to"),
+            lookup("\u{2581}compute"),
+            lookup("\u{2581}Fib"),
+            lookup("onacci"),
+            lookup("\u{2581}numbers"),
+            lookup("."),
+            lookup("<|im_end|>"),
+            nl,
+            lookup("<|im_start|>"),
+            lookup("assistant"),
+            nl,
+            lookup("<think>"),
+            nl,
+            nl,
+            lookup("</think>"),
+            nl,
+            nl,
+        ];
+
+        let t_pf = Instant::now();
+        let first_tok = eng.prefill(&pool, &prompt, 1).unwrap();
+        let pf_dt = t_pf.elapsed().as_secs_f64();
+        let pf_tps = prompt.len() as f64 / pf_dt;
+
+        let n_gen = 48usize;
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let t_dec = Instant::now();
+        let mut cur = first_tok;
+        for _ in 0..n_gen {
+            plain_toks.push(cur);
+            cur = eng.step(&pool, cur);
+        }
+        let dec_dt = t_dec.elapsed().as_secs_f64();
+        let dec_tps = n_gen as f64 / dec_dt;
+        let plain_text = decode_toks(&plain_toks);
+
+        // Now run Loop-1 zero-RAM self-speculative decode (draft_k = 3) over the exact same 48 tokens!
+        eng.reset();
+        let first_spec = eng.prefill(&pool, &prompt, 1).unwrap();
+        assert_eq!(first_spec, first_tok);
+        let mut spec_toks = Vec::with_capacity(n_gen);
+        let mut cur_s = first_spec;
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
+        let mut spec_steps = 0usize;
+        let t_spec = Instant::now();
+        while spec_toks.len() < n_gen {
+            let drafts = eng.draft_loop1_self_spec(&pool, cur_s, 3);
+            let mut batch = Vec::with_capacity(1 + drafts.len());
+            batch.push(cur_s);
+            batch.extend_from_slice(&drafts);
+            let verified = eng.verify(&pool, &batch);
+            let mut acc = 0usize;
+            for i in 0..drafts.len() {
+                if verified[i] == drafts[i] {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            total_drafted += drafts.len();
+            total_accepted += acc;
+            spec_steps += 1;
+            let take_n = (acc + 1).min(n_gen - spec_toks.len());
+            for &b in batch.iter().take(take_n) {
+                spec_toks.push(b);
+            }
+            eng.commit(acc + 1);
+            cur_s = verified[acc];
+        }
+        let spec_dt = t_spec.elapsed().as_secs_f64();
+        let spec_tps = n_gen as f64 / spec_dt;
+
+        let mem = crate::load::memory_report();
+        let rss_mb = mem
+            .iter()
+            .find(|(k, _)| k == "VmRSS")
+            .map(|(_, v)| *v as f64 / 1024.0)
+            .unwrap_or(0.0);
+        let hwm_mb = mem
+            .iter()
+            .find(|(k, _)| k == "VmHWM")
+            .map(|(_, v)| *v as f64 / 1024.0)
+            .unwrap_or(0.0);
+
+        eprintln!("=== Nanbeige4.3-3B-Q6_K Live Verification ===");
+        eprintln!("load: {load_s:.2}s | VmRSS: {rss_mb:.1} MiB | VmHWM: {hwm_mb:.1} MiB");
+        eprintln!(
+            "prefill: {} tok in {:.3}s ({pf_tps:.1} tok/s) | decode({n_gen}): {:.3}s ({dec_tps:.2} tok/s)",
+            prompt.len(),
+            pf_dt,
+            dec_dt
+        );
+        eprintln!(
+            "Loop-1 self-spec (k=3): {:.3}s ({spec_tps:.2} tok/s) | accepted {total_accepted}/{total_drafted} ({:.1}%) | avg {:.2} tok/step over {spec_steps} steps",
+            spec_dt,
+            if total_drafted > 0 { 100.0 * total_accepted as f64 / total_drafted as f64 } else { 0.0 },
+            n_gen as f64 / spec_steps as f64
+        );
+        eprintln!("output:\n{plain_text}");
+        assert_eq!(
+            spec_toks, plain_toks,
+            "Loop-1 self-spec must match full 2-loop greedy output 100% bit-identically!"
+        );
+        assert!(
+            plain_text.contains("def ") || plain_text.contains("fib") || plain_text.contains("Fib"),
+            "expected coherent Python Fibonacci output, got: {plain_text:?}"
+        );
     }
 }

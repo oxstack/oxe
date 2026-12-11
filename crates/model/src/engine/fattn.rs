@@ -25,6 +25,78 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::MAX_LANES;
 
+/// Precomputed topology for tree verification (up to `MAX_LANES` = 8 nodes in topological order:
+/// `parents[0] == -1`, and for `ln >= 1`, `0 <= parents[ln] < ln`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeSpec {
+    pub n: usize,
+    pub parents: [i32; MAX_LANES],
+    /// Depth of each lane (`depth[0] == 0`, `depth[ln] == depth[parents[ln]] + 1`).
+    pub depth: [u8; MAX_LANES],
+    /// Bit `j` is set iff `j == ln` or `j` is an ancestor of `ln`.
+    pub mask: [u8; MAX_LANES],
+    /// Root-to-`ln` ancestor list `anc[ln][0..=depth[ln]]` (`anc[ln][0] == 0`, `anc[ln][d] == ln`).
+    pub anc: [[u8; MAX_LANES]; MAX_LANES],
+    /// True iff `anc[ln][k] == k` for all `k <= depth[ln]`.
+    pub linear: [bool; MAX_LANES],
+}
+
+impl TreeSpec {
+    pub fn from_parents(parents: &[i32]) -> Result<TreeSpec, String> {
+        let n = parents.len();
+        if n == 0 || n > MAX_LANES {
+            return Err(format!("tree size {n} out of range 1..={MAX_LANES}"));
+        }
+        if parents[0] != -1 {
+            return Err(format!(
+                "tree root parents[0] must be -1, got {}",
+                parents[0]
+            ));
+        }
+        let mut spec = TreeSpec {
+            n,
+            parents: [-1; MAX_LANES],
+            depth: [0; MAX_LANES],
+            mask: [0; MAX_LANES],
+            anc: [[0; MAX_LANES]; MAX_LANES],
+            linear: [false; MAX_LANES],
+        };
+        spec.parents[0] = -1;
+        spec.depth[0] = 0;
+        spec.mask[0] = 1;
+        spec.anc[0][0] = 0;
+        spec.linear[0] = true;
+        for ln in 1..n {
+            let p = parents[ln];
+            if p < 0 || (p as usize) >= ln {
+                return Err(format!(
+                    "tree parents[{ln}] = {p} must be in 0..{ln} (topological order)"
+                ));
+            }
+            let pu = p as usize;
+            let d = spec.depth[pu] + 1;
+            spec.parents[ln] = p;
+            spec.depth[ln] = d;
+            spec.mask[ln] = spec.mask[pu] | (1u8 << ln);
+            let parent_anc = spec.anc[pu];
+            spec.anc[ln][..d as usize].copy_from_slice(&parent_anc[..d as usize]);
+            spec.anc[ln][d as usize] = ln as u8;
+            spec.linear[ln] = spec.linear[pu] && (ln == d as usize);
+        }
+        Ok(spec)
+    }
+
+    #[inline]
+    pub fn is_all_linear(&self) -> bool {
+        self.linear[..self.n].iter().all(|&x| x)
+    }
+
+    #[inline]
+    pub fn max_depth(&self, nl: usize) -> usize {
+        self.depth[..nl].iter().copied().max().unwrap_or(0) as usize
+    }
+}
+
 /// Default positions per work item (a multiple of 32): 128 KiB of K and V^T per KV head and the
 /// scores / weights of 16 columns (16 KiB + 8 KiB) in L1.
 pub const FUSED_CH_DEFAULT: usize = 256;
@@ -68,6 +140,10 @@ pub struct FaScratch {
     pv_scr: Vec<f32>,
     /// Q8_0 fused attention: quantized local V rows for this run's lanes (nl * row_bytes(hd))
     v_local: Vec<u8>,
+    /// Tree verification scratch: dense per-lane V^T chunk for non-linear tree branches
+    vt_lane: Vec<u16>,
+    /// Tree verification scratch: per-lane (m, l) output before scattering into `ml`
+    ml_tmp: Vec<f32>,
 }
 
 /// One attention layer's fused attention for a run of `nl` lanes at positions pos0..pos0+nl
@@ -125,6 +201,21 @@ impl Fa {
         ((self.last() + 1).div_ceil(32) * 32).div_ceil(self.ch)
     }
 
+    /// Last effective position across active lanes (accounting for optional tree depths).
+    #[inline]
+    pub fn last_tree(&self, tree: Option<&TreeSpec>) -> usize {
+        match tree {
+            Some(tr) => self.pos0 + tr.max_depth(self.nl),
+            None => self.last(),
+        }
+    }
+
+    /// Chunks per KV head with optional tree topology.
+    #[inline]
+    pub fn nch_tree(&self, tree: Option<&TreeSpec>) -> usize {
+        ((self.last_tree(tree) + 1).div_ceil(32) * 32).div_ceil(self.ch)
+    }
+
     /// Step 1 (before the barrier): this thread's (KV head, chunk) items.
     ///
     /// # Safety
@@ -167,11 +258,30 @@ impl Fa {
         stats: Option<&[AtomicU64; 3]>,
         kq_f32: bool,
     ) {
+        self.chunks_stats_kq_f32_tree(tid, nth, scr, stats, kq_f32, None)
+    }
+
+    /// [`Self::chunks_stats_kq_f32`] with optional branching tree topology (`tree = Some(..)`).
+    /// Prefix chunks (`e <= pos0`) run identically across all lanes with zero overhead; chunks
+    /// overlapping `[pos0, last]` gather each lane's dense ancestor chain `anc[0..=depth]` so
+    /// the output is bit-identical to sequential 1-token decode along the root-to-lane path.
+    ///
+    /// # Safety
+    /// As [`Self::chunks`].
+    pub unsafe fn chunks_stats_kq_f32_tree(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        stats: Option<&[AtomicU64; 3]>,
+        kq_f32: bool,
+        tree: Option<&TreeSpec>,
+    ) {
         let (hd, group, nl, pos0) = (self.hd, self.group, self.nl, self.pos0);
         let ncol = self.ncol();
-        let last = self.last();
+        let last = self.last_tree(tree);
         let n32 = (last + 1).div_ceil(32) * 32;
-        let nch = self.nch();
+        let nch = self.nch_tree(tree);
         let items = self.nkv * nch;
         let ss = self.ch;
         if scr.s.len() < ncol * ss {
@@ -212,6 +322,104 @@ impl Fa {
                     std::ptr::null(),
                 );
             }
+            let idx = kvh * nch + ch;
+            if let Some(tr) = tree.filter(|_| e > pos0) {
+                let len_full = (s0 + self.ch).min(self.n_ctx) - s0;
+                if scr.ml_tmp.len() < 2 * group {
+                    scr.ml_tmp.resize(2 * group, 0.0);
+                }
+                if scr.vt_lane.len() < hd * len_full {
+                    scr.vt_lane.resize(hd * len_full, 0);
+                }
+                let n_cached = ce.saturating_sub(s0);
+                for ln in 0..nl {
+                    let d = tr.depth[ln] as usize;
+                    let pos_eff = pos0 + d;
+                    let loc_start = s0.max(pos0);
+                    let loc_end = e.min(pos_eff + 1);
+                    for p in loc_start..loc_end {
+                        let k = p - pos0;
+                        let anc_ln = tr.anc[ln][k] as usize;
+                        dot_fn(
+                            hd as i32,
+                            self.k_local[anc_ln].add(kvh * hd),
+                            hd as i64,
+                            1,
+                            qc.add(ln * group * hd),
+                            hd as i64,
+                            group as i32,
+                            s.add(ln * group * ss + (p - s0)),
+                            1,
+                            ss as i64,
+                            std::ptr::null(),
+                        );
+                    }
+                    let nv_ln = (pos_eff + 1).saturating_sub(s0).min(len) as i32;
+                    for g in 0..group {
+                        scr.nv[g] = nv_ln;
+                    }
+                    let (vt_ptr, vt_stride) = if tr.linear[ln] || loc_start >= loc_end {
+                        (self.vt.add(kvh * hd * self.v_stride + s0), self.v_stride)
+                    } else {
+                        for dim in 0..hd {
+                            let dst = &mut scr.vt_lane[dim * len_full..(dim + 1) * len_full];
+                            let src_row = self.vt.add((kvh * hd + dim) * self.v_stride);
+                            if n_cached > 0 {
+                                dst[..n_cached].copy_from_slice(std::slice::from_raw_parts(
+                                    src_row.add(s0),
+                                    n_cached,
+                                ));
+                            }
+                            for p in loc_start..loc_end {
+                                let k = p - pos0;
+                                let anc_ln = tr.anc[ln][k] as usize;
+                                dst[p - s0] = *src_row.add(pos0 + anc_ln);
+                            }
+                            let z0 = (nv_ln.max(0) as usize).min(len_full);
+                            dst[z0..len_full].fill(0);
+                        }
+                        (scr.vt_lane.as_ptr(), len_full)
+                    };
+                    ffi::oxe_attn_fchunk_f16(
+                        s.add(ln * group * ss),
+                        ss as i64,
+                        group as i32,
+                        scr.nv.as_ptr(),
+                        len as i32,
+                        len_full as i32,
+                        self.scale,
+                        vt_ptr,
+                        vt_stride as i64,
+                        hd as i32,
+                        scr.p.as_mut_ptr().add(ln * group * len),
+                        self.part.add(idx * ncol * hd + ln * group * hd),
+                        scr.ml_tmp.as_mut_ptr(),
+                    );
+                    let ml_dst = self.ml.add(idx * 2 * ncol);
+                    for g in 0..group {
+                        *ml_dst.add(ln * group + g) = scr.ml_tmp[g];
+                        *ml_dst.add(ncol + ln * group + g) = scr.ml_tmp[group + g];
+                    }
+                }
+                if let Some(st) = stats {
+                    let (mut full, mut z, mut t) = (0u64, 0u64, 0u64);
+                    for c in 0..ncol {
+                        let d = tr.depth[c / group] as usize;
+                        let nv = (pos0 + d + 1).saturating_sub(s0).min(len);
+                        let w = &scr.p[c * len..c * len + nv];
+                        for b in w.chunks_exact(32) {
+                            let m = b.iter().map(|&x| x & 0x7fff).max().unwrap_or(0);
+                            full += 1;
+                            z += (m == 0) as u64;
+                            t += (m < 0x1400) as u64;
+                        }
+                    }
+                    st[0].fetch_add(full, Relaxed);
+                    st[1].fetch_add(z, Relaxed);
+                    st[2].fetch_add(t, Relaxed);
+                }
+                continue;
+            }
             // this run's rows: row pos0+i is seen by lanes i..nl (their columns are contiguous)
             for p in s0.max(pos0)..e.min(last + 1) {
                 let i = p - pos0;
@@ -232,7 +440,6 @@ impl Fa {
             for (c, v) in scr.nv.iter_mut().enumerate().take(ncol) {
                 *v = (pos0 + c / group + 1).saturating_sub(s0).min(len) as i32;
             }
-            let idx = kvh * nch + ch;
             ffi::oxe_attn_fchunk_f16(
                 s,
                 ss as i64,
@@ -275,9 +482,23 @@ impl Fa {
     /// As [`Self::chunks`]; every item's partial complete; the output elements of this thread's
     /// rows are written by no one else.
     pub unsafe fn merge(&self, tid: usize, nth: usize, scr: &mut FaScratch) {
+        self.merge_tree(tid, nth, scr, None)
+    }
+
+    /// [`Self::merge`] with optional tree topology.
+    ///
+    /// # Safety
+    /// As [`Self::merge`].
+    pub unsafe fn merge_tree(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        tree: Option<&TreeSpec>,
+    ) {
         let (hd, group) = (self.hd, self.group);
         let ncol = self.ncol();
-        let nch = self.nch();
+        let nch = self.nch_tree(tree);
         if scr.w.len() < nch.div_ceil(4) * 4 {
             scr.w.resize(nch.div_ceil(4) * 4, 0.0);
         }
@@ -363,6 +584,19 @@ impl FaQ8 {
         ((self.last() + 1).div_ceil(32) * 32).div_ceil(self.ch)
     }
 
+    #[inline]
+    pub fn last_tree(&self, tree: Option<&TreeSpec>) -> usize {
+        match tree {
+            Some(tr) => self.pos0 + tr.max_depth(self.nl),
+            None => self.last(),
+        }
+    }
+
+    #[inline]
+    pub fn nch_tree(&self, tree: Option<&TreeSpec>) -> usize {
+        ((self.last_tree(tree) + 1).div_ceil(32) * 32).div_ceil(self.ch)
+    }
+
     /// Step 1 (before the single internal barrier): this thread's (KV head, chunk) items.
     ///
     /// # Safety
@@ -376,13 +610,28 @@ impl FaQ8 {
         scr: &mut FaScratch,
         stats: Option<&[AtomicU64; 3]>,
     ) {
+        self.chunks_stats_tree(tid, nth, scr, stats, None)
+    }
+
+    /// [`Self::chunks_stats`] with optional tree topology (`tree = Some(..)`).
+    ///
+    /// # Safety
+    /// As [`Self::chunks_stats`].
+    pub unsafe fn chunks_stats_tree(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        stats: Option<&[AtomicU64; 3]>,
+        tree: Option<&TreeSpec>,
+    ) {
         let (hd, group, nl, pos0) = (self.hd, self.group, self.nl, self.pos0);
         let rb = super::kv8::row_bytes(hd);
         let ncol = self.ncol();
         let nc4 = ncol.div_ceil(4) * 4;
-        let last = self.last();
+        let last = self.last_tree(tree);
         let n32 = (last + 1).div_ceil(32) * 32;
-        let nch = self.nch();
+        let nch = self.nch_tree(tree);
         let items = self.nkv * nch;
         let ss = self.ch;
         if scr.s.len() < ncol * ss {
@@ -424,6 +673,88 @@ impl FaQ8 {
                     ss as i64,
                 );
             }
+            let idx = kvh * nch + ch;
+            if let Some(tr) = tree.filter(|_| e > pos0) {
+                if scr.ml_tmp.len() < 2 * group {
+                    scr.ml_tmp.resize(2 * group, 0.0);
+                }
+                for i in 0..nl {
+                    let dst = &mut scr.v_local[i * rb..(i + 1) * rb];
+                    let vr = std::slice::from_raw_parts(self.vraw[i].add(kvh * hd), hd);
+                    super::kv8::quant_row(vr, dst);
+                }
+                for ln in 0..nl {
+                    let d = tr.depth[ln] as usize;
+                    let pos_eff = pos0 + d;
+                    let loc_start = s0.max(pos0);
+                    let loc_end = e.min(pos_eff + 1);
+                    let n_local = loc_end.saturating_sub(loc_start);
+                    let mut v_loc_ptrs = [std::ptr::null::<u8>(); MAX_LANES];
+                    for (li, p) in (loc_start..loc_end).enumerate() {
+                        let k = p - pos0;
+                        let anc_ln = tr.anc[ln][k] as usize;
+                        ffi::oxe_dot_q8_tile(
+                            hd as i32,
+                            self.k_local[anc_ln].add(kvh * rb),
+                            rb as i64,
+                            1,
+                            qc.add(ln * group * rb),
+                            rb as i64,
+                            group as i32,
+                            s.add(ln * group * ss + (p - s0)),
+                            1,
+                            ss as i64,
+                        );
+                        v_loc_ptrs[li] = scr.v_local.as_ptr().add(anc_ln * rb);
+                    }
+                    let nv_ln = (pos_eff + 1).saturating_sub(s0).min(len) as i32;
+                    for g in 0..group {
+                        scr.nv[g] = nv_ln;
+                    }
+                    ffi::oxe_attn_fchunk_q8(
+                        s.add(ln * group * ss),
+                        ss as i64,
+                        group as i32,
+                        scr.nv.as_ptr(),
+                        len as i32,
+                        self.scale,
+                        self.v.add((kvh * self.n_ctx + s0) * rb),
+                        n_cached as i32,
+                        v_loc_ptrs.as_ptr(),
+                        loc_start.saturating_sub(s0) as i32,
+                        n_local as i32,
+                        rb as i64,
+                        hd as i32,
+                        scr.p.as_mut_ptr().add(ln * group * len),
+                        scr.pv_scr.as_mut_ptr(),
+                        self.part.add(idx * ncol * hd + ln * group * hd),
+                        scr.ml_tmp.as_mut_ptr(),
+                    );
+                    let ml_dst = self.ml.add(idx * 2 * ncol);
+                    for g in 0..group {
+                        *ml_dst.add(ln * group + g) = scr.ml_tmp[g];
+                        *ml_dst.add(ncol + ln * group + g) = scr.ml_tmp[group + g];
+                    }
+                }
+                if let Some(st) = stats {
+                    let (mut full, mut z, mut t) = (0u64, 0u64, 0u64);
+                    for c in 0..ncol {
+                        let d = tr.depth[c / group] as usize;
+                        let nv = (pos0 + d + 1).saturating_sub(s0).min(len);
+                        let w = &scr.p[c * len..c * len + nv];
+                        for b in w.chunks_exact(32) {
+                            let m = b.iter().map(|&x| x & 0x7fff).max().unwrap_or(0);
+                            full += 1;
+                            z += (m == 0) as u64;
+                            t += (m < 0x1400) as u64;
+                        }
+                    }
+                    st[0].fetch_add(full, Relaxed);
+                    st[1].fetch_add(z, Relaxed);
+                    st[2].fetch_add(t, Relaxed);
+                }
+                continue;
+            }
             let loc_start = s0.max(pos0);
             let loc_end = e.min(last + 1);
             let n_local = loc_end.saturating_sub(loc_start);
@@ -451,7 +782,6 @@ impl FaQ8 {
             for (c, v) in scr.nv.iter_mut().enumerate().take(ncol) {
                 *v = (pos0 + c / group + 1).saturating_sub(s0).min(len) as i32;
             }
-            let idx = kvh * nch + ch;
             ffi::oxe_attn_fchunk_q8(
                 s,
                 ss as i64,
@@ -495,9 +825,23 @@ impl FaQ8 {
     /// # Safety
     /// As [`Self::chunks_stats`]; every partial complete.
     pub unsafe fn merge(&self, tid: usize, nth: usize, scr: &mut FaScratch) {
+        self.merge_tree(tid, nth, scr, None)
+    }
+
+    /// [`Self::merge`] with optional tree topology.
+    ///
+    /// # Safety
+    /// As [`Self::merge`].
+    pub unsafe fn merge_tree(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        tree: Option<&TreeSpec>,
+    ) {
         let (hd, group) = (self.hd, self.group);
         let ncol = self.ncol();
-        let nch = self.nch();
+        let nch = self.nch_tree(tree);
         if scr.w.len() < nch.div_ceil(4) * 4 {
             scr.w.resize(nch.div_ceil(4) * 4, 0.0);
         }

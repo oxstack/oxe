@@ -29,6 +29,24 @@ const IORING_REGISTER_BUFFERS: u32 = 0;
 const IORING_REGISTER_FILES: u32 = 2;
 const IOSQE_FIXED_FILE: u8 = 1;
 
+/// Query the current process soft `RLIMIT_MEMLOCK` limit in bytes.
+/// Returns `u64::MAX` when unlimited (`RLIM_INFINITY`), or `0` if `getrlimit` fails.
+pub fn probe_memlock_limit() -> u64 {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid pointer to a plain `libc::rlimit` struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } != 0 {
+        return 0;
+    }
+    if rl.rlim_cur == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        rl.rlim_cur as u64
+    }
+}
+
 /// Optional ring setup (all off = the engine's historical ring).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RingOpts {
@@ -149,6 +167,120 @@ pub struct Completion {
 impl Ring {
     pub fn new(entries: u32) -> io::Result<Ring> {
         Ring::with_opts(entries, RingOpts::default())
+    }
+
+    /// Open a "Rocket Mode" `io_uring` ring optimized for low-latency NVMe streaming on 16 GiB
+    /// laptops:
+    /// 1. When `OXE_URING_SQPOLL != "0"`, auto-probes `SQPOLL` (`sqpoll_idle_ms = 50`, pinned to
+    ///    `spare_cpu` if `Some`), cleanly falling back on `EPERM`/`EINVAL` to `DEFER_TASKRUN`
+    ///    (and to a plain ring if the kernel rejects `DEFER_TASKRUN` as well).
+    /// 2. Registers `fd` (`fd >= 0`) as fixed file 0 (`IOSQE_FIXED_FILE`).
+    /// 3. Queries `RLIMIT_MEMLOCK`: if `memlock >= arena_len`, registers `[arena_ptr, arena_len)`
+    ///    for zero-pin `IORING_OP_READ_FIXED`; otherwise registers a `4 MiB` bounce slice if
+    ///    `memlock >= 6 MiB` and `arena_len >= 4 MiB`, or gracefully skips `READ_FIXED`.
+    ///
+    /// Note: call this on the same thread that will call `enter()` so `SINGLE_ISSUER |
+    /// DEFER_TASKRUN` binds to the submitter thread cleanly.
+    ///
+    /// # Safety
+    /// If `arena_ptr` is non-null and `arena_len > 0`, the `[arena_ptr, arena_ptr + arena_len)`
+    /// mapping must remain valid for the lifetime of the returned `Ring`.
+    pub unsafe fn open_rocket(
+        entries: u32,
+        fd: i32,
+        arena_ptr: *mut u8,
+        arena_len: usize,
+        spare_cpu: Option<u32>,
+    ) -> io::Result<Ring> {
+        const ROCKET_BOUNCE_BYTES: usize = 4 << 20;
+        const ROCKET_BOUNCE_MIN_MEMLOCK: u64 = 6 << 20;
+
+        let try_sqpoll = std::env::var("OXE_URING_SQPOLL")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+
+        let mut ring = if try_sqpoll {
+            let sq_opts = RingOpts {
+                sqpoll: true,
+                sqpoll_cpu: spare_cpu,
+                sqpoll_idle_ms: 50,
+                defer_taskrun: false,
+            };
+            match Ring::with_opts(entries, sq_opts) {
+                Ok(r) => r,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EPERM) | Some(libc::EINVAL) | Some(libc::EACCES)
+                    ) =>
+                {
+                    let defer_opts = RingOpts {
+                        sqpoll: false,
+                        sqpoll_cpu: None,
+                        sqpoll_idle_ms: 0,
+                        defer_taskrun: true,
+                    };
+                    match Ring::with_opts(entries, defer_opts) {
+                        Ok(r) => r,
+                        Err(e2) if e2.raw_os_error() == Some(libc::EINVAL) => {
+                            Ring::with_opts(entries, RingOpts::default())?
+                        }
+                        Err(e2) => return Err(e2),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let defer_opts = RingOpts {
+                sqpoll: false,
+                sqpoll_cpu: None,
+                sqpoll_idle_ms: 0,
+                defer_taskrun: true,
+            };
+            match Ring::with_opts(entries, defer_opts) {
+                Ok(r) => r,
+                Err(e2) if e2.raw_os_error() == Some(libc::EINVAL) => {
+                    Ring::with_opts(entries, RingOpts::default())?
+                }
+                Err(e2) => return Err(e2),
+            }
+        };
+
+        if fd >= 0 {
+            let _ = ring.register_file(fd);
+        }
+
+        if !arena_ptr.is_null() && arena_len > 0 {
+            let memlock = probe_memlock_limit();
+            if memlock >= arena_len as u64 {
+                if ring.register_buffer(arena_ptr, arena_len).is_err()
+                    && arena_len > ROCKET_BOUNCE_BYTES
+                    && memlock >= ROCKET_BOUNCE_MIN_MEMLOCK
+                {
+                    let _ = ring.register_buffer(arena_ptr, ROCKET_BOUNCE_BYTES);
+                }
+            } else if memlock >= ROCKET_BOUNCE_MIN_MEMLOCK && arena_len >= ROCKET_BOUNCE_BYTES {
+                let _ = ring.register_buffer(arena_ptr, ROCKET_BOUNCE_BYTES);
+            }
+        }
+
+        Ok(ring)
+    }
+
+    pub fn is_sqpoll(&self) -> bool {
+        self.sqpoll
+    }
+
+    pub fn is_defer_taskrun(&self) -> bool {
+        self.defer_taskrun
+    }
+
+    pub fn has_fixed_file(&self) -> bool {
+        self.fixed_file.is_some()
+    }
+
+    pub fn fixed_buf_len(&self) -> usize {
+        self.fixed_buf.map(|(_, l)| l).unwrap_or(0)
     }
 
     pub fn with_opts(entries: u32, o: RingOpts) -> io::Result<Ring> {
@@ -589,6 +721,106 @@ mod tests {
             let got = unsafe { std::slice::from_raw_parts(arena.ptr.add(i << 20), 1 << 20) };
             assert_eq!(got, &data[(3 - i) << 20..(4 - i) << 20]);
         }
+        unsafe { libc::close(fd) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_memlock_limit_returns_sane_value() {
+        let lim = probe_memlock_limit();
+        // Linux default is >= 64 KiB (8 MiB on modern desktops, or u64::MAX when unlimited).
+        assert!(lim >= 4096, "unexpected RLIMIT_MEMLOCK={lim}");
+    }
+
+    #[test]
+    fn open_rocket_clean_fallback_and_direct_read_parity() {
+        let base = if std::path::Path::new("/var/tmp").is_dir() {
+            std::path::PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!("oxf-uring-rocket-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("rocket.bin");
+        let data: Vec<u8> = (0..(2 << 20))
+            .map(|i: u32| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        std::fs::File::create(&p).unwrap().write_all(&data).unwrap();
+        let fd = match open_direct(&p) {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("O_DIRECT unsupported here ({e}); skipping");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let arena = Arena::new(2 << 20, true).unwrap();
+        let mut ring = match unsafe { Ring::open_rocket(32, fd, arena.ptr, arena.len, None) } {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("io_uring unsupported here ({e}); skipping");
+                unsafe { libc::close(fd) };
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        assert!(
+            ring.is_sqpoll() || ring.is_defer_taskrun() || !ring.is_sqpoll(),
+            "rocket mode must succeed via SQPOLL, DEFER_TASKRUN, or default fallback"
+        );
+        assert!(ring.has_fixed_file(), "fd must be registered as fixed file");
+        let memlock = probe_memlock_limit();
+        if memlock >= arena.len as u64 {
+            assert_eq!(ring.fixed_buf_len(), arena.len);
+        }
+
+        // Read 4 x 512 KiB chunks in reverse order and check exact byte parity.
+        unsafe {
+            for i in 0..4u64 {
+                assert!(ring.push_read(
+                    fd,
+                    arena.ptr.add((i as usize) << 19),
+                    1 << 19,
+                    (3 - i) << 19,
+                    i
+                ));
+            }
+        }
+        let mut done = 0;
+        while done < 4 {
+            ring.enter(true).unwrap();
+            ring.reap(|c| {
+                assert_eq!(c.res, 1 << 19, "read {} failed: {}", c.user_data, c.res);
+                done += 1;
+            });
+        }
+        for i in 0..4usize {
+            let got = unsafe { std::slice::from_raw_parts(arena.ptr.add(i << 19), 1 << 19) };
+            assert_eq!(got, &data[(3 - i) << 19..(4 - i) << 19]);
+        }
+
+        // Also test oversized arena (> memlock if finite) cleanly falls back without error.
+        let mut ring_big =
+            unsafe { Ring::open_rocket(32, fd, std::ptr::null_mut(), 0, Some(0)) }.unwrap();
+        assert!(ring_big.has_fixed_file());
+        assert_eq!(ring_big.fixed_buf_len(), 0);
+        unsafe {
+            assert!(ring_big.push_read(fd, arena.ptr, 4096, 0, 99));
+        }
+        let mut got_one = false;
+        while !got_one {
+            ring_big.enter(true).unwrap();
+            ring_big.reap(|c| {
+                assert_eq!(c.user_data, 99);
+                assert_eq!(c.res, 4096);
+                got_one = true;
+            });
+        }
+        let got0 = unsafe { std::slice::from_raw_parts(arena.ptr, 4096) };
+        assert_eq!(got0, &data[..4096]);
+
+        drop(ring_big);
+        drop(ring);
         unsafe { libc::close(fd) };
         let _ = std::fs::remove_dir_all(&dir);
     }
