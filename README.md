@@ -4,7 +4,7 @@ High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF mo
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
 Flash SSD-streamed MoE execution.
 
-## Snapdragon X `v0.5.2` Performance (100% Bit-Exact Lossless)
+## Snapdragon X `v0.5.3` Performance (100% Bit-Exact Lossless)
 
 Measured on real Rust source, code, prose, and edit workloads (**CPU + Hexagon v73 HMX NPU prefill** via `--oxe-npu-prefill device`, `--ctx-size 65536`, `--ubatch-size 2048`, SCMI MEMLAT active, **100% bit-exact Plain ↔ Speculative SHA-256 parity**, zero fallbacks, zero errors):
 
@@ -29,7 +29,12 @@ Measured on real Rust source, code, prose, and edit workloads (**CPU + Hexagon v
 >
 > *(The public `linux-aarch64` release tarball ships with `--oxe-npu-prefill device` host support already compiled in and also works CPU-only out of the box if you skip NPU activation. See [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x) below.)*
 
-**What's new in `oxe v0.5.2` (Oryon decode roofline, bare-metal FastRPC/VTCM & 1-command BYO-SDK NPU):**
+**What's new in `oxe v0.5.3` (Wave 5 Hexagon v73 DSP microkernel, tri-heterogeneous async Adreno prefill & zero-failure CMA resilience):**
+- **Wave 5 Hexagon v73 DSP microkernel (`npu/oxn/dsp/`)**: wired 45 TOPS INT8 HMX (`OXN_OP_GEMM_W8A8` with 4-thread HVX FWHT-64 + dynamic INT8 quant, opt-in via `OXN_W8A8`), native `Q4_K`/`Q5_K`/`Q6_K`/`LUT4` dense GEMM on HMX + `cb`-outer weight-stationary loop (`2–4×` less weight DDR traffic on large-K projections), `OXN_OP_BATCH` multi-op command list (up to 64 chained ops in 1 FastRPC ioctl + 1 HMX/HVX lock), and `abuf[2]` inter-slice overlap + `OXN_HC_F_OUT_ACT` in `oxn_hc_chain.c`.
+- **Tri-heterogeneous async Adreno GPU prefill (`vk_attn.rs`, `vk_qsa.rs`)**: bank-conflict-free swizzled SPIR-V (**`1.184×`** faster live Adreno F16 / **`1.118×`** faster Q8_0 DP4A, `cos=1.00000000`), fused MiniCPM5 `attn_gate` epilogue (zero GPU overhead), 2-slot ping-pong async `VkGqaAttn` DualPipe overlapping Adreno GPU with Hexagon HMX + Oryon CPU, and fixed/upgraded async `Qwen4VkQsa` to 2-pass Q14 `OpSUDotAccSat` (`4.1×` lower error, `cos=0.99999997`, zero `SpinBarrier` stalls).
+- **Zero-failure CMA/FastRPC fallback & Snapdragon Linux perf tuner**: automatic graceful fallback to CPU prefill with actionable `cma=512M` diagnostics when Linux CMA is exhausted (`OXE_NPU_STRICT=1` for strict CI fail-fast), plus reversible [`tools/snapdragon-perf-tune.sh`](tools/snapdragon-perf-tune.sh) (`--status` / `--apply` / `--revert` for Adreno `280 → 1107 MHz` governor and CPU `boost=1`).
+
+**Previously in `oxe v0.5.2`:**
 - **Qwen4 Oryon decode roofline & Tree-DFlash2 Turbo (+18% prose, +21% code, +57% edit vs v0.5.1)**: persistent L2-cluster-strided `sched::Pool` executor for `ex_run` (`--wrap=GOMP_barrier` ~200 ns spin barriers), `ROPE` in `ex_pure` (`-20` barriers), HC/ShExp barrier collapse, Exact Union-Pool Verify QSA (`OXE_QSA_VERIFY_UNION=1`), GDN `PRFM`+`STNP`, O(1) incremental pool updates, Mid-Verify Lane Dropping on trees, `Q8_0` DFlash2 default with `32K+2K` hot-vocab draft LM head, and Hybrid `SAM(min>=2) + N-gram + DFlash2` unified trees.
 - **Oryon microkernels, MiniCPM5/Nanbeige `AttnCore+AttnOut` fusion & Hybrid Tree-DSpark (+84% MiniCPM5 edit, +17% Nanbeige 2K)**: cross-row-group `PRFM` (`nb<=2`) across `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`, hoisted `oxe_vl_q6k_1lane`, new SDOT `oxe_vl_q80_1lane` + `q5k`/`q80_nlanes`, fused `AttnCore+AttnOut` (`-28` barriers/tok on MiniCPM5, `-44` on Nanbeige), 3-CL `KV8` prefetch + 2-pass `fchunk_q8`, and Hybrid `SAM(min>=2) + N-gram + DSpark` unified trees (`62.5 → 115.1 tok/s` edit!).
 - **Bare-metal FastRPC poll mode, VTCM double-buffer fix & 2.68× faster Adreno staging**: enabled Linux `FASTRPC_POLL_MODE` / `RPC_POLL_QOS` (`OXN_POLL_MODE=1` default), fixed `pick_c()` double-buffer VTCM pricing (`22 → 6` weight passes on `K=8192` = `3.67×` fewer DDR passes), and cut Adreno `vk_attn` CPU staging overhead `2.68×` (`1.90 → 0.71 ms`).

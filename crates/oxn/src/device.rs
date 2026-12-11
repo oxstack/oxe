@@ -10,7 +10,10 @@ use std::ffi::{c_char, c_int, c_void};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Mutex;
 
-use crate::{Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeFfnArgs};
+use crate::{
+    Backend, BatchArgs, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeFfnArgs, OP_BATCH,
+    OP_GEMM_W8A8,
+};
 
 #[repr(C)]
 struct Opaque {
@@ -861,5 +864,138 @@ impl Backend for Device {
     fn supports_hc_swiglu(&mut self) -> bool {
         let caps = self.query_info_caps();
         (caps & crate::HC_CAP_CHAIN) != 0 && (caps & crate::HC_CAP_SWIGLU) != 0
+    }
+
+    fn supports_gemm_native_quant(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_GEMM_NATIVE_QUANT) != 0
+    }
+
+    fn supports_batch(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_BATCH) != 0
+    }
+
+    fn supports_w8a8(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_GEMM_W8A8) != 0
+    }
+
+    fn supports_hc_out_act(&mut self) -> bool {
+        let caps = self.query_info_caps();
+        (caps & crate::HC_CAP_CHAIN) != 0 && (caps & crate::HC_CAP_OUT_ACT) != 0
+    }
+
+    fn batch(&mut self, session: usize, b: &BatchArgs) -> Result<GemmStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("batch session out of range".into());
+        }
+        let a = [b.cmd_slot, b.cmd_off, b.count, b.flags];
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                OP_BATCH,
+                a.as_ptr(),
+                a.len() as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn BATCH: {}", err_text(&err.map(|c| c as u8))));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s: wall,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[GV_DEQ] as u64,
+            steps: v[GV_STEPS],
+            r: v[GV_ROWBLK],
+            c: v[GV_COLBLK],
+        })
+    }
+
+    fn gemm_w8a8(&mut self, session: usize, w: &GemmW8a8Args) -> Result<GemmStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("gemm_w8a8 session out of range".into());
+        }
+        if self.imports.is_readonly(session as u32, w.y_slot) {
+            return Err("gemm_w8a8 output is read-only weight slot".into());
+        }
+        let a = [
+            w.x_slot,
+            w.x_off,
+            w.w_slot,
+            w.w_off,
+            w.y_slot,
+            w.y_off,
+            w.t,
+            w.k,
+            w.o,
+            w.k_blk,
+            w.flags,
+            w.shift_plus_1,
+            w.vtcm_cap,
+        ];
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                OP_GEMM_W8A8,
+                a.as_ptr(),
+                a.len() as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "oxn GEMM_W8A8: {}",
+                err_text(&err.map(|c| c as u8))
+            ));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s: wall,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[GV_DEQ] as u64,
+            steps: v[GV_STEPS],
+            r: v[GV_ROWBLK],
+            c: v[GV_COLBLK],
+        })
     }
 }

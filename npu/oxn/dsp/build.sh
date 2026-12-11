@@ -252,6 +252,7 @@ fi
 SRCS=(
   oxn_entry
   oxn_gemm
+  oxn_hmx_w8a8
   oxn_dmatest
   oxn_k1
   oxn_native

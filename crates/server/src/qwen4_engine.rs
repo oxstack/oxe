@@ -1520,34 +1520,50 @@ impl Qwen4Engine {
             false
         };
         #[cfg(feature = "flash-npu")]
-        let npu = if let Some(mode) = npu_mode {
-            let npu = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
+        let (npu, effective_npu_mode) = if let Some(mode) = npu_mode {
+            match qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
                 &weights,
                 mode,
                 qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
                 mtp_attached,
-            )
-            .map_err(EngineError)?;
-            for name in npu.tensor_names() {
-                model.mark_npu(name).map_err(EngineError)?;
+            ) {
+                Ok(npu) => {
+                    for name in npu.tensor_names() {
+                        model.mark_npu(name).map_err(EngineError)?;
+                    }
+                    eprintln!(
+                        "qwen4-npu: enabled {mode} prefill ({} dense linears, {:.2} GiB {:?}, min_tokens={})",
+                        npu.num_linears(),
+                        npu.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        npu.fmt,
+                        npu.min_tokens,
+                    );
+                    (Some(npu), Some(mode))
+                }
+                Err(e) if crate::oxe_engine::npu_strict_enabled() => {
+                    return Err(EngineError(e));
+                }
+                Err(e) => {
+                    let cma = crate::oxe_engine::read_proc_cma_meminfo();
+                    eprintln!(
+                        "{}",
+                        crate::oxe_engine::format_npu_fallback_warning(mode, &e, cma)
+                    );
+                    (None, None)
+                }
             }
-            eprintln!(
-                "qwen4-npu: enabled {mode} prefill ({} dense linears, {:.2} GiB {:?}, min_tokens={})",
-                npu.num_linears(),
-                npu.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                npu.fmt,
-                npu.min_tokens,
-            );
-            Some(npu)
         } else {
-            None
+            (None, None)
         };
         #[cfg(not(feature = "flash-npu"))]
-        if let Some(mode) = npu_mode {
-            return Err(EngineError(format!(
-                "qwen4-npu: mode {mode:?} requires building with --features flash-npu"
-            )));
-        }
+        let effective_npu_mode = {
+            if let Some(mode) = npu_mode {
+                return Err(EngineError(format!(
+                    "qwen4-npu: mode {mode:?} requires building with --features flash-npu"
+                )));
+            }
+            None::<&str>
+        };
         let gpu = if let Some(mode) = gpu_mode {
             if mode != "vulkan" && mode != "auto" {
                 return Err(EngineError(format!(
@@ -1558,7 +1574,7 @@ impl Qwen4Engine {
             // - TRI mode: all 40 `ssm_out` + `attn_output` linears fit in ~340 MiB (budget 360 MiB),
             //   keeping 256/256 experts 100% resident with >20 GiB free.
             // - Standalone Vulkan mode: all 40 largest `[2048, 8192]` linears fit in ~680 MiB (budget 720 MiB).
-            let tri_mode = npu_mode.is_some();
+            let tri_mode = effective_npu_mode.is_some();
             let budget = if tri_mode {
                 360usize << 20
             } else {
@@ -1873,7 +1889,7 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
-        let npu_tag = npu_mode.unwrap_or("none");
+        let npu_tag = effective_npu_mode.unwrap_or("none");
         let gpu_tag = gpu_mode.unwrap_or("none");
         let arith_id = format!(
             "qwen4-seg-v1 arch={} npu={npu_tag} gpu={gpu_tag} kv_v_q4={}",
@@ -1934,6 +1950,17 @@ impl Qwen4Engine {
 
     pub fn expert_residency(&self) -> Option<(usize, usize)> {
         self._experts.as_ref().map(|e| (e.quota_per_layer, 256))
+    }
+
+    pub fn npu_active(&self) -> bool {
+        #[cfg(feature = "flash-npu")]
+        {
+            self._npu.is_some()
+        }
+        #[cfg(not(feature = "flash-npu"))]
+        {
+            false
+        }
     }
 
     /// Maximum total verify tokens `T` supported by the expert pool without cache thrashing.

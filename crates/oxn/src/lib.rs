@@ -16,11 +16,30 @@ pub mod emu;
 pub mod tiles;
 pub mod wfmt;
 
+pub const OXN_PROTO_VER: u32 = 3;
+
+pub const OP_GEMM: u32 = 6;
+pub const OP_NATIVE_BATCH: u32 = 14;
+pub const OP_MOE_FFN: u32 = 15;
+pub const OP_HC_CHAIN: u32 = 16;
+pub const OP_BATCH: u32 = 17;
+pub const OP_GEMM_W8A8: u32 = 18;
+
 pub const GF_YCOL: u32 = 0x01;
 pub const GF_NO_WFETCH: u32 = 0x02;
 pub const GF_NO_YWRITE: u32 = 0x04;
 pub const GF_NO_HMX: u32 = 0x08;
 pub const GF_W8: u32 = 0x10;
+pub const GF_Q4K: u32 = 0x20;
+pub const GF_Q5K: u32 = 0x40;
+pub const GF_Q6K: u32 = 0x80;
+pub const GF_LUT4_IQ4_XS: u32 = 0x100;
+pub const GF_LUT4_IQ3_S: u32 = 0x200;
+pub const GF_LUT4_IQ3_XXS: u32 = 0x400;
+pub const GF_NATIVE_MASK: u32 =
+    GF_Q4K | GF_Q5K | GF_Q6K | GF_LUT4_IQ4_XS | GF_LUT4_IQ3_S | GF_LUT4_IQ3_XXS;
+pub const GF_WFMT_MASK: u32 = GF_W8 | GF_NATIVE_MASK;
+pub const GF_KNOWN: u32 = 0x1f | GF_NATIVE_MASK;
 
 pub const MOE_KIND_LUT4_IQ4_XS: u32 = 0;
 pub const MOE_KIND_LUT4_IQ3_S: u32 = 1;
@@ -36,20 +55,64 @@ pub const MOE_F_GATE_ONLY: u32 = 1;
 pub const MOE_F_PER_EXPERT_WSLOT: u32 = 2;
 pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT;
 
-/// `OXN_OP_INFO` capability bits in `rsp.v[4]`.
+/// `OXN_OP_INFO` capability bits in `rsp.v[4]` (and `OXN_OP_START` `rsp.v[6]`).
 pub const MOE_CAP_FFN: u32 = 1 << 0;
 pub const MOE_CAP_PER_EXPERT_WSLOT: u32 = 1 << 1;
 pub const HC_CAP_CHAIN: u32 = 1 << 2;
 pub const MOE_CAP_Q6K_8X8: u32 = 1 << 3;
 pub const HC_CAP_PRE_GATED: u32 = 1 << 4;
 pub const HC_CAP_SWIGLU: u32 = 1 << 5;
+pub const CAP_GEMM_NATIVE_QUANT: u32 = 1 << 6;
+pub const CAP_BATCH: u32 = 1 << 7;
+pub const CAP_GEMM_W8A8: u32 = 1 << 8;
+pub const HC_CAP_OUT_ACT: u32 = 1 << 9;
+pub const CAPS_ALL: u32 = 0x3ff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
 pub const HC_F_PRE_GATED: u32 = 0x01;
 pub const HC_F_SWIGLU: u32 = 0x02;
-pub const HC_F_KNOWN: u32 = HC_F_PRE_GATED | HC_F_SWIGLU;
+pub const HC_F_OUT_ACT: u32 = 0x04;
+pub const HC_F_KNOWN: u32 = HC_F_PRE_GATED | HC_F_SWIGLU | HC_F_OUT_ACT;
 pub const HC_MAX_M: u32 = 512;
+
+/// `OXN_OP_BATCH` constants.
+pub const BATCH_MAX: u32 = 64;
+pub const BATCH_F_KNOWN: u32 = 0;
+
+/// `OXN_OP_GEMM_W8A8` flags & constants (`npu/oxn/common/oxn_w8a8.h`).
+pub const W8A8_F_YCOL: u32 = 0x01;
+pub const W8A8_F_FWHT64: u32 = 0x02;
+pub const W8A8_F_2PASS: u32 = 0x04;
+pub const W8A8_F_X_TILES: u32 = 0x08;
+pub const W8A8_F_KNOWN: u32 = 0x0f;
+pub const W8A8_WT_TILE_BYTES: usize = 1024;
+pub const W8A8_META_BYTES: usize = 256;
+pub const W8A8_MAX_K_BLK: u32 = 2048;
+
+/// Bytes of one W8A8 weight record (32 output cols x `k_blk` K elements + 128 B scales + 128 B bias).
+#[inline]
+pub const fn w8a8_kblk_col_bytes(k_blk: u32) -> usize {
+    (k_blk as usize / 32) * W8A8_WT_TILE_BYTES + W8A8_META_BYTES
+}
+
+/// Total bytes of one `[o, k]` matrix in W8A8 weight layout (`[K/k_blk][O/32]` records).
+#[inline]
+pub const fn w8a8_weight_bytes(o: u32, k: u32, k_blk: u32) -> usize {
+    (k as usize / k_blk as usize) * (o as usize / 32) * w8a8_kblk_col_bytes(k_blk)
+}
+
+/// Automatic 2-pass arithmetic right shift for a given `k_blk`.
+#[inline]
+pub const fn w8a8_auto_shift(k_blk: u32) -> u32 {
+    if k_blk <= 512 {
+        3
+    } else if k_blk <= 1024 {
+        4
+    } else {
+        5
+    }
+}
 
 /// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
 pub const MAX_SLOTS: usize = 32;
@@ -163,6 +226,126 @@ pub struct HcChainArgs {
     pub flags: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GemmW8a8Args {
+    pub x_slot: u32,
+    pub x_off: u32,
+    pub w_slot: u32,
+    pub w_off: u32,
+    pub y_slot: u32,
+    pub y_off: u32,
+    pub t: u32,
+    pub k: u32,
+    pub o: u32,
+    pub k_blk: u32,
+    pub flags: u32,
+    /// `0` = auto shift for 2-pass; `1..=9` = explicit shift `(shift_plus_1 - 1) in 0..=8`.
+    pub shift_plus_1: u32,
+    /// `0` = use all acquired VTCM.
+    pub vtcm_cap: u32,
+}
+
+/// Wire-format command descriptor (`struct oxn_cmd`, 64 bytes) placed in mapped `rpcmem`
+/// for `OXN_OP_BATCH`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchCmd {
+    pub op: u32,
+    pub ver: u32,
+    pub a: [u32; 14],
+}
+const _: () = assert!(std::mem::size_of::<BatchCmd>() == 64);
+
+impl BatchCmd {
+    pub const fn gemm(g: &GemmArgs) -> Self {
+        Self {
+            op: OP_GEMM,
+            ver: OXN_PROTO_VER,
+            a: [
+                g.x_slot, g.x_off, g.w_slot, g.w_off, g.y_slot, g.y_off, g.t, g.k, g.o, 0, g.flags,
+                g.r, g.c, 0,
+            ],
+        }
+    }
+
+    pub const fn moe_ffn(m: &MoeFfnArgs) -> Self {
+        Self {
+            op: OP_MOE_FFN,
+            ver: OXN_PROTO_VER,
+            a: [
+                m.x_slot,
+                m.x_off,
+                m.w_slot,
+                m.w_off,
+                m.y_slot,
+                m.y_off,
+                m.d_slot,
+                m.d_off,
+                m.k,
+                m.ff,
+                m.experts,
+                m.gate_kind,
+                m.down_kind,
+                m.flags,
+            ],
+        }
+    }
+
+    pub const fn hc_chain(h: &HcChainArgs) -> Self {
+        Self {
+            op: OP_HC_CHAIN,
+            ver: OXN_PROTO_VER,
+            a: [
+                h.x_slot,
+                h.x_off,
+                h.wd_slot,
+                h.wd_off,
+                h.wu_slot,
+                h.wu_off,
+                h.y_slot,
+                h.y_off,
+                h.r_tot,
+                h.k,
+                h.m,
+                h.o,
+                h.scale_f32_bits,
+                h.flags,
+            ],
+        }
+    }
+
+    pub const fn gemm_w8a8(w: &GemmW8a8Args) -> Self {
+        Self {
+            op: OP_GEMM_W8A8,
+            ver: OXN_PROTO_VER,
+            a: [
+                w.x_slot,
+                w.x_off,
+                w.w_slot,
+                w.w_off,
+                w.y_slot,
+                w.y_off,
+                w.t,
+                w.k,
+                w.o,
+                w.k_blk,
+                w.flags,
+                w.shift_plus_1,
+                w.vtcm_cap,
+                0,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BatchArgs {
+    pub cmd_slot: u32,
+    pub cmd_off: u32,
+    pub count: u32,
+    pub flags: u32,
+}
+
 /// A buffer shared with the accelerator. `ptr` stays valid until the backend is dropped.
 /// `session` and `slot` name it in the backend: slots count from 0 in each session.
 #[derive(Clone, Copy, Debug)]
@@ -248,6 +431,31 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_HC_SWIGLU` (bit 5 of `OXN_OP_INFO` `v[4]`).
     fn supports_hc_swiglu(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises native dense quantized GEMM (`Q4_K`/`Q5_K`/`Q6_K`/`LUT4`
+    /// via `GF_*` flags + `cb`-outer weight-stationary loop, bit 6 of `OXN_OP_INFO` `v[4]`).
+    fn supports_gemm_native_quant(&mut self) -> bool {
+        false
+    }
+    /// Execute a multi-op command list (`OXN_OP_BATCH = 17`) under a single FastRPC ioctl + DSP resource lock.
+    fn batch(&mut self, _session: usize, _a: &BatchArgs) -> Result<GemmStats, String> {
+        Err("oxn: batch unsupported by backend".into())
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_OP_BATCH` (bit 7 of `OXN_OP_INFO` `v[4]`).
+    fn supports_batch(&mut self) -> bool {
+        false
+    }
+    /// Execute 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`).
+    fn gemm_w8a8(&mut self, _session: usize, _a: &GemmW8a8Args) -> Result<GemmStats, String> {
+        Err("oxn: gemm_w8a8 unsupported by backend".into())
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_OP_GEMM_W8A8` (bit 8 of `OXN_OP_INFO` `v[4]`).
+    fn supports_w8a8(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_HC_F_OUT_ACT` + `abuf[2]` overlap (bit 9).
+    fn supports_hc_out_act(&mut self) -> bool {
         false
     }
 }
