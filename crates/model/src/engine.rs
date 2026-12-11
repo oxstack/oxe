@@ -425,9 +425,10 @@ struct ThreadState {
     /// DEC-PB: accumulators of `oxe_dot_f16_tile_pb` (rows x columns x 4 vectors; grown on first
     /// use; lane 0's only)
     pbst: Vec<A16>,
-    /// Tree verification lazy scratch (0 bytes until branching `verify_tree` runs)
-    tree_k16: Vec<u16>,
-    tree_v16: Vec<u16>,
+    /// Tree verification lazy scratch (0 bytes until branching `verify_tree` runs; lane 0 only)
+    tree_q16: Vec<u16>,
+    tree_kq: Vec<f32>,
+    tree_p16: Vec<u16>,
     tree_v8: Vec<u8>,
     /// generic GEMV output scratch
     tmp: Vec<f32>,
@@ -1545,8 +1546,9 @@ impl<'a> Engine<'a> {
             ],
             fa: fattn::FaScratch::default(),
             pbst: Vec::new(),
-            tree_k16: Vec::new(),
-            tree_v16: Vec::new(),
+            tree_q16: Vec::new(),
+            tree_kq: Vec::new(),
+            tree_p16: Vec::new(),
             tree_v8: Vec::new(),
             tmp: vec![
                 0.0;
@@ -4580,89 +4582,242 @@ impl<'a> Engine<'a> {
         // values are the same bits a one-token step computes locally.
         self.write_k(tss, l, pos0, qheads.clone());
         self.ibar(ctx);
-        for (ln, ts) in tss.iter_mut().enumerate() {
-            let pos = match tree {
-                Some(tr) => pos0 + tr.depth[ln] as usize,
-                None => pos0 + ln,
+        if let Some(tr) = tree {
+            // Zero-copy batched tree attention for `<4K` contexts:
+            // - Shared contiguous prefix `0..pos0` (K) and `0..p_blk` (V^T, p_blk = pos0 & !31)
+            //   are read directly from live kcache/vcache ONCE across all lanes & heads of each
+            //   KV head owned by this thread (zero full-prefix memcpy!).
+            // - Only the tiny per-lane tail `p_blk..len_ln` (<= 64 elements = <= 2 KiB on stack)
+            //   is assembled for non-linear lanes; bit-identical to sequential 1-token decode.
+            let nl = tss.len();
+            let last = pos0 + tr.max_depth(nl);
+            let n32 = (last + 1).div_ceil(32) * 32;
+            let p_blk = pos0 & !31;
+            let dot_fn = if d.has_qk_norm {
+                ffi::oxe_dot_f16_tile
+            } else {
+                ffi::oxe_dot_f16_tile_f32
             };
-            let n_kv = padded_n_kv(pos, self.n_ctx);
-            if let Some(tr) = tree.filter(|tr| !tr.linear[ln]) {
-                let d_ln = tr.depth[ln] as usize;
-                let head_fn = if d.has_qk_norm {
-                    ffi::oxe_attn_head_f16
-                } else {
-                    ffi::oxe_attn_head_f16_f32
-                };
-                if ts.tree_k16.len() < (pos + 1) * hd {
-                    ts.tree_k16.resize((pos + 1) * hd, 0);
+            const RB: usize = 64;
+            const DB: usize = 16;
+            const MAX_TAIL: usize = 64;
+            let max_nh = (64 / nl).max(1);
+            let (head_ts, tail_ts) = tss.split_at_mut(1);
+            let ts0 = &mut head_ts[0];
+            let mut tail_v = [0u16; DB * MAX_TAIL];
+            let mut out = [0f32; DB * 64];
+            let mut h0 = qheads.start;
+            while h0 < qheads.end {
+                let kvh = h0 / group;
+                let h1 = qheads.end.min((kvh + 1) * group).min(h0 + max_nh);
+                let nh = h1 - h0;
+                let ncol = nl * nh;
+                if ts0.tree_q16.len() < ncol * hd {
+                    ts0.tree_q16.resize(ncol * hd, 0);
                 }
-                if ts.tree_v16.len() < hd * n_kv {
-                    ts.tree_v16.resize(hd * n_kv, 0);
+                if ts0.tree_kq.len() < ncol * n32 {
+                    ts0.tree_kq.resize(ncol * n32, 0.0);
                 }
-                let mut cur_kvh = usize::MAX;
-                for h in qheads.clone() {
-                    let kvh = h / group;
-                    if kvh != cur_kvh {
-                        cur_kvh = kvh;
-                        let kbase = ai * kv_len + kvh * self.n_ctx * hd;
-                        let vbase = self.vrow(ai, kvh * hd);
-                        unsafe {
-                            if pos0 > 0 {
-                                ts.tree_k16[..pos0 * hd]
-                                    .copy_from_slice(self.kcache.at(kbase..kbase + pos0 * hd));
-                            }
-                            for k in 0..=d_ln {
-                                let anc_ln = tr.anc[ln][k] as usize;
-                                let src = kbase + (pos0 + anc_ln) * hd;
-                                ts.tree_k16[(pos0 + k) * hd..(pos0 + k + 1) * hd]
-                                    .copy_from_slice(self.kcache.at(src..src + hd));
-                            }
-                            for dim in 0..hd {
-                                let vsrc = vbase + dim * self.v_stride;
-                                let dst = &mut ts.tree_v16[dim * n_kv..(dim + 1) * n_kv];
-                                if pos0 > 0 {
-                                    dst[..pos0].copy_from_slice(self.vcache.at(vsrc..vsrc + pos0));
-                                }
-                                for k in 0..=d_ln {
-                                    let anc_ln = tr.anc[ln][k] as usize;
-                                    dst[pos0 + k] = *self.vcache.ptr_at(vsrc + pos0 + anc_ln);
-                                }
-                                dst[pos + 1..n_kv].fill(0);
-                            }
-                        }
-                    }
-                    unsafe {
-                        head_fn(
-                            ts.q[h * hd..].as_ptr(),
-                            ts.tree_k16.as_ptr(),
-                            hd as i64,
-                            ts.tree_k16[pos * hd..].as_ptr(),
-                            ts.tree_v16.as_ptr(),
-                            n_kv as i64,
-                            n_kv as i32,
-                            pos as i32,
-                            hd as i32,
-                            scale,
-                            ts.q16.as_mut_ptr(),
-                            ts.kq.as_mut_ptr(),
-                            ts.mask.as_mut_ptr(),
-                            ts.wp.as_mut_ptr(),
-                            ts.p16.as_mut_ptr(),
-                            ts.aout.as_mut_ptr(),
+                if ts0.tree_p16.len() < ncol * n32 {
+                    ts0.tree_p16.resize(ncol * n32, 0);
+                }
+                if ts0.pbst.len() < DB * ncol * 4 {
+                    ts0.pbst.resize(DB * ncol * 4, A16::default());
+                }
+                for hi in 0..nh {
+                    let h = h0 + hi;
+                    ops::fp32_to_fp16(
+                        &ts0.q[h * hd..(h + 1) * hd],
+                        &mut ts0.tree_q16[hi * hd..(hi + 1) * hd],
+                    );
+                }
+                for (i, ts) in tail_ts.iter().enumerate() {
+                    let ln = i + 1;
+                    for hi in 0..nh {
+                        let h = h0 + hi;
+                        let col = ln * nh + hi;
+                        ops::fp32_to_fp16(
+                            &ts.q[h * hd..(h + 1) * hd],
+                            &mut ts0.tree_q16[col * hd..(col + 1) * hd],
                         );
                     }
-                    let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
-                    if d.has_attn_gate {
-                        ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
-                        for j in 0..hd {
-                            o[j] = ts.aout[j] * ts.gsig[j];
+                }
+                let kbase = ai * kv_len + kvh * self.n_ctx * hd;
+                // [1a] Shared prefix K[0..pos0] directly from live kcache (zero memcpy)
+                let mut p = 0usize;
+                while p < pos0 {
+                    let pe = (p + RB).min(pos0);
+                    unsafe {
+                        dot_fn(
+                            hd as i32,
+                            self.kcache.ptr_at(kbase + p * hd),
+                            hd as i64,
+                            (pe - p) as i32,
+                            ts0.tree_q16.as_ptr(),
+                            hd as i64,
+                            ncol as i32,
+                            ts0.tree_kq.as_mut_ptr().add(p),
+                            1,
+                            n32 as i64,
+                            std::ptr::null(),
+                        );
+                    }
+                    p = pe;
+                }
+                // [1b] Per-lane ancestor chain K[pos0 + anc[ln][0..=d_ln]] (<= 8 rows, zero memcpy)
+                for ln in 0..nl {
+                    let d_ln = tr.depth[ln] as usize;
+                    let col0 = ln * nh;
+                    for k in 0..=d_ln {
+                        let anc_ln = tr.anc[ln][k] as usize;
+                        unsafe {
+                            dot_fn(
+                                hd as i32,
+                                self.kcache.ptr_at(kbase + (pos0 + anc_ln) * hd),
+                                hd as i64,
+                                1,
+                                ts0.tree_q16.as_ptr().add(col0 * hd),
+                                hd as i64,
+                                nh as i32,
+                                ts0.tree_kq.as_mut_ptr().add(col0 * n32 + pos0 + k),
+                                1,
+                                n32 as i64,
+                                std::ptr::null(),
+                            );
                         }
-                    } else {
-                        o.copy_from_slice(&ts.aout[..hd]);
                     }
                 }
-                continue;
+                // [2] Exact FA-off softmax row -> f16 probabilities on [0, n32)
+                for ln in 0..nl {
+                    let pos_ln = pos0 + tr.depth[ln] as usize;
+                    let n_kv = padded_n_kv(pos_ln, self.n_ctx);
+                    for hi in 0..nh {
+                        let col = ln * nh + hi;
+                        unsafe {
+                            ffi::oxe_attn_softmax_row_f16(
+                                ts0.tree_kq.as_ptr().add(col * n32),
+                                pos_ln as i32,
+                                n_kv as i32,
+                                scale,
+                                ts0.wp.as_mut_ptr(),
+                                ts0.mask.as_mut_ptr(),
+                                ts0.tree_p16.as_mut_ptr().add(col * n32),
+                                n32 as i32,
+                            );
+                        }
+                    }
+                }
+                // [3] V^T . p: shared zero-copy prefix [0..p_blk) + tiny <=64-elem L1 stack tail
+                let vbase = self.vrow(ai, kvh * hd);
+                let mut r = 0usize;
+                while r < hd {
+                    let re = (r + DB).min(hd);
+                    let nr = re - r;
+                    unsafe {
+                        ffi::oxe_dot_f16_tile_init_acc(
+                            p_blk as i32,
+                            self.vcache.ptr_at(vbase + r * self.v_stride),
+                            self.v_stride as i64,
+                            nr as i32,
+                            ts0.tree_p16.as_ptr(),
+                            n32 as i64,
+                            ncol as i32,
+                            0,
+                            ts0.pbst.as_mut_ptr() as *mut u8,
+                        );
+                    }
+                    for ln in 0..nl {
+                        let col0 = ln * nh;
+                        let d_ln = tr.depth[ln] as usize;
+                        let pos_ln = pos0 + d_ln;
+                        let len_ln = (pos_ln + 1).div_ceil(32) * 32;
+                        let tail_n = len_ln - p_blk;
+                        debug_assert!(tail_n <= MAX_TAIL);
+                        let n_full = padded_n_kv(pos_ln, self.n_ctx);
+                        let n_full_rem = n_full - p_blk;
+                        let (vptr, vstr, tail_zero_x) = if tr.linear[ln] {
+                            (
+                                self.vcache.ptr_at(vbase + r * self.v_stride + p_blk) as *const u16,
+                                self.v_stride,
+                                0i32,
+                            )
+                        } else {
+                            let pref_rem = pos0 - p_blk;
+                            for dd in 0..nr {
+                                let dst = &mut tail_v[dd * tail_n..(dd + 1) * tail_n];
+                                let vsrc = vbase + (r + dd) * self.v_stride;
+                                unsafe {
+                                    if pref_rem > 0 {
+                                        dst[..pref_rem].copy_from_slice(
+                                            self.vcache.at(vsrc + p_blk..vsrc + pos0),
+                                        );
+                                    }
+                                    for k in 0..=d_ln {
+                                        let anc_ln = tr.anc[ln][k] as usize;
+                                        dst[pref_rem + k] =
+                                            *self.vcache.ptr_at(vsrc + pos0 + anc_ln);
+                                    }
+                                }
+                                dst[pref_rem + d_ln + 1..tail_n].fill(0);
+                            }
+                            (tail_v.as_ptr(), tail_n, 1i32)
+                        };
+                        unsafe {
+                            ffi::oxe_dot_f16_tile_finish_acc(
+                                tail_n as i32,
+                                vptr,
+                                vstr as i64,
+                                nr as i32,
+                                ts0.tree_p16.as_ptr().add(col0 * n32 + p_blk),
+                                n32 as i64,
+                                nh as i32,
+                                ts0.pbst.as_mut_ptr().add(col0 * 4) as *mut u8,
+                                (ncol * 4) as i32,
+                                n_full_rem as i32,
+                                tail_zero_x,
+                                out.as_mut_ptr(),
+                                nh as i64,
+                                1,
+                            );
+                        }
+                        for hi in 0..nh {
+                            let h = h0 + hi;
+                            let o = unsafe { self.o.at(ln, h * hd + r..h * hd + re) };
+                            for dd in 0..nr {
+                                o[dd] = out[dd * nh + hi];
+                            }
+                        }
+                    }
+                    r = re;
+                }
+                if d.has_attn_gate {
+                    for hi in 0..nh {
+                        let h = h0 + hi;
+                        ops::sigmoid(self.attn_gate_slice(&ts0.qg, h), &mut ts0.gsig);
+                        let o = unsafe { self.o.at(0, h * hd..(h + 1) * hd) };
+                        for j in 0..hd {
+                            o[j] *= ts0.gsig[j];
+                        }
+                    }
+                    for (i, ts) in tail_ts.iter_mut().enumerate() {
+                        let ln = i + 1;
+                        for hi in 0..nh {
+                            let h = h0 + hi;
+                            ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
+                            let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
+                            for j in 0..hd {
+                                o[j] *= ts.gsig[j];
+                            }
+                        }
+                    }
+                }
+                h0 = h1;
             }
+            return;
+        }
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            let pos = pos0 + ln;
+            let n_kv = padded_n_kv(pos, self.n_ctx);
             for h in qheads.clone() {
                 let kvh = h / group;
                 let k_last = self
@@ -4680,6 +4835,76 @@ impl<'a> Engine<'a> {
     /// and by V^T row (outputs), with each K / V^T row loaded once for all query heads of its
     /// KV head and all lanes. Three steps separated by two barriers inside the phase:
     /// [1] scores K^T q, [2] softmax rows -> f16 probabilities, [3] V^T p (+ sigmoid gate) -> O.
+    /// Pack thread-local Q columns (`aq16_local` + optional `aq8_local`) ONLY for KV head `kvh`
+    /// when `AttnQkvRowSplit` is active (zero extra barriers). Reuses already-normed/RoPE'd
+    /// `tss[ln].q` for query heads owned by this thread (`qheads`), avoiding redundant norm/RoPE,
+    /// and skips untouched KV heads entirely.
+    fn pack_q_local_kvh(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        kvh: usize,
+        qheads: &Range<usize>,
+    ) {
+        let d = &self.plan.desc;
+        let Mixer::Attention { q_norm, .. } = self.layer(l).mixer else {
+            unreachable!()
+        };
+        let hd = d.head_dim;
+        let group = d.n_head / d.n_head_kv;
+        let nl = tss.len();
+        let wqn = q_norm.map(|id| self.w(id).f32_slice());
+        let need16 = self.lanes * d.n_head * hd;
+        let rb = kv8::row_bytes(hd);
+        let need8 = if self.kv.k8() {
+            self.lanes * d.n_head * rb
+        } else {
+            0
+        };
+        let (head_ts, tail_ts) = tss.split_at_mut(1);
+        let ts0 = &mut head_ts[0];
+        if ts0.aq16_local.len() < need16 {
+            ts0.aq16_local.resize(need16, 0);
+        }
+        if need8 > 0 && ts0.aq8_local.len() < need8 {
+            ts0.aq8_local.resize(need8, 0);
+        }
+        let h_start = kvh * group;
+        let h_end = h_start + group;
+        for ln in 0..nl {
+            // SAFETY: rope cache read-only; qraw complete since AttnQkv barrier.
+            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            for h in h_start..h_end {
+                let c = self.acol(h, ln);
+                if qheads.contains(&h) {
+                    // Already normed + RoPE'd by `attn_qkv_post` on this thread!
+                    let q_ready = if ln == 0 {
+                        &ts0.q[h * hd..(h + 1) * hd]
+                    } else {
+                        &tail_ts[ln - 1].q[h * hd..(h + 1) * hd]
+                    };
+                    ops::fp32_to_fp16(q_ready, &mut ts0.aq16_local[c * hd..(c + 1) * hd]);
+                    if need8 > 0 {
+                        kv8::quant_row(q_ready, &mut ts0.aq8_local[c * rb..(c + 1) * rb]);
+                    }
+                } else {
+                    let qr = unsafe { self.qraw.at(ln, h * hd..(h + 1) * hd) };
+                    let qbuf = &mut ts0.tmp[..hd];
+                    if let Some(wqn) = wqn {
+                        ops::rms_norm_mul(qr, wqn, qbuf, d.rms_eps);
+                    } else {
+                        qbuf.copy_from_slice(qr);
+                    }
+                    apply_rope_inplace(qbuf, d.n_rot, cache, d.rope_neox);
+                    ops::fp32_to_fp16(qbuf, &mut ts0.aq16_local[c * hd..(c + 1) * hd]);
+                    if need8 > 0 {
+                        kv8::quant_row(qbuf, &mut ts0.aq8_local[c * rb..(c + 1) * rb]);
+                    }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attn_core_tiled(
         &self,
@@ -4693,7 +4918,7 @@ impl<'a> Engine<'a> {
     ) {
         let d = &self.plan.desc;
         let lt = self.layer(l);
-        let Mixer::Attention { q_norm, k_norm, .. } = lt.mixer else {
+        let Mixer::Attention { k_norm, .. } = lt.mixer else {
             unreachable!()
         };
         let (tid, nth) = (ctx.tid, ctx.nthreads);
@@ -4710,45 +4935,6 @@ impl<'a> Engine<'a> {
             Some(tr) => pos0 + tr.max_depth(nl),
             None => pos0 + nl - 1,
         };
-        // Row-split AttnQkv: pack every thread's local Q columns (f16 + optional Q8_0) from shared
-        // qraw (complete since the AttnQkv barrier), matching the per-thread K prologue below with
-        // zero extra barrier and zero data races.
-        if qkv_row_split {
-            let wqn = q_norm.map(|id| self.w(id).f32_slice());
-            let need16 = self.lanes * d.n_head * hd;
-            let rb = kv8::row_bytes(hd);
-            let need8 = if self.kv.k8() {
-                self.lanes * d.n_head * rb
-            } else {
-                0
-            };
-            let ts0 = &mut tss[0];
-            if ts0.aq16_local.len() < need16 {
-                ts0.aq16_local.resize(need16, 0);
-            }
-            if need8 > 0 && ts0.aq8_local.len() < need8 {
-                ts0.aq8_local.resize(need8, 0);
-            }
-            for ln in 0..nl {
-                // SAFETY: rope cache read-only; qraw complete since AttnQkv barrier.
-                let cache = unsafe { self.rope.at(ln, 0..hd) };
-                for h in 0..d.n_head {
-                    let qr = unsafe { self.qraw.at(ln, h * hd..(h + 1) * hd) };
-                    let qbuf = &mut ts0.tmp[..hd];
-                    if let Some(wqn) = wqn {
-                        ops::rms_norm_mul(qr, wqn, qbuf, d.rms_eps);
-                    } else {
-                        qbuf.copy_from_slice(qr);
-                    }
-                    apply_rope_inplace(qbuf, d.n_rot, cache, d.rope_neox);
-                    let c = self.acol(h, ln);
-                    ops::fp32_to_fp16(qbuf, &mut ts0.aq16_local[c * hd..(c + 1) * hd]);
-                    if need8 > 0 {
-                        kv8::quant_row(qbuf, &mut ts0.aq8_local[c * rb..(c + 1) * rb]);
-                    }
-                }
-            }
-        }
         // K rows of this run's positions: computed by every thread (identical bits, as in the
         // per-head path), kept locally for the scores and stored by the designated writer (the
         // owner of query head kvh*group). Nobody reads these cache rows during this run.
@@ -4799,6 +4985,17 @@ impl<'a> Engine<'a> {
             return self.attn_core_ref(ctx, tss, f, l, pos0, qheads);
         }
         if self.fused_at(last, nl) {
+            if qkv_row_split {
+                let nch = ((last + 1).div_ceil(32) * 32).div_ceil(self.attn_fused_ch);
+                let items = nkv * nch;
+                let it0 = items * tid / nth;
+                let it1 = items * (tid + 1) / nth;
+                if it0 < it1 {
+                    for kvh in (it0 / nch)..=((it1 - 1) / nch) {
+                        self.pack_q_local_kvh(tss, l, kvh, &qheads);
+                    }
+                }
+            }
             return self.attn_core_fused(ctx, tss, ai, pos0, qkv_row_split, tree);
         }
         // [1] scores: rows (kvh, p) for p <= last, split evenly over the threads
@@ -4808,6 +5005,12 @@ impl<'a> Engine<'a> {
         for kvh in 0..nkv {
             let a = my.start.max(kvh * rows).min((kvh + 1) * rows) - kvh * rows;
             let b = my.end.max(kvh * rows).min((kvh + 1) * rows) - kvh * rows;
+            if a >= b {
+                continue;
+            }
+            if qkv_row_split {
+                self.pack_q_local_kvh(tss, l, kvh, &qheads);
+            }
             let c0 = self.acol(kvh * group, 0);
             let kbase = ai * kv_len + kvh * n_ctx * hd;
             let fused_k = self.kv.k8() && self.kv8_fused;
@@ -5170,59 +5373,83 @@ impl<'a> Engine<'a> {
                 while r < b {
                     let re = b.min((r / kv8::QK + 1) * kv8::QK);
                     if let Some(tr) = tree {
-                        if ts0.tree_v8.len() < n32 * rb {
-                            ts0.tree_v8.resize(n32 * rb, 0);
+                        // Zero-copy split at `V_POS` boundary: shared prefix [0, p_blk) read ONCE
+                        // across all `ncol = nl * group` columns directly from live `vcache8`, then
+                        // tiny tail [p_blk, n32) (<= V_POS + 32 rows) accumulated in exact V_POS order.
+                        let p_blk = (pos0 / kv8::V_POS) * kv8::V_POS;
+                        let tail_n = n32 - p_blk;
+                        if ts0.tree_v8.len() < tail_n * rb {
+                            ts0.tree_v8.resize(tail_n * rb, 0);
                         }
+                        unsafe {
+                            kv8::outputs_q8(
+                                self.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
+                                hd,
+                                r,
+                                re,
+                                p_blk,
+                                self.ap16.ptr_at(c0 * self.acs),
+                                self.acs,
+                                ncol,
+                                ts0.kv8acc.as_mut_ptr(),
+                                &mut ts0.kv8s,
+                            );
+                        }
+                        let pref_rem = pos0 - p_blk;
                         for ln in 0..nl {
                             let col0 = ln * group;
                             let vptr = if tr.linear[ln] {
-                                self.vcache8.ptr_at(self.v8row(ai, kvh, 0)) as *const u8
+                                self.vcache8.ptr_at(self.v8row(ai, kvh, p_blk)) as *const u8
                             } else {
                                 let d_ln = tr.depth[ln] as usize;
                                 unsafe {
-                                    if pos0 > 0 {
-                                        let s0 = self.v8row(ai, kvh, 0);
-                                        ts0.tree_v8[..pos0 * rb]
-                                            .copy_from_slice(self.vcache8.at(s0..s0 + pos0 * rb));
+                                    if pref_rem > 0 {
+                                        let s0 = self.v8row(ai, kvh, p_blk);
+                                        ts0.tree_v8[..pref_rem * rb].copy_from_slice(
+                                            self.vcache8.at(s0..s0 + pref_rem * rb),
+                                        );
                                     }
                                     for k in 0..=d_ln {
                                         let anc_ln = tr.anc[ln][k] as usize;
                                         let s = self.v8row(ai, kvh, pos0 + anc_ln);
-                                        let off = (pos0 + k) * rb;
+                                        let off = (pref_rem + k) * rb;
                                         ts0.tree_v8[off..off + rb]
                                             .copy_from_slice(self.vcache8.at(s..s + rb));
                                     }
-                                    let z0 = (pos0 + d_ln + 1).min(n32);
-                                    if z0 < n32 {
-                                        ts0.tree_v8[z0 * rb..n32 * rb].fill(0);
+                                    let z0 = (pref_rem + d_ln + 1).min(tail_n);
+                                    if z0 < tail_n {
+                                        ts0.tree_v8[z0 * rb..tail_n * rb].fill(0);
                                     }
                                 }
                                 ts0.tree_v8.as_ptr()
                             };
                             unsafe {
-                                kv8::outputs_q8(
+                                kv8::outputs_q8_strided(
                                     vptr,
                                     hd,
                                     r,
                                     re,
-                                    n32,
-                                    self.ap16.ptr_at((c0 + col0) * self.acs),
+                                    tail_n,
+                                    self.ap16.ptr_at((c0 + col0) * self.acs + p_blk),
                                     self.acs,
                                     group,
-                                    ts0.kv8acc.as_mut_ptr(),
+                                    ts0.kv8acc.as_mut_ptr().add(col0),
+                                    ncol,
                                     &mut ts0.kv8s,
+                                    false,
                                 );
                             }
-                            for g in 0..group {
-                                let h = kvh * group + g;
-                                let gc = c0 + col0 + g;
-                                for dd in r..re {
-                                    unsafe {
-                                        *self.o.ptr_at(ln, h * hd + dd) = ts0.kv8acc
-                                            [(dd - r) * group + g]
-                                            * *self.agate.ptr_at(gc * hd + dd)
-                                    };
-                                }
+                        }
+                        for col in 0..ncol {
+                            let (ln, g) = (col / group, col % group);
+                            let h = kvh * group + g;
+                            let gc = c0 + col;
+                            for dd in r..re {
+                                unsafe {
+                                    *self.o.ptr_at(ln, h * hd + dd) = ts0.kv8acc
+                                        [(dd - r) * ncol + col]
+                                        * *self.agate.ptr_at(gc * hd + dd)
+                                };
                             }
                         }
                         r = re;
@@ -5274,72 +5501,92 @@ impl<'a> Engine<'a> {
             while r < b {
                 let re = (r + DB).min(b);
                 if let Some(tr) = tree {
-                    let out = &mut ts0.tmp[..DB * group];
+                    // Zero-copy batched prefix [0..p_blk) + tiny <=64-elem L1 stack tail per lane
+                    // (eliminates O(nl * pos0 * hd) V-cache memcpy and reads V[0..p_blk) ONCE
+                    // across all `ncol = nl * group` columns; 100% bit-identical to sequential decode).
+                    const TDB: usize = 16;
+                    const MAX_TAIL: usize = 64;
+                    let re = (r + TDB).min(b);
+                    let nr = re - r;
+                    let p_blk = pos0 & !31;
+                    let pb_tree = match self.attn_out {
+                        AttnOut::Pb(n) => n as i32,
+                        _ => 0,
+                    };
+                    if ts0.pbst.len() < nr * ncol * 4 {
+                        ts0.pbst.resize(nr * ncol * 4, A16::default());
+                    }
+                    if ts0.tmp.len() < nr * group {
+                        ts0.tmp.resize(nr * group, 0.0);
+                    }
+                    let mut tail_v = [0u16; TDB * MAX_TAIL];
+                    unsafe {
+                        ffi::oxe_dot_f16_tile_init_acc(
+                            p_blk as i32,
+                            self.vcache.ptr_at(vbase + r * self.v_stride),
+                            self.v_stride as i64,
+                            nr as i32,
+                            self.ap16.ptr_at(c0 * self.acs),
+                            self.acs as i64,
+                            ncol as i32,
+                            pb_tree,
+                            ts0.pbst.as_mut_ptr() as *mut u8,
+                        );
+                    }
+                    let out = &mut ts0.tmp[..nr * group];
+                    let pref_rem = pos0 - p_blk;
                     for ln in 0..nl {
                         let col0 = ln * group;
                         let d_ln = tr.depth[ln] as usize;
                         let pos_ln = pos0 + d_ln;
                         let len_ln = (pos_ln + 1).div_ceil(32) * 32;
+                        let tail_n = len_ln - p_blk;
+                        debug_assert!(tail_n <= MAX_TAIL);
                         let n_full = padded_n_kv(pos_ln, n_ctx);
-                        let (vptr, vstr) = if tr.linear[ln] {
+                        let n_full_rem = n_full - p_blk;
+                        let (vptr, vstr, tail_zero_x) = if tr.linear[ln] {
                             (
-                                self.vcache.ptr_at(vbase + r * self.v_stride) as *const u16,
+                                self.vcache.ptr_at(vbase + r * self.v_stride + p_blk) as *const u16,
                                 self.v_stride,
+                                0i32,
                             )
                         } else {
-                            if ts0.tree_v16.len() < (re - r) * n_full {
-                                ts0.tree_v16.resize((re - r) * n_full, 0);
-                            }
-                            for dd in r..re {
-                                let dst =
-                                    &mut ts0.tree_v16[(dd - r) * n_full..(dd - r + 1) * n_full];
-                                let vsrc = vbase + dd * self.v_stride;
+                            for dd in 0..nr {
+                                let dst = &mut tail_v[dd * tail_n..(dd + 1) * tail_n];
+                                let vsrc = vbase + (r + dd) * self.v_stride;
                                 unsafe {
-                                    if pos0 > 0 {
-                                        dst[..pos0]
-                                            .copy_from_slice(self.vcache.at(vsrc..vsrc + pos0));
+                                    if pref_rem > 0 {
+                                        dst[..pref_rem].copy_from_slice(
+                                            self.vcache.at(vsrc + p_blk..vsrc + pos0),
+                                        );
                                     }
                                     for k in 0..=d_ln {
                                         let anc_ln = tr.anc[ln][k] as usize;
-                                        dst[pos0 + k] = *self.vcache.ptr_at(vsrc + pos0 + anc_ln);
+                                        dst[pref_rem + k] =
+                                            *self.vcache.ptr_at(vsrc + pos0 + anc_ln);
                                     }
                                 }
-                                dst[pos_ln + 1..n_full].fill(0);
+                                dst[pref_rem + d_ln + 1..tail_n].fill(0);
                             }
-                            (ts0.tree_v16.as_ptr(), n_full)
+                            (tail_v.as_ptr(), tail_n, 1i32)
                         };
                         unsafe {
-                            if pb > 0 {
-                                ffi::oxe_dot_f16_tile_pb(
-                                    len_ln as i32,
-                                    vptr,
-                                    vstr as i64,
-                                    (re - r) as i32,
-                                    self.ap16.ptr_at((c0 + col0) * self.acs),
-                                    self.acs as i64,
-                                    group as i32,
-                                    out.as_mut_ptr(),
-                                    group as i64,
-                                    1,
-                                    nf[col0..].as_ptr(),
-                                    pb as i32,
-                                    ts0.pbst.as_mut_ptr() as *mut u8,
-                                );
-                            } else {
-                                ffi::oxe_dot_f16_tile(
-                                    len_ln as i32,
-                                    vptr,
-                                    vstr as i64,
-                                    (re - r) as i32,
-                                    self.ap16.ptr_at((c0 + col0) * self.acs),
-                                    self.acs as i64,
-                                    group as i32,
-                                    out.as_mut_ptr(),
-                                    group as i64,
-                                    1,
-                                    nf[col0..].as_ptr(),
-                                );
-                            }
+                            ffi::oxe_dot_f16_tile_finish_acc(
+                                tail_n as i32,
+                                vptr,
+                                vstr as i64,
+                                nr as i32,
+                                self.ap16.ptr_at((c0 + col0) * self.acs + p_blk),
+                                self.acs as i64,
+                                group as i32,
+                                ts0.pbst.as_mut_ptr().add(col0 * 4) as *mut u8,
+                                (ncol * 4) as i32,
+                                n_full_rem as i32,
+                                tail_zero_x,
+                                out.as_mut_ptr(),
+                                group as i64,
+                                1,
+                            );
                         }
                         for g in 0..group {
                             let h = kvh * group + g;
@@ -7406,6 +7653,163 @@ mod w5c_tests {
                     assert_eq!(lin_am[ln], am);
                     assert!(same_bits(lin_eng.logits_lane(ln), seq_eng.logits()));
                 }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// v0.5.1: Verify zero-copy `verify_tree` matches sequential `step()` bit-for-bit on
+    /// MiniCPM5 (`GQA=16`: 32 Q heads, 2 KV heads, 8 lanes = 128 cols) at BOTH:
+    /// - `pos0 = 200` and `pos0 = 221` (crosses 32-pos boundary, `<4K` per-head & forced tiled)
+    /// - `pos0 = 4200` (`>= ATTN_TILED_MIN_KV = 4096` tiled path, Legacy, Pb(512), and KV8)
+    #[test]
+    fn minicpm5_gqa16_verify_tree_zero_copy_pos200_and_pos4200_bitwise() {
+        let dir = std::env::temp_dir().join(format!("oxe-v051-tree-gqa16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcpm5_1l_gqa16.gguf");
+
+        // 1-layer dense MiniCPM5 with GQA=16 (32 Q heads, 2 KV heads, hd=64) and n_ctx_train=8192
+        {
+            let mut w = GgufWriter {
+                kv: vec![],
+                n_kv: 0,
+                tensors: vec![],
+            };
+            let a = "minicpm5_moe";
+            let vocab = 64u64;
+            let e = 256u64;
+            let nh = 32u64;
+            let nkvh = 2u64;
+            let hd = 64u64;
+            let aw = nh * hd;
+            let kvw = nkvh * hd;
+            w.str("general.architecture", a);
+            w.u32("general.alignment", 32);
+            for (k, v) in [
+                ("block_count", 1u32),
+                ("leading_dense_block_count", 1),
+                ("embedding_length", e as u32),
+                ("feed_forward_length", MINI_DENSE_FF as u32),
+                ("attention.head_count", nh as u32),
+                ("attention.head_count_kv", nkvh as u32),
+                ("attention.key_length", hd as u32),
+                ("attention.value_length", hd as u32),
+                ("rope.dimension_count", hd as u32),
+                ("context_length", 8192),
+                ("expert_count", 4),
+                ("expert_used_count", 2),
+                ("expert_shared_count", 1),
+                ("expert_feed_forward_length", 256),
+                ("expert_gating_func", 2),
+            ] {
+                w.u32(&format!("{a}.{k}"), v);
+            }
+            w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+            w.f32(&format!("{a}.rope.freq_base"), 5_000_000.0);
+            w.bool(&format!("{a}.expert_weights_norm"), true);
+            w.f32(&format!("{a}.expert_weights_scale"), 3.66);
+            let (q4, q6, f32_) = (GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::F32);
+            w.tensor("token_embd.weight", &[e, vocab], q4, 101);
+            w.tensor("output_norm.weight", &[e], f32_, 102);
+            w.tensor("output.weight", &[e, vocab], q6, 103);
+            w.tensor("blk.0.attn_norm.weight", &[e], f32_, 201);
+            w.tensor("blk.0.attn_q.weight", &[e, aw], q4, 202);
+            w.tensor("blk.0.attn_gate.weight", &[e, aw], q4, 203);
+            w.tensor("blk.0.attn_k.weight", &[e, kvw], q4, 204);
+            w.tensor("blk.0.attn_v.weight", &[e, kvw], q6, 205);
+            w.tensor("blk.0.attn_output.weight", &[aw, e], q4, 206);
+            w.tensor("blk.0.ffn_norm.weight", &[e], f32_, 207);
+            w.tensor("blk.0.ffn_gate.weight", &[e, MINI_DENSE_FF], q4, 208);
+            w.tensor("blk.0.ffn_up.weight", &[e, MINI_DENSE_FF], q4, 209);
+            w.tensor("blk.0.ffn_down.weight", &[MINI_DENSE_FF, e], q6, 210);
+            w.write(&path);
+        }
+
+        let tree_toks = [7u32, 19, 31, 45, 12, 23, 51, 60];
+        let parents = [-1i32, 0, 1, 2, 0, 4, 1, 6];
+        let spec = fattn::TreeSpec::from_parents(&parents).unwrap();
+
+        let n_ctx = 4608usize;
+        let g = Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        assert_eq!(desc.n_head / desc.n_head_kv, 16);
+        let plan = Plan::build(&g.header, &desc, 4, n_ctx).unwrap();
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 4,
+            backing: Backing::Anon,
+            verify: Verify::Full,
+            ..LoadOptions::default()
+        };
+        let ws = WeightStore::load(g, &plan, &opt).unwrap();
+        let pool = Pool::new(&[0, 1, 2, 3], Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+
+        // Test:
+        // 1) pos0 = 200 (<4K per-head path, attn_min_kv = 4096)
+        // 2) pos0 = 221 (<4K per-head path crossing 32-pos boundary -> tail_n = 64)
+        // 3) pos0 = 221 (forced tiled path attn_min_kv = 64, f16 Legacy & Pb(256) & KV8)
+        // 4) pos0 = 4200 (>=4K default ATTN_TILED_MIN_KV=4096 tiled path, f16 Legacy & Pb(512) & KV8)
+        for &(pos0, kv_type, attn_min_kv, attn_out) in &[
+            (200usize, None, 4096usize, AttnOut::Legacy),
+            (221, None, 4096, AttnOut::Legacy),
+            (221, None, 64, AttnOut::Legacy),
+            (221, None, 64, AttnOut::Pb(256)),
+            (221, Some(KvType::KV8), 64, AttnOut::Legacy),
+            (4200, None, ATTN_TILED_MIN_KV, AttnOut::Legacy),
+            (4200, None, ATTN_TILED_MIN_KV, AttnOut::Pb(512)),
+            (4200, Some(KvType::KV8), ATTN_TILED_MIN_KV, AttnOut::Legacy),
+        ] {
+            let prefix: Vec<u32> = (0..pos0).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+            let make_eng = || {
+                let mut e = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg.clone(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type,
+                    },
+                )
+                .unwrap();
+                e.set_attn_fused(false);
+                e.attn_min_kv = attn_min_kv;
+                e.set_attn_out(attn_out);
+                e
+            };
+
+            let tree_eng = make_eng();
+            tree_eng.prefill(&pool, &prefix, 256);
+            assert_eq!(tree_eng.pos(), pos0);
+            let got_am = tree_eng.verify_tree(&pool, &tree_toks, &parents);
+
+            let ref_eng = make_eng();
+            ref_eng.prefill(&pool, &prefix, 256);
+            let snap = ref_eng.save_recurrent();
+            for ln in 0..tree_toks.len() {
+                ref_eng.restore_recurrent(&snap);
+                let d_ln = spec.depth[ln] as usize;
+                let mut ref_am = u32::MAX;
+                for k in 0..=d_ln {
+                    let anc_ln = spec.anc[ln][k] as usize;
+                    ref_am = ref_eng.step(&pool, tree_toks[anc_ln]);
+                }
+                assert_eq!(
+                    got_am[ln], ref_am,
+                    "gqa16 verify_tree argmax mismatch pos0={pos0} kv={kv_type:?} min_kv={attn_min_kv} out={attn_out:?} ln={ln}"
+                );
+                assert!(
+                    same_bits(tree_eng.logits_lane(ln), ref_eng.logits()),
+                    "gqa16 verify_tree logits not bit-identical pos0={pos0} kv={kv_type:?} min_kv={attn_min_kv} out={attn_out:?} ln={ln}"
+                );
             }
         }
         std::fs::remove_dir_all(&dir).ok();

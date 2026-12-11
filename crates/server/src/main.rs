@@ -115,17 +115,35 @@ fn build_version() -> &'static str {
     }
 }
 
-/// Dynamic default CPU list (`0-11` on 12-core Yoga, `0-7` on 8-core Mini).
-fn default_cpu_list() -> String {
-    let n = std::thread::available_parallelism()
-        .map(|c| c.get())
-        .unwrap_or(8)
-        .clamp(1, 12);
-    if n <= 1 {
-        "0".to_string()
+/// Default CPU pools for `--engine oxe` when `--oxe-cpus` is not explicitly set:
+/// - On `> 8`-core hosts (e.g. 12-core Yoga X Elite): decode defaults to 8 L2-cluster-strided
+///   cores (`[0, 4, 8, 1, 5, 9, 2, 6]` on 3x4 Oryon clusters, leaving 4 cores free for OS/IRQ/tokio
+///   while keeping `32 % 8 == 0` & `16 % 8 == 0` for 0-barrier L1-fused MoE), and prefill defaults
+///   to all available cores (`0-11`).
+/// - On `<= 8`-core hosts (e.g. 8-core IdeaCentre Mini): decode uses `0..n` (`0-7`) and prefill
+///   shares the decode pool.
+fn default_oxe_cpu_pools_from(
+    all_cpus: &[usize],
+    sysfs_cpu_root: &std::path::Path,
+    cluster_stride: bool,
+) -> (Vec<usize>, Option<Vec<usize>>) {
+    const DEFAULT_DECODE_MAX: usize = 8;
+    if all_cpus.len() > DEFAULT_DECODE_MAX {
+        let mut decode =
+            sched::placement::cluster_strided_cpus_from(sysfs_cpu_root, all_cpus, cluster_stride);
+        decode.truncate(DEFAULT_DECODE_MAX);
+        (decode, Some(all_cpus.to_vec()))
     } else {
-        format!("0-{}", n - 1)
+        (all_cpus.to_vec(), None)
     }
+}
+
+fn default_oxe_cpu_pools(all_cpus: &[usize]) -> (Vec<usize>, Option<Vec<usize>>) {
+    default_oxe_cpu_pools_from(
+        all_cpus,
+        std::path::Path::new("/sys/devices/system/cpu"),
+        sched::placement::cluster_stride_enabled(),
+    )
 }
 
 /// Set NPU runtime environment defaults only when the user has not overridden them.
@@ -171,7 +189,7 @@ fn main() {
     let mut stub_reply = "Hello from the oxe stub engine.".to_string();
     let mut stub_prefill_us: u64 = 0;
     let mut stub_decode_us: u64 = 0;
-    let mut oxe_cpus = default_cpu_list();
+    let mut oxe_cpus: Option<String> = None;
     let mut oxe_prefill_cpus: Option<String> = None;
     let mut oxe_npu_prefill: Option<String> = None;
     let mut oxe_npu_go_file: Option<String> = None;
@@ -519,7 +537,7 @@ fn main() {
                 "OXE_ECHO_TTL_SECS",
                 need(i).parse::<u64>().expect("--echo-ttl-secs").to_string(),
             ),
-            "--oxe-cpus" => oxe_cpus = need(i),
+            "--oxe-cpus" => oxe_cpus = Some(need(i)),
             "--oxe-prefill-cpus" => oxe_prefill_cpus = Some(need(i)),
             "--flash-threads" => {
                 flash_threads_set = true;
@@ -1100,16 +1118,6 @@ fn main() {
             )
         }
         "oxe" => {
-            let cpus = sched::parse_cpu_list(&oxe_cpus).unwrap_or_else(|e| {
-                eprintln!("--oxe-cpus: {e}");
-                std::process::exit(2)
-            });
-            let pcpus = oxe_prefill_cpus.as_deref().map(|l| {
-                sched::parse_cpu_list(l).unwrap_or_else(|e| {
-                    eprintln!("--oxe-prefill-cpus: {e}");
-                    std::process::exit(2)
-                })
-            });
             // CPUs this host does not have (or this process may not use) are left out, said once:
             // pinning to them failed silently and oversubscribed the spinning pool (CI-TRUTH CT-18)
             let clamp = |flag: &str, list: Vec<usize>| -> Vec<usize> {
@@ -1123,8 +1131,42 @@ fn main() {
                 }
                 kept
             };
-            let cpus = clamp("--oxe-cpus", cpus);
-            let pcpus = pcpus.map(|l| clamp("--oxe-prefill-cpus", l));
+            let (cpus, default_pcpus) = match oxe_cpus.as_deref() {
+                Some(spec) => {
+                    let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
+                        eprintln!("--oxe-cpus: {e}");
+                        std::process::exit(2)
+                    });
+                    (clamp("--oxe-cpus", parsed), None)
+                }
+                None => {
+                    let n = std::thread::available_parallelism()
+                        .map(|c| c.get())
+                        .unwrap_or(8)
+                        .clamp(1, 12);
+                    let all = clamp("--oxe-cpus", (0..n).collect());
+                    default_oxe_cpu_pools(&all)
+                }
+            };
+            let pcpus = match oxe_prefill_cpus.as_deref() {
+                Some(l) => {
+                    let parsed = sched::parse_cpu_list(l).unwrap_or_else(|e| {
+                        eprintln!("--oxe-prefill-cpus: {e}");
+                        std::process::exit(2)
+                    });
+                    Some(clamp("--oxe-prefill-cpus", parsed))
+                }
+                None => default_pcpus,
+            };
+            if let Some(ref pc) = pcpus {
+                eprintln!(
+                    "oxe-server: CPU pools: decode {} threads {:?}, prefill {} threads {:?}",
+                    cpus.len(),
+                    cpus,
+                    pc.len(),
+                    pc
+                );
+            }
             let auto_draft =
                 if draft_model.is_none() && mtp_head.is_none() && spec_mtp != Some(false) {
                     let found = model::dflash::find_companion_draft(std::path::Path::new(&model));
@@ -1987,4 +2029,40 @@ fn serve<E: Engine>(
         );
         server::http::serve_with(st, l, access).await.unwrap();
     });
+}
+
+#[cfg(test)]
+mod default_pool_tests {
+    use super::default_oxe_cpu_pools_from;
+
+    #[test]
+    fn splits_12core_3x4_into_8_cluster_strided_decode_and_12_prefill() {
+        let dir = std::env::temp_dir().join(format!("oxe-v051-cpu-pools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (cluster, range) in [(0, 0..4), (4, 4..8), (8, 8..12)] {
+            let list = format!("{}-{}", cluster, cluster + 3);
+            for cpu in range {
+                let p = dir.join(format!("cpu{cpu}/cache/index2"));
+                std::fs::create_dir_all(&p).unwrap();
+                std::fs::write(p.join("shared_cpu_list"), &list).unwrap();
+            }
+        }
+        let all12: Vec<usize> = (0..12).collect();
+        let (dec, pf) = default_oxe_cpu_pools_from(&all12, &dir, true);
+        assert_eq!(dec, vec![0, 4, 8, 1, 5, 9, 2, 6]);
+        assert_eq!(pf, Some(all12.clone()));
+
+        // Cluster-stride disabled falls back to 0..8 decode + 0..12 prefill
+        let (dec_off, pf_off) = default_oxe_cpu_pools_from(&all12, &dir, false);
+        assert_eq!(dec_off, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(pf_off, Some(all12));
+
+        // 8-core host keeps 0..8 decode and no separate prefill pool
+        let all8: Vec<usize> = (0..8).collect();
+        let (dec8, pf8) = default_oxe_cpu_pools_from(&all8, &dir, true);
+        assert_eq!(dec8, all8);
+        assert_eq!(pf8, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
