@@ -121,4 +121,20 @@ void oxe_vl_q4k_1lane(int n, float * s, const void * vx, const void * vy, int nc
     ggml_gemv_q4_K_8x8_q8_K(n, s, 0, vx, vy, 1, nc);
 #endif
 }
+
+void oxe_vl_q5k_1lane(int n, float * s, const void * vx, const void * vy, int nc) {
+#ifdef OXE_VL_HAVE_Q5K
+    oxe_vl_q5k_1lane_impl(n, s, vx, vy, nc);
+#else
+    ggml_gemv_q5_K_8x8_q8_K(n, s, 0, vx, vy, 1, nc);
+#endif
+}
+
+void oxe_vl_q6k_1lane(int n, float * s, const void * vx, const void * vy, int nc) {
+#ifdef OXE_VL_HAVE_Q6K
+    oxe_vl_q6k_1lane_impl(n, s, vx, vy, nc);
+#else
+    ggml_gemv_q6_K_8x8_q8_K(n, s, 0, vx, vy, 1, nc);
+#endif
+}
 }  // extern "C"

@@ -2120,6 +2120,122 @@ fn q4k_1lane_bitwise_matches_ggml() {
     }
 }
 
+/// Dedicated 1-lane Q5_K 8x8 kernel (`oxe_vl_q5k_1lane`) is bit-identical to
+/// `ggml_gemv_q5_K_8x8_q8_K` across K = 512, 2048, 4096, 8192, 10240 with negative and outlier inputs.
+#[test]
+fn q5k_1lane_bitwise_matches_ggml() {
+    for &(ncols, k) in &[
+        (8usize, 512usize),
+        (64, 2048),
+        (32, 4096),
+        (16, 8192),
+        (16, 10240), // exercises !use_pre fallback (nb = 40 > 32)
+    ] {
+        let mut rng = Rng::new(0x51a0_0000 ^ (k as u64) ^ ((ncols as u64) << 20));
+        let mut rows = random_rows(QType::Q5K, ncols, k, &mut rng);
+        let rbw = QType::Q5K.row_bytes(k);
+        // Row 0: all-0xff quants/qh/scales/mins (max positive 5-bit codes + max min bias); row 1: all-0x00.
+        rows[4..QType::Q5K.block_bytes()].fill(0xff);
+        rows[rbw + 4..rbw + QType::Q5K.block_bytes()].fill(0x00);
+        let mut packed = vec![0u8; rows.len()];
+        repack(QType::Q5K, &rows, &mut packed, ncols, k);
+
+        let mut x: Vec<f32> = (0..k)
+            .map(|i| {
+                let v = rng.f32() * 6.0 - 3.5;
+                if i % 97 == 0 {
+                    -120.0
+                } else if i % 131 == 0 {
+                    95.0
+                } else {
+                    v
+                }
+            })
+            .collect();
+        if k >= 512 {
+            x[256..512].fill(0.0);
+        }
+        let mut act = vec![0u8; ActType::Q8K.bytes(k)];
+        quantize_act(ActType::Q8K, &x, &mut act);
+
+        let mut want = vec![f32::NAN; ncols];
+        let mut got_direct = vec![f32::NAN; ncols];
+        let mut got_vl = vec![f32::NAN; ncols];
+        gemv(QType::Q5K, k, &mut want, &packed, &act);
+        unsafe {
+            ffi::oxe_vl_q5k_1lane(
+                k as c_int,
+                got_direct.as_mut_ptr(),
+                packed.as_ptr(),
+                act.as_ptr(),
+                ncols as c_int,
+            );
+            assert!(gemv_lanes_raw(
+                QType::Q5K,
+                k,
+                &[got_vl.as_mut_ptr()],
+                packed.as_ptr(),
+                &[act.as_ptr()],
+                ncols
+            ));
+        }
+        for c in 0..ncols {
+            assert!(want[c].is_finite(), "k={k} c={c} non-finite");
+            assert_eq!(
+                got_direct[c].to_bits(),
+                want[c].to_bits(),
+                "oxe_vl_q5k_1lane mismatch at k={k} ncols={ncols} row={c}: {} vs {}",
+                got_direct[c],
+                want[c]
+            );
+            assert_eq!(
+                got_vl[c].to_bits(),
+                want[c].to_bits(),
+                "oxe_vl_gemv(nl=1) Q5_K mismatch at k={k} ncols={ncols} row={c}"
+            );
+        }
+    }
+}
+
+/// Dedicated 1-lane Q6_K 8x8 kernel (`oxe_vl_q6k_1lane`) is bit-identical to
+/// `ggml_gemv_q6_K_8x8_q8_K`.
+#[test]
+fn q6k_1lane_bitwise_matches_ggml() {
+    for &(ncols, k) in &[(8usize, 512usize), (64, 2048), (32, 4096)] {
+        let mut rng = Rng::new(0x61a0_0000 ^ (k as u64) ^ ((ncols as u64) << 20));
+        let rows = random_rows(QType::Q6K, ncols, k, &mut rng);
+        let mut packed = vec![0u8; rows.len()];
+        repack(QType::Q6K, &rows, &mut packed, ncols, k);
+
+        let x: Vec<f32> = (0..k).map(|_| rng.f32() * 6.0 - 3.0).collect();
+        let mut act = vec![0u8; ActType::Q8K.bytes(k)];
+        quantize_act(ActType::Q8K, &x, &mut act);
+
+        let mut want = vec![f32::NAN; ncols];
+        let mut got_direct = vec![f32::NAN; ncols];
+        gemv(QType::Q6K, k, &mut want, &packed, &act);
+        unsafe {
+            ffi::oxe_vl_q6k_1lane(
+                k as c_int,
+                got_direct.as_mut_ptr(),
+                packed.as_ptr(),
+                act.as_ptr(),
+                ncols as c_int,
+            );
+        }
+        for c in 0..ncols {
+            assert!(want[c].is_finite(), "k={k} c={c} non-finite");
+            assert_eq!(
+                got_direct[c].to_bits(),
+                want[c].to_bits(),
+                "oxe_vl_q6k_1lane mismatch at k={k} ncols={ncols} row={c}: {} vs {}",
+                got_direct[c],
+                want[c]
+            );
+        }
+    }
+}
+
 /// P1a: 4-row tiled F32 GEMV (`oxe_gemv_f32_4r`) is bit-identical to `oxe_vec_dot_f32` per row.
 #[test]
 fn gemv_f32_4r_bitwise_matches_vec_dot() {

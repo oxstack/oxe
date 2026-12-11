@@ -8275,7 +8275,10 @@ impl DFlash2Model {
 
                 // Phase 2: 5 DFlash2 layers (GroupedDynamicCausalConv + Causal SWA-2048 Attn + FFN)
                 for (l, layer) in layers.iter().enumerate() {
-                    // 2a. Pre-attention RMSNorm -> norm[0..n_blk]
+                    // 2a+2b. Pre-attention RMSNorm -> norm[0..n_blk], fused with L1-hot row-wise
+                    // activation quantization into `act1` when `m4 == 0` (eliminates 1 barrier/layer).
+                    let attn_conv_act = layer.attn_conv_proj.act_type();
+                    let fuse_2ab = m4 == 0;
                     let mut b = tid;
                     while b < n_blk {
                         unsafe {
@@ -8286,26 +8289,39 @@ impl DFlash2Model {
                                 de,
                             );
                             rms_norm_mul_slice(h_row, &layer.attn_norm, n_row, eps);
+                            if fuse_2ab {
+                                if let Some(act) = attn_conv_act {
+                                    let act_rb = act.bytes(de);
+                                    kernels_sys::quantize_row_raw(
+                                        act,
+                                        n_row.as_ptr(),
+                                        (act1_ptr as *mut u8).add(b * act_rb),
+                                        de,
+                                    );
+                                }
+                            }
                         }
                         b += nth;
                     }
                     ctx.barrier();
 
                     // 2b. Attn GroupedDynamicCausalConv projection: D = attn_conv_proj @ norm
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            layer.attn_conv_proj.act_type(),
-                            norm_ptr as *const f32,
-                            de,
-                            m4,
-                            rem,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
+                    if !fuse_2ab {
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                attn_conv_act,
+                                norm_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
                     }
-                    ctx.barrier();
                     unsafe {
                         matmul_dspark_in_job(
                             tid,
@@ -8324,10 +8340,19 @@ impl DFlash2Model {
                     }
                     ctx.barrier();
 
-                    // 2c. Pre-conv (side=0): x_tilde = conv_pre(norm, D, attn_conv_base)
+                    // 2c+2d. Pre-conv (side=0): x_tilde = conv_pre(norm, D, attn_conv_base), fused
+                    // with L1-hot Q/K/V row quantization when `m4 == 0 && qkv_same` (-1 barrier/layer).
+                    let q_act = layer.attn_q.act_type();
+                    let qkv_same =
+                        q_act == layer.attn_k.act_type() && q_act == layer.attn_v.act_type();
+                    let fuse_2cd = m4 == 0 && qkv_same;
                     let mut b = tid;
                     while b < n_blk {
                         unsafe {
+                            let xt_row = std::slice::from_raw_parts_mut(
+                                (x_tilde_ptr as *mut f32).add(b * de),
+                                de,
+                            );
                             apply_grouped_dynamic_causal_conv_pre(
                                 std::slice::from_raw_parts(norm_ptr as *const f32, n_blk * de),
                                 std::slice::from_raw_parts(
@@ -8335,38 +8360,45 @@ impl DFlash2Model {
                                     n_blk * conv_d_dim,
                                 ),
                                 &layer.attn_conv_base,
-                                std::slice::from_raw_parts_mut(
-                                    (x_tilde_ptr as *mut f32).add(b * de),
-                                    de,
-                                ),
+                                xt_row,
                                 b,
                                 de,
                                 group_size,
                             );
+                            if fuse_2cd {
+                                if let Some(act) = q_act {
+                                    let act_rb = act.bytes(de);
+                                    kernels_sys::quantize_row_raw(
+                                        act,
+                                        xt_row.as_ptr(),
+                                        (act1_ptr as *mut u8).add(b * act_rb),
+                                        de,
+                                    );
+                                }
+                            }
                         }
                         b += nth;
                     }
                     ctx.barrier();
 
                     // 2d. Fused Q, K, V projections on x_tilde (1 quantize + 0 barriers between Q/K/V)
-                    let q_act = layer.attn_q.act_type();
-                    let qkv_same =
-                        q_act == layer.attn_k.act_type() && q_act == layer.attn_v.act_type();
                     if qkv_same {
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                q_act,
-                                x_tilde_ptr as *const f32,
-                                de,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
+                        if !fuse_2cd {
+                            unsafe {
+                                quantize_input_in_job(
+                                    tid,
+                                    nth,
+                                    q_act,
+                                    x_tilde_ptr as *const f32,
+                                    de,
+                                    m4,
+                                    rem,
+                                    act4_ptr as *mut u8,
+                                    act1_ptr as *mut u8,
+                                );
+                            }
+                            ctx.barrier();
                         }
-                        ctx.barrier();
                         unsafe {
                             matmul_dspark_in_job(
                                 tid,
@@ -8548,7 +8580,10 @@ impl DFlash2Model {
                     }
                     ctx.barrier();
 
-                    // 2h. Fused Post-conv (side=1, reusing D!) + Residual Add + Pre-FFN RMSNorm!
+                    // 2h+2i. Fused Post-conv (side=1, reusing D!) + Residual Add + Pre-FFN RMSNorm
+                    // + L1-hot FFN conv_proj quantization when `m4 == 0` (-1 barrier/layer).
+                    let ffn_conv_act = layer.ffn_conv_proj.act_type();
+                    let fuse_2hi = m4 == 0;
                     let mut b = tid;
                     while b < n_blk {
                         unsafe {
@@ -8571,26 +8606,39 @@ impl DFlash2Model {
                                 de,
                             );
                             rms_norm_mul_slice(h_row, &layer.ffn_norm, n_row, eps);
+                            if fuse_2hi {
+                                if let Some(act) = ffn_conv_act {
+                                    let act_rb = act.bytes(de);
+                                    kernels_sys::quantize_row_raw(
+                                        act,
+                                        n_row.as_ptr(),
+                                        (act1_ptr as *mut u8).add(b * act_rb),
+                                        de,
+                                    );
+                                }
+                            }
                         }
                         b += nth;
                     }
                     ctx.barrier();
 
                     // 2i. FFN GroupedDynamicCausalConv projection: D = ffn_conv_proj @ norm
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            layer.ffn_conv_proj.act_type(),
-                            norm_ptr as *const f32,
-                            de,
-                            m4,
-                            rem,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
+                    if !fuse_2hi {
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                ffn_conv_act,
+                                norm_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
                     }
-                    ctx.barrier();
                     unsafe {
                         matmul_dspark_in_job(
                             tid,
@@ -8609,10 +8657,18 @@ impl DFlash2Model {
                     }
                     ctx.barrier();
 
-                    // 2j. FFN Pre-conv (side=0) -> x_tilde
+                    // 2j+2k. FFN Pre-conv (side=0) -> x_tilde, fused with L1-hot Gate/Up row
+                    // quantization when `m4 == 0 && gu_same` (-1 barrier/layer).
+                    let g_act = layer.ffn_gate.act_type();
+                    let gu_same = g_act == layer.ffn_up.act_type();
+                    let fuse_2jk = m4 == 0 && gu_same;
                     let mut b = tid;
                     while b < n_blk {
                         unsafe {
+                            let xt_row = std::slice::from_raw_parts_mut(
+                                (x_tilde_ptr as *mut f32).add(b * de),
+                                de,
+                            );
                             apply_grouped_dynamic_causal_conv_pre(
                                 std::slice::from_raw_parts(norm_ptr as *const f32, n_blk * de),
                                 std::slice::from_raw_parts(
@@ -8620,37 +8676,45 @@ impl DFlash2Model {
                                     n_blk * conv_d_dim,
                                 ),
                                 &layer.ffn_conv_base,
-                                std::slice::from_raw_parts_mut(
-                                    (x_tilde_ptr as *mut f32).add(b * de),
-                                    de,
-                                ),
+                                xt_row,
                                 b,
                                 de,
                                 group_size,
                             );
+                            if fuse_2jk {
+                                if let Some(act) = g_act {
+                                    let act_rb = act.bytes(de);
+                                    kernels_sys::quantize_row_raw(
+                                        act,
+                                        xt_row.as_ptr(),
+                                        (act1_ptr as *mut u8).add(b * act_rb),
+                                        de,
+                                    );
+                                }
+                            }
                         }
                         b += nth;
                     }
                     ctx.barrier();
 
                     // 2k. Fused Gate + Up + L1-hot SwiGLU on x_tilde
-                    let g_act = layer.ffn_gate.act_type();
-                    let gu_same = g_act == layer.ffn_up.act_type();
                     let (g_range, u_range) = if gu_same {
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                g_act,
-                                x_tilde_ptr as *const f32,
-                                de,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
+                        if !fuse_2jk {
+                            unsafe {
+                                quantize_input_in_job(
+                                    tid,
+                                    nth,
+                                    g_act,
+                                    x_tilde_ptr as *const f32,
+                                    de,
+                                    m4,
+                                    rem,
+                                    act4_ptr as *mut u8,
+                                    act1_ptr as *mut u8,
+                                );
+                            }
+                            ctx.barrier();
                         }
-                        ctx.barrier();
                         unsafe {
                             let gr = matmul_dspark_in_job(
                                 tid,
@@ -8851,8 +8915,14 @@ impl DFlash2Model {
                     ctx.barrier();
                 }
 
-                // Phase 3: Skip slot 0 completely! Only run output_norm + selector_hidden + lm_head
-                // on draft slots `s = 0..n_draft` (corresponding to block slots `b = s + 1`).
+                // Phase 3: Skip slot 0 completely! Fuse output_norm + L1-hot selector/lm_head
+                // quantization on draft slots `s = 0..n_draft` (block slots `b = s + 1`, -1 barrier).
+                let lm_act = if has_vocab_head {
+                    Some(QType::Q4K.act())
+                } else {
+                    Some(ext_lm.ty.act())
+                };
+                let sel_act = selector_hidden.act_type();
                 let mut s = tid;
                 while s < n_draft {
                     unsafe {
@@ -8863,6 +8933,15 @@ impl DFlash2Model {
                             de,
                         );
                         rms_norm_mul_slice(h_row, output_norm, u_row, eps);
+                        if let Some(act) = sel_act {
+                            let act_rb = act.bytes(de);
+                            kernels_sys::quantize_row_raw(
+                                act,
+                                u_row.as_ptr(),
+                                (act1_ptr as *mut u8).add(s * act_rb),
+                                de,
+                            );
+                        }
                     }
                     s += nth;
                 }
@@ -8870,27 +8949,7 @@ impl DFlash2Model {
 
                 // Single-pass `m4 = 0, rem = n_draft` (`<= 7`) hits `gemv_lanes_raw`, reading
                 // `lm_head` and `selector_hidden` weights ONCE from DRAM across all 7 slots!
-                let lm_act = if has_vocab_head {
-                    Some(QType::Q4K.act())
-                } else {
-                    Some(ext_lm.ty.act())
-                };
-                let sel_act = selector_hidden.act_type();
                 if sel_act == lm_act {
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            lm_act,
-                            u_norm_ptr as *const f32,
-                            de,
-                            0,
-                            n_draft,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
-                    }
-                    ctx.barrier();
                     unsafe {
                         matmul_dspark_in_job(
                             tid,
@@ -8908,20 +8967,6 @@ impl DFlash2Model {
                         );
                     }
                 } else {
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            sel_act,
-                            u_norm_ptr as *const f32,
-                            de,
-                            0,
-                            n_draft,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
-                    }
-                    ctx.barrier();
                     unsafe {
                         matmul_dspark_in_job(
                             tid,

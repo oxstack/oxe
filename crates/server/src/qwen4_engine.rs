@@ -213,6 +213,59 @@ impl SpecCostModel {
         new_rate - cur_rate
     }
 
+    /// Prune negative-EV tail nodes from a topologically-ordered DFlash2 tree (or linear chain)
+    /// whose `survivals[0..n_nodes]` are monotonically non-increasing (node 0 is the anchor).
+    /// Keeps at least 2 nodes (anchor + highest-probability draft token) when `n_nodes >= 2`.
+    /// Because DFlash2 drafts the entire block in one parallel pass, adding a node to the verify
+    /// batch has `needs_draft = false`. Returns the prefix length `keep` (`2..=n_nodes`) that
+    /// maximizes expected `tokens / ms`.
+    fn prune_dflash2_tree(&self, n_nodes: usize, parents: &[i32], survivals: &[f32]) -> usize {
+        if n_nodes <= 2 {
+            return n_nodes;
+        }
+        let mut seen_parents = 0u32;
+        let p1 = parents[1];
+        if p1 >= 0 && (p1 as u32) < 32 {
+            seen_parents |= 1u32 << (p1 as u32);
+        }
+        // Before the first verify calibrates `verify_ms` into real ms, keep draft cost on the same
+        // dimensionless scale as `VERIFY_COST_PRIOR` so token 0 never mixes ms with prior units.
+        let d_ms = if self.calibrated {
+            self.draft_ms
+        } else {
+            0.25 * self.verify_ms[0]
+        };
+        let mut exp_tokens = 1.0f32 + survivals[1].clamp(0.0, 1.0);
+        let mut exp_ms = self.verify_ms[0] + d_ms + self.marginal_verify_ms(1, 1.0, false);
+        let mut cur_n_eff = 2.0f32;
+        let mut best_keep = 2usize;
+        let mut best_rate = exp_tokens / exp_ms.max(1e-3);
+
+        for k in 2..n_nodes {
+            let pk = parents[k];
+            let bit = if pk >= 0 && (pk as u32) < 32 {
+                1u32 << (pk as u32)
+            } else {
+                0
+            };
+            let is_sibling = (seen_parents & bit) != 0;
+            let s_k = survivals[k].clamp(0.0, 1.0);
+            let gain =
+                self.marginal_value_gain(exp_tokens, exp_ms, k, cur_n_eff, s_k, is_sibling, false);
+            let m_ms = self.marginal_verify_ms(k, cur_n_eff, is_sibling);
+            exp_tokens += s_k;
+            exp_ms += m_ms;
+            cur_n_eff += if is_sibling { self.sibling_alpha } else { 1.0 };
+            seen_parents |= bit;
+            let rate = exp_tokens / exp_ms.max(1e-3);
+            if gain > 0.0 && rate > best_rate {
+                best_rate = rate;
+                best_keep = k + 1;
+            }
+        }
+        best_keep
+    }
+
     fn observe_draft(&mut self, wall_ms: f32) {
         if !wall_ms.is_finite() || wall_ms <= 0.0 {
             return;
@@ -1220,8 +1273,21 @@ impl Qwen4Engine {
                 .and_then(|s| s.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(model::dflash::DEFAULT_DFLASH2_TREE_TAU_STOP);
-            let cpus: Vec<usize> = (0..threads).collect();
-            // Short 100 us idle spin so DFlash2's worker threads park cleanly during ggml's verify!
+            let n_avail = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(threads)
+                .max(threads);
+            let all_cpus: Vec<usize> = (0..n_avail).collect();
+            let (allowed_cpus, _) = sched::clamp_to_allowed(&all_cpus);
+            let base_cpus = if allowed_cpus.is_empty() {
+                all_cpus
+            } else {
+                allowed_cpus
+            };
+            let mut cpus = sched::placement::cluster_strided_cpus(&base_cpus);
+            cpus.truncate(threads);
+            // Short 100 us idle spin so DFlash2's worker threads stay warm across consecutive
+            // layer barriers during drafting, then park cleanly during ggml's verify!
             // `sched::Pool::new` pins the caller thread to `cpus[0]`; save & restore the caller's
             // CPU affinity mask right after creation so ggml's OpenMP / `ex_tp` worker threads
             // spawned later do NOT inherit a 1-core mask and pile onto CPU 0!
@@ -1235,7 +1301,7 @@ impl Qwen4Engine {
                     None
                 }
             };
-            let pool = sched::Pool::new(&cpus, std::time::Duration::ZERO)
+            let pool = sched::Pool::new(&cpus, std::time::Duration::from_micros(100))
                 .map_err(|e| EngineError(format!("dflash2 pool: {e}")))?;
             #[cfg(target_os = "linux")]
             if let Some(set) = saved_affinity {
@@ -1705,6 +1771,14 @@ impl Qwen4Engine {
                         keep += 1;
                     }
                     n_nodes = keep;
+                } else if n_nodes > 2 {
+                    // Online EV-based pruning: trim negative-EV tail nodes using measured verify/draft
+                    // wall-times and sibling MoE overlap while keeping 100% width on high-acceptance spans.
+                    n_nodes = self.spec_cost.prune_dflash2_tree(
+                        n_nodes,
+                        &tree.parents[..n_nodes],
+                        &tree.survivals[..n_nodes],
+                    );
                 }
                 for i in 0..n_nodes {
                     vtoks[i] = tree.tokens[i] as i32;
@@ -1733,6 +1807,16 @@ impl Qwen4Engine {
                         keep += 1;
                     }
                     k = keep;
+                } else if k > 1 {
+                    const CHAIN_PARENTS: [i32; model::dflash::DFLASH2_MAX_BLOCK] =
+                        [-1, 0, 1, 2, 3, 4, 5, 6];
+                    let n_nodes = (k + 1).min(model::dflash::DFLASH2_MAX_BLOCK);
+                    let keep = self.spec_cost.prune_dflash2_tree(
+                        n_nodes,
+                        &CHAIN_PARENTS[..n_nodes],
+                        &draft.survivals[..n_nodes],
+                    );
+                    k = keep.saturating_sub(1);
                 }
                 for i in 0..k {
                     vtoks[1 + i] = draft.tokens[i] as i32;
@@ -3278,6 +3362,41 @@ mod tests {
         assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 0]), 1);
         assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 1, 2, 0, 1]), 2);
         assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 0, 0]), 2);
+    }
+
+    #[test]
+    fn spec_cost_model_prunes_negative_ev_dflash2_tail_and_keeps_high_accept() {
+        let mut cost = SpecCostModel::new();
+        // Calibrate realistic Qwen4-35B-A3B verify/draft timings (~22 ms T=1, ~5 ms draft).
+        cost.observe_verify(1, 22.0);
+        cost.observe_draft(5.0);
+
+        let chain_parents = [-1, 0, 1, 2, 3, 4, 5, 6];
+        // High-acceptance edit/code span: all 8 nodes have positive EV -> keep full width!
+        let high_surv = [1.0, 0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.86];
+        assert_eq!(
+            cost.prune_dflash2_tree(8, &chain_parents, &high_surv),
+            8,
+            "high-acceptance span must keep full width"
+        );
+
+        // Low-acceptance prose/hard-code tail: nodes 3..7 are negative EV -> pruned cleanly!
+        let low_surv = [1.0, 0.50, 0.22, 0.08, 0.03, 0.01, 0.005, 0.002];
+        let keep_low = cost.prune_dflash2_tree(8, &chain_parents, &low_surv);
+        assert!(
+            (2..=4).contains(&keep_low),
+            "low-acceptance tail should prune to 2..=4 nodes, got {keep_low}"
+        );
+
+        // Sibling branch has lower marginal MoE cost than depth extension at identical survival.
+        let sib_parents = [-1, 0, 0, 0, 1, 2, 3, 4];
+        let border_surv = [1.0, 0.55, 0.14, 0.13, 0.02, 0.01, 0.005, 0.002];
+        let keep_chain = cost.prune_dflash2_tree(8, &chain_parents, &border_surv);
+        let keep_sib = cost.prune_dflash2_tree(8, &sib_parents, &border_surv);
+        assert!(
+            keep_sib >= keep_chain,
+            "sibling overlap discount should keep >= as many nodes as chain ({keep_sib} vs {keep_chain})"
+        );
     }
 
     #[test]
