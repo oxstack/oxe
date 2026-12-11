@@ -489,6 +489,10 @@ struct fg_ctx {
     void * npu_hc_mix_ud = nullptr;
     fg_npu_hc_chain_fn npu_hc_chain_fn = nullptr;
     void * npu_hc_chain_ud = nullptr;
+    fg_npu_shexp_chain_fn npu_shexp_chain_fn = nullptr;
+    void * npu_shexp_chain_ud = nullptr;
+    fg_npu_direct_act_fn npu_direct_act_fn = nullptr;
+    void * npu_direct_act_ud = nullptr;
     int npu_min_tokens = 64;
     int64_t npu_max_act_bytes = 32LL << 20;
     int64_t npu_max_out_bytes = 64LL << 20;
@@ -2178,6 +2182,73 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
 #include "qsa_union.inc"
 
+// Optional async Adreno Vulkan QSA submit/wait callbacks for tri-engine DualPipe overlap.
+static std::atomic<fg_vk_qsa_submit_fn> g_vk_qsa_submit_fn{nullptr};
+static std::atomic<fg_vk_qsa_wait_fn> g_vk_qsa_wait_fn{nullptr};
+static std::atomic<void *> g_vk_qsa_async_ud{nullptr};
+
+extern "C" void fg_set_vk_qsa_async_fns(fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * userdata) {
+    g_vk_qsa_async_ud.store(userdata, std::memory_order_release);
+    g_vk_qsa_wait_fn.store(wait_fn, std::memory_order_release);
+    g_vk_qsa_submit_fn.store(submit_fn, std::memory_order_release);
+}
+
+static inline bool fg_vk_qsa_async_enabled() {
+    if (!g_vk_qsa_submit_fn.load(std::memory_order_acquire) ||
+        !g_vk_qsa_wait_fn.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const char * e = std::getenv("OXE_VK_QSA_ASYNC");
+    if (e && e[0] == '0' && e[1] == '\0') return false;
+    return true;
+}
+
+// FG_VK_QSA_LAUNCH: srcs = {q, k, v, sel}, dst = 1-element F32 token (0.0f = launched, -1.0f = fallback).
+static void fg_vk_qsa_launch_op(ggml_tensor * dst, int ith, int nth, void *) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * v = dst->src[2];
+    const auto * mask = dst->src[3];
+    const bool v_q40 = (v->type == GGML_TYPE_Q4_0);
+    const float scale = 1.0f / sqrtf((float) HEAD_D);
+    fg_vk_qsa_submit_fn submit = g_vk_qsa_submit_fn.load(std::memory_order_acquire);
+    int rc = -1;
+    if (submit) {
+        void * async_ud = g_vk_qsa_async_ud.load(std::memory_order_acquire);
+        rc = submit(
+            q->ne[1], q->ne[2], k->ne[2], k->ne[1],
+            (const float *) q->data, q->nb[1], q->nb[2],
+            (const uint8_t *) k->data, k->nb[1], k->nb[2],
+            (const uint8_t *) v->data, v->nb[1], v->nb[2],
+            (const int32_t *) mask->data, mask->nb[1],
+            scale, v_q40 ? 1 : 0,
+            ith, nth, async_ud);
+    }
+    if (ith == 0) {
+        ((float *) dst->data)[0] = (rc == 0) ? 0.0f : -1.0f;
+    }
+}
+
+// FG_VK_QSA_WAIT: srcs = {q, k, v, sel, tok}, dst = [HEAD_D, heads, n_rows, 1] F32.
+// Awaits Adreno GPU QSA fence + output copy; falls back seamlessly to CPU Union-Pool QSA if launch/wait failed.
+static void fg_vk_qsa_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const auto * q = dst->src[0];
+    const auto * tok = dst->src[4];
+    const bool launched = (((const float *) tok->data)[0] == 0.0f);
+    int rc = -1;
+    if (launched) {
+        fg_vk_qsa_wait_fn wait_fn = g_vk_qsa_wait_fn.load(std::memory_order_acquire);
+        if (wait_fn) {
+            void * async_ud = g_vk_qsa_async_ud.load(std::memory_order_acquire);
+            rc = wait_fn(q->ne[1], q->ne[2], (float *) dst->data, dst->nb[1], dst->nb[2], ith, nth, async_ud);
+        }
+    }
+    if (rc != 0) {
+        // dst->src[0..3] are {q, k, v, mask}: exact same contract as qwen4_attention.
+        qwen4_attention(dst, ith, nth, ud);
+    }
+}
+
 static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     const auto *q = dst->src[0], *k = dst->src[1], *v = dst->src[2], *mask = dst->src[3];
     const bool is_q80 = k->type == GGML_TYPE_Q8_0;
@@ -3716,6 +3787,10 @@ void npu_hc_chain_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                                 xn_f, dst_f, ith, nth, c->npu_hc_chain_ud);
     }
     if (rc < 0) {
+        if (c && c->npu_direct_act_fn) {
+            c->npu_direct_act_fn(FG_DIRECT_ACT_UNPACK, (uintptr_t) xn->data, T, K,
+                                 nullptr, nullptr, (float *) xn->data, ith, nth, c->npu_direct_act_ud);
+        }
         if (c && ith == 0) c->npu_failed = true;
         cpu_hc_chain_mix_slice_f32(w_down, w_up, xn_f, dst_f, embd, T, ith, nth);
     }
@@ -3761,6 +3836,10 @@ void npu_hc_chain_mix_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                                 xn_f, dst_f, ith, nth, c->npu_hc_chain_ud);
     }
     if (rc < 0) {
+        if (c && c->npu_direct_act_fn) {
+            c->npu_direct_act_fn(FG_DIRECT_ACT_UNPACK, (uintptr_t) xn->data, T, K,
+                                 nullptr, nullptr, (float *) xn->data, ith, nth, c->npu_direct_act_ud);
+        }
         if (c && ith == 0) c->npu_failed = true;
         cpu_hc_chain_mix_slice_f32(w_down, w_up, xn_f, dst_f, embd, T, ith, nth);
     }
@@ -4101,6 +4180,102 @@ void npu_shexp_gate_up_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             std::memcpy(dp + t * O,      y1.data() + t * O1, (size_t) O1 * sizeof(float));
             std::memcpy(dp + t * O + O1, y2.data() + t * O2, (size_t) O2 * sizeof(float));
         }
+    }
+}
+
+// Async launch half for fused in-VTCM shared-expert SwiGLU chain (`OXN_HC_F_SWIGLU`):
+// srcs = {w_gate [K, M], w_up [K, M], w_down [M, O], x [K, T]}, dst = 1-element F32 token.
+void npu_shexp_chain_launch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w1 = dst->src[0]; // blk.L.ffn_gate_shexp.weight [K, M]
+    const ggml_tensor * w2 = dst->src[1]; // blk.L.ffn_up_shexp.weight   [K, M]
+    const ggml_tensor * wd = dst->src[2]; // blk.L.ffn_down_shexp.weight [M, O]
+    const ggml_tensor * x  = dst->src[3]; // cur                         [K, T]
+    const int64_t K = w1->ne[0], M = w1->ne[1], O = wd->ne[1];
+    const int64_t T = ggml_nelements(x) / K;
+    char fname[128];
+    const char * suff = std::strstr(w1->name, ".ffn_gate_shexp.weight");
+    const bool name_ok = (suff != nullptr) && ((size_t) (suff - w1->name) + 25 < sizeof(fname)) &&
+                         (w2->ne[1] == M) && (wd->ne[0] == M);
+    if (name_ok) {
+        const size_t plen = (size_t) (suff - w1->name);
+        std::memcpy(fname, w1->name, plen);
+        std::memcpy(fname + plen, ".ffn_gate_up_shexp.fused", 25);
+    }
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_shexp_chain_fn && name_ok) {
+        rc = c->npu_shexp_chain_fn(FG_SHEXP_CHAIN_LAUNCH, fname, wd->name, K, M, O, T,
+                                   (const float *) x->data, nullptr, ith, nth, c->npu_shexp_chain_ud);
+    }
+    if (ith == 0) {
+        ((float *) dst->data)[0] = (rc == 0) ? 0.0f : -1.0f;
+        if (rc != 0 && c) c->npu_failed = true;
+    }
+}
+
+// Async wait half for fused in-VTCM shared-expert SwiGLU chain (`OXN_HC_F_SWIGLU`):
+// srcs = {w_gate, w_up, w_down, x, tok}, dst = [O, T] F32. Fault-latched exact CPU fallback.
+void npu_shexp_chain_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w1  = dst->src[0];
+    const ggml_tensor * w2  = dst->src[1];
+    const ggml_tensor * wd  = dst->src[2];
+    const ggml_tensor * x   = dst->src[3];
+    const ggml_tensor * tok = dst->src[4];
+    const int64_t K = w1->ne[0], M = w1->ne[1], O = wd->ne[1];
+    const int64_t T = ggml_nelements(dst) / O;
+    const bool launched = ((const float *) tok->data)[0] == 0.0f;
+    char fname[128];
+    const char * suff = std::strstr(w1->name, ".ffn_gate_shexp.weight");
+    const bool name_ok = (suff != nullptr) && ((size_t) (suff - w1->name) + 25 < sizeof(fname));
+    if (name_ok) {
+        const size_t plen = (size_t) (suff - w1->name);
+        std::memcpy(fname, w1->name, plen);
+        std::memcpy(fname + plen, ".ffn_gate_up_shexp.fused", 25);
+    }
+    int rc = -1;
+    if (launched && c && !c->npu_failed && c->npu_shexp_chain_fn && name_ok) {
+        rc = c->npu_shexp_chain_fn(FG_SHEXP_CHAIN_WAIT, fname, wd->name, K, M, O, T,
+                                   nullptr, (float *) dst->data, ith, nth, c->npu_shexp_chain_ud);
+    }
+    if (rc < 0) {
+        if (ith != 0) return;
+        if (c) c->npu_failed = true;
+        std::vector<float> y1((size_t) (T * M)), y2((size_t) (T * M)), act((size_t) (T * M));
+        auto run_cpu = [&](const ggml_tensor * w, const ggml_tensor * in, float * out, int64_t ow) {
+            ggml_tensor tmp = *dst;
+            tmp.ne[0] = ow;
+            tmp.ne[1] = T;
+            tmp.nb[0] = sizeof(float);
+            tmp.nb[1] = (size_t) ow * sizeof(float);
+            tmp.nb[2] = tmp.nb[1] * (size_t) T;
+            tmp.nb[3] = tmp.nb[2];
+            tmp.data = out;
+            tmp.src[0] = const_cast<ggml_tensor *>(w);
+            tmp.src[1] = const_cast<ggml_tensor *>(in);
+            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
+                repack_mm_op(&tmp, 0, 1, nullptr);
+            } else {
+                mm_cols_op(&tmp, 0, 1, nullptr);
+            }
+        };
+        run_cpu(w1, x, y1.data(), M);
+        run_cpu(w2, x, y2.data(), M);
+        for (int64_t t = 0; t < T; ++t) {
+            ggml_vec_swiglu_f32((int) M, act.data() + t * M, y1.data() + t * M, y2.data() + t * M);
+        }
+        ggml_tensor act_t = *x;
+        act_t.type = GGML_TYPE_F32;
+        act_t.ne[0] = M;
+        act_t.ne[1] = T;
+        act_t.ne[2] = 1;
+        act_t.ne[3] = 1;
+        act_t.nb[0] = sizeof(float);
+        act_t.nb[1] = (size_t) M * sizeof(float);
+        act_t.nb[2] = act_t.nb[1] * (size_t) T;
+        act_t.nb[3] = act_t.nb[2];
+        act_t.data = act.data();
+        run_cpu(wd, &act_t, (float *) dst->data, O);
     }
 }
 
@@ -4911,6 +5086,448 @@ static void fg_hc_post_ffn_norm_inject_op(ggml_tensor * dst, int ith, int nth, v
             y_tok, wn_base, wi, E,
             next_xn_base + (size_t) t * (size_t) hc_dim,
             next_inj_base + (size_t) t * HC);
+    }
+}
+
+// Wave 5A: Direct-to-NpuAct FP16 HMX 32x32 tile packer (bit-identical to oxn::tiles::write_act_tile_rows_checked).
+// Converts 8 F32 elements of even row (ea, eb) and odd row (oa, ob) via fcvtn + fcvtn2, checks both exact
+// 0x7c00 FP16 NaN/Inf and |x| > 65504.0f overflow guards, and writes interleaved pairs with vst2q_u16.
+static inline void fg_neon_f32x8_pair_to_hmx(
+    float32x4_t ea, float32x4_t eb,
+    float32x4_t oa, float32x4_t ob,
+    uint16_t * dst16,
+    uint16x8_t & bad_h,
+    uint32x4_t & bad_f) {
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7fffffffu);
+    const uint32x4_t max_fp16 = vdupq_n_u32(0x477fe000u); // 65504.0f
+    const uint16x8_t exp_mask = vdupq_n_u16(0x7c00u);
+    const uint32x4_t f0 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(ea), abs_mask), max_fp16);
+    const uint32x4_t f1 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(eb), abs_mask), max_fp16);
+    const uint32x4_t f2 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(oa), abs_mask), max_fp16);
+    const uint32x4_t f3 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(ob), abs_mask), max_fp16);
+    bad_f = vorrq_u32(bad_f, vorrq_u32(vorrq_u32(f0, f1), vorrq_u32(f2, f3)));
+    uint16x8_t he, ho;
+    __asm__(
+        "fcvtn  %0.4h, %2.4s\n"
+        "fcvtn2 %0.8h, %3.4s\n"
+        "fcvtn  %1.4h, %4.4s\n"
+        "fcvtn2 %1.8h, %5.4s\n"
+        : "=&w"(he), "=&w"(ho)
+        : "w"(ea), "w"(eb), "w"(oa), "w"(ob));
+    bad_h = vorrq_u16(bad_h, vceqq_u16(vandq_u16(he, exp_mask), exp_mask));
+    bad_h = vorrq_u16(bad_h, vceqq_u16(vandq_u16(ho, exp_mask), exp_mask));
+    uint16x8x2_t pair;
+    pair.val[0] = he;
+    pair.val[1] = ho;
+    vst2q_u16(dst16, pair);
+}
+
+static inline void fg_hc_inject_q80_blk32(
+    const float32x4_t y[8], int64_t b, bool repacked,
+    const fg_block_q8_0x4 * w_rp,
+    const fg_block_q8_0 * w_r0, const fg_block_q8_0 * w_r1,
+    const fg_block_q8_0 * w_r2, const fg_block_q8_0 * w_r3,
+    float32x4_t & acc) {
+    const float32x4_t m0 = vmaxq_f32(vabsq_f32(y[0]), vabsq_f32(y[1]));
+    const float32x4_t m1 = vmaxq_f32(vabsq_f32(y[2]), vabsq_f32(y[3]));
+    const float32x4_t m2 = vmaxq_f32(vabsq_f32(y[4]), vabsq_f32(y[5]));
+    const float32x4_t m3 = vmaxq_f32(vabsq_f32(y[6]), vabsq_f32(y[7]));
+    const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    const float d_raw = amax / 127.0f;
+    const float id = (d_raw != 0.0f) ? (1.0f / d_raw) : 0.0f;
+    const float dx = fg_neon_round_f16(d_raw);
+    const float32x4_t vid = vdupq_n_f32(id);
+    const int8x16_t qx0 = vcombine_s8(
+        vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[0], vid))),
+                                vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[1], vid))))),
+        vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[2], vid))),
+                                vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[3], vid))))));
+    const int8x16_t qx1 = vcombine_s8(
+        vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[4], vid))),
+                                vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[5], vid))))),
+        vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[6], vid))),
+                                vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[7], vid))))));
+    if (repacked) {
+        const fg_block_q8_0x4 & wb = w_rp[b];
+        const float32x4_t wd = fg_neon_load_f16x4(wb.d);
+        const int8x16_t xk0 = vcombine_s8(vget_low_s8(qx0),  vget_low_s8(qx0));
+        const int8x16_t xk1 = vcombine_s8(vget_high_s8(qx0), vget_high_s8(qx0));
+        const int8x16_t xk2 = vcombine_s8(vget_low_s8(qx1),  vget_low_s8(qx1));
+        const int8x16_t xk3 = vcombine_s8(vget_high_s8(qx1), vget_high_s8(qx1));
+        int32x4_t s01 = vdupq_n_s32(0);
+        int32x4_t s23 = vdupq_n_s32(0);
+        s01 = fg_neon_dot_s8x16(s01, vld1q_s8(wb.qs +   0), xk0);
+        s23 = fg_neon_dot_s8x16(s23, vld1q_s8(wb.qs +  16), xk0);
+        s01 = fg_neon_dot_s8x16(s01, vld1q_s8(wb.qs +  32), xk1);
+        s23 = fg_neon_dot_s8x16(s23, vld1q_s8(wb.qs +  48), xk1);
+        s01 = fg_neon_dot_s8x16(s01, vld1q_s8(wb.qs +  64), xk2);
+        s23 = fg_neon_dot_s8x16(s23, vld1q_s8(wb.qs +  80), xk2);
+        s01 = fg_neon_dot_s8x16(s01, vld1q_s8(wb.qs +  96), xk3);
+        s23 = fg_neon_dot_s8x16(s23, vld1q_s8(wb.qs + 112), xk3);
+        const int32x4_t isum = vpaddq_s32(s01, s23);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(isum), vmulq_f32(vdupq_n_f32(dx), wd));
+    } else {
+        const fg_block_q8_0 & b0 = w_r0[b];
+        const fg_block_q8_0 & b1 = w_r1[b];
+        const fg_block_q8_0 & b2 = w_r2[b];
+        const fg_block_q8_0 & b3 = w_r3[b];
+        const int32x4_t z = vdupq_n_s32(0);
+        const int32x4_t s0 = fg_neon_dot_s8x16(fg_neon_dot_s8x16(z, vld1q_s8(b0.qs), qx0), vld1q_s8(b0.qs + 16), qx1);
+        const int32x4_t s1 = fg_neon_dot_s8x16(fg_neon_dot_s8x16(z, vld1q_s8(b1.qs), qx0), vld1q_s8(b1.qs + 16), qx1);
+        const int32x4_t s2 = fg_neon_dot_s8x16(fg_neon_dot_s8x16(z, vld1q_s8(b2.qs), qx0), vld1q_s8(b2.qs + 16), qx1);
+        const int32x4_t s3 = fg_neon_dot_s8x16(fg_neon_dot_s8x16(z, vld1q_s8(b3.qs), qx0), vld1q_s8(b3.qs + 16), qx1);
+        const int32x4_t isum = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+        ggml_fp16_t ds[4];
+        std::memcpy(&ds[0], &b0.d, sizeof(ggml_fp16_t));
+        std::memcpy(&ds[1], &b1.d, sizeof(ggml_fp16_t));
+        std::memcpy(&ds[2], &b2.d, sizeof(ggml_fp16_t));
+        std::memcpy(&ds[3], &b3.d, sizeof(ggml_fp16_t));
+        const float32x4_t wd = fg_neon_load_f16x4(ds);
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(isum), vmulq_f32(vdupq_n_f32(dx), wd));
+    }
+}
+
+// Pair-aligned Direct-to-NpuAct RMSNorm + inject: computes RMSNorm(res_e/o) * w_norm in registers,
+// accumulates next_inj bit-identically to fg_hc_norm_inject_from_res_tok, and writes FP16 HMX 32x32
+// tiles directly into `act_u16` (skipping F32 `next_xn` DRAM writes completely).
+static inline void fg_hc_norm_inject_pair_direct(
+    const float * res_e, const float * res_o, const float * wn_base, const ggml_tensor * wi,
+    int64_t E, int64_t t_e, uint16_t * act_u16,
+    float * inj_e, float * inj_o,
+    uint16x8_t & bad_h, uint32x4_t & bad_f) {
+    const int64_t hc_dim = HC * E;
+    const int64_t nb_stream = E / 32;
+    const int64_t kct = hc_dim / 32;
+    const int64_t rt = t_e / 32;
+    const int64_t line = (t_e % 32) / 2;
+    const double inv_E = 1.0 / (double) E;
+    const float32x4_t v_inv_hc = vdupq_n_f32(1.0f / (float) HC);
+    const float32x4_t vz = vdupq_n_f32(0.0f);
+    const bool has_odd = (res_o != nullptr);
+
+    if (wi->type == GGML_TYPE_Q8_0) {
+        const bool repacked = fg_is_repacked(wi);
+        const fg_block_q8_0x4 * w_rp = repacked ? (const fg_block_q8_0x4 *) wi->data : nullptr;
+        const fg_block_q8_0 * w_r0 = repacked ? nullptr : (const fg_block_q8_0 *) wi->data;
+        const fg_block_q8_0 * w_r1 = repacked ? nullptr : w_r0 + kct;
+        const fg_block_q8_0 * w_r2 = repacked ? nullptr : w_r0 + 2 * kct;
+        const fg_block_q8_0 * w_r3 = repacked ? nullptr : w_r0 + 3 * kct;
+        float32x4_t acc_e = vz, acc_o = vz;
+        for (int64_t h = 0; h < HC; ++h) {
+            const float * xpe = res_e + (size_t) h * (size_t) E;
+            const float * xpo = has_odd ? (res_o + (size_t) h * (size_t) E) : nullptr;
+            const float * wp = wn_base + (size_t) h * (size_t) E;
+            const float32x4_t vse = vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpe, E) * inv_E) + EPS));
+            const float32x4_t vso = has_odd ? vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpo, E) * inv_E) + EPS)) : vz;
+            const int64_t blk_off = h * nb_stream;
+            for (int64_t bi = 0; bi < nb_stream; ++bi) {
+                const int64_t i = bi * 32;
+                float32x4_t ye[8], yo[8];
+                for (int g = 0; g < 8; ++g) {
+                    const float32x4_t wv = vld1q_f32(wp + i + g * 4);
+                    ye[g] = vmulq_f32(vmulq_f32(vld1q_f32(xpe + i + g * 4), vse), wv);
+                    yo[g] = has_odd ? vmulq_f32(vmulq_f32(vld1q_f32(xpo + i + g * 4), vso), wv) : vz;
+                }
+                const int64_t kt = blk_off + bi;
+                uint16_t * dst_line = act_u16 + (size_t) (rt * kct + kt) * 1024 + (size_t) line * 64;
+                for (int g = 0; g < 4; ++g) {
+                    fg_neon_f32x8_pair_to_hmx(ye[2 * g], ye[2 * g + 1], yo[2 * g], yo[2 * g + 1],
+                                              dst_line + 16 * g, bad_h, bad_f);
+                }
+                fg_hc_inject_q80_blk32(ye, kt, repacked, w_rp, w_r0, w_r1, w_r2, w_r3, acc_e);
+                if (has_odd) {
+                    fg_hc_inject_q80_blk32(yo, kt, repacked, w_rp, w_r0, w_r1, w_r2, w_r3, acc_o);
+                }
+            }
+        }
+        vst1q_f32(inj_e, vmulq_f32(acc_e, v_inv_hc));
+        if (has_odd) vst1q_f32(inj_o, vmulq_f32(acc_o, v_inv_hc));
+    } else if (wi->type == GGML_TYPE_F32) {
+        const float * r0 = (const float *) wi->data;
+        const float * r1 = r0 + hc_dim;
+        const float * r2 = r0 + 2 * hc_dim;
+        const float * r3 = r0 + 3 * hc_dim;
+        float32x4_t ae0 = vz, ae1 = vz, ae2 = vz, ae3 = vz;
+        float32x4_t ao0 = vz, ao1 = vz, ao2 = vz, ao3 = vz;
+        for (int64_t h = 0; h < HC; ++h) {
+            const float * xpe = res_e + (size_t) h * (size_t) E;
+            const float * xpo = has_odd ? (res_o + (size_t) h * (size_t) E) : nullptr;
+            const float * wp = wn_base + (size_t) h * (size_t) E;
+            const float32x4_t vse = vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpe, E) * inv_E) + EPS));
+            const float32x4_t vso = has_odd ? vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpo, E) * inv_E) + EPS)) : vz;
+            const int64_t blk_off = h * nb_stream;
+            for (int64_t bi = 0; bi < nb_stream; ++bi) {
+                const int64_t i = bi * 32;
+                const int64_t kt = blk_off + bi;
+                uint16_t * dst_line = act_u16 + (size_t) (rt * kct + kt) * 1024 + (size_t) line * 64;
+                for (int g = 0; g < 4; ++g) {
+                    const int64_t off = i + g * 8;
+                    const int64_t c = h * E + off;
+                    const float32x4_t w0 = vld1q_f32(wp + off + 0);
+                    const float32x4_t w1 = vld1q_f32(wp + off + 4);
+                    const float32x4_t ye0 = vmulq_f32(vmulq_f32(vld1q_f32(xpe + off + 0), vse), w0);
+                    const float32x4_t ye1 = vmulq_f32(vmulq_f32(vld1q_f32(xpe + off + 4), vse), w1);
+                    const float32x4_t yo0 = has_odd ? vmulq_f32(vmulq_f32(vld1q_f32(xpo + off + 0), vso), w0) : vz;
+                    const float32x4_t yo1 = has_odd ? vmulq_f32(vmulq_f32(vld1q_f32(xpo + off + 4), vso), w1) : vz;
+                    fg_neon_f32x8_pair_to_hmx(ye0, ye1, yo0, yo1, dst_line + 16 * g, bad_h, bad_f);
+                    const float32x4_t r0a = vld1q_f32(r0 + c + 0), r0b = vld1q_f32(r0 + c + 4);
+                    const float32x4_t r1a = vld1q_f32(r1 + c + 0), r1b = vld1q_f32(r1 + c + 4);
+                    const float32x4_t r2a = vld1q_f32(r2 + c + 0), r2b = vld1q_f32(r2 + c + 4);
+                    const float32x4_t r3a = vld1q_f32(r3 + c + 0), r3b = vld1q_f32(r3 + c + 4);
+                    ae0 = vfmaq_f32(vfmaq_f32(ae0, ye0, r0a), ye1, r0b);
+                    ae1 = vfmaq_f32(vfmaq_f32(ae1, ye0, r1a), ye1, r1b);
+                    ae2 = vfmaq_f32(vfmaq_f32(ae2, ye0, r2a), ye1, r2b);
+                    ae3 = vfmaq_f32(vfmaq_f32(ae3, ye0, r3a), ye1, r3b);
+                    if (has_odd) {
+                        ao0 = vfmaq_f32(vfmaq_f32(ao0, yo0, r0a), yo1, r0b);
+                        ao1 = vfmaq_f32(vfmaq_f32(ao1, yo0, r1a), yo1, r1b);
+                        ao2 = vfmaq_f32(vfmaq_f32(ao2, yo0, r2a), yo1, r2b);
+                        ao3 = vfmaq_f32(vfmaq_f32(ao3, yo0, r3a), yo1, r3b);
+                    }
+                }
+            }
+        }
+        vst1q_f32(inj_e, vmulq_f32(vpaddq_f32(vpaddq_f32(ae0, ae1), vpaddq_f32(ae2, ae3)), v_inv_hc));
+        if (has_odd) vst1q_f32(inj_o, vmulq_f32(vpaddq_f32(vpaddq_f32(ao0, ao1), vpaddq_f32(ao2, ao3)), v_inv_hc));
+    } else if (wi->type == GGML_TYPE_F16) {
+        const ggml_fp16_t * r0 = (const ggml_fp16_t *) wi->data;
+        const ggml_fp16_t * r1 = r0 + hc_dim;
+        const ggml_fp16_t * r2 = r0 + 2 * hc_dim;
+        const ggml_fp16_t * r3 = r0 + 3 * hc_dim;
+        float32x4_t ae0 = vz, ae1 = vz, ae2 = vz, ae3 = vz;
+        float32x4_t ao0 = vz, ao1 = vz, ao2 = vz, ao3 = vz;
+        for (int64_t h = 0; h < HC; ++h) {
+            const float * xpe = res_e + (size_t) h * (size_t) E;
+            const float * xpo = has_odd ? (res_o + (size_t) h * (size_t) E) : nullptr;
+            const float * wp = wn_base + (size_t) h * (size_t) E;
+            const float32x4_t vse = vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpe, E) * inv_E) + EPS));
+            const float32x4_t vso = has_odd ? vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpo, E) * inv_E) + EPS)) : vz;
+            const int64_t blk_off = h * nb_stream;
+            for (int64_t bi = 0; bi < nb_stream; ++bi) {
+                const int64_t i = bi * 32;
+                const int64_t kt = blk_off + bi;
+                uint16_t * dst_line = act_u16 + (size_t) (rt * kct + kt) * 1024 + (size_t) line * 64;
+                for (int g = 0; g < 4; ++g) {
+                    const int64_t off = i + g * 8;
+                    const int64_t c = h * E + off;
+                    const float32x4_t w0 = vld1q_f32(wp + off + 0);
+                    const float32x4_t w1 = vld1q_f32(wp + off + 4);
+                    const float32x4_t ye0 = vmulq_f32(vmulq_f32(vld1q_f32(xpe + off + 0), vse), w0);
+                    const float32x4_t ye1 = vmulq_f32(vmulq_f32(vld1q_f32(xpe + off + 4), vse), w1);
+                    const float32x4_t yo0 = has_odd ? vmulq_f32(vmulq_f32(vld1q_f32(xpo + off + 0), vso), w0) : vz;
+                    const float32x4_t yo1 = has_odd ? vmulq_f32(vmulq_f32(vld1q_f32(xpo + off + 4), vso), w1) : vz;
+                    fg_neon_f32x8_pair_to_hmx(ye0, ye1, yo0, yo1, dst_line + 16 * g, bad_h, bad_f);
+                    const float32x4_t r0a = fg_neon_load_f16x4(r0 + c + 0), r0b = fg_neon_load_f16x4(r0 + c + 4);
+                    const float32x4_t r1a = fg_neon_load_f16x4(r1 + c + 0), r1b = fg_neon_load_f16x4(r1 + c + 4);
+                    const float32x4_t r2a = fg_neon_load_f16x4(r2 + c + 0), r2b = fg_neon_load_f16x4(r2 + c + 4);
+                    const float32x4_t r3a = fg_neon_load_f16x4(r3 + c + 0), r3b = fg_neon_load_f16x4(r3 + c + 4);
+                    ae0 = vfmaq_f32(vfmaq_f32(ae0, ye0, r0a), ye1, r0b);
+                    ae1 = vfmaq_f32(vfmaq_f32(ae1, ye0, r1a), ye1, r1b);
+                    ae2 = vfmaq_f32(vfmaq_f32(ae2, ye0, r2a), ye1, r2b);
+                    ae3 = vfmaq_f32(vfmaq_f32(ae3, ye0, r3a), ye1, r3b);
+                    if (has_odd) {
+                        ao0 = vfmaq_f32(vfmaq_f32(ao0, yo0, r0a), yo1, r0b);
+                        ao1 = vfmaq_f32(vfmaq_f32(ao1, yo0, r1a), yo1, r1b);
+                        ao2 = vfmaq_f32(vfmaq_f32(ao2, yo0, r2a), yo1, r2b);
+                        ao3 = vfmaq_f32(vfmaq_f32(ao3, yo0, r3a), yo1, r3b);
+                    }
+                }
+            }
+        }
+        vst1q_f32(inj_e, vmulq_f32(vpaddq_f32(vpaddq_f32(ae0, ae1), vpaddq_f32(ae2, ae3)), v_inv_hc));
+        if (has_odd) vst1q_f32(inj_o, vmulq_f32(vpaddq_f32(vpaddq_f32(ao0, ao1), vpaddq_f32(ao2, ao3)), v_inv_hc));
+    } else if (wi->type == GGML_TYPE_BF16) {
+        const uint16_t * r0 = (const uint16_t *) wi->data;
+        const uint16_t * r1 = r0 + hc_dim;
+        const uint16_t * r2 = r0 + 2 * hc_dim;
+        const uint16_t * r3 = r0 + 3 * hc_dim;
+        auto load_bf16x4 = [](const uint16_t * p) -> float32x4_t {
+            return vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(p), 16));
+        };
+        float32x4_t ae0 = vz, ae1 = vz, ae2 = vz, ae3 = vz;
+        float32x4_t ao0 = vz, ao1 = vz, ao2 = vz, ao3 = vz;
+        for (int64_t h = 0; h < HC; ++h) {
+            const float * xpe = res_e + (size_t) h * (size_t) E;
+            const float * xpo = has_odd ? (res_o + (size_t) h * (size_t) E) : nullptr;
+            const float * wp = wn_base + (size_t) h * (size_t) E;
+            const float32x4_t vse = vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpe, E) * inv_E) + EPS));
+            const float32x4_t vso = has_odd ? vdupq_n_f32(1.0f / sqrtf((float) (fg_neon_sum_sq_f64(xpo, E) * inv_E) + EPS)) : vz;
+            const int64_t blk_off = h * nb_stream;
+            for (int64_t bi = 0; bi < nb_stream; ++bi) {
+                const int64_t i = bi * 32;
+                const int64_t kt = blk_off + bi;
+                uint16_t * dst_line = act_u16 + (size_t) (rt * kct + kt) * 1024 + (size_t) line * 64;
+                for (int g = 0; g < 4; ++g) {
+                    const int64_t off = i + g * 8;
+                    const int64_t c = h * E + off;
+                    const float32x4_t w0 = vld1q_f32(wp + off + 0);
+                    const float32x4_t w1 = vld1q_f32(wp + off + 4);
+                    const float32x4_t ye0 = vmulq_f32(vmulq_f32(vld1q_f32(xpe + off + 0), vse), w0);
+                    const float32x4_t ye1 = vmulq_f32(vmulq_f32(vld1q_f32(xpe + off + 4), vse), w1);
+                    const float32x4_t yo0 = has_odd ? vmulq_f32(vmulq_f32(vld1q_f32(xpo + off + 0), vso), w0) : vz;
+                    const float32x4_t yo1 = has_odd ? vmulq_f32(vmulq_f32(vld1q_f32(xpo + off + 4), vso), w1) : vz;
+                    fg_neon_f32x8_pair_to_hmx(ye0, ye1, yo0, yo1, dst_line + 16 * g, bad_h, bad_f);
+                    const float32x4_t r0a = load_bf16x4(r0 + c + 0), r0b = load_bf16x4(r0 + c + 4);
+                    const float32x4_t r1a = load_bf16x4(r1 + c + 0), r1b = load_bf16x4(r1 + c + 4);
+                    const float32x4_t r2a = load_bf16x4(r2 + c + 0), r2b = load_bf16x4(r2 + c + 4);
+                    const float32x4_t r3a = load_bf16x4(r3 + c + 0), r3b = load_bf16x4(r3 + c + 4);
+                    ae0 = vfmaq_f32(vfmaq_f32(ae0, ye0, r0a), ye1, r0b);
+                    ae1 = vfmaq_f32(vfmaq_f32(ae1, ye0, r1a), ye1, r1b);
+                    ae2 = vfmaq_f32(vfmaq_f32(ae2, ye0, r2a), ye1, r2b);
+                    ae3 = vfmaq_f32(vfmaq_f32(ae3, ye0, r3a), ye1, r3b);
+                    if (has_odd) {
+                        ao0 = vfmaq_f32(vfmaq_f32(ao0, yo0, r0a), yo1, r0b);
+                        ao1 = vfmaq_f32(vfmaq_f32(ao1, yo0, r1a), yo1, r1b);
+                        ao2 = vfmaq_f32(vfmaq_f32(ao2, yo0, r2a), yo1, r2b);
+                        ao3 = vfmaq_f32(vfmaq_f32(ao3, yo0, r3a), yo1, r3b);
+                    }
+                }
+            }
+        }
+        vst1q_f32(inj_e, vmulq_f32(vpaddq_f32(vpaddq_f32(ae0, ae1), vpaddq_f32(ae2, ae3)), v_inv_hc));
+        if (has_odd) vst1q_f32(inj_o, vmulq_f32(vpaddq_f32(vpaddq_f32(ao0, ao1), vpaddq_f32(ao2, ao3)), v_inv_hc));
+    }
+}
+
+// Direct-to-NpuAct variant of fg_hc_post_norm_inject_op (intentionally NOT in ex_pure so ex_build
+// orders it cleanly around NPU ping-pong ops). Falls back transparently to F32 if acquire fails.
+static void fg_hc_post_norm_inject_direct_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * res = dst->src[0];
+    const ggml_tensor * blk = dst->src[1];
+    const ggml_tensor * inj = dst->src[2];
+    const ggml_tensor * wn  = dst->src[3];
+    const ggml_tensor * wi  = dst->src[4];
+    const int64_t E = res->ne[0];
+    const int64_t hc_dim = HC * E;
+    const int64_t nt = res->ne[2];
+    float * new_res_base = (float *) dst->data;
+    float * next_xn_base = new_res_base + (size_t) hc_dim * (size_t) nt;
+    float * next_inj_base = next_xn_base + (size_t) hc_dim * (size_t) nt;
+    uint16_t * act_u16 = nullptr;
+    volatile uint8_t * ov_flag = nullptr;
+    if (fg_npu_acquire_act_ptr(c, (uintptr_t) next_xn_base, nt, hc_dim, &act_u16, &ov_flag, ith, nth) != 0 ||
+        !act_u16 || !ov_flag) {
+        fg_hc_post_norm_inject_op(dst, ith, nth, nullptr);
+        return;
+    }
+    const int64_t npairs = (nt + 1) / 2;
+    const int64_t p0 = npairs * ith / nth;
+    const int64_t p1 = npairs * (ith + 1) / nth;
+    if (p0 >= p1) return;
+    const float * wn_base = (const float *) wn->data;
+    uint16x8_t bad_h = vdupq_n_u16(0);
+    uint32x4_t bad_f = vdupq_n_u32(0);
+    auto compute_res_tok = [&](int64_t t, float * y_tok) {
+        const float * bp = (const float *) ((const char *) blk->data + (size_t) t * blk->nb[1]);
+        const char * r_tok = (const char *) res->data + (size_t) t * res->nb[2];
+        const char * i_tok = (const char *) inj->data + (size_t) t * inj->nb[1];
+        for (int64_t s = 0; s < HC; ++s) {
+            const float iv = *(const float *) (i_tok + (size_t) s * inj->nb[0]);
+            const float32x4_t vw = vdupq_n_f32(2.0f / (1.0f + expf(-iv)));
+            const float * rp = (const float *) (r_tok + (size_t) s * res->nb[1]);
+            float * yp = y_tok + (size_t) s * (size_t) E;
+            for (int64_t i = 0; i < E; i += 4) {
+                vst1q_f32(yp + i, vfmaq_f32(vld1q_f32(rp + i), vld1q_f32(bp + i), vw));
+            }
+        }
+    };
+    for (int64_t p = p0; p < p1; ++p) {
+        const int64_t t_e = 2 * p;
+        const int64_t t_o = t_e + 1;
+        float * y_e = new_res_base + (size_t) t_e * (size_t) hc_dim;
+        compute_res_tok(t_e, y_e);
+        float * y_o = nullptr;
+        if (t_o < nt) {
+            y_o = new_res_base + (size_t) t_o * (size_t) hc_dim;
+            compute_res_tok(t_o, y_o);
+        }
+        fg_hc_norm_inject_pair_direct(
+            y_e, y_o, wn_base, wi, E, t_e, act_u16,
+            next_inj_base + (size_t) t_e * HC,
+            y_o ? (next_inj_base + (size_t) t_o * HC) : nullptr,
+            bad_h, bad_f);
+    }
+    if (vmaxvq_u16(bad_h) != 0 || vmaxvq_u32(bad_f) != 0) {
+        __atomic_store_n((uint8_t *) ov_flag, (uint8_t) 1, __ATOMIC_RELEASE);
+    }
+}
+
+// Direct-to-NpuAct variant of fg_hc_post_ffn_norm_inject_op (not in ex_pure; zero DRAM traffic for next_xn).
+static void fg_hc_post_ffn_norm_inject_direct_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * res   = dst->src[0];
+    const ggml_tensor * moe   = dst->src[1];
+    const ggml_tensor * shexp = dst->src[2];
+    const ggml_tensor * sgate = dst->src[3];
+    const ggml_tensor * inj   = dst->src[4];
+    const ggml_tensor * wn    = dst->src[5];
+    const ggml_tensor * wi    = dst->src[6];
+    const int64_t E = res->ne[0];
+    const int64_t hc_dim = HC * E;
+    const int64_t nt = res->ne[2];
+    float * new_res_base = (float *) dst->data;
+    float * next_xn_base = new_res_base + (size_t) hc_dim * (size_t) nt;
+    float * next_inj_base = next_xn_base + (size_t) hc_dim * (size_t) nt;
+    uint16_t * act_u16 = nullptr;
+    volatile uint8_t * ov_flag = nullptr;
+    if (fg_npu_acquire_act_ptr(c, (uintptr_t) next_xn_base, nt, hc_dim, &act_u16, &ov_flag, ith, nth) != 0 ||
+        !act_u16 || !ov_flag) {
+        fg_hc_post_ffn_norm_inject_op(dst, ith, nth, nullptr);
+        return;
+    }
+    const int64_t npairs = (nt + 1) / 2;
+    const int64_t p0 = npairs * ith / nth;
+    const int64_t p1 = npairs * (ith + 1) / nth;
+    if (p0 >= p1) return;
+    const float * wn_base = (const float *) wn->data;
+    uint16x8_t bad_h = vdupq_n_u16(0);
+    uint32x4_t bad_f = vdupq_n_u32(0);
+    auto compute_res_tok = [&](int64_t t, float * y_tok) {
+        const float * mp = (const float *) ((const char *) moe->data + (size_t) t * moe->nb[1]);
+        const float * sp = (const float *) ((const char *) shexp->data + (size_t) t * shexp->nb[1]);
+        const float sg   = *(const float *) ((const char *) sgate->data + (size_t) t * sgate->nb[1]);
+        const float32x4_t vsg = vdupq_n_f32(sg);
+        const char * r_tok = (const char *) res->data + (size_t) t * res->nb[2];
+        const char * i_tok = (const char *) inj->data + (size_t) t * inj->nb[1];
+        const float * rp0 = (const float *) (r_tok + (size_t) 0 * res->nb[1]);
+        const float * rp1 = (const float *) (r_tok + (size_t) 1 * res->nb[1]);
+        const float * rp2 = (const float *) (r_tok + (size_t) 2 * res->nb[1]);
+        const float * rp3 = (const float *) (r_tok + (size_t) 3 * res->nb[1]);
+        const float32x4_t vw0 = vdupq_n_f32(2.0f / (1.0f + expf(-*(const float *) (i_tok + (size_t) 0 * inj->nb[0]))));
+        const float32x4_t vw1 = vdupq_n_f32(2.0f / (1.0f + expf(-*(const float *) (i_tok + (size_t) 1 * inj->nb[0]))));
+        const float32x4_t vw2 = vdupq_n_f32(2.0f / (1.0f + expf(-*(const float *) (i_tok + (size_t) 2 * inj->nb[0]))));
+        const float32x4_t vw3 = vdupq_n_f32(2.0f / (1.0f + expf(-*(const float *) (i_tok + (size_t) 3 * inj->nb[0]))));
+        float * yp0 = y_tok + (size_t) 0 * (size_t) E;
+        float * yp1 = y_tok + (size_t) 1 * (size_t) E;
+        float * yp2 = y_tok + (size_t) 2 * (size_t) E;
+        float * yp3 = y_tok + (size_t) 3 * (size_t) E;
+        for (int64_t i = 0; i < E; i += 4) {
+            const float32x4_t bo = vfmaq_f32(vld1q_f32(mp + i), vld1q_f32(sp + i), vsg);
+            vst1q_f32(yp0 + i, vfmaq_f32(vld1q_f32(rp0 + i), bo, vw0));
+            vst1q_f32(yp1 + i, vfmaq_f32(vld1q_f32(rp1 + i), bo, vw1));
+            vst1q_f32(yp2 + i, vfmaq_f32(vld1q_f32(rp2 + i), bo, vw2));
+            vst1q_f32(yp3 + i, vfmaq_f32(vld1q_f32(rp3 + i), bo, vw3));
+        }
+    };
+    for (int64_t p = p0; p < p1; ++p) {
+        const int64_t t_e = 2 * p;
+        const int64_t t_o = t_e + 1;
+        float * y_e = new_res_base + (size_t) t_e * (size_t) hc_dim;
+        compute_res_tok(t_e, y_e);
+        float * y_o = nullptr;
+        if (t_o < nt) {
+            y_o = new_res_base + (size_t) t_o * (size_t) hc_dim;
+            compute_res_tok(t_o, y_o);
+        }
+        fg_hc_norm_inject_pair_direct(
+            y_e, y_o, wn_base, wi, E, t_e, act_u16,
+            next_inj_base + (size_t) t_e * HC,
+            y_o ? (next_inj_base + (size_t) t_o * HC) : nullptr,
+            bad_h, bad_f);
+    }
+    if (vmaxvq_u16(bad_h) != 0 || vmaxvq_u32(bad_f) != 0) {
+        __atomic_store_n((uint8_t *) ov_flag, (uint8_t) 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -7984,10 +8601,21 @@ struct G {
         return build_hc_combine(residual, ffn_out, inject, il);
     }
 
+    static bool fg_direct_npu_act_enabled() {
+        const char * e = std::getenv("OXE_DIRECT_NPU_ACT");
+        return !e || e[0] != '0' || e[1] != '\0';
+    }
+
+    static bool fg_npu_shexp_chain_enabled() {
+        const char * e = std::getenv("OXE_NPU_SHEXP_CHAIN");
+        return !e || e[0] != '0' || e[1] != '\0';
+    }
+
     bool try_build_hc_combine_norm_inject(
         ggml_tensor * residual, ggml_tensor * block_out, ggml_tensor * inject,
         ggml_tensor * next_w_norm, ggml_tensor * next_w_inject, int64_t nt, int il, int next_il,
-        ggml_tensor *& out_res, ggml_tensor *& out_xn, ggml_tensor *& out_inj) {
+        ggml_tensor *& out_res, ggml_tensor *& out_xn, ggml_tensor *& out_inj,
+        bool enable_direct_act = false) {
 #if defined(__ARM_NEON)
         const int64_t E = m.shape.embedding;
         const int64_t hc_dim = HC * E;
@@ -7997,10 +8625,15 @@ struct G {
             residual->type == GGML_TYPE_F32 && block_out->type == GGML_TYPE_F32 &&
             inject->type == GGML_TYPE_F32 &&
             fg_hc_norm_inject_supported(residual, next_w_norm, next_w_inject)) {
+            const bool use_direct = enable_direct_act && c.npu_direct_act_fn && !c.npu_failed &&
+                                    (E % 32) == 0 && fg_direct_npu_act_enabled();
             ggml_tensor * fa[5] = {residual, block_out, inject, next_w_norm, next_w_inject};
             ggml_tensor * fused = ggml_custom_4d(
                 ctx0, GGML_TYPE_F32, (2 * hc_dim + HC) * nt, 1, 1, 1,
-                fa, 5, fg_hc_post_norm_inject_op, GGML_N_TASKS_MAX, nullptr);
+                fa, 5,
+                use_direct ? fg_hc_post_norm_inject_direct_op : fg_hc_post_norm_inject_op,
+                GGML_N_TASKS_MAX,
+                use_direct ? (void *) &c : nullptr);
             cb(fused, "hc_post_norm_inject", il);
             const size_t res_bytes = (size_t) hc_dim * (size_t) nt * sizeof(float);
             out_res = ggml_view_3d(ctx0, fused, E, HC, nt,
@@ -8015,6 +8648,7 @@ struct G {
 #else
         (void) residual; (void) block_out; (void) inject; (void) next_w_norm; (void) next_w_inject;
         (void) nt; (void) il; (void) next_il; (void) out_res; (void) out_xn; (void) out_inj;
+        (void) enable_direct_act;
 #endif
         return false;
     }
@@ -8023,7 +8657,8 @@ struct G {
         ggml_tensor * residual, ggml_tensor * moe_out, ggml_tensor * shexp_dn,
         ggml_tensor * sh_gate, ggml_tensor * inject,
         ggml_tensor * next_w_norm, ggml_tensor * next_w_inject, int64_t nt, int il, int next_il,
-        ggml_tensor *& out_res, ggml_tensor *& out_xn, ggml_tensor *& out_inj) {
+        ggml_tensor *& out_res, ggml_tensor *& out_xn, ggml_tensor *& out_inj,
+        bool enable_direct_act = false) {
 #if defined(__ARM_NEON)
         const int64_t E = m.shape.embedding;
         const int64_t hc_dim = HC * E;
@@ -8034,10 +8669,15 @@ struct G {
             shexp_dn->type == GGML_TYPE_F32 && sh_gate->type == GGML_TYPE_F32 &&
             inject->type == GGML_TYPE_F32 &&
             fg_hc_norm_inject_supported(residual, next_w_norm, next_w_inject)) {
+            const bool use_direct = enable_direct_act && c.npu_direct_act_fn && !c.npu_failed &&
+                                    (E % 32) == 0 && fg_direct_npu_act_enabled();
             ggml_tensor * fa[7] = {residual, moe_out, shexp_dn, sh_gate, inject, next_w_norm, next_w_inject};
             ggml_tensor * fused = ggml_custom_4d(
                 ctx0, GGML_TYPE_F32, (2 * hc_dim + HC) * nt, 1, 1, 1,
-                fa, 7, fg_hc_post_ffn_norm_inject_op, GGML_N_TASKS_MAX, nullptr);
+                fa, 7,
+                use_direct ? fg_hc_post_ffn_norm_inject_direct_op : fg_hc_post_ffn_norm_inject_op,
+                GGML_N_TASKS_MAX,
+                use_direct ? (void *) &c : nullptr);
             cb(fused, "hc_post_ffn_norm_inject", il);
             const size_t res_bytes = (size_t) hc_dim * (size_t) nt * sizeof(float);
             out_res = ggml_view_3d(ctx0, fused, E, HC, nt,
@@ -8052,7 +8692,7 @@ struct G {
 #else
         (void) residual; (void) moe_out; (void) shexp_dn; (void) sh_gate; (void) inject;
         (void) next_w_norm; (void) next_w_inject; (void) nt; (void) il; (void) next_il;
-        (void) out_res; (void) out_xn; (void) out_inj;
+        (void) out_res; (void) out_xn; (void) out_inj; (void) enable_direct_act;
 #endif
         return false;
     }
@@ -9366,11 +10006,11 @@ struct G {
         return mixed;
     }
 
-    bool can_npu_hc_chain(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+    bool can_npu_hc_chain_weights(ggml_tensor * w_down, ggml_tensor * w_up, int64_t nt) const {
         const int64_t hc_dim = HC * m.shape.embedding;
         if (cols_exact || !c.npu_hc_chain_fn || c.npu_failed ||
+            !w_down || !w_up ||
             !m.npu_tensors.count(w_down) || !m.npu_tensors.count(w_up) ||
-            xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn) ||
             w_down->ne[2] != 1 || w_down->ne[3] != 1 ||
             w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
             w_down->ne[0] != hc_dim || w_up->ne[0] != w_down->ne[1] || w_up->ne[1] != hc_dim ||
@@ -9378,7 +10018,14 @@ struct G {
             (m.shape.embedding % 32) != 0) {
             return false;
         }
-        return npu_fits(xn->ne[1], hc_dim, hc_dim);
+        return npu_fits(nt, hc_dim, hc_dim);
+    }
+
+    bool can_npu_hc_chain(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+        if (!xn || xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn)) {
+            return false;
+        }
+        return can_npu_hc_chain_weights(w_down, w_up, xn->ne[1]);
     }
 
     NpuAsyncOp launch_hc_chain_full(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn,
@@ -9518,6 +10165,113 @@ struct G {
         ggml_tensor * z = mm(op.w2, op.x);
         cb(z, "z", il);
         return {qkv_mixed, z};
+    }
+
+    struct NpuShexpChainOp {
+        bool launched = false;
+        ggml_tensor * w_gate = nullptr;
+        ggml_tensor * w_up = nullptr;
+        ggml_tensor * w_down = nullptr;
+        ggml_tensor * x = nullptr;
+        ggml_tensor * tok = nullptr;
+    };
+
+    bool can_npu_shexp_chain(const Layer & L, ggml_tensor * cur) const {
+        if (cols_exact || !fg_npu_shexp_chain_enabled() || !c.npu_shexp_chain_fn || c.npu_failed ||
+            !L.ffn_gate_shexp || !L.ffn_up_shexp || !L.ffn_down_shexp ||
+            !m.npu_fused_shexp.count(L.ffn_gate_shexp) || !m.npu_tensors.count(L.ffn_down_shexp) ||
+            !cur || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) {
+            return false;
+        }
+        const int64_t K = L.ffn_gate_shexp->ne[0];
+        const int64_t M = L.ffn_gate_shexp->ne[1];
+        const int64_t O = L.ffn_down_shexp->ne[1];
+        if (L.ffn_up_shexp->ne[0] != K || L.ffn_up_shexp->ne[1] != M ||
+            L.ffn_down_shexp->ne[0] != M ||
+            M <= 0 || M > 512 || (M % 32) != 0 || (K % 32) != 0 || (O % 32) != 0) {
+            return false;
+        }
+        return npu_fits(cur->ne[1], K, O);
+    }
+
+    NpuShexpChainOp launch_shexp_chain_full(const Layer & L, ggml_tensor * cur, int il) {
+        if (can_npu_shexp_chain(L, cur)) {
+            ggml_tensor * la[4] = {L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp, cur};
+            ggml_tensor * tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 4,
+                                               npu_shexp_chain_launch_op, GGML_N_TASKS_MAX, &c);
+            cb(tok, "npu_shexp_chain_launch", il);
+            ggml_build_forward_expand(gf, tok);
+            return {true, L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp, cur, tok};
+        }
+        return {false, L.ffn_gate_shexp, L.ffn_up_shexp, L.ffn_down_shexp, cur, nullptr};
+    }
+
+    ggml_tensor * wait_shexp_chain_full(const NpuShexpChainOp & op, int64_t nt, int il) {
+        GGML_ASSERT(op.launched);
+        const int64_t O = op.w_down->ne[1];
+        ggml_tensor * wa[5] = {op.w_gate, op.w_up, op.w_down, op.x, op.tok};
+        ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, O, nt, 1, 1, wa, 5,
+                                           npu_shexp_chain_wait_op, GGML_N_TASKS_MAX, &c);
+        cb(out, "ffn_shexp", il);
+        ggml_build_forward_expand(gf, out);
+        return out;
+    }
+
+    struct VkQsaAsyncOp {
+        bool launched = false;
+        ggml_tensor * q = nullptr;
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        ggml_tensor * sel = nullptr;
+        ggml_tensor * tok = nullptr;
+    };
+
+    bool can_vk_qsa_async(const MicroSlice & s, int il, ggml_tensor * sel) const {
+        if (!fg_vk_qsa_async_enabled() || !fg_is_qwen4_fast(m) || c.trace || cols_exact ||
+            s.nt < 8 || !sel || sel->type != GGML_TYPE_I32) {
+            return false;
+        }
+        ggml_tensor * kk = c.k_l[il];
+        ggml_tensor * vv = c.v_l[il];
+        if (!kk || !vv || kk->type != GGML_TYPE_Q8_0 ||
+            (vv->type != GGML_TYPE_Q8_0 && vv->type != GGML_TYPE_Q4_0)) {
+            return false;
+        }
+        return m.shape.heads >= N_HEAD_KV && (m.shape.heads % N_HEAD_KV) == 0;
+    }
+
+    VkQsaAsyncOp launch_vk_qsa_slice(ggml_tensor * q_cur, ggml_tensor * sel, const MicroSlice & s, int il) {
+        ggml_tensor * kk = c.k_l[il];
+        ggml_tensor * vv = c.v_l[il];
+        const int64_t gqa = HEAD_D * N_HEAD_KV;
+        ggml_tensor * k = ggml_view_4d(ctx0, kk, HEAD_D, N_HEAD_KV, n_kv, 1, ggml_row_size(kk->type, HEAD_D), ggml_row_size(kk->type, gqa),
+                                       ggml_row_size(kk->type, gqa * c.n_ctx), 0);
+        ggml_tensor * v = ggml_view_4d(ctx0, vv, HEAD_D, N_HEAD_KV, n_kv, 1, ggml_row_size(vv->type, HEAD_D), ggml_row_size(vv->type, gqa),
+                                       ggml_row_size(vv->type, gqa * c.n_ctx), 0);
+        const int64_t n_stream = k->ne[3];
+        ggml_tensor * q = ggml_view_4d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], q_cur->ne[2] / n_stream, n_stream,
+                                       q_cur->nb[1], q_cur->nb[2], q_cur->nb[2] * (q_cur->ne[2] / n_stream), 0);
+        q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+        k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+        v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+        ggml_tensor * la[4] = {q, k, v, sel};
+        ggml_tensor * tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 4,
+                                           fg_vk_qsa_launch_op, GGML_N_TASKS_MAX, c.qwen4_attn);
+        cb(tok, "vk_qsa_launch", il);
+        ggml_build_forward_expand(gf, tok);
+        return {true, q, k, v, sel, tok};
+    }
+
+    ggml_tensor * wait_vk_qsa_slice(const VkQsaAsyncOp & op, const MicroSlice & s, int il) {
+        GGML_ASSERT(op.launched);
+        ggml_tensor * wa[5] = {op.q, op.k, op.v, op.sel, op.tok};
+        ggml_tensor * cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, HEAD_D, m.shape.heads, s.nt, 1, wa, 5,
+                                           fg_vk_qsa_wait_op, GGML_N_TASKS_MAX, c.qwen4_attn);
+        cb(cur, "vk_qsa_wait", il);
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+        cb(cur, "kqv_out", il);
+        ggml_build_forward_expand(gf, cur);
+        return cur;
     }
 
     NpuAsyncOp launch_shexp_gu_full(const Layer & L, ggml_tensor * cur, int il) {
@@ -10125,9 +10879,13 @@ struct G {
             return res;
         }
         ggml_tensor * out = nullptr;
+        const bool next_direct_ok = next_hc_out && next_il >= 0 && next_il < m.shape.layers &&
+                                    can_npu_hc_chain_weights(m.layers[next_il].hc_ffn_down, m.layers[next_il].hc_ffn_up, s.nt) &&
+                                    can_npu_hc_chain_weights(m.layers[next_il].hc_attn_down, m.layers[next_il].hc_attn_up, n_b);
         if (next_hc_out && next_w_norm && next_w_inject &&
             try_build_hc_combine_norm_inject(res, attn_out, inject, next_w_norm, next_w_inject,
-                                             s.nt, il, next_il, out, next_hc_out->xn, next_hc_out->inject)) {
+                                             s.nt, il, next_il, out, next_hc_out->xn, next_hc_out->inject,
+                                             next_direct_ok)) {
             next_hc_out->active = true;
             ggml_build_forward_expand(gf, out);
             ggml_build_forward_expand(gf, next_hc_out->xn);
@@ -10243,13 +11001,13 @@ struct G {
         ggml_tensor * ffn_in = nullptr, * attn_in = nullptr;
         ggml_tensor * sel_ffn = nullptr, * w_ffn = nullptr;
 
-        auto prepare_attn_norm_inject = [&](ggml_tensor *& xn_attn, bool & fused_attn_inj) {
+        auto prepare_attn_norm_inject = [&](ggml_tensor *& xn_attn, bool & fused_attn_inj, bool allow_direct) {
             if (pend_ffn_attn && pend_ffn_attn->active) {
                 if (try_build_hc_combine_ffn_norm_inject(
                         pend_ffn_attn->res, pend_ffn_attn->moe_out, pend_ffn_attn->shexp_dn,
                         pend_ffn_attn->sh_gate, pend_ffn_attn->inject,
                         La.hc_attn_norm, La.hc_attn_inject, s_attn.nt, pend_ffn_attn->il, il_attn,
-                        res_attn, xn_attn, inj_attn)) {
+                        res_attn, xn_attn, inj_attn, allow_direct)) {
                     fused_attn_inj = true;
                     ggml_build_forward_expand(gf, res_attn);
                     ggml_build_forward_expand(gf, xn_attn);
@@ -10281,10 +11039,10 @@ struct G {
         };
 
         if (can_npu_hc_chain(Lf.hc_ffn_down, Lf.hc_ffn_up, xn_ffn) &&
-            c.npu_hc_chain_fn && !c.npu_failed &&
-            m.npu_tensors.count(La.hc_attn_down) && m.npu_tensors.count(La.hc_attn_up) &&
-            npu_fits(s_attn.nt, hc_dim, hc_dim)) {
+            can_npu_hc_chain_weights(La.hc_attn_down, La.hc_attn_up, s_attn.nt)) {
             // HMX #1: hc_ffn_chain(M_ffn) || CPU: [hc_ffn_inject] + fused (prev_ffn_post + hc_attn_norm_inject)(M_attn)
+            // When Direct-to-NpuAct is active, prepare_attn_norm_inject writes FP16 HMX tiles directly
+            // into act[next_buf] (while HMX #1 reads act[cur_buf]), skipping pack_slice on HMX #2!
             NpuAsyncOp hch_ffn_op = launch_hc_chain_full(Lf.hc_ffn_down, Lf.hc_ffn_up, xn_ffn, "npu_hc_ffn_chain_launch", il_ffn);
             if (!fused_ffn_inj) {
                 inj_ffn = ggml_scale(ctx0, mm(Lf.hc_ffn_inject, xn_ffn), 1.0f / (float) HC);
@@ -10292,7 +11050,7 @@ struct G {
             }
             ggml_tensor * xn_attn = nullptr;
             bool fused_attn_inj = false;
-            prepare_attn_norm_inject(xn_attn, fused_attn_inj);
+            prepare_attn_norm_inject(xn_attn, fused_attn_inj, /*allow_direct=*/true);
             ggml_build_forward_expand(gf, xn_attn);
             if (!fused_attn_inj) {
                 inj_attn = ggml_scale(ctx0, mm(La.hc_attn_inject, xn_attn), 1.0f / (float) HC);
@@ -10317,7 +11075,7 @@ struct G {
             }
             ggml_tensor * xn_attn = nullptr;
             bool fused_attn_inj = false;
-            prepare_attn_norm_inject(xn_attn, fused_attn_inj);
+            prepare_attn_norm_inject(xn_attn, fused_attn_inj, /*allow_direct=*/false);
             ggml_build_forward_expand(gf, xn_attn);
             ggml_tensor * lo_ffn_raw = wait_mm_full(hdn_ffn_op, "npu_hc_ffn_dn_wait", il_ffn);
 
@@ -10441,8 +11199,9 @@ struct G {
             }
         }
 
-        // ---- Phase 2: MASSIVE OVERLAP — HMX shexp_gate_up + OXN_OP_MOE_FFN(M_ffn) || CPU GDN/QSA(M_attn) ----
-        NpuAsyncOp shexp_gu_op = launch_shexp_gu_full(Lf, ffn_in, il_ffn);
+        // ---- Phase 2: MASSIVE OVERLAP — HMX shexp_chain/shexp_gate_up + OXN_OP_MOE_FFN(M_ffn) || CPU GDN / Adreno QSA(M_attn) ----
+        NpuShexpChainOp shexp_chain_op = launch_shexp_chain_full(Lf, ffn_in, il_ffn);
+        NpuAsyncOp shexp_gu_op = shexp_chain_op.launched ? NpuAsyncOp{} : launch_shexp_gu_full(Lf, ffn_in, il_ffn);
         ggml_tensor * moe_tok = nullptr;
         if (sched_inv) {
             ggml_tensor * la[3] = {cur3_ffn, sel_ffn, experts};
@@ -10459,10 +11218,53 @@ struct G {
             ggml_build_forward_expand(gf, moe_tok);
         }
 
-        // Pure-CPU Attention body of M_attn runs on ALL CPU cores while HMX computes shexp + MoE of M_ffn!
+        ggml_tensor * shexp_dn = nullptr;
+        ggml_tensor * shexp_gu_comb = nullptr;
+        ggml_tensor * shexp_act = nullptr;
+        ggml_tensor * hmx_tok = nullptr;
+        ggml_tensor * tail_tok = nullptr;
+        ggml_tensor * moe_out = nullptr;
+        bool moe_pulled_up = false;
+
+        auto finish_shexp_and_hmx_moe = [&]() {
+            if (shexp_chain_op.launched) {
+                shexp_dn = wait_shexp_chain_full(shexp_chain_op, s_ffn.nt, il_ffn);
+            } else if (shexp_gu_op.launched) {
+                const int64_t o_tot = shexp_gu_op.w->ne[1] + shexp_gu_op.w2->ne[1];
+                ggml_tensor * wa[4] = {shexp_gu_op.w, shexp_gu_op.w2, shexp_gu_op.x, shexp_gu_op.tok};
+                shexp_gu_comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, s_ffn.nt, 1, 1, wa, 4,
+                                               npu_shexp_gate_up_wait_op, GGML_N_TASKS_MAX, &c);
+                cb(shexp_gu_comb, "npu_shexp_gate_up", il_ffn);
+                ggml_build_forward_expand(gf, shexp_gu_comb);
+            }
+            if (sched_inv) {
+                ggml_tensor * ha[4] = {cur3_ffn, sel_ffn, moe_tok, experts};
+                hmx_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ha, 4,
+                                         expert_inplace_trampoline<FG_EXP_BATCH_HMX_COLLECT>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
+                cb(hmx_tok, "ffn_moe_hmx_collect", il_ffn);
+                ggml_build_forward_expand(gf, hmx_tok);
+            } else if (use_async_moe) {
+                ggml_tensor * wa[3] = {cur3_ffn, sel_ffn, moe_tok};
+                experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, s_ffn.nt, 1, wa, 3,
+                                         expert_trampoline<FG_EXP_BATCH_WAIT>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
+                cb(experts, "ffn_moe_down", il_ffn);
+                ggml_build_forward_expand(gf, experts);
+            } else {
+                experts = build_moe_sync_slice(cur3_ffn, sel_ffn, s_ffn.nt, il_ffn);
+                ggml_build_forward_expand(gf, experts);
+            }
+        };
+
+        // Attention body of M_attn runs while HMX computes shexp + MoE of M_ffn.
+        // On QSA layers with async Adreno Vulkan QSA registered, emit FG_VK_QSA_LAUNCH right after
+        // Qcur norm+RoPE, pull FG_EXP_BATCH_HMX_COLLECT + FG_EXP_BATCH_TAIL + moe_combine UP into
+        // Phase 2 (so Adreno QSA + Hexagon HMX MoE + Oryon CPU MoE tail execute concurrently!),
+        // and emit FG_VK_QSA_WAIT right before mul_sigmoid + wo.
         ggml_tensor * attn_proj_in = nullptr;
         if (is_recr(il_attn)) {
             attn_proj_in = build_gdn_cpu_slice(gdn_qkv, gdn_z, gdn_beta, gdn_gate, s_attn, il_attn);
+            ggml_build_forward_expand(gf, attn_proj_in);
+            finish_shexp_and_hmx_moe();
         } else {
             int sections[4] = {11, 11, 10, 0};
             ggml_tensor * Qcur = ggml_view_3d(ctx0, qsa_Qfull, HEAD_D, m.shape.heads, s_attn.nt,
@@ -10480,84 +11282,106 @@ struct G {
 #else
             if (!fg_is_qwen4_fast(m) || c.trace) gate = ggml_cont_2d(ctx0, gate, HEAD_D * m.shape.heads, s_attn.nt);
 #endif
-            ggml_tensor * kqv = build_attn_qsa_slice(Qcur, qsa_sel, s_attn, il_attn);
+            ggml_tensor * kqv = nullptr;
+            if (can_vk_qsa_async(s_attn, il_attn, qsa_sel)) {
+                VkQsaAsyncOp vk_op = launch_vk_qsa_slice(Qcur, qsa_sel, s_attn, il_attn);
+                finish_shexp_and_hmx_moe();
+                if (sched_inv) {
+                    ggml_tensor * ta[4] = {cur3_ffn, sel_ffn, hmx_tok, experts};
+                    tail_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ta, 4,
+                                              expert_inplace_trampoline<FG_EXP_BATCH_TAIL>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
+                    cb(tail_tok, "ffn_moe_tail", il_ffn);
+                    ggml_build_forward_expand(gf, tail_tok);
+                }
+                moe_out = build_moe_combine_slice(experts, w_ffn, s_ffn.nt, il_ffn, tail_tok);
+                ggml_build_forward_expand(gf, moe_out);
+                moe_pulled_up = true;
+                kqv = wait_vk_qsa_slice(vk_op, s_attn, il_attn);
+            } else {
+                kqv = build_attn_qsa_slice(Qcur, qsa_sel, s_attn, il_attn);
+            }
             if (gate->ne[0] == HEAD_D && gate->ne[1] == m.shape.heads && gate->ne[2] == s_attn.nt) {
                 attn_proj_in = ggml_reshape_2d(ctx0, build_mul_sigmoid(ggml_reshape_3d(ctx0, kqv, HEAD_D, m.shape.heads, s_attn.nt), gate),
                                                HEAD_D * m.shape.heads, s_attn.nt);
             } else {
                 attn_proj_in = build_mul_sigmoid(kqv, gate);
             }
-        }
-        ggml_build_forward_expand(gf, attn_proj_in);
-
-        // Pop shexp_gate_up (already done on DSP!) and collect all HMX MoE waves BEFORE launching aout_op.
-        ggml_tensor * shexp_gu_comb = nullptr;
-        ggml_tensor * shexp_act = nullptr;
-        if (shexp_gu_op.launched) {
-            const int64_t o_tot = shexp_gu_op.w->ne[1] + shexp_gu_op.w2->ne[1];
-            ggml_tensor * wa[4] = {shexp_gu_op.w, shexp_gu_op.w2, shexp_gu_op.x, shexp_gu_op.tok};
-            shexp_gu_comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, s_ffn.nt, 1, 1, wa, 4,
-                                           npu_shexp_gate_up_wait_op, GGML_N_TASKS_MAX, &c);
-            cb(shexp_gu_comb, "npu_shexp_gate_up", il_ffn);
-            ggml_build_forward_expand(gf, shexp_gu_comb);
-        }
-        ggml_tensor * hmx_tok = nullptr;
-        if (sched_inv) {
-            ggml_tensor * ha[4] = {cur3_ffn, sel_ffn, moe_tok, experts};
-            hmx_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ha, 4,
-                                     expert_inplace_trampoline<FG_EXP_BATCH_HMX_COLLECT>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
-            cb(hmx_tok, "ffn_moe_hmx_collect", il_ffn);
-            ggml_build_forward_expand(gf, hmx_tok);
-        } else if (use_async_moe) {
-            ggml_tensor * wa[3] = {cur3_ffn, sel_ffn, moe_tok};
-            experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, s_ffn.nt, 1, wa, 3,
-                                     expert_trampoline<FG_EXP_BATCH_WAIT>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
-            cb(experts, "ffn_moe_down", il_ffn);
-            ggml_build_forward_expand(gf, experts);
-        } else {
-            experts = build_moe_sync_slice(cur3_ffn, sel_ffn, s_ffn.nt, il_ffn);
-            ggml_build_forward_expand(gf, experts);
+            ggml_build_forward_expand(gf, attn_proj_in);
+            if (!moe_pulled_up) {
+                finish_shexp_and_hmx_moe();
+            }
         }
 
-        // ---- Phase 3: HMX ssm_out/wo(M_attn) || CPU [MoE TAIL] + moe_combine + swiglu(M_ffn) ----
+        // ---- Phase 3: HMX ssm_out/wo(M_attn) || CPU [MoE TAIL] + moe_combine + [legacy swiglu](M_ffn) ----
         ggml_tensor * w_out = is_recr(il_attn) ? La.ssm_out : La.wo;
         NpuAsyncOp aout_op = launch_mm_full(w_out, attn_proj_in, is_recr(il_attn) ? "npu_ssm_out_launch" : "npu_wo_launch", il_attn);
-        ggml_tensor * tail_tok = nullptr;
-        if (sched_inv) {
-            ggml_tensor * ta[4] = {cur3_ffn, sel_ffn, hmx_tok, experts};
-            tail_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ta, 4,
-                                      expert_inplace_trampoline<FG_EXP_BATCH_TAIL>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
-            cb(tail_tok, "ffn_moe_tail", il_ffn);
-            ggml_build_forward_expand(gf, tail_tok);
+        if (!moe_pulled_up) {
+            if (sched_inv) {
+                ggml_tensor * ta[4] = {cur3_ffn, sel_ffn, hmx_tok, experts};
+                tail_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ta, 4,
+                                          expert_inplace_trampoline<FG_EXP_BATCH_TAIL>, GGML_N_TASKS_MAX, &c.calls[il_ffn]);
+                cb(tail_tok, "ffn_moe_tail", il_ffn);
+                ggml_build_forward_expand(gf, tail_tok);
+            }
+            moe_out = build_moe_combine_slice(experts, w_ffn, s_ffn.nt, il_ffn, tail_tok);
+            ggml_build_forward_expand(gf, moe_out);
         }
-        ggml_tensor * moe_out = build_moe_combine_slice(experts, w_ffn, s_ffn.nt, il_ffn, tail_tok);
-        ggml_build_forward_expand(gf, moe_out);
-        if (shexp_gu_comb) {
-            shexp_act = ggml_swiglu(ctx0, shexp_gu_comb);
-            cb(shexp_act, "ffn_swiglu", il_ffn);
-            ggml_build_forward_expand(gf, shexp_act);
-        } else {
-            shexp_act = wait_shexp_gu_full(shexp_gu_op, s_ffn.nt, il_ffn);
-            ggml_build_forward_expand(gf, shexp_act);
+        if (!shexp_dn) {
+            if (shexp_gu_comb) {
+                shexp_act = ggml_swiglu(ctx0, shexp_gu_comb);
+                cb(shexp_act, "ffn_swiglu", il_ffn);
+                ggml_build_forward_expand(gf, shexp_act);
+            } else {
+                shexp_act = wait_shexp_gu_full(shexp_gu_op, s_ffn.nt, il_ffn);
+                ggml_build_forward_expand(gf, shexp_act);
+            }
         }
         ggml_tensor * attn_out = wait_mm_full(aout_op, is_recr(il_attn) ? "linear_attn_out" : "attn_output", il_attn);
 
-        // HMX: ffn_down_shexp(M_ffn) || CPU: fused hc_post + next_hc_norm_inject(M_attn)
-        NpuAsyncOp sdn_op = launch_mm_full(Lf.ffn_down_shexp, shexp_act, "npu_shexp_dn_launch", il_ffn);
-        if (next_attn_hc_out && next_attn_w_norm && next_attn_w_inject &&
-            try_build_hc_combine_norm_inject(
-                res_attn, attn_out, inj_attn, next_attn_w_norm, next_attn_w_inject,
-                s_attn.nt, il_attn, next_attn_il, res_attn, next_attn_hc_out->xn, next_attn_hc_out->inject)) {
-            next_attn_hc_out->active = true;
-            ggml_build_forward_expand(gf, res_attn);
-            ggml_build_forward_expand(gf, next_attn_hc_out->xn);
-            ggml_build_forward_expand(gf, next_attn_hc_out->inject);
+        // Next half-step's FFN HC chain eligibility for Direct-to-NpuAct on M_attn's hc_post_norm_inject:
+        const bool next_direct_ok =
+            next_attn_hc_out && next_attn_il >= 0 && next_attn_il < m.shape.layers &&
+            can_npu_hc_chain_weights(m.layers[next_attn_il].hc_ffn_down, m.layers[next_attn_il].hc_ffn_up, s_attn.nt) &&
+            (next_attn_il == m.shape.layers - 1 ||
+             (can_npu_hc_chain_weights(m.layers[next_attn_il].hc_attn_down, m.layers[next_attn_il].hc_attn_up, s_ffn.nt) &&
+              (next_attn_il + 1 >= m.shape.layers ||
+               can_npu_hc_chain_weights(m.layers[next_attn_il + 1].hc_attn_down, m.layers[next_attn_il + 1].hc_attn_up, s_ffn.nt))));
+
+        if (!shexp_dn) {
+            // Legacy 2-op shexp: HMX ffn_down_shexp(M_ffn) || CPU fused hc_post + next_hc_norm_inject(M_attn)
+            NpuAsyncOp sdn_op = launch_mm_full(Lf.ffn_down_shexp, shexp_act, "npu_shexp_dn_launch", il_ffn);
+            if (next_attn_hc_out && next_attn_w_norm && next_attn_w_inject &&
+                try_build_hc_combine_norm_inject(
+                    res_attn, attn_out, inj_attn, next_attn_w_norm, next_attn_w_inject,
+                    s_attn.nt, il_attn, next_attn_il, res_attn, next_attn_hc_out->xn, next_attn_hc_out->inject,
+                    next_direct_ok)) {
+                next_attn_hc_out->active = true;
+                ggml_build_forward_expand(gf, res_attn);
+                ggml_build_forward_expand(gf, next_attn_hc_out->xn);
+                ggml_build_forward_expand(gf, next_attn_hc_out->inject);
+            } else {
+                if (next_attn_hc_out) next_attn_hc_out->active = false;
+                res_attn = build_hc_combine(res_attn, attn_out, inj_attn, il_attn);
+                ggml_build_forward_expand(gf, res_attn);
+            }
+            shexp_dn = wait_mm_full(sdn_op, "ffn_shexp", il_ffn);
         } else {
-            if (next_attn_hc_out) next_attn_hc_out->active = false;
-            res_attn = build_hc_combine(res_attn, attn_out, inj_attn, il_attn);
-            ggml_build_forward_expand(gf, res_attn);
+            // OXN_HC_F_SWIGLU already produced shexp_dn in Phase 2: run fused hc_post + next_hc_norm_inject directly!
+            if (next_attn_hc_out && next_attn_w_norm && next_attn_w_inject &&
+                try_build_hc_combine_norm_inject(
+                    res_attn, attn_out, inj_attn, next_attn_w_norm, next_attn_w_inject,
+                    s_attn.nt, il_attn, next_attn_il, res_attn, next_attn_hc_out->xn, next_attn_hc_out->inject,
+                    next_direct_ok)) {
+                next_attn_hc_out->active = true;
+                ggml_build_forward_expand(gf, res_attn);
+                ggml_build_forward_expand(gf, next_attn_hc_out->xn);
+                ggml_build_forward_expand(gf, next_attn_hc_out->inject);
+            } else {
+                if (next_attn_hc_out) next_attn_hc_out->active = false;
+                res_attn = build_hc_combine(res_attn, attn_out, inj_attn, il_attn);
+                ggml_build_forward_expand(gf, res_attn);
+            }
         }
-        ggml_tensor * shexp_dn = wait_mm_full(sdn_op, "ffn_shexp", il_ffn);
 
         if (defer_ffn_post_out != nullptr) {
             *defer_ffn_post_out = {true, res_ffn, moe_out, shexp_dn, sh_gate_ffn, inj_ffn, il_ffn};
@@ -13226,6 +14050,26 @@ void fg_ctx_set_npu_hc_chain_fn(fg_ctx * c, fg_npu_hc_chain_fn fn, void * userda
     c->npu_hc_chain_ud = userdata;
 }
 
+void fg_ctx_set_npu_shexp_chain_fn(fg_ctx * c, fg_npu_shexp_chain_fn fn, void * userdata) {
+    if (!c) return;
+    c->npu_shexp_chain_fn = fn;
+    c->npu_shexp_chain_ud = userdata;
+}
+
+void fg_ctx_set_npu_direct_act_fn(fg_ctx * c, fg_npu_direct_act_fn fn, void * userdata) {
+    if (!c) return;
+    c->npu_direct_act_fn = fn;
+    c->npu_direct_act_ud = userdata;
+}
+
+int fg_npu_acquire_act_ptr(fg_ctx * c, uintptr_t xn_key, int64_t T, int64_t K,
+                           uint16_t ** act_ptr_out, volatile uint8_t ** overflow_out,
+                           int ith, int nth) {
+    if (!c || c->npu_failed || !c->npu_direct_act_fn || !act_ptr_out || !overflow_out) return -1;
+    return c->npu_direct_act_fn(FG_DIRECT_ACT_ACQUIRE, xn_key, T, K,
+                                act_ptr_out, overflow_out, nullptr, ith, nth, c->npu_direct_act_ud);
+}
+
 int fg_model_mark_gpu(fg_model * m, const char * name) {
     if (!m || !name) return -1;
     auto it = m->by_name.find(name);
@@ -14817,11 +15661,589 @@ int fg_selftest_dual_microbatch(int nth) {
         }
     }
 
+    // Pass 6: Wave 5A full integration — OXN_HC_F_SWIGLU (`shexp_chain`) + Direct-to-NpuAct FP16
+    // HMX 32x32 tiles (`act[0]/act[1]` ping-pong) + async tri-engine `FG_VK_QSA_LAUNCH/WAIT`
+    // overlapping Adreno QSA with Hexagon HMX MoE and Oryon CPU `FG_EXP_BATCH_TAIL`!
+    if (ok) {
+        fg_ctx * ctx_w5 = fg_ctx_new(m, N_CTX);
+        fg_ctx_set_options(ctx_w5, &opts);
+        struct Wave5Mock : MockNpu {
+            int64_t n_shexp_chain_launches = 0;
+            int64_t n_direct_acquires = 0;
+            int64_t n_direct_hits = 0;
+            int64_t n_vk_qsa_submits = 0;
+            int64_t n_vk_qsa_waits = 0;
+            int64_t n_vk_qsa_tail_overlaps = 0;
+            bool vk_qsa_in_flight = false;
+            std::vector<float> pending_vk_qsa;
+            int64_t vk_qsa_rows = 0, vk_qsa_heads = 0;
+            std::vector<uint16_t> act_buf[2];
+            int next_buf = 0;
+            bool direct_valid = false;
+            uintptr_t direct_key = 0;
+            int direct_buf_id = 0;
+            int64_t direct_t = 0, direct_k = 0;
+            uint8_t direct_ov = 0;
+        };
+        Wave5Mock w5{};
+        w5.m = m;
+        w5.act_buf[0].resize(8 * 1024 * 1024);
+        w5.act_buf[1].resize(8 * 1024 * 1024);
+
+        auto unpack_hmx_act = [](const uint16_t * tile_u16, int64_t T, int64_t K, std::vector<float> & out) {
+            const int64_t kct = K / 32;
+            out.assign((size_t) (T * K), 0.0f);
+            for (int64_t r = 0; r < T; ++r) {
+                const int64_t rt = r / 32;
+                const int64_t ml = r % 32;
+                const int64_t line = ml / 2;
+                const int64_t par = ml & 1;
+                for (int64_t kt = 0; kt < kct; ++kt) {
+                    const uint16_t * tp = tile_u16 + (size_t) (rt * kct + kt) * 1024 + (size_t) line * 64;
+                    for (int64_t kl = 0; kl < 32; ++kl) {
+                        ggml_fp16_t h = tp[2 * kl + par];
+                        out[(size_t) r * (size_t) K + (size_t) (kt * 32 + kl)] = ggml_fp16_to_fp32(h);
+                    }
+                }
+            }
+        };
+
+        auto w5_direct_cb = [](int phase, uintptr_t xn_key, int64_t T, int64_t K,
+                               uint16_t ** act_ptr_out, volatile uint8_t ** ov_out,
+                               float * unpack_dst, int ith, int nth, void * ud) -> int {
+            auto * w = (Wave5Mock *) ud;
+            if (phase == FG_DIRECT_ACT_ACQUIRE) {
+                if (ith == 0) {
+                    const int bid = w->next_buf & 1;
+                    const int64_t t_pad = ((T + 31) / 32) * 32;
+                    const size_t need = (size_t) (t_pad * K);
+                    if (w->act_buf[bid].size() < need) w->act_buf[bid].resize(need);
+                    // Zero trailing partial tile when T % 32 != 0 (matches NpuAct::from_raw_zero_pad)
+                    if ((T % 32) != 0) {
+                        const size_t last_rt = (size_t) (T / 32);
+                        std::memset(w->act_buf[bid].data() + last_rt * 32 * (size_t) K, 0,
+                                    32 * (size_t) K * sizeof(uint16_t));
+                    }
+                    w->direct_key = xn_key;
+                    w->direct_buf_id = bid;
+                    w->direct_t = T;
+                    w->direct_k = K;
+                    w->direct_ov = 0;
+                    w->direct_valid = true;
+                    w->n_direct_acquires++;
+                }
+                w->bar.wait(nth);
+                *act_ptr_out = w->act_buf[w->direct_buf_id].data();
+                *ov_out = &w->direct_ov;
+                return 0;
+            }
+            (void) unpack_dst;
+            return -1;
+        };
+
+        auto w5_hc_chain_cb = [&](int phase, const char * w_down_name, const char * w_up_name,
+                                  int64_t K, int64_t M, int64_t embd, int64_t hc, int64_t T,
+                                  const float * xn, float * mixed, int ith, int nth, void * ud) -> int {
+            auto * w = (Wave5Mock *) ud;
+            const int64_t O = hc * embd;
+            const float inv_hc = 1.0f / (float) hc;
+            if (ith == 0) {
+                auto resolve_x = [&](std::vector<float> & x_use) -> const float * {
+                    if (w->direct_valid && w->direct_key == (uintptr_t) xn &&
+                        w->direct_t == T && w->direct_k == K) {
+                        if (w->direct_ov != 0) {
+                            w->protocol_err = true;
+                            return xn;
+                        }
+                        // Verify tail padding rows in act_buf are strictly zero when T % 32 != 0
+                        const int64_t t_pad = ((T + 31) / 32) * 32;
+                        const int64_t kct = K / 32;
+                        for (int64_t r = T; r < t_pad; ++r) {
+                            const int64_t rt = r / 32, ml = r % 32, line = ml / 2, par = ml & 1;
+                            for (int64_t kt = 0; kt < kct; ++kt) {
+                                const uint16_t * tp = w->act_buf[w->direct_buf_id].data() +
+                                                      (size_t) (rt * kct + kt) * 1024 + (size_t) line * 64;
+                                for (int64_t kl = 0; kl < 32; ++kl) {
+                                    if (tp[2 * kl + par] != 0) w->protocol_err = true;
+                                }
+                            }
+                        }
+                        unpack_hmx_act(w->act_buf[w->direct_buf_id].data(), T, K, x_use);
+                        w->next_buf = (w->direct_buf_id ^ 1);
+                        w->n_direct_hits++;
+                        return x_use.data();
+                    }
+                    w->next_buf ^= 1;
+                    return xn;
+                };
+                if (phase == FG_HC_CHAIN_LAUNCH) {
+                    if (w->dense_in_flight || w->moe_in_flight) {
+                        w->protocol_err = true;
+                    }
+                    std::vector<float> x_use;
+                    const float * x_ptr = resolve_x(x_use);
+                    std::vector<float> lo((size_t) (M * T)), gate((size_t) (O * T));
+                    if (!w->compute_mm(w_down_name, K, M, T, x_ptr, lo.data())) w->protocol_err = true;
+                    for (float & v : lo) {
+                        const float g = v * inv_hc;
+                        v = g / (1.0f + std::exp(-g));
+                    }
+                    if (!w->compute_mm(w_up_name, M, O, T, lo.data(), gate.data())) w->protocol_err = true;
+                    // In-DSP OXN_HC_F_PRE_GATED reduction using the exact same x_ptr (FP16 tiles when direct!)
+                    w->pending_out.resize((size_t) (embd * T));
+                    fg_hc4_reduce_rows(x_ptr, gate.data(), w->pending_out.data(), embd, T);
+                    w->pending_O = embd;
+                    w->pending_T = T;
+                    w->dense_in_flight = true;
+                    w->n_hc_chain_launches++;
+                } else if (phase == FG_HC_CHAIN_WAIT) {
+                    if (w->direct_valid && w->direct_key == (uintptr_t) xn) {
+                        w->direct_valid = false;
+                    }
+                    if (!w->dense_in_flight || w->pending_O != embd || w->pending_T != T) {
+                        w->protocol_err = true;
+                    } else {
+                        std::memcpy(mixed, w->pending_out.data(), (size_t) (embd * T) * sizeof(float));
+                    }
+                    w->dense_in_flight = false;
+                } else if (phase == FG_HC_CHAIN_SYNC) {
+                    if (w->dense_in_flight || w->moe_in_flight) {
+                        w->protocol_err = true;
+                    }
+                    std::vector<float> x_use;
+                    const float * x_ptr = resolve_x(x_use);
+                    if (w->direct_valid && w->direct_key == (uintptr_t) xn) {
+                        w->direct_valid = false;
+                    }
+                    std::vector<float> lo((size_t) (M * T)), gate((size_t) (O * T));
+                    if (!w->compute_mm(w_down_name, K, M, T, x_ptr, lo.data())) w->protocol_err = true;
+                    for (float & v : lo) {
+                        const float g = v * inv_hc;
+                        v = g / (1.0f + std::exp(-g));
+                    }
+                    if (!w->compute_mm(w_up_name, M, O, T, lo.data(), gate.data())) w->protocol_err = true;
+                    fg_hc4_reduce_rows(x_ptr, gate.data(), mixed, embd, T);
+                } else {
+                    w->protocol_err = true;
+                }
+            }
+            w->bar.wait(nth);
+            return w->protocol_err ? -1 : 0;
+        };
+        // Non-capturing trampoline via ud for w5_hc_chain_cb
+        struct W5Bind {
+            Wave5Mock * w;
+            decltype(w5_hc_chain_cb) * fn;
+        } w5_bind{&w5, &w5_hc_chain_cb};
+        auto w5_hc_chain_tramp = [](int phase, const char * wd, const char * wu,
+                                    int64_t K, int64_t M, int64_t embd, int64_t hc, int64_t T,
+                                    const float * xn, float * mixed, int ith, int nth, void * ud) -> int {
+            auto * b = (W5Bind *) ud;
+            return (*b->fn)(phase, wd, wu, K, M, embd, hc, T, xn, mixed, ith, nth, b->w);
+        };
+
+        auto w5_shexp_chain_cb = [](int phase, const char * w_gu_name, const char * w_down_name,
+                                    int64_t K, int64_t M, int64_t O, int64_t T,
+                                    const float * x, float * y, int ith, int nth, void * ud) -> int {
+            auto * w = (Wave5Mock *) ud;
+            if (ith == 0) {
+                if (phase == FG_SHEXP_CHAIN_LAUNCH) {
+                    if (w->dense_in_flight || w->moe_in_flight) {
+                        std::fprintf(stderr, "fg_selftest_dual_microbatch FAIL w5 shexp_chain launch overlap\n");
+                        w->protocol_err = true;
+                    }
+                    std::vector<float> gu((size_t) (2 * M * T)), act((size_t) (M * T));
+                    if (!w->compute_mm(w_gu_name, K, 2 * M, T, x, gu.data())) w->protocol_err = true;
+                    for (int64_t t = 0; t < T; ++t) {
+                        ggml_vec_swiglu_f32((int) M, act.data() + t * M,
+                                            gu.data() + t * 2 * M, gu.data() + t * 2 * M + M);
+                    }
+                    w->pending_out.resize((size_t) (O * T));
+                    if (!w->compute_mm(w_down_name, M, O, T, act.data(), w->pending_out.data())) w->protocol_err = true;
+                    w->pending_O = O;
+                    w->pending_T = T;
+                    w->dense_in_flight = true;
+                    w->n_shexp_chain_launches++;
+                } else if (phase == FG_SHEXP_CHAIN_WAIT) {
+                    if (!w->dense_in_flight || w->pending_O != O || w->pending_T != T) {
+                        w->protocol_err = true;
+                    } else {
+                        std::memcpy(y, w->pending_out.data(), (size_t) (O * T) * sizeof(float));
+                    }
+                    w->dense_in_flight = false;
+                } else {
+                    w->protocol_err = true;
+                }
+            }
+            w->bar.wait(nth);
+            return w->protocol_err ? -1 : 0;
+        };
+
+        auto w5_expert_cb = [](const fg_expert_call * call, void * ud) {
+            auto * w = (Wave5Mock *) ud;
+            if (call->kind == FG_EXP_BATCH_TAIL && call->ith == 0 && w->vk_qsa_in_flight) {
+                w->n_vk_qsa_tail_overlaps++;
+            }
+            // Delegate to exact same MoE logic as mock_expert_cb
+            if (call->kind == FG_EXP_CAP) {
+                if (call->dst) call->dst[0] = 0.0f;
+                return;
+            }
+            const Layer & L = w->m->layers[call->il];
+            const int64_t embd = w->m->shape.embedding;
+            const int64_t ff = w->m->shape.expert_width;
+            const int64_t active = w->m->shape.active;
+            auto compute_moe_range = [&](float * out_base, size_t d_nb1, size_t d_nb2, int t_begin, int t_end) {
+                const float * wg_all = (const float *) L.ffn_gate_exps->data;
+                const float * wu_all = (const float *) L.ffn_up_exps->data;
+                const float * wd_all = (const float *) L.ffn_down_exps->data;
+                std::vector<float> gv((size_t) ff), uv((size_t) ff), av((size_t) ff);
+                for (int t = t_begin; t < t_end; ++t) {
+                    const float * xt = (const float *) ((const char *) call->src + (size_t) t * call->src_nb2);
+                    const int32_t * ids = (const int32_t *) ((const char *) call->ids + (size_t) t * call->ids_nb1);
+                    for (int64_t s = 0; s < active; ++s) {
+                        const int64_t e = ids[s];
+                        const float * wg = wg_all + (size_t) e * (size_t) (embd * ff);
+                        const float * wu = wu_all + (size_t) e * (size_t) (embd * ff);
+                        const float * wd = wd_all + (size_t) e * (size_t) (ff * embd);
+                        for (int64_t r = 0; r < ff; ++r) {
+                            float ag = 0.0f, au = 0.0f;
+                            for (int64_t k = 0; k < embd; ++k) {
+                                ag += wg[r * embd + k] * xt[k];
+                                au += wu[r * embd + k] * xt[k];
+                            }
+                            gv[r] = ag;
+                            uv[r] = au;
+                        }
+                        ggml_vec_swiglu_f32((int) ff, av.data(), gv.data(), uv.data());
+                        float * dst_row = (float *) ((char *) out_base + (size_t) t * d_nb2 + (size_t) s * d_nb1);
+                        for (int64_t r = 0; r < embd; ++r) {
+                            float ad = 0.0f;
+                            for (int64_t k = 0; k < ff; ++k) ad += wd[r * ff + k] * av[k];
+                            dst_row[r] = ad;
+                        }
+                    }
+                }
+            };
+            if (call->kind == FG_EXP_BATCH) {
+                if (call->ith == 0) compute_moe_range(call->dst, call->dst_nb1, call->dst_nb2, 0, call->n_tokens);
+                w->bar.wait(call->nth);
+            } else if (call->kind == FG_EXP_BATCH_PREP_STEAL) {
+                if (call->ith == 0) {
+                    if (w->moe_in_flight || w->prep_active || !w->dense_in_flight) w->protocol_err = true;
+                    w->prep_active = true;
+                    w->pending_moe_il = call->il;
+                    w->pending_moe_nt = call->n_tokens;
+                    w->prep_t1 = call->n_tokens / 3;
+                    w->prep_t2 = (call->n_tokens * 2) / 3;
+                    compute_moe_range(call->dst, call->dst_nb1, call->dst_nb2, 0, w->prep_t1);
+                }
+                w->bar.wait(call->nth);
+            } else if (call->kind == FG_EXP_BATCH_LAUNCH) {
+                if (call->ith == 0) {
+                    if (w->moe_in_flight) w->protocol_err = true;
+                    w->moe_in_flight = true;
+                    w->pending_moe_il = call->il;
+                    w->pending_moe_nt = call->n_tokens;
+                    w->pending_moe_out.resize((size_t) (embd * active * call->n_tokens));
+                    const int tb = w->prep_active ? w->prep_t1 : 0;
+                    const int te = w->prep_active ? w->prep_t2 : call->n_tokens;
+                    compute_moe_range(w->pending_moe_out.data(),
+                                      (size_t) embd * sizeof(float),
+                                      (size_t) (embd * active) * sizeof(float),
+                                      tb, te);
+                    w->n_moe_async++;
+                    if (call->dst) call->dst[0] = 0.0f;
+                }
+                w->bar.wait(call->nth);
+            } else if (call->kind == FG_EXP_BATCH_HMX_COLLECT) {
+                if (call->ith == 0) {
+                    if (!w->moe_in_flight || !w->prep_active ||
+                        w->pending_moe_il != call->il || w->pending_moe_nt != call->n_tokens) {
+                        w->protocol_err = true;
+                    } else {
+                        for (int t = w->prep_t1; t < w->prep_t2; ++t) {
+                            for (int64_t s = 0; s < active; ++s) {
+                                const float * src_r = w->pending_moe_out.data() + ((size_t) t * (size_t) active + (size_t) s) * (size_t) embd;
+                                float * dst_r = (float *) ((char *) call->dst + (size_t) t * call->dst_nb2 + (size_t) s * call->dst_nb1);
+                                std::memcpy(dst_r, src_r, (size_t) embd * sizeof(float));
+                            }
+                        }
+                    }
+                    w->moe_in_flight = false;
+                }
+                w->bar.wait(call->nth);
+            } else if (call->kind == FG_EXP_BATCH_TAIL) {
+                if (call->ith == 0) {
+                    if (w->moe_in_flight || !w->prep_active ||
+                        w->pending_moe_il != call->il || w->pending_moe_nt != call->n_tokens) {
+                        w->protocol_err = true;
+                    } else {
+                        compute_moe_range(call->dst, call->dst_nb1, call->dst_nb2, w->prep_t2, call->n_tokens);
+                        w->n_moe_sched_inv++;
+                    }
+                    w->prep_active = false;
+                }
+                w->bar.wait(call->nth);
+            } else if (call->kind == FG_EXP_BATCH_WAIT) {
+                if (call->ith == 0) {
+                    if (!w->moe_in_flight || w->pending_moe_il != call->il || w->pending_moe_nt != call->n_tokens) {
+                        w->protocol_err = true;
+                    } else {
+                        for (int t = 0; t < call->n_tokens; ++t) {
+                            for (int64_t s = 0; s < active; ++s) {
+                                const float * src_r = w->pending_moe_out.data() + ((size_t) t * (size_t) active + (size_t) s) * (size_t) embd;
+                                float * dst_r = (float *) ((char *) call->dst + (size_t) t * call->dst_nb2 + (size_t) s * call->dst_nb1);
+                                std::memcpy(dst_r, src_r, (size_t) embd * sizeof(float));
+                            }
+                        }
+                    }
+                    w->moe_in_flight = false;
+                }
+                w->bar.wait(call->nth);
+            }
+        };
+
+        // Mock async Vulkan QSA submit/wait computing exact QSA reference asynchronously and verifying overlap with FG_EXP_BATCH_TAIL!
+        auto w5_vk_qsa_submit = [](int64_t n_rows, int64_t heads, int64_t n_kvh, int64_t n_kv,
+                                   const float * q_data, size_t q_nb1, size_t q_nb2,
+                                   const uint8_t * k_data, size_t k_nb1, size_t k_nb2,
+                                   const uint8_t * v_data, size_t v_nb1, size_t v_nb2,
+                                   const int32_t * sel_data, size_t sel_nb1,
+                                   float scale, int v_q40,
+                                   int ith, int nth, void * ud) -> int {
+            auto * w = (Wave5Mock *) ud;
+            if (ith == 0) {
+                if (w->vk_qsa_in_flight || v_q40 != 0) {
+                    w->protocol_err = true;
+                } else {
+                    w->vk_qsa_in_flight = true;
+                    w->vk_qsa_rows = n_rows;
+                    w->vk_qsa_heads = heads;
+                    w->pending_vk_qsa.assign((size_t) (n_rows * heads * HEAD_D), 0.0f);
+                    const int64_t groups = heads / n_kvh;
+                    for (int64_t t = 0; t < n_rows; ++t) {
+                        const int32_t * srow = (const int32_t *) ((const char *) sel_data + (size_t) t * sel_nb1);
+                        const int64_t na = srow[0];
+                        const int32_t * pos = srow + 1;
+                        for (int64_t g = 0; g < n_kvh; ++g) {
+                            const float * qs[16];
+                            for (int64_t qi = 0; qi < groups; ++qi) {
+                                qs[qi] = (const float *) ((const char *) q_data + (size_t) t * q_nb1 + (size_t) (g * groups + qi) * q_nb2);
+                            }
+                            float bM[16], bS[16];
+                            float out_blk[16 * HEAD_D];
+                            qwen4_attn_block_gqa(
+                                qs, groups,
+                                (const char *) k_data + (size_t) g * k_nb2, k_nb1,
+                                (const char *) v_data + (size_t) g * v_nb2, v_nb1,
+                                pos, nullptr, na,
+                                scale, /*is_q80=*/true, bM, bS, out_blk, HEAD_D, /*v_q40=*/false);
+                            for (int64_t qi = 0; qi < groups; ++qi) {
+                                float * dst_h = w->pending_vk_qsa.data() + ((size_t) t * (size_t) heads + (size_t) (g * groups + qi)) * HEAD_D;
+                                const float inv = (bS[qi] > 0.0f) ? (1.0f / bS[qi]) : 0.0f;
+                                for (int64_t d = 0; d < HEAD_D; ++d) dst_h[d] = out_blk[qi * HEAD_D + d] * inv;
+                            }
+                        }
+                    }
+                    w->n_vk_qsa_submits++;
+                }
+            }
+            (void) n_kv;
+            w->bar.wait(nth);
+            return w->protocol_err ? -1 : 0;
+        };
+
+        auto w5_vk_qsa_wait = [](int64_t n_rows, int64_t heads,
+                                 float * dst_data, size_t dst_nb1, size_t dst_nb2,
+                                 int ith, int nth, void * ud) -> int {
+            auto * w = (Wave5Mock *) ud;
+            if (ith == 0) {
+                if (!w->vk_qsa_in_flight || w->vk_qsa_rows != n_rows || w->vk_qsa_heads != heads) {
+                    w->protocol_err = true;
+                } else {
+                    for (int64_t t = 0; t < n_rows; ++t) {
+                        for (int64_t h = 0; h < heads; ++h) {
+                            const float * src_h = w->pending_vk_qsa.data() + ((size_t) t * (size_t) heads + (size_t) h) * HEAD_D;
+                            float * dst_h = (float *) ((char *) dst_data + (size_t) h * dst_nb1 + (size_t) t * dst_nb2);
+                            std::memcpy(dst_h, src_h, HEAD_D * sizeof(float));
+                        }
+                    }
+                    w->n_vk_qsa_waits++;
+                }
+                w->vk_qsa_in_flight = false;
+            }
+            w->bar.wait(nth);
+            return w->protocol_err ? -1 : 0;
+        };
+
+        fg_ctx_set_npu_mm_fn(ctx_w5, mock_mm_cb, (MockNpu *) &w5, 32);
+        fg_ctx_set_npu_hc_mix_fn(ctx_w5, mock_hc_cb, (MockNpu *) &w5);
+        fg_ctx_set_npu_hc_chain_fn(ctx_w5, w5_hc_chain_tramp, &w5_bind);
+        fg_ctx_set_npu_shexp_chain_fn(ctx_w5, w5_shexp_chain_cb, &w5);
+        fg_ctx_set_npu_direct_act_fn(ctx_w5, w5_direct_cb, &w5);
+        fg_ctx_set_expert_fn(ctx_w5, w5_expert_cb, &w5);
+        fg_ctx_set_expert_async(ctx_w5, 1);
+        fg_ctx_set_dual_microbatch(ctx_w5, 1);
+        fg_set_vk_qsa_async_fns(w5_vk_qsa_submit, w5_vk_qsa_wait, &w5);
+
+        constexpr int NT6 = 131;
+        std::vector<int32_t> toks(NT6);
+        for (int i = 0; i < NT6; ++i) toks[i] = (int32_t) ((i * 37 + 11) % VOC_TOK);
+        std::vector<float> h_w5((size_t) NT6 * HC_DIM);
+        std::vector<float> logits_w5((size_t) N_VOCAB);
+        fg_ext ext_w5{2, nullptr, h_w5.data(), nullptr, nullptr};
+        const int r6a = fg_decode_impl(ctx_w5, toks.data(), NT6, nth, logits_w5.data(), nullptr, &ext_w5);
+
+        // Compare Pass 6a vs Pass 5's exact `logits_ref` (same fresh tokens NT6 == NT5 == 131).
+        const double dl1 = max_diff_f32(logits_ref.data(), logits_w5.data(), (size_t) N_VOCAB);
+        const int32_t am1a = fg_row_argmax_neon(logits_ref.data(), N_VOCAB);
+        const int32_t am6a = fg_row_argmax_neon(logits_w5.data(), N_VOCAB);
+
+        // Pass 6b: continuation chunk NT6_2 = 161 (total 292 > 256 -> sparse QSA active!) so
+        // FG_VK_QSA_LAUNCH/WAIT + FG_EXP_BATCH_TAIL overlap executes on both QSA layers (L3 & L7)!
+        constexpr int NT6_2 = 161;
+        std::vector<int32_t> toks2(NT6_2);
+        for (int i = 0; i < NT6_2; ++i) toks2[i] = (int32_t) ((i * 23 + 7) % VOC_TOK);
+        std::vector<float> logits_ref2((size_t) N_VOCAB);
+        // Temporarily disable global async QSA for ctx_ref reference run, then re-enable for ctx_w5.
+        fg_set_vk_qsa_async_fns(nullptr, nullptr, nullptr);
+        const int r5b = fg_decode(ctx_ref, toks2.data(), NT6_2, nth, logits_ref2.data(), nullptr);
+        fg_set_vk_qsa_async_fns(w5_vk_qsa_submit, w5_vk_qsa_wait, &w5);
+        const int r6b = fg_decode(ctx_w5, toks2.data(), NT6_2, nth, logits_w5.data(), nullptr);
+        fg_set_vk_qsa_async_fns(nullptr, nullptr, nullptr);
+
+        // Note Direct-to-NpuAct rounds HC norm outputs to IEEE binary16 (matching real Hexagon HMX),
+        // so allow tight FP16 tolerance (5e-3 on logits, exact argmax match).
+        const double dl2 = max_diff_f32(logits_ref2.data(), logits_w5.data(), (size_t) N_VOCAB);
+        const int32_t am1b = fg_row_argmax_neon(logits_ref2.data(), N_VOCAB);
+        const int32_t am6b = fg_row_argmax_neon(logits_w5.data(), N_VOCAB);
+        if (r6a != 0 || r5b != 0 || r6b != 0 || w5.protocol_err ||
+            dl1 > 5e-3 || dl2 > 5e-3 || am1a != am6a || am1b != am6b ||
+            w5.n_shexp_chain_launches == 0 ||
+            w5.n_direct_acquires == 0 || w5.n_direct_hits == 0 ||
+            w5.n_vk_qsa_submits == 0 || w5.n_vk_qsa_waits != w5.n_vk_qsa_submits ||
+            (fg_prefill_sched_inv_enabled() && w5.n_vk_qsa_tail_overlaps == 0) ||
+            w5.dense_in_flight || w5.moe_in_flight || w5.prep_active || w5.vk_qsa_in_flight) {
+            std::fprintf(stderr,
+                "fg_selftest_dual_microbatch FAIL wave5a (nth=%d) rc=(%d,%d,%d) proto=%d dl=(%.3e,%.3e) am=(%d,%d;%d,%d) "
+                "shexp_chain=%lld direct=(%lld/%lld) vk_qsa=(%lld/%lld, tail_ov=%lld)\n",
+                nth, r6a, r5b, r6b, (int) w5.protocol_err, dl1, dl2, am1a, am6a, am1b, am6b,
+                (long long) w5.n_shexp_chain_launches, (long long) w5.n_direct_acquires, (long long) w5.n_direct_hits,
+                (long long) w5.n_vk_qsa_submits, (long long) w5.n_vk_qsa_waits, (long long) w5.n_vk_qsa_tail_overlaps);
+            ok = false;
+        }
+        fg_ctx_free(ctx_w5);
+    }
+
     fg_ctx_free(ctx_ref);
     fg_ctx_free(ctx_dual);
     fg_ctx_free(ctx_chain);
     fg_model_free(m);
     return ok ? 0 : 1;
+}
+
+// Wave 5A parity & microbenchmark for 2D-tiled 6x8 exact FP32 MoE router vs legacy 4x4 kernel.
+// out4 (optional): [before_4x4_ms, after_6x8_ms, max_abs_diff, top8_flips] at T=1024, K=2048, N=256.
+int fg_selftest_router_6x8(int nth, double * out4) {
+#if !defined(__ARM_NEON)
+    (void) nth;
+    if (out4) { out4[0] = out4[1] = out4[2] = out4[3] = 0.0; }
+    return 0;
+#else
+    const int64_t K = 2048;
+    const int64_t N = 256;
+    const int64_t TOPK = 8;
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    auto next_f32 = [&](float scale) -> float {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint32_t u = (uint32_t) ((rng * 0x2545F4914F6CDD1DULL) >> 40);
+        return ((float) u * (2.0f / 16777216.0f) - 1.0f) * scale;
+    };
+
+    std::vector<float> W((size_t) (N * K));
+    for (float & v : W) v = next_f32(0.08f);
+
+    const int64_t nts[] = {16, 23, 63, 64, 512, 1024};
+    double worst_abs = 0.0;
+    int64_t total_flips = 0;
+    double ms_4x4 = 0.0, ms_6x8 = 0.0;
+
+    for (int64_t nt : nts) {
+        std::vector<float> X((size_t) (nt * K));
+        for (float & v : X) v = next_f32(0.5f);
+        std::vector<float> lg_4x4((size_t) (nt * N), 0.0f);
+        std::vector<float> lg_6x8((size_t) (nt * N), 0.0f);
+        std::vector<float> pr_a((size_t) (nt * N)), pr_b((size_t) (nt * N));
+        std::vector<int32_t> id_a((size_t) (nt * TOPK)), id_b((size_t) (nt * TOPK));
+        std::vector<float> wt_a((size_t) (nt * TOPK)), wt_b((size_t) (nt * TOPK));
+
+        const int reps = (nt == 1024) ? 10 : 1;
+        // BEFORE: legacy 4x4 kernel
+        double t0 = 0.0;
+        for (int rep = 0; rep < reps; ++rep) {
+            const auto s0 = std::chrono::steady_clock::now();
+#pragma omp parallel num_threads(nth)
+            {
+                const int ith = omp_get_thread_num();
+                const int n_t = omp_get_num_threads();
+                fuse_router_gemm_4x4_f32_neon(X.data(), W.data(), lg_4x4.data(), nt, K, N, ith, n_t);
+            }
+            const auto s1 = std::chrono::steady_clock::now();
+            if (rep >= (reps > 1 ? 2 : 0)) {
+                t0 += std::chrono::duration<double, std::milli>(s1 - s0).count();
+            }
+        }
+        // AFTER: 2D-tiled 6x8 outer-product kernel
+        double t1 = 0.0;
+        for (int rep = 0; rep < reps; ++rep) {
+            std::atomic<int64_t> work_next{0};
+            const auto s0 = std::chrono::steady_clock::now();
+#pragma omp parallel num_threads(nth)
+            {
+                fuse_router_gemm_6x8_f32_neon(X.data(), W.data(), lg_6x8.data(), nt, K, N, work_next);
+            }
+            const auto s1 = std::chrono::steady_clock::now();
+            if (rep >= (reps > 1 ? 2 : 0)) {
+                t1 += std::chrono::duration<double, std::milli>(s1 - s0).count();
+            }
+        }
+        if (nt == 1024) {
+            const int meas = reps - 2;
+            ms_4x4 = t0 / (double) meas;
+            ms_6x8 = t1 / (double) meas;
+        }
+
+        for (size_t i = 0; i < lg_4x4.size(); ++i) {
+            const double d = std::fabs((double) lg_4x4[i] - (double) lg_6x8[i]);
+            if (d > worst_abs) worst_abs = d;
+        }
+        for (int64_t t = 0; t < nt; ++t) {
+            fuse_router_token_fast(lg_4x4.data() + t * N, pr_a.data() + t * N,
+                                   id_a.data() + t * TOPK, wt_a.data() + t * TOPK, N, TOPK);
+            fuse_router_token_fast(lg_6x8.data() + t * N, pr_b.data() + t * N,
+                                   id_b.data() + t * TOPK, wt_b.data() + t * TOPK, N, TOPK);
+            for (int64_t j = 0; j < TOPK; ++j) {
+                if (id_a[t * TOPK + j] != id_b[t * TOPK + j]) total_flips++;
+            }
+        }
+    }
+
+    if (out4) {
+        out4[0] = ms_4x4;
+        out4[1] = ms_6x8;
+        out4[2] = worst_abs;
+        out4[3] = (double) total_flips;
+    }
+    if (worst_abs >= 1e-5 || total_flips != 0) {
+        std::fprintf(stderr, "fg_selftest_router_6x8 FAIL (nth=%d) max_abs=%.3e flips=%lld\n",
+                     nth, worst_abs, (long long) total_flips);
+        return 1;
+    }
+    return 0;
+#endif
 }
 
 int fg_selftest_hc_norm_inject(int nth) {

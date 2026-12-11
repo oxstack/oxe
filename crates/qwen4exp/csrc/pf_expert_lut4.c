@@ -26,6 +26,7 @@
 #include "ggml-common.h"
 
 #include "pf_kernels.h"
+#include "pf_expert_lut4.h"
 
 #include <arm_neon.h>
 #include <math.h>
@@ -279,38 +280,40 @@ static inline void lut4_prefetch_blk(const block_lut4_r4 * p) {
 }
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
-static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
-                                         const block_lut4_r4 * bx,
-                                         const block_q8_K * const y[8],
-                                         float * const * s,
-                                         int n_pairs, int has_odd) {
-    const uint8x16_t m4 = vdupq_n_u8(0x0f);
-    const int32x4_t vz = vdupq_n_s32(0);
-    const int odd_l = n_pairs * 2;
-
-    // Hoist activation-pair interleaving out of the row-group loop (<= 16 KiB in L1D for nb <= 8):
-    // eliminates ng * nb * 8 * n_pairs redundant vzip1/vzip2 ops across gate/up/down matmuls.
-    _Alignas(64) int8_t xp_buf[4][8][8][64];
-    const int use_pre = (nb <= 8);
-    if (use_pre) {
-        for (int p = 0; p < n_pairs; ++p) {
-            for (int64_t ibl = 0; ibl < nb; ++ibl) {
-                for (int ib32 = 0; ib32 < 8; ++ib32) {
-                    const int8_t * qa = y[2 * p + 0][ibl].qs + ib32 * 32;
-                    const int8_t * qb = y[2 * p + 1][ibl].qs + ib32 * 32;
-                    const int64x2_t ta0 = vreinterpretq_s64_s8(vld1q_s8(qa +  0));
-                    const int64x2_t tb0 = vreinterpretq_s64_s8(vld1q_s8(qb +  0));
-                    const int64x2_t ta1 = vreinterpretq_s64_s8(vld1q_s8(qa + 16));
-                    const int64x2_t tb1 = vreinterpretq_s64_s8(vld1q_s8(qb + 16));
-                    int8_t * dst = xp_buf[p][ibl][ib32];
-                    vst1q_s8(dst +  0, vreinterpretq_s8_s64(vzip1q_s64(ta0, tb0)));
-                    vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(ta0, tb0)));
-                    vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(ta1, tb1)));
-                    vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(ta1, tb1)));
-                }
+static inline void lut4_r4_build_xp_buf(int64_t nb,
+                                        const block_q8_K * const y[8],
+                                        int n_pairs,
+                                        int8_t xp_buf[4][8][8][64]) {
+    for (int p = 0; p < n_pairs; ++p) {
+        for (int64_t ibl = 0; ibl < nb; ++ibl) {
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const int8_t * qa = y[2 * p + 0][ibl].qs + ib32 * 32;
+                const int8_t * qb = y[2 * p + 1][ibl].qs + ib32 * 32;
+                const int64x2_t ta0 = vreinterpretq_s64_s8(vld1q_s8(qa +  0));
+                const int64x2_t tb0 = vreinterpretq_s64_s8(vld1q_s8(qb +  0));
+                const int64x2_t ta1 = vreinterpretq_s64_s8(vld1q_s8(qa + 16));
+                const int64x2_t tb1 = vreinterpretq_s64_s8(vld1q_s8(qb + 16));
+                int8_t * dst = xp_buf[p][ibl][ib32];
+                vst1q_s8(dst +  0, vreinterpretq_s8_s64(vzip1q_s64(ta0, tb0)));
+                vst1q_s8(dst + 16, vreinterpretq_s8_s64(vzip2q_s64(ta0, tb0)));
+                vst1q_s8(dst + 32, vreinterpretq_s8_s64(vzip1q_s64(ta1, tb1)));
+                vst1q_s8(dst + 48, vreinterpretq_s8_s64(vzip2q_s64(ta1, tb1)));
             }
         }
     }
+}
+
+static inline void lut4_r4_vl_smmla_run(int8x16_t lut, int64_t nb, int64_t ng,
+                                        const block_lut4_r4 * bx,
+                                        const block_q8_K * const y[8],
+                                        const int8_t xp_buf[4][8][8][64],
+                                        int use_pre,
+                                        float * const * s,
+                                        int n_pairs, int has_odd) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0f);
+    const int32x4_t vz = vdupq_n_s32(0);
+    const int odd_l = n_pairs * 2;
+    const int64_t total_blks = ng * nb;
 
     for (int64_t g = 0; g < ng; ++g) {
         const block_lut4_r4 * grp = bx + g * nb;
@@ -319,11 +322,10 @@ static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
         float32x4_t sf_odd  = vdupq_n_f32(0.0f);
 
         for (int64_t ibl = 0; ibl < nb; ++ibl) {
+            const int64_t lin = g * nb + ibl;
             const block_lut4_r4 * blk = grp + ibl;
-            if (ibl + 1 < nb) {
-                lut4_prefetch_blk(blk + 1);
-            } else if (g + 1 < ng) {
-                lut4_prefetch_blk(bx + (g + 1) * nb);
+            if (lin + 2 < total_blks) {
+                lut4_prefetch_blk(blk + 2);
             }
             int32x4_t sum01[4] = { vz, vz, vz, vz };
             int32x4_t sum23[4] = { vz, vz, vz, vz };
@@ -427,10 +429,42 @@ static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
         }
     }
 }
+
+static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
+                                         const block_lut4_r4 * bx,
+                                         const block_q8_K * const y[8],
+                                         float * const * s,
+                                         int n_pairs, int has_odd) {
+    // Hoist activation-pair interleaving out of the row-group loop (<= 16 KiB in L1D for nb <= 8):
+    // eliminates ng * nb * 8 * n_pairs redundant vzip1/vzip2 ops across gate/up/down matmuls.
+    _Alignas(64) int8_t xp_buf[4][8][8][64];
+    const int use_pre = (nb <= 8);
+    if (use_pre) {
+        lut4_r4_build_xp_buf(nb, y, n_pairs, xp_buf);
+    }
+    lut4_r4_vl_smmla_run(lut, nb, ng, bx, y, xp_buf, use_pre, s, n_pairs, has_odd);
+}
+
+static inline void lut4_r4_vl_gate_up_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
+                                                 const block_lut4_r4 * bx_gate,
+                                                 const block_lut4_r4 * bx_up,
+                                                 const block_q8_K * const y[8],
+                                                 float * const * s_gate,
+                                                 float * const * s_up,
+                                                 int n_pairs, int has_odd) {
+    // Build the 16 KiB L1D-resident activation interleave ONCE and evaluate BOTH gate and up against it!
+    _Alignas(64) int8_t xp_buf[4][8][8][64];
+    const int use_pre = (nb <= 8);
+    if (use_pre) {
+        lut4_r4_build_xp_buf(nb, y, n_pairs, xp_buf);
+    }
+    lut4_r4_vl_smmla_run(lut, nb, ng, bx_gate, y, xp_buf, use_pre, s_gate, n_pairs, has_odd);
+    lut4_r4_vl_smmla_run(lut, nb, ng, bx_up,   y, xp_buf, use_pre, s_up,   n_pairs, has_odd);
+}
 #endif
 
 // Multi-lane GEMV/GEMM for 4-row pre-interleaved block_lut4_r4 (nl in 1..=8, nrows % 4 == 0):
-// - nl == 1: single-stream 4-row SDOT (zero scattered row pointers, 4 rows/loop).
+// - nl == 1: single-stream 4-row SDOT with 2-block streaming lookahead (`PRFM PLDL1STRM`).
 // - nl in 2..=8: 4-row x floor(nl/2) ARMv8.6 i8mm SMMLA tiles (ZERO weight vzip transposes,
 //   half the activation loads/zips vs 2-row) + exact 4-row SDOT tail for odd nl (3, 5, 7).
 void pf_expert_lut4_vl(int kind, int64_t ne00, const void * vx, int64_t nrows,
@@ -446,15 +480,17 @@ void pf_expert_lut4_vl(int kind, int64_t ne00, const void * vx, int64_t nrows,
         const int32x4_t vz = vdupq_n_s32(0);
         const block_q8_K * y0 = (const block_q8_K *) vy[0];
         float * dst = s[0];
+        const int64_t total_blks = ng * nb;
+        if (total_blks > 0) lut4_prefetch_blk(bx);
+        if (total_blks > 1) lut4_prefetch_blk(bx + 1);
         for (int64_t g = 0; g < ng; ++g) {
             const block_lut4_r4 * grp = bx + g * nb;
             float32x4_t sf = vdupq_n_f32(0.0f);
             for (int64_t ibl = 0; ibl < nb; ++ibl) {
+                const int64_t lin = g * nb + ibl;
                 const block_lut4_r4 * blk = grp + ibl;
-                if (ibl + 1 < nb) {
-                    lut4_prefetch_blk(blk + 1);
-                } else if (g + 1 < ng) {
-                    lut4_prefetch_blk(bx + (g + 1) * nb);
+                if (lin + 2 < total_blks) {
+                    lut4_prefetch_blk(blk + 2);
                 }
                 int32x4_t sumi = vz;
                 const int8_t * q8_blk = y0[ibl].qs;
@@ -509,4 +545,41 @@ void pf_expert_lut4_vl(int kind, int64_t ne00, const void * vx, int64_t nrows,
     for (int l = 0; l < nl; ++l) {
         pf_expert_lut4_vl(kind, ne00, vx, nrows, &vy[l], &s[l], 1);
     }
+}
+
+// Paired gate+up multi-lane GEMV/GEMM sharing ONE L1D-resident 16 KiB `xp_buf` interleave.
+// Bitwise identical to calling `pf_expert_lut4_vl` separately for gate and up.
+void pf_expert_lut4_vl_gate_up(int kind, int64_t ne00,
+                               const void * vx_gate, const void * vx_up,
+                               int64_t nrows,
+                               const void * const * vy,
+                               float * const * s_gate, float * const * s_up,
+                               int nl) {
+    if (nl <= 0 || nl > 8 || (nrows % 4) != 0) abort();
+    if (nl == 1) {
+        pf_expert_lut4_vl(kind, ne00, vx_gate, nrows, vy, s_gate, 1);
+        pf_expert_lut4_vl(kind, ne00, vx_up,   nrows, vy, s_up,   1);
+        return;
+    }
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    const int64_t nb = ne00 / QK_K;
+    const int64_t ng = nrows / 4;
+    const block_lut4_r4 * bx_gate = (const block_lut4_r4 *) vx_gate;
+    const block_lut4_r4 * bx_up   = (const block_lut4_r4 *) vx_up;
+    const int8x16_t lut = lut4_load_lut(kind);
+    const block_q8_K * y[8];
+    for (int l = 0; l < nl; ++l) y[l] = (const block_q8_K *) vy[l];
+    switch (nl) {
+        case 2: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 1, 0); return;
+        case 3: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 1, 1); return;
+        case 4: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 2, 0); return;
+        case 5: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 2, 1); return;
+        case 6: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 3, 0); return;
+        case 7: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 3, 1); return;
+        case 8: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 4, 0); return;
+        default: break;
+    }
+#endif
+    pf_expert_lut4_vl(kind, ne00, vx_gate, nrows, vy, s_gate, nl);
+    pf_expert_lut4_vl(kind, ne00, vx_up,   nrows, vy, s_up,   nl);
 }

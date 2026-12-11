@@ -311,6 +311,25 @@ impl NpuCtx {
         self
     }
 
+    /// Number of backend sessions managed by this context.
+    pub fn sessions(&self) -> usize {
+        self.sess.len()
+    }
+
+    /// Raw activation staging buffer descriptor for `session` and ping-pong buffer `id` (`0` or `1`).
+    /// Valid for the lifetime of this [`NpuCtx`]; callers must ensure no backend op reads this
+    /// buffer while host threads write to it.
+    pub fn act_buf_info(&self, session: usize, id: usize) -> Result<Buf, String> {
+        let s = self
+            .sess
+            .get(session)
+            .ok_or_else(|| format!("npu: no session {session}"))?;
+        s.act
+            .get(id)
+            .copied()
+            .ok_or_else(|| format!("npu: no activation buffer {id}"))
+    }
+
     /// Per-session activation staging buffer size in bytes.
     pub fn act_bytes(&self) -> usize {
         self.sess.first().map_or(0, |s| s.act[0].len)
@@ -1408,6 +1427,120 @@ unsafe impl Send for NpuAct {}
 unsafe impl Sync for NpuAct {}
 
 impl NpuAct {
+    /// Construct an [`NpuAct`] view over a pre-allocated session activation [`Buf`], zeroing only
+    /// the trailing partial 32-token row tile when `n % 32 != 0`.
+    ///
+    /// # Safety
+    /// `buf` must belong to `session`, remain live for the duration of the view, and must not be
+    /// concurrently read by any in-flight backend operation.
+    pub unsafe fn from_raw_zero_pad(
+        buf: Buf,
+        session: usize,
+        n: usize,
+        k: usize,
+        kc: usize,
+    ) -> Result<NpuAct, String> {
+        if n == 0 || k == 0 || k % 32 != 0 || kc == 0 || kc % 32 != 0 || k % kc != 0 {
+            return Err(format!("npu: bad activation shape n {n}, k {k}, kc {kc}"));
+        }
+        let lay = ActLayout::new(n, k, kc);
+        if lay.bytes() > buf.len {
+            return Err(format!(
+                "npu: {n} tokens x {k} channels need {} MiB of activations, the buffer holds {} MiB",
+                lay.bytes() >> 20,
+                buf.len >> 20
+            ));
+        }
+        if n % 32 != 0 {
+            let nchunks = k / kc;
+            let row_tile_bytes = (kc / 32) * tiles::TILE_BYTES;
+            let last_rt = n / 32;
+            let chunk_bytes = lay.chunk_bytes();
+            for c in 0..nchunks {
+                let off = c * chunk_bytes + last_rt * row_tile_bytes;
+                // SAFETY: off + row_tile_bytes <= lay.bytes() <= buf.len.
+                ptr::write_bytes(buf.ptr.add(off), 0, row_tile_bytes);
+            }
+        }
+        Ok(NpuAct {
+            ptr: buf.ptr as *mut u16,
+            lay,
+            buf_off: 0,
+            slot: buf.slot,
+            session,
+        })
+    }
+
+    /// Construct an [`NpuAct`] view over a session activation [`Buf`] that has ALREADY been
+    /// tile-packed (including zeroed padding rows for `n % 32 != 0`) by a fused producer.
+    ///
+    /// # Safety
+    /// Same as [`NpuAct::from_raw_zero_pad`], plus all `lay.bytes()` must already hold valid
+    /// accelerator tiles.
+    pub unsafe fn from_raw_prepacked(
+        buf: Buf,
+        session: usize,
+        n: usize,
+        k: usize,
+        kc: usize,
+    ) -> Result<NpuAct, String> {
+        if n == 0 || k == 0 || k % 32 != 0 || kc == 0 || kc % 32 != 0 || k % kc != 0 {
+            return Err(format!("npu: bad activation shape n {n}, k {k}, kc {kc}"));
+        }
+        let lay = ActLayout::new(n, k, kc);
+        if lay.bytes() > buf.len {
+            return Err(format!(
+                "npu: {n} tokens x {k} channels need {} MiB of activations, the buffer holds {} MiB",
+                lay.bytes() >> 20,
+                buf.len >> 20
+            ));
+        }
+        Ok(NpuAct {
+            ptr: buf.ptr as *mut u16,
+            lay,
+            buf_off: 0,
+            slot: buf.slot,
+            session,
+        })
+    }
+
+    /// Mutable pointer to the first `u16` (fp16) element of this activation view.
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut u16 {
+        // SAFETY: `buf_off` is byte-aligned and within the backing buffer.
+        unsafe { self.ptr.add(self.buf_off as usize / 2) }
+    }
+
+    /// Unpack `t` rows of packed fp16 activation tiles back into contiguous row-major f32
+    /// (`dst.len() == t * self.lay.k`). Used for exact CPU fallback recovery if a direct-packed
+    /// NPU op fails.
+    ///
+    /// # Safety
+    /// No backend op may concurrently mutate this activation buffer.
+    pub unsafe fn unpack_to_f32(&self, t: usize, dst: &mut [f32]) {
+        assert!(t <= self.lay.t_pad, "unpack_to_f32: t > t_pad");
+        assert_eq!(dst.len(), t * self.lay.k, "unpack_to_f32: dst length");
+        let base = self.ptr.add(self.buf_off as usize / 2);
+        let kct = self.lay.kc / tiles::TILE;
+        let rtiles = self.lay.t_pad / tiles::TILE;
+        let nkt = self.lay.k / tiles::TILE;
+        for m in 0..t {
+            let rt = m / tiles::TILE;
+            let row_off = tiles::act_elem_idx(m % tiles::TILE, 0);
+            let dst_row = &mut dst[m * self.lay.k..(m + 1) * self.lay.k];
+            for kt in 0..nkt {
+                let c = kt / kct;
+                let ktl = kt % kct;
+                let tile = c * rtiles * kct + rt * kct + ktl;
+                let tbase = tile * tiles::TILE_ELMS + row_off;
+                let col0 = kt * tiles::TILE;
+                for j in 0..tiles::TILE {
+                    dst_row[col0 + j] = tiles::half_to_f32(base.add(tbase + 2 * j).read());
+                }
+            }
+        }
+    }
+
     /// Write f32 `row` of token `t` into columns `k0 ..`. Concurrent calls for different tokens are fine.
     ///
     /// # Safety
