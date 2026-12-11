@@ -1,6 +1,7 @@
-//! Zero-dependency Adreno Vulkan 1.2 Dense Causal GQA FlashAttention-2 engine for MiniCPM5
-//! (`D=128`, any `GQA = H / H_kv` with `GQA >= 8 && GQA % 8 == 0`, including `GQA=8` and
-//! MiniCPM5-15B-A2.5B's `H=32, H_kv=2, GQA=16`; supporting both `F16` KV and `Q8_0` KV caches).
+//! Zero-dependency Adreno Vulkan 1.2 Dense Causal GQA FlashAttention-2 engine for MiniCPM5 and
+//! Nanbeige4.3-3B (`D=128`, `GQA = 6` (`H=48, H_kv=8`) or any positive multiple of `8` such as
+//! `GQA=8` and MiniCPM5-15B-A2.5B's `H=32, H_kv=2, GQA=16`; supporting both `F16` KV and `Q8_0`
+//! KV caches).
 //!
 //! Dynamically loads `libvulkan.so.1` via `dlopen` (zero compile-time Vulkan SDK or `glslc`
 //! dependency) and uses unified zero-copy coherent cached memory (`DEVICE_LOCAL | HOST_VISIBLE |
@@ -15,8 +16,15 @@
 pub const VK_ATTN_AUTO_MIN_KV: usize = 1024;
 /// Supported head dimension (`D = 128`).
 pub const VK_ATTN_HD: usize = 128;
-/// Supported GQA group tile size (`H / H_kv` must be a positive multiple of `8`, e.g. `8` or `16`).
+/// Supported GQA group tile size (`H / H_kv` may be `6` for Nanbeige4.3-3B or any positive
+/// multiple of `8`, e.g. `8` or `16`).
 pub const VK_ATTN_GQA: usize = 8;
+
+/// True if `group = H / H_kv` is supported by `vk_attn` (`GQA = 6` or positive multiples of `8`).
+#[inline]
+pub const fn is_supported_group(group: usize) -> bool {
+    group == 6 || (group >= VK_ATTN_GQA && group % VK_ATTN_GQA == 0)
+}
 
 static VK_LAST_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -58,7 +66,7 @@ impl VkAttnMode {
 
     #[inline]
     pub fn should_try(self, n_kv: usize, hd: usize, group: usize, allow_auto: bool) -> bool {
-        if hd != VK_ATTN_HD || group < VK_ATTN_GQA || group % VK_ATTN_GQA != 0 {
+        if hd != VK_ATTN_HD || !is_supported_group(group) {
             return false;
         }
         match self {
@@ -3530,13 +3538,36 @@ mod imp {
                 return Err("vk-attn: unsupported shape".into());
             }
             let group = h / h_kv;
-            if group < VK_ATTN_GQA || group % VK_ATTN_GQA != 0 {
+            if !super::is_supported_group(group) {
                 return Err("vk-attn: unsupported shape".into());
             }
-            let gqa_groups = (group / VK_ATTN_GQA) as u32;
-            let grid_y = (h / VK_ATTN_GQA) as u32;
-            self.ensure_capacity(t, h, h_kv, n_kv)?;
-            std::ptr::copy_nonoverlapping(q_f32, self.buf_q.ptr as *mut f32, t * h * VK_ATTN_HD);
+            let tiles_per_kv = group.div_ceil(VK_ATTN_GQA);
+            let group_pad = tiles_per_kv * VK_ATTN_GQA;
+            let h_pad = h_kv * group_pad;
+            let gqa_groups = tiles_per_kv as u32;
+            let grid_y = (h_pad / VK_ATTN_GQA) as u32;
+            self.ensure_capacity(t, h_pad, h_kv, n_kv)?;
+            let q_dst = self.buf_q.ptr as *mut f32;
+            if group_pad == group {
+                std::ptr::copy_nonoverlapping(q_f32, q_dst, t * h * VK_ATTN_HD);
+            } else {
+                // Non-multiple-of-8 GQA (e.g. Nanbeige4.3-3B `GQA = 6`): pad each KV head's
+                // query heads to `group_pad` (`8`) with finite zeros so all 256 shader lanes run
+                // exact FP32 online softmax with zero K/V overhead and zero divergence.
+                let pad_heads = group_pad - group;
+                for ti in 0..t {
+                    for g in 0..h_kv {
+                        let src_g = q_f32.add((ti * h + g * group) * VK_ATTN_HD);
+                        let dst_g = q_dst.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                        std::ptr::write_bytes(
+                            dst_g.add(group * VK_ATTN_HD),
+                            0,
+                            pad_heads * VK_ATTN_HD,
+                        );
+                    }
+                }
+            }
 
             // Direct contiguous copy of K [H_kv, n_kv_pad, 128] and V^T [H_kv, 128, n_kv_pad]
             // (ZERO CPU transpose — the Adreno shader transposes V^T in LDS on the fly!).
@@ -3568,7 +3599,7 @@ mod imp {
             let n_grp = (t + 7) / 8;
             let pc = PushConstants {
                 t: t as u32,
-                h: h as u32,
+                h: h_pad as u32,
                 n_kv: n_kv as u32,
                 pos0: pos0 as u32,
                 scale,
@@ -3584,7 +3615,18 @@ mod imp {
                 n_grp as u32,
                 grid_y,
             )?;
-            std::ptr::copy_nonoverlapping(self.buf_out.ptr as *const f32, out, t * h * VK_ATTN_HD);
+            let out_src = self.buf_out.ptr as *const f32;
+            if group_pad == group {
+                std::ptr::copy_nonoverlapping(out_src, out, t * h * VK_ATTN_HD);
+            } else {
+                for ti in 0..t {
+                    for g in 0..h_kv {
+                        let src_g = out_src.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                        let dst_g = out.add((ti * h + g * group) * VK_ATTN_HD);
+                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -3610,13 +3652,36 @@ mod imp {
                 return Err("vk-attn: unsupported shape".into());
             }
             let group = h / h_kv;
-            if group < VK_ATTN_GQA || group % VK_ATTN_GQA != 0 {
+            if !super::is_supported_group(group) {
                 return Err("vk-attn: unsupported shape".into());
             }
-            let gqa_groups = (group / VK_ATTN_GQA) as u32;
-            let grid_y = (h / VK_ATTN_GQA) as u32;
-            self.ensure_capacity(t, h, h_kv, n_kv)?;
-            std::ptr::copy_nonoverlapping(q_f32, self.buf_q.ptr as *mut f32, t * h * VK_ATTN_HD);
+            let tiles_per_kv = group.div_ceil(VK_ATTN_GQA);
+            let group_pad = tiles_per_kv * VK_ATTN_GQA;
+            let h_pad = h_kv * group_pad;
+            let gqa_groups = tiles_per_kv as u32;
+            let grid_y = (h_pad / VK_ATTN_GQA) as u32;
+            self.ensure_capacity(t, h_pad, h_kv, n_kv)?;
+            let q_dst = self.buf_q.ptr as *mut f32;
+            if group_pad == group {
+                std::ptr::copy_nonoverlapping(q_f32, q_dst, t * h * VK_ATTN_HD);
+            } else {
+                // Non-multiple-of-8 GQA (e.g. Nanbeige4.3-3B `GQA = 6`): pad each KV head's
+                // query heads to `group_pad` (`8`) with finite zeros so all 256 shader lanes run
+                // exact FP32 online softmax with zero K/V overhead and zero divergence.
+                let pad_heads = group_pad - group;
+                for ti in 0..t {
+                    for g in 0..h_kv {
+                        let src_g = q_f32.add((ti * h + g * group) * VK_ATTN_HD);
+                        let dst_g = q_dst.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                        std::ptr::write_bytes(
+                            dst_g.add(group * VK_ATTN_HD),
+                            0,
+                            pad_heads * VK_ATTN_HD,
+                        );
+                    }
+                }
+            }
 
             let kv_stride = if self.use_q8_dp4a {
                 (n_kv + 63) & !63
@@ -3661,7 +3726,7 @@ mod imp {
             };
             let pc = PushConstants {
                 t: t as u32,
-                h: h as u32,
+                h: h_pad as u32,
                 n_kv: n_kv as u32,
                 pos0: pos0 as u32,
                 scale,
@@ -3677,7 +3742,18 @@ mod imp {
                 n_grp as u32,
                 grid_y,
             )?;
-            std::ptr::copy_nonoverlapping(self.buf_out.ptr as *const f32, out, t * h * VK_ATTN_HD);
+            let out_src = self.buf_out.ptr as *const f32;
+            if group_pad == group {
+                std::ptr::copy_nonoverlapping(out_src, out, t * h * VK_ATTN_HD);
+            } else {
+                for ti in 0..t {
+                    for g in 0..h_kv {
+                        let src_g = out_src.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                        let dst_g = out.add((ti * h + g * group) * VK_ATTN_HD);
+                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -3863,12 +3939,15 @@ mod imp {
                 super::super::VkAttnMode::parse("auto"),
                 super::super::VkAttnMode::Auto
             );
+            assert!(!super::super::VkAttnMode::Auto.should_try(512, 128, 6, true));
+            assert!(super::super::VkAttnMode::Auto.should_try(1024, 128, 6, true));
             assert!(!super::super::VkAttnMode::Auto.should_try(512, 128, 8, true));
             assert!(super::super::VkAttnMode::Auto.should_try(1024, 128, 8, true));
             assert!(super::super::VkAttnMode::Auto.should_try(1024, 128, 16, true));
             assert!(!super::super::VkAttnMode::Auto.should_try(1024, 128, 12, true));
             assert!(!super::super::VkAttnMode::Auto.should_try(1024, 128, 4, true));
             assert!(!super::super::VkAttnMode::Auto.should_try(2048, 256, 8, true));
+            assert!(super::super::VkAttnMode::On.should_try(64, 128, 6, false));
             assert!(super::super::VkAttnMode::On.should_try(64, 128, 8, false));
             assert!(super::super::VkAttnMode::On.should_try(64, 128, 16, false));
             assert!(!super::super::VkAttnMode::Off.should_try(4096, 128, 8, true));
@@ -4652,6 +4731,275 @@ mod imp {
                 cos_q8 >= 0.99999,
                 "vk_attn GQA=16 Q8 cos {cos_q8} < 0.99999"
             );
+        }
+
+        #[test]
+        fn vk_attn_live_adreno_nanbeige_gqa6_parity() {
+            let Ok(mut eng) = VkGqaAttn::open() else {
+                eprintln!(
+                    "[vk_attn] skipping live GQA=6 GPU test (Vulkan compute device unavailable)"
+                );
+                return;
+            };
+
+            // Real Nanbeige4.3-3B shape: H = 48, H_kv = 8, D = 128 -> GQA = 6!
+            let hd = VK_ATTN_HD; // 128
+            let h = 48usize;
+            let h_kv = 8usize;
+            let group = h / h_kv; // 6
+            let scale = 1.0f32 / (hd as f32).sqrt();
+
+            let t_par = 37usize;
+            let n_ctx_par = 512usize;
+            let pos0_par = 475usize;
+            let n_kv_par = pos0_par + t_par; // 512
+            let mut rng = 0xfeed_face_cafe_0006_u64;
+
+            let mut q_f32 = vec![0.0f32; t_par * h * hd];
+            for (i, x) in q_f32.iter_mut().enumerate() {
+                let mut v = lcg_f32(&mut rng);
+                if i % hd < 2 {
+                    v *= 6.0;
+                }
+                *x = v;
+            }
+            let mut q16_pfg = vec![0u16; h_kv * t_par * group * hd];
+            let mut q_f32_from_f16 = vec![0.0f32; t_par * h * hd];
+            let mut tmp16 = vec![0u16; hd];
+            for ti in 0..t_par {
+                for hi in 0..h {
+                    let src = &q_f32[(ti * h + hi) * hd..(ti * h + hi + 1) * hd];
+                    ops::fp32_to_fp16(src, &mut tmp16);
+                    let c = ((hi / group) * t_par + ti) * group + hi % group;
+                    q16_pfg[c * hd..(c + 1) * hd].copy_from_slice(&tmp16);
+                    for d in 0..hd {
+                        q_f32_from_f16[(ti * h + hi) * hd + d] = h2f(tmp16[d]);
+                    }
+                }
+            }
+
+            let mut k16 = vec![0u16; h_kv * n_ctx_par * hd];
+            let mut vt16 = vec![0u16; h_kv * hd * n_ctx_par];
+            let mut tmpf = vec![0.0f32; hd];
+            for g in 0..h_kv {
+                for p in 0..n_kv_par {
+                    for d in 0..hd {
+                        let mut v = lcg_f32(&mut rng);
+                        if d < 2 {
+                            v *= 6.0;
+                        }
+                        tmpf[d] = v;
+                    }
+                    ops::fp32_to_fp16(
+                        &tmpf,
+                        &mut k16[(g * n_ctx_par + p) * hd..(g * n_ctx_par + p + 1) * hd],
+                    );
+                    for d in 0..hd {
+                        tmpf[d] = lcg_f32(&mut rng);
+                    }
+                    ops::fp32_to_fp16(&tmpf, &mut tmp16);
+                    for d in 0..hd {
+                        vt16[(g * hd + d) * n_ctx_par + p] = tmp16[d];
+                    }
+                }
+            }
+
+            // 1. Exact FP64 reference + CPU `pfg_kq_f32` reference for GQA = 6 (F16 KV)
+            let mut f64_out = vec![0.0f32; t_par * h * hd];
+            for ti in 0..t_par {
+                let lim = pos0_par + ti;
+                for hi in 0..h {
+                    let g = hi / group;
+                    let qv = &q_f32_from_f16[(ti * h + hi) * hd..(ti * h + hi + 1) * hd];
+                    let mut scores = Vec::with_capacity(lim + 1);
+                    let mut m = f64::NEG_INFINITY;
+                    for p in 0..=lim {
+                        let kb = (g * n_ctx_par + p) * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += (qv[d] as f64) * (h2f(k16[kb + d]) as f64);
+                        }
+                        let s = dot * (scale as f64);
+                        m = m.max(s);
+                        scores.push(s);
+                    }
+                    let mut l = 0.0f64;
+                    let mut acc = vec![0.0f64; hd];
+                    for p in 0..=lim {
+                        let w = (scores[p] - m).exp();
+                        l += w;
+                        for d in 0..hd {
+                            acc[d] += w * (h2f(vt16[(g * hd + d) * n_ctx_par + p]) as f64);
+                        }
+                    }
+                    let dst = &mut f64_out[(ti * h + hi) * hd..(ti * h + hi + 1) * hd];
+                    for d in 0..hd {
+                        dst[d] = (acc[d] / l) as f32;
+                    }
+                }
+            }
+
+            let mut cpu_out = vec![0.0f32; t_par * h * hd];
+            let gp = pfattn::GParams::default();
+            let gt = gp.tokens_per_unit(group);
+            let mut scr = pfattn::Scratch::new_pfg(hd, group);
+            for g in 0..h_kv {
+                let mut t0 = 0usize;
+                while t0 < t_par {
+                    let t1 = (t0 + gt).min(t_par);
+                    let ncol = (t1 - t0) * group;
+                    let c0 = (g * t_par + t0) * group;
+                    let tile = pfattn::Tile {
+                        hd,
+                        ncol,
+                        group,
+                        pos0: pos0_par + t0,
+                        scale,
+                        k: unsafe { k16.as_ptr().add(g * n_ctx_par * hd) },
+                        vt: unsafe { vt16.as_ptr().add(g * hd * n_ctx_par) },
+                        v_stride: n_ctx_par,
+                        n_ctx: n_ctx_par,
+                        q16: unsafe { q16_pfg.as_ptr().add(c0 * hd) },
+                    };
+                    unsafe {
+                        tile.run_g_kq_f32(&mut scr, gp, None, true);
+                    }
+                    for col in 0..ncol {
+                        let ti = t0 + col / group;
+                        let hi = g * group + col % group;
+                        cpu_out[(ti * h + hi) * hd..(ti * h + hi + 1) * hd]
+                            .copy_from_slice(scr.out(col));
+                    }
+                    t0 = t1;
+                }
+            }
+
+            let mut vk_out = vec![0.0f32; t_par * h * hd];
+            unsafe {
+                eng.run_gqa_f16_vt(
+                    t_par,
+                    h,
+                    h_kv,
+                    n_kv_par,
+                    pos0_par,
+                    scale,
+                    q_f32_from_f16.as_ptr(),
+                    k16.as_ptr(),
+                    n_ctx_par * hd,
+                    vt16.as_ptr(),
+                    n_ctx_par,
+                    vk_out.as_mut_ptr(),
+                )
+                .expect("vk_attn GQA=6 F16 parity run failed");
+            }
+            let (max_abs_f64, cos_f64) = compare_f32(&f64_out, &vk_out);
+            let (max_abs_pfg, cos_pfg) = compare_f32(&cpu_out, &vk_out);
+            eprintln!(
+                "[vk_attn GQA=6 F16 (H=48,H_kv=8,D=128)] vs f64: max_abs={max_abs_f64:.3e} cos={cos_f64:.8} | vs pfg_kq_f32: max_abs={max_abs_pfg:.3e} cos={cos_pfg:.8}"
+            );
+            assert!(
+                max_abs_f64 < 5e-5 && cos_f64 >= 0.999999,
+                "vk_attn GQA=6 F16 vs f64 failed: max_abs={max_abs_f64} cos={cos_f64}"
+            );
+            assert!(
+                max_abs_pfg < 2e-4 && cos_pfg >= 0.99999,
+                "vk_attn GQA=6 F16 vs pfg_kq_f32 failed: max_abs={max_abs_pfg} cos={cos_pfg}"
+            );
+
+            // 2. Q8_0 KV parity at GQA = 6 (H = 48, H_kv = 8, D = 128)
+            let mut k8 = vec![0u8; h_kv * n_kv_par * Q8_0_ROW_BYTES];
+            let mut v8 = vec![0u8; h_kv * n_kv_par * Q8_0_ROW_BYTES];
+            for g in 0..h_kv {
+                for p in 0..n_kv_par {
+                    for d in 0..hd {
+                        tmpf[d] = h2f(k16[(g * n_ctx_par + p) * hd + d]);
+                    }
+                    quant_q8_row(
+                        &tmpf,
+                        &mut k8[(g * n_kv_par + p) * Q8_0_ROW_BYTES
+                            ..(g * n_kv_par + p + 1) * Q8_0_ROW_BYTES],
+                    );
+                    for d in 0..hd {
+                        tmpf[d] = h2f(vt16[(g * hd + d) * n_ctx_par + p]);
+                    }
+                    quant_q8_row(
+                        &tmpf,
+                        &mut v8[(g * n_kv_par + p) * Q8_0_ROW_BYTES
+                            ..(g * n_kv_par + p + 1) * Q8_0_ROW_BYTES],
+                    );
+                }
+            }
+            let mut ref_q8 = vec![0.0f32; t_par * h * hd];
+            let mut kf = vec![0.0f32; hd];
+            let mut vf = vec![0.0f32; hd];
+            for ti in 0..t_par {
+                let lim = pos0_par + ti;
+                for hi in 0..h {
+                    let g = hi / group;
+                    let qv = &q_f32[(ti * h + hi) * hd..(ti * h + hi + 1) * hd];
+                    let mut scores = Vec::with_capacity(lim + 1);
+                    let mut m = f64::NEG_INFINITY;
+                    for p in 0..=lim {
+                        deq_q8_row(
+                            &k8[(g * n_kv_par + p) * Q8_0_ROW_BYTES
+                                ..(g * n_kv_par + p + 1) * Q8_0_ROW_BYTES],
+                            &mut kf,
+                        );
+                        let mut d = 0.0f64;
+                        for di in 0..hd {
+                            d += (qv[di] as f64) * (kf[di] as f64);
+                        }
+                        let s = d * (scale as f64);
+                        m = m.max(s);
+                        scores.push(s);
+                    }
+                    let mut l = 0.0f64;
+                    let mut acc = vec![0.0f64; hd];
+                    for p in 0..=lim {
+                        let w = (scores[p] - m).exp();
+                        l += w;
+                        deq_q8_row(
+                            &v8[(g * n_kv_par + p) * Q8_0_ROW_BYTES
+                                ..(g * n_kv_par + p + 1) * Q8_0_ROW_BYTES],
+                            &mut vf,
+                        );
+                        for di in 0..hd {
+                            acc[di] += w * (vf[di] as f64);
+                        }
+                    }
+                    let dst = &mut ref_q8[(ti * h + hi) * hd..(ti * h + hi + 1) * hd];
+                    for di in 0..hd {
+                        dst[di] = (acc[di] / l) as f32;
+                    }
+                }
+            }
+            let mut vk_q8_out = vec![0.0f32; t_par * h * hd];
+            unsafe {
+                eng.run_gqa_q8(
+                    t_par,
+                    h,
+                    h_kv,
+                    n_kv_par,
+                    pos0_par,
+                    scale,
+                    q_f32.as_ptr(),
+                    k8.as_ptr(),
+                    n_kv_par * Q8_0_ROW_BYTES,
+                    v8.as_ptr(),
+                    n_kv_par * Q8_0_ROW_BYTES,
+                    vk_q8_out.as_mut_ptr(),
+                )
+                .expect("vk_attn GQA=6 Q8 parity run failed");
+            }
+            let (max_abs_q8, cos_q8) = compare_f32(&ref_q8, &vk_q8_out);
+            eprintln!(
+                "[vk_attn GQA=6 Q8_0 (H=48,H_kv=8,D=128)] vs f64: max_abs={max_abs_q8:.3e} cos={cos_q8:.8}"
+            );
+            assert!(
+                max_abs_q8 < 2e-4,
+                "vk_attn GQA=6 Q8 max_abs {max_abs_q8} >= 2e-4"
+            );
+            assert!(cos_q8 >= 0.99999, "vk_attn GQA=6 Q8 cos {cos_q8} < 0.99999");
         }
     }
 }
