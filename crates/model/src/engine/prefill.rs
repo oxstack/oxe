@@ -1358,6 +1358,19 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            if d.inter_loop_norm_after(l) {
+                let w = self.ws.get(self.plan.out_norm).f32_slice();
+                for t in share(pf, ts, n, 4, tid) {
+                    // SAFETY: row t of pf.x/pf.xn is owned by this thread between barriers.
+                    unsafe {
+                        let src = pf.x.s(t * de..(t + 1) * de);
+                        let tmp = pf.xn.s(t * de..(t + 1) * de);
+                        ops::rms_norm_mul(src, w, tmp, d.rms_eps);
+                        src.copy_from_slice(tmp);
+                    }
+                }
+                self.bar(ctx, pf, PH_HID_NORM);
+            }
         }
         if all_rows {
             // h_nextn: output norm of every row
@@ -2577,8 +2590,9 @@ impl<'a> Engine<'a> {
                 ];
                 self.pf_dense(pf, ts, &ops, n);
             } else {
+                let q_stride = if d.has_attn_gate { 2 * att_w } else { att_w };
                 let ops = [
-                    self.dense(pf, n, q, xn, pf.qkv.p(0), 2 * att_w, std::ptr::null()),
+                    self.dense(pf, n, q, xn, pf.qkv.p(0), q_stride, std::ptr::null()),
                     self.dense(pf, n, k, xn, pf.kr.p(0), kvw, std::ptr::null()),
                     self.dense(pf, n, v, xn, pf.vr.p(0), kvw, std::ptr::null()),
                 ];
@@ -2599,7 +2613,7 @@ impl<'a> Engine<'a> {
             unsafe {
                 let cache = pf.rope.s(t * hd..(t + 1) * hd);
                 for h in 0..nh {
-                    let src = if gate.is_some() {
+                    let src = if gate.is_some() || !d.has_attn_gate {
                         pf.qkv.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
                     } else {
                         pf.qkv
@@ -2614,7 +2628,7 @@ impl<'a> Engine<'a> {
                     } else {
                         qn.copy_from_slice(src);
                     }
-                    ffi::oxe_rope_neox_inplace(qn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr());
+                    super::apply_rope_inplace(qn, d.n_rot, cache, d.rope_neox);
                     if trace {
                         self.ptr(l, "Qcur", n * att_w, t * att_w + h * hd, qn);
                     }
@@ -2639,7 +2653,7 @@ impl<'a> Engine<'a> {
                     } else {
                         kn.copy_from_slice(src);
                     }
-                    ffi::oxe_rope_neox_inplace(kn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr());
+                    super::apply_rope_inplace(kn, d.n_rot, cache, d.rope_neox);
                     #[cfg(feature = "f32-reference")]
                     if let Some(reference) = &self.f32_reference {
                         reference.kv.put_k(ai, kvh, pos, kn);
@@ -2705,7 +2719,7 @@ impl<'a> Engine<'a> {
                         0,
                         pf.qkv.s(pf.ub * att_w..pf.ub * att_w + n * att_w),
                     );
-                } else {
+                } else if d.has_attn_gate {
                     self.ptr(l, "Qcur_full", n * 2 * att_w, 0, pf.qkv.s(0..n * 2 * att_w));
                 }
                 self.ptr(l, "Vcur", n * kvw, 0, pf.vr.s(0..n * kvw));
@@ -2753,11 +2767,15 @@ impl<'a> Engine<'a> {
                             ts.wp.as_ptr(),
                         );
                     }
-                    let gsrc = self.pf_gate(pf, t, h);
-                    ops::sigmoid(gsrc, &mut ts.gsig);
                     let out = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                    for dd in 0..hd {
-                        out[dd] = ts.aout[dd] * ts.gsig[dd];
+                    if d.has_attn_gate {
+                        let gsrc = self.pf_gate(pf, t, h);
+                        ops::sigmoid(gsrc, &mut ts.gsig);
+                        for dd in 0..hd {
+                            out[dd] = ts.aout[dd] * ts.gsig[dd];
+                        }
+                    } else {
+                        out.copy_from_slice(&ts.aout[..hd]);
                     }
                 }
             }
@@ -2845,19 +2863,21 @@ impl<'a> Engine<'a> {
             }
             self.bar(ctx, pf, PH_ATT_CORE_TILED);
             if crate::vk_attn::last_ok() {
-                for t in share(pf, ts, n, 2, tid) {
-                    unsafe {
-                        for h in 0..nh {
-                            let gsrc = self.pf_gate(pf, t, h);
-                            ops::sigmoid(gsrc, &mut ts.gsig);
-                            let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                            for dd in 0..hd {
-                                o[dd] *= ts.gsig[dd];
+                if d.has_attn_gate {
+                    for t in share(pf, ts, n, 2, tid) {
+                        unsafe {
+                            for h in 0..nh {
+                                let gsrc = self.pf_gate(pf, t, h);
+                                ops::sigmoid(gsrc, &mut ts.gsig);
+                                let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
+                                for dd in 0..hd {
+                                    o[dd] *= ts.gsig[dd];
+                                }
                             }
                         }
                     }
+                    self.bar(ctx, pf, PH_ATT_CORE_TILED);
                 }
-                self.bar(ctx, pf, PH_ATT_CORE_TILED);
                 #[cfg(any(test, feature = "f32-reference"))]
                 self.pf_attn_check(ctx, pf, ts, l, n, p0);
                 return self.pf_mixer_out(
@@ -2960,11 +2980,15 @@ impl<'a> Engine<'a> {
                             &ts.kq[..n_kv],
                         );
                     }
-                    let gsrc = self.pf_gate(pf, t, h);
-                    ops::sigmoid(gsrc, &mut ts.gsig);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                    for dd in 0..hd {
-                        o[dd] = ts.aout[dd] * ts.gsig[dd];
+                    if d.has_attn_gate {
+                        let gsrc = self.pf_gate(pf, t, h);
+                        ops::sigmoid(gsrc, &mut ts.gsig);
+                        for dd in 0..hd {
+                            o[dd] = ts.aout[dd] * ts.gsig[dd];
+                        }
+                    } else {
+                        o.copy_from_slice(&ts.aout[..hd]);
                     }
                     if trace {
                         self.ptr(
@@ -3267,11 +3291,17 @@ impl<'a> Engine<'a> {
                 }
                 for col in 0..ncol {
                     let (t, h) = (t_off + t0 + col / group, kvh * group + col % group);
-                    let gsrc = self.pf_gate(pf, t, h);
-                    ops::sigmoid(gsrc, &mut ts.gsig);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                    for dd in 0..hd {
-                        o[dd] = ts.aot[dd * ncol + col] * ts.gsig[dd];
+                    if d.has_attn_gate {
+                        let gsrc = self.pf_gate(pf, t, h);
+                        ops::sigmoid(gsrc, &mut ts.gsig);
+                        for dd in 0..hd {
+                            o[dd] = ts.aot[dd * ncol + col] * ts.gsig[dd];
+                        }
+                    } else {
+                        for dd in 0..hd {
+                            o[dd] = ts.aot[dd * ncol + col];
+                        }
                     }
                 }
             }
@@ -3335,11 +3365,15 @@ impl<'a> Engine<'a> {
             }
             for col in 0..ncol {
                 let (t, h) = (t_off + t0 + col / group, kvh * group + col % group);
-                let gsrc = self.pf_gate(pf, t, h);
-                ops::sigmoid(gsrc, &mut ts.gsig);
                 let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                for (dd, x) in ts.fa2.out(col).iter().enumerate() {
-                    o[dd] = x * ts.gsig[dd];
+                if d.has_attn_gate {
+                    let gsrc = self.pf_gate(pf, t, h);
+                    ops::sigmoid(gsrc, &mut ts.gsig);
+                    for (dd, x) in ts.fa2.out(col).iter().enumerate() {
+                        o[dd] = x * ts.gsig[dd];
+                    }
+                } else {
+                    o.copy_from_slice(&ts.fa2.out(col)[..hd]);
                 }
                 #[cfg(test)]
                 if self.pf_degrade != 0.0 {
@@ -4221,7 +4255,7 @@ impl<'a> Engine<'a> {
                     } else {
                         kn.copy_from_slice(src);
                     }
-                    ffi::oxe_rope_neox_inplace(kn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr());
+                    super::apply_rope_inplace(kn, d.n_rot, cache, d.rope_neox);
                     let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
                     ops::fp32_to_fp16(kn, self.kcache.at(at..at + hd));
                 }
@@ -6518,10 +6552,14 @@ impl<'a> Engine<'a> {
                 unsafe {
                     let q = pf.qf.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     self.pf_ref_head(ai, kvh, q, p0 + t + 1, &mut s, &mut out);
-                    ops::sigmoid(self.pf_gate(pf, t, h), &mut gate);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                    for j in 0..hd {
-                        o[j] = out[j] * gate[j];
+                    if d.has_attn_gate {
+                        ops::sigmoid(self.pf_gate(pf, t, h), &mut gate);
+                        for j in 0..hd {
+                            o[j] = out[j] * gate[j];
+                        }
+                    } else {
+                        o.copy_from_slice(&out[..hd]);
                     }
                 }
             }
@@ -6564,12 +6602,20 @@ impl<'a> Engine<'a> {
                 unsafe {
                     let q = pf.qf.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
                     self.pf_ref_head(ai, kvh, q, pos + 1, &mut s, &mut out);
-                    ops::sigmoid(self.pf_gate(pf, t, h), &mut gate);
                     let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                    for j in 0..hd {
-                        let r = (out[j] * gate[j]) as f64;
-                        e2 += (o[j] as f64 - r).powi(2);
-                        r2 += r * r;
+                    if d.has_attn_gate {
+                        ops::sigmoid(self.pf_gate(pf, t, h), &mut gate);
+                        for j in 0..hd {
+                            let r = (out[j] * gate[j]) as f64;
+                            e2 += (o[j] as f64 - r).powi(2);
+                            r2 += r * r;
+                        }
+                    } else {
+                        for j in 0..hd {
+                            let r = out[j] as f64;
+                            e2 += (o[j] as f64 - r).powi(2);
+                            r2 += r * r;
+                        }
                     }
                 }
             }
