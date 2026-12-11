@@ -1144,26 +1144,45 @@ void oxe_attn_fchunk_f16(float * s, int64_t ss, int ncol, const int * nvalid, in
                          const ggml_fp16_t * vt, int64_t v_stride, int hd, ggml_fp16_t * p16, float * out,
                          float * ml) {
     for (int c = 0; c < ncol; c++) {
-        float * x = s + (int64_t) c * ss;
+        const float * x = s + (int64_t) c * ss;
         ggml_fp16_t * p = p16 + (int64_t) c * len;
         const int nv = std::min(std::max(nvalid[c], 0), len);
         float m = -INFINITY;
         float l = 0.0f;
         int i = 0;
         if (nv > 0) {
-            ggml_vec_scale_f32(nv, x, scale);
-            ggml_vec_max_f32(nv, &m, x);
-            ggml_vec_soft_max_f32(nv, x, x, m);  // in place: x[i] = exp(x[i] - m)
-            // the f16 weights and the f32 sum of exactly those weights (the normaliser)
+            // 2-pass fused softmax (bit-identical to scale + max + soft_max + f16 convert, zero stores to s):
+            // Pass 1: read-only scaled max over [0, nv).
+            float32x4_t vmax0 = vdupq_n_f32(-INFINITY);
+            float32x4_t vmax1 = vdupq_n_f32(-INFINITY);
+            int j = 0;
+            for (; j + 7 < nv; j += 8) {
+                vmax0 = vmaxq_f32(vmax0, vmulq_n_f32(vld1q_f32(x + j + 0), scale));
+                vmax1 = vmaxq_f32(vmax1, vmulq_n_f32(vld1q_f32(x + j + 4), scale));
+            }
+            float32x4_t vmax = vmaxq_f32(vmax0, vmax1);
+            for (; j + 3 < nv; j += 4) {
+                vmax = vmaxq_f32(vmax, vmulq_n_f32(vld1q_f32(x + j), scale));
+            }
+            m = vmaxvq_f32(vmax);
+            for (; j < nv; j++) {
+                const float v = x[j] * scale;
+                if (v > m) {
+                    m = v;
+                }
+            }
+            // Pass 2: exp(scale*x - m) -> f16 weights + exact f32 sum of those f16 weights.
+            const float32x4_t vm = vdupq_n_f32(m);
             float32x4_t acc = vdupq_n_f32(0.0f);
             for (; i + 3 < nv; i += 4) {
-                const float16x4_t h = vcvt_f16_f32(vld1q_f32(x + i));
+                const float32x4_t val = ggml_v_expf(vsubq_f32(vmulq_n_f32(vld1q_f32(x + i), scale), vm));
+                const float16x4_t h = vcvt_f16_f32(val);
                 vst1_f16((__fp16 *) (p + i), h);
                 acc = vaddq_f32(acc, vcvt_f32_f16(h));
             }
             l = vaddvq_f32(acc);
             for (; i < nv; i++) {
-                const __fp16 h = (__fp16) x[i];
+                const __fp16 h = (__fp16) expf(x[i] * scale - m);
                 memcpy(p + i, &h, 2);
                 l += (float) h;
             }
@@ -1300,16 +1319,48 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist(int nb, const uint8_
                 }
             }
         }
+        const int64_t row_bytes = (int64_t) nb * 34;
+        const bool contig_x = (xs == row_bytes);
+        // Prologue: stream the first upcoming 4-row tile into L1D ahead of LPDDR5X latency.
+        if (4 < nx) {
+            const int pf_nr = std::min(4, nx - 4);
+            if (contig_x) {
+                const uint8_t * pb = x + (int64_t) 4 * xs;
+                const int64_t bytes = (int64_t) pf_nr * row_bytes;
+                for (int64_t off = 0; off < bytes; off += 64) {
+                    __builtin_prefetch(pb + off, 0, 0);
+                }
+            } else {
+                for (int r = 0; r < pf_nr; r++) {
+                    const uint8_t * pr = x + (int64_t) (4 + r) * xs;
+                    __builtin_prefetch(pr, 0, 0);
+                    if (row_bytes > 64)  __builtin_prefetch(pr + 64, 0, 0);
+                    if (row_bytes > 128) __builtin_prefetch(pr + 128, 0, 0);
+                }
+            }
+        }
         for (int r0 = 0; r0 < nx; r0 += 4) {
             const int nr = std::min(4, nx - r0);
             const uint8_t * xr[4];
             for (int r = 0; r < 4; r++) {
                 xr[r] = x + (int64_t) (r0 + std::min(r, nr - 1)) * xs;
             }
-            if (r0 + 4 < nx) {
-                __builtin_prefetch(x + (int64_t) (r0 + 4) * xs, 0, 0);
-                if (r0 + 6 < nx) {
-                    __builtin_prefetch(x + (int64_t) (r0 + 6) * xs, 0, 0);
+            // 3-cache-line streaming prefetch 8 rows ahead (~1.1 KiB at hd=128, hides LPDDR5X latency).
+            if (r0 + 8 < nx) {
+                const int pf_nr = std::min(4, nx - (r0 + 8));
+                if (contig_x) {
+                    const uint8_t * pb = x + (int64_t) (r0 + 8) * xs;
+                    const int64_t bytes = (int64_t) pf_nr * row_bytes;
+                    for (int64_t off = 0; off < bytes; off += 64) {
+                        __builtin_prefetch(pb + off, 0, 0);
+                    }
+                } else {
+                    for (int r = 0; r < pf_nr; r++) {
+                        const uint8_t * pr = x + (int64_t) (r0 + 8 + r) * xs;
+                        __builtin_prefetch(pr, 0, 0);
+                        if (row_bytes > 64)  __builtin_prefetch(pr + 64, 0, 0);
+                        if (row_bytes > 128) __builtin_prefetch(pr + 128, 0, 0);
+                    }
                 }
             }
             for (int cg = 0; cg < cg_cnt; cg++) {
@@ -1711,6 +1762,12 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
             for (int blk = 0; blk < hd / 32; blk++) {
                 const uint8_t * b = v0 + blk * 34;
                 for (int p = 0; p < np; p++) {
+                    if (blk == 0 && p + 4 < np) {
+                        const uint8_t * pv = v0 + (int64_t) (p + 4) * vs;
+                        __builtin_prefetch(pv, 0, 0);
+                        if (vs > 64)  __builtin_prefetch(pv + 64, 0, 0);
+                        if (vs > 128) __builtin_prefetch(pv + 128, 0, 0);
+                    }
                     const float d = oxe_q8_d(b + (int64_t) p * vs);
                     for (int c = 0; c < nc4; c += 4) {
                         vst1q_f32(w + (int64_t) p * nc4 + c, vmulq_n_f32(vld1q_f32(pf + (int64_t) p * nc4 + c), d));
@@ -1749,6 +1806,12 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
             for (int blk = 0; blk < hd / 32; blk++) {
                 const uint8_t * b = v0 + blk * 34;
                 for (int a = 0; a < n_active; a++) {
+                    if (blk == 0 && a + 4 < n_active) {
+                        const uint8_t * pv = v0 + (int64_t) active_p[a + 4] * vs;
+                        __builtin_prefetch(pv, 0, 0);
+                        if (vs > 64)  __builtin_prefetch(pv + 64, 0, 0);
+                        if (vs > 128) __builtin_prefetch(pv + 128, 0, 0);
+                    }
                     const float d = oxe_q8_d(b + (int64_t) active_p[a] * vs);
                     for (int c = 0; c < nc4; c += 4) {
                         vst1q_f32(w + (int64_t) a * nc4 + c, vmulq_n_f32(vld1q_f32(pf + (int64_t) a * nc4 + c), d));
@@ -1819,25 +1882,45 @@ void oxe_attn_fchunk_q8(float * s, int64_t ss, int ncol, const int * nvalid, int
                         int64_t vs, int hd, ggml_fp16_t * p16, float * pv_scr,
                         float * out, float * ml) {
     for (int c = 0; c < ncol; c++) {
-        float * x = s + (int64_t) c * ss;
+        const float * x = s + (int64_t) c * ss;
         ggml_fp16_t * p = p16 + (int64_t) c * len;
         const int nv = std::min(std::max(nvalid[c], 0), len);
         float m = -INFINITY;
         float l = 0.0f;
         int i = 0;
         if (nv > 0) {
-            ggml_vec_scale_f32(nv, x, scale);
-            ggml_vec_max_f32(nv, &m, x);
-            ggml_vec_soft_max_f32(nv, x, x, m);
+            // 2-pass fused softmax (bit-identical to scale + max + soft_max + f16 convert, zero stores to s):
+            // Pass 1: read-only scaled max over [0, nv).
+            float32x4_t vmax0 = vdupq_n_f32(-INFINITY);
+            float32x4_t vmax1 = vdupq_n_f32(-INFINITY);
+            int j = 0;
+            for (; j + 7 < nv; j += 8) {
+                vmax0 = vmaxq_f32(vmax0, vmulq_n_f32(vld1q_f32(x + j + 0), scale));
+                vmax1 = vmaxq_f32(vmax1, vmulq_n_f32(vld1q_f32(x + j + 4), scale));
+            }
+            float32x4_t vmax = vmaxq_f32(vmax0, vmax1);
+            for (; j + 3 < nv; j += 4) {
+                vmax = vmaxq_f32(vmax, vmulq_n_f32(vld1q_f32(x + j), scale));
+            }
+            m = vmaxvq_f32(vmax);
+            for (; j < nv; j++) {
+                const float v = x[j] * scale;
+                if (v > m) {
+                    m = v;
+                }
+            }
+            // Pass 2: exp(scale*x - m) -> f16 weights + exact f32 sum of those f16 weights.
+            const float32x4_t vm = vdupq_n_f32(m);
             float32x4_t acc = vdupq_n_f32(0.0f);
             for (; i + 3 < nv; i += 4) {
-                const float16x4_t h = vcvt_f16_f32(vld1q_f32(x + i));
+                const float32x4_t val = ggml_v_expf(vsubq_f32(vmulq_n_f32(vld1q_f32(x + i), scale), vm));
+                const float16x4_t h = vcvt_f16_f32(val);
                 vst1_f16((__fp16 *) (p + i), h);
                 acc = vaddq_f32(acc, vcvt_f32_f16(h));
             }
             l = vaddvq_f32(acc);
             for (; i < nv; i++) {
-                const __fp16 h = (__fp16) x[i];
+                const __fp16 h = (__fp16) expf(x[i] * scale - m);
                 memcpy(p + i, &h, 2);
                 l += (float) h;
             }
