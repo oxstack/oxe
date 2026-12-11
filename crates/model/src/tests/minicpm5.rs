@@ -1457,3 +1457,121 @@ fn minicpm5_npu_stage3_dualpipe_causality_parity() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// v0.5.2: T=1 `AttnCore + AttnOut` fusion saves 1 barrier per attention layer on both
+/// `fattn_q8` / `fattn` and tiled `KV8` while staying 100% bit-identical to unfused across
+/// 1..=4 threads, and T=1 unchunked LM-head matches `logits=true` / `logits=false` argmax.
+#[test]
+fn minicpm5_attn_core_out_fusion_bitwise_and_barrier_savings() {
+    let (dir, path) = mcpm_paths("attnoutfuse");
+    let opt = mini_opts(&dir);
+    let toks: Vec<u32> = (0..24).map(|i| (i * 11 + 3) % 64).collect();
+
+    for &(kv_type, attn_fused) in &[
+        (KvType::KV8, true),
+        (KvType::KV8, false),
+        (KvType::F16, true),
+    ] {
+        // Reference: unfused AttnCore + AttnOut on 1 thread
+        let (plan1, ws1, pool1) = mini_engine_parts(&path, &opt, 1);
+        let n_att = plan1.desc.n_attention();
+        let mut ref_eng = Engine::with_options(
+            &plan1,
+            &ws1,
+            cfg(false),
+            EngineOptions {
+                verify_lanes: 1,
+                mtp: None,
+                kv_type: Some(kv_type),
+            },
+        )
+        .unwrap();
+        ref_eng.set_attn_tiled_min_kv(0);
+        ref_eng.set_attn_fused(attn_fused);
+        if attn_fused {
+            ref_eng.set_attn_fused_min_kv(0, 0);
+            ref_eng.set_attn_fused_chunk(128);
+        }
+        ref_eng.set_attn_out_fused(false);
+        let b0 = pool1.barrier_episodes();
+        let mut ref_logits = Vec::new();
+        let mut ref_ids = Vec::new();
+        for &t in &toks {
+            ref_ids.push(ref_eng.step(&pool1, t));
+            ref_logits.push(ref_eng.logits().to_vec());
+        }
+        let unfused_barriers = (pool1.barrier_episodes() - b0) / toks.len() as u64;
+        assert_eq!(ref_eng.barriers_per_token() as u64, unfused_barriers);
+
+        // Candidate: fused AttnCore + AttnOut across 1, 2, 3, 4 threads
+        for nth in [1usize, 2, 3, 4] {
+            let (plan_n, ws_n, pool_n) = mini_engine_parts(&path, &opt, nth);
+            let mut eng = Engine::with_options(
+                &plan_n,
+                &ws_n,
+                cfg(false),
+                EngineOptions {
+                    verify_lanes: 4,
+                    mtp: None,
+                    kv_type: Some(kv_type),
+                },
+            )
+            .unwrap();
+            eng.set_attn_tiled_min_kv(0);
+            eng.set_attn_fused(attn_fused);
+            if attn_fused {
+                eng.set_attn_fused_min_kv(0, 0);
+                eng.set_attn_fused_chunk(128);
+            }
+            assert!(eng.attn_out_fused());
+            let b0 = pool_n.barrier_episodes();
+            for (i, &t) in toks.iter().enumerate() {
+                let got_id = eng.step(&pool_n, t);
+                assert_eq!(
+                    got_id, ref_ids[i],
+                    "kv={kv_type:?} fused={attn_fused} nt={nth} step={i} argmax mismatch"
+                );
+                assert!(
+                    same_bits(eng.logits(), &ref_logits[i]),
+                    "kv={kv_type:?} fused={attn_fused} nt={nth} step={i} logits not bit-identical"
+                );
+            }
+            let fused_barriers = (pool_n.barrier_episodes() - b0) / toks.len() as u64;
+            assert_eq!(
+                fused_barriers + n_att as u64,
+                unfused_barriers,
+                "kv={kv_type:?} fused={attn_fused} nt={nth}: must save {n_att} barriers/token"
+            );
+            assert_eq!(eng.barriers_per_token() as u64, fused_barriers);
+
+            // Also verify greedy-only (`logits = false`) unchunked T=1 LM head gives identical IDs.
+            let mut fast_cfg = cfg(false);
+            fast_cfg.logits = false;
+            let mut greedy = Engine::with_options(
+                &plan_n,
+                &ws_n,
+                fast_cfg,
+                EngineOptions {
+                    verify_lanes: 1,
+                    mtp: None,
+                    kv_type: Some(kv_type),
+                },
+            )
+            .unwrap();
+            greedy.set_attn_tiled_min_kv(0);
+            greedy.set_attn_fused(attn_fused);
+            if attn_fused {
+                greedy.set_attn_fused_min_kv(0, 0);
+                greedy.set_attn_fused_chunk(128);
+            }
+            for (i, &t) in toks.iter().enumerate() {
+                assert_eq!(
+                    greedy.step(&pool_n, t),
+                    ref_ids[i],
+                    "greedy unchunked head mismatch kv={kv_type:?} fused={attn_fused} nt={nth} step={i}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

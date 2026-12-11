@@ -531,6 +531,43 @@ impl Fa {
             }
         }
     }
+
+    /// Merge all `(kvh, g)` heads of a 1-lane run directly into thread-local `out_local[0..n_head*hd]`
+    /// (bit-identical to [`Self::merge`], eliminating the `self.o` DRAM round-trip and the
+    /// `AttnCore -> AttnOut` barrier on `T=1` decode).
+    ///
+    /// # Safety
+    /// `self.nl == 1`, `out_local.len() >= self.nkv * self.group * self.hd`, every partial and
+    /// gate complete and read-only.
+    pub unsafe fn merge_all_1lane(&self, scr: &mut FaScratch, out_local: &mut [f32]) {
+        debug_assert_eq!(self.nl, 1);
+        let (hd, group) = (self.hd, self.group);
+        let ncol = group;
+        let nch = self.nch();
+        if scr.w.len() < nch.div_ceil(4) * 4 {
+            scr.w.resize(nch.div_ceil(4) * 4, 0.0);
+        }
+        for kvh in 0..self.nkv {
+            let base = kvh * nch;
+            for g in 0..group {
+                let h = kvh * group + g;
+                let ml = self.ml.add(base * 2 * ncol + g);
+                ffi::oxe_attn_fmerge_f32(
+                    nch as i32,
+                    self.part.add(base * ncol * hd + g * hd),
+                    (ncol * hd) as i64,
+                    ml,
+                    ml.add(ncol),
+                    (2 * ncol) as i64,
+                    0,
+                    hd as i32,
+                    self.gate.add((kvh * self.cpk + g) * hd),
+                    out_local.as_mut_ptr().add(h * hd),
+                    scr.w.as_mut_ptr(),
+                );
+            }
+        }
+    }
 }
 
 /// Single-pass fused decode / verify attention over Q8_0 K and Q8_0 V (`KvType::KV8`).
@@ -869,6 +906,43 @@ impl FaQ8 {
                     b as i32,
                     self.gate.add((kvh * self.cpk + col) * hd),
                     self.out.add(ln * self.out_ls + h * hd),
+                    scr.w.as_mut_ptr(),
+                );
+            }
+        }
+    }
+
+    /// Merge all `(kvh, g)` heads of a 1-lane run directly into thread-local `out_local[0..n_head*hd]`
+    /// (bit-identical to [`Self::merge`], eliminating the `self.o` DRAM round-trip and the
+    /// `AttnCore -> AttnOut` barrier on `T=1` decode).
+    ///
+    /// # Safety
+    /// `self.nl == 1`, `out_local.len() >= self.nkv * self.group * self.hd`, every partial and
+    /// gate complete and read-only.
+    pub unsafe fn merge_all_1lane(&self, scr: &mut FaScratch, out_local: &mut [f32]) {
+        debug_assert_eq!(self.nl, 1);
+        let (hd, group) = (self.hd, self.group);
+        let ncol = group;
+        let nch = self.nch();
+        if scr.w.len() < nch.div_ceil(4) * 4 {
+            scr.w.resize(nch.div_ceil(4) * 4, 0.0);
+        }
+        for kvh in 0..self.nkv {
+            let base = kvh * nch;
+            for g in 0..group {
+                let h = kvh * group + g;
+                let ml = self.ml.add(base * 2 * ncol + g);
+                ffi::oxe_attn_fmerge_f32(
+                    nch as i32,
+                    self.part.add(base * ncol * hd + g * hd),
+                    (ncol * hd) as i64,
+                    ml,
+                    ml.add(ncol),
+                    (2 * ncol) as i64,
+                    0,
+                    hd as i32,
+                    self.gate.add((kvh * self.cpk + g) * hd),
+                    out_local.as_mut_ptr().add(h * hd),
                     scr.w.as_mut_ptr(),
                 );
             }

@@ -422,6 +422,8 @@ struct ThreadState {
     kv8acc: Vec<f32>,
     /// O-70 fused attention scratch (grown on first use; lane 0's only)
     fa: fattn::FaScratch,
+    /// Fused `AttnCore + AttnOut` T=1 local gated attention output `[n_head * head_dim]` in L1
+    o_local: Vec<f32>,
     /// DEC-PB: accumulators of `oxe_dot_f16_tile_pb` (rows x columns x 4 vectors; grown on first
     /// use; lane 0's only)
     pbst: Vec<A16>,
@@ -789,6 +791,10 @@ pub struct Engine<'a> {
     dual_microbatch: Option<bool>,
     /// DEC-PB: step [3] kernel of the tiled f16 decode / verify attention (bit-identical)
     attn_out: AttnOut,
+    /// T=1 `AttnCore + AttnOut` fusion (`OXE_ATTN_OUT_FUSED=1|0`, default ON): merges attention
+    /// partials into thread-local L1 `o_local` and immediately runs row-split `o_proj`, saving
+    /// 1 barrier per attention layer and eliminating `self.o` DRAM round-trips (100% bit-exact).
+    attn_out_fused: bool,
     /// OD-2: decode / verify delta-net recurrence through the fused 4-row step
     /// (`oxe_gated_delta_net_step_f32_x4`, prefill bit 64); bitwise equal. Default on; `OXE_DEC_FUSED_DN=0` = off.
     dec_fused_dn: bool,
@@ -1554,6 +1560,7 @@ impl<'a> Engine<'a> {
                 }
             ],
             fa: fattn::FaScratch::default(),
+            o_local: vec![0.0; att_width],
             pbst: Vec::new(),
             tree_q16: Vec::new(),
             tree_kq: Vec::new(),
@@ -1698,6 +1705,14 @@ impl<'a> Engine<'a> {
                 Err(_) if d.arch == "nanbeige" && !kv.v8() => AttnOut::Pb(ATTN_OUT_PB_DEFAULT),
                 Err(_) => AttnOut::Legacy,
             },
+            attn_out_fused: std::env::var("OXE_ATTN_OUT_FUSED")
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "off"
+                    )
+                })
+                .unwrap_or(matches!(d.arch.as_str(), "minicpm5_moe" | "nanbeige")),
             dec_fused_dn: dec_fused_dn_default(),
             dec_vl: dec_vl_default(),
             attn_min_kv: std::env::var("OXE_ATTN_TILED_MIN_KV")
@@ -1752,6 +1767,51 @@ impl<'a> Engine<'a> {
 
     pub fn attn_out(&self) -> AttnOut {
         self.attn_out
+    }
+
+    /// T=1 `AttnCore + AttnOut` fusion (`OXE_ATTN_OUT_FUSED=1|0`, default ON). Bit-exact with unfused.
+    pub fn set_attn_out_fused(&mut self, on: bool) {
+        self.attn_out_fused = on;
+    }
+
+    pub fn attn_out_fused(&self) -> bool {
+        self.attn_out_fused
+    }
+
+    /// Maximum partial-buffer float count (`nch * n_head * head_dim`) for thread-local
+    /// `AttnCore + AttnOut` fusion (1 MiB -> fits in shared L2, covers up to 16K ctx on MiniCPM5).
+    const ATTN_OUT_FUSED_MAX_PART_FLOATS: usize = 262_144;
+
+    /// Whether a 1-lane decode step at position `last` fuses `AttnCore + AttnOut` into a single
+    /// barrier-free phase (eliminating 1 barrier per attention layer and `self.o` DRAM traffic,
+    /// 100% bit-exact with the unfused path).
+    #[inline]
+    fn can_fuse_attn_out(&self, last: usize) -> bool {
+        if !self.attn_out_fused || self.trace.is_some() {
+            return false;
+        }
+        #[cfg(any(test, feature = "f32-reference"))]
+        if self.attn_check.is_some() || self.attn_ref.is_some() {
+            return false;
+        }
+        #[cfg(test)]
+        if self.fused_degrade != 0.0 {
+            return false;
+        }
+        let d = &self.plan.desc;
+        let width = d.n_head * d.head_dim;
+        if width == 0 {
+            return false;
+        }
+        if self.fused_at(last, 1) {
+            let nch = ((last + 1).div_ceil(32) * 32).div_ceil(self.attn_fused_ch);
+            nch * width <= Self::ATTN_OUT_FUSED_MAX_PART_FLOATS
+        } else if self.tiled_at(last) && self.kv.v8() && self.kv8_fused {
+            let nch = (last + 1).div_ceil(kv8::PV_CHUNK);
+            nch * width <= Self::ATTN_OUT_FUSED_MAX_PART_FLOATS
+        } else {
+            false
+        }
     }
 
     /// O-70: decode / verify attention through the fused single-pass kernel ([`fattn`]) wherever
@@ -2014,7 +2074,12 @@ impl<'a> Engine<'a> {
         } else {
             0
         };
-        self.plan.barriers_per_token() + per * n_att - moe_saved
+        let attn_out_saved = if self.can_fuse_attn_out(last) {
+            n_att
+        } else {
+            0
+        };
+        self.plan.barriers_per_token() + per * n_att - moe_saved - attn_out_saved
     }
 
     /// Test hook: run the int8 decode attention through `f` (a straightforward f32 reference
@@ -3525,7 +3590,8 @@ impl<'a> Engine<'a> {
         let use_moe_fused = self.moe_fused && self.trace.is_none();
         let mut pending_moe_reduce: Option<usize> = None;
         let mut qkv_row_split = false;
-        for phase in run.phases {
+        let mut skip_next_attn_out = false;
+        for (pi, phase) in run.phases.iter().enumerate() {
             if let Some(start_l) = run.start_at_layer {
                 if phase.kind != PhaseKind::Head && phase.layer < start_l {
                     continue;
@@ -3540,6 +3606,10 @@ impl<'a> Engine<'a> {
                 continue;
             }
             if phase.kind == PhaseKind::MoeDown && use_moe_fused {
+                continue;
+            }
+            if phase.kind == PhaseKind::AttnOut && skip_next_attn_out {
+                skip_next_attn_out = false;
                 continue;
             }
             let tss = &mut all[..active];
@@ -3625,7 +3695,35 @@ impl<'a> Engine<'a> {
                     if rs {
                         self.attn_qkv_post(tss, l, qheads.clone());
                     }
-                    self.attn_core(ctx, tss, l, run.pos0, qheads.clone(), rs, run.tree.as_ref())
+                    let fused_out_rows =
+                        if active == 1 && run.tree.is_none() && self.can_fuse_attn_out(run.pos0) {
+                            match run.phases.get(pi + 1) {
+                                Some(next_p)
+                                    if next_p.kind == PhaseKind::AttnOut && next_p.layer == l =>
+                                {
+                                    match &next_p.work[tid] {
+                                        Work::AttnOut { rows } => {
+                                            skip_next_attn_out = true;
+                                            Some(rows.clone())
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                    self.attn_core(
+                        ctx,
+                        tss,
+                        l,
+                        run.pos0,
+                        qheads.clone(),
+                        rs,
+                        run.tree.as_ref(),
+                        fused_out_rows,
+                    )
                 }
                 (PhaseKind::AttnOut, Work::AttnOut { rows }) => {
                     self.mixer_out(tss, l, tid, rows.clone())
@@ -3829,16 +3927,16 @@ impl<'a> Engine<'a> {
             // activation holds k values in q's activation format; out has rows.len() floats.
             unsafe {
                 if self.dec_vl & VL_Q6K_ONE != 0
-                    && matches!(q, QType::Q6K | QType::Q4K)
-                    && kernels_sys::gemv_lanes_raw(
+                    && matches!(q, QType::Q6K | QType::Q4K | QType::Q5K | QType::Q8_0)
+                {
+                    kernels_sys::gemv_1lane_raw(
                         q,
                         w.k,
-                        &[out],
+                        out,
                         w.rows_ptr(e, rows.start),
-                        &[act],
+                        act,
                         rows.len(),
-                    )
-                {
+                    );
                     return;
                 }
                 gemv_raw(q, w.k, out, w.rows_ptr(e, rows.start), act, rows.len())
@@ -4316,6 +4414,38 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// T=1 `AttnOut` fused directly on top of thread-local L1 `ts.o_local` (100% bit-identical to
+    /// [`Self::mixer_out`] reading `self.o`, without a barrier or DRAM round-trip).
+    fn mixer_out_1lane_from_local(&self, ts: &mut ThreadState, l: usize, rows: Range<usize>) {
+        let d = &self.plan.desc;
+        let Mixer::Attention { out: wid, .. } = self.layer(l).mixer else {
+            unreachable!()
+        };
+        let width = d.n_head * d.head_dim;
+        let w = *self.w(wid);
+        self.prof_w(&w, rows.len());
+        ts.acts.invalidate();
+        let act = if w.is_f32() {
+            std::ptr::null()
+        } else {
+            ts.acts.get(w.qtype(), &ts.o_local[..width])
+        };
+        self.mv(
+            &w,
+            0,
+            rows.clone(),
+            ts.tmp.as_mut_ptr(),
+            ts.o_local.as_ptr(),
+            act,
+        );
+        ts.acts.invalidate();
+        // SAFETY: this thread owns rows of x1[0].
+        let x1 = unsafe { self.x1.at(0, rows.clone()) };
+        for (i, r) in rows.enumerate() {
+            x1[i] = ts.tmp[i] + ts.xin[r];
+        }
+    }
+
     // ---------------------------------------------------------------- attention
 
     #[inline]
@@ -4681,6 +4811,7 @@ impl<'a> Engine<'a> {
         qheads: Range<usize>,
         qkv_row_split: bool,
         tree: Option<&fattn::TreeSpec>,
+        fused_out_rows: Option<Range<usize>>,
     ) {
         // the same decision on every thread (same run); tiled and per-head are bit-identical,
         // fused (opt-in) is its own class with its own cutoffs
@@ -4691,7 +4822,7 @@ impl<'a> Engine<'a> {
         if self.fused_at(last, tss.len()) || self.tiled_at(last) {
             #[cfg(any(test, feature = "f32-reference"))]
             if self.attn_check.is_some() && self.attn_ref.is_none() {
-                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree);
+                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree, None);
                 #[cfg(test)]
                 if self.fused_degrade != 0.0 && self.attn_fused() {
                     self.degrade_fused(ctx, tss.len(), qheads.clone());
@@ -4700,10 +4831,19 @@ impl<'a> Engine<'a> {
             }
             #[cfg(test)]
             if self.fused_degrade != 0.0 && self.attn_fused() {
-                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree);
+                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree, None);
                 return self.degrade_fused(ctx, tss.len(), qheads);
             }
-            return self.attn_core_tiled(ctx, tss, l, pos0, qheads, qkv_row_split, tree);
+            return self.attn_core_tiled(
+                ctx,
+                tss,
+                l,
+                pos0,
+                qheads,
+                qkv_row_split,
+                tree,
+                fused_out_rows,
+            );
         }
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -5098,6 +5238,7 @@ impl<'a> Engine<'a> {
         qheads: Range<usize>,
         qkv_row_split: bool,
         tree: Option<&fattn::TreeSpec>,
+        fused_out_rows: Option<Range<usize>>,
     ) {
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -5179,7 +5320,16 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            return self.attn_core_fused(ctx, tss, ai, pos0, qkv_row_split, tree);
+            return self.attn_core_fused(
+                ctx,
+                tss,
+                l,
+                ai,
+                pos0,
+                qkv_row_split,
+                tree,
+                fused_out_rows,
+            );
         }
         // [1] scores: rows (kvh, p) for p <= last, split evenly over the threads
         let rows = last + 1;
@@ -5514,6 +5664,30 @@ impl<'a> Engine<'a> {
                 }
             }
             self.ibar(ctx);
+            if let Some(out_rows) = fused_out_rows {
+                debug_assert_eq!(nl, 1);
+                let ts0 = &mut tss[0];
+                for kvh in 0..nkv {
+                    let c0 = self.acol(kvh * group, 0);
+                    for g in 0..group {
+                        let h = kvh * group + g;
+                        let dst = &mut ts0.o_local[h * hd..(h + 1) * hd];
+                        for dd in 0..hd {
+                            let mut acc = 0f32;
+                            for ch in 0..nch {
+                                // SAFETY: partials complete (barrier), read-only.
+                                acc += unsafe {
+                                    *self.vpart.ptr_at((kvh * all + ch) * cap + g * hd + dd)
+                                };
+                            }
+                            // SAFETY: gate complete; o_local is thread-private.
+                            dst[dd] = acc * unsafe { *self.agate.ptr_at((c0 + g) * hd + dd) };
+                        }
+                    }
+                }
+                self.mixer_out_1lane_from_local(ts0, l, out_rows);
+                return;
+            }
             for r in nkv * hd * tid / nth..nkv * hd * (tid + 1) / nth {
                 let (kvh, dd) = (r / hd, r % hd);
                 let c0 = self.acol(kvh * group, 0);
@@ -5845,14 +6019,17 @@ impl<'a> Engine<'a> {
     /// Q8_0 KV) after the tiled prologue (this run's K rows normalised, roped and kept locally per
     /// lane; the designated writers stored K and V). One barrier inside the phase (the phase's own
     /// barrier ends it).
+    #[allow(clippy::too_many_arguments)]
     fn attn_core_fused(
         &self,
         ctx: &mut Ctx,
         tss: &mut [ThreadState],
+        l: usize,
         ai: usize,
         pos0: usize,
         qkv_row_split: bool,
         tree: Option<&fattn::TreeSpec>,
+        fused_out_rows: Option<Range<usize>>,
     ) {
         let d = &self.plan.desc;
         let hd = d.head_dim;
@@ -5894,16 +6071,22 @@ impl<'a> Engine<'a> {
                 out: self.o.ptr_at(0, 0),
                 out_ls: self.o.stride,
             };
-            let scr = &mut ts0.fa;
             // SAFETY: cached K/V rows < pos0 complete and read-only; local K rows and vraw complete
             // and read-only; aq8 complete (AttnQkv barrier or local prologue); partial slots
             // disjoint per thread; after the single internal barrier every partial and agate are complete.
             unsafe {
-                fa.chunks_stats_tree(tid, nth, scr, self.att_stats.as_ref(), tree);
+                fa.chunks_stats_tree(tid, nth, &mut ts0.fa, self.att_stats.as_ref(), tree);
             }
             self.ibar(ctx);
-            unsafe {
-                fa.merge_tree(tid, nth, scr, tree);
+            if let Some(out_rows) = fused_out_rows {
+                unsafe {
+                    fa.merge_all_1lane(&mut ts0.fa, &mut ts0.o_local);
+                }
+                self.mixer_out_1lane_from_local(ts0, l, out_rows);
+            } else {
+                unsafe {
+                    fa.merge_tree(tid, nth, &mut ts0.fa, tree);
+                }
             }
             return;
         }
@@ -5938,7 +6121,6 @@ impl<'a> Engine<'a> {
             out: self.o.ptr_at(0, 0),
             out_ls: self.o.stride,
         };
-        let scr = &mut ts0.fa;
         // SAFETY: cache rows < pos0 complete and read-only; the local K rows are this thread's
         // (k16 is not written in this phase); V^T rows of this run written before the AttnQkv
         // barrier, rows beyond finite; q16 / gates complete (AttnQkv barrier); partial slots of an
@@ -5948,16 +6130,24 @@ impl<'a> Engine<'a> {
             fa.chunks_stats_kq_f32_tree(
                 tid,
                 nth,
-                scr,
+                &mut ts0.fa,
                 self.att_stats.as_ref(),
                 !d.has_qk_norm,
                 tree,
             );
         }
         self.ibar(ctx);
-        // SAFETY: as above; every partial complete (barrier).
-        unsafe {
-            fa.merge_tree(tid, nth, scr, tree);
+        if let Some(out_rows) = fused_out_rows {
+            // SAFETY: as above; every partial complete (barrier).
+            unsafe {
+                fa.merge_all_1lane(&mut ts0.fa, &mut ts0.o_local);
+            }
+            self.mixer_out_1lane_from_local(ts0, l, out_rows);
+        } else {
+            // SAFETY: as above; every partial complete (barrier).
+            unsafe {
+                fa.merge_tree(tid, nth, &mut ts0.fa, tree);
+            }
         }
     }
 
@@ -6699,26 +6889,37 @@ impl<'a> Engine<'a> {
             let x1 = unsafe { self.x1.at(ln, 0..ne) };
             let sg = ts.sh_gate;
             let w0 = ts.w[0];
-            let e0 = &ep[0..ne];
-            for i in 0..ne {
-                ts.xin[i] = e0[i] * w0;
-            }
-            for j in 1..k {
-                let wj = ts.w[j];
-                let ej = &ep[j * ne..(j + 1) * ne];
-                for i in 0..ne {
-                    ts.xin[i] += ej[i] * wj;
+            // Strip-mine in 64-float L1 tiles (256 B) so `ts.xin` is written ONCE instead of
+            // `k + 2` times while keeping exact sequential slot-order FP32 accumulation.
+            const STRIP: usize = 64;
+            let mut acc = [0.0f32; STRIP];
+            let mut base = 0usize;
+            while base < ne {
+                let len = STRIP.min(ne - base);
+                let e0 = &ep[base..base + len];
+                for i in 0..len {
+                    acc[i] = e0[i] * w0;
                 }
-            }
-            let esh = &ep[k * ne..(k + 1) * ne];
-            if has_sh_gate {
-                for i in 0..ne {
-                    ts.xin[i] = (ts.xin[i] + esh[i] * sg) + x1[i];
+                for j in 1..k {
+                    let wj = ts.w[j];
+                    let ej = &ep[j * ne + base..j * ne + base + len];
+                    for i in 0..len {
+                        acc[i] += ej[i] * wj;
+                    }
                 }
-            } else {
-                for i in 0..ne {
-                    ts.xin[i] = (ts.xin[i] + esh[i]) + x1[i];
+                let esh = &ep[k * ne + base..k * ne + base + len];
+                let x1s = &x1[base..base + len];
+                let dst = &mut ts.xin[base..base + len];
+                if has_sh_gate {
+                    for i in 0..len {
+                        dst[i] = (acc[i] + esh[i] * sg) + x1s[i];
+                    }
+                } else {
+                    for i in 0..len {
+                        dst[i] = (acc[i] + esh[i]) + x1s[i];
+                    }
                 }
+                base += len;
             }
             if let Some(slot) = tap_slot {
                 // SAFETY: tid == 0 is the sole writer for (ln, slot) across the team.
@@ -7132,71 +7333,125 @@ impl<'a> Engine<'a> {
             None => *self.w(self.plan.output),
         };
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
-        let mut r = rows.start;
-        while r < rows.end && mask != 0 {
-            let c = self.plan.head_chunk.min(rows.end - r);
-            self.prof_w(&w, c);
-            // OD-6b: the chunk's rows for every lane of the mask at once (lane groups of up to 4)
-            let mut done = 0u32;
-            if self.dec_vl & VL_HEAD != 0 && mask & (mask - 1) != 0 {
-                let mut go = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
-                let mut ga = [std::ptr::null(); kernels_sys::VL_MAX_LANES];
-                let (mut g, mut gm) = (0, 0u32);
-                let last = 31 - mask.leading_zeros() as usize;
+        // T=1 unchunked LM-head fast path: eliminates head_chunk=256 fragmentation (36-120x
+        // redundant q8_pre hoisting + prefetch stalls per thread) and streams directly into
+        // `self.logits` when enabled (zero copy, 100% bit-identical).
+        if mask != 0 && mask & (mask - 1) == 0 && !rows.is_empty() {
+            let ln = mask.trailing_zeros() as usize;
+            let ts = &mut tss[ln];
+            let act = if w.is_f32() {
+                std::ptr::null()
+            } else {
+                ts.acts.get(w.qtype(), &ts.xn)
+            };
+            let b = &mut best[ln];
+            if self.cfg.logits && draft.is_none() && self.trace.is_none() {
+                self.prof_w(&w, rows.len());
+                // SAFETY: this thread owns `logits[ln][rows]`; rows are a valid multiple of nr.
+                let out_slice = unsafe { self.logits.at(ln, rows.clone()) };
+                self.mv(
+                    &w,
+                    0,
+                    rows.clone(),
+                    out_slice.as_mut_ptr(),
+                    ts.xn.as_ptr(),
+                    act,
+                );
+                for (i, &val) in out_slice.iter().enumerate() {
+                    if val > b.0 {
+                        *b = (val, (rows.start + i) as u32);
+                    }
+                }
+            } else {
+                let nr = if w.is_f32() { 1 } else { w.qtype().nr() };
+                let step = (ts.tmp.len() / nr * nr).max(self.plan.head_chunk);
+                let mut r = rows.start;
+                while r < rows.end {
+                    let c = step.min(rows.end - r);
+                    self.prof_w(&w, c);
+                    self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
+                    for i in 0..c {
+                        if ts.tmp[i] > b.0 {
+                            *b = (ts.tmp[i], (r + i) as u32);
+                        }
+                    }
+                    if self.cfg.logits && draft.is_none() {
+                        // SAFETY: this thread owns logits rows r..r+c.
+                        unsafe { self.logits.at(ln, r..r + c).copy_from_slice(&ts.tmp[..c]) };
+                    }
+                    if self.trace.is_some() && draft.is_none() {
+                        self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
+                    }
+                    r += c;
+                }
+            }
+        } else {
+            let mut r = rows.start;
+            while r < rows.end && mask != 0 {
+                let c = self.plan.head_chunk.min(rows.end - r);
+                self.prof_w(&w, c);
+                // OD-6b: the chunk's rows for every lane of the mask at once (lane groups of up to 8)
+                let mut done = 0u32;
+                if self.dec_vl & VL_HEAD != 0 && mask & (mask - 1) != 0 {
+                    let mut go = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
+                    let mut ga = [std::ptr::null(); kernels_sys::VL_MAX_LANES];
+                    let (mut g, mut gm) = (0, 0u32);
+                    let last = 31 - mask.leading_zeros() as usize;
+                    for (ln, ts) in tss.iter_mut().enumerate() {
+                        if mask & (1 << ln) == 0 {
+                            continue;
+                        }
+                        ga[g] = ts.acts.get(w.qtype(), &ts.xn);
+                        go[g] = ts.tmp.as_mut_ptr();
+                        gm |= 1 << ln;
+                        g += 1;
+                        if g == kernels_sys::VL_MAX_LANES || ln == last {
+                            // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp (>= head_chunk floats).
+                            if g > 1
+                                && unsafe {
+                                    kernels_sys::gemv_lanes_raw(
+                                        w.qtype(),
+                                        w.k,
+                                        &go[..g],
+                                        w.rows_ptr(0, r),
+                                        &ga[..g],
+                                        c,
+                                    )
+                                }
+                            {
+                                done |= gm;
+                            }
+                            g = 0;
+                            gm = 0;
+                        }
+                    }
+                }
                 for (ln, ts) in tss.iter_mut().enumerate() {
                     if mask & (1 << ln) == 0 {
                         continue;
                     }
-                    ga[g] = ts.acts.get(w.qtype(), &ts.xn);
-                    go[g] = ts.tmp.as_mut_ptr();
-                    gm |= 1 << ln;
-                    g += 1;
-                    if g == kernels_sys::VL_MAX_LANES || ln == last {
-                        // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp (>= head_chunk floats).
-                        if g > 1
-                            && unsafe {
-                                kernels_sys::gemv_lanes_raw(
-                                    w.qtype(),
-                                    w.k,
-                                    &go[..g],
-                                    w.rows_ptr(0, r),
-                                    &ga[..g],
-                                    c,
-                                )
-                            }
-                        {
-                            done |= gm;
+                    if done & (1 << ln) == 0 {
+                        let act = ts.acts.get(w.qtype(), &ts.xn);
+                        self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
+                    }
+                    let b = &mut best[ln];
+                    // first strict maximum above -inf in row order (NaN never wins): with the
+                    // thread-ordered gather this is exactly the server's sampling::argmax
+                    for i in 0..c {
+                        if ts.tmp[i] > b.0 {
+                            *b = (ts.tmp[i], (r + i) as u32);
                         }
-                        g = 0;
-                        gm = 0;
+                    }
+                    if self.cfg.logits && draft.is_none() {
+                        // SAFETY: this thread owns logits rows r..r+c.
+                        unsafe { self.logits.at(ln, r..r + c).copy_from_slice(&ts.tmp[..c]) };
+                    }
+                    if self.trace.is_some() && draft.is_none() {
+                        self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
                     }
                 }
+                r += c;
             }
-            for (ln, ts) in tss.iter_mut().enumerate() {
-                if mask & (1 << ln) == 0 {
-                    continue;
-                }
-                if done & (1 << ln) == 0 {
-                    let act = ts.acts.get(w.qtype(), &ts.xn);
-                    self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
-                }
-                let b = &mut best[ln];
-                // first strict maximum above -inf in row order (NaN never wins): with the
-                // thread-ordered gather this is exactly the server's sampling::argmax
-                for i in 0..c {
-                    if ts.tmp[i] > b.0 {
-                        *b = (ts.tmp[i], (r + i) as u32);
-                    }
-                }
-                if self.cfg.logits && draft.is_none() {
-                    // SAFETY: this thread owns logits rows r..r+c.
-                    unsafe { self.logits.at(ln, r..r + c).copy_from_slice(&ts.tmp[..c]) };
-                }
-                if self.trace.is_some() && draft.is_none() {
-                    self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
-                }
-            }
-            r += c;
         }
         for (ln, b) in best.iter().enumerate().take(tss.len()) {
             // restricted draft head: local row -> token id (ids ascending, so the first maximum

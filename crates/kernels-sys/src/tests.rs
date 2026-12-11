@@ -2236,6 +2236,290 @@ fn q6k_1lane_bitwise_matches_ggml() {
     }
 }
 
+/// Dedicated 1-lane Q8_0 4x8 kernel (`oxe_vl_q80_1lane`), `oxe_vl_q80_nlanes`,
+/// `oxe_vl_q5k_nlanes`, and short-K (`nb = 1, 2, 3`) cross-row-group prefetch paths
+/// are 100% bit-identical to the ggml reference GEMVs across both hoisted and unhoisted K.
+#[test]
+fn v052_oryon_microkernels_q80_1lane_nlanes_and_short_k_bitwise() {
+    // 1. Q8_0 1-lane & n-lanes (covering nb <= 128 hoisted and nb > 128 unhoisted)
+    for &(ncols, k) in &[(4usize, 64usize), (16, 256), (32, 2048), (12, 4608)] {
+        let mut rng = Rng::new(0x801a_0000 ^ (k as u64) ^ ((ncols as u64) << 20));
+        let rows = random_rows(QType::Q8_0, ncols, k, &mut rng);
+        let mut packed = vec![0u8; rows.len()];
+        repack(QType::Q8_0, &rows, &mut packed, ncols, k);
+
+        let nl = 7usize;
+        let mut acts = Vec::with_capacity(nl);
+        let mut refs = Vec::with_capacity(nl);
+        for _ in 0..nl {
+            let x: Vec<f32> = (0..k).map(|_| rng.f32() * 6.0 - 3.0).collect();
+            let mut act = vec![0u8; ActType::Q8_0.bytes(k)];
+            quantize_act(ActType::Q8_0, &x, &mut act);
+            let mut want = vec![f32::NAN; ncols];
+            gemv(QType::Q8_0, k, &mut want, &packed, &act);
+            acts.push(act);
+            refs.push(want);
+        }
+
+        // Direct oxe_vl_q80_1lane and gemv_1lane_raw
+        let mut got1 = vec![f32::NAN; ncols];
+        let mut got1_raw = vec![f32::NAN; ncols];
+        unsafe {
+            ffi::oxe_vl_q80_1lane(
+                k as c_int,
+                got1.as_mut_ptr(),
+                packed.as_ptr(),
+                acts[0].as_ptr(),
+                ncols as c_int,
+            );
+            gemv_1lane_raw(
+                QType::Q8_0,
+                k,
+                got1_raw.as_mut_ptr(),
+                packed.as_ptr(),
+                acts[0].as_ptr(),
+                ncols,
+            );
+        }
+        for c in 0..ncols {
+            assert!(refs[0][c].is_finite());
+            assert_eq!(
+                got1[c].to_bits(),
+                refs[0][c].to_bits(),
+                "q80_1lane k={k} c={c}"
+            );
+            assert_eq!(
+                got1_raw[c].to_bits(),
+                refs[0][c].to_bits(),
+                "gemv_1lane_raw Q8_0 k={k} c={c}"
+            );
+        }
+
+        // Multi-lane oxe_vl_q80_nlanes (1..=7 lanes)
+        for cur_nl in [1usize, 2, 3, 5, 7] {
+            let mut outs_v: Vec<Vec<f32>> = (0..cur_nl).map(|_| vec![f32::NAN; ncols]).collect();
+            let out_ptrs: Vec<*mut f32> = outs_v.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let act_ptrs: Vec<*const u8> = acts[..cur_nl].iter().map(|a| a.as_ptr()).collect();
+            let ok = unsafe {
+                ffi::oxe_vl_q80_nlanes(
+                    k as c_int,
+                    out_ptrs.as_ptr(),
+                    packed.as_ptr(),
+                    act_ptrs.as_ptr(),
+                    cur_nl as c_int,
+                    ncols as c_int,
+                )
+            };
+            assert_eq!(ok, 1);
+            for l in 0..cur_nl {
+                for c in 0..ncols {
+                    assert_eq!(
+                        outs_v[l][c].to_bits(),
+                        refs[l][c].to_bits(),
+                        "q80_nlanes nl={cur_nl} k={k} l={l} c={c}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Short-K (nb=1, 2, 3) Q4_K / Q5_K / Q6_K 1-lane & n-lanes + oxe_vl_q5k_nlanes
+    for ty in [QType::Q4K, QType::Q5K, QType::Q6K] {
+        for &(ncols, k) in &[(8usize, 256usize), (24, 512), (32, 768), (16, 8704)] {
+            let mut rng = Rng::new(0x5200_0000 ^ (ty as u64) ^ (k as u64) ^ ((ncols as u64) << 16));
+            let rows = random_rows(ty, ncols, k, &mut rng);
+            let mut packed = vec![0u8; rows.len()];
+            repack(ty, &rows, &mut packed, ncols, k);
+
+            let nl = 5usize;
+            let mut acts = Vec::with_capacity(nl);
+            let mut refs = Vec::with_capacity(nl);
+            for _ in 0..nl {
+                let x: Vec<f32> = (0..k).map(|_| rng.f32() * 6.0 - 3.0).collect();
+                let mut act = vec![0u8; ActType::Q8K.bytes(k)];
+                quantize_act(ActType::Q8K, &x, &mut act);
+                let mut want = vec![f32::NAN; ncols];
+                gemv(ty, k, &mut want, &packed, &act);
+                acts.push(act);
+                refs.push(want);
+            }
+
+            let mut got1 = vec![f32::NAN; ncols];
+            unsafe {
+                gemv_1lane_raw(
+                    ty,
+                    k,
+                    got1.as_mut_ptr(),
+                    packed.as_ptr(),
+                    acts[0].as_ptr(),
+                    ncols,
+                );
+            }
+            for c in 0..ncols {
+                assert_eq!(
+                    got1[c].to_bits(),
+                    refs[0][c].to_bits(),
+                    "1-lane {ty:?} k={k} ncols={ncols} c={c}"
+                );
+            }
+
+            let mut outs_v: Vec<Vec<f32>> = (0..nl).map(|_| vec![f32::NAN; ncols]).collect();
+            let out_ptrs: Vec<*mut f32> = outs_v.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let act_ptrs: Vec<*const u8> = acts.iter().map(|a| a.as_ptr()).collect();
+            if ty == QType::Q5K {
+                let ok = unsafe {
+                    ffi::oxe_vl_q5k_nlanes(
+                        k as c_int,
+                        out_ptrs.as_ptr(),
+                        packed.as_ptr(),
+                        act_ptrs.as_ptr(),
+                        nl as c_int,
+                        ncols as c_int,
+                    )
+                };
+                assert_eq!(ok, 1);
+            } else {
+                assert!(unsafe {
+                    gemv_lanes_raw(ty, k, &out_ptrs, packed.as_ptr(), &act_ptrs, ncols)
+                });
+            }
+            for l in 0..nl {
+                for c in 0..ncols {
+                    assert_eq!(
+                        outs_v[l][c].to_bits(),
+                        refs[l][c].to_bits(),
+                        "n-lane {ty:?} k={k} ncols={ncols} l={l} c={c}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 2-pass `oxe_attn_fchunk_q8` and 3-CL prefetch `oxe_dot_q8_tile_hoist` match reference
+/// `ggml_vec_dot_q8_0_q8_0_generic` + `oxe_pv_q8` bit-for-bit across odd `nvalid` tails.
+#[test]
+fn v052_kv8_dot_prefetch_and_2pass_fchunk_q8_bitwise() {
+    let hd = 128usize;
+    let rb = hd / QK8_0 * Q8_0_BLOCK_BYTES;
+    let len = 256usize;
+    let ncol = 6usize;
+    let mut rng = Rng::new(0x052f_c801);
+
+    let mut k_q8 = vec![0u8; len * rb];
+    let mut v_q8 = vec![0u8; len * rb];
+    let mut q_q8 = vec![0u8; ncol * rb];
+    let mut tmp = vec![0.0f32; hd];
+    for p in 0..len {
+        for v in &mut tmp {
+            *v = rng.f32() * 2.0 - 1.0;
+        }
+        quantize_act(ActType::Q8_0, &tmp, &mut k_q8[p * rb..(p + 1) * rb]);
+        for v in &mut tmp {
+            *v = rng.f32() * 2.0 - 1.0;
+        }
+        quantize_act(ActType::Q8_0, &tmp, &mut v_q8[p * rb..(p + 1) * rb]);
+    }
+    for c in 0..ncol {
+        for v in &mut tmp {
+            *v = rng.f32() * 2.0 - 1.0;
+        }
+        quantize_act(ActType::Q8_0, &tmp, &mut q_q8[c * rb..(c + 1) * rb]);
+    }
+
+    // 1. Verify oxe_dot_q8_tile_hoist (3-CL prefetch) == scalar generic dot bit-for-bit
+    let mut scores = vec![0.0f32; ncol * len];
+    unsafe {
+        ffi::oxe_dot_q8_tile(
+            hd as c_int,
+            k_q8.as_ptr(),
+            rb as i64,
+            len as c_int,
+            q_q8.as_ptr(),
+            rb as i64,
+            ncol as c_int,
+            scores.as_mut_ptr(),
+            1,
+            len as i64,
+        );
+    }
+    for c in 0..ncol {
+        for p in 0..len {
+            let want = vec_dot_generic(
+                QType::Q8_0,
+                hd,
+                &k_q8[p * rb..(p + 1) * rb],
+                &q_q8[c * rb..(c + 1) * rb],
+            );
+            assert_eq!(
+                scores[c * len + p].to_bits(),
+                want.to_bits(),
+                "oxe_dot_q8_tile mismatch at c={c} p={p}"
+            );
+        }
+    }
+
+    // 2. Verify 2-pass oxe_attn_fchunk_q8 with odd & edge nvalid values (0, 1, 3, 17, 255, 256)
+    let nvalid = [0i32, 1, 3, 17, 255, 256];
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let mut s_copy = scores.clone();
+    let mut p16 = vec![0u16; ncol * len];
+    let mut pv_scr = vec![0.0f32; 2 * len * ncol.div_ceil(4) * 4];
+    let mut out = vec![f32::NAN; ncol * hd];
+    let mut ml = vec![f32::NAN; 2 * ncol];
+    unsafe {
+        ffi::oxe_attn_fchunk_q8(
+            s_copy.as_mut_ptr(),
+            len as i64,
+            ncol as c_int,
+            nvalid.as_ptr(),
+            len as c_int,
+            scale,
+            v_q8.as_ptr(),
+            len as c_int,
+            std::ptr::null(),
+            0,
+            0,
+            rb as i64,
+            hd as c_int,
+            p16.as_mut_ptr(),
+            pv_scr.as_mut_ptr(),
+            out.as_mut_ptr(),
+            ml.as_mut_ptr(),
+        );
+    }
+    // s_copy must be unmodified by read-only 2-pass softmax, and oxe_pv_q8 on p16 must match out bit-for-bit!
+    assert_eq!(s_copy, scores, "2-pass fchunk_q8 should not mutate scores");
+    let mut out_ref = vec![0.0f32; ncol * hd];
+    let mut ref_scr = vec![0.0f32; len * ncol.div_ceil(4) * 4];
+    unsafe {
+        ffi::oxe_pv_q8(
+            hd as c_int,
+            v_q8.as_ptr(),
+            rb as i64,
+            0,
+            len as c_int,
+            p16.as_ptr(),
+            len as i64,
+            ncol as c_int,
+            out_ref.as_mut_ptr(),
+            ref_scr.as_mut_ptr(),
+        );
+    }
+    for i in 0..out.len() {
+        assert_eq!(
+            out[i].to_bits(),
+            out_ref[i].to_bits(),
+            "fchunk_q8 out[{i}] mismatch"
+        );
+    }
+    assert_eq!(ml[0], f32::NEG_INFINITY);
+    assert_eq!(ml[ncol], 0.0);
+    for c in 1..ncol {
+        assert!(ml[c].is_finite() && ml[ncol + c] > 0.0);
+    }
+}
+
 /// P1a: 4-row tiled F32 GEMV (`oxe_gemv_f32_4r`) is bit-identical to `oxe_vec_dot_f32` per row.
 #[test]
 fn gemv_f32_4r_bitwise_matches_vec_dot() {
