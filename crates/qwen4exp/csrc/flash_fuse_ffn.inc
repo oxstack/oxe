@@ -656,9 +656,9 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     fuse_matvec_rows(w, q_in, q_stride, nt, logit, n_exp, r0, r1);
     bar->wait(ith, nth);
 
-    // S2: one token per thread (reductions must keep production's order)
+    // S2: one token per thread (O(n_exp) top-k scan, identical softmax + normalization to fuse_router_token)
     for (int64_t t = ith; t < nt; t += nth) {
-        fuse_router_token(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
+        fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
     }
 }
 
@@ -777,40 +777,91 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     char * qa = base + L.o_qa;
     const size_t qa_stride = ggml_row_size(L.vd, F);
 
-    // S1: quantise cur once per distinct input type
+    // S1: quantise cur once per distinct input type.
+    // For nt == 1 (10 KiB F32 -> ~2.9 KiB Q8_K), quantise locally on L1 stack to eliminate Barrier 1 (-40 barriers/tok).
     const bool rp_in = fg_is_repacked(wg) || fg_is_repacked(wu) || fg_is_repacked(wsg);
-    for (int s = 0; s < L.nslot; ++s) {
-        fuse_quant_rows(L.vt[s], (const char *) cur->data, cur->nb[1], nt, embd, base + L.o_q[s],
-                        ggml_row_size(L.vt[s], embd), ith, nth, rp_in);
+    alignas(64) uint8_t q_loc[3][4096];
+    const char * q_slot_ptr[3] = {};
+    size_t q_slot_stride[3] = {};
+    bool can_local_q = (nt == 1);
+    if (can_local_q) {
+        for (int s = 0; s < L.nslot; ++s) {
+            if (L.vt[s] != GGML_TYPE_F32 && ggml_row_size(L.vt[s], embd) > sizeof(q_loc[0])) {
+                can_local_q = false;
+                break;
+            }
+        }
     }
-    bar->wait(ith, nth);
+    if (can_local_q) {
+        for (int s = 0; s < L.nslot; ++s) {
+            if (L.vt[s] == GGML_TYPE_F32) {
+                q_slot_ptr[s] = (const char *) cur->data;
+                q_slot_stride[s] = cur->nb[1];
+            } else {
+                const auto * tr = ggml_get_type_traits_cpu(L.vt[s]);
+                const ggml_from_float_t qfn = (rp_in && L.vt[s] == GGML_TYPE_Q8_K && g_repack_ops.quant_row_q8k)
+                    ? (ggml_from_float_t) g_repack_ops.quant_row_q8k : tr->from_float;
+                qfn((const float *) cur->data, q_loc[s], embd);
+                q_slot_ptr[s] = (const char *) q_loc[s];
+                q_slot_stride[s] = ggml_row_size(L.vt[s], embd);
+            }
+        }
+    } else {
+        for (int s = 0; s < L.nslot; ++s) {
+            q_slot_stride[s] = ggml_row_size(L.vt[s], embd);
+            if (L.vt[s] == GGML_TYPE_F32) {
+                q_slot_ptr[s] = (const char *) cur->data;
+                q_slot_stride[s] = cur->nb[1];
+            } else {
+                fuse_quant_rows(L.vt[s], (const char *) cur->data, cur->nb[1], nt, embd, base + L.o_q[s],
+                                q_slot_stride[s], ith, nth, rp_in);
+                q_slot_ptr[s] = base + L.o_q[s];
+            }
+        }
+        bool any_quant = false;
+        for (int s = 0; s < L.nslot; ++s) if (L.vt[s] != GGML_TYPE_F32) any_quant = true;
+        if (any_quant) bar->wait(ith, nth);
+    }
 
     // S2: gate and up (F rows each, split), gate_inp (one row, thread 0)
     int64_t r0 = 0, r1 = 0;
     const int64_t align_g = fg_is_repacked(wg) ? repack_nr_group(wg->type) : 1;
     const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 1;
     fuse_split(F, ith, nth, std::max(align_g, align_u), r0, r1);
-    const char * qg = base + L.o_q[L.slot_g];
-    const char * qu = base + L.o_q[L.slot_u];
-    const size_t sg_stride_g = ggml_row_size(L.vt[L.slot_g], embd);
-    const size_t sg_stride_u = ggml_row_size(L.vt[L.slot_u], embd);
-    fuse_matvec_rows(wg, qg, sg_stride_g, nt, G, F, r0, r1);
-    fuse_matvec_rows(wu, qu, sg_stride_u, nt, U, F, r0, r1);
+    fuse_matvec_rows(wg, q_slot_ptr[L.slot_g], q_slot_stride[L.slot_g], nt, G, F, r0, r1);
+    fuse_matvec_rows(wu, q_slot_ptr[L.slot_u], q_slot_stride[L.slot_u], nt, U, F, r0, r1);
     if (ith == 0) {
-        fuse_matvec_rows(wsg, base + L.o_q[L.slot_sg], ggml_row_size(L.vt[L.slot_sg], embd), nt, sg, 1, 0, 1);
+        fuse_matvec_rows(wsg, q_slot_ptr[L.slot_sg], q_slot_stride[L.slot_sg], nt, sg, 1, 0, 1);
     }
     bar->wait(ith, nth);
 
-    // S3+S4: fused swiglu(F=512) + sigmoid(sg) + quantise for w_down per token in ONE barrier (saves 40 barriers/step)
+    // S3+S4: fused swiglu(F=512) + sigmoid(sg) + quantise for w_down.
+    // For nt <= 4 (F <= 1024 -> <= 2.3 KiB Q8_K), compute locally on L1 stack to eliminate Barrier 3
+    // (-40 barriers/tok; nt == 1 drops from 3 -> 1 total barrier, 100% bitwise identical!).
     const auto * tr_vd = ggml_get_type_traits_cpu(L.vd);
     const ggml_from_float_t qfn_d = (L.vd == GGML_TYPE_Q8_K && fg_is_repacked(wd) && g_repack_ops.quant_row_q8k)
         ? (ggml_from_float_t) g_repack_ops.quant_row_q8k : tr_vd->from_float;
-    for (int64_t t = ith; t < nt; t += nth) {
-        ggml_vec_swiglu_f32((int) F, A + t * F, G + t * F, U + t * F);
-        sg[t] = 1.0f / (1.0f + expf(-sg[t]));
-        qfn_d(A + t * F, qa + t * qa_stride, F);
+    alignas(64) float a_loc[1024];
+    alignas(64) float sg_loc[4];
+    alignas(64) uint8_t qa_loc[4 * 4096];
+    const char * qa_in = qa;
+    const float * sg_in = sg;
+    if (nt <= 4 && F <= 1024 && qa_stride <= 4096) {
+        for (int64_t t = 0; t < nt; ++t) {
+            ggml_vec_swiglu_f32((int) F, a_loc, G + t * F, U + t * F);
+            sg_loc[t] = 1.0f / (1.0f + expf(-sg[t]));
+            qfn_d(a_loc, qa_loc + (size_t) t * qa_stride, F);
+        }
+        qa_in = (const char *) qa_loc;
+        sg_in = sg_loc;
+    } else {
+        for (int64_t t = ith; t < nt; t += nth) {
+            ggml_vec_swiglu_f32((int) F, A + t * F, G + t * F, U + t * F);
+            sg[t] = 1.0f / (1.0f + expf(-sg[t]));
+            qfn_d(A + t * F, qa + t * qa_stride, F);
+        }
+        bar->wait(ith, nth);
     }
-    bar->wait(ith, nth);
 
     // S5: element range [e0, e1) of embd owned by this thread: down rows, gating, then the routed sum in graph order
     //     (acc = ev0; acc = acc + ev_j for j = 1..n_used-1; ffn_out = acc + shexp_gated), all on the owned elements only.
@@ -819,11 +870,11 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     fuse_split(embd, ith, nth, align_d, e0, e1);
     const int64_t Ln = e1 - e0;
     if (Ln <= 0) return;
-    fuse_matvec_rows(wd, qa, qa_stride, nt, D, embd, e0, e1);
+    fuse_matvec_rows(wd, qa_in, qa_stride, nt, D, embd, e0, e1);
     float p[N_EMBD];
     for (int64_t t = 0; t < nt; ++t) {
         float * d = D + t * embd + e0;
-        fuse_scale_inplace(d, sg[t], Ln); // ffn_shexp_gated = ffn_shexp * sigmoid(gate)
+        fuse_scale_inplace(d, sg_in[t], Ln); // ffn_shexp_gated = ffn_shexp * sigmoid(gate)
         float * o = out + t * embd + e0;
         const char * mdt = (const char *) md->data + t * md->nb[2];
         const char * wtt = (const char *) wt->data + t * wt->nb[2];
