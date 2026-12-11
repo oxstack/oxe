@@ -1537,11 +1537,73 @@ int fg_selftest_tree(int nth) {
                 ok = false;
             }
         }
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-        // (c) Exact Union-Pool Verify QSA parity (8 verify lanes, partially overlapping top-K selections,
-        //     both Q8_0 V and Q4_0 V, plus mid-verify lane drop active_lanes=4) vs per-token qwen4_attn_block_gqa!
+        // (b2) 16-node branching tree GDN parity + mid-verify lane drop (T=16 -> T_eff=10) bitwise!
         {
-            const int64_t n_rows = 8, heads = 16, n_kvh = 2, n_kv = 640, sel_cap = 320;
+            const int T16 = 16;
+            // Balanced 16-node tree with depth up to 5 and 9 internal branch nodes:
+            // 0 -> {1, 2}, 1 -> {3, 4}, 2 -> {5, 6}, 3 -> {7, 8}, 4 -> {9, 10}, 5 -> {11, 12},
+            // 6 -> {13}, 7 -> {14}, 9 -> {15}
+            const int32_t p16[T16] = {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 9};
+            int has_c[T16] = {};
+            for (int i = 1; i < T16; ++i) has_c[p16[i]] = 1;
+            int32_t bs16[T16];
+            int nbs16 = 0;
+            for (int i = 0; i < T16; ++i) bs16[i] = has_c[i] ? (nbs16++) : -1;
+            std::vector<float> q16(T16 * S_v), k16(T16 * S_v), v16(T16 * S_v), g16(T16), b16(T16);
+            for (auto & x : q16) x = rnd();
+            for (auto & x : k16) x = rnd();
+            for (auto & x : v16) x = rnd();
+            for (int t = 0; t < T16; ++t) { g16[t] = -0.15f - 0.04f * t; b16[t] = 0.15f + 0.03f * t; }
+            const float * qp16[T16];
+            const float * kp16[T16];
+            const float * vp16[T16];
+            float * aop16[T16];
+            float * aop16_d[T16];
+            std::vector<float> out16(T16 * S_v, 0.0f), out16_d(T16 * S_v, 0.0f);
+            std::vector<float> st16(S_v * S_v, 0.0f), st16_d(S_v * S_v, 0.0f);
+            for (int t = 0; t < T16; ++t) {
+                qp16[t] = q16.data() + t * S_v;
+                kp16[t] = k16.data() + t * S_v;
+                vp16[t] = v16.data() + t * S_v;
+                aop16[t] = out16.data() + t * S_v;
+                aop16_d[t] = out16_d.data() + t * S_v;
+            }
+            // primary_leaf = 14 (0 -> 1 -> 3 -> 7 -> 14)
+            fg_gdn_steps_x4_tree(st16.data(), st0.data(), qp16, kp16, vp16, g16.data(), b16.data(), aop16,
+                                 p16, bs16, /*primary_leaf=*/14, T16, S_v);
+            fg_gdn_steps_x4_tree(st16_d.data(), st0.data(), qp16, kp16, vp16, g16.data(), b16.data(), aop16_d,
+                                 p16, bs16, /*primary_leaf=*/14, /*T_eff=*/10, S_v);
+            // Verify EVERY single node 0..15 against sequential root-to-node replay bitwise!
+            for (int target = 0; target < T16; ++target) {
+                int chain[T16];
+                int clen = 0;
+                for (int u = target; u >= 0; u = p16[u]) chain[clen++] = u;
+                std::vector<float> s_ref = st0, s_tmp(S_v * S_v), a_ref(S_v);
+                for (int r = clen - 1; r >= 0; --r) {
+                    const int t = chain[r];
+                    fg_gdn_step_x4_from(s_tmp.data(), s_ref.data(), qp16[t], kp16[t], vp16[t], g16[t], b16[t],
+                                        S_v, a_ref.data(), false);
+                    s_ref.swap(s_tmp);
+                }
+                if (std::memcmp(a_ref.data(), out16.data() + target * S_v, (size_t) S_v * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_tree FAIL gdn_t16 node %d\n", target);
+                    ok = false;
+                }
+                if (target == 14 && std::memcmp(s_ref.data(), st16.data(), (size_t) (S_v * S_v) * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_tree FAIL gdn_t16 primary_leaf state\n");
+                    ok = false;
+                }
+                if (target < 10 && std::memcmp(a_ref.data(), out16_d.data() + target * S_v, (size_t) S_v * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_tree FAIL gdn_t16_drop node %d\n", target);
+                    ok = false;
+                }
+            }
+        }
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        // (c) Exact Union-Pool Verify QSA parity (8, 12, and 16 verify lanes, partially overlapping top-K selections,
+        //     both Q8_0 V and Q4_0 V, plus mid-verify lane drop) vs per-token qwen4_attn_block_gqa!
+        for (int64_t n_rows : {8, 12, 16}) {
+            const int64_t heads = 16, n_kvh = 2, n_kv = 640, sel_cap = 320;
             const size_t mem = 64u << 20;
             std::vector<uint8_t> buf(mem);
             ggml_init_params ip = {mem, buf.data(), false};
@@ -1568,6 +1630,7 @@ int fg_selftest_tree(int nth) {
                 for (size_t j = 0; j < pos.size(); ++j) row[1 + j] = pos[j];
             }
             const int n_t = std::max(1, nth);
+            const int drop_to = (n_rows == 8) ? 4 : ((n_rows == 12) ? 7 : 10);
             for (int v_mode = 0; v_mode < 2; ++v_mode) {
                 const ggml_type vty = v_mode == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
                 ggml_tensor * vt = ggml_new_tensor_3d(qc, vty, HEAD_D, n_kv, n_kvh);
@@ -1580,12 +1643,12 @@ int fg_selftest_tree(int nth) {
                 dst_ref->src[3] = dst_uni->src[3] = mask;
                 // Reference: per-token qwen4_attention with ud = nullptr (no union path)
                 qwen4_attention(dst_ref, 0, 1, nullptr);
-                // Union-Pool Verify QSA across n_t threads (full 8 lanes + lane-drop 4 lanes)
+                // Union-Pool Verify QSA across n_t threads (full n_rows + lane-drop)
                 Qwen4AttnShared sh;
                 fg_ctx dummy_c;
                 sh.ctx = &dummy_c;
-                for (int active_test : {8, 4}) {
-                    dummy_c.lane_drop_enabled = (active_test < 8) ? 1u : 0u;
+                for (int active_test : {(int) n_rows, drop_to}) {
+                    dummy_c.lane_drop_enabled = (active_test < n_rows) ? 1u : 0u;
                     dummy_c.active_lanes.store(active_test, std::memory_order_relaxed);
                     std::memset(dst_uni->data, 0, ggml_nbytes(dst_uni));
 #pragma omp parallel num_threads(n_t)
@@ -1604,8 +1667,8 @@ int fg_selftest_tree(int nth) {
                         }
                     }
                     if (!(max_d < 1e-5)) {
-                        std::fprintf(stderr, "fg_selftest_tree FAIL qsa_verify_union v_q4=%d active=%d nth=%d max_d=%.3e\n",
-                                     v_mode, active_test, n_t, max_d);
+                        std::fprintf(stderr, "fg_selftest_tree FAIL qsa_verify_union n_rows=%lld v_q4=%d active=%d nth=%d max_d=%.3e\n",
+                                     (long long) n_rows, v_mode, active_test, n_t, max_d);
                         ok = false;
                     }
                 }
@@ -1777,6 +1840,78 @@ int fg_selftest_mtp(int nth) {
                 dummy_c.s_alt_mem = nullptr;
             }
             std::fprintf(stderr, "fg_selftest_mtp nth %d: 2-bank GDN T=8 + mid-verify drop: scores=(%d,%d) full_l0=%d drop_l1=%d commit+rewind=%d\n",
+                         nth, (int) scores0, (int) scores1, (int) full_l0, (int) drop_l1, (int) drop_commit_ok);
+            ok &= scores0 && scores1 && full_l0 && drop_l1 && drop_commit_ok;
+        }
+        // (b3) 2-bank zero-copy GDN verify at T=16 + mid-verify lane drop (layer 0 runs 16, layer 1 drops to 10)
+        //      + commit(10) + rewind(6) == bitwise identical!
+        {
+            const int64_t n16 = 16;
+            ggml_tensor * q16 = t4(S, HK, n16, 0.09f, 0.0f), * k16 = t4(S, HK, n16, 0.09f, 0.0f), * v16 = t4(S, HV, n16, 1.0f, 0.0f);
+            ggml_tensor * gt16 = t4(1, HV, n16, 0.05f, -0.06f), * beta16 = t4(1, HV, n16, 0.4f, 0.5f);
+            ggml_tensor * ref16 = ggml_gated_delta_net(ctx, q16, k16, v16, gt16, beta16, st, n16);
+            {
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, ref16);
+                ggml_graph_compute_with_ctx(ctx, gf, nth);
+            }
+            const float * fs16 = (const float *) ref16->data;
+
+            fg_model dummy_m{};
+            dummy_m.shape = flash_shape;
+            fg_ctx dummy_c{};
+            dummy_c.m = &dummy_m;
+            dummy_c.fresh = false;
+            dummy_c.s_l[0] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S * S * HV, 1);
+            dummy_c.s_l[1] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S * S * HV, 1);
+            std::memcpy(dummy_c.s_l[0]->data, st->data, sizeof(float) * snap);
+            std::memcpy(dummy_c.s_l[1]->data, st->data, sizeof(float) * snap);
+            dummy_c.ensure_s_alt();
+            dummy_c.lane_drop_enabled = 1;
+            dummy_c.active_lanes = 16;
+            dummy_c.gdn_ud_v[0] = {&dummy_c, 0, 1};
+            dummy_c.gdn_ud_v[1] = {&dummy_c, 1, 1};
+            ggml_tensor * ga0[6] = {q16, k16, v16, gt16, beta16, st};
+            ggml_tensor * out0 = ggml_custom_4d(ctx, GGML_TYPE_F32, S * HV * n16, 1, 1, 1, ga0, 6, fg_gdn_x4_op,
+                                                GGML_N_TASKS_MAX, (void *) &dummy_c.gdn_ud_v[0]);
+            {
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out0);
+                ggml_graph_compute_with_ctx(ctx, gf, nth);
+            }
+            dummy_c.active_lanes = 10;
+            ggml_tensor * out1 = ggml_custom_4d(ctx, GGML_TYPE_F32, S * HV * n16, 1, 1, 1, ga0, 6, fg_gdn_x4_op,
+                                                GGML_N_TASKS_MAX, (void *) &dummy_c.gdn_ud_v[1]);
+            {
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out1);
+                ggml_graph_compute_with_ctx(ctx, gf, nth);
+            }
+            const bool scores0 = std::memcmp(out0->data, fs16, sizeof(float) * S * HV * n16) == 0;
+            const bool scores1 = std::memcmp(out1->data, fs16, sizeof(float) * S * HV * 10) == 0;
+            const bool full_l0 = std::memcmp(dummy_c.gdn_bank_ptr(0, 1), fs16 + S * HV * n16, sizeof(float) * snap) == 0;
+            const bool drop_l1 = std::memcmp(dummy_c.gdn_bank_ptr(1, 1), fs16 + S * HV * n16 + (n16 - 10) * snap, sizeof(float) * snap) == 0;
+            dummy_c.pend.two_bank = true;
+            dummy_c.pend.gdn_layers = {0, 1};
+            dummy_c.pend.n = (int) n16;
+            dummy_c.pend.active_n = 10;
+            dummy_c.pend.p0 = 0;
+            dummy_c.pend.active = true;
+            dummy_c.pend.rewind_ok = true;
+            bool drop_commit_ok = (dummy_c.pend.layer_n[0] == 16 && dummy_c.pend.layer_n[1] == 10);
+            drop_commit_ok &= (fg_commit(&dummy_c, 11) == -2);
+            drop_commit_ok &= (fg_commit(&dummy_c, 10) == 0);
+            drop_commit_ok &= (dummy_c.gdn_bank == 1);
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(0, dummy_c.gdn_bank), fs16 + S * HV * n16 + (n16 - 10) * snap, sizeof(float) * snap) == 0;
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(1, dummy_c.gdn_bank), fs16 + S * HV * n16 + (n16 - 10) * snap, sizeof(float) * snap) == 0;
+            drop_commit_ok &= (fg_rewind(&dummy_c, 6) == 0);
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(0, dummy_c.gdn_bank), fs16 + S * HV * n16 + (n16 - 6) * snap, sizeof(float) * snap) == 0;
+            drop_commit_ok &= std::memcmp(dummy_c.gdn_bank_ptr(1, dummy_c.gdn_bank), fs16 + S * HV * n16 + (n16 - 6) * snap, sizeof(float) * snap) == 0;
+            if (dummy_c.s_alt_mem) {
+                std::free(dummy_c.s_alt_mem);
+                dummy_c.s_alt_mem = nullptr;
+            }
+            std::fprintf(stderr, "fg_selftest_mtp nth %d: 2-bank GDN T=16 + mid-verify drop: scores=(%d,%d) full_l0=%d drop_l1=%d commit+rewind=%d\n",
                          nth, (int) scores0, (int) scores1, (int) full_l0, (int) drop_l1, (int) drop_commit_ok);
             ok &= scores0 && scores1 && full_l0 && drop_l1 && drop_commit_ok;
         }
@@ -2231,6 +2366,90 @@ int fg_selftest_compact_idx(int nth) {
         if (!(dl < 1e-3 && pk_ok)) {
             std::fprintf(stderr, "fg_selftest_compact_idx FAIL tree_commit_rewind dl=%.3e pk_ok=%d\n", dl, (int) pk_ok);
             ok = false;
+        }
+        // 8. v0.5.4 T=12 and T=16 end-to-end linear verify + tree verify + commit_tree + single-owner DecCache::meta
+        //    reclamation check against sequential T=1 fg_decode!
+        {
+            auto count_live_verify_meta = [](const fg_ctx * c) {
+                int live = 0;
+                for (int i = 1; i < 2 * FG_GRAPH_SLOTS; ++i) {
+                    if (!c->dcs[i].meta.empty()) ++live;
+                }
+                return live;
+            };
+            // T=12 linear verify -> commit(9) + verify_galloc_owner single-meta invariant
+            const int32_t lin12[12] = {11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132};
+            std::vector<float> l12_all(12 * (size_t) N_VOCAB);
+            std::vector<float> h12_all(12 * (size_t) HC_DIM);
+            if (fg_verify(ctx_tree, lin12, 12, nth, l12_all.data(), h12_all.data()) != 0 ||
+                fg_commit(ctx_tree, 9) != 0) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL T=12 linear verify/commit\n");
+                ok = false;
+            }
+            if (count_live_verify_meta(ctx_tree) != 1) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL live_verify_meta=%d after T=12\n",
+                             count_live_verify_meta(ctx_tree));
+                ok = false;
+            }
+            double dl12 = 0.0;
+            for (int i = 0; i < 9; ++i) {
+                if (fg_decode(ctx_seq, &lin12[i], 1, nth, ls_out.data(), nullptr) != 0) ok = false;
+                const float * got = l12_all.data() + (size_t) i * N_VOCAB;
+                for (size_t j = 0; j < (size_t) N_VOCAB; ++j) {
+                    const double d = std::fabs((double) got[j] - (double) ls_out[j]);
+                    if (d > dl12) dl12 = d;
+                }
+            }
+            if (!(dl12 < 1e-3)) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL T=12 linear logits dl=%.3e\n", dl12);
+                ok = false;
+            }
+
+            // T=16 branching tree verify -> commit_tree on non-linear deep path [0, 2, 5, 11, 15] -> decode 2 follow tokens!
+            // Tree (16 nodes): 0->{1,2}, 1->{3,4}, 2->{5,6}, 3->{7,8}, 4->{9,10}, 5->{11,12}, 6->{13}, 7->{14}, 11->{15}
+            const int32_t t16_toks[16]    = {5, 13, 29, 37, 43, 53, 61, 71, 79, 83, 89, 101, 107, 113, 127, 137};
+            const int32_t t16_parents[16] = {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 11};
+            const int32_t t16_path[5]     = {0, 2, 5, 11, 15};
+            std::vector<float> l16_all(16 * (size_t) N_VOCAB);
+            std::vector<float> h16_all(16 * (size_t) HC_DIM);
+            if (fg_verify_tree(ctx_tree, t16_toks, t16_parents, 16, nth, l16_all.data(), h16_all.data()) != 0 ||
+                fg_commit_tree(ctx_tree, t16_path, 5) != 0) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL T=16 tree verify/commit\n");
+                ok = false;
+            }
+            // Switching verify width 5 -> 12 -> 16 must reclaim previous owners so live_verify_meta stays == 1!
+            if (count_live_verify_meta(ctx_tree) != 1) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL live_verify_meta=%d after T=16\n",
+                             count_live_verify_meta(ctx_tree));
+                ok = false;
+            }
+            double dl16 = 0.0;
+            for (int r = 0; r < 5; ++r) {
+                const int node = t16_path[r];
+                if (fg_decode(ctx_seq, &t16_toks[node], 1, nth, ls_out.data(), nullptr) != 0) ok = false;
+                const float * got = l16_all.data() + (size_t) node * N_VOCAB;
+                for (size_t j = 0; j < (size_t) N_VOCAB; ++j) {
+                    const double d = std::fabs((double) got[j] - (double) ls_out[j]);
+                    if (d > dl16) dl16 = d;
+                }
+            }
+            // Also verify post-commit_tree follow-up decode parity (proves GDN, conv1d, PLE, and compacted QSA KV are exact!)
+            const int32_t follow16[2] = {149, 157};
+            for (int i = 0; i < 2; ++i) {
+                if (fg_decode(ctx_tree, &follow16[i], 1, nth, lt_out.data(), nullptr) != 0 ||
+                    fg_decode(ctx_seq, &follow16[i], 1, nth, ls_out.data(), nullptr) != 0) {
+                    ok = false;
+                }
+            }
+            double dl16_post = 0.0;
+            for (size_t j = 0; j < (size_t) N_VOCAB; ++j) {
+                const double d = std::fabs((double) lt_out[j] - (double) ls_out[j]);
+                if (d > dl16_post) dl16_post = d;
+            }
+            if (!(dl16 < 1e-3 && dl16_post < 1e-3)) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL T=16 tree dl16=%.3e dl16_post=%.3e\n", dl16, dl16_post);
+                ok = false;
+            }
         }
         fg_ctx_free(ctx_tree);
         fg_ctx_free(ctx_seq);
