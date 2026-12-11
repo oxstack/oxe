@@ -114,6 +114,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables; `1` or unset: on | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`) | experiment |
 | `OXE_VK_ZEROCOPY` | model/src/vk_attn.rs | `0` disables; `1`/`auto` or unset: on when ICD supports `VK_EXT_external_memory_host` | zero-copy host-pointer Vulkan buffer import in `vk_attn.rs` (falls back to unified staging) | experiment |
 | `OXN_POLL_MODE` | npu/oxn/host/oxn_host.c | `0` disables; `1` or unset: `10000` µs poll window; integer `1..=10000` | enables Linux FastRPC `RPC_POLL_QOS` / `FASTRPC_POLL_MODE` polling (eliminates GLINK IRQ jitter) | tuning |
+| `OXN_W8A8` | oxn/src/wfmt.rs | `off`/`0` (default); `auto`, `1`/`2pass`, `3pass`, `nofwht` | enables Wave 5 45 TOPS INT8 HMX (`OXN_OP_GEMM_W8A8`) with FWHT-64 & dynamic per-row INT8 quant | experiment |
 | `OXE_WEIGHTS_BACKING` | model/src/weights.rs | `mmap`, `anon`, or `auto`; default `auto` | backing memory strategy for repacked model weight buffers | tuning |
 
 ## Flash engine (`qwen4exp`)
@@ -133,6 +134,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_NPU_MOE` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | Hexagon HMX routed-MoE FFN offload (`OXN_OP_MOE_FFN`) | experiment |
 | `OXE_NPU_MOE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | target share of prefill MoE experts offloaded to Hexagon HMX | tuning |
 | `OXE_NPU_SHEXP_CHAIN` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-VTCM fused shared-expert SwiGLU chain (`OXN_HC_F_SWIGLU`) | experiment |
+| `OXE_NPU_STRICT` | server/src/oxe_engine.rs | `1`/`true`/`yes`/`on` fails fast; unset/`0`: fallback to CPU | aborts startup on Hexagon NPU init failure instead of falling back to CPU prefill | option |
 | `OXE_PREWARM` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | background expert pre-warming at startup for lower first-request TTFT | tuning |
 | `OXE_URING_SQPOLL` | qwen4exp/src/uring.rs | `0` disables; `1` or unset: on | enables Linux `io_uring` `IORING_SETUP_SQPOLL` + `READ_FIXED` for zero-syscall NVMe expert streaming | experiment |
 | `OXE_VK_QSA` | qwen4exp/src/vk_qsa.rs | `0` disables; `1` or unset: on | Adreno Vulkan QSA prefill attention offload for Qwen4 | experiment |

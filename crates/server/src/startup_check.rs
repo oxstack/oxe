@@ -277,6 +277,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NPU_MOE", Kind::Any),
     ("OXE_NPU_MOE_PCT", Kind::Any),
     ("OXE_NPU_SHEXP_CHAIN", Kind::Any),
+    (
+        "OXE_NPU_STRICT",
+        Kind::Word(&["0", "1", "on", "off", "true", "false", "yes", "no"]),
+    ),
     ("OXE_PF_ATTN_THREADS", Kind::Any),
     ("OXE_PF_FA2X_CH", Kind::Any),
     ("OXE_PF_FA2X_FOLD", Kind::Any),
