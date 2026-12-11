@@ -4301,7 +4301,6 @@ impl Qwen4Experts {
                                 ord_n += 1;
                             }
                         }
-                        pool.refresh_all_warm();
                         sh.b_next_idx.store(0, Relaxed);
                         kernels_sys::quantize_row_raw(
                             kernels_sys::ActType::Q8K,
@@ -4311,6 +4310,13 @@ impl Qwen4Experts {
                         );
                     }
                     self.barrier.wait(nth);
+                    // Only flip `pool.all_warm` AFTER every thread has passed the entry check
+                    // above and synchronized at `self.barrier.wait(nth)`; flipping it earlier
+                    // lets late-arriving workers take the zero-barrier fast path and return
+                    // without entering this barrier (deadlock).
+                    if ith == 0 {
+                        (&mut *self.pools.get())[l].refresh_all_warm();
+                    }
 
                     let xq_ptr = (*self.sh.get()).b_xq.as_ptr();
                     let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
@@ -4988,7 +4994,9 @@ impl Qwen4Experts {
                             self.io.push_batch(&mut sh.b_io_reqs);
                         }
                         sh.b_w0_all_ready = w0_all_ready;
-                        pool.refresh_all_warm();
+                        // Note: `pool.refresh_all_warm()` is deferred until AFTER
+                        // `self.barrier.wait(nth)` below so late-arriving workers cannot observe
+                        // `all_warm == true` and diverge into the single-barrier verify fast path.
                         // Deterministic 2-bank ping-pong multi-wave HMX MoE planning over Wave 0
                         // (membership depends ONLY on (pair_count DESC, expert_id ASC), never on
                         // w0_ready_prefix or runtime-mutated zero-copy hot-tier slot state).
@@ -5138,6 +5146,9 @@ impl Qwen4Experts {
                         }
                     }
                     self.barrier.wait(nth);
+                    if ith == 0 {
+                        (&mut *self.pools.get())[l].refresh_all_warm();
+                    }
                     if ith == 0 && !is_launch_only && (2..=8).contains(&nt) {
                         self.publish_verify_lanes((*self.sh.get()).b_prep_nt, nt);
                     }
