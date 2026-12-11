@@ -10,7 +10,10 @@
 //! and match CPU `pfg_kq_f32` to `cos_sim >= 0.99999`, `max_abs < 2e-4`.
 //!
 //! Controlled via `OXE_VK_ATTN=1|auto|0` (auto-falls back to CPU `pfg_kq_f32` if Vulkan is
-//! unavailable or `n_kv < 1024`).
+//! unavailable or `n_kv < 1024`) and `OXE_VK_ZEROCOPY=1|0` (default ON: enables zero-copy
+//! `VK_EXT_external_memory_host` import whenever the Vulkan ICD advertises the extension and
+//! caller buffers satisfy alignment/stride requirements, with automatic fallback to unified
+//! coherent cached staging buffers).
 
 /// Minimum KV length for `OXE_VK_ATTN=auto`.
 pub const VK_ATTN_AUTO_MIN_KV: usize = 1024;
@@ -77,16 +80,42 @@ impl VkAttnMode {
     }
 }
 
+/// Parse `OXE_VK_ZEROCOPY=1|auto|0` (default ON unless explicitly `"0"`, `"off"`, or `"false"`).
+#[inline]
+pub fn parse_zerocopy_flag(s: &str) -> bool {
+    !matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false"
+    )
+}
+
+/// Whether `OXE_VK_ZEROCOPY` is enabled in the environment (default ON when unset).
+pub fn zerocopy_enabled_from_env() -> bool {
+    match std::env::var("OXE_VK_ZEROCOPY") {
+        Ok(v) => parse_zerocopy_flag(&v),
+        Err(_) => true,
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{VK_ATTN_GQA, VK_ATTN_HD};
-    use std::ffi::{c_char, c_void, CString};
+    use super::{zerocopy_enabled_from_env, VK_ATTN_GQA, VK_ATTN_HD};
+    use std::ffi::{c_char, c_void, CStr, CString};
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
 
     const Q8_0_NBLK: usize = VK_ATTN_HD / 32; // 4
     const Q8_0_BLK_BYTES: usize = 34;
     const Q8_0_ROW_BYTES: usize = Q8_0_NBLK * Q8_0_BLK_BYTES; // 136
+
+    const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: u32 = 1000072000;
+    const VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: u32 = 1000178000;
+    const VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT: u32 = 1000178001;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT: u32 = 1000178002;
+    const VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: u32 = 0x0000_0080;
+    const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
+    const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x0000_0008;
+    const VK_EXT_EXTERNAL_MEMORY_HOST_NAME: &str = "VK_EXT_external_memory_host";
 
     // GLSL sources compiled with `glslc --target-env=vulkan1.3 -O` and validated with `spirv-val`:
     //   1. `VK_ATTN_F16_SPV`: 256-thread (M=64, BQ=8, BC=64, BV=32), exact FP32 Q/QK/P/PV with
@@ -2554,6 +2583,44 @@ mod imp {
         p_next: *const c_void,
         flags: VkFlags,
     }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VkExtensionProperties {
+        extension_name: [c_char; 256],
+        spec_version: u32,
+    }
+    #[repr(C)]
+    struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+        s_type: u32,
+        p_next: *mut c_void,
+        min_imported_host_pointer_alignment: VkDeviceSize,
+    }
+    #[repr(C)]
+    struct VkExternalMemoryBufferCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        handle_types: VkFlags,
+    }
+    #[repr(C)]
+    struct VkImportMemoryHostPointerInfoEXT {
+        s_type: u32,
+        p_next: *const c_void,
+        handle_type: VkFlags,
+        p_host_pointer: *mut c_void,
+    }
+    #[repr(C)]
+    struct VkMemoryHostPointerPropertiesEXT {
+        s_type: u32,
+        p_next: *mut c_void,
+        memory_type_bits: u32,
+    }
+
+    type PfnVkGetMemoryHostPointerPropertiesEXT = unsafe extern "C" fn(
+        VkDevice,
+        VkFlags,
+        *const c_void,
+        *mut VkMemoryHostPointerPropertiesEXT,
+    ) -> i32;
 
     #[repr(C)]
     struct PushConstants {
@@ -2586,6 +2653,15 @@ mod imp {
             Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2)>,
         vkGetPhysicalDeviceProperties2:
             Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2)>,
+        vkEnumerateDeviceExtensionProperties: Option<
+            unsafe extern "C" fn(
+                VkPhysicalDevice,
+                *const c_char,
+                *mut u32,
+                *mut VkExtensionProperties,
+            ) -> i32,
+        >,
+        vkGetDeviceProcAddr: Option<unsafe extern "C" fn(VkDevice, *const c_char) -> *mut c_void>,
         vkCreateDevice: unsafe extern "C" fn(
             VkPhysicalDevice,
             *const VkDeviceCreateInfo,
@@ -2757,6 +2833,24 @@ mod imp {
                         Some(std::mem::transmute(p))
                     }
                 },
+                vkEnumerateDeviceExtensionProperties: {
+                    let cs = CString::new("vkEnumerateDeviceExtensionProperties").unwrap();
+                    let p = libc::dlsym(lib, cs.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute(p))
+                    }
+                },
+                vkGetDeviceProcAddr: {
+                    let cs = CString::new("vkGetDeviceProcAddr").unwrap();
+                    let p = libc::dlsym(lib, cs.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute(p))
+                    }
+                },
                 vkCreateDevice: sym!(vkCreateDevice),
                 vkDestroyDevice: sym!(vkDestroyDevice),
                 vkGetDeviceQueue: sym!(vkGetDeviceQueue),
@@ -2867,13 +2961,164 @@ mod imp {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct ExtMemHost {
+        min_align: usize,
+        get_host_ptr_props: PfnVkGetMemoryHostPointerPropertiesEXT,
+        mem_type_count: u32,
+        mem_type_flags: [VkFlags; 32],
+    }
+
+    /// True when `[ptr, ptr + byte_len)` can be imported safely via `VK_EXT_external_memory_host`
+    /// without touching a single byte outside the caller's slice.
+    #[inline]
+    pub(crate) const fn host_import_eligible(
+        ptr: usize,
+        byte_len: usize,
+        min_align: usize,
+    ) -> bool {
+        ptr != 0
+            && byte_len > 0
+            && min_align > 0
+            && min_align.is_power_of_two()
+            && (ptr & (min_align - 1)) == 0
+            && (byte_len & (min_align - 1)) == 0
+    }
+
+    struct VkHostBuf {
+        buf: VkBuffer,
+        mem: VkDeviceMemory,
+        size: VkDeviceSize,
+    }
+
+    impl VkHostBuf {
+        unsafe fn try_import(
+            f: &VkFns,
+            dev: VkDevice,
+            ext: &ExtMemHost,
+            ptr: *const c_void,
+            byte_len: usize,
+        ) -> Option<Self> {
+            if !host_import_eligible(ptr as usize, byte_len, ext.min_align) {
+                return None;
+            }
+            let mut hp = VkMemoryHostPointerPropertiesEXT {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+                p_next: null_mut(),
+                memory_type_bits: 0,
+            };
+            if (ext.get_host_ptr_props)(
+                dev,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                ptr,
+                &mut hp,
+            ) != 0
+                || hp.memory_type_bits == 0
+            {
+                return None;
+            }
+
+            let embci = VkExternalMemoryBufferCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                p_next: null(),
+                handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            };
+            let bci = VkBufferCreateInfo {
+                s_type: 12,
+                p_next: (&embci as *const VkExternalMemoryBufferCreateInfo).cast(),
+                flags: 0,
+                size: byte_len as VkDeviceSize,
+                usage: 0x80,
+                sharing_mode: 0,
+                queue_family_index_count: 0,
+                p_queue_family_indices: null(),
+            };
+            let mut buf: VkBuffer = 0;
+            if (f.vkCreateBuffer)(dev, &bci, null(), &mut buf) != 0 {
+                return None;
+            }
+            let mut mr = VkMemoryRequirements::default();
+            (f.vkGetBufferMemoryRequirements)(dev, buf, &mut mr);
+            if mr.size > byte_len as VkDeviceSize || mr.alignment > ext.min_align as VkDeviceSize {
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            }
+            let valid_bits = mr.memory_type_bits & hp.memory_type_bits;
+            let n_types = ext.mem_type_count.min(32) as usize;
+            let want_cached =
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            let mem_idx = (0..n_types)
+                .find(|&i| {
+                    (valid_bits & (1u32 << i)) != 0
+                        && (ext.mem_type_flags[i] & want_cached) == want_cached
+                })
+                .or_else(|| {
+                    (0..n_types).find(|&i| {
+                        (valid_bits & (1u32 << i)) != 0
+                            && (ext.mem_type_flags[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                == VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                    })
+                });
+            let Some(mem_idx) = mem_idx else {
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            };
+            let import_info = VkImportMemoryHostPointerInfoEXT {
+                s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                p_next: null(),
+                handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                p_host_pointer: ptr as *mut c_void,
+            };
+            let mai = VkMemoryAllocateInfo {
+                s_type: 5,
+                p_next: (&import_info as *const VkImportMemoryHostPointerInfoEXT).cast(),
+                allocation_size: byte_len as VkDeviceSize,
+                memory_type_index: mem_idx as u32,
+            };
+            let mut mem: VkDeviceMemory = 0;
+            if (f.vkAllocateMemory)(dev, &mai, null(), &mut mem) != 0 {
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            }
+            if (f.vkBindBufferMemory)(dev, buf, mem, 0) != 0 {
+                (f.vkFreeMemory)(dev, mem, null());
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            }
+            Some(Self {
+                buf,
+                mem,
+                size: byte_len as VkDeviceSize,
+            })
+        }
+
+        unsafe fn destroy(&self, f: &VkFns, dev: VkDevice) {
+            (f.vkFreeMemory)(dev, self.mem, null());
+            (f.vkDestroyBuffer)(dev, self.buf, null());
+        }
+    }
+
     #[inline]
     unsafe fn split_q8_0_row_128(src: *const u8, dst_q: *mut u8, dst_s: *mut u16) {
-        for bi in 0..Q8_0_NBLK {
-            let blk = src.add(bi * Q8_0_BLK_BYTES);
-            *dst_s.add(bi) = u16::from_le_bytes([*blk, *blk.add(1)]);
-            std::ptr::copy_nonoverlapping(blk.add(2), dst_q.add(bi * 32), 32);
-        }
+        // Unrolled 4-block Q8_0 row split (D=128): gather 4 FP16 scales into one contiguous
+        // 8-byte write and issue 4 x 32-byte copies (NEON ldp/stp on aarch64).
+        let scales = [
+            u16::from_le(std::ptr::read_unaligned(src as *const u16)),
+            u16::from_le(std::ptr::read_unaligned(
+                src.add(Q8_0_BLK_BYTES) as *const u16
+            )),
+            u16::from_le(std::ptr::read_unaligned(
+                src.add(2 * Q8_0_BLK_BYTES) as *const u16
+            )),
+            u16::from_le(std::ptr::read_unaligned(
+                src.add(3 * Q8_0_BLK_BYTES) as *const u16
+            )),
+        ];
+        std::ptr::copy_nonoverlapping(scales.as_ptr(), dst_s, Q8_0_NBLK);
+        std::ptr::copy_nonoverlapping(src.add(2), dst_q, 32);
+        std::ptr::copy_nonoverlapping(src.add(Q8_0_BLK_BYTES + 2), dst_q.add(32), 32);
+        std::ptr::copy_nonoverlapping(src.add(2 * Q8_0_BLK_BYTES + 2), dst_q.add(64), 32);
+        std::ptr::copy_nonoverlapping(src.add(3 * Q8_0_BLK_BYTES + 2), dst_q.add(96), 32);
     }
 
     /// Adreno Vulkan 1.2 Dense Causal GQA FlashAttention-2 engine (`D=128, GQA=8`, F16 & Q8_0 KV).
@@ -2894,16 +3139,20 @@ mod imp {
         pl_f16: VkPipelineLayout,
         pipe_f16: VkPipeline,
         dset_f16: VkDescriptorSet,
+        dset_f16_zc: VkDescriptorSet,
         shader_q8: VkShaderModule,
         dsl_q8: VkDescriptorSetLayout,
         pl_q8: VkPipelineLayout,
         pipe_q8: VkPipeline,
         dset_q8: VkDescriptorSet,
+        dset_q8_zc: VkDescriptorSet,
         dpool: VkDescriptorPool,
         cpool: VkCommandPool,
         cb: VkCommandBuffer,
         fence: VkFence,
         use_q8_dp4a: bool,
+        ext_mem_host: Option<ExtMemHost>,
+        zerocopy_enabled: bool,
     }
 
     // SAFETY: External callers hold `&mut VkGqaAttn` (or synchronize via the global `Mutex`).
@@ -3189,6 +3438,60 @@ mod imp {
                 storage_push_constant_16: 0,
                 storage_input_output_16: 0,
             };
+            // Probe `VK_EXT_external_memory_host` support when `OXE_VK_ZEROCOPY` is enabled.
+            // Mesa Turnip 26.3.1 does not expose this extension (falls back cleanly to coherent
+            // cached staging buffers); ICDs that advertise it get zero-copy host pointer import.
+            let zerocopy_enabled = zerocopy_enabled_from_env();
+            let mut host_mem_min_align: usize = 0;
+            if zerocopy_enabled {
+                if let (Some(enum_ext), Some(get_p2), Some(_)) = (
+                    f.vkEnumerateDeviceExtensionProperties,
+                    f.vkGetPhysicalDeviceProperties2,
+                    f.vkGetDeviceProcAddr,
+                ) {
+                    let mut n_ext = 0u32;
+                    if enum_ext(pdev, null(), &mut n_ext, null_mut()) == 0 && n_ext > 0 {
+                        let mut exts = vec![
+                            VkExtensionProperties {
+                                extension_name: [0; 256],
+                                spec_version: 0,
+                            };
+                            n_ext as usize
+                        ];
+                        if enum_ext(pdev, null(), &mut n_ext, exts.as_mut_ptr()) == 0 {
+                            let has_ext = exts[..n_ext as usize].iter().any(|e| {
+                                CStr::from_ptr(e.extension_name.as_ptr())
+                                    .to_str()
+                                    .map(|s| s == VK_EXT_EXTERNAL_MEMORY_HOST_NAME)
+                                    .unwrap_or(false)
+                            });
+                            if has_ext {
+                                let mut emhp = VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+                                    s_type:
+                                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+                                    p_next: null_mut(),
+                                    min_imported_host_pointer_alignment: 0,
+                                };
+                                let mut p2 = VkPhysicalDeviceProperties2 {
+                                    s_type: 1000059001,
+                                    p_next: (&mut emhp
+                                        as *mut VkPhysicalDeviceExternalMemoryHostPropertiesEXT)
+                                        .cast(),
+                                    raw: [0u8; 1024],
+                                };
+                                get_p2(pdev, &mut p2);
+                                let align = emhp.min_imported_host_pointer_alignment as usize;
+                                if align > 0 && align.is_power_of_two() {
+                                    host_mem_min_align = align;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let ext_host_cstr = CString::new(VK_EXT_EXTERNAL_MEMORY_HOST_NAME).unwrap();
+            let ext_ptrs = [ext_host_cstr.as_ptr()];
+            let mut ext_host_active = host_mem_min_align > 0;
             let dci = VkDeviceCreateInfo {
                 s_type: 3,
                 p_next: (&f16s as *const VkPhysicalDevice16BitStorageFeatures).cast(),
@@ -3197,16 +3500,56 @@ mod imp {
                 p_queue_create_infos: &dqci,
                 layer_cnt: 0,
                 pp_layers: null(),
-                ext_cnt: 0,
-                pp_exts: null(),
+                ext_cnt: if ext_host_active { 1 } else { 0 },
+                pp_exts: if ext_host_active {
+                    ext_ptrs.as_ptr()
+                } else {
+                    null()
+                },
                 p_enabled_features: null(),
             };
             let mut dev: VkDevice = null_mut();
             if (f.vkCreateDevice)(pdev, &dci, null(), &mut dev) != 0 || dev.is_null() {
-                (f.vkDestroyInstance)(inst, null());
-                libc::dlclose(f.lib);
-                return Err("vk-attn: vkCreateDevice failed".into());
+                if ext_host_active {
+                    ext_host_active = false;
+                    let dci_fb = VkDeviceCreateInfo {
+                        ext_cnt: 0,
+                        pp_exts: null(),
+                        ..dci
+                    };
+                    if (f.vkCreateDevice)(pdev, &dci_fb, null(), &mut dev) != 0 || dev.is_null() {
+                        (f.vkDestroyInstance)(inst, null());
+                        libc::dlclose(f.lib);
+                        return Err("vk-attn: vkCreateDevice failed".into());
+                    }
+                } else {
+                    (f.vkDestroyInstance)(inst, null());
+                    libc::dlclose(f.lib);
+                    return Err("vk-attn: vkCreateDevice failed".into());
+                }
             }
+            let ext_mem_host = if ext_host_active {
+                f.vkGetDeviceProcAddr.and_then(|get_pa| {
+                    let sym_name = CString::new("vkGetMemoryHostPointerPropertiesEXT").unwrap();
+                    let p = get_pa(dev, sym_name.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        let mut mem_type_flags = [0u32; 32];
+                        for (dst, mt) in mem_type_flags.iter_mut().zip(mp.memory_types.iter()) {
+                            *dst = mt.property_flags;
+                        }
+                        Some(ExtMemHost {
+                            min_align: host_mem_min_align,
+                            get_host_ptr_props: std::mem::transmute(p),
+                            mem_type_count: mp.memory_type_count,
+                            mem_type_flags,
+                        })
+                    }
+                })
+            } else {
+                None
+            };
             let mut queue: VkQueue = null_mut();
             (f.vkGetDeviceQueue)(dev, qfi, 0, &mut queue);
 
@@ -3249,13 +3592,13 @@ mod imp {
 
             let dps = VkDescriptorPoolSize {
                 ty: 7,
-                descriptor_count: 10,
+                descriptor_count: 20,
             };
             let dpci = VkDescriptorPoolCreateInfo {
                 s_type: 33,
                 p_next: null(),
                 flags: 0,
-                max_sets: 2,
+                max_sets: 4,
                 pool_size_count: 1,
                 p_pool_sizes: &dps,
             };
@@ -3263,15 +3606,15 @@ mod imp {
             if (f.vkCreateDescriptorPool)(dev, &dpci, null(), &mut dpool) != 0 {
                 return Err("vk-attn: vkCreateDescriptorPool failed".into());
             }
-            let dsls = [dsl_f16, dsl_q8];
+            let dsls = [dsl_f16, dsl_q8, dsl_f16, dsl_q8];
             let dsai = VkDescriptorSetAllocateInfo {
                 s_type: 34,
                 p_next: null(),
                 descriptor_pool: dpool,
-                descriptor_set_count: 2,
+                descriptor_set_count: 4,
                 p_set_layouts: dsls.as_ptr(),
             };
-            let mut dsets = [0u64; 2];
+            let mut dsets = [0u64; 4];
             if (f.vkAllocateDescriptorSets)(dev, &dsai, dsets.as_mut_ptr()) != 0 {
                 return Err("vk-attn: vkAllocateDescriptorSets failed".into());
             }
@@ -3324,19 +3667,81 @@ mod imp {
                 pl_f16,
                 pipe_f16,
                 dset_f16: dsets[0],
+                dset_f16_zc: dsets[2],
                 shader_q8,
                 dsl_q8,
                 pl_q8,
                 pipe_q8,
                 dset_q8: dsets[1],
+                dset_q8_zc: dsets[3],
                 dpool,
                 cpool,
                 cb,
                 fence,
                 use_q8_dp4a,
+                ext_mem_host,
+                zerocopy_enabled,
             };
             eng.update_descriptors();
             Ok(eng)
+        }
+
+        /// True if the live Vulkan ICD enabled `VK_EXT_external_memory_host`.
+        #[inline]
+        pub fn has_external_memory_host(&self) -> bool {
+            self.ext_mem_host.is_some()
+        }
+
+        /// True if `OXE_VK_ZEROCOPY` is enabled for this engine instance.
+        #[inline]
+        pub fn zerocopy_enabled(&self) -> bool {
+            self.zerocopy_enabled
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_zerocopy_enabled(&mut self, on: bool) {
+            self.zerocopy_enabled = on;
+        }
+
+        unsafe fn update_f16_dset(
+            &self,
+            dst_set: VkDescriptorSet,
+            bis: &[VkDescriptorBufferInfo; 4],
+        ) {
+            let wds_f16: [VkWriteDescriptorSet; 4] =
+                std::array::from_fn(|i| VkWriteDescriptorSet {
+                    s_type: 35,
+                    p_next: null(),
+                    dst_set,
+                    dst_binding: i as u32,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: 7,
+                    p_image_info: null(),
+                    p_buffer_info: &bis[i],
+                    p_texel_buffer_view: null(),
+                });
+            (self.f.vkUpdateDescriptorSets)(self.dev, 4, wds_f16.as_ptr(), 0, null());
+        }
+
+        unsafe fn update_q8_dset(
+            &self,
+            dst_set: VkDescriptorSet,
+            bis: &[VkDescriptorBufferInfo; 6],
+        ) {
+            let wds_q8: [VkWriteDescriptorSet; 6] = std::array::from_fn(|i| VkWriteDescriptorSet {
+                s_type: 35,
+                p_next: null(),
+                dst_set,
+                dst_binding: i as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: 7,
+                p_image_info: null(),
+                p_buffer_info: &bis[i],
+                p_texel_buffer_view: null(),
+            });
+            (self.f.vkUpdateDescriptorSets)(self.dev, 6, wds_q8.as_ptr(), 0, null());
         }
 
         unsafe fn update_descriptors(&self) {
@@ -3547,54 +3952,148 @@ mod imp {
             let gqa_groups = tiles_per_kv as u32;
             let grid_y = (h_pad / VK_ATTN_GQA) as u32;
             self.ensure_capacity(t, h_pad, h_kv, n_kv)?;
-            let q_dst = self.buf_q.ptr as *mut f32;
-            if group_pad == group {
-                std::ptr::copy_nonoverlapping(q_f32, q_dst, t * h * VK_ATTN_HD);
+            let n_kv_pad = (n_kv + 63) & !63;
+            let tail = n_kv_pad - n_kv;
+            let q_bytes = t * h * VK_ATTN_HD * 4;
+            let k_contig = tail == 0 && (h_kv == 1 || k_head_stride == n_kv_pad * VK_ATTN_HD);
+            let v_contig = tail == 0 && v_stride == n_kv_pad;
+
+            let (zc_q, zc_k, zc_v, zc_out) = if self.zerocopy_enabled {
+                if let Some(ext) = self.ext_mem_host.as_ref() {
+                    let zq = if group_pad == group {
+                        VkHostBuf::try_import(&self.f, self.dev, ext, q_f32.cast(), q_bytes)
+                    } else {
+                        None
+                    };
+                    let zk = if k_contig {
+                        VkHostBuf::try_import(
+                            &self.f,
+                            self.dev,
+                            ext,
+                            k_base.cast(),
+                            h_kv * n_kv_pad * VK_ATTN_HD * 2,
+                        )
+                    } else {
+                        None
+                    };
+                    let zv = if v_contig {
+                        VkHostBuf::try_import(
+                            &self.f,
+                            self.dev,
+                            ext,
+                            vt_base.cast(),
+                            h_kv * VK_ATTN_HD * n_kv_pad * 2,
+                        )
+                    } else {
+                        None
+                    };
+                    let zo = if group_pad == group {
+                        VkHostBuf::try_import(&self.f, self.dev, ext, out.cast(), q_bytes)
+                    } else {
+                        None
+                    };
+                    (zq, zk, zv, zo)
+                } else {
+                    (None, None, None, None)
+                }
             } else {
-                // Non-multiple-of-8 GQA (e.g. Nanbeige4.3-3B `GQA = 6`): pad each KV head's
-                // query heads to `group_pad` (`8`) with finite zeros so all 256 shader lanes run
-                // exact FP32 online softmax with zero K/V overhead and zero divergence.
-                let pad_heads = group_pad - group;
-                for ti in 0..t {
-                    for g in 0..h_kv {
-                        let src_g = q_f32.add((ti * h + g * group) * VK_ATTN_HD);
-                        let dst_g = q_dst.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
-                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
-                        std::ptr::write_bytes(
-                            dst_g.add(group * VK_ATTN_HD),
-                            0,
-                            pad_heads * VK_ATTN_HD,
-                        );
+                (None, None, None, None)
+            };
+
+            if zc_q.is_none() {
+                let q_dst = self.buf_q.ptr as *mut f32;
+                if group_pad == group {
+                    std::ptr::copy_nonoverlapping(q_f32, q_dst, t * h * VK_ATTN_HD);
+                } else {
+                    // Non-multiple-of-8 GQA (e.g. Nanbeige4.3-3B `GQA = 6`): pad each KV head's
+                    // query heads to `group_pad` (`8`) with finite zeros so all 256 shader lanes run
+                    // exact FP32 online softmax with zero K/V overhead and zero divergence.
+                    let pad_heads = group_pad - group;
+                    for ti in 0..t {
+                        for g in 0..h_kv {
+                            let src_g = q_f32.add((ti * h + g * group) * VK_ATTN_HD);
+                            let dst_g = q_dst.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                            std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                            std::ptr::write_bytes(
+                                dst_g.add(group * VK_ATTN_HD),
+                                0,
+                                pad_heads * VK_ATTN_HD,
+                            );
+                        }
                     }
                 }
             }
 
             // Direct contiguous copy of K [H_kv, n_kv_pad, 128] and V^T [H_kv, 128, n_kv_pad]
             // (ZERO CPU transpose — the Adreno shader transposes V^T in LDS on the fly!).
-            let n_kv_pad = (n_kv + 63) & !63;
-            let tail = n_kv_pad - n_kv;
-            let k_dst = self.buf_k.ptr as *mut u16;
-            let v_dst = self.buf_v.ptr as *mut u16;
-            for g in 0..h_kv {
-                let kg_dst = k_dst.add(g * n_kv_pad * VK_ATTN_HD);
-                std::ptr::copy_nonoverlapping(
-                    k_base.add(g * k_head_stride),
-                    kg_dst,
-                    n_kv * VK_ATTN_HD,
-                );
-                if tail > 0 {
-                    std::ptr::write_bytes(kg_dst.add(n_kv * VK_ATTN_HD), 0, tail * VK_ATTN_HD);
-                }
-                let vg_dst = v_dst.add(g * VK_ATTN_HD * n_kv_pad);
-                for d in 0..VK_ATTN_HD {
-                    let vrow_src = vt_base.add((g * VK_ATTN_HD + d) * v_stride);
-                    let vrow_dst = vg_dst.add(d * n_kv_pad);
-                    std::ptr::copy_nonoverlapping(vrow_src, vrow_dst, n_kv);
-                    if tail > 0 {
-                        std::ptr::write_bytes(vrow_dst.add(n_kv), 0, tail);
+            if zc_k.is_none() {
+                let k_dst = self.buf_k.ptr as *mut u16;
+                if k_contig {
+                    std::ptr::copy_nonoverlapping(k_base, k_dst, h_kv * n_kv_pad * VK_ATTN_HD);
+                } else {
+                    for g in 0..h_kv {
+                        let kg_dst = k_dst.add(g * n_kv_pad * VK_ATTN_HD);
+                        std::ptr::copy_nonoverlapping(
+                            k_base.add(g * k_head_stride),
+                            kg_dst,
+                            n_kv * VK_ATTN_HD,
+                        );
+                        if tail > 0 {
+                            std::ptr::write_bytes(
+                                kg_dst.add(n_kv * VK_ATTN_HD),
+                                0,
+                                tail * VK_ATTN_HD,
+                            );
+                        }
                     }
                 }
             }
+            if zc_v.is_none() {
+                let v_dst = self.buf_v.ptr as *mut u16;
+                if v_contig {
+                    std::ptr::copy_nonoverlapping(vt_base, v_dst, h_kv * VK_ATTN_HD * n_kv_pad);
+                } else {
+                    for g in 0..h_kv {
+                        let vg_dst = v_dst.add(g * VK_ATTN_HD * n_kv_pad);
+                        for d in 0..VK_ATTN_HD {
+                            let vrow_src = vt_base.add((g * VK_ATTN_HD + d) * v_stride);
+                            let vrow_dst = vg_dst.add(d * n_kv_pad);
+                            std::ptr::copy_nonoverlapping(vrow_src, vrow_dst, n_kv);
+                            if tail > 0 {
+                                std::ptr::write_bytes(vrow_dst.add(n_kv), 0, tail);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let dset = if zc_q.is_some() || zc_k.is_some() || zc_v.is_some() || zc_out.is_some() {
+                let bi = |zc: &Option<VkHostBuf>, fallback: &VkBuf| -> VkDescriptorBufferInfo {
+                    if let Some(hb) = zc {
+                        VkDescriptorBufferInfo {
+                            buffer: hb.buf,
+                            offset: 0,
+                            range: hb.size,
+                        }
+                    } else {
+                        VkDescriptorBufferInfo {
+                            buffer: fallback.buf,
+                            offset: 0,
+                            range: fallback.size,
+                        }
+                    }
+                };
+                let bis = [
+                    bi(&zc_q, &self.buf_q),
+                    bi(&zc_k, &self.buf_k),
+                    bi(&zc_v, &self.buf_v),
+                    bi(&zc_out, &self.buf_out),
+                ];
+                self.update_f16_dset(self.dset_f16_zc, &bis);
+                self.dset_f16_zc
+            } else {
+                self.dset_f16
+            };
 
             let n_grp = (t + 7) / 8;
             let pc = PushConstants {
@@ -3607,23 +4106,33 @@ mod imp {
                 pad1: n_kv_pad as u32,       // k_stride_kv
                 pad2: gqa_groups,            // g_kv = gl_WorkGroupID.y / pad2
             };
-            self.dispatch_and_wait(
-                self.pipe_f16,
-                self.pl_f16,
-                self.dset_f16,
-                &pc,
-                n_grp as u32,
-                grid_y,
-            )?;
-            let out_src = self.buf_out.ptr as *const f32;
-            if group_pad == group {
-                std::ptr::copy_nonoverlapping(out_src, out, t * h * VK_ATTN_HD);
-            } else {
-                for ti in 0..t {
-                    for g in 0..h_kv {
-                        let src_g = out_src.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
-                        let dst_g = out.add((ti * h + g * group) * VK_ATTN_HD);
-                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+            let res =
+                self.dispatch_and_wait(self.pipe_f16, self.pl_f16, dset, &pc, n_grp as u32, grid_y);
+            let out_imported = zc_out.is_some();
+            if let Some(hb) = zc_out {
+                hb.destroy(&self.f, self.dev);
+            }
+            if let Some(hb) = zc_v {
+                hb.destroy(&self.f, self.dev);
+            }
+            if let Some(hb) = zc_k {
+                hb.destroy(&self.f, self.dev);
+            }
+            if let Some(hb) = zc_q {
+                hb.destroy(&self.f, self.dev);
+            }
+            res?;
+            if !out_imported {
+                let out_src = self.buf_out.ptr as *const f32;
+                if group_pad == group {
+                    std::ptr::copy_nonoverlapping(out_src, out, t * h * VK_ATTN_HD);
+                } else {
+                    for ti in 0..t {
+                        for g in 0..h_kv {
+                            let src_g = out_src.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                            let dst_g = out.add((ti * h + g * group) * VK_ATTN_HD);
+                            std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                        }
                     }
                 }
             }
@@ -3661,24 +4170,39 @@ mod imp {
             let gqa_groups = tiles_per_kv as u32;
             let grid_y = (h_pad / VK_ATTN_GQA) as u32;
             self.ensure_capacity(t, h_pad, h_kv, n_kv)?;
-            let q_dst = self.buf_q.ptr as *mut f32;
-            if group_pad == group {
-                std::ptr::copy_nonoverlapping(q_f32, q_dst, t * h * VK_ATTN_HD);
+            let q_bytes = t * h * VK_ATTN_HD * 4;
+            let (zc_q, zc_out) = if self.zerocopy_enabled && group_pad == group {
+                if let Some(ext) = self.ext_mem_host.as_ref() {
+                    let zq = VkHostBuf::try_import(&self.f, self.dev, ext, q_f32.cast(), q_bytes);
+                    let zo = VkHostBuf::try_import(&self.f, self.dev, ext, out.cast(), q_bytes);
+                    (zq, zo)
+                } else {
+                    (None, None)
+                }
             } else {
-                // Non-multiple-of-8 GQA (e.g. Nanbeige4.3-3B `GQA = 6`): pad each KV head's
-                // query heads to `group_pad` (`8`) with finite zeros so all 256 shader lanes run
-                // exact FP32 online softmax with zero K/V overhead and zero divergence.
-                let pad_heads = group_pad - group;
-                for ti in 0..t {
-                    for g in 0..h_kv {
-                        let src_g = q_f32.add((ti * h + g * group) * VK_ATTN_HD);
-                        let dst_g = q_dst.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
-                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
-                        std::ptr::write_bytes(
-                            dst_g.add(group * VK_ATTN_HD),
-                            0,
-                            pad_heads * VK_ATTN_HD,
-                        );
+                (None, None)
+            };
+
+            if zc_q.is_none() {
+                let q_dst = self.buf_q.ptr as *mut f32;
+                if group_pad == group {
+                    std::ptr::copy_nonoverlapping(q_f32, q_dst, t * h * VK_ATTN_HD);
+                } else {
+                    // Non-multiple-of-8 GQA (e.g. Nanbeige4.3-3B `GQA = 6`): pad each KV head's
+                    // query heads to `group_pad` (`8`) with finite zeros so all 256 shader lanes run
+                    // exact FP32 online softmax with zero K/V overhead and zero divergence.
+                    let pad_heads = group_pad - group;
+                    for ti in 0..t {
+                        for g in 0..h_kv {
+                            let src_g = q_f32.add((ti * h + g * group) * VK_ATTN_HD);
+                            let dst_g = q_dst.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                            std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                            std::ptr::write_bytes(
+                                dst_g.add(group * VK_ATTN_HD),
+                                0,
+                                pad_heads * VK_ATTN_HD,
+                            );
+                        }
                     }
                 }
             }
@@ -3693,9 +4217,10 @@ mod imp {
             let ks_dst = self.buf_ks.ptr as *mut u16;
             let vq_dst = self.buf_v.ptr as *mut u8;
             let vs_dst = self.buf_vs.ptr as *mut u16;
+            // Separate K and V split passes (3 sequential streams per loop instead of 6) for
+            // cleaner L1/prefetcher locality on Oryon.
             for g in 0..h_kv {
                 let kg_src = k8_base.add(g * k8_head_stride);
-                let vg_src = v8_base.add(g * v8_head_stride);
                 let g_off = g * kv_stride;
                 for p in 0..n_kv {
                     let row = g_off + p;
@@ -3704,6 +4229,18 @@ mod imp {
                         kq_dst.add(row * VK_ATTN_HD),
                         ks_dst.add(row * Q8_0_NBLK),
                     );
+                }
+                if tail > 0 {
+                    let row_tail = g_off + n_kv;
+                    std::ptr::write_bytes(kq_dst.add(row_tail * VK_ATTN_HD), 0, tail * VK_ATTN_HD);
+                    std::ptr::write_bytes(ks_dst.add(row_tail * Q8_0_NBLK), 0, tail * Q8_0_NBLK);
+                }
+            }
+            for g in 0..h_kv {
+                let vg_src = v8_base.add(g * v8_head_stride);
+                let g_off = g * kv_stride;
+                for p in 0..n_kv {
+                    let row = g_off + p;
                     split_q8_0_row_128(
                         vg_src.add(p * Q8_0_ROW_BYTES),
                         vq_dst.add(row * VK_ATTN_HD),
@@ -3712,12 +4249,56 @@ mod imp {
                 }
                 if tail > 0 {
                     let row_tail = g_off + n_kv;
-                    std::ptr::write_bytes(kq_dst.add(row_tail * VK_ATTN_HD), 0, tail * VK_ATTN_HD);
-                    std::ptr::write_bytes(ks_dst.add(row_tail * Q8_0_NBLK), 0, tail * Q8_0_NBLK);
                     std::ptr::write_bytes(vq_dst.add(row_tail * VK_ATTN_HD), 0, tail * VK_ATTN_HD);
                     std::ptr::write_bytes(vs_dst.add(row_tail * Q8_0_NBLK), 0, tail * Q8_0_NBLK);
                 }
             }
+
+            let dset = if zc_q.is_some() || zc_out.is_some() {
+                let bi = |zc: &Option<VkHostBuf>, fallback: &VkBuf| -> VkDescriptorBufferInfo {
+                    if let Some(hb) = zc {
+                        VkDescriptorBufferInfo {
+                            buffer: hb.buf,
+                            offset: 0,
+                            range: hb.size,
+                        }
+                    } else {
+                        VkDescriptorBufferInfo {
+                            buffer: fallback.buf,
+                            offset: 0,
+                            range: fallback.size,
+                        }
+                    }
+                };
+                let bis = [
+                    bi(&zc_q, &self.buf_q),
+                    VkDescriptorBufferInfo {
+                        buffer: self.buf_k.buf,
+                        offset: 0,
+                        range: self.buf_k.size,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: self.buf_ks.buf,
+                        offset: 0,
+                        range: self.buf_ks.size,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: self.buf_v.buf,
+                        offset: 0,
+                        range: self.buf_v.size,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: self.buf_vs.buf,
+                        offset: 0,
+                        range: self.buf_vs.size,
+                    },
+                    bi(&zc_out, &self.buf_out),
+                ];
+                self.update_q8_dset(self.dset_q8_zc, &bis);
+                self.dset_q8_zc
+            } else {
+                self.dset_q8
+            };
 
             let n_grp = if self.use_q8_dp4a {
                 (t + 7) / 8
@@ -3734,23 +4315,27 @@ mod imp {
                 pad1: 0,
                 pad2: gqa_groups, // g_kv = gl_WorkGroupID.y / pad2
             };
-            self.dispatch_and_wait(
-                self.pipe_q8,
-                self.pl_q8,
-                self.dset_q8,
-                &pc,
-                n_grp as u32,
-                grid_y,
-            )?;
-            let out_src = self.buf_out.ptr as *const f32;
-            if group_pad == group {
-                std::ptr::copy_nonoverlapping(out_src, out, t * h * VK_ATTN_HD);
-            } else {
-                for ti in 0..t {
-                    for g in 0..h_kv {
-                        let src_g = out_src.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
-                        let dst_g = out.add((ti * h + g * group) * VK_ATTN_HD);
-                        std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+            let res =
+                self.dispatch_and_wait(self.pipe_q8, self.pl_q8, dset, &pc, n_grp as u32, grid_y);
+            let out_imported = zc_out.is_some();
+            if let Some(hb) = zc_out {
+                hb.destroy(&self.f, self.dev);
+            }
+            if let Some(hb) = zc_q {
+                hb.destroy(&self.f, self.dev);
+            }
+            res?;
+            if !out_imported {
+                let out_src = self.buf_out.ptr as *const f32;
+                if group_pad == group {
+                    std::ptr::copy_nonoverlapping(out_src, out, t * h * VK_ATTN_HD);
+                } else {
+                    for ti in 0..t {
+                        for g in 0..h_kv {
+                            let src_g = out_src.add((ti * h_pad + g * group_pad) * VK_ATTN_HD);
+                            let dst_g = out.add((ti * h + g * group) * VK_ATTN_HD);
+                            std::ptr::copy_nonoverlapping(src_g, dst_g, group * VK_ATTN_HD);
+                        }
                     }
                 }
             }
@@ -5001,6 +5586,122 @@ mod imp {
             );
             assert!(cos_q8 >= 0.99999, "vk_attn GQA=6 Q8 cos {cos_q8} < 0.99999");
         }
+
+        #[test]
+        fn vk_attn_zerocopy_flag_and_alignment_checks() {
+            use super::super::parse_zerocopy_flag;
+            assert!(parse_zerocopy_flag("1"));
+            assert!(parse_zerocopy_flag("auto"));
+            assert!(parse_zerocopy_flag("on"));
+            assert!(parse_zerocopy_flag("true"));
+            assert!(!parse_zerocopy_flag("0"));
+            assert!(!parse_zerocopy_flag("off"));
+            assert!(!parse_zerocopy_flag("false"));
+            assert!(!parse_zerocopy_flag(" FALSE "));
+
+            assert!(host_import_eligible(0x10000, 4096, 4096));
+            assert!(host_import_eligible(0x10000, 8192, 4096));
+            assert!(!host_import_eligible(0, 4096, 4096));
+            assert!(!host_import_eligible(0x10000, 0, 4096));
+            assert!(!host_import_eligible(0x10004, 4096, 4096));
+            assert!(!host_import_eligible(0x10000, 4092, 4096));
+            assert!(!host_import_eligible(0x10000, 4096, 0));
+            assert!(!host_import_eligible(0x10000, 4096, 3000));
+        }
+
+        #[test]
+        fn vk_attn_live_adreno_zerocopy_and_staging_parity() {
+            let Ok(mut eng) = VkGqaAttn::open() else {
+                eprintln!(
+                    "[vk_attn] skipping live zero-copy test (Vulkan compute device unavailable)"
+                );
+                return;
+            };
+            // Allocate 4096-aligned contiguous Q, K, V^T, O buffers (n_kv = 128, T = 16, H = 16, H_kv = 2)
+            // so every buffer satisfies page alignment & tight-stride zero-copy eligibility when
+            // `VK_EXT_external_memory_host` is present, and hits the fast contiguous staging path
+            // on Turnip 26.3.1.
+            let (t, h, h_kv, n_kv, pos0, hd) =
+                (16usize, 16usize, 2usize, 128usize, 112usize, VK_ATTN_HD);
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            let alloc_aligned = |bytes: usize| -> (*mut u8, std::alloc::Layout) {
+                let lay = std::alloc::Layout::from_size_align(bytes, 4096).unwrap();
+                let ptr = unsafe { std::alloc::alloc_zeroed(lay) };
+                assert!(!ptr.is_null());
+                (ptr, lay)
+            };
+            let q_bytes = t * h * hd * 4;
+            let kv_bytes = h_kv * n_kv * hd * 2;
+            let (q_ptr, q_lay) = alloc_aligned(q_bytes);
+            let (k_ptr, k_lay) = alloc_aligned(kv_bytes);
+            let (vt_ptr, vt_lay) = alloc_aligned(kv_bytes);
+            let (o_on_ptr, o_on_lay) = alloc_aligned(q_bytes);
+            let (o_off_ptr, o_off_lay) = alloc_aligned(q_bytes);
+
+            let mut rng = 0x1234_5678_9abc_def0_u64;
+            unsafe {
+                let qs = std::slice::from_raw_parts_mut(q_ptr as *mut f32, t * h * hd);
+                for x in qs.iter_mut() {
+                    *x = lcg_f32(&mut rng);
+                }
+                let k_f32: Vec<f32> = (0..h_kv * n_kv * hd).map(|_| lcg_f32(&mut rng)).collect();
+                let ks = std::slice::from_raw_parts_mut(k_ptr as *mut u16, h_kv * n_kv * hd);
+                ops::fp32_to_fp16(&k_f32, ks);
+                let vt_f32: Vec<f32> = (0..h_kv * hd * n_kv).map(|_| lcg_f32(&mut rng)).collect();
+                let vts = std::slice::from_raw_parts_mut(vt_ptr as *mut u16, h_kv * hd * n_kv);
+                ops::fp32_to_fp16(&vt_f32, vts);
+
+                eng.set_zerocopy_enabled(true);
+                eng.run_gqa_f16_vt(
+                    t,
+                    h,
+                    h_kv,
+                    n_kv,
+                    pos0,
+                    scale,
+                    q_ptr as *const f32,
+                    k_ptr as *const u16,
+                    n_kv * hd,
+                    vt_ptr as *const u16,
+                    n_kv,
+                    o_on_ptr as *mut f32,
+                )
+                .expect("vk_attn zerocopy=on failed");
+
+                eng.set_zerocopy_enabled(false);
+                eng.run_gqa_f16_vt(
+                    t,
+                    h,
+                    h_kv,
+                    n_kv,
+                    pos0,
+                    scale,
+                    q_ptr as *const f32,
+                    k_ptr as *const u16,
+                    n_kv * hd,
+                    vt_ptr as *const u16,
+                    n_kv,
+                    o_off_ptr as *mut f32,
+                )
+                .expect("vk_attn zerocopy=off failed");
+
+                let o_on = std::slice::from_raw_parts(o_on_ptr as *const f32, t * h * hd);
+                let o_off = std::slice::from_raw_parts(o_off_ptr as *const f32, t * h * hd);
+                let (max_abs, cos) = compare_f32(o_on, o_off);
+                eprintln!(
+                    "[vk_attn zerocopy (ext_mem_host={})] on vs off: max_abs={max_abs:.3e} cos={cos:.8}",
+                    eng.has_external_memory_host()
+                );
+                assert!(max_abs < 1e-6, "zerocopy on vs off max_abs={max_abs}");
+                assert!(cos >= 0.999999, "zerocopy on vs off cos={cos}");
+
+                std::alloc::dealloc(q_ptr, q_lay);
+                std::alloc::dealloc(k_ptr, k_lay);
+                std::alloc::dealloc(vt_ptr, vt_lay);
+                std::alloc::dealloc(o_on_ptr, o_on_lay);
+                std::alloc::dealloc(o_off_ptr, o_off_lay);
+            }
+        }
     }
 }
 
@@ -5011,6 +5712,14 @@ mod imp {
     impl VkGqaAttn {
         pub fn open() -> Result<Box<Self>, String> {
             Err("vk-attn: Linux only".into())
+        }
+
+        pub fn has_external_memory_host(&self) -> bool {
+            false
+        }
+
+        pub fn zerocopy_enabled(&self) -> bool {
+            false
         }
     }
 

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "remote.h"
@@ -30,6 +31,7 @@
 typedef int   (*h64_open_fn)(const char *, remote_handle64 *);
 typedef int   (*h64_invoke_fn)(remote_handle64, uint32_t, remote_arg *);
 typedef int   (*h64_close_fn)(remote_handle64);
+typedef int   (*h64_control_fn)(remote_handle64, uint32_t, void *, uint32_t);
 typedef int   (*sess_control_fn)(uint32_t, void *, uint32_t);
 typedef void *(*rpcmem_alloc_fn)(int, uint32_t, int);
 typedef void  (*rpcmem_free_fn)(void *);
@@ -51,6 +53,7 @@ struct oxn_sess {
     int dom;                                 /* effective domain id */
     remote_handle64 handle;
     int handle_open;
+    int poll_mode;                           /* 1 if RPC_POLL_QOS enabled on this session */
     uint32_t vtcm;
     uint32_t nbuf;                           /* buffers in slot order: slot i == bufs[i] */
     struct oxn_buf bufs[OXN_MAX_SLOTS];
@@ -64,6 +67,7 @@ struct oxn_host {
     h64_open_fn open_;
     h64_invoke_fn invoke;
     h64_close_fn close_;
+    h64_control_fn hctl;                     /* optional: remote_handle64_control for RPC_POLL_QOS */
     sess_control_fn sctl;
     rpcmem_alloc_fn alloc;
     rpcmem_free_fn free_;
@@ -114,6 +118,7 @@ static int load_lib(struct oxn_host * h, char * err, size_t errlen) {
     SYM(h->open_, "remote_handle64_open");
     SYM(h->invoke, "remote_handle64_invoke");
     SYM(h->close_, "remote_handle64_close");
+    *(void **) &h->hctl = dlsym(h->lib, "remote_handle64_control"); /* optional */
     SYM(h->sctl, "remote_session_control");
     SYM(h->alloc, "rpcmem_alloc");
     SYM(h->free_, "rpcmem_free");
@@ -258,8 +263,25 @@ static int session_open(struct oxn_host * h, int si, char * err, size_t errlen) 
     return 0;
 }
 
+/* Parse OXN_POLL_MODE: default ON (10000 us, the FastRPC RPC_POLL_QOS max);
+ * "0"/"off"/"false" disables; a positive integer > 1 sets latency in us (clamped to 10000). */
+static uint32_t poll_mode_latency_us(void) {
+    const char * env = getenv("OXN_POLL_MODE");
+    if (!env || !*env) return 10000u;
+    if (strcmp(env, "0") == 0 || strcasecmp(env, "off") == 0 || strcasecmp(env, "false") == 0)
+        return 0u;
+    if (strcmp(env, "1") == 0 || strcasecmp(env, "on") == 0 || strcasecmp(env, "true") == 0)
+        return 10000u;
+    char * end = NULL;
+    unsigned long v = strtoul(env, &end, 10);
+    if (end == env || *end != '\0') return 10000u;
+    if (v == 0) return 0u;
+    return v > 10000ul ? 10000u : (uint32_t) v;
+}
+
 /* ECHO and START of session si. START: VTCM and HMX as before; the resource mode is HOLD for one session and
- * PEROP for several. */
+ * PEROP for several. After START, enable FastRPC poll mode (RPC_POLL_QOS / FASTRPC_POLL_MODE) unless
+ * disabled via OXN_POLL_MODE=0; unsupported kernels/libraries are silently ignored. */
 static int session_start(struct oxn_host * h, int si, int n_sessions, char * err, size_t errlen) {
     struct oxn_rsp r;
     const uint32_t a0[1] = { 7 };
@@ -272,6 +294,16 @@ static int session_start(struct oxn_host * h, int si, int n_sessions, char * err
     if (r.v[1] != 1) {
         set_err(err, errlen, "session %d: START reports HMX %u (need 1)", si, (unsigned) r.v[1]);
         return -8;
+    }
+    const uint32_t poll_us = poll_mode_latency_us();
+    if (poll_us > 0 && h->hctl) {
+        struct remote_rpc_control_latency lat;
+        memset(&lat, 0, sizeof lat);
+        lat.enable = RPC_POLL_QOS;
+        lat.latency = poll_us;
+        if (h->hctl(h->s[si].handle, DSPRPC_CONTROL_LATENCY, &lat, (uint32_t) sizeof lat) == AEE_SUCCESS) {
+            h->s[si].poll_mode = 1;
+        }
     }
     return 0;
 }
