@@ -1306,9 +1306,11 @@ impl<'a> Engine<'a> {
         let tap_last = self.hidden_tap.has_layer(nl - 1);
         #[cfg(feature = "npu-prefill")]
         let dual_ok = {
-            let env_on = std::env::var("OXE_DUAL_MICROBATCH")
-                .map(|v| v.trim() != "0")
-                .unwrap_or(false);
+            let env_on = self.dual_microbatch.unwrap_or_else(|| {
+                std::env::var("OXE_DUAL_MICROBATCH")
+                    .map(|v| v.trim() != "0")
+                    .unwrap_or(false)
+            });
             let vk_active = !matches!(
                 crate::vk_attn::VkAttnMode::from_env(),
                 crate::vk_attn::VkAttnMode::Off

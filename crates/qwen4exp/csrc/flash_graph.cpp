@@ -13782,7 +13782,13 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                              (uint64_t) c->opts.fixed_attn | (uint64_t) c->opts.shexp_first << 8 | (uint64_t) c->opts.batch_min_tokens << 16 |
                              (uint64_t) (c->dflash_taps.active ? (1 + c->dflash_taps.tap_mode) : 0) << 37 |
                              (uint64_t) (skip_output ? 1 : 0) << 39 | (uint64_t) c->opts.rs_view << 40 | (uint64_t) c->opts.fuse << 48};
-    const bool reuse = cacheable && dslot->valid && std::memcmp(key, dslot->key, sizeof key) == 0;
+    const bool use_plain_galloc = (dslot == &c->dcs[0]);
+    // All verify slots (dcs[1..]) share ONE `c->verify_galloc`. Because `ggml_gallocr_alloc_graph`
+    // skips tensors whose `tensor->data` is already non-null, a cached verify slot whose shared
+    // buffer was taken/reallocated by another width holds dangling `tensor->data` pointers and
+    // MUST rebuild fresh unallocated tensors rather than calling `ggml_gallocr_alloc_graph` on it.
+    const bool galloc_valid = !dslot || use_plain_galloc || (c->verify_galloc_owner == dslot);
+    const bool reuse = cacheable && dslot->valid && galloc_valid && std::memcmp(key, dslot->key, sizeof key) == 0;
     if (dslot) c->cur_dc = dslot;
     c->dflash_taps.prepare(n_tokens, m.shape.embedding);
     const auto tt0 = std::chrono::steady_clock::now();
@@ -13863,7 +13869,6 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     lap(0, tt);
     // Collapse redundant dcs arenas: dcs[0] (plain T=1) keeps its own gallocr; all verify widths
     // T=1..8 (and any cached plain T=2..8) share ONE `verify_galloc` with owner tracking (-150..220 MiB).
-    const bool use_plain_galloc = (dslot == &c->dcs[0]);
     ggml_gallocr_t ga = c->galloc;
     bool need_alloc = !reuse;
     if (dslot) {

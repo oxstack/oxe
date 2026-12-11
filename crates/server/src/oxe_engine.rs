@@ -361,8 +361,8 @@ impl OxeEngine {
             )?;
             let drv = NanbeigeSpecDriver::new(plan.desc.n_embd, loop1_d, max_sam);
             eprintln!(
-                "oxe-server: Nanbeige zero-RAM lossless SAM + Loop-1-cached self-speculation on (loop1_depth {}, sam_max {}, sam={})",
-                drv.depth, drv.max_sam_depth, drv.sam_enabled
+                "oxe-server: Nanbeige zero-RAM lossless speculation on (sam={}, sam_max {}, loop1={}, loop1_depth {})",
+                drv.sam_enabled, drv.max_sam_depth, drv.loop1_enabled, drv.depth
             );
             (eng, None, None, Some(drv))
         } else {

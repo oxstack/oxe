@@ -4082,6 +4082,7 @@ mod tests {
         let cpu_kv8_logits = cpu_kv8.logits().to_vec();
 
         let mut dual_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts).unwrap();
+        dual_kv8.set_dual_microbatch(Some(true));
         let be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
             8 << 20,
             1,
