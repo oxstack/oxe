@@ -61,7 +61,7 @@ pub use prefill::{head_logits, PfCounts};
 /// or default arithmetic path): every state cache of the previous epoch is then orphaned. The
 /// golden-state test `tests::longctx::numerics_epoch_golden_state` reads this constant and fails
 /// when the state changes without a bump (or after a bump without a new golden).
-pub const NUMERICS_EPOCH: u32 = 1;
+pub const NUMERICS_EPOCH: u32 = 2;
 
 /// The kernel path this process computes on (P2 review): target, the CPU features the kernels
 /// are built for and the machine has, and a probe of the C library's math functions (the golden
