@@ -2105,6 +2105,8 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
+#include "qsa_union.inc"
+
 static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     const auto *q = dst->src[0], *k = dst->src[1], *v = dst->src[2], *mask = dst->src[3];
     const bool is_q80 = k->type == GGML_TYPE_Q8_0;
@@ -2217,7 +2219,18 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     thread_local std::vector<float> all_M;
     thread_local std::vector<float> all_S;
     thread_local std::vector<float> all_O;
+    // Optional Adreno Vulkan QSA offload (auto-falls back to CPU Union-Pool QSA if unset/failed).
+    if (n_rows >= 8 && groups == 8 && is_q80 && is_compact_sel) {
+        if (qsa_vk_try_dispatch(dst, q, k, v, mask, ith, nth, scale, v_q40) == 0) {
+            return;
+        }
+    }
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    // Wave 3B: CPU 16-token Union-Pool QSA Turbo (`OXE_QSA_UNION=0` escape hatch).
+    if (n_rows >= 8 && groups == 8 && is_q80 && is_compact_sel && qsa_union_enabled()) {
+        qwen4_attention_qsa_union(dst, q, k, v, mask, ith, nth, scale, v_q40);
+        return;
+    }
     if (n_rows >= 4 && groups == 8 && is_q80 && is_compact_sel) {
         const int64_t n_tb = (n_rows + 3) / 4;
         const int64_t units_qt = n_tb * n_kvh;

@@ -19,6 +19,7 @@ pub mod npu_rows;
 pub mod plan;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
+pub mod vk_attn;
 pub mod weights;
 
 #[cfg(test)]

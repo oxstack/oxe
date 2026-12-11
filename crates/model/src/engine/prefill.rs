@@ -2795,6 +2795,86 @@ impl<'a> Engine<'a> {
                 None,
             );
         }
+        // Wave 3B: optional Adreno Vulkan Dense GQA FlashAttention-2 (`OXE_VK_ATTN=1|auto|0`,
+        // auto-falling back to CPU `pfg_kq_f32` if unavailable or `n_kv < 1024`).
+        let vk_mode = crate::vk_attn::VkAttnMode::from_env();
+        let vk_allow_auto = !d.has_qk_norm && self.pf_attn == pfattn::PfAttn::Auto;
+        if !trace
+            && matches!(self.kv, KvType::F16 | KvType::KV8)
+            && vk_mode.should_try(p0 + n, hd, group, vk_allow_auto)
+        {
+            if tid == 0 {
+                let scale = 1.0 / (hd as f32).sqrt();
+                let ok = unsafe {
+                    match self.kv {
+                        KvType::F16 => crate::vk_attn::try_run_f16_vt(
+                            n,
+                            nh,
+                            nkv,
+                            p0 + n,
+                            p0,
+                            scale,
+                            pf.qf.p(0),
+                            self.kcache.ptr_at(ai * kv_len),
+                            self.n_ctx * hd,
+                            self.vcache.ptr_at(self.vrow(ai, 0)),
+                            self.v_stride,
+                            pf.o.p(0),
+                        ),
+                        KvType::KV8 => {
+                            let rb = kv8::row_bytes(hd);
+                            crate::vk_attn::try_run_q8(
+                                n,
+                                nh,
+                                nkv,
+                                p0 + n,
+                                p0,
+                                scale,
+                                pf.qf.p(0),
+                                self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                                self.n_ctx * rb,
+                                self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                                self.n_ctx * rb,
+                                pf.o.p(0),
+                            )
+                        }
+                        _ => false,
+                    }
+                };
+                crate::vk_attn::set_last_ok(ok);
+            }
+            self.bar(ctx, pf, PH_ATT_CORE_TILED);
+            if crate::vk_attn::last_ok() {
+                for t in share(pf, ts, n, 2, tid) {
+                    unsafe {
+                        for h in 0..nh {
+                            let gsrc = self.pf_gate(pf, t, h);
+                            ops::sigmoid(gsrc, &mut ts.gsig);
+                            let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
+                            for dd in 0..hd {
+                                o[dd] *= ts.gsig[dd];
+                            }
+                        }
+                    }
+                }
+                self.bar(ctx, pf, PH_ATT_CORE_TILED);
+                #[cfg(any(test, feature = "f32-reference"))]
+                self.pf_attn_check(ctx, pf, ts, l, n, p0);
+                return self.pf_mixer_out(
+                    ctx,
+                    pf,
+                    ts,
+                    l,
+                    n,
+                    out,
+                    att_w,
+                    "attn_output",
+                    PH_ATT_OUT_QUANT,
+                    PH_ATT_OUT_DENSE,
+                    None,
+                );
+            }
+        }
         // PREFILL-LONG: fa2 units exist only when a token of this pass reaches beyond the cutoff
         // (`pf.cap` under fa2: PFA_MIN_KV or the auto cutoff; pf.fa2 implies f16 KV, no trace, no
         // f32 reference); the rest stays on today's kernels

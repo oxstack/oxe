@@ -50,6 +50,7 @@ pub mod stream;
 pub mod trace;
 pub mod uring;
 pub mod vk_prefill;
+pub mod vk_qsa;
 
 pub const KERNEL_CFLAGS: &str = env!("OXF_KERNEL_CFLAGS");
 pub const ENGINE_COMMIT: &str = env!("OXE_GIT_COMMIT");
