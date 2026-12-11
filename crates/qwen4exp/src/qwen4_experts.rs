@@ -1688,6 +1688,7 @@ impl Qwen4Experts {
         // SwapFree is plentiful. Cap strictly below `MemTotal - os_floor - self_rss` so the engine
         // never exceeds physical RAM.
         let mi = read_meminfo();
+        let avail = mi.avail;
         let has_swap = mi.swap_free >= (2u64 << 30);
         let os_floor = if has_swap {
             1024u64 << 20
