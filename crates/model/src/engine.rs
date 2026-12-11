@@ -1246,6 +1246,16 @@ fn lane_chunk(w: &WeightRef) -> usize {
     ((24 * 1024 / rb) / 8 * 8).max(8)
 }
 
+/// Rows per L2-resident verify-lane chunk when `n > VL_MAX_LANES` (`T = 9..16`):
+/// keeps weights `<= 256 KiB` per core so pass 2 (`l0 = 8..16`) hits 100% L2 cache instead of
+/// evicting and re-reading DRAM, while amortizing `oxe_vl` activation hoisting across row groups.
+#[inline]
+fn vl_l2_chunk(w: &WeightRef) -> usize {
+    let nr = if w.is_f32() { 1 } else { w.qtype().nr() };
+    let rb = (w.bytes / w.n_expert / w.rows.max(1)).max(1);
+    ((256 * 1024 / rb) / nr * nr).max(nr)
+}
+
 impl<'a> Engine<'a> {
     /// Experimental opt-in. The caller independently verifies `source_sha` for
     /// `g.path`; it must match this engine's loaded CPU model. Exclusive access
@@ -4145,13 +4155,17 @@ impl<'a> Engine<'a> {
                 return;
             }
         }
-        let ch = lane_chunk(w);
+        let ch = if vl && n > kernels_sys::VL_MAX_LANES {
+            vl_l2_chunk(w)
+        } else {
+            lane_chunk(w)
+        };
         let mut r = rows.start;
         while r < rows.end {
             let c = ch.min(rows.end - r);
             let mut l0 = 0;
             while l0 < n {
-                // more than VL_MAX_LANES lanes: lane groups of up to 4 on the chunk while it is in cache
+                // more than VL_MAX_LANES lanes: lane groups of up to 8 on the L2-resident chunk while it is in cache
                 let g = if vl {
                     (n - l0).min(kernels_sys::VL_MAX_LANES)
                 } else {
@@ -7729,9 +7743,19 @@ impl<'a> Engine<'a> {
                 }
             }
         } else {
+            let n_mask = mask.count_ones() as usize;
+            let head_step = if self.dec_vl & VL_HEAD != 0
+                && n_mask > kernels_sys::VL_MAX_LANES
+                && !w.is_f32()
+            {
+                let nr = w.qtype().nr();
+                ((self.plan.head_chunk.min(vl_l2_chunk(&w))) / nr * nr).max(nr)
+            } else {
+                self.plan.head_chunk
+            };
             let mut r = rows.start;
             while r < rows.end && mask != 0 {
-                let c = self.plan.head_chunk.min(rows.end - r);
+                let c = head_step.min(rows.end - r);
                 self.prof_w(&w, c);
                 // OD-6b: the chunk's rows for every lane of the mask at once (lane groups of up to 8)
                 let mut done = 0u32;
@@ -8614,6 +8638,241 @@ mod w4c_oryon_tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn vl_k_tiled_q80_q4k_q6k_large_k_bitwise_exact() {
+        // Verify K-tiled oxe_vl_{q80,q4k,q6k} matches ggml_gemv bit-for-bit at K > MAX_PRE_NB
+        // (DSpark/DFlash2 K=8192/10240/15360 and Nanbeige ffn_down K=10752).
+        let mut state = 0x5eed_cafe_1234_5678u64;
+        let mut next_u32 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as u32
+        };
+
+        for ty in [QType::Q8_0, QType::Q4K, QType::Q6K] {
+            if !kernels_sys::gemv_lanes_has(ty) {
+                continue;
+            }
+            let nr = ty.nr();
+            let ncols = nr * 3;
+            let at = ty.act();
+            for &k in &[8192usize, 10240, 10752, 15360] {
+                let rbw = ty.row_bytes(k);
+                let bb = ty.block_bytes();
+                let nb = k / ty.qk();
+                let mut rows = vec![0u8; ncols * rbw];
+                for r in 0..ncols {
+                    for b in 0..nb {
+                        let blk = &mut rows[r * rbw + b * bb..r * rbw + (b + 1) * bb];
+                        for byte in blk.iter_mut() {
+                            *byte = (next_u32() & 0xff) as u8;
+                        }
+                        // Replace f16 scale headers with finite non-NaN f16 values.
+                        let d_bits: u16 = 0x3400 + ((next_u32() & 0x03ff) as u16); // ~0.25..0.5
+                        match ty {
+                            QType::Q8_0 => {
+                                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                            }
+                            QType::Q4K => {
+                                let dm_bits: u16 = 0x3000 + ((next_u32() & 0x03ff) as u16);
+                                blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                                blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                            }
+                            QType::Q6K => {
+                                blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                let mut packed = vec![0u8; rows.len()];
+                kernels_sys::repack(ty, &rows, &mut packed, ncols, k);
+
+                let act_rb = at.bytes(k);
+                let n_lanes = kernels_sys::VL_MAX_LANES;
+                let mut acts_buf = vec![0u8; n_lanes * act_rb];
+                let mut refs = vec![0.0f32; n_lanes * ncols];
+                let mut x = vec![0.0f32; k];
+                for l in 0..n_lanes {
+                    for v in &mut x {
+                        let u = (next_u32() as f32) * (1.0 / (u32::MAX as f32));
+                        *v = (u - 0.5) * 4.0;
+                    }
+                    kernels_sys::quantize_act(at, &x, &mut acts_buf[l * act_rb..(l + 1) * act_rb]);
+                    kernels_sys::gemv(
+                        ty,
+                        k,
+                        &mut refs[l * ncols..(l + 1) * ncols],
+                        &packed,
+                        &acts_buf[l * act_rb..(l + 1) * act_rb],
+                    );
+                }
+
+                // 1) Dedicated 1-lane entry point
+                let mut out1 = vec![f32::NAN; ncols];
+                // SAFETY: packed holds ncols rows of k weights; acts_buf[0..act_rb] is valid.
+                unsafe {
+                    kernels_sys::gemv_1lane_raw(
+                        ty,
+                        k,
+                        out1.as_mut_ptr(),
+                        packed.as_ptr(),
+                        acts_buf.as_ptr(),
+                        ncols,
+                    );
+                }
+                assert!(
+                    same_bits(&out1, &refs[..ncols]),
+                    "K-tiled gemv_1lane_raw mismatch for {ty:?} K={k}"
+                );
+
+                // 2) Verify-lane entry point for all nl = 1..=8 (covering odd/even & NP=1..4)
+                for nl in 1..=n_lanes {
+                    let mut out = vec![f32::NAN; nl * ncols];
+                    let outs: Vec<*mut f32> =
+                        (0..nl).map(|j| out[j * ncols..].as_mut_ptr()).collect();
+                    let acts: Vec<*const u8> =
+                        (0..nl).map(|j| acts_buf[j * act_rb..].as_ptr()).collect();
+                    // SAFETY: valid buffers for all nl lanes.
+                    assert!(unsafe {
+                        kernels_sys::gemv_lanes_raw(ty, k, &outs, packed.as_ptr(), &acts, ncols)
+                    });
+                    for j in 0..nl {
+                        assert!(
+                            same_bits(
+                                &out[j * ncols..(j + 1) * ncols],
+                                &refs[j * ncols..(j + 1) * ncols]
+                            ),
+                            "K-tiled gemv_lanes_raw mismatch for {ty:?} K={k} nl={nl} lane={j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vl_l2_chunk_t9_to_t16_bitwise_exact() {
+        // Verify vl_l2_chunk keeps each chunk <= 256 KiB aligned to nr and T=1..=16 two-pass
+        // chunked verify-lane GEMV is 100% bit-exact against single-lane ggml_gemv.
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        let mut next_u32 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as u32
+        };
+
+        for ty in [QType::Q8_0, QType::Q4K, QType::Q6K] {
+            if !kernels_sys::gemv_lanes_has(ty) {
+                continue;
+            }
+            let nr = ty.nr();
+            let k = 4096usize;
+            let rbw = ty.row_bytes(k);
+            let ncols = 256usize;
+            let wref = WeightRef {
+                ptr: 0,
+                layout: crate::weights::Layout::Packed(ty),
+                k,
+                rows: ncols,
+                n_expert: 1,
+                bytes: ncols * rbw,
+            };
+            let ch = vl_l2_chunk(&wref);
+            assert_eq!(ch % nr, 0);
+            assert!(ch >= nr);
+            assert!(ch * rbw <= 256 * 1024 || ch == nr);
+
+            let bb = ty.block_bytes();
+            let nb = k / ty.qk();
+            let mut rows = vec![0u8; ncols * rbw];
+            for r in 0..ncols {
+                for b in 0..nb {
+                    let blk = &mut rows[r * rbw + b * bb..r * rbw + (b + 1) * bb];
+                    for byte in blk.iter_mut() {
+                        *byte = (next_u32() & 0xff) as u8;
+                    }
+                    let d_bits: u16 = 0x3400 + ((next_u32() & 0x03ff) as u16);
+                    match ty {
+                        QType::Q8_0 => blk[0..2].copy_from_slice(&d_bits.to_le_bytes()),
+                        QType::Q4K => {
+                            let dm_bits: u16 = 0x3000 + ((next_u32() & 0x03ff) as u16);
+                            blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                            blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                        }
+                        QType::Q6K => blk[208..210].copy_from_slice(&d_bits.to_le_bytes()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let mut packed = vec![0u8; rows.len()];
+            kernels_sys::repack(ty, &rows, &mut packed, ncols, k);
+
+            let at = ty.act();
+            let act_rb = at.bytes(k);
+            let mut acts_buf = vec![0u8; MAX_LANES * act_rb];
+            let mut refs = vec![0.0f32; MAX_LANES * ncols];
+            let mut x = vec![0.0f32; k];
+            for l in 0..MAX_LANES {
+                for v in &mut x {
+                    let u = (next_u32() as f32) * (1.0 / (u32::MAX as f32));
+                    *v = (u - 0.5) * 3.0;
+                }
+                kernels_sys::quantize_act(at, &x, &mut acts_buf[l * act_rb..(l + 1) * act_rb]);
+                kernels_sys::gemv(
+                    ty,
+                    k,
+                    &mut refs[l * ncols..(l + 1) * ncols],
+                    &packed,
+                    &acts_buf[l * act_rb..(l + 1) * act_rb],
+                );
+            }
+
+            // Exercise T = 9..=16 two-pass L2-chunked strip-mining.
+            for n in [9usize, 12, 15, MAX_LANES] {
+                let mut outs_buf = vec![f32::NAN; n * ncols];
+                let mut r = 0usize;
+                while r < ncols {
+                    let c = ch.min(ncols - r);
+                    let mut l0 = 0usize;
+                    while l0 < n {
+                        let g = (n - l0).min(kernels_sys::VL_MAX_LANES);
+                        let go: Vec<*mut f32> = (0..g)
+                            .map(|i| outs_buf[(l0 + i) * ncols + r..].as_mut_ptr())
+                            .collect();
+                        let ga: Vec<*const u8> = (0..g)
+                            .map(|i| acts_buf[(l0 + i) * act_rb..].as_ptr())
+                            .collect();
+                        // SAFETY: disjoint row chunks and lane buffers.
+                        assert!(unsafe {
+                            kernels_sys::gemv_lanes_raw(
+                                ty,
+                                k,
+                                &go,
+                                packed[r * rbw..].as_ptr(),
+                                &ga,
+                                c,
+                            )
+                        });
+                        l0 += g;
+                    }
+                    r += c;
+                }
+                for l in 0..n {
+                    assert!(
+                        same_bits(
+                            &outs_buf[l * ncols..(l + 1) * ncols],
+                            &refs[l * ncols..(l + 1) * ncols],
+                        ),
+                        "L2-chunked T={n} GEMV mismatch for {ty:?} lane={l}"
+                    );
+                }
+            }
+        }
     }
 }
 
