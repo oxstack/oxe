@@ -125,7 +125,6 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_PLE_CACHE_MB` | qwen4exp/src/ple_io.rs | integer MiB (`0` = uncached `io_uring`); unset or unparsable: `64` | bounded Clock row-cache budget for `per_layer_token_embd.weight` | tuning |
 | `OXE_DUAL_MICROBATCH` | qwen4exp/src/graph.rs | `0` disables; `1` or unset: on (when NPU prefill active and `nt >= 128`) | two-microbatch CPU↔HMX prefill pipelining (DeepSeek-style DualPipe overlap across Layers 2..39) | experiment |
 | `OXE_EX_POOL` | qwen4exp/src/graph.rs | `0` disables (OpenMP fallback); `1` or unset: on | runs Qwen4 `ex_run` on a persistent L2-cluster-strided `sched::Pool` (~200 ns spin barriers) | experiment |
-| `OXE_QSA_VERIFY_UNION` | qwen4exp/csrc/flash_graph.cpp | `0` disables; `1` or unset: on | Exact Union-Pool Verify QSA (reads each shared K/V row once across active verify lanes) | experiment |
 | `OXE_DIRECT_NPU_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | fuses RMSNorm directly into Hexagon NPU ping-pong `act` tiles on single-session prefill | experiment |
 | `OXE_MID_VERIFY_DROP` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | lossless progressive lane dropping during linear verify once an earlier draft token diverges | experiment |
 | `OXE_MOE_MULTIWAVE` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | multi-wave asynchronous HMX/CPU MoE batching during prefill | experiment |
