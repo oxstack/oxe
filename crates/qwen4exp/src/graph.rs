@@ -878,10 +878,258 @@ impl Drop for GraphModel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KvTensorKind {
+    /// Per-position row tensor (`k_l`, `v_l`, legacy `ik_l`): `row_bytes` bytes per token position.
+    PerPos { off: usize, row_bytes: usize },
+    /// Pooled-4 indexer key tensor (`pk_l`, `KPOOL = 4`): `pool_row_bytes` bytes per 4-token pool
+    /// group (`pool_row_bytes % 4 == 0`, serialized as `pool_row_bytes / 4` bytes per position).
+    Pooled4 { off: usize, pool_row_bytes: usize },
+}
+
+impl KvTensorKind {
+    #[inline]
+    pub(crate) fn row_bytes_per_pos(self) -> usize {
+        match self {
+            Self::PerPos { row_bytes, .. } => row_bytes,
+            Self::Pooled4 { pool_row_bytes, .. } => pool_row_bytes / 4,
+        }
+    }
+}
+
+struct KvLayout {
+    sbuf_base: *mut u8,
+    sbuf_len: usize,
+    n_ctx: usize,
+    row_bytes: usize,
+    tensors: Vec<KvTensorKind>,
+}
+
+// SAFETY: `GraphCtx` owns `c` and `sbuf_base` exclusively (`GraphCtx: Send`).
+unsafe impl Send for KvLayout {}
+
+impl KvLayout {
+    /// Discover exact per-layer KV (`k_l`, `v_l`) and compact pooled-key (`pk_l`) offsets/strides
+    /// inside `c->sbuf` at context creation using `fg_ctx_save_compact_cb` (zero bytes copied,
+    /// zero hardcoded offsets, automatically adapts to Q8_0/Q4_0 V-cache).
+    unsafe fn probe(c: *mut FgCtx, n_ctx: usize) -> Option<Self> {
+        if n_ctx < 4 {
+            return None;
+        }
+        let sbuf_base = fg_ctx_state_data(c) as *mut u8;
+        let sbuf_len = fg_ctx_state_bytes(c);
+        if sbuf_base.is_null() || sbuf_len == 0 {
+            return None;
+        }
+        extern "C" fn collect_cb(user: *mut c_void, data: *const c_char, n: usize) -> c_int {
+            // SAFETY: `user` points to `Vec<(usize, usize)>` alive for this call.
+            let out = unsafe { &mut *(user as *mut Vec<(usize, usize)>) };
+            out.push((data as usize, n));
+            0
+        }
+        let collect = |ctx: *mut FgCtx| -> Option<Vec<(usize, usize)>> {
+            let mut spans = Vec::new();
+            let rc = fg_ctx_save_compact_cb(
+                ctx,
+                collect_cb,
+                &mut spans as *mut Vec<(usize, usize)> as *mut c_void,
+            );
+            (rc == 0).then_some(spans)
+        };
+
+        let s0 = collect(c)?;
+        let n_kv = s0.iter().take_while(|&&(_, len)| len == 0).count();
+        if n_kv == 0 {
+            return None;
+        }
+        let (s1, s4) = {
+            let one = [0i32; 1];
+            fg_ctx_set_tokens(c, one.as_ptr(), 1);
+            let r1 = collect(c);
+            let four = [0i32; 4];
+            fg_ctx_set_tokens(c, four.as_ptr(), 4);
+            let r4 = collect(c);
+            // Always restore clean empty token state (`pos = 0, fresh = true, gdn_bank = 0`).
+            fg_ctx_set_tokens(c, std::ptr::null(), 0);
+            (r1?, r4?)
+        };
+        if s1.len() < n_kv || s4.len() < n_kv {
+            return None;
+        }
+        let base_addr = sbuf_base as usize;
+        let mut tensors = Vec::with_capacity(n_kv);
+        let mut row_bytes_total = 0usize;
+        for i in 0..n_kv {
+            let addr = s0[i].0;
+            if addr == 0 || s1[i].0 != addr || s4[i].0 != addr {
+                return None;
+            }
+            if addr < base_addr || addr >= base_addr + sbuf_len {
+                return None;
+            }
+            let off = addr - base_addr;
+            if s1[i].1 > 0 {
+                let rb = s1[i].1;
+                if s4[i].1 != 4 * rb || off.checked_add(n_ctx.checked_mul(rb)?)? > sbuf_len {
+                    return None;
+                }
+                let kind = KvTensorKind::PerPos { off, row_bytes: rb };
+                row_bytes_total = row_bytes_total.checked_add(kind.row_bytes_per_pos())?;
+                tensors.push(kind);
+            } else if s4[i].1 > 0 && s4[i].1 % 4 == 0 {
+                let prb = s4[i].1;
+                let n_pk = n_ctx / 4 + 1;
+                if off.checked_add(n_pk.checked_mul(prb)?)? > sbuf_len {
+                    return None;
+                }
+                let kind = KvTensorKind::Pooled4 {
+                    off,
+                    pool_row_bytes: prb,
+                };
+                row_bytes_total = row_bytes_total.checked_add(kind.row_bytes_per_pos())?;
+                tensors.push(kind);
+            } else {
+                return None;
+            }
+        }
+        Some(Self {
+            sbuf_base,
+            sbuf_len,
+            n_ctx,
+            row_bytes: row_bytes_total,
+            tensors,
+        })
+    }
+}
+
+pub(crate) fn kv_slab_save(
+    slab: &[u8],
+    n_ctx: usize,
+    tensors: &[KvTensorKind],
+    a: usize,
+    b: usize,
+    w: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    if a > b || b > n_ctx {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("kv_rows_save range [{a}, {b}) out of bounds (n_ctx={n_ctx})"),
+        ));
+    }
+    if a == b {
+        return Ok(());
+    }
+    for &t in tensors {
+        match t {
+            KvTensorKind::PerPos { off, row_bytes } => {
+                let s0 = off + a * row_bytes;
+                let s1 = off + b * row_bytes;
+                w.write_all(&slab[s0..s1])?;
+            }
+            KvTensorKind::Pooled4 {
+                off,
+                pool_row_bytes,
+            } => {
+                let q_bytes = pool_row_bytes / 4;
+                if a % 4 == 0 {
+                    let g0 = a / 4;
+                    let g1 = b / 4;
+                    if g1 > g0 {
+                        let s0 = off + g0 * pool_row_bytes;
+                        let s1 = off + g1 * pool_row_bytes;
+                        w.write_all(&slab[s0..s1])?;
+                    }
+                    let tail = b - g1 * 4;
+                    if tail > 0 {
+                        let zeros = vec![0u8; tail * q_bytes];
+                        w.write_all(&zeros)?;
+                    }
+                } else {
+                    for p in a..b {
+                        let g = p / 4;
+                        let q = p % 4;
+                        if (g + 1) * 4 <= b {
+                            let s0 = off + g * pool_row_bytes + q * q_bytes;
+                            w.write_all(&slab[s0..s0 + q_bytes])?;
+                        } else {
+                            let zeros = vec![0u8; q_bytes];
+                            w.write_all(&zeros)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn kv_slab_load(
+    slab: &mut [u8],
+    n_ctx: usize,
+    tensors: &[KvTensorKind],
+    a: usize,
+    b: usize,
+    r: &mut dyn std::io::Read,
+) -> std::io::Result<()> {
+    if a > b || b > n_ctx {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("kv_rows_load range [{a}, {b}) out of bounds (n_ctx={n_ctx})"),
+        ));
+    }
+    if a == b {
+        return Ok(());
+    }
+    for &t in tensors {
+        match t {
+            KvTensorKind::PerPos { off, row_bytes } => {
+                let s0 = off + a * row_bytes;
+                let s1 = off + b * row_bytes;
+                r.read_exact(&mut slab[s0..s1])?;
+            }
+            KvTensorKind::Pooled4 {
+                off,
+                pool_row_bytes,
+            } => {
+                let q_bytes = pool_row_bytes / 4;
+                if a % 4 == 0 {
+                    let g0 = a / 4;
+                    let g1 = b / 4;
+                    if g1 > g0 {
+                        let s0 = off + g0 * pool_row_bytes;
+                        let s1 = off + g1 * pool_row_bytes;
+                        r.read_exact(&mut slab[s0..s1])?;
+                    }
+                    let tail = b - g1 * 4;
+                    if tail > 0 {
+                        let mut skip = vec![0u8; tail * q_bytes];
+                        r.read_exact(&mut skip)?;
+                    }
+                } else {
+                    let mut scratch = vec![0u8; q_bytes];
+                    for p in a..b {
+                        let g = p / 4;
+                        let q = p % 4;
+                        if (g + 1) * 4 <= b {
+                            let s0 = off + g * pool_row_bytes + q * q_bytes;
+                            r.read_exact(&mut slab[s0..s0 + q_bytes])?;
+                        } else {
+                            r.read_exact(&mut scratch)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct GraphCtx {
     pub(crate) c: *mut FgCtx,
     /// serving cancel flag (kept alive while registered)
     abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Probed KV/indexer slab layout inside `c->sbuf` for 256-token segmented `StateStore`.
+    kv_layout: Option<KvLayout>,
 }
 
 /// `GraphCtx::decode` error text of a cancelled decode (positions unchanged; restore the recurrent snapshot or clear
@@ -919,7 +1167,12 @@ impl GraphCtx {
             .unwrap_or(true);
         // SAFETY: `c` is a newly allocated, non-null context.
         unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
-        Ok(GraphCtx { c, abort: None })
+        let kv_layout = unsafe { KvLayout::probe(c, n_ctx as usize) };
+        Ok(GraphCtx {
+            c,
+            abort: None,
+            kv_layout,
+        })
     }
     pub fn clear(&mut self) {
         unsafe { fg_ctx_clear(self.c) }
@@ -1273,6 +1526,87 @@ impl GraphCtx {
     }
     pub fn state_bytes(&self) -> usize {
         unsafe { fg_ctx_state_bytes(self.c) }
+    }
+    /// Recurrent state byte size (GDN conv/ssm + compact `ik_tail` + PLE history).
+    pub fn recurrent_bytes(&self) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_recurrent_bytes(self.c) }
+    }
+    /// Copy the context's exact token history `0..pos()` as `Vec<u32>`.
+    pub fn tokens_u32(&self) -> Vec<u32> {
+        let n = self.pos();
+        let mut raw = vec![0i32; n];
+        if n > 0 {
+            // SAFETY: `raw` has length `n == pos()`.
+            unsafe { fg_ctx_get_tokens(self.c, raw.as_mut_ptr()) };
+        }
+        raw.into_iter().map(|t| t as u32).collect()
+    }
+    /// Bytes written per token position by `kv_rows_save` (`0` if segmented KV layout unavailable).
+    pub fn kv_row_bytes(&self) -> usize {
+        self.kv_layout.as_ref().map_or(0, |l| l.row_bytes)
+    }
+    /// Write attention KV (`k_l`, `v_l`) and pooled indexer (`pk_l`) rows for positions `[a, b)`.
+    pub fn kv_rows_save(
+        &self,
+        a: usize,
+        b: usize,
+        w: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let Some(ref lay) = self.kv_layout else {
+            return Err(std::io::Error::other("GraphCtx has no segmented KV layout"));
+        };
+        // SAFETY: `lay.sbuf_base..+lay.sbuf_len` is `c->sbuf`, valid for the lifetime of `self`.
+        let slab = unsafe { std::slice::from_raw_parts(lay.sbuf_base, lay.sbuf_len) };
+        kv_slab_save(slab, lay.n_ctx, &lay.tensors, a, b, w)
+    }
+    /// Read attention KV (`k_l`, `v_l`) and pooled indexer (`pk_l`) rows for positions `[a, b)`.
+    pub fn kv_rows_load(
+        &mut self,
+        a: usize,
+        b: usize,
+        r: &mut dyn std::io::Read,
+    ) -> std::io::Result<()> {
+        let Some(ref lay) = self.kv_layout else {
+            return Err(std::io::Error::other("GraphCtx has no segmented KV layout"));
+        };
+        // SAFETY: `&mut self` grants exclusive access to `c->sbuf`.
+        let slab = unsafe { std::slice::from_raw_parts_mut(lay.sbuf_base, lay.sbuf_len) };
+        kv_slab_load(slab, lay.n_ctx, &lay.tensors, a, b, r)
+    }
+    /// Restore a segmented snapshot after its KV rows `[0, toks.len())` were loaded via
+    /// `kv_rows_load`: sets token history (`fg_ctx_set_tokens`) and restores all recurrent slices
+    /// (`r_l`, `s_l`, `ik_tail`, `p_l`) cleanly from position `0` up to `toks.len()`.
+    pub fn restore_segmented_snapshot(&mut self, toks: &[i32], rec: &[u8]) -> Result<(), String> {
+        let max_ctx = self.kv_layout.as_ref().map_or(usize::MAX, |l| l.n_ctx);
+        if toks.len() > max_ctx || toks.len() > u32::MAX as usize {
+            return Err(format!(
+                "segmented snapshot position {} exceeds n_ctx {}",
+                toks.len(),
+                max_ctx
+            ));
+        }
+        // SAFETY: valid context; check exact recurrent byte count before copying.
+        unsafe {
+            if rec.len() != fg_ctx_recurrent_bytes(self.c) {
+                return Err(format!(
+                    "segmented snapshot recurrent size mismatch: got {}, expected {}",
+                    rec.len(),
+                    fg_ctx_recurrent_bytes(self.c)
+                ));
+            }
+            let ptr = if toks.is_empty() {
+                std::ptr::null()
+            } else {
+                toks.as_ptr()
+            };
+            fg_ctx_set_tokens(self.c, ptr, toks.len() as u32);
+            match fg_ctx_restore_recurrent(self.c, rec.as_ptr() as *const c_void, toks.len() as u32)
+            {
+                0 => Ok(()),
+                r => Err(format!("fg_ctx_restore_recurrent: {r}")),
+            }
+        }
     }
     /// # Safety
     /// `ud` must stay valid while the context evaluates.
@@ -1991,5 +2325,137 @@ mod s1_tests {
             tensor_in_mapping(t.off, t.bytes, len).unwrap_or_else(|e| panic!("{}: {e}", t.name));
             assert!(t.shape.len() <= 4);
         }
+    }
+
+    #[test]
+    fn kv_slab_segmented_256_roundtrip_bit_identical() {
+        use super::{kv_slab_load, kv_slab_save, KvTensorKind};
+        // Exact Qwen4-35B-A3B compact layout: 10 attention layers of (k_l Q8_0=544B, v_l Q4_0=288B, pk_l F16=256B/4tok).
+        let n_ctx = 768usize;
+        let n_attn = 10usize;
+        let k_rb = 544usize;
+        let v_rb = 288usize;
+        let pk_rb = 256usize;
+        let n_pk = n_ctx / 4 + 1;
+
+        let mut tensors = Vec::with_capacity(n_attn * 3);
+        let mut off = 64usize; // non-zero recurrent prefix offset
+        for _ in 0..n_attn {
+            tensors.push(KvTensorKind::PerPos {
+                off,
+                row_bytes: k_rb,
+            });
+            off += n_ctx * k_rb;
+            tensors.push(KvTensorKind::PerPos {
+                off,
+                row_bytes: v_rb,
+            });
+            off += n_ctx * v_rb;
+            tensors.push(KvTensorKind::Pooled4 {
+                off,
+                pool_row_bytes: pk_rb,
+            });
+            off += n_pk * pk_rb;
+        }
+        let row_bytes: usize = tensors.iter().map(|t| t.row_bytes_per_pos()).sum();
+        assert_eq!(row_bytes, n_attn * (k_rb + v_rb + pk_rb / 4));
+
+        // Populate source slab deterministically for pos = 603 (2 full 256-blocks + 91-row partial, 603 % 4 == 3).
+        let mut src = vec![0u8; off];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u8 = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 56) as u8
+        };
+        let pos = 603usize;
+        for &t in &tensors {
+            match t {
+                KvTensorKind::PerPos { off, row_bytes } => {
+                    for b in &mut src[off..off + pos * row_bytes] {
+                        *b = next_u8();
+                    }
+                }
+                KvTensorKind::Pooled4 {
+                    off,
+                    pool_row_bytes,
+                } => {
+                    for b in &mut src[off..off + (pos / 4) * pool_row_bytes] {
+                        *b = next_u8();
+                    }
+                }
+            }
+        }
+
+        // Save 256-token blocks [0..256), [256..512) and partial [512..603).
+        let mut blk0 = Vec::new();
+        let mut blk1 = Vec::new();
+        let mut part = Vec::new();
+        kv_slab_save(&src, n_ctx, &tensors, 0, 256, &mut blk0).unwrap();
+        kv_slab_save(&src, n_ctx, &tensors, 256, 512, &mut blk1).unwrap();
+        kv_slab_save(&src, n_ctx, &tensors, 512, pos, &mut part).unwrap();
+        assert_eq!(blk0.len(), 256 * row_bytes);
+        assert_eq!(blk1.len(), 256 * row_bytes);
+        assert_eq!(part.len(), (pos - 512) * row_bytes);
+
+        // Mutating future rows >= pos (including completing pool group pos/4!) must NOT change [512..pos) bytes!
+        for &t in &tensors {
+            match t {
+                KvTensorKind::PerPos { off, row_bytes } => {
+                    src[off + pos * row_bytes..off + (pos + 4) * row_bytes].fill(0xFE);
+                }
+                KvTensorKind::Pooled4 {
+                    off,
+                    pool_row_bytes,
+                } => {
+                    src[off + (pos / 4) * pool_row_bytes..off + (pos / 4 + 1) * pool_row_bytes]
+                        .fill(0xCD);
+                }
+            }
+        }
+        let mut part_after_future_write = Vec::new();
+        kv_slab_save(
+            &src,
+            n_ctx,
+            &tensors,
+            512,
+            pos,
+            &mut part_after_future_write,
+        )
+        .unwrap();
+        assert_eq!(part, part_after_future_write);
+
+        // Restore into a dirty destination slab and verify 100% bit-identical KV & pooled keys up to `pos`.
+        let mut dst = vec![0x55u8; off];
+        kv_slab_load(&mut dst, n_ctx, &tensors, 0, 256, &mut &blk0[..]).unwrap();
+        kv_slab_load(&mut dst, n_ctx, &tensors, 256, 512, &mut &blk1[..]).unwrap();
+        kv_slab_load(&mut dst, n_ctx, &tensors, 512, pos, &mut &part[..]).unwrap();
+        for &t in &tensors {
+            match t {
+                KvTensorKind::PerPos { off, row_bytes } => {
+                    assert_eq!(
+                        &dst[off..off + pos * row_bytes],
+                        &src[off..off + pos * row_bytes],
+                        "PerPos tensor mismatch after segmented 256-token load"
+                    );
+                }
+                KvTensorKind::Pooled4 {
+                    off,
+                    pool_row_bytes,
+                } => {
+                    assert_eq!(
+                        &dst[off..off + (pos / 4) * pool_row_bytes],
+                        &src[off..off + (pos / 4) * pool_row_bytes],
+                        "Pooled4 pk_l tensor mismatch after segmented 256-token load"
+                    );
+                }
+            }
+        }
+
+        // Out-of-bounds ranges must return an error cleanly.
+        assert!(kv_slab_save(&src, n_ctx, &tensors, 256, 128, &mut Vec::new()).is_err());
+        assert!(kv_slab_save(&src, n_ctx, &tensors, 0, n_ctx + 1, &mut Vec::new()).is_err());
+        assert!(kv_slab_load(&mut dst, n_ctx, &tensors, 0, n_ctx + 1, &mut &[][..]).is_err());
     }
 }
