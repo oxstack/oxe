@@ -205,9 +205,43 @@ pub fn plan_hot_slabs(
     (0, Vec::new())
 }
 
+#[derive(Clone, Copy)]
+enum RowSource {
+    Quant(QType),
+    Bf16,
+    F16,
+    F32,
+}
+
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x03ff) as u32;
+    let out = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = 127 - 14;
+            let mut f = frac;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x03ff;
+            sign | (e << 23) | (f << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(out)
+}
+
 struct GgufWeightRows<'a> {
     data: &'a [u8],
-    ty: QType,
+    src: RowSource,
     o: usize,
     k: usize,
     row_bytes: usize,
@@ -215,11 +249,14 @@ struct GgufWeightRows<'a> {
 
 impl<'a> GgufWeightRows<'a> {
     fn new(tensor: &TensorInfo, data: &'a [u8]) -> Result<Self, String> {
-        let ty = match tensor.ty {
-            GgmlType::Q8_0 => QType::Q8_0,
-            GgmlType::Q4_K => QType::Q4K,
-            GgmlType::Q5_K => QType::Q5K,
-            GgmlType::Q6_K => QType::Q6K,
+        let src = match tensor.ty {
+            GgmlType::Q8_0 => RowSource::Quant(QType::Q8_0),
+            GgmlType::Q4_K => RowSource::Quant(QType::Q4K),
+            GgmlType::Q5_K => RowSource::Quant(QType::Q5K),
+            GgmlType::Q6_K => RowSource::Quant(QType::Q6K),
+            GgmlType::BF16 => RowSource::Bf16,
+            GgmlType::F16 => RowSource::F16,
+            GgmlType::F32 => RowSource::F32,
             _ => {
                 return Err(format!(
                     "qwen4-npu: unsupported source quant {:?} for {}",
@@ -232,12 +269,23 @@ impl<'a> GgufWeightRows<'a> {
         }
         let k = usize::try_from(tensor.shape[0]).map_err(|_| "qwen4-npu: K overflow")?;
         let o = usize::try_from(tensor.shape[1]).map_err(|_| "qwen4-npu: O overflow")?;
-        if k == 0 || o == 0 || !k.is_multiple_of(ty.qk()) {
-            return Err("qwen4-npu: invalid quantized row shape".into());
+        if k == 0 || o == 0 {
+            return Err("qwen4-npu: invalid weight row shape".into());
         }
-        let row_bytes = (k / ty.qk())
-            .checked_mul(ty.block_bytes())
-            .ok_or("qwen4-npu: row size overflow")?;
+        let row_bytes = match src {
+            RowSource::Quant(ty) => {
+                if k % ty.qk() != 0 {
+                    return Err("qwen4-npu: invalid quantized row shape".into());
+                }
+                (k / ty.qk())
+                    .checked_mul(ty.block_bytes())
+                    .ok_or("qwen4-npu: row size overflow")?
+            }
+            RowSource::Bf16 | RowSource::F16 => {
+                k.checked_mul(2).ok_or("qwen4-npu: row size overflow")?
+            }
+            RowSource::F32 => k.checked_mul(4).ok_or("qwen4-npu: row size overflow")?,
+        };
         let bytes = row_bytes
             .checked_mul(o)
             .ok_or("qwen4-npu: tensor size overflow")?;
@@ -246,7 +294,7 @@ impl<'a> GgufWeightRows<'a> {
         }
         Ok(Self {
             data,
-            ty,
+            src,
             o,
             k,
             row_bytes,
@@ -263,7 +311,27 @@ impl WeightRows for GgufWeightRows<'_> {
             return Err("qwen4-npu: row index or output size mismatch".into());
         }
         let start = row * self.row_bytes;
-        kernels_sys::dequantize_row(self.ty, &self.data[start..start + self.row_bytes], dst);
+        let row_slice = &self.data[start..start + self.row_bytes];
+        match self.src {
+            RowSource::Quant(ty) => kernels_sys::dequantize_row(ty, row_slice, dst),
+            RowSource::Bf16 => {
+                for (d, ch) in dst.iter_mut().zip(row_slice.chunks_exact(2)) {
+                    let bits = u16::from_le_bytes([ch[0], ch[1]]);
+                    *d = f32::from_bits((bits as u32) << 16);
+                }
+            }
+            RowSource::F16 => {
+                for (d, ch) in dst.iter_mut().zip(row_slice.chunks_exact(2)) {
+                    let bits = u16::from_le_bytes([ch[0], ch[1]]);
+                    *d = f16_bits_to_f32(bits);
+                }
+            }
+            RowSource::F32 => {
+                for (d, ch) in dst.iter_mut().zip(row_slice.chunks_exact(4)) {
+                    *d = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -326,13 +394,19 @@ pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
     }
     if !matches!(
         t.ty,
-        GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
+        GgmlType::Q8_0
+            | GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::BF16
+            | GgmlType::F16
+            | GgmlType::F32
     ) {
         return false;
     }
     let k = t.shape[0] as usize;
     let o = t.shape[1] as usize;
-    if !k.is_multiple_of(32) || !o.is_multiple_of(32) {
+    if k % 32 != 0 || o % 32 != 0 {
         return false;
     }
     if t.name.ends_with(".ffn_gate_shexp.weight") || t.name.ends_with(".ffn_up_shexp.weight") {
@@ -695,15 +769,6 @@ impl Qwen4NpuPrefill {
             Some((m, f)) => (m, Some(f)),
             None => (mode, None),
         };
-        let backend: Box<dyn Backend> = match backend_mode {
-            "emu" => Box::new(oxn::emu::Emu::new(8 << 20, 1)),
-            "device" => open_device_backend()?,
-            other => {
-                return Err(format!(
-                    "qwen4-npu: unsupported mode {other:?} (expected emu or device)"
-                ))
-            }
-        };
 
         let mut candidates: Vec<(usize, &TensorInfo)> = weights
             .tensors
@@ -745,15 +810,73 @@ impl Qwen4NpuPrefill {
             DEFAULT_WEIGHT_BUDGET
         };
 
-        Self::from_backend_and_weights(
-            weights,
-            &candidates,
-            backend,
-            fmt,
-            budget_bytes,
-            min_tokens,
-            pack_threads,
-        )
+        match backend_mode {
+            "emu" => Self::from_backend_and_weights(
+                weights,
+                &candidates,
+                Box::new(oxn::emu::Emu::new(8 << 20, 1)),
+                fmt,
+                budget_bytes,
+                min_tokens,
+                pack_threads,
+            ),
+            "device" => {
+                let explicit_sess = std::env::var("OXN_DEVICE_SESSIONS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| (1..=8).contains(&n));
+                let plan: Vec<usize> = match explicit_sess {
+                    Some(n) => vec![n],
+                    None => vec![1, 3, 4],
+                };
+                let mut last_err = String::new();
+                for (attempt, &nsess) in plan.iter().enumerate() {
+                    let backend = open_device_backend_sessions(nsess)?;
+                    let eff_budget = if nsess > 1 {
+                        budget_bytes.max(nsess * (768 << 20))
+                    } else {
+                        budget_bytes
+                    };
+                    match Self::from_backend_and_weights(
+                        weights,
+                        &candidates,
+                        backend,
+                        fmt,
+                        eff_budget,
+                        min_tokens,
+                        pack_threads,
+                    ) {
+                        Ok(npu) => {
+                            if nsess > 1 {
+                                eprintln!(
+                                    "qwen4-npu: active across {nsess} CDSP sessions (32 MiB slabs, {:.2} GiB placed — no reboot needed)",
+                                    npu.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                                );
+                            }
+                            return Ok(npu);
+                        }
+                        Err(e) => {
+                            let is_cap_err = e.contains("fastrpc_mmap")
+                                || e.contains("rpcmem_alloc")
+                                || e.contains("weight mappings exhausted")
+                                || e.contains("FastRPC table");
+                            last_err = e;
+                            if !is_cap_err || attempt + 1 >= plan.len() {
+                                return Err(last_err);
+                            }
+                            eprintln!(
+                                "qwen4-npu: {nsess}-session PD FastRPC window exhausted ({last_err}); auto-expanding to {} CDSP sessions (32 MiB slabs)",
+                                plan[attempt + 1]
+                            );
+                        }
+                    }
+                }
+                Err(last_err)
+            }
+            other => Err(format!(
+                "qwen4-npu: unsupported mode {other:?} (expected emu or device)"
+            )),
+        }
     }
 
     fn from_backend_and_weights(
@@ -771,6 +894,7 @@ impl Qwen4NpuPrefill {
             inner: backend,
             usage: Arc::clone(&pd_usage),
         });
+        let max_blob_bytes = if ns > 1 { 32 << 20 } else { 128 << 20 };
         let mut ctx = NpuCtx::new(
             bounded,
             NpuConfig {
@@ -780,7 +904,7 @@ impl Qwen4NpuPrefill {
                 pack_threads,
                 cpu_rows_pct: 0,
                 weights: fmt,
-                max_blob_bytes: 128 << 20,
+                max_blob_bytes,
                 audit: false,
                 act_bytes: QWEN4_NPU_ACT_BYTES,
                 out_bytes: QWEN4_NPU_OUT_BYTES,
@@ -887,62 +1011,67 @@ impl Qwen4NpuPrefill {
                 .or_else(|| t.name.strip_suffix(".indexer.q_proj.weight"))
                 .or_else(|| t.name.strip_suffix(".indexer.k_proj.weight"))
             {
-                if has_fused_kv_idx(prefix) {
-                    // Placed only as part of fused attn_kv_index_qk.
+                if prefix != "blk.40" {
+                    // Never place trunk QSA attn_v / indexer.{q,k}_proj standalone on NPU:
+                    // either they are placed as part of fused attn_kv_index_qk, or stay on CPU
+                    // so they never call synchronous drain_async() inside async wq overlap.
                     continue;
                 }
             }
             if let Some(prefix) = t.name.strip_suffix(".attn_k.weight") {
-                if has_fused_kv_idx(prefix) {
-                    if let (Some(&(vs, vt)), Some(&(qs, qt)), Some(&(ks, kt))) = (
-                        attn_v_by_prefix.get(prefix),
-                        idx_q_by_prefix.get(prefix),
-                        idx_k_by_prefix.get(prefix),
-                    ) {
-                        if t.shape[0] == vt.shape[0]
-                            && t.shape[0] == qt.shape[0]
-                            && t.shape[0] == kt.shape[0]
-                        {
-                            let n1 = read_tensor(shard, t, &mut raw)?;
-                            let n2 = read_tensor(vs, vt, &mut raw2)?;
-                            let n3 = read_tensor(qs, qt, &mut raw3)?;
-                            let n4 = read_tensor(ks, kt, &mut raw4)?;
-                            let k = t.shape[0] as usize;
-                            let o_tot =
-                                (t.shape[1] + vt.shape[1] + qt.shape[1] + kt.shape[1]) as usize;
-                            let fused_name = format!("{prefix}.attn_kv_index_qk.fused");
-                            let placed = if fmt == WFmt::W8
-                                && t.ty == GgmlType::Q8_0
-                                && vt.ty == GgmlType::Q8_0
-                                && qt.ty == GgmlType::Q8_0
-                                && kt.ty == GgmlType::Q8_0
+                if prefix != "blk.40" {
+                    if has_fused_kv_idx(prefix) {
+                        if let (Some(&(vs, vt)), Some(&(qs, qt)), Some(&(ks, kt))) = (
+                            attn_v_by_prefix.get(prefix),
+                            idx_q_by_prefix.get(prefix),
+                            idx_k_by_prefix.get(prefix),
+                        ) {
+                            if t.shape[0] == vt.shape[0]
+                                && t.shape[0] == qt.shape[0]
+                                && t.shape[0] == kt.shape[0]
                             {
-                                let mut comb = Vec::with_capacity(n1 + n2 + n3 + n4);
-                                comb.extend_from_slice(&raw[..n1]);
-                                comb.extend_from_slice(&raw2[..n2]);
-                                comb.extend_from_slice(&raw3[..n3]);
-                                comb.extend_from_slice(&raw4[..n4]);
-                                ctx.add_linear(&fused_name, &comb, o_tot, k, None)?
-                            } else {
-                                let rows = Concat4WeightRows {
-                                    a: GgufWeightRows::new(t, &raw[..n1])?,
-                                    b: GgufWeightRows::new(vt, &raw2[..n2])?,
-                                    c: GgufWeightRows::new(qt, &raw3[..n3])?,
-                                    d: GgufWeightRows::new(kt, &raw4[..n4])?,
+                                let n1 = read_tensor(shard, t, &mut raw)?;
+                                let n2 = read_tensor(vs, vt, &mut raw2)?;
+                                let n3 = read_tensor(qs, qt, &mut raw3)?;
+                                let n4 = read_tensor(ks, kt, &mut raw4)?;
+                                let k = t.shape[0] as usize;
+                                let o_tot =
+                                    (t.shape[1] + vt.shape[1] + qt.shape[1] + kt.shape[1]) as usize;
+                                let fused_name = format!("{prefix}.attn_kv_index_qk.fused");
+                                let placed = if fmt == WFmt::W8
+                                    && t.ty == GgmlType::Q8_0
+                                    && vt.ty == GgmlType::Q8_0
+                                    && qt.ty == GgmlType::Q8_0
+                                    && kt.ty == GgmlType::Q8_0
+                                {
+                                    let mut comb = Vec::with_capacity(n1 + n2 + n3 + n4);
+                                    comb.extend_from_slice(&raw[..n1]);
+                                    comb.extend_from_slice(&raw2[..n2]);
+                                    comb.extend_from_slice(&raw3[..n3]);
+                                    comb.extend_from_slice(&raw4[..n4]);
+                                    ctx.add_linear(&fused_name, &comb, o_tot, k, None)?
+                                } else {
+                                    let rows = Concat4WeightRows {
+                                        a: GgufWeightRows::new(t, &raw[..n1])?,
+                                        b: GgufWeightRows::new(vt, &raw2[..n2])?,
+                                        c: GgufWeightRows::new(qt, &raw3[..n3])?,
+                                        d: GgufWeightRows::new(kt, &raw4[..n4])?,
+                                    };
+                                    ctx.add_linear_rows(&fused_name, &rows)?
                                 };
-                                ctx.add_linear_rows(&fused_name, &rows)?
-                            };
-                            if let Some(lin) = placed {
-                                let strip = fmt.strip_bytes(lin.kc);
-                                placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
-                                linears.insert(fused_name, lin);
-                                consumed_pairs.insert(vt.name.as_str());
-                                consumed_pairs.insert(qt.name.as_str());
-                                consumed_pairs.insert(kt.name.as_str());
+                                if let Some(lin) = placed {
+                                    let strip = fmt.strip_bytes(lin.kc);
+                                    placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
+                                    linears.insert(fused_name, lin);
+                                    consumed_pairs.insert(vt.name.as_str());
+                                    consumed_pairs.insert(qt.name.as_str());
+                                    consumed_pairs.insert(kt.name.as_str());
+                                }
                             }
-                            continue;
                         }
                     }
+                    // Never fall through to standalone placement for trunk QSA attn_k.
+                    continue;
                 }
             }
             if let Some(prefix) = t.name.strip_suffix(".ffn_gate_shexp.weight") {
@@ -1014,11 +1143,27 @@ impl Qwen4NpuPrefill {
             let nbytes = read_tensor(shard, t, &mut raw)?;
             let k = t.shape[0] as usize;
             let o = t.shape[1] as usize;
+            let preferred_session = if let Some(prefix) = t.name.strip_suffix(".hc_attn_up.weight")
+            {
+                linears
+                    .get(&format!("{prefix}.hc_attn_down.weight"))
+                    .map(|l| l.session)
+            } else if let Some(prefix) = t.name.strip_suffix(".hc_ffn_up.weight") {
+                linears
+                    .get(&format!("{prefix}.hc_ffn_down.weight"))
+                    .map(|l| l.session)
+            } else if let Some(prefix) = t.name.strip_suffix(".ffn_down_shexp.weight") {
+                linears
+                    .get(&format!("{prefix}.ffn_gate_up_shexp.fused"))
+                    .map(|l| l.session)
+            } else {
+                None
+            };
             let placed = if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 {
-                ctx.add_linear(&t.name, &raw[..nbytes], o, k, None)?
+                ctx.add_linear_on_session(&t.name, &raw[..nbytes], o, k, None, preferred_session)?
             } else {
                 let rows = GgufWeightRows::new(t, &raw[..nbytes])?;
-                ctx.add_linear_rows(&t.name, &rows)?
+                ctx.add_linear_rows_on_session(&t.name, &rows, preferred_session)?
             };
             if let Some(lin) = placed {
                 let strip = fmt.strip_bytes(lin.kc);
@@ -1043,25 +1188,33 @@ impl Qwen4NpuPrefill {
         let direct_act_env = std::env::var("OXE_DIRECT_NPU_ACT")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let direct_act_enabled = direct_act_env && hc_pre_gated_supported;
+        let direct_act_enabled = direct_act_env && hc_pre_gated_supported && ctx.sessions() == 1;
         if hc_chain_supported {
             eprintln!(
                 "qwen4-npu: fused in-VTCM HC chain enabled (OXN_OP_HC_CHAIN, pre_gated={}, swiglu={}, direct_act={})",
                 hc_pre_gated_supported, hc_swiglu_supported, direct_act_enabled
             );
         }
-        let moe = if ctx.supports_moe_ffn() {
+        // In multi-session mode (OXN_RES_PEROP), per-wave MoE VTCM acquire/release overhead
+        // slows prefill vs keeping dense linears on HMX and MoE on CPU; only enable MoE FFN
+        // offload when single-session OXN_RES_HOLD is active.
+        let moe = if ctx.supports_moe_ffn() && ctx.sessions() == 1 {
+            let moe_sess = (0..ctx.sessions())
+                .min_by_key(|&s| pd_usage.reserved_bytes(s))
+                .unwrap_or(0);
             let alloc_res = (|| -> Result<MoeStaging, String> {
-                let x = ctx.alloc_aux_buf(0, 32 << 20)?;
-                let w = ctx.alloc_aux_buf(0, 128 << 20)?;
-                let y = ctx.alloc_aux_buf(0, 32 << 20)?;
-                let d = ctx.alloc_aux_buf(0, 64 << 10)?;
+                let x = ctx.alloc_aux_buf(moe_sess, 32 << 20)?;
+                let w = ctx.alloc_aux_buf_adaptive(moe_sess, 128 << 20, 32 << 20)?;
+                let y = ctx.alloc_aux_buf(moe_sess, 32 << 20)?;
+                let d = ctx.alloc_aux_buf(moe_sess, 64 << 10)?;
                 Ok(MoeStaging { x, w, y, d })
             })();
             match alloc_res {
                 Ok(m) => {
                     eprintln!(
-                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, 192 MiB staging, zero_copy_slab={})",
+                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sess={}, {} MiB staging, zero_copy_slab={})",
+                        moe_sess,
+                        (m.x.len + m.w.len + m.y.len) >> 20,
                         moe_slab_supported
                     );
                     Some(m)
@@ -1075,10 +1228,11 @@ impl Qwen4NpuPrefill {
             None
         };
 
+        let moe_session = moe.map(|m| m.x.session as usize).unwrap_or(0);
         let act_bufs = Self::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Self::spawn_async_worker(Arc::clone(&ctx));
+            Self::spawn_async_worker(Arc::clone(&ctx), moe_session);
         Ok(Box::new(Self {
             ctx,
             act_bufs,
@@ -1131,6 +1285,7 @@ impl Qwen4NpuPrefill {
 
     fn spawn_async_worker(
         ctx: Arc<Mutex<NpuCtx>>,
+        moe_session: usize,
     ) -> (
         Arc<Mutex<AsyncSlot>>,
         Arc<Condvar>,
@@ -1203,7 +1358,7 @@ impl Qwen4NpuPrefill {
                     }
                     Work::Moe(args) => {
                         let res = match ctx.lock() {
-                            Ok(guard) => guard.run_moe_ffn(0, &args),
+                            Ok(guard) => guard.run_moe_ffn(moe_session, &args),
                             Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
                         };
                         let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
@@ -1339,17 +1494,24 @@ impl Qwen4NpuPrefill {
         {
             return Ok(Vec::new());
         }
+        let moe_sess = self.moe.map(|m| m.x.session as usize).unwrap_or(0);
         let pd_cap = pd_cap.min(MAX_PD_BYTES);
-        let reserved = self.pd_reserved_bytes();
-        let used_slots = self.pd_used_slots();
+        let reserved = self.pd_usage.reserved_bytes(moe_sess);
+        let used_slots = self.pd_usage.used_slots(moe_sess);
         let avail_bytes = pd_cap.saturating_sub(reserved);
         let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+        let eff_max_slab = if self.act_bufs.len() > 1 {
+            max_slab_bytes.min(32 << 20)
+        } else {
+            max_slab_bytes
+        }
+        .min(oxn::MAX_SLOT_BYTES);
         let (hot_n, slabs) = plan_hot_slabs(
             layer_slot_bytes,
             max_slots_per_layer,
             avail_bytes,
             avail_slots,
-            max_slab_bytes.min(oxn::MAX_SLOT_BYTES),
+            eff_max_slab,
         );
         if hot_n == 0 || slabs.is_empty() {
             return Ok(Vec::new());
@@ -1361,7 +1523,7 @@ impl Qwen4NpuPrefill {
         let mut slices = Vec::with_capacity(layer_slot_bytes.len());
         let mut total_hot_bytes = 0usize;
         for &(l0, l1, slab_bytes) in &slabs {
-            let buf = match ctx.alloc_aux_buf(0, slab_bytes) {
+            let buf = match ctx.alloc_aux_buf(moe_sess, slab_bytes) {
                 Ok(b) => b,
                 Err(e) => {
                     // Optional hot-expert tier refusal must NEVER latch `self.failed`: the live
@@ -1488,7 +1650,10 @@ impl Qwen4NpuPrefill {
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
         let hc_swiglu_supported = ctx.supports_hc_swiglu();
-        let moe = if ctx.supports_moe_ffn() {
+        // In multi-session mode (OXN_RES_PEROP), per-wave MoE VTCM acquire/release overhead
+        // slows prefill vs keeping dense linears on HMX and MoE on CPU; only enable MoE FFN
+        // offload when single-session OXN_RES_HOLD is active.
+        let moe = if ctx.supports_moe_ffn() && ctx.sessions() == 1 {
             Some(MoeStaging {
                 x: ctx.alloc_aux_buf(0, 16 << 20).unwrap(),
                 w: ctx.alloc_aux_buf(0, staging_w_bytes).unwrap(),
@@ -1501,7 +1666,7 @@ impl Qwen4NpuPrefill {
         let act_bufs = Self::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Self::spawn_async_worker(Arc::clone(&ctx));
+            Self::spawn_async_worker(Arc::clone(&ctx), 0);
         Box::new(Self {
             ctx,
             act_bufs,
@@ -2298,6 +2463,7 @@ impl Qwen4NpuPrefill {
     /// Returns exact pure-wait microseconds on `ith == 0` (`0` if HMX finished before CPU arrived).
     fn wait_mt(
         &self,
+        name: &str,
         o: usize,
         t: usize,
         y: *mut f32,
@@ -2316,7 +2482,9 @@ impl Qwen4NpuPrefill {
                     let tw = std::time::Instant::now();
                     while s.result.is_none() {
                         if !s.in_flight && s.job.is_none() {
-                            return Err("qwen4-npu: wait without pending launch".into());
+                            return Err(format!(
+                                "qwen4-npu: wait({name}, o={o}, t={t}) without pending launch"
+                            ));
                         }
                         s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
                     }
@@ -2352,9 +2520,11 @@ impl Qwen4NpuPrefill {
                     }
                     wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
                 }
-                s.result
-                    .take()
-                    .unwrap_or_else(|| Err("qwen4-npu: wait without pending launch".into()))
+                s.result.take().unwrap_or_else(|| {
+                    Err(format!(
+                        "qwen4-npu: wait({name}, o={o}, t={t}) without pending launch"
+                    ))
+                })
             };
             // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
             let st = unsafe { &mut *self.mt_slot.get() };
@@ -3323,17 +3493,17 @@ impl Qwen4NpuPrefill {
         ith: usize,
         nth: usize,
     ) -> Result<c_int, String> {
-        self.wait_mt(o, t, y, ith, nth)
+        self.wait_mt("shexp_chain", o, t, y, ith, nth)
     }
 }
 
 #[cfg(feature = "npu-device")]
-fn open_device_backend() -> Result<Box<dyn Backend>, String> {
-    Ok(Box::new(oxn::device::Device::open(1)?))
+fn open_device_backend_sessions(n_sessions: usize) -> Result<Box<dyn Backend>, String> {
+    Ok(Box::new(oxn::device::Device::open(n_sessions)?))
 }
 
 #[cfg(not(feature = "npu-device"))]
-fn open_device_backend() -> Result<Box<dyn Backend>, String> {
+fn open_device_backend_sessions(_n_sessions: usize) -> Result<Box<dyn Backend>, String> {
     Err(
         "qwen4-npu: device mode requires building with --features flash-npu-device and FASTRPC_INC"
             .into(),
@@ -3374,7 +3544,7 @@ unsafe extern "C" fn npu_mm_cb(
         npu.launch_mt(name, ku, ou, tu, xs, ith as usize, nth as usize)
             .map(|()| 0)
     } else if x.is_null() {
-        npu.wait_mt(ou, tu, y, ith as usize, nth as usize)
+        npu.wait_mt(name, ou, tu, y, ith as usize, nth as usize)
     } else {
         let xs = std::slice::from_raw_parts(x, tu * ku);
         npu.eval_mt(name, ku, ou, tu, xs, y, ith as usize, nth as usize)
@@ -3743,7 +3913,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -4014,7 +4184,10 @@ mod tests {
             let hc_chain_supported = ctx.supports_hc_chain();
             let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
             let hc_swiglu_supported = ctx.supports_hc_swiglu();
-            let moe = if ctx.supports_moe_ffn() {
+            // In multi-session mode (OXN_RES_PEROP), per-wave MoE VTCM acquire/release overhead
+            // slows prefill vs keeping dense linears on HMX and MoE on CPU; only enable MoE FFN
+            // offload when single-session OXN_RES_HOLD is active.
+            let moe = if ctx.supports_moe_ffn() && ctx.sessions() == 1 {
                 Some(MoeStaging {
                     x: ctx.alloc_aux_buf(0, 4 << 20).unwrap(),
                     w: ctx.alloc_aux_buf(0, 8 << 20).unwrap(),
@@ -4027,7 +4200,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -4196,7 +4369,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -4444,7 +4617,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -4809,7 +4982,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,

@@ -2254,7 +2254,7 @@ impl Qwen4Experts {
     }
 
     #[inline]
-    unsafe fn maybe_shrink_verify_lanes(
+    unsafe fn plan_shrink_verify_lanes(
         &self,
         c: &FgExpertCall,
         nt: usize,
@@ -2278,7 +2278,7 @@ impl Qwen4Experts {
             return cur;
         }
         let surv = std::slice::from_raw_parts(self.verify_lane_surv, cur);
-        let nt_eff = decide_mid_verify_active_lanes(
+        decide_mid_verify_active_lanes(
             cur,
             pool.all_warm,
             surv,
@@ -2287,10 +2287,25 @@ impl Qwen4Experts {
                 std::array::from_fn(|s| (*row.add(s)).max(0) as usize)
             },
             |e| pool.is_resident(e),
-        );
-        if nt_eff < cur {
+        )
+    }
+
+    #[inline]
+    unsafe fn publish_verify_lanes(&self, nt_eff: usize, prev_nt: usize) {
+        if nt_eff < prev_nt && !self.verify_active_lanes.is_null() {
             (*self.verify_active_lanes).store(nt_eff as i32, Release);
         }
+    }
+
+    #[inline]
+    unsafe fn maybe_shrink_verify_lanes(
+        &self,
+        c: &FgExpertCall,
+        nt: usize,
+        pool: &LayerPool,
+    ) -> usize {
+        let nt_eff = self.plan_shrink_verify_lanes(c, nt, pool);
+        self.publish_verify_lanes(nt_eff, nt);
         nt_eff
     }
 
@@ -4461,8 +4476,11 @@ impl Qwen4Experts {
                     }
                     if ith == 0 {
                         let pool_ref = &(&*self.pools.get())[l];
-                        let nt_eff = self.maybe_shrink_verify_lanes(c, nt, pool_ref);
+                        // Plan shrink BEFORE barrier without mutating `verify_active_lanes` so
+                        // worker threads entering `expert_trampoline` all see the same `nt`.
+                        let nt_eff = self.plan_shrink_verify_lanes(c, nt, pool_ref);
                         let sh = &mut *self.sh.get();
+                        sh.b_prep_nt = nt_eff;
                         sh.fetched_layer = usize::MAX;
                         sh.b_experts.clear();
                         for t in 0..nt_eff {
@@ -4507,6 +4525,9 @@ impl Qwen4Experts {
                         }
                     }
                     self.barrier.wait(nth);
+                    if ith == 0 {
+                        self.publish_verify_lanes((*self.sh.get()).b_prep_nt, nt);
+                    }
 
                     let pool = &(&*self.pools.get())[l];
                     let xq_base = (*self.dec_verify_xq.get()).as_ptr() as *const u8;
@@ -4707,8 +4728,10 @@ impl Qwen4Experts {
                     if ith == 0 {
                         let pools = &mut *self.pools.get();
                         let pool = &mut pools[l];
+                        // Plan shrink BEFORE barrier without mutating `verify_active_lanes` so
+                        // worker threads entering `expert_trampoline` all see the same `nt`.
                         let nt_eff = if !is_launch_only && (2..=8).contains(&nt) {
-                            self.maybe_shrink_verify_lanes(c, nt, pool)
+                            self.plan_shrink_verify_lanes(c, nt, pool)
                         } else {
                             nt
                         };
@@ -5059,6 +5082,9 @@ impl Qwen4Experts {
                         }
                     }
                     self.barrier.wait(nth);
+                    if ith == 0 && !is_launch_only && (2..=8).contains(&nt) {
+                        self.publish_verify_lanes((*self.sh.get()).b_prep_nt, nt);
+                    }
 
                     // Parallel activation quantization of input tokens for larger batches (nt > 8).
                     // - In `PREP_STEAL`: quantize `b_xq` then cooperatively steal CPU tail experts

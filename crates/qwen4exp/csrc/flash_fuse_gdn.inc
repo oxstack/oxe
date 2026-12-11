@@ -557,7 +557,8 @@ void fuse_gdn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Gate for P3. Caller contract: use the fused node only when this returns true; otherwise keep the ggml nodes.
 bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, const ggml_tensor * w_qkv,
                             const ggml_tensor * w_z, const ggml_tensor * w_beta, const ggml_tensor * w_alpha,
-                            const ggml_tensor * conv1d, const ggml_tensor * dt, const ggml_tensor * a) {
+                            const ggml_tensor * conv1d, const ggml_tensor * dt, const ggml_tensor * a,
+                            bool exact = false) {
     const int64_t nt = cur->ne[1];
     const int64_t embd = cur->ne[0];
     if (nt < 1 || nt > GDN_MAX_NT) return false;
@@ -566,7 +567,7 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
         cur->nb[1] != (size_t) embd * sizeof(float)) {
         return false;
     }
-    if (!w_beta || !fuse_matvec_ok(w_beta, nt) || w_beta->ne[0] != embd) return false;
+    if (!w_beta || !fuse_matvec_ok(w_beta, nt, exact) || w_beta->ne[0] != embd) return false;
     const int64_t vh = w_beta->ne[1];
     if (vh <= 0 || vh > SSM_VH || (vh % 8) != 0) return false;
     const int64_t v_dim = SSM_D * vh;
@@ -574,9 +575,9 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
     if (crow->type != GGML_TYPE_F32 || crow->ne[0] != GDN_NS * conv_ch || crow->nb[0] != sizeof(float) || !ggml_is_contiguous(crow)) {
         return false;
     }
-    if (!w_qkv || !fuse_matvec_ok(w_qkv, nt) || w_qkv->ne[0] != embd || w_qkv->ne[1] != conv_ch) return false;
-    if (!w_z || !fuse_matvec_ok(w_z, nt) || w_z->ne[0] != embd || w_z->ne[1] != v_dim) return false;
-    if (!w_alpha || !fuse_matvec_ok(w_alpha, nt) || w_alpha->ne[0] != embd || w_alpha->ne[1] != vh) return false;
+    if (!w_qkv || !fuse_matvec_ok(w_qkv, nt, exact) || w_qkv->ne[0] != embd || w_qkv->ne[1] != conv_ch) return false;
+    if (!w_z || !fuse_matvec_ok(w_z, nt, exact) || w_z->ne[0] != embd || w_z->ne[1] != v_dim) return false;
+    if (!w_alpha || !fuse_matvec_ok(w_alpha, nt, exact) || w_alpha->ne[0] != embd || w_alpha->ne[1] != vh) return false;
     if (conv1d->type != GGML_TYPE_F32 || conv1d->ne[0] != SSM_CONV || conv1d->ne[1] != conv_ch ||
         conv1d->nb[0] != sizeof(float) || conv1d->nb[1] != SSM_CONV * sizeof(float)) {
         return false;
@@ -589,7 +590,8 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
 
 // Gate for P4. Same contract as fuse_gdn_pre_supported. ns and st may both be nullptr (MTP verify mode).
 bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, const ggml_tensor * z,
-                             const ggml_tensor * w_norm, const ggml_tensor * w_out, const ggml_tensor * st) {
+                             const ggml_tensor * w_norm, const ggml_tensor * w_out, const ggml_tensor * st,
+                             bool exact = false) {
     const int64_t nt = att->ne[2];
     const int64_t vh = att->ne[1];
     if (nt < 1 || nt > GDN_MAX_NT) return false;
@@ -609,7 +611,7 @@ bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, co
     }
     if (z->type != GGML_TYPE_F32 || z->ne[0] != v_dim || z->ne[1] != nt || z->nb[0] != sizeof(float)) return false;
     if (w_norm->type != GGML_TYPE_F32 || w_norm->ne[0] != SSM_D || !ggml_is_contiguous(w_norm)) return false;
-    if (!w_out || !fuse_matvec_ok(w_out, nt) || w_out->ne[0] != v_dim || w_out->ne[1] <= 0 || w_out->ne[1] > N_EMBD || (w_out->ne[1] % 8) != 0) return false;
+    if (!w_out || !fuse_matvec_ok(w_out, nt, exact) || w_out->ne[0] != v_dim || w_out->ne[1] <= 0 || w_out->ne[1] > N_EMBD || (w_out->ne[1] % 8) != 0) return false;
     return true;
 }
 
@@ -624,8 +626,9 @@ bool fuse_gdn_post_supported(const ggml_tensor * att, const ggml_tensor * ns, co
 // appends conv_input [3+nt, conv_ch] to the output and leaves conv_rows untouched. Returns nullptr if unsupported.
 ggml_tensor * fuse_build_gdn_pre(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * conv_rows,
                                  ggml_tensor * w_qkv, ggml_tensor * w_z, ggml_tensor * w_beta, ggml_tensor * w_alpha,
-                                 ggml_tensor * conv1d, ggml_tensor * dt, ggml_tensor * a, bool save_cin = false) {
-    if (!fuse_gdn_pre_supported(cur, conv_rows, w_qkv, w_z, w_beta, w_alpha, conv1d, dt, a)) {
+                                 ggml_tensor * conv1d, ggml_tensor * dt, ggml_tensor * a, bool save_cin = false,
+                                 bool exact = false) {
+    if (!fuse_gdn_pre_supported(cur, conv_rows, w_qkv, w_z, w_beta, w_alpha, conv1d, dt, a, exact)) {
         return nullptr;
     }
     const int64_t nt = cur->ne[1];
@@ -707,8 +710,9 @@ ggml_tensor * fuse_gdn_state_target(ggml_context * ctx0, ggml_tensor * s_all, in
 // P4 node. att: [SSM_D, vh, nt], z: [v_dim, nt], w_norm: [SSM_D], w_out: [v_dim, embd];
 // ns / st optional (both null in MTP verify mode, both non-null in decode mode). Returns nullptr if unsupported.
 ggml_tensor * fuse_build_gdn_post(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * att, ggml_tensor * ns,
-                                  ggml_tensor * z, ggml_tensor * w_norm, ggml_tensor * w_out, ggml_tensor * st) {
-    if (!fuse_gdn_post_supported(att, ns, z, w_norm, w_out, st)) {
+                                  ggml_tensor * z, ggml_tensor * w_norm, ggml_tensor * w_out, ggml_tensor * st,
+                                  bool exact = false) {
+    if (!fuse_gdn_post_supported(att, ns, z, w_norm, w_out, st, exact)) {
         return nullptr;
     }
     const int64_t nt = att->ne[2];

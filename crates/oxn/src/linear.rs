@@ -223,6 +223,10 @@ struct Session {
     weights: Vec<WeightBuf>,
     /// bytes of weights placed on this session
     weight_bytes: usize,
+    /// current slab size for new weight buffers (steps down 128 -> 64 -> 32 MiB on fastrpc_mmap ENOMEM)
+    weight_slab_bytes: usize,
+    /// true once even a minimal weight slab allocation failed on this session
+    alloc_full: bool,
 }
 
 pub struct NpuCtx {
@@ -274,6 +278,11 @@ impl NpuCtx {
         if n == 0 {
             return Err("npu: the backend has no sessions".into());
         }
+        let init_slab = if cfg.max_blob_bytes >= (32 << 20) {
+            cfg.max_blob_bytes.min(WEIGHT_BYTES)
+        } else {
+            WEIGHT_BYTES
+        };
         let mut sess = Vec::with_capacity(n);
         for s in 0..n {
             let a0 = backend.alloc(s, act_bytes)?;
@@ -284,6 +293,8 @@ impl NpuCtx {
                 out,
                 weights: Vec::new(),
                 weight_bytes: 0,
+                weight_slab_bytes: init_slab,
+                alloc_full: false,
             });
         }
         let stats = NpuStats {
@@ -604,6 +615,33 @@ impl NpuCtx {
         b.alloc(session, bytes)
     }
 
+    /// Allocate an auxiliary shared DMA buffer in `session`, stepping down by halves from
+    /// `preferred_bytes` to `min_bytes` if `fastrpc_mmap` rejects larger contiguous VA windows.
+    pub fn alloc_aux_buf_adaptive(
+        &self,
+        session: usize,
+        preferred_bytes: usize,
+        min_bytes: usize,
+    ) -> Result<Buf, String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        let min_sz = align_up(min_bytes.max(ALIGN));
+        let mut sz = align_up(preferred_bytes.max(min_sz));
+        loop {
+            match b.alloc(session, sz) {
+                Ok(buf) => return Ok(buf),
+                Err(e) => {
+                    if sz <= min_sz {
+                        return Err(e);
+                    }
+                    sz = align_up((sz / 2).max(min_sz));
+                }
+            }
+        }
+    }
+
     /// Execute fused routed-MoE FFN (`OXN_OP_MOE_FFN`) on `session`.
     pub fn run_moe_ffn(&self, session: usize, args: &MoeFfnArgs) -> Result<GemmStats, String> {
         let mut b = self
@@ -652,6 +690,20 @@ impl NpuCtx {
         k: usize,
         perm: Option<&[u32]>,
     ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_on_session(name, q8, o, k, perm, None)
+    }
+
+    /// Like [`Self::add_linear`], preferring `preferred_session` when placing co-located op pairs
+    /// (e.g. `hc_down`+`hc_up` or `ffn_gate_up_shexp`+`ffn_down_shexp`) across multi-session PDs.
+    pub fn add_linear_on_session(
+        &mut self,
+        name: &str,
+        q8: &[u8],
+        o: usize,
+        k: usize,
+        perm: Option<&[u32]>,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
         }
@@ -672,9 +724,15 @@ impl NpuCtx {
             }
         }
         let fmt = self.cfg.weights;
-        self.place_linear(name, o, k, |dst, kc, c, ot0, threads, cpus| {
-            pack_blob(dst, fmt, q8, o, k, kc, perm, c, ot0, threads, cpus)
-        })
+        self.place_linear(
+            name,
+            o,
+            k,
+            preferred_session,
+            |dst, kc, c, ot0, threads, cpus| {
+                pack_blob(dst, fmt, q8, o, k, kc, perm, c, ot0, threads, cpus)
+            },
+        )
     }
 
     /// Place mixed-format logical rows as fp16 or w8 tiles (quantizing each 32-element K-block
@@ -686,14 +744,30 @@ impl NpuCtx {
         name: &str,
         rows: &dyn WeightRows,
     ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_rows_on_session(name, rows, None)
+    }
+
+    /// Like [`Self::add_linear_rows`], preferring `preferred_session` when placing co-located pairs.
+    pub fn add_linear_rows_on_session(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
         let (o, k) = rows.shape();
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
         }
         let fmt = self.cfg.weights;
-        self.place_linear(name, o, k, |dst, kc, c, ot0, threads, cpus| {
-            pack_rows_blob(dst, fmt, rows, k, kc, c, ot0, threads, cpus)
-        })
+        self.place_linear(
+            name,
+            o,
+            k,
+            preferred_session,
+            |dst, kc, c, ot0, threads, cpus| {
+                pack_rows_blob(dst, fmt, rows, k, kc, c, ot0, threads, cpus)
+            },
+        )
     }
 
     fn place_linear(
@@ -701,6 +775,7 @@ impl NpuCtx {
         name: &str,
         o: usize,
         k: usize,
+        preferred_session: Option<usize>,
         mut pack: impl FnMut(&mut [u8], usize, usize, usize, usize, &[usize]) -> Result<usize, String>,
     ) -> Result<Option<NpuLinear>, String> {
         if self.packing_failed {
@@ -723,16 +798,22 @@ impl NpuCtx {
             return Err(format!("npu: {name}: one {fmt:?} strip of {strip} bytes (kc {kc}) does not fit max_blob_bytes {max_blob}"));
         }
         let cap = self.cfg.budget_bytes / self.sess.len();
-        let session = self
+        let mut cand_sessions: Vec<usize> = self
             .sess
             .iter()
             .enumerate()
             .filter(|(_, s)| bytes <= cap.saturating_sub(s.weight_bytes))
-            .min_by_key(|(_, s)| s.weight_bytes)
-            .map(|(i, _)| i);
-        let Some(session) = session else {
+            .map(|(i, _)| i)
+            .collect();
+        cand_sessions.sort_by_key(|&i| {
+            let s = &self.sess[i];
+            let not_pref = usize::from(preferred_session != Some(i));
+            let is_full = usize::from(s.alloc_full);
+            (is_full, not_pref, s.weight_bytes)
+        });
+        if cand_sessions.is_empty() {
             return self.stay_on_cpu();
-        };
+        }
         let nt_max = (max_blob / strip).min(ntile_o);
         // output parts: (first output tile, tiles), in order
         let parts: Vec<(usize, usize)> = (0..ntile_o)
@@ -744,7 +825,11 @@ impl NpuCtx {
         let t_pack = Instant::now();
         let mut workers_used = 0;
         let mut blobs = Vec::with_capacity(nchunks * parts.len());
-        {
+        let mut chosen_session = cand_sessions[0];
+        let mut last_alloc_err: Option<String> = None;
+        'session_try: for &session in &cand_sessions {
+            chosen_session = session;
+            blobs.clear();
             let mut be = self.backend.lock().expect("npu backend");
             let s = &mut self.sess[session];
             for c in 0..nchunks {
@@ -758,9 +843,49 @@ impl NpuCtx {
                     let (wi, off) = match fit {
                         Some(i) => (i, align_up(s.weights[i].used)),
                         None => {
-                            let buf = be.alloc(session, WEIGHT_BYTES)?;
-                            s.weights.push(WeightBuf { buf, used: 0 });
-                            (s.weights.len() - 1, 0)
+                            if s.alloc_full {
+                                last_alloc_err = Some(format!(
+                                    "npu: session {session} weight mappings exhausted"
+                                ));
+                                if blobs.is_empty() {
+                                    continue 'session_try;
+                                }
+                                return Err(last_alloc_err.unwrap());
+                            }
+                            let min_slab = align_up(len).max(16 << 20).min(WEIGHT_BYTES);
+                            let mut slab = s.weight_slab_bytes.max(min_slab).min(WEIGHT_BYTES);
+                            let mut got = None;
+                            let mut err_msg = String::new();
+                            loop {
+                                match be.alloc(session, slab) {
+                                    Ok(buf) => {
+                                        s.weight_slab_bytes = slab;
+                                        got = Some(buf);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        err_msg = e;
+                                        if slab <= min_slab {
+                                            break;
+                                        }
+                                        slab = align_up((slab / 2).max(min_slab));
+                                    }
+                                }
+                            }
+                            match got {
+                                Some(buf) => {
+                                    s.weights.push(WeightBuf { buf, used: 0 });
+                                    (s.weights.len() - 1, 0)
+                                }
+                                None => {
+                                    s.alloc_full = true;
+                                    last_alloc_err = Some(err_msg);
+                                    if blobs.is_empty() {
+                                        continue 'session_try;
+                                    }
+                                    return Err(last_alloc_err.unwrap());
+                                }
+                            }
                         }
                     };
                     let w = &mut s.weights[wi];
@@ -788,7 +913,13 @@ impl NpuCtx {
                     });
                 }
             }
+            last_alloc_err = None;
+            break 'session_try;
         }
+        if let Some(e) = last_alloc_err {
+            return Err(e);
+        }
+        let session = chosen_session;
         self.sess[session].weight_bytes += bytes;
         self.packing_failed = false;
         let mut st = self.stats.lock().expect("npu stats");

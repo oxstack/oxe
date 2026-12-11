@@ -381,10 +381,15 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 }
 
 // True when the vec_dot path of fuse_hc_mix_op is what ggml's mul_mat computes for this weight at nt tokens.
-bool fuse_w_ok(int64_t nt, const ggml_tensor * w) {
+bool fuse_w_ok(int64_t nt, const ggml_tensor * w, bool exact = false) {
     if (!w) return true;
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
         return nt >= 1 && nt <= 8;
+    }
+    if (exact) {
+        if (nt < 1 || nt > 8) return false;
+        const auto * tr = ggml_get_type_traits_cpu(w->type);
+        return tr && tr->vec_dot && (w->type == GGML_TYPE_F32 || tr->from_float != nullptr);
     }
     switch (w->type) {
         case GGML_TYPE_F32:
@@ -400,8 +405,8 @@ bool fuse_w_ok(int64_t nt, const ggml_tensor * w) {
 }
 
 // Caller contract: use the fused node only when this returns true; otherwise keep build_hc_mix.
-bool fuse_hc_mix_supported(int64_t nt, const ggml_tensor * w_down, const ggml_tensor * w_up, const ggml_tensor * w_inject) {
-    return nt >= 1 && nt <= FUSE_MAX_TOK && fuse_w_ok(nt, w_down) && fuse_w_ok(nt, w_up) && fuse_w_ok(nt, w_inject);
+bool fuse_hc_mix_supported(int64_t nt, const ggml_tensor * w_down, const ggml_tensor * w_up, const ggml_tensor * w_inject, bool exact = false) {
+    return nt >= 1 && nt <= FUSE_MAX_TOK && fuse_w_ok(nt, w_down, exact) && fuse_w_ok(nt, w_up, exact) && fuse_w_ok(nt, w_inject, exact);
 }
 
 // Builds the custom node. bar: a FuseBarrier that outlives the graph's compute (e.g. fg_ctx::fuse_barrier()).
@@ -409,11 +414,11 @@ bool fuse_hc_mix_supported(int64_t nt, const ggml_tensor * w_down, const ggml_te
 // Mode bar->param == 1 (folded hc_pre_gated): returns dst F32 [(embd + n_inj) * nt, 1] where
 //   [0, embd*nt) is contiguous mixed [embd, nt] and [embd*nt, (embd+n_inj)*nt) is contiguous inject [n_inj, nt].
 ggml_tensor * fuse_build_hc_mix(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * x, ggml_tensor * w_norm,
-                                ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject) {
+                                ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject, bool exact = false) {
     const int64_t embd = x->ne[0];
     const int64_t D = HC * embd;
     const int64_t nt = x->ne[2];
-    GGML_ASSERT(fuse_hc_mix_supported(nt, w_down, w_up, w_inject));
+    GGML_ASSERT(fuse_hc_mix_supported(nt, w_down, w_up, w_inject, exact));
     const int64_t n_inj = w_inject ? w_inject->ne[1] : 0;
     ggml_tensor * args[5] = {x, w_norm, w_down, w_up, w_inject};
     const int n_args = w_inject ? 5 : 4;

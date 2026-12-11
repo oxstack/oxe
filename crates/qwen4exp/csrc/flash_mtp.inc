@@ -1370,8 +1370,11 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         Qwen4AttnShared * sh;
         ~MtTreeGuard() { if (sh) sh->tree_active = false; }
     } mt_guard{c->qwen4_attn};
-    if (c->qwen4_attn) c->qwen4_attn->tree_active = true;
     const uint32_t pre_start = n_pool_real * KPOOL;
+    if (c->qwen4_attn) {
+        c->qwen4_attn->tree_active = true;
+        c->qwen4_attn->tree_pre_start = pre_start;
+    }
     for (int j = 0; j < n; ++j) {
         ggml_fp16_t * row = pm + (size_t) j * n_pool;
         std::fill(row, row + n_pool, drop);
