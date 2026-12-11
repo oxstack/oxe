@@ -21,6 +21,7 @@
 #include "oxn_native_check.h"
 #include "oxn_moe_check.h"
 #include "oxn_hc_check.h"
+#include "oxn_w8a8.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -199,6 +200,71 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         int lc = oxn_hc_chain_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) return fail(h, err, errlen, "hc_chain local bounds rc 0x%x detail %u", (unsigned) lc, detail);
         if (h->s[si].bufs[a[OXN_HC_Y_SLOT]].borrowed_readonly) return fail(h, err, errlen, "hc_chain output is read-only weight slot");
+    }
+    if (op == OXN_OP_GEMM_W8A8) {
+        if (na < OXN_W8A8_NARGS) return fail(h, err, errlen, "GEMM_W8A8: %d args, need %d", na, OXN_W8A8_NARGS);
+        uint32_t detail = 0;
+        int lc = oxn_w8a8_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) {
+            return fail(h, err, errlen, "local refusal: session %d oxn_w8a8_check 0x%08x detail %u: %s", si,
+                        (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        }
+        if (h->s[si].bufs[a[OXN_W8A8_Y_SLOT]].borrowed_readonly)
+            return fail(h, err, errlen, "GEMM_W8A8 output is a read-only imported weight slot");
+    }
+    if (op == OXN_OP_BATCH) {
+        if (na < OXN_BATCH_NARGS) return fail(h, err, errlen, "BATCH: %d args, need %d", na, OXN_BATCH_NARGS);
+        uint32_t detail = 0;
+        int lc = oxn_batch_check(a, h->s[si].sv, &detail);
+        if (lc) {
+            return fail(h, err, errlen, "local refusal: session %d oxn_batch_check 0x%08x detail %u: %s", si,
+                        (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        }
+        const struct oxn_buf * cbuf = &h->s[si].bufs[a[OXN_BATCH_CMD_SLOT]];
+        if (!cbuf->p) return fail(h, err, errlen, "BATCH: cmd slot has null host pointer");
+        const struct oxn_cmd * cmds = (const struct oxn_cmd *)((const uint8_t *)cbuf->p + a[OXN_BATCH_CMD_OFF]);
+        const uint32_t count = a[OXN_BATCH_COUNT];
+        for (uint32_t i = 0; i < count; i++) {
+            const struct oxn_cmd * sub = &cmds[i];
+            if (sub->ver != OXN_PROTO_VER) {
+                return fail(h, err, errlen, "BATCH[%u]: bad proto ver %u", (unsigned) i, (unsigned) sub->ver);
+            }
+            uint32_t sd = 0;
+            int sc = 0;
+            uint32_t y_slot = OXN_MAX_SLOTS;
+            switch (sub->op) {
+                case OXN_OP_GEMM:
+                    sc = oxn_gemm_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_GEMM_Y_SLOT];
+                    break;
+                case OXN_OP_NATIVE_BATCH:
+                    sc = oxn_native_batch_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[4];
+                    break;
+                case OXN_OP_MOE_FFN:
+                    sc = oxn_moe_ffn_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[4];
+                    break;
+                case OXN_OP_HC_CHAIN:
+                    sc = oxn_hc_chain_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_HC_Y_SLOT];
+                    break;
+                case OXN_OP_GEMM_W8A8:
+                    sc = oxn_w8a8_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_W8A8_Y_SLOT];
+                    break;
+                default:
+                    return fail(h, err, errlen, "BATCH[%u]: unsupported sub-op %u", (unsigned) i, (unsigned) sub->op);
+            }
+            if (sc) {
+                return fail(h, err, errlen, "BATCH[%u] op %u local check 0x%08x detail %u: %s",
+                            (unsigned) i, (unsigned) sub->op, (unsigned) sc, (unsigned) sd, oxn_strerror(sc));
+            }
+            if (y_slot < OXN_MAX_SLOTS && h->s[si].bufs[y_slot].borrowed_readonly) {
+                return fail(h, err, errlen, "BATCH[%u]: output slot %u is read-only imported weight slot",
+                            (unsigned) i, (unsigned) y_slot);
+            }
+        }
     }
     if (raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1)) { h->failed = 1; return -1; }
     return 0;

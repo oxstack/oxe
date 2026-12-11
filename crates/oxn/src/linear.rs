@@ -20,8 +20,11 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::tiles::{self, ActLayout, OutLayout};
-use crate::wfmt::{self, WFmt};
-use crate::{Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeFfnArgs, GF_YCOL};
+use crate::wfmt::{self, DenseWFmt, W8a8Mode, WFmt};
+use crate::{
+    Backend, BatchArgs, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeFfnArgs, GF_YCOL,
+    W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_X_TILES, W8A8_F_YCOL,
+};
 
 /// Default activation buffer size per session (two buffers `a0`, `a1` are allocated per session).
 pub const DEFAULT_ACT_BYTES: usize = 64 << 20;
@@ -101,6 +104,15 @@ pub struct NpuLinear {
     /// the session that holds the blobs, activations and outputs of this linear
     pub session: usize,
     pub blobs: Vec<NpuBlob>,
+    pub(crate) fmt: DenseWFmt,
+}
+
+impl NpuLinear {
+    /// Effective dense weight format stored in this linear's blobs (`W8`, `Fp16`, native quant, or `W8A8`).
+    #[inline]
+    pub fn dense_fmt(&self) -> DenseWFmt {
+        self.fmt
+    }
 }
 
 /// Counters. The per-forward ones (`calls`, `gemm_s`, `dsp_us`, `pcycles`, `hmx_pcycles`, `deq_cycles`,
@@ -405,6 +417,41 @@ impl NpuCtx {
                 .unwrap_or(false)
     }
 
+    /// True if the underlying backend advertises native dense quantized GEMM (`Q4_K`/`Q5_K`/`Q6_K`/`LUT4`
+    /// via `OXN_GF_*` flags + `cb`-outer weight-stationary loop).
+    pub fn supports_gemm_native_quant(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.supports_gemm_native_quant())
+            .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `OXN_OP_BATCH` multi-op command list support.
+    pub fn supports_batch(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.supports_batch())
+            .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `OXN_OP_GEMM_W8A8` 45 TOPS INT8 HMX support.
+    pub fn supports_w8a8(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.supports_w8a8())
+            .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `OXN_HC_F_OUT_ACT` + `abuf[2]` inter-slice overlap.
+    pub fn supports_hc_out_act(&self) -> bool {
+        self.cfg.weights == WFmt::W8
+            && self
+                .backend
+                .lock()
+                .map(|mut b| b.supports_hc_out_act())
+                .unwrap_or(false)
+    }
+
     /// Fused in-VTCM HyperConnections chain: `Y = SiLU(scale * (X * W_down^T)) * W_up^T`.
     /// Returns an `NpuOut` with the exact `ycol=1` layout produced by [`NpuCtx::run`].
     pub fn run_hc_chain(
@@ -651,6 +698,24 @@ impl NpuCtx {
         b.moe_ffn(session, args)
     }
 
+    /// Execute a multi-op command list (`OXN_OP_BATCH = 17`) on `session`.
+    pub fn run_batch(&self, session: usize, args: &BatchArgs) -> Result<GemmStats, String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        b.batch(session, args)
+    }
+
+    /// Execute a 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`) on `session`.
+    pub fn run_w8a8(&self, session: usize, args: &GemmW8a8Args) -> Result<GemmStats, String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        b.gemm_w8a8(session, args)
+    }
+
     /// K chunk of a linear with reduction size `k`: the largest multiple of 32 that divides `k` and is at most
     /// `kc_max`; `k` itself when `kc_max` is 0.
     fn kc_for(&self, k: usize) -> usize {
@@ -724,10 +789,11 @@ impl NpuCtx {
             }
         }
         let fmt = self.cfg.weights;
-        self.place_linear(
+        self.place_linear_fmt(
             name,
             o,
             k,
+            DenseWFmt::from(fmt),
             preferred_session,
             |dst, kc, c, ot0, threads, cpus| {
                 pack_blob(dst, fmt, q8, o, k, kc, perm, c, ot0, threads, cpus)
@@ -736,8 +802,9 @@ impl NpuCtx {
     }
 
     /// Place mixed-format logical rows as fp16 or w8 tiles (quantizing each 32-element K-block
-    /// to symmetric int8 + fp16 scale when `self.cfg.weights == WFmt::W8`). Unsupported shapes
-    /// remain on the CPU. A read/conversion failure is an error, never a placed tensor.
+    /// to symmetric int8 + fp16 scale when `self.cfg.weights == WFmt::W8`, or as W8A8 INT8xINT8
+    /// records when `OXN_W8A8` is enabled and the backend advertises `CAP_GEMM_W8A8`). Unsupported
+    /// shapes remain on the CPU. A read/conversion failure is an error, never a placed tensor.
     /// On error callers must discard this context (reserved buffers remain owned).
     pub fn add_linear_rows(
         &mut self,
@@ -758,11 +825,28 @@ impl NpuCtx {
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
         }
+        let w8a8 = wfmt::w8a8_env_config();
+        if w8a8.mode != W8a8Mode::Off
+            && self.cfg.weights == WFmt::W8
+            && k % w8a8.k_blk as usize == 0
+            && self.kc_for(k) % w8a8.k_blk as usize == 0
+            && self.supports_w8a8()
+        {
+            return self.add_linear_w8a8_rows_on_session(
+                name,
+                rows,
+                w8a8.k_blk,
+                w8a8.fwht64,
+                w8a8.two_pass,
+                preferred_session,
+            );
+        }
         let fmt = self.cfg.weights;
-        self.place_linear(
+        self.place_linear_fmt(
             name,
             o,
             k,
+            DenseWFmt::from(fmt),
             preferred_session,
             |dst, kc, c, ot0, threads, cpus| {
                 pack_rows_blob(dst, fmt, rows, k, kc, c, ot0, threads, cpus)
@@ -770,18 +854,169 @@ impl NpuCtx {
         )
     }
 
-    fn place_linear(
+    /// Place pre-packed native 4/5/6-bit dense weights (`Q4K`/`Q5K`/`Q6K`/`LUT4`) directly for
+    /// `OXN_OP_GEMM` (requires `o % 32 == 0`, `k % 256 == 0`, and `CAP_GEMM_NATIVE_QUANT`).
+    pub fn add_linear_native_quant(
+        &mut self,
+        name: &str,
+        packed: &[u8],
+        o: usize,
+        k: usize,
+        fmt: DenseWFmt,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_native_quant_on_session(name, packed, o, k, fmt, None)
+    }
+
+    /// Like [`Self::add_linear_native_quant`], preferring `preferred_session`.
+    pub fn add_linear_native_quant_on_session(
+        &mut self,
+        name: &str,
+        packed: &[u8],
+        o: usize,
+        k: usize,
+        fmt: DenseWFmt,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        if !fmt.is_native_quant() {
+            return Err(format!("npu: {name}: {fmt:?} is not a native quant format"));
+        }
+        if o == 0 || k == 0 || o % 32 != 0 || k % 256 != 0 || !self.supports_gemm_native_quant() {
+            return self.stay_on_cpu();
+        }
+        let full_strip = fmt.strip_bytes(k);
+        let expected = (o / 32) * full_strip;
+        if packed.len() != expected {
+            return Err(format!(
+                "npu: {name}: native {:?} length {} != expected {}",
+                fmt,
+                packed.len(),
+                expected
+            ));
+        }
+        let kc = self.kc_for(k);
+        if kc % 256 != 0 {
+            return self.stay_on_cpu();
+        }
+        let (groups_per_strip, blk_bytes) = match fmt {
+            DenseWFmt::Q4K => (4usize, 1152usize),
+            DenseWFmt::Q5K => (4usize, 1408usize),
+            DenseWFmt::Q6K => (4usize, 1680usize),
+            DenseWFmt::Lut4Iq4Xs | DenseWFmt::Lut4Iq3S | DenseWFmt::Lut4Iq3Xxs => {
+                (8usize, 560usize)
+            }
+            _ => unreachable!(),
+        };
+        let nb_total = k / 256;
+        self.place_linear_fmt(
+            name,
+            o,
+            k,
+            fmt,
+            preferred_session,
+            |dst, kc, chunk, ot0, _threads, _cpus| {
+                let dst_strip = fmt.strip_bytes(kc);
+                let nt = dst.len() / dst_strip;
+                if kc == k {
+                    let src_off = ot0 * full_strip;
+                    dst.copy_from_slice(&packed[src_off..src_off + nt * full_strip]);
+                } else {
+                    let nb_c = kc / 256;
+                    let kb0 = chunk * nb_c;
+                    for i in 0..nt {
+                        let s_strip = &packed[(ot0 + i) * full_strip..(ot0 + i + 1) * full_strip];
+                        let d_strip = &mut dst[i * dst_strip..(i + 1) * dst_strip];
+                        for g in 0..groups_per_strip {
+                            let s_off = (g * nb_total + kb0) * blk_bytes;
+                            let d_off = g * nb_c * blk_bytes;
+                            d_strip[d_off..d_off + nb_c * blk_bytes]
+                                .copy_from_slice(&s_strip[s_off..s_off + nb_c * blk_bytes]);
+                        }
+                    }
+                }
+                Ok(1)
+            },
+        )
+    }
+
+    /// Place logical rows packed into 45 TOPS INT8xINT8 HMX W8A8 records (`OXN_OP_GEMM_W8A8`).
+    pub fn add_linear_w8a8_rows(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        k_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_w8a8_rows_on_session(name, rows, k_blk, fwht64, two_pass, None)
+    }
+
+    /// Like [`Self::add_linear_w8a8_rows`], preferring `preferred_session`.
+    pub fn add_linear_w8a8_rows_on_session(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        k_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        let (o, k) = rows.shape();
+        if o == 0
+            || k == 0
+            || o % 32 != 0
+            || k_blk == 0
+            || k_blk % 64 != 0
+            || k_blk > crate::W8A8_MAX_K_BLK
+            || k % k_blk as usize != 0
+            || !self.supports_w8a8()
+        {
+            return self.stay_on_cpu();
+        }
+        let kc = self.kc_for(k);
+        if kc % k_blk as usize != 0 {
+            return self.stay_on_cpu();
+        }
+        let fmt = DenseWFmt::W8A8 {
+            k_blk,
+            fwht64,
+            two_pass,
+        };
+        self.place_linear_fmt(
+            name,
+            o,
+            k,
+            fmt,
+            preferred_session,
+            |dst, kc, chunk, ot0, _threads, _cpus| {
+                let strip = fmt.strip_bytes(kc);
+                let nt = dst.len() / strip;
+                let o_part = nt * 32;
+                let mut part_f32 = vec![0f32; o_part * kc];
+                let mut full_row = vec![0f32; k];
+                let k0 = chunk * kc;
+                for local_row in 0..o_part {
+                    rows.read_row(ot0 * 32 + local_row, &mut full_row)?;
+                    part_f32[local_row * kc..(local_row + 1) * kc]
+                        .copy_from_slice(&full_row[k0..k0 + kc]);
+                }
+                wfmt::pack_w8a8_from_f32(dst, &part_f32, o_part, kc, k_blk as usize, fwht64);
+                Ok(1)
+            },
+        )
+    }
+
+    fn place_linear_fmt(
         &mut self,
         name: &str,
         o: usize,
         k: usize,
+        fmt: DenseWFmt,
         preferred_session: Option<usize>,
         mut pack: impl FnMut(&mut [u8], usize, usize, usize, usize, &[usize]) -> Result<usize, String>,
     ) -> Result<Option<NpuLinear>, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
         }
-        let fmt = self.cfg.weights;
         k.checked_mul(o)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| format!("npu: {name}: weight shape overflow"))?;
@@ -942,6 +1177,7 @@ impl NpuCtx {
             kc,
             session,
             blobs,
+            fmt,
         }))
     }
 
@@ -1088,7 +1324,6 @@ impl NpuCtx {
                 out.len >> 20
             ));
         }
-        let flags = self.cfg.weights.gemm_flag() | GF_YCOL;
         // one row tile of Y is t_pad/32 tiles of 2048 bytes; with column-major tiles, output tile ot0 starts after ot0 such columns
         let col_bytes = (x.lay.t_pad / 32) * tiles::TILE_BYTES;
         let mut calls = 0u64;
@@ -1096,35 +1331,78 @@ impl NpuCtx {
         let (mut pc, mut hmx, mut deq) = (0u64, 0u64, 0u64);
         {
             let mut be = self.backend.lock().expect("npu backend");
-            for b in &lin.blobs {
-                let c = b.chunk as usize;
-                let a = GemmArgs {
-                    x_slot: x.slot,
-                    x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
-                    w_slot: b.slot,
-                    w_off: b.off,
-                    y_slot: out.slot,
-                    y_off: (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
-                    t: x.lay.t_pad as u32,
-                    k: lin.kc as u32,
-                    o: 32 * b.nt,
-                    flags,
-                    r: 0,
-                    c: pick_c(
-                        be.vtcm_bytes() as usize,
-                        x.lay.t_pad,
-                        lin.kc,
-                        32 * b.nt as usize,
-                        self.cfg.weights,
-                    ),
-                };
-                let s = be.gemm(lin.session, &a)?;
-                calls += 1;
-                wall += s.wall_s;
-                dsp += s.dsp_us as u64;
-                pc += s.pcycles;
-                hmx += s.hmx_pcycles;
-                deq += s.deq_pcycles;
+            match lin.fmt {
+                DenseWFmt::W8A8 {
+                    k_blk,
+                    fwht64,
+                    two_pass,
+                } => {
+                    let mut flags = W8A8_F_YCOL | W8A8_F_X_TILES;
+                    if fwht64 {
+                        flags |= W8A8_F_FWHT64;
+                    }
+                    if two_pass {
+                        flags |= W8A8_F_2PASS;
+                    }
+                    for b in &lin.blobs {
+                        let c = b.chunk as usize;
+                        let a = GemmW8a8Args {
+                            x_slot: x.slot,
+                            x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                            w_slot: b.slot,
+                            w_off: b.off,
+                            y_slot: out.slot,
+                            y_off: (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                            t: x.lay.t_pad as u32,
+                            k: lin.kc as u32,
+                            o: 32 * b.nt,
+                            k_blk,
+                            flags,
+                            shift_plus_1: 0,
+                            vtcm_cap: 0,
+                        };
+                        let s = be.gemm_w8a8(lin.session, &a)?;
+                        calls += 1;
+                        wall += s.wall_s;
+                        dsp += s.dsp_us as u64;
+                        pc += s.pcycles;
+                        hmx += s.hmx_pcycles;
+                        deq += s.deq_pcycles;
+                    }
+                }
+                fmt => {
+                    let flags = fmt.gemm_flag() | GF_YCOL;
+                    for b in &lin.blobs {
+                        let c = b.chunk as usize;
+                        let a = GemmArgs {
+                            x_slot: x.slot,
+                            x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                            w_slot: b.slot,
+                            w_off: b.off,
+                            y_slot: out.slot,
+                            y_off: (c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                            t: x.lay.t_pad as u32,
+                            k: lin.kc as u32,
+                            o: 32 * b.nt,
+                            flags,
+                            r: 0,
+                            c: pick_c_dense(
+                                be.vtcm_bytes() as usize,
+                                x.lay.t_pad,
+                                lin.kc,
+                                32 * b.nt as usize,
+                                fmt,
+                            ),
+                        };
+                        let s = be.gemm(lin.session, &a)?;
+                        calls += 1;
+                        wall += s.wall_s;
+                        dsp += s.dsp_us as u64;
+                        pc += s.pcycles;
+                        hmx += s.hmx_pcycles;
+                        deq += s.deq_pcycles;
+                    }
+                }
             }
         }
         let mut st = self.stats.lock().expect("npu stats");
@@ -1306,13 +1584,13 @@ impl NpuCtx {
 /// `w8_pipe` (e.g. K = 8192 drops R from 9 to 3), and every extra row block streams the whole
 /// weight operand again (measured: 3.8 TOPS instead of 10 when the block choice is wrong).
 /// 0 = let the kernel decide.
-fn pick_c_with_r(
+fn pick_c_dense_with_r(
     vtcm: usize,
     t_pad: usize,
     kc: usize,
     o: usize,
-    fmt: crate::wfmt::WFmt,
-    w8_pipe: bool,
+    fmt: DenseWFmt,
+    q_pipe: bool,
 ) -> (u32, usize) {
     let (nrt, nkt, not) = (t_pad / 32, kc / 32, o / 32);
     let tk = nkt * 2048;
@@ -1324,11 +1602,13 @@ fn pick_c_with_r(
     for c in [4usize, 2, 1] {
         let c = c.min(not.max(1));
         let fixed = match fmt {
-            crate::wfmt::WFmt::Fp16 => 2 * c * tk,
-            crate::wfmt::WFmt::W8 => {
-                let s_blk = (c * nkt * 1152).div_ceil(2048) * 2048;
+            DenseWFmt::Fp16 => 2 * c * tk,
+            DenseWFmt::W8A8 { .. } => return (0, 0),
+            _ => {
+                let s_pad = if fmt.is_native_quant() { 128 } else { 0 };
+                let s_blk = (c * fmt.strip_bytes(kc) + s_pad).div_ceil(2048) * 2048;
                 let w_blk = c * tk;
-                if w8_pipe {
+                if q_pipe {
                     2 * (s_blk + w_blk)
                 } else {
                     s_blk + w_blk
@@ -1350,14 +1630,29 @@ fn pick_c_with_r(
     (best.1, best.2)
 }
 
-fn pick_c(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: crate::wfmt::WFmt) -> u32 {
-    let (c, _) = pick_c_with_r(vtcm, t_pad, kc, o, fmt, true);
-    if c != 0 || fmt != crate::wfmt::WFmt::W8 {
+fn pick_c_dense(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: DenseWFmt) -> u32 {
+    let (c, _) = pick_c_dense_with_r(vtcm, t_pad, kc, o, fmt, true);
+    if c != 0 || fmt == DenseWFmt::Fp16 || fmt.is_w8a8() {
         return c;
     }
-    // Mirror `dsp/oxn_gemm.c`: fall back to single-buffered W8 only if double-buffered `w8_pipe`
-    // cannot fit even at C = 1.
-    pick_c_with_r(vtcm, t_pad, kc, o, fmt, false).0
+    pick_c_dense_with_r(vtcm, t_pad, kc, o, fmt, false).0
+}
+
+#[allow(dead_code)]
+fn pick_c_with_r(
+    vtcm: usize,
+    t_pad: usize,
+    kc: usize,
+    o: usize,
+    fmt: crate::wfmt::WFmt,
+    w8_pipe: bool,
+) -> (u32, usize) {
+    pick_c_dense_with_r(vtcm, t_pad, kc, o, DenseWFmt::from(fmt), w8_pipe)
+}
+
+#[allow(dead_code)]
+fn pick_c(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: crate::wfmt::WFmt) -> u32 {
+    pick_c_dense(vtcm, t_pad, kc, o, DenseWFmt::from(fmt))
 }
 
 #[inline]
@@ -2446,5 +2741,121 @@ mod tests {
         assert_eq!(fp16_step(-0.5), 2f64.powi(-11));
         assert_eq!(fp16_step(1e-6), 2f64.powi(-24));
         assert_eq!(fp16_step(0.0), 0.0);
+    }
+
+    struct MatRows {
+        o: usize,
+        k: usize,
+        data: Vec<f32>,
+    }
+
+    impl WeightRows for MatRows {
+        fn shape(&self) -> (usize, usize) {
+            (self.o, self.k)
+        }
+        fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+            dst.copy_from_slice(&self.data[row * self.k..(row + 1) * self.k]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn npu_ctx_w8a8_and_native_quant_linear_roundtrip() {
+        let be = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        let cfg = NpuConfig {
+            kc_max: 0,
+            ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
+        };
+        let mut ctx = NpuCtx::new(Box::new(be), cfg).expect("ctx");
+        assert!(ctx.supports_w8a8());
+        assert!(ctx.supports_batch());
+        assert!(ctx.supports_gemm_native_quant());
+        assert!(ctx.supports_hc_out_act());
+
+        let (t, k, o) = (48usize, 512usize, 64usize);
+        let mut r = Rng(0x2026_0503_cafe_beef);
+        let sym = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0;
+        let ws = 1.0f32 / (k as f32).sqrt();
+        let w_data: Vec<f32> = (0..o * k).map(|_| sym(&mut r) * ws).collect();
+        let rows = MatRows {
+            o,
+            k,
+            data: w_data.clone(),
+        };
+        let lin_w8a8 = ctx
+            .add_linear_w8a8_rows("proj_w8a8", &rows, 256, true, true)
+            .expect("add w8a8")
+            .expect("placed w8a8");
+        assert_eq!(
+            lin_w8a8.dense_fmt(),
+            DenseWFmt::W8A8 {
+                k_blk: 256,
+                fwht64: true,
+                two_pass: true,
+            }
+        );
+
+        let x_rows: Vec<Vec<f32>> = (0..t)
+            .map(|_| {
+                (0..k)
+                    .map(|kk| sym(&mut r) * if kk % 64 == 0 { 15.0 } else { 1.0 })
+                    .collect()
+            })
+            .collect();
+        let act = ctx.act(0, 0, t, k, lin_w8a8.kc).expect("act");
+        for (m, row) in x_rows.iter().enumerate() {
+            unsafe { act.put(m, 0, row) };
+        }
+        let out = ctx.run(&lin_w8a8, &act).expect("run w8a8");
+        let mut got_row = vec![0f32; o];
+        let (mut se, mut sr) = (0f64, 0f64);
+        for m in 0..t {
+            unsafe { out.row(m, 0, &mut got_row) };
+            for n in 0..o {
+                let mut ref_v = 0f64;
+                for kk in 0..k {
+                    ref_v += x_rows[m][kk] as f64 * w_data[n * k + kk] as f64;
+                }
+                se += (got_row[n] as f64 - ref_v).powi(2);
+                sr += ref_v.powi(2);
+            }
+        }
+        let rel = (se / sr).sqrt();
+        assert!(rel < 0.02, "NpuCtx W8A8 rel RMSE {rel}");
+
+        // Native Q4_K placement & execution via NpuCtx (including K-chunking kc = 256 < k = 512).
+        let q4_bytes = crate::moe_matrix_bytes(crate::MOE_KIND_Q4K_8X8, o as u32, k as u32);
+        let mut q4_packed = vec![0u8; q4_bytes];
+        for blk in q4_packed.chunks_exact_mut(1152) {
+            for j in 0..8 {
+                let d = tiles::f32_to_half(0.002).to_le_bytes();
+                blk[2 * j..2 * j + 2].copy_from_slice(&d);
+            }
+            for b in &mut blk[32..] {
+                *b = (r.next_u64() & 0xff) as u8;
+            }
+        }
+        let cfg_kc = NpuConfig {
+            kc_max: 256,
+            ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
+        };
+        let mut ctx_kc = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            cfg_kc,
+        )
+        .expect("ctx_kc");
+        let lin_q4 = ctx_kc
+            .add_linear_native_quant("proj_q4k", &q4_packed, o, k, DenseWFmt::Q4K)
+            .expect("add q4k")
+            .expect("placed q4k");
+        assert_eq!(lin_q4.dense_fmt(), DenseWFmt::Q4K);
+        assert_eq!(lin_q4.kc, 256);
+        let act_q4 = ctx_kc.act(0, 0, t, k, lin_q4.kc).expect("act q4");
+        for (m, row) in x_rows.iter().enumerate() {
+            unsafe { act_q4.put(m, 0, row) };
+        }
+        let out_q4 = ctx_kc.run(&lin_q4, &act_q4).expect("run q4k");
+        unsafe { out_q4.row(0, 0, &mut got_row) };
+        assert!(got_row.iter().all(|v| v.is_finite()));
     }
 }

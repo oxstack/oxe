@@ -1,0 +1,234 @@
+/* SPDX-License-Identifier: MIT
+ * W8A8 HMX weight format & wire contract (OXN_OP_GEMM_W8A8 = 18):
+ * int8 weights packed into Hexagon v73 weight.b croutons (32K x 32N = 1024 B)
+ * with K-block per-output-channel FP32 scale and precomputed hardware bias (-128 * sum_k(q_w)).
+ * Optional offline FWHT-64 rotation along K eliminates activation outlier quantization error.
+ *
+ * Portable scalar C (host + DSP). DSP HMX/HVX kernels live in dsp/oxn_hmx_w8a8.c.
+ *
+ * Layout per K-block (K_blk must be a multiple of 64, e.g. 256 or 512) and column tile (32 cols):
+ *   Tile order: [kb][ot] where kb in [0..K/K_blk-1], ot in [0..O/32-1].
+ *   Record size = oxn_w8a8_kblk_col_bytes(K_blk) = (K_blk / 32) * 1024 + 256 bytes (128B-aligned):
+ *     bytes 0 .. (K_blk/32)*1024 - 1 : (K_blk/32) weight.b croutons of 1024 B each
+ *                                      byte offset in crouton kt: (kl >> 2)*128 + nl*4 + (kl & 3)
+ *     next 128 B                     : float   scales_f32[32] (per-output-channel amax/127.0f)
+ *     next 128 B                     : int32_t bias_i32[32]   (-128 * sum_{k in K_blk} q_w[n, k])
+ */
+#ifndef OXN_W8A8_H
+#define OXN_W8A8_H
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "oxn_proto.h"
+#include "oxn_check.h"
+
+#define OXN_W8A8_WT_TILE_BYTES 1024u
+#define OXN_W8A8_META_BYTES    256u
+#define OXN_W8A8_MAX_K_BLK     2048u
+
+/* OXN_OP_GEMM_W8A8 argument indices into oxn_cmd.a[] */
+enum {
+    OXN_W8A8_X_SLOT = 0,
+    OXN_W8A8_X_OFF,
+    OXN_W8A8_W_SLOT,
+    OXN_W8A8_W_OFF,
+    OXN_W8A8_Y_SLOT,
+    OXN_W8A8_Y_OFF,
+    OXN_W8A8_T,            /* multiple of 32, 32..65536 */
+    OXN_W8A8_K,            /* multiple of K_blk, 64..65536 */
+    OXN_W8A8_O,            /* multiple of 32, 32..65536 */
+    OXN_W8A8_K_BLK,        /* multiple of 64, 64..2048, divides K */
+    OXN_W8A8_FLAGS,        /* OXN_W8A8_F_* */
+    OXN_W8A8_SHIFT_PLUS_1, /* 0 = auto shift for 2-pass; 1..9 = explicit shift (a[11]-1 in 0..8) */
+    OXN_W8A8_VTCM_CAP,     /* 0 = use all acquired VTCM */
+    OXN_W8A8_NARGS
+};
+
+/* OXN_OP_GEMM_W8A8 flags */
+#define OXN_W8A8_F_YCOL    0x01u /* Y in column-major HMX fp16 tiles [O/32][T/32] (else row-major [T/32][O/32]) */
+#define OXN_W8A8_F_FWHT64  0x02u /* apply HVX FWHT-64 rotation along K on activations X */
+#define OXN_W8A8_F_2PASS   0x04u /* 2-pass shifted 16-bit HMX readout (else 3-pass exact 24-bit) */
+#define OXN_W8A8_F_X_TILES 0x08u /* X in standard HMX fp16 activation tiles [T/32][K/32] (else row-major fp16 [T][K]) */
+#define OXN_W8A8_F_KNOWN   0x0fu
+
+static inline size_t oxn_w8a8_wt_byte_idx(uint32_t kl, uint32_t nl) {
+    return (size_t)(kl >> 2) * 128u + (size_t)nl * 4u + (kl & 3u);
+}
+
+static inline size_t oxn_w8a8_kblk_col_bytes(uint32_t K_blk) {
+    return (size_t)(K_blk / 32u) * OXN_W8A8_WT_TILE_BYTES + OXN_W8A8_META_BYTES;
+}
+
+static inline size_t oxn_w8a8_weight_bytes(uint32_t O, uint32_t K, uint32_t K_blk) {
+    return (size_t)(K / K_blk) * (size_t)(O / 32u) * oxn_w8a8_kblk_col_bytes(K_blk);
+}
+
+static inline uint32_t oxn_w8a8_au2048(uint32_t v) {
+    return (v + 2047u) & ~2047u;
+}
+
+static inline uint32_t oxn_w8a8_auto_shift(uint32_t K_blk) {
+    if (K_blk <= 512u) return 3u;
+    if (K_blk <= 1024u) return 4u;
+    return 5u;
+}
+
+/* Minimum VTCM bytes for R64 = 1 (64 rows), C32 = 1 (32 cols). */
+static inline uint32_t oxn_w8a8_vtcm_min(uint32_t K, uint32_t K_blk, uint32_t flags) {
+    const uint32_t nkt = K / 32u;
+    const uint32_t nkb = K / K_blk;
+    const uint32_t rec = (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
+    const uint32_t n_passes = (flags & OXN_W8A8_F_2PASS) ? 2u : 3u;
+    const uint32_t fixed = 2048u
+                         + oxn_w8a8_au2048(nkt * 2048u)
+                         + oxn_w8a8_au2048(nkb * 64u * 4u);
+    const uint32_t ov_prep = 2u * oxn_w8a8_au2048(64u * K_blk * 2u)
+                           + oxn_w8a8_au2048(64u * K_blk * 4u);
+    const uint32_t ov_gemm = 2u * oxn_w8a8_au2048(rec)
+                           + 2u * oxn_w8a8_au2048(128u)
+                           + 2u * oxn_w8a8_au2048(n_passes * 2048u)
+                           + oxn_w8a8_au2048(64u * 32u * 4u)
+                           + 2u * oxn_w8a8_au2048(2u * 2048u);
+    return fixed + (ov_prep > ov_gemm ? ov_prep : ov_gemm);
+}
+
+/* Pre-op validation for OXN_OP_GEMM_W8A8, shared by host and DSP. */
+static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view * slots,
+                                 uint32_t vtcm_bytes, uint32_t * detail) {
+    if (!a || !slots || !detail) return OXN_E_GEMM_DIMS;
+    *detail = 0;
+
+    const uint32_t T     = a[OXN_W8A8_T];
+    const uint32_t K     = a[OXN_W8A8_K];
+    const uint32_t O     = a[OXN_W8A8_O];
+    const uint32_t K_blk = a[OXN_W8A8_K_BLK];
+    const uint32_t flags = a[OXN_W8A8_FLAGS];
+    const uint32_t sh1   = a[OXN_W8A8_SHIFT_PLUS_1];
+
+    if (!T || (T % 32u) || T > 65536u) { *detail = T; return OXN_E_GEMM_DIMS; }
+    if (!K || (K % 64u) || K > 65536u) { *detail = K; return OXN_E_GEMM_DIMS; }
+    if (!O || (O % 32u) || O > 65536u) { *detail = O; return OXN_E_GEMM_DIMS; }
+    if (!K_blk || (K_blk % 64u) || K_blk > OXN_W8A8_MAX_K_BLK || (K % K_blk)) {
+        *detail = K_blk;
+        return OXN_E_GEMM_DIMS;
+    }
+    if (flags & ~OXN_W8A8_F_KNOWN) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    if (sh1 > 9u) { *detail = sh1; return OXN_E_GEMM_FLAGS; }
+
+    const uint32_t sl[3]  = { a[OXN_W8A8_X_SLOT], a[OXN_W8A8_W_SLOT], a[OXN_W8A8_Y_SLOT] };
+    const uint32_t off[3] = { a[OXN_W8A8_X_OFF],  a[OXN_W8A8_W_OFF],  a[OXN_W8A8_Y_OFF] };
+    const uint64_t len[3] = {
+        2ull * T * K,
+        (uint64_t)(K / K_blk) * (uint64_t)(O / 32u) * (uint64_t)oxn_w8a8_kblk_col_bytes(K_blk),
+        2ull * T * O,
+    };
+    for (int i = 0; i < 3; i++) {
+        if (sl[i] >= OXN_MAX_SLOTS || !slots[sl[i]].bytes) {
+            *detail = sl[i];
+            return OXN_E_GEMM_SLOT_X + i;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        const uint64_t end = (uint64_t)off[i] + len[i];
+        if (end > slots[sl[i]].bytes) {
+            *detail = oxn_sat_kib(end - slots[sl[i]].bytes);
+            return OXN_E_GEMM_BOUNDS_X + i;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (off[i] & 127u) {
+            *detail = off[i];
+            return OXN_E_GEMM_ALIGN;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (sl[i] == sl[2] &&
+            (uint64_t)off[i] < (uint64_t)off[2] + len[2] &&
+            (uint64_t)off[2] < (uint64_t)off[i] + len[i]) {
+            *detail = (uint32_t)i;
+            return OXN_E_GEMM_OVERLAP;
+        }
+    }
+    uint32_t cap = a[OXN_W8A8_VTCM_CAP];
+    if (!cap || cap > vtcm_bytes) cap = vtcm_bytes;
+    const uint32_t vmin = oxn_w8a8_vtcm_min(K, K_blk, flags);
+    if (cap < vmin) {
+        *detail = vmin;
+        return OXN_E_GEMM_VTCM_CAP;
+    }
+    return OXN_OK;
+}
+
+static inline void oxn_w8a8_fwht64_inplace(float *v) {
+    for (uint32_t h = 1u; h < 64u; h <<= 1) {
+        for (uint32_t i = 0u; i < 64u; i += (h << 1)) {
+            for (uint32_t j = i; j < i + h; ++j) {
+                float a = v[j], b = v[j + h];
+                v[j]     = a + b;
+                v[j + h] = a - b;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < 64u; ++i) v[i] *= 0.125f;
+}
+
+/* Pack row-major FP32 weights W[O][K] into W8A8 HMX records.
+ * If apply_fwht64 != 0, applies normalized FWHT-64 along K before quantization.
+ * dst must be at least oxn_w8a8_weight_bytes(O, K, K_blk) bytes, 128B-aligned.
+ */
+static inline void oxn_w8a8_pack_wt_from_f32(uint8_t * dst, const float * w,
+                                             uint32_t O, uint32_t K, uint32_t K_blk,
+                                             int apply_fwht64) {
+    const uint32_t nkb = K / K_blk;
+    const uint32_t not_ = O / 32u;
+    const uint32_t nkt_blk = K_blk / 32u;
+    const size_t rec_bytes = oxn_w8a8_kblk_col_bytes(K_blk);
+    const size_t wt_bytes  = (size_t)nkt_blk * OXN_W8A8_WT_TILE_BYTES;
+
+    memset(dst, 0, oxn_w8a8_weight_bytes(O, K, K_blk));
+
+    float blk_buf[OXN_W8A8_MAX_K_BLK]; /* supports K_blk <= 2048 */
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        for (uint32_t ot = 0u; ot < not_; ++ot) {
+            uint8_t *rec   = dst + ((size_t)kb * not_ + ot) * rec_bytes;
+            int8_t  *wt_c  = (int8_t *)rec;
+            float   *sc_c  = (float *)(rec + wt_bytes);
+            int32_t *bi_c  = (int32_t *)(rec + wt_bytes + 128u);
+
+            for (uint32_t nl = 0u; nl < 32u; ++nl) {
+                const uint32_t n = ot * 32u + nl;
+                const float *src = w + (size_t)n * K + (size_t)kb * K_blk;
+                memcpy(blk_buf, src, (size_t)K_blk * sizeof(float));
+                if (apply_fwht64) {
+                    for (uint32_t k = 0u; k < K_blk; k += 64u) {
+                        oxn_w8a8_fwht64_inplace(blk_buf + k);
+                    }
+                }
+                float amax = 0.0f;
+                for (uint32_t k = 0u; k < K_blk; ++k) {
+                    float a = blk_buf[k] < 0.0f ? -blk_buf[k] : blk_buf[k];
+                    if (a > amax) amax = a;
+                }
+                float scale = amax * (1.0f / 127.0f);
+                float inv_scale = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                sc_c[nl] = scale;
+
+                int32_t sum = 0;
+                for (uint32_t k = 0u; k < K_blk; ++k) {
+                    float x = blk_buf[k] * inv_scale;
+                    int32_t q = (int32_t)(x >= 0.0f ? x + 0.5f : x - 0.5f);
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    sum += q;
+                    wt_c[(size_t)(k / 32u) * OXN_W8A8_WT_TILE_BYTES + oxn_w8a8_wt_byte_idx(k % 32u, nl)] = (int8_t)q;
+                }
+                bi_c[nl] = -128 * sum;
+            }
+        }
+    }
+}
+
+#endif /* OXN_W8A8_H */

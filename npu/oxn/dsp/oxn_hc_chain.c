@@ -28,6 +28,7 @@ static inline uint64_t hc_cycles(void) {
 static inline uint32_t hc_au2048(uint32_t v) { return (v + 2047u) & ~2047u; }
 
 static inline uint64_t hc_wait(dma_queue *dq, uint32_t *popped, uint32_t seq) {
+    if (*popped > seq) return 0;
     uint64_t t0 = hc_cycles();
     while (*popped <= seq) {
         dma_queue_pop(dq);
@@ -292,6 +293,7 @@ struct hc_pregated_step_job {
     uint32_t nd;
     uint32_t nkt;
     uint32_t n_gate_tiles;
+    int      out_act;
     atomic_uint gate_next;
 
     /* Optional W8 dequant for next step */
@@ -319,7 +321,8 @@ static void hc_pregated_step_worker(void *arg, uint32_t tid, uint32_t nw) {
             const uint32_t dc     = idx / R;
             const uint32_t r      = idx - dc * R;
             const uint32_t d_tile = d0 + dc;
-            uint16_t *dst         = j->mbuf + (size_t)idx * OXN_TILE_ELMS;
+            const size_t dst_tile = j->out_act ? ((size_t)r * j->Cd + dc) : (size_t)idx;
+            uint16_t *dst         = j->mbuf + dst_tile * OXN_TILE_ELMS;
             const uint16_t *g0    = j->gbuf + (size_t)idx * OXN_TILE_ELMS;
             const uint16_t *x0    = j->abuf + ((size_t)r * nkt + d_tile) * OXN_TILE_ELMS;
             oxn_hc_pre_gated_tile(dst, x0, x_stride, g0, g_stride);
@@ -354,7 +357,7 @@ static int hc_run_w8_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                           uint32_t R, uint32_t R_tot, uint32_t r0, uint32_t C_blk,
                           uint8_t *sbuf[2], uint16_t *wbuf[2],
                           uint16_t *vtcm_out, uint32_t swiglu_nmt,
-                          uint16_t *obuf[2], uint8_t *ddr_out,
+                          uint16_t *obuf[2], uint8_t *ddr_out, int out_act,
                           uint32_t act_seq, int has_act_seq,
                           uint32_t pre_s_cnt, const uint32_t pre_s_seq[2],
                           struct oxn_gemm_stats *st) {
@@ -490,6 +493,10 @@ static int hc_run_w8_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                     oxn_hmx_dot_block(vtcm_out + (size_t)(s * C) * OXN_TILE_ELMS, no, 1u,
                                       act_vtcm, wbuf[s & 1], scales, R, Cb, nkt);
                 }
+            } else if (out_act) {
+                /* Row-major [R][Cb] inside obuf for OXN_HC_F_OUT_ACT activation-tile output */
+                oxn_hmx_dot_block(obuf[s & 1], Cb, 1u,
+                                  act_vtcm, wbuf[s & 1], scales, R, Cb, nkt);
             } else {
                 /* Column-major [Cb][R] inside obuf so each output column is one contiguous 1-D DMA */
                 oxn_hmx_dot_block(obuf[s & 1], 1u, R,
@@ -500,10 +507,23 @@ static int hc_run_w8_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         }
 
         if (ddr_out) {
-            for (uint32_t c = 0; c < Cb; c++) {
-                uint8_t *dst       = ddr_out + ((size_t)(s * C + c) * R_tot + (size_t)r0) * OXN_TB;
-                const uint8_t *src = (const uint8_t *)(obuf[s & 1] + (size_t)c * R * OXN_TILE_ELMS);
-                HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+            if (out_act) {
+                if (no * OXN_TB <= 65535u) {
+                    uint8_t *dst = ddr_out + ((size_t)r0 * no + (size_t)(s * C)) * OXN_TB;
+                    HPUSH(dst, obuf[s & 1], no * OXN_TB, Cb * OXN_TB, Cb * OXN_TB, R);
+                } else {
+                    for (uint32_t r = 0; r < R; r++) {
+                        uint8_t *dst       = ddr_out + ((size_t)(r0 + r) * no + (size_t)(s * C)) * OXN_TB;
+                        const uint8_t *src = (const uint8_t *)(obuf[s & 1] + (size_t)r * Cb * OXN_TILE_ELMS);
+                        HPUSH(dst, src, Cb * OXN_TB, Cb * OXN_TB, Cb * OXN_TB, 1);
+                    }
+                }
+            } else {
+                for (uint32_t c = 0; c < Cb; c++) {
+                    uint8_t *dst       = ddr_out + ((size_t)(s * C + c) * R_tot + (size_t)r0) * OXN_TB;
+                    const uint8_t *src = (const uint8_t *)(obuf[s & 1] + (size_t)c * R * OXN_TILE_ELMS);
+                    HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+                }
             }
             out_seq[s & 1] = *pushed - 1u;
         }
@@ -540,7 +560,7 @@ static int hc_run_w8_pregated_stage3(dma_queue *dq, uint32_t *pushed, uint32_t *
                                      uint32_t R, uint32_t R_tot, uint32_t r0, uint32_t C_d,
                                      uint8_t *sbuf[2], uint16_t *wbuf[2],
                                      uint16_t *gbuf[2], uint16_t *mbuf[2],
-                                     uint8_t *ddr_out,
+                                     uint8_t *ddr_out, int out_act,
                                      uint32_t pre_s_cnt, const uint32_t pre_s_seq[2],
                                      struct oxn_gemm_stats *st) {
     const uint32_t sk_up   = nmt * OXN_W8_TILE_BYTES;
@@ -550,6 +570,7 @@ static int hc_run_w8_pregated_stage3(dma_queue *dq, uint32_t *pushed, uint32_t *
     uint32_t out_seq[2] = { 0, 0 };
     struct hc_pregated_step_job job;
     memset(&job, 0, sizeof(job));
+    job.out_act = out_act;
     atomic_init(&job.gate_next, 0u);
     atomic_init(&job.deq_next, 0u);
 
@@ -627,10 +648,23 @@ static int hc_run_w8_pregated_stage3(dma_queue *dq, uint32_t *pushed, uint32_t *
         if (s >= 2u) {
             const uint32_t p2_d0 = (s - 2u) * C_d;
             const uint32_t p2_Cd = (nd - p2_d0) < C_d ? (nd - p2_d0) : C_d;
-            for (uint32_t dc = 0; dc < p2_Cd; dc++) {
-                uint8_t *dst       = ddr_out + ((size_t)(p2_d0 + dc) * R_tot + (size_t)r0) * OXN_TB;
-                const uint8_t *src = (const uint8_t *)(mbuf[b] + (size_t)dc * R * OXN_TILE_ELMS);
-                HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+            if (out_act) {
+                if (nd * OXN_TB <= 65535u) {
+                    uint8_t *dst = ddr_out + ((size_t)r0 * nd + (size_t)p2_d0) * OXN_TB;
+                    HPUSH(dst, mbuf[b], nd * OXN_TB, p2_Cd * OXN_TB, p2_Cd * OXN_TB, R);
+                } else {
+                    for (uint32_t r = 0; r < R; r++) {
+                        uint8_t *dst       = ddr_out + ((size_t)(r0 + r) * nd + (size_t)p2_d0) * OXN_TB;
+                        const uint8_t *src = (const uint8_t *)(mbuf[b] + (size_t)r * p2_Cd * OXN_TILE_ELMS);
+                        HPUSH(dst, src, p2_Cd * OXN_TB, p2_Cd * OXN_TB, p2_Cd * OXN_TB, 1);
+                    }
+                }
+            } else {
+                for (uint32_t dc = 0; dc < p2_Cd; dc++) {
+                    uint8_t *dst       = ddr_out + ((size_t)(p2_d0 + dc) * R_tot + (size_t)r0) * OXN_TB;
+                    const uint8_t *src = (const uint8_t *)(mbuf[b] + (size_t)dc * R * OXN_TILE_ELMS);
+                    HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+                }
             }
             out_seq[b] = *pushed - 1u;
         }
@@ -716,10 +750,23 @@ static int hc_run_w8_pregated_stage3(dma_queue *dq, uint32_t *pushed, uint32_t *
         const uint32_t p2_b  = p2 & 1u;
         const uint32_t p2_d0 = p2 * C_d;
         const uint32_t p2_Cd = (nd - p2_d0) < C_d ? (nd - p2_d0) : C_d;
-        for (uint32_t dc = 0; dc < p2_Cd; dc++) {
-            uint8_t *dst       = ddr_out + ((size_t)(p2_d0 + dc) * R_tot + (size_t)r0) * OXN_TB;
-            const uint8_t *src = (const uint8_t *)(mbuf[p2_b] + (size_t)dc * R * OXN_TILE_ELMS);
-            HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+        if (out_act) {
+            if (nd * OXN_TB <= 65535u) {
+                uint8_t *dst = ddr_out + ((size_t)r0 * nd + (size_t)p2_d0) * OXN_TB;
+                HPUSH(dst, mbuf[p2_b], nd * OXN_TB, p2_Cd * OXN_TB, p2_Cd * OXN_TB, R);
+            } else {
+                for (uint32_t r = 0; r < R; r++) {
+                    uint8_t *dst       = ddr_out + ((size_t)(r0 + r) * nd + (size_t)p2_d0) * OXN_TB;
+                    const uint8_t *src = (const uint8_t *)(mbuf[p2_b] + (size_t)r * p2_Cd * OXN_TILE_ELMS);
+                    HPUSH(dst, src, p2_Cd * OXN_TB, p2_Cd * OXN_TB, p2_Cd * OXN_TB, 1);
+                }
+            }
+        } else {
+            for (uint32_t dc = 0; dc < p2_Cd; dc++) {
+                uint8_t *dst       = ddr_out + ((size_t)(p2_d0 + dc) * R_tot + (size_t)r0) * OXN_TB;
+                const uint8_t *src = (const uint8_t *)(mbuf[p2_b] + (size_t)dc * R * OXN_TILE_ELMS);
+                HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+            }
         }
         out_seq[p2_b] = *pushed - 1u;
     }
@@ -756,10 +803,23 @@ static int hc_run_w8_pregated_stage3(dma_queue *dq, uint32_t *pushed, uint32_t *
         }
         st->deq_pcycles += hc_cycles() - t0;
 
-        for (uint32_t dc = 0; dc < last_Cd; dc++) {
-            uint8_t *dst       = ddr_out + ((size_t)(last_d0 + dc) * R_tot + (size_t)r0) * OXN_TB;
-            const uint8_t *src = (const uint8_t *)(mbuf[last_b] + (size_t)dc * R * OXN_TILE_ELMS);
-            HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+        if (out_act) {
+            if (nd * OXN_TB <= 65535u) {
+                uint8_t *dst = ddr_out + ((size_t)r0 * nd + (size_t)last_d0) * OXN_TB;
+                HPUSH(dst, mbuf[last_b], nd * OXN_TB, last_Cd * OXN_TB, last_Cd * OXN_TB, R);
+            } else {
+                for (uint32_t r = 0; r < R; r++) {
+                    uint8_t *dst       = ddr_out + ((size_t)(r0 + r) * nd + (size_t)last_d0) * OXN_TB;
+                    const uint8_t *src = (const uint8_t *)(mbuf[last_b] + (size_t)r * last_Cd * OXN_TILE_ELMS);
+                    HPUSH(dst, src, last_Cd * OXN_TB, last_Cd * OXN_TB, last_Cd * OXN_TB, 1);
+                }
+            }
+        } else {
+            for (uint32_t dc = 0; dc < last_Cd; dc++) {
+                uint8_t *dst       = ddr_out + ((size_t)(last_d0 + dc) * R_tot + (size_t)r0) * OXN_TB;
+                const uint8_t *src = (const uint8_t *)(mbuf[last_b] + (size_t)dc * R * OXN_TILE_ELMS);
+                HPUSH(dst, src, R * OXN_TB, R * OXN_TB, R * OXN_TB, 1);
+            }
         }
     }
 #undef HPUSH
@@ -815,6 +875,7 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     }
     const int pre_gated = (flags & OXN_HC_F_PRE_GATED) != 0u;
     const int swiglu    = (flags & OXN_HC_F_SWIGLU) != 0u;
+    const int out_act   = (flags & OXN_HC_F_OUT_ACT) != 0u;
     if (pre_gated && swiglu) return OXN_GEMM_EDIM;
     if (pre_gated && (K != O || (O % 128u) != 0u)) return OXN_GEMM_EDIM;
     if ((((uintptr_t)x_ddr) | ((uintptr_t)wd_ddr) | ((uintptr_t)wu_ddr) | ((uintptr_t)y_ddr)) & 127u) {
@@ -826,10 +887,13 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     const uint32_t lo_nmt = swiglu ? (2u * nmt) : nmt;
     const uint32_t not_   = O / 32u;
     const uint32_t nd     = not_ / 4u;
+    const uint32_t y_not  = pre_gated ? nd : not_;
     const uint32_t tk_dn  = nkt * OXN_TB;
     const uint32_t sk_dn  = nkt * OXN_W8_TILE_BYTES;
     const uint32_t tk_up  = nmt * OXN_TB;
     const uint32_t sk_up  = nmt * OXN_W8_TILE_BYTES;
+    /* When out_act emits R 1-D row DMAs (stride > 65535), cap R <= 20 so the 64-entry DMA ring never fills. */
+    const uint32_t r_dma_cap = (out_act && (y_not * OXN_TB > 65535u)) ? 20u : R_tot;
 
     /* Choose (C_dn, R_cap, C_up/C_d) minimizing row slices while fitting both VTCM overlays. */
     uint32_t best_slices = 0xffffffffu;
@@ -841,7 +905,7 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         if (2048ull + w1 >= vtcm_bytes) continue;
         const uint64_t per_r = (uint64_t)tk_dn + (uint64_t)lo_nmt * OXN_TB;
         uint32_t r_max = (uint32_t)((vtcm_bytes - 2048ull - w1) / per_r);
-        if (r_max > R_tot) r_max = R_tot;
+        if (r_max > r_dma_cap) r_max = r_dma_cap;
         while (r_max >= 1u) {
             const uint32_t lo_sz = hc_au2048(r_max * lo_nmt * OXN_TB);
             const uint32_t a_sz  = pre_gated ? hc_au2048(r_max * tk_dn) : 0u;
@@ -873,20 +937,36 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     const uint32_t C_up   = pre_gated ? (4u * C_d) : hc_pick_c_up(avail3, R_cap, nmt, not_);
     if (C_up < 1u) return OXN_GEMM_EVTCM;
 
-    /* Fixed VTCM prefix (live across all 3 stages): scales + lo_buf (+ abuf when pre_gated) */
+    /* Double-buffer abuf[2] in the fixed prefix whenever multi-slice and VTCM permits
+     * (matching oxn_moe_ffn.c:462), so next slice's activation UDMA overlaps Stage 2 + Stage 3! */
+    const uint32_t ov1_w_sz = 2u * (hc_au2048(C_dn * sk_dn) + hc_au2048(C_dn * tk_dn));
+    const uint32_t ov3_sz   = 2u * (hc_au2048(C_up * sk_up)
+                                  + hc_au2048(C_up * tk_up)
+                                  + hc_au2048(R_cap * C_up * OXN_TB)
+                                  + (pre_gated ? hc_au2048(R_cap * C_d * OXN_TB) : 0u));
+    const uint32_t fix_dbl  = 2048u + lo_sz + 2u * a_sz;
+    const int dbl_abuf = (R_tot > R_cap &&
+                          fix_dbl + (ov1_w_sz > ov3_sz ? ov1_w_sz : ov3_sz) <= vtcm_bytes) ? 1 : 0;
+
+    /* Fixed VTCM prefix (live across all 3 stages): scales + lo_buf (+ abuf[0..1] when dbl_abuf, or abuf[0] when pre_gated) */
     uint8_t  *p       = vtcm;
     uint16_t *scales  = (uint16_t *)p; p += 2048u;
     uint16_t *lo_buf  = (uint16_t *)p; p += lo_sz;
-    uint16_t *abuf    = NULL;
-    if (pre_gated) {
-        abuf = (uint16_t *)p; p += a_sz;
+    uint16_t *abuf[2] = { NULL, NULL };
+    if (dbl_abuf) {
+        abuf[0] = (uint16_t *)p; p += a_sz;
+        abuf[1] = (uint16_t *)p; p += a_sz;
+    } else if (pre_gated) {
+        abuf[0] = (uint16_t *)p; p += a_sz;
+        abuf[1] = abuf[0];
     }
     uint8_t *ov_base  = p;
 
-    /* Overlay 1 (Stage 1): [abuf if !pre_gated] + sbuf_dn[2] + wbuf_dn[2] */
+    /* Overlay 1 (Stage 1): [abuf[0] if !pre_gated && !dbl_abuf] + sbuf_dn[2] + wbuf_dn[2] */
     uint8_t *p1 = ov_base;
-    if (!pre_gated) {
-        abuf = (uint16_t *)p1; p1 += a_sz;
+    if (!dbl_abuf && !pre_gated) {
+        abuf[0] = (uint16_t *)p1; p1 += a_sz;
+        abuf[1] = abuf[0];
     }
     uint8_t  *sbuf_dn[2];
     sbuf_dn[0]          = p1;             p1 += hc_au2048(C_dn * sk_dn);
@@ -929,12 +1009,15 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     if (pool && pool->n_workers > 0) {
         if (oxn_hvx_pool_enter(pool) > 0) use_pool = 1;
     }
-    int t0_hvx = (qurt_hvx_lock(QURT_HVX_MODE_128B) == 0) ? 1 : 0;
+    int t0_hvx = oxn_hvx_t0_lock(pool);
     if (!use_pool && !t0_hvx) return OXN_GEMM_EVTCM;
     const uint32_t pool_nw  = use_pool ? pool->active_workers : 0u;
     const uint32_t total_nw = pool_nw + (t0_hvx ? 1u : 0u);
 
     uint32_t pushed = 0, popped = 0;
+    uint32_t cur_a       = 0u;
+    uint32_t cur_act_seq = 0u;
+    int      has_cur_act = 0;
     int rc = 0;
 
     for (uint32_t r0 = 0; r0 < R_tot && !rc; r0 += R_cap) {
@@ -942,21 +1025,40 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         const uint8_t *x_ptr   = (const uint8_t *)x_ddr + (size_t)r0 * tk_dn;
         const uint32_t x_bytes = R * tk_dn;
 
-        if (!dma_queue_push(dq, dma_make_data(abuf, x_ptr), x_bytes, x_bytes, x_bytes, 1)) {
-            rc = OXN_GEMM_EDMA;
-            break;
+        if (!has_cur_act) {
+            if (!dma_queue_push(dq, dma_make_data(abuf[cur_a], x_ptr), x_bytes, x_bytes, x_bytes, 1)) {
+                rc = OXN_GEMM_EDMA;
+                break;
+            }
+            cur_act_seq = pushed++;
+            has_cur_act = 1;
         }
-        const uint32_t act_seq = pushed++;
 
-        /* Stage 1: abuf [R, K] x wd_ddr [lo_nmt, K]^T -> lo_buf in VTCM */
-        rc = hc_run_w8_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf,
+        /* Stage 1: abuf[cur_a] [R, K] x wd_ddr [lo_nmt, K]^T -> lo_buf in VTCM */
+        rc = hc_run_w8_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                             wd_ddr, nkt, lo_nmt, R, R_tot, r0, C_dn,
-                            sbuf_dn, wbuf_dn, lo_buf, swiglu ? nmt : 0u, NULL, NULL,
-                            act_seq, 1, 0u, NULL, st);
+                            sbuf_dn, wbuf_dn, lo_buf, swiglu ? nmt : 0u, NULL, NULL, 0,
+                            cur_act_seq, has_cur_act, 0u, NULL, st);
         if (rc) break;
         if (popped < pushed) st->wait_pcycles += hc_wait(dq, &popped, pushed - 1u);
 
-        /* Overlap Stage 3 wu_ddr[0..1] UDMA prefetch with Stage 2 HVX activation (Overlay 3 is free!) */
+        /* Overlap Stage 3 wu_ddr[0..1] UDMA prefetch (and next slice abuf[cur_a^1] when dbl_abuf!)
+         * with Stage 2 HVX activation + Stage 3 HMX/HVX! */
+        uint32_t next_act_seq = 0u;
+        int      has_next_act = 0;
+        if (dbl_abuf && (r0 + R < R_tot)) {
+            const uint32_t nR       = (R_tot - (r0 + R)) < R_cap ? (R_tot - (r0 + R)) : R_cap;
+            const uint8_t *nx_ptr   = (const uint8_t *)x_ddr + (size_t)(r0 + R) * tk_dn;
+            const uint32_t nx_bytes = nR * tk_dn;
+            if (!dma_queue_push(dq, dma_make_data(abuf[cur_a ^ 1u], nx_ptr),
+                                nx_bytes, nx_bytes, nx_bytes, 1)) {
+                rc = OXN_GEMM_EDMA;
+                break;
+            }
+            next_act_seq = pushed++;
+            has_next_act = 1;
+        }
+
         uint32_t up_pre_cnt = 0u;
         uint32_t up_pre_seq[2] = { 0u, 0u };
         if (pre_gated) {
@@ -1025,24 +1127,32 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         /* Stage 3 */
         if (pre_gated) {
             rc = hc_run_w8_pregated_stage3(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales,
-                                           lo_buf, abuf, wu_ddr, nkt, nmt, nd,
+                                           lo_buf, abuf[cur_a], wu_ddr, nkt, nmt, nd,
                                            R, R_tot, r0, C_d,
-                                           sbuf_up, wbuf_up, obuf, mbuf, (uint8_t *)y_ddr,
+                                           sbuf_up, wbuf_up, obuf, mbuf, (uint8_t *)y_ddr, out_act,
                                            up_pre_cnt, up_pre_seq, st);
         } else {
             rc = hc_run_w8_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, lo_buf,
                                 wu_ddr, nmt, not_, R, R_tot, r0, C_up,
-                                sbuf_up, wbuf_up, NULL, 0u, obuf, (uint8_t *)y_ddr,
+                                sbuf_up, wbuf_up, NULL, 0u, obuf, (uint8_t *)y_ddr, out_act,
                                 0u, 0, up_pre_cnt, up_pre_seq, st);
         }
         if (rc) break;
 
         /* Drain Stage 3 DDR write-backs before the next slice reuses overlay VTCM */
         if (popped < pushed) st->wait_pcycles += hc_wait(dq, &popped, pushed - 1u);
+
+        if (has_next_act) {
+            cur_a ^= 1u;
+            cur_act_seq = next_act_seq;
+            has_cur_act = 1;
+        } else {
+            has_cur_act = 0;
+        }
     }
 
     if (popped < pushed) st->wait_pcycles += hc_wait(dq, &popped, pushed - 1u);
-    if (t0_hvx) qurt_hvx_unlock();
+    if (t0_hvx) oxn_hvx_t0_unlock(pool);
     if (use_pool) oxn_hvx_pool_leave(pool);
 
     st->rblk    = R_cap;

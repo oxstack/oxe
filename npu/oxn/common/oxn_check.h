@@ -29,13 +29,31 @@ static inline int oxn_gemm_check(const uint32_t * a, const struct oxn_slot_view 
     for (int i = 0; i < 3; i++)
         if (!dims[i] || dims[i] % 32 || dims[i] > 65536) { *detail = dims[i]; return OXN_E_GEMM_DIMS; }
 
-    if (a[OXN_GEMM_FLAGS] & ~OXN_GF_KNOWN) { *detail = a[OXN_GEMM_FLAGS]; return OXN_E_GEMM_FLAGS; }
+    const uint32_t flags = a[OXN_GEMM_FLAGS];
+    if (flags & ~OXN_GF_KNOWN) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    const uint32_t wf = flags & OXN_GF_WFMT_MASK;
+    if (wf & (wf - 1u)) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    if ((wf & OXN_GF_NATIVE_MASK) && (K % 256u)) { *detail = K; return OXN_E_GEMM_DIMS; }
     if (a[OXN_GEMM_R] > 255u) { *detail = a[OXN_GEMM_R]; return OXN_E_GEMM_FLAGS; }
     if (a[OXN_GEMM_C] > 255u) { *detail = a[OXN_GEMM_C]; return OXN_E_GEMM_FLAGS; }
 
     const uint32_t sl[3]  = { a[OXN_GEMM_X_SLOT], a[OXN_GEMM_W_SLOT], a[OXN_GEMM_Y_SLOT] };
     const uint32_t off[3] = { a[OXN_GEMM_X_OFF],  a[OXN_GEMM_W_OFF],  a[OXN_GEMM_Y_OFF] };
-    const uint64_t wlen   = (a[OXN_GEMM_FLAGS] & OXN_GF_W8) ? (uint64_t) (O / 32) * (K / 32) * 1152u : 2ull * O * K;
+    uint64_t wlen;
+    if (wf == 0u) {
+        wlen = 2ull * O * K;
+    } else if (wf == OXN_GF_W8) {
+        wlen = (uint64_t) (O / 32u) * (K / 32u) * 1152u;
+    } else if (wf == OXN_GF_Q4K) {
+        wlen = (uint64_t) (O / 32u) * 4ull * (K / 256u) * 1152u;
+    } else if (wf == OXN_GF_Q5K) {
+        wlen = (uint64_t) (O / 32u) * 4ull * (K / 256u) * 1408u;
+    } else if (wf == OXN_GF_Q6K) {
+        wlen = (uint64_t) (O / 32u) * 4ull * (K / 256u) * 1680u;
+    } else {
+        /* OXN_GF_LUT4_IQ4_XS / IQ3_S / IQ3_XXS */
+        wlen = (uint64_t) (O / 32u) * 8ull * (K / 256u) * 560u;
+    }
     const uint64_t len[3] = { 2ull * T * K, wlen, 2ull * T * O };
     for (int i = 0; i < 3; i++)
         if (sl[i] >= OXN_MAX_SLOTS || !slots[sl[i]].bytes) { *detail = sl[i]; return OXN_E_GEMM_SLOT_X + i; }
@@ -53,6 +71,25 @@ static inline int oxn_gemm_check(const uint32_t * a, const struct oxn_slot_view 
     if (!cap || cap > vtcm_bytes) cap = vtcm_bytes;
     if (cap < oxn_gemm_vtcm_min(K)) { *detail = oxn_gemm_vtcm_min(K); return OXN_E_GEMM_VTCM_CAP; }
     *detail = d;
+    return OXN_OK;
+}
+
+static inline int oxn_batch_check(const uint32_t * a, const struct oxn_slot_view * slots, uint32_t * detail) {
+    if (!a || !slots || !detail) return OXN_E_BATCH_ARGS;
+    *detail = 0;
+    const uint32_t slot  = a[OXN_BATCH_CMD_SLOT];
+    const uint32_t off   = a[OXN_BATCH_CMD_OFF];
+    const uint32_t count = a[OXN_BATCH_COUNT];
+    const uint32_t flags = a[OXN_BATCH_FLAGS];
+    if (slot >= OXN_MAX_SLOTS || !slots[slot].bytes) { *detail = slot; return OXN_E_BATCH_ARGS; }
+    if (off & 127u) { *detail = off; return OXN_E_BATCH_ARGS; }
+    if (!count || count > OXN_BATCH_MAX) { *detail = count; return OXN_E_BATCH_ARGS; }
+    if (flags & ~OXN_BATCH_F_KNOWN) { *detail = flags; return OXN_E_BATCH_ARGS; }
+    const uint64_t bytes = (uint64_t) count * sizeof(struct oxn_cmd);
+    if ((uint64_t) off + bytes > slots[slot].bytes) {
+        *detail = oxn_sat_kib((uint64_t) off + bytes - slots[slot].bytes);
+        return OXN_E_BATCH_ARGS;
+    }
     return OXN_OK;
 }
 
@@ -94,6 +131,7 @@ static inline const char * oxn_strerror(int e) {
         case OXN_E_DMATEST_FAIL:    return "DMATEST_FAIL: DMA test kernel error (detail rc)";
         case OXN_E_K1_ARGS:         return "K1_ARGS: synthetic matvec bounds rejected";
         case OXN_E_K1_KERNEL:       return "K1_KERNEL: synthetic matvec worker failed";
+        case OXN_E_BATCH_ARGS:      return "BATCH_ARGS: bad batch slot, bounds, count, flags, or sub-op";
         default:                    return (uint32_t) e >= 0x80000400u && (uint32_t) e < 0x80000600u
                                            ? "remote framework error (raw code retained)" : "unknown";
     }
