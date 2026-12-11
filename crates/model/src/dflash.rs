@@ -3797,6 +3797,7 @@ fn dspark_select_candidate_tree(
     (out, evals)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn dspark_select_tree(
     x_anchor: u32,
@@ -7050,10 +7051,11 @@ fn small_matmul_mode() -> SmallMatmulMode {
 
 #[inline]
 fn split_m_pad(m: usize) -> (usize, usize) {
-    if m <= MAX_LANES && small_matmul_mode() == SmallMatmulMode::Vl {
-        // Use single-pass `oxe_vl_gemv` (`gemv_lanes_raw`) across all `m <= 8` lanes:
+    if m <= kernels_sys::VL_MAX_LANES && small_matmul_mode() == SmallMatmulMode::Vl {
+        // Use single-pass `oxe_vl_gemv` (`gemv_lanes_raw`) across all `m <= VL_MAX_LANES` (8) lanes:
         // reads weights ONCE in registers, zero padding rows, and parallelizes activation
-        // quantization across all `m` threads!
+        // quantization across all `m` threads! Larger batches (`m > 8`) MUST take the `m4` GEMM
+        // path so `rem` never exceeds `VL_MAX_LANES` or `DFlash2Scratch::act1` capacity!
         return (0, m);
     }
     if m >= 3 && m % 4 != 0 {
@@ -15485,5 +15487,30 @@ mod tests {
             spec_toks, plain_toks,
             "Real Nanbeige+DFlash2 parity mismatch!"
         );
+    }
+
+    #[test]
+    fn split_m_pad_never_exceeds_vl_max_lanes() {
+        for m in 1..=64 {
+            let (m4, rem) = split_m_pad(m);
+            assert!(
+                rem <= kernels_sys::VL_MAX_LANES,
+                "split_m_pad({m}) returned rem={rem} > VL_MAX_LANES ({})",
+                kernels_sys::VL_MAX_LANES
+            );
+            assert!(
+                rem <= DFLASH2_MAX_BLOCK,
+                "split_m_pad({m}) returned rem={rem} > DFLASH2_MAX_BLOCK ({DFLASH2_MAX_BLOCK})"
+            );
+            assert_eq!(
+                m4 % 4,
+                0,
+                "split_m_pad({m}) returned non-multiple-of-4 m4={m4}"
+            );
+            assert!(
+                m4 + rem >= m,
+                "split_m_pad({m}) under-covered: m4={m4} + rem={rem} < {m}"
+            );
+        }
     }
 }

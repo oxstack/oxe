@@ -21,10 +21,8 @@ const QWEN4_SNAP_MTP_UNSYNCED: u8 = 1;
 const QWEN4_SNAP_MTP_COMPACT: u8 = 2;
 const QWEN4_WARM_MAGIC: &[u8; 4] = b"QW4H";
 const PL_MAX_DEPTH: usize = 7; // T = 8 (matches 8-slot verify graph & DFlash2 block_size = 8)
-/// Runtime verify-graph slot cap supported by `qwen4exp::GraphCtx` (`FG_GRAPH_SLOTS`).
-/// Automatically widens to `16` once Track 2 exposes `GraphCtx::max_verify()` (replace this
-/// constant with `self.ctx.max_verify()` on merge).
-const DEFAULT_GRAPH_VERIFY_SLOTS: usize = 8;
+/// Runtime verify-graph slot cap supported by `qwen4exp::GraphCtx` (`FG_GRAPH_SLOTS = 16`).
+const DEFAULT_GRAPH_VERIFY_SLOTS: usize = qwen4exp::mtp_graph::MAX_VERIFY;
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];

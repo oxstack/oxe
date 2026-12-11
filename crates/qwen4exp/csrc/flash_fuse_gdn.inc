@@ -77,7 +77,7 @@
 namespace {
 
 constexpr int64_t GDN_MAX_TOK = 16;         // scratch sized for this many tokens
-constexpr int64_t GDN_MAX_NT = 8;           // matvec routing (repacked up to 8 lanes)
+constexpr int64_t GDN_MAX_NT = GDN_MAX_TOK; // matvec routing (repacked up to 16 lanes in chunks of 8)
 constexpr int64_t GDN_QK = SSM_D * SSM_KH;  // 2048: q (and k) width inside the conv output
 constexpr int64_t GDN_V = SSM_D * SSM_VH;   // 6144: v width, z width, gated-output width
 constexpr int64_t GDN_NS = SSM_CONV - 1;    // 3: conv state columns per channel
@@ -172,7 +172,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 
 #if defined(__ARM_NEON)
-    if (bar && bar->param == 1 && nt <= 8) {
+    if (bar && bar->param == 1 && nt <= GDN_MAX_TOK) {
         // ZERO-BARRIER NEON megakernel P3:
         // Each thread quantises cur [embd, nt] into L1 thread-local buffer, computes its own disjoint heads
         // of wqkv -> conv1d -> SiLU -> Q/K L2-norm completely inside L1 (zero g_gdn_qkv DRAM traffic!),
@@ -212,8 +212,8 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         size_t qst0 = 0;
         const char * qin0 = get_qin(0, qst0);
         constexpr int64_t HB = 4;
-        alignas(64) float qkv_loc[8 * HB * SSM_D];
-        alignas(64) float hbuf[8 * SSM_D];
+        alignas(64) float qkv_loc[GDN_MAX_TOK * HB * SSM_D];
+        alignas(64) float hbuf[GDN_MAX_TOK * SSM_D];
         for (int64_t hb = h0; hb < h1; hb += HB) {
             const int64_t hn = std::min<int64_t>(HB, h1 - hb);
             const int64_t ldo = hn * SSM_D;
@@ -236,7 +236,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         }
                     }
                     if (is_tree) {
-                        float32x4_t cwin[GDN_NS + 8];
+                        float32x4_t cwin[GDN_NS + GDN_MAX_TOK];
                         cwin[0] = s0; cwin[1] = s1; cwin[2] = s2;
                         for (int64_t t = 0; t < nt; ++t) {
                             const float32x4_t x = vld1q_f32(qkv_loc + t * ldo + hi_l * SSM_D + d);
@@ -317,8 +317,8 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         fuse_split(vh, ith, nth, align_ba, lo, hi);
         if (hi > lo) {
             const int64_t nc = hi - lo;
-            alignas(64) float braw_l[8 * SSM_VH];
-            alignas(64) float araw_l[8 * SSM_VH];
+            alignas(64) float braw_l[GDN_MAX_TOK * SSM_VH];
+            alignas(64) float araw_l[GDN_MAX_TOK * SSM_VH];
             size_t qst2 = 0, qst3 = 0;
             const char * qin2 = get_qin(2, qst2);
             const char * qin3 = get_qin(3, qst3);
