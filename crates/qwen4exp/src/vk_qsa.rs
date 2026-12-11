@@ -7,23 +7,38 @@
 //! Adreno X1-45).
 //!
 //! Supports both synchronous (`run_qsa`) and asynchronous (`submit_qsa` / `wait_qsa`) execution,
-//! plus a multi-threaded `flash_graph.cpp` (`qwen4_attention`) callback gated by `OXE_VK_QSA=1`
-//! (or auto when `--oxe-gpu-prefill` is active), falling back cleanly to CPU Union-Pool QSA if
-//! Vulkan initialization or dispatch fails.
+//! plus a multi-threaded `flash_graph.cpp` (`qwen4_attention`) callback enabled by default on
+//! Linux when Vulkan is available and `n_kv >= 2048` (`OXE_VK_QSA=0` opts out; `OXE_VK_QSA=1`
+//! enables for all `n_kv`), falling back cleanly to CPU Union-Pool QSA if Vulkan initialization
+//! or dispatch fails.
+
+/// Default minimum KV length for automatic async Adreno Vulkan QSA dispatch when `OXE_VK_QSA` is
+/// unset or `auto`. Below this threshold CPU Union-Pool QSA is used automatically.
+pub const DEFAULT_AUTO_MIN_N_KV: usize = 2048;
+
+fn parse_vk_qsa_env(val: Option<&str>, default_on: bool) -> (bool, usize) {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("on") => (true, 0),
+        Some("0") | Some("false") | Some("off") => (false, usize::MAX),
+        _ => (
+            default_on || cfg!(target_os = "linux"),
+            DEFAULT_AUTO_MIN_N_KV,
+        ),
+    }
+}
 
 /// Returns whether Vulkan QSA offload should be enabled.
-/// `OXE_VK_QSA=1|true|on` enables it, `OXE_VK_QSA=0|false|off` disables it,
-/// unset follows `default_on` (callers pass `false` so `OXE_VK_QSA` stays opt-in by default).
+/// `OXE_VK_QSA=1|true|on` enables it for all `n_kv`, `OXE_VK_QSA=0|false|off` disables it,
+/// and unset/`auto` auto-enables on Linux (gating dispatch to `n_kv >= 2048` and falling back
+/// gracefully to CPU if Vulkan initialization fails).
 pub fn is_enabled(default_on: bool) -> bool {
-    match std::env::var("OXE_VK_QSA")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("1") | Some("true") | Some("on") => true,
-        Some("0") | Some("false") | Some("off") => false,
-        _ => default_on,
-    }
+    parse_vk_qsa_env(std::env::var("OXE_VK_QSA").ok().as_deref(), default_on).0
+}
+
+/// Minimum `n_kv` threshold for automatic Vulkan QSA dispatch (`2048` by default, `0` when
+/// explicitly forced on via `OXE_VK_QSA=1|true|on`).
+pub fn auto_min_n_kv() -> usize {
+    parse_vk_qsa_env(std::env::var("OXE_VK_QSA").ok().as_deref(), false).1
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -5831,11 +5846,13 @@ mod imp {
     }
 
     static GLOBAL_VK_QSA: OnceLock<Option<Box<Qwen4VkQsa>>> = OnceLock::new();
+    static GLOBAL_VK_QSA_MIN_N_KV: AtomicUsize = AtomicUsize::new(0);
 
     /// Open (once per process) the global Adreno Vulkan QSA engine and install both the async
     /// DualPipe (`fg_set_vk_qsa_async_fns`) and sync fallback (`fg_set_vk_qsa_fn`) hooks.
     /// Returns `true` if Vulkan QSA is active, `false` if unavailable (CPU QSA stays active).
     pub fn ensure_global_hooks_installed() -> bool {
+        GLOBAL_VK_QSA_MIN_N_KV.store(super::auto_min_n_kv(), Ordering::Release);
         let eng_opt = GLOBAL_VK_QSA.get_or_init(|| Qwen4VkQsa::open().ok());
         if let Some(eng) = eng_opt.as_deref() {
             unsafe {
@@ -5876,6 +5893,7 @@ mod imp {
             || heads <= 0
             || n_kvh <= 0
             || n_kv <= 0
+            || (n_kv as usize) < GLOBAL_VK_QSA_MIN_N_KV.load(Ordering::Relaxed)
             || ith < 0
             || nth <= 0
         {
@@ -5956,7 +5974,13 @@ mod imp {
         nth: c_int,
         userdata: *mut c_void,
     ) -> c_int {
-        if userdata.is_null() || n_rows <= 0 || heads <= 0 || n_kvh <= 0 || n_kv <= 0 {
+        if userdata.is_null()
+            || n_rows <= 0
+            || heads <= 0
+            || n_kvh <= 0
+            || n_kv <= 0
+            || (n_kv as usize) < GLOBAL_VK_QSA_MIN_N_KV.load(Ordering::Relaxed)
+        {
             return 1;
         }
         let eng = &*(userdata as *const Qwen4VkQsa);
@@ -6931,6 +6955,91 @@ mod imp {
                     });
                 }
             });
+        }
+
+        #[test]
+        fn vk_qsa_auto_default_policy_and_n_kv_threshold() {
+            // Unset / auto enables on Linux with `min_n_kv = 2048`.
+            assert_eq!(
+                super::super::parse_vk_qsa_env(None, false),
+                (true, super::super::DEFAULT_AUTO_MIN_N_KV)
+            );
+            assert_eq!(
+                super::super::parse_vk_qsa_env(Some("auto"), false),
+                (true, super::super::DEFAULT_AUTO_MIN_N_KV)
+            );
+            // Explicit opt-out disables completely.
+            for off in ["0", "false", "OFF", " False "] {
+                assert!(!super::super::parse_vk_qsa_env(Some(off), true).0);
+            }
+            // Explicit opt-in enables for all `n_kv` (`min_n_kv = 0`).
+            for on in ["1", "true", "ON"] {
+                assert_eq!(super::super::parse_vk_qsa_env(Some(on), false), (true, 0));
+            }
+            // Trampoline gates `n_kv < min_n_kv` cleanly (returns 1 -> CPU fallback without touching userdata).
+            let prev =
+                GLOBAL_VK_QSA_MIN_N_KV.swap(super::super::DEFAULT_AUTO_MIN_N_KV, Ordering::AcqRel);
+            let dummy = 1usize as *mut c_void;
+            let rc_sub = unsafe {
+                fg_vk_qsa_submit_trampoline(
+                    32,
+                    16,
+                    2,
+                    2047,
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    0,
+                    0.0625,
+                    0,
+                    0,
+                    1,
+                    dummy,
+                )
+            };
+            let rc_sync = unsafe {
+                fg_vk_qsa_trampoline(
+                    32,
+                    16,
+                    2,
+                    2047,
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    0,
+                    0.0625,
+                    0,
+                    0,
+                    1,
+                    dummy,
+                )
+            };
+            GLOBAL_VK_QSA_MIN_N_KV.store(prev, Ordering::Release);
+            assert_eq!(
+                rc_sub, 1,
+                "auto vk_qsa submit must fall back for n_kv < 2048"
+            );
+            assert_eq!(
+                rc_sync, 1,
+                "auto vk_qsa sync must fall back for n_kv < 2048"
+            );
         }
     }
 }

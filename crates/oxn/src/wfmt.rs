@@ -256,6 +256,55 @@ pub fn fwht64_inplace(v: &mut [f32; 64]) {
     }
 }
 
+/// Pack one logical output row (`nl in 0..32`) across one `k_blk` slice (`src.len() == k_blk`)
+/// into a single W8A8 record (`rec.len() == w8a8_kblk_col_bytes(k_blk as u32)`), using caller-owned
+/// scratch `blk_buf` (`blk_buf.len() == k_blk`). Matches `oxn_w8a8_pack_wt_from_f32` bit-for-bit.
+pub fn pack_w8a8_record_row(
+    rec: &mut [u8],
+    nl: usize,
+    src: &[f32],
+    k_blk: usize,
+    apply_fwht64: bool,
+    blk_buf: &mut [f32],
+) {
+    debug_assert!(nl < TILE);
+    debug_assert_eq!(src.len(), k_blk);
+    debug_assert_eq!(blk_buf.len(), k_blk);
+    let wt_bytes = (k_blk / TILE) * W8A8_WT_TILE_BYTES;
+    debug_assert_eq!(rec.len(), wt_bytes + 256);
+
+    blk_buf.copy_from_slice(src);
+    if apply_fwht64 {
+        for chunk in blk_buf.chunks_exact_mut(64) {
+            let arr: &mut [f32; 64] = chunk.try_into().unwrap();
+            fwht64_inplace(arr);
+        }
+    }
+    let mut amax = 0f32;
+    for &val in blk_buf.iter() {
+        let a = val.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let scale = amax * (1.0f32 / 127.0f32);
+    let inv_scale = if amax > 0.0 { 127.0f32 / amax } else { 0.0 };
+    rec[wt_bytes + nl * 4..wt_bytes + (nl + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+
+    let mut sum = 0i32;
+    for (kl_blk, &val) in blk_buf.iter().enumerate() {
+        let x = val * inv_scale;
+        let q = (if x >= 0.0 { x + 0.5 } else { x - 0.5 }) as i32;
+        let q = q.clamp(-127, 127);
+        sum += q;
+        let idx = (kl_blk / TILE) * W8A8_WT_TILE_BYTES + w8a8_wt_byte_idx(kl_blk % TILE, nl);
+        rec[idx] = (q as i8) as u8;
+    }
+    let bias = -128i32 * sum;
+    rec[wt_bytes + 128 + nl * 4..wt_bytes + 128 + (nl + 1) * 4]
+        .copy_from_slice(&bias.to_le_bytes());
+}
+
 /// Pack row-major FP32 weights `w[o][k]` into W8A8 HMX records (`[K/k_blk][O/32]` order,
 /// matching `oxn_w8a8_pack_wt_from_f32` in `npu/oxn/common/oxn_w8a8.h` bit-for-bit).
 pub fn pack_w8a8_from_f32(
@@ -282,9 +331,7 @@ pub fn pack_w8a8_from_f32(
 
     let nkb = k / k_blk;
     let not = o / TILE;
-    let nkt_blk = k_blk / TILE;
     let rec_bytes = w8a8_kblk_col_bytes(k_blk as u32);
-    let wt_bytes = nkt_blk * W8A8_WT_TILE_BYTES;
     let mut blk_buf = vec![0f32; k_blk];
 
     for kb in 0..nkb {
@@ -293,38 +340,7 @@ pub fn pack_w8a8_from_f32(
             for nl in 0..TILE {
                 let n = ot * TILE + nl;
                 let src = &w[n * k + kb * k_blk..n * k + (kb + 1) * k_blk];
-                blk_buf.copy_from_slice(src);
-                if apply_fwht64 {
-                    for chunk in blk_buf.chunks_exact_mut(64) {
-                        let arr: &mut [f32; 64] = chunk.try_into().unwrap();
-                        fwht64_inplace(arr);
-                    }
-                }
-                let mut amax = 0f32;
-                for &val in &blk_buf {
-                    let a = val.abs();
-                    if a > amax {
-                        amax = a;
-                    }
-                }
-                let scale = amax * (1.0f32 / 127.0f32);
-                let inv_scale = if amax > 0.0 { 127.0f32 / amax } else { 0.0 };
-                rec[wt_bytes + nl * 4..wt_bytes + (nl + 1) * 4]
-                    .copy_from_slice(&scale.to_le_bytes());
-
-                let mut sum = 0i32;
-                for (kl_blk, &val) in blk_buf.iter().enumerate() {
-                    let x = val * inv_scale;
-                    let q = (if x >= 0.0 { x + 0.5 } else { x - 0.5 }) as i32;
-                    let q = q.clamp(-127, 127);
-                    sum += q;
-                    let idx =
-                        (kl_blk / TILE) * W8A8_WT_TILE_BYTES + w8a8_wt_byte_idx(kl_blk % TILE, nl);
-                    rec[idx] = (q as i8) as u8;
-                }
-                let bias = -128i32 * sum;
-                rec[wt_bytes + 128 + nl * 4..wt_bytes + 128 + (nl + 1) * 4]
-                    .copy_from_slice(&bias.to_le_bytes());
+                pack_w8a8_record_row(rec, nl, src, k_blk, apply_fwht64, &mut blk_buf);
             }
         }
     }
