@@ -18,83 +18,84 @@
 
 namespace {
 
-// Dedicated 1-lane Q8_0 4x8 GEMV: hoists duplicated 8-byte activation pairs + f16->f32 scales
-// once per call (<= 10 KiB in L1 for K <= 4096), uses 8 SDOT + 1 VPADD per block_q8_0x4 (half
-// the MACs of self-paired SMMLA), streams cold weights 4 blocks (~544 B) ahead via PRFM PLDL1STRM,
-// and is bit-identical to ggml_gemv_q8_0_4x8_q8_0.
+// Dedicated 1-lane Q8_0 4x8 GEMV: K-tiles hoisted duplicated 8-byte activation pairs + f16->f32
+// scales in strips of MAX_PRE_NB blocks (<= 8.5 KiB in L1), uses 8 SDOT + 1 VPADD per
+// block_q8_0x4 (half the MACs of self-paired SMMLA), streams cold weights 4 blocks (~544 B) ahead
+// via PRFM PLDL1STRM, and is bit-identical to ggml_gemv_q8_0_4x8_q8_0 for all K.
 static void oxe_vl_q80_1lane_impl(int n, float * s0, const void * vx, const void * vy0, int nc) {
     const int          nb = n / QK8_0;
-    const int32x4_t    vz = vdupq_n_s32(0);
-    const block_q8_0 * y0 = (const block_q8_0 *) vy0;
+    const int          ng = nc / 4;
+    if (ng <= 0 || nb <= 0) {
+        return;
+    }
+    const int32x4_t      vz     = vdupq_n_s32(0);
+    const block_q8_0 *   y0     = (const block_q8_0 *) vy0;
+    const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
 
     constexpr int MAX_PRE_NB = 128;
     alignas(64) int8_t q8_pre[MAX_PRE_NB][4][16];
     alignas(64) float  xd_pre[MAX_PRE_NB];
-    const bool use_pre = (nb <= MAX_PRE_NB);
-    if (use_pre) {
-        for (int b = 0; b < nb; b++) {
+
+    for (int b0 = 0; b0 < nb; b0 += MAX_PRE_NB) {
+        const int tile_nb = (b0 + MAX_PRE_NB <= nb) ? MAX_PRE_NB : (nb - b0);
+        for (int bt = 0; bt < tile_nb; bt++) {
+            const int b = b0 + bt;
             __fp16 dh;
             memcpy(&dh, &y0[b].d, 2);
-            xd_pre[b] = (float) dh;
+            xd_pre[bt] = (float) dh;
             const int8_t * qb = y0[b].qs;
             for (int k = 0; k < 4; k++) {
-                vst1q_s8(q8_pre[b][k], vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb + 8 * k))));
+                vst1q_s8(q8_pre[bt][k], vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb + 8 * k))));
             }
         }
-    }
-
-    const int ng = nc / 4;
-    const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
-    const size_t total_blocks = (size_t) ng * nb;
-    for (size_t p = 1; p < 4 && p < total_blocks; p++) {
-        oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + p);
-    }
-    for (int x = 0; x < ng; x++) {
-        const block_q8_0x4 * w = w_base + (size_t) x * nb;
-        float32x4_t acc = vdupq_n_f32(0);
-        for (int b = 0; b < nb; b++) {
-            const size_t idx = (size_t) x * nb + b;
-            if (idx + 4 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
-            }
-            int8x16_t x0, x1, x2, x3;
-            float32x4_t xd;
-            if (use_pre) {
-                x0 = vld1q_s8(q8_pre[b][0]);
-                x1 = vld1q_s8(q8_pre[b][1]);
-                x2 = vld1q_s8(q8_pre[b][2]);
-                x3 = vld1q_s8(q8_pre[b][3]);
-                xd = vdupq_n_f32(xd_pre[b]);
-            } else {
-                const int8_t * qb = y0[b].qs;
-                x0 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb +  0)));
-                x1 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb +  8)));
-                x2 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb + 16)));
-                x3 = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb + 24)));
-                xd = vcvt_f32_f16(vld1_dup_f16((const __fp16 *) &y0[b].d));
-            }
-            const int8_t * qs = w[b].qs;
-            int32x4_t d01 = vdotq_s32(vz,  vld1q_s8(qs +   0), x0);
-            int32x4_t d23 = vdotq_s32(vz,  vld1q_s8(qs +  16), x0);
-            d01           = vdotq_s32(d01, vld1q_s8(qs +  32), x1);
-            d23           = vdotq_s32(d23, vld1q_s8(qs +  48), x1);
-            d01           = vdotq_s32(d01, vld1q_s8(qs +  64), x2);
-            d23           = vdotq_s32(d23, vld1q_s8(qs +  80), x2);
-            d01           = vdotq_s32(d01, vld1q_s8(qs +  96), x3);
-            d23           = vdotq_s32(d23, vld1q_s8(qs + 112), x3);
-
-            const int32x4_t   isum = vpaddq_s32(d01, d23);
-            const float32x4_t wd   = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
-            const float32x4_t prod = vmulq_f32(xd, wd);
-            acc                    = vfmaq_f32(acc, vcvtq_f32_s32(isum), prod);
+        for (int p = 1; p < 4 && p < tile_nb; p++) {
+            oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + b0 + p);
         }
-        vst1q_f32(s0 + 4 * x, acc);
+        for (int x = 0; x < ng; x++) {
+            const block_q8_0x4 * w = w_base + (size_t) x * nb + b0;
+            float32x4_t acc = (b0 == 0) ? vdupq_n_f32(0) : vld1q_f32(s0 + 4 * x);
+            for (int bt = 0; bt < tile_nb; bt++) {
+                if (bt + 4 < tile_nb) {
+                    oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w + bt + 4);
+                } else if (x + 1 < ng) {
+                    const int spill = bt + 4 - tile_nb;
+                    if (spill < tile_nb) {
+                        oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + (size_t) (x + 1) * nb + b0 + spill);
+                    }
+                }
+                const int8x16_t   x0 = vld1q_s8(q8_pre[bt][0]);
+                const int8x16_t   x1 = vld1q_s8(q8_pre[bt][1]);
+                const int8x16_t   x2 = vld1q_s8(q8_pre[bt][2]);
+                const int8x16_t   x3 = vld1q_s8(q8_pre[bt][3]);
+                const float32x4_t xd = vdupq_n_f32(xd_pre[bt]);
+
+                const int8_t * qs = w[bt].qs;
+                int32x4_t d01 = vdotq_s32(vz,  vld1q_s8(qs +   0), x0);
+                int32x4_t d23 = vdotq_s32(vz,  vld1q_s8(qs +  16), x0);
+                d01           = vdotq_s32(d01, vld1q_s8(qs +  32), x1);
+                d23           = vdotq_s32(d23, vld1q_s8(qs +  48), x1);
+                d01           = vdotq_s32(d01, vld1q_s8(qs +  64), x2);
+                d23           = vdotq_s32(d23, vld1q_s8(qs +  80), x2);
+                d01           = vdotq_s32(d01, vld1q_s8(qs +  96), x3);
+                d23           = vdotq_s32(d23, vld1q_s8(qs + 112), x3);
+
+                const int32x4_t   isum = vpaddq_s32(d01, d23);
+                const float32x4_t wd   = vcvt_f32_f16(vld1_f16((const __fp16 *) w[bt].d));
+                const float32x4_t prod = vmulq_f32(xd, wd);
+                acc                    = vfmaq_f32(acc, vcvtq_f32_s32(isum), prod);
+            }
+            vst1q_f32(s0 + 4 * x, acc);
+        }
     }
 }
 
 template <int NP>
 static void oxe_vl_q80_run(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     const int nb = n / QK8_0;
+    const int ng = nc / 4;
+    if (ng <= 0 || nb <= 0) {
+        return;
+    }
     const block_q8_0 * ya[NP];
     const block_q8_0 * yb[NP];
     float *            oa[NP];
@@ -106,54 +107,69 @@ static void oxe_vl_q80_run(int n, float * const * s, const void * vx, const void
         oa[p] = s[la];
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
-    // Hoist activation-pair interleaving + FP16->FP32 scale zips out of the nc/4 row-group loop
-    // (16 KiB x_pre + 4 KiB xd_pre for K=2048, NP=4; L1D-resident for nb <= 128, i.e. K <= 4096).
+    // K-tile activation-pair interleaving + FP16->FP32 scale zips in strips of MAX_PRE_NB blocks
+    // (<= 40 KiB L1D-resident at NP=4), eliminating redundant per-row-group packing for K > 4096
+    // while preserving the exact sequential FP32 accumulation order across blocks b = 0..nb-1.
     constexpr int MAX_PRE_NB = 128;
     alignas(64) int8_t      x_pre[MAX_PRE_NB][NP][4][16];
     alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
-    if (nb <= MAX_PRE_NB) {
-        for (int b = 0; b < nb; b++) {
+    const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
+
+    for (int b0 = 0; b0 < nb; b0 += MAX_PRE_NB) {
+        const int tile_nb = (b0 + MAX_PRE_NB <= nb) ? MAX_PRE_NB : (nb - b0);
+        for (int bt = 0; bt < tile_nb; bt++) {
+            const int b = b0 + bt;
             for (int p = 0; p < NP; p++) {
                 const float32x4_t dA = vcvt_f32_f16(vld1_dup_f16((const __fp16 *) &ya[p][b].d));
                 const float32x4_t dB = vcvt_f32_f16(vld1_dup_f16((const __fp16 *) &yb[p][b].d));
-                xd_pre[b][p]         = vzip1q_f32(dA, dB);   // [d_a, d_b, d_a, d_b]
+                xd_pre[bt][p]        = vzip1q_f32(dA, dB);   // [d_a, d_b, d_a, d_b]
                 for (int k = 0; k < 4; k++) {
-                    vst1q_s8(x_pre[b][p][k], oxe_vl_x(ya[p][b].qs + 8 * k, yb[p][b].qs + 8 * k));
+                    vst1q_s8(x_pre[bt][p][k], oxe_vl_x(ya[p][b].qs + 8 * k, yb[p][b].qs + 8 * k));
                 }
             }
         }
-        const int ng = nc / 4;
-        const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
-        const size_t total_blocks = (size_t) ng * nb;
-        for (size_t pr = 1; pr < 4 && pr < total_blocks; pr++) {
-            oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + pr);
+        for (int pr = 1; pr < 4 && pr < tile_nb; pr++) {
+            oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + b0 + pr);
         }
         for (int x = 0; x < ng; x++) {
-            const block_q8_0x4 * w = w_base + (size_t) x * nb;
+            const block_q8_0x4 * w = w_base + (size_t) x * nb + b0;
             float32x4_t accf[NP][2];
-            for (int p = 0; p < NP; p++) {
-                accf[p][0] = vdupq_n_f32(0);
-                accf[p][1] = vdupq_n_f32(0);
-            }
-            for (int b = 0; b < nb; b++) {
-                const size_t idx = (size_t) x * nb + b;
-                if (idx + 4 < total_blocks) {
-                    oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
+            if (b0 == 0) {
+                for (int p = 0; p < NP; p++) {
+                    accf[p][0] = vdupq_n_f32(0);
+                    accf[p][1] = vdupq_n_f32(0);
                 }
-                const float32x4_t wd0    = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
+            } else {
+                for (int p = 0; p < NP; p++) {
+                    const float32x4_t va = vld1q_f32(oa[p] + 4 * x);
+                    const float32x4_t vb = ob[p] ? vld1q_f32(ob[p] + 4 * x) : va;
+                    accf[p][0] = vzip1q_f32(va, vb);
+                    accf[p][1] = vzip2q_f32(va, vb);
+                }
+            }
+            for (int bt = 0; bt < tile_nb; bt++) {
+                if (bt + 4 < tile_nb) {
+                    oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w + bt + 4);
+                } else if (x + 1 < ng) {
+                    const int spill = bt + 4 - tile_nb;
+                    if (spill < tile_nb) {
+                        oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + (size_t) (x + 1) * nb + b0 + spill);
+                    }
+                }
+                const float32x4_t wd0    = vcvt_f32_f16(vld1_f16((const __fp16 *) w[bt].d));
                 const float32x4_t wdq[2] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0) };
                 int8x16_t         W[2][4];
                 for (int q = 0; q < 2; q++) {
                     for (int k = 0; k < 4; k++) {
-                        W[q][k] = vld1q_s8(w[b].qs + 32 * k + 16 * q);
+                        W[q][k] = vld1q_s8(w[bt].qs + 32 * k + 16 * q);
                     }
                 }
                 for (int p = 0; p < NP; p++) {
-                    const float32x4_t xd = xd_pre[b][p];
-                    const int8x16_t   x0 = vld1q_s8(x_pre[b][p][0]);
-                    const int8x16_t   x1 = vld1q_s8(x_pre[b][p][1]);
-                    const int8x16_t   x2 = vld1q_s8(x_pre[b][p][2]);
-                    const int8x16_t   x3 = vld1q_s8(x_pre[b][p][3]);
+                    const float32x4_t xd = xd_pre[bt][p];
+                    const int8x16_t   x0 = vld1q_s8(x_pre[bt][p][0]);
+                    const int8x16_t   x1 = vld1q_s8(x_pre[bt][p][1]);
+                    const int8x16_t   x2 = vld1q_s8(x_pre[bt][p][2]);
+                    const int8x16_t   x3 = vld1q_s8(x_pre[bt][p][3]);
                     for (int q = 0; q < 2; q++) {
                         int32x4_t isum = vmmlaq_s32(vdupq_n_s32(0), W[q][0], x0);
                         isum           = vmmlaq_s32(isum, W[q][1], x1);
@@ -164,66 +180,12 @@ static void oxe_vl_q80_run(int n, float * const * s, const void * vx, const void
                     }
                 }
             }
+            // f[q] = [r(2q).a, r(2q).b, r(2q+1).a, r(2q+1).b]
             for (int p = 0; p < NP; p++) {
                 vst1q_f32(oa[p] + 4 * x, vuzp1q_f32(accf[p][0], accf[p][1]));
                 if (ob[p]) {
                     vst1q_f32(ob[p] + 4 * x, vuzp2q_f32(accf[p][0], accf[p][1]));
                 }
-            }
-        }
-        return;
-    }
-    const int ng = nc / 4;
-    const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
-    const size_t total_blocks = (size_t) ng * nb;
-    for (size_t pr = 1; pr < 4 && pr < total_blocks; pr++) {
-        oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + pr);
-    }
-    for (int x = 0; x < ng; x++) {
-        const block_q8_0x4 * w = w_base + (size_t) x * nb;
-        float32x4_t accf[NP][2];
-        for (int p = 0; p < NP; p++) {
-            accf[p][0] = vdupq_n_f32(0);
-            accf[p][1] = vdupq_n_f32(0);
-        }
-        for (int b = 0; b < nb; b++) {
-            const size_t idx = (size_t) x * nb + b;
-            if (idx + 4 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
-            }
-            // weight side, shared by all lane pairs: d of rows 0..3, codes of rows (2q, 2q+1) per group k
-            const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
-            const float32x4_t wdq[2] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0) };
-            int8x16_t         W[2][4];
-            for (int q = 0; q < 2; q++) {
-                for (int k = 0; k < 4; k++) {
-                    W[q][k] = vld1q_s8(w[b].qs + 32 * k + 16 * q);
-                }
-            }
-            for (int p = 0; p < NP; p++) {
-                // activation side of lane pair p
-                const float32x4_t dA = vcvt_f32_f16(vld1_dup_f16((const __fp16 *) &ya[p][b].d));
-                const float32x4_t dB = vcvt_f32_f16(vld1_dup_f16((const __fp16 *) &yb[p][b].d));
-                const float32x4_t xd = vzip1q_f32(dA, dB);   // [d_a, d_b, d_a, d_b]
-                int8x16_t X[4];
-                for (int k = 0; k < 4; k++) {
-                    X[k] = oxe_vl_x(ya[p][b].qs + 8 * k, yb[p][b].qs + 8 * k);
-                }
-                for (int q = 0; q < 2; q++) {
-                    int32x4_t isum = vdupq_n_s32(0);
-                    for (int k = 0; k < 4; k++) {
-                        isum = vmmlaq_s32(isum, W[q][k], X[k]);
-                    }
-                    const float32x4_t prod = vmulq_f32(xd, wdq[q]);
-                    accf[p][q]             = vfmaq_f32(accf[p][q], vcvtq_f32_s32(isum), prod);
-                }
-            }
-        }
-        // f[q] = [r(2q).a, r(2q).b, r(2q+1).a, r(2q+1).b]
-        for (int p = 0; p < NP; p++) {
-            vst1q_f32(oa[p] + 4 * x, vuzp1q_f32(accf[p][0], accf[p][1]));
-            if (ob[p]) {
-                vst1q_f32(ob[p] + 4 * x, vuzp2q_f32(accf[p][0], accf[p][1]));
             }
         }
     }

@@ -2184,9 +2184,11 @@ impl DsparkModel {
             self.pending_taps.clear();
             self.pending_count = 0;
             self.kv.len = pos;
-            if self.kv.start > pos {
-                self.kv.start = pos;
-            }
+        }
+        if pos == 0 {
+            self.kv.start = 0;
+        } else if self.kv.start > pos {
+            self.kv.start = pos;
         }
     }
 
@@ -6776,12 +6778,13 @@ const DSPARK_KV_MAGIC: &[u8; 8] = b"DSPKKV01";
 #[derive(Clone, Debug)]
 pub struct DsparkSnapshot {
     pub kv_len: usize,
+    pub kv_start: usize,
     pub sam_tokens: Vec<u32>,
 }
 
 impl DsparkSnapshot {
     pub fn bytes(&self) -> usize {
-        16 + self.sam_tokens.len() * 4
+        24 + self.sam_tokens.len() * 4
     }
 
     pub fn write(&self, w: &mut dyn Write) -> std::io::Result<()> {
@@ -6790,6 +6793,7 @@ impl DsparkSnapshot {
         for &t in &self.sam_tokens {
             w.write_all(&t.to_le_bytes())?;
         }
+        w.write_all(&(self.kv_start as u64).to_le_bytes())?;
         Ok(())
     }
 
@@ -6808,7 +6812,34 @@ impl DsparkSnapshot {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        Ok(Self { kv_len, sam_tokens })
+        // Optional trailing 8-byte `kv_start` (v0.5.6+); absent in legacy v0.5.5 snapshots -> 0.
+        let mut kv_start = 0usize;
+        let mut tail = [0u8; 8];
+        let mut n = 0usize;
+        while n < 8 {
+            match r.read(&mut tail[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        if n == 8 {
+            kv_start = u64::from_le_bytes(tail) as usize;
+            if kv_start > kv_len {
+                return Err(std::io::Error::other(
+                    "DSpark snapshot kv_start out of range",
+                ));
+            }
+        } else if n != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated DSpark snapshot kv_start",
+            ));
+        }
+        Ok(Self {
+            kv_len,
+            kv_start,
+            sam_tokens,
+        })
     }
 }
 
@@ -7012,19 +7043,29 @@ impl DsparkDriver {
         self.flush_pending(pool);
         DsparkSnapshot {
             kv_len: self.model.kv.len,
+            kv_start: self.model.kv.start.min(self.model.kv.len),
             sam_tokens: self.sam.tokens().to_vec(),
         }
     }
 
-    /// Restore DSpark KV length, SAM history, and dynamic hot-vocab slice from a snapshot.
+    /// Restore DSpark KV length, KV start window, SAM history, and dynamic hot-vocab slice from a snapshot.
     pub fn restore_snapshot(&mut self, snap: &DsparkSnapshot) {
+        let prev_len = self.model.kv_len();
         self.model.pending_taps.clear();
         self.model.pending_count = 0;
         self.model.kv.len = snap.kv_len;
+        self.model.kv.start = snap.kv_start.min(snap.kv_len);
         self.sam.rebuild_from(&snap.sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
+        if prev_len > snap.kv_len.saturating_add(256) || snap.kv_len < 64 {
+            self.cost_model =
+                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+            if let Some(dh) = &mut self.model.draft_head {
+                dh.reset_dynamic();
+            }
+        }
         self.model.observe_tokens(&snap.sam_tokens);
         self.last = None;
     }
@@ -7087,13 +7128,22 @@ impl DsparkDriver {
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
 
+        let prev_len = self.model.kv_len();
         self.model.pending_taps.clear();
         self.model.pending_count = 0;
         self.model.kv.len = kv_len;
+        self.model.kv.start = 0;
         self.sam.rebuild_from(&sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
+        if prev_len > kv_len.saturating_add(256) || kv_len < 64 {
+            self.cost_model =
+                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+            if let Some(dh) = &mut self.model.draft_head {
+                dh.reset_dynamic();
+            }
+        }
         self.model.observe_tokens(&sam_tokens);
         self.last = None;
         Ok(())
@@ -9402,8 +9452,8 @@ pub const DFLASH2_MAX_BLOCK: usize = 8;
 pub const DFLASH2_MAX_TREE: usize = DFLASH2_MAX_BLOCK;
 /// Maximum selector top-K candidates per draft slot.
 const DFLASH2_MAX_TOPK: usize = 32;
-/// Default static core size for `DFlash2VocabHead` (`32,768` + `2,048` dynamic).
-pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 32_768;
+/// Default static core size for `DFlash2VocabHead` (`16,384` + `2,048` dynamic).
+pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 16_384;
 
 /// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q4_k|q8_0|bf16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9480,8 +9530,8 @@ impl DFlash2Vocab {
     }
 
     /// Resolve `OXE_DFLASH2_VOCAB` for a target model with `target_n_vocab`: when unset or `"auto"`,
-    /// automatically enables the `32K + 2K` prompt-union hot-vocab head for large vocabularies
-    /// (`target_n_vocab >= 100_000`, e.g. Qwen4 `248,320` -> `75 MiB` `Q8_0` vs `417 MiB` full head!)
+    /// automatically enables the `16K + 2K` `Q4_K` prompt-union hot-vocab head for large vocabularies
+    /// (`target_n_vocab >= 100_000`, e.g. Qwen4 `248,320` -> `21.2 MiB` `Q4_K` vs `417 MiB` full head!)
     /// or when no external LM head is supplied.
     pub fn from_env_for_vocab(target_n_vocab: usize, has_external_lm_head: bool) -> Self {
         match std::env::var("OXE_DFLASH2_VOCAB") {
@@ -10480,16 +10530,16 @@ impl DFlash2Model {
         let output_norm = load_f32_vec(&g, tensor("output_norm.weight")?)?;
         let selector_hidden =
             load_dense_weight_par(&g, tensor("selector_hidden.weight")?, dsq, nth)?;
-        // When the DFlash2 GGUF ships native Q4_K/Q6_K weights (e.g. Nanbeige4.3-3B-Dflash2-Q4_K_M),
-        // match `vocab_head` to `Q4_K` (`ActType::Q8K == selector_hidden.act_type()`) unless the user
-        // explicitly set `OXE_DFLASH2_QUANT` — saves ~55 MiB RAM & eliminates 2 barriers in Phase 3!
-        let vocab_qtype = if !quant_env_set && selector_hidden.act_type() == Some(ActType::Q8K) {
-            QType::Q4K
+        // Default hot-vocab draft LM head to `Q4_K` (`16,384 + 2,048` dyn = ~21.2 MiB on Qwen4,
+        // ~31.8 MiB on Nanbeige — cutting 54.6 / 81.7 MiB per draft step vs 32K `Q8_0` while
+        // remaining 100% strictly lossless under target verification!), falling back to `Q8_0`
+        // only when `OXE_DFLASH2_QUANT=bf16` or `n_embd` is not divisible by Q4_K's 256-block.
+        let vocab_qtype = if n_embd % QType::Q4K.qk() != 0 {
+            QType::Q8_0
+        } else if quant_env_set && quant == DFlash2Quant::Bf16 {
+            QType::Q8_0
         } else {
-            match quant {
-                DFlash2Quant::Q4K => QType::Q4K,
-                DFlash2Quant::Q8_0 | DFlash2Quant::Bf16 => QType::Q8_0,
-            }
+            QType::Q4K
         };
 
         let mut layers = Vec::with_capacity(n_layer);
@@ -13298,19 +13348,31 @@ impl DFlash2Driver {
         self.flush_pending(pool);
         DsparkSnapshot {
             kv_len: self.model.kv.logical_len,
+            kv_start: self.model.kv.valid_start.min(self.model.kv.logical_len),
             sam_tokens: self.sam.tokens().to_vec(),
         }
     }
 
     pub fn restore_snapshot(&mut self, snap: &DsparkSnapshot) {
+        let prev_len = self.model.kv_len();
         self.model.pending_taps.clear();
         self.model.pending_count = 0;
         self.model.kv.logical_len = snap.kv_len;
-        self.model.kv.valid_start = snap.kv_len.saturating_sub(self.model.kv.cap);
+        self.model.kv.valid_start = snap
+            .kv_start
+            .max(snap.kv_len.saturating_sub(self.model.kv.cap))
+            .min(snap.kv_len);
         self.sam.rebuild_from(&snap.sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
+        if prev_len > snap.kv_len.saturating_add(256) || snap.kv_len < 64 {
+            self.cost_model =
+                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+            if let Some(vh) = &mut self.model.vocab_head {
+                vh.reset_dynamic();
+            }
+        }
         self.model.observe_tokens(&snap.sam_tokens);
         self.last = None;
     }
@@ -16704,5 +16766,131 @@ mod tests {
             &mut seed_buf
         ));
         assert_eq!(seed_buf, vec![9, 10, 11, 12]); // capped at COPYRO_MAX_SEED_SLOTS = 4
+    }
+
+    #[test]
+    fn dspark_restore_snapshot_preserves_bos_kv_start_and_resets_cost_model() {
+        let dir =
+            std::env::temp_dir().join(format!("oxe-dspark-bos-kvstart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.gguf");
+        let draft_path = dir.join("draft.gguf");
+        mini_minicpm5_model(&target_path);
+        write_synthetic_dspark(&draft_path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: false,
+            trace: false,
+            profile: false,
+        };
+        let mut eng = Engine::with_options(
+            plan,
+            ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let draft = DsparkModel::load_with_quant(
+            &draft_path,
+            plan.desc.n_layer,
+            plan.desc.n_embd,
+            plan.desc.n_vocab,
+            2560,
+            2,
+            DsparkQuant::Q8_0,
+        )
+        .unwrap();
+        let mut driver = DsparkDriver::new(&mut eng, draft, 7).unwrap();
+
+        // 1. Seed BOS token at pos = 0 -> kv.len = 1, kv.start = 0, and capture snapshot.
+        let tap_dim = driver.model.fc.k();
+        let one_tap = vec![0.05f32; tap_dim];
+        driver.model.push_target_features(&pool, &one_tap, 0, 1);
+        driver.sam.extend_slice(&[1]);
+        assert_eq!(driver.model.kv.len, 1);
+        assert_eq!(driver.model.kv.start, 0);
+        let snap_bos = driver.snapshot(&pool);
+        assert_eq!(snap_bos.kv_len, 1);
+        assert_eq!(snap_bos.kv_start, 0);
+
+        // 2. Simulate a 2117-token prompt with 512-token injection cap -> kv.start = 1605, kv.len = 2117.
+        let long_taps = vec![0.02f32; 512 * tap_dim];
+        driver
+            .model
+            .push_target_features(&pool, &long_taps, 1605, 512);
+        assert_eq!(driver.model.kv.start, 1605);
+        assert_eq!(driver.model.kv.len, 2117);
+
+        // Poison cost_model with slow 2K-context verify timings (ms).
+        let base_v8 =
+            SpecCostModel::for_model(driver.cost_model.n_expert, driver.cost_model.n_expert_used)
+                .predict_verify_ms(8);
+        for _ in 0..8 {
+            driver.cost_model.observe_verify(8, 250.0);
+        }
+        assert!(driver.cost_model.predict_verify_ms(8) > base_v8 * 2.0);
+
+        // 3. Restoring snapshot at pos = 1 MUST restore kv.start = 0 (BOS sink visible!) and reset cost_model!
+        driver.restore_snapshot(&snap_bos);
+        assert_eq!(driver.model.kv.len, 1);
+        assert_eq!(
+            driver.model.kv.start, 0,
+            "restore_snapshot must restore kv.start = 0 so BOS sink stays visible"
+        );
+        assert!(
+            (driver.cost_model.predict_verify_ms(8) - base_v8).abs() < 1e-6,
+            "restore_snapshot must reset poisoned 2K-context cost_model"
+        );
+
+        // 4. rewind(1) keeps kv.start == 0, and rewind(0) clamps kv.start == 0 even if kv.len == 0.
+        driver.model.rewind(1);
+        assert_eq!(driver.model.kv.start, 0);
+        driver.model.kv.start = 1605;
+        driver.model.kv.len = 0;
+        driver.model.rewind(0);
+        assert_eq!(driver.model.kv.start, 0);
+        driver.model.kv.start = 1605;
+        driver.model.kv.len = 2117;
+        driver.model.rewind(1);
+        assert_eq!(driver.model.kv.len, 1);
+        assert_eq!(driver.model.kv.start, 1);
+
+        // 5. Verify DsparkSnapshot wire round-trip (v0.5.6 kv_start + legacy v0.5.5 compatibility).
+        let snap_window = DsparkSnapshot {
+            kv_len: 2117,
+            kv_start: 1605,
+            sam_tokens: vec![1, 2, 3, 4],
+        };
+        let mut wire = Vec::new();
+        snap_window.write(&mut wire).unwrap();
+        let decoded = DsparkSnapshot::read(&mut &wire[..], 2117).unwrap();
+        assert_eq!(decoded.kv_len, 2117);
+        assert_eq!(decoded.kv_start, 1605);
+        assert_eq!(decoded.sam_tokens, vec![1, 2, 3, 4]);
+
+        // Legacy v0.5.5 bytes (without trailing 8-byte kv_start) decode with kv_start == 0.
+        let legacy_decoded = DsparkSnapshot::read(&mut &wire[..wire.len() - 8], 2117).unwrap();
+        assert_eq!(legacy_decoded.kv_len, 2117);
+        assert_eq!(legacy_decoded.kv_start, 0);
+        assert_eq!(legacy_decoded.sam_tokens, vec![1, 2, 3, 4]);
+
+        // 6. Verify DFlash2 default static hot vocab is 16,384.
+        assert_eq!(DEFAULT_DFLASH2_STATIC_VOCAB, 16_384);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

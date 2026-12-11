@@ -1389,7 +1389,14 @@ impl<S> PrefixCache<S> {
             self.last_src = if limit > 0 { "live" } else { "none" };
             return Ok(limit);
         }
-        let live_snap = deepest(&self.snaps, limit);
+        let raw_live_snap = deepest(&self.snaps, limit);
+        // Never restore a tiny `< 64`-token live checkpoint (e.g. a 1-token BOS overlap) after a
+        // long (`> 256`-token) prompt: starting fresh from `reset()` keeps drafters 100% clean.
+        let live_snap = if self.tokens.len() > 256 && raw_live_snap < 64 {
+            0
+        } else {
+            raw_live_snap
+        };
         // Never KV-truncate down to a tiny `< 64`-token shared chat header (e.g. 4 tokens after a
         // 2K+ prompt), which would drop sliding-window drafter BOS KV rows (`kv.start > limit`)
         // to save <0.1 ms; re-prefilling <64 tokens fresh keeps drafters 100% clean.
@@ -2356,5 +2363,29 @@ mod kv_truncate_tests {
         assert_eq!(rec_cache.last_src, "checkpoint");
         assert_eq!(rec_eng.n_past(), 32);
         assert_eq!(rec_cache.tokens, base[..32]);
+    }
+
+    #[test]
+    fn long_prompt_ignores_tiny_live_checkpoint_and_resets_cleanly() {
+        let long_prompt: Vec<u32> = (1..=320).collect();
+        // Diverged short prompt sharing only the BOS token (`1`) with the long prompt.
+        let short_prompt: Vec<u32> = vec![1, 900, 901, 902, 903];
+
+        let mut eng = KvStub::new(false);
+        let mut cache = PrefixCache::new(8);
+        eng.prefill(&long_prompt[..1]).unwrap();
+        cache.appended(&long_prompt[..1]);
+        cache.checkpoint(&mut eng).unwrap(); // tiny BOS checkpoint at pos = 1
+        eng.prefill(&long_prompt[1..]).unwrap();
+        cache.appended(&long_prompt[1..]);
+
+        let n = cache.prepare(&mut eng, &short_prompt, true).unwrap();
+        assert_eq!(
+            n, 0,
+            "tiny <64 live checkpoint after >256 prompt must reset cleanly"
+        );
+        assert_eq!(cache.last_src, "none");
+        assert_eq!(eng.n_past(), 0);
+        assert!(cache.tokens.is_empty());
     }
 }
