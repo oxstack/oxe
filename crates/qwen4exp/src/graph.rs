@@ -139,6 +139,74 @@ pub type NpuHcChainFn = unsafe extern "C" fn(
     ud: *mut c_void,
 ) -> c_int;
 
+pub const FG_SHEXP_CHAIN_LAUNCH: c_int = 0;
+pub const FG_SHEXP_CHAIN_WAIT: c_int = 1;
+
+pub type NpuShexpChainFn = unsafe extern "C" fn(
+    phase: c_int,
+    w_gu_name: *const c_char,
+    w_down_name: *const c_char,
+    k: i64,
+    m: i64,
+    o: i64,
+    t: i64,
+    x: *const f32,
+    y: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
+pub const FG_DIRECT_ACT_ACQUIRE: c_int = 0;
+pub const FG_DIRECT_ACT_UNPACK: c_int = 1;
+
+pub type NpuDirectActFn = unsafe extern "C" fn(
+    phase: c_int,
+    xn_key: usize,
+    t: i64,
+    k: i64,
+    act_ptr_out: *mut *mut u16,
+    overflow_out: *mut *mut u8,
+    unpack_dst: *mut f32,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
+pub type VkQsaSubmitFn = unsafe extern "C" fn(
+    n_rows: i64,
+    heads: i64,
+    n_kvh: i64,
+    n_kv: i64,
+    q_data: *const f32,
+    q_nb1: usize,
+    q_nb2: usize,
+    k_data: *const u8,
+    k_nb1: usize,
+    k_nb2: usize,
+    v_data: *const u8,
+    v_nb1: usize,
+    v_nb2: usize,
+    sel_data: *const i32,
+    sel_nb1: usize,
+    scale: f32,
+    v_q40: c_int,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
+pub type VkQsaWaitFn = unsafe extern "C" fn(
+    n_rows: i64,
+    heads: i64,
+    dst_data: *mut f32,
+    dst_nb1: usize,
+    dst_nb2: usize,
+    ith: c_int,
+    nth: c_int,
+    ud: *mut c_void,
+) -> c_int;
+
 kernel_decls! {
     fn fg_model_new(
         refs: *const FgTensorRef,
@@ -204,6 +272,13 @@ kernel_decls! {
     fn fg_ctx_set_npu_limits(c: *mut FgCtx, max_act_bytes: usize, max_out_bytes: usize);
     fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
     fn fg_ctx_set_npu_hc_chain_fn(c: *mut FgCtx, f: Option<NpuHcChainFn>, ud: *mut c_void);
+    fn fg_ctx_set_npu_shexp_chain_fn(c: *mut FgCtx, f: Option<NpuShexpChainFn>, ud: *mut c_void);
+    fn fg_ctx_set_npu_direct_act_fn(c: *mut FgCtx, f: Option<NpuDirectActFn>, ud: *mut c_void);
+    fn fg_set_vk_qsa_async_fns(
+        submit_fn: Option<VkQsaSubmitFn>,
+        wait_fn: Option<VkQsaWaitFn>,
+        ud: *mut c_void,
+    );
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
@@ -214,6 +289,8 @@ kernel_decls! {
     fn fg_selftest_hc_norm_inject(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_compact_idx(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_router_6x8(nth: c_int, out4: *mut f64) -> c_int;
     #[allow(dead_code)]
     fn fg_quantize_test_rows(
         ggml_ty: i32,
@@ -1640,10 +1717,68 @@ impl GraphCtx {
     }
     /// Attach an optional fused in-VTCM `hc_down -> scale -> SiLU -> hc_up` + `hc_pre_gated` NPU callback
     /// (`OXN_OP_HC_CHAIN`, halves HyperConnections FastRPC calls and eliminates DDR `lo` round-trip).
+    /// When the callback is [`crate::npu_prefill::Qwen4NpuPrefill::hc_chain_mix_callback`], also
+    /// automatically attaches `OXN_HC_F_SWIGLU` (`shexp_chain`) and `Direct-to-NpuAct` when supported
+    /// by the loaded DSP skeleton.
     /// # Safety
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_npu_hc_chain_fn(&mut self, f: Option<NpuHcChainFn>, ud: *mut c_void) {
-        fg_ctx_set_npu_hc_chain_fn(self.c, f, ud)
+        fg_ctx_set_npu_hc_chain_fn(self.c, f, ud);
+        #[cfg(feature = "npu-prefill")]
+        match f {
+            Some(cb)
+                if cb as usize
+                    == crate::npu_prefill::Qwen4NpuPrefill::hc_chain_mix_callback() as usize
+                    && !ud.is_null() =>
+            {
+                let npu = &*(ud as *const crate::npu_prefill::Qwen4NpuPrefill);
+                if npu.supports_hc_swiglu() {
+                    fg_ctx_set_npu_shexp_chain_fn(
+                        self.c,
+                        Some(crate::npu_prefill::Qwen4NpuPrefill::shexp_chain_callback()),
+                        ud,
+                    );
+                } else {
+                    fg_ctx_set_npu_shexp_chain_fn(self.c, None, std::ptr::null_mut());
+                }
+                if npu.supports_direct_act() {
+                    fg_ctx_set_npu_direct_act_fn(
+                        self.c,
+                        Some(crate::npu_prefill::Qwen4NpuPrefill::direct_act_callback()),
+                        ud,
+                    );
+                } else {
+                    fg_ctx_set_npu_direct_act_fn(self.c, None, std::ptr::null_mut());
+                }
+            }
+            None => {
+                fg_ctx_set_npu_shexp_chain_fn(self.c, None, std::ptr::null_mut());
+                fg_ctx_set_npu_direct_act_fn(self.c, None, std::ptr::null_mut());
+            }
+            _ => {}
+        }
+    }
+    /// Attach an optional fused in-VTCM shared-expert SwiGLU chain callback (`OXN_HC_F_SWIGLU`).
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_shexp_chain_fn(&mut self, f: Option<NpuShexpChainFn>, ud: *mut c_void) {
+        fg_ctx_set_npu_shexp_chain_fn(self.c, f, ud)
+    }
+    /// Attach an optional `Direct-to-NpuAct` activation-tile producer callback.
+    /// # Safety
+    /// `ud` must stay valid while the context evaluates.
+    pub unsafe fn set_npu_direct_act_fn(&mut self, f: Option<NpuDirectActFn>, ud: *mut c_void) {
+        fg_ctx_set_npu_direct_act_fn(self.c, f, ud)
+    }
+    /// Install or clear global async Adreno Vulkan QSA submit/wait callbacks for DualPipe tri-engine overlap.
+    /// # Safety
+    /// `ud` must stay valid while any graph context evaluates.
+    pub unsafe fn set_vk_qsa_async_fns(
+        submit_fn: Option<VkQsaSubmitFn>,
+        wait_fn: Option<VkQsaWaitFn>,
+        ud: *mut c_void,
+    ) {
+        fg_set_vk_qsa_async_fns(submit_fn, wait_fn, ud)
     }
     /// Attach an optional Vulkan GPU dense prefill offload callback (e.g. Adreno X1-45).
     /// # Safety
@@ -2281,6 +2416,34 @@ mod s1_tests {
             0,
             "hc_norm_inject parity failed at nth=8"
         );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn router_6x8_exact_fp32_parity_and_bench() {
+        let mut out1 = [0.0f64; 4];
+        assert_eq!(
+            unsafe { super::fg_selftest_router_6x8(1, out1.as_mut_ptr()) },
+            0,
+            "6x8 router parity failed at nth=1"
+        );
+        let mut out8 = [0.0f64; 4];
+        assert_eq!(
+            unsafe { super::fg_selftest_router_6x8(8, out8.as_mut_ptr()) },
+            0,
+            "6x8 router parity failed at nth=8"
+        );
+        let speedup = if out8[1] > 0.0 {
+            out8[0] / out8[1]
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[wave5a router 1024x2048x256 nth=8] before(4x4)={:.3}ms after(6x8)={:.3}ms speedup={:.2}x max_abs={:.3e} top8_flips={}",
+            out8[0], out8[1], speedup, out8[2], out8[3] as i64
+        );
+        assert!(out8[2] < 1e-5, "6x8 router max_abs too high: {}", out8[2]);
+        assert_eq!(out8[3] as i64, 0, "6x8 router must have 0 top-8 flips");
     }
 
     #[cfg(target_arch = "aarch64")]
