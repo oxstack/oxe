@@ -15,7 +15,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
   [--oxe-kv-quant q8_0|q4_0 (Qwen4 KV cache quant: default q8_0; q4_0 keeps K in Q8_0 and quantizes V to Q4_0 to halve V-cache RAM)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
-  [--spec-type draft-mtp|draft-dspark|none] [--spec-draft-n-max N (1-3 mtp, 1-7 dspark)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
+  [--spec-type draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, 1-7 dspark/dflash2)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
   [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
@@ -645,14 +645,16 @@ fn main() {
             "--spec-type" => {
                 for t in need(i).split(',') {
                     match t {
-                        "draft-mtp" | "draft-dspark" | "draft-dflash" => spec_mtp = Some(true),
+                        "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2" => {
+                            spec_mtp = Some(true)
+                        }
                         "none" => spec_mtp = Some(false),
                         // prompt-lookup drafting (WP-D2) was removed in v0.2.0 (dead code: <= +3.4%)
                         "lookup" | "ngram-simple" => {
-                            eprintln!("--spec-type {t}: prompt-lookup drafting was removed in v0.2.0; use draft-mtp, draft-dspark, or none");
+                            eprintln!("--spec-type {t}: prompt-lookup drafting was removed in v0.2.0; use draft-mtp, draft-dspark, draft-dflash2, or none");
                             std::process::exit(2)
                         }
-                        x => eprintln!("--spec-type {x}: not supported by oxe-server (draft-mtp, draft-dspark, none); ignored"),
+                        x => eprintln!("--spec-type {x}: not supported by oxe-server (draft-mtp, draft-dspark, draft-dflash2, none); ignored"),
                     }
                 }
             }
@@ -1290,8 +1292,11 @@ fn main() {
                 cpus.min(16)
             };
             let qwen4_ubatch = if ubatch_set { ubatch } else { 256 };
+            let qwen4_draft_path = draft_model.as_deref().map(std::path::Path::new);
+            let qwen4_is_dflash2 = qwen4_draft_path.is_some_and(model::dflash::is_dflash2_gguf);
             let qwen4_spec_depth = match spec_mtp {
                 Some(false) => 0,
+                _ if qwen4_is_dflash2 => draft_n_max.unwrap_or(7).clamp(1, 7),
                 _ => draft_n_max.unwrap_or(4).min(4),
             };
             let mut extra_vocab_ids = Vec::<i32>::new();
@@ -1309,7 +1314,7 @@ fn main() {
             if let Some(eos) = tok.eos {
                 extra_vocab_ids.push(eos as i32);
             }
-            let eng = server::qwen4_engine::Qwen4Engine::open_with_options(
+            let eng = server::qwen4_engine::Qwen4Engine::open_with_dflash(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
@@ -1319,6 +1324,7 @@ fn main() {
                 oxe_npu_prefill.as_deref(),
                 oxe_gpu_prefill.as_deref(),
                 oxe_kv_v_q4,
+                qwen4_draft_path,
             )
             .unwrap_or_else(|e| {
                 eprintln!("Qwen4 engine: {e}");

@@ -1347,9 +1347,9 @@ mod tests {
                 }
             }
 
-            // Check pf_expert_lut4_vl for ALL nl = 1..=6
+            // Check pf_expert_lut4_vl for ALL nl = 1..=8
             let mut vl1_out = Vec::new();
-            for nl in 1..=6usize {
+            for nl in 1..=8usize {
                 let mut got = vec![0f32; nl * rows];
                 let vy: Vec<*const u8> = (0..nl).map(|t| acts[t * act_rb..].as_ptr()).collect();
                 let sp: Vec<*mut f32> = (0..nl)

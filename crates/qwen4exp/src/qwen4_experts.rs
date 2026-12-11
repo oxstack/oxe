@@ -999,6 +999,9 @@ pub struct Qwen4Experts {
     barrier: SpinBarrier,
     #[cfg(feature = "npu-prefill")]
     npu: Option<*const crate::npu_prefill::Qwen4NpuPrefill>,
+    verify_active_lanes: *mut std::sync::atomic::AtomicI32,
+    verify_lane_surv: *const f32,
+    verify_drop_enabled: *const u8,
     pub quota_per_layer: usize,
     pub hot_slots_per_layer: usize,
     pub hot_tier_bytes: usize,
@@ -1619,7 +1622,29 @@ impl Qwen4Experts {
             io_tuning,
         );
 
-        let max_threads = 64;
+        // Use online CPU count rather than `available_parallelism()`: if a caller pinned the
+        // main thread to 1 CPU (e.g. `sched::Pool::new` for DFlash2), `available_parallelism()`
+        // returns 1 via `sched_getaffinity`, which would cause multi-threaded ggml workers to
+        // collide on `scratch[0]`.
+        let online_cpus = {
+            #[cfg(unix)]
+            {
+                let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+                if n > 0 {
+                    Some(n as usize)
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        };
+        let max_threads = online_cpus
+            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+            .unwrap_or(8)
+            .clamp(1, 64);
         let mut scratch = Vec::with_capacity(max_threads);
         for _ in 0..max_threads {
             scratch.push(Line(UnsafeCell::new(ThreadScratch::default())));
@@ -1726,6 +1751,9 @@ impl Qwen4Experts {
             barrier: SpinBarrier::default(),
             #[cfg(feature = "npu-prefill")]
             npu: None,
+            verify_active_lanes: std::ptr::null_mut(),
+            verify_lane_surv: std::ptr::null(),
+            verify_drop_enabled: std::ptr::null(),
             quota_per_layer: quota,
             hot_slots_per_layer,
             hot_tier_bytes,
@@ -1736,6 +1764,65 @@ impl Qwen4Experts {
 
     pub fn is_fully_resident(&self) -> bool {
         self.quota_per_layer >= EXPERTS
+    }
+
+    /// Attach `fg_ctx` mid-verify lane-dropping handles (`active_lanes`, `lane_surv[8]`,
+    /// `lane_drop_enabled`) so `expert_cb` can shrink `active_lanes` before cold NVMe IO or
+    /// expert GEMV when trailing verify lanes have low cumulative survival probability.
+    ///
+    /// # Safety
+    /// All pointers must remain valid for the lifetime of the attached `GraphCtx` (or be cleared
+    /// to null before dropping `GraphCtx`).
+    pub unsafe fn set_verify_drop_handles(
+        &mut self,
+        active_lanes: *mut i32,
+        lane_surv: *const f32,
+        drop_enabled: *const u8,
+    ) {
+        self.verify_active_lanes = active_lanes as *mut std::sync::atomic::AtomicI32;
+        self.verify_lane_surv = lane_surv;
+        self.verify_drop_enabled = drop_enabled;
+    }
+
+    #[inline]
+    unsafe fn maybe_shrink_verify_lanes(
+        &self,
+        c: &FgExpertCall,
+        nt: usize,
+        pool: &LayerPool,
+    ) -> usize {
+        if nt <= 2
+            || self.verify_active_lanes.is_null()
+            || self.verify_lane_surv.is_null()
+            || self.verify_drop_enabled.is_null()
+            || !mid_verify_drop_enabled_env()
+        {
+            return nt;
+        }
+        if *self.verify_drop_enabled == 0 {
+            return nt;
+        }
+        let cur = (*self.verify_active_lanes)
+            .load(Acquire)
+            .clamp(1, nt as i32) as usize;
+        if cur <= 2 {
+            return cur;
+        }
+        let surv = std::slice::from_raw_parts(self.verify_lane_surv, cur);
+        let nt_eff = decide_mid_verify_active_lanes(
+            cur,
+            pool.all_warm,
+            surv,
+            |t| {
+                let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
+                std::array::from_fn(|s| (*row.add(s)).max(0) as usize)
+            },
+            |e| pool.is_resident(e),
+        );
+        if nt_eff < cur {
+            (*self.verify_active_lanes).store(nt_eff as i32, Release);
+        }
+        nt_eff
     }
 
     /// Attach a live `Qwen4NpuPrefill` handle so batched prefill (`FG_EXP_BATCH`) can offload hot
@@ -2216,7 +2303,7 @@ impl Qwen4Experts {
                 let wp = w_ptr.add(r0 * rb);
                 let mut i = 0usize;
                 while i < acts.len() {
-                    let n = (acts.len() - i).min(6);
+                    let n = (acts.len() - i).min(8);
                     ffi::pf_expert_lut4_vl(
                         kind,
                         k as i64,
@@ -2518,7 +2605,7 @@ impl Qwen4Experts {
             }
             return;
         } else if let ExpertLayout::Lut4(kind) = layout {
-            if np >= 7 && rows.is_multiple_of(4) {
+            if np >= 9 && rows % 4 == 0 {
                 let ng = np.div_ceil(8);
                 let nb = k / 256;
                 let need_xc = ng * k * 8;
@@ -2675,7 +2762,7 @@ impl Qwen4Experts {
         }
         match layout {
             ExpertLayout::Lut4(kind) => {
-                if np >= 7 && rows.is_multiple_of(4) {
+                if np >= 9 && rows % 4 == 0 {
                     let ng = np.div_ceil(8);
                     let nb = k / 256;
                     let need_xc = ng * k * 8;
@@ -2738,7 +2825,7 @@ impl Qwen4Experts {
                 }
                 let mut i = 0usize;
                 while i < np {
-                    let n = (np - i).min(6);
+                    let n = (np - i).min(8);
                     ffi::pf_expert_lut4_vl(
                         kind,
                         k as i64,
@@ -3523,23 +3610,25 @@ impl Qwen4Experts {
                     return;
                 }
 
-                // Ultra-fast single-barrier L1-fused verify path for `nt in 2..=6` when the layer
+                // Ultra-fast single-barrier L1-fused verify path for `nt in 2..=8` when the layer
                 // is 100% resident (`all_warm`): skips `pool.lookup`, wave planning, `ent.ready()`,
                 // DRAM `t1_aq`, and the second barrier completely. LPT ordering runs multi-token
                 // experts first so 1-token experts balance the tail across all cores.
                 if !is_launch_only
                     && !is_wait_only
-                    && (2..=6).contains(&nt)
+                    && (2..=8).contains(&nt)
                     && (&(&*self.pools.get())[l]).all_warm
                 {
                     if ith == 0 {
+                        let pool_ref = &(&*self.pools.get())[l];
+                        let nt_eff = self.maybe_shrink_verify_lanes(c, nt, pool_ref);
                         let sh = &mut *self.sh.get();
-                        if sh.b_xq.len() < nt * xq_rb {
-                            sh.b_xq.resize(nt * xq_rb, 0);
+                        if sh.b_xq.len() < nt_eff * xq_rb {
+                            sh.b_xq.resize(nt_eff * xq_rb, 0);
                         }
                         sh.fetched_layer = usize::MAX;
                         sh.b_experts.clear();
-                        for t in 0..nt {
+                        for t in 0..nt_eff {
                             let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                             for s in 0..TOP_K {
                                 let e = *row.add(s) as usize;
@@ -3566,7 +3655,7 @@ impl Qwen4Experts {
                             sh.b_buckets[e].clear();
                         }
                         sh.b_next_idx.store(0, Relaxed);
-                        for t in 0..nt {
+                        for t in 0..nt_eff {
                             let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                             kernels_sys::quantize_row_raw(
                                 kernels_sys::ActType::Q8K,
@@ -3581,10 +3670,10 @@ impl Qwen4Experts {
                     let pool = &(&*self.pools.get())[l];
                     let xq_base = (*self.sh.get()).b_xq.as_ptr();
                     let nd = (*self.sh.get()).b_experts.len();
-                    let mut g_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 6]>::uninit();
-                    let mut u_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 6]>::uninit();
+                    let mut g_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 8]>::uninit();
+                    let mut u_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 8]>::uninit();
                     let mut act_buf = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
-                    let mut aq_buf = std::mem::MaybeUninit::<[[u8; 2 * 292]; 6]>::uninit();
+                    let mut aq_buf = std::mem::MaybeUninit::<[[u8; 2 * 292]; 8]>::uninit();
                     let g_base = g_buf.as_mut_ptr() as *mut f32;
                     let u_base = u_buf.as_mut_ptr() as *mut f32;
                     let act_ptr = act_buf.as_mut_ptr() as *mut f32;
@@ -3599,13 +3688,13 @@ impl Qwen4Experts {
                         let s = pool.map[e] as usize;
                         let ent_ptr = pool.slot_ptr(s);
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        for grp in pairs.chunks(6) {
+                        for grp in pairs.chunks(8) {
                             let np = grp.len();
-                            let mut acts = [std::ptr::null::<u8>(); 6];
-                            let mut g_outs = [std::ptr::null_mut::<f32>(); 6];
-                            let mut u_outs = [std::ptr::null_mut::<f32>(); 6];
-                            let mut d_acts = [std::ptr::null::<u8>(); 6];
-                            let mut d_outs = [std::ptr::null_mut::<f32>(); 6];
+                            let mut acts = [std::ptr::null::<u8>(); 8];
+                            let mut g_outs = [std::ptr::null_mut::<f32>(); 8];
+                            let mut u_outs = [std::ptr::null_mut::<f32>(); 8];
+                            let mut d_acts = [std::ptr::null::<u8>(); 8];
+                            let mut d_outs = [std::ptr::null_mut::<f32>(); 8];
                             for (i, &(tok, slot)) in grp.iter().enumerate() {
                                 acts[i] = xq_base.add(tok as usize * xq_rb);
                                 g_outs[i] = g_base.add(i * FF_EXP);
@@ -3698,13 +3787,20 @@ impl Qwen4Experts {
                 // Step 0: thread 0 sizes shared xq buffer & plans waves; barrier before parallel quantize
                 if !is_wait_only {
                     if ith == 0 {
+                        let pools = &mut *self.pools.get();
+                        let pool = &mut pools[l];
+                        let nt_eff = if !is_launch_only && (2..=8).contains(&nt) {
+                            self.maybe_shrink_verify_lanes(c, nt, pool)
+                        } else {
+                            nt
+                        };
                         let sh = &mut *self.sh.get();
-                        if sh.b_xq.len() < nt * xq_rb {
-                            sh.b_xq.resize(nt * xq_rb, 0);
+                        if sh.b_xq.len() < nt_eff * xq_rb {
+                            sh.b_xq.resize(nt_eff * xq_rb, 0);
                         }
                         // Group (token, slot) by expert 0..EXPERTS using reusable pre-allocated buckets
                         sh.b_first_seen.clear();
-                        for t in 0..nt {
+                        for t in 0..nt_eff {
                             let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                             for s in 0..TOP_K {
                                 let e = *row.add(s) as usize;
@@ -3715,9 +3811,7 @@ impl Qwen4Experts {
                             }
                         }
                         // pf_order: resident experts first (first-seen), then missing experts
-                        let pools = &mut *self.pools.get();
-                        let pool = &mut pools[l];
-                        let pre_fetched = sh.fetched_layer == l && sh.fetched_nt == nt;
+                        let pre_fetched = sh.fetched_layer == l && sh.fetched_nt == nt_eff;
                         sh.fetched_layer = usize::MAX;
                         let bypass = nt >= 16 && !pre_fetched;
                         let count_lfu = nt < 16 && !pre_fetched;
@@ -3818,7 +3912,7 @@ impl Qwen4Experts {
                         }
                         let n_waves = sh.b_wave_bounds.len();
                         sh.b_n_waves = n_waves;
-                        if nt <= 6 && n_waves == 1 {
+                        if nt <= 8 && n_waves == 1 {
                             let need_f = nt * TOP_K * FF_EXP;
                             if sh.t1_gate.len() < need_f {
                                 sh.t1_gate.resize(need_f, 0.0);
@@ -3934,11 +4028,11 @@ impl Qwen4Experts {
                                 }
                             }
                         }
-                        // For all-resident wave 0 during prefill (nt > 6), split only extreme hot experts
+                        // For all-resident wave 0 during prefill (nt > 8), split only extreme hot experts
                         // (np > 96) into balanced multiple-of-8 token chunks so no single core stalls at
                         // the wave barrier without doubling weight bandwidth on medium experts.
                         sh.b_work.clear();
-                        if w0_all_ready && nt > 6 && n_waves > 0 {
+                        if w0_all_ready && nt > 8 && n_waves > 0 {
                             let (w0_start, w0_end) = sh.b_wave_bounds[0];
                             for local in npu_moe_e..(w0_end - w0_start) {
                                 let np = sh.b_pairs[w0_start + local].len();
@@ -4014,10 +4108,10 @@ impl Qwen4Experts {
                                 f.store(u8::from(idx < npu_moe_e), Relaxed);
                             }
                         }
-                        // For small verify batches (nt <= 6), quantizing <= 6 input rows on thread 0
+                        // For small verify batches (nt <= 8), quantizing <= 8 input rows on thread 0
                         // takes ~1-2 us with NEON and eliminates an entire 8-core barrier per layer.
-                        if nt <= 6 {
-                            for t in 0..nt {
+                        if nt <= 8 {
+                            for t in 0..nt_eff {
                                 let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                                 kernels_sys::quantize_row_raw(
                                     kernels_sys::ActType::Q8K,
@@ -4030,11 +4124,11 @@ impl Qwen4Experts {
                     }
                     self.barrier.wait(nth);
 
-                    // Parallel activation quantization of input tokens for larger batches (nt > 6),
+                    // Parallel activation quantization of input tokens for larger batches (nt > 8),
                     // pipelined with 2-batch Hexagon HMX MoE staging so Batch A fires in <1ms and
                     // overlaps with Q8_K quantization + Batch B staging!
                     let xq_base = (*self.sh.get()).b_xq.as_mut_ptr();
-                    if nt > 6 {
+                    if nt > 8 {
                         #[cfg(feature = "npu-prefill")]
                         let has_npu_moe = (*self.sh.get()).npu_moe_e > 0;
                         #[cfg(not(feature = "npu-prefill"))]
@@ -4226,11 +4320,11 @@ impl Qwen4Experts {
                 let n_waves = (*self.sh.get()).b_n_waves;
                 let nd = (*self.sh.get()).b_experts.len();
 
-                // Fused L1-resident chunked path for small verify batches (nt in 2..=6, single wave):
+                // Fused L1-resident chunked path for small verify batches (nt in 2..=8, single wave):
                 // splits each unique expert into 2 Q8_K-block-aligned halves (256 rows each), computing
                 // gate + up -> SwiGLU -> Q8_K quantize completely in L1 stack buffers without writing
                 // intermediate f32 gate/up matrices to DRAM, cutting 4 barriers/layer down to 2.
-                if nt <= 6 && n_waves == 1 && nd > 0 {
+                if nt <= 8 && n_waves == 1 && nd > 0 {
                     let entries = &(&(*self.sh.get()).b_wave_entries)[0];
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
 
@@ -4243,19 +4337,19 @@ impl Qwen4Experts {
                     let gu_total = nd * GU_PER_EXP;
                     let mut deferred = [0u16; 256];
                     let mut n_def = 0usize;
-                    let mut g_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 6]>::uninit();
-                    let mut u_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 6]>::uninit();
+                    let mut g_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 8]>::uninit();
+                    let mut u_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 8]>::uninit();
                     let mut act_buf = std::mem::MaybeUninit::<[f32; GU_CHUNK]>::uninit();
                     let g_base = g_buf.as_mut_ptr() as *mut f32;
                     let u_base = u_buf.as_mut_ptr() as *mut f32;
                     let act_ptr = act_buf.as_mut_ptr() as *mut f32;
                     let run_gu_chunk = |ent: Entry, half_idx: usize, pairs: &[(u32, u32)]| {
                         let r0 = half_idx * GU_CHUNK;
-                        for grp in pairs.chunks(6) {
+                        for grp in pairs.chunks(8) {
                             let np = grp.len();
-                            let mut acts = [std::ptr::null::<u8>(); 6];
-                            let mut g_outs = [std::ptr::null_mut::<f32>(); 6];
-                            let mut u_outs = [std::ptr::null_mut::<f32>(); 6];
+                            let mut acts = [std::ptr::null::<u8>(); 8];
+                            let mut g_outs = [std::ptr::null_mut::<f32>(); 8];
+                            let mut u_outs = [std::ptr::null_mut::<f32>(); 8];
                             for (i, &(tok, _slot)) in grp.iter().enumerate() {
                                 acts[i] = xq_base.add(tok as usize * xq_rb);
                                 g_outs[i] = g_base.add(i * GU_CHUNK);
@@ -4331,10 +4425,10 @@ impl Qwen4Experts {
                         let r0 = (u % DN_PER_EXP) * DN_CHUNK;
                         let ent = entries[e_idx];
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        for grp in pairs.chunks(6) {
+                        for grp in pairs.chunks(8) {
                             let np = grp.len();
-                            let mut acts = [std::ptr::null::<u8>(); 6];
-                            let mut outs = [std::ptr::null_mut::<f32>(); 6];
+                            let mut acts = [std::ptr::null::<u8>(); 8];
+                            let mut outs = [std::ptr::null_mut::<f32>(); 8];
                             for (i, &(tok, slot)) in grp.iter().enumerate() {
                                 let p_idx = tok as usize * TOP_K + slot as usize;
                                 acts[i] = t1_aq.add(p_idx * aq_rb);
@@ -4981,9 +5075,123 @@ fn plan_npu_moe_batch(
     })
 }
 
+fn mid_verify_drop_enabled_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("OXE_MID_VERIFY_DROP")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Decide whether to shrink active verify lanes mid-verify before cold NVMe IO or expert GEMV.
+///
+/// - Partial residency (`!all_warm`): drop at first lane `k >= 2` adding `delta_miss >= 3` cold
+///   NVMe misses with cumulative survival probability `surv[k] < 0.35`.
+/// - Full residency (`all_warm`): drop at first lane `k >= 3` adding `delta_exp >= 6` new unique
+///   experts with cumulative survival probability `surv[k] < 0.25`.
+pub(crate) fn decide_mid_verify_active_lanes(
+    nt: usize,
+    all_warm: bool,
+    surv: &[f32],
+    mut ids_for_lane: impl FnMut(usize) -> [usize; TOP_K],
+    mut is_resident: impl FnMut(usize) -> bool,
+) -> usize {
+    if nt <= 2 || surv.len() < nt {
+        return nt;
+    }
+    let mut seen = [0u64; EXPERTS / 64];
+    for t in 0..nt {
+        let ids = ids_for_lane(t);
+        let mut delta_exp = 0usize;
+        let mut delta_miss = 0usize;
+        for &e in &ids {
+            if e >= EXPERTS {
+                continue;
+            }
+            let w = e >> 6;
+            let m = 1u64 << (e & 63);
+            if (seen[w] & m) == 0 {
+                seen[w] |= m;
+                delta_exp += 1;
+                if !all_warm && !is_resident(e) {
+                    delta_miss += 1;
+                }
+            }
+        }
+        let s_t = surv[t];
+        let drop = if !all_warm {
+            t >= 2 && delta_miss >= 3 && s_t < 0.35
+        } else {
+            t >= 3 && delta_exp >= 6 && s_t < 0.25
+        };
+        if drop {
+            return t;
+        }
+    }
+    nt
+}
+
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     let this = &*(ud as *const Qwen4Experts);
     this.run(&*call);
+}
+
+#[cfg(test)]
+mod mid_verify_tests {
+    use super::*;
+
+    #[test]
+    fn mid_verify_lane_drop_policy_rules() {
+        // Distinct experts per lane: lane t picks experts [t*8 .. t*8 + 8]
+        let ids = |t: usize| std::array::from_fn::<usize, TOP_K, _>(|s| (t * TOP_K + s) % EXPERTS);
+
+        // Partial residency: lane 2 adds 8 cold misses, surv[2] = 0.30 < 0.35 -> drops to 2.
+        let surv_partial = [1.0f32, 0.80, 0.30, 0.15, 0.08, 0.04, 0.02, 0.01];
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, false, &surv_partial, ids, |_| false),
+            2
+        );
+
+        // Partial residency: if all experts in lane 2 are resident, lane 2 is kept; lane 3 misses.
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, false, &surv_partial, ids, |e| e < 24),
+            3
+        );
+
+        // Full residency: lane 2 has surv=0.20 but t < 3, so never drops at lane 2;
+        // lane 3 adds 8 unique experts and surv[3]=0.15 < 0.25 -> drops to 3.
+        let surv_full = [1.0f32, 0.70, 0.20, 0.15, 0.10, 0.05, 0.02, 0.01];
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, true, &surv_full, ids, |_| true),
+            3
+        );
+
+        // Full residency: if lane 3 shares 4 experts with earlier lanes (delta_exp = 4 < 6),
+        // lane 3 is kept and lane 4 drops instead.
+        let ids_shared3 = |t: usize| {
+            if t == 3 {
+                [0, 1, 2, 3, 24, 25, 26, 27]
+            } else {
+                ids(t)
+            }
+        };
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, true, &surv_full, ids_shared3, |_| true),
+            4
+        );
+
+        // High confidence everywhere -> never drops.
+        let surv_high = [1.0f32, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65];
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, true, &surv_high, ids, |_| true),
+            8
+        );
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, false, &surv_high, ids, |_| false),
+            8
+        );
+    }
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

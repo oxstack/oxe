@@ -175,9 +175,9 @@ struct fg_model {
     int32_t ple_eos = 0;
 };
 
-// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP / prompt-lookup verify = 2..6), each with its own
-// gallocr, so decode, verify and prefill graphs never invalidate one another
-constexpr int FG_GRAPH_SLOTS = 6;
+// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP / prompt-lookup / DFlash2 verify = 2..8).
+// Plain T=1 keeps its own gallocr; all verify widths T=1..8 share ONE `verify_galloc` (-150..220 MiB RAM).
+constexpr int FG_GRAPH_SLOTS = 8;
 
 struct Qwen4AttnShared {
     FuseBarrier bar;
@@ -251,16 +251,23 @@ struct fg_ctx {
             ex_built = ex_ok = false;
             bars.clear();
         }
-        // per-slot allocator (kept across resets: its buffer is reused) and the slot graph's fused-node barriers
+        // per-slot allocator (used only by dcs[0] plain T=1; verify slots share fg_ctx::verify_galloc) and fused barriers
         ggml_gallocr_t galloc = nullptr;
         std::deque<FuseBarrier> bars;
     } dcs[2 * FG_GRAPH_SLOTS]; // [0, SLOTS) plain widths, [SLOTS, 2 SLOTS) T2 verify widths (g_mtp_verify_cache)
+    ggml_gallocr_t verify_galloc = nullptr;
+    DecCache * verify_galloc_owner = nullptr;
     DecCache * cur_dc = &dcs[0]; // the slot of the graph being built / run (the executor schedules it)
     int reuse_graph = 1;  // fg_ctx_set_graph_reuse
     // S-c: one barrier per fused-phase node of the current graph (op userdata); cleared when a new graph is built
     std::deque<FuseBarrier> fuse_bars;              // barriers of an uncached graph's fused nodes
     std::deque<FuseBarrier> * cur_bars = &fuse_bars; // where the graph being built takes its barriers
-    FuseBarrier * fuse_barrier() { return &cur_bars->emplace_back(); }
+    bool bind_active_lanes = false;
+    FuseBarrier * fuse_barrier() {
+        FuseBarrier & b = cur_bars->emplace_back();
+        if (bind_active_lanes) b.active_lanes = &active_lanes;
+        return &b;
+    }
     ggml_threadpool * ex_tp = nullptr; // S-b executor's threadpool (its n_graph / current_chunk serve ggml's ops)
     int ex_tp_nth = 0;
     double ex_stats[3] = {};           // graphs scheduled, nodes, barriers (last schedule)
@@ -286,8 +293,10 @@ struct fg_ctx {
         bool two_bank = false;
         bool tree_mode = false;
         int n = 0;
+        int active_n = 0;
         int committed = 0;
         uint32_t p0 = 0;
+        int layer_n[N_LAYER] = {}; // per-layer active_lanes recorded by 2-bank GDN verify op
         struct Gdn { float * state; const float * snaps; };            // snaps: n slots of N_EMBD_S floats, slot s = s tokens back
         struct Conv { float * state; const float * input; int64_t cols, ch; }; // input [cols + n, ch]
         std::vector<Gdn> gdn;
@@ -311,7 +320,66 @@ struct fg_ctx {
     } tree;
     // 2-bank zero-copy GDN state: bank 0 = s_l[il] (in sbuf), bank 1 = s_alt_ptr[il] (separate THP buffer).
     // Eliminates the 600 MiB dcs[4..7] verify snapshot buffers and 2x DRAM copy on T=1 decode & full-accept verify.
-    static constexpr int MAX_VERIFY_T = 6;
+    static constexpr int MAX_VERIFY_T = 8;
+    // Progressive Mid-Verify Lane Dropping (100% lossless linear verify early-drop).
+    std::atomic<int> active_lanes{0};
+    float lane_surv[FG_GRAPH_SLOTS] = {};
+    uint8_t lane_drop_armed = 0;
+    uint8_t lane_drop_enabled = 0;
+    // DFlash2 exact `hc_stream_mean` tap buffer: 0.25 * sum_{s=0..3} res_hc[d, s, t] after selected layers.
+    struct DflashTaps {
+        static constexpr int MAX_TAPS = 8;
+        static constexpr int MAX_PREFILL_TAPS = 2048;
+        bool active = false;
+        int tap_mode = 0; // 0 = hc_stream_mean (post-FFN), 1 = hc_mixed (pre-attn attn_mix.cur)
+        int n_taps = 0;
+        int tap_layers[MAX_TAPS] = {};
+        int64_t embd = 0;
+        int64_t last_n_tokens = 0;
+        int64_t last_skip = 0;
+        std::vector<float> buf;
+        int slot_for_layer(int il) const {
+            if (!active) return -1;
+            for (int i = 0; i < n_taps; ++i) {
+                if (tap_layers[i] == il) return i;
+            }
+            return -1;
+        }
+        void prepare(int64_t nt, int64_t d_embd) {
+            if (!active || n_taps <= 0) return;
+            embd = d_embd;
+            const int64_t keep = std::min<int64_t>(nt, MAX_PREFILL_TAPS);
+            last_n_tokens = keep;
+            last_skip = nt - keep;
+            const size_t need = (size_t) keep * (size_t) n_taps * (size_t) embd;
+            if (buf.size() < need) buf.resize(need, 0.0f);
+        }
+        size_t shrink_after_prefill() {
+            if (!active || n_taps <= 0 || embd <= 0) return 0;
+            const size_t small_cap = (size_t) FG_GRAPH_SLOTS * (size_t) n_taps * (size_t) embd;
+            if (buf.capacity() <= small_cap * 2) return 0;
+            const size_t before = buf.capacity() * sizeof(float);
+            std::vector<float> fresh(small_cap, 0.0f);
+            buf.swap(fresh);
+            last_n_tokens = 0;
+            last_skip = 0;
+            const size_t after = buf.capacity() * sizeof(float);
+            return before > after ? (before - after) : 0;
+        }
+    } dflash_taps;
+    struct TapUd {
+        fg_ctx * c = nullptr;
+        int tap_slot = -1;
+        int64_t tok_off = 0;
+    };
+    std::deque<TapUd> tap_uds;
+    TapUd * alloc_tap_ud(int slot, int64_t tok_off) {
+        TapUd & u = tap_uds.emplace_back();
+        u.c = this;
+        u.tap_slot = slot;
+        u.tok_off = tok_off;
+        return &u;
+    }
     int gdn_bank = 0;
     void * s_alt_mem = nullptr;
     size_t s_alt_bytes = 0;
@@ -671,7 +739,10 @@ void expert_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
     e.il = call->il;
     e.ith = ith;
     e.nth = nth;
-    e.n_tokens = (int) ids->ne[1];
+    const int nt_ids = (int) ids->ne[1];
+    e.n_tokens = (call->c->lane_drop_enabled != 0)
+        ? std::min<int>(nt_ids, std::max<int>(1, call->c->active_lanes.load(std::memory_order_relaxed)))
+        : nt_ids;
     e.ids = (const int32_t *) ids->data;
     e.ids_nb1 = ids->nb[1];
     e.src = (const float *) src->data;
@@ -2775,12 +2846,15 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 
     fg_ctx * am_ctx = (fg_ctx *) ud;
-    const bool do_am = am_ctx && am_ctx->fused_am.active && src1->type == GGML_TYPE_F32 && T >= 1 && T <= 16 && ith < 64;
+    const int64_t T_eff = (am_ctx && am_ctx->lane_drop_enabled != 0)
+        ? std::min<int64_t>(T, std::max<int64_t>(1, am_ctx->active_lanes.load(std::memory_order_relaxed)))
+        : T;
+    const bool do_am = am_ctx && am_ctx->fused_am.active && src1->type == GGML_TYPE_F32 && T_eff >= 1 && T_eff <= 16 && ith < 64;
     const int64_t g0 = ng_r * ith / nth;
     const int64_t g1 = ng_r * (ith + 1) / nth;
     if (g0 >= g1) {
         if (do_am) {
-            for (int64_t t = 0; t < T; ++t) {
+            for (int64_t t = 0; t < T_eff; ++t) {
                 am_ctx->fused_am.idx[ith][t] = 0;
                 am_ctx->fused_am.val[ith][t] = -INFINITY;
             }
@@ -2795,15 +2869,15 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         // Fused L1-streaming matvec + NEON argmax in 2048-row (8 KiB/row) strips so output rows are
         // reduced right out of L1d without a second OpenMP pass or 6 MiB DRAM re-read.
         thread_local std::vector<uint8_t> qbuf;
-        const size_t need = (size_t) T * act_rb;
+        const size_t need = (size_t) T_eff * act_rb;
         if (qbuf.size() < need) qbuf.resize(need);
         const float * xp = (const float *) src1->data;
-        for (int64_t t = 0; t < T; ++t) {
+        for (int64_t t = 0; t < T_eff; ++t) {
             repack_quant_row(wty, xp + (size_t) t * K, qbuf.data() + (size_t) t * act_rb, K);
         }
         int32_t b_idx[16];
         float   b_val[16];
-        for (int64_t t = 0; t < T; ++t) {
+        for (int64_t t = 0; t < T_eff; ++t) {
             b_idx[t] = (int32_t) r0;
             b_val[t] = -INFINITY;
         }
@@ -2812,15 +2886,15 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         for (int64_t s0 = 0; s0 < nc; s0 += strip) {
             const int64_t sc = std::min<int64_t>(strip, nc - s0);
             const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
-            for (int64_t t0 = 0; t0 < T; t0 += 6) {
-                const int nl = (int) std::min<int64_t>(6, T - t0);
-                float * outs[6];
-                const void * acts[6];
+            for (int64_t t0 = 0; t0 < T_eff; t0 += 8) {
+                const int nl = (int) std::min<int64_t>(8, T_eff - t0);
+                float * outs[8];
+                const void * acts[8];
                 for (int l = 0; l < nl; ++l) {
                     outs[l] = Y + (size_t) (t0 + l) * bs + r0 + s0;
                     acts[l] = qbuf.data() + (size_t) (t0 + l) * act_rb;
                 }
-                if (nl == 1 && wty != GGML_TYPE_Q6_K) {
+                if (nl == 1 && wty != GGML_TYPE_Q6_K && wty != GGML_TYPE_Q4_K) {
                     repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
                 } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
                     for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
@@ -2835,13 +2909,13 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
             }
         }
-        for (int64_t t = 0; t < T; ++t) {
+        for (int64_t t = 0; t < T_eff; ++t) {
             am_ctx->fused_am.idx[ith][t] = b_idx[t];
             am_ctx->fused_am.val[ith][t] = b_val[t];
         }
         if (ith == 0) {
             am_ctx->fused_am.nth = nth < 64 ? nth : 64;
-            am_ctx->fused_am.nt = (int) T;
+            am_ctx->fused_am.nt = (int) T_eff;
             am_ctx->fused_am.done = true;
         }
         return;
@@ -2849,12 +2923,12 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     if (src1->type == GGML_TYPE_F32) {
         thread_local std::vector<uint8_t> qbuf;
-        const size_t need = (size_t) std::min<int64_t>(T, 6) * act_rb;
+        const size_t need = (size_t) std::min<int64_t>(T_eff, 8) * act_rb;
         if (qbuf.size() < need) qbuf.resize(need);
         const float * xp = (const float *) src1->data;
-        if (T == 1) {
+        if (T_eff == 1) {
             repack_quant_row(wty, xp, qbuf.data(), K);
-            if (wty == GGML_TYPE_Q6_K && g_repack_ops.vl_gemv) {
+            if ((wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && g_repack_ops.vl_gemv) {
                 float * out0 = Y + r0;
                 const void * act0 = qbuf.data();
                 if (g_repack_ops.vl_gemv(repack_vl_ty(wty), (int) K, &out0, wp, &act0, 1, (int) nc)) {
@@ -2864,17 +2938,17 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             repack_gemv(wty, (int) K, Y + r0, wp, qbuf.data(), (int) nc);
         } else {
             const int vl_ty = repack_vl_ty(wty);
-            for (int64_t t0 = 0; t0 < T; t0 += 6) {
-                const int nl = (int) std::min<int64_t>(6, T - t0);
-                float * outs[6];
-                const void * acts[6];
+            for (int64_t t0 = 0; t0 < T_eff; t0 += 8) {
+                const int nl = (int) std::min<int64_t>(8, T_eff - t0);
+                float * outs[8];
+                const void * acts[8];
                 for (int l = 0; l < nl; ++l) {
                     uint8_t * dst_q = qbuf.data() + (size_t) l * act_rb;
                     repack_quant_row(wty, xp + (size_t) (t0 + l) * K, dst_q, K);
                     outs[l] = Y + (size_t) (t0 + l) * bs + r0;
                     acts[l] = dst_q;
                 }
-                if (nl == 1 && wty != GGML_TYPE_Q6_K) {
+                if (nl == 1 && wty != GGML_TYPE_Q6_K && wty != GGML_TYPE_Q4_K) {
                     repack_gemv(wty, (int) K, outs[0], wp, acts[0], (int) nc);
                 } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wp, acts, nl, (int) nc)) {
                     for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wp, acts[l], (int) nc);
@@ -4464,11 +4538,19 @@ static void fg_sigmoid_op(ggml_tensor * dst, int ith, int nth, void *) {
     const ggml_tensor * x = dst->src[0];
     if (ggml_is_contiguous(x)) {
         const int64_t n = ggml_nelements(dst);
+        const float * xp = (const float *) x->data;
+        float * yp = (float *) dst->data;
+        // Small vectors (shared_expert_gate [1, 1..8] and ple_gate [1, 4, 1..8]) stay on exact
+        // scalar expf so verify widths n = 1..8 are bit-identical to T=1 and fuse_shexp_combine_op.
+        if (n <= 32) {
+            if (ith == 0) {
+                for (int64_t i = 0; i < n; ++i) yp[i] = 1.0f / (1.0f + expf(-xp[i]));
+            }
+            return;
+        }
         const int64_t n4 = n / 4;
         const int64_t g0 = n4 * ith / nth;
         const int64_t g1 = n4 * (ith + 1) / nth;
-        const float * xp = (const float *) x->data;
-        float * yp = (float *) dst->data;
         for (int64_t g = g0; g < g1; ++g) {
             vst1q_f32(yp + g * 4, fg_neon_sigmoid_f32x4(vld1q_f32(xp + g * 4)));
         }
@@ -5447,13 +5529,17 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         float * bank_cur = c->gdn_bank_ptr(il, c->gdn_bank);
         float * bank_alt = is_verify ? c->gdn_bank_ptr(il, c->gdn_bank ^ 1) : bank_cur;
         auto & pq = c->pend_qkv[il];
+        const bool is_tree_gdn = is_verify && c->tree.active && T <= FG_GRAPH_SLOTS;
+        const int64_t T_eff = (is_verify && !is_tree_gdn && c->lane_drop_enabled != 0)
+            ? std::min<int64_t>(T, std::max<int64_t>(1, c->active_lanes.load(std::memory_order_relaxed)))
+            : T;
         if (is_verify && ith == 0) {
-            pq.T = T;
+            pq.T = T_eff;
             pq.H_k = H_k;
             pq.H_v = H_v;
             pq.S_v = S_v;
+            c->pend.layer_n[il] = (int) T_eff;
         }
-        const bool is_tree_gdn = is_verify && c->tree.active && T <= FG_GRAPH_SLOTS;
         thread_local std::vector<float> branch_buf;
         if (is_tree_gdn && c->tree.n_branch_slots > 0) {
             const size_t need = (size_t) c->tree.n_branch_slots * state_elems;
@@ -5472,14 +5558,14 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
             if (is_verify) {
                 const bool is_tree = is_tree_gdn;
-                if (T <= 16 && S_v <= 128 && (!is_tree || (T <= FG_GRAPH_SLOTS && c->tree.n_branch_slots <= FG_GRAPH_SLOTS))) {
+                if (T_eff <= 16 && S_v <= 128 && (!is_tree || (T_eff <= FG_GRAPH_SLOTS && c->tree.n_branch_slots <= FG_GRAPH_SLOTS))) {
                     const float * q_ptrs[16];
                     const float * k_ptrs[16];
                     const float * v_ptrs[16];
                     float g_vals[16];
                     float b_vals[16];
                     float * aout_ptrs[16];
-                    for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t t = 0; t < T_eff; ++t) {
                         const float * qp = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
                         const float * kp = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
                         const float * vp = (const float *) ((const char *) v->data  + (size_t) h  * v->nb[1]  + (size_t) t * v->nb[2]  + (size_t) b * v->nb[3]);
@@ -5501,12 +5587,12 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     }
                     if (is_tree) {
                         fg_gdn_steps_x4_tree(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs,
-                                             c->tree.parent, c->tree.branch_slot, c->tree.primary_leaf, (int) T, S_v);
+                                             c->tree.parent, c->tree.branch_slot, c->tree.primary_leaf, (int) T_eff, S_v);
                     } else {
-                        fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T, S_v);
+                        fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T_eff, S_v);
                     }
                 } else {
-                    for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t t = 0; t < T_eff; ++t) {
                         const float * qp = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
                         const float * kp = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
                         const float * vp = (const float *) ((const char *) v->data  + (size_t) h  * v->nb[1]  + (size_t) t * v->nb[2]  + (size_t) b * v->nb[3]);
@@ -5534,8 +5620,8 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout, /*stage_tmp=*/is_prim);
                         } else {
                             const float * sin_t = (t == 0) ? st_in : l1_state;
-                            float * sout_t = (t == T - 1) ? st_out : l1_state;
-                            fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout, /*stage_tmp=*/(t == T - 1));
+                            float * sout_t = (t == T_eff - 1) ? st_out : l1_state;
+                            fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout, /*stage_tmp=*/(t == T_eff - 1));
                         }
                     }
                 }
@@ -5718,14 +5804,24 @@ static void fg_hc_pre_gated_op(ggml_tensor * dst, int ith, int nth, void *) {
 
 // Fast NEON fused hc_combine for arbitrary nt (prefill + decode):
 // dst[e, s, t] = residual[e, s, t] + block_out[e, t] * (2 * sigmoid(inject[s, t])).
-static void fg_hc_post_op(ggml_tensor * dst, int ith, int nth, void *) {
+// When ud != nullptr (fg_ctx::TapUd *), also piggybacks DFlash2 hc_stream_mean = 0.25 * sum_{s=0..3} dst[e, s, t].
+static void fg_hc_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * res = dst->src[0]; // [embd, HC, nt]
     const ggml_tensor * blk = dst->src[1]; // [embd, nt]
     const ggml_tensor * inj = dst->src[2]; // [HC, nt]
     const int64_t embd = dst->ne[0];
     const int64_t hc   = dst->ne[1];
     const int64_t nt   = dst->ne[2];
-    if ((embd & 3) == 0 && nt < nth) {
+    const auto * tap_u = (const fg_ctx::TapUd *) ud;
+    fg_ctx * tap_c = (tap_u && tap_u->c && tap_u->tap_slot >= 0) ? tap_u->c : nullptr;
+    const bool do_tap = tap_c && tap_c->dflash_taps.active && tap_u->tap_slot < tap_c->dflash_taps.n_taps &&
+                        !tap_c->dflash_taps.buf.empty() && hc == 4;
+    const int64_t tap_stride = do_tap ? (int64_t) tap_c->dflash_taps.n_taps * embd : 0;
+    const int64_t tap_skip = do_tap ? tap_c->dflash_taps.last_skip : 0;
+    const int64_t tap_tok_off = do_tap ? tap_u->tok_off : 0;
+    float * tap_base = do_tap ? (tap_c->dflash_taps.buf.data() + (size_t) tap_u->tap_slot * (size_t) embd) : nullptr;
+
+    if (!do_tap && (embd & 3) == 0 && nt < nth) {
         const int64_t nvec = embd / 4;
         const int64_t total = nt * hc * nvec;
         const int64_t u0 = total * ith / nth;
@@ -5754,6 +5850,7 @@ static void fg_hc_post_op(ggml_tensor * dst, int ith, int nth, void *) {
     }
     const int64_t t0 = nt * ith / nth;
     const int64_t t1 = nt * (ith + 1) / nth;
+    const float32x4_t vq = vdupq_n_f32(0.25f);
     for (int64_t t = t0; t < t1; ++t) {
         const float * bp = (const float *) ((const char *) blk->data + (size_t) t * blk->nb[1]);
         const char * r_tok = (const char *) res->data + (size_t) t * res->nb[2];
@@ -5771,6 +5868,82 @@ static void fg_hc_post_op(ggml_tensor * dst, int ith, int nth, void *) {
             }
             for (; i < embd; ++i) yp[i] = rp[i] + bp[i] * w;
         }
+        if (do_tap) {
+            const int64_t gtok = tap_tok_off + t;
+            if (gtok >= tap_skip) {
+                float * tp = tap_base + (size_t) (gtok - tap_skip) * (size_t) tap_stride;
+                const float * y0 = y_tok + 0 * embd;
+                const float * y1 = y_tok + 1 * embd;
+                const float * y2 = y_tok + 2 * embd;
+                const float * y3 = y_tok + 3 * embd;
+                int64_t i = 0;
+                for (; i + 4 <= embd; i += 4) {
+                    float32x4_t sum = vaddq_f32(vaddq_f32(vld1q_f32(y0 + i), vld1q_f32(y1 + i)),
+                                                vaddq_f32(vld1q_f32(y2 + i), vld1q_f32(y3 + i)));
+                    vst1q_f32(tp + i, vmulq_f32(sum, vq));
+                }
+                for (; i < embd; ++i) tp[i] = 0.25f * (y0[i] + y1[i] + y2[i] + y3[i]);
+            }
+        }
+    }
+}
+
+// Standalone DFlash2 `hc_stream_mean` tap op (used for dual-microbatch NPU prefill slices or non-fused fallback).
+static void fg_dflash_tap_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const ggml_tensor * res = dst->src[0]; // [embd, HC, nt]
+    const auto * tap_u = (const fg_ctx::TapUd *) ud;
+    if (!tap_u || !tap_u->c || tap_u->tap_slot < 0) return;
+    fg_ctx * tap_c = tap_u->c;
+    if (!tap_c->dflash_taps.active || tap_u->tap_slot >= tap_c->dflash_taps.n_taps || tap_c->dflash_taps.buf.empty()) return;
+    const int64_t embd = res->ne[0];
+    const int64_t nt = res->ne[2];
+    const int64_t tap_stride = (int64_t) tap_c->dflash_taps.n_taps * embd;
+    const int64_t tap_skip = tap_c->dflash_taps.last_skip;
+    const int64_t tap_tok_off = tap_u->tok_off;
+    float * tap_base = tap_c->dflash_taps.buf.data() + (size_t) tap_u->tap_slot * (size_t) embd;
+    const int64_t t0 = nt * ith / nth;
+    const int64_t t1 = nt * (ith + 1) / nth;
+    const float32x4_t vq = vdupq_n_f32(0.25f);
+    for (int64_t t = t0; t < t1; ++t) {
+        const int64_t gtok = tap_tok_off + t;
+        if (gtok < tap_skip) continue;
+        const char * r_tok = (const char *) res->data + (size_t) t * res->nb[2];
+        const float * y0 = (const float *) (r_tok + 0 * res->nb[1]);
+        const float * y1 = (const float *) (r_tok + 1 * res->nb[1]);
+        const float * y2 = (const float *) (r_tok + 2 * res->nb[1]);
+        const float * y3 = (const float *) (r_tok + 3 * res->nb[1]);
+        float * tp = tap_base + (size_t) (gtok - tap_skip) * (size_t) tap_stride;
+        int64_t i = 0;
+        for (; i + 4 <= embd; i += 4) {
+            float32x4_t sum = vaddq_f32(vaddq_f32(vld1q_f32(y0 + i), vld1q_f32(y1 + i)),
+                                        vaddq_f32(vld1q_f32(y2 + i), vld1q_f32(y3 + i)));
+            vst1q_f32(tp + i, vmulq_f32(sum, vq));
+        }
+        for (; i < embd; ++i) tp[i] = 0.25f * (y0[i] + y1[i] + y2[i] + y3[i]);
+    }
+}
+
+// Standalone DFlash2 `hc_mixed` tap op: copies `[embd, nt]` F32 `attn_mix.cur` into `dflash_taps.buf`.
+static void fg_dflash_tap_vec_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const ggml_tensor * src = dst->src[0]; // [embd, nt] F32
+    const auto * tap_u = (const fg_ctx::TapUd *) ud;
+    if (!tap_u || !tap_u->c || tap_u->tap_slot < 0) return;
+    fg_ctx * tap_c = tap_u->c;
+    if (!tap_c->dflash_taps.active || tap_u->tap_slot >= tap_c->dflash_taps.n_taps || tap_c->dflash_taps.buf.empty()) return;
+    const int64_t embd = src->ne[0];
+    const int64_t nt = src->ne[1];
+    const int64_t tap_stride = (int64_t) tap_c->dflash_taps.n_taps * embd;
+    const int64_t tap_skip = tap_c->dflash_taps.last_skip;
+    const int64_t tap_tok_off = tap_u->tok_off;
+    float * tap_base = tap_c->dflash_taps.buf.data() + (size_t) tap_u->tap_slot * (size_t) embd;
+    const int64_t t0 = nt * ith / nth;
+    const int64_t t1 = nt * (ith + 1) / nth;
+    for (int64_t t = t0; t < t1; ++t) {
+        const int64_t gtok = tap_tok_off + t;
+        if (gtok < tap_skip) continue;
+        const float * sp = (const float *) ((const char *) src->data + (size_t) t * src->nb[1]);
+        float * tp = tap_base + (size_t) (gtok - tap_skip) * (size_t) tap_stride;
+        std::memcpy(tp, sp, (size_t) embd * sizeof(float));
     }
 }
 
@@ -5808,7 +5981,9 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
                 const int64_t i = v * 4;
                 float32x4_t acc = vmulq_f32(vld1q_f32(ep[0] + i), vdupq_n_f32(ws[0]));
                 for (int64_t k = 1; k < active; ++k) {
-                    acc = vfmaq_f32(acc, vld1q_f32(ep[k] + i), vdupq_n_f32(ws[k]));
+                    float32x4_t prod = vmulq_f32(vld1q_f32(ep[k] + i), vdupq_n_f32(ws[k]));
+                    asm("" : "+w"(prod)); // prevent FMA contraction so shexp_first=1 == fuse_shexp_combine_op bitwise
+                    acc = vaddq_f32(acc, prod);
                 }
                 if (sp) acc = vaddq_f32(acc, vld1q_f32(sp + i));
                 vst1q_f32(yp + i, acc);
@@ -5834,7 +6009,9 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
         for (; i + 4 <= embd; i += 4) {
             float32x4_t acc = vmulq_f32(vld1q_f32(ep[0] + i), vdupq_n_f32(ws[0]));
             for (int64_t k = 1; k < active; ++k) {
-                acc = vfmaq_f32(acc, vld1q_f32(ep[k] + i), vdupq_n_f32(ws[k]));
+                float32x4_t prod = vmulq_f32(vld1q_f32(ep[k] + i), vdupq_n_f32(ws[k]));
+                asm("" : "+w"(prod));
+                acc = vaddq_f32(acc, prod);
             }
             if (sp) acc = vaddq_f32(acc, vld1q_f32(sp + i));
             vst1q_f32(yp + i, acc);
@@ -6602,7 +6779,7 @@ struct G {
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
             const int64_t K = w->ne[0], R = w->ne[1];
             const int64_t T = ggml_nelements(x) / K;
-            if (!cols_exact && T >= 7) {
+            if (!cols_exact && T >= 9) {
                 const bool is_q80 = w->type == GGML_TYPE_Q8_0;
                 const int key_ty = is_q80 ? 101 : 100;
                 ggml_tensor * pack = nullptr;
@@ -6632,7 +6809,7 @@ struct G {
             ggml_is_contiguous(w) && ggml_is_contiguous(x)) {
             const int64_t K = w->ne[0], R = w->ne[1];
             const int64_t T = ggml_nelements(x) / K;
-            if (!cols_exact && T >= 7) {
+            if (!cols_exact && T >= 9) {
                 ggml_tensor * pack = nullptr;
                 const std::pair<ggml_tensor *, int> key{x, 102};
                 auto it = pf_packs.find(key);
@@ -6736,9 +6913,18 @@ struct G {
         return false;
     }
 
-    hc_mix build_hc_mix(ggml_tensor * x, ggml_tensor * w_norm, ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject, int il) {
+    hc_mix build_hc_mix(ggml_tensor * x, ggml_tensor * w_norm, ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject, int il, bool is_attn = false) {
         const int64_t hc_dim = HC * m.shape.embedding;
         const int64_t nt = x->ne[2];
+        const int tap_slot = (is_attn && c.dflash_taps.tap_mode == 1) ? c.dflash_taps.slot_for_layer(il) : -1;
+        auto maybe_tap_mixed = [&](ggml_tensor * mixed) {
+            if (tap_slot >= 0) {
+                ggml_tensor * ta[1] = {mixed};
+                ggml_tensor * tn = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ta, 1, fg_dflash_tap_vec_op,
+                                                  GGML_N_TASKS_MAX, c.alloc_tap_ud(tap_slot, 0));
+                ggml_build_forward_expand(gf, tn);
+            }
+        };
         if (il >= 0 && (c.opts.fuse & FG_FUSE_HC) && !fuse_hc_mix_supported(nt, w_down, w_up, w_inject)) c.fuse_fallback[0]++;
         if (il >= 0 && (c.opts.fuse & FG_FUSE_HC) && fuse_hc_mix_supported(nt, w_down, w_up, w_inject)) {
             c.fuse_built[0]++;
@@ -6748,6 +6934,11 @@ struct G {
                 // in ONE node (3 spin barriers total, eliminates 80 fg_hc_pre_gated_op nodes & 12.8 MB gate DRAM!).
                 FuseBarrier * bar = c.fuse_barrier();
                 bar->param = 1;
+                if (tap_slot >= 0) {
+                    bar->tap_ctx = &c;
+                    bar->tap_slot = tap_slot;
+                    bar->tap_tok_off = 0;
+                }
                 ggml_tensor * f = fuse_build_hc_mix(ctx0, bar, x, w_norm, w_down, w_up, w_inject);
                 cb(f, "hc_mix_fused", il);
                 ggml_tensor * mixed = ggml_view_2d(ctx0, f, m.shape.embedding, nt, m.shape.embedding * sizeof(float), 0);
@@ -6775,6 +6966,7 @@ struct G {
 #endif
             if (!mixed) mixed = ggml_dsv4_hc_pre_gated(ctx0, xn3, gate3, 1.0f / (float) HC);
             cb(mixed, "hc_mixed", il);
+            maybe_tap_mixed(mixed);
             ggml_tensor * inject = nullptr;
             if (w_inject) inject = ggml_view_2d(ctx0, f, w_inject->ne[1], nt, f->nb[1], 2 * hc_dim * sizeof(float));
             return {mixed, inject};
@@ -6803,12 +6995,14 @@ struct G {
                 ggml_tensor * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
                                                      wa, 4, npu_hc_chain_mix_wait_op, GGML_N_TASKS_MAX, &c);
                 cb(mixed, "hc_chain_mixed", il);
+                maybe_tap_mixed(mixed);
                 return {mixed, inject};
             } else {
                 ggml_tensor * ca[3] = {w_down, w_up, xn};
                 ggml_tensor * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
                                                      ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
                 cb(mixed, "hc_chain_mixed", il);
+                maybe_tap_mixed(mixed);
                 return {mixed, inject};
             }
         }
@@ -6903,13 +7097,21 @@ struct G {
             inject = ggml_scale(ctx0, mm(w_inject, xn), 1.0f / (float) HC);
             cb(inject, "hc_inject", il);
         }
+        maybe_tap_mixed(mixed);
         return {mixed, inject};
     }
 
-    ggml_tensor * build_hc_combine(ggml_tensor * residual, ggml_tensor * block_out, ggml_tensor * inject, int il) {
+    ggml_tensor * build_hc_combine(ggml_tensor * residual, ggml_tensor * block_out, ggml_tensor * inject, int il, bool is_ffn = false) {
+        const int tap_slot = (is_ffn && c.dflash_taps.tap_mode == 0) ? c.dflash_taps.slot_for_layer(il) : -1;
         if (c.opts.fuse & FG_FUSE_HCPOST) {
             // S-c P2: sigmoid, scale 2 and hc_post in one node (bitwise = the nodes below; no FMA, as production)
-            if (ggml_tensor * f = fuse_build_hc_combine(ctx0, c.fuse_barrier(), residual, block_out, inject)) {
+            FuseBarrier * b = c.fuse_barrier();
+            if (tap_slot >= 0) {
+                b->tap_ctx = &c;
+                b->tap_slot = tap_slot;
+                b->tap_tok_off = 0;
+            }
+            if (ggml_tensor * f = fuse_build_hc_combine(ctx0, b, residual, block_out, inject)) {
                 cb(f, "hc_combine", il);
                 c.fuse_built[1]++;
                 return f;
@@ -6920,8 +7122,9 @@ struct G {
         if (fg_is_qwen4_fast(m) && residual->type == GGML_TYPE_F32 &&
             block_out->type == GGML_TYPE_F32 && inject->type == GGML_TYPE_F32) {
             ggml_tensor * pa[3] = {residual, block_out, inject};
+            void * tap_ud = (tap_slot >= 0) ? (void *) c.alloc_tap_ud(tap_slot, 0) : nullptr;
             ggml_tensor * cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, residual->ne[0], residual->ne[1], residual->ne[2], 1,
-                                               pa, 3, fg_hc_post_op, GGML_N_TASKS_MAX, nullptr);
+                                               pa, 3, fg_hc_post_op, GGML_N_TASKS_MAX, tap_ud);
             cb(cur, "hc_combine", il);
             return cur;
         }
@@ -6930,6 +7133,14 @@ struct G {
         w = ggml_scale(ctx0, w, 2.0f);
         ggml_tensor * cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
         cb(cur, "hc_combine", il);
+#if defined(__ARM_NEON)
+        if (tap_slot >= 0) {
+            ggml_tensor * ta[1] = {cur};
+            ggml_tensor * tn = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ta, 1, fg_dflash_tap_op,
+                                              GGML_N_TASKS_MAX, c.alloc_tap_ud(tap_slot, 0));
+            ggml_build_forward_expand(gf, tn);
+        }
+#endif
         return cur;
     }
 
@@ -7836,7 +8047,7 @@ struct G {
             // (F38: also any ubatch wider than the per-token op's cap, e.g. 2-16 token chunks on small pools)
             // engine path, large ubatch (prefill) or unified decode/verify batch: one node streams distinct experts
             c.calls[il] = {&c, il};
-            if (c.opts.shexp_first && n_tokens <= 4) {
+            if (c.opts.shexp_first && n_tokens <= FG_GRAPH_SLOTS) {
                 // Overlap dense resident shared expert with NVMe reads for missing routed experts:
                 // FETCH submits io_uring reads (~2 us) -> shexp runs on all cores (~0.5-1.5 ms) -> BATCH computes.
                 ggml_tensor * fa[2] = {cur, selected_experts};
@@ -9179,7 +9390,7 @@ struct G {
         for (int il = 0; il < full_end; ++il) {
             const Layer & L = m.layers[il];
             if (il == PLE_LAYER) res_hc = build_ple(ple_emb, res_hc, il);
-            hc_mix attn_mix = build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il);
+            hc_mix attn_mix = build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il, /*is_attn=*/true);
             ggml_tensor * cur = attn_mix.cur;
             ggml_build_forward_expand(gf, cur);
             cur = is_recr(il) ? build_layer_attn_linear(cur, il) : build_layer_attn(cur, il);
@@ -9200,7 +9411,7 @@ struct G {
             cur = ffn_mix.cur;
             cur = build_layer_ffn(cur, il);
             cb(cur, "ffn_out", il);
-            res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+            res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, /*is_ffn=*/true);
             cb(res_hc, "l_last", il);
         }
 
@@ -9233,10 +9444,27 @@ struct G {
 
             // Steady-state staggered DualPipe loop across Layers l_start .. l_last - 1
             for (int il = l_start; il < l_last; ++il) {
+                const int tap_slot = (c.dflash_taps.tap_mode == 0) ? c.dflash_taps.slot_for_layer(il) : -1;
                 // Half-step 1: A runs Layer[il].FFN  <--->  B runs Layer[il].Attn
                 build_dual_halfstep(res_A, il, sA, res_B, il, sB);
+#if defined(__ARM_NEON)
+                if (tap_slot >= 0) {
+                    ggml_tensor * ta[1] = {res_A};
+                    ggml_tensor * tn = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, ta, 1, fg_dflash_tap_op,
+                                                      GGML_N_TASKS_MAX, c.alloc_tap_ud(tap_slot, 0));
+                    ggml_build_forward_expand(gf, tn);
+                }
+#endif
                 // Half-step 2: B runs Layer[il].FFN  <--->  A runs Layer[il + 1].Attn
                 build_dual_halfstep(res_B, il, sB, res_A, il + 1, sA);
+#if defined(__ARM_NEON)
+                if (tap_slot >= 0) {
+                    ggml_tensor * tb[1] = {res_B};
+                    ggml_tensor * tn = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, tb, 1, fg_dflash_tap_op,
+                                                      GGML_N_TASKS_MAX, c.alloc_tap_ud(tap_slot, n_a));
+                    ggml_build_forward_expand(gf, tn);
+                }
+#endif
             }
 
             // Final layer `l_last`
@@ -9502,6 +9730,53 @@ int fg_model_init_tok_cache(fg_model * m, int fd, uint64_t file_off, int32_t n_p
     tc->dyn_raw.resize((size_t) fg_tok_cache::N_DYN * rb);
     delete m->tok_cache;
     m->tok_cache = tc;
+    // `token_embd.weight` is now shadowed by `fg_tok_cache` (`pread` + prefix/dyn RAM cache);
+    // drop file page cache (caller also calls madvise(MADV_DONTNEED) on its real file-backed mmap).
+#if defined(__linux__)
+    if (tc->fd >= 0) {
+        const size_t tbytes = ggml_nbytes(te);
+        if (tbytes > 0) {
+            posix_fadvise(tc->fd, (off_t) file_off, (off_t) tbytes, POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
+    return 0;
+}
+
+int fg_model_embed_token(fg_model * m, int32_t tok, float * out) {
+    if (!m || !m->tok_embd || !out) return -1;
+    const ggml_tensor * te = m->tok_embd;
+    const int64_t embd = te->ne[0];
+    const int64_t n_vocab = te->ne[1];
+    if (tok < 0 || tok >= n_vocab) return -2;
+    const ggml_type ty = te->type;
+    const auto * tr = ggml_get_type_traits(ty);
+    const ggml_to_float_t to_float = tr ? tr->to_float : nullptr;
+    auto deq = [&](const uint8_t * src) {
+        if (to_float) to_float(src, out, embd);
+        else std::memcpy(out, src, (size_t) embd * sizeof(float));
+    };
+    if (fg_tok_cache * tc = m->tok_cache) {
+        const size_t rb = tc->row_bytes;
+        if (tok < tc->n_prefix) {
+            deq(tc->prefix_raw.data() + (size_t) tok * rb);
+            return 0;
+        }
+        const int32_t slot = tok & fg_tok_cache::DYN_MASK;
+        uint8_t * slot_ptr = tc->dyn_raw.data() + (size_t) slot * rb;
+        if (tc->dyn_tag[slot] != tok) {
+            if (tc->fd >= 0 && fg_pread_exact(tc->fd, slot_ptr, rb, tc->file_off + (uint64_t) tok * (uint64_t) rb)) {
+                tc->dyn_tag[slot] = tok;
+            } else {
+                std::memcpy(slot_ptr, (const uint8_t *) te->data + (size_t) tok * rb, rb);
+                tc->dyn_tag[slot] = tok;
+            }
+        }
+        deq(slot_ptr);
+        return 0;
+    }
+    const size_t rb = te->nb[1];
+    deq((const uint8_t *) te->data + (size_t) tok * rb);
     return 0;
 }
 
@@ -9618,6 +9893,11 @@ void fg_ctx_free(fg_ctx * c) {
         if (d.galloc) ggml_gallocr_free(d.galloc);
         d.galloc = nullptr;
     }
+    if (c->verify_galloc) {
+        ggml_gallocr_free(c->verify_galloc);
+        c->verify_galloc = nullptr;
+    }
+    c->verify_galloc_owner = nullptr;
     if (c->ex_tp) ggml_threadpool_free(c->ex_tp);
     ggml_gallocr_free(c->galloc);
     if (c->s_alt_mem) {
@@ -9662,6 +9942,7 @@ size_t fg_ctx_release_prefill_scratch(fg_ctx * c) {
         }
     }
     freed += fg_mtp_release_prefill_scratch(c);
+    freed += c->dflash_taps.shrink_after_prefill();
     return freed;
 }
 
@@ -11013,9 +11294,11 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     const uint64_t key[6] = {n_kv, n_pool, n_new_g, (uint64_t) n_sel | (uint64_t) std::min(c->per_tok_cap, 0xffff) << 32,
                              (uint64_t) (uintptr_t) c->expert_fn ^ ((uint64_t) (uintptr_t) m.ple_fn << 1),
                              (uint64_t) c->opts.fixed_attn | (uint64_t) c->opts.shexp_first << 8 | (uint64_t) c->opts.batch_min_tokens << 16 |
+                             (uint64_t) (c->dflash_taps.active ? (1 + c->dflash_taps.tap_mode) : 0) << 37 |
                              (uint64_t) (skip_output ? 1 : 0) << 39 | (uint64_t) c->opts.rs_view << 40 | (uint64_t) c->opts.fuse << 48};
     const bool reuse = cacheable && dslot->valid && std::memcmp(key, dslot->key, sizeof key) == 0;
     if (dslot) c->cur_dc = dslot;
+    c->dflash_taps.prepare(n_tokens, m.shape.embedding);
     const auto tt0 = std::chrono::steady_clock::now();
     auto lap = [&](int k, std::chrono::steady_clock::time_point & t) {
         const auto n = std::chrono::steady_clock::now();
@@ -11037,9 +11320,11 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     } else {
         if (dslot) {
             dslot->reset(); // this width's previous graph is replaced
+            if (c->verify_galloc_owner == dslot) c->verify_galloc_owner = nullptr;
             c->cur_bars = &dslot->bars;
         } else {
             c->fuse_bars.clear(); // the previous uncached graph's fused nodes are gone with it
+            c->tap_uds.clear();
             c->cur_bars = &c->fuse_bars;
         }
         meta.resize(ggml_tensor_overhead() * graph_size * 2 + ggml_graph_overhead_custom(graph_size, false));
@@ -11058,7 +11343,9 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         gp->n_b = n_b_cand;
         gp->n_new_g_a = n_new_g_a;
         gp->n_new_g_b = n_new_g_b;
+        c->bind_active_lanes = (vmode == 1);
         out = gp->build();
+        c->bind_active_lanes = false;
     }
     G & g = *gp;
     // on every exit: keep a cacheable graph for the next call, free anything else
@@ -11088,15 +11375,33 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     }
     ggml_set_output(out);
     lap(0, tt);
+    // Collapse redundant dcs arenas: dcs[0] (plain T=1) keeps its own gallocr; all verify widths
+    // T=1..8 (and any cached plain T=2..8) share ONE `verify_galloc` with owner tracking (-150..220 MiB).
+    const bool use_plain_galloc = (dslot == &c->dcs[0]);
     ggml_gallocr_t ga = c->galloc;
+    bool need_alloc = !reuse;
     if (dslot) {
-        if (!dslot->galloc) dslot->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
-        ga = dslot->galloc;
+        if (use_plain_galloc) {
+            if (!dslot->galloc) dslot->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
+            ga = dslot->galloc;
+        } else {
+            if (!c->verify_galloc) c->verify_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
+            ga = c->verify_galloc;
+            if (c->verify_galloc_owner != dslot) need_alloc = true;
+        }
     }
-    if (!reuse && !ggml_gallocr_alloc_graph(ga, gf)) {
-        delete gp;
-        ggml_free(ctx0);
-        return -2;
+    if (need_alloc) {
+        if (!ggml_gallocr_alloc_graph(ga, gf)) {
+            if (!reuse) {
+                delete gp;
+                ggml_free(ctx0);
+            } else {
+                dslot->reset();
+                if (!use_plain_galloc && c->verify_galloc_owner == dslot) c->verify_galloc_owner = nullptr;
+            }
+            return -2;
+        }
+        if (dslot && !use_plain_galloc) c->verify_galloc_owner = dslot;
     }
     lap(1, tt);
 
@@ -11255,6 +11560,10 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     }
 
     lap(2, tt);
+    c->active_lanes.store(n_tokens, std::memory_order_relaxed);
+    c->lane_drop_enabled = (vmode == 1 && !is_tree && c->lane_drop_armed != 0 && n_tokens >= 2 && n_tokens <= FG_GRAPH_SLOTS) ? 1u : 0u;
+    c->lane_drop_armed = 0; // armed per-verify-call via fg_ctx_set_verify_survival
+    for (int il = 0; il < N_LAYER; ++il) c->pend.layer_n[il] = n_tokens;
     c->fused_am.active = (vmode == 1 && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= 16);
     c->fused_am.done = false;
     ggml_backend_cpu_set_n_threads(c->backend, n_threads);
@@ -11332,15 +11641,19 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         c->mtp_stats[2] += g.cols_fallback;
     }
     if (vmode == 1) {
+        const int n_active = c->lane_drop_enabled
+            ? std::min<int>(n_tokens, std::max<int>(1, c->active_lanes.load(std::memory_order_relaxed)))
+            : n_tokens;
+        c->lane_drop_enabled = 0;
         const float * out_f = (const float *) out->data;
         c->last_verify_logits = out_f;
-        c->last_verify_n = n_tokens;
+        c->last_verify_n = n_active;
         if (ext->logits_all) {
-            std::memcpy(ext->logits_all, out_f, sizeof(float) * N_VOCAB * n_tokens);
+            std::memcpy(ext->logits_all, out_f, sizeof(float) * N_VOCAB * (size_t) n_active);
         }
         if (ext->argmax_out) {
-            if (c->fused_am.done && c->fused_am.nt == n_tokens && c->fused_am.nth > 0) {
-                for (int t = 0; t < n_tokens; ++t) {
+            if (c->fused_am.done && c->fused_am.nt == n_active && c->fused_am.nth > 0) {
+                for (int t = 0; t < n_active; ++t) {
                     int32_t best = c->fused_am.idx[0][t];
                     float bv = c->fused_am.val[0][t];
                     for (int th = 1; th < c->fused_am.nth; ++th) {
@@ -11351,6 +11664,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                     }
                     ext->argmax_out[t] = best;
                 }
+                for (int t = n_active; t < n_tokens; ++t) ext->argmax_out[t] = -1;
             } else {
                 // Parallel NEON argmax fallback when output.weight did not run through repack_mm_op.
                 const int nth_am = n_threads > 1 ? n_threads : 1;
@@ -11358,21 +11672,21 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                     float pval[64][16];
                     int32_t pidx[64][16];
                     const int nth_cap = nth_am < 64 ? nth_am : 64;
-                    const int ntok_cap = n_tokens < 16 ? n_tokens : 16;
-                    if (n_tokens <= ntok_cap) {
+                    const int ntok_cap = n_active < 16 ? n_active : 16;
+                    if (n_active <= ntok_cap) {
 #pragma omp parallel num_threads(nth_cap)
                         {
                             const int ith = omp_get_thread_num();
                             const int64_t j0 = (int64_t) N_VOCAB * ith / nth_cap;
                             const int64_t j1 = (int64_t) N_VOCAB * (ith + 1) / nth_cap;
-                            for (int t = 0; t < n_tokens; ++t) {
+                            for (int t = 0; t < n_active; ++t) {
                                 const float * row = out_f + (size_t) t * N_VOCAB;
                                 const int32_t loc = fg_row_argmax_neon(row + j0, j1 - j0);
                                 pidx[ith][t] = (int32_t) j0 + loc;
                                 pval[ith][t] = row[j0 + loc];
                             }
                         }
-                        for (int t = 0; t < n_tokens; ++t) {
+                        for (int t = 0; t < n_active; ++t) {
                             int32_t best = pidx[0][t];
                             float bv = pval[0][t];
                             for (int th = 1; th < nth_cap; ++th) {
@@ -11384,15 +11698,16 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                             ext->argmax_out[t] = best;
                         }
                     } else {
-                        for (int t = 0; t < n_tokens; ++t) {
+                        for (int t = 0; t < n_active; ++t) {
                             ext->argmax_out[t] = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
                         }
                     }
                 } else {
-                    for (int t = 0; t < n_tokens; ++t) {
+                    for (int t = 0; t < n_active; ++t) {
                         ext->argmax_out[t] = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
                     }
                 }
+                for (int t = n_active; t < n_tokens; ++t) ext->argmax_out[t] = -1;
             }
         }
         c->fused_am.active = false;
@@ -11405,6 +11720,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             c->pend.gdn.push_back({(float *) e.first->data, (const float *) e.second->data + SSM_D * m.shape.value_heads * n_tokens});
         for (auto & e : g.pend_conv) c->pend.conv.push_back({(float *) e.state->data, (const float *) e.input->data, e.cols, e.ch});
         c->pend.n = n_tokens;
+        c->pend.active_n = n_active;
         c->pend.p0 = p0;
         c->pend.tree_mode = is_tree;
         c->pend.tree_primary_leaf = is_tree ? c->tree.primary_leaf : -1;
@@ -11415,7 +11731,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         c->pend.rewind_ok = (dslot != nullptr);
         c->pend.committed = 0;
         c->mtp_stats[0] += 1;
-        c->mtp_stats[1] += n_tokens;
+        c->mtp_stats[1] += n_active;
     } else if (logits) std::memcpy(logits, out->data, sizeof(float) * N_VOCAB);
     if (dump && dump->dir) {
         const std::string d = std::string(dump->dir);
@@ -11435,8 +11751,10 @@ int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, f
 
 void fg_ctx_set_graph_reuse(fg_ctx * c, int on) {
     c->reuse_graph = on;
-    if (!on)
+    if (!on) {
         for (auto & d : c->dcs) d.reset();
+        c->verify_galloc_owner = nullptr;
+    }
 }
 
 void fg_set_repack_ops(const fg_repack_ops * ops) {
@@ -13195,6 +13513,83 @@ int fg_selftest_hc_norm_inject(int nth) {
     }
     return ok ? 0 : 1;
 #endif
+}
+
+int fg_ctx_set_dflash_taps_mode(fg_ctx * c, const int32_t * layers, int n_layers, int mode) {
+    if (!c) return -1;
+    if (n_layers <= 0 || !layers) {
+        if (c->dflash_taps.active) {
+            c->dflash_taps.active = false;
+            c->dflash_taps.tap_mode = 0;
+            c->dflash_taps.n_taps = 0;
+            c->dflash_taps.last_n_tokens = 0;
+            c->dflash_taps.buf.clear();
+            c->dflash_taps.buf.shrink_to_fit();
+            for (auto & d : c->dcs) d.reset();
+            c->verify_galloc_owner = nullptr;
+        }
+        return 0;
+    }
+    if (n_layers > fg_ctx::DflashTaps::MAX_TAPS) return -2;
+    for (int i = 0; i < n_layers; ++i) {
+        if (layers[i] < 0 || layers[i] >= (int) c->m->shape.layers) return -3;
+        c->dflash_taps.tap_layers[i] = layers[i];
+    }
+    c->dflash_taps.tap_mode = (mode != 0) ? 1 : 0;
+    c->dflash_taps.n_taps = n_layers;
+    c->dflash_taps.embd = c->m->shape.embedding;
+    c->dflash_taps.active = true;
+    c->dflash_taps.last_n_tokens = 0;
+    c->dflash_taps.last_skip = 0;
+    // Reset cached graphs so tap_slot hooks are rebuilt into every slot.
+    for (auto & d : c->dcs) d.reset();
+    c->verify_galloc_owner = nullptr;
+    return 0;
+}
+
+int fg_ctx_set_dflash_taps(fg_ctx * c, const int32_t * layers, int n_layers) {
+    return fg_ctx_set_dflash_taps_mode(c, layers, n_layers, 0);
+}
+
+int fg_ctx_dflash_taps_n(const fg_ctx * c) {
+    return (c && c->dflash_taps.active) ? (int) c->dflash_taps.last_n_tokens : 0;
+}
+
+int fg_ctx_dflash_taps_dim(const fg_ctx * c) {
+    return (c && c->dflash_taps.active) ? (int) (c->dflash_taps.n_taps * c->dflash_taps.embd) : 0;
+}
+
+const float * fg_ctx_dflash_taps_ptr(const fg_ctx * c) {
+    return (c && c->dflash_taps.active && !c->dflash_taps.buf.empty()) ? c->dflash_taps.buf.data() : nullptr;
+}
+
+void fg_ctx_set_verify_survival(fg_ctx * c, const float * surv, int n) {
+    if (!c) return;
+    if (!surv || n <= 0) {
+        c->lane_drop_armed = 0;
+        return;
+    }
+    const int k = std::min<int>(n, FG_GRAPH_SLOTS);
+    for (int i = 0; i < k; ++i) c->lane_surv[i] = surv[i];
+    for (int i = k; i < FG_GRAPH_SLOTS; ++i) c->lane_surv[i] = 0.0f;
+    c->lane_drop_armed = 1;
+}
+
+int fg_ctx_active_lanes(const fg_ctx * c) {
+    return c ? c->active_lanes.load(std::memory_order_relaxed) : 0;
+}
+
+int32_t * fg_ctx_active_lanes_ptr(fg_ctx * c) {
+    static_assert(sizeof(std::atomic<int>) == sizeof(int32_t), "atomic<int> must be 32-bit");
+    return c ? (int32_t *) &c->active_lanes : nullptr;
+}
+
+const float * fg_ctx_lane_surv_ptr(const fg_ctx * c) {
+    return c ? c->lane_surv : nullptr;
+}
+
+const uint8_t * fg_ctx_lane_drop_enabled_ptr(const fg_ctx * c) {
+    return c ? &c->lane_drop_enabled : nullptr;
 }
 } // extern "C"
 
