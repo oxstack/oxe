@@ -270,7 +270,8 @@ impl Args {
                 return (0..n).collect();
             }
         }
-        parse_cpu_list(self.get("cpu-list").unwrap_or("0-7")).unwrap_or_else(|e| die(&e))
+        let default_cpus = admission_cmd::default_cpu_list();
+        parse_cpu_list(self.get("cpu-list").unwrap_or(&default_cpus)).unwrap_or_else(|e| die(&e))
     }
     fn load_opts(&self) -> LoadOptions {
         LoadOptions {

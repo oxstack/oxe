@@ -315,3 +315,66 @@ fn admission_owner_cache_values_win() {
     }
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn admission_discovers_companion_draft_and_handles_auto_npu() {
+    let dir = std::env::temp_dir().join(format!(
+        "oxe-admission-cli-companion-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let model_dir = dir.join("models").join("MiniCPM5-GGUF");
+    let draft_dir = dir.join("models").join("MiniCPM5-DSpark-GGUF");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::create_dir_all(&draft_dir).unwrap();
+
+    let model_path = model_dir.join("minicpm5.gguf");
+    model::testkit::mini_minicpm5_model(&model_path); // n_embd=256, n_vocab=64
+
+    let draft_path = draft_dir.join("minicpm5-dspark.gguf");
+    let mut dw = GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    dw.str("general.architecture", "dflash");
+    dw.u32("dflash.embedding_length", 256);
+    dw.tensors.push((
+        "markov_w1.weight".into(),
+        vec![4, 64],
+        gguf::GgmlType::F32,
+        vec![0u8; 4 * 64 * 4],
+    ));
+    dw.write(&draft_path);
+
+    // Auto-discovers sibling DSpark draft with zero flags.
+    let r = report(&model_path, &["--ctx", "512", "--oxe-npu-prefill", "auto"]);
+    let a = words(&r);
+    assert_eq!(
+        value_of(&a, "--draft-model").as_deref(),
+        Some(draft_path.to_str().unwrap())
+    );
+    assert!(!a.windows(2).any(|w| w == ["--spec-type", "none"]));
+    if model::dflash::probe_npu_device().is_some() {
+        assert_eq!(value_of(&a, "--oxe-npu-prefill").as_deref(), Some("auto"));
+        assert_eq!(value_of(&a, "--ubatch-size").as_deref(), Some("1024"));
+    } else {
+        assert_eq!(value_of(&a, "--oxe-npu-prefill"), None);
+    }
+
+    // Opt-out via --draft-model none or --spec-type none suppresses auto-discovery.
+    let r_optout = report(&model_path, &["--ctx", "512", "--draft-model", "none"]);
+    let a_optout = words(&r_optout);
+    assert_eq!(value_of(&a_optout, "--draft-model"), None);
+    assert_eq!(value_of(&a_optout, "--spec-type").as_deref(), Some("none"));
+
+    let r_spec_none = report(&model_path, &["--ctx", "512", "--spec-type", "none"]);
+    let a_spec_none = words(&r_spec_none);
+    assert_eq!(value_of(&a_spec_none, "--draft-model"), None);
+    assert_eq!(
+        value_of(&a_spec_none, "--spec-type").as_deref(),
+        Some("none")
+    );
+
+    std::fs::remove_dir_all(dir).ok();
+}

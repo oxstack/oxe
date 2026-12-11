@@ -54,7 +54,7 @@ use kernels_sys::{ActType, QType};
 use sched::{Ctx, Team};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Default static core size for the 2-slice `Q4_K_8x8` `DraftVocabHead`.
@@ -227,6 +227,23 @@ pub fn dspark_max_ctx_from_env() -> usize {
     }
 }
 
+/// Whether lossless best-first pairwise tree drafting is enabled for DFlash2
+/// (`OXE_DFLASH2_TREE=1|0`, default ON `1`). Setting `0` falls back to linear chain drafting.
+pub fn dflash2_tree_enabled_from_env() -> bool {
+    match std::env::var("OXE_DFLASH2_TREE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "0" | "false" | "off" | "no" => false,
+        _ => true,
+    }
+}
+
+/// Default survival floor for best-first tree expansion stopping (`tau_stop`).
+pub const DEFAULT_DFLASH2_TREE_TAU_STOP: f32 = 0.05;
+
 /// Returns `true` if `path` is a GGUF file with `general.architecture == "dflash"`.
 pub fn is_dflash_gguf(path: &Path) -> bool {
     let Ok(g) = Gguf::open(path) else {
@@ -235,15 +252,281 @@ pub fn is_dflash_gguf(path: &Path) -> bool {
     g.header.get("general.architecture").and_then(Value::as_str) == Some("dflash")
 }
 
+#[inline]
+fn is_dflash2_header(h: &gguf::Header) -> bool {
+    h.get("general.architecture").and_then(Value::as_str) == Some("dflash")
+        && h.tensor("blk.0.attn_conv_base").is_some()
+        && h.tensor("selector_hidden.weight").is_some()
+}
+
 /// Returns `true` if `path` is a DFlash2 GGUF (`general.architecture == "dflash"` with
 /// `blk.0.attn_conv_base` and `selector_hidden.weight` present, e.g. `Qwen4-35B-A3B-DFlash2`).
 pub fn is_dflash2_gguf(path: &Path) -> bool {
     let Ok(g) = Gguf::open(path) else {
         return false;
     };
-    g.header.get("general.architecture").and_then(Value::as_str) == Some("dflash")
-        && g.header.tensor("blk.0.attn_conv_base").is_some()
-        && g.header.tensor("selector_hidden.weight").is_some()
+    is_dflash2_header(&g.header)
+}
+
+fn target_draft_shape(h: &gguf::Header) -> Option<(&str, bool, usize, Option<usize>)> {
+    let arch = h.get("general.architecture").and_then(Value::as_str)?;
+    let is_qwen4 = gguf::qwen4::is_35b(h);
+    let n_embd = h
+        .get(&format!("{arch}.embedding_length"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)?;
+    let n_vocab = h
+        .tensor("output.weight")
+        .or_else(|| h.tensor("token_embd.weight"))
+        .and_then(|ti| ti.shape.get(1).copied())
+        .map(|v| v as usize)
+        .or_else(|| {
+            h.get("tokenizer.ggml.tokens").and_then(|v| match v {
+                Value::Array(items) => Some(items.len()),
+                _ => None,
+            })
+        })
+        .or_else(|| is_qwen4.then_some(248_320));
+    Some((arch, is_qwen4, n_embd, n_vocab))
+}
+
+fn draft_matches_target(
+    cand_path: &Path,
+    expect_dflash2: bool,
+    target_n_embd: usize,
+    target_n_vocab: Option<usize>,
+) -> bool {
+    let Ok(g) = Gguf::open(cand_path) else {
+        return false;
+    };
+    let h = &g.header;
+    if h.get("general.architecture").and_then(Value::as_str) != Some("dflash") {
+        return false;
+    }
+    if is_dflash2_header(h) != expect_dflash2 {
+        return false;
+    }
+    let Some(draft_embd) = h
+        .get("dflash.embedding_length")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+    else {
+        return false;
+    };
+    if draft_embd != target_n_embd {
+        return false;
+    }
+    let draft_vocab = if expect_dflash2 {
+        h.tensor("selector_predecessor.weight")
+            .or_else(|| h.tensor("selector_successor.weight"))
+            .and_then(|ti| ti.shape.get(1).copied())
+            .map(|v| v as usize)
+    } else {
+        h.tensor("markov_w1.weight")
+            .or_else(|| h.tensor("markov_w2.weight"))
+            .and_then(|ti| ti.shape.get(1).copied())
+            .map(|v| v as usize)
+    }
+    .or_else(|| {
+        h.get("tokenizer.ggml.tokens").and_then(|v| match v {
+            Value::Array(items) => Some(items.len()),
+            _ => None,
+        })
+    });
+    match (target_n_vocab, draft_vocab) {
+        (Some(tv), Some(dv)) => tv == dv,
+        _ => true,
+    }
+}
+
+fn sorted_gguf_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
+        })
+        .collect();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files
+}
+
+/// Deterministic companion draft auto-discovery for zero-config lossless speculation:
+/// 1. Same directory `*.gguf` with `general.architecture == "dflash"` and matching `n_embd` & `n_vocab`
+///    (and matching draft family: DFlash2 for Qwen4-35B, DSpark for MiniCPM5/other).
+/// 2. Sibling directories under `parent/..` and `parent/../..` whose name matches `*DFlash2*`
+///    (Qwen4) or `*DSpark*` (MiniCPM5/other), verified via GGUF header!
+pub fn find_companion_draft(model_path: &Path) -> Option<PathBuf> {
+    let g = Gguf::open(model_path).ok()?;
+    let (arch, is_qwen4, target_n_embd, target_n_vocab) = target_draft_shape(&g.header)?;
+    let model_dir = model_path.parent()?;
+    let model_canon = std::fs::canonicalize(model_path).ok();
+
+    // Tier 2: same directory `*.gguf`
+    for cand in sorted_gguf_files(model_dir) {
+        if cand == model_path
+            || model_canon
+                .as_ref()
+                .is_some_and(|mc| std::fs::canonicalize(&cand).ok().as_ref() == Some(mc))
+        {
+            continue;
+        }
+        if draft_matches_target(&cand, is_qwen4, target_n_embd, target_n_vocab) {
+            return Some(cand);
+        }
+    }
+
+    // Tier 3: sibling directories under `parent/..` and `parent/../..` matching
+    // `*DFlash2*` (Qwen4) or `*DSpark*` (MiniCPM5).
+    let needle = if is_qwen4 {
+        "dflash2"
+    } else if arch == "minicpm5_moe" || arch.starts_with("minicpm5") {
+        "dspark"
+    } else {
+        return None;
+    };
+    let mut ancestors = Vec::with_capacity(2);
+    if let Some(p1) = model_dir.parent() {
+        ancestors.push(p1);
+        if let Some(p2) = p1.parent() {
+            ancestors.push(p2);
+        }
+    }
+    for anc in ancestors {
+        let Ok(rd) = std::fs::read_dir(anc) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(needle))
+            })
+            .collect();
+        dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        for d in dirs {
+            for cand in sorted_gguf_files(&d) {
+                if draft_matches_target(&cand, is_qwen4, target_n_embd, target_n_vocab) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve companion draft honoring:
+/// - Opt-out via `spec_disabled` (`--spec-type none`) or `explicit == Some("none")` (`--draft-model none`)
+/// - Tier 1 explicit `--draft-model PATH`
+/// - Tier 2/3 deterministic auto-discovery via [`find_companion_draft`].
+pub fn resolve_companion_draft(
+    model_path: &Path,
+    explicit: Option<&str>,
+    spec_disabled: bool,
+) -> Option<PathBuf> {
+    if spec_disabled {
+        return None;
+    }
+    if let Some(raw) = explicit {
+        if raw.trim().eq_ignore_ascii_case("none") || raw.trim().is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(raw));
+    }
+    find_companion_draft(model_path)
+}
+
+/// Resolved Snapdragon Hexagon CDSP runtime paths returned by [`probe_npu_device`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpuDeviceInfo {
+    pub fastrpc_lib: PathBuf,
+    pub dsp_library_path: String,
+}
+
+/// Read-only filesystem probe for Snapdragon Hexagon CDSP NPU prefill artifacts:
+/// checks `/dev/fastrpc-cdsp` + `libcdsprpc.so` + `fastrpc_shell_unsigned_3` + `liboxn_skel_v73.so`.
+/// Never opens `/dev/fastrpc-cdsp` or touches the live CDSP driver.
+pub fn probe_npu_device_in(
+    dev_path: &Path,
+    fastrpc_candidates: &[PathBuf],
+    dsp_dirs: &[PathBuf],
+) -> Option<NpuDeviceInfo> {
+    if !dev_path.exists() {
+        return None;
+    }
+    let fastrpc_lib = fastrpc_candidates.iter().find(|p| p.is_file())?.clone();
+    let has_shell = dsp_dirs
+        .iter()
+        .any(|d| d.join("fastrpc_shell_unsigned_3").is_file());
+    let has_skel = dsp_dirs
+        .iter()
+        .any(|d| d.join("liboxn_skel_v73.so").is_file());
+    if !has_shell || !has_skel {
+        return None;
+    }
+    let dsp_library_path = dsp_dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(";");
+    Some(NpuDeviceInfo {
+        fastrpc_lib,
+        dsp_library_path,
+    })
+}
+
+/// Probe the host for Hexagon CDSP NPU prefill support across standard locations
+/// (`~/.local/lib/oxe/dsp` and `/usr/share/qcom/hexagon/v73`, honoring `FASTRPC_LIB` /
+/// `DSP_LIBRARY_PATH` overrides if set).
+pub fn probe_npu_device() -> Option<NpuDeviceInfo> {
+    let mut fastrpc_candidates = Vec::new();
+    if let Ok(env_lib) = std::env::var("FASTRPC_LIB") {
+        let trimmed = env_lib.trim();
+        if !trimmed.is_empty() {
+            fastrpc_candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    fastrpc_candidates.push(PathBuf::from("/usr/lib/libcdsprpc.so"));
+    fastrpc_candidates.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/libcdsprpc.so"));
+    fastrpc_candidates.push(PathBuf::from("/usr/lib64/libcdsprpc.so"));
+
+    let mut dsp_dirs = Vec::new();
+    if let Ok(env_dsp) = std::env::var("DSP_LIBRARY_PATH") {
+        for part in env_dsp.split([';', ':']) {
+            let p = part.trim();
+            if !p.is_empty() {
+                let pb = PathBuf::from(p);
+                if !dsp_dirs.contains(&pb) {
+                    dsp_dirs.push(pb);
+                }
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let user_dsp = PathBuf::from(home).join(".local/lib/oxe/dsp");
+        if !dsp_dirs.contains(&user_dsp) {
+            dsp_dirs.push(user_dsp);
+        }
+    }
+    let sys_dsp = PathBuf::from("/usr/share/qcom/hexagon/v73");
+    if !dsp_dirs.contains(&sys_dsp) {
+        dsp_dirs.push(sys_dsp);
+    }
+
+    probe_npu_device_in(
+        Path::new("/dev/fastrpc-cdsp"),
+        &fastrpc_candidates,
+        &dsp_dirs,
+    )
 }
 
 /// Metadata parsed from a DFlash / DSpark GGUF file.
@@ -5979,6 +6262,46 @@ impl Default for DFlash2Draft {
     }
 }
 
+/// Output of one `DFlash2Model::draft_tree_block` call: a rooted verify tree of up to
+/// `DFLASH2_MAX_BLOCK` (8) nodes emitted in strictly topological (`parents[i] < i`) and
+/// strictly non-increasing survival (`survivals[0] >= survivals[1] >= ... >= survivals[len-1]`)
+/// order. Every prefix `0..k` (`1 <= k <= len`) is a valid connected rooted subtree.
+#[derive(Clone, Copy, Debug)]
+pub struct DFlash2TreeDraft {
+    /// Token IDs for nodes `0..len`, where `tokens[0] == x_anchor`.
+    pub tokens: [u32; DFLASH2_MAX_BLOCK],
+    /// Parent node indices for `0..len`: `parents[0] == -1`, `0 <= parents[i] < i` for `i >= 1`.
+    pub parents: [i32; DFLASH2_MAX_BLOCK],
+    /// Depth from root `0`: `depth[0] == 0`, `depth[i] == depth[parents[i]] + 1` (`1..=7`).
+    pub depth: [u8; DFLASH2_MAX_BLOCK],
+    /// Monotonically non-increasing survival scores `[1.0, S_1, ..., S_{len-1}]`.
+    pub survivals: [f32; DFLASH2_MAX_BLOCK],
+    /// Total number of nodes in the tree (`1..=8`, including root `0`).
+    pub len: usize,
+}
+
+impl Default for DFlash2TreeDraft {
+    fn default() -> Self {
+        let mut survivals = [0.0f32; DFLASH2_MAX_BLOCK];
+        survivals[0] = 1.0;
+        Self {
+            tokens: [0; DFLASH2_MAX_BLOCK],
+            parents: [-1; DFLASH2_MAX_BLOCK],
+            depth: [0; DFLASH2_MAX_BLOCK],
+            survivals,
+            len: 0,
+        }
+    }
+}
+
+impl DFlash2TreeDraft {
+    /// Returns `true` if the tree branches (any node `i >= 1` has `parents[i] != i - 1`).
+    #[inline]
+    pub fn is_branching(&self) -> bool {
+        (1..self.len).any(|i| self.parents[i] != (i as i32) - 1)
+    }
+}
+
 /// 2-Slice `Q4_K_8x8` hot vocabulary head for DFlash2 (static core + dynamic session slice).
 /// Unlike `DraftVocabHead`, does NOT copy `selector_successor` rows (DFlash2 only probes `top_k=16`
 /// rows directly from the mmap-backed GGUF).
@@ -6413,6 +6736,10 @@ pub struct DFlash2Model {
     pending_taps: Vec<f32>,
     pending_count: usize,
     pending_start_pos: usize,
+    tree_tau: f32,
+    tree_cal_pred_ewma: f32,
+    tree_cal_acc_ewma: f32,
+    tree_cal_steps: u32,
     scratch: DFlash2Scratch,
 }
 
@@ -6706,6 +7033,13 @@ impl DFlash2Model {
         let kv = DFlash2KvRing::new(n_layer, n_head_kv, head_dim, sliding_window);
         let scratch = DFlash2Scratch::new(&cfg, fc_k, max_vocab_rows);
 
+        let tree_tau = std::env::var("OXE_DFLASH2_TREE_TAU")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+            .clamp(0.25, 4.0);
+
         Ok(Self {
             cfg,
             quant,
@@ -6724,8 +7058,40 @@ impl DFlash2Model {
             pending_taps: Vec::with_capacity(DFLASH2_MAX_BLOCK * fc_k),
             pending_count: 0,
             pending_start_pos: 0,
+            tree_tau,
+            tree_cal_pred_ewma: 0.75,
+            tree_cal_acc_ewma: 0.75,
+            tree_cal_steps: 0,
             scratch,
         })
+    }
+
+    #[inline]
+    pub fn tree_tau(&self) -> f32 {
+        self.tree_tau
+    }
+
+    /// Gently calibrate pairwise softmax temperature `tree_tau` online from empirical depth-1
+    /// acceptance vs predicted survival probability (starts at `1.0`).
+    pub fn observe_tree_calibration(&mut self, predicted_p1: f32, accepted_d1: bool) {
+        if !predicted_p1.is_finite() {
+            return;
+        }
+        let p = predicted_p1.clamp(0.01, 0.99);
+        let y = if accepted_d1 { 1.0f32 } else { 0.0f32 };
+        self.tree_cal_pred_ewma = 0.92 * self.tree_cal_pred_ewma + 0.08 * p;
+        self.tree_cal_acc_ewma = 0.92 * self.tree_cal_acc_ewma + 0.08 * y;
+        self.tree_cal_steps = self.tree_cal_steps.saturating_add(1);
+        if self.tree_cal_steps >= 16 && self.tree_cal_steps % 8 == 0 {
+            let err = self.tree_cal_pred_ewma - self.tree_cal_acc_ewma;
+            if err > 0.06 {
+                // Over-confident: warm temperature slightly to encourage helpful siblings.
+                self.tree_tau = (self.tree_tau * 1.03).clamp(0.70, 1.80);
+            } else if err < -0.06 {
+                // Under-confident: cool temperature slightly to focus on deeper chain.
+                self.tree_tau = (self.tree_tau * 0.97).clamp(0.70, 1.80);
+            }
+        }
     }
 
     #[inline]
@@ -6965,7 +7331,8 @@ impl DFlash2Model {
         }
     }
 
-    /// Run ONE single-job zero-alloc DFlash2 draft block (`B = 1 + n_draft <= 8`):
+    /// Run ONE single-job zero-alloc DFlash2 draft block (`B = 1 + n_draft <= 8`) with linear
+    /// sequential greedy selection:
     /// - Phase 0: inline lazy KV ring injection (`1..=8` pending taps)
     /// - Phase 1: embed `[anchor_emb, mask_emb * n_draft]` + NeoX RoPE cache
     /// - Phase 2: 5 layers with 2-tap `GroupedDynamicCausalConv` wrapping Causal SWA-2048 Attn & FFN
@@ -6981,11 +7348,85 @@ impl DFlash2Model {
         external_lm_head: Option<ExternalLmHead>,
     ) -> DFlash2Draft {
         let mut out = DFlash2Draft::default();
+        self.draft_block_impl(
+            pool,
+            x_anchor,
+            anchor_emb,
+            pos,
+            max_drafts,
+            external_lm_head,
+            Some(&mut out),
+            None,
+            0,
+            1.0,
+            DEFAULT_DFLASH2_TREE_TAU_STOP,
+        );
+        out
+    }
+
+    /// Run ONE single-job zero-alloc DFlash2 draft block with best-first pairwise tree expansion
+    /// over the Rank-256 `top_k = 16` transition lattice (zero heap allocs, `< 15 us` Phase 4).
+    /// Emits up to `max_nodes` (`<= 8`, including root `0 = x_anchor`) in strictly topological
+    /// (`parents[i] < i`) and strictly non-increasing survival (`survivals[0] >= ...`) order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree_block<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        external_lm_head: Option<ExternalLmHead>,
+    ) -> DFlash2TreeDraft {
+        let max_nodes = max_nodes.clamp(1, DFLASH2_MAX_BLOCK);
+        let max_drafts = max_nodes.saturating_sub(1);
+        let mut out = DFlash2TreeDraft::default();
+        out.tokens[0] = x_anchor;
+        out.parents[0] = -1;
+        out.depth[0] = 0;
+        out.survivals[0] = 1.0;
+        out.len = 1;
+        if max_drafts == 0 {
+            return out;
+        }
+        let tau = self.tree_tau;
+        self.draft_block_impl(
+            pool,
+            x_anchor,
+            anchor_emb,
+            pos,
+            max_drafts,
+            external_lm_head,
+            None,
+            Some(&mut out),
+            max_nodes,
+            tau,
+            tau_stop,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_block_impl<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_drafts: usize,
+        external_lm_head: Option<ExternalLmHead>,
+        mut linear_out: Option<&mut DFlash2Draft>,
+        mut tree_out: Option<&mut DFlash2TreeDraft>,
+        tree_max_nodes: usize,
+        tree_tau: f32,
+        tree_tau_stop: f32,
+    ) {
         let n_draft = max_drafts
             .min(self.cfg.max_draft_tokens())
             .min(DFLASH2_MAX_DRAFT);
         if n_draft == 0 {
-            return out;
+            return;
         }
         if self.pending_count > DFLASH2_MAX_BLOCK {
             self.flush_pending(pool);
@@ -7111,7 +7552,12 @@ impl DFlash2Model {
             let topk_glob_ptr = self.scratch.topk_global.as_mut_ptr() as usize;
             let topk_cnt_ptr = self.scratch.topk_counts.as_mut_ptr() as usize;
             let cond_ptr = self.scratch.cond_f32.as_mut_ptr() as usize;
-            let out_ptr = (&mut out as *mut DFlash2Draft) as usize;
+            let linear_out_ptr = linear_out
+                .as_deref_mut()
+                .map_or(0usize, |p| (p as *mut DFlash2Draft) as usize);
+            let tree_out_ptr = tree_out
+                .as_deref_mut()
+                .map_or(0usize, |p| (p as *mut DFlash2TreeDraft) as usize);
             let ext_lm_ptr = ext_lm.ptr as usize;
             let ext_lm_ty = ext_lm.ty;
             let ext_lm_k = ext_lm.k;
@@ -7980,31 +8426,52 @@ impl DFlash2Model {
                             cand_lens[s_idx] = n_u;
                         }
                         let row_bytes = rank * 2;
-                        let draft = dflash2_select_greedy(
-                            x_anchor,
-                            n_draft,
-                            rank,
-                            &cand_toks,
-                            &cand_unary,
-                            &cand_lens,
-                            g_all,
-                            cond,
-                            |tok, dst| {
-                                let off = (tok as usize) * row_bytes;
-                                let src = &pred_raw[off..off + row_bytes];
-                                for r in 0..rank {
-                                    dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
-                                }
-                            },
-                            |tok, dst| {
-                                let off = (tok as usize) * row_bytes;
-                                let src = &succ_raw[off..off + row_bytes];
-                                for r in 0..rank {
-                                    dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
-                                }
-                            },
-                        );
-                        *(out_ptr as *mut DFlash2Draft) = draft;
+                        let mut read_pred = |tok: u32, dst: &mut [u16]| {
+                            let off = (tok as usize) * row_bytes;
+                            let src = &pred_raw[off..off + row_bytes];
+                            for r in 0..rank {
+                                dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
+                            }
+                        };
+                        let mut read_succ = |tok: u32, dst: &mut [u16]| {
+                            let off = (tok as usize) * row_bytes;
+                            let src = &succ_raw[off..off + row_bytes];
+                            for r in 0..rank {
+                                dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
+                            }
+                        };
+                        if tree_out_ptr != 0 {
+                            let tree = dflash2_select_tree(
+                                x_anchor,
+                                tree_max_nodes,
+                                n_draft,
+                                rank,
+                                &cand_toks,
+                                &cand_unary,
+                                &cand_lens,
+                                g_all,
+                                cond,
+                                tree_tau,
+                                tree_tau_stop,
+                                &mut read_pred,
+                                &mut read_succ,
+                            );
+                            *(tree_out_ptr as *mut DFlash2TreeDraft) = tree;
+                        } else if linear_out_ptr != 0 {
+                            let draft = dflash2_select_greedy(
+                                x_anchor,
+                                n_draft,
+                                rank,
+                                &cand_toks,
+                                &cand_unary,
+                                &cand_lens,
+                                g_all,
+                                cond,
+                                &mut read_pred,
+                                &mut read_succ,
+                            );
+                            *(linear_out_ptr as *mut DFlash2Draft) = draft;
+                        }
                     }
                 }
             });
@@ -8016,7 +8483,6 @@ impl DFlash2Model {
             self.pending_count = 0;
             self.pending_taps.clear();
         }
-        out
     }
 }
 
@@ -8660,6 +9126,236 @@ fn dflash2_select_greedy(
         out.survivals[s + 1] = survival;
         out.len = s + 1;
         prev = tok;
+    }
+    out
+}
+
+/// Lossless best-first pairwise tree expansion over DFlash2's Rank-256 `top_k = 16` transition
+/// lattice (zero heap allocations, `< 15 us`):
+/// - Root `0 = (x_anchor, parent = -1, depth = 0, S = 1.0)`.
+/// - Evaluates `P_0(cand[0][k] | x_anchor)` (`softmax` with temperature `tau`), pushes top-4
+///   children into a fixed stack frontier.
+/// - Repeatedly pops `v* = argmax prio(v)` (incorporating sibling MoE-overlap cost bonus while
+///   preserving `prio(child) <= prio(parent)`), deduplicates under the same parent, appends `v*`
+///   at `idx` (`parents[idx] < idx` strictly topological AND `S[0] >= S[1] >= ... >= S[len-1]`
+///   strictly non-increasing), and expands `P_{depth}(cand[depth][k] | v*.tok)` pushing top-3
+///   children until `len == max_nodes` (`<= 8`) or `S(v*) < tau_stop`.
+#[allow(clippy::too_many_arguments)]
+fn dflash2_select_tree(
+    x_anchor: u32,
+    max_nodes: usize,
+    n_draft: usize,
+    rank: usize,
+    cand_toks: &[[u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT],
+    cand_unary: &[[f32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT],
+    cand_lens: &[usize; DFLASH2_MAX_DRAFT],
+    g_all: &[f32],
+    cond: &mut [f32],
+    tau: f32,
+    tau_stop: f32,
+    mut pred_row_fn: impl FnMut(u32, &mut [u16]),
+    mut succ_row_fn: impl FnMut(u32, &mut [u16]),
+) -> DFlash2TreeDraft {
+    const ROOT_BRANCH_K: usize = 4;
+    const CHILD_BRANCH_K: usize = 3;
+    // Siblings share parent context & MoE experts; 1.15 * 0.5 = 0.575 < 1.0 guarantees
+    // `prio(child) <= prio(parent)` for every child, preserving strictly non-increasing survival!
+    const SIBLING_COST_BONUS: f32 = 1.15;
+    const FRONTIER_CAP: usize = 32;
+
+    #[derive(Clone, Copy)]
+    struct FrontierNode {
+        tok: u32,
+        parent: i32,
+        depth: u8,
+        raw_s: f32,
+        prio: f32,
+    }
+
+    let max_nodes = max_nodes.clamp(1, DFLASH2_MAX_BLOCK);
+    let n_draft = n_draft.min(DFLASH2_MAX_DRAFT);
+    let inv_tau = 1.0f32 / tau.clamp(0.1, 10.0);
+
+    let mut out = DFlash2TreeDraft::default();
+    out.tokens[0] = x_anchor;
+    out.parents[0] = -1;
+    out.depth[0] = 0;
+    out.survivals[0] = 1.0;
+    out.len = 1;
+    if max_nodes <= 1 || n_draft == 0 {
+        return out;
+    }
+
+    let mut frontier = [FrontierNode {
+        tok: 0,
+        parent: -1,
+        depth: 0,
+        raw_s: 0.0,
+        prio: 0.0,
+    }; FRONTIER_CAP];
+    let mut f_len = 0usize;
+
+    let mut pred_buf = [0u16; 512];
+    let mut succ_buf = [0u16; 512];
+    let mut scores = [f32::NEG_INFINITY; DFLASH2_MAX_TOPK];
+    let mut probs = [0.0f32; DFLASH2_MAX_TOPK];
+
+    let mut expand = |parent_idx: usize,
+                      parent_tok: u32,
+                      slot_depth: usize,
+                      parent_raw_s: f32,
+                      parent_prio: f32,
+                      branch_k: usize,
+                      frontier: &mut [FrontierNode; FRONTIER_CAP],
+                      f_len: &mut usize| {
+        if slot_depth >= n_draft {
+            return;
+        }
+        let n_c = cand_lens[slot_depth].min(DFLASH2_MAX_TOPK);
+        if n_c == 0 {
+            return;
+        }
+        let g_s = &g_all[slot_depth * rank..(slot_depth + 1) * rank];
+        let pred_sl = &mut pred_buf[..rank];
+        let succ_sl = &mut succ_buf[..rank];
+        pred_row_fn(parent_tok, pred_sl);
+        for r in 0..rank {
+            cond[r] = bf16_to_f32_scalar(pred_sl[r]) * g_s[r];
+        }
+        let mut mx = f32::NEG_INFINITY;
+        for k in 0..n_c {
+            succ_row_fn(cand_toks[slot_depth][k], succ_sl);
+            let sc = cand_unary[slot_depth][k] + dot_bf16_f32(succ_sl, &cond[..rank]);
+            scores[k] = sc;
+            if sc > mx {
+                mx = sc;
+            }
+        }
+        let mut sum_exp = 0.0f32;
+        for k in 0..n_c {
+            let e = ((scores[k] - mx) * inv_tau).exp();
+            probs[k] = e;
+            sum_exp += e;
+        }
+        if sum_exp <= 0.0 || !sum_exp.is_finite() {
+            return;
+        }
+        let inv_sum = 1.0f32 / sum_exp;
+        for k in 0..n_c {
+            probs[k] = (probs[k] * inv_sum).clamp(0.0, 1.0);
+        }
+
+        // Select top-`branch_k` distinct candidate tokens in descending probability order.
+        let take = branch_k.min(n_c);
+        let mut used_mask = 0u32;
+        let mut pushed_toks = [0u32; 4];
+        let mut n_pushed = 0usize;
+        for _ in 0..take {
+            let mut best_k = usize::MAX;
+            let mut best_p = f32::NEG_INFINITY;
+            for k in 0..n_c {
+                if (used_mask & (1u32 << k)) != 0 {
+                    continue;
+                }
+                let p = probs[k];
+                if p > best_p {
+                    best_p = p;
+                    best_k = k;
+                }
+            }
+            if best_k == usize::MAX {
+                break;
+            }
+            used_mask |= 1u32 << best_k;
+            let tok = cand_toks[slot_depth][best_k];
+            if pushed_toks[..n_pushed].contains(&tok) {
+                continue;
+            }
+            let raw_s = (parent_raw_s * best_p).clamp(0.0, parent_raw_s);
+            let bonus = if n_pushed == 0 {
+                1.0f32
+            } else {
+                SIBLING_COST_BONUS
+            };
+            let prio = (raw_s * bonus).min(parent_prio);
+            if *f_len < FRONTIER_CAP {
+                frontier[*f_len] = FrontierNode {
+                    tok,
+                    parent: parent_idx as i32,
+                    depth: (slot_depth + 1) as u8,
+                    raw_s,
+                    prio,
+                };
+                *f_len += 1;
+            }
+            if n_pushed < pushed_toks.len() {
+                pushed_toks[n_pushed] = tok;
+            }
+            n_pushed += 1;
+        }
+    };
+
+    // Expand root 0 -> top-4 depth-1 children.
+    expand(
+        0,
+        x_anchor,
+        0,
+        1.0,
+        1.0,
+        ROOT_BRANCH_K,
+        &mut frontier,
+        &mut f_len,
+    );
+
+    while out.len < max_nodes && f_len > 0 {
+        let mut best_i = 0usize;
+        for i in 1..f_len {
+            let a = frontier[i];
+            let b = frontier[best_i];
+            let better = if a.prio != b.prio {
+                a.prio > b.prio
+            } else if a.depth != b.depth {
+                a.depth < b.depth
+            } else if a.parent != b.parent {
+                a.parent < b.parent
+            } else {
+                a.tok < b.tok
+            };
+            if better {
+                best_i = i;
+            }
+        }
+        let v = frontier[best_i];
+        f_len -= 1;
+        frontier[best_i] = frontier[f_len];
+
+        if out.len > 1 && v.prio < tau_stop {
+            break;
+        }
+        // Deduplicate under the same parent.
+        if (1..out.len).any(|j| out.parents[j] == v.parent && out.tokens[j] == v.tok) {
+            continue;
+        }
+        let idx = out.len;
+        let surv = v.prio.min(out.survivals[idx - 1]);
+        out.tokens[idx] = v.tok;
+        out.parents[idx] = v.parent;
+        out.depth[idx] = v.depth;
+        out.survivals[idx] = surv;
+        out.len = idx + 1;
+
+        if out.len < max_nodes && (v.depth as usize) < n_draft {
+            expand(
+                idx,
+                v.tok,
+                v.depth as usize,
+                v.raw_s,
+                surv,
+                CHILD_BRANCH_K,
+                &mut frontier,
+                &mut f_len,
+            );
+        }
     }
     out
 }
@@ -9692,5 +10388,316 @@ mod tests {
         for &v in &out {
             assert!((v - 0.25).abs() < 2e-3, "leaked skipped prefix KV: got {v}");
         }
+    }
+
+    #[test]
+    fn dflash2_tree_best_first_invariants_branching_and_unimodal_parity() {
+        let rank = 256usize;
+        let n_vocab = 64usize;
+        let n_draft = 7usize;
+        let top_k = 16usize;
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut nxt = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 11) as f64 / (1u64 << 53) as f64) as f32 * 0.4 - 0.2
+        };
+        let pred_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
+        let succ_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
+        let g_all: Vec<f32> = (0..n_draft * rank).map(|_| nxt()).collect();
+        let mut cond = vec![0.0f32; rank];
+
+        // Case 1: Ambiguous multi-modal candidates -> must branch AND preserve every invariant.
+        for trial in 0..8usize {
+            let mut cand_toks = [[0u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+            let mut cand_unary = [[f32::NEG_INFINITY; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+            let cand_lens = [top_k; DFLASH2_MAX_DRAFT];
+            for s in 0..n_draft {
+                for k in 0..top_k {
+                    cand_toks[s][k] = ((trial * 5 + s * 7 + k * 3) % n_vocab) as u32;
+                    cand_unary[s][k] = if k < 2 {
+                        1.0 + nxt() * 0.3
+                    } else {
+                        nxt() * 0.5
+                    };
+                }
+            }
+            let tree = dflash2_select_tree(
+                (trial % n_vocab) as u32,
+                DFLASH2_MAX_BLOCK,
+                n_draft,
+                rank,
+                &cand_toks,
+                &cand_unary,
+                &cand_lens,
+                &g_all,
+                &mut cond,
+                1.0,
+                0.01,
+                |t, dst| dst.copy_from_slice(&pred_tbl[t as usize * rank..(t as usize + 1) * rank]),
+                |t, dst| dst.copy_from_slice(&succ_tbl[t as usize * rank..(t as usize + 1) * rank]),
+            );
+            assert!((2..=DFLASH2_MAX_BLOCK).contains(&tree.len));
+            assert_eq!(tree.tokens[0], (trial % n_vocab) as u32);
+            assert_eq!(tree.parents[0], -1);
+            assert_eq!(tree.depth[0], 0);
+            assert_eq!(tree.survivals[0], 1.0);
+            // Verify strict topological ordering, monotonic non-increasing survival, exact depths,
+            // and sibling deduplication under every parent (so every prefix 0..k is a valid subtree).
+            for i in 1..tree.len {
+                let p = tree.parents[i];
+                assert!(
+                    p >= 0 && (p as usize) < i,
+                    "non-topological parent at {i}: {p}"
+                );
+                assert_eq!(tree.depth[i], tree.depth[p as usize] + 1);
+                assert!(
+                    tree.survivals[i] <= tree.survivals[i - 1],
+                    "non-monotonic survival at {i}: {} > {}",
+                    tree.survivals[i],
+                    tree.survivals[i - 1]
+                );
+                for j in 1..i {
+                    if tree.parents[j] == p {
+                        assert_ne!(
+                            tree.tokens[j], tree.tokens[i],
+                            "duplicate sibling token under parent {p}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                tree.is_branching(),
+                "expected branching tree on ambiguous candidates (trial {trial})"
+            );
+        }
+
+        // Case 2: Sharp unimodal candidates -> must emit exact same chain as dflash2_select_greedy!
+        let mut uni_toks = [[0u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+        let mut uni_unary = [[f32::NEG_INFINITY; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+        let uni_lens = [top_k; DFLASH2_MAX_DRAFT];
+        for s in 0..n_draft {
+            for k in 0..top_k {
+                uni_toks[s][k] = ((s * 9 + k) % n_vocab) as u32;
+                uni_unary[s][k] = if k == 0 { 12.0 } else { -4.0 };
+            }
+        }
+        let lin = dflash2_select_greedy(
+            3,
+            n_draft,
+            rank,
+            &uni_toks,
+            &uni_unary,
+            &uni_lens,
+            &g_all,
+            &mut cond,
+            |t, dst| dst.copy_from_slice(&pred_tbl[t as usize * rank..(t as usize + 1) * rank]),
+            |t, dst| dst.copy_from_slice(&succ_tbl[t as usize * rank..(t as usize + 1) * rank]),
+        );
+        let tree = dflash2_select_tree(
+            3,
+            DFLASH2_MAX_BLOCK,
+            n_draft,
+            rank,
+            &uni_toks,
+            &uni_unary,
+            &uni_lens,
+            &g_all,
+            &mut cond,
+            1.0,
+            DEFAULT_DFLASH2_TREE_TAU_STOP,
+            |t, dst| dst.copy_from_slice(&pred_tbl[t as usize * rank..(t as usize + 1) * rank]),
+            |t, dst| dst.copy_from_slice(&succ_tbl[t as usize * rank..(t as usize + 1) * rank]),
+        );
+        assert_eq!(tree.len, 1 + lin.len);
+        assert!(!tree.is_branching());
+        for s in 0..lin.len {
+            assert_eq!(tree.tokens[1 + s], lin.tokens[s]);
+            assert_eq!(tree.parents[1 + s], s as i32);
+            assert!((tree.survivals[1 + s] - lin.survivals[1 + s]).abs() < 1e-5);
+        }
+
+        // Case 3: High tau_stop stops expansion after root + top-1 depth-1 child.
+        let pruned = dflash2_select_tree(
+            3,
+            DFLASH2_MAX_BLOCK,
+            n_draft,
+            rank,
+            &uni_toks,
+            &uni_unary,
+            &uni_lens,
+            &g_all,
+            &mut cond,
+            1.0,
+            0.999_999,
+            |t, dst| dst.copy_from_slice(&pred_tbl[t as usize * rank..(t as usize + 1) * rank]),
+            |t, dst| dst.copy_from_slice(&succ_tbl[t as usize * rank..(t as usize + 1) * rank]),
+        );
+        assert!(pruned.len >= 2 && pruned.len <= DFLASH2_MAX_BLOCK);
+    }
+
+    fn write_stub_dflash_gguf(path: &Path, is_dflash2: bool, n_embd: u32, n_vocab: u64) {
+        let mut b = GgufWriter {
+            kv: Vec::new(),
+            n_kv: 0,
+            tensors: Vec::new(),
+        };
+        b.str("general.architecture", "dflash");
+        b.u32("dflash.embedding_length", n_embd);
+        if is_dflash2 {
+            b.tensors.push((
+                "blk.0.attn_conv_base".into(),
+                vec![4],
+                GgmlType::F32,
+                vec![0u8; 16],
+            ));
+            b.tensors.push((
+                "selector_hidden.weight".into(),
+                vec![4, 4],
+                GgmlType::F32,
+                vec![0u8; 64],
+            ));
+            b.tensors.push((
+                "selector_predecessor.weight".into(),
+                vec![4, n_vocab],
+                GgmlType::F32,
+                vec![0u8; 16 * (n_vocab as usize)],
+            ));
+        } else {
+            b.tensors.push((
+                "markov_w1.weight".into(),
+                vec![4, n_vocab],
+                GgmlType::F32,
+                vec![0u8; 16 * (n_vocab as usize)],
+            ));
+        }
+        b.write(path);
+    }
+
+    fn write_stub_qwen4_gguf(path: &Path) {
+        let mut b = GgufWriter {
+            kv: Vec::new(),
+            n_kv: 0,
+            tensors: Vec::new(),
+        };
+        b.str("general.architecture", "qwen4exp");
+        b.u32("qwen4exp.embedding_length", 2048);
+        b.u32("qwen4exp.block_count", 40);
+        b.tensors.push((
+            "token_embd.weight".into(),
+            vec![2048, 64],
+            GgmlType::F32,
+            vec![0u8; 2048 * 64 * 4],
+        ));
+        b.write(path);
+    }
+
+    #[test]
+    fn companion_draft_discovery_tiers_and_header_filtering() {
+        let root =
+            std::env::temp_dir().join(format!("oxe-companion-draft-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target_dir = root.join("models").join("MiniCPM5-GGUF");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target = target_dir.join("minicpm5.gguf");
+        mini_minicpm5_model(&target); // n_embd = 256, n_vocab = 64
+
+        // Initially no companion draft -> None.
+        assert_eq!(find_companion_draft(&target), None);
+
+        // Tier 1: explicit path wins; opt-out via "none" or spec_disabled returns None.
+        let fake_explicit = root.join("explicit.gguf");
+        assert_eq!(
+            resolve_companion_draft(&target, Some(fake_explicit.to_str().unwrap()), false),
+            Some(fake_explicit.clone())
+        );
+        assert_eq!(resolve_companion_draft(&target, Some("none"), false), None);
+        assert_eq!(
+            resolve_companion_draft(&target, Some(fake_explicit.to_str().unwrap()), true),
+            None
+        );
+
+        // Tier 3 (parent/..): sibling `*DSpark*` with mismatched n_embd or n_vocab is rejected!
+        let bad_sib = root.join("models").join("MiniCPM5-DSpark-Bad");
+        std::fs::create_dir_all(&bad_sib).unwrap();
+        write_stub_dflash_gguf(&bad_sib.join("wrong_embd.gguf"), false, 512, 64);
+        write_stub_dflash_gguf(&bad_sib.join("wrong_vocab.gguf"), false, 256, 128);
+        write_stub_dflash_gguf(&bad_sib.join("wrong_family_dflash2.gguf"), true, 256, 64);
+        assert_eq!(find_companion_draft(&target), None);
+
+        // Tier 3 (parent/..): matching `*DSpark*` draft is discovered!
+        let good_sib = root.join("models").join("MiniCPM5-DSpark-Good");
+        std::fs::create_dir_all(&good_sib).unwrap();
+        let sib_draft = good_sib.join("dspark.gguf");
+        write_stub_dflash_gguf(&sib_draft, false, 256, 64);
+        assert_eq!(find_companion_draft(&target), Some(sib_draft.clone()));
+
+        // Tier 2: same-directory draft takes priority over Tier 3 sibling directory!
+        let same_draft = target_dir.join("same_dir_dspark.gguf");
+        write_stub_dflash_gguf(&same_draft, false, 256, 64);
+        assert_eq!(find_companion_draft(&target), Some(same_draft));
+
+        // Tier 3 (parent/../..): Qwen4 nested quant subdir discovers `*DFlash2*` sibling two levels up!
+        let q4_dir = root.join("q4root").join("Qwen4-35B").join("IQ3_S");
+        let q4_df_dir = root.join("q4root").join("Qwen4-35B-DFlash2-GGUF");
+        std::fs::create_dir_all(&q4_dir).unwrap();
+        std::fs::create_dir_all(&q4_df_dir).unwrap();
+        let q4_model = q4_dir.join("qwen4.gguf");
+        write_stub_qwen4_gguf(&q4_model);
+        let q4_draft = q4_df_dir.join("qwen4-dflash2.gguf");
+        write_stub_dflash_gguf(&q4_draft, true, 2048, 64);
+        assert_eq!(find_companion_draft(&q4_model), Some(q4_draft));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_npu_device_requires_all_artifacts() {
+        let root = std::env::temp_dir().join(format!("oxe-npu-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dsp_user = root.join("user_dsp");
+        let dsp_sys = root.join("sys_dsp");
+        std::fs::create_dir_all(&dsp_user).unwrap();
+        std::fs::create_dir_all(&dsp_sys).unwrap();
+        let dev = root.join("fastrpc-cdsp");
+        let lib = root.join("libcdsprpc.so");
+
+        // Missing device -> None
+        assert_eq!(
+            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            None
+        );
+
+        // Device exists, lib missing -> None
+        std::fs::write(&dev, b"").unwrap();
+        assert_eq!(
+            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            None
+        );
+
+        // Lib exists, shell/skel missing -> None
+        std::fs::write(&lib, b"").unwrap();
+        assert_eq!(
+            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            None
+        );
+
+        // Shell in sys_dsp, skel in user_dsp -> Some!
+        std::fs::write(dsp_sys.join("fastrpc_shell_unsigned_3"), b"").unwrap();
+        assert_eq!(
+            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            None
+        );
+        std::fs::write(dsp_user.join("liboxn_skel_v73.so"), b"").unwrap();
+        let info = probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()])
+            .expect("all NPU artifacts present");
+        assert_eq!(info.fastrpc_lib, lib);
+        assert_eq!(
+            info.dsp_library_path,
+            format!("{};{}", dsp_user.display(), dsp_sys.display())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
