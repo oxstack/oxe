@@ -203,9 +203,9 @@ pub fn sam_enabled_from_env() -> bool {
 }
 
 /// Default maximum prompt tokens injected into MiniCPM5 DSpark KV on a single prefill
-/// (`OXE_DSPARK_MAX_CTX`, default `2048`; set `0` for unlimited). Prevents 5K+ prompts with
-/// short outputs from paying full-prompt DSpark KV injection latency.
-pub const DEFAULT_DSPARK_MAX_CTX: usize = 2048;
+/// (`OXE_DSPARK_MAX_CTX`, default `512`; set `0` for unlimited). Prevents 2K-5K+ prompts with
+/// short outputs from paying multi-hundred-ms DSpark KV injection latency during decode.
+pub const DEFAULT_DSPARK_MAX_CTX: usize = 512;
 
 /// Read `OXE_DSPARK_MAX_CTX` (default `2048`; `"0"` or `"unlimited"` disables the cap).
 pub fn dspark_max_ctx_from_env() -> usize {

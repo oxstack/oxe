@@ -1373,9 +1373,10 @@ fn main() {
             let qwen4_threads = if flash_threads_set {
                 flash_threads
             } else {
-                // Uncap verify across all Oryon cores (12 on Yoga, 8 on Mini); T=1 plain decode
-                // still hits the zero-barrier 8-expert L1-fused fast path inside `qwen4_experts`.
-                cpus.min(12)
+                // Keep decode/verify within <=8 cores (2 Oryon clusters on 12-core X Elite, 6 on
+                // 8-core X Plus) to avoid 3rd-cluster barrier overhead and OS/IO oversubscription
+                // on memory-bound T=1..8 steps, while batched prefill uses all cores (up to 16).
+                cpus.saturating_sub(2).clamp(4, 8)
             };
             let qwen4_threads_batch = if flash_threads_batch_set {
                 flash_threads_batch

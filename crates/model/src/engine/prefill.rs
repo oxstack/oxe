@@ -1308,8 +1308,13 @@ impl<'a> Engine<'a> {
         let dual_ok = {
             let env_on = std::env::var("OXE_DUAL_MICROBATCH")
                 .map(|v| v.trim() != "0")
-                .unwrap_or(true);
+                .unwrap_or(false);
+            let vk_active = !matches!(
+                crate::vk_attn::VkAttnMode::from_env(),
+                crate::vk_attn::VkAttnMode::Off
+            );
             env_on
+                && !vk_active
                 && d.arch == "minicpm5_moe"
                 && self.trace.is_none()
                 && self.attn_tiled
@@ -5440,6 +5445,7 @@ impl<'a> Engine<'a> {
         }
         ctx.barrier();
         unsafe { npu.pack_active_slice(1, pf.xn.p(n_a * de), tid, nth) };
+        ctx.barrier();
 
         // Wait & unpack uA attn_q+gate -> launch HMX uB attn_q+gate (act[1] already packed!)
         if tid == 0 && sub_a_qg {
@@ -5510,6 +5516,7 @@ impl<'a> Engine<'a> {
         }
         ctx.barrier();
         unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
+        ctx.barrier();
 
         // Wait & unpack uB attn_q+gate -> launch HMX uA attn_output (act[0] already packed!)
         if tid == 0 && sub_b_qg {
