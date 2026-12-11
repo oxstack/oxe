@@ -6202,7 +6202,7 @@ fn rope_neox_cache_init(
         let _ = n_ctx_train;
         let half = head_dim / 2;
         for i in 0..half {
-            let theta = (pos as f32) * freq_base.powf(-(2 * i) as f32 / head_dim as f32);
+            let theta = (pos as f32) * freq_base.powf(-((2 * i) as f32) / head_dim as f32);
             cache[2 * i] = theta.cos();
             cache[2 * i + 1] = theta.sin();
         }

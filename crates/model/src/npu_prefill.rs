@@ -1692,8 +1692,8 @@ impl Prefill {
         };
         let cpu_f32_matrices = cpu_f32.as_ref().map_or(0, |r| r.count());
         let ns = backend.sessions();
-        if ns != 1 {
-            return Err("npu prefill: initial proof supports exactly one PD".into());
+        if ns == 0 || ns > 8 {
+            return Err("npu prefill: backend session count must be 1..=8".into());
         }
         let pd_usage = Arc::new(PdUsage::new(ns));
         let backend = Box::new(BoundedBackend {
@@ -1719,7 +1719,7 @@ impl Prefill {
                 pack_threads: cfg.pack_threads,
                 cpu_rows_pct: 0,
                 weights: cfg.weights,
-                max_blob_bytes: 128 << 20,
+                max_blob_bytes: if ns > 1 { 32 << 20 } else { 128 << 20 },
                 audit: false,
                 act_bytes,
                 out_bytes,
@@ -1729,7 +1729,9 @@ impl Prefill {
 
         // Query MoE hardware capabilities upfront so we know which layers fuse `shexp` into slot 0.
         let moe_want = npu_moe_env_enabled() && plan.desc.has_moe_ffn();
-        let moe_supported = moe_want && ctx.supports_moe_ffn();
+        // Multi-session PDs use OXN_RES_PEROP where per-wave MoE VTCM acquire/release hurts
+        // throughput; keep MoE FFN offload for single-session OXN_RES_HOLD.
+        let moe_supported = moe_want && ns == 1 && ctx.supports_moe_ffn();
         let moe_slab_supported = moe_supported && ctx.supports_moe_ffn_slab();
         let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
         let moe_dims_ok = plan.desc.n_embd > 0
