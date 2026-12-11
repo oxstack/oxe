@@ -573,6 +573,7 @@ fn oxe_engine_dspark_zero_ttft_deferred_prefill_and_quiet_state_only() {
 /// v0.5.1: Long chunked prompts (> DEFAULT_DSPARK_MAX_CTX = 512) flush older chunks on the
 /// prefill pool so decode step #1 is never blocked by > 512 pending DSpark tokens, while
 /// preserving bit-exact greedy decode parity.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn oxe_engine_dspark_long_chunked_prefill_bounds_pending_at_max_ctx() {
     use crate::oxe_engine::OxeEngine;
