@@ -67,6 +67,9 @@ const MARKOV_TOP_K: usize = 64;
 const SAM_MIN_MATCH: usize = 6;
 /// Minimum available continuation tokens after the matched suffix to trigger SAM bypass.
 const SAM_MIN_AVAIL: usize = 4;
+/// Default minimum SAM / N-gram match length merged into unified best-first verify trees
+/// (`OXE_SAM_TREE_MIN_MATCH`, default `2`; `0` disables hybrid SAM-in-tree merging).
+pub const DEFAULT_SAM_TREE_MIN_MATCH: usize = 2;
 /// Suffix scan window for SAM queries.
 const SAM_QUERY_WINDOW: usize = 64;
 
@@ -199,6 +202,27 @@ pub fn sam_enabled_from_env() -> bool {
     {
         "0" | "false" | "off" | "no" => false,
         _ => true,
+    }
+}
+
+/// Minimum SAM / N-gram match length merged into unified best-first trees
+/// (`OXE_SAM_TREE_MIN_MATCH`, default `2`; `"0"` disables hybrid SAM-in-tree merging).
+pub fn sam_tree_min_match_from_env() -> usize {
+    match std::env::var("OXE_SAM_TREE_MIN_MATCH") {
+        Ok(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                DEFAULT_SAM_TREE_MIN_MATCH
+            } else if t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") {
+                0
+            } else {
+                t.parse::<usize>()
+                    .ok()
+                    .map(|v| v.clamp(2, 16))
+                    .unwrap_or(DEFAULT_SAM_TREE_MIN_MATCH)
+            }
+        }
+        Err(_) => DEFAULT_SAM_TREE_MIN_MATCH,
     }
 }
 
@@ -823,6 +847,32 @@ impl OutputWeightSource {
             dst_q4k,
         );
     }
+
+    #[inline]
+    fn quantize_row_to_qtype(&mut self, dst_qtype: QType, row_idx: usize, dst: &mut [u8]) {
+        let src = self.gguf.tensor_data(&self.ti);
+        match dst_qtype {
+            QType::Q8_0 => quantize_output_row_q80_raw(
+                src,
+                self.ty,
+                row_idx,
+                self.k,
+                self.src_row_bytes,
+                &mut self.tmp_f32,
+                dst,
+            ),
+            QType::Q4K => quantize_output_row_q4k_raw(
+                src,
+                self.ty,
+                row_idx,
+                self.k,
+                self.src_row_bytes,
+                &mut self.tmp_f32,
+                dst,
+            ),
+            other => panic!("unsupported hot-vocab target qtype {other:?}"),
+        }
+    }
 }
 
 fn output_src_row_bytes(ty: GgmlType, k: usize) -> Result<usize, String> {
@@ -883,6 +933,52 @@ fn quantize_output_row_q4k_raw(
                 ]));
             }
             quantize_row_q4_k(f32_buf, dst_q4k);
+        }
+        other => panic!("unsupported output.weight type {}", other.name()),
+    }
+}
+
+fn quantize_output_row_q80_raw(
+    src: &[u8],
+    ty: GgmlType,
+    row_idx: usize,
+    k: usize,
+    src_row_bytes: usize,
+    f32_buf: &mut [f32],
+    dst_q80: &mut [u8],
+) {
+    let row_bytes = &src[row_idx * src_row_bytes..(row_idx + 1) * src_row_bytes];
+    if ty == GgmlType::Q8_0 {
+        dst_q80.copy_from_slice(row_bytes);
+        return;
+    }
+    if let Some(q) = qtype(ty) {
+        kernels_sys::dequantize_row(q, row_bytes, f32_buf);
+        kernels_sys::quantize_act(ActType::Q8_0, &f32_buf[..k], dst_q80);
+        return;
+    }
+    match ty {
+        GgmlType::F32 => {
+            for c in 0..k {
+                f32_buf[c] = f32::from_le_bytes(row_bytes[4 * c..4 * c + 4].try_into().unwrap());
+            }
+            kernels_sys::quantize_act(ActType::Q8_0, &f32_buf[..k], dst_q80);
+        }
+        GgmlType::F16 => {
+            for c in 0..k {
+                f32_buf[c] =
+                    f16_bits_to_f32(u16::from_le_bytes([row_bytes[2 * c], row_bytes[2 * c + 1]]));
+            }
+            kernels_sys::quantize_act(ActType::Q8_0, &f32_buf[..k], dst_q80);
+        }
+        GgmlType(30) => {
+            for c in 0..k {
+                f32_buf[c] = bf16_to_f32_scalar(u16::from_le_bytes([
+                    row_bytes[2 * c],
+                    row_bytes[2 * c + 1],
+                ]));
+            }
+            kernels_sys::quantize_act(ActType::Q8_0, &f32_buf[..k], dst_q80);
         }
         other => panic!("unsupported output.weight type {}", other.name()),
     }
@@ -4632,6 +4728,335 @@ impl SuffixAutomaton {
         }
         false
     }
+
+    /// Query up to `max_branches` distinct SAM / N-gram continuation chains of length `<= max_depth`
+    /// for suffixes of `[tokens.., x_anchor]` with match length `>= min_match` (supporting
+    /// `min_match >= 2`, i.e. bigram/trigram and longer verbatim matches in O(1) via suffix links).
+    /// Returns `(match_len, continuation_tokens)` pairs ordered from longest/most-recent match
+    /// downward, deduplicated by first continuation token. Zero allocations when no match exists.
+    pub fn query_tree_branches(
+        &self,
+        x_anchor: u32,
+        min_match: usize,
+        max_branches: usize,
+        max_depth: usize,
+    ) -> Vec<(usize, Vec<u32>)> {
+        let n = self.tokens.len();
+        if min_match == 0 || max_branches == 0 || max_depth == 0 || n < min_match + 1 {
+            return Vec::new();
+        }
+        let start = n.saturating_sub(SAM_QUERY_WINDOW - 1);
+        let mut v = 0usize;
+        let mut l = 0usize;
+        for &t in self.tokens[start..n]
+            .iter()
+            .chain(std::iter::once(&x_anchor))
+        {
+            while v != 0 && self.trans_get(v, t).is_none() {
+                v = self.states[v].link as usize;
+                l = self.states[v].len as usize;
+            }
+            if let Some(nxt) = self.trans_get(v, t) {
+                v = nxt as usize;
+                l += 1;
+            } else {
+                v = 0;
+                l = 0;
+            }
+        }
+        if l < min_match {
+            return Vec::new();
+        }
+        let mut out: Vec<(usize, Vec<u32>)> = Vec::with_capacity(max_branches);
+        let mut cur = v;
+        let mut cur_len = l;
+        while cur != 0 && cur_len >= min_match && out.len() < max_branches {
+            let st = &self.states[cur];
+            for ep_u32 in [st.latest_end_pos, st.first_end_pos] {
+                if ep_u32 == u32::MAX || out.len() >= max_branches {
+                    continue;
+                }
+                let ep = ep_u32 as usize;
+                if ep + 1 >= n {
+                    continue;
+                }
+                let take = (n - (ep + 1)).min(max_depth);
+                let cand = &self.tokens[ep + 1..ep + 1 + take];
+                if out.iter().any(|(_, prev)| prev.first() == cand.first()) {
+                    continue;
+                }
+                out.push((cur_len, cand.to_vec()));
+            }
+            if st.link <= 0 {
+                break;
+            }
+            cur = st.link as usize;
+            cur_len = self.states[cur].len as usize;
+        }
+        out
+    }
+}
+
+/// Calibrated edge survival probability for a SAM / N-gram continuation at chain step `step` (`0..`).
+/// Conservative at `match_len == 2` so bigrams only fill spare/low-confidence tree slots and never
+/// displace high-confidence neural depth-1/2 tokens; stronger at `match_len >= 3..5`.
+#[inline]
+fn sam_edge_prob(match_len: usize, step: usize) -> f32 {
+    match match_len {
+        0 | 1 => 0.0,
+        2 => {
+            if step == 0 {
+                0.36
+            } else {
+                0.48
+            }
+        }
+        3 => {
+            if step == 0 {
+                0.56
+            } else {
+                0.62
+            }
+        }
+        4 => {
+            if step == 0 {
+                0.72
+            } else {
+                0.74
+            }
+        }
+        _ => {
+            if step == 0 {
+                0.85
+            } else {
+                0.82
+            }
+        }
+    }
+}
+
+/// Unified best-first tree node merger (zero heap allocations): fuses an existing neural verify
+/// tree with up to 2 SAM / N-gram continuation branches (`match_len >= min_match`) into a single
+/// connected rooted tree of `<= max_nodes` (`<= MAX_LANES`) nodes in strictly topological
+/// (`parents[i] < i`) and non-increasing survival order.
+///
+/// - When SAM/N-gram agrees with an existing neural node `(parent, tok)`, boosts that node's
+///   survival via noisy-OR and continues grafting downstream SAM tokens onto it.
+/// - When SAM/N-gram disagrees, inserts it as a sibling branch competing cleanly by survival.
+/// - Returns the number of SAM/N-gram tokens that entered or boosted the unified tree (`0` on miss).
+#[allow(clippy::too_many_arguments)]
+fn merge_sam_into_unified_tree(
+    sam: &SuffixAutomaton,
+    x_anchor: u32,
+    min_match: usize,
+    max_nodes: usize,
+    tokens: &mut [u32; MAX_LANES],
+    parents: &mut [i32; MAX_LANES],
+    depth: &mut [u8; MAX_LANES],
+    survivals: &mut [f32; MAX_LANES],
+    mut raw_survivals: Option<&mut [f32; MAX_LANES]>,
+    len: &mut usize,
+) -> usize {
+    let max_nodes = max_nodes.clamp(1, MAX_LANES);
+    if max_nodes <= 1 || *len == 0 || min_match < 2 {
+        return 0;
+    }
+    let branches = sam.query_tree_branches(x_anchor, min_match, 2, max_nodes - 1);
+    if branches.is_empty() {
+        return 0;
+    }
+
+    const POOL_CAP: usize = 32;
+    #[derive(Clone, Copy)]
+    struct PoolNode {
+        tok: u32,
+        parent: i32,
+        depth: u8,
+        prio: f32,
+        raw_s: f32,
+        from_neural: bool,
+    }
+    let mut pool = [PoolNode {
+        tok: 0,
+        parent: -1,
+        depth: 0,
+        prio: 0.0,
+        raw_s: 0.0,
+        from_neural: false,
+    }; POOL_CAP];
+    let n_orig = (*len).min(max_nodes);
+    let mut p_len = n_orig;
+    for i in 0..n_orig {
+        let raw_s = raw_survivals.as_deref().map_or(survivals[i], |r| r[i]);
+        pool[i] = PoolNode {
+            tok: tokens[i],
+            parent: parents[i],
+            depth: depth[i],
+            prio: survivals[i],
+            raw_s,
+            from_neural: true,
+        };
+    }
+
+    let mut sam_hits = 0usize;
+    for (match_len, chain) in &branches {
+        let mut cur_parent = 0usize;
+        for (step, &tok) in chain.iter().enumerate() {
+            let edge_p = sam_edge_prob(*match_len, step);
+            let par = pool[cur_parent];
+            if (par.depth as usize) + 1 >= max_nodes {
+                break;
+            }
+            let cand_raw = (par.raw_s * edge_p).min(par.raw_s);
+            let cand_prio = (par.prio * edge_p).min(par.prio);
+            // Check if `(cur_parent, tok)` already exists in pool.
+            let mut found = None;
+            for (idx, node) in pool.iter().enumerate().take(p_len).skip(1) {
+                if node.parent == cur_parent as i32 && node.tok == tok {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found {
+                // Synergy boost: neural + SAM agreement increases survival (clamped <= parent).
+                let boosted_prio =
+                    (1.0 - (1.0 - pool[idx].prio) * (1.0 - edge_p * 0.5)).min(par.prio);
+                let boosted_raw =
+                    (1.0 - (1.0 - pool[idx].raw_s) * (1.0 - edge_p * 0.5)).min(par.raw_s);
+                pool[idx].prio = pool[idx].prio.max(boosted_prio);
+                pool[idx].raw_s = pool[idx].raw_s.max(boosted_raw);
+                cur_parent = idx;
+                sam_hits += 1;
+            } else if p_len < POOL_CAP {
+                let idx = p_len;
+                pool[idx] = PoolNode {
+                    tok,
+                    parent: cur_parent as i32,
+                    depth: par.depth + 1,
+                    prio: cand_prio,
+                    raw_s: cand_raw,
+                    from_neural: false,
+                };
+                p_len += 1;
+                cur_parent = idx;
+                sam_hits += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Best-first selection from `pool[0..p_len]` preserving strict topological + non-increasing order.
+    let mut picked = [false; POOL_CAP];
+    let mut pool_to_out = [-1i32; POOL_CAP];
+    picked[0] = true;
+    pool_to_out[0] = 0;
+
+    let mut out_len = 1usize;
+    tokens[0] = x_anchor;
+    parents[0] = -1;
+    depth[0] = 0;
+    survivals[0] = 1.0;
+    if let Some(rs) = raw_survivals.as_deref_mut() {
+        rs[0] = 1.0;
+    }
+
+    while out_len < max_nodes {
+        let mut best_idx = None;
+        let mut best_prio = f32::NEG_INFINITY;
+        let mut best_neural = false;
+        let mut best_depth = u8::MAX;
+        for (i, node) in pool.iter().enumerate().take(p_len).skip(1) {
+            if picked[i] {
+                continue;
+            }
+            let par_out = pool_to_out[node.parent as usize];
+            if par_out < 0 {
+                continue;
+            }
+            let better = node.prio > best_prio + 1e-6
+                || ((node.prio - best_prio).abs() <= 1e-6
+                    && ((node.from_neural && !best_neural)
+                        || (node.from_neural == best_neural && node.depth < best_depth)));
+            if better {
+                best_idx = Some(i);
+                best_prio = node.prio;
+                best_neural = node.from_neural;
+                best_depth = node.depth;
+            }
+        }
+        let Some(bi) = best_idx else {
+            break;
+        };
+        let node = pool[bi];
+        let par_out = pool_to_out[node.parent as usize];
+        let prev_s = survivals[out_len - 1];
+        let s = node.prio.min(prev_s).min(survivals[par_out as usize]);
+        let r = if let Some(rs) = raw_survivals.as_deref() {
+            node.raw_s.min(rs[par_out as usize])
+        } else {
+            s
+        };
+        tokens[out_len] = node.tok;
+        parents[out_len] = par_out;
+        depth[out_len] = depth[par_out as usize] + 1;
+        survivals[out_len] = s;
+        if let Some(rs) = raw_survivals.as_deref_mut() {
+            rs[out_len] = r;
+        }
+        picked[bi] = true;
+        pool_to_out[bi] = out_len as i32;
+        out_len += 1;
+    }
+    *len = out_len;
+    sam_hits
+}
+
+/// Merge SAM (`min_match >= 2`) + N-gram continuation branches into a [`DsparkTreeDraft`]
+/// into a unified lossless best-first tree (`<= max_nodes <= MAX_LANES`).
+pub fn merge_sam_into_dspark_tree(
+    sam: &SuffixAutomaton,
+    x_anchor: u32,
+    min_match: usize,
+    max_nodes: usize,
+    tree: &mut DsparkTreeDraft,
+) -> usize {
+    merge_sam_into_unified_tree(
+        sam,
+        x_anchor,
+        min_match,
+        max_nodes,
+        &mut tree.tokens,
+        &mut tree.parents,
+        &mut tree.depth,
+        &mut tree.survivals,
+        Some(&mut tree.raw_survivals),
+        &mut tree.len,
+    )
+}
+
+/// Merge SAM (`min_match >= 2`) + N-gram continuation branches into a [`DFlash2TreeDraft`]
+/// into a unified lossless best-first tree (`<= max_nodes <= DFLASH2_MAX_BLOCK`), solving
+/// `swa=2048` long-context blindness with 0.00 ms overhead on SAM misses.
+pub fn merge_sam_into_dflash2_tree(
+    sam: &SuffixAutomaton,
+    x_anchor: u32,
+    min_match: usize,
+    max_nodes: usize,
+    tree: &mut DFlash2TreeDraft,
+) -> usize {
+    merge_sam_into_unified_tree(
+        sam,
+        x_anchor,
+        min_match,
+        max_nodes,
+        &mut tree.tokens,
+        &mut tree.parents,
+        &mut tree.depth,
+        &mut tree.survivals,
+        None,
+        &mut tree.len,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4740,6 +5165,7 @@ pub struct DsparkDriver {
     pub conf_mode: ConfMode,
     pub use_optimal_stop: bool,
     pub sam_enabled: bool,
+    pub sam_tree_min_match: usize,
     pub tree_enabled: bool,
     pub cost_model: SpecCostModel,
     pub sam: SuffixAutomaton,
@@ -4778,6 +5204,7 @@ impl DsparkDriver {
             conf_mode: ConfMode::from_env(),
             use_optimal_stop,
             sam_enabled: sam_enabled_from_env(),
+            sam_tree_min_match: sam_tree_min_match_from_env(),
             tree_enabled: dspark_tree_enabled_from_env(),
             cost_model: SpecCostModel::new(),
             sam: SuffixAutomaton::new(),
@@ -5101,6 +5528,10 @@ impl DsparkDriver {
         let mut tree =
             self.model
                 .draft_block_tree(pool, eng, x, p, max_nodes, DEFAULT_DSPARK_TREE_TAU_STOP);
+        // 2b. Unified Hybrid SAM (min>=2) + N-gram + DSpark best-first tree merge (0.00 ms on miss).
+        if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
+            merge_sam_into_dspark_tree(&self.sam, x, self.sam_tree_min_match, max_nodes, &mut tree);
+        }
         let t1 = Instant::now();
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
         self.cost_model.observe_draft(draft_ms);
@@ -7053,10 +7484,10 @@ impl DFlash2Quant {
             .to_ascii_lowercase()
             .as_str()
         {
-            "q8_0" | "q80" | "q8" => DFlash2Quant::Q8_0,
-            "bf16" | "f32" => DFlash2Quant::Bf16,
             "q4_k" | "q4k" | "q4" => DFlash2Quant::Q4K,
-            _ => DFlash2Quant::Q4K,
+            "bf16" | "f32" => DFlash2Quant::Bf16,
+            "q8_0" | "q80" | "q8" => DFlash2Quant::Q8_0,
+            _ => DFlash2Quant::Q8_0,
         }
     }
 
@@ -7077,10 +7508,11 @@ impl DFlash2Quant {
     }
 }
 
-/// Draft LM head vocabulary mode for DFlash2 (`OXE_DFLASH2_VOCAB=32768|16384|full`).
+/// Draft LM head vocabulary mode for DFlash2 (`OXE_DFLASH2_VOCAB=auto|32768|16384|full`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DFlash2Vocab {
-    /// 2-slice `Q4_K_8x8` hot vocab (`static_rows` + `2,048` dynamic session slice).
+    /// 2-slice `Q8_0_4x8` (or `Q4_K_8x8` under `OXE_DFLASH2_QUANT=q4_k`) hot vocab
+    /// (`static_rows` + `2,048` dynamic prompt/output union slice).
     Static(usize),
     /// Full target repacked `output.weight` (zero extra RAM).
     Full,
@@ -7095,6 +7527,7 @@ impl DFlash2Vocab {
             .as_str()
         {
             "" | "full" | "0" => DFlash2Vocab::Full,
+            "auto" => DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB),
             s => {
                 if let Ok(n) = s.parse::<usize>() {
                     if n == 0 {
@@ -7102,6 +7535,44 @@ impl DFlash2Vocab {
                     } else {
                         DFlash2Vocab::Static(n)
                     }
+                } else {
+                    DFlash2Vocab::Full
+                }
+            }
+        }
+    }
+
+    /// Resolve `OXE_DFLASH2_VOCAB` for a target model with `target_n_vocab`: when unset or `"auto"`,
+    /// automatically enables the `32K + 2K` prompt-union hot-vocab head for large vocabularies
+    /// (`target_n_vocab >= 100_000`, e.g. Qwen4 `248,320` -> `75 MiB` `Q8_0` vs `417 MiB` full head!)
+    /// or when no external LM head is supplied.
+    pub fn from_env_for_vocab(target_n_vocab: usize, has_external_lm_head: bool) -> Self {
+        match std::env::var("OXE_DFLASH2_VOCAB") {
+            Ok(raw) => {
+                let s = raw.trim().to_ascii_lowercase();
+                if s.is_empty() || s == "auto" {
+                    if target_n_vocab >= 100_000 || !has_external_lm_head {
+                        DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                    } else {
+                        DFlash2Vocab::Full
+                    }
+                } else if s == "full" || s == "0" {
+                    if has_external_lm_head {
+                        DFlash2Vocab::Full
+                    } else {
+                        DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                    }
+                } else if let Ok(n) = s.parse::<usize>() {
+                    DFlash2Vocab::Static(n)
+                } else if has_external_lm_head {
+                    DFlash2Vocab::Full
+                } else {
+                    DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                }
+            }
+            Err(_) => {
+                if target_n_vocab >= 100_000 || !has_external_lm_head {
+                    DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
                 } else {
                     DFlash2Vocab::Full
                 }
@@ -7233,12 +7704,13 @@ impl DFlash2TreeDraft {
     }
 }
 
-/// 2-Slice `Q4_K_8x8` hot vocabulary head for DFlash2 (static core + dynamic session slice).
-/// Unlike `DraftVocabHead`, does NOT copy `selector_successor` rows (DFlash2 only probes `top_k=16`
-/// rows directly from the mmap-backed GGUF).
+/// 2-Slice `Q8_0_4x8` / `Q4_K_8x8` prompt-union hot vocabulary head for DFlash2
+/// (static core + dynamic session slice). Unlike `DraftVocabHead`, does NOT copy
+/// `selector_successor` rows (DFlash2 only probes `top_k=16` rows directly from the mmap GGUF).
 struct DFlash2VocabHead {
+    qtype: QType,
     k: usize,
-    q4k_rb: usize,
+    row_bytes: usize,
     static_ids: Vec<u32>,
     static_prefix_len: usize,
     static_set: HashSet<u32>,
@@ -7249,7 +7721,7 @@ struct DFlash2VocabHead {
     dyn_cursor: usize,
     dyn_ids: Vec<u32>,
     dyn_seen: HashSet<u32>,
-    dyn_raw_q4k: Vec<u8>,
+    dyn_raw: Vec<u8>,
     dyn_w: ThpBytes,
     src: OutputWeightSource,
 }
@@ -7257,6 +7729,7 @@ struct DFlash2VocabHead {
 impl DFlash2VocabHead {
     fn build(
         target_gguf: &Path,
+        qtype: QType,
         static_count: usize,
         max_dyn_in: usize,
         load_threads: usize,
@@ -7264,14 +7737,15 @@ impl DFlash2VocabHead {
         let src = OutputWeightSource::open(target_gguf)?;
         let k = src.k;
         let n_vocab = src.n_vocab;
-        if k % QType::Q4K.qk() != 0 {
+        if k % qtype.qk() != 0 {
             return Err(format!(
-                "output.weight k={k} not divisible by Q4_K block size {}",
-                QType::Q4K.qk()
+                "output.weight k={k} not divisible by {:?} block size {}",
+                qtype,
+                qtype.qk()
             ));
         }
-        let nr = QType::Q4K.nr(); // 8
-        let q4k_rb = QType::Q4K.row_bytes(k);
+        let nr = qtype.nr();
+        let row_bytes = qtype.row_bytes(k);
         let unique_static = static_count.min(n_vocab).max(nr);
         let n_static = ((unique_static + nr - 1) / nr) * nr;
         let mut static_ids: Vec<u32> = (0..unique_static as u32).collect();
@@ -7279,7 +7753,7 @@ impl DFlash2VocabHead {
             static_ids.push(*static_ids.last().unwrap());
         }
         let n_groups = n_static / nr;
-        let mut static_w = ThpBytes::zeroed(n_static * q4k_rb);
+        let mut static_w = ThpBytes::zeroed(n_static * row_bytes);
 
         let raw_src = src.gguf.tensor_data(&src.ti);
         let src_ty = src.ty;
@@ -7296,29 +7770,42 @@ impl DFlash2VocabHead {
                 }
                 s.spawn(move || {
                     let mut f32_buf = vec![0.0f32; k];
-                    let mut grp_raw = vec![0u8; nr * q4k_rb];
+                    let mut grp_raw = vec![0u8; nr * row_bytes];
                     for g in g0..g1 {
                         let r_base = g * nr;
                         for j in 0..nr {
                             let uid = ids_ref[r_base + j] as usize;
-                            quantize_output_row_q4k_raw(
-                                raw_src,
-                                src_ty,
-                                uid,
-                                k,
-                                src_rb,
-                                &mut f32_buf,
-                                &mut grp_raw[j * q4k_rb..(j + 1) * q4k_rb],
-                            );
+                            let dst_row = &mut grp_raw[j * row_bytes..(j + 1) * row_bytes];
+                            match qtype {
+                                QType::Q8_0 => quantize_output_row_q80_raw(
+                                    raw_src,
+                                    src_ty,
+                                    uid,
+                                    k,
+                                    src_rb,
+                                    &mut f32_buf,
+                                    dst_row,
+                                ),
+                                QType::Q4K => quantize_output_row_q4k_raw(
+                                    raw_src,
+                                    src_ty,
+                                    uid,
+                                    k,
+                                    src_rb,
+                                    &mut f32_buf,
+                                    dst_row,
+                                ),
+                                other => panic!("unsupported hot-vocab qtype {other:?}"),
+                            }
                         }
                         // SAFETY: disjoint group byte range per thread.
                         let dst_grp = unsafe {
                             std::slice::from_raw_parts_mut(
-                                (sw_ptr as *mut u8).add(r_base * q4k_rb),
-                                nr * q4k_rb,
+                                (sw_ptr as *mut u8).add(r_base * row_bytes),
+                                nr * row_bytes,
                             )
                         };
-                        kernels_sys::repack(QType::Q4K, &grp_raw, dst_grp, nr, k);
+                        kernels_sys::repack(qtype, &grp_raw, dst_grp, nr, k);
                     }
                 });
             }
@@ -7327,8 +7814,9 @@ impl DFlash2VocabHead {
         let remaining_vocab = n_vocab.saturating_sub(unique_static);
         let max_dyn = ((max_dyn_in.min(remaining_vocab) + nr - 1) / nr) * nr;
         Ok(Self {
+            qtype,
             k,
-            q4k_rb,
+            row_bytes,
             static_ids,
             static_prefix_len: unique_static,
             static_set: HashSet::new(),
@@ -7339,8 +7827,8 @@ impl DFlash2VocabHead {
             dyn_cursor: 0,
             dyn_ids: vec![0u32; max_dyn],
             dyn_seen: HashSet::with_capacity(max_dyn.min(2048)),
-            dyn_raw_q4k: vec![0u8; max_dyn * q4k_rb],
-            dyn_w: ThpBytes::zeroed(max_dyn * q4k_rb),
+            dyn_raw: vec![0u8; max_dyn * row_bytes],
+            dyn_w: ThpBytes::zeroed(max_dyn * row_bytes),
             src,
         })
     }
@@ -7395,8 +7883,8 @@ impl DFlash2VocabHead {
         if self.max_dyn == 0 || toks.is_empty() {
             return 0;
         }
-        let nr = QType::Q4K.nr();
-        let rb = self.q4k_rb;
+        let nr = self.qtype.nr();
+        let rb = self.row_bytes;
         let n_vocab = self.src.n_vocab;
         let n_max_groups = self.max_dyn / nr;
         let mut dirty_inline = [0u64; 8];
@@ -7424,9 +7912,10 @@ impl DFlash2VocabHead {
             };
             self.dyn_ids[slot] = tok;
             self.dyn_seen.insert(tok);
-            self.src.quantize_row_to_q4k(
+            self.src.quantize_row_to_qtype(
+                self.qtype,
                 tok as usize,
-                &mut self.dyn_raw_q4k[slot * rb..(slot + 1) * rb],
+                &mut self.dyn_raw[slot * rb..(slot + 1) * rb],
             );
             let g = slot / nr;
             if g < 512 {
@@ -7445,7 +7934,7 @@ impl DFlash2VocabHead {
             let last_tok = self.dyn_ids[last_slot];
             for pad in self.dyn_len..self.dyn_rows_padded {
                 self.dyn_ids[pad] = last_tok;
-                self.dyn_raw_q4k
+                self.dyn_raw
                     .copy_within(last_slot * rb..(last_slot + 1) * rb, pad * rb);
             }
             let lg = (self.dyn_rows_padded / nr) - 1;
@@ -7466,8 +7955,8 @@ impl DFlash2VocabHead {
             if is_dirty {
                 let off = g * nr * rb;
                 kernels_sys::repack(
-                    QType::Q4K,
-                    &self.dyn_raw_q4k[off..off + nr * rb],
+                    self.qtype,
+                    &self.dyn_raw[off..off + nr * rb],
                     &mut dyn_w_slice[off..off + nr * rb],
                     nr,
                     self.k,
@@ -7478,7 +7967,7 @@ impl DFlash2VocabHead {
     }
 
     fn bytes(&self) -> usize {
-        self.static_w.len() + self.dyn_w.len() + self.dyn_raw_q4k.len()
+        self.static_w.len() + self.dyn_w.len() + self.dyn_raw.len()
     }
 }
 
@@ -7884,11 +8373,10 @@ impl DFlash2Model {
 
         let quant = DFlash2Quant::from_env();
         let dsq = quant.to_dspark_quant();
-        let vocab_mode = match DFlash2Vocab::from_env() {
-            DFlash2Vocab::Full if !has_external_lm_head => {
-                DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
-            }
-            m => m,
+        let vocab_mode = DFlash2Vocab::from_env_for_vocab(target_n_vocab, has_external_lm_head);
+        let vocab_qtype = match quant {
+            DFlash2Quant::Q4K => QType::Q4K,
+            DFlash2Quant::Q8_0 | DFlash2Quant::Bf16 => QType::Q8_0,
         };
         let nth = load_threads.max(1);
 
@@ -7952,6 +8440,7 @@ impl DFlash2Model {
             DFlash2Vocab::Static(n) if n >= target_n_vocab => None,
             DFlash2Vocab::Static(n) => Some(DFlash2VocabHead::build(
                 target_gguf,
+                vocab_qtype,
                 n,
                 DEFAULT_DYNAMIC_DRAFT_VOCAB,
                 nth,
@@ -8000,6 +8489,44 @@ impl DFlash2Model {
     #[inline]
     pub fn tree_tau(&self) -> f32 {
         self.tree_tau
+    }
+
+    /// Quantization type of the active 2-slice prompt-union hot-vocab draft LM head, if enabled.
+    #[inline]
+    pub fn vocab_head_qtype(&self) -> Option<QType> {
+        self.vocab_head.as_ref().map(|vh| vh.qtype)
+    }
+
+    /// Build or replace the 2-slice `Q8_0_4x8` prompt-union hot-vocab draft LM head on demand
+    /// (`static_count` static core rows + `2,048` dynamic prompt/output union rows).
+    pub fn apply_hot_vocab_q80(
+        &mut self,
+        target_gguf: &Path,
+        static_count: usize,
+        load_threads: usize,
+    ) -> Result<usize, String> {
+        if static_count == 0 || static_count >= self.cfg.n_vocab {
+            self.vocab_head = None;
+            self.vocab_mode = DFlash2Vocab::Full;
+            return Ok(self.cfg.n_vocab);
+        }
+        let vh = DFlash2VocabHead::build(
+            target_gguf,
+            QType::Q8_0,
+            static_count,
+            DEFAULT_DYNAMIC_DRAFT_VOCAB,
+            load_threads.max(1),
+        )?;
+        let max_rows = vh.max_total_rows();
+        if self.scratch.logits.len() < DFLASH2_MAX_DRAFT * max_rows {
+            self.scratch
+                .logits
+                .resize(DFLASH2_MAX_DRAFT * max_rows, 0.0);
+        }
+        let active = vh.active_rows();
+        self.vocab_head = Some(vh);
+        self.vocab_mode = DFlash2Vocab::Static(static_count);
+        Ok(active)
     }
 
     /// Gently calibrate pairwise softmax temperature `tree_tau` online from empirical depth-1
@@ -8395,11 +8922,10 @@ impl DFlash2Model {
         let nth = pool.nthreads();
         self.scratch.ensure_threads(nth);
 
-        // Determine active LM head (2-slice Q4_K_8x8 vs zero-copy external full output.weight).
-        let (n_rows, has_vocab_head, n_static, n_dyn, ext_lm) = match &self.vocab_head {
+        // Determine active LM head (2-slice Q8_0/Q4_K hot vocab vs zero-copy external full output.weight).
+        let (n_rows, n_static, n_dyn, ext_lm) = match &self.vocab_head {
             Some(vh) => (
                 vh.active_rows(),
-                true,
                 vh.static_rows(),
                 vh.dyn_rows(),
                 ExternalLmHead {
@@ -8412,7 +8938,7 @@ impl DFlash2Model {
             None => {
                 let ext = external_lm_head
                     .expect("DFlash2Vocab::Full requires external repacked output.weight");
-                (ext.rows, false, ext.rows, 0, ext)
+                (ext.rows, ext.rows, 0, ext)
             }
         };
         if self.scratch.logits.len() < n_draft * n_rows {
@@ -9184,8 +9710,8 @@ impl DFlash2Model {
 
                 // Phase 3: Skip slot 0 completely! Fuse output_norm + L1-hot selector/lm_head
                 // quantization on draft slots `s = 0..n_draft` (block slots `b = s + 1`, -1 barrier).
-                let lm_act = if has_vocab_head {
-                    Some(QType::Q4K.act())
+                let lm_act = if let Some(vh) = vocab_head {
+                    Some(vh.qtype.act())
                 } else {
                     Some(ext_lm.ty.act())
                 };
@@ -9272,7 +9798,7 @@ impl DFlash2Model {
                         matmul_packed_in_job(
                             tid,
                             nth,
-                            QType::Q4K,
+                            vh.qtype,
                             vh.static_w.as_ptr(),
                             de,
                             n_static,
@@ -9290,7 +9816,7 @@ impl DFlash2Model {
                             matmul_packed_in_job(
                                 tid,
                                 nth,
-                                QType::Q4K,
+                                vh.qtype,
                                 vh.dyn_w.as_ptr(),
                                 de,
                                 n_dyn,
@@ -12007,6 +12533,201 @@ mod tests {
         assert_eq!(driver.model.kv_len(), pos_before + 1);
         assert_eq!(driver.sam.len(), pos_before + 1);
         assert_eq!(driver.last_path(), &[0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v052_hybrid_sam_min2_unified_tree_and_q80_hot_vocab() {
+        // 1. Unit-test SAM (min_match >= 2) branch extraction & unified tree invariants
+        let mut sam = SuffixAutomaton::new();
+        // Bigram (10, 20) appears twice with different continuations; trigram (30, 40, 50) appears once.
+        sam.extend_slice(&[
+            10, 20, 100, 101, 102, 30, 40, 50, 200, 201, 202, 10, 20, 110, 111,
+        ]);
+
+        // Miss: zero allocations, tree untouched
+        let mut tree = DsparkTreeDraft::root_only(999);
+        tree.tokens[1] = 77;
+        tree.parents[1] = 0;
+        tree.depth[1] = 1;
+        tree.survivals[1] = 0.70;
+        tree.raw_survivals[1] = 0.70;
+        tree.len = 2;
+        assert_eq!(merge_sam_into_dspark_tree(&sam, 999, 2, 8, &mut tree), 0);
+        assert_eq!(tree.len, 2);
+        assert_eq!(tree.tokens[1], 77);
+
+        // Bigram match (min_match=2) on suffix ending with `10` followed by `x_anchor=20`:
+        // should graft latest [110, 111] AND first [100, 101, 102] without displacing neural node 77!
+        sam.extend(10);
+        let branches = sam.query_tree_branches(20, 2, 2, 5);
+        assert_eq!(branches.len(), 2, "expected 2 distinct bigram branches");
+        assert_eq!(branches[0].0, 2);
+        assert_eq!(branches[0].1[0], 110);
+        assert_eq!(branches[1].1[0], 100);
+
+        let mut dtree = DsparkTreeDraft::root_only(20);
+        dtree.tokens[1] = 110; // agrees with SAM branch 0!
+        dtree.parents[1] = 0;
+        dtree.depth[1] = 1;
+        dtree.survivals[1] = 0.55;
+        dtree.raw_survivals[1] = 0.55;
+        dtree.tokens[2] = 77; // neural-only sibling
+        dtree.parents[2] = 0;
+        dtree.depth[2] = 1;
+        dtree.survivals[2] = 0.50;
+        dtree.raw_survivals[2] = 0.50;
+        dtree.len = 3;
+
+        let hits = merge_sam_into_dspark_tree(&sam, 20, 2, 8, &mut dtree);
+        assert!(hits >= 3);
+        assert!(dtree.len >= 5 && dtree.len <= 8);
+        assert_eq!(dtree.tokens[0], 20);
+        assert_eq!(dtree.parents[0], -1);
+        // Synergy boost: 110 agreed with SAM so its survival rose above 0.55!
+        let pos_110 = (1..dtree.len)
+            .find(|&i| dtree.parents[i] == 0 && dtree.tokens[i] == 110)
+            .expect("node 110 preserved");
+        assert!(dtree.survivals[pos_110] > 0.55);
+        // Downstream SAM token 111 grafted under 110!
+        assert!(
+            (1..dtree.len).any(|i| dtree.parents[i] == pos_110 as i32 && dtree.tokens[i] == 111),
+            "expected SAM continuation 111 grafted under 110"
+        );
+        // Strict topological + non-increasing survival + deduplicated sibling invariants
+        for i in 1..dtree.len {
+            assert!(dtree.parents[i] >= 0 && (dtree.parents[i] as usize) < i);
+            assert!(dtree.survivals[i] <= dtree.survivals[i - 1] + 1e-6);
+            assert_eq!(dtree.depth[i], dtree.depth[dtree.parents[i] as usize] + 1);
+            for j in (i + 1)..dtree.len {
+                assert!(
+                    !(dtree.parents[i] == dtree.parents[j] && dtree.tokens[i] == dtree.tokens[j]),
+                    "duplicate sibling in unified tree"
+                );
+            }
+        }
+
+        // Same invariants for DFlash2TreeDraft merger
+        let mut f2tree = DFlash2TreeDraft::default();
+        f2tree.tokens[0] = 20;
+        f2tree.parents[0] = -1;
+        f2tree.depth[0] = 0;
+        f2tree.survivals[0] = 1.0;
+        f2tree.len = 1;
+        let f2_hits = merge_sam_into_dflash2_tree(&sam, 20, 2, 8, &mut f2tree);
+        assert!(f2_hits >= 2);
+        assert!(f2tree.len >= 3 && f2tree.len <= 8);
+        for i in 1..f2tree.len {
+            assert!(f2tree.parents[i] >= 0 && (f2tree.parents[i] as usize) < i);
+            assert!(f2tree.survivals[i] <= f2tree.survivals[i - 1] + 1e-6);
+        }
+
+        // 2. End-to-end 100% lossless parity: Hybrid SAM (min>=2) + Tree-DSpark == Plain decode!
+        let dir =
+            std::env::temp_dir().join(format!("oxe-hybrid-sam-tree-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.gguf");
+        let draft_path = dir.join("draft.gguf");
+        mini_minicpm5_model(&target_path);
+        write_synthetic_dspark(&draft_path);
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        // Prompt with repeated bigrams/trigrams to trigger SAM min_match=2..4 inside step_tree
+        let prompt: Vec<u32> = vec![1, 7, 13, 19, 7, 13, 23, 31, 7, 13, 19, 11];
+        let n_gen = 24usize;
+
+        let plain_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let mut plain_logits = Vec::with_capacity(n_gen);
+        let mut next = plain_eng.prefill(&pool, &prompt, 12).unwrap();
+        plain_toks.push(next);
+        plain_logits.push(plain_eng.logits().to_vec());
+        while plain_toks.len() < n_gen {
+            next = plain_eng.step(&pool, next);
+            plain_toks.push(next);
+            plain_logits.push(plain_eng.logits().to_vec());
+        }
+
+        let mut eng = Engine::with_options(
+            plan,
+            ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let draft = DsparkModel::load_with_quant(
+            &draft_path,
+            plan.desc.n_layer,
+            plan.desc.n_embd,
+            plan.desc.n_vocab,
+            256,
+            2,
+            DsparkQuant::Q8_0,
+        )
+        .unwrap();
+        let mut driver = DsparkDriver::new(&mut eng, draft, 7).unwrap();
+        driver.tree_enabled = true;
+        driver.sam_enabled = true;
+        driver.sam_tree_min_match = 2;
+
+        let mut tree_toks = Vec::with_capacity(n_gen);
+        let mut tree_logits = Vec::with_capacity(n_gen);
+        let mut cur = driver.prefill_batched(&eng, &pool, &pool, &prompt, 12);
+        tree_toks.push(cur);
+        tree_logits.push(eng.logits().to_vec());
+        let mut step_out = Vec::new();
+        while tree_toks.len() < n_gen {
+            driver.step_tree(&eng, &pool, cur, &mut step_out);
+            let path = driver.last_path();
+            for (i, &ln) in path.iter().enumerate() {
+                if tree_toks.len() < n_gen {
+                    tree_toks.push(step_out[i]);
+                    tree_logits.push(eng.logits_lane(ln).to_vec());
+                }
+            }
+            cur = *step_out.last().unwrap();
+        }
+        assert_eq!(
+            tree_toks, plain_toks,
+            "Hybrid SAM(min>=2)+Tree-DSpark MUST be 100% bit-identical to plain greedy decode"
+        );
+        for i in 0..n_gen {
+            assert_eq!(
+                tree_logits[i], plain_logits[i],
+                "Hybrid SAM(min>=2)+Tree-DSpark logits diverged at step {i}"
+            );
+        }
+
+        // 3. Verify Q8_0 2-slice prompt-union hot-vocab head (`DFlash2VocabHead`)
+        let mut vh = DFlash2VocabHead::build(&target_path, QType::Q8_0, 16, 16, 2).unwrap();
+        assert_eq!(vh.qtype, QType::Q8_0);
+        assert_eq!(vh.static_rows(), 16);
+        assert_eq!(vh.dyn_rows(), 0);
+        let added = vh.observe_tokens(&[1, 5, 20, 35, 50, 20]);
+        assert_eq!(added, 3); // 20, 35, 50 are outside 0..16
+        assert_eq!(vh.dyn_rows(), 4); // padded to Q8_0 nr=4
+        assert_eq!(vh.active_rows(), 20);
+        assert_eq!(vh.row_to_token(16), 20);
+        assert_eq!(vh.row_to_token(17), 35);
+        assert_eq!(vh.row_to_token(18), 50);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

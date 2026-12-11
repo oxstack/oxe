@@ -137,4 +137,38 @@ void oxe_vl_q6k_1lane(int n, float * s, const void * vx, const void * vy, int nc
     ggml_gemv_q6_K_8x8_q8_K(n, s, 0, vx, vy, 1, nc);
 #endif
 }
+
+void oxe_vl_q80_1lane(int n, float * s, const void * vx, const void * vy, int nc) {
+#ifdef OXE_VL_HAVE_Q80
+    oxe_vl_q80_1lane_impl(n, s, vx, vy, nc);
+#else
+    ggml_gemv_q8_0_4x8_q8_0(n, s, 0, vx, vy, 1, nc);
+#endif
+}
+
+int oxe_vl_q5k_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
+#ifdef OXE_VL_HAVE_Q5K
+    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
+        return 0;
+    }
+    oxe_vl_gemv_q5_K(n, s, vx, y, nl, nc);
+    return 1;
+#else
+    (void) n; (void) s; (void) vx; (void) y; (void) nl; (void) nc;
+    return 0;
+#endif
+}
+
+int oxe_vl_q80_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
+#ifdef OXE_VL_HAVE_Q80
+    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
+        return 0;
+    }
+    oxe_vl_gemv_q8_0(n, s, vx, y, nl, nc);
+    return 1;
+#else
+    (void) n; (void) s; (void) vx; (void) y; (void) nl; (void) nc;
+    return 0;
+#endif
+}
 }  // extern "C"
