@@ -9,7 +9,7 @@
 //! compared in constant time; else 401.
 
 use crate::engine::Engine;
-use crate::service::{handle_hints, Reply, State};
+use crate::service::{handle_hints_with_key, Reply, State};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::HeaderMap;
@@ -161,6 +161,15 @@ impl Access {
     }
 
     fn key_ok(&self, headers: &HeaderMap) -> bool {
+        self.matched_key_hash_inner(headers).0
+    }
+
+    /// Constant-time API key check returning `(matched, per_process_key_hash)`.
+    /// When `self.keys` is empty, returns `(true, 0)`.
+    fn matched_key_hash_inner(&self, headers: &HeaderMap) -> (bool, u64) {
+        if self.keys.is_empty() {
+            return (true, 0);
+        }
         let bearer = headers
             .get_all("authorization")
             .iter()
@@ -178,12 +187,22 @@ impl Access {
         let given: Vec<Vec<u8>> = bearer.chain(xkey).collect();
         // check every (given, key) pair so the time does not depend on which key matched
         let mut ok = false;
+        let mut matched_hash = 0u64;
         for g in &given {
             for k in &self.keys {
-                ok |= ct_eq(g, k);
+                let m = ct_eq(g, k);
+                let h = crate::workspace_sam::hash_api_key(k);
+                let mask = (m as u64).wrapping_neg();
+                matched_hash = (matched_hash & !mask) | (h & mask);
+                ok |= m;
             }
         }
-        ok
+        (ok, matched_hash)
+    }
+
+    /// Per-process tenant hash for the matched API key (`0` when no API key is configured).
+    pub fn api_key_hash(&self, headers: &HeaderMap) -> u64 {
+        self.matched_key_hash_inner(headers).1
     }
 
     /// `Err((status, message))` when the request must be refused before routing.
@@ -394,6 +413,7 @@ async fn answer<E: Engine>(
     let hints = crate::service::Hints {
         snapshot_keep: snapshot_keep(req.headers()),
     };
+    let api_key_hash = access.api_key_hash(req.headers());
     let capacity = body_capacity(
         req.headers()
             .get(hyper::header::CONTENT_LENGTH)
@@ -403,8 +423,17 @@ async fn answer<E: Engine>(
         Ok(b) => b,
         Err(e) => return json_resp(400, &crate::api::error_json(400, &e)),
     };
-    match handle_hints(
-        st, &method, &path, &query, &body, session, turn_kind, ephemeral, hints,
+    match handle_hints_with_key(
+        st,
+        &method,
+        &path,
+        &query,
+        &body,
+        session,
+        turn_kind,
+        ephemeral,
+        hints,
+        api_key_hash,
     )
     .await
     {

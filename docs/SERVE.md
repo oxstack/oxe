@@ -106,12 +106,18 @@ oxe admission --model "$model" --ctx 65536 --json
 oxe models add "$model" --id qwen4-35b-a3b-local --ctx 65536
 ```
 
-The native `qwen4` engine runs the 40-layer text backbone plus built-in **`blk.40` MTP + 32K
-prompt-lookup speculative tree decoding** by default, stores compact `Q8_0`/`Q4_0` KV
-(`kv_bytes_per_position = 11520`, ~12.7 KiB/tok total), and streams the 11.5 GiB n-gram table
-from SSD via async `io_uring` `O_DIRECT` into a bounded 64 MiB Clock row cache. When pairing
-with `--oxe-npu-prefill device` (Hexagon v73 HMX + DualPipe), set `--ubatch-size 2048` for peak
-prefill throughput (`309–377 tok/s` across Snapdragon X Plus / X Elite).
+The native `qwen4` engine runs the 40-layer text backbone with strictly lossless **`Tree-DFlash2 +
+SAM-15 + WorkspaceSam`** speculative decoding when `Qwen4-35B-A3B-DFlash2-BF16.gguf` is placed next
+to the model (falling back to built-in `blk.40` MTP + 32K prompt-lookup when no DFlash2 file is
+present), stores compact `Q8_0`/`Q4_0` KV (`kv_bytes_per_position = 11520`, ~12.7 KiB/tok total),
+and streams the 11.5 GiB n-gram table from SSD via async `io_uring` `O_DIRECT` into a bounded
+64 MiB Clock row cache. For the best strictly-lossless Snapdragon setup, activate the BYO-SDK
+Hexagon v73 NPU kernel once via `tools/setup-hexagon-npu.sh --download` (optional Adreno/CPU
+clock tuning via `sudo tools/snapdragon-perf-tune.sh --apply`) and pass
+`--oxe-npu-prefill device --ubatch-size 2048` (`309–424 tok/s` prefill across Snapdragon X Plus /
+X Elite). For `MiniCPM5-15B-A2.5B` and `Nanbeige4.3-3B`, place `MiniCPM5-15B-A2.5B-DSpark.gguf` or
+`Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` alongside the base GGUF and set `OXE_VK_ATTN=1` alongside
+`--oxe-npu-prefill device --ubatch-size 2048`.
 
 Verified across both the Lenovo IdeaCentre Mini 01Q8X10 (8-core Snapdragon X Plus X1P42100,
 32 GiB) and Lenovo Yoga Slim 7x (12-core Snapdragon X Elite X1E80100, 32 GiB) on Omarchy Linux

@@ -68,15 +68,15 @@ __attribute__((noinline)) static void fuse_scale_inplace(float * a, float s, int
 }
 
 // A type can take this path when production would call its vec_dot with nrc = 1 for the given column count
-// (or when the weight is 8x8/4x8 i8mm repacked and nt <= 8).
+// (or when the weight is 8x8/4x8 i8mm repacked and nt <= FG_GRAPH_SLOTS).
 static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt, bool exact = false) {
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 8;
+        return nt >= 1 && nt <= 16;
     }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     if (!tr || !tr->vec_dot || !tr->from_float) return false;
     if (w->nb[0] != ggml_type_size(w->type)) return false;
-    if (exact) return nt >= 1 && nt <= 8;
+    if (exact) return nt >= 1 && nt <= 16;
     return tr->nrows == 1 || (nt % 2) == 1;
 }
 

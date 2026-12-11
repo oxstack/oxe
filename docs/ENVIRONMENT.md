@@ -82,9 +82,13 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_MTP_LOG` | model/src/mtp.rs | any value enables; unset: off | one stderr line per MTP prefill seeding | tuning |
 | `OXE_CLUSTER_STRIDE` | sched/src/placement.rs | `0` disables; `1` or unset: on | 3-cluster strided CPU pinning on 12-core Snapdragon X Elite so 4–8 thread pools span all 3 L2 clusters | tuning |
 | `OXE_DFLASH2_CONF_THRESH` | server/src/qwen4_engine.rs | float in `0..1`; unset: built-in adaptive default | confidence threshold for early-stopping Qwen4 DFlash2 speculative drafts | tuning |
+| `OXE_DFLASH2_CAUSAL` | model/src/dflash.rs | `1` / `0`; unset: GGUF `dflash.attention.causal` else `1` | optional causal attention mask override for DFlash2 drafters | experiment |
 | `OXE_DFLASH2_HOT_PREFIX` | server/src/qwen4_engine.rs | `0`/`full`/`off` disables; integer N (default `32768`) | adaptive zero-copy hot-vocab prefix size on `ExternalLmHead` (`32K -> 64K -> 128K -> full` auto-widen) | tuning |
 | `OXE_DFLASH2_HYBRID_TREE` | server/src/qwen4_engine.rs | `0` disables; `1` or unset: on | merges SAM (`min>=2`) + N-gram history branches into unified best-first DFlash2 verify trees | experiment |
+| `OXE_DFLASH2_MAX_CTX` | model/src/dflash.rs | integer or `0`/`unlimited`; default `8192` | caps KV ring buffer capacity for full-attention DFlash2 models omitting `sliding_window` | tuning |
+| `OXE_DFLASH2_MODEL` | server/src/oxe_engine.rs, server/src/qwen4_engine.rs | path to a DFlash2 GGUF | default DFlash2 draft model path when `--draft-model` is omitted | option |
 | `OXE_DFLASH2_QUANT` | model/src/dflash.rs | `f16`, `q8`, `q4_k`, or `auto`; default `q8_0` | weight precision of the Qwen4 DFlash2 drafter projections | experiment |
+| `OXE_DFLASH2_ROPE` | model/src/dflash.rs | `neox` or `norm`; default `neox` | optional RoPE layout override for DFlash2 drafters | experiment |
 | `OXE_DFLASH2_TAP_FEATURE` | model/src/dflash.rs | `1` / `0`; default `1` | toggle hidden-tap projection mode in Qwen4 DFlash2 | experiment |
 | `OXE_DFLASH2_TREE` | model/src/dflash.rs, server/src/qwen4_engine.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first tree verification for Qwen4 DFlash2 | experiment |
 | `OXE_DFLASH2_TREE_TAU` | model/src/dflash.rs | float in `0..1`; unset: built-in default | probability floor for expanding secondary tree branches in DFlash2 | tuning |
@@ -109,6 +113,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_SAM_TREE_MIN_MATCH` | model/src/dflash.rs | integer `2..=16` or `0`/`off`; default `2` | minimum SAM / N-gram match length merged into unified best-first verify trees | tuning |
 | `OXE_NANBEIGE_SPEC` | model/src/engine.rs | `0` disables; `1`/`sam` or unset: SAM-only; `loop1`: SAM + Loop-1 self-spec | enables zero-RAM lossless SAM (and optional Loop-1-cached self-speculation) for `Arch::Nanbeige` | option |
 | `OXE_MOE_FUSED` | model/src/engine.rs | `0` disables; `1` or unset: on | fused gate/up/SwiGLU/down MoE path in the `model` engine | experiment |
+| `OXE_SPEC_2BLOCK` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables conditional 2-block chained drafting (up to 14 drafts when `max_verify >= 12` and `S_7 >= 0.55`) | experiment |
 | `OXE_STRICT_T1_TAIL` | server/src/generate.rs | `1` enables; unset: off | forces single-token verification on final decode tail steps | experiment |
 | `OXE_THP` | model/src/weights.rs | `0` disables; `1` or unset: on | `MADV_HUGEPAGE` transparent huge pages on model weight and KV buffers | tuning |
 | `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables; `1` or unset: on | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`) | experiment |
@@ -116,6 +121,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXN_POLL_MODE` | npu/oxn/host/oxn_host.c | `0` disables; `1` or unset: `10000` µs poll window; integer `1..=10000` | enables Linux FastRPC `RPC_POLL_QOS` / `FASTRPC_POLL_MODE` polling (eliminates GLINK IRQ jitter) | tuning |
 | `OXN_W8A8` | oxn/src/wfmt.rs | `off`/`0` (default); `auto`, `1`/`2pass`, `3pass`, `nofwht` | enables Wave 5 45 TOPS INT8 HMX (`OXN_OP_GEMM_W8A8`) with FWHT-64 & dynamic per-row INT8 quant | experiment |
 | `OXE_WEIGHTS_BACKING` | model/src/weights.rs | `mmap`, `anon`, or `auto`; default `auto` | backing memory strategy for repacked model weight buffers | tuning |
+| `OXE_WORKSPACE_SAM` | server/src/workspace_sam.rs | `0` disables; `1` or unset: on | enables tenant-scoped cross-turn `WorkspaceSam` LRU (`SAM-15` bypass & hybrid tree grafting) | experiment |
 
 ## Flash engine (`qwen4exp`)
 

@@ -196,9 +196,10 @@ struct fg_model {
     int32_t ple_eos = 0;
 };
 
-// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP / prompt-lookup / DFlash2 verify = 2..8).
-// Plain T=1 keeps its own gallocr; all verify widths T=1..8 share ONE `verify_galloc` (-150..220 MiB RAM).
-constexpr int FG_GRAPH_SLOTS = 8;
+// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP / prompt-lookup / DFlash2 verify = 2..16).
+// Plain T=1 keeps its own gallocr; all verify widths T=1..16 share ONE `verify_galloc` and single-owner DecCache::meta
+// (switching verify_galloc_owner resets old_owner so at most one verify slot holds ~11.5 MiB meta at any time).
+constexpr int FG_GRAPH_SLOTS = 16;
 
 struct fg_ctx;
 
@@ -368,7 +369,7 @@ struct fg_ctx {
     } tree;
     // 2-bank zero-copy GDN state: bank 0 = s_l[il] (in sbuf), bank 1 = s_alt_ptr[il] (separate THP buffer).
     // Eliminates the 600 MiB dcs[4..7] verify snapshot buffers and 2x DRAM copy on T=1 decode & full-accept verify.
-    static constexpr int MAX_VERIFY_T = 8;
+    static constexpr int MAX_VERIFY_T = 16;
     // Progressive Mid-Verify Lane Dropping (100% lossless linear verify early-drop).
     std::atomic<int> active_lanes{0};
     float lane_surv[FG_GRAPH_SLOTS] = {};
@@ -2080,8 +2081,9 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         return nv + tree_vpools(t);
     };
 
+    constexpr int MAX_TREE_VPOOLS = (int) ((KPOOL - 1 + FG_GRAPH_SLOTS) / KPOOL) + 1;
     // Fast skip when every token has <= n_top_pool valid pools (context <= 2048): zero key reads/dots!
-    if (n_pool + (tree_vp_mode ? 3 : 0) <= n_top_pool) {
+    if (n_pool + (tree_vp_mode ? MAX_TREE_VPOOLS : 0) <= n_top_pool) {
         for (int64_t t = ith; t < nt; t += nth) {
             const uint16_t * pm = (const uint16_t *) ((const char *) pool_mask->data + (size_t) t * pool_mask->nb[1]);
             int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) t * dst->nb[1]);
@@ -2203,9 +2205,10 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 fg_qsa_emit_all_valid(pm_raw[t], n_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap, sh);
             } else {
                 int nvp = tree_vpools(t);
-                float vscores[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+                float vscores[MAX_TREE_VPOOLS];
+                for (int vp = 0; vp < MAX_TREE_VPOOLS; ++vp) vscores[vp] = -INFINITY;
                 if (nvp > 0) {
-                    for (int vp = 0; vp < nvp && vp < 4; ++vp) {
+                    for (int vp = 0; vp < nvp && vp < MAX_TREE_VPOOLS; ++vp) {
                         alignas(64) ggml_fp16_t vk[IDX_D];
                         if (fg_qsa_build_tree_vpool_key(sh->ctx, layer_il,
                                                         &sh->tree_tail[t][vp * KPOOL],
@@ -2323,9 +2326,10 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh);
             } else {
                 int nvp = tree_vpools(tb + j);
-                float vscores[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+                float vscores[MAX_TREE_VPOOLS];
+                for (int vp = 0; vp < MAX_TREE_VPOOLS; ++vp) vscores[vp] = -INFINITY;
                 if (nvp > 0) {
-                    for (int vp = 0; vp < nvp && vp < 4; ++vp) {
+                    for (int vp = 0; vp < nvp && vp < MAX_TREE_VPOOLS; ++vp) {
                         alignas(64) ggml_fp16_t vk[IDX_D];
                         if (fg_qsa_build_tree_vpool_key(sh->ctx, layer_il,
                                                         &sh->tree_tail[tb + j][vp * KPOOL],
@@ -8109,7 +8113,7 @@ static void fg_qsa_k_write_and_pool_op(ggml_tensor * dst, int ith, int nth, void
         const int64_t ring_mask = ring_cap - 1;
         const int64_t ii0       = (nt > 0) ? ii[0] : 0;
         bool is_contig          = (nt > 0) && (nt == 1 || ii[nt - 1] == ii0 + nt - 1);
-        if (is_contig && nt > 1 && nt <= 8) {
+        if (is_contig && nt > 1 && nt <= FG_GRAPH_SLOTS) {
             for (int64_t t = 1; t < nt; ++t) {
                 if (ii[t] != ii0 + t) {
                     is_contig = false;
@@ -8522,6 +8526,54 @@ void bf16_mm_op(ggml_tensor * dst, int ith, int nth, void *) {
     }
 }
 #endif
+
+// Tree-aware & lane-drop-aware GDN ssm_conv1d fallback for verify (especially T=9..16 or opts.fuse == 0).
+// Bitwise identical to ggml_compute_forward_ssm_conv_f32 (sumf = fmaf(row[tap], wt[k], sumf) from 0.0f).
+// src = {conv_input [SSM_CONV - 1 + nt, conv_ch] F32, conv_kernel [SSM_CONV, conv_ch] F32}.
+// dst = [conv_ch, nt, 1, 1] F32. ud = fg_ctx *.
+static void fg_ssm_conv_tree_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const fg_ctx * c = (const fg_ctx *) ud;
+    const ggml_tensor * inp = dst->src[0];
+    const ggml_tensor * w = dst->src[1];
+    const int64_t conv_ch = dst->ne[0];
+    const int64_t nt = dst->ne[1];
+    const int64_t ch0 = conv_ch * ith / nth;
+    const int64_t ch1 = conv_ch * (ith + 1) / nth;
+    if (ch0 >= ch1) return;
+
+    const bool is_tree = c && c->tree.active && nt <= FG_GRAPH_SLOTS;
+    const int64_t t_eff = (c && c->lane_drop_enabled != 0 && nt <= FG_GRAPH_SLOTS)
+        ? std::min<int64_t>(nt, std::max<int64_t>(1, c->active_lanes.load(std::memory_order_relaxed)))
+        : nt;
+    const char * ibase = (const char *) inp->data;
+    const size_t inb1 = inp->nb[1];
+    const char * wbase = (const char *) w->data;
+    const size_t wnb1 = w->nb[1];
+    char * dbase = (char *) dst->data;
+    const size_t dnb1 = dst->nb[1];
+
+    for (int64_t ch = ch0; ch < ch1; ++ch) {
+        const float * row = (const float *) (ibase + (size_t) ch * inb1);
+        const float * wt = (const float *) (wbase + (size_t) ch * wnb1);
+        for (int64_t t = 0; t < t_eff; ++t) {
+            float sumf = 0.0f;
+            if (is_tree) {
+                const int32_t * tp = c->tree.conv_tap[t];
+                for (int64_t k = 0; k < SSM_CONV; ++k) {
+                    sumf = std::fmaf(row[tp[k]], wt[k], sumf);
+                }
+            } else {
+                for (int64_t k = 0; k < SSM_CONV; ++k) {
+                    sumf = std::fmaf(row[t + k], wt[k], sumf);
+                }
+            }
+            ((float *) (dbase + (size_t) t * dnb1))[ch] = sumf;
+        }
+        for (int64_t t = t_eff; t < nt; ++t) {
+            ((float *) (dbase + (size_t) t * dnb1))[ch] = 0.0f;
+        }
+    }
+}
 
 // one ubatch's graph: the llm_graph_context pieces qwen4exp uses, nothing else
 // Tree-aware & prefill-vectorized PLE dilated conv1d + SiLU (Qwen4-35B-A3B decode, verify, and prefill).
@@ -10139,7 +10191,15 @@ struct G {
 #endif
         if (!conv_qkv_mix) {
             ggml_tensor * conv_input = build_conv_state_at(conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
-            ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+            ggml_tensor * conv_output_proper = nullptr;
+            if (vmode == 1 && conv_kernel_size == SSM_CONV && n_seqs == 1 &&
+                conv_input->type == GGML_TYPE_F32 && conv_kernel->type == GGML_TYPE_F32) {
+                ggml_tensor * ca[2] = {conv_input, conv_kernel};
+                conv_output_proper = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, n_seqs, 1,
+                                                    ca, 2, fg_ssm_conv_tree_op, GGML_N_TASKS_MAX, &c);
+            } else {
+                conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+            }
             cb(conv_output_proper, "conv_output_raw", il);
 #if defined(__ARM_NEON)
             if (fg_is_qwen4_fast(m) && conv_output_proper->type == GGML_TYPE_F32 && ggml_is_contiguous(conv_output_proper)) {
@@ -13471,7 +13531,8 @@ static bool ex_pure(const ggml_tensor * t) {
                    fun == bf16_mm_op || fun == bf16_pack_op ||
                    fun == mm_cols_op || fun == repack_moe_op ||
                    fun == fg_gdn_alpha_gate_op || fun == fg_tok_embd_op ||
-                   fun == fg_ple_conv_silu_op || fun == attn_part_op ||
+                   fun == fg_ple_conv_silu_op || fun == fg_ssm_conv_tree_op ||
+                   fun == attn_part_op ||
                    fun == attn_merge_op || fun == fg_pf_attn_fused_op ||
                    fun == expert_trampoline<FG_EXP_UP> ||
                    fun == expert_trampoline<FG_EXP_GATE> ||
@@ -14396,6 +14457,14 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         out = dslot->out;
     } else {
         if (dslot) {
+            // Single-owner DecCache::meta reclamation: all non-plain-T=1 slots share ONE `verify_galloc`,
+            // so switching owners invalidates old_owner's tensor->data anyway. Resetting old_owner BEFORE
+            // allocating `meta` guarantees at most ONE verify slot holds ~11.5 MiB meta at any time
+            // (0 MiB extra meta RAM when widening FG_GRAPH_SLOTS 8 -> 16, and -80 MiB vs keeping 8 slots!).
+            if (!use_plain_galloc && c->verify_galloc_owner && c->verify_galloc_owner != dslot) {
+                c->verify_galloc_owner->reset();
+                c->verify_galloc_owner = nullptr;
+            }
             dslot->reset(); // this width's previous graph is replaced
             if (c->verify_galloc_owner == dslot) c->verify_galloc_owner = nullptr;
             c->cur_bars = &dslot->bars;
@@ -14453,7 +14522,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     ggml_set_output(out);
     lap(0, tt);
     // Collapse redundant dcs arenas: dcs[0] (plain T=1) keeps its own gallocr; all verify widths
-    // T=1..8 (and any cached plain T=2..8) share ONE `verify_galloc` with owner tracking (-150..220 MiB).
+    // T=1..16 (and any cached plain T=2..16) share ONE `verify_galloc` with single-owner meta reclamation.
     ggml_gallocr_t ga = c->galloc;
     bool need_alloc = !reuse;
     if (dslot) {
@@ -14480,7 +14549,12 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         if (dslot) {
             dslot->ex_built = false;
             dslot->pool_init = false;
-            if (!use_plain_galloc) c->verify_galloc_owner = dslot;
+            if (!use_plain_galloc) {
+                if (c->verify_galloc_owner && c->verify_galloc_owner != dslot) {
+                    c->verify_galloc_owner->reset();
+                }
+                c->verify_galloc_owner = dslot;
+            }
         }
     }
     lap(1, tt);

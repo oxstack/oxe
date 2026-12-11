@@ -285,6 +285,75 @@ pub fn dflash2_tree_enabled_from_env() -> bool {
 /// Default survival floor for best-first tree expansion stopping (`tau_stop`).
 pub const DEFAULT_DFLASH2_TREE_TAU_STOP: f32 = 0.05;
 
+/// Maximum verify batch size supported by the stack-allocated 2D Tree-DP and concave MoE cost
+/// model (`1..=16`, matching v0.5.4 widened verify slots `{1..=16}`).
+pub const SPEC_TREE_MAX_VERIFY: usize = 16;
+
+/// Maximum candidate tree size fed into exact 2D Tree-DP (`Sequoia / OPT-Tree`).
+pub const TREE_DP_MAX_CAND: usize = 32;
+
+/// Minimum depth-7 survival `S_7` on Block 1 required to trigger Conditional 2-Block Chaining.
+pub const DEFAULT_SPEC_2BLOCK_MIN_S7: f32 = 0.55;
+
+/// Minimum verify batch budget (`max_verify`) required for Conditional 2-Block Chaining (`T <= 15`).
+pub const SPEC_2BLOCK_MIN_VERIFY: usize = 12;
+
+/// Default maximum context ring capacity for full-attention DFlash2 models that omit
+/// `dflash.attention.sliding_window` (e.g. `Nanbeige4.3-3B-Dflash2`), bounding KV RAM to ~160 MiB.
+pub const DEFAULT_DFLASH2_MAX_CTX: usize = 8192;
+
+/// Whether Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1|0`, default ON `1` when
+/// `max_verify >= 12` and Block 1 depth-7 survival `S_7 >= 0.55`) is enabled.
+pub fn spec_2block_enabled_from_env() -> bool {
+    match std::env::var("OXE_SPEC_2BLOCK")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "0" | "false" | "off" | "no" => false,
+        _ => true,
+    }
+}
+
+/// Gate condition for Conditional 2-Block Chaining:
+/// triggers a 2nd DSpark/DFlash2 micro-pass ONLY when enabled, SAM did not bypass,
+/// `max_verify >= 12`, and Block 1's un-bonused depth-7 survival `S_7 >= 0.55`.
+#[inline]
+pub fn should_chain_second_block(
+    enabled: bool,
+    sam_bypassed: bool,
+    max_verify: usize,
+    s7: f32,
+) -> bool {
+    enabled
+        && !sam_bypassed
+        && max_verify >= SPEC_2BLOCK_MIN_VERIFY
+        && s7.is_finite()
+        && s7 >= DEFAULT_SPEC_2BLOCK_MIN_S7
+}
+
+/// Read `OXE_DFLASH2_MAX_CTX` (default `8192`; `"0"` or `"unlimited"` disables the cap for
+/// full-attention DFlash2 models without `dflash.attention.sliding_window`).
+pub fn dflash2_max_ctx_from_env() -> usize {
+    match std::env::var("OXE_DFLASH2_MAX_CTX") {
+        Ok(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                DEFAULT_DFLASH2_MAX_CTX
+            } else if t == "0" || t.eq_ignore_ascii_case("unlimited") {
+                usize::MAX
+            } else {
+                t.parse::<usize>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(DEFAULT_DFLASH2_MAX_CTX)
+            }
+        }
+        Err(_) => DEFAULT_DFLASH2_MAX_CTX,
+    }
+}
+
 /// Returns `true` if `path` is a GGUF file with `general.architecture == "dflash"`.
 pub fn is_dflash_gguf(path: &Path) -> bool {
     let Ok(g) = Gguf::open(path) else {
@@ -400,12 +469,13 @@ fn sorted_gguf_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Deterministic companion draft auto-discovery for zero-config lossless speculation:
 /// 1. Same directory `*.gguf` with `general.architecture == "dflash"` and matching `n_embd` & `n_vocab`
-///    (and matching draft family: DFlash2 for Qwen4-35B, DSpark for MiniCPM5/other).
+///    (and matching draft family: DFlash2 for Qwen4-35B & Nanbeige, DSpark for MiniCPM5/other).
 /// 2. Sibling directories under `parent/..` and `parent/../..` whose name matches `*DFlash2*`
-///    (Qwen4) or `*DSpark*` (MiniCPM5/other), verified via GGUF header!
+///    (Qwen4 / Nanbeige) or `*DSpark*` (MiniCPM5/other), verified via GGUF header!
 pub fn find_companion_draft(model_path: &Path) -> Option<PathBuf> {
     let g = Gguf::open(model_path).ok()?;
     let (arch, is_qwen4, target_n_embd, target_n_vocab) = target_draft_shape(&g.header)?;
+    let expect_dflash2 = is_qwen4 || arch == "nanbeige";
     let model_dir = model_path.parent()?;
     let model_canon = std::fs::canonicalize(model_path).ok();
 
@@ -418,14 +488,14 @@ pub fn find_companion_draft(model_path: &Path) -> Option<PathBuf> {
         {
             continue;
         }
-        if draft_matches_target(&cand, is_qwen4, target_n_embd, target_n_vocab) {
+        if draft_matches_target(&cand, expect_dflash2, target_n_embd, target_n_vocab) {
             return Some(cand);
         }
     }
 
     // Tier 3: sibling directories under `parent/..` and `parent/../..` matching
-    // `*DFlash2*` (Qwen4) or `*DSpark*` (MiniCPM5).
-    let needle = if is_qwen4 {
+    // `*DFlash2*` (Qwen4 / Nanbeige) or `*DSpark*` (MiniCPM5).
+    let needle = if expect_dflash2 {
         "dflash2"
     } else if arch == "minicpm5_moe" || arch.starts_with("minicpm5") {
         "dspark"
@@ -456,7 +526,7 @@ pub fn find_companion_draft(model_path: &Path) -> Option<PathBuf> {
         dirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for d in dirs {
             for cand in sorted_gguf_files(&d) {
-                if draft_matches_target(&cand, is_qwen4, target_n_embd, target_n_vocab) {
+                if draft_matches_target(&cand, expect_dflash2, target_n_embd, target_n_vocab) {
                     return Some(cand);
                 }
             }
@@ -2311,7 +2381,7 @@ impl DsparkModel {
     }
 
     /// Run ONE single-job fused bidirectional block forward + 2-slice `lm_head` + parallel Top-64
-    /// + best-first pairwise tree expansion (`DsparkTreeDraft`, `len <= max_nodes <= 8`).
+    /// + best-first pairwise tree expansion (`DsparkTreeDraft`, `len <= max_nodes <= MAX_LANES`).
     pub fn draft_block_tree<P: Team + ?Sized>(
         &mut self,
         pool: &P,
@@ -2322,10 +2392,38 @@ impl DsparkModel {
         tau_stop: f32,
     ) -> DsparkTreeDraft {
         let max_nodes = max_nodes.clamp(1, MAX_LANES);
-        let max_d = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
+        let cand =
+            self.draft_block_candidate_tree(pool, target, x_anchor, pos, max_nodes, tau_stop);
         let mut tree = DsparkTreeDraft::root_only(x_anchor);
+        let n = cand.len.min(max_nodes);
+        tree.len = n;
+        for i in 1..n {
+            tree.tokens[i] = cand.tokens[i];
+            tree.parents[i] = cand.parents[i];
+            tree.depth[i] = cand.depth[i];
+            tree.raw_survivals[i] = cand.raw_survivals[i];
+            tree.survivals[i] = cand.raw_survivals[i].min(tree.survivals[i - 1]);
+        }
+        tree
+    }
+
+    /// Run ONE single-job fused bidirectional block forward + 2-slice `lm_head` + parallel Top-64
+    /// + rich best-first candidate tree expansion (`CandidateTree`, up to `TREE_DP_MAX_CAND = 32`
+    /// nodes) ready for exact Sequoia / OPT-Tree 2D Dynamic Programming!
+    pub fn draft_block_candidate_tree<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        target: &Engine,
+        x_anchor: u32,
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+    ) -> CandidateTree {
+        let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
+        let max_d = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
+        let mut cand = CandidateTree::root_only(x_anchor);
         if max_d == 0 {
-            return tree;
+            return cand;
         }
         let _ = self.draft_block_impl(
             pool,
@@ -2335,9 +2433,9 @@ impl DsparkModel {
             max_d,
             0.0,
             ConfMode::PerToken,
-            Some((&mut tree, max_nodes, tau_stop)),
+            Some((&mut cand, max_nodes, tau_stop)),
         );
-        tree
+        cand
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2350,13 +2448,13 @@ impl DsparkModel {
         max_drafts: usize,
         conf_thresh: f32,
         conf_mode: ConfMode,
-        tree_req: Option<(&mut DsparkTreeDraft, usize, f32)>,
+        tree_req: Option<(&mut CandidateTree, usize, f32)>,
     ) -> (Vec<u32>, Vec<f32>) {
         let max_d = max_drafts.min(self.cfg.max_draft_tokens());
         if max_d == 0 {
             return (Vec::new(), Vec::new());
         }
-        debug_assert_eq!(self.kv_len(), pos);
+        debug_assert!(self.kv_len() <= pos);
 
         // If a long SAM streak accumulated > 8 pending tokens, flush the bulk first.
         if self.pending_count > MAX_LANES {
@@ -2412,7 +2510,7 @@ impl DsparkModel {
         let i_beg = if self.cfg.sample_from_anchor { 0 } else { 1 };
         let use_top64 = self.markov_mode == MarkovMode::Top64 || tree_req.is_some();
         let (tree_out_ptr, tree_max_nodes, tree_tau_stop) = match tree_req {
-            Some((t, mn, ts)) => ((t as *mut DsparkTreeDraft) as usize, mn, ts),
+            Some((t, mn, ts)) => ((t as *mut CandidateTree) as usize, mn, ts),
             None => (0usize, 0usize, 0.0f32),
         };
         let embd_ref = *target.weights().get(target.plan.embd);
@@ -3210,7 +3308,7 @@ impl DsparkModel {
                                     u_norm_ptr as *const f32,
                                     n_blk * de,
                                 );
-                                let (tree, evals) = dspark_select_tree(
+                                let (cand, evals) = dspark_select_candidate_tree(
                                     x_anchor,
                                     tree_max_nodes,
                                     i_beg,
@@ -3228,8 +3326,8 @@ impl DsparkModel {
                                     tree_tau_stop,
                                     w1_f32,
                                 );
-                                *(out_len_ptr as *mut usize) = tree.len.saturating_sub(1);
-                                *(tree_out_ptr as *mut DsparkTreeDraft) = tree;
+                                *(out_len_ptr as *mut usize) = cand.len.saturating_sub(1);
+                                *(tree_out_ptr as *mut CandidateTree) = cand;
                                 *(top64_evals_ptr as *mut u64) = evals;
                                 if let Some(t4) = t_p4 {
                                     *(prof_ptr as *mut u64).add(5) =
@@ -3330,6 +3428,9 @@ impl DsparkModel {
         if use_top64 {
             self.bb_rows_eval += top64_evals;
             self.bb_rows_total += (out_len * n_rows) as u64;
+            if tree_out_ptr != 0 {
+                return (Vec::new(), Vec::new());
+            }
             let drafts = out_drafts[..out_len].to_vec();
             let confs = out_confs[..out_len].to_vec();
             return (drafts, confs);
@@ -3456,7 +3557,7 @@ impl DsparkTreeDraft {
 ///   and non-increasing `survivals[0] >= survivals[1] >= ... >= survivals[len - 1]`.
 /// - Guarantees strictly topological order (`parents[i] < i`) and deduplicates under each parent.
 #[allow(clippy::too_many_arguments)]
-fn dspark_select_tree(
+fn dspark_select_candidate_tree(
     x_anchor: u32,
     max_nodes: usize,
     i_beg: usize,
@@ -3473,13 +3574,12 @@ fn dspark_select_tree(
     conf_proj_b: f32,
     tau_stop: f32,
     w1_f32: &mut [f32],
-) -> (DsparkTreeDraft, u64) {
+) -> (CandidateTree, u64) {
     const ROOT_BRANCH_K: usize = 4;
     const CHILD_BRANCH_K: usize = 3;
-    // Siblings share parent context & MoE experts; 1.15 * 0.5 = 0.575 < 1.0 guarantees
-    // `prio(child) <= prio(parent)` for every child, preserving strictly non-increasing survival!
+    // Siblings share parent context & MoE experts; kept strictly internal to frontier ordering!
     const SIBLING_COST_BONUS: f32 = 1.15;
-    const FRONTIER_CAP: usize = 32;
+    const FRONTIER_CAP: usize = 64;
 
     #[derive(Clone, Copy)]
     struct FrontierNode {
@@ -3490,8 +3590,8 @@ fn dspark_select_tree(
         prio: f32,
     }
 
-    let max_nodes = max_nodes.clamp(1, MAX_LANES);
-    let mut out = DsparkTreeDraft::root_only(x_anchor);
+    let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
+    let mut out = CandidateTree::root_only(x_anchor);
     if max_nodes <= 1 || n_draft == 0 {
         return (out, 0);
     }
@@ -3674,11 +3774,9 @@ fn dspark_select_tree(
             continue;
         }
         let idx = out.len;
-        let surv = v.prio.min(out.survivals[idx - 1]);
         out.tokens[idx] = v.tok;
         out.parents[idx] = v.parent;
         out.depth[idx] = v.depth;
-        out.survivals[idx] = surv;
         out.raw_survivals[idx] = v.raw_s;
         out.len = idx + 1;
 
@@ -3688,13 +3786,65 @@ fn dspark_select_tree(
                 v.tok,
                 v.depth as usize,
                 v.raw_s,
-                surv,
+                v.prio,
                 CHILD_BRANCH_K,
                 &mut frontier,
                 &mut f_len,
                 &mut evals,
             );
         }
+    }
+    (out, evals)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn dspark_select_tree(
+    x_anchor: u32,
+    max_nodes: usize,
+    i_beg: usize,
+    n_draft: usize,
+    de: usize,
+    rank: usize,
+    top64_glob: &[(u32, f32)],
+    top64_cnts: &[usize],
+    u_norm: &[f32],
+    markov_w1: &[u16],
+    markov_w2: &[u16],
+    draft_head: Option<&DraftVocabHead>,
+    conf_proj_w: Option<&[f32]>,
+    conf_proj_b: f32,
+    tau_stop: f32,
+    w1_f32: &mut [f32],
+) -> (DsparkTreeDraft, u64) {
+    let max_nodes = max_nodes.clamp(1, MAX_LANES);
+    let (cand, evals) = dspark_select_candidate_tree(
+        x_anchor,
+        max_nodes,
+        i_beg,
+        n_draft,
+        de,
+        rank,
+        top64_glob,
+        top64_cnts,
+        u_norm,
+        markov_w1,
+        markov_w2,
+        draft_head,
+        conf_proj_w,
+        conf_proj_b,
+        tau_stop,
+        w1_f32,
+    );
+    let mut out = DsparkTreeDraft::root_only(x_anchor);
+    let n = cand.len.min(max_nodes);
+    out.len = n;
+    for i in 1..n {
+        out.tokens[i] = cand.tokens[i];
+        out.parents[i] = cand.parents[i];
+        out.depth[i] = cand.depth[i];
+        out.raw_survivals[i] = cand.raw_survivals[i];
+        out.survivals[i] = cand.raw_survivals[i].min(out.survivals[i - 1]);
     }
     (out, evals)
 }
@@ -4072,26 +4222,264 @@ pub fn exact_markov_argmax_parallel<P: Team + ?Sized>(
 // ---------------------------------------------------------------------------
 
 /// Online throughput cost model for optimal draft-length stopping:
-///   `k* = argmax_{k in 0..=max_d} (1 + sum_{i=1}^k S_i) / (T_draft + V(k + 1))`
-/// where `S_i = prod_{j<=i} p_j` uses calibrated `conf_proj` probabilities and EWMA
-/// `draft_ms` / `verify_ms(M)` (`M = 1..=MAX_LANES`).
+/// Online concave MoE expert-union speculative verify cost model & exact Sequoia/OPT-Tree 2D DP:
+///
+/// Models verify latency for batch size `M in 1..=16` with `s` sibling branches as:
+///   `V_concave(M, s) = V_fixed + c_exp * U_{E,K}((M - s) + sibling_alpha * s) + c_tok * (M - 1)`
+/// where `U_{E,K}(n_eff) = E * (1 - (1 - K / E)^n_eff)` is the analytical expected distinct
+/// routed expert union per MoE layer (`E = n_expert`, `K = n_expert_used`; defaults to MiniCPM5
+/// `160E/top-16` with cold-start prior `V_fixed = 10.41, c_exp = 0.443, c_tok = 0.55,
+/// sibling_alpha = 0.65`, where `dV/dT` drops `3.4x` from `6.93 ms/tok` at `T=2` to `2.01 ms/tok`
+/// at `T=16`). For dense models (`E == 0`, e.g. Nanbeige4.3-3B), `c_exp = 0`.
 #[derive(Clone, Debug)]
 pub struct SpecCostModel {
     /// EWMA neural draft time (ms).
     pub draft_ms: f64,
     draft_obs: u32,
-    /// Per-batch-size (`M = 1..=MAX_LANES`) EWMA verify time (ms).
-    verify_ms: [f64; MAX_LANES + 1],
-    verify_obs: [u32; MAX_LANES + 1],
-    /// Online linear verify latency model `V(M) = v_base + v_slope * (M - 1)` for unobserved `M`.
-    v_base: f64,
-    v_slope: f64,
+    /// Per-batch-size (`M = 1..=SPEC_TREE_MAX_VERIFY`) EWMA linear-chain verify time (ms).
+    verify_ms: [f64; SPEC_TREE_MAX_VERIFY + 1],
+    verify_obs: [u32; SPEC_TREE_MAX_VERIFY + 1],
+    /// MoE geometry (`n_expert == 0` for dense targets).
+    n_expert: usize,
+    n_expert_used: usize,
+    /// Online-calibrated concave verify model parameters `(V_fixed, c_exp, c_tok, sibling_alpha)`.
+    v_fixed: f64,
+    c_exp: f64,
+    c_tok: f64,
+    sibling_alpha: f64,
+    /// Cold-start priors kept for single-observation scaling & damped 3x3 refit.
+    prior_v_fixed: f64,
+    prior_c_exp: f64,
+    prior_c_tok: f64,
     /// Online confidence calibration (`cal_acc / cal_pred`).
     cal_pred_sum: f64,
     cal_acc_sum: f64,
     /// Per-slot fallback empirical conditional acceptance when `conf_proj` is absent.
-    slot_succ: [f64; MAX_LANES],
-    slot_tries: [f64; MAX_LANES],
+    slot_succ: [f64; SPEC_TREE_MAX_VERIFY],
+    slot_tries: [f64; SPEC_TREE_MAX_VERIFY],
+}
+
+/// Fixed-capacity stack candidate tree (`<= TREE_DP_MAX_CAND = 32` nodes, zero heap allocations)
+/// fed into exact 2D Tree-DP ([`SpecCostModel::select_optimal_subtree_2d`]).
+///
+/// Node `0` is the anchor (`parents[0] = -1, depth[0] = 0, raw_survivals[0] = 1.0`).
+/// Nodes `1..len` are strictly topological (`0 <= parents[i] < i`) with exact un-bonused joint
+/// survival probabilities `raw_survivals[i] = prod_{e on root->i} p(e)`.
+#[derive(Clone, Copy, Debug)]
+pub struct CandidateTree {
+    pub tokens: [u32; TREE_DP_MAX_CAND],
+    pub parents: [i32; TREE_DP_MAX_CAND],
+    pub depth: [u8; TREE_DP_MAX_CAND],
+    pub raw_survivals: [f32; TREE_DP_MAX_CAND],
+    pub len: usize,
+}
+
+impl Default for CandidateTree {
+    fn default() -> Self {
+        Self {
+            tokens: [0; TREE_DP_MAX_CAND],
+            parents: [-1; TREE_DP_MAX_CAND],
+            depth: [0; TREE_DP_MAX_CAND],
+            raw_survivals: [0.0; TREE_DP_MAX_CAND],
+            len: 0,
+        }
+    }
+}
+
+impl CandidateTree {
+    #[inline]
+    pub fn root_only(x_anchor: u32) -> Self {
+        let mut out = Self::default();
+        out.tokens[0] = x_anchor;
+        out.parents[0] = -1;
+        out.depth[0] = 0;
+        out.raw_survivals[0] = 1.0;
+        out.len = 1;
+        out
+    }
+
+    /// Push one child node (returns its index if capacity allows and parent is valid).
+    #[inline]
+    pub fn push(&mut self, parent: usize, tok: u32, raw_survival: f32) -> Option<usize> {
+        if self.len == 0 || self.len >= TREE_DP_MAX_CAND || parent >= self.len {
+            return None;
+        }
+        // Deduplicate under the same parent.
+        if (1..self.len).any(|i| self.parents[i] == parent as i32 && self.tokens[i] == tok) {
+            return None;
+        }
+        let idx = self.len;
+        self.tokens[idx] = tok;
+        self.parents[idx] = parent as i32;
+        self.depth[idx] = self.depth[parent].saturating_add(1);
+        self.raw_survivals[idx] = raw_survival.clamp(0.0, self.raw_survivals[parent]);
+        self.len = idx + 1;
+        Some(idx)
+    }
+
+    /// Build a `CandidateTree` from an existing `DsparkTreeDraft`.
+    pub fn from_dspark_tree(tree: &DsparkTreeDraft) -> Self {
+        let n = tree.len.min(TREE_DP_MAX_CAND);
+        let mut out = Self::default();
+        out.len = n;
+        for i in 0..n {
+            out.tokens[i] = tree.tokens[i];
+            out.parents[i] = tree.parents[i];
+            out.depth[i] = tree.depth[i];
+            out.raw_survivals[i] = if i == 0 {
+                1.0
+            } else if tree.raw_survivals[i] > 0.0 {
+                tree.raw_survivals[i]
+            } else {
+                tree.survivals[i]
+            };
+        }
+        out
+    }
+
+    /// Build a `CandidateTree` from an existing `DFlash2TreeDraft`.
+    pub fn from_dflash2_tree(tree: &DFlash2TreeDraft) -> Self {
+        let n = tree.len.min(TREE_DP_MAX_CAND);
+        let mut out = Self::default();
+        out.len = n;
+        for i in 0..n {
+            out.tokens[i] = tree.tokens[i];
+            out.parents[i] = tree.parents[i];
+            out.depth[i] = tree.depth[i];
+            out.raw_survivals[i] = if i == 0 {
+                1.0
+            } else if tree.raw_survivals[i] > 0.0 {
+                tree.raw_survivals[i]
+            } else {
+                tree.survivals[i]
+            };
+        }
+        out
+    }
+
+    /// Find the highest-survival node at `target_depth` (e.g. `depth == 7` for Block-1 -> Block-2
+    /// chaining). Returns `(node_idx, token, raw_survival)` if present.
+    pub fn best_node_at_depth(&self, target_depth: u8) -> Option<(usize, u32, f32)> {
+        let mut best: Option<(usize, u32, f32)> = None;
+        for i in 1..self.len {
+            if self.depth[i] == target_depth {
+                let s = self.raw_survivals[i];
+                if best.is_none_or(|b| s > b.2) {
+                    best = Some((i, self.tokens[i], s));
+                }
+            }
+        }
+        best
+    }
+
+    /// Chain a Block-2 linear sequence `(tokens, rel_survivals)` directly onto `anchor_idx`
+    /// (typically Block 1's depth-7 primary chain leaf), scaling each Block-2 survival by
+    /// `self.raw_survivals[anchor_idx]`. Returns how many Block-2 nodes were appended.
+    pub fn chain_linear_block2(
+        &mut self,
+        anchor_idx: usize,
+        tokens: &[u32],
+        rel_survivals: &[f32],
+    ) -> usize {
+        if anchor_idx >= self.len || tokens.is_empty() {
+            return 0;
+        }
+        let base_s = self.raw_survivals[anchor_idx];
+        let mut parent = anchor_idx;
+        let mut added = 0usize;
+        let n = tokens.len().min(rel_survivals.len());
+        for i in 0..n {
+            let s =
+                (base_s * rel_survivals[i].clamp(0.0, 1.0)).clamp(0.0, self.raw_survivals[parent]);
+            if let Some(idx) = self.push(parent, tokens[i], s) {
+                parent = idx;
+                added += 1;
+            } else {
+                break;
+            }
+        }
+        added
+    }
+}
+
+/// Optimal rooted subtree (`len <= SPEC_TREE_MAX_VERIFY = 16`) returned by exact 2D Tree-DP
+/// ([`SpecCostModel::select_optimal_subtree_2d`]) in strictly topological and non-increasing
+/// `survivals[]` order (zero heap allocations).
+#[derive(Clone, Copy, Debug)]
+pub struct SelectedTree {
+    pub tokens: [u32; SPEC_TREE_MAX_VERIFY],
+    pub parents: [i32; SPEC_TREE_MAX_VERIFY],
+    pub depth: [u8; SPEC_TREE_MAX_VERIFY],
+    pub survivals: [f32; SPEC_TREE_MAX_VERIFY],
+    pub raw_survivals: [f32; SPEC_TREE_MAX_VERIFY],
+    pub len: usize,
+    pub n_siblings: usize,
+    pub expected_tokens: f64,
+    pub expected_ms: f64,
+    pub tps: f64,
+}
+
+impl Default for SelectedTree {
+    fn default() -> Self {
+        let mut survivals = [0.0f32; SPEC_TREE_MAX_VERIFY];
+        let mut raw_survivals = [0.0f32; SPEC_TREE_MAX_VERIFY];
+        survivals[0] = 1.0;
+        raw_survivals[0] = 1.0;
+        Self {
+            tokens: [0; SPEC_TREE_MAX_VERIFY],
+            parents: [-1; SPEC_TREE_MAX_VERIFY],
+            depth: [0; SPEC_TREE_MAX_VERIFY],
+            survivals,
+            raw_survivals,
+            len: 0,
+            n_siblings: 0,
+            expected_tokens: 1.0,
+            expected_ms: 1.0,
+            tps: 1.0,
+        }
+    }
+}
+
+impl SelectedTree {
+    /// Convert into a `DsparkTreeDraft` (truncating to `MAX_LANES` if `len > MAX_LANES`).
+    pub fn to_dspark_tree(&self) -> DsparkTreeDraft {
+        let n = self.len.min(MAX_LANES);
+        let mut out = DsparkTreeDraft::default();
+        out.len = n;
+        for i in 0..n {
+            out.tokens[i] = self.tokens[i];
+            out.parents[i] = self.parents[i];
+            out.depth[i] = self.depth[i];
+            out.survivals[i] = self.survivals[i];
+            out.raw_survivals[i] = self.raw_survivals[i];
+        }
+        out
+    }
+
+    /// Convert into a `DFlash2TreeDraft` (truncating to `DFLASH2_MAX_TREE` if `len > DFLASH2_MAX_TREE`).
+    pub fn to_dflash2_tree(&self) -> DFlash2TreeDraft {
+        let n = self.len.min(DFLASH2_MAX_TREE);
+        let mut out = DFlash2TreeDraft::default();
+        out.len = n;
+        for i in 0..n {
+            out.tokens[i] = self.tokens[i];
+            out.parents[i] = self.parents[i];
+            out.depth[i] = self.depth[i];
+            out.survivals[i] = self.survivals[i];
+            out.raw_survivals[i] = self.raw_survivals[i];
+        }
+        out
+    }
+
+    #[inline]
+    pub fn is_branching(&self) -> bool {
+        (1..self.len).any(|i| self.parents[i] != (i as i32) - 1)
+    }
+
+    #[inline]
+    pub fn max_depth(&self) -> u8 {
+        self.depth[..self.len].iter().copied().max().unwrap_or(0)
+    }
 }
 
 impl Default for SpecCostModel {
@@ -4101,22 +4489,130 @@ impl Default for SpecCostModel {
 }
 
 impl SpecCostModel {
+    /// Default MiniCPM5 `160E/top-16` concave MoE verify cost model (`V_fixed = 10.41`,
+    /// `c_exp = 0.443`, `c_tok = 0.55`, `sibling_alpha = 0.65`, `draft_ms = 3.5`).
     pub fn new() -> Self {
+        Self::for_model(160, 16)
+    }
+
+    /// Construct a concave verify cost model tailored to `(n_expert, n_expert_used)`:
+    /// - MoE (`n_expert > n_expert_used > 0`): exact expert-union curve `U_{E,K}(n_eff)` + `sibling_alpha`.
+    /// - Dense (`n_expert == 0` or `n_expert_used >= n_expert`, e.g. Nanbeige4.3-3B): flat dense
+    ///   weight-read prior (`c_exp = 0`, `sibling_alpha = 1.0`, low per-token slope `c_tok`).
+    pub fn for_model(n_expert: usize, n_expert_used: usize) -> Self {
+        let is_moe = n_expert > 0 && n_expert_used > 0 && n_expert_used < n_expert;
+        let (prior_v_fixed, prior_c_exp, prior_c_tok, sibling_alpha, draft_ms) = if !is_moe {
+            // Dense looped 3B target (e.g. Nanbeige4.3-3B): ~52 ms V(1), ~2.5 ms/tok verify compute.
+            (52.0, 0.0, 2.5, 1.0, 3.5)
+        } else if n_expert == 160 && n_expert_used == 16 {
+            // MiniCPM5-15B-A2.5B (160E/top-16) calibrated concave prior:
+            //   V(1) = 17.50 ms, dV(2) = 6.93 ms/tok, V(8) = 54.63 ms, dV(16) = 2.01 ms/tok.
+            (10.41, 0.443, 0.55, 0.65, 3.5)
+        } else {
+            // General MoE prior: match V(1) ≈ 17.5 ms with ~40% active-expert weight share.
+            let k = n_expert_used as f64;
+            let c_exp = (7.09 / k).clamp(0.05, 4.0);
+            (10.41, c_exp, 0.55, 0.65, 3.5)
+        };
         Self {
-            draft_ms: 3.5,
+            draft_ms,
             draft_obs: 0,
-            verify_ms: [0.0; MAX_LANES + 1],
-            verify_obs: [0; MAX_LANES + 1],
-            // Linear MoE verify cold-start prior: V(M) = 17.5 + 5.3 * (M - 1) ms
-            // (matches MiniCPM5-15B-A2.5B on 8 Oryon cores within <1 ms for M = 1..8).
-            v_base: 17.5,
-            v_slope: 5.3,
+            verify_ms: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            verify_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            n_expert: if is_moe { n_expert } else { 0 },
+            n_expert_used: if is_moe { n_expert_used } else { 0 },
+            v_fixed: prior_v_fixed,
+            c_exp: prior_c_exp,
+            c_tok: prior_c_tok,
+            sibling_alpha,
+            prior_v_fixed,
+            prior_c_exp,
+            prior_c_tok,
             // Strong unbiased prior: trust conf_proj directly and adapt gently.
             cal_pred_sum: 24.0,
             cal_acc_sum: 24.0,
-            slot_succ: [0.75; MAX_LANES],
-            slot_tries: [1.0; MAX_LANES],
+            slot_succ: [0.75; SPEC_TREE_MAX_VERIFY],
+            slot_tries: [1.0; SPEC_TREE_MAX_VERIFY],
         }
+    }
+
+    #[inline]
+    pub fn is_moe(&self) -> bool {
+        self.n_expert > 0 && self.n_expert_used > 0 && self.n_expert_used < self.n_expert
+    }
+
+    #[inline]
+    pub fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    #[inline]
+    pub fn n_expert_used(&self) -> usize {
+        self.n_expert_used
+    }
+
+    #[inline]
+    pub fn v_fixed(&self) -> f64 {
+        self.v_fixed
+    }
+
+    #[inline]
+    pub fn c_exp(&self) -> f64 {
+        self.c_exp
+    }
+
+    #[inline]
+    pub fn c_tok(&self) -> f64 {
+        self.c_tok
+    }
+
+    #[inline]
+    pub fn sibling_alpha(&self) -> f64 {
+        self.sibling_alpha
+    }
+
+    /// Analytical expected number of distinct routed experts activated across `n_eff` effective
+    /// independent tokens: `E * (1 - (1 - K / E)^n_eff)` (`0.0` for dense models).
+    #[inline]
+    pub fn expected_expert_union(&self, n_eff: f64) -> f64 {
+        if !self.is_moe() || n_eff <= 0.0 {
+            return 0.0;
+        }
+        let e = self.n_expert as f64;
+        let k = self.n_expert_used as f64;
+        let p_miss = 1.0 - (k / e);
+        e * (1.0 - p_miss.powf(n_eff))
+    }
+
+    /// Count sibling branches in a rooted verify tree (`parents[0] == -1`, `0 <= parents[i] < i`).
+    /// Each parent's first child is a depth continuation; additional children are sibling branches.
+    #[inline]
+    pub fn count_tree_siblings(parents: &[i32]) -> usize {
+        if parents.len() <= 2 {
+            return 0;
+        }
+        let mut seen_parents = 0u64;
+        let mut distinct_parents = 0usize;
+        for &p in &parents[1..] {
+            if p >= 0 && (p as u32) < 64 {
+                let bit = 1u64 << (p as u32);
+                if (seen_parents & bit) == 0 {
+                    seen_parents |= bit;
+                    distinct_parents += 1;
+                }
+            }
+        }
+        (parents.len() - 1).saturating_sub(distinct_parents)
+    }
+
+    /// Pure parametric concave verify latency `V_concave(M, s)` (ms).
+    #[inline]
+    pub fn concave_verify_ms(&self, m: usize, n_siblings: usize) -> f64 {
+        let m = m.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let s = n_siblings.min(m.saturating_sub(2));
+        let n_eff = (m - s) as f64 + self.sibling_alpha * (s as f64);
+        let u = self.expected_expert_union(n_eff);
+        (self.v_fixed + self.c_exp * u + self.c_tok * (m - 1) as f64).max(0.5)
     }
 
     pub fn observe_draft(&mut self, ms: f64) {
@@ -4132,78 +4628,284 @@ impl SpecCostModel {
     }
 
     pub fn observe_verify(&mut self, m: usize, ms: f64) {
-        if m == 0 || m > MAX_LANES || !ms.is_finite() || ms <= 0.0 {
+        self.observe_verify_tree(m, 0, ms);
+    }
+
+    /// Observe wall-clock verify latency (ms) for a batch of size `m` with `n_siblings` sibling
+    /// branches, calibrating `(V_fixed, c_exp, c_tok)` on linear chains (`n_siblings == 0`) and
+    /// `sibling_alpha` on branching trees (`n_siblings > 0`).
+    pub fn observe_verify_tree(&mut self, m: usize, n_siblings: usize, ms: f64) {
+        if m == 0 || m > SPEC_TREE_MAX_VERIFY || !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        if self.verify_obs[m] == 0 {
-            self.verify_ms[m] = ms;
-        } else {
-            self.verify_ms[m] = 0.75 * self.verify_ms[m] + 0.25 * ms;
+        let s = n_siblings.min(m.saturating_sub(2));
+        if s == 0 {
+            if self.verify_obs[m] == 0 {
+                self.verify_ms[m] = ms;
+            } else {
+                self.verify_ms[m] = 0.75 * self.verify_ms[m] + 0.25 * ms;
+            }
+            self.verify_obs[m] = self.verify_obs[m].saturating_add(1);
+            self.refit_concave();
+        } else if self.is_moe() && self.c_exp > 1e-4 {
+            // Invert the MoE expert-union curve against the calibrated chain curve to update
+            // `sibling_alpha` cleanly via bounded EWMA.
+            let v1 = self.predict_verify_ms(1);
+            let vm = self.predict_verify_ms(m);
+            let tok_inc = self.c_tok * (m - 1) as f64;
+            let chain_exp_inc = (vm - v1 - tok_inc).max(0.0);
+            if chain_exp_inc > 0.05 * v1 {
+                let u1 = self.expected_expert_union(1.0);
+                let um = self.expected_expert_union(m as f64);
+                let tree_exp_inc = (ms - v1 - tok_inc).max(0.0);
+                let u_target = u1 + (um - u1) * (tree_exp_inc / chain_exp_inc);
+                let e = self.n_expert as f64;
+                let k = self.n_expert_used as f64;
+                let p_miss = 1.0 - (k / e);
+                let ratio = (1.0 - u_target / e).clamp(0.01, 0.99);
+                let n_eff_obs = ratio.ln() / p_miss.ln();
+                let n_chain_nodes = (m - s) as f64;
+                let alpha_obs = ((n_eff_obs - n_chain_nodes) / (s as f64)).clamp(0.40, 0.92);
+                self.sibling_alpha =
+                    (0.85 * self.sibling_alpha + 0.15 * alpha_obs).clamp(0.40, 0.92);
+            }
         }
-        self.verify_obs[m] = self.verify_obs[m].saturating_add(1);
-        self.refit_linear();
     }
 
-    #[inline]
-    fn moe_phi(m: usize) -> f64 {
-        (m - 1) as f64
-    }
-
-    fn refit_linear(&mut self) {
-        let mut n = 0.0f64;
-        let mut sx = 0.0f64;
-        let mut sy = 0.0f64;
-        let mut sxx = 0.0f64;
-        let mut sxy = 0.0f64;
-        let mut single_m = 0usize;
-        let mut single_y = 0.0f64;
-        for m in 1..=MAX_LANES {
+    fn refit_concave(&mut self) {
+        let mut obs_m = [0usize; SPEC_TREE_MAX_VERIFY];
+        let mut obs_y = [0.0f64; SPEC_TREE_MAX_VERIFY];
+        let mut n = 0usize;
+        for m in 1..=SPEC_TREE_MAX_VERIFY {
             if self.verify_obs[m] > 0 {
-                let x = Self::moe_phi(m);
-                let y = self.verify_ms[m];
-                n += 1.0;
+                obs_m[n] = m;
+                obs_y[n] = self.verify_ms[m];
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            let m = obs_m[0];
+            let y = obs_y[0];
+            let prior_y = self.prior_v_fixed
+                + self.prior_c_exp * self.expected_expert_union(m as f64)
+                + self.prior_c_tok * (m - 1) as f64;
+            let ratio = (y / prior_y.max(0.5)).clamp(0.1, 20.0);
+            self.v_fixed = (self.prior_v_fixed * ratio).max(0.5);
+            self.c_exp = self.prior_c_exp * ratio;
+            self.c_tok = (self.prior_c_tok * ratio).max(0.05);
+            return;
+        }
+
+        if !self.is_moe() {
+            // Dense model: 2-parameter OLS `V(m) = v_fixed + c_tok * (m - 1)`.
+            let nf = n as f64;
+            let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+            for i in 0..n {
+                let x = (obs_m[i] - 1) as f64;
+                let y = obs_y[i];
                 sx += x;
                 sy += y;
                 sxx += x * x;
                 sxy += x * y;
-                single_m = m;
-                single_y = y;
             }
-        }
-        if n == 1.0 {
-            let prior_y = 17.5 + 5.3 * Self::moe_phi(single_m);
-            let ratio = (single_y / prior_y).clamp(0.1, 20.0);
-            self.v_base = 17.5 * ratio;
-            self.v_slope = 5.3 * ratio;
-        } else if n >= 2.0 {
-            let denom = n * sxx - sx * sx;
+            let denom = nf * sxx - sx * sx;
             if denom > 1e-9 {
-                let slope = ((n * sxy - sx * sy) / denom).clamp(0.1, 500.0);
-                let base = ((sy - slope * sx) / n).max(0.5);
-                self.v_slope = slope;
-                self.v_base = base;
+                let slope = ((nf * sxy - sx * sy) / denom).clamp(0.05, 500.0);
+                let base = ((sy - slope * sx) / nf).max(0.5);
+                self.v_fixed = base;
+                self.c_exp = 0.0;
+                self.c_tok = slope;
+            }
+            return;
+        }
+
+        let u1 = self.expected_expert_union(1.0);
+        if n == 2 {
+            // 2 observed widths: fit intercept + scale along prior concave shape.
+            let phi = |m: usize| -> f64 {
+                self.prior_c_exp * (self.expected_expert_union(m as f64) - u1)
+                    + self.prior_c_tok * (m - 1) as f64
+            };
+            let p0 = phi(obs_m[0]);
+            let p1 = phi(obs_m[1]);
+            let dp = p1 - p0;
+            if dp.abs() > 1e-9 {
+                let scale = ((obs_y[1] - obs_y[0]) / dp).clamp(0.05, 20.0);
+                let v1 = (obs_y[0] - scale * p0).max(0.5);
+                let ce = self.prior_c_exp * scale;
+                let ct = (self.prior_c_tok * scale).max(0.05);
+                self.c_exp = ce;
+                self.c_tok = ct;
+                self.v_fixed = (v1 - ce * u1).max(0.5);
+            }
+            return;
+        }
+
+        // >= 3 observed widths on MoE: damped 3x3 OLS on `[1, U(m) - U(1), m - 1]`.
+        let mut prior_sum = 0.0;
+        let mut y_sum = 0.0;
+        for i in 0..n {
+            let m = obs_m[i];
+            prior_sum += self.prior_v_fixed
+                + self.prior_c_exp * self.expected_expert_union(m as f64)
+                + self.prior_c_tok * (m - 1) as f64;
+            y_sum += obs_y[i];
+        }
+        let ratio = (y_sum / prior_sum.max(0.5)).clamp(0.1, 20.0);
+        let ce0 = self.prior_c_exp * ratio;
+        let ct0 = self.prior_c_tok * ratio;
+        let reg = 1e-2f64;
+
+        // Normal matrix A (3x3 symmetric) and RHS b (3) for theta = [v1, c_exp, c_tok].
+        let mut a = [[0.0f64; 3]; 3];
+        let mut b = [0.0f64; 3];
+        for i in 0..n {
+            let m = obs_m[i];
+            let f = [
+                1.0,
+                self.expected_expert_union(m as f64) - u1,
+                (m - 1) as f64,
+            ];
+            let y = obs_y[i];
+            for r in 0..3 {
+                b[r] += f[r] * y;
+                for c in 0..3 {
+                    a[r][c] += f[r] * f[c];
+                }
             }
         }
+        a[1][1] += reg;
+        b[1] += reg * ce0;
+        a[2][2] += reg;
+        b[2] += reg * ct0;
+
+        if let Some([v1, ce, ct]) = solve_3x3(a, b) {
+            if ce >= 0.0 && ct >= 0.0 {
+                self.c_exp = ce.clamp(0.0, 50.0);
+                self.c_tok = ct.clamp(0.05, 500.0);
+                self.v_fixed = (v1 - self.c_exp * u1).max(0.5);
+                return;
+            }
+        }
+
+        // Non-negative fallback: try pure-concave (`c_tok = ct0`) and pure-linear (`c_exp = 0`)
+        // and keep whichever achieves lower SSE on the observed widths.
+        let mut best_sse = f64::INFINITY;
+        let mut best_params = (self.v_fixed, self.c_exp, self.c_tok);
+
+        // Candidate 1: `c_exp = 0`, fit `(v1, c_tok)`.
+        {
+            let nf = n as f64;
+            let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+            for i in 0..n {
+                let x = (obs_m[i] - 1) as f64;
+                let y = obs_y[i];
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                sxy += x * y;
+            }
+            let d = nf * sxx - sx * sx;
+            if d > 1e-9 {
+                let ct = ((nf * sxy - sx * sy) / d).clamp(0.05, 500.0);
+                let vf = ((sy - ct * sx) / nf).max(0.5);
+                let sse: f64 = (0..n)
+                    .map(|i| {
+                        let e = vf + ct * (obs_m[i] - 1) as f64 - obs_y[i];
+                        e * e
+                    })
+                    .sum();
+                if sse < best_sse {
+                    best_sse = sse;
+                    best_params = (vf, 0.0, ct);
+                }
+            }
+        }
+        // Candidate 2: `c_tok = 0.05`, fit `(v1, c_exp)`.
+        {
+            let ct = 0.05f64;
+            let nf = n as f64;
+            let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+            for i in 0..n {
+                let x = self.expected_expert_union(obs_m[i] as f64) - u1;
+                let y = obs_y[i] - ct * (obs_m[i] - 1) as f64;
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                sxy += x * y;
+            }
+            let d = nf * sxx - sx * sx;
+            if d > 1e-9 {
+                let ce = ((nf * sxy - sx * sy) / d).clamp(0.0, 50.0);
+                let v1 = ((sy - ce * sx) / nf).max(0.5);
+                let vf = (v1 - ce * u1).max(0.5);
+                let sse: f64 = (0..n)
+                    .map(|i| {
+                        let m = obs_m[i];
+                        let pred =
+                            vf + ce * self.expected_expert_union(m as f64) + ct * (m - 1) as f64;
+                        let e = pred - obs_y[i];
+                        e * e
+                    })
+                    .sum();
+                if sse < best_sse {
+                    best_params = (vf, ce, ct);
+                }
+            }
+        }
+        self.v_fixed = best_params.0;
+        self.c_exp = best_params.1;
+        self.c_tok = best_params.2;
     }
 
-    /// Estimate verify latency `V(M)` (ms) for batch size `M = k + 1` (`1..=MAX_LANES`).
+    /// Estimate verify latency `V(M, 0)` (ms) for linear chain batch size `M = k + 1` (`1..=16`).
     #[inline]
     pub fn predict_verify_ms(&self, m: usize) -> f64 {
-        let m = m.clamp(1, MAX_LANES);
-        let curve = self.v_base + self.v_slope * Self::moe_phi(m);
-        if self.verify_obs[m] >= 2 {
+        self.predict_verify_tree_ms(m, 0)
+    }
+
+    /// Estimate concave verify latency `V(M, s)` (ms) for batch size `M` (`1..=16`) containing
+    /// `s` sibling branches (`0 <= s <= M.saturating_sub(2)`). Sibling branches share parent
+    /// routing context on MoE models (`sibling_alpha < 1.0`), reducing marginal verify cost.
+    #[inline]
+    pub fn predict_verify_tree_ms(&self, m: usize, n_siblings: usize) -> f64 {
+        let m = m.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let s = n_siblings.min(m.saturating_sub(2));
+        let curve_chain = self.concave_verify_ms(m, 0);
+        let v_chain = if self.verify_obs[m] >= 2 {
             self.verify_ms[m]
         } else if self.verify_obs[m] == 1 {
-            0.5 * self.verify_ms[m] + 0.5 * curve
+            0.5 * self.verify_ms[m] + 0.5 * curve_chain
         } else {
-            curve
+            curve_chain
+        };
+        if s == 0 || !self.is_moe() {
+            return v_chain;
         }
+        let curve_tree = self.concave_verify_ms(m, s);
+        if self.verify_obs[m] == 0 {
+            return curve_tree;
+        }
+        let curve_1 = self.concave_verify_ms(1, 0);
+        let v1 = if self.verify_obs[1] >= 2 {
+            self.verify_ms[1]
+        } else if self.verify_obs[1] == 1 {
+            0.5 * self.verify_ms[1] + 0.5 * curve_1
+        } else {
+            curve_1
+        };
+        let denom = (curve_chain - curve_1).max(1e-6);
+        let frac = ((curve_tree - curve_1) / denom).clamp(0.40, 1.0);
+        (v1 + (v_chain - v1).max(0.0) * frac).max(0.5)
     }
 
     /// Update confidence calibration & per-slot acceptance rates after verifying `k` drafts where
     /// `accepted` were accepted (`0 <= accepted <= k`).
     pub fn observe_acceptance(&mut self, confs: &[f32], accepted: usize, has_conf_head: bool) {
-        let k = confs.len();
+        let k = confs.len().min(SPEC_TREE_MAX_VERIFY);
         let tested = (accepted + 1).min(k);
         for i in 0..tested {
             let y = if i < accepted { 1.0 } else { 0.0 };
@@ -4218,9 +4920,9 @@ impl SpecCostModel {
     }
 
     /// Choose optimal draft count `k* in 0..=confs.len()` maximizing steady-state tokens/ms:
-    ///   `k* = argmax_k (1 + sum_{i=1}^k S_i) / (T_draft + V(k + 1))`.
+    ///   `k* = argmax_k (1 + sum_{i=1}^k S_i) / (T_draft + V(k + 1, 0))`.
     pub fn choose_k(&self, confs: &[f32], has_conf_head: bool) -> usize {
-        let max_k = confs.len().min(MAX_LANES - 1);
+        let max_k = confs.len().min(SPEC_TREE_MAX_VERIFY - 1);
         if max_k == 0 {
             return 0;
         }
@@ -4273,6 +4975,16 @@ impl SpecCostModel {
         new_rate - cur_rate
     }
 
+    /// Online confidence calibration factor (`cal_acc / cal_pred`, clamped to `[0.85, 1.15]`).
+    #[inline]
+    pub fn calibration_factor(&self, has_conf_head: bool) -> f64 {
+        if has_conf_head {
+            (self.cal_acc_sum / self.cal_pred_sum.max(1e-6)).clamp(0.85, 1.15)
+        } else {
+            1.0
+        }
+    }
+
     /// Update online confidence calibration from an executed tree verify step:
     /// along the accepted root-to-node path `path[0..commit_m]`, each visited parent `u` with
     /// surviving children in `1..active` forms one Bernoulli trial with predicted acceptance
@@ -4284,15 +4996,39 @@ impl SpecCostModel {
         active: usize,
         has_conf_head: bool,
     ) {
+        self.observe_tree_acceptance_raw(
+            &tree.parents[..tree.len],
+            &tree.raw_survivals[..tree.len],
+            &tree.survivals[..tree.len],
+            path,
+            active,
+            has_conf_head,
+        );
+    }
+
+    /// Generic online tree acceptance calibration over slice views (`parents`, `raw_survivals`,
+    /// `survivals`) usable by both `DsparkDriver` and `DFlash2Driver`.
+    pub fn observe_tree_acceptance_raw(
+        &mut self,
+        parents: &[i32],
+        raw_survivals: &[f32],
+        survivals: &[f32],
+        path: &[usize],
+        active: usize,
+        has_conf_head: bool,
+    ) {
         if !has_conf_head || path.is_empty() || active <= 1 {
             return;
         }
-        let n = active.min(tree.len);
+        let n = active.min(parents.len());
         for (step, &u) in path.iter().enumerate() {
-            let parent_s = if tree.raw_survivals[u] > 0.0 {
-                tree.raw_survivals[u] as f64
+            if u >= n {
+                continue;
+            }
+            let parent_s = if raw_survivals[u] > 0.0 {
+                raw_survivals[u] as f64
             } else {
-                tree.survivals[u] as f64
+                survivals[u] as f64
             };
             if parent_s <= 1e-6 {
                 continue;
@@ -4300,12 +5036,12 @@ impl SpecCostModel {
             let mut sum_cond = 0.0f64;
             let mut has_child = false;
             for c in (u + 1)..n {
-                if tree.parents[c] == u as i32 {
+                if parents[c] == u as i32 {
                     has_child = true;
-                    let cs = if tree.raw_survivals[c] > 0.0 {
-                        tree.raw_survivals[c] as f64
+                    let cs = if raw_survivals[c] > 0.0 {
+                        raw_survivals[c] as f64
                     } else {
-                        tree.survivals[c] as f64
+                        survivals[c] as f64
                     };
                     sum_cond += (cs / parent_s).clamp(0.0, 1.0);
                 }
@@ -4320,144 +5056,350 @@ impl SpecCostModel {
         }
     }
 
-    /// Prune `tree` in-place to the throughput-optimal rooted prefix using the calibrated online
-    /// `SpecCostModel`:
-    /// - Evaluates valid topological prefixes `1..=tree.len` via `E[tokens] / (T_draft + V_eff(k))`
-    ///   (pruning low-EV `p < ~0.25` tail nodes and dropping to `keep = 1` on hard low-acceptance
-    ///   steps so decode maintains a `>= 1.0x` floor while preserving full depth on high-EV steps).
-    /// - Compares the optimal branching prefix against the primary linear chain extracted from
-    ///   `tree`, preferring the linear chain whenever branching EV does not beat its overhead.
+    /// Exact stack-allocated **Sequoia / OPT-Tree 2D Dynamic Programming** (`< 15 us`/step, ZERO
+    /// heap allocations):
+    ///
+    /// Finds the connected rooted subtree `S ⊆ cand` (`0 ∈ S`, `1 <= |S| <= max_verify <= 16`)
+    /// maximizing exact steady-state throughput under the concave MoE expert-union verify model:
+    ///   `TPS(S) = (sum_{u in S} w[u]) / (T_draft + extra_draft_ms + V_concave(|S|, sib(S)))`
+    ///
+    /// State per node `u`: `dp[u][sz][sib]` = maximum expected accepted tokens of a connected
+    /// subtree rooted at `u` of size `sz` containing `sib` sibling edges (`0 <= sib <= sz - 2`).
+    /// Exact additivity: merging non-empty child `c` (`sz_c >= 1`) into `u` adds `+1` sibling edge
+    /// iff `u` already has `>= 1` chosen child (`sz_u >= 2`).
+    pub fn select_optimal_subtree_2d(
+        &self,
+        cand: &CandidateTree,
+        max_verify: usize,
+        cal: f64,
+        extra_draft_ms: f64,
+    ) -> SelectedTree {
+        const MAX_B: usize = SPEC_TREE_MAX_VERIFY;
+        const NEG_INF: f32 = f32::NEG_INFINITY;
+
+        let n = cand.len.min(TREE_DP_MAX_CAND);
+        let budget = max_verify.clamp(1, MAX_B).min(n.max(1));
+        let mut out = SelectedTree::default();
+        if n == 0 {
+            return out;
+        }
+        out.tokens[0] = cand.tokens[0];
+        out.parents[0] = -1;
+        out.depth[0] = 0;
+        out.survivals[0] = 1.0;
+        out.raw_survivals[0] = 1.0;
+        out.len = 1;
+
+        let t_draft = self.draft_ms.max(0.1) + extra_draft_ms.max(0.0);
+        let v1 = self.predict_verify_tree_ms(1, 0);
+        out.expected_tokens = 1.0;
+        out.expected_ms = t_draft + v1;
+        out.tps = 1.0 / out.expected_ms;
+        if n == 1 || budget == 1 {
+            return out;
+        }
+
+        // 1. Build CSR child adjacency list on stack (65 bytes).
+        let mut deg = [0u8; TREE_DP_MAX_CAND];
+        for c in 1..n {
+            let p = cand.parents[c];
+            if p >= 0 && (p as usize) < c {
+                deg[p as usize] += 1;
+            }
+        }
+        let mut child_start = [0u8; TREE_DP_MAX_CAND + 1];
+        for u in 0..n {
+            child_start[u + 1] = child_start[u] + deg[u];
+        }
+        let mut child_list = [0u8; TREE_DP_MAX_CAND];
+        let mut cursor = child_start;
+        for c in 1..n {
+            let p = cand.parents[c];
+            if p >= 0 && (p as usize) < c {
+                let pu = p as usize;
+                let pos = cursor[pu] as usize;
+                child_list[pos] = c as u8;
+                cursor[pu] += 1;
+            }
+        }
+
+        // 2. Stack-allocated 2D DP tables (`dp[u][sz][sib]`) + 1-byte choice backpointers
+        //    `choice[edge][new_sz][new_sib] = (sz_c << 4) | sib_c` (`0` means child skipped).
+        let mut dp = [[[NEG_INF; MAX_B]; MAX_B + 1]; TREE_DP_MAX_CAND];
+        let mut choice = [[[0u8; MAX_B]; MAX_B + 1]; TREE_DP_MAX_CAND];
+        let mut max_sz = [1u8; TREE_DP_MAX_CAND];
+        let mut max_sib = [0u8; TREE_DP_MAX_CAND];
+        let mut next_dp = [[NEG_INF; MAX_B]; MAX_B + 1];
+
+        for u in (0..n).rev() {
+            let wu = if u == 0 {
+                1.0f32
+            } else {
+                (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0) as f32
+            };
+            dp[u][1][0] = wu;
+            let mut cur_sz = 1usize;
+            let mut cur_sib = 0usize;
+
+            let e0 = child_start[u] as usize;
+            let e1 = child_start[u + 1] as usize;
+            for e in e0..e1 {
+                let c = child_list[e] as usize;
+                let c_max_sz = max_sz[c] as usize;
+                let c_max_sib = max_sib[c] as usize;
+                let new_max_sz = (cur_sz + c_max_sz).min(budget);
+                let new_max_sib = (cur_sib + c_max_sib + usize::from(cur_sz >= 2))
+                    .min(new_max_sz.saturating_sub(2));
+
+                // Initialize `next_dp` with the "skip child c" choice (`choice = 0`).
+                for sz in 1..=new_max_sz {
+                    let lim_s = sz.saturating_sub(2).min(new_max_sib);
+                    for s in 0..=lim_s {
+                        next_dp[sz][s] = if sz <= cur_sz && s <= cur_sib {
+                            dp[u][sz][s]
+                        } else {
+                            NEG_INF
+                        };
+                        choice[e][sz][s] = 0;
+                    }
+                }
+
+                // Merge every reachable `(sz_u, s_u)` with every reachable `(sz_c, s_c)`.
+                for sz_u in 1..=cur_sz {
+                    let add_sib = usize::from(sz_u >= 2);
+                    let lim_su = sz_u.saturating_sub(2).min(cur_sib);
+                    let max_take_c = c_max_sz.min(budget - sz_u);
+                    if max_take_c == 0 {
+                        continue;
+                    }
+                    for s_u in 0..=lim_su {
+                        let base_v = dp[u][sz_u][s_u];
+                        if base_v == NEG_INF {
+                            continue;
+                        }
+                        for sz_c in 1..=max_take_c {
+                            let nsz = sz_u + sz_c;
+                            let lim_sc = sz_c.saturating_sub(2).min(c_max_sib);
+                            for s_c in 0..=lim_sc {
+                                let cv = dp[c][sz_c][s_c];
+                                if cv == NEG_INF {
+                                    continue;
+                                }
+                                let nsib = s_u + s_c + add_sib;
+                                let val = base_v + cv;
+                                if val > next_dp[nsz][nsib] {
+                                    next_dp[nsz][nsib] = val;
+                                    choice[e][nsz][nsib] = ((sz_c as u8) << 4) | (s_c as u8);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for sz in 1..=new_max_sz {
+                    let lim_s = sz.saturating_sub(2).min(new_max_sib);
+                    for s in 0..=lim_s {
+                        dp[u][sz][s] = next_dp[sz][s];
+                    }
+                }
+                cur_sz = new_max_sz;
+                cur_sib = new_max_sib;
+            }
+            max_sz[u] = cur_sz as u8;
+            max_sib[u] = cur_sib as u8;
+        }
+
+        // 3. Pick `(best_sz, best_sib)` maximizing exact `dp[0][sz][sib] / (T_draft + V(sz, sib))`.
+        let mut best_sz = 1usize;
+        let mut best_sib = 0usize;
+        let mut best_exp = 1.0f64;
+        let mut best_ms = t_draft + v1;
+        let mut best_tps = best_exp / best_ms;
+        let root_max_sz = max_sz[0] as usize;
+        let root_max_sib = max_sib[0] as usize;
+
+        for sz in 1..=root_max_sz {
+            let lim_s = sz.saturating_sub(2).min(root_max_sib);
+            for s in 0..=lim_s {
+                let exp_v = dp[0][sz][s];
+                if exp_v == NEG_INF {
+                    continue;
+                }
+                let exp_toks = exp_v as f64;
+                let eff_ms = t_draft + self.predict_verify_tree_ms(sz, s);
+                let tps = exp_toks / eff_ms.max(1e-3);
+                if tps > best_tps + 1e-12
+                    || ((tps - best_tps).abs() <= 1e-12
+                        && (s < best_sib || (s == best_sib && sz < best_sz)))
+                {
+                    best_tps = tps;
+                    best_sz = sz;
+                    best_sib = s;
+                    best_exp = exp_toks;
+                    best_ms = eff_ms;
+                }
+            }
+        }
+
+        // 4. Exact top-down reconstruction of the optimal node subset.
+        let mut selected = [false; TREE_DP_MAX_CAND];
+        let mut stack = [(0u8, 0u8, 0u8); MAX_B];
+        let mut sp = 1usize;
+        stack[0] = (0, best_sz as u8, best_sib as u8);
+        selected[0] = true;
+
+        while sp > 0 {
+            sp -= 1;
+            let (u_u8, sz_u8, sib_u8) = stack[sp];
+            let u = u_u8 as usize;
+            let mut rem_sz = sz_u8 as usize;
+            let mut rem_sib = sib_u8 as usize;
+            let e0 = child_start[u] as usize;
+            let e1 = child_start[u + 1] as usize;
+            for e in (e0..e1).rev() {
+                let code = choice[e][rem_sz][rem_sib];
+                if code != 0 {
+                    let sz_c = (code >> 4) as usize;
+                    let sib_c = (code & 0x0f) as usize;
+                    let c = child_list[e] as usize;
+                    selected[c] = true;
+                    if sp < MAX_B {
+                        stack[sp] = (c as u8, sz_c as u8, sib_c as u8);
+                        sp += 1;
+                    }
+                    let prev_sz = rem_sz - sz_c;
+                    let delta_sib = usize::from(prev_sz >= 2);
+                    rem_sz = prev_sz;
+                    rem_sib = rem_sib - sib_c - delta_sib;
+                }
+            }
+        }
+
+        // 5. Emit selected nodes in strictly topological + non-increasing survival order so every
+        //    prefix `0..k` is valid for mid-verify lane dropping!
+        let mut placed = [false; TREE_DP_MAX_CAND];
+        let mut cand_to_out = [-1i32; TREE_DP_MAX_CAND];
+        placed[0] = true;
+        cand_to_out[0] = 0;
+        let mut out_len = 1usize;
+
+        while out_len < best_sz {
+            let mut best_u = None;
+            let mut best_rs = f32::NEG_INFINITY;
+            let mut best_d = u8::MAX;
+            for u in 1..n {
+                if !selected[u] || placed[u] {
+                    continue;
+                }
+                let p = cand.parents[u] as usize;
+                if cand_to_out[p] < 0 {
+                    continue;
+                }
+                let rs = cand.raw_survivals[u];
+                let d = cand.depth[u];
+                let better = rs > best_rs + 1e-7 || ((rs - best_rs).abs() <= 1e-7 && d < best_d);
+                if better {
+                    best_u = Some(u);
+                    best_rs = rs;
+                    best_d = d;
+                }
+            }
+            let Some(u) = best_u else {
+                break;
+            };
+            let par_out = cand_to_out[cand.parents[u] as usize];
+            let rs = cand.raw_survivals[u];
+            let surv = rs
+                .min(out.survivals[out_len - 1])
+                .min(out.survivals[par_out as usize]);
+            out.tokens[out_len] = cand.tokens[u];
+            out.parents[out_len] = par_out;
+            out.depth[out_len] = out.depth[par_out as usize] + 1;
+            out.raw_survivals[out_len] = rs;
+            out.survivals[out_len] = surv;
+            placed[u] = true;
+            cand_to_out[u] = out_len as i32;
+            out_len += 1;
+        }
+
+        out.len = out_len;
+        out.n_siblings = Self::count_tree_siblings(&out.parents[..out_len]);
+        out.expected_tokens = best_exp;
+        out.expected_ms = best_ms;
+        out.tps = best_tps;
+        out
+    }
+
+    /// Prune `tree` in-place to the throughput-optimal connected rooted subtree using exact
+    /// Sequoia / OPT-Tree 2D Dynamic Programming over the calibrated concave MoE cost model.
     /// Returns the kept node count (`1..=old_len`).
     pub fn prune_tree(&self, tree: &mut DsparkTreeDraft, has_conf_head: bool) -> usize {
         let n = tree.len.min(MAX_LANES);
         if n <= 1 {
             return n;
         }
-        let cal = if has_conf_head {
-            (self.cal_acc_sum / self.cal_pred_sum.max(1e-6)).clamp(0.85, 1.15)
-        } else {
-            1.0
-        };
-        let t_draft = self.draft_ms.max(0.1);
-        let v1 = self.predict_verify_ms(1);
-        // Small branching overhead (tree tail assembly + non-linear control): ~3% of V(1).
-        let branch_overhead = 0.03 * v1;
-
-        let node_prob = |idx: usize| -> f64 {
-            let raw = if tree.raw_survivals[idx] > 0.0 {
-                tree.raw_survivals[idx]
-            } else {
-                tree.survivals[idx]
-            };
-            (raw as f64 * cal).clamp(0.0, 1.0)
-        };
-
-        // 1. Optimal valid topological tree prefix `1..=n`
-        let mut best_tree_keep = 1usize;
-        let mut best_tree_toks = 1.0f64;
-        let mut best_tree_ms = t_draft + v1;
-        let mut best_tree_linear = true;
-        let mut exp_toks = 1.0f64;
-        let mut prev_v = v1;
-        let mut prefix_linear = true;
-        for keep in 2..=n {
-            let idx = keep - 1;
-            if tree.parents[idx] != (idx as i32) - 1 {
-                prefix_linear = false;
-            }
-            let p_node = node_prob(idx);
-            let v_m = self.predict_verify_ms(keep).max(prev_v);
-            exp_toks += p_node;
-            prev_v = v_m;
-            let eff_ms = t_draft + v_m + if prefix_linear { 0.0 } else { branch_overhead };
-            let delta_toks = exp_toks - best_tree_toks;
-            let delta_ms = eff_ms - best_tree_ms;
-            if Self::marginal_value_gain(best_tree_toks, best_tree_ms, delta_toks, delta_ms) > 0.0 {
-                best_tree_keep = keep;
-                best_tree_toks = exp_toks;
-                best_tree_ms = eff_ms;
-                best_tree_linear = prefix_linear;
-            }
-        }
-        let best_tree_tps = best_tree_toks / best_tree_ms;
-
-        // 2. Optimal primary linear chain extracted from `tree` (0 branching overhead)
-        let mut chain_idx = [0usize; MAX_LANES];
-        let mut chain_len = 1usize;
-        let mut cur = 0usize;
-        while chain_len < n {
-            let mut best_c = usize::MAX;
-            let mut best_p = -1.0f64;
-            for c in (cur + 1)..n {
-                if tree.parents[c] == cur as i32 {
-                    let pc = node_prob(c);
-                    if pc > best_p {
-                        best_p = pc;
-                        best_c = c;
-                    }
-                }
-            }
-            if best_c == usize::MAX {
-                break;
-            }
-            chain_idx[chain_len] = best_c;
-            chain_len += 1;
-            cur = best_c;
-        }
-        let mut best_chain_keep = 1usize;
-        let mut best_chain_toks = 1.0f64;
-        let mut best_chain_ms = t_draft + v1;
-        let mut c_exp_toks = 1.0f64;
-        let mut c_prev_v = v1;
-        for keep in 2..=chain_len {
-            let idx = chain_idx[keep - 1];
-            let p_node = node_prob(idx);
-            let v_m = self.predict_verify_ms(keep).max(c_prev_v);
-            c_exp_toks += p_node;
-            c_prev_v = v_m;
-            let eff_ms = t_draft + v_m;
-            if Self::marginal_value_gain(
-                best_chain_toks,
-                best_chain_ms,
-                c_exp_toks - best_chain_toks,
-                eff_ms - best_chain_ms,
-            ) > 0.0
-            {
-                best_chain_keep = keep;
-                best_chain_toks = c_exp_toks;
-                best_chain_ms = eff_ms;
-            }
-        }
-        let best_chain_tps = best_chain_toks / best_chain_ms;
-
-        // 3. Apply choice: if best tree prefix is already linear, truncate directly;
-        //    otherwise collapse to the primary linear chain when branching EV doesn't beat it.
-        if best_tree_linear {
-            tree.len = best_tree_keep;
-            return best_tree_keep;
-        }
-        if best_chain_tps >= best_tree_tps {
-            let mut linear = DsparkTreeDraft::root_only(tree.tokens[0]);
-            for k in 1..best_chain_keep {
-                let src = chain_idx[k];
-                linear.tokens[k] = tree.tokens[src];
-                linear.parents[k] = (k as i32) - 1;
-                linear.depth[k] = k as u8;
-                let rs = if tree.raw_survivals[src] > 0.0 {
-                    tree.raw_survivals[src]
-                } else {
-                    tree.survivals[src]
-                };
-                linear.raw_survivals[k] = rs;
-                linear.survivals[k] = rs.min(linear.survivals[k - 1]);
-            }
-            linear.len = best_chain_keep;
-            *tree = linear;
-            return best_chain_keep;
-        }
-        tree.len = best_tree_keep;
-        best_tree_keep
+        let cand = CandidateTree::from_dspark_tree(tree);
+        let cal = self.calibration_factor(has_conf_head);
+        let sel = self.select_optimal_subtree_2d(&cand, n, cal, 0.0);
+        *tree = sel.to_dspark_tree();
+        tree.len
     }
+
+    /// Prune a [`DFlash2TreeDraft`] in-place via exact 2D Tree-DP using true un-bonused
+    /// `raw_survivals` (never overestimating sibling EV by +15%).
+    pub fn prune_dflash2_tree(&self, tree: &mut DFlash2TreeDraft, has_conf_head: bool) -> usize {
+        let n = tree.len.min(DFLASH2_MAX_TREE);
+        if n <= 1 {
+            return n;
+        }
+        let cand = CandidateTree::from_dflash2_tree(tree);
+        let cal = self.calibration_factor(has_conf_head);
+        let sel = self.select_optimal_subtree_2d(&cand, n, cal, 0.0);
+        *tree = sel.to_dflash2_tree();
+        tree.len
+    }
+}
+
+/// Solve a tiny 3x3 linear system `A x = b` via Gaussian elimination with partial pivoting.
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for r in (col + 1)..3 {
+            let v = a[r][col].abs();
+            if v > best {
+                best = v;
+                pivot = r;
+            }
+        }
+        if best < 1e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for r in (col + 1)..3 {
+            let f = a[r][col] / diag;
+            for c in col..3 {
+                a[r][c] -= f * a[col][c];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for r in (0..3).rev() {
+        let mut s = b[r];
+        for c in (r + 1)..3 {
+            s -= a[r][c] * x[c];
+        }
+        if a[r][r].abs() < 1e-12 {
+            return None;
+        }
+        x[r] = s / a[r][r];
+    }
+    Some(x)
 }
 
 // ---------------------------------------------------------------------------
@@ -4850,14 +5792,15 @@ fn merge_sam_into_unified_tree(
     x_anchor: u32,
     min_match: usize,
     max_nodes: usize,
-    tokens: &mut [u32; MAX_LANES],
-    parents: &mut [i32; MAX_LANES],
-    depth: &mut [u8; MAX_LANES],
-    survivals: &mut [f32; MAX_LANES],
-    mut raw_survivals: Option<&mut [f32; MAX_LANES]>,
+    tokens: &mut [u32],
+    parents: &mut [i32],
+    depth: &mut [u8],
+    survivals: &mut [f32],
+    mut raw_survivals: Option<&mut [f32]>,
     len: &mut usize,
 ) -> usize {
-    let max_nodes = max_nodes.clamp(1, MAX_LANES);
+    let cap = tokens.len();
+    let max_nodes = max_nodes.clamp(1, cap);
     if max_nodes <= 1 || *len == 0 || min_match < 2 {
         return 0;
     }
@@ -4866,7 +5809,7 @@ fn merge_sam_into_unified_tree(
         return 0;
     }
 
-    const POOL_CAP: usize = 32;
+    const POOL_CAP: usize = 48;
     #[derive(Clone, Copy)]
     struct PoolNode {
         tok: u32,
@@ -4884,7 +5827,7 @@ fn merge_sam_into_unified_tree(
         raw_s: 0.0,
         from_neural: false,
     }; POOL_CAP];
-    let n_orig = (*len).min(max_nodes);
+    let n_orig = (*len).min(max_nodes).min(POOL_CAP);
     let mut p_len = n_orig;
     for i in 0..n_orig {
         let raw_s = raw_survivals.as_deref().map_or(survivals[i], |r| r[i]);
@@ -5054,7 +5997,31 @@ pub fn merge_sam_into_dflash2_tree(
         &mut tree.parents,
         &mut tree.depth,
         &mut tree.survivals,
-        None,
+        Some(&mut tree.raw_survivals),
+        &mut tree.len,
+    )
+}
+
+/// Merge SAM (`min_match >= 2`) + N-gram continuation branches into a [`CandidateTree`]
+/// before 2D Tree-DP selection (`<= max_nodes <= TREE_DP_MAX_CAND`).
+pub fn merge_sam_into_candidate_tree(
+    sam: &SuffixAutomaton,
+    x_anchor: u32,
+    min_match: usize,
+    max_nodes: usize,
+    tree: &mut CandidateTree,
+) -> usize {
+    let mut surv = tree.raw_survivals;
+    merge_sam_into_unified_tree(
+        sam,
+        x_anchor,
+        min_match,
+        max_nodes.min(TREE_DP_MAX_CAND),
+        &mut tree.tokens,
+        &mut tree.parents,
+        &mut tree.depth,
+        &mut surv,
+        Some(&mut tree.raw_survivals),
         &mut tree.len,
     )
 }
@@ -5122,6 +6089,7 @@ pub struct DsparkStats {
     pub sam_steps: u64,
     pub sam_drafted: u64,
     pub sam_accepted: u64,
+    pub two_block_steps: u64,
     pub draft_s: f64,
     pub verify_s: f64,
     pub inject_s: f64,
@@ -5167,6 +6135,7 @@ pub struct DsparkDriver {
     pub sam_enabled: bool,
     pub sam_tree_min_match: usize,
     pub tree_enabled: bool,
+    pub two_block_enabled: bool,
     pub cost_model: SpecCostModel,
     pub sam: SuffixAutomaton,
     pub stats: DsparkStats,
@@ -5206,7 +6175,11 @@ impl DsparkDriver {
             sam_enabled: sam_enabled_from_env(),
             sam_tree_min_match: sam_tree_min_match_from_env(),
             tree_enabled: dspark_tree_enabled_from_env(),
-            cost_model: SpecCostModel::new(),
+            two_block_enabled: spec_2block_enabled_from_env(),
+            cost_model: SpecCostModel::for_model(
+                eng.plan.desc.n_expert,
+                eng.plan.desc.n_expert_used,
+            ),
             sam: SuffixAutomaton::new(),
             stats: DsparkStats::default(),
             last: None,
@@ -5450,11 +6423,17 @@ impl DsparkDriver {
     ) {
         out.clear();
         let p = eng.pos();
-        let k_max = self
-            .depth
-            .min(self.model.cfg.max_draft_tokens())
-            .min(eng.verify_lanes().saturating_sub(1))
-            .min(eng.n_ctx.saturating_sub(p + 1));
+        let max_verify = eng
+            .verify_lanes()
+            .min(MAX_LANES)
+            .min(eng.n_ctx.saturating_sub(p));
+        let single_cap = self.model.cfg.max_draft_tokens();
+        let sam_k_max = if self.depth >= single_cap {
+            max_verify.saturating_sub(1)
+        } else {
+            self.depth.min(max_verify.saturating_sub(1))
+        };
+        let k_max = self.depth.min(single_cap).min(max_verify.saturating_sub(1));
         if k_max == 0 || self.model.kv_len() != p {
             self.step_plain(eng, pool, x, out);
             return;
@@ -5464,13 +6443,13 @@ impl DsparkDriver {
 
         // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
         if self.sam_enabled
-            && k_max >= SAM_MIN_AVAIL
+            && sam_k_max >= SAM_MIN_AVAIL
             && self.sam.len() == p
             && self.sam.try_draft(
                 x,
                 SAM_MIN_MATCH,
                 SAM_MIN_AVAIL,
-                k_max,
+                sam_k_max,
                 &mut self.sam_draft_buf,
             )
         {
@@ -5487,7 +6466,7 @@ impl DsparkDriver {
             eng.commit(a + 1);
             let t2 = Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-            self.cost_model.observe_verify(k + 1, verify_ms);
+            self.cost_model.observe_verify_tree(k + 1, 0, verify_ms);
 
             self.commit_taps.clear();
             for ln in 0..=a {
@@ -5522,25 +6501,85 @@ impl DsparkDriver {
             return;
         }
 
-        // 2. Neural fused single-job Tree-DSpark draft (lazily flushes pending_taps!).
+        // 2. Neural fused single-job Tree-DSpark candidate expansion (lazily flushes pending_taps!).
         let t0 = Instant::now();
-        let max_nodes = (k_max + 1).min(MAX_LANES);
-        let mut tree =
-            self.model
-                .draft_block_tree(pool, eng, x, p, max_nodes, DEFAULT_DSPARK_TREE_TAU_STOP);
-        // 2b. Unified Hybrid SAM (min>=2) + N-gram + DSpark best-first tree merge (0.00 ms on miss).
+        let budget = if self.depth >= single_cap {
+            max_verify
+        } else {
+            (k_max + 1).min(max_verify)
+        };
+        let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
+        let mut cand = self.model.draft_block_candidate_tree(
+            pool,
+            eng,
+            x,
+            p,
+            cand_cap,
+            DEFAULT_DSPARK_TREE_TAU_STOP,
+        );
+        // 2b. Unified Hybrid SAM (min>=2) + N-gram + DSpark candidate merge (0.00 ms on miss).
         if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
-            merge_sam_into_dspark_tree(&self.sam, x, self.sam_tree_min_match, max_nodes, &mut tree);
+            merge_sam_into_candidate_tree(
+                &self.sam,
+                x,
+                self.sam_tree_min_match,
+                cand_cap,
+                &mut cand,
+            );
+        }
+        let t1_b1 = Instant::now();
+        let b1_draft_ms = (t1_b1 - t0).as_secs_f64() * 1e3;
+        self.cost_model.observe_draft(b1_draft_ms);
+
+        // 2c. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`):
+        // when SAM did not bypass, `budget >= 12`, and Block 1 depth-7 survival `S_7 >= 0.55`,
+        // chain a 2nd DSpark micro-pass anchored at `d_7` (`pos = p + 7`) for up to 14 drafts (`T <= 15`).
+        let mut block2_ms = 0.0f64;
+        let b1_depth = single_cap.min(7) as u8;
+        if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
+            if should_chain_second_block(self.two_block_enabled, false, budget, s7)
+                && p + (b1_depth as usize) + 1 < eng.n_ctx
+            {
+                let rem_drafts = (budget - 1)
+                    .saturating_sub(b1_depth as usize)
+                    .min(single_cap)
+                    .min(eng.n_ctx.saturating_sub(p + b1_depth as usize + 1));
+                if rem_drafts > 0 {
+                    let tb2 = Instant::now();
+                    let (b2_toks, b2_confs) = self.model.draft_block(
+                        pool,
+                        eng,
+                        d7_tok,
+                        p + b1_depth as usize,
+                        rem_drafts,
+                        0.0,
+                        ConfMode::PerToken,
+                    );
+                    block2_ms = tb2.elapsed().as_secs_f64() * 1e3;
+                    let mut rel_surv = [0.0f32; MAX_LANES];
+                    let mut cur_s = 1.0f32;
+                    let n2 = b2_toks.len().min(b2_confs.len()).min(MAX_LANES);
+                    for i in 0..n2 {
+                        cur_s *= b2_confs[i].clamp(0.0, 1.0);
+                        rel_surv[i] = cur_s;
+                    }
+                    if cand.chain_linear_block2(d7_idx, &b2_toks[..n2], &rel_surv[..n2]) > 0 {
+                        self.stats.two_block_steps += 1;
+                    }
+                }
+            }
         }
         let t1 = Instant::now();
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
-        self.cost_model.observe_draft(draft_ms);
 
-        // Online SpecCostModel tree pruning: trim low-EV tail nodes and prefer linear chains
-        // when branching EV does not beat overhead (guarantees >=1.0x decode floor on hard
-        // prompts while keeping 100% of high-acceptance edit & code wins).
-        self.cost_model
-            .prune_tree(&mut tree, self.model.conf_proj_w.is_some());
+        // 2d. Exact Sequoia / OPT-Tree 2D Tree-DP over concave MoE cost model (`< 15 us`, zero alloc).
+        let cal = self
+            .cost_model
+            .calibration_factor(self.model.conf_proj_w.is_some());
+        let sel = self
+            .cost_model
+            .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
+        let tree = sel.to_dspark_tree();
 
         if tree.len <= 1 {
             self.stats.draft_s += (t1 - t0).as_secs_f64();
@@ -5585,7 +6624,9 @@ impl DsparkDriver {
         eng.commit_tree(&path[..commit_m]);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-        self.cost_model.observe_verify(active, verify_ms);
+        let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
+        self.cost_model
+            .observe_verify_tree(active, active_sibs, verify_ms);
         self.cost_model.observe_tree_acceptance(
             &tree,
             &path[..commit_m],
@@ -6010,10 +7051,11 @@ fn small_matmul_mode() -> SmallMatmulMode {
 
 #[inline]
 fn split_m_pad(m: usize) -> (usize, usize) {
-    if m <= MAX_LANES && small_matmul_mode() == SmallMatmulMode::Vl {
-        // Use single-pass `oxe_vl_gemv` (`gemv_lanes_raw`) across all `m <= 8` lanes:
+    if m <= kernels_sys::VL_MAX_LANES && small_matmul_mode() == SmallMatmulMode::Vl {
+        // Use single-pass `oxe_vl_gemv` (`gemv_lanes_raw`) across all `m <= VL_MAX_LANES` (8) lanes:
         // reads weights ONCE in registers, zero padding rows, and parallelizes activation
-        // quantization across all `m` threads!
+        // quantization across all `m` threads! Larger batches (`m > 8`) MUST take the `m4` GEMM
+        // path so `rem` never exceeds `VL_MAX_LANES` or `DFlash2Scratch::act1` capacity!
         return (0, m);
     }
     if m >= 3 && m % 4 != 0 {
@@ -6927,6 +7969,59 @@ fn rope_neox_apply_inplace(x: &mut [f32], cache: &[f32]) {
     }
 }
 
+/// Apply RoPE in-place: NeoX split-half (`rope_neox = true`) or Llama interleaved (`rope_neox = false`).
+#[inline]
+fn rope_apply_inplace(x: &mut [f32], cache: &[f32], rope_neox: bool) {
+    if rope_neox {
+        rope_neox_apply_inplace(x, cache);
+    } else {
+        let half = x.len() / 2;
+        for i in 0..half {
+            let (c, s) = (cache[2 * i], cache[2 * i + 1]);
+            let (x0, x1) = (x[2 * i], x[2 * i + 1]);
+            x[2 * i] = x0 * c - x1 * s;
+            x[2 * i + 1] = x0 * s + x1 * c;
+        }
+    }
+}
+
+/// Dequantize a single row `tok` of length `rank` from a selector table (`BF16`, `F16`, `F32`,
+/// `Q4_K`, `Q6_K`, `Q8_0`, `Q4_0`, etc.) directly into `dst[0..rank]` with zero heap allocation.
+#[inline]
+fn read_selector_row_f32(
+    raw: &[u8],
+    ty: GgmlType,
+    row_bytes: usize,
+    rank: usize,
+    tok: u32,
+    dst: &mut [f32],
+) {
+    let off = (tok as usize) * row_bytes;
+    let src = &raw[off..off + row_bytes];
+    if let Some(q) = qtype(ty) {
+        kernels_sys::dequantize_row(q, src, &mut dst[..rank]);
+        return;
+    }
+    match ty {
+        GgmlType(30) => {
+            for r in 0..rank {
+                dst[r] = bf16_to_f32_scalar(u16::from_le_bytes([src[2 * r], src[2 * r + 1]]));
+            }
+        }
+        GgmlType::F16 => {
+            for r in 0..rank {
+                dst[r] = f16_bits_to_f32(u16::from_le_bytes([src[2 * r], src[2 * r + 1]]));
+            }
+        }
+        GgmlType::F32 => {
+            for r in 0..rank {
+                dst[r] = f32::from_le_bytes(src[4 * r..4 * r + 4].try_into().unwrap());
+            }
+        }
+        other => panic!("unsupported DFlash2 selector table type {}", other.name()),
+    }
+}
+
 fn embed_token(target: &Engine, embd_ref: &WeightRef, tok: usize, out: &mut [f32]) {
     let de = out.len();
     match embd_ref.layout {
@@ -6940,6 +8035,38 @@ fn embed_token(target: &Engine, embd_ref: &WeightRef, tok: usize, out: &mut [f32
         }
         Layout::Packed(_) => panic!("unexpected packed layout for token_embd"),
     }
+}
+
+/// Embed a single target token ID `tok` directly from `(plan, ws)` into `out[0..n_embd]`
+/// (used at load time to cache `DFlash2Model`'s `mask_token_id` embedding).
+pub fn embed_token_from_weights(
+    plan: &crate::plan::Plan,
+    ws: &crate::weights::WeightStore,
+    tok: u32,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let tid = tok as usize;
+    let de = plan.desc.n_embd;
+    if tid >= plan.desc.n_vocab || out.len() != de {
+        return Err(format!(
+            "embed_token_from_weights: tok={tid} out_len={} (n_vocab={} n_embd={de})",
+            out.len(),
+            plan.desc.n_vocab
+        ));
+    }
+    let embd_ref = *ws.get(plan.embd);
+    match embd_ref.layout {
+        Layout::F32 => {
+            let s = embd_ref.f32_slice();
+            out.copy_from_slice(&s[tid * de..(tid + 1) * de]);
+        }
+        Layout::Raw(q) => {
+            let row = ws.embedding_row(plan, tid);
+            kernels_sys::dequantize_row(q, row, out);
+        }
+        Layout::Packed(_) => return Err("unexpected packed layout for token_embd".into()),
+    }
+    Ok(())
 }
 
 /// Quantize one F32 row of length `k` (multiple of 256) into GGML `block_q4_K` (144 bytes/256 elems).
@@ -7463,6 +8590,8 @@ fn sample_residual(probs: &[f32], exclude: usize, u: f32) -> u32 {
 pub const DFLASH2_MAX_DRAFT: usize = 7;
 /// Maximum block width for DFlash2 (`anchor + 7 masks = 8`).
 pub const DFLASH2_MAX_BLOCK: usize = 8;
+/// Fixed capacity of [`DFlash2TreeDraft`] (matches [`DFLASH2_MAX_BLOCK`]).
+pub const DFLASH2_MAX_TREE: usize = DFLASH2_MAX_BLOCK;
 /// Maximum selector top-K candidates per draft slot.
 const DFLASH2_MAX_TOPK: usize = 32;
 /// Default static core size for `DFlash2VocabHead` (`32,768` + `2,048` dynamic).
@@ -7608,6 +8737,7 @@ pub struct DFlash2Config {
     pub n_ctx_train: usize,
     pub rms_eps: f32,
     pub rope_freq_base: f32,
+    pub rope_neox: bool,
     pub causal: bool,
     pub sliding_window: usize,
     pub block_size: usize,
@@ -7665,32 +8795,39 @@ impl Default for DFlash2Draft {
 }
 
 /// Output of one `DFlash2Model::draft_tree_block` call: a rooted verify tree of up to
-/// `DFLASH2_MAX_BLOCK` (8) nodes emitted in strictly topological (`parents[i] < i`) and
+/// `DFLASH2_MAX_TREE` (8) nodes emitted in strictly topological (`parents[i] < i`) and
 /// strictly non-increasing survival (`survivals[0] >= survivals[1] >= ... >= survivals[len-1]`)
 /// order. Every prefix `0..k` (`1 <= k <= len`) is a valid connected rooted subtree.
 #[derive(Clone, Copy, Debug)]
 pub struct DFlash2TreeDraft {
     /// Token IDs for nodes `0..len`, where `tokens[0] == x_anchor`.
-    pub tokens: [u32; DFLASH2_MAX_BLOCK],
+    pub tokens: [u32; DFLASH2_MAX_TREE],
     /// Parent node indices for `0..len`: `parents[0] == -1`, `0 <= parents[i] < i` for `i >= 1`.
-    pub parents: [i32; DFLASH2_MAX_BLOCK],
+    pub parents: [i32; DFLASH2_MAX_TREE],
     /// Depth from root `0`: `depth[0] == 0`, `depth[i] == depth[parents[i]] + 1` (`1..=7`).
-    pub depth: [u8; DFLASH2_MAX_BLOCK],
-    /// Monotonically non-increasing survival scores `[1.0, S_1, ..., S_{len-1}]`.
-    pub survivals: [f32; DFLASH2_MAX_BLOCK],
+    pub depth: [u8; DFLASH2_MAX_TREE],
+    /// Monotonically non-increasing un-bonused survival scores `[1.0, S_1, ..., S_{len-1}]`
+    /// (keeps sibling cost bonus strictly internal to candidate ordering so EV pruning never
+    /// overestimates sibling EV by +15%).
+    pub survivals: [f32; DFLASH2_MAX_TREE],
+    /// Exact un-bonused joint acceptance probabilities `prod_{e on root->node} p(e)`.
+    pub raw_survivals: [f32; DFLASH2_MAX_TREE],
     /// Total number of nodes in the tree (`1..=8`, including root `0`).
     pub len: usize,
 }
 
 impl Default for DFlash2TreeDraft {
     fn default() -> Self {
-        let mut survivals = [0.0f32; DFLASH2_MAX_BLOCK];
+        let mut survivals = [0.0f32; DFLASH2_MAX_TREE];
+        let mut raw_survivals = [0.0f32; DFLASH2_MAX_TREE];
         survivals[0] = 1.0;
+        raw_survivals[0] = 1.0;
         Self {
-            tokens: [0; DFLASH2_MAX_BLOCK],
-            parents: [-1; DFLASH2_MAX_BLOCK],
-            depth: [0; DFLASH2_MAX_BLOCK],
+            tokens: [0; DFLASH2_MAX_TREE],
+            parents: [-1; DFLASH2_MAX_TREE],
+            depth: [0; DFLASH2_MAX_TREE],
             survivals,
+            raw_survivals,
             len: 0,
         }
     }
@@ -7971,9 +9108,12 @@ impl DFlash2VocabHead {
     }
 }
 
-/// Fixed-capacity FP16 SWA ring buffer KV cache (`cap = sliding_window = 2048`, `~10.0 MiB` even
-/// at 256K context!). Logical position `pos` maps to physical slot `pos % cap`.
+/// Fixed-capacity FP16 SWA / full-context ring buffer KV cache (`cap = sliding_window` or
+/// `n_ctx.min(OXE_DFLASH2_MAX_CTX)`). Logical position `pos` maps to physical slot `pos % cap`.
 struct DFlash2KvRing {
+    n_layer: usize,
+    n_head_kv: usize,
+    head_dim: usize,
     cap: usize,
     v_stride: usize,
     logical_len: usize,
@@ -7989,6 +9129,9 @@ impl DFlash2KvRing {
         let k_len = n_layer * n_head_kv * cap * head_dim;
         let v_len = n_layer * n_head_kv * head_dim * v_stride;
         Self {
+            n_layer,
+            n_head_kv,
+            head_dim,
             cap,
             v_stride,
             logical_len: 0,
@@ -7996,6 +9139,11 @@ impl DFlash2KvRing {
             k: ThpBytes::zeroed(k_len * 2),
             vt: ThpBytes::zeroed(v_len * 2),
         }
+    }
+
+    #[inline]
+    fn row_bytes(&self) -> usize {
+        self.n_layer * self.n_head_kv * self.head_dim * 4
     }
 
     fn bytes(&self) -> usize {
@@ -8017,6 +9165,83 @@ impl DFlash2KvRing {
     fn invalidate_keep_pos(&mut self, pos: usize) {
         self.logical_len = pos;
         self.valid_start = pos;
+    }
+
+    /// Serialize ring KV rows for logical positions `[a, b)` (exact `row_bytes()` per pos).
+    fn write_rows(&self, a: usize, b: usize, w: &mut dyn Write) -> std::io::Result<()> {
+        if a > b {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "DFlash2 KV write_rows invalid range",
+            ));
+        }
+        let hd = self.head_dim;
+        let k_sl = self.k.as_u16_slice();
+        let vt_sl = self.vt.as_u16_slice();
+        let mut row_buf = vec![0u8; self.row_bytes()];
+        for pos in a..b {
+            let slot = pos % self.cap;
+            let mut off = 0usize;
+            for l in 0..self.n_layer {
+                for kvh in 0..self.n_head_kv {
+                    let k_off = (l * self.n_head_kv + kvh) * self.cap * hd + slot * hd;
+                    for d in 0..hd {
+                        let bytes = k_sl[k_off + d].to_le_bytes();
+                        row_buf[off] = bytes[0];
+                        row_buf[off + 1] = bytes[1];
+                        off += 2;
+                    }
+                    let v_base = (l * self.n_head_kv + kvh) * hd * self.v_stride;
+                    for d in 0..hd {
+                        let bytes = vt_sl[v_base + d * self.v_stride + slot].to_le_bytes();
+                        row_buf[off] = bytes[0];
+                        row_buf[off + 1] = bytes[1];
+                        off += 2;
+                    }
+                }
+            }
+            w.write_all(&row_buf)?;
+        }
+        Ok(())
+    }
+
+    /// Deserialize ring KV rows into logical positions `[a, b)` (`slot = pos % cap`).
+    fn read_rows(&mut self, a: usize, b: usize, r: &mut dyn Read) -> std::io::Result<()> {
+        if a > b {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "DFlash2 KV read_rows invalid range",
+            ));
+        }
+        let hd = self.head_dim;
+        let n_layer = self.n_layer;
+        let n_head_kv = self.n_head_kv;
+        let cap = self.cap;
+        let v_stride = self.v_stride;
+        let mut row_buf = vec![0u8; self.row_bytes()];
+        let k_sl = self.k.as_u16_mut_slice();
+        let vt_sl = self.vt.as_u16_mut_slice();
+        for pos in a..b {
+            r.read_exact(&mut row_buf)?;
+            let slot = pos % cap;
+            let mut off = 0usize;
+            for l in 0..n_layer {
+                for kvh in 0..n_head_kv {
+                    let k_off = (l * n_head_kv + kvh) * cap * hd + slot * hd;
+                    for d in 0..hd {
+                        k_sl[k_off + d] = u16::from_le_bytes([row_buf[off], row_buf[off + 1]]);
+                        off += 2;
+                    }
+                    let v_base = (l * n_head_kv + kvh) * hd * v_stride;
+                    for d in 0..hd {
+                        vt_sl[v_base + d * v_stride + slot] =
+                            u16::from_le_bytes([row_buf[off], row_buf[off + 1]]);
+                        off += 2;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -8145,6 +9370,8 @@ pub struct DFlash2Model {
     draft_gguf: Gguf,
     pred_ti: TensorInfo,
     succ_ti: TensorInfo,
+    pred_row_bytes: usize,
+    succ_row_bytes: usize,
     fc: DsparkWeight,
     enc_output_norm: Box<[f32]>,
     layers: Vec<DFlash2Layer>,
@@ -8164,7 +9391,8 @@ pub struct DFlash2Model {
 }
 
 impl DFlash2Model {
-    /// Load a DFlash2 GGUF drafter (`Qwen4-35B-A3B-DFlash2-BF16.gguf`).
+    /// Load a DFlash2 GGUF drafter (`Qwen4-35B-A3B-DFlash2-BF16.gguf` or
+    /// `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`).
     /// `embed_token` embeds a single target token ID into `out[0..target_n_embd]` (used once to
     /// cache `mask_token_id`'s embedding at load time).
     pub fn load(
@@ -8173,6 +9401,33 @@ impl DFlash2Model {
         target_n_layer: usize,
         target_n_embd: usize,
         target_n_vocab: usize,
+        load_threads: usize,
+        has_external_lm_head: bool,
+        embed_token: impl FnMut(u32, &mut [f32]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        Self::load_with_ctx(
+            draft_path,
+            target_gguf,
+            target_n_layer,
+            target_n_embd,
+            target_n_vocab,
+            None,
+            load_threads,
+            has_external_lm_head,
+            embed_token,
+        )
+    }
+
+    /// As [`DFlash2Model::load`], with an optional `max_ctx` cap used when the DFlash2 GGUF omits
+    /// `dflash.attention.sliding_window` (full-attention models like `Nanbeige4.3-3B-Dflash2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_ctx(
+        draft_path: &Path,
+        target_gguf: &Path,
+        target_n_layer: usize,
+        target_n_embd: usize,
+        target_n_vocab: usize,
+        max_ctx: Option<usize>,
         load_threads: usize,
         has_external_lm_head: bool,
         mut embed_token: impl FnMut(u32, &mut [f32]) -> Result<(), String>,
@@ -8216,15 +9471,42 @@ impl DFlash2Model {
             .and_then(Value::as_f64)
             .map(|v| v as f32)
             .unwrap_or(10_000_000.0);
-        let causal = h
+        let rope_neox = match std::env::var("OXE_DFLASH2_ROPE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "norm" | "llama" | "interleaved" => false,
+            "neox" | "split" => true,
+            _ => true,
+        };
+        // DFlash2 uses causal block attention (with 2-tap GroupedDynamicCausalConv) by default,
+        // matching both `Qwen4-35B-A3B-DFlash2` and `Nanbeige4.3-3B-Dflash2`.
+        let causal_default = h
             .get("dflash.attention.causal")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let sliding_window = h
+        let causal = match std::env::var("OXE_DFLASH2_CAUSAL")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "1" | "true" | "on" | "yes" => true,
+            "0" | "false" | "off" | "no" => false,
+            _ => causal_default,
+        };
+        let sliding_window = match h
             .get("dflash.attention.sliding_window")
             .and_then(Value::as_u64)
-            .map(|v| v as usize)
-            .unwrap_or(2048);
+        {
+            Some(sw) if sw > 0 => sw as usize,
+            _ => {
+                let cap = dflash2_max_ctx_from_env();
+                max_ctx.unwrap_or(2048).min(cap).min(n_ctx_train).max(8)
+            }
+        };
         let block_size = h
             .get("dflash.block_size")
             .and_then(Value::as_u64)
@@ -8331,13 +9613,18 @@ impl DFlash2Model {
 
         let pred_ti = tensor("selector_predecessor.weight")?.clone();
         let succ_ti = tensor("selector_successor.weight")?.clone();
-        if pred_ti.ty != GgmlType(30) || succ_ti.ty != GgmlType(30) {
-            return Err(format!(
-                "DFlash2 selector tables expected BF16, got {} / {}",
-                pred_ti.ty.name(),
+        let pred_row_bytes = output_src_row_bytes(pred_ti.ty, selector_rank).map_err(|e| {
+            format!(
+                "DFlash2 selector_predecessor.weight unsupported type {}: {e}",
+                pred_ti.ty.name()
+            )
+        })?;
+        let succ_row_bytes = output_src_row_bytes(succ_ti.ty, selector_rank).map_err(|e| {
+            format!(
+                "DFlash2 selector_successor.weight unsupported type {}: {e}",
                 succ_ti.ty.name()
-            ));
-        }
+            )
+        })?;
         if pred_ti.shape != vec![selector_rank as u64, target_n_vocab as u64]
             || succ_ti.shape != vec![selector_rank as u64, target_n_vocab as u64]
         {
@@ -8357,6 +9644,7 @@ impl DFlash2Model {
             n_ctx_train,
             rms_eps,
             rope_freq_base,
+            rope_neox,
             causal,
             sliding_window,
             block_size,
@@ -8371,13 +9659,12 @@ impl DFlash2Model {
             n_vocab: target_n_vocab,
         };
 
+        let quant_env_set = std::env::var("OXE_DFLASH2_QUANT")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
         let quant = DFlash2Quant::from_env();
         let dsq = quant.to_dspark_quant();
         let vocab_mode = DFlash2Vocab::from_env_for_vocab(target_n_vocab, has_external_lm_head);
-        let vocab_qtype = match quant {
-            DFlash2Quant::Q4K => QType::Q4K,
-            DFlash2Quant::Q8_0 | DFlash2Quant::Bf16 => QType::Q8_0,
-        };
         let nth = load_threads.max(1);
 
         let fc = load_dense_weight_par(&g, tensor("fc.weight")?, dsq, nth)?;
@@ -8385,6 +9672,17 @@ impl DFlash2Model {
         let output_norm = load_f32_vec(&g, tensor("output_norm.weight")?)?;
         let selector_hidden =
             load_dense_weight_par(&g, tensor("selector_hidden.weight")?, dsq, nth)?;
+        // When the DFlash2 GGUF ships native Q4_K/Q6_K weights (e.g. Nanbeige4.3-3B-Dflash2-Q4_K_M),
+        // match `vocab_head` to `Q4_K` (`ActType::Q8K == selector_hidden.act_type()`) unless the user
+        // explicitly set `OXE_DFLASH2_QUANT` — saves ~55 MiB RAM & eliminates 2 barriers in Phase 3!
+        let vocab_qtype = if !quant_env_set && selector_hidden.act_type() == Some(ActType::Q8K) {
+            QType::Q4K
+        } else {
+            match quant {
+                DFlash2Quant::Q4K => QType::Q4K,
+                DFlash2Quant::Q8_0 | DFlash2Quant::Bf16 => QType::Q8_0,
+            }
+        };
 
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
@@ -8467,6 +9765,8 @@ impl DFlash2Model {
             draft_gguf: g,
             pred_ti,
             succ_ti,
+            pred_row_bytes,
+            succ_row_bytes,
             fc,
             enc_output_norm,
             layers,
@@ -8555,6 +9855,16 @@ impl DFlash2Model {
     #[inline]
     pub fn kv_len(&self) -> usize {
         self.kv.logical_len + self.pending_count
+    }
+
+    #[inline]
+    pub fn materialized_kv_len(&self) -> usize {
+        self.kv.logical_len
+    }
+
+    #[inline]
+    pub fn kv_row_bytes(&self) -> usize {
+        self.kv.row_bytes()
     }
 
     #[inline]
@@ -8815,6 +10125,7 @@ impl DFlash2Model {
             external_lm_head,
             Some(&mut out),
             None,
+            None,
             0,
             1.0,
             DEFAULT_DFLASH2_TREE_TAU_STOP,
@@ -8825,7 +10136,8 @@ impl DFlash2Model {
     /// Run ONE single-job zero-alloc DFlash2 draft block with best-first pairwise tree expansion
     /// over the Rank-256 `top_k = 16` transition lattice (zero heap allocs, `< 15 us` Phase 4).
     /// Emits up to `max_nodes` (`<= 8`, including root `0 = x_anchor`) in strictly topological
-    /// (`parents[i] < i`) and strictly non-increasing survival (`survivals[0] >= ...`) order.
+    /// (`parents[i] < i`) and strictly non-increasing un-bonused survival (`survivals[0] >= ...`)
+    /// order, with exact un-bonused joint probabilities in `raw_survivals[]`.
     #[allow(clippy::too_many_arguments)]
     pub fn draft_tree_block<P: Team + ?Sized>(
         &mut self,
@@ -8837,13 +10149,14 @@ impl DFlash2Model {
         tau_stop: f32,
         external_lm_head: Option<ExternalLmHead>,
     ) -> DFlash2TreeDraft {
-        let max_nodes = max_nodes.clamp(1, DFLASH2_MAX_BLOCK);
+        let max_nodes = max_nodes.clamp(1, DFLASH2_MAX_TREE);
         let max_drafts = max_nodes.saturating_sub(1);
         let mut out = DFlash2TreeDraft::default();
         out.tokens[0] = x_anchor;
         out.parents[0] = -1;
         out.depth[0] = 0;
         out.survivals[0] = 1.0;
+        out.raw_survivals[0] = 1.0;
         out.len = 1;
         if max_drafts == 0 {
             return out;
@@ -8856,6 +10169,44 @@ impl DFlash2Model {
             pos,
             max_drafts,
             external_lm_head,
+            None,
+            Some(&mut out),
+            None,
+            max_nodes,
+            tau,
+            tau_stop,
+        );
+        out
+    }
+
+    /// Run ONE single-job zero-alloc DFlash2 draft block emitting a rich [`CandidateTree`]
+    /// (`<= TREE_DP_MAX_CAND = 32` nodes) for exact Sequoia / OPT-Tree 2D Dynamic Programming.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_candidate_tree<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        external_lm_head: Option<ExternalLmHead>,
+    ) -> CandidateTree {
+        let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
+        let max_drafts = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
+        let mut out = CandidateTree::root_only(x_anchor);
+        if max_drafts == 0 {
+            return out;
+        }
+        let tau = self.tree_tau;
+        self.draft_block_impl(
+            pool,
+            x_anchor,
+            anchor_emb,
+            pos,
+            max_drafts,
+            external_lm_head,
+            None,
             None,
             Some(&mut out),
             max_nodes,
@@ -8876,6 +10227,7 @@ impl DFlash2Model {
         external_lm_head: Option<ExternalLmHead>,
         mut linear_out: Option<&mut DFlash2Draft>,
         mut tree_out: Option<&mut DFlash2TreeDraft>,
+        mut cand_out: Option<&mut CandidateTree>,
         tree_max_nodes: usize,
         tree_tau: f32,
         tree_tau_stop: f32,
@@ -8971,6 +10323,10 @@ impl DFlash2Model {
             let vocab_head = self.vocab_head.as_ref();
             let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
             let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
+            let pred_ty = self.pred_ti.ty;
+            let succ_ty = self.succ_ti.ty;
+            let pred_rb = self.pred_row_bytes;
+            let succ_rb = self.succ_row_bytes;
 
             let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
             let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
@@ -9015,6 +10371,9 @@ impl DFlash2Model {
             let tree_out_ptr = tree_out
                 .as_deref_mut()
                 .map_or(0usize, |p| (p as *mut DFlash2TreeDraft) as usize);
+            let cand_out_ptr = cand_out
+                .as_deref_mut()
+                .map_or(0usize, |p| (p as *mut CandidateTree) as usize);
             let ext_lm_ptr = ext_lm.ptr as usize;
             let ext_lm_ty = ext_lm.ty;
             let ext_lm_k = ext_lm.k;
@@ -9296,7 +10655,7 @@ impl DFlash2Model {
                                 if let Some(qn) = &layer.attn_q_norm {
                                     rms_norm_mul_inplace(qh, qn, eps);
                                 }
-                                rope_neox_apply_inplace(qh, rc);
+                                rope_apply_inplace(qh, rc, cfg.rope_neox);
                             } else {
                                 let kvh = rem_h - cfg.n_head;
                                 let kh = std::slice::from_raw_parts_mut(
@@ -9306,14 +10665,14 @@ impl DFlash2Model {
                                 if let Some(kn) = &layer.attn_k_norm {
                                     rms_norm_mul_inplace(kh, kn, eps);
                                 }
-                                rope_neox_apply_inplace(kh, rc);
+                                rope_apply_inplace(kh, rc, cfg.rope_neox);
                             }
                         }
                         idx += nth;
                     }
                     ctx.barrier();
 
-                    // 2f. Causal SWA-2048 Ring Attention
+                    // 2f. Causal SWA-2048 / Full Ring Attention
                     unsafe {
                         let ts = &mut *(attn_scratch_ptr as *mut AttnThreadScratch).add(tid);
                         causal_swa_ring_attention_in_job(
@@ -9330,6 +10689,7 @@ impl DFlash2Model {
                             l,
                             kv_valid_start,
                             kv_end_after_pend,
+                            pos,
                             n_blk,
                             std::slice::from_raw_parts(q_ptr as *const f32, n_blk * q_dim),
                             std::slice::from_raw_parts(k_blk_ptr as *const f32, n_blk * kv_dim),
@@ -9927,22 +11287,30 @@ impl DFlash2Model {
                             }
                             cand_lens[s_idx] = n_u;
                         }
-                        let row_bytes = rank * 2;
-                        let mut read_pred = |tok: u32, dst: &mut [u16]| {
-                            let off = (tok as usize) * row_bytes;
-                            let src = &pred_raw[off..off + row_bytes];
-                            for r in 0..rank {
-                                dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
-                            }
+                        let mut read_pred = |tok: u32, dst: &mut [f32]| {
+                            read_selector_row_f32(pred_raw, pred_ty, pred_rb, rank, tok, dst);
                         };
-                        let mut read_succ = |tok: u32, dst: &mut [u16]| {
-                            let off = (tok as usize) * row_bytes;
-                            let src = &succ_raw[off..off + row_bytes];
-                            for r in 0..rank {
-                                dst[r] = u16::from_le_bytes([src[2 * r], src[2 * r + 1]]);
-                            }
+                        let mut read_succ = |tok: u32, dst: &mut [f32]| {
+                            read_selector_row_f32(succ_raw, succ_ty, succ_rb, rank, tok, dst);
                         };
-                        if tree_out_ptr != 0 {
+                        if cand_out_ptr != 0 {
+                            let cand = dflash2_select_candidate_tree(
+                                x_anchor,
+                                tree_max_nodes,
+                                n_draft,
+                                rank,
+                                &cand_toks,
+                                &cand_unary,
+                                &cand_lens,
+                                g_all,
+                                cond,
+                                tree_tau,
+                                tree_tau_stop,
+                                &mut read_pred,
+                                &mut read_succ,
+                            );
+                            *(cand_out_ptr as *mut CandidateTree) = cand;
+                        } else if tree_out_ptr != 0 {
                             let tree = dflash2_select_tree(
                                 x_anchor,
                                 tree_max_nodes,
@@ -10235,7 +11603,7 @@ unsafe fn inject_dflash2_chunk_in_job(
                 rms_norm_mul_inplace(k_head, kn, eps);
             }
             let rc = std::slice::from_raw_parts(inj_rope.add(t * hd), hd);
-            rope_neox_apply_inplace(k_head, rc);
+            rope_apply_inplace(k_head, rc, cfg.rope_neox);
 
             let k_off = (l * n_head_kv + kvh) * kv_cap * hd + slot * hd;
             let k_dst = std::slice::from_raw_parts_mut(kv_k.add(k_off), hd);
@@ -10275,6 +11643,7 @@ unsafe fn causal_swa_ring_attention_in_job(
     layer: usize,
     kv_valid_start: usize,
     kv_end: usize,
+    block_pos: usize,
     n_blk: usize,
     q: &[f32],
     k_blk: &[f32],
@@ -10359,7 +11728,7 @@ unsafe fn causal_swa_ring_attention_in_job(
             for b in 0..n_blk {
                 let col = hi * n_blk + b;
                 let q_src = &q[b * q_dim + head * hd..b * q_dim + (head + 1) * hd];
-                let p_b = kv_end + b;
+                let p_b = block_pos + b;
                 let win_start = (p_b + 1).saturating_sub(kv_cap).max(kv_valid_start);
                 let blk_end = if causal { b + 1 } else { n_blk };
                 let mut max_s = f32::NEG_INFINITY;
@@ -10584,15 +11953,15 @@ fn dflash2_select_greedy(
     cand_lens: &[usize; DFLASH2_MAX_DRAFT],
     g_all: &[f32],
     cond: &mut [f32],
-    mut pred_row_fn: impl FnMut(u32, &mut [u16]),
-    mut succ_row_fn: impl FnMut(u32, &mut [u16]),
+    mut pred_row_fn: impl FnMut(u32, &mut [f32]),
+    mut succ_row_fn: impl FnMut(u32, &mut [f32]),
 ) -> DFlash2Draft {
     let mut out = DFlash2Draft::default();
     let mut prev = x_anchor;
     let mut survival = 1.0f32;
     let mut scores = [f32::NEG_INFINITY; DFLASH2_MAX_TOPK];
-    let mut pred_buf = [0u16; 512];
-    let mut succ_buf = [0u16; 512];
+    let mut pred_buf = [0.0f32; 512];
+    let mut succ_buf = [0.0f32; 512];
     let pred_sl = &mut pred_buf[..rank];
     let succ_sl = &mut succ_buf[..rank];
     for s in 0..n_draft {
@@ -10603,13 +11972,13 @@ fn dflash2_select_greedy(
         let g_s = &g_all[s * rank..(s + 1) * rank];
         pred_row_fn(prev, pred_sl);
         for r in 0..rank {
-            cond[r] = bf16_to_f32_scalar(pred_sl[r]) * g_s[r];
+            cond[r] = pred_sl[r] * g_s[r];
         }
         let mut best_k = 0usize;
         let mut best_score = f32::NEG_INFINITY;
         for k in 0..n_c {
             succ_row_fn(cand_toks[s][k], succ_sl);
-            let sc = cand_unary[s][k] + dot_bf16_f32(succ_sl, &cond[..rank]);
+            let sc = cand_unary[s][k] + dot_f32_slice(succ_sl, &cond[..rank]);
             scores[k] = sc;
             if sc > best_score {
                 best_score = sc;
@@ -10632,18 +12001,12 @@ fn dflash2_select_greedy(
     out
 }
 
-/// Lossless best-first pairwise tree expansion over DFlash2's Rank-256 `top_k = 16` transition
-/// lattice (zero heap allocations, `< 15 us`):
-/// - Root `0 = (x_anchor, parent = -1, depth = 0, S = 1.0)`.
-/// - Evaluates `P_0(cand[0][k] | x_anchor)` (`softmax` with temperature `tau`), pushes top-4
-///   children into a fixed stack frontier.
-/// - Repeatedly pops `v* = argmax prio(v)` (incorporating sibling MoE-overlap cost bonus while
-///   preserving `prio(child) <= prio(parent)`), deduplicates under the same parent, appends `v*`
-///   at `idx` (`parents[idx] < idx` strictly topological AND `S[0] >= S[1] >= ... >= S[len-1]`
-///   strictly non-increasing), and expands `P_{depth}(cand[depth][k] | v*.tok)` pushing top-3
-///   children until `len == max_nodes` (`<= 8`) or `S(v*) < tau_stop`.
+/// Lossless best-first pairwise candidate tree expansion over DFlash2's Rank-256 `top_k = 16`
+/// transition lattice (zero heap allocations, `< 15 us`, up to `TREE_DP_MAX_CAND = 32` nodes):
+/// - Keeps `SIBLING_COST_BONUS = 1.15` strictly internal to frontier candidate ordering.
+/// - Emits exact un-bonused joint survival probabilities `raw_survivals[i] = prod p(e)`.
 #[allow(clippy::too_many_arguments)]
-fn dflash2_select_tree(
+fn dflash2_select_candidate_tree(
     x_anchor: u32,
     max_nodes: usize,
     n_draft: usize,
@@ -10655,15 +12018,14 @@ fn dflash2_select_tree(
     cond: &mut [f32],
     tau: f32,
     tau_stop: f32,
-    mut pred_row_fn: impl FnMut(u32, &mut [u16]),
-    mut succ_row_fn: impl FnMut(u32, &mut [u16]),
-) -> DFlash2TreeDraft {
+    mut pred_row_fn: impl FnMut(u32, &mut [f32]),
+    mut succ_row_fn: impl FnMut(u32, &mut [f32]),
+) -> CandidateTree {
     const ROOT_BRANCH_K: usize = 4;
     const CHILD_BRANCH_K: usize = 3;
-    // Siblings share parent context & MoE experts; 1.15 * 0.5 = 0.575 < 1.0 guarantees
-    // `prio(child) <= prio(parent)` for every child, preserving strictly non-increasing survival!
+    // Siblings share parent context & MoE experts; kept strictly internal to frontier ordering!
     const SIBLING_COST_BONUS: f32 = 1.15;
-    const FRONTIER_CAP: usize = 32;
+    const FRONTIER_CAP: usize = 64;
 
     #[derive(Clone, Copy)]
     struct FrontierNode {
@@ -10674,16 +12036,11 @@ fn dflash2_select_tree(
         prio: f32,
     }
 
-    let max_nodes = max_nodes.clamp(1, DFLASH2_MAX_BLOCK);
+    let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
     let n_draft = n_draft.min(DFLASH2_MAX_DRAFT);
     let inv_tau = 1.0f32 / tau.clamp(0.1, 10.0);
 
-    let mut out = DFlash2TreeDraft::default();
-    out.tokens[0] = x_anchor;
-    out.parents[0] = -1;
-    out.depth[0] = 0;
-    out.survivals[0] = 1.0;
-    out.len = 1;
+    let mut out = CandidateTree::root_only(x_anchor);
     if max_nodes <= 1 || n_draft == 0 {
         return out;
     }
@@ -10697,8 +12054,8 @@ fn dflash2_select_tree(
     }; FRONTIER_CAP];
     let mut f_len = 0usize;
 
-    let mut pred_buf = [0u16; 512];
-    let mut succ_buf = [0u16; 512];
+    let mut pred_buf = [0.0f32; 512];
+    let mut succ_buf = [0.0f32; 512];
     let mut scores = [f32::NEG_INFINITY; DFLASH2_MAX_TOPK];
     let mut probs = [0.0f32; DFLASH2_MAX_TOPK];
 
@@ -10722,12 +12079,12 @@ fn dflash2_select_tree(
         let succ_sl = &mut succ_buf[..rank];
         pred_row_fn(parent_tok, pred_sl);
         for r in 0..rank {
-            cond[r] = bf16_to_f32_scalar(pred_sl[r]) * g_s[r];
+            cond[r] = pred_sl[r] * g_s[r];
         }
         let mut mx = f32::NEG_INFINITY;
         for k in 0..n_c {
             succ_row_fn(cand_toks[slot_depth][k], succ_sl);
-            let sc = cand_unary[slot_depth][k] + dot_bf16_f32(succ_sl, &cond[..rank]);
+            let sc = cand_unary[slot_depth][k] + dot_f32_slice(succ_sl, &cond[..rank]);
             scores[k] = sc;
             if sc > mx {
                 mx = sc;
@@ -10839,11 +12196,10 @@ fn dflash2_select_tree(
             continue;
         }
         let idx = out.len;
-        let surv = v.prio.min(out.survivals[idx - 1]);
         out.tokens[idx] = v.tok;
         out.parents[idx] = v.parent;
         out.depth[idx] = v.depth;
-        out.survivals[idx] = surv;
+        out.raw_survivals[idx] = v.raw_s;
         out.len = idx + 1;
 
         if out.len < max_nodes && (v.depth as usize) < n_draft {
@@ -10852,7 +12208,7 @@ fn dflash2_select_tree(
                 v.tok,
                 v.depth as usize,
                 v.raw_s,
-                surv,
+                v.prio,
                 CHILD_BRANCH_K,
                 &mut frontier,
                 &mut f_len,
@@ -10860,6 +12216,624 @@ fn dflash2_select_tree(
         }
     }
     out
+}
+
+/// Lossless best-first pairwise tree expansion over DFlash2's Rank-256 `top_k = 16` transition
+/// lattice (zero heap allocations, `< 15 us`):
+/// - Emits exact un-bonused `raw_survivals[]` AND monotonically non-increasing un-bonused
+///   `survivals[]` (keeping `SIBLING_COST_BONUS = 1.15` strictly internal to candidate ordering so
+///   EV pruning never overestimates sibling EV by +15%).
+#[allow(clippy::too_many_arguments)]
+fn dflash2_select_tree(
+    x_anchor: u32,
+    max_nodes: usize,
+    n_draft: usize,
+    rank: usize,
+    cand_toks: &[[u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT],
+    cand_unary: &[[f32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT],
+    cand_lens: &[usize; DFLASH2_MAX_DRAFT],
+    g_all: &[f32],
+    cond: &mut [f32],
+    tau: f32,
+    tau_stop: f32,
+    pred_row_fn: impl FnMut(u32, &mut [f32]),
+    succ_row_fn: impl FnMut(u32, &mut [f32]),
+) -> DFlash2TreeDraft {
+    let max_nodes = max_nodes.clamp(1, DFLASH2_MAX_TREE);
+    let cand = dflash2_select_candidate_tree(
+        x_anchor,
+        max_nodes,
+        n_draft,
+        rank,
+        cand_toks,
+        cand_unary,
+        cand_lens,
+        g_all,
+        cond,
+        tau,
+        tau_stop,
+        pred_row_fn,
+        succ_row_fn,
+    );
+    let mut out = DFlash2TreeDraft::default();
+    let n = cand.len.min(max_nodes);
+    out.tokens[0] = x_anchor;
+    out.parents[0] = -1;
+    out.depth[0] = 0;
+    out.survivals[0] = 1.0;
+    out.raw_survivals[0] = 1.0;
+    out.len = n;
+    for i in 1..n {
+        out.tokens[i] = cand.tokens[i];
+        out.parents[i] = cand.parents[i];
+        out.depth[i] = cand.depth[i];
+        out.raw_survivals[i] = cand.raw_survivals[i];
+        out.survivals[i] = cand.raw_survivals[i].min(out.survivals[i - 1]);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DFlash2Driver: Native Lossless DFlash2 Driver for `model::engine::Engine`
+// (Nanbeige4.3-3B-Dflash2 + compatible pure-attention OxeEngine targets)
+// ---------------------------------------------------------------------------
+
+const DFLASH2_KV_MAGIC: &[u8; 8] = b"DF2KV001";
+
+/// 100% lossless speculative decoding driver pairing a target [`Engine`] (e.g. `Nanbeige4.3-3B`
+/// with 44 unrolled layers tapping `[1, 10, 22, 32, 40]`) with a native [`DFlash2Model`],
+/// featuring O(1) SAM bypass, Hybrid SAM-in-Tree merge, exact Sequoia/OPT-Tree 2D Tree-DP,
+/// and Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`).
+pub struct DFlash2Driver {
+    pub model: DFlash2Model,
+    pub depth: usize,
+    pub sam_enabled: bool,
+    pub sam_tree_min_match: usize,
+    pub tree_enabled: bool,
+    pub two_block_enabled: bool,
+    pub cost_model: SpecCostModel,
+    pub sam: SuffixAutomaton,
+    pub stats: DsparkStats,
+    last: Option<(usize, usize)>,
+    last_path: [usize; MAX_LANES],
+    last_path_len: usize,
+    commit_taps: Vec<f32>,
+    sam_draft_buf: Vec<u32>,
+    anchor_emb_buf: Vec<f32>,
+}
+
+impl DFlash2Driver {
+    pub fn new(eng: &mut Engine, model: DFlash2Model, depth: usize) -> Result<Self, String> {
+        let max_d = model.cfg.max_draft_tokens();
+        let depth = if depth == 0 { max_d } else { depth.min(max_d) };
+        if depth + 1 > eng.verify_lanes() {
+            return Err(format!(
+                "DFlash2 depth {depth} needs {} verify lanes, engine has {}",
+                depth + 1,
+                eng.verify_lanes()
+            ));
+        }
+        eng.set_hidden_tap(&model.cfg.tap_layers);
+        let tap_dim = model.cfg.tap_layers.len() * model.cfg.n_embd;
+        let de = model.cfg.n_embd;
+        Ok(Self {
+            model,
+            depth,
+            sam_enabled: sam_enabled_from_env(),
+            sam_tree_min_match: sam_tree_min_match_from_env(),
+            tree_enabled: dflash2_tree_enabled_from_env(),
+            two_block_enabled: spec_2block_enabled_from_env(),
+            cost_model: SpecCostModel::for_model(
+                eng.plan.desc.n_expert,
+                eng.plan.desc.n_expert_used,
+            ),
+            sam: SuffixAutomaton::new(),
+            stats: DsparkStats::default(),
+            last: None,
+            last_path: [0; MAX_LANES],
+            last_path_len: 0,
+            commit_taps: Vec::with_capacity(MAX_LANES * tap_dim),
+            sam_draft_buf: Vec::with_capacity(MAX_LANES),
+            anchor_emb_buf: vec![0.0f32; de],
+        })
+    }
+
+    #[inline]
+    fn external_lm_head(eng: &Engine) -> Option<ExternalLmHead> {
+        let w = eng.weights().get(eng.plan.output);
+        match w.layout {
+            Layout::Packed(ty) => Some(ExternalLmHead {
+                ty,
+                ptr: w.ptr as *const u8,
+                k: w.k,
+                rows: w.rows,
+            }),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn last_path(&self) -> &[usize] {
+        &self.last_path[..self.last_path_len]
+    }
+
+    #[inline]
+    fn set_linear_last_path(&mut self, len: usize) {
+        let n = len.min(MAX_LANES);
+        for i in 0..n {
+            self.last_path[i] = i;
+        }
+        self.last_path_len = n;
+    }
+
+    pub fn reset(&mut self) {
+        self.model.reset();
+        self.sam.reset();
+        self.last = None;
+    }
+
+    pub fn sync(&mut self, pos: usize) {
+        self.model.rewind(pos);
+        self.sam.rewind(pos);
+        self.last = None;
+    }
+
+    pub fn flush_pending<P: Team + ?Sized>(&mut self, pool: &P) {
+        self.model.flush_pending(pool);
+    }
+
+    #[inline]
+    pub fn kv_row_bytes(&self) -> usize {
+        self.model.kv_row_bytes()
+    }
+
+    pub fn write_kv_rows(&self, a: usize, b: usize, w: &mut dyn Write) -> std::io::Result<()> {
+        self.model.kv.write_rows(a, b, w)
+    }
+
+    pub fn read_kv_rows(&mut self, a: usize, b: usize, r: &mut dyn Read) -> std::io::Result<()> {
+        self.model.kv.read_rows(a, b, r)
+    }
+
+    pub fn snapshot<P: Team + ?Sized>(&mut self, pool: &P) -> DsparkSnapshot {
+        self.flush_pending(pool);
+        DsparkSnapshot {
+            kv_len: self.model.kv.logical_len,
+            sam_tokens: self.sam.tokens().to_vec(),
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: &DsparkSnapshot) {
+        self.model.pending_taps.clear();
+        self.model.pending_count = 0;
+        self.model.kv.logical_len = snap.kv_len;
+        self.model.kv.valid_start = snap.kv_len.saturating_sub(self.model.kv.cap);
+        self.sam.rebuild_from(&snap.sam_tokens);
+        self.model.observe_tokens(&snap.sam_tokens);
+        self.last = None;
+    }
+
+    pub fn save_kv(&self, w: &mut dyn Write) -> std::io::Result<()> {
+        let kv_len = self.model.kv.logical_len;
+        let valid_start = self.model.kv.valid_start.min(kv_len);
+        w.write_all(DFLASH2_KV_MAGIC)?;
+        w.write_all(&(kv_len as u64).to_le_bytes())?;
+        w.write_all(&(valid_start as u64).to_le_bytes())?;
+        w.write_all(&(self.model.cfg.n_layer as u32).to_le_bytes())?;
+        w.write_all(&(self.model.cfg.n_head_kv as u32).to_le_bytes())?;
+        w.write_all(&(self.model.cfg.head_dim as u32).to_le_bytes())?;
+        let sam_toks = self.sam.tokens();
+        w.write_all(&(sam_toks.len() as u64).to_le_bytes())?;
+        self.model.kv.write_rows(valid_start, kv_len, w)?;
+        for &t in sam_toks {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn load_kv(&mut self, r: &mut dyn Read, expected_pos: usize) -> std::io::Result<()> {
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != DFLASH2_KV_MAGIC {
+            return Err(std::io::Error::other("DFlash2 KV state bad magic"));
+        }
+        let mut u8b = [0u8; 8];
+        let mut u4b = [0u8; 4];
+        r.read_exact(&mut u8b)?;
+        let kv_len = u64::from_le_bytes(u8b) as usize;
+        r.read_exact(&mut u8b)?;
+        let valid_start = u64::from_le_bytes(u8b) as usize;
+        r.read_exact(&mut u4b)?;
+        let n_layer = u32::from_le_bytes(u4b) as usize;
+        r.read_exact(&mut u4b)?;
+        let n_head_kv = u32::from_le_bytes(u4b) as usize;
+        r.read_exact(&mut u4b)?;
+        let head_dim = u32::from_le_bytes(u4b) as usize;
+        r.read_exact(&mut u8b)?;
+        let sam_len = u64::from_le_bytes(u8b) as usize;
+
+        if kv_len != expected_pos
+            || valid_start > kv_len
+            || kv_len - valid_start > self.model.kv.cap
+            || n_layer != self.model.cfg.n_layer
+            || n_head_kv != self.model.cfg.n_head_kv
+            || head_dim != self.model.cfg.head_dim
+            || sam_len > expected_pos
+        {
+            return Err(std::io::Error::other(
+                "DFlash2 KV state header does not match model or position",
+            ));
+        }
+
+        self.model.kv.read_rows(valid_start, kv_len, r)?;
+        let mut raw_sam = vec![0u8; sam_len * 4];
+        r.read_exact(&mut raw_sam)?;
+        let sam_tokens: Vec<u32> = raw_sam
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        self.model.pending_taps.clear();
+        self.model.pending_count = 0;
+        self.model.kv.logical_len = kv_len;
+        self.model.kv.valid_start = valid_start;
+        self.sam.rebuild_from(&sam_tokens);
+        self.model.observe_tokens(&sam_tokens);
+        self.last = None;
+        Ok(())
+    }
+
+    pub fn prefill_batched<T: Team + ?Sized, P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        team: &T,
+        pool: &P,
+        toks: &[u32],
+        ubatch: usize,
+    ) -> u32 {
+        if toks.len() == 1 {
+            let mut out = Vec::with_capacity(1);
+            self.step_plain(eng, pool, toks[0], &mut out);
+            return out[0];
+        }
+        let p0 = eng.pos();
+        let t0 = Instant::now();
+        let g = eng
+            .prefill(team, toks, ubatch)
+            .expect("non-empty DFlash2 prefill");
+        let t1 = Instant::now();
+        let tapped = eng.tapped_prefill();
+        self.model
+            .push_target_features(team, tapped, p0, toks.len());
+        self.sam.extend_slice(toks);
+        self.model.observe_tokens(toks);
+        self.model.observe_tokens(&[g]);
+        let t2 = Instant::now();
+        self.stats.prefill_s += (t1 - t0).as_secs_f64();
+        self.stats.prefill_inject_s += (t2 - t1).as_secs_f64();
+        self.stats.prefill_tokens += toks.len() as u64;
+        self.last = None;
+        g
+    }
+
+    pub fn step_plain<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let p = eng.pos();
+        let t0 = Instant::now();
+        let g = eng.step(pool, x);
+        let t1 = Instant::now();
+        self.cost_model
+            .observe_verify_tree(1, 0, (t1 - t0).as_secs_f64() * 1e3);
+        let tapped = eng.tapped_lane(0);
+        if self.model.kv_len() == p {
+            self.model.queue_target_features(tapped, p, 1);
+        } else {
+            self.model.push_target_features(pool, tapped, p, 1);
+        }
+        if self.sam.len() == p {
+            self.sam.extend(x);
+        }
+        self.model.observe_tokens(&[x, g]);
+        self.stats.inject_s += t1.elapsed().as_secs_f64();
+        self.stats.plain_steps += 1;
+        self.last = Some((p, 1));
+        self.set_linear_last_path(1);
+        out.push(g);
+    }
+
+    /// One 100% lossless greedy speculative step using native DFlash2 + O(1) SAM bypass +
+    /// Hybrid SAM-in-Tree + Conditional 2-Block Chaining + Sequoia/OPT-Tree 2D Tree-DP +
+    /// `Engine::verify_with_survivals` + `Engine::commit_tree`.
+    pub fn step<P: Team + ?Sized>(&mut self, eng: &Engine, pool: &P, x: u32, out: &mut Vec<u32>) {
+        out.clear();
+        let p = eng.pos();
+        let max_verify = eng
+            .verify_lanes()
+            .min(MAX_LANES)
+            .min(eng.n_ctx.saturating_sub(p));
+        let single_cap = self.model.cfg.max_draft_tokens();
+        let sam_k_max = if self.depth >= single_cap {
+            max_verify.saturating_sub(1)
+        } else {
+            self.depth.min(max_verify.saturating_sub(1))
+        };
+        let k_max = self.depth.min(single_cap).min(max_verify.saturating_sub(1));
+        if k_max == 0 || self.model.kv_len() != p {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+
+        self.model.observe_tokens(&[x]);
+
+        // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
+        if self.sam_enabled
+            && sam_k_max >= SAM_MIN_AVAIL
+            && self.sam.len() == p
+            && self.sam.try_draft(
+                x,
+                SAM_MIN_MATCH,
+                SAM_MIN_AVAIL,
+                sam_k_max,
+                &mut self.sam_draft_buf,
+            )
+        {
+            let k = self.sam_draft_buf.len();
+            let t1 = Instant::now();
+            let mut vt = [0u32; MAX_LANES];
+            vt[0] = x;
+            vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
+            let g = eng.verify(pool, &vt[..=k]);
+            let mut a = 0usize;
+            while a < k && self.sam_draft_buf[a] == g[a] {
+                a += 1;
+            }
+            eng.commit(a + 1);
+            let t2 = Instant::now();
+            let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            self.cost_model.observe_verify_tree(k + 1, 0, verify_ms);
+
+            self.commit_taps.clear();
+            for ln in 0..=a {
+                self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+            }
+            self.model
+                .queue_target_features(&self.commit_taps, p, a + 1);
+            self.sam.extend(x);
+            for i in 0..a {
+                self.sam.extend(self.sam_draft_buf[i]);
+            }
+            self.model.observe_tokens(&g[..=a]);
+            let t3 = Instant::now();
+
+            self.last = Some((p, a + 1));
+            self.set_linear_last_path(a + 1);
+            let s = &mut self.stats;
+            s.steps += 1;
+            s.drafted += k as u64;
+            s.accepted += a as u64;
+            s.sam_steps += 1;
+            s.sam_drafted += k as u64;
+            s.sam_accepted += a as u64;
+            for i in 0..a {
+                s.accepted_at[i] += 1;
+            }
+            s.tokens_out += a as u64 + 1;
+            s.verify_s += (t2 - t1).as_secs_f64();
+            s.inject_s += (t3 - t2).as_secs_f64();
+
+            out.extend_from_slice(&g[..=a]);
+            return;
+        }
+
+        // 2. Neural single-job DFlash2 draft (lazily flushes pending_taps!).
+        let embd_ref = *eng.weights().get(eng.plan.embd);
+        let ext_lm = Self::external_lm_head(eng);
+        embed_token(eng, &embd_ref, x as usize, &mut self.anchor_emb_buf);
+
+        let t0 = Instant::now();
+        let budget = if self.depth >= single_cap {
+            max_verify
+        } else {
+            (k_max + 1).min(max_verify)
+        };
+        let use_tree = self.tree_enabled && eng.plan.desc.n_recurrent() == 0;
+        let mut cand = if use_tree {
+            let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
+            let mut c = self.model.draft_candidate_tree(
+                pool,
+                x,
+                &self.anchor_emb_buf,
+                p,
+                cand_cap,
+                DEFAULT_DFLASH2_TREE_TAU_STOP,
+                ext_lm,
+            );
+            if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
+                merge_sam_into_candidate_tree(
+                    &self.sam,
+                    x,
+                    self.sam_tree_min_match,
+                    cand_cap,
+                    &mut c,
+                );
+            }
+            c
+        } else {
+            let lin = self
+                .model
+                .draft_block(pool, x, &self.anchor_emb_buf, p, k_max, ext_lm);
+            let mut c = CandidateTree::root_only(x);
+            let mut par = 0usize;
+            for i in 0..lin.len {
+                if let Some(idx) = c.push(par, lin.tokens[i], lin.survivals[i + 1]) {
+                    par = idx;
+                }
+            }
+            c
+        };
+        let b1_draft_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.cost_model.observe_draft(b1_draft_ms);
+
+        // 2b. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`):
+        // when SAM did not bypass, `budget >= 12`, and Block 1 depth-7 survival `S_7 >= 0.55`,
+        // chain a 2nd DFlash2 micro-pass anchored at `d_7` (`pos = p + 7`) for up to 14 drafts (`T <= 15`).
+        let mut block2_ms = 0.0f64;
+        let b1_depth = single_cap.min(7) as u8;
+        if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
+            if should_chain_second_block(self.two_block_enabled, false, budget, s7)
+                && p + (b1_depth as usize) + 1 < eng.n_ctx
+            {
+                let rem_drafts = (budget - 1)
+                    .saturating_sub(b1_depth as usize)
+                    .min(single_cap)
+                    .min(eng.n_ctx.saturating_sub(p + b1_depth as usize + 1));
+                if rem_drafts > 0 {
+                    embed_token(eng, &embd_ref, d7_tok as usize, &mut self.anchor_emb_buf);
+                    let tb2 = Instant::now();
+                    let b2 = self.model.draft_block(
+                        pool,
+                        d7_tok,
+                        &self.anchor_emb_buf,
+                        p + b1_depth as usize,
+                        rem_drafts,
+                        ext_lm,
+                    );
+                    block2_ms = tb2.elapsed().as_secs_f64() * 1e3;
+                    if cand.chain_linear_block2(
+                        d7_idx,
+                        &b2.tokens[..b2.len],
+                        &b2.survivals[1..=b2.len],
+                    ) > 0
+                    {
+                        self.stats.two_block_steps += 1;
+                    }
+                }
+            }
+        }
+        let t1 = Instant::now();
+
+        // 2c. Exact Sequoia / OPT-Tree 2D Tree-DP over calibrated verify cost model.
+        let cal = self.cost_model.calibration_factor(true);
+        let sel = self
+            .cost_model
+            .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
+        let tree = sel.to_dspark_tree();
+
+        if tree.len <= 1 {
+            self.stats.draft_s += (t1 - t0).as_secs_f64();
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+
+        // 3. Target verification (tree or linear) with mid-verify lane dropping!
+        let n = tree.len;
+        let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
+        let (g, active) = eng.verify_with_survivals(
+            pool,
+            &tree.tokens[..n],
+            is_tree.then_some(&tree.parents[..n]),
+            &tree.survivals[..n],
+        );
+
+        let mut path = [0usize; MAX_LANES];
+        let mut commit_m = 1usize;
+        path[0] = 0;
+        let mut cur = 0usize;
+        loop {
+            let pred = g[cur];
+            out.push(pred);
+            let mut next_lane = None;
+            for ln in (cur + 1)..active {
+                if tree.parents[ln] == cur as i32 && tree.tokens[ln] == pred {
+                    next_lane = Some(ln);
+                    break;
+                }
+            }
+            match next_lane {
+                Some(ln) => {
+                    path[commit_m] = ln;
+                    commit_m += 1;
+                    cur = ln;
+                }
+                None => break,
+            }
+        }
+        let a = commit_m - 1;
+        if is_tree {
+            eng.commit_tree(&path[..commit_m]);
+        } else {
+            eng.commit(commit_m);
+        }
+        let t2 = Instant::now();
+        let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+        let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
+        self.cost_model
+            .observe_verify_tree(active, active_sibs, verify_ms);
+        self.cost_model
+            .observe_tree_acceptance(&tree, &path[..commit_m], active, true);
+        if active >= 2 {
+            let p1 = tree.raw_survivals[1];
+            self.model.observe_tree_calibration(p1, a >= 1);
+        }
+
+        // Gather tapped hidden states STRICTLY along `path[0..commit_m]`!
+        self.commit_taps.clear();
+        for &ln in &path[..commit_m] {
+            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        }
+        self.model
+            .queue_target_features(&self.commit_taps, p, commit_m);
+        if self.sam.len() == p {
+            self.sam.extend(x);
+            for &tok in &out[..a] {
+                self.sam.extend(tok);
+            }
+        }
+        self.model.observe_tokens(out);
+        let t3 = Instant::now();
+
+        self.last = Some((p, commit_m));
+        self.last_path[..commit_m].copy_from_slice(&path[..commit_m]);
+        self.last_path_len = commit_m;
+
+        let s = &mut self.stats;
+        s.steps += 1;
+        s.drafted += (n - 1) as u64;
+        s.accepted += a as u64;
+        for i in 0..a {
+            s.accepted_at[i] += 1;
+        }
+        s.tokens_out += commit_m as u64;
+        s.draft_s += (t1 - t0).as_secs_f64();
+        s.verify_s += (t2 - t1).as_secs_f64();
+        s.inject_s += (t3 - t2).as_secs_f64();
+    }
+
+    /// Keep only the first `m` (`>= 1`) tokens the last `step` committed (e.g. early EOG stop or
+    /// sampler divergence). Valid until the next engine run.
+    pub fn rewind(&mut self, eng: &Engine, m: usize) {
+        let (p0, n) = self.last.expect("DFlash2 rewind without a step");
+        assert!(m >= 1 && m <= n);
+        if m == n {
+            return;
+        }
+        let is_linear = (0..m).all(|i| self.last_path[i] == i);
+        if is_linear {
+            eng.commit(m);
+        } else {
+            eng.commit_tree(&self.last_path[..m]);
+        }
+        self.model.rewind(p0 + m);
+        self.sam.rewind(p0 + m);
+        self.last = Some((p0, m));
+        self.last_path_len = m.min(self.last_path_len);
+    }
 }
 
 #[cfg(test)]
@@ -11766,6 +13740,7 @@ mod tests {
                     0,
                     ring.valid_start,
                     kv_end,
+                    kv_end,
                     n_blk,
                     &q,
                     &k_blk,
@@ -11843,8 +13818,12 @@ mod tests {
             rng ^= rng << 17;
             ((rng >> 11) as f64 / (1u64 << 53) as f64) as f32 * 0.4 - 0.2
         };
-        let pred_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
-        let succ_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
+        let pred_tbl: Vec<f32> = (0..n_vocab * rank)
+            .map(|_| bf16_to_f32_scalar(f32_to_bf16(nxt())))
+            .collect();
+        let succ_tbl: Vec<f32> = (0..n_vocab * rank)
+            .map(|_| bf16_to_f32_scalar(f32_to_bf16(nxt())))
+            .collect();
         let g_all: Vec<f32> = (0..n_draft * rank).map(|_| nxt()).collect();
         let mut cand_toks = [[0u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
         let mut cand_unary = [[f32::NEG_INFINITY; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
@@ -11878,8 +13857,8 @@ mod tests {
             for k in 0..top_k {
                 let mut dot = 0.0f32;
                 for r in 0..rank {
-                    let p = bf16_to_f32_scalar(pred_tbl[prev as usize * rank + r]);
-                    let su = bf16_to_f32_scalar(succ_tbl[cand_toks[s][k] as usize * rank + r]);
+                    let p = pred_tbl[prev as usize * rank + r];
+                    let su = succ_tbl[cand_toks[s][k] as usize * rank + r];
                     dot += p * g_all[s * rank + r] * su;
                 }
                 sc.push(cand_unary[s][k] + dot);
@@ -11989,8 +13968,12 @@ mod tests {
             rng ^= rng << 17;
             ((rng >> 11) as f64 / (1u64 << 53) as f64) as f32 * 0.4 - 0.2
         };
-        let pred_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
-        let succ_tbl: Vec<u16> = (0..n_vocab * rank).map(|_| f32_to_bf16(nxt())).collect();
+        let pred_tbl: Vec<f32> = (0..n_vocab * rank)
+            .map(|_| bf16_to_f32_scalar(f32_to_bf16(nxt())))
+            .collect();
+        let succ_tbl: Vec<f32> = (0..n_vocab * rank)
+            .map(|_| bf16_to_f32_scalar(f32_to_bf16(nxt())))
+            .collect();
         let g_all: Vec<f32> = (0..n_draft * rank).map(|_| nxt()).collect();
         let mut cond = vec![0.0f32; rank];
 
@@ -12730,5 +14713,804 @@ mod tests {
         assert_eq!(vh.row_to_token(18), 50);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dflash2_raw_survivals_never_overestimated_by_sibling_bonus() {
+        let rank = 64usize;
+        let n_vocab = 32usize;
+        let n_draft = 7usize;
+        let top_k = 8usize;
+        let pred_tbl = vec![0.0f32; n_vocab * rank];
+        let succ_tbl = vec![0.0f32; n_vocab * rank];
+        let g_all = vec![0.0f32; n_draft * rank];
+        let mut cond = vec![0.0f32; rank];
+
+        // Construct bimodal logits at depth 1 (top-2 tokens nearly equal: ~0.48 / ~0.48)
+        // so sibling #2 would get 1.15x priority bonus (0.552 > 0.48) if leaked into survivals!
+        let mut cand_toks = [[0u32; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+        let mut cand_unary = [[f32::NEG_INFINITY; DFLASH2_MAX_TOPK]; DFLASH2_MAX_DRAFT];
+        let cand_lens = [top_k; DFLASH2_MAX_DRAFT];
+        for s in 0..n_draft {
+            for k in 0..top_k {
+                cand_toks[s][k] = ((s * 4 + k + 1) % n_vocab) as u32;
+                cand_unary[s][k] = match k {
+                    0 => 4.0,
+                    1 => 3.98,
+                    _ => -2.0,
+                };
+            }
+        }
+        let tree = dflash2_select_tree(
+            0,
+            DFLASH2_MAX_TREE,
+            n_draft,
+            rank,
+            &cand_toks,
+            &cand_unary,
+            &cand_lens,
+            &g_all,
+            &mut cond,
+            1.0,
+            0.01,
+            |t, dst| dst.copy_from_slice(&pred_tbl[t as usize * rank..(t as usize + 1) * rank]),
+            |t, dst| dst.copy_from_slice(&succ_tbl[t as usize * rank..(t as usize + 1) * rank]),
+        );
+        assert!(tree.is_branching());
+        assert!((tree.raw_survivals[0] - 1.0).abs() < 1e-6);
+        assert!((tree.survivals[0] - 1.0).abs() < 1e-6);
+        for i in 1..tree.len {
+            // Neither survivals[] nor raw_survivals[] may ever exceed true un-bonused probability!
+            assert!(
+                tree.survivals[i] <= tree.raw_survivals[i] + 1e-6,
+                "sibling survival inflated at {i}: surv={} > raw={}",
+                tree.survivals[i],
+                tree.raw_survivals[i]
+            );
+            assert!(
+                tree.survivals[i] <= tree.survivals[i - 1] + 1e-6,
+                "non-monotonic survivals at {i}"
+            );
+        }
+        // Sum of children raw_survivals under any parent u MUST NOT exceed raw_survivals[u]!
+        for u in 0..tree.len {
+            let child_sum: f32 = (u + 1..tree.len)
+                .filter(|&c| tree.parents[c] == u as i32)
+                .map(|c| tree.raw_survivals[c])
+                .sum();
+            assert!(
+                child_sum <= tree.raw_survivals[u] + 1e-5,
+                "parent {u} children sum {child_sum} > parent raw_survival {}",
+                tree.raw_survivals[u]
+            );
+        }
+    }
+
+    #[test]
+    fn concave_moe_160e_top16_cost_model_and_calibration() {
+        let cm = SpecCostModel::new();
+        assert_eq!(cm.n_expert(), 160);
+        assert_eq!(cm.n_expert_used(), 16);
+        assert!(cm.is_moe());
+
+        // Cold-start MiniCPM5 160E/top-16 concave verify curve:
+        // V(1) ≈ 17.50 ms, dV(2) ≈ 6.93 ms/tok, dV(16) ≈ 2.01 ms/tok (~3.4x concavity!).
+        let v1 = cm.predict_verify_ms(1);
+        let v2 = cm.predict_verify_ms(2);
+        let v15 = cm.predict_verify_ms(15);
+        let v16 = cm.predict_verify_ms(16);
+        let dv2 = v2 - v1;
+        let dv16 = v16 - v15;
+        assert!((v1 - 17.50).abs() < 0.1, "V(1)={v1}");
+        assert!((dv2 - 6.93).abs() < 0.05, "dV(2)={dv2}");
+        assert!((dv16 - 2.01).abs() < 0.05, "dV(16)={dv16}");
+        assert!(
+            dv2 / dv16 > 3.2,
+            "expected >3.2x concavity, got {}",
+            dv2 / dv16
+        );
+
+        // Sibling branches are strictly cheaper than chain nodes on MoE (NO spurious branch penalty).
+        let v6_chain = cm.predict_verify_tree_ms(6, 0);
+        let v6_tree = cm.predict_verify_tree_ms(6, 2);
+        assert!(
+            v6_tree < v6_chain,
+            "expected sibling discount: tree={v6_tree} >= chain={v6_chain}"
+        );
+
+        // Online 3-parameter calibration recovers ground-truth concave curve across M = 1..=16.
+        let mut cal_cm = SpecCostModel::for_model(160, 16);
+        let gt = |m: usize, s: usize, alpha: f64| -> f64 {
+            let n_eff = (m - s) as f64 + alpha * (s as f64);
+            let u = 160.0 * (1.0 - (1.0 - 16.0 / 160.0f64).powf(n_eff));
+            14.0 + 0.60 * u + 0.80 * (m - 1) as f64
+        };
+        for m in [1usize, 2, 4, 8, 12, 16] {
+            for _ in 0..8 {
+                cal_cm.observe_verify_tree(m, 0, gt(m, 0, 0.55));
+            }
+        }
+        for m in 1..=16 {
+            let pred = cal_cm.predict_verify_ms(m);
+            let want = gt(m, 0, 0.55);
+            assert!(
+                (pred - want).abs() < 0.5,
+                "online concave refit mismatch at M={m}: pred={pred:.3} want={want:.3}"
+            );
+        }
+        // Online sibling_alpha adapts downward when true sibling overlap is stronger (0.50 < 0.65).
+        let alpha_before = cal_cm.sibling_alpha();
+        for _ in 0..20 {
+            cal_cm.observe_verify_tree(8, 3, gt(8, 3, 0.50));
+        }
+        assert!(
+            cal_cm.sibling_alpha() < alpha_before,
+            "expected sibling_alpha to adapt downward: before={alpha_before} after={}",
+            cal_cm.sibling_alpha()
+        );
+
+        // Dense target (e.g. Nanbeige4.3-3B) has c_exp == 0 and sibling_alpha == 1.0.
+        let dense = SpecCostModel::for_model(0, 0);
+        assert!(!dense.is_moe());
+        assert_eq!(dense.c_exp(), 0.0);
+        assert_eq!(dense.sibling_alpha(), 1.0);
+        assert!((dense.predict_verify_tree_ms(6, 2) - dense.predict_verify_ms(6)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sequoia_2d_tree_dp_and_conditional_2block_chaining() {
+        let cm = SpecCostModel::new(); // MiniCPM5 160E/top-16 concave model
+
+        // 1. Bimodal fork: root splits 50/50 (0.49 vs 0.49), each branch has a strong chain (0.95^k).
+        //    Exact 2D Tree-DP MUST beat the best greedy linear chain!
+        let mut bimodal = CandidateTree::root_only(1);
+        let b0 = bimodal.push(0, 10, 0.49).unwrap();
+        let b1 = bimodal.push(0, 20, 0.49).unwrap();
+        let mut p0 = b0;
+        let mut p1 = b1;
+        let mut s = 0.49f32;
+        for step in 1..=6u32 {
+            s *= 0.95;
+            p0 = bimodal.push(p0, 10 + step, s).unwrap();
+            p1 = bimodal.push(p1, 20 + step, s).unwrap();
+        }
+        let sel_bi = cm.select_optimal_subtree_2d(&bimodal, 12, 1.0, 0.0);
+        assert!(
+            sel_bi.is_branching(),
+            "expected 2D Tree-DP to branch on bimodal fork"
+        );
+        assert!(sel_bi.n_siblings >= 1);
+        // Compare against best linear chain (single branch, max 7 drafts = 8 nodes):
+        let mut best_linear_tps = 0.0f64;
+        let mut lin_exp = 1.0f64;
+        let mut ls = 0.49f64;
+        for k in 1..=7 {
+            lin_exp += ls;
+            ls *= 0.95;
+            let tps = lin_exp / (cm.draft_ms + cm.predict_verify_tree_ms(k + 1, 0));
+            best_linear_tps = best_linear_tps.max(tps);
+        }
+        assert!(
+            sel_bi.tps > best_linear_tps * 1.05,
+            "2D Tree-DP ({:.5}) should decisively beat greedy linear ({:.5}) on bimodal fork",
+            sel_bi.tps,
+            best_linear_tps
+        );
+
+        // 2. High entropy: 4 equal depth-1 siblings (0.25 each), weak depth-2 (0.04) ->
+        //    2D Tree-DP MUST collapse to a shallow wide tree (max_depth == 1, >= 2 siblings)!
+        let mut wide = CandidateTree::root_only(1);
+        for k in 0..4u32 {
+            let c = wide.push(0, 100 + k, 0.25).unwrap();
+            let _ = wide.push(c, 200 + k, 0.04);
+        }
+        // Use low per-token verify slope (like Nanbeige dense or calibrated fast verify) so depth-1
+        // siblings are positive EV while depth-2 (0.04) is negative EV.
+        let mut fast_cm = SpecCostModel::for_model(0, 0);
+        fast_cm.observe_draft(2.0);
+        fast_cm.observe_verify(1, 50.0);
+        fast_cm.observe_verify(8, 64.0);
+        let sel_wide = fast_cm.select_optimal_subtree_2d(&wide, 8, 1.0, 0.0);
+        assert_eq!(
+            sel_wide.max_depth(),
+            1,
+            "expected shallow tree on high entropy, got depth {}",
+            sel_wide.max_depth()
+        );
+        assert!(
+            sel_wide.n_siblings >= 2,
+            "expected wide branching tree (>=2 siblings), got {}",
+            sel_wide.n_siblings
+        );
+
+        // 3. High confidence chain (0.95^k for k=1..14) with weak root sibling (0.03) ->
+        //    2D Tree-DP MUST stretch to a pure deep chain (no siblings, full budget)!
+        let mut deep = CandidateTree::root_only(1);
+        let _ = deep.push(0, 999, 0.03); // weak sibling
+        let mut cur = 0usize;
+        let mut cs = 1.0f32;
+        for step in 1..=14u32 {
+            cs *= 0.95;
+            cur = deep.push(cur, 300 + step, cs).unwrap();
+        }
+        let sel_deep = cm.select_optimal_subtree_2d(&deep, 15, 1.0, 0.0);
+        assert!(
+            !sel_deep.is_branching(),
+            "expected pure deep chain on high confidence"
+        );
+        assert_eq!(sel_deep.n_siblings, 0);
+        assert_eq!(sel_deep.len, 15);
+        assert_eq!(sel_deep.max_depth(), 14);
+
+        // 4. Conditional 2-Block Chaining gate (`OXE_SPEC_2BLOCK`):
+        //    NEVER triggers when S_7 < 0.55, when SAM bypassed, when max_verify < 12, or disabled.
+        assert!(!should_chain_second_block(true, false, 16, 0.549));
+        assert!(!should_chain_second_block(true, false, 16, 0.20));
+        assert!(!should_chain_second_block(true, true, 16, 0.95));
+        assert!(!should_chain_second_block(true, false, 8, 0.95));
+        assert!(!should_chain_second_block(true, false, 11, 0.95));
+        assert!(!should_chain_second_block(false, false, 16, 0.95));
+        assert!(should_chain_second_block(true, false, 12, 0.55));
+        assert!(should_chain_second_block(true, false, 16, 0.72));
+
+        // End-to-end 2-Block chaining onto CandidateTree produces 14 drafts (T = 15)!
+        let mut b1 = CandidateTree::root_only(1);
+        let mut cur = 0usize;
+        let mut s1 = 1.0f32;
+        for i in 1..=7u32 {
+            s1 *= 0.94; // S_7 = 0.94^7 = 0.648 >= 0.55!
+            cur = b1.push(cur, 10 + i, s1).unwrap();
+        }
+        let (d7_idx, _d7_tok, s7) = b1.best_node_at_depth(7).unwrap();
+        assert!(should_chain_second_block(true, false, 15, s7));
+        let b2_toks = [21u32, 22, 23, 24, 25, 26, 27];
+        let b2_rel = [0.94f32, 0.88, 0.83, 0.78, 0.73, 0.69, 0.65];
+        assert_eq!(b1.chain_linear_block2(d7_idx, &b2_toks, &b2_rel), 7);
+        assert_eq!(b1.len, 15);
+        let sel_2blk = cm.select_optimal_subtree_2d(&b1, 15, 1.0, cm.draft_ms);
+        assert!(
+            sel_2blk.len > 8 && sel_2blk.len <= 15,
+            "expected 2-block chaining to select >8 nodes, got {}",
+            sel_2blk.len
+        );
+    }
+
+    fn write_synthetic_nanbeige_target(path: &Path) {
+        // Synthetic looped Nanbeige target: n_blocks = 4, num_loops = 2 -> n_layer = 8 unrolled!
+        let de = 256usize;
+        let ff = 512usize;
+        let n_head = 4usize;
+        let n_head_kv = 2usize;
+        let hd = 64usize;
+        let n_blocks = 4usize;
+        let num_loops = 2usize;
+        let n_vocab = 64usize;
+
+        let mut b = GgufWriter {
+            kv: Vec::new(),
+            n_kv: 0,
+            tensors: Vec::new(),
+        };
+        b.str("general.architecture", "nanbeige");
+        b.u32("nanbeige.block_count", n_blocks as u32);
+        b.u32("nanbeige.num_loops", num_loops as u32);
+        b.bool("nanbeige.skip_loop_final_norm", false);
+        b.u32("nanbeige.context_length", 256);
+        b.u32("nanbeige.embedding_length", de as u32);
+        b.u32("nanbeige.feed_forward_length", ff as u32);
+        b.u32("nanbeige.attention.head_count", n_head as u32);
+        b.u32("nanbeige.attention.head_count_kv", n_head_kv as u32);
+        b.u32("nanbeige.attention.key_length", hd as u32);
+        b.u32("nanbeige.attention.value_length", hd as u32);
+        b.u32("nanbeige.rope.dimension_count", hd as u32);
+        b.f32("nanbeige.rope.freq_base", 10000.0);
+        b.f32("nanbeige.attention.layer_norm_rms_epsilon", 1e-5);
+        b.u32("nanbeige.vocab_size", n_vocab as u32);
+
+        b.tensor(
+            "token_embd.weight",
+            &[de as u64, n_vocab as u64],
+            GgmlType::Q8_0,
+            101,
+        );
+        b.tensor("output_norm.weight", &[de as u64], GgmlType::F32, 102);
+        b.tensor(
+            "output.weight",
+            &[de as u64, n_vocab as u64],
+            GgmlType::Q4_K,
+            103,
+        );
+        for il in 0..n_blocks {
+            let s = (il + 1) as u64 * 17;
+            b.tensor(
+                &format!("blk.{il}.attn_norm.weight"),
+                &[de as u64],
+                GgmlType::F32,
+                s,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_q.weight"),
+                &[de as u64, (n_head * hd) as u64],
+                GgmlType::Q4_K,
+                s + 1,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_k.weight"),
+                &[de as u64, (n_head_kv * hd) as u64],
+                GgmlType::Q4_K,
+                s + 2,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_v.weight"),
+                &[de as u64, (n_head_kv * hd) as u64],
+                GgmlType::Q4_K,
+                s + 3,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_output.weight"),
+                &[(n_head * hd) as u64, de as u64],
+                GgmlType::Q4_K,
+                s + 4,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_norm.weight"),
+                &[de as u64],
+                GgmlType::F32,
+                s + 5,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_gate.weight"),
+                &[de as u64, ff as u64],
+                GgmlType::Q4_K,
+                s + 6,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_up.weight"),
+                &[de as u64, ff as u64],
+                GgmlType::Q4_K,
+                s + 7,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_down.weight"),
+                &[ff as u64, de as u64],
+                GgmlType::Q4_K,
+                s + 8,
+            );
+        }
+        b.write(path);
+    }
+
+    fn write_synthetic_nanbeige_dflash2(path: &Path) {
+        let de = 256usize;
+        let ff = 512usize;
+        let n_head = 4usize;
+        let n_head_kv = 2usize;
+        let hd = 64usize;
+        let n_layer = 2usize;
+        let n_vocab = 64usize;
+        let rank = 256usize;
+        let group_size = 16usize;
+        let conv_d = 4 * (de / group_size);
+        // Unrolled tap targets [2, 6] -> 0-based [1, 5] spanning Loop 1 AND Loop 2!
+        let n_taps = 2usize;
+
+        let mut b = GgufWriter {
+            kv: Vec::new(),
+            n_kv: 0,
+            tensors: Vec::new(),
+        };
+        b.str("general.architecture", "dflash");
+        b.u32("dflash.block_count", n_layer as u32);
+        b.u32("dflash.context_length", 256);
+        b.u32("dflash.embedding_length", de as u32);
+        b.u32("dflash.feed_forward_length", ff as u32);
+        b.u32("dflash.attention.head_count", n_head as u32);
+        b.u32("dflash.attention.head_count_kv", n_head_kv as u32);
+        b.u32("dflash.attention.key_length", hd as u32);
+        b.u32("dflash.attention.value_length", hd as u32);
+        b.f32("dflash.rope.freq_base", 10000.0);
+        b.f32("dflash.attention.layer_norm_rms_epsilon", 1e-5);
+        b.u32("dflash.block_size", 8);
+        b.u32("dflash.conv_kernel_size", 2);
+        b.u32("dflash.conv_group_size", group_size as u32);
+        b.u32("dflash.selector_rank", rank as u32);
+        b.u32("dflash.selector_top_k", 16);
+        b.arr_i32("dflash.target_layers", &[2, 6]);
+        b.u32("tokenizer.ggml.mask_token_id", (n_vocab - 1) as u32);
+
+        // Use Q4_K / Q6_K tensors mirroring real `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`!
+        b.tensor("enc.output_norm.weight", &[de as u64], GgmlType::F32, 200);
+        b.tensor(
+            "fc.weight",
+            &[(n_taps * de) as u64, de as u64],
+            GgmlType::Q4_K,
+            201,
+        );
+        b.tensor("output_norm.weight", &[de as u64], GgmlType::F32, 202);
+        b.tensor(
+            "selector_hidden.weight",
+            &[de as u64, rank as u64],
+            GgmlType::Q4_K,
+            203,
+        );
+        b.tensor(
+            "selector_predecessor.weight",
+            &[rank as u64, n_vocab as u64],
+            GgmlType::Q4_K,
+            204,
+        );
+        b.tensor(
+            "selector_successor.weight",
+            &[rank as u64, n_vocab as u64],
+            GgmlType::Q4_K,
+            205,
+        );
+        for il in 0..n_layer {
+            let s = (il + 1) as u64 * 31 + 300;
+            let v_ty = if il == 1 {
+                GgmlType::Q6_K
+            } else {
+                GgmlType::Q4_K
+            };
+            b.tensor(
+                &format!("blk.{il}.attn_norm.weight"),
+                &[de as u64],
+                GgmlType::F32,
+                s,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_conv_base"),
+                &[de as u64, 2, 2],
+                GgmlType::F32,
+                s + 1,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_conv_proj.weight"),
+                &[de as u64, conv_d as u64],
+                GgmlType::Q4_K,
+                s + 2,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_q.weight"),
+                &[de as u64, (n_head * hd) as u64],
+                GgmlType::Q4_K,
+                s + 3,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_k.weight"),
+                &[de as u64, (n_head_kv * hd) as u64],
+                GgmlType::Q4_K,
+                s + 4,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_v.weight"),
+                &[de as u64, (n_head_kv * hd) as u64],
+                v_ty,
+                s + 5,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_q_norm.weight"),
+                &[hd as u64],
+                GgmlType::F32,
+                s + 6,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_k_norm.weight"),
+                &[hd as u64],
+                GgmlType::F32,
+                s + 7,
+            );
+            b.tensor(
+                &format!("blk.{il}.attn_output.weight"),
+                &[(n_head * hd) as u64, de as u64],
+                GgmlType::Q4_K,
+                s + 8,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_norm.weight"),
+                &[de as u64],
+                GgmlType::F32,
+                s + 9,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_conv_base"),
+                &[de as u64, 2, 2],
+                GgmlType::F32,
+                s + 10,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_conv_proj.weight"),
+                &[de as u64, conv_d as u64],
+                GgmlType::Q4_K,
+                s + 11,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_gate.weight"),
+                &[de as u64, ff as u64],
+                GgmlType::Q4_K,
+                s + 12,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_up.weight"),
+                &[de as u64, ff as u64],
+                GgmlType::Q4_K,
+                s + 13,
+            );
+            b.tensor(
+                &format!("blk.{il}.ffn_down.weight"),
+                &[ff as u64, de as u64],
+                v_ty,
+                s + 14,
+            );
+        }
+        b.write(path);
+    }
+
+    #[test]
+    fn nanbeige_dflash2_synthetic_bit_exact_parity_and_discovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-nanbeige-dflash2-parity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("Nanbeige4.3-3B-Q6_K.gguf");
+        let draft_path = dir.join("Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf");
+        write_synthetic_nanbeige_target(&target_path);
+
+        // Before draft exists: auto-discovery returns None (clean fallback to SAM-only!).
+        assert_eq!(find_companion_draft(&target_path), None);
+
+        // After draft exists: auto-discovery finds Nanbeige4.3-3B-Dflash2*.gguf deterministically!
+        write_synthetic_nanbeige_dflash2(&draft_path);
+        assert!(is_dflash2_gguf(&draft_path));
+        assert_eq!(find_companion_draft(&target_path), Some(draft_path.clone()));
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        assert_eq!(plan.desc.arch_kind(), crate::desc::Arch::Nanbeige);
+        assert_eq!(plan.desc.n_blocks, 4);
+        assert_eq!(plan.desc.num_loops, 2);
+        assert_eq!(plan.desc.n_layer, 8); // unrolled layers 0..8
+
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let prompt: Vec<u32> = vec![1, 5, 9, 13, 17, 5, 9, 13, 21, 25];
+        let n_gen = 24usize;
+
+        // 1. Plain baseline
+        let plain_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let mut plain_logits = Vec::with_capacity(n_gen);
+        let mut next = plain_eng.prefill(&pool, &prompt, 10).unwrap();
+        plain_toks.push(next);
+        plain_logits.push(plain_eng.logits().to_vec());
+        while plain_toks.len() < n_gen {
+            next = plain_eng.step(&pool, next);
+            plain_toks.push(next);
+            plain_logits.push(plain_eng.logits().to_vec());
+        }
+
+        // 2. Native DFlash2Driver on looped Nanbeige (tree mode + linear mode)
+        for tree_mode in [true, false] {
+            let mut eng = Engine::with_options(
+                plan,
+                ws,
+                cfg.clone(),
+                EngineOptions {
+                    verify_lanes: MAX_LANES,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let dmodel = DFlash2Model::load_with_ctx(
+                &draft_path,
+                &target_path,
+                plan.desc.n_layer,
+                plan.desc.n_embd,
+                plan.desc.n_vocab,
+                Some(256),
+                2,
+                true,
+                |tok, out| embed_token_from_weights(plan, ws, tok, out),
+            )
+            .unwrap();
+            assert_eq!(dmodel.cfg.tap_layers, vec![1, 5]);
+            assert!(dmodel.cfg.causal);
+            let mut drv = DFlash2Driver::new(&mut eng, dmodel, 7).unwrap();
+            drv.tree_enabled = tree_mode;
+            drv.sam_enabled = true;
+
+            let mut got_toks = Vec::with_capacity(n_gen);
+            let mut got_logits = Vec::with_capacity(n_gen);
+            let mut cur = drv.prefill_batched(&eng, &pool, &pool, &prompt, 10);
+            got_toks.push(cur);
+            got_logits.push(eng.logits().to_vec());
+            let mut step_out = Vec::new();
+            while got_toks.len() < n_gen {
+                drv.step(&eng, &pool, cur, &mut step_out);
+                let path = drv.last_path();
+                assert_eq!(path.len(), step_out.len());
+                for (i, &ln) in path.iter().enumerate() {
+                    if got_toks.len() < n_gen {
+                        got_toks.push(step_out[i]);
+                        got_logits.push(eng.logits_lane(ln).to_vec());
+                    }
+                }
+                cur = *step_out.last().unwrap();
+            }
+            assert_eq!(
+                got_toks, plain_toks,
+                "Nanbeige+DFlash2 (tree={tree_mode}) MUST be 100% bit-exact with Plain!"
+            );
+            for i in 0..n_gen {
+                assert_eq!(
+                    got_logits[i], plain_logits[i],
+                    "Nanbeige+DFlash2 (tree={tree_mode}) logits diverged at step {i}"
+                );
+            }
+
+            // Also verify save_kv / load_kv roundtrip
+            let mut buf = Vec::new();
+            drv.flush_pending(&pool);
+            let cur_pos = eng.pos();
+            drv.save_kv(&mut buf).unwrap();
+            drv.reset();
+            drv.load_kv(&mut &buf[..], cur_pos).unwrap();
+            assert_eq!(drv.model.kv_len(), cur_pos);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires local Nanbeige4.3-3B-Q6_K and Nanbeige4.3-3B-Dflash2-Q4_K_M GGUFs"]
+    fn real_nanbeige_dflash2_load_and_parity() {
+        let target = Path::new("/mnt/data/models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q6_K.gguf");
+        let draft =
+            Path::new("/mnt/data/models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf");
+        assert!(target.is_file(), "missing {}", target.display());
+        assert!(draft.is_file(), "missing {}", draft.display());
+        assert!(is_dflash2_gguf(draft));
+        assert_eq!(find_companion_draft(target), Some(draft.to_path_buf()));
+
+        let cpus: Vec<usize> = (0..4).collect();
+        let opt = LoadOptions {
+            threads: cpus.len(),
+            progress: false,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(target, cpus.len(), 2048, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        assert_eq!(plan.desc.n_layer, 44);
+        assert_eq!(plan.desc.n_embd, 3072);
+        assert_eq!(plan.desc.n_vocab, 166_144);
+
+        let dmodel = DFlash2Model::load_with_ctx(
+            draft,
+            target,
+            plan.desc.n_layer,
+            plan.desc.n_embd,
+            plan.desc.n_vocab,
+            Some(2048),
+            cpus.len(),
+            true,
+            |tok, out| embed_token_from_weights(plan, ws, tok, out),
+        )
+        .unwrap();
+        assert_eq!(dmodel.cfg.n_layer, 5);
+        assert_eq!(dmodel.cfg.n_embd, 3072);
+        assert_eq!(dmodel.cfg.n_head, 48);
+        assert_eq!(dmodel.cfg.n_head_kv, 8);
+        assert_eq!(dmodel.cfg.head_dim, 128);
+        assert_eq!(dmodel.cfg.tap_layers, vec![1, 10, 22, 32, 40]);
+        assert_eq!(dmodel.cfg.mask_token_id, 166_143);
+        eprintln!(
+            "Loaded real Nanbeige4.3-3B-Dflash2: causal={} rope_neox={} sw={} vocab={} bytes={:.1} MiB",
+            dmodel.cfg.causal,
+            dmodel.cfg.rope_neox,
+            dmodel.cfg.sliding_window,
+            dmodel.vocab_desc(),
+            dmodel.weight_bytes() as f64 / (1024.0 * 1024.0),
+        );
+
+        let pool = Pool::new(&cpus, std::time::Duration::from_micros(200)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 2048,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        // Real Nanbeige-tokenized coding prompt:
+        // `<|im_start|>user\nWrite a Python function to compute the first Fibonacci numbers.<|im_end|>\n<|im_start|>assistant\n<think>\n`
+        let prompt: Vec<u32> = vec![
+            166100, 2714, 13, 8601, 261, 9120, 873, 298, 11706, 269, 865, 58625, 3615, 152361,
+            166101, 13, 166100, 66354, 13, 166103, 13,
+        ];
+        let n_gen = 64usize;
+
+        let plain_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let mut next = plain_eng.prefill(&pool, &prompt, 64).unwrap();
+        plain_toks.push(next);
+        while plain_toks.len() < n_gen {
+            next = plain_eng.step(&pool, next);
+            plain_toks.push(next);
+        }
+
+        let mut spec_eng = Engine::with_options(
+            plan,
+            ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut drv = DFlash2Driver::new(&mut spec_eng, dmodel, 7).unwrap();
+        let mut spec_toks = Vec::with_capacity(n_gen);
+        let mut cur = drv.prefill_batched(&spec_eng, &pool, &pool, &prompt, 64);
+        spec_toks.push(cur);
+        let mut out = Vec::new();
+        while spec_toks.len() < n_gen {
+            drv.step(&spec_eng, &pool, cur, &mut out);
+            for &t in &out {
+                if spec_toks.len() < n_gen {
+                    spec_toks.push(t);
+                }
+            }
+            cur = *out.last().unwrap();
+        }
+        eprintln!(
+            "Real Nanbeige+DFlash2: steps={} drafted={} accepted={} mean_acc={:.2} tok/step={:.2} draft_ms={:.2} verify_ms={:.2}",
+            drv.stats.steps,
+            drv.stats.drafted,
+            drv.stats.accepted,
+            drv.stats.mean_accept(),
+            drv.stats.tokens_per_step(),
+            drv.stats.draft_s * 1e3 / drv.stats.steps.max(1) as f64,
+            drv.stats.verify_s * 1e3 / drv.stats.steps.max(1) as f64,
+        );
+        assert_eq!(
+            spec_toks, plain_toks,
+            "Real Nanbeige+DFlash2 parity mismatch!"
+        );
+    }
+
+    #[test]
+    fn split_m_pad_never_exceeds_vl_max_lanes() {
+        for m in 1..=64 {
+            let (m4, rem) = split_m_pad(m);
+            assert!(
+                rem <= kernels_sys::VL_MAX_LANES,
+                "split_m_pad({m}) returned rem={rem} > VL_MAX_LANES ({})",
+                kernels_sys::VL_MAX_LANES
+            );
+            assert!(
+                rem <= DFLASH2_MAX_BLOCK,
+                "split_m_pad({m}) returned rem={rem} > DFLASH2_MAX_BLOCK ({DFLASH2_MAX_BLOCK})"
+            );
+            assert_eq!(
+                m4 % 4,
+                0,
+                "split_m_pad({m}) returned non-multiple-of-4 m4={m4}"
+            );
+            assert!(
+                m4 + rem >= m,
+                "split_m_pad({m}) under-covered: m4={m4} + rem={rem} < {m}"
+            );
+        }
     }
 }

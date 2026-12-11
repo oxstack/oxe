@@ -17,7 +17,10 @@
 //!   [`Engine::decode_spec`]; output is bit-identical to MTP off.
 
 use crate::engine::{Engine, EngineError, Result};
-use model::dflash::{is_dflash_gguf, DsparkDriver, DsparkModel, DsparkSnapshot};
+use model::dflash::{
+    embed_token_from_weights, is_dflash2_gguf, is_dflash_gguf, DFlash2Driver, DFlash2Model,
+    DsparkDriver, DsparkModel, DsparkSnapshot,
+};
 use model::engine::{
     Engine as Core, EngineConfig, EngineOptions, NanbeigeSpecDriver, RecurrentSnapshot,
 };
@@ -36,9 +39,11 @@ pub struct OxeEngine {
     n_vocab: usize,
     /// MTP speculation (None = off)
     mtp: Option<MtpDriver>,
-    /// DFlash / DSpark block-diffusion speculation (None = off; mutually exclusive with `mtp`)
+    /// DFlash / DSpark block-diffusion speculation (None = off; mutually exclusive with `mtp`/`dflash2`)
     dspark: Option<DsparkDriver>,
-    /// Zero-RAM lossless SAM + Loop-1-cached self-speculation for `Arch::Nanbeige`
+    /// Native DFlash2 speculation (e.g. `Nanbeige4.3-3B-Dflash2`; mutually exclusive with `mtp`/`dspark`)
+    dflash2: Option<DFlash2Driver>,
+    /// Zero-RAM lossless SAM + Loop-1-cached self-speculation for `Arch::Nanbeige` (fallback when no DFlash2 draft GGUF)
     nanbeige_spec: Option<NanbeigeSpecDriver>,
     /// identity of the MTP/DSpark head (its weight cache file name: source sha + layout), for state_id
     mtp_id: Option<String>,
@@ -60,9 +65,11 @@ pub struct OxeSnapshot {
     /// pairs (tokens + target h rows) and the target h_nextn of position pos-1 (the draft input).
     /// A restore imports it exactly, so a resumed MTP run has the uninterrupted run's draft state.
     mtp: Option<MtpState>,
-    /// DSpark driver state at the snapshot position (KV length + SAM token history; live DSpark KV
-    /// stays in place for RAM restore and is written/read via `kv_rows_*` for disk snapshots).
+    /// DSpark / DFlash2 driver state at the snapshot position (KV length + SAM token history;
+    /// live KV stays in place for RAM restore and is written/read via `kv_rows_*` for disk snapshots).
     dspark: Option<DsparkSnapshot>,
+    /// DFlash2 driver snapshot (mutually exclusive with `dspark`).
+    dflash2: Option<DsparkSnapshot>,
     /// Optional Nanbeige SAM token history for RAM snapshot restore (zero disk format change).
     nanbeige_sam: Option<Vec<u32>>,
 }
@@ -132,11 +139,12 @@ impl MtpState {
     }
 }
 
-/// Snapshot file tag after the recurrent part: no spec / MTP driver state v2 / DSpark KV v1.
+/// Snapshot file tag after the recurrent part: no spec / MTP driver state v2 / DSpark KV v1 / DFlash2 KV v1.
 /// (Tag 1, P2's h_prev only, is refused: the state store's format version moved with it.)
 const SNAP_NO_MTP: u8 = 0;
 const SNAP_MTP_V2: u8 = 2;
 const SNAP_DSPARK_V1: u8 = 3;
+const SNAP_DFLASH2_V1: u8 = 4;
 
 impl OxeEngine {
     /// PREFILL-LONG: the prefill attention kernel choice of the model engine (default from
@@ -285,11 +293,17 @@ impl OxeEngine {
         let mut spec_fallback = None;
         let mut depth = depth;
 
-        // Auto-detect DFlash/DSpark draft GGUF (`general.architecture == "dflash"`) from `head`
-        // (`--draft-model` / `--oxe-dspark` / `--mtp-head`) or `OXE_DSPARK_MODEL`.
-        let dspark_src = if depth > 0 {
+        // Auto-detect DFlash/DSpark/DFlash2 draft GGUF (`general.architecture == "dflash"`) from
+        // `head` (`--draft-model` / `--oxe-dspark` / `--mtp-head`), `OXE_DFLASH2_MODEL`, or
+        // `OXE_DSPARK_MODEL`.
+        let dflash_src = if depth > 0 {
             head.filter(|p| is_dflash_gguf(p))
                 .map(Path::to_path_buf)
+                .or_else(|| {
+                    std::env::var_os("OXE_DFLASH2_MODEL")
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| is_dflash2_gguf(p))
+                })
                 .or_else(|| {
                     std::env::var_os("OXE_DSPARK_MODEL")
                         .map(std::path::PathBuf::from)
@@ -299,48 +313,111 @@ impl OxeEngine {
             None
         };
 
-        let (eng, mtp, dspark, nanbeige_spec) = if let Some(src) = dspark_src {
-            let mut dmodel = DsparkModel::load(
-                &src,
-                plan.desc.n_layer,
-                plan.desc.n_embd,
-                plan.desc.n_vocab,
-                n_ctx,
-                opt.threads,
-            )?;
-            if let Some(rows) = dmodel.apply_draft_vocab_from_env(model)? {
-                eprintln!("oxe-server: DSpark draft vocab restricted to {rows} rows");
+        let (eng, mtp, dspark, dflash2, nanbeige_spec) = if let Some(src) = dflash_src {
+            if is_dflash2_gguf(&src) {
+                let has_ext_lm = matches!(
+                    ws.get(plan.output).layout,
+                    model::weights::Layout::Packed(_)
+                );
+                let dmodel = DFlash2Model::load_with_ctx(
+                    &src,
+                    model,
+                    plan.desc.n_layer,
+                    plan.desc.n_embd,
+                    plan.desc.n_vocab,
+                    Some(n_ctx),
+                    opt.threads,
+                    has_ext_lm,
+                    |tok, out| embed_token_from_weights(plan, ws, tok, out),
+                )?;
+                let max_d = dmodel.cfg.max_draft_tokens();
+                depth = if depth == 0 { max_d } else { depth.min(max_d) };
+                let verify_lanes = if model::dflash::spec_2block_enabled_from_env() {
+                    model::engine::MAX_LANES
+                } else {
+                    (depth + 1).clamp(2, model::engine::MAX_LANES)
+                };
+                let fname = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| src.display().to_string());
+                mtp_id = Some(format!("dflash2:{fname}:{}:kv1", dmodel.quant.name()));
+                let mut eng = Core::with_options(
+                    plan,
+                    ws,
+                    cfg,
+                    EngineOptions {
+                        verify_lanes,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )?;
+                let drv = DFlash2Driver::new(&mut eng, dmodel, depth)?;
+                eprintln!(
+                    "oxe-server: DFlash2 speculative decoding on ({} layers, block {}, depth {}, lanes {}, causal={}, sw={}, vocab {}, sam={}, tree={}, 2block={}, taps {:?})",
+                    drv.model.cfg.n_layer,
+                    drv.model.cfg.block_size,
+                    drv.depth,
+                    verify_lanes,
+                    drv.model.cfg.causal,
+                    drv.model.cfg.sliding_window,
+                    drv.model.vocab_desc(),
+                    drv.sam_enabled,
+                    drv.tree_enabled,
+                    drv.two_block_enabled,
+                    drv.model.cfg.tap_layers,
+                );
+                (eng, None, None, Some(drv), None)
+            } else {
+                let mut dmodel = DsparkModel::load(
+                    &src,
+                    plan.desc.n_layer,
+                    plan.desc.n_embd,
+                    plan.desc.n_vocab,
+                    n_ctx,
+                    opt.threads,
+                )?;
+                if let Some(rows) = dmodel.apply_draft_vocab_from_env(model)? {
+                    eprintln!("oxe-server: DSpark draft vocab restricted to {rows} rows");
+                }
+                let max_d = dmodel.cfg.max_draft_tokens();
+                depth = if depth == 0 { max_d } else { depth.min(max_d) };
+                let verify_lanes = if model::dflash::spec_2block_enabled_from_env() {
+                    model::engine::MAX_LANES
+                } else {
+                    (depth + 1).clamp(2, model::engine::MAX_LANES)
+                };
+                let fname = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| src.display().to_string());
+                mtp_id = Some(format!("dspark:{fname}:{}:kv1", dmodel.quant.name()));
+                let mut eng = Core::with_options(
+                    plan,
+                    ws,
+                    cfg,
+                    EngineOptions {
+                        verify_lanes,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )?;
+                let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
+                eprintln!(
+                    "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, lanes {}, quant {}, markov {}, stop {}, sam={}, 2block={}, taps {:?})",
+                    drv.model.cfg.n_layer,
+                    drv.model.cfg.block_size,
+                    drv.depth,
+                    verify_lanes,
+                    drv.model.quant.name(),
+                    drv.model.markov_mode.name(),
+                    drv.stop_policy_summary(),
+                    drv.sam_enabled,
+                    drv.two_block_enabled,
+                    drv.model.cfg.tap_layers,
+                );
+                (eng, None, Some(drv), None, None)
             }
-            let max_d = dmodel.cfg.max_draft_tokens();
-            depth = if depth == 0 { max_d } else { depth.min(max_d) };
-            let fname = src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| src.display().to_string());
-            mtp_id = Some(format!("dspark:{fname}:{}:kv1", dmodel.quant.name()));
-            let mut eng = Core::with_options(
-                plan,
-                ws,
-                cfg,
-                EngineOptions {
-                    verify_lanes: depth + 1,
-                    mtp: None,
-                    kv_type: None,
-                },
-            )?;
-            let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
-            eprintln!(
-                "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, quant {}, markov {}, stop {}, sam={}, taps {:?})",
-                drv.model.cfg.n_layer,
-                drv.model.cfg.block_size,
-                drv.depth,
-                drv.model.quant.name(),
-                drv.model.markov_mode.name(),
-                drv.stop_policy_summary(),
-                drv.sam_enabled,
-                drv.model.cfg.tap_layers,
-            );
-            (eng, None, Some(drv), None)
         } else if plan.desc.arch_kind() == model::desc::Arch::Nanbeige
             && plan.desc.num_loops >= 2
             && depth > 0
@@ -364,7 +441,7 @@ impl OxeEngine {
                 "oxe-server: Nanbeige zero-RAM lossless speculation on (sam={}, sam_max {}, loop1={}, loop1_depth {})",
                 drv.sam_enabled, drv.max_sam_depth, drv.loop1_enabled, drv.depth
             );
-            (eng, None, None, Some(drv))
+            (eng, None, None, None, Some(drv))
         } else {
             // CI-TRUTH: draft-mtp on a model without an MTP block (and no usable sidecar head) is not a
             // load failure: warn and run without speculation (the output is the same, only slower)
@@ -429,9 +506,9 @@ impl OxeEngine {
                     },
                 )?;
                 let d = MtpDriver::new(&eng, depth)?;
-                (eng, Some(d), None, None)
+                (eng, Some(d), None, None, None)
             } else {
-                (Core::new(plan, ws, cfg)?, None, None, None)
+                (Core::new(plan, ws, cfg)?, None, None, None, None)
             }
         };
         Ok(OxeEngine {
@@ -442,6 +519,7 @@ impl OxeEngine {
             ubatch: ubatch.max(1),
             mtp,
             dspark,
+            dflash2,
             nanbeige_spec,
             mtp_id,
             mtp_max_depth: depth,
@@ -694,6 +772,61 @@ fn dspark_prefill_batched(
     d.stats.prefill_tokens += tokens.len() as u64;
 }
 
+/// Run batched target prefill while capturing hidden taps for `DFlash2Driver` and deferring the
+/// 5-layer draft K/V projection via `queue_target_features` for zero-TTFT overhead.
+fn dflash2_prefill_batched(
+    eng: &Core<'static>,
+    d: &mut DFlash2Driver,
+    team: &DetachedPool,
+    tokens: &[u32],
+    ubatch: usize,
+    state_only: bool,
+) {
+    let p0 = eng.pos();
+    d.sync(p0);
+    let t0 = std::time::Instant::now();
+    let g = if state_only {
+        eng.prefill_state_only(team, tokens, ubatch);
+        None
+    } else {
+        eng.prefill(team, tokens, ubatch)
+    };
+    let t1 = std::time::Instant::now();
+    let tapped = eng.tapped_prefill();
+    let max_ctx = d.model.cfg.sliding_window;
+    let tap_dim = if tokens.is_empty() {
+        0
+    } else {
+        tapped.len() / tokens.len()
+    };
+    let defer_cap = DSPARK_DEFER_MAX_TOKENS.min(max_ctx);
+    if tokens.len() > max_ctx {
+        let skip = tokens.len() - max_ctx;
+        d.model
+            .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
+    } else if dspark_defer_prefill() && d.model.kv_len() == p0 {
+        let cur_pending = d
+            .model
+            .kv_len()
+            .saturating_sub(d.model.materialized_kv_len());
+        if cur_pending > 0 && cur_pending + tokens.len() > defer_cap {
+            d.model.flush_pending(team);
+        }
+        d.model.queue_target_features(tapped, p0, tokens.len());
+    } else {
+        d.model.push_target_features(team, tapped, p0, tokens.len());
+    }
+    d.sam.extend_slice(tokens);
+    d.model.observe_tokens(tokens);
+    if let Some(tok) = g {
+        d.model.observe_tokens(&[tok]);
+    }
+    let t2 = std::time::Instant::now();
+    d.stats.prefill_s += (t1 - t0).as_secs_f64();
+    d.stats.prefill_inject_s += (t2 - t1).as_secs_f64();
+    d.stats.prefill_tokens += tokens.len() as u64;
+}
+
 /// The team for a prompt segment of `n_tokens` (fields, not `&self`: the caller also borrows `mtp`).
 fn team_for<'a>(
     prefill_pool: &'a Option<DetachedPool>,
@@ -766,6 +899,9 @@ impl Engine for OxeEngine {
         if let Some(d) = &mut self.dspark {
             d.reset();
         }
+        if let Some(d) = &mut self.dflash2 {
+            d.reset();
+        }
         if let Some(d) = &mut self.nanbeige_spec {
             d.reset();
         }
@@ -787,6 +923,13 @@ impl Engine for OxeEngine {
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
             } else {
                 dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, false);
+            }
+        } else if let Some(d) = &mut self.dflash2 {
+            if tokens.len() == 1 {
+                let mut out = Vec::new();
+                d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
+            } else {
+                dflash2_prefill_batched(&self.eng, d, team, tokens, self.ubatch, false);
             }
         } else if let Some(d) = &mut self.nanbeige_spec {
             let p0 = self.eng.pos();
@@ -834,6 +977,8 @@ impl Engine for OxeEngine {
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         if let Some(d) = &mut self.dspark {
             dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, true);
+        } else if let Some(d) = &mut self.dflash2 {
+            dflash2_prefill_batched(&self.eng, d, team, tokens, self.ubatch, true);
         } else {
             let p0 = self.eng.pos();
             self.eng.prefill_state_only(team, tokens, self.ubatch);
@@ -851,6 +996,7 @@ impl Engine for OxeEngine {
             rec: self.eng.save_recurrent(),
             mtp: self.mtp.as_ref().map(MtpState::of),
             dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
+            dflash2: self.dflash2.as_mut().map(|d| d.snapshot(pool)),
             nanbeige_sam: self
                 .nanbeige_spec
                 .as_ref()
@@ -864,6 +1010,7 @@ impl Engine for OxeEngine {
             rec,
             mtp: self.mtp.as_ref().map(MtpState::of),
             dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
+            dflash2: self.dflash2.as_mut().map(|d| d.snapshot(pool)),
             nanbeige_sam: self
                 .nanbeige_spec
                 .as_ref()
@@ -871,7 +1018,7 @@ impl Engine for OxeEngine {
         })
     }
     fn state_size_hint(&self) -> usize {
-        // + MTP rows / DSpark KV rows when on: a hint only
+        // + MTP rows / DSpark / DFlash2 KV rows when on: a hint only
         self.eng.state_bytes()
             + self
                 .mtp
@@ -879,6 +1026,10 @@ impl Engine for OxeEngine {
                 .map_or(0, |_| self.eng.pos() * 4 * self.eng.plan.desc.n_embd)
             + self
                 .dspark
+                .as_ref()
+                .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
+            + self
+                .dflash2
                 .as_ref()
                 .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
     }
@@ -897,6 +1048,13 @@ impl Engine for OxeEngine {
                 d.sync(self.eng.pos());
             }
         }
+        if let Some(d) = &mut self.dflash2 {
+            if let Some(ds) = &s.dflash2 {
+                d.restore_snapshot(ds);
+            } else {
+                d.sync(self.eng.pos());
+            }
+        }
         if let Some(d) = &mut self.nanbeige_spec {
             if let Some(toks) = &s.nanbeige_sam {
                 d.restore_sam_tokens(toks);
@@ -910,6 +1068,7 @@ impl Engine for OxeEngine {
         s.rec.bytes()
             + s.mtp.as_ref().map_or(0, MtpState::bytes)
             + s.dspark.as_ref().map_or(0, DsparkSnapshot::bytes)
+            + s.dflash2.as_ref().map_or(0, DsparkSnapshot::bytes)
             + s.nanbeige_sam.as_ref().map_or(0, |v| v.len() * 4)
     }
     fn state_id(&self) -> Option<String> {
@@ -929,7 +1088,9 @@ impl Engine for OxeEngine {
         ))
     }
     fn kv_row_bytes(&self) -> usize {
-        self.eng.kv_row_bytes() + self.dspark.as_ref().map_or(0, DsparkDriver::kv_row_bytes)
+        self.eng.kv_row_bytes()
+            + self.dspark.as_ref().map_or(0, DsparkDriver::kv_row_bytes)
+            + self.dflash2.as_ref().map_or(0, DFlash2Driver::kv_row_bytes)
     }
     fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn std::io::Write) -> Result<()> {
         self.eng
@@ -940,6 +1101,11 @@ impl Engine for OxeEngine {
             d.write_kv_rows(a, b, w)
                 .map_err(|e| EngineError(format!("save dspark kv rows: {e}")))?;
         }
+        if let Some(d) = &mut self.dflash2 {
+            d.flush_pending(&self.pool);
+            d.write_kv_rows(a, b, w)
+                .map_err(|e| EngineError(format!("save dflash2 kv rows: {e}")))?;
+        }
         Ok(())
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
@@ -949,6 +1115,10 @@ impl Engine for OxeEngine {
         if let Some(d) = &mut self.dspark {
             d.read_kv_rows(a, b, r)
                 .map_err(|e| EngineError(format!("load dspark kv rows: {e}")))?;
+        }
+        if let Some(d) = &mut self.dflash2 {
+            d.read_kv_rows(a, b, r)
+                .map_err(|e| EngineError(format!("load dflash2 kv rows: {e}")))?;
         }
         Ok(())
     }
@@ -961,6 +1131,9 @@ impl Engine for OxeEngine {
         } else if let Some(ds) = &s.dspark {
             w.write_all(&[SNAP_DSPARK_V1]).map_err(e)?;
             ds.write(w).map_err(e)
+        } else if let Some(df) = &s.dflash2 {
+            w.write_all(&[SNAP_DFLASH2_V1]).map_err(e)?;
+            df.write(w).map_err(e)
         } else {
             w.write_all(&[SNAP_NO_MTP]).map_err(e)
         }
@@ -975,6 +1148,10 @@ impl Engine for OxeEngine {
         } else if let Some(d) = &mut self.dspark {
             let ds = d.snapshot(&self.pool);
             w.write_all(&[SNAP_DSPARK_V1]).map_err(e)?;
+            ds.write(w).map_err(e)
+        } else if let Some(d) = &mut self.dflash2 {
+            let ds = d.snapshot(&self.pool);
+            w.write_all(&[SNAP_DFLASH2_V1]).map_err(e)?;
             ds.write(w).map_err(e)
         } else {
             w.write_all(&[SNAP_NO_MTP]).map_err(e)
@@ -991,8 +1168,13 @@ impl Engine for OxeEngine {
         }
         let mut b1 = [0u8; 1];
         r.read_exact(&mut b1).map_err(e)?;
-        match (b1[0], self.mtp.is_some(), self.dspark.is_some()) {
-            (SNAP_NO_MTP, false, false) => {
+        match (
+            b1[0],
+            self.mtp.is_some(),
+            self.dspark.is_some(),
+            self.dflash2.is_some(),
+        ) {
+            (SNAP_NO_MTP, false, false, false) => {
                 self.eng.restore_recurrent(&rec);
                 self.restore_mtp(None);
                 if let Some(d) = &mut self.nanbeige_spec {
@@ -1000,16 +1182,24 @@ impl Engine for OxeEngine {
                 }
                 Ok(())
             }
-            (SNAP_MTP_V2, true, false) => {
+            (SNAP_MTP_V2, true, false, false) => {
                 let mtp = MtpState::read(r, self.eng.plan.desc.n_embd, n_pos).map_err(e)?;
                 self.eng.restore_recurrent(&rec);
                 self.restore_mtp(Some(&mtp));
                 Ok(())
             }
-            (SNAP_DSPARK_V1, false, true) => {
+            (SNAP_DSPARK_V1, false, true, false) => {
                 let ds = DsparkSnapshot::read(r, n_pos).map_err(e)?;
                 self.eng.restore_recurrent(&rec);
                 if let Some(d) = &mut self.dspark {
+                    d.restore_snapshot(&ds);
+                }
+                Ok(())
+            }
+            (SNAP_DFLASH2_V1, false, false, true) => {
+                let ds = DsparkSnapshot::read(r, n_pos).map_err(e)?;
+                self.eng.restore_recurrent(&rec);
+                if let Some(d) = &mut self.dflash2 {
                     d.restore_snapshot(&ds);
                 }
                 Ok(())
@@ -1068,6 +1258,10 @@ impl Engine for OxeEngine {
             d.flush_pending(&self.pool);
             d.save_kv(w).map_err(e)?;
         }
+        if let Some(d) = &mut self.dflash2 {
+            d.flush_pending(&self.pool);
+            d.save_kv(w).map_err(e)?;
+        }
         Ok(())
     }
     fn load_state(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
@@ -1100,10 +1294,17 @@ impl Engine for OxeEngine {
         if let Some(d) = &mut self.dspark {
             d.load_kv(r, n_pos).map_err(e)?;
         }
+        if let Some(d) = &mut self.dflash2 {
+            d.load_kv(r, n_pos).map_err(e)?;
+        }
         Ok(())
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if self.mtp.is_none() && self.dspark.is_none() && self.nanbeige_spec.is_none() {
+        if self.mtp.is_none()
+            && self.dspark.is_none()
+            && self.dflash2.is_none()
+            && self.nanbeige_spec.is_none()
+        {
             return Ok(None);
         }
         if token as usize >= self.n_vocab {
@@ -1114,6 +1315,21 @@ impl Engine for OxeEngine {
         }
         let mut out = Vec::new();
         let rows: Vec<Vec<f32>> = if let Some(d) = &mut self.dspark {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            d.step(&self.eng, &self.pool, token, &mut out);
+            let path = d.last_path();
+            debug_assert_eq!(path.len(), out.len());
+            path.iter()
+                .map(|&ln| self.eng.logits_lane(ln).to_vec())
+                .collect()
+        } else if let Some(d) = &mut self.dflash2 {
             let pending = d
                 .model
                 .kv_len()
@@ -1158,6 +1374,11 @@ impl Engine for OxeEngine {
             d.step_plain(&self.eng, &self.pool, token, &mut out);
             return Ok(out[0]);
         }
+        if let Some(d) = &mut self.dflash2 {
+            let mut out = Vec::with_capacity(1);
+            d.step_plain(&self.eng, &self.pool, token, &mut out);
+            return Ok(out[0]);
+        }
         if let Some(d) = &mut self.nanbeige_spec {
             return Ok(d.step_plain(&self.eng, &self.pool, token));
         }
@@ -1171,7 +1392,11 @@ impl Engine for OxeEngine {
         })
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        if self.mtp.is_none() && self.dspark.is_none() && self.nanbeige_spec.is_none() {
+        if self.mtp.is_none()
+            && self.dspark.is_none()
+            && self.dflash2.is_none()
+            && self.nanbeige_spec.is_none()
+        {
             return Ok(None);
         }
         if token as usize >= self.n_vocab {
@@ -1182,6 +1407,16 @@ impl Engine for OxeEngine {
         }
         let mut out = Vec::new();
         if let Some(d) = &mut self.dspark {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            d.step(&self.eng, &self.pool, token, &mut out);
+        } else if let Some(d) = &mut self.dflash2 {
             let pending = d
                 .model
                 .kv_len()
@@ -1205,6 +1440,8 @@ impl Engine for OxeEngine {
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
         if let Some(d) = &mut self.dspark {
             d.rewind(&self.eng, keep);
+        } else if let Some(d) = &mut self.dflash2 {
+            d.rewind(&self.eng, keep);
         } else if let Some(d) = &mut self.nanbeige_spec {
             d.rewind(&self.eng, keep);
         } else if let Some(d) = &mut self.mtp {
@@ -1221,6 +1458,8 @@ impl Engine for OxeEngine {
     fn spec_set_depth(&mut self, depth: usize) {
         if let Some(d) = &mut self.dspark {
             d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
+        } else if let Some(d) = &mut self.dflash2 {
+            d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
         } else if let Some(d) = &mut self.nanbeige_spec {
             d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
         } else if let Some(d) = &mut self.mtp {
@@ -1229,6 +1468,9 @@ impl Engine for OxeEngine {
     }
     fn spec_counters(&self) -> (u64, u64) {
         if let Some(d) = &self.dspark {
+            return (d.stats.drafted, d.stats.accepted);
+        }
+        if let Some(d) = &self.dflash2 {
             return (d.stats.drafted, d.stats.accepted);
         }
         if let Some(d) = &self.nanbeige_spec {

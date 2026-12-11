@@ -1372,7 +1372,25 @@ impl<'a> Engine<'a> {
                     self.pf_ffn(ctx, pf, ts, l, Rows { r0: n - 1, n: 1 });
                 }
             }
-            if let Some(slot) = self.hidden_tap.slot(l) {
+            if d.inter_loop_norm_after(l) {
+                let w = self.ws.get(self.plan.out_norm).f32_slice();
+                let tap_slot = self.hidden_tap.slot(l);
+                for t in share(pf, ts, n, 4, tid) {
+                    // SAFETY: row t of pf.x/pf.xn is exclusively owned by this thread via `share()`.
+                    // Capture the pre-inter-loop-norm tap before mutating `pf.x` in place so there
+                    // is zero data race and zero extra barrier.
+                    unsafe {
+                        let src = pf.x.s(t * de..(t + 1) * de);
+                        if let Some(slot) = tap_slot {
+                            self.hidden_tap.write_prefill_tok(tap_off + t, slot, src);
+                        }
+                        let tmp = pf.xn.s(t * de..(t + 1) * de);
+                        ops::rms_norm_mul(src, w, tmp, d.rms_eps);
+                        src.copy_from_slice(tmp);
+                    }
+                }
+                self.bar(ctx, pf, PH_HID_NORM);
+            } else if let Some(slot) = self.hidden_tap.slot(l) {
                 let t0 = tid * n / pf.nth;
                 let t1 = (tid + 1) * n / pf.nth;
                 for t in t0..t1 {
@@ -1384,19 +1402,6 @@ impl<'a> Engine<'a> {
                         self.hidden_tap.write_prefill_tok(tap_off + t, slot, x);
                     }
                 }
-            }
-            if d.inter_loop_norm_after(l) {
-                let w = self.ws.get(self.plan.out_norm).f32_slice();
-                for t in share(pf, ts, n, 4, tid) {
-                    // SAFETY: row t of pf.x/pf.xn is owned by this thread between barriers.
-                    unsafe {
-                        let src = pf.x.s(t * de..(t + 1) * de);
-                        let tmp = pf.xn.s(t * de..(t + 1) * de);
-                        ops::rms_norm_mul(src, w, tmp, d.rms_eps);
-                        src.copy_from_slice(tmp);
-                    }
-                }
-                self.bar(ctx, pf, PH_HID_NORM);
             }
         }
         if all_rows {
