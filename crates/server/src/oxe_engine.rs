@@ -1241,6 +1241,163 @@ impl Engine for OxeEngine {
     }
 }
 
+/// Linux Contiguous Memory Allocator (CMA) totals parsed from `/proc/meminfo` (in KiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmaMemInfo {
+    pub total_kb: u64,
+    pub free_kb: u64,
+}
+
+/// Below 64 MiB (65536 KiB) of free CMA, Hexagon FastRPC weight/scratch slabs cannot map.
+pub const CMA_LOW_THRESHOLD_KB: u64 = 65_536;
+
+/// Parse `CmaTotal` and `CmaFree` (in KiB) from `/proc/meminfo`-formatted text.
+pub fn parse_cma_meminfo(meminfo: &str) -> Option<CmaMemInfo> {
+    let mut total_kb = None;
+    let mut free_kb = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("CmaTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("CmaFree:") {
+            free_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+        if total_kb.is_some() && free_kb.is_some() {
+            break;
+        }
+    }
+    match (total_kb, free_kb) {
+        (Some(total_kb), Some(free_kb)) => Some(CmaMemInfo { total_kb, free_kb }),
+        _ => None,
+    }
+}
+
+/// Read live `CmaTotal` / `CmaFree` from `/proc/meminfo` (returns `None` on non-Linux or if absent).
+pub fn read_proc_cma_meminfo() -> Option<CmaMemInfo> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_cma_meminfo(&text)
+}
+
+/// Parse an `OXE_NPU_STRICT`-style boolean value (`1|true|yes|on` -> `true`).
+pub fn parse_npu_strict_val(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// When `OXE_NPU_STRICT=1` is set, NPU prefill init failures abort startup instead of falling
+/// back to CPU prefill (intended for CI/benchmarks that demand hard fail on NPU init errors).
+pub fn npu_strict_enabled() -> bool {
+    parse_npu_strict_val(std::env::var("OXE_NPU_STRICT").ok().as_deref())
+}
+
+/// Format an actionable stderr warning when Hexagon NPU prefill initialization fails and
+/// `oxe-server` falls back cleanly to CPU prefill.
+pub fn format_npu_fallback_warning(mode: &str, err: &str, cma: Option<CmaMemInfo>) -> String {
+    match cma {
+        Some(cma) if cma.free_kb < CMA_LOW_THRESHOLD_KB => format!(
+            "oxe-server: WARNING: Hexagon NPU prefill unavailable (mode={mode}, CmaFree={} kB / {} kB): \
+             falling back to CPU prefill; add cma=512M to your Linux kernel cmdline and reboot to restore \
+             Hexagon HMX acceleration (cause: {err}; set OXE_NPU_STRICT=1 to fail instead)",
+            cma.free_kb, cma.total_kb
+        ),
+        Some(cma) => format!(
+            "oxe-server: WARNING: Hexagon NPU prefill unavailable (mode={mode}, CmaFree={} kB / {} kB): \
+             falling back to CPU prefill (cause: {err}; set OXE_NPU_STRICT=1 to fail instead)",
+            cma.free_kb, cma.total_kb
+        ),
+        None => format!(
+            "oxe-server: WARNING: Hexagon NPU prefill unavailable (mode={mode}): \
+             falling back to CPU prefill (cause: {err}; set OXE_NPU_STRICT=1 to fail instead)"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod npu_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_meminfo_cma_exhausted_and_healthy() {
+        let exhausted = "\
+MemTotal:       31457280 kB
+MemFree:        12345678 kB
+CmaTotal:         131072 kB
+CmaFree:               0 kB
+HugePages_Total:       0
+";
+        assert_eq!(
+            parse_cma_meminfo(exhausted),
+            Some(CmaMemInfo {
+                total_kb: 131_072,
+                free_kb: 0,
+            })
+        );
+
+        let healthy = "CmaTotal:         524288 kB\nCmaFree:          458752 kB\n";
+        assert_eq!(
+            parse_cma_meminfo(healthy),
+            Some(CmaMemInfo {
+                total_kb: 524_288,
+                free_kb: 458_752,
+            })
+        );
+
+        assert_eq!(parse_cma_meminfo("MemTotal: 1024 kB\n"), None);
+        assert_eq!(parse_cma_meminfo("CmaTotal: 131072 kB\n"), None);
+        assert_eq!(parse_cma_meminfo("CmaTotal: bad kB\nCmaFree: 0 kB\n"), None);
+    }
+
+    #[test]
+    fn parses_oxe_npu_strict_values() {
+        assert!(!parse_npu_strict_val(None));
+        assert!(!parse_npu_strict_val(Some("")));
+        assert!(!parse_npu_strict_val(Some("0")));
+        assert!(!parse_npu_strict_val(Some("false")));
+        assert!(!parse_npu_strict_val(Some("off")));
+        assert!(!parse_npu_strict_val(Some("no")));
+        assert!(parse_npu_strict_val(Some("1")));
+        assert!(parse_npu_strict_val(Some(" 1 ")));
+        assert!(parse_npu_strict_val(Some("true")));
+        assert!(parse_npu_strict_val(Some("TRUE")));
+        assert!(parse_npu_strict_val(Some("yes")));
+        assert!(parse_npu_strict_val(Some("on")));
+    }
+
+    #[test]
+    fn formats_actionable_cma_fallback_warning() {
+        let low = format_npu_fallback_warning(
+            "device",
+            "fastrpc_mmap: ENOMEM",
+            Some(CmaMemInfo {
+                total_kb: 131_072,
+                free_kb: 0,
+            }),
+        );
+        assert!(low.contains("CmaFree=0 kB / 131072 kB"));
+        assert!(low.contains("falling back to CPU prefill"));
+        assert!(low.contains("cma=512M"));
+        assert!(low.contains("OXE_NPU_STRICT=1"));
+        assert!(low.contains("fastrpc_mmap: ENOMEM"));
+
+        let plenty = format_npu_fallback_warning(
+            "device",
+            "cdsp device busy",
+            Some(CmaMemInfo {
+                total_kb: 524_288,
+                free_kb: 400_000,
+            }),
+        );
+        assert!(plenty.contains("CmaFree=400000 kB / 524288 kB"));
+        assert!(plenty.contains("falling back to CPU prefill"));
+        assert!(!plenty.contains("cma=512M"));
+
+        let no_cma = format_npu_fallback_warning("device", "no cdsp", None);
+        assert!(no_cma.contains("falling back to CPU prefill"));
+        assert!(no_cma.contains("no cdsp"));
+    }
+}
+
 #[cfg(all(test, feature = "npu-prefill"))]
 mod npu_tests {
     use super::*;
