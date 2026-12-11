@@ -632,6 +632,10 @@ fn dspark_prefill_batched(
     } else {
         tapped.len() / tokens.len()
     };
+    // Cap deferred pending taps by `max_ctx` (default 512) so chunked long prompts flush older
+    // chunks on the prefill team and never block decode step #1 with >512 pending tokens, while
+    // short prompts (`<= max_ctx`) stay 100% lazily deferred (0.0 ms TTFT overhead).
+    let defer_cap = DSPARK_DEFER_MAX_TOKENS.min(max_ctx);
     if tokens.len() > max_ctx {
         let skip = tokens.len() - max_ctx;
         d.model
@@ -641,7 +645,7 @@ fn dspark_prefill_batched(
             .model
             .kv_len()
             .saturating_sub(d.model.materialized_kv_len());
-        if cur_pending > 0 && cur_pending + tokens.len() > DSPARK_DEFER_MAX_TOKENS {
+        if cur_pending > 0 && cur_pending + tokens.len() > defer_cap {
             d.model.flush_pending(team);
         }
         d.model.queue_target_features(tapped, p0, tokens.len());

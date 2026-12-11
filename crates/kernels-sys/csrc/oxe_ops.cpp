@@ -986,6 +986,108 @@ void oxe_dot_f16_tile_pb(int n, const ggml_fp16_t * x, int64_t xs, int nx, const
     }
 }
 
+// Zero-copy split-prefix / tree-tail accumulation (bit-identical to oxe_dot_f16_tile):
+// 1) `oxe_dot_f16_tile_init_acc` zeroes `st_v` ([nx][ny][4] float16x8_t) and accumulates the
+//    shared contiguous prefix [0, n) (n % 32 == 0, may be 0) once across all `ny` columns.
+// 2) `oxe_dot_f16_tile_finish_acc` continues each lane's column slice over its <= 64-element tail
+//    [p_blk, len_ln), applies the exact `-0` tail rule up to `n_full_rem`, and reduces to `out`.
+void oxe_dot_f16_tile_init_acc(int n, const ggml_fp16_t * x, int64_t xs, int nx,
+                               const ggml_fp16_t * y, int64_t ys, int ny,
+                               int pb, void * st_v) {
+    float16x8_t * st = (float16x8_t *) st_v;
+    const int rs = ny * 4;
+    const float16x8_t zero = vdupq_n_f16(0.0f);
+    for (int i = 0; i < nx * rs; i++) {
+        st[i] = zero;
+    }
+    if (n <= 0 || nx <= 0 || ny <= 0 || n % 32 != 0) {
+        return;
+    }
+    const int step_pb = (pb > 0 && pb % 32 == 0) ? pb : n;
+    for (int b = 0; b < n; b += step_pb) {
+        const int b1 = std::min(n, b + step_pb);
+        for (int r0 = 0; r0 < nx; r0 += 4) {
+            const int nr = std::min(4, nx - r0);
+            const __fp16 * xr[4];
+            for (int r = 0; r < nr; r++) {
+                xr[r] = (const __fp16 *) (x + (int64_t) (r0 + r) * xs);
+            }
+            float16x8_t * sr = st + (int64_t) r0 * rs;
+            for (int bb = b; bb < b1; bb += OXE_DT_BLK) {
+                const int bb1 = std::min(b1, bb + OXE_DT_BLK);
+                for (int c = 0; c < ny; c += 4) {
+                    const int ncc = std::min(4, ny - c);
+                    const __fp16 * yc[4];
+                    for (int cc = 0; cc < ncc; cc++) {
+                        yc[cc] = (const __fp16 *) (y + (int64_t) (c + cc) * ys);
+                    }
+                    switch (nr) {
+                        case 1: oxe_tile_steps_c<1>(ncc, bb, bb1, xr, yc, sr + c * 4, rs); break;
+                        case 2: oxe_tile_steps_c<2>(ncc, bb, bb1, xr, yc, sr + c * 4, rs); break;
+                        case 3: oxe_tile_steps_c<3>(ncc, bb, bb1, xr, yc, sr + c * 4, rs); break;
+                        default: oxe_tile_steps_c<4>(ncc, bb, bb1, xr, yc, sr + c * 4, rs); break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void oxe_dot_f16_tile_finish_acc(int tail_n, const ggml_fp16_t * x, int64_t xs, int nx,
+                                 const ggml_fp16_t * y, int64_t ys, int ny,
+                                 void * st_v, int st_rs,
+                                 int n_full_rem, int tail_zero_x,
+                                 float * out, int64_t ox, int64_t oy) {
+    float16x8_t * st = (float16x8_t *) st_v;
+    const float16x8_t zero = vdupq_n_f16(0.0f);
+    if (tail_n > 0 && tail_n % 32 == 0) {
+        for (int r0 = 0; r0 < nx; r0 += 4) {
+            const int nr = std::min(4, nx - r0);
+            const __fp16 * xr[4];
+            for (int r = 0; r < nr; r++) {
+                xr[r] = (const __fp16 *) (x + (int64_t) (r0 + r) * xs);
+            }
+            float16x8_t * sr = st + (int64_t) r0 * st_rs;
+            for (int bb = 0; bb < tail_n; bb += OXE_DT_BLK) {
+                const int bb1 = std::min(tail_n, bb + OXE_DT_BLK);
+                for (int c = 0; c < ny; c += 4) {
+                    const int ncc = std::min(4, ny - c);
+                    const __fp16 * yc[4];
+                    for (int cc = 0; cc < ncc; cc++) {
+                        yc[cc] = (const __fp16 *) (y + (int64_t) (c + cc) * ys);
+                    }
+                    switch (nr) {
+                        case 1: oxe_tile_steps_c<1>(ncc, bb, bb1, xr, yc, sr + c * 4, st_rs); break;
+                        case 2: oxe_tile_steps_c<2>(ncc, bb, bb1, xr, yc, sr + c * 4, st_rs); break;
+                        case 3: oxe_tile_steps_c<3>(ncc, bb, bb1, xr, yc, sr + c * 4, st_rs); break;
+                        default: oxe_tile_steps_c<4>(ncc, bb, bb1, xr, yc, sr + c * 4, st_rs); break;
+                    }
+                }
+            }
+        }
+    }
+    for (int r = 0; r < nx; r++) {
+        const __fp16 * xr = (const __fp16 *) (x + (int64_t) r * xs);
+        for (int c = 0; c < ny; c++) {
+            float16x8_t * a = st + (int64_t) r * st_rs + c * 4;
+            if (n_full_rem > tail_n && oxe_has_neg_zero(a)) {
+                if (tail_zero_x) {
+                    for (int j = 0; j < 4; j++) {
+                        a[j] = vfmaq_f16(a[j], zero, zero);
+                    }
+                } else {
+                    for (int j = 0; j < 4; j++) {
+                        for (int i = tail_n + 8 * j; i < n_full_rem; i += 32) {
+                            a[j] = vfmaq_f16(a[j], vld1q_f16(xr + i), zero);
+                        }
+                    }
+                }
+            }
+            out[(int64_t) r * ox + (int64_t) c * oy] = oxe_f16_reduce(a[0], a[1], a[2], a[3]);
+        }
+    }
+}
+
 // One row of oxe_soft_max_f32 over n_kv (llama.cpp's FA-off soft_max_ext with the causal mask:
 // kq[i] for i <= pos, -inf beyond), evaluated on the first n4 = round_up(pos + 1, 4) entries only:
 // the remaining groups of four are exp(-inf) = +0 (ggml_v_expf returns s1*s1 = 2^-250 -> +0)

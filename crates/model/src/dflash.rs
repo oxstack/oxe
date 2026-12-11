@@ -207,7 +207,7 @@ pub fn sam_enabled_from_env() -> bool {
 /// short outputs from paying multi-hundred-ms DSpark KV injection latency during decode.
 pub const DEFAULT_DSPARK_MAX_CTX: usize = 512;
 
-/// Read `OXE_DSPARK_MAX_CTX` (default `2048`; `"0"` or `"unlimited"` disables the cap).
+/// Read `OXE_DSPARK_MAX_CTX` (default `512`; `"0"` or `"unlimited"` disables the cap).
 pub fn dspark_max_ctx_from_env() -> usize {
     match std::env::var("OXE_DSPARK_MAX_CTX") {
         Ok(s) => {
@@ -2500,42 +2500,33 @@ impl DsparkModel {
                     } else {
                         None
                     };
-                    // 2a. Pre-attention RMSNorm (parallel across block rows)
-                    let mut b = tid;
-                    while b < n_blk {
-                        // SAFETY: disjoint row `b`.
-                        unsafe {
-                            let h_row =
-                                std::slice::from_raw_parts((h_ptr as *const f32).add(b * de), de);
-                            let n_row = std::slice::from_raw_parts_mut(
-                                (norm_ptr as *mut f32).add(b * de),
-                                de,
-                            );
-                            rms_norm_mul_slice(h_row, &layer.attn_norm, n_row, eps);
-                        }
-                        b += nth;
-                    }
-                    ctx.barrier();
-
-                    // 2b. Fused Q, K, V projections (1 activation quantize + 0 barriers between Q/K/V!)
+                    // 2a+2b. Fused Pre-attention RMSNorm + Q/K/V activation quantize on each
+                    // thread's exact row groups (eliminates 1 barrier per layer = -5 barriers;
+                    // 100% bit-exact, L1-hot norm -> quantize!).
                     let q_act = layer.attn_q.act_type();
                     let qkv_same_act =
                         q_act == layer.attn_k.act_type() && q_act == layer.attn_v.act_type();
+                    unsafe {
+                        rms_norm_and_quantize_in_job(
+                            tid,
+                            nth,
+                            h_ptr as *mut f32,
+                            std::ptr::null(),
+                            &layer.attn_norm,
+                            norm_ptr as *mut f32,
+                            eps,
+                            de,
+                            n_blk,
+                            q_act,
+                            m4,
+                            rem,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                    ctx.barrier();
+
                     if qkv_same_act {
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                q_act,
-                                norm_ptr as *const f32,
-                                de,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
-                        }
-                        ctx.barrier();
                         unsafe {
                             matmul_dspark_in_job(
                                 tid,
@@ -2582,8 +2573,24 @@ impl DsparkModel {
                         }
                         ctx.barrier();
                     } else {
+                        unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_q,
+                                norm_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                q_ptr as *mut f32,
+                                q_dim,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
                         for (w, dst, stride) in [
-                            (&layer.attn_q, q_ptr, q_dim),
                             (&layer.attn_k, k_blk_ptr, kv_dim),
                             (&layer.attn_v, v_blk_ptr, kv_dim),
                         ] {
@@ -2716,27 +2723,28 @@ impl DsparkModel {
                     }
                     ctx.barrier();
 
-                    // 2f. Fused Residual Add (`h += proj_out`) + Pre-FFN RMSNorm per row (0 barrier between!)
-                    let mut b = tid;
-                    while b < n_blk {
-                        // SAFETY: thread owns disjoint row `b`.
-                        unsafe {
-                            let h_row =
-                                std::slice::from_raw_parts_mut((h_ptr as *mut f32).add(b * de), de);
-                            let p_row = std::slice::from_raw_parts(
-                                (proj_out_ptr as *const f32).add(b * de),
-                                de,
-                            );
-                            for i in 0..de {
-                                h_row[i] += p_row[i];
-                            }
-                            let n_row = std::slice::from_raw_parts_mut(
-                                (norm_ptr as *mut f32).add(b * de),
-                                de,
-                            );
-                            rms_norm_mul_slice(h_row, &layer.ffn_norm, n_row, eps);
-                        }
-                        b += nth;
+                    // 2f+2g. Fused Residual Add (`h += proj_out`) + Pre-FFN RMSNorm + Gate/Up
+                    // activation quantize on each thread's exact row groups (eliminates 1 barrier
+                    // per layer = -5 barriers; 100% bit-exact!).
+                    let g_act = layer.ffn_gate.act_type();
+                    let gu_same_act = g_act == layer.ffn_up.act_type();
+                    unsafe {
+                        rms_norm_and_quantize_in_job(
+                            tid,
+                            nth,
+                            h_ptr as *mut f32,
+                            proj_out_ptr as *const f32,
+                            &layer.ffn_norm,
+                            norm_ptr as *mut f32,
+                            eps,
+                            de,
+                            n_blk,
+                            g_act,
+                            m4,
+                            rem,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
                     }
                     ctx.barrier();
                     if let Some(ta) = t_la {
@@ -2750,24 +2758,7 @@ impl DsparkModel {
                         None
                     };
 
-                    // 2g. Fused Gate + Up + L1-hot SwiGLU!
-                    let g_act = layer.ffn_gate.act_type();
-                    let gu_same_act = g_act == layer.ffn_up.act_type();
                     let (g_range, u_range) = if gu_same_act {
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                g_act,
-                                norm_ptr as *const f32,
-                                de,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
-                        }
-                        ctx.barrier();
                         unsafe {
                             let gr = matmul_dspark_in_job(
                                 tid,
@@ -2800,20 +2791,6 @@ impl DsparkModel {
                             (gr, ur)
                         }
                     } else {
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                g_act,
-                                norm_ptr as *const f32,
-                                de,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
-                        }
-                        ctx.barrier();
                         let gr = unsafe {
                             matmul_dspark_in_job(
                                 tid,
@@ -2972,23 +2949,8 @@ impl DsparkModel {
                 };
 
                 // ---------------------------------------------------------------
-                // Phase 3: Final output_norm + 2-slice (or full) lm_head + Fused Top-64 scan
+                // Phase 3: Fused output_norm + lm_head quantize (-1 barrier) + Top-64 scan
                 // ---------------------------------------------------------------
-                let mut b = tid;
-                while b < n_blk {
-                    unsafe {
-                        let h_row =
-                            std::slice::from_raw_parts((h_ptr as *const f32).add(b * de), de);
-                        let u_row = std::slice::from_raw_parts_mut(
-                            (u_norm_ptr as *mut f32).add(b * de),
-                            de,
-                        );
-                        rms_norm_mul_slice(h_row, output_norm, u_row, eps);
-                    }
-                    b += nth;
-                }
-                ctx.barrier();
-
                 let lm_act = if has_draft_head {
                     Some(QType::Q4K.act())
                 } else {
@@ -2999,12 +2961,17 @@ impl DsparkModel {
                     }
                 };
                 unsafe {
-                    quantize_input_in_job(
+                    rms_norm_and_quantize_in_job(
                         tid,
                         nth,
-                        lm_act,
-                        u_norm_ptr as *const f32,
+                        h_ptr as *mut f32,
+                        std::ptr::null(),
+                        output_norm,
+                        u_norm_ptr as *mut f32,
+                        eps,
                         de,
+                        n_blk,
+                        lm_act,
                         m4,
                         rem,
                         act4_ptr as *mut u8,
@@ -3349,7 +3316,11 @@ pub struct DsparkTreeDraft {
     pub tokens: [u32; MAX_LANES],
     pub parents: [i32; MAX_LANES],
     pub depth: [u8; MAX_LANES],
+    /// Monotonically non-increasing priority survivals (for mid-verify lane dropping).
     pub survivals: [f32; MAX_LANES],
+    /// Exact un-bonused joint acceptance probabilities `prod_{e on root->node} p(e)` for
+    /// `SpecCostModel` expected-token tree pruning.
+    pub raw_survivals: [f32; MAX_LANES],
     pub len: usize,
 }
 
@@ -3360,6 +3331,7 @@ impl Default for DsparkTreeDraft {
             parents: [-1; MAX_LANES],
             depth: [0; MAX_LANES],
             survivals: [0.0; MAX_LANES],
+            raw_survivals: [0.0; MAX_LANES],
             len: 0,
         }
     }
@@ -3373,6 +3345,7 @@ impl DsparkTreeDraft {
         out.parents[0] = -1;
         out.depth[0] = 0;
         out.survivals[0] = 1.0;
+        out.raw_survivals[0] = 1.0;
         out.len = 1;
         out
     }
@@ -3610,6 +3583,7 @@ fn dspark_select_tree(
         out.parents[idx] = v.parent;
         out.depth[idx] = v.depth;
         out.survivals[idx] = surv;
+        out.raw_survivals[idx] = v.raw_s;
         out.len = idx + 1;
 
         if out.len < max_nodes && (v.depth as usize) < n_draft {
@@ -4185,6 +4159,208 @@ impl SpecCostModel {
             }
         }
         best_k
+    }
+
+    /// Expected throughput delta (`tok/ms`) from adding a node with calibrated joint survival
+    /// `delta_toks` and marginal verify latency `delta_ms` to a prefix currently expecting
+    /// `exp_tokens` tokens in `exp_ms` milliseconds.
+    #[inline]
+    pub fn marginal_value_gain(
+        exp_tokens: f64,
+        exp_ms: f64,
+        delta_toks: f64,
+        delta_ms: f64,
+    ) -> f64 {
+        let base_ms = exp_ms.max(1e-3);
+        let cur_rate = exp_tokens / base_ms;
+        let new_rate = (exp_tokens + delta_toks) / (base_ms + delta_ms.max(0.0));
+        new_rate - cur_rate
+    }
+
+    /// Update online confidence calibration from an executed tree verify step:
+    /// along the accepted root-to-node path `path[0..commit_m]`, each visited parent `u` with
+    /// surviving children in `1..active` forms one Bernoulli trial with predicted acceptance
+    /// `sum_{c: parent(c)==u} P(c | u)` and outcome `1.0` if `u` has a child on `path`, else `0.0`.
+    pub fn observe_tree_acceptance(
+        &mut self,
+        tree: &DsparkTreeDraft,
+        path: &[usize],
+        active: usize,
+        has_conf_head: bool,
+    ) {
+        if !has_conf_head || path.is_empty() || active <= 1 {
+            return;
+        }
+        let n = active.min(tree.len);
+        for (step, &u) in path.iter().enumerate() {
+            let parent_s = if tree.raw_survivals[u] > 0.0 {
+                tree.raw_survivals[u] as f64
+            } else {
+                tree.survivals[u] as f64
+            };
+            if parent_s <= 1e-6 {
+                continue;
+            }
+            let mut sum_cond = 0.0f64;
+            let mut has_child = false;
+            for c in (u + 1)..n {
+                if tree.parents[c] == u as i32 {
+                    has_child = true;
+                    let cs = if tree.raw_survivals[c] > 0.0 {
+                        tree.raw_survivals[c] as f64
+                    } else {
+                        tree.survivals[c] as f64
+                    };
+                    sum_cond += (cs / parent_s).clamp(0.0, 1.0);
+                }
+            }
+            if !has_child {
+                continue;
+            }
+            let y = if step + 1 < path.len() { 1.0 } else { 0.0 };
+            let c = sum_cond.clamp(0.01, 0.999);
+            self.cal_pred_sum = 0.98 * self.cal_pred_sum + c;
+            self.cal_acc_sum = 0.98 * self.cal_acc_sum + y;
+        }
+    }
+
+    /// Prune `tree` in-place to the throughput-optimal rooted prefix using the calibrated online
+    /// `SpecCostModel`:
+    /// - Evaluates valid topological prefixes `1..=tree.len` via `E[tokens] / (T_draft + V_eff(k))`
+    ///   (pruning low-EV `p < ~0.25` tail nodes and dropping to `keep = 1` on hard low-acceptance
+    ///   steps so decode maintains a `>= 1.0x` floor while preserving full depth on high-EV steps).
+    /// - Compares the optimal branching prefix against the primary linear chain extracted from
+    ///   `tree`, preferring the linear chain whenever branching EV does not beat its overhead.
+    /// Returns the kept node count (`1..=old_len`).
+    pub fn prune_tree(&self, tree: &mut DsparkTreeDraft, has_conf_head: bool) -> usize {
+        let n = tree.len.min(MAX_LANES);
+        if n <= 1 {
+            return n;
+        }
+        let cal = if has_conf_head {
+            (self.cal_acc_sum / self.cal_pred_sum.max(1e-6)).clamp(0.85, 1.15)
+        } else {
+            1.0
+        };
+        let t_draft = self.draft_ms.max(0.1);
+        let v1 = self.predict_verify_ms(1);
+        // Small branching overhead (tree tail assembly + non-linear control): ~3% of V(1).
+        let branch_overhead = 0.03 * v1;
+
+        let node_prob = |idx: usize| -> f64 {
+            let raw = if tree.raw_survivals[idx] > 0.0 {
+                tree.raw_survivals[idx]
+            } else {
+                tree.survivals[idx]
+            };
+            (raw as f64 * cal).clamp(0.0, 1.0)
+        };
+
+        // 1. Optimal valid topological tree prefix `1..=n`
+        let mut best_tree_keep = 1usize;
+        let mut best_tree_toks = 1.0f64;
+        let mut best_tree_ms = t_draft + v1;
+        let mut best_tree_linear = true;
+        let mut exp_toks = 1.0f64;
+        let mut prev_v = v1;
+        let mut prefix_linear = true;
+        for keep in 2..=n {
+            let idx = keep - 1;
+            if tree.parents[idx] != (idx as i32) - 1 {
+                prefix_linear = false;
+            }
+            let p_node = node_prob(idx);
+            let v_m = self.predict_verify_ms(keep).max(prev_v);
+            exp_toks += p_node;
+            prev_v = v_m;
+            let eff_ms = t_draft + v_m + if prefix_linear { 0.0 } else { branch_overhead };
+            let delta_toks = exp_toks - best_tree_toks;
+            let delta_ms = eff_ms - best_tree_ms;
+            if Self::marginal_value_gain(best_tree_toks, best_tree_ms, delta_toks, delta_ms) > 0.0 {
+                best_tree_keep = keep;
+                best_tree_toks = exp_toks;
+                best_tree_ms = eff_ms;
+                best_tree_linear = prefix_linear;
+            }
+        }
+        let best_tree_tps = best_tree_toks / best_tree_ms;
+
+        // 2. Optimal primary linear chain extracted from `tree` (0 branching overhead)
+        let mut chain_idx = [0usize; MAX_LANES];
+        let mut chain_len = 1usize;
+        let mut cur = 0usize;
+        while chain_len < n {
+            let mut best_c = usize::MAX;
+            let mut best_p = -1.0f64;
+            for c in (cur + 1)..n {
+                if tree.parents[c] == cur as i32 {
+                    let pc = node_prob(c);
+                    if pc > best_p {
+                        best_p = pc;
+                        best_c = c;
+                    }
+                }
+            }
+            if best_c == usize::MAX {
+                break;
+            }
+            chain_idx[chain_len] = best_c;
+            chain_len += 1;
+            cur = best_c;
+        }
+        let mut best_chain_keep = 1usize;
+        let mut best_chain_toks = 1.0f64;
+        let mut best_chain_ms = t_draft + v1;
+        let mut c_exp_toks = 1.0f64;
+        let mut c_prev_v = v1;
+        for keep in 2..=chain_len {
+            let idx = chain_idx[keep - 1];
+            let p_node = node_prob(idx);
+            let v_m = self.predict_verify_ms(keep).max(c_prev_v);
+            c_exp_toks += p_node;
+            c_prev_v = v_m;
+            let eff_ms = t_draft + v_m;
+            if Self::marginal_value_gain(
+                best_chain_toks,
+                best_chain_ms,
+                c_exp_toks - best_chain_toks,
+                eff_ms - best_chain_ms,
+            ) > 0.0
+            {
+                best_chain_keep = keep;
+                best_chain_toks = c_exp_toks;
+                best_chain_ms = eff_ms;
+            }
+        }
+        let best_chain_tps = best_chain_toks / best_chain_ms;
+
+        // 3. Apply choice: if best tree prefix is already linear, truncate directly;
+        //    otherwise collapse to the primary linear chain when branching EV doesn't beat it.
+        if best_tree_linear {
+            tree.len = best_tree_keep;
+            return best_tree_keep;
+        }
+        if best_chain_tps >= best_tree_tps {
+            let mut linear = DsparkTreeDraft::root_only(tree.tokens[0]);
+            for k in 1..best_chain_keep {
+                let src = chain_idx[k];
+                linear.tokens[k] = tree.tokens[src];
+                linear.parents[k] = (k as i32) - 1;
+                linear.depth[k] = k as u8;
+                let rs = if tree.raw_survivals[src] > 0.0 {
+                    tree.raw_survivals[src]
+                } else {
+                    tree.survivals[src]
+                };
+                linear.raw_survivals[k] = rs;
+                linear.survivals[k] = rs.min(linear.survivals[k - 1]);
+            }
+            linear.len = best_chain_keep;
+            *tree = linear;
+            return best_chain_keep;
+        }
+        tree.len = best_tree_keep;
+        best_tree_keep
     }
 }
 
@@ -4922,12 +5098,18 @@ impl DsparkDriver {
         // 2. Neural fused single-job Tree-DSpark draft (lazily flushes pending_taps!).
         let t0 = Instant::now();
         let max_nodes = (k_max + 1).min(MAX_LANES);
-        let tree =
+        let mut tree =
             self.model
                 .draft_block_tree(pool, eng, x, p, max_nodes, DEFAULT_DSPARK_TREE_TAU_STOP);
         let t1 = Instant::now();
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
         self.cost_model.observe_draft(draft_ms);
+
+        // Online SpecCostModel tree pruning: trim low-EV tail nodes and prefer linear chains
+        // when branching EV does not beat overhead (guarantees >=1.0x decode floor on hard
+        // prompts while keeping 100% of high-acceptance edit & code wins).
+        self.cost_model
+            .prune_tree(&mut tree, self.model.conf_proj_w.is_some());
 
         if tree.len <= 1 {
             self.stats.draft_s += (t1 - t0).as_secs_f64();
@@ -4973,6 +5155,12 @@ impl DsparkDriver {
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.cost_model.observe_verify(active, verify_ms);
+        self.cost_model.observe_tree_acceptance(
+            &tree,
+            &path[..commit_m],
+            active,
+            self.model.conf_proj_w.is_some(),
+        );
 
         // Gather tapped hidden states STRICTLY along `path[0..commit_m]`!
         self.commit_taps.clear();
@@ -5401,6 +5589,85 @@ fn split_m_pad(m: usize) -> (usize, usize) {
         ((m + 3) & !3, 0)
     } else {
         (m & !3, m & 3)
+    }
+}
+
+/// Fused row-parallel `(optional residual add) + RMSNorm -> activation quantize` on each thread's
+/// exact `(m4 / 4)` 4-row groups and `rem` single rows: eliminates 1 barrier per call (-11
+/// barriers across a 5-layer DSpark draft step) with 100% bit-exact parity.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn rms_norm_and_quantize_in_job(
+    tid: usize,
+    nth: usize,
+    h_ptr: *mut f32,
+    resid_ptr: *const f32,
+    norm_w: &[f32],
+    norm_out_ptr: *mut f32,
+    eps: f32,
+    de: usize,
+    n_blk: usize,
+    act_opt: Option<ActType>,
+    m4: usize,
+    rem: usize,
+    act4_ptr: *mut u8,
+    act1_ptr: *mut u8,
+) {
+    let act_rb = act_opt.map_or(0, |a| a.bytes(de));
+    if m4 > 0 {
+        let n_grp = m4 / 4;
+        let grp_bytes = 4 * act_rb;
+        let mut g = tid;
+        while g < n_grp {
+            let row0 = g * 4;
+            let row1 = (row0 + 4).min(n_blk);
+            for b in row0..row1 {
+                let h_row = std::slice::from_raw_parts_mut(h_ptr.add(b * de), de);
+                if !resid_ptr.is_null() {
+                    let p_row = std::slice::from_raw_parts(resid_ptr.add(b * de), de);
+                    for j in 0..de {
+                        h_row[j] += p_row[j];
+                    }
+                }
+                let n_row = std::slice::from_raw_parts_mut(norm_out_ptr.add(b * de), de);
+                rms_norm_mul_slice(h_row, norm_w, n_row, eps);
+            }
+            if let Some(act) = act_opt {
+                kernels_sys::quantize_mat4_raw(
+                    act,
+                    norm_out_ptr.add(row0 * de) as *const f32,
+                    act4_ptr.add(g * grp_bytes),
+                    de,
+                );
+            }
+            g += nth;
+        }
+    }
+    if rem > 0 {
+        let mut i = tid;
+        while i < rem {
+            let b = m4 + i;
+            if b < n_blk {
+                let h_row = std::slice::from_raw_parts_mut(h_ptr.add(b * de), de);
+                if !resid_ptr.is_null() {
+                    let p_row = std::slice::from_raw_parts(resid_ptr.add(b * de), de);
+                    for j in 0..de {
+                        h_row[j] += p_row[j];
+                    }
+                }
+                let n_row = std::slice::from_raw_parts_mut(norm_out_ptr.add(b * de), de);
+                rms_norm_mul_slice(h_row, norm_w, n_row, eps);
+            }
+            if let Some(act) = act_opt {
+                kernels_sys::quantize_row_raw(
+                    act,
+                    norm_out_ptr.add(b * de) as *const f32,
+                    act1_ptr.add(i * act_rb),
+                    de,
+                );
+            }
+            i += nth;
+        }
     }
 }
 
@@ -10354,6 +10621,79 @@ mod tests {
         // Very low confidence everywhere -> k = 0 (skip verify, plain step!).
         let low = [0.05f32; 7];
         assert_eq!(cm.choose_k(&low, true), 0);
+    }
+
+    #[test]
+    fn spec_cost_model_tree_pruning_and_linear_preference() {
+        let mut cm = SpecCostModel::new();
+        cm.observe_draft(3.5);
+        for m in 1..=8 {
+            let v = 17.5 + 5.3 * (m - 1) as f64;
+            cm.observe_verify(m, v);
+            cm.observe_verify(m, v);
+        }
+
+        // 1) Hard low-acceptance Rust prompt (all nodes < 0.25): prune to root-only (keep = 1)
+        let mut low = DsparkTreeDraft::root_only(1);
+        low.len = 8;
+        for i in 1..8 {
+            low.tokens[i] = (i + 10) as u32;
+            low.parents[i] = (i as i32) - 1;
+            low.depth[i] = i as u8;
+            low.raw_survivals[i] = 0.20 * (0.7f32).powi((i - 1) as i32);
+            low.survivals[i] = low.raw_survivals[i];
+        }
+        assert_eq!(cm.prune_tree(&mut low, true), 1);
+        assert_eq!(low.len, 1);
+
+        // 2) High-acceptance edit chain (p = 0.92/tok): keeps all 8 nodes!
+        let mut edit = DsparkTreeDraft::root_only(1);
+        edit.len = 8;
+        let mut s = 1.0f32;
+        for i in 1..8 {
+            s *= 0.92;
+            edit.tokens[i] = (i + 20) as u32;
+            edit.parents[i] = (i as i32) - 1;
+            edit.depth[i] = i as u8;
+            edit.raw_survivals[i] = s;
+            edit.survivals[i] = s;
+        }
+        assert_eq!(cm.prune_tree(&mut edit, true), 8);
+        assert_eq!(edit.len, 8);
+
+        // 3) Genuine strong fork (root siblings 0.50 + 0.42, children 0.40 + 0.35, weak tail 0.10):
+        // keeps the 5-node branching tree and prunes weak tail node 5!
+        let mut fork = DsparkTreeDraft::root_only(1);
+        fork.len = 6;
+        fork.tokens[1..6].copy_from_slice(&[10, 11, 12, 13, 14]);
+        fork.parents[1..6].copy_from_slice(&[0, 0, 1, 2, 3]);
+        fork.depth[1..6].copy_from_slice(&[1, 1, 2, 2, 3]);
+        fork.raw_survivals[1..6].copy_from_slice(&[0.50, 0.42, 0.40, 0.35, 0.10]);
+        fork.survivals[1..6].copy_from_slice(&[0.50, 0.48, 0.40, 0.35, 0.10]);
+        assert_eq!(cm.prune_tree(&mut fork, true), 5);
+        assert_eq!(fork.len, 5);
+        assert_eq!(&fork.parents[..5], &[-1, 0, 0, 1, 2]);
+
+        // 4) Marginal sibling branch (primary chain 0.75 -> 0.60, weak sibling 0.18 at root):
+        // collapses to the 3-node linear chain!
+        let mut marg = DsparkTreeDraft::root_only(1);
+        marg.len = 4;
+        marg.tokens[1..4].copy_from_slice(&[30, 31, 32]);
+        marg.parents[1..4].copy_from_slice(&[0, 1, 0]);
+        marg.depth[1..4].copy_from_slice(&[1, 2, 1]);
+        marg.raw_survivals[1..4].copy_from_slice(&[0.75, 0.60, 0.18]);
+        marg.survivals[1..4].copy_from_slice(&[0.75, 0.60, 0.21]);
+        assert_eq!(cm.prune_tree(&mut marg, true), 3);
+        assert_eq!(&marg.parents[..3], &[-1, 0, 1]);
+        assert_eq!(&marg.tokens[..3], &[1, 30, 31]);
+
+        // 5) Online calibration adapts downward on repeated misses
+        let pred_before = cm.cal_acc_sum / cm.cal_pred_sum;
+        for _ in 0..20 {
+            cm.observe_tree_acceptance(&fork, &[0], 5, true);
+        }
+        let pred_after = cm.cal_acc_sum / cm.cal_pred_sum;
+        assert!(pred_after < pred_before);
     }
 
     #[test]

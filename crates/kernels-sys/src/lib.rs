@@ -313,6 +313,37 @@ pub mod ffi {
             pb: c_int,
             st: *mut u8,
         );
+        /// Zero `st` (`nx * ny * 64` bytes, 16-byte aligned) and accumulate shared prefix `[0, n)`
+        /// (`n % 32 == 0`) of `nx` rows x `ny` columns into `st`. Bit-identical to `oxe_dot_f16_tile`.
+        pub fn oxe_dot_f16_tile_init_acc(
+            n: c_int,
+            x: *const u16,
+            xs: i64,
+            nx: c_int,
+            y: *const u16,
+            ys: i64,
+            ny: c_int,
+            pb: c_int,
+            st: *mut u8,
+        );
+        /// Continue accumulation over `tail_n` (`% 32 == 0`) tail positions into `st` (row stride
+        /// `st_rs` `float16x8_t`s), apply exact `-0` tail rule up to `n_full_rem`, and reduce to `out`.
+        pub fn oxe_dot_f16_tile_finish_acc(
+            tail_n: c_int,
+            x: *const u16,
+            xs: i64,
+            nx: c_int,
+            y: *const u16,
+            ys: i64,
+            ny: c_int,
+            st: *mut u8,
+            st_rs: c_int,
+            n_full_rem: c_int,
+            tail_zero_x: c_int,
+            out: *mut f32,
+            ox: i64,
+            oy: i64,
+        );
         pub fn oxe_attn_softmax_row_f16(kq: *const f32, pos: c_int, n_kv: c_int, scale: f32, wp: *mut f32, dp: *mut f32, p16: *mut u16, n_out: c_int);
         /// O-70 fused attention, one (KV head, chunk) item: chunk-local softmax of the unscaled scores
         /// `s` ([col][ss], overwritten; column c valid on [0, nvalid[c])), f16 weights exp(x - m_c)

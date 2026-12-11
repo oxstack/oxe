@@ -377,12 +377,44 @@ pub unsafe fn outputs_q8(
     out: *mut f32,
     sc: &mut Kv8Scratch,
 ) {
+    outputs_q8_strided(vrows, hd, d0, d1, n, probs, ps, ncol, out, ncol, sc, true);
+}
+
+/// Like [`outputs_q8`], with caller-chosen output row stride `out_rs >= ncol` and `zero_out`
+/// control so a tree attention tail `[p_blk, n32)` can accumulate directly onto the shared prefix
+/// `[0, p_blk)` in exact `V_POS` block order (bit-identical to a single contiguous pass).
+///
+/// # Safety
+/// Same as [`outputs_q8`], with `out` valid for `(d1 - d0) * out_rs` floats (only columns
+/// `0..ncol` of each row are touched).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn outputs_q8_strided(
+    vrows: *const u8,
+    hd: usize,
+    d0: usize,
+    d1: usize,
+    n: usize,
+    probs: *const u16,
+    ps: usize,
+    ncol: usize,
+    out: *mut f32,
+    out_rs: usize,
+    sc: &mut Kv8Scratch,
+    zero_out: bool,
+) {
     let rb = row_bytes(hd);
     if d1 <= d0 {
         return;
     }
-    for i in 0..(d1 - d0) * ncol {
-        *out.add(i) = 0.0;
+    if zero_out {
+        for r in 0..(d1 - d0) {
+            for c in 0..ncol {
+                *out.add(r * out_rs + c) = 0.0;
+            }
+        }
+    }
+    if n == 0 {
+        return;
     }
     let mut blk = [0f32; QK];
     for bi in d0 / QK..d1.div_ceil(QK) {
@@ -420,7 +452,7 @@ pub unsafe fn outputs_q8(
             );
             for r in 0..nd {
                 for c in 0..ncol {
-                    *out.add((a - d0 + r) * ncol + c) += sc.part[r * ncol + c];
+                    *out.add((a - d0 + r) * out_rs + c) += sc.part[r * ncol + c];
                 }
             }
             pb += len;
