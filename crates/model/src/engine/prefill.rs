@@ -550,7 +550,7 @@ pub(super) struct Pf {
     #[cfg(feature = "npu-prefill")]
     n_units_b: [sched::Padded<AtomicUsize>; 2],
     #[cfg(feature = "npu-prefill")]
-    npu_moe_plans: [UnsafeCell<Option<crate::npu_prefill::MoeBatchPlan>>; 2],
+    npu_moe_plans: [UnsafeCell<Option<crate::npu_prefill::MoeMultiWavePlan>>; 2],
     #[cfg(feature = "npu-prefill")]
     npu_moe_pack_err: [std::sync::atomic::AtomicBool; 2],
     #[cfg(feature = "npu-prefill")]
@@ -1111,7 +1111,22 @@ impl<'a> Engine<'a> {
         let group = if let Some(npu) = &self.npu_prefill {
             if !npu.is_failed() {
                 let max_g = (npu.max_rows() / ubatch.max(1)).max(1);
-                group.min(max_g)
+                // When `OXE_PF_GROUP` is unset (`pf_group() == 0`), DualPipe NPU MoE prefills
+                // default to group = 4 (`ub = 1024`, `uA = uB = 512`) instead of 2 (`uA = 256`)
+                // so Hexagon HMX runs 2x larger microbatches per layer.
+                let base_g = if aligned
+                    && self.attn_tiled
+                    && self.trace.is_none()
+                    && pf_group() == 0
+                    && npu.moe_enabled()
+                    && self.plan.desc.arch == "minicpm5_moe"
+                    && tokens.len() >= ubatch * 2
+                {
+                    group.max(4)
+                } else {
+                    group
+                };
+                base_g.min(max_g)
             } else {
                 group
             }
@@ -1297,7 +1312,6 @@ impl<'a> Engine<'a> {
             env_on
                 && d.arch == "minicpm5_moe"
                 && self.trace.is_none()
-                && !self.kv.any8()
                 && self.attn_tiled
                 && n >= 256
                 && self.npu_prefill.as_ref().is_some_and(|p| {
@@ -2568,7 +2582,85 @@ impl<'a> Engine<'a> {
                 false
             }
         } else {
-            false
+            // Ungated cooperative HMX attention (e.g. `Arch::Nanbeige` and `Qwen3.5` when
+            // `gate == None`): overlap HMX `attn_q` [0..t_npu) with CPU `attn_k`, `attn_v` [0..n)
+            // and CPU tail `attn_q` [t_npu..n)!
+            let wq_ptr = self.ws.get(q).ptr;
+            if !trace
+                && self
+                    .npu_prefill
+                    .as_ref()
+                    .is_some_and(|p| !p.is_failed() && p.selected(wq_ptr, n))
+            {
+                let npu = self.npu_prefill.as_ref().unwrap();
+                let q_stride = if d.has_attn_gate { 2 * att_w } else { att_w };
+                let t_npu = crate::npu_prefill::dense_split_n(n, pf.nth, false);
+                if t_npu >= npu.min_rows() {
+                    let nth = pf.nth;
+                    if tid == 0 {
+                        // SAFETY: tid == 0 owns act[0] setup before barrier.
+                        unsafe { npu.dense_begin_pack(wq_ptr, 0, t_npu) };
+                    }
+                    ctx.barrier();
+                    // SAFETY: disjoint dynamic tiles across threads.
+                    unsafe { npu.pack_active_slice(0, xn, tid, nth) };
+                    ctx.barrier();
+                    let submitted = if tid == 0 {
+                        // SAFETY: pack barrier complete.
+                        unsafe { npu.submit_active_dense(0) }
+                    } else {
+                        false
+                    };
+                    let op_k =
+                        self.dense_cpu_at(pf, k, 0, xn, None, pf.kr.p(0), kvw, std::ptr::null());
+                    let op_v =
+                        self.dense_cpu_at(pf, v, 0, xn, None, pf.vr.p(0), kvw, std::ptr::null());
+                    self.pf_dense(pf, ts, &[op_k, op_v], n);
+                    if t_npu < n {
+                        let n_cpu = n - t_npu;
+                        let op_q = self.dense_cpu_at(
+                            pf,
+                            q,
+                            t_npu,
+                            xn,
+                            None,
+                            pf.qkv.p(0),
+                            q_stride,
+                            std::ptr::null(),
+                        );
+                        self.pf_dense(pf, ts, &[op_q], n_cpu);
+                    }
+                    if tid == 0 && submitted {
+                        // SAFETY: tid == 0 awaits the single in-flight dense job.
+                        unsafe { npu.wait_dense_begin_unpack() };
+                    }
+                    ctx.barrier();
+                    // SAFETY: unpack `[0..t_npu)` directly into `pf.qkv` (stride `q_stride`).
+                    unsafe {
+                        npu.unpack_active_single(pf.qkv.p(0), q_stride, std::ptr::null(), tid, nth);
+                    }
+                    ctx.barrier();
+                    let ok = unsafe { npu.finish_unpack_dense(tid) };
+                    if !ok {
+                        let fb_q = self.dense_cpu_at(
+                            pf,
+                            q,
+                            0,
+                            xn,
+                            None,
+                            pf.qkv.p(0),
+                            q_stride,
+                            std::ptr::null(),
+                        );
+                        self.pf_dense(pf, ts, &[fb_q], t_npu);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         };
         #[cfg(not(feature = "npu-prefill"))]
         let fused_qg_done = false;
@@ -4228,7 +4320,7 @@ impl<'a> Engine<'a> {
             unsafe {
                 let cache = pf.rope.s(t * hd..(t + 1) * hd);
                 for h in 0..nh {
-                    let src = if gate.is_some() {
+                    let src = if gate.is_some() || !d.has_attn_gate {
                         pf.qkv.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
                     } else {
                         pf.qkv
@@ -4240,12 +4332,16 @@ impl<'a> Engine<'a> {
                     } else {
                         qn.copy_from_slice(src);
                     }
-                    ffi::oxe_rope_neox_inplace(qn.as_mut_ptr(), d.n_rot as i32, cache.as_ptr());
+                    super::apply_rope_inplace(qn, d.n_rot, cache, d.rope_neox);
                     pf.qf
                         .s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
                         .copy_from_slice(qn);
                     let c = ((h / group) * pf.ub + t) * group + h % group;
                     ops::fp32_to_fp16(qn, pf.q16.s(c * hd..(c + 1) * hd));
+                    if self.kv.k8() {
+                        let rb = kv8::row_bytes(hd);
+                        kv8::quant_row(qn, pf.q8.s(c * rb..(c + 1) * rb));
+                    }
                 }
                 for kvh in 0..nkv {
                     let src = pf.kr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
@@ -4256,22 +4352,38 @@ impl<'a> Engine<'a> {
                         kn.copy_from_slice(src);
                     }
                     super::apply_rope_inplace(kn, d.n_rot, cache, d.rope_neox);
-                    let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
-                    ops::fp32_to_fp16(kn, self.kcache.at(at..at + hd));
+                    if self.kv.k8() {
+                        let at = self.k8row(ai, kvh, pos);
+                        kv8::quant_row(kn, self.kcache8.at(at..at + kv8::row_bytes(hd)));
+                    } else {
+                        let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
+                        ops::fp32_to_fp16(kn, self.kcache.at(at..at + hd));
+                    }
+                }
+                if self.kv.v8() {
+                    for kvh in 0..nkv {
+                        let at = self.v8row(ai, kvh, pos);
+                        kv8::quant_row(
+                            pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
+                            self.vcache8.at(at..at + kv8::row_bytes(hd)),
+                        );
+                    }
                 }
             }
         }
-        // V^T cache write in 32-position cache-line blocks.
-        for blk in share(pf, ts, n_sub.div_ceil(32), 1, tid) {
-            let tr = blk * 32..((blk + 1) * 32).min(n_sub);
-            let mut h16 = [0u16; 1];
-            for r in 0..kvw {
-                // SAFETY: positions `p0_sub + tr` of every V^T row are owned by this thread.
-                unsafe {
-                    let row = self.vcache.ptr_at(self.vrow(ai, r) + p0_sub + tr.start);
-                    for (i, tl) in tr.clone().enumerate() {
-                        ops::fp32_to_fp16(&[*pf.vr.p((t_off + tl) * kvw + r)], &mut h16);
-                        *row.add(i) = h16[0];
+        // V^T cache write in 32-position cache-line blocks (FP16 V only).
+        if !self.kv.v8() {
+            for blk in share(pf, ts, n_sub.div_ceil(32), 1, tid) {
+                let tr = blk * 32..((blk + 1) * 32).min(n_sub);
+                let mut h16 = [0u16; 1];
+                for r in 0..kvw {
+                    // SAFETY: positions `p0_sub + tr` of every V^T row are owned by this thread.
+                    unsafe {
+                        let row = self.vcache.ptr_at(self.vrow(ai, r) + p0_sub + tr.start);
+                        for (i, tl) in tr.clone().enumerate() {
+                            ops::fp32_to_fp16(&[*pf.vr.p((t_off + tl) * kvw + r)], &mut h16);
+                            *row.add(i) = h16[0];
+                        }
                     }
                 }
             }
@@ -4390,6 +4502,7 @@ impl<'a> Engine<'a> {
     fn pf_moe_pack_range(
         &self,
         pf: &Pf,
+        ts: &mut PfThread,
         view: crate::npu_prefill::MoeStagingView,
         plan: &crate::npu_prefill::MoeBatchPlan,
         slot_idx: usize,
@@ -4401,18 +4514,23 @@ impl<'a> Engine<'a> {
         wge: WeightRef,
         wue: WeightRef,
         wde: WeightRef,
-        tid: usize,
-        nth: usize,
     ) {
         let (off_sb, order_sb) = if slot_idx == 0 {
             (&pf.off, &pf.order)
         } else {
             (&pf.off_b, &pf.order_b)
         };
+        // Claim both padded atomic counters upfront so `ts.step` stays in lockstep even on error.
+        let tile_ctr = step_ctr(pf, ts);
+        let stage_ctr = step_ctr(pf, ts);
+
         let n_tiles = tile_r.end.saturating_sub(tile_r.start);
-        let t0 = tile_r.start + n_tiles * tid / nth;
-        let t1 = tile_r.start + n_tiles * (tid + 1) / nth;
-        for ti in t0..t1 {
+        loop {
+            let u = tile_ctr.fetch_add(1, Relaxed);
+            if u >= n_tiles {
+                break;
+            }
+            let ti = tile_r.start + u;
             let (entry_idx, rt) = plan.tiles[ti];
             let (is_shexp, e, np, _re, x_off_rel) = plan.entries[entry_idx as usize];
             // SAFETY: disjoint `(entry_idx, rt)` tiles across threads; `pf.xn` read-only.
@@ -4446,9 +4564,12 @@ impl<'a> Engine<'a> {
             }
         }
         let n_st = stage_r.end.saturating_sub(stage_r.start);
-        let s0 = stage_r.start + n_st * tid / nth;
-        let s1 = stage_r.start + n_st * (tid + 1) / nth;
-        for si in s0..s1 {
+        loop {
+            let u = stage_ctr.fetch_add(1, Relaxed);
+            if u >= n_st {
+                break;
+            }
+            let si = stage_r.start + u;
             let (e, w_off_rel) = plan.stage_list[si];
             // SAFETY: disjoint weight staging slots across threads.
             unsafe {
@@ -4468,6 +4589,7 @@ impl<'a> Engine<'a> {
     fn pf_moe_unpack_range(
         &self,
         pf: &Pf,
+        ts: &mut PfThread,
         view: crate::npu_prefill::MoeStagingView,
         plan: &crate::npu_prefill::MoeBatchPlan,
         slot_idx: usize,
@@ -4475,8 +4597,6 @@ impl<'a> Engine<'a> {
         k: usize,
         de: usize,
         tile_r: Range<usize>,
-        tid: usize,
-        nth: usize,
     ) {
         let (off_sb, order_sb) = if slot_idx == 0 {
             (&pf.off, &pf.order)
@@ -4484,10 +4604,14 @@ impl<'a> Engine<'a> {
             (&pf.off_b, &pf.order_b)
         };
         let ds = de + DN_PAD;
+        let unpack_ctr = step_ctr(pf, ts);
         let n_tiles = tile_r.end.saturating_sub(tile_r.start);
-        let t0 = tile_r.start + n_tiles * tid / nth;
-        let t1 = tile_r.start + n_tiles * (tid + 1) / nth;
-        for ti in t0..t1 {
+        loop {
+            let u = unpack_ctr.fetch_add(1, Relaxed);
+            if u >= n_tiles {
+                break;
+            }
+            let ti = tile_r.start + u;
             let (entry_idx, rt) = plan.tiles[ti];
             let (is_shexp, e, np, _re, y_off_rel) = plan.entries[entry_idx as usize];
             // SAFETY: disjoint `(entry_idx, rt)` tiles write disjoint rows of `sdn` or `dn`.
@@ -4508,6 +4632,218 @@ impl<'a> Engine<'a> {
             if !ok {
                 pf.npu_moe_unpack_err[slot_idx].store(true, Release);
                 return;
+            }
+        }
+    }
+
+    /// Pack all tiles + staged weights of one HMX MoE wave into `view`, copy descriptors, and
+    /// queue its Batch A (+ optional Batch B) RPCs on `npu-rpc`. Returns the number of queued RPCs
+    /// (meaningful on `tid == 0`).
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_moe_pack_and_launch_wave(
+        &self,
+        ctx: &mut Ctx,
+        pf: &Pf,
+        ts: &mut PfThread,
+        npu: &crate::npu_prefill::Prefill,
+        view: crate::npu_prefill::MoeStagingView,
+        wave: &crate::npu_prefill::MoeBatchPlan,
+        slot_idx: usize,
+        t_off: usize,
+        k: usize,
+        ku: usize,
+        wge: WeightRef,
+        wue: WeightRef,
+        wde: WeightRef,
+        split_ab: bool,
+    ) -> usize {
+        let tid = ctx.tid;
+        if tid == 0 {
+            pf.npu_moe_pack_err[slot_idx].store(false, Relaxed);
+        }
+        ctx.barrier();
+        let mut n_rpc = 0usize;
+        if split_ab && wave.args_b.is_some() {
+            self.pf_moe_pack_range(
+                pf,
+                ts,
+                view,
+                wave,
+                slot_idx,
+                t_off,
+                k,
+                ku,
+                0..wave.ta,
+                0..wave.stage_a,
+                wge,
+                wue,
+                wde,
+            );
+            if tid == 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        wave.descs.as_ptr() as *const u8,
+                        view.d_ptr,
+                        wave.da * std::mem::size_of::<oxn::MoeDesc>(),
+                    );
+                }
+            }
+            ctx.barrier();
+            if tid == 0 && !pf.npu_moe_pack_err[slot_idx].load(Acquire) {
+                if npu.launch_moe_ffn(wave.args_a).is_ok() {
+                    n_rpc += 1;
+                }
+            }
+            self.pf_moe_pack_range(
+                pf,
+                ts,
+                view,
+                wave,
+                slot_idx,
+                t_off,
+                k,
+                ku,
+                wave.ta..wave.tiles.len(),
+                wave.stage_a..wave.stage_list.len(),
+                wge,
+                wue,
+                wde,
+            );
+            if tid == 0 {
+                let db = wave.descs.len() - wave.da;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        wave.descs[wave.da..].as_ptr() as *const u8,
+                        view.d_ptr.add(4096),
+                        db * std::mem::size_of::<oxn::MoeDesc>(),
+                    );
+                }
+            }
+            ctx.barrier();
+            if tid == 0 && n_rpc > 0 && !pf.npu_moe_pack_err[slot_idx].load(Acquire) {
+                if let Some(args_b) = wave.args_b {
+                    if npu.launch_moe_ffn(args_b).is_ok() {
+                        n_rpc += 1;
+                    }
+                }
+            }
+        } else {
+            self.pf_moe_pack_range(
+                pf,
+                ts,
+                view,
+                wave,
+                slot_idx,
+                t_off,
+                k,
+                ku,
+                0..wave.tiles.len(),
+                0..wave.stage_list.len(),
+                wge,
+                wue,
+                wde,
+            );
+            if tid == 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        wave.descs.as_ptr() as *const u8,
+                        view.d_ptr,
+                        wave.da * std::mem::size_of::<oxn::MoeDesc>(),
+                    );
+                    if wave.args_b.is_some() {
+                        let db = wave.descs.len() - wave.da;
+                        std::ptr::copy_nonoverlapping(
+                            wave.descs[wave.da..].as_ptr() as *const u8,
+                            view.d_ptr.add(4096),
+                            db * std::mem::size_of::<oxn::MoeDesc>(),
+                        );
+                    }
+                }
+            }
+            ctx.barrier();
+            if tid == 0 && !pf.npu_moe_pack_err[slot_idx].load(Acquire) {
+                if npu.launch_moe_ffn(wave.args_a).is_ok() {
+                    n_rpc += 1;
+                    if let Some(args_b) = wave.args_b {
+                        if npu.launch_moe_ffn(args_b).is_ok() {
+                            n_rpc += 1;
+                        }
+                    }
+                }
+            }
+        }
+        n_rpc
+    }
+
+    /// Await `n_rpc` completions for `wave`, unpack its Y tiles from `view`, and fall back to CPU
+    /// strictly for `wave`'s assigned experts (+ shexp if fused) on any fault.
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_moe_finish_wave(
+        &self,
+        ctx: &mut Ctx,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l: usize,
+        npu: &crate::npu_prefill::Prefill,
+        view: crate::npu_prefill::MoeStagingView,
+        wave: &crate::npu_prefill::MoeBatchPlan,
+        slot_idx: usize,
+        t_off: usize,
+        n_sub: usize,
+        de: usize,
+        ne: usize,
+        n_rpc: usize,
+    ) {
+        let tid = ctx.tid;
+        if tid == 0 {
+            pf.npu_moe_unpack_err[slot_idx].store(false, Relaxed);
+            let mut ok = n_rpc > 0;
+            for _ in 0..n_rpc {
+                if npu.wait_moe_ffn().is_err() {
+                    ok = false;
+                }
+            }
+            pf.npu_moe_ok[slot_idx].store(ok, Release);
+        }
+        ctx.barrier();
+        if pf.npu_moe_ok[slot_idx].load(Acquire) {
+            self.pf_moe_unpack_range(
+                pf,
+                ts,
+                view,
+                wave,
+                slot_idx,
+                t_off,
+                de,
+                de,
+                0..wave.tiles.len(),
+            );
+        }
+        ctx.barrier();
+        if pf.npu_moe_ok[slot_idx].load(Acquire) && !pf.npu_moe_unpack_err[slot_idx].load(Acquire) {
+            if tid == 0 {
+                npu.record_moe_experts(wave.entries.len() as u64, wave.zc_experts);
+            }
+        } else {
+            let off_sb = if slot_idx == 0 { &pf.off } else { &pf.off_b };
+            let fb: Vec<(u32, u32)> = wave
+                .routed_experts
+                .iter()
+                .map(|&e| {
+                    let cnt = unsafe {
+                        let off = off_sb.s(0..ne + 1);
+                        off[e as usize + 1] - off[e as usize]
+                    };
+                    (cnt, e)
+                })
+                .collect();
+            self.pf_moe_run_cpu_subset(ctx, pf, ts, l, slot_idx, &fb);
+            ctx.barrier();
+            if wave.has_shexp {
+                self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, t_off, n_sub);
+                ctx.barrier();
             }
         }
     }
@@ -4805,7 +5141,8 @@ impl<'a> Engine<'a> {
         let Some(staging) = npu.moe_staging() else {
             return;
         };
-        let view = staging.full_view();
+        let banks = [staging.half_view(0), staging.half_view(1)];
+        let use_multi_wave = n >= 512;
 
         // [1] post-attention norm + routed activations (skip dense shexp Q8_K quant if slot 0!)
         self.pf_norm_act_sub(
@@ -4841,7 +5178,7 @@ impl<'a> Engine<'a> {
         self.pf_moe_route_range(pf, ts, l, 0, n, tid);
         self.bar(ctx, pf, PH_MOE_ROUTE_SWIGLU);
 
-        // [3b] thread 0: build routing table, dynamically promote hot experts, plan 2-batch MoE
+        // [3b] thread 0: build routing table, dynamically promote hot experts, plan 1..=3 wave MoE
         if tid == 0 {
             pf.npu_moe_pack_err[0].store(false, Relaxed);
             pf.npu_moe_unpack_err[0].store(false, Relaxed);
@@ -4855,18 +5192,26 @@ impl<'a> Engine<'a> {
             }
             let hot_ref = unsafe { npu.hot_cache_ref(l) };
             let ctx_pos = self.pos.load(Relaxed) + n;
-            let plan = crate::npu_prefill::plan_moe_batch(
+            let full_v = [staging.full_view()];
+            let (views, max_waves): (&[crate::npu_prefill::MoeStagingView], usize) =
+                if use_multi_wave {
+                    (&banks, 3)
+                } else {
+                    (&full_v, 1)
+                };
+            let plan = crate::npu_prefill::plan_moe_waves(
                 n,
                 de,
                 ffe,
                 &active_ex,
                 meta,
-                view,
+                views,
                 hot_ref,
                 npu.moe_slab_supported(),
                 nth,
                 ctx_pos,
                 false,
+                max_waves,
             );
             // SAFETY: only tid == 0 writes `npu_moe_plans[0]` before barrier.
             unsafe { *pf.npu_moe_plans[0].get() = plan };
@@ -4893,140 +5238,79 @@ impl<'a> Engine<'a> {
             return;
         };
 
-        // [4] Pack Batch A -> launch Batch A immediately!
-        self.pf_moe_pack_range(
-            pf,
-            view,
-            plan,
-            0,
-            0,
-            de,
-            ku,
-            0..plan.ta,
-            0..plan.stage_a,
-            wge,
-            wue,
-            wde,
-            tid,
-            nth,
-        );
-        if tid == 0 {
-            // SAFETY: `view.d_ptr` has 64 KiB, `plan.da * 16 <= 4096`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    plan.descs.as_ptr() as *const u8,
-                    view.d_ptr,
-                    plan.da * std::mem::size_of::<oxn::MoeDesc>(),
+        // [4..6] Ping-pong waves across the 2 staging banks (or single full_view for n < 512):
+        let wave_view = |w: usize| {
+            if use_multi_wave {
+                banks[w % 2]
+            } else {
+                staging.full_view()
+            }
+        };
+        let n_waves = plan.waves.len();
+        let mut wave_rpcs = [0usize; 4];
+        for (w, wave) in plan.waves.iter().enumerate() {
+            if w >= 2 {
+                // Reclaim bank `w % 2` from wave `w - 2` before writing wave `w` into it.
+                let prev_w = w - 2;
+                self.pf_moe_finish_wave(
+                    ctx,
+                    pf,
+                    ts,
+                    l,
+                    npu,
+                    wave_view(prev_w),
+                    &plan.waves[prev_w],
+                    0,
+                    0,
+                    n,
+                    de,
+                    ne,
+                    wave_rpcs[prev_w],
                 );
             }
-        }
-        ctx.barrier();
-        let mut launched_a = false;
-        if tid == 0 && !pf.npu_moe_pack_err[0].load(Acquire) {
-            launched_a = npu.launch_moe_ffn(plan.args_a).is_ok();
-        }
-
-        // [5] OVERLAP: HMX runs Batch A || CPU stages & launches Batch B + runs cold CPU experts!
-        let mut launched_b = false;
-        if let Some(args_b) = plan.args_b {
-            self.pf_moe_pack_range(
+            wave_rpcs[w] = self.pf_moe_pack_and_launch_wave(
+                ctx,
                 pf,
-                view,
-                plan,
+                ts,
+                npu,
+                wave_view(w),
+                wave,
                 0,
                 0,
                 de,
                 ku,
-                plan.ta..plan.tiles.len(),
-                plan.stage_a..plan.stage_list.len(),
                 wge,
                 wue,
                 wde,
-                tid,
-                nth,
+                w == 0,
             );
-            if tid == 0 {
-                let db = plan.descs.len() - plan.da;
-                // SAFETY: second descriptor table at offset +4096.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        plan.descs[plan.da..].as_ptr() as *const u8,
-                        view.d_ptr.add(4096),
-                        db * std::mem::size_of::<oxn::MoeDesc>(),
-                    );
-                }
-            }
-            ctx.barrier();
-            if tid == 0 && launched_a && !pf.npu_moe_pack_err[0].load(Acquire) {
-                launched_b = npu.launch_moe_ffn(args_b).is_ok();
-            }
         }
 
-        // Run CPU cold experts concurrently while Hexagon HMX runs Batch A + Batch B!
+        // Run CPU cold experts concurrently while Hexagon HMX runs the last wave(s)!
         self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &plan.cpu_experts);
         if !plan.has_shexp {
             ctx.barrier();
             self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, 0, n);
         }
 
-        // [6] Wait Batch A -> unpack Batch A -> wait Batch B -> unpack Batch B!
-        if tid == 0 {
-            let ok_a = launched_a && npu.wait_moe_ffn().is_ok();
-            pf.npu_moe_ok[0].store(ok_a, Release);
-        }
-        ctx.barrier();
-        if pf.npu_moe_ok[0].load(Acquire) {
-            self.pf_moe_unpack_range(pf, view, plan, 0, 0, de, de, 0..plan.ta, tid, nth);
-        }
-        if plan.args_b.is_some() {
-            if tid == 0 {
-                let ok_b = launched_b && npu.wait_moe_ffn().is_ok();
-                if !ok_b {
-                    pf.npu_moe_ok[0].store(false, Release);
-                }
-            }
-            ctx.barrier();
-            if pf.npu_moe_ok[0].load(Acquire) {
-                self.pf_moe_unpack_range(
-                    pf,
-                    view,
-                    plan,
-                    0,
-                    0,
-                    de,
-                    de,
-                    plan.ta..plan.tiles.len(),
-                    tid,
-                    nth,
-                );
-            }
-        }
-        ctx.barrier();
-
-        let all_ok = pf.npu_moe_ok[0].load(Acquire) && !pf.npu_moe_unpack_err[0].load(Acquire);
-        if all_ok {
-            if tid == 0 {
-                npu.record_moe_experts(plan.entries.len() as u64, plan.zc_experts);
-            }
-        } else {
-            // Sticky fault fallback: compute HMX-assigned experts (+ shexp if fused) on CPU!
-            let fb_ex: Vec<(u32, u32)> = plan
-                .routed_experts
-                .iter()
-                .map(|&e| {
-                    let cnt = unsafe {
-                        let off = pf.off.s(0..ne + 1);
-                        off[e as usize + 1] - off[e as usize]
-                    };
-                    (cnt, e)
-                })
-                .collect();
-            self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &fb_ex);
-            ctx.barrier();
-            if plan.has_shexp {
-                self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, 0, n);
-                ctx.barrier();
-            }
+        // Wait & unpack the remaining in-flight wave(s) in FIFO order.
+        let first_unfin = n_waves.saturating_sub(2);
+        for w in first_unfin..n_waves {
+            self.pf_moe_finish_wave(
+                ctx,
+                pf,
+                ts,
+                l,
+                npu,
+                wave_view(w),
+                &plan.waves[w],
+                0,
+                0,
+                n,
+                de,
+                ne,
+                wave_rpcs[w],
+            );
         }
 
         // [7] weighted sum + shared expert + residual
@@ -5594,11 +5878,12 @@ impl<'a> Engine<'a> {
                     self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
                     return;
                 };
-                let view_a = staging.half_view(0);
-                let view_b = staging.half_view(1);
+                let banks = [staging.half_view(0), staging.half_view(1)];
+                let max_waves_a = if n_a >= 512 { 3 } else { 1 };
+                let max_waves_b = if n_b >= 512 { 3 } else { 1 };
                 let ctx_pos = p0 + n;
 
-                // ---- Overlap 4: HMX uB attn_output || CPU uA post_norm + router + routing + pack uA MoE Batch A (half 0) ----
+                // ---- Overlap 4: HMX uB attn_output || CPU uA post_norm + router + routing + pack uA Wave 0 Batch A (bank 0) ----
                 self.pf_norm_act_sub(
                     pf,
                     ts,
@@ -5639,46 +5924,47 @@ impl<'a> Engine<'a> {
                         }
                     }
                     let hot_ref = unsafe { npu.hot_cache_ref(l) };
-                    let plan_a = crate::npu_prefill::plan_moe_batch(
+                    let plan_a = crate::npu_prefill::plan_moe_waves(
                         n_a,
                         de,
                         ffe,
                         &active_a,
                         meta,
-                        view_a,
+                        &banks,
                         hot_ref,
                         npu.moe_slab_supported(),
                         nth,
                         ctx_pos,
                         true,
+                        max_waves_a,
                     );
                     unsafe { *pf.npu_moe_plans[0].get() = plan_a };
                 }
                 ctx.barrier();
                 let plan_a_opt = unsafe { &*pf.npu_moe_plans[0].get() };
                 if let Some(plan_a) = plan_a_opt.as_ref() {
+                    let w0 = &plan_a.waves[0];
                     self.pf_moe_pack_range(
                         pf,
-                        view_a,
-                        plan_a,
+                        ts,
+                        banks[0],
+                        w0,
                         0,
                         0,
                         de,
                         ku,
-                        0..plan_a.ta,
-                        0..plan_a.stage_a,
+                        0..w0.ta,
+                        0..w0.stage_a,
                         wge,
                         wue,
                         wde,
-                        tid,
-                        nth,
                     );
                     if tid == 0 {
                         unsafe {
                             std::ptr::copy_nonoverlapping(
-                                plan_a.descs.as_ptr() as *const u8,
-                                view_a.d_ptr,
-                                plan_a.da * std::mem::size_of::<oxn::MoeDesc>(),
+                                w0.descs.as_ptr() as *const u8,
+                                banks[0].d_ptr,
+                                w0.da * std::mem::size_of::<oxn::MoeDesc>(),
                             );
                         }
                     }
@@ -5686,46 +5972,104 @@ impl<'a> Engine<'a> {
                 // Finish HMX uB attn_output before launching HMX uA MoE (keeps DSP queue ordered).
                 finish_b_out(ctx, ts);
 
-                // ---- Overlap 5: HMX uA MoE (half 0) || CPU uA Batch B pack + uA cold MoE + uB post_norm + uB router + uB pack (half 1) ----
-                let mut na_rpc = 0usize;
+                // ---- Overlap 5: HMX uA MoE (1..=3 waves across banks[0..1]) || CPU uA Wave 0 Batch B + Waves 1.. + uA cold MoE + uB prep ----
+                let n_waves_a = plan_a_opt.as_ref().map_or(0, |p| p.waves.len());
+                let mut na_rpc = [0usize; 4];
                 if let Some(plan_a) = plan_a_opt.as_ref() {
+                    let w0 = &plan_a.waves[0];
                     if tid == 0 && !pf.npu_moe_pack_err[0].load(Acquire) {
-                        if npu.launch_moe_ffn(plan_a.args_a).is_ok() {
-                            na_rpc += 1;
+                        if npu.launch_moe_ffn(w0.args_a).is_ok() {
+                            na_rpc[0] += 1;
                         }
                     }
-                    if let Some(args_b) = plan_a.args_b {
+                    if let Some(args_b) = w0.args_b {
                         self.pf_moe_pack_range(
                             pf,
-                            view_a,
-                            plan_a,
+                            ts,
+                            banks[0],
+                            w0,
                             0,
                             0,
                             de,
                             ku,
-                            plan_a.ta..plan_a.tiles.len(),
-                            plan_a.stage_a..plan_a.stage_list.len(),
+                            w0.ta..w0.tiles.len(),
+                            w0.stage_a..w0.stage_list.len(),
                             wge,
                             wue,
                             wde,
-                            tid,
-                            nth,
                         );
                         if tid == 0 {
-                            let db = plan_a.descs.len() - plan_a.da;
+                            let db = w0.descs.len() - w0.da;
                             unsafe {
                                 std::ptr::copy_nonoverlapping(
-                                    plan_a.descs[plan_a.da..].as_ptr() as *const u8,
-                                    view_a.d_ptr.add(4096),
+                                    w0.descs[w0.da..].as_ptr() as *const u8,
+                                    banks[0].d_ptr.add(4096),
                                     db * std::mem::size_of::<oxn::MoeDesc>(),
                                 );
                             }
                         }
                         ctx.barrier();
-                        if tid == 0 && na_rpc > 0 && !pf.npu_moe_pack_err[0].load(Acquire) {
+                        if tid == 0 && na_rpc[0] > 0 && !pf.npu_moe_pack_err[0].load(Acquire) {
                             if npu.launch_moe_ffn(args_b).is_ok() {
-                                na_rpc += 1;
+                                na_rpc[0] += 1;
                             }
+                        }
+                    }
+                    // Multi-wave uA (when `n_a >= 512`): ping-pong Waves 1..n_waves_a across the
+                    // two 24 MiB banks, reclaiming each completed bank so `banks[n_waves_a % 2]`
+                    // is FREE for `uB Wave 0` while HMX runs `uA`'s last wave!
+                    for w in 1..n_waves_a {
+                        if w >= 2 {
+                            let prev_w = w - 2;
+                            self.pf_moe_finish_wave(
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                npu,
+                                banks[prev_w % 2],
+                                &plan_a.waves[prev_w],
+                                0,
+                                0,
+                                n_a,
+                                de,
+                                ne,
+                                na_rpc[prev_w],
+                            );
+                        }
+                        na_rpc[w] = self.pf_moe_pack_and_launch_wave(
+                            ctx,
+                            pf,
+                            ts,
+                            npu,
+                            banks[w % 2],
+                            &plan_a.waves[w],
+                            0,
+                            0,
+                            de,
+                            ku,
+                            wge,
+                            wue,
+                            wde,
+                            false,
+                        );
+                        if w + 1 == n_waves_a {
+                            let prev_w = w - 1;
+                            self.pf_moe_finish_wave(
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                npu,
+                                banks[prev_w % 2],
+                                &plan_a.waves[prev_w],
+                                0,
+                                0,
+                                n_a,
+                                de,
+                                ne,
+                                na_rpc[prev_w],
+                            );
                         }
                     }
                     self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &plan_a.cpu_experts);
@@ -5735,7 +6079,10 @@ impl<'a> Engine<'a> {
                     }
                 }
 
-                // CPU uB post_norm + router + routing + pack into half 1 while HMX runs uA MoE!
+                // CPU uB post_norm + router + routing + pack into the FREE bank `b0_ub = n_waves_a % 2`
+                // while HMX runs uA's last wave on `banks[1 - b0_ub]`!
+                let b0_ub = n_waves_a % 2;
+                let ub_views = [banks[b0_ub], banks[1 - b0_ub]];
                 self.pf_norm_act_sub(
                     pf,
                     ts,
@@ -5771,209 +6118,171 @@ impl<'a> Engine<'a> {
                     let active_b = self.pf_moe_build_order(pf, n_a, n_b, 1, ku, ne);
                     // Read-only hot_ref: NEVER mutate hot slots while uA is in-flight!
                     let hot_ref = unsafe { npu.hot_cache_ref(l) };
-                    let plan_b = crate::npu_prefill::plan_moe_batch(
+                    let plan_b = crate::npu_prefill::plan_moe_waves(
                         n_b,
                         de,
                         ffe,
                         &active_b,
                         meta,
-                        view_b,
+                        &ub_views,
                         hot_ref,
                         npu.moe_slab_supported(),
                         nth,
                         ctx_pos,
                         true,
+                        max_waves_b,
                     );
                     unsafe { *pf.npu_moe_plans[1].get() = plan_b };
                 }
                 ctx.barrier();
                 let plan_b_opt = unsafe { &*pf.npu_moe_plans[1].get() };
-                let mut nb_rpc = 0usize;
+                let n_waves_b = plan_b_opt.as_ref().map_or(0, |p| p.waves.len());
+                let mut nb_rpc = [0usize; 4];
                 if let Some(plan_b) = plan_b_opt.as_ref() {
-                    self.pf_moe_pack_range(
+                    // Queue uB Wave 0 immediately behind uA on `npu-rpc` (ZERO gap on Hexagon HMX!)
+                    nb_rpc[0] = self.pf_moe_pack_and_launch_wave(
+                        ctx,
                         pf,
-                        view_b,
-                        plan_b,
+                        ts,
+                        npu,
+                        ub_views[0],
+                        &plan_b.waves[0],
                         1,
                         n_a,
                         de,
                         ku,
-                        0..plan_b.tiles.len(),
-                        0..plan_b.stage_list.len(),
                         wge,
                         wue,
                         wde,
-                        tid,
-                        nth,
+                        false,
                     );
-                    if tid == 0 {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                plan_b.descs.as_ptr() as *const u8,
-                                view_b.d_ptr,
-                                plan_b.da * std::mem::size_of::<oxn::MoeDesc>(),
-                            );
-                            if plan_b.args_b.is_some() {
-                                let db = plan_b.descs.len() - plan_b.da;
-                                std::ptr::copy_nonoverlapping(
-                                    plan_b.descs[plan_b.da..].as_ptr() as *const u8,
-                                    view_b.d_ptr.add(4096),
-                                    db * std::mem::size_of::<oxn::MoeDesc>(),
-                                );
-                            }
-                        }
-                    }
-                    ctx.barrier();
-                    // Queue uB MoE immediately behind uA on `npu-rpc` (ZERO gap on Hexagon HMX!)
-                    if tid == 0 && !pf.npu_moe_pack_err[1].load(Acquire) {
-                        if npu.launch_moe_ffn(plan_b.args_a).is_ok() {
-                            nb_rpc += 1;
-                            if let Some(args_b) = plan_b.args_b {
-                                if npu.launch_moe_ffn(args_b).is_ok() {
-                                    nb_rpc += 1;
-                                }
-                            }
-                        }
-                    }
                 }
 
-                // ---- Overlap 6: HMX uB MoE (half 1) || CPU unpack uA MoE + uA residual + uB cold MoE ----
-                if tid == 0 {
-                    let mut ok_a = plan_a_opt.is_some() && na_rpc > 0;
-                    for _ in 0..na_rpc {
-                        if npu.wait_moe_ffn().is_err() {
-                            ok_a = false;
-                        }
-                    }
-                    pf.npu_moe_ok[0].store(ok_a, Release);
-                }
-                ctx.barrier();
+                // ---- Overlap 6: HMX uB Wave 0 (ub_views[0]) || CPU unpack uA's last wave (ub_views[1]) + uA residual + uB Wave 1 (ub_views[1]) ----
                 if let Some(plan_a) = plan_a_opt.as_ref() {
-                    if pf.npu_moe_ok[0].load(Acquire) {
-                        self.pf_moe_unpack_range(
-                            pf,
-                            view_a,
-                            plan_a,
-                            0,
-                            0,
-                            de,
-                            de,
-                            0..plan_a.tiles.len(),
-                            tid,
-                            nth,
-                        );
-                    }
-                }
-                ctx.barrier();
-                if pf.npu_moe_ok[0].load(Acquire) && !pf.npu_moe_unpack_err[0].load(Acquire) {
-                    if tid == 0 {
-                        if let Some(plan_a) = plan_a_opt.as_ref() {
-                            npu.record_moe_experts(plan_a.entries.len() as u64, plan_a.zc_experts);
-                        }
-                    }
+                    let last_w = n_waves_a - 1;
+                    self.pf_moe_finish_wave(
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        npu,
+                        banks[last_w % 2],
+                        &plan_a.waves[last_w],
+                        0,
+                        0,
+                        n_a,
+                        de,
+                        ne,
+                        na_rpc[last_w],
+                    );
                 } else {
-                    let fb_a: Vec<(u32, u32)> = if let Some(plan_a) = plan_a_opt.as_ref() {
-                        plan_a
-                            .routed_experts
-                            .iter()
-                            .map(|&e| {
-                                let cnt = unsafe {
-                                    let off = pf.off.s(0..ne + 1);
-                                    off[e as usize + 1] - off[e as usize]
-                                };
-                                (cnt, e)
-                            })
+                    let fb_a: Vec<(u32, u32)> = unsafe {
+                        let off = pf.off.s(0..ne + 1);
+                        (0..ne)
+                            .filter(|&e| off[e + 1] > off[e])
+                            .map(|e| (off[e + 1] - off[e], e as u32))
                             .collect()
-                    } else {
-                        unsafe {
-                            let off = pf.off.s(0..ne + 1);
-                            (0..ne)
-                                .filter(|&e| off[e + 1] > off[e])
-                                .map(|e| (off[e + 1] - off[e], e as u32))
-                                .collect()
-                        }
                     };
                     self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &fb_a);
                     ctx.barrier();
-                    if plan_a_opt.as_ref().map_or(true, |p| p.has_shexp) {
-                        self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, 0, n_a);
-                        ctx.barrier();
-                    }
+                    self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, 0, n_a);
+                    ctx.barrier();
                 }
                 // uA weighted sum + residual -> pf.x[0..n_a], overlapped with HMX uB MoE!
                 self.pf_moe_sum_residual_range(pf, ts, l, 0, n_a, tid);
 
-                // uB cold MoE overlapped with HMX uB MoE!
+                // Multi-wave uB (when `n_b >= 512`): `ub_views[1]` is now FREE! Ping-pong Waves
+                // 1..n_waves_b across `ub_views[0..1]` while reclaiming each finished bank.
                 if let Some(plan_b) = plan_b_opt.as_ref() {
+                    for w in 1..n_waves_b {
+                        if w >= 2 {
+                            let prev_w = w - 2;
+                            self.pf_moe_finish_wave(
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                npu,
+                                ub_views[prev_w % 2],
+                                &plan_b.waves[prev_w],
+                                1,
+                                n_a,
+                                n_b,
+                                de,
+                                ne,
+                                nb_rpc[prev_w],
+                            );
+                        }
+                        nb_rpc[w] = self.pf_moe_pack_and_launch_wave(
+                            ctx,
+                            pf,
+                            ts,
+                            npu,
+                            ub_views[w % 2],
+                            &plan_b.waves[w],
+                            1,
+                            n_a,
+                            de,
+                            ku,
+                            wge,
+                            wue,
+                            wde,
+                            false,
+                        );
+                        if w + 1 == n_waves_b {
+                            let prev_w = w - 1;
+                            self.pf_moe_finish_wave(
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                npu,
+                                ub_views[prev_w % 2],
+                                &plan_b.waves[prev_w],
+                                1,
+                                n_a,
+                                n_b,
+                                de,
+                                ne,
+                                nb_rpc[prev_w],
+                            );
+                        }
+                    }
+                    // uB cold MoE overlapped with HMX uB's last wave!
                     self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 1, &plan_b.cpu_experts);
                     if !plan_b.has_shexp {
                         ctx.barrier();
                         self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, n_a, n_b);
                     }
-                }
-
-                // Wait & unpack uB MoE (half 1) -> uB weighted sum + residual -> pf.x[n_a..n]
-                if tid == 0 {
-                    let mut ok_b = plan_b_opt.is_some() && nb_rpc > 0;
-                    for _ in 0..nb_rpc {
-                        if npu.wait_moe_ffn().is_err() {
-                            ok_b = false;
-                        }
-                    }
-                    pf.npu_moe_ok[1].store(ok_b, Release);
-                }
-                ctx.barrier();
-                if let Some(plan_b) = plan_b_opt.as_ref() {
-                    if pf.npu_moe_ok[1].load(Acquire) {
-                        self.pf_moe_unpack_range(
-                            pf,
-                            view_b,
-                            plan_b,
-                            1,
-                            n_a,
-                            de,
-                            de,
-                            0..plan_b.tiles.len(),
-                            tid,
-                            nth,
-                        );
-                    }
-                }
-                ctx.barrier();
-                if pf.npu_moe_ok[1].load(Acquire) && !pf.npu_moe_unpack_err[1].load(Acquire) {
-                    if tid == 0 {
-                        if let Some(plan_b) = plan_b_opt.as_ref() {
-                            npu.record_moe_experts(plan_b.entries.len() as u64, plan_b.zc_experts);
-                        }
-                    }
+                    let last_wb = n_waves_b - 1;
+                    self.pf_moe_finish_wave(
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        npu,
+                        ub_views[last_wb % 2],
+                        &plan_b.waves[last_wb],
+                        1,
+                        n_a,
+                        n_b,
+                        de,
+                        ne,
+                        nb_rpc[last_wb],
+                    );
                 } else {
-                    let fb_b: Vec<(u32, u32)> = if let Some(plan_b) = plan_b_opt.as_ref() {
-                        plan_b
-                            .routed_experts
-                            .iter()
-                            .map(|&e| {
-                                let cnt = unsafe {
-                                    let off = pf.off_b.s(0..ne + 1);
-                                    off[e as usize + 1] - off[e as usize]
-                                };
-                                (cnt, e)
-                            })
+                    let fb_b: Vec<(u32, u32)> = unsafe {
+                        let off = pf.off_b.s(0..ne + 1);
+                        (0..ne)
+                            .filter(|&e| off[e + 1] > off[e])
+                            .map(|e| (off[e + 1] - off[e], e as u32))
                             .collect()
-                    } else {
-                        unsafe {
-                            let off = pf.off_b.s(0..ne + 1);
-                            (0..ne)
-                                .filter(|&e| off[e + 1] > off[e])
-                                .map(|e| (off[e + 1] - off[e], e as u32))
-                                .collect()
-                        }
                     };
                     self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 1, &fb_b);
                     ctx.barrier();
-                    if plan_b_opt.as_ref().map_or(true, |p| p.has_shexp) {
-                        self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, n_a, n_b);
-                        ctx.barrier();
-                    }
+                    self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, n_a, n_b);
+                    ctx.barrier();
                 }
                 self.pf_moe_sum_residual_range(pf, ts, l, n_a, n_b, tid);
                 self.bar(ctx, pf, PH_MOE_SUM_RESIDUAL);
