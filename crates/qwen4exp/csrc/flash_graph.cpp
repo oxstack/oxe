@@ -5862,6 +5862,22 @@ static inline void fg_gdn_step_x4_from(
     }
 }
 
+// Non-temporal 16-byte-aligned store stream (`stnp`) for 2-bank GDN writes (`s_out != s_in`),
+// eliminating 60 MiB/step Read-For-Ownership DRAM fetches on evicted bank-1 cachelines (bit-identical).
+static inline void fg_stream_store_f32(float * dst, const float * src, int n) {
+#if defined(__aarch64__)
+    if (((uintptr_t) dst & 15u) == 0 && (n & 7) == 0) {
+        for (int i = 0; i < n; i += 8) {
+            float32x4_t v0 = vld1q_f32(src + i);
+            float32x4_t v1 = vld1q_f32(src + i + 4);
+            asm volatile("stnp %q0, %q1, [%2]" :: "w"(v0), "w"(v1), "r"(dst + i) : "memory");
+        }
+        return;
+    }
+#endif
+    std::memcpy(dst, src, (size_t) n * sizeof(float));
+}
+
 // Row-slab fused multi-step linear GDN (S_v <= 128, m >= 1): loops j0 outer, step t inner so a
 // single 2 KiB L1D slab holds all m steps (reads s_in ONCE, writes s_out ONCE, bitwise-identical).
 static inline void fg_gdn_steps_x4_linear(
@@ -5871,6 +5887,7 @@ static inline void fg_gdn_steps_x4_linear(
     int m, int64_t S_v) {
     const float scale = 1.0f / sqrtf((float) S_v);
     const int n = (int) S_v;
+    const bool use_stnp = (s_out != s_in);
     float32x4_t vgs[16];
     for (int t = 0; t < m; ++t) {
         vgs[t] = vdupq_n_f32(expf(g_vals[t]));
@@ -5890,15 +5907,21 @@ static inline void fg_gdn_steps_x4_linear(
             const float * rin1 = (t == 0) ? in1 : cur[1];
             const float * rin2 = (t == 0) ? in2 : cur[2];
             const float * rin3 = (t == 0) ? in3 : cur[3];
-            float * row0 = (t == m - 1) ? out0 : cur[0];
-            float * row1 = (t == m - 1) ? out1 : cur[1];
-            float * row2 = (t == m - 1) ? out2 : cur[2];
-            float * row3 = (t == m - 1) ? out3 : cur[3];
+            float * row0 = (t == m - 1 && !use_stnp) ? out0 : cur[0];
+            float * row1 = (t == m - 1 && !use_stnp) ? out1 : cur[1];
+            float * row2 = (t == m - 1 && !use_stnp) ? out2 : cur[2];
+            float * row3 = (t == m - 1 && !use_stnp) ? out3 : cur[3];
             fg_gdn_slab4_step(row0, row1, row2, row3, cur[0], cur[1], cur[2], cur[3],
                               rin0, rin1, rin2, rin3,
                               q_ptrs ? q_ptrs[t] : nullptr, k_ptrs[t], v_ptrs[t],
                               vgs[t], b_vals[t], scale, j0, n,
                               aout_ptrs ? aout_ptrs[t] : nullptr);
+        }
+        if (use_stnp) {
+            fg_stream_store_f32(out0, cur[0], n);
+            fg_stream_store_f32(out1, cur[1], n);
+            fg_stream_store_f32(out2, cur[2], n);
+            fg_stream_store_f32(out3, cur[3], n);
         }
     }
 }
@@ -5913,6 +5936,7 @@ static inline void fg_gdn_steps_x4_tree(
     int T, int64_t S_v) {
     const float scale = 1.0f / sqrtf((float) S_v);
     const int n = (int) S_v;
+    const bool use_stnp = (s_out != s_in);
     float32x4_t vgs[FG_GRAPH_SLOTS];
     for (int t = 0; t < T; ++t) {
         vgs[t] = vdupq_n_f32(expf(g_vals[t]));
@@ -5936,10 +5960,10 @@ static inline void fg_gdn_steps_x4_tree(
             const float * rin3 = (par < 0) ? in3 : br[branch_slot[par]][3];
             const int32_t my_slot = branch_slot[t];
             const bool is_prim = (t == primary_leaf);
-            float * row0 = (my_slot >= 0) ? br[my_slot][0] : (is_prim ? out0 : cur[0]);
-            float * row1 = (my_slot >= 0) ? br[my_slot][1] : (is_prim ? out1 : cur[1]);
-            float * row2 = (my_slot >= 0) ? br[my_slot][2] : (is_prim ? out2 : cur[2]);
-            float * row3 = (my_slot >= 0) ? br[my_slot][3] : (is_prim ? out3 : cur[3]);
+            float * row0 = (my_slot >= 0) ? br[my_slot][0] : ((is_prim && !use_stnp) ? out0 : cur[0]);
+            float * row1 = (my_slot >= 0) ? br[my_slot][1] : ((is_prim && !use_stnp) ? out1 : cur[1]);
+            float * row2 = (my_slot >= 0) ? br[my_slot][2] : ((is_prim && !use_stnp) ? out2 : cur[2]);
+            float * row3 = (my_slot >= 0) ? br[my_slot][3] : ((is_prim && !use_stnp) ? out3 : cur[3]);
             float * mid0 = is_prim ? cur[0] : row0;
             float * mid1 = is_prim ? cur[1] : row1;
             float * mid2 = is_prim ? cur[2] : row2;
@@ -5948,6 +5972,12 @@ static inline void fg_gdn_steps_x4_tree(
                               rin0, rin1, rin2, rin3,
                               q_ptrs[t], k_ptrs[t], v_ptrs[t],
                               vgs[t], b_vals[t], scale, j0, n, aout_ptrs[t]);
+            if (is_prim && my_slot < 0 && use_stnp) {
+                fg_stream_store_f32(out0, cur[0], n);
+                fg_stream_store_f32(out1, cur[1], n);
+                fg_stream_store_f32(out2, cur[2], n);
+                fg_stream_store_f32(out3, cur[3], n);
+            }
         }
     }
 }
@@ -11990,11 +12020,27 @@ fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4) {
     const size_t total = ggml_backend_buffer_get_size(c->sbuf);
     c->kv_sbuf_off = first_kv ? (size_t) ((char *) first_kv->data - base) : total;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (c->kv_sbuf_off > 0) {
+    {
         const size_t ps = (size_t) sysconf(_SC_PAGESIZE);
-        const uintptr_t s = ((uintptr_t) base + ps - 1) & ~(uintptr_t) (ps - 1);
-        const uintptr_t e = ((uintptr_t) base + c->kv_sbuf_off) & ~(uintptr_t) (ps - 1);
-        if (e > s) madvise((void *) s, e - s, MADV_HUGEPAGE);
+        if (c->kv_sbuf_off > 0) {
+            const uintptr_t s = ((uintptr_t) base + ps - 1) & ~(uintptr_t) (ps - 1);
+            const uintptr_t e = ((uintptr_t) base + c->kv_sbuf_off) & ~(uintptr_t) (ps - 1);
+            if (e > s) madvise((void *) s, e - s, MADV_HUGEPAGE);
+        }
+        // Enable 2 MiB THP on the QSA KV & indexer tail for long contexts (n_ctx >= 16384):
+        // fg_madvise_dontneed right below keeps untouched pages RSS=0 while touched pages fault 2 MiB THPs.
+        if (n_ctx >= 16384 && total > c->kv_sbuf_off) {
+            const uintptr_t s = ((uintptr_t) (base + c->kv_sbuf_off) + ps - 1) & ~(uintptr_t) (ps - 1);
+            const uintptr_t e = ((uintptr_t) (base + total)) & ~(uintptr_t) (ps - 1);
+            if (e > s) madvise((void *) s, e - s, MADV_HUGEPAGE);
+            if (c->pk_sbuf) {
+                char * pb = (char *) ggml_backend_buffer_get_base(c->pk_sbuf);
+                const size_t pt = ggml_backend_buffer_get_size(c->pk_sbuf);
+                const uintptr_t ps0 = ((uintptr_t) pb + ps - 1) & ~(uintptr_t) (ps - 1);
+                const uintptr_t pe0 = ((uintptr_t) (pb + pt)) & ~(uintptr_t) (ps - 1);
+                if (pe0 > ps0) madvise((void *) ps0, pe0 - ps0, MADV_HUGEPAGE);
+            }
+        }
     }
 #endif
     std::memset(base, 0, c->kv_sbuf_off);
