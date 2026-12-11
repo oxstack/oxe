@@ -4,31 +4,38 @@ High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF mo
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
 Flash SSD-streamed MoE execution.
 
-## Snapdragon X `v0.5.1` Performance (100% Bit-Exact Lossless)
+## Snapdragon X `v0.5.2` Performance (100% Bit-Exact Lossless)
 
 Measured on real Rust source, code, prose, and edit workloads (**CPU + Hexagon v73 HMX NPU prefill** via `--oxe-npu-prefill device`, `--ctx-size 65536`, `--ubatch-size 2048`, SCMI MEMLAT active, **100% bit-exact Plain ↔ Speculative SHA-256 parity**, zero fallbacks, zero errors):
 
 | Machine (Snapdragon X) | Model & Quant | Lossless Speculation | **Prefill (`ub=2048`)** | **Decode (Code / Edit)** | **Decode (Prose / Long)** | **Steady RSS (64K ctx)** |
 |---|---|---|---:|---:|---:|---:|
-| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM`** | **424.4 tok/s** *(6K Rust, peak **430.5**)* | **57.7** / **100.0 tok/s** *(2.22× / **3.66×**)* | **32.0** / **28.9 tok/s** *(1.28× / 1.10×)* | **20.9 – 21.9 GiB** *(256/256 resident)* |
-| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + SAM`** *(+ Adreno `vk_attn`)* | **401.6 tok/s** *(2K)* / **514.0** *(edit)* / **272.0** *(5.6K)* | **76.4** / **101.2 tok/s** *(1.41× / **2.07×**)* | **46.2 – 48.2** / **34.8 – 43.5 tok/s** | **10.6 – 12.0 GiB** *(16 GiB friendly!)* |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM`** | **308.7 tok/s** *(1-sess)* / **261.0** *(3-sess)* | **24.3** / **60.1 tok/s** *(+13–36% in v0.5.1)* | **21.0 tok/s** *(+30% vs v0.5.0)* | **21.0 GiB** *(11.2 GiB free @ 128K)* |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + SAM`** *(+ Adreno `vk_attn`)* | **315.3 tok/s** *(2K)* / **370.2** *(edit)* / **218.1** *(5K)* | **58.5–74.2** / **67.1–120.8 tok/s** *(+6% in v0.5.1)* | **38.6 tok/s** *(2K Tree, **+19%** vs v0.5.0)* | **10.0 – 11.2 GiB** |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Nanbeige4.3-3B`** `Q6_K` | **Zero-RAM `SAM`** *(+ `KV8` + Adreno `GQA=6`)* | **128–147 tok/s** *(CPU)*; **95.6%** HMX offload @ `ub=2048` | **15.9** / **52.2 tok/s** *(**3.58×** lossless edit!)* | **15.5** / **13.6 tok/s** *(+21% @ 2K, **-47% KV RAM**)* | **~5.6 GiB** *(Q6_K NPU native)* |
+| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + Hybrid SAM`** | **424.4 tok/s** *(6K Rust, peak **430.5**)* | **57.7** / **100.0 tok/s** *(2.22× / **3.66×**)* | **32.0** / **28.9 tok/s** *(1.28× / 1.10×)* | **20.9 – 21.9 GiB** *(256/256 resident)* |
+| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + Hybrid SAM`** *(+ Adreno `vk_attn`)* | **401.6 tok/s** *(2K)* / **514.0** *(edit)* / **272.0** *(5.6K)* | **76.4** / **101.2 tok/s** *(1.41× / **2.07×**)* | **46.2 – 48.2** / **34.8 – 43.5 tok/s** | **10.6 – 12.0 GiB** *(16 GiB friendly!)* |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + Hybrid SAM`** | **308.7 tok/s** *(1-sess)* / **261.0** *(3-sess)* | **29.5** / **60.5 tok/s** *(**+21% / +57%** vs v0.5.1)* | **22.5 tok/s** *(**+18%** vs v0.5.1, +39% vs v0.5.0)* | **21.2 GiB** *(256/256 resident)* |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + Hybrid SAM`** *(+ Adreno `vk_attn`)* | **315.3 tok/s** *(2K)* / **370.2** *(edit)* / **218.1** *(5K)* | **67.4** / **115.1 tok/s** *(**+84%** edit vs v0.5.1!)* | **61.1** plain / **44.7 tok/s** *(2K Tree, **+8%**)* | **10.0 – 11.2 GiB** |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Nanbeige4.3-3B`** `Q6_K` | **Zero-RAM `SAM`** *(+ `KV8` + Adreno `GQA=6`)* | **110–147 tok/s** *(CPU)*; **95.6%** HMX offload @ `ub=2048` | **17.1** / **53.0 tok/s** *(**+7.5%** code, **3.53×** edit)* | **16.5** / **14.5 tok/s** *(**+17%** @ 2K, **-47% KV RAM**)* | **~5.6 GiB** *(Q6_K NPU native)* |
 
-> **Recommended standard lossless setup:** Place the companion draft GGUF next to your model (or pass `--draft-model`):
-> - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: pair with `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`Tree-DFlash2 + SAM`, auto-discovered, skips `blk.40` MTP to save ~593 MiB RAM) + `--oxe-npu-prefill device --ubatch-size 2048`.
-> - **`MiniCPM5-15B-A2.5B` (`Q4_K_M`)**: pair with `MiniCPM5-15B-A2.5B-DSpark.gguf` (`Tree-DSpark + SAM`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 2048` + `OXE_VK_ATTN=1` (Adreno GPU GQA=16 attention).
+> **Recommended standard lossless setup (Hexagon NPU + Lossless Speculation):**
+> 1. **One-command BYO-SDK Hexagon NPU activation** (downloads Qualcomm's official Hexagon SDK 6.7.0.0 after you confirm Qualcomm's license, compiles our MIT `npu/oxn/dsp/` kernel locally into `liboxn_skel_v73.so`, and installs it — no Qualcomm files are ever redistributed by `oxe`):
+>    ```sh
+>    tools/setup-hexagon-npu.sh --download
+>    # Or, if you already unpacked the Qualcomm Hexagon SDK locally:
+>    tools/setup-hexagon-npu.sh --sdk /path/to/Hexagon_SDK
+>    ```
+> 2. **Place the companion draft GGUF next to your model** (or pass `--draft-model`):
+>    - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: pair with `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`Tree-DFlash2 + SAM`, auto-discovered, skips `blk.40` MTP to save ~593 MiB RAM) + `--oxe-npu-prefill device --ubatch-size 2048`.
+>    - **`MiniCPM5-15B-A2.5B` (`Q4_K_M`)**: pair with `MiniCPM5-15B-A2.5B-DSpark.gguf` (`Tree-DSpark + SAM`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 2048` + `OXE_VK_ATTN=1` (Adreno GPU GQA=16 attention).
 >
-> **NPU activation (BYO-SDK, no rebuild required):** The public `linux-aarch64` release tarball
-> already ships with Hexagon NPU host support compiled in (`--oxe-npu-prefill device`), and works
-> CPU-only out of the box. To unlock the Hexagon HMX NPU prefill numbers above, users must download
-> the [Qualcomm Hexagon SDK](https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexagon_SDK/Linux/Debian/6.7.0.0/Hexagon_SDK_Linux_6.7.0.zip)
-> themselves under Qualcomm's licence and activate it with [`tools/setup-hexagon-npu.sh`](tools/setup-hexagon-npu.sh)
-> (see [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x)
-> below—no Qualcomm SDK files are bundled in this repo or its releases).
+> *(The public `linux-aarch64` release tarball ships with `--oxe-npu-prefill device` host support already compiled in and also works CPU-only out of the box if you skip NPU activation. See [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x) below.)*
 
-**What's new in `oxe v0.5.1` (100% lossless decode & Nanbeige/MiniCPM5/Qwen4 scaling):**
+**What's new in `oxe v0.5.2` (Oryon decode roofline, bare-metal FastRPC/VTCM & 1-command BYO-SDK NPU):**
+- **Qwen4 Oryon decode roofline & Tree-DFlash2 Turbo (+18% prose, +21% code, +57% edit vs v0.5.1)**: persistent L2-cluster-strided `sched::Pool` executor for `ex_run` (`--wrap=GOMP_barrier` ~200 ns spin barriers), `ROPE` in `ex_pure` (`-20` barriers), HC/ShExp barrier collapse, Exact Union-Pool Verify QSA (`OXE_QSA_VERIFY_UNION=1`), GDN `PRFM`+`STNP`, O(1) incremental pool updates, Mid-Verify Lane Dropping on trees, `Q8_0` DFlash2 default with `32K+2K` hot-vocab draft LM head, and Hybrid `SAM(min>=2) + N-gram + DFlash2` unified trees.
+- **Oryon microkernels, MiniCPM5/Nanbeige `AttnCore+AttnOut` fusion & Hybrid Tree-DSpark (+84% MiniCPM5 edit, +17% Nanbeige 2K)**: cross-row-group `PRFM` (`nb<=2`) across `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`, hoisted `oxe_vl_q6k_1lane`, new SDOT `oxe_vl_q80_1lane` + `q5k`/`q80_nlanes`, fused `AttnCore+AttnOut` (`-28` barriers/tok on MiniCPM5, `-44` on Nanbeige), 3-CL `KV8` prefetch + 2-pass `fchunk_q8`, and Hybrid `SAM(min>=2) + N-gram + DSpark` unified trees (`62.5 → 115.1 tok/s` edit!).
+- **Bare-metal FastRPC poll mode, VTCM double-buffer fix & 2.68× faster Adreno staging**: enabled Linux `FASTRPC_POLL_MODE` / `RPC_POLL_QOS` (`OXN_POLL_MODE=1` default), fixed `pick_c()` double-buffer VTCM pricing (`22 → 6` weight passes on `K=8192` = `3.67×` fewer DDR passes), and cut Adreno `vk_attn` CPU staging overhead `2.68×` (`1.90 → 0.71 ms`).
+- **MIT-audited `npu/oxn/dsp/` + 1-command BYO-SDK setup**: published our audited MIT Hexagon v73 DSP microkernel source in `npu/oxn/dsp/` (`scan_tree.py`: 0 findings) and upgraded `tools/setup-hexagon-npu.sh` with `--download` (interactive Qualcomm EULA confirmation → auto-download → local `liboxn_skel_v73.so` compile → install).
+
+**Previously in `oxe v0.5.1`:**
 - **Qwen4 1-lane kernels & 8-core `T=1` L1 fusion (+30–36% prose/edit on 8c X Plus)**: dedicated `oxe_vl_q5k_1lane` / `oxe_vl_q6k_1lane` kernels, generalized 2-wave `run_t1_l1_fused` for `nth < TOP_K` (8c machines), Linux L2-cluster striding in `ex_tp`/`ex_run`, online EV `SpecCostModel::prune_dflash2_tree` with fixed shared `verify_galloc` owner safety, 21-barrier DFlash2 fusion, and 100µs pool spin.
 - **MiniCPM5 zero-copy `verify_tree` & 12-core Yoga decode split (+19% long-context Tree-DSpark)**: eliminated the `1.45–3.36 GiB/step` full-prefix KV `memcpy` storm during tree verification, split `--engine oxe` into 8-core L2-strided decode (`[0,4,8,1,5,9,2,6]` on 12c X Elite) + 12-core prefill pools, fixed `12×` redundant `qkv_row_split` Q-packing, and added `SpecCostModel` Tree-DSpark pruning + `-11` DSpark barriers.
 - **Nanbeige4.3-3B 3.58× lossless edit & 95.6% NPU offload**: fixed `fits_staging` (`24 MiB` + cooperative `chunk_n` auto-tiling so `--ubatch-size 2048` offloads 95.6% vs 9.9% of FLOPs to Hexagon NPU), native `Q6_K` dense FFN on NPU (`cos=0.99992`, `-1.4 GiB` RSS, fits in 1 CDSP session), Adreno `vk_attn` `GQA=6` (`cos=1.00000000`), default `KV8 + fattn_q8` (`-47%` KV RAM, `+21%` 2K decode), and zero-RAM lossless `SAM` (`52.2 tok/s` edit, optional `OXE_NANBEIGE_SPEC=loop1`).
@@ -249,19 +256,27 @@ Linux aarch64:
    own Qualcomm Hexagon SDK licence, and run the BYO-SDK helper script:
 
    ```sh
+   # Recommended: one-command download (prompts to accept Qualcomm's SDK license),
+   # local build of npu/oxn/dsp/ -> liboxn_skel_v73.so, and install:
+   tools/setup-hexagon-npu.sh --download
+
+   # Or point at an already-downloaded Qualcomm Hexagon SDK:
+   tools/setup-hexagon-npu.sh --sdk /path/to/Hexagon_SDK
+
+   # Or install prebuilt DSP files directly:
    tools/setup-hexagon-npu.sh \
      --shell /path/to/fastrpc_shell_unsigned_3 \
      --skel  /path/to/liboxn_skel_v73.so
    ```
 
-   **Building DSP skeletons directly on ARM64 Linux (`qemu-x86_64`):** Qualcomm's official
+   **Building DSP skeletons directly on ARM64 Linux (`qemu-x86_64` / `box64`):** The MIT-licensed
+   DSP microkernel source lives in [`npu/oxn/dsp/`](npu/oxn/dsp/) with
+   [`npu/oxn/dsp/build.sh`](npu/oxn/dsp/build.sh). Qualcomm's official
    [Hexagon SDK 6.7.0.0 Linux archive](https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexagon_SDK/Linux/Debian/6.7.0.0/Hexagon_SDK_Linux_6.7.0.zip)
-   ships x86_64 `hexagon-clang` / `hexagon-sim` toolchains under Qualcomm's licence. On an ARM64
-   Snapdragon Linux host with `qemu-user-static` + `binfmt_misc` and an x86_64 sysroot
-   (`QEMU_LD_PREFIX`), `hexagon-clang` and `hexagon-sim` run transparently on-device to compile and
-   simulate v73 DSP skeletons against `npu/oxn/common/{oxn_proto.h,oxn_check.h,oxn_moe_check.h}`
-   with zero x86_64 build machine required. To load a user-local skeleton without touching
-   `/usr/share/qcom/hexagon/v73`, place `liboxn_skel_v73.so` in `~/.local/lib/oxe/dsp/` and add
+   ships x86_64 `hexagon-clang` toolchains under Qualcomm's licence. `build.sh` runs natively on
+   x86_64 hosts (`--build-only` to cross-compile) and automatically detects `binfmt_misc`
+   `qemu-x86_64` or `box64` on Snapdragon ARM64 Linux hosts. To load a user-local skeleton without
+   touching `/usr/share/qcom/hexagon/v73`, pass `--dest ~/.local/lib/oxe/dsp` and add
    `DSP_LIBRARY_PATH = "/home/$USER/.local/lib/oxe/dsp;/usr/share/qcom/hexagon/v73"` under
    `[environment]` in `~/.config/oxe/models.toml`.
 
