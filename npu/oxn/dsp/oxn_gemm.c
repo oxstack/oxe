@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT
- * oxn fp16 HMX GEMM, see oxn_gemm.h.
+ * oxn fp16 / W8 / native quantized (Q4_K, Q5_K, Q6_K, LUT4) HMX GEMM (Hexagon v73), see oxn_gemm.h.
  *
  * The inner HMX loop (oxn_hmx_dot_block) is adapted from core_dot_chunk_fp16 in
  * llama.cpp ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
  * (MIT, Copyright (c) 2023-2026 The ggml authors; see ggml/LICENSE-ggml).
- * The blocking / DMA pipeline around it is oxn's own.
+ * The blocking, cb-outer weight-stationary loop, native quant integration, and DMA pipeline
+ * around it are oxn's own.
  */
 #include <stdatomic.h>
 #include <stddef.h>
@@ -16,9 +17,11 @@
 #include "dma-queue.h"
 #include "oxn_gemm.h"
 #include "oxn_w8_hvx.h"
+#include "oxn_moe_hvx.h"
 #include "oxn_hvx_pool.h"
 #include "../common/oxn_tiles.h"
 #include "../common/oxn_w8.h"
+#include "../common/oxn_moe_check.h"
 #include "../common/oxn_proto.h"
 
 #define OXN_TB OXN_TILE_BYTES  /* 2048 */
@@ -29,7 +32,7 @@ static inline uint64_t oxn_cycles(void) {
     return c;
 }
 
-static inline uint32_t align_up_u32(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
+static inline uint32_t align_up_u32(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
 
 /* R x C output tiles; act rows [R][nkt], weight cols [C][nkt]. Output tile (r, c) goes to
  * out + (r*out_stride_r + c*out_stride_c) tiles: [r][c] is (C, 1), column-major [c][r] is (1, R). */
@@ -67,6 +70,7 @@ void oxn_hmx_dot_block(uint16_t * restrict out, uint32_t out_stride_r, uint32_t 
 
 /* wait until the DMA transfer with push sequence number `seq` (0-based) is complete */
 static inline uint64_t wait_seq(dma_queue * dq, uint32_t * popped, uint32_t seq) {
+    if (*popped > seq) return 0;
     uint64_t t0 = oxn_cycles();
     while (*popped <= seq) {
         dma_queue_pop(dq);
@@ -82,11 +86,16 @@ int oxn_gemm_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     return oxn_gemm_hmx2(vtcm, vtcm_bytes, dq, xt, wt, yt, T, K, O, &zero_opts, st);
 }
 
-struct w8_deq_job {
+/* Unified work-stealing HVX dequant job for W8 and native 4/5/6-bit formats. */
+struct gemm_deq_job {
     uint16_t *dst;
     const uint8_t *src;
-    uint32_t ntiles;
-    uint32_t chunk;
+    const uint8_t *vtcm_lut128; /* non-NULL for LUT4 formats */
+    uint32_t total;             /* W8: ntiles; native: Cb * nb super-blocks (8 tiles each) */
+    uint32_t chunk;             /* W8: tiles per steal; native: 1 */
+    uint32_t nb;                /* native: K / 256 */
+    uint32_t strip_bytes;       /* native: oxn_moe_strip32_bytes(native_kind, K) */
+    int      native_kind;       /* -1 for W8, else enum oxn_moe_kind */
     atomic_uint next;
 };
 
@@ -97,19 +106,120 @@ static inline uint32_t w8_deq_chunk(uint32_t ntiles) {
     return c;
 }
 
-static void w8_deq_worker(void *arg, uint32_t tid, uint32_t nw) {
+static inline uint32_t gemm_div_nb(uint32_t idx, uint32_t nb, uint32_t inv_nb) {
+    return (nb == 1u) ? idx : (uint32_t)(((uint64_t)idx * inv_nb) >> 32);
+}
+
+static __attribute__((noinline)) void gemm_deq_lut4_loop(struct gemm_deq_job *j) {
+    const uint32_t total       = j->total;
+    const uint32_t nb          = j->nb;
+    const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
+    const uint32_t strip_bytes = j->strip_bytes;
+    const HVX_Vector v_lut     = hvx_vmem(j->vtcm_lut128);
+    for (;;) {
+        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
+        if (idx >= total) break;
+        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
+        const uint32_t kb = idx - c * nb;
+        oxn_moe_lut4_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                              j->src + (size_t)c * strip_bytes, nb, kb, v_lut);
+    }
+}
+
+static __attribute__((noinline)) void gemm_deq_q4k_loop(struct gemm_deq_job *j) {
+    const uint32_t total       = j->total;
+    const uint32_t nb          = j->nb;
+    const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
+    const uint32_t strip_bytes = j->strip_bytes;
+    for (;;) {
+        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
+        if (idx >= total) break;
+        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
+        const uint32_t kb = idx - c * nb;
+        oxn_moe_q45k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                              j->src + (size_t)c * strip_bytes, nb, kb, 0);
+    }
+}
+
+static __attribute__((noinline)) void gemm_deq_q5k_loop(struct gemm_deq_job *j) {
+    const uint32_t total       = j->total;
+    const uint32_t nb          = j->nb;
+    const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
+    const uint32_t strip_bytes = j->strip_bytes;
+    for (;;) {
+        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
+        if (idx >= total) break;
+        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
+        const uint32_t kb = idx - c * nb;
+        oxn_moe_q45k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                              j->src + (size_t)c * strip_bytes, nb, kb, 1);
+    }
+}
+
+static __attribute__((noinline)) void gemm_deq_q6k_loop(struct gemm_deq_job *j) {
+    const uint32_t total       = j->total;
+    const uint32_t nb          = j->nb;
+    const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
+    const uint32_t strip_bytes = j->strip_bytes;
+    for (;;) {
+        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
+        if (idx >= total) break;
+        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
+        const uint32_t kb = idx - c * nb;
+        oxn_moe_q6k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                             j->src + (size_t)c * strip_bytes, nb, kb);
+    }
+}
+
+static void gemm_deq_worker(void *arg, uint32_t tid, uint32_t nw) {
     (void)tid;
     (void)nw;
-    struct w8_deq_job *j = (struct w8_deq_job *)arg;
-    const uint32_t ntiles = j->ntiles;
-    const uint32_t chunk  = j->chunk;
-    for (;;) {
-        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
-        if (start >= ntiles) break;
-        const uint32_t end = (start + chunk < ntiles) ? (start + chunk) : ntiles;
-        oxn_w8_dequant_tiles(j->dst + (size_t)start * OXN_TILE_ELMS,
-                             j->src + (size_t)start * OXN_W8_TILE_BYTES,
-                             end - start);
+    struct gemm_deq_job *j = (struct gemm_deq_job *)arg;
+    if (j->native_kind < 0) {
+        const uint32_t ntiles = j->total;
+        const uint32_t chunk  = j->chunk;
+        for (;;) {
+            const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+            if (start >= ntiles) break;
+            const uint32_t end = (start + chunk < ntiles) ? (start + chunk) : ntiles;
+            oxn_w8_dequant_tiles(j->dst + (size_t)start * OXN_TILE_ELMS,
+                                 j->src + (size_t)start * OXN_W8_TILE_BYTES,
+                                 end - start);
+        }
+    } else if (j->native_kind <= (int)OXN_MOE_LUT4_IQ3_XXS) {
+        gemm_deq_lut4_loop(j);
+    } else if (j->native_kind == (int)OXN_MOE_Q4K_8X8) {
+        gemm_deq_q4k_loop(j);
+    } else if (j->native_kind == (int)OXN_MOE_Q5K_8X8) {
+        gemm_deq_q5k_loop(j);
+    } else {
+        gemm_deq_q6k_loop(j);
+    }
+}
+
+static inline void gemm_deq_prepare(struct gemm_deq_job *j, uint16_t *dst, const uint8_t *src,
+                                    uint32_t Cb, uint32_t nkt) {
+    j->dst = dst;
+    j->src = src;
+    if (j->native_kind < 0) {
+        j->total = Cb * nkt;
+        j->chunk = w8_deq_chunk(j->total);
+    } else {
+        j->total = Cb * j->nb;
+        j->chunk = 1u;
+    }
+    atomic_store_explicit(&j->next, 0u, memory_order_relaxed);
+}
+
+static inline int gemm_flags_to_native_kind(uint32_t wf) {
+    switch (wf) {
+        case OXN_GF_Q4K:          return (int)OXN_MOE_Q4K_8X8;
+        case OXN_GF_Q5K:          return (int)OXN_MOE_Q5K_8X8;
+        case OXN_GF_Q6K:          return (int)OXN_MOE_Q6K_8X8;
+        case OXN_GF_LUT4_IQ4_XS:  return (int)OXN_MOE_LUT4_IQ4_XS;
+        case OXN_GF_LUT4_IQ3_S:   return (int)OXN_MOE_LUT4_IQ3_S;
+        case OXN_GF_LUT4_IQ3_XXS: return (int)OXN_MOE_LUT4_IQ3_XXS;
+        default:                  return -1;
     }
 }
 
@@ -130,171 +240,334 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     if (!T || !K || !O || (T % 32) || (K % 32) || (O % 32)) return OXN_GEMM_EDIM;
     if ((((uintptr_t) xt) | ((uintptr_t) wt) | ((uintptr_t) yt)) & 127u) return OXN_GEMM_EALIGN;
 
-    const int ycol    = (opt->flags & OXN_GF_YCOL) != 0;
-    const int nowf    = (opt->flags & OXN_GF_NO_WFETCH) != 0;
-    const int noyw    = (opt->flags & OXN_GF_NO_YWRITE) != 0;
-    const int nohmx   = (opt->flags & OXN_GF_NO_HMX) != 0;
-    const int w8      = (opt->flags & OXN_GF_W8) != 0;   /* wt = W8 records, expanded per block */
-    const int balance = opt->R != 0 || opt->C != 0 || ycol;
+    const uint32_t flags = opt->flags;
+    const uint32_t wf    = flags & OXN_GF_WFMT_MASK;
+    if ((flags & ~OXN_GF_KNOWN) || (wf & (wf - 1u))) return OXN_GEMM_EDIM;
 
-    const uint32_t nrt = T / 32, nkt = K / 32, not_ = O / 32;
-    const uint32_t tk  = nkt * OXN_TB;              /* bytes of one row/col tile strip over K (fp16) */
-    const uint32_t sk  = nkt * OXN_W8_TILE_BYTES;   /* bytes of one col tile strip over K (W8 records) */
-    const uint32_t hdr = 4096;                      /* scales (256 B) + alignment slack */
+    const int ycol    = (flags & OXN_GF_YCOL) != 0u;
+    const int nowf    = (flags & OXN_GF_NO_WFETCH) != 0u;
+    const int noyw    = (flags & OXN_GF_NO_YWRITE) != 0u;
+    const int nohmx   = (flags & OXN_GF_NO_HMX) != 0u;
+    const int native_kind = gemm_flags_to_native_kind(wf);
+    const int is_native   = (native_kind >= 0);
+    const int is_quant    = (wf == OXN_GF_W8) || is_native;
+    const int balance     = opt->R != 0 || opt->C != 0 || ycol;
+
+    if (is_native && (K % 256u)) return OXN_GEMM_EDIM;
+
+    const uint32_t nrt = T / 32u, nkt = K / 32u, not_ = O / 32u;
+    const uint32_t nb  = K / 256u;
+    const uint32_t tk  = nkt * OXN_TB;  /* bytes of one row/col tile strip over K (fp16) */
+    const uint32_t sk  = is_native ? oxn_moe_strip32_bytes((uint32_t)native_kind, K)
+                       : (wf == OXN_GF_W8) ? (nkt * OXN_W8_TILE_BYTES)
+                       : tk;
+    const uint32_t s_pad = is_native ? 128u : 0u; /* hvx_vmemu trailing safety pad for native quant */
+    const uint32_t hdr   = 4096u;                 /* scales (256 B) + optional LUT4 (128 B) + alignment slack */
     if (vtcm_bytes <= hdr) return OXN_GEMM_EVTCM;
     const uint32_t budget = vtcm_bytes - hdr;
 
-    /* Try 3-way pipelined W8 (double-buffered sbuf[2] + wbuf[2] + HVX worker pool) when it
-     * keeps R >= nrt (or at least fits cleanly without forcing extra row passes). */
-    int w8_pipe = (w8 && !nowf && !nohmx && pool != NULL && pool->n_workers > 0) ? 1 : 0;
+    /* Try 3-way pipelined dequant (double-buffered sbuf[2] + wbuf[2] + HVX worker pool) when it
+     * keeps R >= 1. Works uniformly for W8, Q4_K, Q5_K, Q6_K, and LUT4. */
+    int q_pipe = (is_quant && !nowf && !nohmx && pool != NULL && pool->n_workers > 0) ? 1 : 0;
 
-    uint32_t C = opt->C ? (opt->C < not_ ? opt->C : not_) : (not_ < 4 ? not_ : 4), R = 0;
-    if (w8_pipe) {
-        /* Check if 2*(sbuf + wbuf) fits with good R; otherwise fall back to single-buf W8. */
+    uint32_t C = opt->C ? (opt->C < not_ ? opt->C : not_) : (not_ < 4u ? not_ : 4u), R = 0;
+    if (q_pipe) {
         uint32_t C_try = C, R_try = 0;
         for (;;) {
-            uint64_t s_blk = align_up_u32(C_try * sk, OXN_TB);
+            uint64_t s_blk = align_up_u32(C_try * sk + s_pad, OXN_TB);
             uint64_t w_blk = align_up_u32(C_try * tk, OXN_TB);
             uint64_t fixed = 2ull * (s_blk + w_blk);
             if (fixed < budget) {
                 uint64_t per_r = (uint64_t) tk + 2ull * C_try * OXN_TB;
                 R_try = (uint32_t) ((budget - fixed) / per_r);
             }
-            if (R_try >= 1 || C_try == 1) break;
+            if (R_try >= 1u || C_try == 1u) break;
             C_try--;
         }
-        if (R_try >= 1) {
+        if (R_try >= 1u) {
             C = C_try;
             R = R_try;
         } else {
-            w8_pipe = 0;
+            q_pipe = 0;
         }
     }
-    if (!w8_pipe) {
+    if (!q_pipe) {
         for (;;) {
-            uint64_t fixed = w8 ? ((uint64_t) align_up_u32(C * sk, OXN_TB) + align_up_u32(C * tk, OXN_TB))
-                                : 2ull * C * tk;
+            uint64_t fixed = is_quant
+                ? ((uint64_t) align_up_u32(C * sk + s_pad, OXN_TB) + align_up_u32(C * tk, OXN_TB))
+                : 2ull * C * tk;
             if (fixed < budget) {
                 uint64_t per_r = (uint64_t) tk + 2ull * C * OXN_TB;
                 R = (uint32_t) ((budget - fixed) / per_r);
             }
-            if (R >= 1 || C == 1) break;
+            if (R >= 1u || C == 1u) break;
             C--;
         }
     }
-    if (R < 1) return OXN_GEMM_EVTCM;
+    if (R < 1u) return OXN_GEMM_EVTCM;
     if (R > nrt) R = nrt;
     if (opt->R && R > opt->R) R = opt->R;
 
     /* balanced row blocks: the same number of blocks, sized evenly (e.g. 31 + 17 -> 24 + 24) */
     if (balance) {
-        const uint32_t n_rb_bal = (nrt + R - 1) / R;
-        R = (nrt + n_rb_bal - 1) / n_rb_bal;
+        const uint32_t n_rb_bal = (nrt + R - 1u) / R;
+        R = (nrt + n_rb_bal - 1u) / n_rb_bal;
     }
 
     /* DMA ring (64 entries): a step pushes at most 1 activation, 1 weight and C output
      * descriptors; about two steps are in flight. Keep the total below 48. */
-    if (2u * (C + 2) + 2 > 48) return OXN_GEMM_EDIM;
+    if (2u * (C + 2u) + 2u > 48u) return OXN_GEMM_EDIM;
+
+    const uint32_t n_rb    = (nrt + R - 1u) / R;
+    const uint32_t n_cb    = (not_ + C - 1u) / C;
+    const uint32_t n_steps = n_rb * n_cb;
+
+    /* Flip to cb-outer / rb-inner weight-stationary loop when n_rb > 1 and weight streaming
+     * (plus HVX dequant amortization) exceeds activation re-streaming. Each dequantized wbuf
+     * is then reused across all n_rb row blocks (2-4x+ less weight DDR & HVX dequant!). */
+    const uint64_t w_eff = is_quant ? ((uint64_t)sk + ((uint64_t)tk >> 2)) : (uint64_t)tk;
+    const int cb_outer = (n_rb > 1u && !nowf &&
+                          (uint64_t)(n_rb - 1u) * (uint64_t)not_ * w_eff >
+                          (uint64_t)(n_cb - 1u) * (uint64_t)nrt * (uint64_t)tk) ? 1 : 0;
 
     /* VTCM layout */
+    const uint32_t a_blk_sz = align_up_u32(R * tk, OXN_TB);
+    const uint32_t s_blk_sz = align_up_u32(C * sk + s_pad, OXN_TB);
+    const uint32_t w_blk_sz = align_up_u32(C * tk, OXN_TB);
+    const uint32_t o_blk_sz = R * C * OXN_TB;
+    const uint32_t base_vtcm = 2048u + a_blk_sz
+                             + (q_pipe ? (2u * s_blk_sz + 2u * w_blk_sz)
+                                       : is_quant ? (s_blk_sz + w_blk_sz) : (2u * w_blk_sz))
+                             + 2u * o_blk_sz;
+    if (base_vtcm > vtcm_bytes) return OXN_GEMM_EVTCM;
+    const int dbl_abuf = (cb_outer && (base_vtcm + a_blk_sz <= vtcm_bytes)) ? 1 : 0;
+
     uint8_t * p = vtcm;
-    uint16_t * scales = (uint16_t *) p;              p += 2048;
-    uint16_t * abuf   = (uint16_t *) p;              p += align_up_u32(R * tk, OXN_TB);
+    uint16_t * scales      = (uint16_t *) p;
+    uint8_t  * vtcm_lut128 = p + 256u;               p += 2048u;
+    uint16_t * abuf[2];
+    abuf[0] = (uint16_t *) p;                        p += a_blk_sz;
+    if (dbl_abuf) {
+        abuf[1] = (uint16_t *) p;                    p += a_blk_sz;
+    } else {
+        abuf[1] = abuf[0];
+    }
     uint8_t * sbuf[2] = { NULL, NULL };
     uint16_t * wbuf[2];
-    if (w8_pipe) {
-        sbuf[0] = p;                                 p += align_up_u32(C * sk, OXN_TB);
-        sbuf[1] = p;                                 p += align_up_u32(C * sk, OXN_TB);
-        wbuf[0] = (uint16_t *) p;                    p += align_up_u32(C * tk, OXN_TB);
-        wbuf[1] = (uint16_t *) p;                    p += align_up_u32(C * tk, OXN_TB);
-    } else if (w8) {
-        sbuf[0] = p;                                 p += align_up_u32(C * sk, OXN_TB);
+    if (q_pipe) {
+        sbuf[0] = p;                                 p += s_blk_sz;
+        sbuf[1] = p;                                 p += s_blk_sz;
+        wbuf[0] = (uint16_t *) p;                    p += w_blk_sz;
+        wbuf[1] = (uint16_t *) p;                    p += w_blk_sz;
+    } else if (is_quant) {
+        sbuf[0] = p;                                 p += s_blk_sz;
         sbuf[1] = sbuf[0];
-        wbuf[0] = (uint16_t *) p;                    p += align_up_u32(C * tk, OXN_TB);
-        wbuf[1] = wbuf[0];                           /* W8 fallback: one fp16 block */
+        wbuf[0] = (uint16_t *) p;                    p += w_blk_sz;
+        wbuf[1] = wbuf[0];                           /* single-buf quant fallback */
     } else {
-        wbuf[0] = (uint16_t *) p;                    p += align_up_u32(C * tk, OXN_TB);
-        wbuf[1] = (uint16_t *) p;                    p += align_up_u32(C * tk, OXN_TB);
+        wbuf[0] = (uint16_t *) p;                    p += w_blk_sz;
+        wbuf[1] = (uint16_t *) p;                    p += w_blk_sz;
     }
     uint16_t * obuf[2];
-    obuf[0] = (uint16_t *) p;                        p += R * C * OXN_TB;
-    obuf[1] = (uint16_t *) p;                        p += R * C * OXN_TB;
+    obuf[0] = (uint16_t *) p;                        p += o_blk_sz;
+    obuf[1] = (uint16_t *) p;                        p += o_blk_sz;
     st->vtcm_used = (uint32_t) (p - vtcm);
     if (st->vtcm_used > vtcm_bytes) return OXN_GEMM_EVTCM;
 
-    /* HMX column scales: fp16 pairs (scale 1.0, bias 0.0) for 64 columns, then 128 zero bytes */
+    /* HMX column scales (bytes 0..255) + optional LUT4 table (bytes 256..383) */
     {
         volatile uint32_t * s32 = (volatile uint32_t *) scales;
         for (int i = 0; i < 32; i++) s32[i] = 0x00003c00u;
         for (int i = 32; i < 64; i++) s32[i] = 0;
+        if (is_native && native_kind <= (int)OXN_MOE_LUT4_IQ3_XXS) {
+            oxn_moe_init_lut_vtcm(vtcm_lut128, (uint32_t)native_kind);
+            asm volatile("syncht" ::: "memory");
+        }
     }
 
     /* output tile strides inside obuf, in tiles: [r][c] (row-major) or [c][r] (OXN_GF_YCOL) */
     const uint32_t os_r = ycol ? 1u : C;
     const uint32_t os_c = ycol ? R : 1u;
 
-    const uint32_t n_rb = (nrt + R - 1) / R, n_cb = (not_ + C - 1) / C;
-    const uint32_t n_steps = n_rb * n_cb;
     uint32_t pushed = 0, popped = 0;
-    uint32_t w_seq[2] = { 0, 0 };    /* fp16: seq of the weight block in wbuf[s&1] */
-    uint32_t s_seq[2] = { 0, 0 };    /* W8: seq of the staging block in sbuf[s&1] */
-    uint32_t a_seq = 0;
+    uint32_t w_seq[2]   = { 0, 0 };  /* fp16: seq of the weight block in wbuf[slot] */
+    uint32_t s_seq[2]   = { 0, 0 };  /* quant: seq of the staging block in sbuf[slot] */
+    uint32_t a_seq[2]   = { 0, 0 };
     uint32_t out_seq[2] = { 0, 0 };  /* seq of the last descriptor of the write-back of step s&1 */
 
-    int w8_pipe_entered = 0;
-    int t0_hvx = 0;
+    int q_pipe_entered = 0;
+    int t0_hvx         = 0;
+
+    struct gemm_deq_job deq_job;
+    memset(&deq_job, 0, sizeof(deq_job));
+    deq_job.vtcm_lut128 = vtcm_lut128;
+    deq_job.nb          = nb;
+    deq_job.strip_bytes = sk;
+    deq_job.native_kind = native_kind;
+    atomic_init(&deq_job.next, 0u);
 
 #define PUSH(dst, src, dstr, sstr, rsz, nr)                                                   \
     do {                                                                                      \
         if (!dma_queue_push(dq, dma_make_data((dst), (src)), (dstr), (sstr), (rsz), (nr))) { \
             while (popped < pushed) { dma_queue_pop(dq); popped++; }                          \
-            if (t0_hvx) qurt_hvx_unlock();                                                    \
-            if (w8_pipe_entered) oxn_hvx_pool_leave(pool);                                    \
+            if (t0_hvx) oxn_hvx_t0_unlock(pool);                                              \
+            if (q_pipe_entered) oxn_hvx_pool_leave(pool);                                     \
             return OXN_GEMM_EDMA;                                                             \
         }                                                                                     \
         pushed++;                                                                             \
     } while (0)
 
-    if (w8_pipe) {
-        if (oxn_hvx_pool_enter(pool) > 0) {
-            w8_pipe_entered = 1;
-            t0_hvx = (qurt_hvx_lock(QURT_HVX_MODE_128B) == 0) ? 1 : 0;
+    if (q_pipe) {
+        if (oxn_hvx_pool_enter(pool) > 0u) {
+            q_pipe_entered = 1;
+            t0_hvx = oxn_hvx_t0_lock(pool);
         } else {
-            w8_pipe = 0;
+            q_pipe = 0;
         }
     }
+    if (!q_pipe && is_quant) {
+        t0_hvx = oxn_hvx_t0_lock(pool);
+        if (!t0_hvx) return OXN_GEMM_EVTCM;
+    }
 
-    if (w8_pipe) {
-        /* 3-way pipeline: UDMA (s+2 weights, s-1 output) || 4xHVX work-stealing (s+1 dequant) || HMX (s) */
-        struct w8_deq_job deq_job;
+    if (q_pipe && cb_outer) {
+        /* cb-outer 3-way pipeline: weight block cb is fetched & dequantized ONCE and reused
+         * across all n_rb row blocks while cb+1 dequant & cb+2 UDMA overlap with HMX! */
         const uint32_t Cb0 = not_ < C ? not_ : C;
         PUSH(sbuf[0], (const uint8_t *) wt, Cb0 * sk, Cb0 * sk, Cb0 * sk, 1);
-        s_seq[0] = pushed - 1;
-        if (n_steps > 1) {
-            const uint32_t ncb = 1 % n_cb;
+        s_seq[0] = pushed - 1u;
+        if (n_cb > 1u) {
+            const uint32_t Cb1 = (not_ - C) < C ? (not_ - C) : C;
+            PUSH(sbuf[1], (const uint8_t *) wt + (size_t) C * sk, Cb1 * sk, Cb1 * sk, Cb1 * sk, 1);
+            s_seq[1] = pushed - 1u;
+        }
+        {
+            const uint32_t Rb0 = nrt < R ? nrt : R;
+            PUSH(abuf[0], (const uint8_t *) xt, Rb0 * tk, Rb0 * tk, Rb0 * tk, 1);
+            a_seq[0] = pushed - 1u;
+        }
+        /* Step cb=0 dequant across ALL 4 HVX threads */
+        st->wait_pcycles += wait_seq(dq, &popped, s_seq[0]);
+        {
+            const uint64_t d0 = oxn_cycles();
+            gemm_deq_prepare(&deq_job, wbuf[0], sbuf[0], Cb0, nkt);
+            oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
+            if (t0_hvx) {
+                gemm_deq_worker(&deq_job, 0, 1);
+                asm volatile("syncht" ::: "memory");
+            }
+            oxn_hvx_pool_wait(pool);
+            st->deq_pcycles += oxn_cycles() - d0;
+        }
+
+        uint32_t s = 0u;
+        for (uint32_t cb = 0; cb < n_cb; cb++) {
+            const uint32_t Cb = (not_ - cb * C) < C ? (not_ - cb * C) : C;
+
+            if (cb > 0u) {
+                const uint64_t d0 = oxn_cycles();
+                if (t0_hvx) {
+                    gemm_deq_worker(&deq_job, 0, 1);
+                    asm volatile("syncht" ::: "memory");
+                }
+                oxn_hvx_pool_wait(pool);
+                st->deq_pcycles += oxn_cycles() - d0;
+            }
+            /* sbuf[cb & 1] is now free: prefetch cb + 2 */
+            if (cb + 2u < n_cb) {
+                const uint32_t ncb = cb + 2u;
+                const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
+                const uint8_t * src = (const uint8_t *) wt + (size_t) ncb * C * sk;
+                PUSH(sbuf[cb & 1u], src, nCb * sk, nCb * sk, nCb * sk, 1);
+                s_seq[cb & 1u] = pushed - 1u;
+            }
+            /* Kick 3 HVX pool workers for cb + 1 overlapped across ALL n_rb row blocks of cb! */
+            if (cb + 1u < n_cb) {
+                const uint32_t ncb = cb + 1u;
+                const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
+                st->wait_pcycles += wait_seq(dq, &popped, s_seq[(cb + 1u) & 1u]);
+                gemm_deq_prepare(&deq_job, wbuf[(cb + 1u) & 1u], sbuf[(cb + 1u) & 1u], nCb, nkt);
+                oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
+            }
+
+            for (uint32_t rb = 0; rb < n_rb; rb++, s++) {
+                const uint32_t Rb    = (nrt - rb * R) < R ? (nrt - rb * R) : R;
+                const uint32_t a_cur = dbl_abuf ? (s & 1u) : 0u;
+
+                if (!dbl_abuf && s > 0u) {
+                    const uint8_t * src = (const uint8_t *) xt + (size_t) rb * R * tk;
+                    PUSH(abuf[0], src, Rb * tk, Rb * tk, Rb * tk, 1);
+                    a_seq[0] = pushed - 1u;
+                } else if (dbl_abuf && s + 1u < n_steps) {
+                    const uint32_t nrb = (s + 1u) % n_rb;
+                    const uint32_t nRb = (nrt - nrb * R) < R ? (nrt - nrb * R) : R;
+                    const uint8_t * src = (const uint8_t *) xt + (size_t) nrb * R * tk;
+                    PUSH(abuf[a_cur ^ 1u], src, nRb * tk, nRb * tk, nRb * tk, 1);
+                    a_seq[a_cur ^ 1u] = pushed - 1u;
+                }
+
+                uint32_t need = a_seq[a_cur];
+                if (!noyw && s >= 2u && out_seq[s & 1u] > need) need = out_seq[s & 1u];
+                st->wait_pcycles += wait_seq(dq, &popped, need);
+
+                {
+                    const uint64_t h0 = oxn_cycles();
+                    oxn_hmx_dot_block(obuf[s & 1u], os_r, os_c, abuf[a_cur], wbuf[cb & 1u], scales, Rb, Cb, nkt);
+                    asm volatile("syncht" ::: "memory");
+                    st->hmx_pcycles += oxn_cycles() - h0;
+                }
+
+                if (!noyw) {
+                    if (ycol) {
+                        for (uint32_t c = 0; c < Cb; c++) {
+                            uint8_t * dst = (uint8_t *) yt + ((size_t) (cb * C + c) * nrt + (size_t) rb * R) * OXN_TB;
+                            const uint8_t * src = (const uint8_t *) (obuf[s & 1u] + (size_t) c * R * OXN_TILE_ELMS);
+                            PUSH(dst, src, Rb * OXN_TB, Rb * OXN_TB, Rb * OXN_TB, 1);
+                        }
+                    } else {
+                        uint8_t * dst = (uint8_t *) yt + ((size_t) rb * R * not_ + (size_t) cb * C) * OXN_TB;
+                        PUSH(dst, obuf[s & 1u], not_ * OXN_TB, C * OXN_TB, Cb * OXN_TB, Rb);
+                    }
+                    out_seq[s & 1u] = pushed - 1u;
+                }
+            }
+        }
+        if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);
+        if (t0_hvx) oxn_hvx_t0_unlock(pool);
+        oxn_hvx_pool_leave(pool);
+        st->steps   = n_steps;
+        st->rblk    = R;
+        st->cblk    = C;
+        st->pcycles = oxn_cycles() - c_start;
+        return 0;
+    }
+
+    if (q_pipe) {
+        /* rb-outer 3-way pipeline: UDMA (s+2 weights, s-1 output) || 4xHVX work-stealing (s+1 dequant) || HMX (s) */
+        const uint32_t Cb0 = not_ < C ? not_ : C;
+        PUSH(sbuf[0], (const uint8_t *) wt, Cb0 * sk, Cb0 * sk, Cb0 * sk, 1);
+        s_seq[0] = pushed - 1u;
+        if (n_steps > 1u) {
+            const uint32_t ncb = 1u % n_cb;
             const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
             const uint8_t * src = (const uint8_t *) wt + (size_t) ncb * C * sk;
             PUSH(sbuf[1], src, nCb * sk, nCb * sk, nCb * sk, 1);
-            s_seq[1] = pushed - 1;
+            s_seq[1] = pushed - 1u;
         }
         /* Prefetch row block 0 activations while step 0 weights arrive/dequant */
         {
             const uint32_t Rb0 = nrt < R ? nrt : R;
-            PUSH(abuf, (const uint8_t *) xt, Rb0 * tk, Rb0 * tk, Rb0 * tk, 1);
-            a_seq = pushed - 1;
+            PUSH(abuf[0], (const uint8_t *) xt, Rb0 * tk, Rb0 * tk, Rb0 * tk, 1);
+            a_seq[0] = pushed - 1u;
         }
         /* Step 0 dequant across ALL 4 HVX threads (3 pool workers + Thread 0!) */
         st->wait_pcycles += wait_seq(dq, &popped, s_seq[0]);
         {
             const uint64_t d0 = oxn_cycles();
-            deq_job.dst = wbuf[0];
-            deq_job.src = sbuf[0];
-            deq_job.ntiles = Cb0 * nkt;
-            deq_job.chunk = w8_deq_chunk(deq_job.ntiles);
-            atomic_init(&deq_job.next, 0u);
-            oxn_hvx_pool_submit(pool, w8_deq_worker, &deq_job);
+            gemm_deq_prepare(&deq_job, wbuf[0], sbuf[0], Cb0, nkt);
+            oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
             if (t0_hvx) {
-                w8_deq_worker(&deq_job, 0, 1);
+                gemm_deq_worker(&deq_job, 0, 1);
                 asm volatile("syncht" ::: "memory");
             }
             oxn_hvx_pool_wait(pool);
@@ -306,51 +579,47 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             const uint32_t Rb = (nrt - rb * R) < R ? (nrt - rb * R) : R;
             const uint32_t Cb = (not_ - cb * C) < C ? (not_ - cb * C) : C;
 
-            if (s > 0) {
-                /* Help finish any remaining W8 tiles of step s on Thread 0, then sync pool. */
+            if (s > 0u) {
+                /* Help finish any remaining tiles of step s on Thread 0, then sync pool. */
                 const uint64_t d0 = oxn_cycles();
                 if (t0_hvx) {
-                    w8_deq_worker(&deq_job, 0, 1);
+                    gemm_deq_worker(&deq_job, 0, 1);
                     asm volatile("syncht" ::: "memory");
                 }
                 oxn_hvx_pool_wait(pool);
                 st->deq_pcycles += oxn_cycles() - d0;
             }
-            if (cb == 0 && s > 0) {
+            if (cb == 0u && s > 0u) {
                 /* New row block: previous row block's HMX is finished, reload abuf. */
                 const uint8_t * src = (const uint8_t *) xt + (size_t) rb * R * tk;
-                PUSH(abuf, src, Rb * tk, Rb * tk, Rb * tk, 1);
-                a_seq = pushed - 1;
+                PUSH(abuf[0], src, Rb * tk, Rb * tk, Rb * tk, 1);
+                a_seq[0] = pushed - 1u;
             }
             /* sbuf[s&1] is now free (HVX already finished reading it for step s); prefetch s+2 */
-            if (s + 2 < n_steps) {
-                const uint32_t ncb = (s + 2) % n_cb;
+            if (s + 2u < n_steps) {
+                const uint32_t ncb = (s + 2u) % n_cb;
                 const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
                 const uint8_t * src = (const uint8_t *) wt + (size_t) ncb * C * sk;
-                PUSH(sbuf[s & 1], src, nCb * sk, nCb * sk, nCb * sk, 1);
-                s_seq[s & 1] = pushed - 1;
+                PUSH(sbuf[s & 1u], src, nCb * sk, nCb * sk, nCb * sk, 1);
+                s_seq[s & 1u] = pushed - 1u;
             }
             /* Launch HVX dequant for step s+1 (overlapped with step s's HMX!) */
-            if (s + 1 < n_steps) {
-                const uint32_t ncb = (s + 1) % n_cb;
+            if (s + 1u < n_steps) {
+                const uint32_t ncb = (s + 1u) % n_cb;
                 const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
-                st->wait_pcycles += wait_seq(dq, &popped, s_seq[(s + 1) & 1]);
-                deq_job.dst = wbuf[(s + 1) & 1];
-                deq_job.src = sbuf[(s + 1) & 1];
-                deq_job.ntiles = nCb * nkt;
-                deq_job.chunk = w8_deq_chunk(deq_job.ntiles);
-                atomic_store_explicit(&deq_job.next, 0u, memory_order_relaxed);
-                oxn_hvx_pool_submit(pool, w8_deq_worker, &deq_job);
+                st->wait_pcycles += wait_seq(dq, &popped, s_seq[(s + 1u) & 1u]);
+                gemm_deq_prepare(&deq_job, wbuf[(s + 1u) & 1u], sbuf[(s + 1u) & 1u], nCb, nkt);
+                oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
             }
 
             /* Wait for abuf and previous obuf[s&1] writeback before HMX writes obuf[s&1] */
-            uint32_t need = a_seq;
-            if (!noyw && s >= 2 && out_seq[s & 1] > need) need = out_seq[s & 1];
+            uint32_t need = a_seq[0];
+            if (!noyw && s >= 2u && out_seq[s & 1u] > need) need = out_seq[s & 1u];
             st->wait_pcycles += wait_seq(dq, &popped, need);
 
             {
                 const uint64_t h0 = oxn_cycles();
-                oxn_hmx_dot_block(obuf[s & 1], os_r, os_c, abuf, wbuf[s & 1], scales, Rb, Cb, nkt);
+                oxn_hmx_dot_block(obuf[s & 1u], os_r, os_c, abuf[0], wbuf[s & 1u], scales, Rb, Cb, nkt);
                 asm volatile("syncht" ::: "memory");
                 st->hmx_pcycles += oxn_cycles() - h0;
             }
@@ -359,18 +628,18 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 if (ycol) {
                     for (uint32_t c = 0; c < Cb; c++) {
                         uint8_t * dst = (uint8_t *) yt + ((size_t) (cb * C + c) * nrt + (size_t) rb * R) * OXN_TB;
-                        const uint8_t * src = (const uint8_t *) (obuf[s & 1] + (size_t) c * R * OXN_TILE_ELMS);
+                        const uint8_t * src = (const uint8_t *) (obuf[s & 1u] + (size_t) c * R * OXN_TILE_ELMS);
                         PUSH(dst, src, Rb * OXN_TB, Rb * OXN_TB, Rb * OXN_TB, 1);
                     }
                 } else {
                     uint8_t * dst = (uint8_t *) yt + ((size_t) rb * R * not_ + (size_t) cb * C) * OXN_TB;
-                    PUSH(dst, obuf[s & 1], not_ * OXN_TB, C * OXN_TB, Cb * OXN_TB, Rb);
+                    PUSH(dst, obuf[s & 1u], not_ * OXN_TB, C * OXN_TB, Cb * OXN_TB, Rb);
                 }
-                out_seq[s & 1] = pushed - 1;
+                out_seq[s & 1u] = pushed - 1u;
             }
         }
-        if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1);
-        if (t0_hvx) qurt_hvx_unlock();
+        if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);
+        if (t0_hvx) oxn_hvx_t0_unlock(pool);
         oxn_hvx_pool_leave(pool);
         st->steps   = n_steps;
         st->rblk    = R;
@@ -379,16 +648,113 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         return 0;
     }
 
-    /* prefetch the first weight block (fp16 tiles, or the first W8 staging block) */
+    if (cb_outer) {
+        /* cb-outer non-pipelined path (fp16 weights or single-buf quant fallback):
+         * weight block cb is loaded/dequantized ONCE and reused across all n_rb row blocks. */
+        {
+            const uint32_t Cb0 = not_ < C ? not_ : C;
+            if (is_quant) {
+                PUSH(sbuf[0], (const uint8_t *) wt, Cb0 * sk, Cb0 * sk, Cb0 * sk, 1);
+                s_seq[0] = pushed - 1u;
+            } else {
+                PUSH(wbuf[0], (const uint8_t *) wt, Cb0 * tk, Cb0 * tk, Cb0 * tk, 1);
+                w_seq[0] = pushed - 1u;
+            }
+            if (dbl_abuf) {
+                const uint32_t Rb0 = nrt < R ? nrt : R;
+                PUSH(abuf[0], (const uint8_t *) xt, Rb0 * tk, Rb0 * tk, Rb0 * tk, 1);
+                a_seq[0] = pushed - 1u;
+            }
+        }
+
+        uint32_t s = 0u;
+        for (uint32_t cb = 0; cb < n_cb; cb++) {
+            const uint32_t Cb = (not_ - cb * C) < C ? (not_ - cb * C) : C;
+            uint16_t * wb = is_quant ? wbuf[0] : wbuf[cb & 1u];
+
+            if (is_quant) {
+                st->wait_pcycles += wait_seq(dq, &popped, s_seq[0]);
+                const uint64_t d0 = oxn_cycles();
+                gemm_deq_prepare(&deq_job, wbuf[0], sbuf[0], Cb, nkt);
+                gemm_deq_worker(&deq_job, 0, 1);
+                asm volatile("syncht" ::: "memory");
+                st->deq_pcycles += oxn_cycles() - d0;
+                if (cb + 1u < n_cb) {
+                    const uint32_t ncb = cb + 1u;
+                    const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
+                    const uint8_t * src = (const uint8_t *) wt + (size_t) ncb * C * sk;
+                    PUSH(sbuf[0], src, nCb * sk, nCb * sk, nCb * sk, 1);
+                    s_seq[0] = pushed - 1u;
+                }
+            } else if (cb + 1u < n_cb) {
+                const uint32_t ncb = cb + 1u;
+                const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
+                const uint8_t * src = (const uint8_t *) wt + (size_t) ncb * C * tk;
+                PUSH(wbuf[(cb + 1u) & 1u], src, nCb * tk, nCb * tk, nCb * tk, 1);
+                w_seq[(cb + 1u) & 1u] = pushed - 1u;
+            }
+
+            for (uint32_t rb = 0; rb < n_rb; rb++, s++) {
+                const uint32_t Rb    = (nrt - rb * R) < R ? (nrt - rb * R) : R;
+                const uint32_t a_cur = dbl_abuf ? (s & 1u) : 0u;
+
+                if (!dbl_abuf) {
+                    const uint8_t * src = (const uint8_t *) xt + (size_t) rb * R * tk;
+                    PUSH(abuf[0], src, Rb * tk, Rb * tk, Rb * tk, 1);
+                    a_seq[0] = pushed - 1u;
+                } else if (s + 1u < n_steps) {
+                    const uint32_t nrb = (s + 1u) % n_rb;
+                    const uint32_t nRb = (nrt - nrb * R) < R ? (nrt - nrb * R) : R;
+                    const uint8_t * src = (const uint8_t *) xt + (size_t) nrb * R * tk;
+                    PUSH(abuf[a_cur ^ 1u], src, nRb * tk, nRb * tk, nRb * tk, 1);
+                    a_seq[a_cur ^ 1u] = pushed - 1u;
+                }
+
+                uint32_t need = a_seq[a_cur];
+                if (!is_quant && rb == 0u && w_seq[cb & 1u] > need) need = w_seq[cb & 1u];
+                if (!noyw && s >= 2u && out_seq[s & 1u] > need) need = out_seq[s & 1u];
+                st->wait_pcycles += wait_seq(dq, &popped, need);
+
+                if (!nohmx) {
+                    const uint64_t h0 = oxn_cycles();
+                    oxn_hmx_dot_block(obuf[s & 1u], os_r, os_c, abuf[a_cur], wb, scales, Rb, Cb, nkt);
+                    asm volatile("syncht" ::: "memory");
+                    st->hmx_pcycles += oxn_cycles() - h0;
+                }
+
+                if (!noyw) {
+                    if (ycol) {
+                        for (uint32_t c = 0; c < Cb; c++) {
+                            uint8_t * dst = (uint8_t *) yt + ((size_t) (cb * C + c) * nrt + (size_t) rb * R) * OXN_TB;
+                            const uint8_t * src = (const uint8_t *) (obuf[s & 1u] + (size_t) c * R * OXN_TILE_ELMS);
+                            PUSH(dst, src, Rb * OXN_TB, Rb * OXN_TB, Rb * OXN_TB, 1);
+                        }
+                    } else {
+                        uint8_t * dst = (uint8_t *) yt + ((size_t) rb * R * not_ + (size_t) cb * C) * OXN_TB;
+                        PUSH(dst, obuf[s & 1u], not_ * OXN_TB, C * OXN_TB, Cb * OXN_TB, Rb);
+                    }
+                    out_seq[s & 1u] = pushed - 1u;
+                }
+            }
+        }
+        if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);
+        if (t0_hvx) oxn_hvx_t0_unlock(pool);
+        st->steps   = n_steps;
+        st->rblk    = R;
+        st->cblk    = C;
+        st->pcycles = oxn_cycles() - c_start;
+        return 0;
+    }
+
+    /* rb-outer non-pipelined path (fp16 tiles or single-buf quant fallback) */
     {
-        const uint32_t cb = 0, Cb = (not_ - cb * C) < C ? (not_ - cb * C) : C;
-        if (w8) {
-            PUSH(sbuf[0], (const uint8_t *) wt, Cb * sk, Cb * sk, Cb * sk, 1);
-            s_seq[0] = pushed - 1;
+        const uint32_t Cb0 = not_ < C ? not_ : C;
+        if (is_quant) {
+            PUSH(sbuf[0], (const uint8_t *) wt, Cb0 * sk, Cb0 * sk, Cb0 * sk, 1);
+            s_seq[0] = pushed - 1u;
         } else {
-            const uint8_t * src = (const uint8_t *) wt + (size_t) cb * C * tk;
-            PUSH(wbuf[0], src, Cb * tk, Cb * tk, Cb * tk, 1);
-            w_seq[0] = pushed - 1;
+            PUSH(wbuf[0], (const uint8_t *) wt, Cb0 * tk, Cb0 * tk, Cb0 * tk, 1);
+            w_seq[0] = pushed - 1u;
         }
     }
 
@@ -396,45 +762,46 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         const uint32_t rb = s / n_cb, cb = s % n_cb;
         const uint32_t Rb = (nrt - rb * R) < R ? (nrt - rb * R) : R;
         const uint32_t Cb = (not_ - cb * C) < C ? (not_ - cb * C) : C;
-        uint16_t * wb = nowf ? wbuf[0] : wbuf[s & 1];   /* NO_WFETCH: always the first block */
+        uint16_t * wb = (nowf || is_quant) ? wbuf[0] : wbuf[s & 1u];
 
-        if (cb == 0) {  /* new row block: (re)load activations; previous compute is finished */
+        if (cb == 0u) {  /* new row block: (re)load activations; previous compute is finished */
             const uint8_t * src = (const uint8_t *) xt + (size_t) rb * R * tk;
-            PUSH(abuf, src, Rb * tk, Rb * tk, Rb * tk, 1);
-            a_seq = pushed - 1;
+            PUSH(abuf[0], src, Rb * tk, Rb * tk, Rb * tk, 1);
+            a_seq[0] = pushed - 1u;
         }
 
-        if (w8) {
-            if (!nowf || s == 0) {
+        if (is_quant) {
+            if (!nowf || s == 0u) {
                 st->wait_pcycles += wait_seq(dq, &popped, s_seq[0]);
                 const uint64_t d0 = oxn_cycles();
-                oxn_w8_dequant_tiles(wbuf[0], sbuf[0], Cb * nkt);
+                gemm_deq_prepare(&deq_job, wbuf[0], sbuf[0], Cb, nkt);
+                gemm_deq_worker(&deq_job, 0, 1);
                 asm volatile("syncht" ::: "memory");  /* HVX stores visible to HMX loads */
                 st->deq_pcycles += oxn_cycles() - d0;
             }
-            if (s + 1 < n_steps && !nowf) {
-                const uint32_t ncb = (s + 1) % n_cb;
+            if (s + 1u < n_steps && !nowf) {
+                const uint32_t ncb = (s + 1u) % n_cb;
                 const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
                 const uint8_t * src = (const uint8_t *) wt + (size_t) ncb * C * sk;
                 PUSH(sbuf[0], src, nCb * sk, nCb * sk, nCb * sk, 1);
-                s_seq[0] = pushed - 1;
+                s_seq[0] = pushed - 1u;
             }
-        } else if (s + 1 < n_steps && !nowf) {
-            const uint32_t ncb = (s + 1) % n_cb;
+        } else if (s + 1u < n_steps && !nowf) {
+            const uint32_t ncb = (s + 1u) % n_cb;
             const uint32_t nCb = (not_ - ncb * C) < C ? (not_ - ncb * C) : C;
             const uint8_t * src = (const uint8_t *) wt + (size_t) ncb * C * tk;
-            PUSH(wbuf[(s + 1) & 1], src, nCb * tk, nCb * tk, nCb * tk, 1);
-            w_seq[(s + 1) & 1] = pushed - 1;
+            PUSH(wbuf[(s + 1u) & 1u], src, nCb * tk, nCb * tk, nCb * tk, 1);
+            w_seq[(s + 1u) & 1u] = pushed - 1u;
         }
 
-        uint32_t need = a_seq;
-        if (!w8 && !nowf && w_seq[s & 1] > need) need = w_seq[s & 1];
-        if (!noyw && s >= 2 && out_seq[s & 1] > need) need = out_seq[s & 1];
+        uint32_t need = a_seq[0];
+        if (!is_quant && !nowf && w_seq[s & 1u] > need) need = w_seq[s & 1u];
+        if (!noyw && s >= 2u && out_seq[s & 1u] > need) need = out_seq[s & 1u];
         st->wait_pcycles += wait_seq(dq, &popped, need);
 
         if (!nohmx) {
             uint64_t h0 = oxn_cycles();
-            oxn_hmx_dot_block(obuf[s & 1], os_r, os_c, abuf, wb, scales, Rb, Cb, nkt);
+            oxn_hmx_dot_block(obuf[s & 1u], os_r, os_c, abuf[0], wb, scales, Rb, Cb, nkt);
             asm volatile("syncht" ::: "memory");
             st->hmx_pcycles += oxn_cycles() - h0;
         }
@@ -443,17 +810,18 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             if (ycol) {
                 for (uint32_t c = 0; c < Cb; c++) {
                     uint8_t * dst = (uint8_t *) yt + ((size_t) (cb * C + c) * nrt + (size_t) rb * R) * OXN_TB;
-                    const uint8_t * src = (const uint8_t *) (obuf[s & 1] + (size_t) c * R * OXN_TILE_ELMS);
+                    const uint8_t * src = (const uint8_t *) (obuf[s & 1u] + (size_t) c * R * OXN_TILE_ELMS);
                     PUSH(dst, src, Rb * OXN_TB, Rb * OXN_TB, Rb * OXN_TB, 1);
                 }
             } else {
                 uint8_t * dst = (uint8_t *) yt + ((size_t) rb * R * not_ + (size_t) cb * C) * OXN_TB;
-                PUSH(dst, obuf[s & 1], not_ * OXN_TB, C * OXN_TB, Cb * OXN_TB, Rb);
+                PUSH(dst, obuf[s & 1u], not_ * OXN_TB, C * OXN_TB, Cb * OXN_TB, Rb);
             }
-            out_seq[s & 1] = pushed - 1;
+            out_seq[s & 1u] = pushed - 1u;
         }
     }
-    if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1);
+    if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);
+    if (t0_hvx) oxn_hvx_t0_unlock(pool);
 #undef PUSH
 
     st->steps   = n_steps;

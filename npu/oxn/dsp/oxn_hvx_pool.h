@@ -34,6 +34,8 @@ struct oxn_hvx_worker {
 struct oxn_hvx_pool {
     uint32_t n_workers;
     uint32_t active_workers;
+    uint32_t enter_depth;
+    uint32_t t0_hvx_depth;
     atomic_uint gen;
     atomic_uint done;
     atomic_int active;
@@ -149,9 +151,14 @@ static inline void oxn_hvx_pool_destroy(struct oxn_hvx_pool *p) {
     p->n_workers = 0;
 }
 
-/* Lock HVX on all worker threads for the duration of an op. Returns active worker count. */
+/* Lock HVX on all worker threads for the duration of an op (or batch). Re-entrant via enter_depth.
+ * Returns active worker count. */
 static inline uint32_t oxn_hvx_pool_enter(struct oxn_hvx_pool *p) {
     if (!p || !p->n_workers) return 0;
+    if (p->enter_depth > 0u) {
+        p->enter_depth++;
+        return p->active_workers;
+    }
     atomic_store_explicit(&p->hvx_ready, 0, memory_order_relaxed);
     atomic_store_explicit(&p->active, 1, memory_order_release);
     for (uint32_t i = 0; i < p->n_workers; i++) {
@@ -165,6 +172,16 @@ static inline uint32_t oxn_hvx_pool_enter(struct oxn_hvx_pool *p) {
         else break;
     }
     p->active_workers = ok;
+    if (ok == 0u) {
+        /* Park workers cleanly so they never spin idle on active==1. */
+        atomic_store_explicit(&p->active, 0, memory_order_release);
+        for (uint32_t i = 0; i < p->n_workers; i++) {
+            while (!atomic_load_explicit(&p->w[i].parked, memory_order_acquire)) {
+            }
+        }
+        return 0u;
+    }
+    p->enter_depth = 1u;
     return ok;
 }
 
@@ -182,7 +199,8 @@ static inline void oxn_hvx_pool_wait(struct oxn_hvx_pool *p) {
 }
 
 static inline void oxn_hvx_pool_leave(struct oxn_hvx_pool *p) {
-    if (!p || !p->n_workers) return;
+    if (!p || !p->n_workers || p->enter_depth == 0u) return;
+    if (--p->enter_depth > 0u) return;
     p->fn = NULL;
     p->ctx = NULL;
     atomic_store_explicit(&p->active, 0, memory_order_release);
@@ -191,6 +209,27 @@ static inline void oxn_hvx_pool_leave(struct oxn_hvx_pool *p) {
         }
     }
     p->active_workers = 0;
+}
+
+/* Re-entrant Thread-0 HVX lock so OXN_OP_BATCH holds HVX once across all sub-ops. */
+static inline int oxn_hvx_t0_lock(struct oxn_hvx_pool *p) {
+    if (p && p->t0_hvx_depth > 0u) {
+        p->t0_hvx_depth++;
+        return 1;
+    }
+    if (qurt_hvx_lock(QURT_HVX_MODE_128B) == 0) {
+        if (p) p->t0_hvx_depth = 1u;
+        return 1;
+    }
+    return 0;
+}
+
+static inline void oxn_hvx_t0_unlock(struct oxn_hvx_pool *p) {
+    if (p) {
+        if (p->t0_hvx_depth == 0u) return;
+        if (--p->t0_hvx_depth > 0u) return;
+    }
+    qurt_hvx_unlock();
 }
 
 #endif /* OXN_HVX_POOL_H */
