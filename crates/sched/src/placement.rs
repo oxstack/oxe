@@ -28,11 +28,11 @@
 //! Only std is used (`std::fs` for the read-only sysfs reader); the caller injects the data, so the
 //! selector itself is pure and testable without a real `/sys` or a real affinity mask.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// One CPU's platform data, injected by the caller: sysfs `online` / `cpu_capacity` (see
-/// [`read_cpu_dir`]), an override, or a test fixture.
+/// One CPU's platform data, injected by the caller: sysfs `online` / `cpu_capacity` /
+/// `cache/index2/shared_cpu_list` (see [`read_cpu_dir`]), an override, or a test fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuData {
     pub id: usize,
@@ -40,6 +40,9 @@ pub struct CpuData {
     pub online: bool,
     /// Relative capacity (sysfs `cpu_capacity`), or `None` when it is unknown.
     pub capacity: Option<u32>,
+    /// Canonical L2 cluster id (lowest CPU id from `cache/index2/shared_cpu_list`), or `None`
+    /// when cache topology is unavailable.
+    pub l2_cluster: Option<usize>,
 }
 
 /// A documented, stable degradation of the selection. Rendered by `Display` so callers can print
@@ -126,47 +129,197 @@ pub struct Placement {
     pub notes: Vec<PlacementNote>,
 }
 
+/// Whether L2 cluster-strided round-robin CPU ordering is enabled (`OXE_CLUSTER_STRIDE=0` disables;
+/// default ON `1`).
+pub fn cluster_stride_enabled() -> bool {
+    match std::env::var("OXE_CLUSTER_STRIDE") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Parse a Linux sysfs `shared_cpu_list` string (e.g. `"0-3"`, `"4-7"`, `"0,2,4,6"`, `"0-1,8-9"`)
+/// into a sorted, deduplicated list of CPU ids. Returns `None` on empty or malformed input.
+pub fn parse_shared_cpu_list(s: &str) -> Option<Vec<usize>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            let start = a.trim().parse::<usize>().ok()?;
+            let end = b.trim().parse::<usize>().ok()?;
+            if start > end {
+                return None;
+            }
+            for id in start..=end {
+                set.insert(id);
+            }
+        } else {
+            let id = part.parse::<usize>().ok()?;
+            set.insert(id);
+        }
+    }
+    if set.is_empty() {
+        None
+    } else {
+        Some(set.into_iter().collect())
+    }
+}
+
+/// Reorder `cpus` round-robin across L2 clusters so partial teams (e.g. 8 threads on a 12-core
+/// 3x4 Oryon-1 X Elite) spread across every L2 cache and LPDDR5X memory fabric port instead of
+/// packing into the first two clusters:
+///
+/// - 12-core X Elite (3x4 clusters `{0..3}, {4..7}, {8..11}`):
+///   `[0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]`
+/// - 8-core X Plus (2x4 clusters `{0..3}, {4..7}`):
+///   `[0, 4, 1, 5, 2, 6, 3, 7]`
+///
+/// Cleanly falls back to the input order when cluster topology is missing for any CPU or fewer
+/// than two distinct clusters exist.
+pub fn stride_by_cluster(
+    cpus: &[usize],
+    cluster_of: impl Fn(usize) -> Option<usize>,
+) -> Vec<usize> {
+    if cpus.len() < 2 {
+        return cpus.to_vec();
+    }
+    let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &id in cpus {
+        let Some(cid) = cluster_of(id) else {
+            return cpus.to_vec();
+        };
+        clusters.entry(cid).or_default().push(id);
+    }
+    if clusters.len() < 2 {
+        return cpus.to_vec();
+    }
+    for members in clusters.values_mut() {
+        members.sort_unstable();
+        members.dedup();
+    }
+    let max_len = clusters.values().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(cpus.len());
+    for round in 0..max_len {
+        for members in clusters.values() {
+            if let Some(&id) = members.get(round) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Read the canonical L2 cluster id (lowest CPU id in `cache/index2/shared_cpu_list`) for `id`
+/// under a sysfs CPU root (such as `/sys/devices/system/cpu`).
+pub fn read_l2_cluster_from_sysfs(sysfs_cpu_root: &Path, id: usize) -> Option<usize> {
+    read_l2_cluster_dir(id, &sysfs_cpu_root.join(format!("cpu{id}")))
+}
+
+fn read_l2_cluster_dir(id: usize, cpu_dir: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(cpu_dir.join("cache/index2/shared_cpu_list")).ok()?;
+    let list = parse_shared_cpu_list(&raw)?;
+    if !list.contains(&id) {
+        return None;
+    }
+    list.first().copied()
+}
+
+/// Order `cpus` round-robin across L2 clusters read from `sysfs_cpu_root`, or keep the input
+/// order when `enabled` is false, sysfs is unavailable, or only 1 cluster exists.
+pub fn cluster_strided_cpus_from(
+    sysfs_cpu_root: &Path,
+    cpus: &[usize],
+    enabled: bool,
+) -> Vec<usize> {
+    if !enabled || cpus.len() < 2 {
+        return cpus.to_vec();
+    }
+    stride_by_cluster(cpus, |id| read_l2_cluster_from_sysfs(sysfs_cpu_root, id))
+}
+
+/// Order `cpus` round-robin across host L2 clusters from `/sys/devices/system/cpu` (default ON;
+/// disable with `OXE_CLUSTER_STRIDE=0`). Cleanly falls back to the input order on missing sysfs
+/// or single-cluster topologies.
+pub fn cluster_strided_cpus(cpus: &[usize]) -> Vec<usize> {
+    cluster_strided_cpus_from(
+        Path::new("/sys/devices/system/cpu"),
+        cpus,
+        cluster_stride_enabled(),
+    )
+}
+
 /// Choose the CPUs for one pool from injected platform data.
 ///
 /// `requested` is an explicit user list (`--oxe-cpus`) in the user's order, or `None` for auto
 /// selection. `allowed` is the process affinity mask as a CPU list, or `None` when it could not be
 /// read. `threads` is the caller's current thread count; auto selection never exceeds it and never
-/// pads up to it.
+/// pads up to it. When L2 cluster topology (`l2_cluster`) is present across >= 2 clusters and
+/// `OXE_CLUSTER_STRIDE` is not `0`, auto-selected CPUs are emitted round-robin across clusters.
 pub fn select(
     data: &[CpuData],
     requested: Option<&[usize]>,
     allowed: Option<&[usize]>,
     threads: usize,
 ) -> Result<Placement, PlacementError> {
+    select_with_stride(data, requested, allowed, threads, cluster_stride_enabled())
+}
+
+/// Pure form of [`select`] with explicit `cluster_stride` toggle (unit-testable without env vars).
+pub fn select_with_stride(
+    data: &[CpuData],
+    requested: Option<&[usize]>,
+    allowed: Option<&[usize]>,
+    threads: usize,
+    cluster_stride: bool,
+) -> Result<Placement, PlacementError> {
     // Merge duplicate ids. Two entries that disagree make the id a non-candidate: the sysfs tree
     // reader cannot produce this, but a caller that merges an override can.
     let mut ids: Vec<usize> = data.iter().map(|d| d.id).collect();
     ids.sort_unstable();
     ids.dedup();
-    let mut merged: Vec<(usize, bool, Option<u32>)> = Vec::with_capacity(ids.len());
+    let mut merged: Vec<(usize, bool, Option<u32>, Option<usize>)> = Vec::with_capacity(ids.len());
     let mut inconsistent: Vec<usize> = Vec::new();
     for id in ids {
         let first = *data.iter().find(|d| d.id == id).expect("id came from data");
-        let agree = data
-            .iter()
-            .all(|d| d.id != id || (d.online == first.online && d.capacity == first.capacity));
+        let agree = data.iter().all(|d| {
+            d.id != id
+                || (d.online == first.online
+                    && d.capacity == first.capacity
+                    && d.l2_cluster == first.l2_cluster)
+        });
         if agree {
-            merged.push((id, first.online, first.capacity));
+            merged.push((id, first.online, first.capacity, first.l2_cluster));
         } else {
             inconsistent.push(id);
-            merged.push((id, false, None));
+            merged.push((id, false, None, None));
         }
     }
 
     let allowed_set: Option<BTreeSet<usize>> = allowed.map(|a| a.iter().copied().collect());
     let is_allowed = |id: usize| allowed_set.as_ref().is_none_or(|s| s.contains(&id));
     let is_inconsistent = |id: usize| inconsistent.contains(&id);
-    let is_online = |id: usize| merged.iter().any(|&(i, on, _)| i == id && on);
+    let is_online = |id: usize| merged.iter().any(|&(i, on, _, _)| i == id && on);
     let capacity = |id: usize| {
         merged
             .iter()
-            .find(|&&(i, _, _)| i == id)
-            .and_then(|&(_, _, c)| c)
+            .find(|&&(i, _, _, _)| i == id)
+            .and_then(|&(_, _, c, _)| c)
+    };
+    let l2_cluster = |id: usize| {
+        merged
+            .iter()
+            .find(|&&(i, _, _, _)| i == id)
+            .and_then(|&(_, _, _, cl)| cl)
     };
     let usable = |id: usize| is_online(id) && is_allowed(id) && !is_inconsistent(id);
 
@@ -207,13 +360,13 @@ pub fn select(
 
     let offline: Vec<usize> = merged
         .iter()
-        .filter(|&&(id, on, _)| !on && !is_inconsistent(id))
-        .map(|&(id, _, _)| id)
+        .filter(|&&(id, on, _, _)| !on && !is_inconsistent(id))
+        .map(|&(id, _, _, _)| id)
         .collect();
     let not_allowed: Vec<usize> = merged
         .iter()
-        .filter(|&&(id, on, _)| on && !is_allowed(id) && !is_inconsistent(id))
-        .map(|&(id, _, _)| id)
+        .filter(|&&(id, on, _, _)| on && !is_allowed(id) && !is_inconsistent(id))
+        .map(|&(id, _, _, _)| id)
         .collect();
     if !offline.is_empty() {
         notes.push(PlacementNote::CandidatesOffline(offline));
@@ -224,8 +377,8 @@ pub fn select(
 
     let candidates: Vec<usize> = merged
         .iter()
-        .filter(|&&(id, on, _)| on && is_allowed(id) && !is_inconsistent(id))
-        .map(|&(id, _, _)| id)
+        .filter(|&&(id, on, _, _)| on && is_allowed(id) && !is_inconsistent(id))
+        .map(|&(id, _, _, _)| id)
         .collect();
     if candidates.is_empty() {
         return Err(PlacementError::NoUsableCpu);
@@ -236,7 +389,7 @@ pub fn select(
         .copied()
         .filter(|&id| capacity(id).is_none())
         .collect();
-    let cpus: Vec<usize> = if unknown.is_empty() {
+    let pool: Vec<usize> = if unknown.is_empty() {
         let fastest = candidates
             .iter()
             .map(|&id| capacity(id).expect("no unknown candidate here"))
@@ -246,12 +399,17 @@ pub fn select(
             .iter()
             .copied()
             .filter(|&id| capacity(id) == Some(fastest))
-            .take(threads)
             .collect()
     } else {
         notes.push(PlacementNote::CapacityMissing(unknown));
-        candidates.iter().copied().take(threads).collect()
+        candidates
     };
+    let ordered = if cluster_stride {
+        stride_by_cluster(&pool, l2_cluster)
+    } else {
+        pool
+    };
+    let cpus: Vec<usize> = ordered.into_iter().take(threads).collect();
     Ok(Placement { cpus, notes })
 }
 
@@ -262,6 +420,8 @@ pub fn select(
 ///   online (some platforms have no per-CPU switch).
 /// - `cpu_capacity`: the trimmed integer; a missing, empty, unparsable or `0` value is unknown
 ///   (`None`), never an error — the conservative direction is "no capacity data".
+/// - `cache/index2/shared_cpu_list`: Linux cpulist of CPUs sharing L2; missing or malformed yields
+///   `l2_cluster = None` (falls back cleanly to linear ordering).
 pub fn read_cpu_dir(id: usize, dir: &Path) -> CpuData {
     let online = match std::fs::read_to_string(dir.join("online")) {
         Ok(s) => s.trim() != "0",
@@ -271,10 +431,12 @@ pub fn read_cpu_dir(id: usize, dir: &Path) -> CpuData {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&c| c > 0);
+    let l2_cluster = read_l2_cluster_dir(id, dir);
     CpuData {
         id,
         online,
         capacity,
+        l2_cluster,
     }
 }
 
@@ -297,4 +459,167 @@ pub fn read_cpu_tree(root: &Path) -> std::io::Result<Vec<CpuData>> {
     }
     out.sort_by_key(|d| d.id);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_clustered(clusters: &[&[usize]]) -> Vec<CpuData> {
+        let mut out = Vec::new();
+        for group in clusters {
+            let cid = *group.iter().min().unwrap();
+            for &id in *group {
+                out.push(CpuData {
+                    id,
+                    online: true,
+                    capacity: Some(1024),
+                    l2_cluster: Some(cid),
+                });
+            }
+        }
+        out.sort_by_key(|d| d.id);
+        out
+    }
+
+    #[test]
+    fn parse_shared_cpu_list_handles_ranges_lists_and_invalid_inputs() {
+        assert_eq!(parse_shared_cpu_list("0-3\n"), Some(vec![0, 1, 2, 3]));
+        assert_eq!(parse_shared_cpu_list("4-7"), Some(vec![4, 5, 6, 7]));
+        assert_eq!(parse_shared_cpu_list("8-11"), Some(vec![8, 9, 10, 11]));
+        assert_eq!(parse_shared_cpu_list("0,2,4,6"), Some(vec![0, 2, 4, 6]));
+        assert_eq!(
+            parse_shared_cpu_list(" 0-1, 8-9 \n"),
+            Some(vec![0, 1, 8, 9])
+        );
+        assert_eq!(parse_shared_cpu_list("5"), Some(vec![5]));
+        assert_eq!(parse_shared_cpu_list(""), None);
+        assert_eq!(parse_shared_cpu_list("   "), None);
+        assert_eq!(parse_shared_cpu_list("3-1"), None);
+        assert_eq!(parse_shared_cpu_list("0-3,"), None);
+        assert_eq!(parse_shared_cpu_list("abc"), None);
+    }
+
+    #[test]
+    fn oryon_12c_three_cluster_striding_full_and_partial_teams() {
+        let data = mk_clustered(&[&[0, 1, 2, 3], &[4, 5, 6, 7], &[8, 9, 10, 11]]);
+
+        // Full 12-core X Elite round-robin across 3x4 L2 clusters
+        assert_eq!(
+            select_with_stride(&data, None, None, 12, true)
+                .unwrap()
+                .cpus,
+            vec![0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]
+        );
+        // Partial N = 4, 6, 8 teams span all 3 L2 clusters / memory fabric ports
+        assert_eq!(
+            select_with_stride(&data, None, None, 4, true).unwrap().cpus,
+            vec![0, 4, 8, 1]
+        );
+        assert_eq!(
+            select_with_stride(&data, None, None, 6, true).unwrap().cpus,
+            vec![0, 4, 8, 1, 5, 9]
+        );
+        assert_eq!(
+            select_with_stride(&data, None, None, 8, true).unwrap().cpus,
+            vec![0, 4, 8, 1, 5, 9, 2, 6]
+        );
+
+        // Escape hatch OXE_CLUSTER_STRIDE=0 restores linear ordering
+        assert_eq!(
+            select_with_stride(&data, None, None, 8, false)
+                .unwrap()
+                .cpus,
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            select_with_stride(&data, None, None, 12, false)
+                .unwrap()
+                .cpus,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
+
+        // Explicit user list is never reordered even with cluster topology
+        assert_eq!(
+            select_with_stride(&data, Some(&[0, 1, 2, 3]), None, 8, true)
+                .unwrap()
+                .cpus,
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn oryon_8c_two_cluster_striding_full_and_partial_teams() {
+        let data = mk_clustered(&[&[0, 1, 2, 3], &[4, 5, 6, 7]]);
+
+        assert_eq!(
+            select_with_stride(&data, None, None, 8, true).unwrap().cpus,
+            vec![0, 4, 1, 5, 2, 6, 3, 7]
+        );
+        assert_eq!(
+            select_with_stride(&data, None, None, 4, true).unwrap().cpus,
+            vec![0, 4, 1, 5]
+        );
+        assert_eq!(
+            select_with_stride(&data, None, None, 6, true).unwrap().cpus,
+            vec![0, 4, 1, 5, 2, 6]
+        );
+    }
+
+    #[test]
+    fn single_cluster_and_missing_sysfs_fallback_to_linear_order() {
+        // Single cluster: fallback cleanly to linear order
+        let single = mk_clustered(&[&[0, 1, 2, 3, 4, 5, 6, 7]]);
+        assert_eq!(
+            select_with_stride(&single, None, None, 6, true)
+                .unwrap()
+                .cpus,
+            vec![0, 1, 2, 3, 4, 5]
+        );
+
+        // Missing sysfs directory: fallback cleanly to linear order
+        let missing = std::env::temp_dir().join("oxe-sched-nonexistent-sysfs-dir");
+        let cpus: Vec<usize> = (0..12).collect();
+        assert_eq!(cluster_strided_cpus_from(&missing, &cpus, true), cpus);
+    }
+
+    #[test]
+    fn synthetic_sysfs_tree_reads_l2_shared_cpu_list_and_strides() {
+        let root = std::env::temp_dir().join(format!(
+            "oxe-sched-l2-sysfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let specs = [(0..4, "0-3\n"), (4..8, "4-7\n"), (8..12, "8-11\n")];
+        for (range, list) in specs {
+            for id in range {
+                let cdir = root.join(format!("cpu{id}"));
+                std::fs::create_dir_all(cdir.join("cache/index2")).unwrap();
+                std::fs::write(cdir.join("cpu_capacity"), "1024\n").unwrap();
+                std::fs::write(cdir.join("cache/index2/shared_cpu_list"), list).unwrap();
+            }
+        }
+        let data = read_cpu_tree(&root).unwrap();
+        assert_eq!(data.len(), 12);
+        assert_eq!(data[0].l2_cluster, Some(0));
+        assert_eq!(data[5].l2_cluster, Some(4));
+        assert_eq!(data[11].l2_cluster, Some(8));
+
+        assert_eq!(
+            select_with_stride(&data, None, None, 8, true).unwrap().cpus,
+            vec![0, 4, 8, 1, 5, 9, 2, 6]
+        );
+        let all12: Vec<usize> = (0..12).collect();
+        assert_eq!(
+            cluster_strided_cpus_from(&root, &all12, true),
+            vec![0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]
+        );
+        assert_eq!(cluster_strided_cpus_from(&root, &all12, false), all12);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
