@@ -40,6 +40,7 @@ impl GgmlType {
     pub const Q4_K: GgmlType = GgmlType(12);
     pub const Q5_K: GgmlType = GgmlType(13);
     pub const Q6_K: GgmlType = GgmlType(14);
+    pub const BF16: GgmlType = GgmlType(30);
 
     /// (name, block elements, block bytes); same table as model_inspect.py GGML_TYPES.
     pub fn info(self) -> Option<(&'static str, u64, u64)> {

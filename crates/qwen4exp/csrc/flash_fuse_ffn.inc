@@ -69,13 +69,14 @@ __attribute__((noinline)) static void fuse_scale_inplace(float * a, float s, int
 
 // A type can take this path when production would call its vec_dot with nrc = 1 for the given column count
 // (or when the weight is 8x8/4x8 i8mm repacked and nt <= 8).
-static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt) {
+static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt, bool exact = false) {
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
         return nt >= 1 && nt <= 8;
     }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     if (!tr || !tr->vec_dot || !tr->from_float) return false;
     if (w->nb[0] != ggml_type_size(w->type)) return false;
+    if (exact) return nt >= 1 && nt <= 8;
     return tr->nrows == 1 || (nt % 2) == 1;
 }
 
@@ -675,7 +676,7 @@ ggml_tensor * fuse_router_weights(ggml_context * ctx, ggml_tensor * node, int64_
 
 // Returns the custom node, or nullptr when the shapes or types are not covered (caller keeps the ggml nodes).
 ggml_tensor * fuse_build_router(ggml_context * ctx, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * w_gate_inp,
-                                int64_t n_used = N_USED) {
+                                int64_t n_used = N_USED, bool exact = false) {
     const int64_t embd = cur->ne[0];
     const int64_t n_exp = w_gate_inp->ne[1];
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float) || embd <= 0 || embd > N_EMBD || cur->ne[2] != 1 ||
@@ -684,7 +685,7 @@ ggml_tensor * fuse_build_router(ggml_context * ctx, FuseBarrier * bar, ggml_tens
     }
     const int64_t nt = cur->ne[1];
     if (nt < 1 || w_gate_inp->ne[0] != embd || n_exp <= 0 || n_exp > N_EXPERT || n_used <= 0 || n_used > N_USED ||
-        !fuse_matvec_ok(w_gate_inp, nt)) {
+        !fuse_matvec_ok(w_gate_inp, nt, exact)) {
         return nullptr;
     }
     bar->param = n_used;
@@ -838,7 +839,7 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 // Returns the custom node, or nullptr when shapes / types are not covered (caller keeps the ggml nodes).
 ggml_tensor * fuse_build_shexp_combine(ggml_context * ctx, FuseBarrier * bar, ggml_tensor * cur, ggml_tensor * moe_down,
                                        ggml_tensor * weights, ggml_tensor * w_gate, ggml_tensor * w_up,
-                                       ggml_tensor * w_down, ggml_tensor * w_gate_inp) {
+                                       ggml_tensor * w_down, ggml_tensor * w_gate_inp, bool exact = false) {
     const int64_t embd = cur->ne[0];
     if (cur->type != GGML_TYPE_F32 || cur->nb[0] != sizeof(float) || embd <= 0 || embd > N_EMBD || cur->ne[2] != 1 ||
         cur->ne[3] != 1) {
@@ -860,8 +861,8 @@ ggml_tensor * fuse_build_shexp_combine(ggml_context * ctx, FuseBarrier * bar, gg
         weights->ne[1] != n_used || weights->ne[2] != nt) {
         return nullptr;
     }
-    if (!fuse_matvec_ok(w_gate, nt) || !fuse_matvec_ok(w_up, nt) || !fuse_matvec_ok(w_down, nt) ||
-        !fuse_matvec_ok(w_gate_inp, nt)) {
+    if (!fuse_matvec_ok(w_gate, nt, exact) || !fuse_matvec_ok(w_up, nt, exact) || !fuse_matvec_ok(w_down, nt, exact) ||
+        !fuse_matvec_ok(w_gate_inp, nt, exact)) {
         return nullptr;
     }
     const FuseCombLayout L = fuse_comb_layout(nt, w_gate, w_up, w_down, w_gate_inp);
