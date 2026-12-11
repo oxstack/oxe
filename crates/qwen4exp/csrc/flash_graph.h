@@ -199,11 +199,38 @@ typedef int (*fg_npu_hc_chain_fn)(int phase, const char * w_down_name, const cha
                                   int64_t K, int64_t M, int64_t embd, int64_t hc, int64_t T,
                                   const float * xn, float * mixed,
                                   int ith, int nth, void * userdata);
+enum { FG_SHEXP_CHAIN_LAUNCH = 0, FG_SHEXP_CHAIN_WAIT = 1 };
+typedef int (*fg_npu_shexp_chain_fn)(int phase, const char * w_gu_name, const char * w_down_name,
+                                     int64_t K, int64_t M, int64_t O, int64_t T,
+                                     const float * x, float * y,
+                                     int ith, int nth, void * userdata);
+enum { FG_DIRECT_ACT_ACQUIRE = 0, FG_DIRECT_ACT_UNPACK = 1 };
+typedef int (*fg_npu_direct_act_fn)(int phase, uintptr_t xn_key, int64_t T, int64_t K,
+                                    uint16_t ** act_ptr_out, volatile uint8_t ** overflow_out,
+                                    float * unpack_dst, int ith, int nth, void * userdata);
+typedef int (*fg_vk_qsa_submit_fn)(
+    int64_t n_rows, int64_t heads, int64_t n_kvh, int64_t n_kv,
+    const float * q_data, size_t q_nb1, size_t q_nb2,
+    const uint8_t * k_data, size_t k_nb1, size_t k_nb2,
+    const uint8_t * v_data, size_t v_nb1, size_t v_nb2,
+    const int32_t * sel_data, size_t sel_nb1,
+    float scale, int v_q40,
+    int ith, int nth, void * userdata);
+typedef int (*fg_vk_qsa_wait_fn)(
+    int64_t n_rows, int64_t heads,
+    float * dst_data, size_t dst_nb1, size_t dst_nb2,
+    int ith, int nth, void * userdata);
 int fg_model_mark_npu(fg_model * m, const char * name);
 void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
 void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes);
 void fg_ctx_set_npu_hc_mix_fn(fg_ctx * c, fg_npu_hc_mix_fn fn, void * userdata);
 void fg_ctx_set_npu_hc_chain_fn(fg_ctx * c, fg_npu_hc_chain_fn fn, void * userdata);
+void fg_ctx_set_npu_shexp_chain_fn(fg_ctx * c, fg_npu_shexp_chain_fn fn, void * userdata);
+void fg_ctx_set_npu_direct_act_fn(fg_ctx * c, fg_npu_direct_act_fn fn, void * userdata);
+int fg_npu_acquire_act_ptr(fg_ctx * c, uintptr_t xn_key, int64_t T, int64_t K,
+                           uint16_t ** act_ptr_out, volatile uint8_t ** overflow_out,
+                           int ith, int nth);
+void fg_set_vk_qsa_async_fns(fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * userdata);
 int fg_model_mark_gpu(fg_model * m, const char * name);
 void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
 
@@ -226,6 +253,7 @@ int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, c
 int fg_selftest_dual_microbatch(int nth);
 int fg_selftest_hc_norm_inject(int nth);
 int fg_selftest_compact_idx(int nth);
+int fg_selftest_router_6x8(int nth, double * out4);
 
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
