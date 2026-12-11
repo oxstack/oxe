@@ -150,17 +150,26 @@ static void oxe_vl_q5k_1lane_impl(int n, float * s0, const void * vx, const void
     }
 
     const int ng = nc / 8;
+    const block_q5_Kx8 * w_base = (const block_q5_Kx8 *) vx;
+    const size_t total_blocks = (size_t) ng * nb;
+    if (total_blocks > 1) {
+        oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + 1);
+    }
+    if (nb <= 2 && total_blocks > 2) {
+        oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + 2);
+    }
     for (int x = 0; x < ng; x++) {
-        const block_q5_Kx8 * w = (const block_q5_Kx8 *) vx + (size_t) x * nb;
+        const block_q5_Kx8 * w = w_base + (size_t) x * nb;
         float32x4_t acc0 = vdupq_n_f32(0);
         float32x4_t acc1 = vdupq_n_f32(0);
 
         for (int b = 0; b < nb; b++) {
-            if (b + 1 < nb) {
-                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(&w[b + 1]);
-            } else if (x + 1 < ng) {
-                const block_q5_Kx8 * wn = (const block_q5_Kx8 *) vx + (size_t) (x + 1) * nb;
-                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(wn);
+            const size_t idx = (size_t) x * nb + b;
+            if (idx + 2 < total_blocks) {
+                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + idx + 2);
+            }
+            if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
+                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
             const float32x4_t q8_d       = vdupq_n_f32(y0[b].d);
             const float32x4_t sb_scale_0 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d)),        q8_d);
@@ -223,8 +232,17 @@ static void oxe_vl_q5k_run(int n, float * const * s, const void * vx, const void
             }
         }
     }
-    for (int x = 0; x < nc / 8; x++) {
-        const block_q5_Kx8 * w = (const block_q5_Kx8 *) vx + (size_t) x * nb;
+    const int ng = nc / 8;
+    const block_q5_Kx8 * w_base = (const block_q5_Kx8 *) vx;
+    const size_t total_blocks = (size_t) ng * nb;
+    if (total_blocks > 1) {
+        oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + 1);
+    }
+    if (nb <= 2 && total_blocks > 2) {
+        oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + 2);
+    }
+    for (int x = 0; x < ng; x++) {
+        const block_q5_Kx8 * w = w_base + (size_t) x * nb;
         float32x4_t accf[NP < 4 ? NP : 1][4];
         alignas(64) float accf_mem[NP == 4 ? NP : 1][4][4];
         if constexpr (NP == 4) {
@@ -241,10 +259,12 @@ static void oxe_vl_q5k_run(int n, float * const * s, const void * vx, const void
             }
         }
         for (int b = 0; b < nb; b++) {
-            if (b + 1 < nb) {
-                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(&w[b + 1]);
-            } else if (x + 1 < nc / 8) {
-                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>((const block_q5_Kx8 *) vx + (size_t) (x + 1) * nb);
+            const size_t idx = (size_t) x * nb + b;
+            if (idx + 2 < total_blocks) {
+                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + idx + 2);
+            }
+            if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
+                oxe_vl_prfm_block_strm<sizeof(block_q5_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
             if constexpr (NP == 4) {
                 asm volatile("" : "+m"(accf_mem));
