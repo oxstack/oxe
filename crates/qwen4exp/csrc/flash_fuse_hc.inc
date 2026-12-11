@@ -74,18 +74,21 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t embd = x->ne[0];
     const int64_t D = HC * embd;
     const int64_t R = wd->ne[1];
-    const int64_t nt = x->ne[2];
+    const int64_t nt_full = x->ne[2];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
     const int64_t n_inj = wi ? wi->ne[1] : 0;
     const int64_t OUT_W = folded ? embd : (2 * D + n_inj);
 
     GGML_ASSERT(embd > 0 && embd <= N_EMBD && D <= FUSE_D && R > 0 && R <= HC_LR && (R % 4) == 0);
     if (folded) {
-        GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == (embd + n_inj) * nt && dst->nb[0] == sizeof(float));
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == (embd + n_inj) * nt_full && dst->nb[0] == sizeof(float));
     } else {
-        GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == OUT_W && dst->ne[1] == nt && dst->nb[0] == sizeof(float));
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[0] == OUT_W && dst->ne[1] == nt_full && dst->nb[0] == sizeof(float));
     }
-    GGML_ASSERT(nt >= 1 && nt <= FUSE_MAX_TOK);
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == embd && x->ne[1] == HC && x->ne[2] == nt && x->nb[0] == sizeof(float));
+    GGML_ASSERT(nt_full >= 1 && nt_full <= FUSE_MAX_TOK);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == embd && x->ne[1] == HC && x->ne[2] == nt_full && x->nb[0] == sizeof(float));
     GGML_ASSERT(wn->type == GGML_TYPE_F32 && wn->ne[0] == embd && wn->ne[1] == HC && wn->nb[0] == sizeof(float) &&
                 wn->nb[1] == (size_t) embd * sizeof(float));
     GGML_ASSERT(wd->ne[0] == D && wd->ne[1] == R);
@@ -109,8 +112,15 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     GGML_ASSERT(ggml_row_size(vd, D) <= FUSE_QROW_MAX && ggml_row_size(vu, R) <= FUSE_QROW_MAX);
     if (ti) GGML_ASSERT(D % ggml_blck_size(vi) == 0 && ggml_row_size(vi, D) <= FUSE_QROW_MAX);
 
-    // inject shares the xn quantisation of w_down when the vec_dot_types agree
-    const bool inj_shares_d = ti && vi == vd;
+    const ggml_from_float_t qfn_d = (vd == GGML_TYPE_Q8_K && fg_is_repacked(wd) && g_repack_ops.quant_row_q8k)
+        ? (ggml_from_float_t) g_repack_ops.quant_row_q8k : (tvd ? tvd->from_float : nullptr);
+    const ggml_from_float_t qfn_u = (vu == GGML_TYPE_Q8_K && fg_is_repacked(wu) && g_repack_ops.quant_row_q8k)
+        ? (ggml_from_float_t) g_repack_ops.quant_row_q8k : (tvu ? tvu->from_float : nullptr);
+    const ggml_from_float_t qfn_i = (ti && vi == GGML_TYPE_Q8_K && fg_is_repacked(wi) && g_repack_ops.quant_row_q8k)
+        ? (ggml_from_float_t) g_repack_ops.quant_row_q8k : (tvi ? tvi->from_float : nullptr);
+
+    // inject shares the xn quantisation of w_down when the vec_dot_types and quantisers agree
+    const bool inj_shares_d = ti && vi == vd && qfn_i == qfn_d;
     const uint8_t * qbuf_i = inj_shares_d ? g_fuse_qd : g_fuse_qi;
 
     float * out = (float *) dst->data;
@@ -133,11 +143,11 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         if (nc <= 0 || gn <= 0) return;
         if (fg_is_repacked(w)) {
             const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
-            if (gn == 1 && w->type != GGML_TYPE_Q6_K) {
+            if (gn == 1 && w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q4_K) {
                 repack_gemv(w->type, (int) K, dst_base, wp, act_fn(t0), (int) nc);
             } else {
-                float * outs[6];
-                const void * acts[6];
+                float * outs[8];
+                const void * acts[8];
                 for (int64_t i = 0; i < gn; ++i) {
                     outs[i] = dst_base + i * dst_stride;
                     acts[i] = act_fn(t0 + i);
@@ -168,8 +178,8 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                          auto && act_fn, float * dst_base, int64_t dst_stride, int64_t r0, int64_t r1, float scale) {
         if (r1 <= r0) return;
         const int64_t nc = r1 - r0;
-        for (int64_t t0 = 0; t0 < nt; t0 += 6) {
-            const int64_t gn = std::min<int64_t>(6, nt - t0);
+        for (int64_t t0 = 0; t0 < nt; t0 += 8) {
+            const int64_t gn = std::min<int64_t>(8, nt - t0);
             hc_matvec_slice(w, tr, K, act_fn, dst_base + t0 * dst_stride + r0, dst_stride, r0, nc, t0, gn, scale);
         }
     };
@@ -201,10 +211,10 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
             for (; i0 < embd; ++i0) yr[i0] = (xr[i0] * scale) * wr[i0];
             if (vd != GGML_TYPE_F32) {
-                tvd->from_float(yr, g_fuse_qd + t * qd_row_sz + hc * qd_hc_sz, embd);
+                qfn_d(yr, g_fuse_qd + t * qd_row_sz + hc * qd_hc_sz, embd);
             }
             if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
-                tvi->from_float(yr, g_fuse_qi + t * qi_row_sz + hc * qi_hc_sz, embd);
+                qfn_i(yr, g_fuse_qi + t * qi_row_sz + hc * qi_hc_sz, embd);
             }
         }
         bar->wait(ith, nth); // barrier 1
@@ -234,10 +244,10 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 vst1q_f32(yr + j, vmulq_f32(vmulq_f32(vld1q_f32(xr + j), vs), vld1q_f32(wr + j)));
             }
             if (vd != GGML_TYPE_F32) {
-                tvd->from_float(yr, g_fuse_qd + ggml_row_size(vd, k), kn);
+                qfn_d(yr, g_fuse_qd + ggml_row_size(vd, k), kn);
             }
             if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
-                tvi->from_float(yr, g_fuse_qi + ggml_row_size(vi, k), kn);
+                qfn_i(yr, g_fuse_qi + ggml_row_size(vi, k), kn);
             }
         }
         bar->wait(ith, nth); // barrier 2
@@ -273,10 +283,10 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
         // (b) quantise xn for the matvec operands that are not F32 (must use vec_dot_type's from_float, e.g. Q8_K for Q4_K/Q5_K/Q6_K!)
         if (vd != GGML_TYPE_F32) {
-            fuse_quant_part(vd, tvd->from_float, xn_buf, xn_stride, g_fuse_qd, D, nt, ith, nth);
+            fuse_quant_part(vd, qfn_d, xn_buf, xn_stride, g_fuse_qd, D, nt, ith, nth);
         }
         if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
-            fuse_quant_part(vi, tvi->from_float, xn_buf, xn_stride, g_fuse_qi, D, nt, ith, nth);
+            fuse_quant_part(vi, qfn_i, xn_buf, xn_stride, g_fuse_qi, D, nt, ith, nth);
         }
         bar->wait(ith, nth); // barrier 3
     }
@@ -286,7 +296,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     fuse_split(R, ith, nth, align_d, lo, hi);
     hc_matvec(wd, td, D, [&](int64_t t) { return xq_row(vd, g_fuse_qd, t); }, g_fuse_pre, R, lo, hi, sc);
     if (wi && ith == nth - 1) {
-        float * inj_dst = folded ? (out + embd * nt) : (out + 2 * D);
+        float * inj_dst = folded ? (out + embd * nt_full) : (out + 2 * D);
         const int64_t inj_stride = folded ? n_inj : OUT_W;
         hc_matvec(wi, ti, D, [&](int64_t t) { return xq_row(vi, qbuf_i, t); }, inj_dst, inj_stride, 0, n_inj, sc);
     }
@@ -298,7 +308,7 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     for (int64_t t = ith; t < nt; t += nth) {
         ggml_vec_silu_f32((int) R, g_fuse_lo + t * R, g_fuse_pre + t * R);
         if (vu != GGML_TYPE_F32) {
-            tvu->from_float(g_fuse_lo + t * R, g_fuse_qu + t * qu_stride, R);
+            qfn_u(g_fuse_lo + t * R, g_fuse_qu + t * qu_stride, R);
         }
     }
     bar->wait(ith, nth); // barrier 5 (3 in folded mode)
@@ -306,12 +316,20 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     // (f) gate rows (or folded gate + hc_pre_gated directly into contiguous mixed [embd, nt])
     const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 4;
     if (folded) {
+        fg_ctx * tap_c = (bar && bar->tap_slot >= 0) ? (fg_ctx *) bar->tap_ctx : nullptr;
+        const bool do_tap = tap_c && tap_c->dflash_taps.active && bar->tap_slot < tap_c->dflash_taps.n_taps &&
+                            !tap_c->dflash_taps.buf.empty();
+        const int64_t tap_stride = do_tap ? (int64_t) tap_c->dflash_taps.n_taps * embd : 0;
+        const int64_t tap_skip = do_tap ? tap_c->dflash_taps.last_skip : 0;
+        const int64_t tap_tok_off = do_tap ? bar->tap_tok_off : 0;
+        float * tap_base = do_tap ? (tap_c->dflash_taps.buf.data() + (size_t) bar->tap_slot * (size_t) embd) : nullptr;
+
         int64_t e0 = 0, e1 = 0;
         fuse_split(embd, ith, nth, align_u, e0, e1);
         constexpr int64_t EB = 256;
-        alignas(64) float gtmp[HC][6 * EB];
-        for (int64_t t0 = 0; t0 < nt; t0 += 6) {
-            const int64_t gn = std::min<int64_t>(6, nt - t0);
+        alignas(64) float gtmp[HC][8 * EB];
+        for (int64_t t0 = 0; t0 < nt; t0 += 8) {
+            const int64_t gn = std::min<int64_t>(8, nt - t0);
             for (int64_t eb0 = e0; eb0 < e1; eb0 += EB) {
                 const int64_t en = std::min<int64_t>(EB, e1 - eb0);
                 for (int64_t s = 0; s < HC; ++s) {
@@ -328,6 +346,10 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     const float * g2 = gtmp[2] + ti_idx * en;
                     const float * g3 = gtmp[3] + ti_idx * en;
                     float * yp = out + t * embd + eb0;
+                    const int64_t gtok = tap_tok_off + t;
+                    float * tp = (do_tap && gtok >= tap_skip)
+                        ? (tap_base + (size_t) (gtok - tap_skip) * (size_t) tap_stride + (size_t) eb0)
+                        : nullptr;
                     int64_t i = 0;
 #if defined(__ARM_NEON)
                     const float32x4_t vinv = vdupq_n_f32(sc);
@@ -336,13 +358,17 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         acc = vfmaq_f32(acc, vld1q_f32(x1 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g1 + i)));
                         acc = vfmaq_f32(acc, vld1q_f32(x2 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g2 + i)));
                         acc = vfmaq_f32(acc, vld1q_f32(x3 + i), fg_neon_sigmoid_f32x4(vld1q_f32(g3 + i)));
-                        vst1q_f32(yp + i, vmulq_f32(acc, vinv));
+                        const float32x4_t res_v = vmulq_f32(acc, vinv);
+                        vst1q_f32(yp + i, res_v);
+                        if (tp) vst1q_f32(tp + i, res_v);
                     }
 #endif
                     for (; i < en; ++i) {
                         const float acc = x0[i] / (1.0f + expf(-g0[i])) + x1[i] / (1.0f + expf(-g1[i]))
                                         + x2[i] / (1.0f + expf(-g2[i])) + x3[i] / (1.0f + expf(-g3[i]));
-                        yp[i] = acc * sc;
+                        const float v = acc * sc;
+                        yp[i] = v;
+                        if (tp) tp[i] = v;
                     }
                 }
             }
@@ -358,11 +384,11 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 bool fuse_w_ok(int64_t nt, const ggml_tensor * w) {
     if (!w) return true;
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 6;
+        return nt >= 1 && nt <= 8;
     }
     switch (w->type) {
         case GGML_TYPE_F32:
-            return nt < 4;
+            return nt <= 8;
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
             return nt == 1;

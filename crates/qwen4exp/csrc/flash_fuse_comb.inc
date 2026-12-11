@@ -53,22 +53,33 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * blk = dst->src[1]; // block_out [N_EMBD, nt]
     const ggml_tensor * inj = dst->src[2]; // inject    [HC, nt]
     const int64_t embd = dst->ne[0];
-    const int64_t nt = dst->ne[2];
+    const int64_t nt_full = dst->ne[2];
+    const int64_t nt = (bar && bar->active_lanes)
+        ? std::min<int64_t>(nt_full, std::max<int64_t>(1, bar->active_lanes->load(std::memory_order_relaxed)))
+        : nt_full;
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && embd > 0 && embd <= N_EMBD && dst->ne[1] == HC && dst->ne[3] == 1);
     GGML_ASSERT(dst->nb[0] == sizeof(float) && dst->nb[1] == (size_t) embd * sizeof(float) &&
                 dst->nb[2] == (size_t) embd * HC * sizeof(float));
-    GGML_ASSERT(nt >= 1 && nt <= COMB_MAX_TOK);
-    GGML_ASSERT(res->type == GGML_TYPE_F32 && res->ne[0] == embd && res->ne[1] == HC && res->ne[2] == nt);
-    GGML_ASSERT(blk->type == GGML_TYPE_F32 && blk->ne[0] == embd && blk->ne[1] == nt && blk->ne[2] == 1);
-    GGML_ASSERT(inj->type == GGML_TYPE_F32 && inj->ne[0] == HC && inj->ne[1] == nt);
+    GGML_ASSERT(nt_full >= 1 && nt_full <= COMB_MAX_TOK);
+    GGML_ASSERT(res->type == GGML_TYPE_F32 && res->ne[0] == embd && res->ne[1] == HC && res->ne[2] == nt_full);
+    GGML_ASSERT(blk->type == GGML_TYPE_F32 && blk->ne[0] == embd && blk->ne[1] == nt_full && blk->ne[2] == 1);
+    GGML_ASSERT(inj->type == GGML_TYPE_F32 && inj->ne[0] == HC && inj->ne[1] == nt_full);
 
     float * out = (float *) dst->data;
     int64_t lo = 0, hi = 0;
 
+    // Optional DFlash2 hc_stream_mean tap target (`0.25 * sum_{s=0..3} out[d, s, t]`).
+    fg_ctx * tap_c = (bar && bar->tap_slot >= 0) ? (fg_ctx *) bar->tap_ctx : nullptr;
+    const bool do_tap = tap_c && tap_c->dflash_taps.active && bar->tap_slot < tap_c->dflash_taps.n_taps &&
+                        !tap_c->dflash_taps.buf.empty();
+    const int64_t tap_stride = do_tap ? (int64_t) tap_c->dflash_taps.n_taps * embd : 0;
+    const int64_t tap_skip = do_tap ? tap_c->dflash_taps.last_skip : 0;
+    const int64_t tap_tok_off = do_tap ? bar->tap_tok_off : 0;
+    float * tap_base = do_tap ? (tap_c->dflash_taps.buf.data() + (size_t) bar->tap_slot * (size_t) embd) : nullptr;
+
     // (A) w[t, hc] = 2 * sigmoid(inject[hc, t]): at most COMB_MAX_TOK * HC (64) floats, so each
     // thread computes its own stack copy in ~20 ns with ZERO barrier (saves 80 spin barriers/step).
-    (void) bar;
     float w_loc[COMB_MAX_TOK * HC];
     for (int64_t t = 0; t < nt; ++t) {
         const char * ip = (const char *) inj->data + t * inj->nb[1];
@@ -83,6 +94,55 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 #if defined(__ARM_NEON)
     if (blk->nb[0] == sizeof(float) && res->nb[0] == sizeof(float) && (embd & 3) == 0) {
         const int64_t nvec = embd / 4;
+        if (do_tap) {
+            // Compute all 4 streams for each (t, v) in registers, store bitwise-exact `out`, and
+            // piggyback `hc_stream_mean = 0.25 * sum_{s=0..3} out[d, s, t]` with ZERO extra barrier!
+            const int64_t total_units = nt * nvec;
+            fuse_split(total_units, ith, nth, 1, lo, hi);
+            const float32x4_t vq = vdupq_n_f32(0.25f);
+            int64_t u = lo;
+            while (u < hi) {
+                const int64_t t = u / nvec;
+                const int64_t v0 = u - t * nvec;
+                const int64_t v1 = std::min(nvec, v0 + (hi - u));
+                const float * bp = (const float *) ((const char *) blk->data + t * blk->nb[1]);
+                const float * rp0 = (const float *) ((const char *) res->data + 0 * res->nb[1] + t * res->nb[2]);
+                const float * rp1 = (const float *) ((const char *) res->data + 1 * res->nb[1] + t * res->nb[2]);
+                const float * rp2 = (const float *) ((const char *) res->data + 2 * res->nb[1] + t * res->nb[2]);
+                const float * rp3 = (const float *) ((const char *) res->data + 3 * res->nb[1] + t * res->nb[2]);
+                float * op0 = out + (t * HC + 0) * embd;
+                float * op1 = out + (t * HC + 1) * embd;
+                float * op2 = out + (t * HC + 2) * embd;
+                float * op3 = out + (t * HC + 3) * embd;
+                const float32x4_t vw0 = vdupq_n_f32(w_loc[t * HC + 0]);
+                const float32x4_t vw1 = vdupq_n_f32(w_loc[t * HC + 1]);
+                const float32x4_t vw2 = vdupq_n_f32(w_loc[t * HC + 2]);
+                const float32x4_t vw3 = vdupq_n_f32(w_loc[t * HC + 3]);
+                const int64_t gtok = tap_tok_off + t;
+                float * tp = (gtok >= tap_skip) ? (tap_base + (size_t) (gtok - tap_skip) * (size_t) tap_stride) : nullptr;
+                for (int64_t v = v0; v < v1; ++v) {
+                    const int64_t i0 = v * 4;
+                    const float32x4_t bv = vld1q_f32(bp + i0);
+                    float32x4_t p0 = vmulq_f32(bv, vw0); __asm__ __volatile__("" : "+w"(p0));
+                    float32x4_t p1 = vmulq_f32(bv, vw1); __asm__ __volatile__("" : "+w"(p1));
+                    float32x4_t p2 = vmulq_f32(bv, vw2); __asm__ __volatile__("" : "+w"(p2));
+                    float32x4_t p3 = vmulq_f32(bv, vw3); __asm__ __volatile__("" : "+w"(p3));
+                    const float32x4_t o0 = vaddq_f32(p0, vld1q_f32(rp0 + i0));
+                    const float32x4_t o1 = vaddq_f32(p1, vld1q_f32(rp1 + i0));
+                    const float32x4_t o2 = vaddq_f32(p2, vld1q_f32(rp2 + i0));
+                    const float32x4_t o3 = vaddq_f32(p3, vld1q_f32(rp3 + i0));
+                    vst1q_f32(op0 + i0, o0);
+                    vst1q_f32(op1 + i0, o1);
+                    vst1q_f32(op2 + i0, o2);
+                    vst1q_f32(op3 + i0, o3);
+                    if (tp) {
+                        vst1q_f32(tp + i0, vmulq_f32(vaddq_f32(vaddq_f32(o0, o1), vaddq_f32(o2, o3)), vq));
+                    }
+                }
+                u += (v1 - v0);
+            }
+            return;
+        }
         const int64_t total_rows = nt * HC;
         const int64_t total_units = total_rows * nvec;
         fuse_split(total_units, ith, nth, 1, lo, hi);
@@ -109,6 +169,29 @@ void fuse_hc_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         return;
     }
 #endif
+    if (do_tap) {
+        const int64_t nr_t = embd * nt;
+        fuse_split(nr_t, ith, nth, 1, lo, hi);
+        for (int64_t ir = lo; ir < hi; ++ir) {
+            const int64_t i0 = ir % embd;
+            const int64_t t = ir / embd;
+            const float xv = *(const float *) ((const char *) blk->data + i0 * blk->nb[0] + t * blk->nb[1]);
+            float acc = 0.0f;
+            for (int64_t idst = 0; idst < HC; ++idst) {
+                const float pv = w_loc[t * HC + idst];
+                const float rv = *(const float *) ((const char *) res->data + i0 * res->nb[0] + idst * res->nb[1] + t * res->nb[2]);
+                const float p = fuse_comb_round(xv * pv);
+                const float ov = p + rv;
+                out[(t * HC + idst) * embd + i0] = ov;
+                acc += ov;
+            }
+            const int64_t gtok = tap_tok_off + t;
+            if (gtok >= tap_skip) {
+                tap_base[(size_t) (gtok - tap_skip) * (size_t) tap_stride + (size_t) i0] = 0.25f * acc;
+            }
+        }
+        return;
+    }
     const int64_t nr = embd * HC * nt;
     fuse_split(nr, ith, nth, 1, lo, hi);
     for (int64_t ir = lo; ir < hi; ++ir) {
