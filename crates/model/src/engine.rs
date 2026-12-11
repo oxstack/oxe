@@ -403,6 +403,9 @@ struct ThreadState {
     /// attention: q + gate rows (global index, own heads), roped q, K for the current position
     qg: Vec<f32>,
     q: Vec<f32>,
+    /// Row-split `AttnQkvRowSplit`: thread-local packed Q columns (allocated lazily on lane 0 only).
+    aq16_local: Vec<u16>,
+    aq8_local: Vec<u8>,
     kn: Vec<f32>,
     k16: Vec<u16>,
     q16: Vec<u16>,
@@ -627,6 +630,9 @@ pub struct Engine<'a> {
     x1: LBuf<f32>,
     o: LBuf<f32>,
     kraw: LBuf<f32>,
+    /// Row-split `AttnQkvRowSplit`: shared raw Q & gate rows per lane (empty when not row-split).
+    qraw: LBuf<f32>,
+    graw: LBuf<f32>,
     router: LBuf<f32>,
     hsh: LBuf<f32>,
     hsh_q: LBuf<u8>,
@@ -1352,6 +1358,9 @@ impl<'a> Engine<'a> {
         let x1 = c.lanes::<f32>(d.n_embd, lanes);
         let o = c.lanes::<f32>(d.ssm_d_inner.max(att_width), lanes);
         let kraw = c.lanes::<f32>(d.n_head_kv * hd, lanes);
+        let row_split_qkv = plan.has_row_split_qkv();
+        let qraw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
+        let graw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
         let router = c.lanes::<f32>(d.n_expert, lanes);
         // the shared expert's h row, or the dense FFN's (a model has one of the two)
         let ff_row = d.ff_shexp.max(d.ff_dense);
@@ -1465,6 +1474,8 @@ impl<'a> Engine<'a> {
             tmpn: vec![0.0; hv.max(hd)],
             qg: vec![0.0; 2 * att_width],
             q: vec![0.0; att_width],
+            aq16_local: Vec::new(),
+            aq8_local: Vec::new(),
             kn: vec![0.0; hd],
             k16: vec![0; d.n_head_kv * hd],
             q16: vec![0; hd],
@@ -1587,6 +1598,8 @@ impl<'a> Engine<'a> {
             x1: lf(x1),
             o: lf(o),
             kraw: lf(kraw),
+            qraw: lf(qraw),
+            graw: lf(graw),
             router: lf(router),
             hsh: lf(hsh),
             hsh_q: lu(hsh_q),
@@ -1909,9 +1922,15 @@ impl<'a> Engine<'a> {
             0
         };
         let moe_saved = if self.moe_fused && self.trace.is_none() {
-            (0..self.plan.desc.n_layer)
-                .filter(|&il| !self.plan.desc.layer_is_dense(il))
-                .count()
+            let d = &self.plan.desc;
+            let nt = self.plan.nthreads;
+            // Hybrid Wave-1 + Wave-2 cooperative split (k > nt && k % nt != 0) uses 1 internal
+            // barrier per MoE layer (net 0 barrier delta vs unfused, full 12-core balance).
+            if d.n_expert_used > nt && d.n_expert_used % nt != 0 {
+                0
+            } else {
+                (0..d.n_layer).filter(|&il| !d.layer_is_dense(il)).count()
+            }
         } else {
             0
         };
@@ -2969,6 +2988,7 @@ impl<'a> Engine<'a> {
         }
         let use_moe_fused = self.moe_fused && self.trace.is_none();
         let mut pending_moe_reduce: Option<usize> = None;
+        let mut qkv_row_split = false;
         for phase in run.phases {
             if phase.kind == PhaseKind::MoeDown && use_moe_fused {
                 continue;
@@ -3021,9 +3041,41 @@ impl<'a> Engine<'a> {
                         k_rows.clone(),
                         v_rows.clone(),
                     );
+                    qkv_row_split = false;
+                }
+                (
+                    PhaseKind::AttnQkv,
+                    Work::AttnQkvRowSplit {
+                        q_rows,
+                        k_rows,
+                        v_rows,
+                        ..
+                    },
+                ) => {
+                    if let Some(prev_l) = pending_moe_reduce.take() {
+                        self.moe_reduce_into_xin(tss, prev_l, tid);
+                    } else {
+                        for (ln, ts) in tss.iter_mut().enumerate() {
+                            self.layer_entry(ts, l, run.toks[ln], ln);
+                        }
+                    }
+                    self.attn_qkv_row_split(
+                        tss,
+                        l,
+                        tid,
+                        run.pos0,
+                        q_rows.clone(),
+                        k_rows.clone(),
+                        v_rows.clone(),
+                    );
+                    qkv_row_split = true;
                 }
                 (PhaseKind::AttnCore, Work::AttnCore { qheads }) => {
-                    self.attn_core(ctx, tss, l, run.pos0, qheads.clone())
+                    let rs = std::mem::take(&mut qkv_row_split);
+                    if rs {
+                        self.attn_qkv_post(tss, l, qheads.clone());
+                    }
+                    self.attn_core(ctx, tss, l, run.pos0, qheads.clone(), rs)
                 }
                 (PhaseKind::AttnOut, Work::AttnOut { rows }) => {
                     self.mixer_out(tss, l, tid, rows.clone())
@@ -3036,7 +3088,7 @@ impl<'a> Engine<'a> {
                 }
                 (PhaseKind::MoeGateUp, Work::MoeGateUp { units }) => {
                     if use_moe_fused {
-                        self.moe_fused_run(tss, l, tid);
+                        self.moe_fused_run(ctx, tss, l, tid);
                         pending_moe_reduce = Some(l);
                     } else {
                         self.moe_gate_up(tss, l, tid, units.clone());
@@ -3854,6 +3906,113 @@ impl<'a> Engine<'a> {
         self.attn_kv(tss, l, pos0, k_rows, v_rows);
     }
 
+    /// Row-split `AttnQkv` (when `n_head % nthreads != 0 && attn_gate_separate`): splits `attn_q`
+    /// and `attn_gate` evenly by 8-row groups into shared `qraw`/`graw` before the existing
+    /// `AttnQkv` barrier; RoPE and pack then run in `attn_qkv_post` / `attn_core_tiled`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_qkv_row_split(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        tid: usize,
+        pos0: usize,
+        q_rows: Range<usize>,
+        k_rows: Range<usize>,
+        v_rows: Range<usize>,
+    ) {
+        let d = &self.plan.desc;
+        let lt = self.layer(l);
+        let Mixer::Attention { q, gate, .. } = lt.mixer else {
+            unreachable!()
+        };
+        let gate_tid = gate.expect("AttnQkvRowSplit requires separate attn_gate");
+        for ts in tss.iter_mut() {
+            self.norm(ts, None, lt.attn_norm);
+        }
+        if tid == 0 && self.trace.is_some() {
+            self.tr("attn_norm", Some(l), d.n_embd, 0, &tss[0].xn.clone());
+        }
+        if !q_rows.is_empty() {
+            let wq = *self.w(q);
+            self.mv_xn_lanes(tss, &wq, 0, q_rows.clone(), |ln, _| {
+                self.qraw.ptr_at(ln, q_rows.start)
+            });
+            let wg = *self.w(gate_tid);
+            self.mv_xn_lanes(tss, &wg, 0, q_rows.clone(), |ln, _| {
+                self.graw.ptr_at(ln, q_rows.start)
+            });
+        }
+        self.attn_kv(tss, l, pos0, k_rows, v_rows);
+    }
+
+    /// Post-barrier Q norm + NeoX RoPE + gate sigmoid for `AttnQkvRowSplit` (runs at the start of
+    /// `AttnCore` after the existing `AttnQkv` barrier; `agate` is read only after `AttnCore`'s
+    /// internal barrier).
+    fn attn_qkv_post(&self, tss: &mut [ThreadState], l: usize, qheads: Range<usize>) {
+        let d = &self.plan.desc;
+        let lt = self.layer(l);
+        let Mixer::Attention { q_norm, .. } = lt.mixer else {
+            unreachable!()
+        };
+        let hd = d.head_dim;
+        let eps = d.rms_eps;
+        let wqn = q_norm.map(|id| self.w(id).f32_slice());
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            // SAFETY: rope cache read-only; qraw/graw complete since the AttnQkv barrier.
+            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            for h in qheads.clone() {
+                // SAFETY: qraw/graw complete since the AttnQkv barrier, read-only here.
+                let qr = unsafe { self.qraw.at(ln, h * hd..(h + 1) * hd) };
+                let gr = unsafe { self.graw.at(ln, h * hd..(h + 1) * hd) };
+                ts.qg[h * hd..(h + 1) * hd].copy_from_slice(gr);
+                if let Some(wqn) = wqn {
+                    ops::rms_norm_mul(qr, wqn, &mut ts.q[h * hd..(h + 1) * hd], eps);
+                    if self.trace.is_some() {
+                        self.tr(
+                            "Qcur_normed",
+                            Some(l),
+                            d.n_head * hd,
+                            h * hd,
+                            &ts.q[h * hd..(h + 1) * hd].to_vec(),
+                        );
+                    }
+                } else {
+                    ts.q[h * hd..(h + 1) * hd].copy_from_slice(qr);
+                }
+                // SAFETY: q head of hd floats; cache of n_rot floats.
+                unsafe {
+                    ffi::oxe_rope_neox_inplace(
+                        ts.q[h * hd..].as_mut_ptr(),
+                        d.n_rot as i32,
+                        cache.as_ptr(),
+                    )
+                };
+                if self.attn_tiled || self.kv.any8() {
+                    let c = self.acol(h, ln);
+                    // SAFETY: column (lane ln, head h) of agate is written only by the owner of
+                    // query head h and read after at least one internal barrier inside AttnCore.
+                    unsafe {
+                        ops::sigmoid(
+                            &ts.qg[h * hd..(h + 1) * hd],
+                            self.agate.at(c * hd..(c + 1) * hd),
+                        );
+                    }
+                }
+            }
+            if self.trace.is_some() {
+                let r = qheads.start * hd..qheads.end * hd;
+                self.tr("attn_gate_proj", Some(l), d.n_head * hd, r.start, &ts.qg[r]);
+                self.tr(
+                    "Qcur",
+                    Some(l),
+                    d.n_head * hd,
+                    qheads.start * hd,
+                    &ts.q[qheads.start * hd..qheads.end * hd].to_vec(),
+                );
+            }
+        }
+    }
+
     /// Raw K rows of every lane into kraw (normalised and roped after the barrier, see
     /// [`Engine::write_k`]) and V rows straight into the (transposed) V cache at pos0 + lane.
     fn attn_kv(
@@ -3974,6 +4133,7 @@ impl<'a> Engine<'a> {
         l: usize,
         pos0: usize,
         qheads: Range<usize>,
+        qkv_row_split: bool,
     ) {
         // the same decision on every thread (same run); tiled and per-head are bit-identical,
         // fused (opt-in) is its own class with its own cutoffs
@@ -3981,7 +4141,7 @@ impl<'a> Engine<'a> {
         if self.fused_at(last, tss.len()) || self.tiled_at(last) {
             #[cfg(any(test, feature = "f32-reference"))]
             if self.attn_check.is_some() && self.attn_ref.is_none() {
-                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone());
+                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split);
                 #[cfg(test)]
                 if self.fused_degrade != 0.0 && self.attn_fused() {
                     self.degrade_fused(ctx, tss.len(), qheads.clone());
@@ -3990,10 +4150,10 @@ impl<'a> Engine<'a> {
             }
             #[cfg(test)]
             if self.fused_degrade != 0.0 && self.attn_fused() {
-                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone());
+                self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split);
                 return self.degrade_fused(ctx, tss.len(), qheads);
             }
-            return self.attn_core_tiled(ctx, tss, l, pos0, qheads);
+            return self.attn_core_tiled(ctx, tss, l, pos0, qheads, qkv_row_split);
         }
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -4089,10 +4249,11 @@ impl<'a> Engine<'a> {
         l: usize,
         pos0: usize,
         qheads: Range<usize>,
+        qkv_row_split: bool,
     ) {
         let d = &self.plan.desc;
         let lt = self.layer(l);
-        let Mixer::Attention { k_norm, .. } = lt.mixer else {
+        let Mixer::Attention { q_norm, k_norm, .. } = lt.mixer else {
             unreachable!()
         };
         let (tid, nth) = (ctx.tid, ctx.nthreads);
@@ -4106,6 +4267,52 @@ impl<'a> Engine<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let wkn = k_norm.map(|id| self.w(id).f32_slice());
         let last = pos0 + nl - 1;
+        // Row-split AttnQkv: pack every thread's local Q columns (f16 + optional Q8_0) from shared
+        // qraw (complete since the AttnQkv barrier), matching the per-thread K prologue below with
+        // zero extra barrier and zero data races.
+        if qkv_row_split {
+            let wqn = q_norm.map(|id| self.w(id).f32_slice());
+            let need16 = self.lanes * d.n_head * hd;
+            let rb = kv8::row_bytes(hd);
+            let need8 = if self.kv.k8() {
+                self.lanes * d.n_head * rb
+            } else {
+                0
+            };
+            let ts0 = &mut tss[0];
+            if ts0.aq16_local.len() < need16 {
+                ts0.aq16_local.resize(need16, 0);
+            }
+            if need8 > 0 && ts0.aq8_local.len() < need8 {
+                ts0.aq8_local.resize(need8, 0);
+            }
+            for ln in 0..nl {
+                // SAFETY: rope cache read-only; qraw complete since AttnQkv barrier.
+                let cache = unsafe { self.rope.at(ln, 0..hd) };
+                for h in 0..d.n_head {
+                    let qr = unsafe { self.qraw.at(ln, h * hd..(h + 1) * hd) };
+                    let qbuf = &mut ts0.tmp[..hd];
+                    if let Some(wqn) = wqn {
+                        ops::rms_norm_mul(qr, wqn, qbuf, d.rms_eps);
+                    } else {
+                        qbuf.copy_from_slice(qr);
+                    }
+                    // SAFETY: qbuf has hd floats; cache has n_rot floats.
+                    unsafe {
+                        ffi::oxe_rope_neox_inplace(
+                            qbuf.as_mut_ptr(),
+                            d.n_rot as i32,
+                            cache.as_ptr(),
+                        );
+                    }
+                    let c = self.acol(h, ln);
+                    ops::fp32_to_fp16(qbuf, &mut ts0.aq16_local[c * hd..(c + 1) * hd]);
+                    if need8 > 0 {
+                        kv8::quant_row(qbuf, &mut ts0.aq8_local[c * rb..(c + 1) * rb]);
+                    }
+                }
+            }
+        }
         // K rows of this run's positions: computed by every thread (identical bits, as in the
         // per-head path), kept locally for the scores and stored by the designated writer (the
         // owner of query head kvh*group). Nobody reads these cache rows during this run.
@@ -4159,7 +4366,7 @@ impl<'a> Engine<'a> {
             return self.attn_core_ref(ctx, tss, f, l, pos0, qheads);
         }
         if self.fused_at(last, nl) {
-            return self.attn_core_fused(ctx, tss, ai, pos0);
+            return self.attn_core_fused(ctx, tss, ai, pos0, qkv_row_split);
         }
         // [1] scores: rows (kvh, p) for p <= last, split evenly over the threads
         let rows = last + 1;
@@ -4173,9 +4380,15 @@ impl<'a> Engine<'a> {
             let fused_k = self.kv.k8() && self.kv8_fused;
             if fused_k {
                 let rb = kv8::row_bytes(hd);
+                let aq8_base = if qkv_row_split {
+                    tss[0].aq8_local.as_ptr()
+                } else {
+                    self.aq8.ptr_at(0) as *const u8
+                };
                 // fused int8: Q8_0 K rows x Q8_0 query columns (ggml vec_dot_q8_0_q8_0 per element)
-                // SAFETY: cache rows < pos0 complete and read-only; aq8 complete (AttnQkv barrier);
-                // score columns of rows a..b are written only by this thread; local rows are ours.
+                // SAFETY: cache rows < pos0 complete and read-only; aq8 complete (AttnQkv barrier
+                // or local prologue); score columns of rows a..b are written only by this thread;
+                // local rows are ours.
                 unsafe {
                     if a < b.min(pos0) {
                         ffi::oxe_dot_q8_tile(
@@ -4183,7 +4396,7 @@ impl<'a> Engine<'a> {
                             self.kcache8.ptr_at(self.k8row(ai, kvh, a)),
                             rb as i64,
                             (b.min(pos0) - a) as i32,
-                            self.aq8.ptr_at(c0 * rb),
+                            aq8_base.add(c0 * rb),
                             rb as i64,
                             (nl * group) as i32,
                             self.akq.ptr_at(c0 * self.acs + a),
@@ -4199,7 +4412,7 @@ impl<'a> Engine<'a> {
                             tss[i].kq8[kvh * rb..].as_ptr(),
                             rb as i64,
                             1,
-                            self.aq8.ptr_at((c0 + i * group) * rb),
+                            aq8_base.add((c0 + i * group) * rb),
                             rb as i64,
                             ((nl - i) * group) as i32,
                             self.akq.ptr_at((c0 + i * group) * self.acs + p),
@@ -4213,6 +4426,12 @@ impl<'a> Engine<'a> {
             if self.kv.k8() && a < b.min(pos0) {
                 // int8 cache rows (< pos0), first version: dequantised in chunks into this
                 // thread's f16 scratch
+                let ts0 = &mut tss[0];
+                let aq16_c0 = if qkv_row_split {
+                    unsafe { ts0.aq16_local.as_ptr().add(c0 * hd) }
+                } else {
+                    self.aq16.ptr_at(c0 * hd) as *const u16
+                };
                 // SAFETY: as below; the scratch is this thread's.
                 unsafe {
                     kv8::scores_q8(
@@ -4220,12 +4439,12 @@ impl<'a> Engine<'a> {
                         hd,
                         a,
                         b.min(pos0),
-                        self.aq16.ptr_at(c0 * hd),
+                        aq16_c0,
                         hd,
                         nl * group,
                         self.akq.ptr_at(c0 * self.acs + a),
                         self.acs,
-                        &mut tss[0].kv8s,
+                        &mut ts0.kv8s,
                         !d.has_qk_norm,
                     );
                 }
@@ -4235,19 +4454,24 @@ impl<'a> Engine<'a> {
             } else {
                 ffi::oxe_dot_f16_tile_f32
             };
+            let aq16_base = if qkv_row_split {
+                tss[0].aq16_local.as_ptr()
+            } else {
+                self.aq16.ptr_at(0) as *const u16
+            };
             // cache rows (< pos0): every lane attends to them
             let mut p = if self.kv.k8() { b.min(pos0).max(a) } else { a };
             while p < b.min(pos0) {
                 let pe = (p + RB).min(b.min(pos0));
                 // SAFETY: cache rows < pos0 complete and read-only; q16 complete (AttnQkv
-                // barrier); score columns of rows p..pe are written only by this thread.
+                // barrier or local prologue); score columns of rows p..pe are written only by this thread.
                 unsafe {
                     dot_fn(
                         hd as i32,
                         self.kcache.ptr_at(kbase + p * hd),
                         hd as i64,
                         (pe - p) as i32,
-                        self.aq16.ptr_at(c0 * hd),
+                        aq16_base.add(c0 * hd),
                         hd as i64,
                         (nl * group) as i32,
                         self.akq.ptr_at(c0 * self.acs + p),
@@ -4268,7 +4492,7 @@ impl<'a> Engine<'a> {
                         tss[i].k16[kvh * hd..].as_ptr(),
                         hd as i64,
                         1,
-                        self.aq16.ptr_at((c0 + i * group) * hd),
+                        aq16_base.add((c0 + i * group) * hd),
                         hd as i64,
                         ((nl - i) * group) as i32,
                         self.akq.ptr_at((c0 + i * group) * self.acs + p),
@@ -4496,7 +4720,14 @@ impl<'a> Engine<'a> {
     /// Q8_0 KV) after the tiled prologue (this run's K rows normalised, roped and kept locally per
     /// lane; the designated writers stored K and V). One barrier inside the phase (the phase's own
     /// barrier ends it).
-    fn attn_core_fused(&self, ctx: &mut Ctx, tss: &mut [ThreadState], ai: usize, pos0: usize) {
+    fn attn_core_fused(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        ai: usize,
+        pos0: usize,
+        qkv_row_split: bool,
+    ) {
         let d = &self.plan.desc;
         let hd = d.head_dim;
         let nkv = d.n_head_kv;
@@ -4510,6 +4741,12 @@ impl<'a> Engine<'a> {
                 k_local[i] = ts.kq8.as_ptr();
                 vraw[i] = self.vraw.ptr_at(i, 0);
             }
+            let ts0 = &mut tss[0];
+            let q8_ptr = if qkv_row_split {
+                ts0.aq8_local.as_ptr()
+            } else {
+                self.aq8.ptr_at(0) as *const u8
+            };
             let fa = fattn::FaQ8 {
                 hd,
                 nkv,
@@ -4523,7 +4760,7 @@ impl<'a> Engine<'a> {
                 k_local,
                 v: self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
                 vraw,
-                q8: self.aq8.ptr_at(0),
+                q8: q8_ptr,
                 gate: self.agate.ptr_at(0),
                 cpk: self.lanes * group,
                 part: self.fpart.ptr_at(0),
@@ -4531,10 +4768,10 @@ impl<'a> Engine<'a> {
                 out: self.o.ptr_at(0, 0),
                 out_ls: self.o.stride,
             };
-            let scr = &mut tss[0].fa;
+            let scr = &mut ts0.fa;
             // SAFETY: cached K/V rows < pos0 complete and read-only; local K rows and vraw complete
-            // and read-only; aq8/agate complete since AttnQkv barrier; partial slots disjoint per
-            // thread; after the single internal barrier every partial is complete.
+            // and read-only; aq8 complete (AttnQkv barrier or local prologue); partial slots
+            // disjoint per thread; after the single internal barrier every partial and agate are complete.
             unsafe {
                 fa.chunks_stats(tid, nth, scr, self.att_stats.as_ref());
             }
@@ -4548,6 +4785,12 @@ impl<'a> Engine<'a> {
         for (i, ts) in tss.iter().enumerate() {
             k_local[i] = ts.k16.as_ptr();
         }
+        let ts0 = &mut tss[0];
+        let q16_ptr = if qkv_row_split {
+            ts0.aq16_local.as_ptr()
+        } else {
+            self.aq16.ptr_at(0) as *const u16
+        };
         let fa = fattn::Fa {
             hd,
             nkv,
@@ -4561,7 +4804,7 @@ impl<'a> Engine<'a> {
             k_local,
             vt: self.vcache.ptr_at(self.vrow(ai, 0)),
             v_stride: self.v_stride,
-            q16: self.aq16.ptr_at(0),
+            q16: q16_ptr,
             gate: self.agate.ptr_at(0),
             cpk: self.lanes * group,
             part: self.fpart.ptr_at(0),
@@ -4569,7 +4812,7 @@ impl<'a> Engine<'a> {
             out: self.o.ptr_at(0, 0),
             out_ls: self.o.stride,
         };
-        let scr = &mut tss[0].fa;
+        let scr = &mut ts0.fa;
         // SAFETY: cache rows < pos0 complete and read-only; the local K rows are this thread's
         // (k16 is not written in this phase); V^T rows of this run written before the AttnQkv
         // barrier, rows beyond finite; q16 / gates complete (AttnQkv barrier); partial slots of an
@@ -5002,12 +5245,16 @@ impl<'a> Engine<'a> {
     }
 
     /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=1`):
-    /// - 1-lane with `k % nthreads == 0`: static expert partitioning + static `down_shexp` row split.
-    /// - 1-lane with `k % nthreads != 0` or multi-lane verify: atomic work-stealing over routed
-    ///   experts (sorted largest-`nu` first) + `down_shexp` row chunks.
+    /// - 1-lane with `k % nt == 0`: static expert partitioning + static `down_shexp` row split.
+    /// - 1-lane with `k > nt && k % nt != 0`: hybrid Wave-1 L1-fused (`full = k - k % nt` whole
+    ///   experts, 100% balanced) + Wave-2 all-cores cooperative split over the remaining `rem`
+    ///   experts' `gate+up+SwiGLU` -> 1 `ibar` -> `down_exps[full..k] + down_shexp` (99.5% balanced
+    ///   across 12-core Yoga).
+    /// - 1-lane with `k < nt` or multi-lane verify: O(U) bucket-by-`nu` work-stealing with hot
+    ///   `nu >= 5` token-half splitting and fine-grained `down_shexp` chunks.
     /// Writes slot-indexed partials into `self.epart`; reduced deterministically in slot order
     /// after ONE barrier in the next phase entry (`moe_reduce_into_xin`).
-    fn moe_fused_run(&self, tss: &mut [ThreadState], l: usize, tid: usize) {
+    fn moe_fused_run(&self, ctx: &mut Ctx, tss: &mut [ThreadState], l: usize, tid: usize) {
         let d = &self.plan.desc;
         let n = tss.len();
         let k = d.n_expert_used;
@@ -5030,13 +5277,147 @@ impl<'a> Engine<'a> {
             self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
             return;
         }
-        // Build deterministic task list of active experts sorted by lane-count `nu` descending
-        // (LPT scheduling: heavy multi-lane experts start first, 1-lane experts & shexp fill tail).
+        if n == 1 && k > nt && k % nt != 0 {
+            // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
+            let rem = k % nt;
+            let full = k - rem;
+            let per = full / nt;
+            let j0 = tid * per;
+            for j in j0..j0 + per {
+                let e = tss[0].ids[j] as usize;
+                self.moe_fused_one_expert(tss, l, e, &[(0, j)]);
+            }
+            // Wave 2 Part A: all `nt` cores cooperate on `(rem * ff_exp) / 8` 8-row groups of
+            // `gate+up` for experts `full..k`, writing SwiGLU into L2-hot `self.h[0][0..rem*ff_exp]`.
+            let lt = self.layer(l).moe();
+            let (wg, wu, wd) = (
+                *self.w(lt.gate_exps),
+                *self.w(lt.up_exps),
+                *self.w(lt.down_exps),
+            );
+            let ff_exp = d.ff_exp;
+            let exp_groups = ff_exp / 8;
+            let gu_groups = rem * exp_groups;
+            let g0 = gu_groups * tid / nt;
+            let g1 = gu_groups * (tid + 1) / nt;
+            let ts = &mut tss[0];
+            let ag = if wg.is_f32() {
+                std::ptr::null()
+            } else {
+                ts.acts.get(wg.qtype(), &ts.xn)
+            };
+            let au = if wu.is_f32() {
+                std::ptr::null()
+            } else {
+                ts.acts.get(wu.qtype(), &ts.xn)
+            };
+            let xp = ts.xn.as_ptr();
+            for ri in 0..rem {
+                let eg0 = ri * exp_groups;
+                let eg1 = eg0 + exp_groups;
+                let a = g0.max(eg0).min(eg1) - eg0;
+                let b = g1.max(eg0).min(eg1) - eg0;
+                if a < b {
+                    let r0 = a * 8;
+                    let r1 = b * 8;
+                    let nr = r1 - r0;
+                    let e = ts.ids[full + ri] as usize;
+                    self.mv_lanes(&wg, e, r0..r1, 1, &[ts.g.as_mut_ptr()], &[xp], &[ag]);
+                    self.mv_lanes(&wu, e, r0..r1, 1, &[ts.u.as_mut_ptr()], &[xp], &[au]);
+                    // SAFETY: thread owns [ri * ff_exp + r0 .. ri * ff_exp + r1) of self.h[0].
+                    let dst = unsafe { self.h.at(0, ri * ff_exp + r0..ri * ff_exp + r1) };
+                    ops::swiglu(&ts.g[..nr], &ts.u[..nr], dst);
+                }
+            }
+            self.ibar(ctx);
+            // Wave 2 Part B: all `nt` cores split `((rem + 1) * n_embd) / 8` 8-row groups across
+            // `down_exps[full..k]` + `down_shexp`, quantizing only the `rem` rows they touch.
+            let down_at = wd.qtype().act();
+            let hq_bytes = down_at.bytes(ff_exp);
+            let ne_groups = ne / 8;
+            let down_groups = (rem + 1) * ne_groups;
+            let d0 = down_groups * tid / nt;
+            let d1 = down_groups * (tid + 1) / nt;
+            for ri in 0..rem {
+                let dg0 = ri * ne_groups;
+                let dg1 = dg0 + ne_groups;
+                let a = d0.max(dg0).min(dg1) - dg0;
+                let b = d1.max(dg0).min(dg1) - dg0;
+                if a < b {
+                    let r0 = a * 8;
+                    let r1 = b * 8;
+                    let e = tss[0].ids[full + ri] as usize;
+                    // SAFETY: self.h[0][ri*ff_exp..(ri+1)*ff_exp] complete since ibar, read-only.
+                    let hrow = unsafe { self.h.at(0, ri * ff_exp..(ri + 1) * ff_exp) };
+                    let ad = if wd.is_f32() {
+                        std::ptr::null()
+                    } else {
+                        quantize_act(down_at, hrow, &mut tss[0].moe_hq[..hq_bytes]);
+                        tss[0].moe_hq.as_ptr()
+                    };
+                    let od = self.epart.ptr_at(0, (full + ri) * ne + r0);
+                    self.mv_lanes(&wd, e, r0..r1, 1, &[od], &[hrow.as_ptr()], &[ad]);
+                }
+            }
+            let sg0 = rem * ne_groups;
+            let sg1 = sg0 + ne_groups;
+            let sa = d0.max(sg0).min(sg1) - sg0;
+            let sb = d1.max(sg0).min(sg1) - sg0;
+            if sa < sb {
+                self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized);
+            }
+            return;
+        }
+        // Build deterministic task list of active experts bucketed by lane-count `nu` descending
+        // (LPT scheduling: hot nu >= 5 experts split into 2 token-halves to eliminate straggler tail).
         if n == 1 {
             let t0 = &mut tss[0];
             t0.moe_tasks.clear();
             for j in 0..k {
-                t0.moe_tasks.push((t0.ids[j] as u32, 1));
+                t0.moe_tasks.push((t0.ids[j] as u32, 0));
+            }
+        } else if d.n_expert <= 512 {
+            let (t0, rest) = tss.split_at_mut(1);
+            let t0 = &mut t0[0];
+            let mut counts = [0u8; 512];
+            t0.uni_e.clear();
+            for ln in 0..n {
+                for j in 0..k {
+                    let e = if ln == 0 {
+                        t0.ids[j]
+                    } else {
+                        rest[ln - 1].ids[j]
+                    } as usize;
+                    if counts[e] == 0 {
+                        t0.uni_e.push(e as u32);
+                    }
+                    counts[e] += 1;
+                }
+            }
+            // Single-pass O(U) bucket-by-nu (descending MAX_LANES..=1); split nu >= 5 into 2 halves.
+            let mut bcnt = [0usize; MAX_LANES + 1];
+            for &e in &t0.uni_e {
+                let c = counts[e as usize] as usize;
+                bcnt[c] += if c >= 5 && nt > 1 { 2 } else { 1 };
+            }
+            let mut total = 0usize;
+            let mut boff = [0usize; MAX_LANES + 1];
+            for c in (1..=MAX_LANES).rev() {
+                boff[c] = total;
+                total += bcnt[c];
+            }
+            t0.moe_tasks.resize(total, (0, 0));
+            for &e in &t0.uni_e {
+                let c = counts[e as usize] as usize;
+                let pos = boff[c];
+                if c >= 5 && nt > 1 {
+                    t0.moe_tasks[pos] = (e, 1);
+                    t0.moe_tasks[pos + 1] = (e, 2);
+                    boff[c] = pos + 2;
+                } else {
+                    t0.moe_tasks[pos] = (e, 0);
+                    boff[c] = pos + 1;
+                }
             }
         } else {
             let (t0, rest) = tss.split_at_mut(1);
@@ -5057,18 +5438,28 @@ impl<'a> Engine<'a> {
                 }
             }
             t0.moe_tasks.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut expanded = Vec::with_capacity(t0.moe_tasks.len() * 2);
+            for &(e, c) in &t0.moe_tasks {
+                if c >= 5 && nt > 1 {
+                    expanded.push((e, 1));
+                    expanded.push((e, 2));
+                } else {
+                    expanded.push((e, 0));
+                }
+            }
+            t0.moe_tasks = expanded;
         }
         let n_exp = tss[0].moe_tasks.len();
-        let sh_chunks = 4usize.min(ne / 8).max(1);
-        let total_tasks = n_exp + sh_chunks;
         let ng = ne / 8;
+        let sh_chunks = (nt * 2).min(ne / 32).max(8).min(ng).max(1);
+        let total_tasks = n_exp + sh_chunks;
         loop {
             let task = self.moe_next.fetch_add(1, Relaxed);
             if task >= total_tasks {
                 break;
             }
             if task < n_exp {
-                let e = tss[0].moe_tasks[task].0;
+                let (e, half) = tss[0].moe_tasks[task];
                 let mut users = [(0usize, 0usize); MAX_LANES];
                 let mut nu = 0;
                 for (ln, ts) in tss.iter().enumerate() {
@@ -5077,7 +5468,12 @@ impl<'a> Engine<'a> {
                         nu += 1;
                     }
                 }
-                self.moe_fused_one_expert(tss, l, e as usize, &users[..nu]);
+                let slice = match half {
+                    1 => &users[..nu / 2],
+                    2 => &users[nu / 2..nu],
+                    _ => &users[..nu],
+                };
+                self.moe_fused_one_expert(tss, l, e as usize, slice);
             } else {
                 let ci = task - n_exp;
                 let r0 = (ng * ci / sh_chunks) * 8;
@@ -5606,5 +6002,285 @@ impl<'a> Engine<'a> {
             // SAFETY: argmax slot tid of lane ln is ours.
             unsafe { self.argmax.at(ln, tid * 16..tid * 16 + 1)[0] = b };
         }
+    }
+}
+
+#[cfg(test)]
+mod w4c_oryon_tests {
+    use super::*;
+    use crate::desc::ModelDesc;
+    use crate::testkit::{GgufWriter, MINI_DENSE_FF};
+    use crate::weights::{Backing, LoadOptions, Verify, WeightStore};
+    use gguf::{GgmlType, Gguf};
+    use sched::Pool;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    fn same_bits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    /// Synthetic `minicpm5_moe` model matching 12-core Yoga geometry ratios:
+    /// `n_head = 32` (`32 % 12 = 8 != 0` -> `Work::AttnQkvRowSplit`), `n_head_kv = 4`, `head_dim = 64`,
+    /// `n_expert = 32`, `n_expert_used = 16` (`16 > 12 && 16 % 12 = 4 != 0` -> hybrid Wave-1/Wave-2
+    /// `MoeFused`), `ff_exp = 256`, `n_embd = 256`, 1 dense + 2 MoE layers.
+    fn write_minicpm5_12c_model(path: &Path) {
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "minicpm5_moe";
+        let vocab = 64u64;
+        let e = 256u64;
+        let nh = 32u64;
+        let nkvh = 4u64;
+        let hd = 64u64;
+        let aw = nh * hd;
+        let kvw = nkvh * hd;
+        let n_exp = 32u64;
+        let k_used = 16u64;
+        let ff_exp = 256u64;
+
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", 3),
+            ("leading_dense_block_count", 1),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", MINI_DENSE_FF as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 4096),
+            ("expert_count", n_exp as u32),
+            ("expert_used_count", k_used as u32),
+            ("expert_shared_count", 1),
+            ("expert_feed_forward_length", ff_exp as u32),
+            ("expert_gating_func", 2),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+        w.f32(&format!("{a}.rope.freq_base"), 5_000_000.0);
+        w.bool(&format!("{a}.expert_weights_norm"), true);
+        w.f32(&format!("{a}.expert_weights_scale"), 3.66);
+
+        let (q4, q6, f32_) = (GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::F32);
+        w.tensor("token_embd.weight", &[e, vocab], q4, 101);
+        w.tensor("output_norm.weight", &[e], f32_, 102);
+        w.tensor("output.weight", &[e, vocab], q6, 103);
+
+        for il in 0..3u64 {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 300 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], f32_, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], q4, s + 1);
+            w.tensor(&p("attn_gate.weight"), &[e, aw], q4, s + 2);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], q4, s + 3);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], q6, s + 4);
+            w.tensor(&p("attn_output.weight"), &[aw, e], q4, s + 5);
+            w.tensor(&p("ffn_norm.weight"), &[e], f32_, s + 6);
+            if il == 0 {
+                w.tensor(&p("ffn_gate.weight"), &[e, MINI_DENSE_FF], q4, s + 7);
+                w.tensor(&p("ffn_up.weight"), &[e, MINI_DENSE_FF], q4, s + 8);
+                w.tensor(&p("ffn_down.weight"), &[MINI_DENSE_FF, e], q6, s + 9);
+            } else {
+                w.tensor(&p("ffn_gate_inp.weight"), &[e, n_exp], f32_, s + 10);
+                w.tensor(&p("exp_probs_b.bias"), &[n_exp], f32_, s + 11);
+                w.tensor(&p("ffn_gate_exps.weight"), &[e, ff_exp, n_exp], q4, s + 12);
+                w.tensor(&p("ffn_up_exps.weight"), &[e, ff_exp, n_exp], q4, s + 13);
+                w.tensor(&p("ffn_down_exps.weight"), &[ff_exp, e, n_exp], q6, s + 14);
+                w.tensor(&p("ffn_gate_shexp.weight"), &[e, ff_exp], q4, s + 15);
+                w.tensor(&p("ffn_up_shexp.weight"), &[e, ff_exp], q4, s + 16);
+                w.tensor(&p("ffn_down_shexp.weight"), &[ff_exp, e], q6, s + 17);
+            }
+        }
+        w.write(path);
+    }
+
+    fn build_parts(path: &Path, cache_dir: &Path, nth: usize) -> (Plan, WeightStore, Pool) {
+        let g = Gguf::open(path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, nth, 128).unwrap();
+        plan.check_coverage().unwrap();
+        let cache = cache_dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            cancel: None,
+        };
+        let ws = WeightStore::load(g, &plan, &opt).unwrap();
+        let avail = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
+        let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
+        (plan, ws, pool)
+    }
+
+    fn test_dir(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oxe-w4c-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_12c.gguf");
+        write_minicpm5_12c_model(&path);
+        (dir, path)
+    }
+
+    fn test_cfg() -> EngineConfig {
+        EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        }
+    }
+
+    #[test]
+    fn moe_fused_hybrid_wave2_and_hot_split_12t_vs_1t_8t_bitwise() {
+        let (dir, path) = test_dir("moefused12");
+        let toks: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 64).collect();
+
+        // Reference: nt = 1, MoeFused = false (unfused baseline)
+        let (plan1, ws1, pool1) = build_parts(&path, &dir, 1);
+        assert!(!plan1.has_row_split_qkv());
+        let mut base = Engine::new(&plan1, &ws1, test_cfg()).unwrap();
+        base.set_moe_fused(false);
+        let mut ref_logits = Vec::new();
+        for &t in &toks {
+            base.step(&pool1, t);
+            ref_logits.push(base.logits().to_vec());
+        }
+
+        // Compare nt = 1, 8, 12 with MoeFused = true (nt = 12 exercises hybrid Wave-1/Wave-2 at k=16!)
+        for nth in [1usize, 8, 12] {
+            let (plan, ws, pool) = build_parts(&path, &dir, nth);
+            assert_eq!(plan.has_row_split_qkv(), nth == 12);
+            let mut eng = Engine::new(&plan, &ws, test_cfg()).unwrap();
+            eng.set_moe_fused(true);
+            let b0 = pool.barrier_episodes();
+            for (i, &t) in toks.iter().enumerate() {
+                eng.step(&pool, t);
+                assert!(
+                    same_bits(eng.logits(), &ref_logits[i]),
+                    "1-lane MoeFused nt={nth} step={i} differs from nt=1 unfused"
+                );
+            }
+            let actual_barriers = (pool.barrier_episodes() - b0) / toks.len() as u64;
+            assert_eq!(
+                eng.barriers_per_token() as u64,
+                actual_barriers,
+                "barriers_per_token mismatch at nt={nth}"
+            );
+
+            // Multi-lane verify (n = 8 and n = 7): exercises O(U) bucket-by-nu + nu >= 5 split!
+            // With n_expert=32 and k=16 across 8 lanes (128 routings), pigeonhole guarantees nu >= 4
+            // average and multiple nu >= 5 hot experts.
+            let mut v = Engine::with_options(
+                &plan,
+                &ws,
+                test_cfg(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            v.set_moe_fused(true);
+            v.verify(&pool, &toks[..8]);
+            for ln in 0..8 {
+                assert!(
+                    same_bits(v.logits_lane(ln), &ref_logits[ln]),
+                    "8-lane verify MoeFused nt={nth} lane={ln} differs from nt=1 unfused"
+                );
+            }
+            v.commit(5);
+            v.verify(&pool, &toks[5..12]);
+            for ln in 0..7 {
+                assert!(
+                    same_bits(v.logits_lane(ln), &ref_logits[5 + ln]),
+                    "7-lane verify MoeFused nt={nth} lane={ln} differs from nt=1 unfused"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn attn_qkv_row_split_32heads_12t_vs_1t_8t_bitwise() {
+        let (dir, path) = test_dir("attnqkv12");
+        let toks: Vec<u32> = (0..10).map(|i| (i * 11 + 1) % 64).collect();
+
+        // Test BOTH f16 KV (tiled + fused) and KV8 (tiled + fused fattn_q8) across nt=1, 8, 12.
+        for &(kv_type, attn_fused) in &[
+            (None, false),
+            (None, true),
+            (Some(KvType::KV8), false),
+            (Some(KvType::KV8), true),
+        ] {
+            let (plan1, ws1, pool1) = build_parts(&path, &dir, 1);
+            let mut ref_eng = Engine::with_options(
+                &plan1,
+                &ws1,
+                test_cfg(),
+                EngineOptions {
+                    verify_lanes: 1,
+                    mtp: None,
+                    kv_type,
+                },
+            )
+            .unwrap();
+            ref_eng.set_attn_fused(attn_fused);
+            let mut ref_logits = Vec::new();
+            for &t in &toks {
+                ref_eng.step(&pool1, t);
+                ref_logits.push(ref_eng.logits().to_vec());
+            }
+
+            for nth in [8usize, 12] {
+                let (plan, ws, pool) = build_parts(&path, &dir, nth);
+                assert_eq!(plan.has_row_split_qkv(), nth == 12);
+                let mut eng = Engine::with_options(
+                    &plan,
+                    &ws,
+                    test_cfg(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type,
+                    },
+                )
+                .unwrap();
+                eng.set_attn_fused(attn_fused);
+                for (i, &t) in toks.iter().enumerate() {
+                    eng.step(&pool, t);
+                    assert!(
+                        same_bits(eng.logits(), &ref_logits[i]),
+                        "AttnQkv row-split step kv={kv_type:?} fused={attn_fused} nt={nth} step={i} differs from nt=1"
+                    );
+                }
+                eng.reset();
+                eng.verify(&pool, &toks[..8]);
+                for ln in 0..8 {
+                    assert!(
+                        same_bits(eng.logits_lane(ln), &ref_logits[ln]),
+                        "AttnQkv row-split 8-lane verify kv={kv_type:?} fused={attn_fused} nt={nth} lane={ln} differs from nt=1"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -213,6 +213,15 @@ pub enum Work {
         k_rows: Range<usize>,
         v_rows: Range<usize>,
     },
+    /// Row-split `attn_q` + `attn_gate` (when `n_head % nthreads != 0 && attn_gate_separate`):
+    /// Q and gate GEMVs split evenly by 8-row groups `q_rows` into shared scratch, then RoPE +
+    /// pack run per `qheads` after the existing `AttnQkv` barrier.
+    AttnQkvRowSplit {
+        qheads: Range<usize>,
+        q_rows: Range<usize>,
+        k_rows: Range<usize>,
+        v_rows: Range<usize>,
+    },
     AttnCore {
         qheads: Range<usize>,
     },
@@ -433,13 +442,25 @@ impl Plan {
                 LayerKind::Attention => {
                     let kv_rows = d.n_head_kv * d.head_dim;
                     let (ks, vs) = (split_rows(kv_rows, n), split_rows(kv_rows, n));
-                    let work = (0..n)
-                        .map(|t| Work::AttnQkv {
-                            qheads: qh_split[t].clone(),
-                            k_rows: ks[t].clone(),
-                            v_rows: vs[n - 1 - t].clone(),
-                        })
-                        .collect();
+                    let work = if d.attn_gate_separate && d.n_head % n != 0 {
+                        let qs = split_rows(d.n_head * d.head_dim, n);
+                        (0..n)
+                            .map(|t| Work::AttnQkvRowSplit {
+                                qheads: qh_split[t].clone(),
+                                q_rows: qs[t].clone(),
+                                k_rows: ks[t].clone(),
+                                v_rows: vs[n - 1 - t].clone(),
+                            })
+                            .collect()
+                    } else {
+                        (0..n)
+                            .map(|t| Work::AttnQkv {
+                                qheads: qh_split[t].clone(),
+                                k_rows: ks[t].clone(),
+                                v_rows: vs[n - 1 - t].clone(),
+                            })
+                            .collect()
+                    };
                     phases.push(Phase {
                         kind: PhaseKind::AttnQkv,
                         layer: il,
@@ -552,6 +573,13 @@ impl Plan {
         })
     }
 
+    /// True if any attention phase uses row-split `AttnQkvRowSplit`.
+    pub fn has_row_split_qkv(&self) -> bool {
+        self.phases
+            .iter()
+            .any(|p| matches!(p.work.first(), Some(Work::AttnQkvRowSplit { .. })))
+    }
+
     /// Barriers per token: one per phase with `barrier_after`, plus the pool join.
     pub fn barriers_per_token(&self) -> usize {
         self.phases.iter().filter(|p| p.barrier_after).count() + 1
@@ -634,22 +662,38 @@ impl Plan {
                     exact(
                         &name,
                         &ranges(&|w| match w {
-                            Work::AttnQkv { qheads, .. } => qheads.clone(),
+                            Work::AttnQkv { qheads, .. } | Work::AttnQkvRowSplit { qheads, .. } => {
+                                qheads.clone()
+                            }
                             _ => 0..0,
                         }),
                         d.n_head,
                     )?;
+                    if matches!(p.work.first(), Some(Work::AttnQkvRowSplit { .. })) {
+                        exact(
+                            &name,
+                            &ranges(&|w| match w {
+                                Work::AttnQkvRowSplit { q_rows, .. } => q_rows.clone(),
+                                _ => 0..0,
+                            }),
+                            d.n_head * d.head_dim,
+                        )?;
+                    }
                     let kv = d.n_head_kv * d.head_dim;
                     exact(
                         &name,
                         &ranges(&|w| match w {
-                            Work::AttnQkv { k_rows, .. } => k_rows.clone(),
+                            Work::AttnQkv { k_rows, .. } | Work::AttnQkvRowSplit { k_rows, .. } => {
+                                k_rows.clone()
+                            }
                             _ => 0..0,
                         }),
                         kv,
                     )?;
                     let mut v = ranges(&|w| match w {
-                        Work::AttnQkv { v_rows, .. } => v_rows.clone(),
+                        Work::AttnQkv { v_rows, .. } | Work::AttnQkvRowSplit { v_rows, .. } => {
+                            v_rows.clone()
+                        }
                         _ => 0..0,
                     });
                     v.sort_by_key(|r| (r.start, r.end));
