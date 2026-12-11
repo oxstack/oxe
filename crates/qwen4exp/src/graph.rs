@@ -1418,6 +1418,9 @@ impl GraphCtx {
             .unwrap_or(true);
         // SAFETY: `c` is a newly allocated, non-null context.
         unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
+        if crate::vk_qsa::is_enabled(false) {
+            crate::vk_qsa::ensure_global_hooks_installed();
+        }
         let kv_layout = unsafe { KvLayout::probe(c, n_ctx as usize) };
         let ex_pool = if ex_pool_enabled() {
             let mut cache = ExPoolCache::new();
