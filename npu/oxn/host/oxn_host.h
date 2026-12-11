@@ -59,6 +59,14 @@ int      oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint
  * Returns 0 on success, -1 on failure. */
 int      oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
                       double * wall_s, char * err, size_t errlen);
+/* Switch VTCM+HMX resource holding mode on `session` via OXN_OP_RESMODE (op 10):
+ * mode = OXN_RES_HOLD (0) acquires cached VTCM+HMX and holds across ops;
+ * mode = OXN_RES_PEROP (1) releases cached VTCM+HMX immediately and falls back to per-op acquire.
+ * Returns 0 on success, -1 on failure. */
+int      oxn_host_set_resmode(struct oxn_host * h, int session, uint32_t mode, char * err, size_t errlen);
+/* Unmap and free the most recently allocated owned buffer slot (`slot == nbuf - 1`) of `session`,
+ * releasing its DSP/host IOVA window and rpcmem backing so partial staging sequences never leak. */
+int      oxn_host_free_last(struct oxn_host * h, int session, uint32_t slot, char * err, size_t errlen);
 int      oxn_host_failed(const struct oxn_host * h);
 /* Teardown, always allowed: sessions in reverse order (last opened first). Per session: MUNMAP + fastrpc_munmap +
  * rpcmem_free of every buffer in reverse order, STOP, close, each on that session's own handle and domain id.
