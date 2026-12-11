@@ -19,11 +19,9 @@ pub const DEFAULT_AUTO_MIN_N_KV: usize = 2048;
 fn parse_vk_qsa_env(val: Option<&str>, default_on: bool) -> (bool, usize) {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("1") | Some("true") | Some("on") => (true, 0),
+        Some("auto") => (true, DEFAULT_AUTO_MIN_N_KV),
         Some("0") | Some("false") | Some("off") => (false, usize::MAX),
-        _ => (
-            default_on || cfg!(target_os = "linux"),
-            DEFAULT_AUTO_MIN_N_KV,
-        ),
+        _ => (default_on, DEFAULT_AUTO_MIN_N_KV),
     }
 }
 
@@ -6959,9 +6957,13 @@ mod imp {
 
         #[test]
         fn vk_qsa_auto_default_policy_and_n_kv_threshold() {
-            // Unset / auto enables on Linux with `min_n_kv = 2048`.
+            // Unset follows `default_on`; explicit `auto` enables with `min_n_kv = 2048`.
             assert_eq!(
                 super::super::parse_vk_qsa_env(None, false),
+                (false, super::super::DEFAULT_AUTO_MIN_N_KV)
+            );
+            assert_eq!(
+                super::super::parse_vk_qsa_env(None, true),
                 (true, super::super::DEFAULT_AUTO_MIN_N_KV)
             );
             assert_eq!(

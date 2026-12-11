@@ -3663,7 +3663,10 @@ impl<'a> Engine<'a> {
             && !run.seed
             && self.trace.is_none()
             && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
-            && self.npu_prefill.as_ref().is_some_and(|p| !p.is_failed());
+            && self
+                .npu_prefill
+                .as_ref()
+                .is_some_and(|p| p.verify_enabled());
         #[cfg(not(feature = "npu-prefill"))]
         let npu_dense_verify = false;
         for (pi, phase) in run.phases.iter().enumerate() {

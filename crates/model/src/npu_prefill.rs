@@ -99,6 +99,9 @@ pub struct Config {
     pub act_bytes: usize,
     /// Per-session output staging bytes (0 = `DEFAULT_OUT_BYTES` = 64 MiB).
     pub out_bytes: usize,
+    /// Opt-in Hexagon HMX dense speculative verify (`T >= NPU_DENSE_VERIFY_MIN_T`, default `false`
+    /// unless `OXE_NPU_VERIFY=1` so default Plain <-> Speculative stays 100% bit-exact SHA-256).
+    pub dense_verify: bool,
 }
 /// Default W8 weight budget for looped `Arch::Nanbeige` (3,400 MiB) so all 22 unique blocks fit.
 pub const NANBEIGE_DEFAULT_WEIGHT_BUDGET: usize = 3400 << 20;
@@ -123,6 +126,14 @@ impl Default for Config {
             weights: WFmt::W8,
             act_bytes: DEFAULT_ACT_BYTES,
             out_bytes: DEFAULT_OUT_BYTES,
+            dense_verify: std::env::var("OXE_NPU_VERIFY")
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    )
+                })
+                .unwrap_or(false),
         }
     }
 }
@@ -2208,6 +2219,11 @@ impl Prefill {
     }
 
     #[inline]
+    pub(crate) fn verify_enabled(&self) -> bool {
+        self.cfg.dense_verify && !self.is_failed()
+    }
+
+    #[inline]
     pub(crate) fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
@@ -2444,9 +2460,13 @@ impl Prefill {
                         single_ids.entry(q).or_insert(blk);
                         single_ids.entry(out).or_insert(blk);
                         // On pure-dense models (e.g. Nanbeige4.3-3B) with Wave 5 native quant,
-                        // shrinking attn_q/out saves ~183-284 MiB so attn_k + attn_v fit easily
-                        // and batch with attn_q in ONE `OXN_OP_BATCH` ioctl (prefill & T=6..16 verify)!
-                        if !plan.desc.has_moe_ffn() && native_quant_ok {
+                        // only place tiny attn_k/attn_v on NPU when native Q6_K dense FFN slabs
+                        // aren't reserving 19+ of the 32 per-PD FastRPC mapping slots (preserving
+                        // 1-session `OXN_OP_MOE_FFN` FFN offload, which carries ~75% of FLOPs!).
+                        if !plan.desc.has_moe_ffn()
+                            && native_quant_ok
+                            && (dense_q6k_plan.is_none() || cfg.dense_verify)
+                        {
                             single_ids.entry(k).or_insert(blk);
                             single_ids.entry(v).or_insert(blk);
                         }
@@ -2810,15 +2830,15 @@ impl Prefill {
         // Refusal of optional MoE or hot-tier buffers NEVER poisons the dense NPU session!
         let any_moe_layer = moe_layers.iter().any(|m| m.is_some());
         let moe = if moe_supported && any_moe_layer {
-            let (xy_bytes, w_bytes) = if plan.desc.n_embd >= 2048 {
-                (48usize << 20, 128usize << 20)
+            let (xy_pref, xy_min, w_pref, w_min) = if plan.desc.n_embd >= 2048 {
+                (48usize << 20, 16usize << 20, 128usize << 20, 32usize << 20)
             } else {
-                (4usize << 20, 16usize << 20)
+                (4usize << 20, 4usize << 20, 16usize << 20, 8usize << 20)
             };
             let alloc_res = (|| -> Result<MoeStaging, String> {
-                let x = ctx.alloc_aux_buf(0, xy_bytes)?;
-                let w = ctx.alloc_aux_buf(0, w_bytes)?;
-                let y = ctx.alloc_aux_buf(0, xy_bytes)?;
+                let x = ctx.alloc_aux_buf_adaptive(0, xy_pref, xy_min)?;
+                let w = ctx.alloc_aux_buf_adaptive(0, w_pref, w_min)?;
+                let y = ctx.alloc_aux_buf_adaptive(0, xy_pref, xy_min)?;
                 let d = ctx.alloc_aux_buf(0, 64 << 10)?;
                 Ok(MoeStaging { x, w, y, d })
             })();
@@ -2851,14 +2871,29 @@ impl Prefill {
             let avail_bytes = HOT_TIER_PD_CAP.saturating_sub(reserved);
             let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
             let max_slots = plan.desc.n_expert + 1;
-            let (hot_n, slabs) = plan_hot_slabs_bfd(
-                &slot_bytes_vec,
-                max_slots,
-                avail_bytes,
-                avail_slots,
-                MAX_HOT_SLAB_BYTES.min(oxn::MAX_SLOT_BYTES),
-            );
-            if hot_n > 0 && !slabs.is_empty() {
+            let slab_cap_start = moe
+                .as_ref()
+                .map(|m| m.w.len)
+                .unwrap_or(MAX_HOT_SLAB_BYTES)
+                .min(MAX_HOT_SLAB_BYTES)
+                .min(oxn::MAX_SLOT_BYTES);
+            let mut slab_caps = Vec::new();
+            for &cap in &[slab_cap_start, 64usize << 20, 32usize << 20] {
+                if cap <= slab_cap_start && !slab_caps.contains(&cap) {
+                    slab_caps.push(cap);
+                }
+            }
+            for slab_cap in slab_caps {
+                let (hot_n, slabs) = plan_hot_slabs_bfd(
+                    &slot_bytes_vec,
+                    max_slots,
+                    avail_bytes,
+                    avail_slots,
+                    slab_cap,
+                );
+                if hot_n == 0 || slabs.is_empty() {
+                    continue;
+                }
                 let mut alloc_ok = true;
                 let mut allocated_slices: Vec<(usize, MoeHotSlice)> =
                     Vec::with_capacity(eligible.len());
@@ -2891,7 +2926,7 @@ impl Prefill {
                         }
                         Err(e) => {
                             eprintln!(
-                                "oxe: npu-prefill hot-expert rpcmem slab ({slab_bytes} B) skipped ({e}); continuing with staged MoE"
+                                "oxe: npu-prefill hot-expert rpcmem slab ({slab_bytes} B, cap {slab_cap} B) skipped ({e}); trying smaller slab cap"
                             );
                             alloc_ok = false;
                             break;
@@ -2927,6 +2962,7 @@ impl Prefill {
                             shexp,
                         )));
                     }
+                    break;
                 }
             }
         }
@@ -6248,6 +6284,7 @@ mod tests {
             Config {
                 pack_threads: 2,
                 weights: WFmt::W8,
+                dense_verify: true,
                 ..Default::default()
             },
             pool.cpus(),

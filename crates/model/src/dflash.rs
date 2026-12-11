@@ -6594,6 +6594,7 @@ pub struct CoPyroBandit {
     seeded_steps: u32,
     mask_ewma: f32,
     seeded_ewma: f32,
+    default_disabled: bool,
     disabled: bool,
     next_explore_seeded: bool,
     pub seeded_applied: u64,
@@ -6607,7 +6608,18 @@ impl Default for CoPyroBandit {
 
 impl CoPyroBandit {
     pub fn new() -> Self {
-        Self::with_explore_per_arm(COPYRO_EXPLORE_PER_ARM)
+        let mut b = Self::with_explore_per_arm(COPYRO_EXPLORE_PER_ARM);
+        let enabled = std::env::var("OXE_SPEC_COPYRO")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+            .unwrap_or(false);
+        b.default_disabled = !enabled;
+        b.disabled = !enabled;
+        b
     }
 
     pub fn with_explore_per_arm(explore_per_arm: u32) -> Self {
@@ -6617,6 +6629,7 @@ impl CoPyroBandit {
             seeded_steps: 0,
             mask_ewma: 0.0,
             seeded_ewma: 0.0,
+            default_disabled: false,
             disabled: false,
             next_explore_seeded: false,
             seeded_applied: 0,
@@ -6629,7 +6642,7 @@ impl CoPyroBandit {
         self.seeded_steps = 0;
         self.mask_ewma = 0.0;
         self.seeded_ewma = 0.0;
-        self.disabled = false;
+        self.disabled = self.default_disabled;
         self.next_explore_seeded = false;
         self.seeded_applied = 0;
     }
@@ -6962,8 +6975,15 @@ impl DsparkDriver {
 
     /// Re-sync draft KV position and SAM after an engine rewind or snapshot restore.
     pub fn sync(&mut self, pos: usize) {
+        let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
+        if prev > pos.saturating_add(256) || pos < 64 {
+            self.recycler.reset();
+            self.ouroboros.reset();
+            self.cost_model =
+                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        }
         self.last = None;
     }
 
@@ -13245,8 +13265,15 @@ impl DFlash2Driver {
     }
 
     pub fn sync(&mut self, pos: usize) {
+        let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
+        if prev > pos.saturating_add(256) || pos < 64 {
+            self.recycler.reset();
+            self.ouroboros.reset();
+            self.cost_model =
+                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        }
         self.last = None;
     }
 
@@ -16605,7 +16632,7 @@ mod tests {
     #[test]
     fn copyro_bandit_explores_enables_and_auto_disables_on_regression() {
         // Case 1: CoPyro regresses during 16+16 exploration -> auto-disables immediately.
-        let mut b_reg = CoPyroBandit::new();
+        let mut b_reg = CoPyroBandit::with_explore_per_arm(COPYRO_EXPLORE_PER_ARM);
         assert!(b_reg.is_exploring());
         assert!(!b_reg.is_disabled());
         for _ in 0..(COPYRO_EXPLORE_PER_ARM * 2) {
@@ -16626,7 +16653,7 @@ mod tests {
 
         // Case 2: CoPyro improves acceptance during 16+16 exploration -> stays enabled,
         // then auto-disables if seeded acceptance later drops below pure-[MASK].
-        let mut b_win = CoPyroBandit::new();
+        let mut b_win = CoPyroBandit::with_explore_per_arm(COPYRO_EXPLORE_PER_ARM);
         for _ in 0..(COPYRO_EXPLORE_PER_ARM * 2) {
             let arm = b_win.choose_arm();
             let acc = match arm {

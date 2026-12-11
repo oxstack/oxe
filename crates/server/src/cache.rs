@@ -1390,7 +1390,10 @@ impl<S> PrefixCache<S> {
             return Ok(limit);
         }
         let live_snap = deepest(&self.snaps, limit);
-        let can_truncate = limit > live_snap && supports_exact_kv_truncate(eng);
+        // Never KV-truncate down to a tiny `< 64`-token shared chat header (e.g. 4 tokens after a
+        // 2K+ prompt), which would drop sliding-window drafter BOS KV rows (`kv.start > limit`)
+        // to save <0.1 ms; re-prefilling <64 tokens fresh keeps drafters 100% clean.
+        let can_truncate = limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng);
         let live = if can_truncate { limit } else { live_snap };
         let best_parked = self.radix.longest_match(prompt, lim);
         // Take the parked session (and zero-copy Arcs to its KV blocks) out first: parking the
@@ -2321,37 +2324,37 @@ mod kv_truncate_tests {
 
     #[test]
     fn pure_attention_rewinds_at_1_token_granularity_while_recurrent_snaps_to_checkpoint() {
-        let base: Vec<u32> = (1..=50).collect();
-        let mut diverged = base[..37].to_vec();
-        diverged.extend_from_slice(&[60, 61, 62]);
+        let base: Vec<u32> = (1..=100).collect();
+        let mut diverged = base[..87].to_vec();
+        diverged.extend_from_slice(&[200, 201, 202]);
 
-        // Pure-attention (`conv=0 ssm=0`): truncates directly to exact LCP 37 instead of snapping to 16.
+        // Pure-attention (`conv=0 ssm=0`): truncates directly to exact LCP 87 instead of snapping to 32.
         let mut pure_eng = KvStub::new(true);
         let mut pure_cache = PrefixCache::new(8);
-        pure_eng.prefill(&base[..16]).unwrap();
-        pure_cache.appended(&base[..16]);
+        pure_eng.prefill(&base[..32]).unwrap();
+        pure_cache.appended(&base[..32]);
         pure_cache.checkpoint(&mut pure_eng).unwrap();
-        pure_eng.prefill(&base[16..]).unwrap();
-        pure_cache.appended(&base[16..]);
+        pure_eng.prefill(&base[32..]).unwrap();
+        pure_cache.appended(&base[32..]);
         let n_pure = pure_cache.prepare(&mut pure_eng, &diverged, true).unwrap();
-        assert_eq!(n_pure, 37);
+        assert_eq!(n_pure, 87);
         assert_eq!(pure_cache.last_src, "kv-truncate");
-        assert_eq!(pure_eng.n_past(), 37);
-        assert_eq!(pure_cache.tokens, diverged[..37]);
+        assert_eq!(pure_eng.n_past(), 87);
+        assert_eq!(pure_cache.tokens, diverged[..87]);
         assert!(!pure_cache.clean);
 
-        // Recurrent/GDN (`conv > 0, ssm > 0`): NEVER truncates; snaps safely to checkpoint at 16.
+        // Recurrent/GDN (`conv > 0, ssm > 0`): NEVER truncates; snaps safely to checkpoint at 32.
         let mut rec_eng = KvStub::new(false);
         let mut rec_cache = PrefixCache::new(8);
-        rec_eng.prefill(&base[..16]).unwrap();
-        rec_cache.appended(&base[..16]);
+        rec_eng.prefill(&base[..32]).unwrap();
+        rec_cache.appended(&base[..32]);
         rec_cache.checkpoint(&mut rec_eng).unwrap();
-        rec_eng.prefill(&base[16..]).unwrap();
-        rec_cache.appended(&base[16..]);
+        rec_eng.prefill(&base[32..]).unwrap();
+        rec_cache.appended(&base[32..]);
         let n_rec = rec_cache.prepare(&mut rec_eng, &diverged, true).unwrap();
-        assert_eq!(n_rec, 16);
+        assert_eq!(n_rec, 32);
         assert_eq!(rec_cache.last_src, "checkpoint");
-        assert_eq!(rec_eng.n_past(), 16);
-        assert_eq!(rec_cache.tokens, base[..16]);
+        assert_eq!(rec_eng.n_past(), 32);
+        assert_eq!(rec_cache.tokens, base[..32]);
     }
 }
