@@ -475,3 +475,561 @@ fn oxe_engine_dspark_lossless_parity_and_rewind() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Wave 5B Deliverable 2: `prefill_quiet` stays on `prefill_state_only` with DSpark enabled
+/// (capturing hidden taps without running intermediate `lm_head`) AND defers DSpark's 5-layer
+/// prompt K/V projection past Token #1 (`0.0 ms` speculative TTFT overhead), flushing before
+/// Token #2's `draft_block` with 100% bit-identical greedy parity.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn oxe_engine_dspark_zero_ttft_deferred_prefill_and_quiet_state_only() {
+    use crate::engine::Engine;
+    use crate::oxe_engine::OxeEngine;
+    use crate::sampling::argmax;
+
+    let dir = std::env::temp_dir().join(format!("oxe-srv-dspark-defer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("minicpm5.gguf");
+    let draft = dir.join("minicpm5-dspark.gguf");
+    model::testkit::mini_minicpm5_model(&target);
+    model::testkit::mini_dspark_model(&draft);
+
+    // 24-token prompt split across quiet intermediate chunk (16) + final tail chunk (8).
+    let prompt: Vec<u32> = (0..24).map(|i| (i * 5 + 3) % 60 + 1).collect();
+    let n_gen = 20usize;
+
+    // Plain baseline OxeEngine
+    let mut base = OxeEngine::open_cache(
+        &target,
+        None,
+        &[0, 1],
+        None,
+        16,
+        512,
+        0,
+        Some(dir.join("cache-base")),
+    )
+    .unwrap();
+    base.prefill_quiet(&prompt[..16]).unwrap();
+    let mut tok = argmax(base.prefill(&prompt[16..]).unwrap());
+    let mut base_toks = vec![tok];
+    while base_toks.len() < n_gen {
+        tok = base.decode_argmax(tok).unwrap();
+        base_toks.push(tok);
+    }
+
+    // DSpark OxeEngine: prefill_quiet + prefill must defer K/V projection (materialized == 0).
+    let mut spec = OxeEngine::open_cache(
+        &target,
+        Some(&draft),
+        &[0, 1],
+        None,
+        16,
+        512,
+        7,
+        Some(dir.join("cache-spec")),
+    )
+    .unwrap();
+    spec.prefill_quiet(&prompt[..16]).unwrap();
+    assert_eq!(
+        spec.dspark_kv_lens(),
+        Some((0, 16)),
+        "intermediate prefill_quiet must queue taps without eager DSpark K/V projection"
+    );
+    let mut next = argmax(spec.prefill(&prompt[16..]).unwrap());
+    assert_eq!(
+        spec.dspark_kv_lens(),
+        Some((0, prompt.len())),
+        "final prefill must defer DSpark K/V projection past Token #1 (0.0 ms TTFT overhead)"
+    );
+    assert_eq!(next, base_toks[0], "Token #1 parity");
+
+    let mut spec_toks = vec![next];
+    while spec_toks.len() < n_gen {
+        let (extra, g) = spec.decode_spec_argmax(next).unwrap().unwrap();
+        assert_eq!(extra.len() + 1, g.len());
+        for &t in &g {
+            if spec_toks.len() < n_gen {
+                spec_toks.push(t);
+            }
+        }
+        next = *g.last().unwrap();
+    }
+    let (mat_len, log_len) = spec.dspark_kv_lens().unwrap();
+    assert!(
+        mat_len > 0 && log_len >= prompt.len(),
+        "deferred prompt taps must materialize on decode: ({mat_len}, {log_len})"
+    );
+    assert_eq!(
+        spec_toks, base_toks,
+        "Zero-TTFT deferred DSpark diverged from plain OxeEngine"
+    );
+    assert!(spec.spec_counters().0 > 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wave 5B Deliverable 3: Fold final `T=1` prompt pass into the last batched prefill chunk,
+/// preserve `PRIO_ANCHOR`/`PRIO_QUERY`/`PRIO_USER` checkpoints, preserve instant exact-prompt-repeat
+/// hits via cached logits, and honor `strict_t1_tail` (`OXE_STRICT_T1_TAIL=1`) escape hatch.
+#[test]
+fn folded_t1_tail_eliminates_extra_pass_and_preserves_exact_repeat_and_checkpoints() {
+    use crate::cache::{PRIO_ANCHOR, PRIO_QUERY, PRIO_TAIL, PRIO_USER};
+    use crate::engine::StubEngine;
+    use crate::generate::{GenParams, Worker};
+    use crate::sampling::SamplingParams;
+    use crate::tests_echo::synth_tokenizer;
+
+    let tok = synth_tokenizer();
+    let prompt: Vec<u32> = (0..100).map(|i| (i * 7 % 200) as u32 + 1).collect();
+    let gp = GenParams {
+        n_predict: 4,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        first_user: Some(20),
+        query_start: true,
+        msg_starts: vec![0, 20, 40, 70],
+        user_starts: vec![40, 70],
+        ..Default::default()
+    };
+
+    // 1. Default folded path (`strict_t1_tail = false`): no separate T=1 pass!
+    let mut w = Worker::new(StubEngine::new(4096, 300, 0, vec![11, 12, 13]), 16);
+    w.ubatch = 16;
+    w.cache.max_user = 2;
+    w.strict_t1_tail = false;
+    let r1 = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+    let prefills: Vec<(usize, usize)> = w
+        .engine
+        .calls
+        .iter()
+        .filter(|c| c.0 == "prefill")
+        .map(|c| (c.1, c.2))
+        .collect();
+    assert!(
+        !prefills
+            .iter()
+            .any(|&(pos, len)| pos == prompt.len() - 1 && len == 1),
+        "folded mode must not emit a separate T=1 tail pass: {prefills:?}"
+    );
+    let info = w.cache.snapshot_info();
+    assert!(
+        info.iter().any(|&(_, pr)| pr == PRIO_ANCHOR),
+        "anchor kept: {info:?}"
+    );
+    assert!(
+        info.iter().any(|&(_, pr)| pr == PRIO_QUERY),
+        "query kept: {info:?}"
+    );
+    assert!(
+        info.iter().any(|&(_, pr)| pr == PRIO_USER),
+        "user kept: {info:?}"
+    );
+    assert!(
+        info.contains(&(prompt.len(), PRIO_TAIL)),
+        "prompt-end tail checkpoint kept at n: {info:?}"
+    );
+
+    // Exact prompt repeat: zero prefill calls, full prompt cached, identical reply!
+    let calls_before = w.engine.calls.len();
+    let r_rep = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+    assert_eq!(r_rep.timings.cache_n, prompt.len());
+    assert_eq!(r_rep.timings.prompt_n, 0);
+    assert!(
+        !w.engine.calls[calls_before..]
+            .iter()
+            .any(|c| c.0 == "prefill"),
+        "exact prompt repeat must reuse cached Token #1 logits with zero prefill calls"
+    );
+    assert_eq!(r_rep.tokens, r1.tokens);
+
+    // 2. Escape hatch (`strict_t1_tail = true`, OXE_STRICT_T1_TAIL=1): restores separate T=1 tail.
+    let mut ws = Worker::new(StubEngine::new(4096, 300, 0, vec![11, 12, 13]), 16);
+    ws.ubatch = 16;
+    ws.cache.max_user = 2;
+    ws.strict_t1_tail = true;
+    let rs = ws.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+    let s_prefills: Vec<(usize, usize)> = ws
+        .engine
+        .calls
+        .iter()
+        .filter(|c| c.0 == "prefill")
+        .map(|c| (c.1, c.2))
+        .collect();
+    assert!(
+        s_prefills
+            .iter()
+            .any(|&(pos, len)| pos == prompt.len() - 1 && len == 1),
+        "strict_t1_tail must emit the separate T=1 tail pass: {s_prefills:?}"
+    );
+    assert_eq!(rs.tokens, r1.tokens);
+}
+
+/// Wave 5B Deliverable 3 (real numerics): folded prefill and exact-prompt-repeat produce
+/// 100% bit-identical greedy tokens on mini MiniCPM5 (`OxeEngine`).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn folded_t1_tail_bit_identical_on_mini_oxe_engine() {
+    use crate::generate::{GenParams, Worker};
+    use crate::oxe_engine::OxeEngine;
+    use crate::sampling::SamplingParams;
+    use crate::tests_echo::synth_tokenizer;
+
+    let dir = std::env::temp_dir().join(format!("oxe-srv-fold-mini-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("minicpm5.gguf");
+    model::testkit::mini_minicpm5_model(&target);
+
+    let tok = synth_tokenizer();
+    let prompt: Vec<u32> = (0..60).map(|i| (i * 11 + 5) % 60 + 1).collect();
+    let gp = GenParams {
+        n_predict: 12,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        first_user: Some(20),
+        query_start: true,
+        ..Default::default()
+    };
+
+    // Folded worker
+    let eng_f = OxeEngine::open_cache(
+        &target,
+        None,
+        &[0, 1],
+        None,
+        16,
+        512,
+        0,
+        Some(dir.join("cache-f")),
+    )
+    .unwrap();
+    let mut wf = Worker::new(eng_f, 8);
+    wf.ubatch = 16;
+    wf.strict_t1_tail = false;
+    let rf1 = wf.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+    // Exact prompt repeat on folded worker
+    let rf2 = wf.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+    assert_eq!(rf2.timings.cache_n, prompt.len());
+    assert_eq!(rf2.timings.prompt_n, 0);
+    assert_eq!(
+        rf2.tokens, rf1.tokens,
+        "exact prompt repeat must be bit-identical"
+    );
+
+    // Reference raw Engine::prefill(&prompt) + decode_argmax
+    let mut ref_eng = OxeEngine::open_cache(
+        &target,
+        None,
+        &[0, 1],
+        None,
+        16,
+        512,
+        0,
+        Some(dir.join("cache-ref")),
+    )
+    .unwrap();
+    use crate::engine::Engine;
+    use crate::sampling::argmax;
+    let mut cur = argmax(ref_eng.prefill(&prompt).unwrap());
+    let mut ref_toks = vec![cur];
+    while ref_toks.len() < rf1.tokens.len() {
+        cur = ref_eng.decode_argmax(cur).unwrap();
+        ref_toks.push(cur);
+    }
+    assert_eq!(
+        rf1.tokens, ref_toks,
+        "folded Worker::generate must be bit-identical to unsplit batched prefill"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wave 5B Deliverable 4: Unified 256-token-block `RadixPrefixCache`:
+/// - Multi-session shared prefix deduplication (`Arc::ptr_eq` across 4 shared 256-token blocks!),
+/// - Fast CoW session fork (loads ONLY the 1 divergent suffix block, skips all 4 live prefix blocks!),
+/// - Clean LRU leaf eviction respecting pinned anchors and RAM budget + RAM->NVMe `disk_ref` demotion!
+#[test]
+fn radix_prefix_cache_shared_blocks_cow_fork_and_eviction() {
+    use crate::cache::{block_chain, PrefixCache, PRIO_ANCHOR, RADIX_BLOCK};
+    use crate::engine::{Engine, StubEngine};
+    use std::sync::Arc;
+
+    let mut eng = StubEngine::new(8192, 5000, 0, vec![99]);
+    let mut c: PrefixCache<<StubEngine as Engine>::Snapshot> = PrefixCache::new(16);
+    c.park_budget = 64 << 10;
+    c.park_min = 64;
+
+    // 1024-token shared prefix (4 x 256-token blocks) + divergent 256-token suffixes A, B, C.
+    let shared: Vec<u32> = (0..4 * RADIX_BLOCK).map(|i| (i as u32) + 10).collect();
+    let mut sess_a = shared.clone();
+    sess_a.extend((0..RADIX_BLOCK).map(|i| 2000 + i as u32));
+    let mut sess_b = shared.clone();
+    sess_b.extend((0..RADIX_BLOCK).map(|i| 3000 + i as u32));
+    let mut sess_c = shared.clone();
+    sess_c.extend((0..RADIX_BLOCK).map(|i| 4000 + i as u32));
+
+    let load_session = |eng: &mut StubEngine,
+                        c: &mut PrefixCache<<StubEngine as Engine>::Snapshot>,
+                        toks: &[u32],
+                        anchor_at: Option<usize>| {
+        let n = c.prepare(eng, toks, true).unwrap();
+        if let Some(a) = anchor_at {
+            if n < a {
+                eng.prefill(&toks[n..a]).unwrap();
+                c.appended(&toks[n..a]);
+                c.prompt_len = a;
+                c.checkpoint_with(eng, PRIO_ANCHOR, true).unwrap();
+                eng.prefill(&toks[a..]).unwrap();
+                c.appended(&toks[a..]);
+            } else {
+                eng.prefill(&toks[n..]).unwrap();
+                c.appended(&toks[n..]);
+            }
+        } else {
+            eng.prefill(&toks[n..]).unwrap();
+            c.appended(&toks[n..]);
+        }
+        c.prompt_len = toks.len();
+        c.checkpoint(eng).unwrap();
+        assert_eq!(eng.tokens, c.tokens);
+        n
+    };
+
+    // Run Session A (with PRIO_ANCHOR at 1024)
+    assert_eq!(
+        load_session(&mut eng, &mut c, &sess_a, Some(4 * RADIX_BLOCK)),
+        0
+    );
+    // Switch to Session B: A is parked into radix tree (5 blocks: B0..B3 pinned + A4)
+    assert_eq!(
+        load_session(&mut eng, &mut c, &sess_b, None),
+        4 * RADIX_BLOCK
+    );
+    // Park B too so both A and B sit in the radix tree simultaneously
+    c.park_whole(&mut eng).unwrap();
+
+    // 1. Verify zero-copy Arc sharing for all 4 shared prefix blocks!
+    for k in 0..4 {
+        let arc_a = c
+            .radix
+            .block_arc(&sess_a, k)
+            .expect("shared block k present via A");
+        let arc_b = c
+            .radix
+            .block_arc(&sess_b, k)
+            .expect("shared block k present via B");
+        assert!(
+            Arc::ptr_eq(&arc_a, &arc_b),
+            "block {k} must be shared via the exact same Arc in RAM"
+        );
+    }
+    let st = c.radix_stats();
+    assert_eq!(
+        st.resident_blocks, 6,
+        "4 shared prefix blocks + 1 suffix A + 1 suffix B = 6 unique blocks (not 10): {st:?}"
+    );
+    assert_eq!(
+        st.shared_block_refs, 10,
+        "2 sessions x 5 blocks = 10 logical refs backed by 6 unique RAM blocks: {st:?}"
+    );
+    assert_eq!(st.pinned_blocks, 4, "4 anchor blocks pinned: {st:?}");
+
+    // 2. Fast CoW session fork: live engine holds B (1024 + 256B), switch to A + 1 token!
+    // Must skip all 4 shared live blocks and load ONLY block 4 (1024..1280)!
+    let mut a_cont = sess_a.clone();
+    a_cont.push(4999);
+    let mark = eng.calls.len();
+    let skip0 = c.radix_stats().cow_blocks_skipped;
+    let load0 = c.radix_stats().cow_blocks_loaded;
+    let got = c.prepare(&mut eng, &a_cont, true).unwrap();
+    assert_eq!(got, sess_a.len());
+    assert_eq!(eng.tokens, sess_a, "exact CoW restore of Session A");
+    let row_loads: Vec<(usize, usize)> = eng.calls[mark..]
+        .iter()
+        .filter(|x| x.0 == "rows")
+        .map(|x| (x.1, x.2))
+        .collect();
+    assert_eq!(
+        row_loads,
+        vec![(4 * RADIX_BLOCK, RADIX_BLOCK)],
+        "CoW fork must load ONLY the 1 divergent suffix block, never the 4 shared prefix blocks!"
+    );
+    assert_eq!(c.radix_stats().cow_blocks_skipped - skip0, 4);
+    assert_eq!(c.radix_stats().cow_blocks_loaded - load0, 1);
+
+    // 3. Attach StateStore disk refs, tighten RAM budget, park Session C -> LRU leaf evicted &
+    //    demoted to NVMe tier (kv_block = None, disk_ref retained) while 4 pinned anchor blocks stay!
+    let hs_a = block_chain(c.radix.identity_hash(), &sess_a);
+    let refs_a: Vec<(String, String)> = hs_a
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.clone(), format!("{i:016x}")))
+        .collect();
+    let hs_b = block_chain(c.radix.identity_hash(), &sess_b);
+    let refs_b: Vec<(String, String)> = hs_b
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.clone(), format!("{:016x}", 100 + i)))
+        .collect();
+    c.attach_disk_refs(&sess_a, &refs_a);
+    c.attach_disk_refs(&sess_b, &refs_b);
+
+    // Park A (now both B and A are parked; B is older LRU than A)
+    c.park_whole(&mut eng).unwrap();
+    let bytes_two = c.parked_bytes();
+    // Set budget tight enough for the 4 pinned anchor blocks + 1 suffix session (not 2 suffixes).
+    // Each 256-token StubEngine block is 1024 bytes; pinned 4 blocks = 4096 bytes.
+    c.park_budget = bytes_two - 512;
+    let ev0 = c.stats.park_evictions;
+    let dem0 = c.radix_stats().demotions;
+
+    // Load and park Session C (shares the same 4 pinned blocks + 1 new suffix C4)
+    c.reset(&mut eng);
+    eng.prefill(&sess_c).unwrap();
+    c.appended(&sess_c);
+    c.prompt_len = sess_c.len();
+    c.park_whole(&mut eng).unwrap();
+
+    assert!(
+        c.parked_bytes() <= c.park_budget,
+        "parked {} > budget {}",
+        c.parked_bytes(),
+        c.park_budget
+    );
+    assert!(
+        c.stats.park_evictions > ev0,
+        "LRU unpinned leaf must be evicted under tight budget"
+    );
+    assert!(
+        c.radix_stats().demotions > dem0,
+        "evicted leaf block with StateStore disk_ref must demote cleanly to NVMe tier"
+    );
+    // B's divergent suffix block (index 4) was LRU -> demoted from RAM, but disk_ref retained!
+    assert!(
+        c.radix.block_arc(&sess_b, 4).is_none(),
+        "evicted LRU suffix block B4 must be demoted from RAM"
+    );
+    assert_eq!(
+        c.radix.block_disk_ref(&sess_b, 4),
+        Some(&refs_b[4]),
+        "demoted suffix block B4 must retain its StateStore disk_ref"
+    );
+    // All 4 pinned anchor blocks MUST still be resident in RAM!
+    for k in 0..4 {
+        assert!(
+            c.radix.block_arc(&shared, k).is_some(),
+            "pinned anchor block {k} must stay resident in RAM across LRU eviction"
+        );
+    }
+}
+
+/// Wave 5B Deliverable 4 (real numerics): CoW fork across 256-token radix blocks on mini MiniCPM5
+/// (`OxeEngine`) skips shared live KV blocks and produces 100% bit-identical continuation!
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn radix_prefix_cache_bit_identical_cow_fork_on_mini_oxe_engine() {
+    use crate::cache::{PrefixCache, PRIO_ANCHOR, RADIX_BLOCK};
+    use crate::engine::Engine;
+    use crate::oxe_engine::OxeEngine;
+    use crate::sampling::argmax;
+
+    let dir = std::env::temp_dir().join(format!("oxe-srv-radix-mini-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("minicpm5.gguf");
+    model::testkit::mini_minicpm5_model(&target);
+
+    // 512-token shared prefix (2 full 256-token blocks) + 32-token divergent suffixes A and B
+    let shared: Vec<u32> = (0..2 * RADIX_BLOCK)
+        .map(|i| (i as u32 * 7 + 3) % 60 + 1)
+        .collect();
+    let mut sess_a = shared.clone();
+    sess_a.extend((0..32).map(|i| (i as u32 * 3 + 5) % 60 + 1));
+    let mut sess_b = shared.clone();
+    sess_b.extend((0..32).map(|i| (i as u32 * 5 + 11) % 60 + 1));
+    let mut a_cont = sess_a.clone();
+    a_cont.extend([7u32, 13, 19, 23]);
+
+    // Reference: cold uninterrupted OxeEngine run of a_cont + 8 greedy tokens
+    let mut ref_eng = OxeEngine::open_cache(
+        &target,
+        None,
+        &[0, 1],
+        None,
+        64,
+        1024,
+        0,
+        Some(dir.join("cache-ref")),
+    )
+    .unwrap();
+    ref_eng.prefill(&sess_a).unwrap();
+    let mut cur = argmax(ref_eng.prefill(&a_cont[sess_a.len()..]).unwrap());
+    let mut ref_toks = vec![cur];
+    for _ in 1..8 {
+        cur = ref_eng.decode_argmax(cur).unwrap();
+        ref_toks.push(cur);
+    }
+
+    // RadixPrefixCache test: run A, switch to B (parks A), switch back to A via CoW fork!
+    let mut eng = OxeEngine::open_cache(
+        &target,
+        None,
+        &[0, 1],
+        None,
+        64,
+        1024,
+        0,
+        Some(dir.join("cache-radix")),
+    )
+    .unwrap();
+    let mut c: PrefixCache<<OxeEngine as Engine>::Snapshot> = PrefixCache::new(8);
+    c.park_budget = 128 << 20;
+    c.park_min = 16;
+
+    // Session A with PRIO_ANCHOR at 512
+    eng.prefill(&sess_a[..2 * RADIX_BLOCK]).unwrap();
+    c.appended(&sess_a[..2 * RADIX_BLOCK]);
+    c.prompt_len = 2 * RADIX_BLOCK;
+    c.checkpoint_with(&mut eng, PRIO_ANCHOR, true).unwrap();
+    eng.prefill(&sess_a[2 * RADIX_BLOCK..]).unwrap();
+    c.appended(&sess_a[2 * RADIX_BLOCK..]);
+    c.prompt_len = sess_a.len();
+    c.checkpoint(&mut eng).unwrap();
+
+    // Switch to Session B (parks A into radix tree, reuses live anchor at 512)
+    let n_b = c.prepare(&mut eng, &sess_b, true).unwrap();
+    assert_eq!(n_b, 2 * RADIX_BLOCK);
+    eng.prefill(&sess_b[n_b..]).unwrap();
+    c.appended(&sess_b[n_b..]);
+    c.prompt_len = sess_b.len();
+    c.checkpoint(&mut eng).unwrap();
+
+    // CoW-fork back to Session A (must skip the 2 shared live blocks!)
+    let skip0 = c.radix_stats().cow_blocks_skipped;
+    let n_a = c.prepare(&mut eng, &a_cont, true).unwrap();
+    assert_eq!(n_a, sess_a.len());
+    assert_eq!(
+        c.radix_stats().cow_blocks_skipped - skip0,
+        2,
+        "CoW fork on real OxeEngine must skip both shared 256-token KV blocks!"
+    );
+
+    let mut cur = argmax(eng.prefill(&a_cont[n_a..]).unwrap());
+    let mut got_toks = vec![cur];
+    for _ in 1..8 {
+        cur = eng.decode_argmax(cur).unwrap();
+        got_toks.push(cur);
+    }
+    assert_eq!(
+        got_toks, ref_toks,
+        "CoW fork continuation on mini MiniCPM5 must be 100% bit-identical!"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

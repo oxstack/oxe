@@ -1065,6 +1065,8 @@ fn thinking_follow_up_after_a_restart_resumes_the_exact_ram_checkpoint() {
     let dir = tmp("p2b-thinking");
     let mut w = worker(&dir);
     w.persist_every = 0;
+    // Test explicitly asserts the n-1 tail checkpoint across a cold disk restart.
+    w.strict_t1_tail = true;
     let p1 = toks(1300, 21);
     gen(
         &mut w,
