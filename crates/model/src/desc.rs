@@ -5,6 +5,34 @@
 use gguf::{GgmlType, Header, TensorInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    Qwen35Moe,
+    Qwen35,
+    MiniCpm5Moe,
+    Nanbeige,
+}
+
+impl Arch {
+    pub fn parse(s: &str) -> Option<Arch> {
+        match s {
+            "qwen35moe" => Some(Arch::Qwen35Moe),
+            "qwen35" => Some(Arch::Qwen35),
+            "minicpm5_moe" => Some(Arch::MiniCpm5Moe),
+            "nanbeige" => Some(Arch::Nanbeige),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Arch::Qwen35Moe => "qwen35moe",
+            Arch::Qwen35 => "qwen35",
+            Arch::MiniCpm5Moe => "minicpm5_moe",
+            Arch::Nanbeige => "nanbeige",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind {
     /// Gated delta-net (linear attention) mixer.
     Recurrent,
@@ -64,26 +92,57 @@ pub struct ModelDesc {
     pub layers: Vec<LayerKind>,
     /// Per-layer FFN kind (same length as `layers`).
     pub ffn_layers: Vec<FfnKind>,
-    /// Per-head Q/K RMSNorm (`qwen35moe`/`qwen35` = true; `minicpm5_moe` = false).
+    /// Per-head Q/K RMSNorm (`qwen35moe`/`qwen35` = true; `minicpm5_moe`/`nanbeige` = false).
     pub has_qk_norm: bool,
+    /// Attention output gate present (`qwen35moe`/`qwen35`/`minicpm5_moe` = true; `nanbeige` = false).
+    pub has_attn_gate: bool,
     /// Separate `attn_gate.weight` (`minicpm5_moe` = true) vs interleaved `[Q, gate]` in `attn_q.weight`.
     pub attn_gate_separate: bool,
+    /// RoPE layout: `true` = NeoX split-half (`[ic, ic + n_rot/2]`), `false` = Llama interleaved (`[2*ic, 2*ic+1]`).
+    pub rope_neox: bool,
+    /// Physical GGUF transformer block count (`n_blocks == n_layer` for non-looped models;
+    /// for looped `nanbeige`, `n_layer == n_blocks * num_loops` sharing `n_blocks` weight blocks).
+    pub n_blocks: usize,
+    /// Number of recurrent passes over the physical block stack (`1` for standard models; `2` for Nanbeige4.3-3B).
+    pub num_loops: usize,
+    /// Looped transformer flag (`nanbeige.skip_loop_final_norm`): when `false` and `num_loops > 1`,
+    /// `output_norm` is applied after every non-final loop pass before entering the next loop.
+    pub skip_loop_final_norm: bool,
     /// MoE router gating function.
     pub expert_gating: ExpertGating,
     /// Normalize top-k expert weights to sum to 1 before scaling.
     pub expert_weights_norm: bool,
     /// Multiply top-k expert weights by this factor (`minicpm5_moe`: `expert_weights_scale`, e.g. 3.66).
     pub expert_weights_scale: f32,
-    /// Scalar gate on shared expert (`qwen35moe` = true; `minicpm5_moe` = false).
+    /// Scalar gate on shared expert (`qwen35moe` = true; `minicpm5_moe`/`nanbeige` = false).
     pub has_shexp_gate: bool,
     /// Router selection bias `blk.L.exp_probs_b.bias` (`minicpm5_moe` = true).
     pub has_exp_probs_b: bool,
 }
 
-/// Architectures the engine runs: `qwen35moe`, its dense sibling `qwen35`, and `minicpm5_moe`.
-pub const ARCHES: [&str; 3] = ["qwen35moe", "qwen35", "minicpm5_moe"];
+/// Architectures the engine runs: `qwen35moe`, its dense sibling `qwen35`, `minicpm5_moe`, and `nanbeige`.
+pub const ARCHES: [&str; 4] = ["qwen35moe", "qwen35", "minicpm5_moe", "nanbeige"];
 
 impl ModelDesc {
+    /// Typed architecture kind.
+    #[inline]
+    pub fn arch_kind(&self) -> Arch {
+        Arch::parse(&self.arch).expect("validated architecture")
+    }
+    /// Physical GGUF block index for logical layer `il` (`il % n_blocks` for looped models).
+    #[inline]
+    pub fn phys_block(&self, il: usize) -> usize {
+        il % self.n_blocks
+    }
+    /// True iff logical layer `il` ends a non-final loop pass and must apply `output_norm`
+    /// before entering the next loop (`num_loops > 1 && !skip_loop_final_norm`).
+    #[inline]
+    pub fn inter_loop_norm_after(&self, il: usize) -> bool {
+        self.num_loops > 1
+            && !self.skip_loop_final_norm
+            && (il + 1) % self.n_blocks == 0
+            && il + 1 < self.n_layer
+    }
     /// A fully-dense FFN model (`qwen35`): no router, no experts on any layer.
     pub fn is_dense(&self) -> bool {
         self.n_expert == 0
@@ -140,7 +199,7 @@ impl ModelDesc {
             .to_string();
         if !ARCHES.contains(&arch.as_str()) {
             return Err(format!(
-                "architecture {arch} is not supported (qwen35moe, qwen35, or minicpm5_moe only)"
+                "architecture {arch} is not supported (qwen35moe, qwen35, minicpm5_moe, or nanbeige only)"
             ));
         }
         let u = |k: &str| -> Result<usize, String> {
@@ -175,7 +234,76 @@ impl ModelDesc {
             .and_then(|v| v.as_f64())
             .ok_or("missing rms eps")? as f32;
         let output = h.tensor("output.weight").ok_or("no output.weight")?;
-        let d = if arch == "minicpm5_moe" {
+        let d = if arch == "nanbeige" {
+            let n_blocks = u("block_count")?;
+            let num_loops = u("num_loops").unwrap_or(1);
+            if n_blocks == 0 || num_loops == 0 {
+                return Err(format!(
+                    "nanbeige requires block_count >= 1 and num_loops >= 1 (got {n_blocks}, {num_loops})"
+                ));
+            }
+            let n_layer = n_blocks
+                .checked_mul(num_loops)
+                .ok_or("nanbeige block_count * num_loops overflow")?;
+            let n_embd = u("embedding_length")?;
+            let n_head = u("attention.head_count")?;
+            let n_head_kv = u("attention.head_count_kv")?;
+            let head_dim = u("attention.key_length").unwrap_or(n_embd / n_head);
+            if let Ok(vd) = u("attention.value_length") {
+                if vd != head_dim {
+                    return Err(format!(
+                        "nanbeige requires equal key_length ({head_dim}) and value_length ({vd})"
+                    ));
+                }
+            }
+            let n_rot = u("rope.dimension_count").unwrap_or(head_dim);
+            let skip_loop_final_norm = h
+                .get(&format!("{arch}.skip_loop_final_norm"))
+                .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|x| x != 0)))
+                .unwrap_or(false);
+            ModelDesc {
+                n_layer,
+                n_embd,
+                n_vocab: output.shape[1] as usize,
+                n_head,
+                n_head_kv,
+                head_dim,
+                n_expert: 0,
+                n_expert_used: 0,
+                ff_exp: 0,
+                ff_shexp: 0,
+                ff_dense: u("feed_forward_length")?,
+                ssm_conv_kernel: 0,
+                ssm_d_state: 0,
+                ssm_n_kheads: 0,
+                ssm_n_vheads: 0,
+                ssm_d_inner: 0,
+                rms_eps: eps,
+                n_rot,
+                rope_freq_base: h
+                    .get(&format!("{arch}.rope.freq_base"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10_000.0) as f32,
+                rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
+                is_imrope: false,
+                n_ctx_train: u("context_length")?,
+                layers: vec![LayerKind::Attention; n_layer],
+                ffn_layers: vec![FfnKind::Dense; n_layer],
+                has_qk_norm: false,
+                has_attn_gate: false,
+                attn_gate_separate: false,
+                rope_neox: false,
+                n_blocks,
+                num_loops,
+                skip_loop_final_norm,
+                expert_gating: ExpertGating::Softmax,
+                expert_weights_norm: true,
+                expert_weights_scale: 1.0,
+                has_shexp_gate: false,
+                has_exp_probs_b: false,
+                arch,
+            }
+        } else if arch == "minicpm5_moe" {
             let n_layer = u("block_count")?;
             let leading_dense = u("leading_dense_block_count").unwrap_or(0);
             if leading_dense > n_layer {
@@ -266,7 +394,12 @@ impl ModelDesc {
                 layers: vec![LayerKind::Attention; n_layer],
                 ffn_layers,
                 has_qk_norm: false,
+                has_attn_gate: true,
                 attn_gate_separate: true,
+                rope_neox: true,
+                n_blocks: n_layer,
+                num_loops: 1,
+                skip_loop_final_norm: true,
                 expert_gating,
                 expert_weights_norm,
                 expert_weights_scale,
@@ -359,7 +492,12 @@ impl ModelDesc {
                 layers,
                 ffn_layers,
                 has_qk_norm: true,
+                has_attn_gate: true,
                 attn_gate_separate: false,
+                rope_neox: true,
+                n_blocks: n_layer,
+                num_loops: 1,
+                skip_loop_final_norm: true,
                 expert_gating: ExpertGating::Softmax,
                 expert_weights_norm: true,
                 expert_weights_scale: 1.0,
@@ -383,7 +521,8 @@ impl ModelDesc {
                 .ok_or(format!("missing tensor {n}"))
         };
         let e = self.n_embd as u64;
-        for (il, kind) in self.layers.iter().enumerate() {
+        for il in 0..self.n_blocks {
+            let kind = &self.layers[il];
             let p = |s: &str| format!("blk.{il}.{s}");
             match kind {
                 LayerKind::Recurrent => {
@@ -397,7 +536,20 @@ impl ModelDesc {
                 LayerKind::Attention => {
                     let aw = (self.n_head * self.head_dim) as u64;
                     let kvw = (self.n_head_kv * self.head_dim) as u64;
-                    if self.attn_gate_separate {
+                    if !self.has_attn_gate {
+                        if shape(&p("attn_q.weight"))? != vec![e, aw] {
+                            return Err(format!("layer {il}: attn_q shape (expected [{e}, {aw}])"));
+                        }
+                        if shape(&p("attn_k.weight"))? != vec![e, kvw] {
+                            return Err(format!("layer {il}: attn_k shape"));
+                        }
+                        if shape(&p("attn_v.weight"))? != vec![e, kvw] {
+                            return Err(format!("layer {il}: attn_v shape"));
+                        }
+                        if shape(&p("attn_output.weight"))? != vec![aw, e] {
+                            return Err(format!("layer {il}: attn_output shape"));
+                        }
+                    } else if self.attn_gate_separate {
                         if shape(&p("attn_q.weight"))? != vec![e, aw] {
                             return Err(format!("layer {il}: attn_q shape (expected [{e}, {aw}])"));
                         }
@@ -507,7 +659,7 @@ pub fn role(t: &TensorInfo, desc: &ModelDesc) -> Role {
             .next()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        if il >= desc.n_layer || t.name.contains(".nextn.") {
+        if il >= desc.n_blocks || t.name.contains(".nextn.") {
             return Role::Mtp;
         }
     }

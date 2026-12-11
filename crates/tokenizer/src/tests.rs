@@ -231,3 +231,74 @@ fn minicpm5_pre_tokenizer_splits_digits_and_ignores_merges() {
     assert_eq!(tok.encode("abc", false, false), vec![9]);
     assert_eq!(tok.encode("1234", false, false), vec![4, 3]);
 }
+
+#[test]
+fn spm_llama_nanbeige_encode_decode() {
+    use crate::gguf_meta::Meta;
+    let tokens = [
+        "<unk>",
+        "<s>",
+        "</s>",
+        "<0x0A>",
+        "\u{2581}",
+        "h",
+        "e",
+        "l",
+        "o",
+        "he",
+        "\u{2581}he",
+        "ll",
+        "llo",
+        "\u{2581}hello",
+        "<|im_start|>",
+        "<|im_end|>",
+    ];
+    let scores = [
+        -1000.0, -1000.0, -1000.0, 0.0, -50.0, -40.0, -40.0, -40.0, -40.0, -10.0, -9.0, -8.0, -5.0,
+        -1.0, -1000.0, -1000.0,
+    ];
+    let ttypes = [3, 3, 3, 6, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3];
+    let md = HashMap::from([
+        ("tokenizer.ggml.model".into(), Meta::Str("llama".into())),
+        ("tokenizer.ggml.add_space_prefix".into(), Meta::Bool(true)),
+        ("tokenizer.ggml.bos_token_id".into(), Meta::UInt(14)),
+        ("tokenizer.ggml.eos_token_id".into(), Meta::UInt(15)),
+        ("tokenizer.ggml.add_bos_token".into(), Meta::Bool(true)),
+        (
+            "tokenizer.ggml.tokens".into(),
+            Meta::Array(tokens.iter().map(|s| Meta::Str((*s).into())).collect()),
+        ),
+        (
+            "tokenizer.ggml.scores".into(),
+            Meta::Array(scores.iter().map(|&f| Meta::Float(f)).collect()),
+        ),
+        (
+            "tokenizer.ggml.token_type".into(),
+            Meta::Array(ttypes.iter().map(|&t| Meta::Int(t)).collect()),
+        ),
+    ]);
+    let tok = Tokenizer::from_metadata(&md).unwrap();
+    assert_eq!(tok.pre_type(), PreType::Spm);
+    assert!(tok.is_eog(15));
+    let ids = tok.encode("hello", false, false);
+    assert_eq!(ids, vec![13]);
+    assert_eq!(tok.decode(&ids, false), " hello");
+    let with_sp = tok.encode("<|im_start|>hello<|im_end|>", false, true);
+    assert_eq!(with_sp[0], 14);
+    assert_eq!(*with_sp.last().unwrap(), 15);
+
+    // If Nanbeige4.3-3B-Q6_K.gguf is present, verify live SPM load & round-trip!
+    let p = Path::new("/mnt/data/models/Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q6_K.gguf");
+    if p.exists() {
+        let nb = Tokenizer::from_gguf(p).unwrap();
+        assert_eq!(nb.pre_type(), PreType::Spm);
+        assert_eq!(nb.n_vocab(), 166144);
+        assert_eq!(nb.bos, Some(166100));
+        assert_eq!(nb.eos, Some(166101));
+        let text = "Write a short Python function to compute Fibonacci numbers.";
+        let enc = nb.encode(text, false, false);
+        assert!(!enc.is_empty());
+        let dec = nb.decode(&enc, false);
+        assert_eq!(dec.trim_start(), text);
+    }
+}
