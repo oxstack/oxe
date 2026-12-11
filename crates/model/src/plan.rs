@@ -334,7 +334,8 @@ impl Plan {
         assert!(nthreads >= 1 && n_kv >= 1);
         let mut layers = Vec::new();
         for (il, kind) in desc.layers.iter().enumerate() {
-            let t = |s: &str| find(h, &format!("blk.{il}.{s}"));
+            let blk = desc.phys_block(il);
+            let t = |s: &str| find(h, &format!("blk.{blk}.{s}"));
             let mixer = match kind {
                 LayerKind::Recurrent => Mixer::Recurrent {
                     qkv: t("attn_qkv.weight")?,
@@ -349,7 +350,7 @@ impl Plan {
                 },
                 LayerKind::Attention => Mixer::Attention {
                     q: t("attn_q.weight")?,
-                    gate: if desc.attn_gate_separate {
+                    gate: if desc.has_attn_gate && desc.attn_gate_separate {
                         Some(t("attn_gate.weight")?)
                     } else {
                         None
@@ -396,7 +397,7 @@ impl Plan {
                     down_shexp: t("ffn_down_shexp.weight")?,
                 })
             };
-            let post_norm = if desc.arch == "minicpm5_moe" {
+            let post_norm = if desc.arch == "minicpm5_moe" || desc.arch == "nanbeige" {
                 t("ffn_norm.weight")?
             } else {
                 t("post_attention_norm.weight")?
@@ -442,7 +443,7 @@ impl Plan {
                 LayerKind::Attention => {
                     let kv_rows = d.n_head_kv * d.head_dim;
                     let (ks, vs) = (split_rows(kv_rows, n), split_rows(kv_rows, n));
-                    let work = if d.attn_gate_separate && d.n_head % n != 0 {
+                    let work = if d.has_attn_gate && d.attn_gate_separate && d.n_head % n != 0 {
                         let qs = split_rows(d.n_head * d.head_dim, n);
                         (0..n)
                             .map(|t| Work::AttnQkvRowSplit {

@@ -590,18 +590,9 @@ impl PleIo {
                 libc::POSIX_FADV_DONTNEED,
             );
         }
-        let ring = match Ring::new(RING_ENTRIES) {
-            Ok(r) => r,
-            Err(e) => {
-                // SAFETY: closing our newly opened fd on error.
-                unsafe { libc::close(fd) };
-                return Err(format!("io_uring_setup: {e}"));
-            }
-        };
         let dma = match Arena::new(DMA_QD * PAGE_USIZE, true) {
             Ok(a) => a,
             Err(e) => {
-                drop(ring);
                 // SAFETY: closing our newly opened fd on error.
                 unsafe { libc::close(fd) };
                 return Err(format!("PLE DMA arena: {e}"));
@@ -636,12 +627,27 @@ impl PleIo {
             worker_wakeups: AtomicU64::new(0),
         });
 
+        // Open the Rocket Mode ring (SQPOLL auto-probe -> DEFER_TASKRUN fallback + fixed_file +
+        // READ_FIXED over the 2 MiB DMA arena) inside the worker thread so SINGLE_ISSUER binds to
+        // the submitter thread cleanly.
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let w_shared = shared.clone();
         let worker = std::thread::Builder::new()
             .name("oxe-ple-io".into())
             .spawn(move || {
-                let mut ring = ring;
                 let dma = dma;
+                // SAFETY: `dma` lives in this thread until after `ring` is dropped on exit.
+                let mut ring =
+                    match unsafe { Ring::open_rocket(RING_ENTRIES, fd, dma.ptr, dma.len, None) } {
+                        Ok(r) => {
+                            let _ = init_tx.send(Ok(()));
+                            r
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("io_uring_setup: {e}")));
+                            return;
+                        }
+                    };
                 let mut scratch = WorkerScratch::new();
                 loop {
                     let (gen, req_rows, mut raw_buf, mut cache) = {
@@ -683,12 +689,30 @@ impl PleIo {
                     w_shared.done_gen_atomic.store(gen, Release);
                     w_shared.cv_done.notify_all();
                 }
+                drop(ring);
+                drop(dma);
             })
             .map_err(|e| {
                 // SAFETY: closing our newly opened fd on thread-spawn failure.
                 unsafe { libc::close(fd) };
                 format!("spawn oxe-ple-io: {e}")
             })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = worker.join();
+                // SAFETY: worker exited without keeping fd; close our fd on error.
+                unsafe { libc::close(fd) };
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = worker.join();
+                // SAFETY: worker exited abnormally; close our fd on error.
+                unsafe { libc::close(fd) };
+                return Err("io_uring_setup: worker exited before init".into());
+            }
+        }
 
         Ok(Box::new(Self {
             shared,

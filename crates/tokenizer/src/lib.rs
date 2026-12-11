@@ -40,6 +40,8 @@ pub enum PreType {
     Qwen35,
     Qwen4,
     MiniCpm5,
+    /// SentencePiece BPE (`tokenizer.ggml.model = "llama"`, e.g. Nanbeige).
+    Spm,
 }
 
 #[derive(Debug)]
@@ -63,6 +65,11 @@ pub struct Tokenizer {
     /// fall back to `ranks_str`.
     ranks: HashMap<(Token, Token), u32>,
     ranks_str: HashMap<(String, String), u32>,
+    /// SentencePiece token scores (populated for `PreType::Spm`, empty for gpt2/BPE).
+    scores: Vec<f32>,
+    /// Prepend `▁` (U+2581) on first text fragment (`tokenizer.ggml.add_space_prefix`, SPM only).
+    add_space_prefix: bool,
+    unk: Option<Token>,
     /// special tokens for partitioning, longest text first.
     special_cache: Vec<Token>,
     pub bos: Option<Token>,
@@ -139,25 +146,28 @@ impl Tokenizer {
             .get("tokenizer.ggml.model")
             .and_then(Meta::as_str)
             .unwrap_or("");
-        if model != "gpt2" {
-            return Err(e(format!(
-                "unsupported tokenizer model '{model}' (only gpt2/BPE)"
-            )));
-        }
-        let pre = match md
-            .get("tokenizer.ggml.pre")
-            .and_then(Meta::as_str)
-            .unwrap_or("")
-        {
-            "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => PreType::Qwen2,
-            "qwen35" => PreType::Qwen35,
-            "qwen4" => PreType::Qwen4,
-            "minicpm5" => PreType::MiniCpm5,
-            p => {
-                return Err(e(format!(
-                    "unsupported pre-tokenizer '{p}' (only qwen2/qwen35/qwen4/minicpm5)"
-                )))
+        let pre = if model == "llama" {
+            PreType::Spm
+        } else if model == "gpt2" {
+            match md
+                .get("tokenizer.ggml.pre")
+                .and_then(Meta::as_str)
+                .unwrap_or("")
+            {
+                "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => PreType::Qwen2,
+                "qwen35" => PreType::Qwen35,
+                "qwen4" => PreType::Qwen4,
+                "minicpm5" => PreType::MiniCpm5,
+                p => {
+                    return Err(e(format!(
+                        "unsupported pre-tokenizer '{p}' (only qwen2/qwen35/qwen4/minicpm5)"
+                    )))
+                }
             }
+        } else {
+            return Err(e(format!(
+                "unsupported tokenizer model '{model}' (only gpt2/BPE or llama/SPM)"
+            )));
         };
         let toks = md
             .get("tokenizer.ggml.tokens")
@@ -168,6 +178,8 @@ impl Tokenizer {
             fnv(&mut fp, b"qwen4-ignore-merges");
         } else if pre == PreType::MiniCpm5 {
             fnv(&mut fp, b"minicpm5-ignore-merges");
+        } else if pre == PreType::Spm {
+            fnv(&mut fp, b"llama-spm");
         }
         let mut tokens = Vec::with_capacity(toks.len());
         for (i, t) in toks.iter().enumerate() {
@@ -208,30 +220,49 @@ impl Tokenizer {
 
         let mut ranks = HashMap::new();
         let mut ranks_str = HashMap::new();
-        if let Some(merges) = md.get("tokenizer.ggml.merges").and_then(Meta::as_array) {
-            ranks.reserve(merges.len());
-            for (i, m) in merges.iter().enumerate() {
-                let w = m.as_str().unwrap_or("");
-                fnv(&mut fp, w.as_bytes());
-                // strchr(word + 1, ' ')
-                let (a, b) = match w.as_bytes().iter().skip(1).position(|&c| c == b' ') {
-                    Some(p) => (&w[..p + 1], &w[p + 2..]),
-                    None => ("", ""),
-                };
-                match (token_to_id.get(a), token_to_id.get(b)) {
-                    (Some(&x), Some(&y)) => {
-                        ranks.entry((x, y)).or_insert(i as u32);
-                    }
-                    _ => {
-                        ranks_str
-                            .entry((a.to_string(), b.to_string()))
-                            .or_insert(i as u32);
+        let mut scores = Vec::new();
+        let add_space_prefix = if pre == PreType::Spm {
+            if let Some(sc) = md.get("tokenizer.ggml.scores").and_then(Meta::as_array) {
+                scores.reserve(n);
+                for v in sc.iter().take(n) {
+                    let f = v.as_f64().unwrap_or(0.0) as f32;
+                    fnv(&mut fp, &f.to_le_bytes());
+                    scores.push(f);
+                }
+                scores.resize(n, 0.0);
+            } else {
+                scores.resize(n, 0.0);
+            }
+            md.get("tokenizer.ggml.add_space_prefix")
+                .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
+                .unwrap_or(true)
+        } else {
+            if let Some(merges) = md.get("tokenizer.ggml.merges").and_then(Meta::as_array) {
+                ranks.reserve(merges.len());
+                for (i, m) in merges.iter().enumerate() {
+                    let w = m.as_str().unwrap_or("");
+                    fnv(&mut fp, w.as_bytes());
+                    // strchr(word + 1, ' ')
+                    let (a, b) = match w.as_bytes().iter().skip(1).position(|&c| c == b' ') {
+                        Some(p) => (&w[..p + 1], &w[p + 2..]),
+                        None => ("", ""),
+                    };
+                    match (token_to_id.get(a), token_to_id.get(b)) {
+                        (Some(&x), Some(&y)) => {
+                            ranks.entry((x, y)).or_insert(i as u32);
+                        }
+                        _ => {
+                            ranks_str
+                                .entry((a.to_string(), b.to_string()))
+                                .or_insert(i as u32);
+                        }
                     }
                 }
+            } else {
+                return Err(e("cannot find tokenizer merges in model file"));
             }
-        } else {
-            return Err(e("cannot find tokenizer merges in model file"));
-        }
+            false
+        };
 
         let id = |k: &str| {
             md.get(k)
@@ -242,14 +273,15 @@ impl Tokenizer {
         let bos = id("tokenizer.ggml.bos_token_id");
         let eos = id("tokenizer.ggml.eos_token_id");
         let pad = id("tokenizer.ggml.padding_token_id");
+        let unk = id("tokenizer.ggml.unknown_token_id");
         let mut eot = id("tokenizer.ggml.eot_token_id");
         let add_bos = md
             .get("tokenizer.ggml.add_bos_token")
-            .and_then(Meta::as_bool)
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
             .unwrap_or(false);
         let add_eos = md
             .get("tokenizer.ggml.add_eos_token")
-            .and_then(Meta::as_bool)
+            .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
             .unwrap_or(false);
 
         // auto-detect EOT by text (first match in hash order in llama.cpp; we pick the
@@ -317,6 +349,9 @@ impl Tokenizer {
             token_to_id,
             ranks,
             ranks_str,
+            scores,
+            add_space_prefix,
+            unk,
             special_cache,
             bos,
             eos,
@@ -364,9 +399,15 @@ impl Tokenizer {
             }
         }
         if !text.is_empty() {
-            for frag in self.partition(text, parse_special) {
+            for (fi, frag) in self.partition(text, parse_special).into_iter().enumerate() {
                 match frag {
-                    Frag::Text(s) => self.bpe(s, &mut out),
+                    Frag::Text(s) => {
+                        if self.pre == PreType::Spm {
+                            self.spm(s, fi == 0 && self.add_space_prefix, &mut out);
+                        } else {
+                            self.bpe(s, &mut out);
+                        }
+                    }
                     Frag::Tok(t, _) => out.push(t),
                 }
             }
@@ -399,9 +440,15 @@ impl Tokenizer {
             }
         }
         if !text.is_empty() {
-            for frag in self.partition(text, parse_special) {
+            for (fi, frag) in self.partition(text, parse_special).into_iter().enumerate() {
                 match frag {
-                    Frag::Text(s) => self.bpe(s, &mut out),
+                    Frag::Text(s) => {
+                        if self.pre == PreType::Spm {
+                            self.spm(s, fi == 0 && self.add_space_prefix, &mut out);
+                        } else {
+                            self.bpe(s, &mut out);
+                        }
+                    }
                     Frag::Tok(t, off) => {
                         if let Ok(i) = cuts.binary_search(&off) {
                             at[i] = Some(out.len());
@@ -469,6 +516,122 @@ impl Tokenizer {
                 self.ranks_str.get(&(a.to_string(), b.to_string())).copied()
             }
             _ => None,
+        }
+    }
+
+    /// Port of `llm_tokenizer_spm_session::tokenize` (SentencePiece BPE with score-ordered
+    /// merges, `▁` space escape, and `<0xXX>` byte fallback).
+    fn spm(&self, text: &str, prepend_space: bool, out: &mut Vec<Token>) {
+        let mut norm = String::with_capacity(text.len() + 4);
+        if prepend_space {
+            norm.push('\u{2581}');
+        }
+        for c in text.chars() {
+            if c == ' ' {
+                norm.push('\u{2581}');
+            } else {
+                norm.push(c);
+            }
+        }
+        if norm.is_empty() {
+            return;
+        }
+        #[derive(Clone, Copy)]
+        struct Sym {
+            prev: i32,
+            next: i32,
+            start: usize,
+            n: usize,
+        }
+        let mut syms: Vec<Sym> = Vec::with_capacity(norm.len());
+        for (i, ch) in norm.char_indices() {
+            let l = ch.len_utf8();
+            syms.push(Sym {
+                prev: syms.len() as i32 - 1,
+                next: -1,
+                start: i,
+                n: l,
+            });
+        }
+        let ns = syms.len();
+        for (i, s) in syms.iter_mut().enumerate() {
+            s.next = if i + 1 == ns { -1 } else { i as i32 + 1 };
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        struct Bigram {
+            score: f32,
+            left: i32,
+            right: i32,
+            size: usize,
+        }
+        impl Eq for Bigram {}
+        impl Ord for Bigram {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.score
+                    .total_cmp(&other.score)
+                    .then_with(|| other.left.cmp(&self.left))
+            }
+        }
+        impl PartialOrd for Bigram {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let mut heap: BinaryHeap<Bigram> = BinaryHeap::new();
+        let push = |heap: &mut BinaryHeap<Bigram>, syms: &[Sym], l: i32, r: i32| {
+            if l < 0 || r < 0 {
+                return;
+            }
+            let (a, b) = (syms[l as usize], syms[r as usize]);
+            let merged = &norm[a.start..a.start + a.n + b.n];
+            if let Some(&id) = self.token_to_id.get(merged) {
+                heap.push(Bigram {
+                    score: self.scores[id as usize],
+                    left: l,
+                    right: r,
+                    size: a.n + b.n,
+                });
+            }
+        };
+        for i in 1..ns {
+            push(&mut heap, &syms, i as i32 - 1, i as i32);
+        }
+        while let Some(bg) = heap.pop() {
+            let (ls, rs) = (syms[bg.left as usize], syms[bg.right as usize]);
+            if ls.n == 0 || rs.n == 0 || ls.next != bg.right || ls.n + rs.n != bg.size {
+                continue;
+            }
+            syms[bg.left as usize].n += rs.n;
+            syms[bg.right as usize].n = 0;
+            syms[bg.left as usize].next = rs.next;
+            if rs.next >= 0 {
+                syms[rs.next as usize].prev = bg.left;
+            }
+            let lp = syms[bg.left as usize].prev;
+            let ln = syms[bg.left as usize].next;
+            push(&mut heap, &syms, lp, bg.left);
+            push(&mut heap, &syms, bg.left, ln);
+        }
+        let mut i: i32 = 0;
+        while i >= 0 {
+            let s = syms[i as usize];
+            i = s.next;
+            if s.n == 0 {
+                continue;
+            }
+            let piece = &norm[s.start..s.start + s.n];
+            if let Some(&id) = self.token_to_id.get(piece) {
+                out.push(id);
+            } else {
+                for &b in piece.as_bytes() {
+                    let hex = format!("<0x{b:02X}>");
+                    if let Some(&id) = self.token_to_id.get(&hex) {
+                        out.push(id);
+                    } else if let Some(u) = self.unk {
+                        out.push(u);
+                    }
+                }
+            }
         }
     }
 
@@ -612,6 +775,9 @@ impl Tokenizer {
             return text.as_bytes().to_vec();
         }
         if a & attr::NORMAL != 0 {
+            if self.pre == PreType::Spm {
+                return text.replace('\u{2581}', " ").into_bytes();
+            }
             let mut out = Vec::with_capacity(text.len());
             for c in text.chars() {
                 match unicode::cpt_to_byte(c) {
