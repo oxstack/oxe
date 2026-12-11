@@ -355,6 +355,26 @@ impl NpuCtx {
                 .unwrap_or(false)
     }
 
+    /// True if the underlying backend advertises `OXN_CAP_HC_PRE_GATED` support and weights are W8.
+    pub fn supports_hc_pre_gated(&self) -> bool {
+        self.cfg.weights == WFmt::W8
+            && self
+                .backend
+                .lock()
+                .map(|mut b| b.supports_hc_pre_gated())
+                .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `OXN_CAP_HC_SWIGLU` support and weights are W8.
+    pub fn supports_hc_swiglu(&self) -> bool {
+        self.cfg.weights == WFmt::W8
+            && self
+                .backend
+                .lock()
+                .map(|mut b| b.supports_hc_swiglu())
+                .unwrap_or(false)
+    }
+
     /// Fused in-VTCM HyperConnections chain: `Y = SiLU(scale * (X * W_down^T)) * W_up^T`.
     /// Returns an `NpuOut` with the exact `ycol=1` layout produced by [`NpuCtx::run`].
     pub fn run_hc_chain(
@@ -363,6 +383,30 @@ impl NpuCtx {
         up: &NpuLinear,
         x: &NpuAct,
         scale: f32,
+    ) -> Result<NpuOut, String> {
+        self.run_hc_chain_inner(down, up, x, scale, crate::HC_F_YCOL)
+    }
+
+    /// Fused in-VTCM HyperConnections chain with in-DSP `hc_pre_gated` reduction (`OXN_HC_F_PRE_GATED`):
+    /// `Y[T, O/4] = 0.25 * sum_{s=0..3} X[T, s*(O/4)+d] * sigmoid((SiLU(scale*(X*W_down^T))*W_up^T)[T, s*(O/4)+d])`.
+    /// Returns a 4x smaller `NpuOut` (`OutLayout { o: up.o / 4, .. }`).
+    pub fn hc_chain_pre_gated(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+    ) -> Result<NpuOut, String> {
+        self.run_hc_chain_inner(down, up, x, scale, crate::HC_F_PRE_GATED)
+    }
+
+    fn run_hc_chain_inner(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        flags: u32,
     ) -> Result<NpuOut, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
@@ -373,6 +417,7 @@ impl NpuCtx {
         if x.session != down.session || x.session != up.session {
             return Err("npu: hc_chain session mismatch".into());
         }
+        let pre_gated = (flags & crate::HC_F_PRE_GATED) != 0;
         if down.k != down.kc
             || up.k != up.kc
             || down.blobs.len() != 1
@@ -382,21 +427,24 @@ impl NpuCtx {
             || down.o != up.k
             || down.o > crate::HC_MAX_M as usize
             || !scale.is_finite()
+            || (pre_gated && (down.k != up.o || up.o % 128 != 0))
         {
             return Err(format!(
-                "npu: hc_chain incompatible shapes down={}x{} (blobs={}) up={}x{} (blobs={})",
+                "npu: hc_chain incompatible shapes down={}x{} (blobs={}) up={}x{} (blobs={}) flags=0x{:x}",
                 down.k,
                 down.o,
                 down.blobs.len(),
                 up.k,
                 up.o,
-                up.blobs.len()
+                up.blobs.len(),
+                flags
             ));
         }
         let out = self.sess[down.session].out;
+        let out_o = if pre_gated { up.o / 4 } else { up.o };
         let lay = OutLayout {
             t_pad: x.lay.t_pad,
-            o: up.o,
+            o: out_o,
             nchunks: 1,
             ycol: true,
         };
@@ -423,11 +471,97 @@ impl NpuCtx {
             m: down.o as u32,
             o: up.o as u32,
             scale_f32_bits: scale.to_bits(),
-            flags: crate::HC_F_YCOL,
+            flags,
         };
         let s = {
             let mut be = self.backend.lock().expect("npu backend");
             be.hc_chain(down.session, &args)?
+        };
+        let mut st = self.stats.lock().expect("npu stats");
+        st.calls += 1;
+        st.gemm_s += s.wall_s;
+        st.dsp_us += s.dsp_us as u64;
+        st.pcycles += s.pcycles;
+        st.hmx_pcycles += s.hmx_pcycles;
+        st.deq_cycles += s.deq_pcycles;
+        Ok(NpuOut {
+            ptr: out.ptr as *const u16,
+            lay,
+        })
+    }
+
+    /// Fused in-VTCM shared-expert FFN chain (`OXN_HC_F_SWIGLU`):
+    /// `Y[T, O] = (SiLU(X * W_gate^T) * (X * W_up^T)) * W_down^T`
+    /// where `gate_up` holds `[W_gate; W_up]` (`o == 2 * M`) and `down` holds `W_down` (`k == M, o == O`).
+    pub fn shexp_chain(
+        &self,
+        gate_up: &NpuLinear,
+        down: &NpuLinear,
+        x: &NpuAct,
+    ) -> Result<NpuOut, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        if self.cfg.weights != WFmt::W8 {
+            return Err("npu: shexp_chain requires W8 weights".into());
+        }
+        if x.session != gate_up.session || x.session != down.session {
+            return Err("npu: shexp_chain session mismatch".into());
+        }
+        if gate_up.k != gate_up.kc
+            || down.k != down.kc
+            || gate_up.blobs.len() != 1
+            || down.blobs.len() != 1
+            || x.lay.k != gate_up.k
+            || x.lay.kc != gate_up.kc
+            || gate_up.o != 2 * down.k
+            || down.k > crate::HC_MAX_M as usize
+        {
+            return Err(format!(
+                "npu: shexp_chain incompatible shapes gate_up={}x{} (blobs={}) down={}x{} (blobs={})",
+                gate_up.k,
+                gate_up.o,
+                gate_up.blobs.len(),
+                down.k,
+                down.o,
+                down.blobs.len()
+            ));
+        }
+        let out = self.sess[gate_up.session].out;
+        let lay = OutLayout {
+            t_pad: x.lay.t_pad,
+            o: down.o,
+            nchunks: 1,
+            ycol: true,
+        };
+        if lay.bytes() > out.len {
+            return Err(format!(
+                "npu: shexp_chain output of {} MiB does not fit the {} MiB buffer",
+                lay.bytes() >> 20,
+                out.len >> 20
+            ));
+        }
+        let wgu = gate_up.blobs[0];
+        let wd = down.blobs[0];
+        let args = HcChainArgs {
+            x_slot: x.slot,
+            x_off: x.buf_off,
+            wd_slot: wgu.slot,
+            wd_off: wgu.off,
+            wu_slot: wd.slot,
+            wu_off: wd.off,
+            y_slot: out.slot,
+            y_off: 0,
+            r_tot: (x.lay.t_pad / 32) as u32,
+            k: gate_up.k as u32,
+            m: down.k as u32,
+            o: down.o as u32,
+            scale_f32_bits: 1.0f32.to_bits(),
+            flags: crate::HC_F_SWIGLU,
+        };
+        let s = {
+            let mut be = self.backend.lock().expect("npu backend");
+            be.hc_chain(gate_up.session, &args)?
         };
         let mut st = self.stats.lock().expect("npu stats");
         st.calls += 1;

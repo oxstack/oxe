@@ -1,11 +1,19 @@
 /* SPDX-License-Identifier: MIT
- * Fused in-VTCM HyperConnections chain (hc_down -> scale -> HVX SiLU -> hc_up)
- * wire contract (OXN_OP_HC_CHAIN = 16).
+ * Fused in-VTCM HyperConnections / Shared-Expert chain wire contract (OXN_OP_HC_CHAIN = 16).
  *
- * Computes:
- *   lo_raw[T, M] = X[T, K] * W_down[M, K]^T        (in VTCM, fp16 tiles)
- *   lo[T, M]     = SiLU(scale * lo_raw[T, M])      (in-place VTCM HVX fp32 -> fp16)
- *   Y[T, O]      = lo[T, M] * W_up[O, M]^T         (DDR, fp16 ycol=1 tiles matching NpuOut)
+ * Modes (a[OXN_HC_FLAGS], mutually exclusive):
+ *   0 (legacy HC):
+ *     lo_raw[T, M] = X[T, K] * W_down[M, K]^T       (in VTCM, fp16 tiles)
+ *     lo[T, M]     = SiLU(scale * lo_raw[T, M])     (in-place VTCM HVX fp32 -> fp16)
+ *     Y[T, O]      = lo[T, M] * W_up[O, M]^T        (DDR, fp16 ycol=1 tiles)
+ *   OXN_HC_F_PRE_GATED (0x01): requires K == O, O % 128 == 0
+ *     Same Stages 1 & 2, then Stage 3 fuses gate = lo * W_up^T with X in-VTCM:
+ *     Y[T, O/4]    = 0.25 * sum_{s=0..3} X[T, s*(O/4) + d] * sigmoid(gate[T, s*(O/4) + d])
+ *     DMA output is 4x smaller (O/4 cols in ycol=1 fp16 tiles).
+ *   OXN_HC_F_SWIGLU (0x02): shared-expert FFN chain
+ *     wd_ddr holds gate || up ([2*M, K], 2*nmt col-tiles); wu_ddr holds W_down ([O, M]).
+ *     Stage 1 computes gate[T, M] and up[T, M] in VTCM, Stage 2 computes in-place HVX
+ *     SwiGLU lo = SiLU(gate) * up, Stage 3 computes Y[T, O] = lo * W_down^T (ycol=1).
  *
  * W_down and W_up are W8 records (common/oxn_w8.h, 1152 B per 32x32 tile).
  */
@@ -21,13 +29,17 @@
 #define OXN_OP_HC_CHAIN 16u
 #endif
 
-#define OXN_HC_NARGS    14
-#define OXN_HC_MAX_M    512u
-#define OXN_HC_F_YCOL   0u
-#define OXN_HC_F_KNOWN  0u
+#define OXN_HC_NARGS       14
+#define OXN_HC_MAX_M       512u
+#define OXN_HC_F_YCOL      0u
+#define OXN_HC_F_PRE_GATED 0x01u
+#define OXN_HC_F_SWIGLU    0x02u
+#define OXN_HC_F_KNOWN     (OXN_HC_F_PRE_GATED | OXN_HC_F_SWIGLU)
 
-/* Capability bit in OXN_OP_INFO rsp.v[4] */
-#define OXN_CAP_HC_CHAIN 0x04u
+/* Capability bits in OXN_OP_INFO rsp.v[4] */
+#define OXN_CAP_HC_CHAIN     0x04u
+#define OXN_CAP_HC_PRE_GATED 0x10u
+#define OXN_CAP_HC_SWIGLU    0x20u
 
 /* Argument indices into oxn_cmd.a[] */
 enum {
@@ -51,15 +63,30 @@ static inline uint32_t oxn_hc_au2048(uint32_t v) {
     return (v + 2047u) & ~2047u;
 }
 
-/* Minimum VTCM bytes for R_cap = 1, double-buffered Stage 1 (C_dn = 1) or Stage 3 (C_up = 1). */
-static inline uint32_t oxn_hc_chain_vtcm_min(uint32_t K, uint32_t M) {
+/* Minimum VTCM bytes for R_cap = 1, double-buffered Stage 1 (C_dn = 1) and Stage 3 (C_up = 1 or C_d = 1). */
+static inline uint32_t oxn_hc_chain_vtcm_min_flags(uint32_t K, uint32_t M, uint32_t flags) {
     const uint32_t nkt = K / 32u;
     const uint32_t nmt = M / 32u;
-    const uint32_t hdr = 2048u + oxn_hc_au2048(nmt * 2048u);
+    if ((flags & OXN_HC_F_PRE_GATED) != 0u) {
+        /* abuf stays live in the fixed VTCM prefix across Stage 1 -> Stage 3 */
+        const uint32_t hdr = 2048u + oxn_hc_au2048(nmt * 2048u) + oxn_hc_au2048(nkt * 2048u);
+        const uint32_t s1  = 2u * (oxn_hc_au2048(nkt * OXN_W8_TILE_BYTES) + oxn_hc_au2048(nkt * 2048u));
+        const uint32_t s3  = 2u * (oxn_hc_au2048(4u * nmt * OXN_W8_TILE_BYTES)
+                                 + oxn_hc_au2048(4u * nmt * 2048u)
+                                 + oxn_hc_au2048(4u * 2048u)
+                                 + oxn_hc_au2048(2048u));
+        return hdr + (s1 > s3 ? s1 : s3);
+    }
+    const uint32_t lo_nmt = ((flags & OXN_HC_F_SWIGLU) != 0u) ? (2u * nmt) : nmt;
+    const uint32_t hdr = 2048u + oxn_hc_au2048(lo_nmt * 2048u);
     const uint32_t s1  = oxn_hc_au2048(nkt * 2048u)
                        + 2u * (oxn_hc_au2048(nkt * OXN_W8_TILE_BYTES) + oxn_hc_au2048(nkt * 2048u));
     const uint32_t s3  = 2u * (oxn_hc_au2048(nmt * OXN_W8_TILE_BYTES) + oxn_hc_au2048(nmt * 2048u) + 2048u);
     return hdr + (s1 > s3 ? s1 : s3);
+}
+
+static inline uint32_t oxn_hc_chain_vtcm_min(uint32_t K, uint32_t M) {
+    return oxn_hc_chain_vtcm_min_flags(K, M, 0u);
 }
 
 static inline int oxn_hc_chain_check(const uint32_t *a, const struct oxn_slot_view *s,
@@ -80,15 +107,21 @@ static inline int oxn_hc_chain_check(const uint32_t *a, const struct oxn_slot_vi
     if (!O || (O % 32u) || O > 65536u) { *detail = O; return OXN_E_GEMM_DIMS; }
     if ((sb & 0x7f800000u) == 0x7f800000u) { *detail = sb; return OXN_E_GEMM_DIMS; }
     if ((flags & ~OXN_HC_F_KNOWN) != 0u) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    const int pre_gated = (flags & OXN_HC_F_PRE_GATED) != 0u;
+    const int swiglu    = (flags & OXN_HC_F_SWIGLU) != 0u;
+    if (pre_gated && swiglu) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    if (pre_gated && (K != O || (O % 128u) != 0u)) { *detail = O; return OXN_E_GEMM_DIMS; }
 
     const uint32_t sl[4]  = { a[0], a[2], a[4], a[6] };
     const uint32_t off[4] = { a[1], a[3], a[5], a[7] };
     const uint64_t nkt = K / 32u, nmt = M / 32u, not_ = O / 32u;
+    const uint64_t wd_nmt = swiglu ? (2ull * nmt) : nmt;
+    const uint64_t y_not  = pre_gated ? (not_ / 4ull) : not_;
     const uint64_t len[4] = {
         (uint64_t)r_tot * nkt * 2048ull,
-        nmt * nkt * (uint64_t)OXN_W8_TILE_BYTES,
+        wd_nmt * nkt * (uint64_t)OXN_W8_TILE_BYTES,
         not_ * nmt * (uint64_t)OXN_W8_TILE_BYTES,
-        (uint64_t)r_tot * not_ * 2048ull,
+        (uint64_t)r_tot * y_not * 2048ull,
     };
     const int slot_err[4]   = { OXN_E_GEMM_SLOT_X,   OXN_E_GEMM_SLOT_W,   OXN_E_GEMM_SLOT_W,   OXN_E_GEMM_SLOT_Y };
     const int bounds_err[4] = { OXN_E_GEMM_BOUNDS_X, OXN_E_GEMM_BOUNDS_W, OXN_E_GEMM_BOUNDS_W, OXN_E_GEMM_BOUNDS_Y };
@@ -120,7 +153,7 @@ static inline int oxn_hc_chain_check(const uint32_t *a, const struct oxn_slot_vi
             return OXN_E_GEMM_OVERLAP;
         }
     }
-    const uint32_t vmin = oxn_hc_chain_vtcm_min(K, M);
+    const uint32_t vmin = oxn_hc_chain_vtcm_min_flags(K, M, flags);
     if (vtcm < vmin) {
         *detail = vmin;
         return OXN_E_GEMM_VTCM_CAP;
