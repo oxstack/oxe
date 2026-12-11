@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::MAX_LANES;
 
-/// Precomputed topology for tree verification (up to `MAX_LANES` = 8 nodes in topological order:
+/// Precomputed topology for tree verification (up to `MAX_LANES` = 16 nodes in topological order:
 /// `parents[0] == -1`, and for `ln >= 1`, `0 <= parents[ln] < ln`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeSpec {
@@ -34,7 +34,7 @@ pub struct TreeSpec {
     /// Depth of each lane (`depth[0] == 0`, `depth[ln] == depth[parents[ln]] + 1`).
     pub depth: [u8; MAX_LANES],
     /// Bit `j` is set iff `j == ln` or `j` is an ancestor of `ln`.
-    pub mask: [u8; MAX_LANES],
+    pub mask: [u16; MAX_LANES],
     /// Root-to-`ln` ancestor list `anc[ln][0..=depth[ln]]` (`anc[ln][0] == 0`, `anc[ln][d] == ln`).
     pub anc: [[u8; MAX_LANES]; MAX_LANES],
     /// True iff `anc[ln][k] == k` for all `k <= depth[ln]`.
@@ -77,7 +77,7 @@ impl TreeSpec {
             let d = spec.depth[pu] + 1;
             spec.parents[ln] = p;
             spec.depth[ln] = d;
-            spec.mask[ln] = spec.mask[pu] | (1u8 << ln);
+            spec.mask[ln] = spec.mask[pu] | (1u16 << ln);
             let parent_anc = spec.anc[pu];
             spec.anc[ln][..d as usize].copy_from_slice(&parent_anc[..d as usize]);
             spec.anc[ln][d as usize] = ln as u8;
@@ -981,6 +981,8 @@ mod tests {
             (127, 4),
             (128, 2),
             (260, 4),
+            (130, 12),
+            (260, 16),
         ] {
             let pos0 = n - 1;
             let last = pos0 + nl - 1;
@@ -1172,5 +1174,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tree_spec_16_lanes_u16_mask() {
+        let parents = [-1i32, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 11];
+        let spec = TreeSpec::from_parents(&parents).unwrap();
+        assert_eq!(spec.n, 16);
+        assert_eq!(spec.depth[15], 4);
+        // Ancestors of node 15: 0 -> 2 -> 5 -> 11 -> 15
+        let expected_mask = (1u16 << 0) | (1u16 << 2) | (1u16 << 5) | (1u16 << 11) | (1u16 << 15);
+        assert_eq!(spec.mask[15], expected_mask);
+        assert_eq!(&spec.anc[15][..=4], &[0, 2, 5, 11, 15]);
+        assert!(!spec.linear[15]);
+        assert!(spec.linear[0]);
+        assert!(spec.linear[1]);
     }
 }
