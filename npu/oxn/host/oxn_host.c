@@ -539,6 +539,50 @@ int oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t *
     return checked_cmd(h, session, op, a, na, rsp, wall_s, err, errlen);
 }
 
+int oxn_host_set_resmode(struct oxn_host * h, int session, uint32_t mode, char * err, size_t errlen) {
+    if (!h) return -1;
+    if (session < 0 || session >= h->n) {
+        set_err(err, errlen, "set_resmode: session %d out of range", session);
+        return -1;
+    }
+    if (mode != (uint32_t) OXN_RES_HOLD && mode != (uint32_t) OXN_RES_PEROP) {
+        set_err(err, errlen, "set_resmode: invalid mode %u", (unsigned) mode);
+        return -1;
+    }
+    struct oxn_rsp rsp;
+    return checked_cmd(h, session, OXN_OP_RESMODE, &mode, 1, &rsp, NULL, err, errlen);
+}
+
+int oxn_host_free_last(struct oxn_host * h, int session, uint32_t slot, char * err, size_t errlen) {
+    if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "free_last: invalid session"); return -1; }
+    if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
+    struct oxn_sess * s = &h->s[session];
+    if (s->nbuf == 0 || slot != s->nbuf - 1) {
+        set_err(err, errlen, "free_last: slot %u is not top slot", (unsigned) slot);
+        return -1;
+    }
+    struct oxn_buf * b = &s->bufs[slot];
+    if (!b->p || b->borrowed_readonly) {
+        set_err(err, errlen, "free_last: slot %u is not an owned allocation", (unsigned) slot);
+        return -1;
+    }
+    if (b->dsp_mapped) {
+        struct oxn_rsp rsp;
+        if (checked_cmd(h, session, OXN_OP_MUNMAP, &slot, 1, &rsp, NULL, err, errlen)) return -1;
+        b->dsp_mapped = 0;
+        s->sv[slot].bytes = 0;
+    }
+    if (b->host_mapped) {
+        const int rc = h->munmap_(s->dom, b->fd, b->p, b->bytes);
+        if (rc) return fail(h, err, errlen, "free_last fastrpc_munmap slot %u: 0x%x", (unsigned) slot, (unsigned) rc);
+        b->host_mapped = 0;
+    }
+    h->free_(b->p);
+    memset(b, 0, sizeof *b);
+    s->nbuf--;
+    return 0;
+}
+
 void oxn_host_close(struct oxn_host * h) {
     if (!h) return;
     if (g_host == h) g_host = NULL;

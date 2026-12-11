@@ -604,6 +604,30 @@ impl Backend for Emu {
         (self.moe_caps & (HC_CAP_CHAIN | HC_CAP_OUT_ACT)) == (HC_CAP_CHAIN | HC_CAP_OUT_ACT)
     }
 
+    fn set_resmode(&mut self, session: usize, _hold: bool) -> Result<(), String> {
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "set_resmode: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn free_last(&mut self, buf: Buf) -> Result<(), String> {
+        let tab = self
+            .sessions
+            .get_mut(buf.session as usize)
+            .ok_or_else(|| format!("free_last: session {} out of range", buf.session))?;
+        if tab.is_empty() || buf.slot as usize != tab.len() - 1 {
+            return Err(format!("free_last: slot {} is not top slot", buf.slot));
+        }
+        let s = tab.pop().unwrap();
+        // SAFETY: `s.ptr` was allocated by `alloc_zeroed` with `(s.len, ALIGN)` in `Emu::alloc`.
+        unsafe { dealloc(s.ptr, Layout::from_size_align(s.len, ALIGN).unwrap()) };
+        Ok(())
+    }
+
     fn hc_chain(&mut self, session: usize, a: &HcChainArgs) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & HC_CAP_CHAIN) == 0 {

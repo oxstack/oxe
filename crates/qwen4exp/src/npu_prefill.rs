@@ -163,6 +163,22 @@ impl Backend for BoundedBackend {
     fn supports_hc_out_act(&mut self) -> bool {
         self.inner.supports_hc_out_act()
     }
+    fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
+        self.inner.set_resmode(s, hold)
+    }
+    fn free_last(&mut self, b: oxn::Buf) -> Result<(), String> {
+        self.inner.free_last(b)?;
+        let s = b.session as usize;
+        if let Some(res) = self.usage.reserved.get(s) {
+            let prev = res.load(Ordering::Acquire);
+            res.store(prev.saturating_sub(b.len), Ordering::Release);
+        }
+        if let Some(slots) = self.usage.slots.get(s) {
+            let prev = slots.load(Ordering::Acquire);
+            slots.store(prev.saturating_sub(1), Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 /// Pure slab bin-packer for the zero-copy hot-expert `rpcmem` tier.
@@ -686,6 +702,7 @@ struct AsyncSlot {
 struct DirectActSlot {
     valid: AtomicBool,
     xn_key: AtomicUsize,
+    session: AtomicUsize,
     buf_id: AtomicUsize,
     t: AtomicUsize,
     k: AtomicUsize,
@@ -708,8 +725,11 @@ impl DirectActSlot {
     }
 
     #[inline]
-    fn invalidate_if_buf(&self, buf_id: usize) {
-        if self.valid.load(Ordering::Acquire) && self.buf_id.load(Ordering::Relaxed) == buf_id {
+    fn invalidate_if_buf(&self, session: usize, buf_id: usize) {
+        if self.valid.load(Ordering::Acquire)
+            && self.session.load(Ordering::Relaxed) == session
+            && self.buf_id.load(Ordering::Relaxed) == buf_id
+        {
             self.valid.store(false, Ordering::Release);
         }
     }
@@ -726,6 +746,7 @@ impl DirectActSlot {
 struct HcOutActSlot {
     valid: AtomicBool,
     mixed_key: AtomicUsize,
+    session: AtomicUsize,
     layer_id: AtomicI32,
     t: AtomicUsize,
     k: AtomicUsize,
@@ -738,8 +759,9 @@ impl HcOutActSlot {
     }
 
     #[inline]
-    fn publish(&self, mixed_key: usize, layer_id: i32, t: usize, k: usize) {
+    fn publish(&self, mixed_key: usize, session: usize, layer_id: i32, t: usize, k: usize) {
         self.mixed_key.store(mixed_key, Ordering::Relaxed);
+        self.session.store(session, Ordering::Relaxed);
         self.layer_id.store(layer_id, Ordering::Relaxed);
         self.t.store(t, Ordering::Relaxed);
         self.k.store(k, Ordering::Relaxed);
@@ -747,9 +769,10 @@ impl HcOutActSlot {
     }
 
     #[inline]
-    fn matches(&self, mixed_key: usize, layer_id: i32, t: usize, k: usize) -> bool {
+    fn matches(&self, mixed_key: usize, session: usize, layer_id: i32, t: usize, k: usize) -> bool {
         self.valid.load(Ordering::Acquire)
             && self.mixed_key.load(Ordering::Relaxed) == mixed_key
+            && self.session.load(Ordering::Relaxed) == session
             && self.layer_id.load(Ordering::Relaxed) == layer_id
             && self.t.load(Ordering::Relaxed) == t
             && self.k.load(Ordering::Relaxed) == k
@@ -760,6 +783,7 @@ impl HcOutActSlot {
 struct HcOutPending {
     active: AtomicBool,
     slot_idx: AtomicUsize,
+    session: AtomicUsize,
     layer_id: AtomicI32,
     t: AtomicUsize,
     k: AtomicUsize,
@@ -769,6 +793,18 @@ fn parse_blk_layer(name: &str) -> Option<i32> {
     let rest = name.strip_prefix("blk.")?;
     let dot = rest.find('.')?;
     rest[..dot].parse::<i32>().ok()
+}
+
+/// Map transformer layer index `layer` (`0..n_layers`, plus MTP head `>= n_layers`) onto
+/// contiguous CDSP session ranges so all ops of a layer and consecutive layers stay in
+/// `OXN_RES_HOLD` without thrashing HMX/VTCM ownership across PDs.
+pub fn contiguous_layer_session(layer: i32, n_layers: usize, n_sessions: usize) -> usize {
+    if n_sessions <= 1 || layer <= 0 {
+        return 0;
+    }
+    let l = layer as usize;
+    let n = n_layers.max(1);
+    ((l * n_sessions) / n).min(n_sessions - 1)
 }
 
 fn hc_out_slot_for_producer(down_name: &str) -> Option<(usize, i32)> {
@@ -800,11 +836,12 @@ fn hc_out_slot_for_consumer(name: &str) -> Option<(usize, i32)> {
 pub struct Qwen4NpuPrefill {
     ctx: Arc<Mutex<NpuCtx>>,
     act_bufs: Vec<[oxn::Buf; 2]>,
-    next_act_buf: CacheLine<AtomicUsize>,
+    next_act_buf: Vec<CacheLine<AtomicUsize>>,
+    last_dense_session: AtomicUsize,
     direct_act_enabled: bool,
     direct_act: DirectActSlot,
     direct_act_hits: AtomicU64,
-    hc_out_buf: Option<oxn::Buf>,
+    hc_out_buf: Vec<Option<oxn::Buf>>,
     hc_out_cache: [HcOutActSlot; 2],
     hc_out_pending: HcOutPending,
     hc_out_act_hits: AtomicU64,
@@ -1027,6 +1064,17 @@ impl Qwen4NpuPrefill {
 
         let want_hc_chain = ctx.supports_hc_chain();
         let want_hc_swiglu = ctx.supports_hc_swiglu();
+        let n_trunk_layers = weights
+            .tensors
+            .iter()
+            .filter_map(|(_, t)| parse_blk_layer(&t.name))
+            .filter(|&l| l >= 0)
+            .max()
+            .map(|m| m as usize + 1)
+            .unwrap_or(1);
+        let layer_pref = |name: &str| -> Option<usize> {
+            parse_blk_layer(name).map(|l| contiguous_layer_session(l, n_trunk_layers, ns))
+        };
 
         let mut linears = HashMap::with_capacity(candidates.len());
         let mut placed_bytes = 0usize;
@@ -1152,6 +1200,7 @@ impl Qwen4NpuPrefill {
                                 let o_tot =
                                     (t.shape[1] + vt.shape[1] + qt.shape[1] + kt.shape[1]) as usize;
                                 let fused_name = format!("{prefix}.attn_kv_index_qk.fused");
+                                let pref = layer_pref(&fused_name);
                                 let placed = if fmt == WFmt::W8
                                     && t.ty == GgmlType::Q8_0
                                     && vt.ty == GgmlType::Q8_0
@@ -1163,7 +1212,14 @@ impl Qwen4NpuPrefill {
                                     comb.extend_from_slice(&raw2[..n2]);
                                     comb.extend_from_slice(&raw3[..n3]);
                                     comb.extend_from_slice(&raw4[..n4]);
-                                    ctx.add_linear(&fused_name, &comb, o_tot, k, None)?
+                                    ctx.add_linear_on_session(
+                                        &fused_name,
+                                        &comb,
+                                        o_tot,
+                                        k,
+                                        None,
+                                        pref,
+                                    )?
                                 } else {
                                     let rows = Concat4WeightRows {
                                         a: GgufWeightRows::new(t, &raw[..n1])?,
@@ -1171,7 +1227,7 @@ impl Qwen4NpuPrefill {
                                         c: GgufWeightRows::new(qt, &raw3[..n3])?,
                                         d: GgufWeightRows::new(kt, &raw4[..n4])?,
                                     };
-                                    ctx.add_linear_rows(&fused_name, &rows)?
+                                    ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
                                 };
                                 if let Some(lin) = placed {
                                     let strip = lin.dense_fmt().strip_bytes(lin.kc);
@@ -1197,6 +1253,7 @@ impl Qwen4NpuPrefill {
                         let o1 = t.shape[1] as usize;
                         let o2 = ut.shape[1] as usize;
                         let fused_name = format!("{prefix}.ffn_gate_up_shexp.fused");
+                        let pref = layer_pref(&fused_name);
                         let placed =
                             if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 && ut.ty == GgmlType::Q8_0
                             {
@@ -1210,10 +1267,17 @@ impl Qwen4NpuPrefill {
                                         o1 + o2,
                                         k,
                                         None,
-                                        None,
+                                        pref,
                                     )?
                                 } else {
-                                    ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
+                                    ctx.add_linear_on_session(
+                                        &fused_name,
+                                        &comb,
+                                        o1 + o2,
+                                        k,
+                                        None,
+                                        pref,
+                                    )?
                                 }
                             } else {
                                 let rows = ConcatWeightRows {
@@ -1221,9 +1285,9 @@ impl Qwen4NpuPrefill {
                                     b: GgufWeightRows::new(ut, &raw2[..n2])?,
                                 };
                                 if want_hc_swiglu {
-                                    ctx.add_linear_rows_w8_on_session(&fused_name, &rows, None)?
+                                    ctx.add_linear_rows_w8_on_session(&fused_name, &rows, pref)?
                                 } else {
-                                    ctx.add_linear_rows(&fused_name, &rows)?
+                                    ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
                                 }
                             };
                         if let Some(lin) = placed {
@@ -1245,20 +1309,22 @@ impl Qwen4NpuPrefill {
                         let o1 = t.shape[1] as usize;
                         let o2 = gt.shape[1] as usize;
                         let fused_name = format!("{prefix}.attn_qkv_gate.fused");
-                        let placed =
-                            if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 && gt.ty == GgmlType::Q8_0
-                            {
-                                let mut comb = Vec::with_capacity(n1 + n2);
-                                comb.extend_from_slice(&raw[..n1]);
-                                comb.extend_from_slice(&raw2[..n2]);
-                                ctx.add_linear(&fused_name, &comb, o1 + o2, k, None)?
-                            } else {
-                                let rows = ConcatWeightRows {
-                                    a: GgufWeightRows::new(t, &raw[..n1])?,
-                                    b: GgufWeightRows::new(gt, &raw2[..n2])?,
-                                };
-                                ctx.add_linear_rows(&fused_name, &rows)?
+                        let pref = layer_pref(&fused_name);
+                        let placed = if fmt == WFmt::W8
+                            && t.ty == GgmlType::Q8_0
+                            && gt.ty == GgmlType::Q8_0
+                        {
+                            let mut comb = Vec::with_capacity(n1 + n2);
+                            comb.extend_from_slice(&raw[..n1]);
+                            comb.extend_from_slice(&raw2[..n2]);
+                            ctx.add_linear_on_session(&fused_name, &comb, o1 + o2, k, None, pref)?
+                        } else {
+                            let rows = ConcatWeightRows {
+                                a: GgufWeightRows::new(t, &raw[..n1])?,
+                                b: GgufWeightRows::new(gt, &raw2[..n2])?,
                             };
+                            ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
+                        };
                         if let Some(lin) = placed {
                             let strip = lin.dense_fmt().strip_bytes(lin.kc);
                             placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
@@ -1272,21 +1338,25 @@ impl Qwen4NpuPrefill {
             let nbytes = read_tensor(shard, t, &mut raw)?;
             let k = t.shape[0] as usize;
             let o = t.shape[1] as usize;
+            let default_pref = layer_pref(&t.name);
             let preferred_session = if let Some(prefix) = t.name.strip_suffix(".hc_attn_up.weight")
             {
                 linears
                     .get(&format!("{prefix}.hc_attn_down.weight"))
                     .map(|l| l.session)
+                    .or(default_pref)
             } else if let Some(prefix) = t.name.strip_suffix(".hc_ffn_up.weight") {
                 linears
                     .get(&format!("{prefix}.hc_ffn_down.weight"))
                     .map(|l| l.session)
+                    .or(default_pref)
             } else if let Some(prefix) = t.name.strip_suffix(".ffn_down_shexp.weight") {
                 linears
                     .get(&format!("{prefix}.ffn_gate_up_shexp.fused"))
                     .map(|l| l.session)
+                    .or(default_pref)
             } else {
-                None
+                default_pref
             };
             let keep_w8_for_hc = (want_hc_chain
                 && (t.name.ends_with(".hc_attn_down.weight")
@@ -1348,16 +1418,18 @@ impl Qwen4NpuPrefill {
             .map(|v| v != "0")
             .unwrap_or(true);
         let hc_out_act_cap = hc_out_act_env && ctx.supports_hc_out_act();
-        let hc_out_buf = if hc_out_act_cap && hc_pre_gated_supported && ctx.sessions() == 1 {
-            ctx.alloc_aux_buf(0, 2 * QWEN4_NPU_HC_OUT_HALF_BYTES).ok()
+        let hc_out_buf: Vec<Option<oxn::Buf>> = if hc_out_act_cap && hc_pre_gated_supported {
+            (0..ctx.sessions())
+                .map(|s| ctx.alloc_aux_buf(s, 2 * QWEN4_NPU_HC_OUT_HALF_BYTES).ok())
+                .collect()
         } else {
-            None
+            vec![None; ctx.sessions()]
         };
-        let hc_out_act_supported = hc_out_act_cap && hc_out_buf.is_some();
+        let hc_out_act_supported = hc_out_act_cap && hc_out_buf.iter().any(Option::is_some);
         let direct_act_env = std::env::var("OXE_DIRECT_NPU_ACT")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let direct_act_enabled = direct_act_env && hc_pre_gated_supported && ctx.sessions() == 1;
+        let direct_act_enabled = direct_act_env && hc_pre_gated_supported;
         if hc_chain_supported {
             eprintln!(
                 "qwen4-npu: fused in-VTCM HC chain enabled (OXN_OP_HC_CHAIN, pre_gated={}, swiglu={}, out_act={}, batch={}, w8a8={}, direct_act={})",
@@ -1369,48 +1441,29 @@ impl Qwen4NpuPrefill {
                 direct_act_enabled
             );
         }
-        // In multi-session mode (OXN_RES_PEROP), per-wave MoE VTCM acquire/release overhead
-        // slows prefill vs keeping dense linears on HMX and MoE on CPU; only enable MoE FFN
-        // offload when single-session OXN_RES_HOLD is active.
-        let moe = if ctx.supports_moe_ffn() && ctx.sessions() == 1 {
-            let moe_sess = (0..ctx.sessions())
-                .min_by_key(|&s| pd_usage.reserved_bytes(s))
-                .unwrap_or(0);
-            let alloc_res = (|| -> Result<MoeStaging, String> {
-                let x = ctx.alloc_aux_buf(moe_sess, 32 << 20)?;
-                let w = ctx.alloc_aux_buf_adaptive(moe_sess, 128 << 20, 32 << 20)?;
-                let y = ctx.alloc_aux_buf(moe_sess, 32 << 20)?;
-                let d = ctx.alloc_aux_buf(moe_sess, 64 << 10)?;
-                Ok(MoeStaging { x, w, y, d })
-            })();
-            match alloc_res {
-                Ok(m) => {
-                    eprintln!(
-                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sess={}, {} MiB staging, zero_copy_slab={})",
-                        moe_sess,
-                        (m.x.len + m.w.len + m.y.len) >> 20,
-                        moe_slab_supported
-                    );
-                    Some(m)
-                }
-                Err(e) => {
-                    eprintln!("qwen4-npu: MoE staging alloc skipped ({e}); dense-only NPU");
-                    None
-                }
-            }
+        // With OXN_OP_RESMODE HOLD handoff, MoE FFN offload works across both single-session
+        // and multi-session PDs. Place staging on the session with the most free IOVA headroom
+        // using strict power-of-2 slabs (16 MiB x/y, 64->32 MiB w in multi-session) and roll back
+        // any partial allocations cleanly so init never fails or leaks IOVA.
+        let moe = if ctx.supports_moe_ffn() {
+            Self::try_alloc_moe_staging(&ctx, &pd_usage, moe_slab_supported)
         } else {
             None
         };
 
         let moe_session = moe.map(|m| m.x.session as usize).unwrap_or(0);
         let act_bufs = Self::collect_act_bufs(&ctx);
+        let next_act_buf = (0..act_bufs.len())
+            .map(|_| CacheLine(AtomicUsize::new(0)))
+            .collect();
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Self::spawn_async_worker(Arc::clone(&ctx), moe_session);
         Ok(Box::new(Self {
             ctx,
             act_bufs,
-            next_act_buf: CacheLine(AtomicUsize::new(0)),
+            next_act_buf,
+            last_dense_session: AtomicUsize::new(0),
             direct_act_enabled,
             direct_act: DirectActSlot::default(),
             direct_act_hits: AtomicU64::new(0),
@@ -1448,6 +1501,56 @@ impl Qwen4NpuPrefill {
             fmt,
             placed_bytes,
         }))
+    }
+
+    fn try_alloc_moe_staging(
+        ctx: &NpuCtx,
+        pd_usage: &PdUsage,
+        moe_slab_supported: bool,
+    ) -> Option<MoeStaging> {
+        let ns = ctx.sessions();
+        let mut sessions: Vec<usize> = (0..ns).collect();
+        sessions.sort_by_key(|&s| (pd_usage.reserved_bytes(s), s));
+        let (w_pref, w_min, xy_bytes) = if ns > 1 {
+            (64 << 20, 32 << 20, 16 << 20)
+        } else {
+            (128 << 20, 32 << 20, 32 << 20)
+        };
+        let mut last_err = String::new();
+        for moe_sess in sessions {
+            let mut allocated = Vec::<oxn::Buf>::with_capacity(4);
+            let alloc_res = (|| -> Result<MoeStaging, String> {
+                // Allocate the largest buffer (`w`) first so refusal fails fast without churn.
+                let w = ctx.alloc_aux_buf_adaptive(moe_sess, w_pref, w_min)?;
+                allocated.push(w);
+                let x = ctx.alloc_aux_buf(moe_sess, xy_bytes)?;
+                allocated.push(x);
+                let y = ctx.alloc_aux_buf(moe_sess, xy_bytes)?;
+                allocated.push(y);
+                let d = ctx.alloc_aux_buf(moe_sess, 64 << 10)?;
+                allocated.push(d);
+                Ok(MoeStaging { x, w, y, d })
+            })();
+            match alloc_res {
+                Ok(m) => {
+                    eprintln!(
+                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sess={}, {} MiB staging, zero_copy_slab={})",
+                        moe_sess,
+                        (m.x.len + m.w.len + m.y.len) >> 20,
+                        moe_slab_supported
+                    );
+                    return Some(m);
+                }
+                Err(e) => {
+                    while let Some(buf) = allocated.pop() {
+                        let _ = ctx.free_aux_buf(buf);
+                    }
+                    last_err = e;
+                }
+            }
+        }
+        eprintln!("qwen4-npu: MoE staging alloc skipped ({last_err}); dense-only NPU");
+        None
     }
 
     fn collect_act_bufs(ctx: &NpuCtx) -> Vec<[oxn::Buf; 2]> {
@@ -1729,13 +1832,21 @@ impl Qwen4NpuPrefill {
             .lock()
             .map_err(|_| "qwen4-npu: ctx mutex poisoned")?;
         let mut slices = Vec::with_capacity(layer_slot_bytes.len());
+        let mut allocated_slabs = Vec::with_capacity(slabs.len());
         let mut total_hot_bytes = 0usize;
         for &(l0, l1, slab_bytes) in &slabs {
             let buf = match ctx.alloc_aux_buf(moe_sess, slab_bytes) {
-                Ok(b) => b,
+                Ok(b) => {
+                    allocated_slabs.push(b);
+                    b
+                }
                 Err(e) => {
-                    // Optional hot-expert tier refusal must NEVER latch `self.failed`: the live
-                    // Hexagon dense + HC_CHAIN + staged MoE session remains 100% healthy!
+                    // Roll back any partial hot-expert slabs in LIFO order so zero IOVA leaks,
+                    // and NEVER latch `self.failed`: the live Hexagon dense + HC_CHAIN + staged
+                    // MoE session remains 100% healthy!
+                    while let Some(prev) = allocated_slabs.pop() {
+                        let _ = ctx.free_aux_buf(prev);
+                    }
                     return Err(format!(
                         "qwen4-npu: hot-expert rpcmem slab ({slab_bytes} B for layers {l0}..{l1}) failed: {e}"
                     ));
@@ -1759,13 +1870,14 @@ impl Qwen4NpuPrefill {
             debug_assert_eq!(off, slab_bytes);
         }
         eprintln!(
-            "qwen4-npu: zero-copy hot-expert rpcmem tier enabled ({hot_n} slots/layer x {} layers = {:.2} GiB in {} slabs, PD {:.2}/{:.2} GiB, {}/{} slots)",
+            "qwen4-npu: zero-copy hot-expert rpcmem tier enabled ({hot_n} slots/layer x {} layers = {:.2} GiB in {} slabs, sess={}, PD {:.2}/{:.2} GiB, {}/{} slots)",
             layer_slot_bytes.len(),
             total_hot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             slabs.len(),
-            self.pd_reserved_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            moe_sess,
+            self.pd_usage.reserved_bytes(moe_sess) as f64 / (1024.0 * 1024.0 * 1024.0),
             MAX_PD_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
-            self.pd_used_slots(),
+            self.pd_usage.used_slots(moe_sess),
             oxn::MAX_SLOTS,
         );
         Ok(slices)
@@ -1861,10 +1973,7 @@ impl Qwen4NpuPrefill {
         let batch_supported = ctx.supports_batch();
         let w8a8_supported = ctx.supports_w8a8();
         let hc_out_act_supported = false;
-        // In multi-session mode (OXN_RES_PEROP), per-wave MoE VTCM acquire/release overhead
-        // slows prefill vs keeping dense linears on HMX and MoE on CPU; only enable MoE FFN
-        // offload when single-session OXN_RES_HOLD is active.
-        let moe = if ctx.supports_moe_ffn() && ctx.sessions() == 1 {
+        let moe = if ctx.supports_moe_ffn() {
             Some(MoeStaging {
                 x: ctx.alloc_aux_buf(0, 16 << 20).unwrap(),
                 w: ctx.alloc_aux_buf(0, staging_w_bytes).unwrap(),
@@ -1875,17 +1984,22 @@ impl Qwen4NpuPrefill {
             None
         };
         let act_bufs = Self::collect_act_bufs(&ctx);
+        let next_act_buf = (0..act_bufs.len())
+            .map(|_| CacheLine(AtomicUsize::new(0)))
+            .collect();
+        let hc_out_buf = vec![None; act_bufs.len()];
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Self::spawn_async_worker(Arc::clone(&ctx), 0);
         Box::new(Self {
             ctx,
             act_bufs,
-            next_act_buf: CacheLine(AtomicUsize::new(0)),
+            next_act_buf,
+            last_dense_session: AtomicUsize::new(0),
             direct_act_enabled: hc_pre_gated_supported,
             direct_act: DirectActSlot::default(),
             direct_act_hits: AtomicU64::new(0),
-            hc_out_buf: None,
+            hc_out_buf,
             hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
             hc_out_pending: HcOutPending::default(),
             hc_out_act_hits: AtomicU64::new(0),
@@ -1957,9 +2071,9 @@ impl Qwen4NpuPrefill {
         npu_direct_act_cb
     }
 
-    /// Prepare an `OXN_HC_F_OUT_ACT` destination view inside `self.hc_out_buf` for a pre-gated
-    /// `hc_attn_chain` (Half 0) or `hc_ffn_chain` (Half 1), invalidating that cache slot so no
-    /// stale consumer can hit it while the producer runs.
+    /// Prepare an `OXN_HC_F_OUT_ACT` destination view inside `self.hc_out_buf[session]` for a
+    /// pre-gated `hc_attn_chain` (Half 0) or `hc_ffn_chain` (Half 1), invalidating that cache slot
+    /// so no stale consumer can hit it while the producer runs.
     fn prepare_hc_out_act_dst(
         &self,
         down_name: &str,
@@ -1970,7 +2084,7 @@ impl Qwen4NpuPrefill {
         if !self.hc_out_act_supported {
             return None;
         }
-        let buf = self.hc_out_buf?;
+        let buf = self.hc_out_buf.get(session).copied().flatten()?;
         if buf.session as usize != session {
             return None;
         }
@@ -2005,12 +2119,12 @@ impl Qwen4NpuPrefill {
         if !self.hc_out_act_supported || kc != k {
             return None;
         }
-        let buf = self.hc_out_buf?;
+        let buf = self.hc_out_buf.get(session).copied().flatten()?;
         if buf.session as usize != session {
             return None;
         }
         let (slot_idx, layer_id) = hc_out_slot_for_consumer(consumer_name)?;
-        if !self.hc_out_cache[slot_idx].matches(x_key, layer_id, t, k) {
+        if !self.hc_out_cache[slot_idx].matches(x_key, session, layer_id, t, k) {
             return None;
         }
         let buf_off = (slot_idx * QWEN4_NPU_HC_OUT_HALF_BYTES) as u32;
@@ -2032,14 +2146,72 @@ impl Qwen4NpuPrefill {
             .act_bufs
             .get(session)
             .ok_or_else(|| format!("qwen4-npu: invalid session {session}"))?;
-        let buf_id = self.next_act_buf.0.fetch_xor(1, Ordering::AcqRel) & 1;
-        self.direct_act.invalidate_if_buf(buf_id);
+        let buf_id = self.next_act_buf[session].0.fetch_xor(1, Ordering::AcqRel) & 1;
+        self.direct_act.invalidate_if_buf(session, buf_id);
+        self.last_dense_session.store(session, Ordering::Release);
         // SAFETY: `pair[buf_id]` is the idle opposite buffer while any in-flight op reads `buf_id ^ 1`,
         // and the backing `rpcmem` lives as long as `self.ctx`.
         unsafe { NpuAct::from_raw_zero_pad(pair[buf_id], session, t, k, kc) }
     }
 
-    /// Cooperative acquire of the free ping-pong `act[next_buf]` pointer for `Direct-to-NpuAct`
+    /// Consume a matched `Direct-to-NpuAct` tile buffer for `down.session`.
+    /// When the producer targeted `down.session` (every intra-layer and intra-range step), this is
+    /// zero-copy; at the 2-3 session boundaries per 40-layer pass, it copies the already-packed FP16
+    /// tiles directly into `down.session`'s idle ping-pong buffer (skipping F32 unpack/repack and
+    /// never reading unmaterialized F32 `xn`).
+    fn consume_direct_act_for_session(&self, down: &NpuLinear, t: usize) -> Result<NpuAct, String> {
+        if self.direct_act.overflow.load(Ordering::Acquire) != 0 {
+            return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
+        }
+        if down.kc != down.k {
+            return Err("qwen4-npu: direct_act requires unchunked kc == k".into());
+        }
+        let src_sess = self.direct_act.session.load(Ordering::Acquire);
+        let src_buf_id = self.direct_act.buf_id.load(Ordering::Acquire) & 1;
+        let src_pair = self
+            .act_bufs
+            .get(src_sess)
+            .ok_or_else(|| format!("qwen4-npu: invalid direct_act session {src_sess}"))?;
+        self.last_dense_session
+            .store(down.session, Ordering::Release);
+        if src_sess == down.session {
+            self.next_act_buf[down.session]
+                .0
+                .store(src_buf_id ^ 1, Ordering::Release);
+            self.direct_act_hits.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: producer already packed `src_pair[src_buf_id]` with zeroed padding tail.
+            unsafe {
+                NpuAct::from_raw_prepacked(src_pair[src_buf_id], down.session, t, down.k, down.kc)
+            }
+        } else {
+            let dst_pair = self
+                .act_bufs
+                .get(down.session)
+                .ok_or_else(|| format!("qwen4-npu: invalid session {}", down.session))?;
+            let dst_buf_id = self.next_act_buf[down.session]
+                .0
+                .fetch_xor(1, Ordering::AcqRel)
+                & 1;
+            let src_buf = src_pair[src_buf_id];
+            let dst_buf = dst_pair[dst_buf_id];
+            // SAFETY: `dst_buf` is on `down.session` (distinct from `src_sess`) and idle;
+            // we fill all `act.lay.bytes()` from `src_buf` before returning.
+            let act =
+                unsafe { NpuAct::from_raw_prepacked(dst_buf, down.session, t, down.k, down.kc)? };
+            let nbytes = act.lay.bytes();
+            if nbytes > src_buf.len || nbytes > dst_buf.len {
+                return Err("qwen4-npu: direct_act cross-session copy exceeds buffer".into());
+            }
+            // SAFETY: `src_buf` and `dst_buf` belong to different sessions (non-overlapping).
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_buf.ptr, dst_buf.ptr, nbytes);
+            }
+            self.direct_act_hits.fetch_add(1, Ordering::Relaxed);
+            Ok(act)
+        }
+    }
+
+    /// Cooperative acquire of the free ping-pong `act[sess][next_buf]` pointer for `Direct-to-NpuAct`
     /// fused producers (`fg_hc_post_norm_inject_op` / `fg_hc_post_ffn_norm_inject_op`).
     /// Zeroes any trailing partial 32-token tile on `ith == 0` when `t % 32 != 0`, then releases
     /// `(act_ptr, overflow_ptr)` to all `nth` threads via `self.mt_bar`.
@@ -2061,12 +2233,17 @@ impl Qwen4NpuPrefill {
             return None;
         }
         if ith == 0 {
-            let buf_id = self.next_act_buf.0.load(Ordering::Acquire) & 1;
-            let buf = self.act_bufs[0][buf_id];
-            // SAFETY: `act[buf_id]` is idle (the in-flight HMX op, if any, reads `act[buf_id ^ 1]`).
-            match unsafe { NpuAct::from_raw_zero_pad(buf, 0, t, k, k) } {
+            let sess = self
+                .last_dense_session
+                .load(Ordering::Acquire)
+                .min(self.act_bufs.len() - 1);
+            let buf_id = self.next_act_buf[sess].0.load(Ordering::Acquire) & 1;
+            let buf = self.act_bufs[sess][buf_id];
+            // SAFETY: `act[sess][buf_id]` is idle (the in-flight HMX op on `sess`, if any, reads `buf_id ^ 1`).
+            match unsafe { NpuAct::from_raw_zero_pad(buf, sess, t, k, k) } {
                 Ok(act) => {
                     self.direct_act.xn_key.store(xn_key, Ordering::Relaxed);
+                    self.direct_act.session.store(sess, Ordering::Relaxed);
                     self.direct_act.buf_id.store(buf_id, Ordering::Relaxed);
                     self.direct_act.t.store(t, Ordering::Relaxed);
                     self.direct_act.k.store(k, Ordering::Relaxed);
@@ -2116,11 +2293,14 @@ impl Qwen4NpuPrefill {
             return false;
         }
         if ith == 0 {
+            let sess = self.direct_act.session.load(Ordering::Acquire);
             let buf_id = self.direct_act.buf_id.load(Ordering::Acquire) & 1;
-            let buf = self.act_bufs[0][buf_id];
-            if let Ok(act) = unsafe { NpuAct::from_raw_prepacked(buf, 0, t, k, k) } {
-                let slice = unsafe { std::slice::from_raw_parts_mut(dst, t * k) };
-                unsafe { act.unpack_to_f32(t, slice) };
+            if let Some(pair) = self.act_bufs.get(sess) {
+                let buf = pair[buf_id];
+                if let Ok(act) = unsafe { NpuAct::from_raw_prepacked(buf, sess, t, k, k) } {
+                    let slice = unsafe { std::slice::from_raw_parts_mut(dst, t * k) };
+                    unsafe { act.unpack_to_f32(t, slice) };
+                }
             }
         }
         if nth > 1 {
@@ -2443,6 +2623,8 @@ impl Qwen4NpuPrefill {
         let act = if let Some(cached) =
             self.try_match_hc_out_act(name, x.as_ptr() as usize, lin.session, t, lin.k, lin.kc)
         {
+            self.last_dense_session
+                .store(lin.session, Ordering::Release);
             self.hc_out_act_hits.fetch_add(1, Ordering::Relaxed);
             cached
         } else {
@@ -2512,6 +2694,8 @@ impl Qwen4NpuPrefill {
                     ));
                 }
                 let act = if let Some(cached) = cached_act {
+                    self.last_dense_session
+                        .store(lin.session, Ordering::Release);
                     self.hc_out_act_hits.fetch_add(1, Ordering::Relaxed);
                     cached
                 } else {
@@ -2661,6 +2845,8 @@ impl Qwen4NpuPrefill {
                             lin.k, lin.o
                         ));
                     }
+                    self.last_dense_session
+                        .store(lin.session, Ordering::Release);
                     self.hc_out_act_hits.fetch_add(1, Ordering::Relaxed);
                     self.drain_async();
                     let mut s = self
@@ -3125,11 +3311,12 @@ impl Qwen4NpuPrefill {
             }
             if self.hc_out_pending.active.swap(false, Ordering::AcqRel) {
                 let slot_idx = self.hc_out_pending.slot_idx.load(Ordering::Relaxed);
+                let sess = self.hc_out_pending.session.load(Ordering::Relaxed);
                 let layer_id = self.hc_out_pending.layer_id.load(Ordering::Relaxed);
                 let pt = self.hc_out_pending.t.load(Ordering::Relaxed);
                 let pk = self.hc_out_pending.k.load(Ordering::Relaxed);
                 if slot_idx < 2 && pt == t && pk == embd {
-                    self.hc_out_cache[slot_idx].publish(mixed as usize, layer_id, t, embd);
+                    self.hc_out_cache[slot_idx].publish(mixed as usize, sess, layer_id, t, embd);
                 }
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
@@ -3200,11 +3387,18 @@ impl Qwen4NpuPrefill {
             if ith == 0 {
                 if self.hc_out_pending.active.swap(false, Ordering::AcqRel) {
                     let slot_idx = self.hc_out_pending.slot_idx.load(Ordering::Relaxed);
+                    let sess = self.hc_out_pending.session.load(Ordering::Relaxed);
                     let layer_id = self.hc_out_pending.layer_id.load(Ordering::Relaxed);
                     let pt = self.hc_out_pending.t.load(Ordering::Relaxed);
                     let pk = self.hc_out_pending.k.load(Ordering::Relaxed);
                     if slot_idx < 2 && pt == t && pk == embd {
-                        self.hc_out_cache[slot_idx].publish(mixed as usize, layer_id, t, embd);
+                        self.hc_out_cache[slot_idx].publish(
+                            mixed as usize,
+                            sess,
+                            layer_id,
+                            t,
+                            embd,
+                        );
                     }
                 }
                 self.calls.fetch_add(1, Ordering::Relaxed);
@@ -3264,21 +3458,9 @@ impl Qwen4NpuPrefill {
                 ));
             }
             let act = if direct_hit {
-                if self.direct_act.overflow.load(Ordering::Acquire) != 0 {
-                    return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
-                }
-                let buf_id = self.direct_act.buf_id.load(Ordering::Acquire) & 1;
-                let pair = self
-                    .act_bufs
-                    .get(down.session)
-                    .ok_or_else(|| format!("qwen4-npu: invalid session {}", down.session))?;
-                self.next_act_buf.0.store(buf_id ^ 1, Ordering::Release);
-                self.direct_act_hits.fetch_add(1, Ordering::Relaxed);
+                let act = self.consume_direct_act_for_session(down, t)?;
                 self.direct_act.invalidate();
-                // SAFETY: producer already packed `pair[buf_id]` with zeroed padding tail.
-                unsafe {
-                    NpuAct::from_raw_prepacked(pair[buf_id], down.session, t, down.k, down.kc)?
-                }
+                act
             } else {
                 let act = self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?;
                 if !Self::pack_slice(&act, k, t, xn, None) {
@@ -3309,7 +3491,13 @@ impl Qwen4NpuPrefill {
                 return Err("qwen4-npu: nonfinite output".into());
             }
             if let Some((slot_idx, layer_id, _)) = out_act_info {
-                self.hc_out_cache[slot_idx].publish(mixed as usize, layer_id, t, embd);
+                self.hc_out_cache[slot_idx].publish(
+                    mixed as usize,
+                    down.session,
+                    layer_id,
+                    t,
+                    embd,
+                );
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.rows.fetch_add(t as u64, Ordering::Relaxed);
@@ -3318,7 +3506,7 @@ impl Qwen4NpuPrefill {
 
         let mut ctx_guard = None;
         let mut pair_opt: Option<(&NpuLinear, &NpuLinear)> = None;
-        let mut out_act_meta: Option<(usize, i32)> = None;
+        let mut out_act_meta: Option<(usize, usize, i32)> = None;
         if ith == 0 {
             self.pack_err.store(false, Ordering::Relaxed);
             self.unpack_err.store(false, Ordering::Relaxed);
@@ -3341,20 +3529,7 @@ impl Qwen4NpuPrefill {
                     ));
                 }
                 let act = if direct_hit {
-                    if self.direct_act.overflow.load(Ordering::Acquire) != 0 {
-                        return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
-                    }
-                    let buf_id = self.direct_act.buf_id.load(Ordering::Acquire) & 1;
-                    let pair = self
-                        .act_bufs
-                        .get(down.session)
-                        .ok_or_else(|| format!("qwen4-npu: invalid session {}", down.session))?;
-                    self.next_act_buf.0.store(buf_id ^ 1, Ordering::Release);
-                    self.direct_act_hits.fetch_add(1, Ordering::Relaxed);
-                    // SAFETY: producer already packed `pair[buf_id]` with zeroed padding tail.
-                    unsafe {
-                        NpuAct::from_raw_prepacked(pair[buf_id], down.session, t, down.k, down.kc)?
-                    }
+                    self.consume_direct_act_for_session(down, t)?
                 } else {
                     self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?
                 };
@@ -3413,7 +3588,7 @@ impl Qwen4NpuPrefill {
                 } else {
                     None
                 };
-                out_act_meta = out_act_info.map(|(si, lid, _)| (si, lid));
+                out_act_meta = out_act_info.map(|(si, lid, _)| (si, down.session, lid));
                 let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
                 let out = if let Some((_, _, ref dst)) = out_act_info {
                     guard
@@ -3473,8 +3648,8 @@ impl Qwen4NpuPrefill {
         }
         if ok_unpack && !unpack_failed {
             if ith == 0 {
-                if let Some((slot_idx, layer_id)) = out_act_meta {
-                    self.hc_out_cache[slot_idx].publish(mixed as usize, layer_id, t, embd);
+                if let Some((slot_idx, sess, layer_id)) = out_act_meta {
+                    self.hc_out_cache[slot_idx].publish(mixed as usize, sess, layer_id, t, embd);
                 }
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 self.rows.fetch_add(t as u64, Ordering::Relaxed);
@@ -3537,18 +3712,7 @@ impl Qwen4NpuPrefill {
                         "qwen4-npu: hc_chain shape mismatch for {down_name}/{up_name}"
                     ));
                 }
-                let buf_id = self.direct_act.buf_id.load(Ordering::Acquire) & 1;
-                let pair = self
-                    .act_bufs
-                    .get(down.session)
-                    .ok_or_else(|| format!("qwen4-npu: invalid session {}", down.session))?;
-                // SAFETY: `fg_hc_post_*_norm_inject_op` already packed FP16 tiles + zeroed padding
-                // tail into `pair[buf_id]` before the graph barrier preceding this launch.
-                let act = unsafe {
-                    NpuAct::from_raw_prepacked(pair[buf_id], down.session, t, down.k, down.kc)?
-                };
-                self.next_act_buf.0.store(buf_id ^ 1, Ordering::Release);
-                self.direct_act_hits.fetch_add(1, Ordering::Relaxed);
+                let act = self.consume_direct_act_for_session(down, t)?;
                 self.drain_async();
                 let out_act_dst = if pre_gated {
                     if let Some((slot_idx, layer_id, dst)) =
@@ -3557,6 +3721,9 @@ impl Qwen4NpuPrefill {
                         self.hc_out_pending
                             .slot_idx
                             .store(slot_idx, Ordering::Relaxed);
+                        self.hc_out_pending
+                            .session
+                            .store(down.session, Ordering::Relaxed);
                         self.hc_out_pending
                             .layer_id
                             .store(layer_id, Ordering::Relaxed);
@@ -3619,6 +3786,9 @@ impl Qwen4NpuPrefill {
                     self.hc_out_pending
                         .slot_idx
                         .store(slot_idx, Ordering::Relaxed);
+                    self.hc_out_pending
+                        .session
+                        .store(down.session, Ordering::Relaxed);
                     self.hc_out_pending
                         .layer_id
                         .store(layer_id, Ordering::Relaxed);
@@ -3722,6 +3892,9 @@ impl Qwen4NpuPrefill {
                             .slot_idx
                             .store(slot_idx, Ordering::Relaxed);
                         self.hc_out_pending
+                            .session
+                            .store(down.session, Ordering::Relaxed);
+                        self.hc_out_pending
                             .layer_id
                             .store(layer_id, Ordering::Relaxed);
                         self.hc_out_pending.t.store(t, Ordering::Relaxed);
@@ -3818,6 +3991,8 @@ impl Qwen4NpuPrefill {
                             "qwen4-npu: shexp_chain shape mismatch for {gate_up_name}/{down_name}"
                         ));
                     }
+                    self.last_dense_session
+                        .store(gate_up.session, Ordering::Release);
                     self.hc_out_act_hits.fetch_add(1, Ordering::Relaxed);
                     self.drain_async();
                     let mut s = self
@@ -4063,7 +4238,13 @@ impl Qwen4NpuPrefill {
             if !Self::unpack_ptr_slice(&mid_out, embd, t, m_out.as_mut_ptr(), None) {
                 return Err("qwen4-npu: nonfinite mixed output".into());
             }
-            self.hc_out_cache[slot_idx].publish(m_out.as_ptr() as usize, layer_id, t, embd);
+            self.hc_out_cache[slot_idx].publish(
+                m_out.as_ptr() as usize,
+                down.session,
+                layer_id,
+                t,
+                embd,
+            );
         }
         if !Self::unpack_ptr_slice(&y_npu, consumer_o, t, y_out.as_mut_ptr(), None) {
             return Err("qwen4-npu: nonfinite consumer output".into());
@@ -4156,7 +4337,13 @@ impl Qwen4NpuPrefill {
             if !Self::unpack_ptr_slice(&mid_out, embd, t, m_out.as_mut_ptr(), None) {
                 return Err("qwen4-npu: nonfinite mixed output".into());
             }
-            self.hc_out_cache[slot_idx].publish(m_out.as_ptr() as usize, layer_id, t, embd);
+            self.hc_out_cache[slot_idx].publish(
+                m_out.as_ptr() as usize,
+                down.session,
+                layer_id,
+                t,
+                embd,
+            );
         }
         if !Self::unpack_ptr_slice(&y1_npu, o1, t, y1_out.as_mut_ptr(), None)
             || !Self::unpack_ptr_slice(&y2_npu, o2, t, y2_out.as_mut_ptr(), None)
@@ -4254,7 +4441,13 @@ impl Qwen4NpuPrefill {
             if !Self::unpack_ptr_slice(&mid_out, embd, t, m_out.as_mut_ptr(), None) {
                 return Err("qwen4-npu: nonfinite mixed output".into());
             }
-            self.hc_out_cache[slot_idx].publish(m_out.as_ptr() as usize, layer_id, t, embd);
+            self.hc_out_cache[slot_idx].publish(
+                m_out.as_ptr() as usize,
+                hc_down.session,
+                layer_id,
+                t,
+                embd,
+            );
         }
         if !Self::unpack_ptr_slice(&y_npu, o_se, t, y_out.as_mut_ptr(), None) {
             return Err("qwen4-npu: nonfinite shexp output".into());
@@ -4685,11 +4878,12 @@ mod tests {
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
-            next_act_buf: CacheLine(AtomicUsize::new(0)),
+            next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
+            last_dense_session: AtomicUsize::new(0),
             direct_act_enabled: false,
             direct_act: DirectActSlot::default(),
             direct_act_hits: AtomicU64::new(0),
-            hc_out_buf: None,
+            hc_out_buf: vec![None],
             hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
             hc_out_pending: HcOutPending::default(),
             hc_out_act_hits: AtomicU64::new(0),
@@ -4959,10 +5153,7 @@ mod tests {
             let hc_chain_supported = ctx.supports_hc_chain();
             let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
             let hc_swiglu_supported = ctx.supports_hc_swiglu();
-            // In multi-session mode (OXN_RES_PEROP), per-wave MoE VTCM acquire/release overhead
-            // slows prefill vs keeping dense linears on HMX and MoE on CPU; only enable MoE FFN
-            // offload when single-session OXN_RES_HOLD is active.
-            let moe = if ctx.supports_moe_ffn() && ctx.sessions() == 1 {
+            let moe = if ctx.supports_moe_ffn() {
                 Some(MoeStaging {
                     x: ctx.alloc_aux_buf(0, 4 << 20).unwrap(),
                     w: ctx.alloc_aux_buf(0, 8 << 20).unwrap(),
@@ -4979,11 +5170,12 @@ mod tests {
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
-                next_act_buf: CacheLine(AtomicUsize::new(0)),
+                next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
+                last_dense_session: AtomicUsize::new(0),
                 direct_act_enabled: hc_pre_gated_supported,
                 direct_act: DirectActSlot::default(),
                 direct_act_hits: AtomicU64::new(0),
-                hc_out_buf: None,
+                hc_out_buf: vec![None],
                 hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
                 hc_out_pending: HcOutPending::default(),
                 hc_out_act_hits: AtomicU64::new(0),
@@ -5155,11 +5347,12 @@ mod tests {
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
-            next_act_buf: CacheLine(AtomicUsize::new(0)),
+            next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
+            last_dense_session: AtomicUsize::new(0),
             direct_act_enabled: false,
             direct_act: DirectActSlot::default(),
             direct_act_hits: AtomicU64::new(0),
-            hc_out_buf: None,
+            hc_out_buf: vec![None],
             hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
             hc_out_pending: HcOutPending::default(),
             hc_out_act_hits: AtomicU64::new(0),
@@ -5410,11 +5603,12 @@ mod tests {
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
-                next_act_buf: CacheLine(AtomicUsize::new(0)),
+                next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
+                last_dense_session: AtomicUsize::new(0),
                 direct_act_enabled: hc_pre_gated_supported,
                 direct_act: DirectActSlot::default(),
                 direct_act_hits: AtomicU64::new(0),
-                hc_out_buf: None,
+                hc_out_buf: vec![None],
                 hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
                 hc_out_pending: HcOutPending::default(),
                 hc_out_act_hits: AtomicU64::new(0),
@@ -5782,11 +5976,12 @@ mod tests {
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
-                next_act_buf: CacheLine(AtomicUsize::new(0)),
+                next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
+                last_dense_session: AtomicUsize::new(0),
                 direct_act_enabled: hc_pre_gated_supported,
                 direct_act: DirectActSlot::default(),
                 direct_act_hits: AtomicU64::new(0),
-                hc_out_buf: None,
+                hc_out_buf: vec![None],
                 hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
                 hc_out_pending: HcOutPending::default(),
                 hc_out_act_hits: AtomicU64::new(0),
@@ -6498,14 +6693,14 @@ mod tests {
             let batch_supported = ctx.supports_batch();
             let w8a8_supported = ctx.supports_w8a8();
             let hc_out_buf = if enable_hc_out_act && ctx.supports_hc_out_act() {
-                Some(
+                vec![Some(
                     ctx.alloc_aux_buf(0, 2 * QWEN4_NPU_HC_OUT_HALF_BYTES)
                         .unwrap(),
-                )
+                )]
             } else {
-                None
+                vec![None]
             };
-            let hc_out_act_supported = hc_out_buf.is_some();
+            let hc_out_act_supported = hc_out_buf.iter().any(Option::is_some);
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
@@ -6513,7 +6708,8 @@ mod tests {
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
-                next_act_buf: CacheLine(AtomicUsize::new(0)),
+                next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
+                last_dense_session: AtomicUsize::new(0),
                 direct_act_enabled: hc_pre_gated_supported,
                 direct_act: DirectActSlot::default(),
                 direct_act_hits: AtomicU64::new(0),
@@ -6867,5 +7063,318 @@ mod tests {
             .unwrap();
         assert_eq!(mid_b, ffn_in_ref);
         assert_eq!(se_b, se_ref);
+    }
+
+    #[test]
+    fn contiguous_layer_session_partitions_layers_cleanly() {
+        // Single session: every layer maps to 0.
+        for l in 0..=40 {
+            assert_eq!(contiguous_layer_session(l, 40, 1), 0);
+        }
+        // 3 sessions across 40 trunk layers (+ blk.40 MTP head).
+        for l in 0..=13 {
+            assert_eq!(contiguous_layer_session(l, 40, 3), 0, "l={l}");
+        }
+        for l in 14..=26 {
+            assert_eq!(contiguous_layer_session(l, 40, 3), 1, "l={l}");
+        }
+        for l in 27..=40 {
+            assert_eq!(contiguous_layer_session(l, 40, 3), 2, "l={l}");
+        }
+        // 4 sessions across 40 trunk layers (+ blk.40 MTP head).
+        for l in 0..=9 {
+            assert_eq!(contiguous_layer_session(l, 40, 4), 0, "l={l}");
+        }
+        for l in 10..=19 {
+            assert_eq!(contiguous_layer_session(l, 40, 4), 1, "l={l}");
+        }
+        for l in 20..=29 {
+            assert_eq!(contiguous_layer_session(l, 40, 4), 2, "l={l}");
+        }
+        for l in 30..=40 {
+            assert_eq!(contiguous_layer_session(l, 40, 4), 3, "l={l}");
+        }
+    }
+
+    #[test]
+    fn multi_session_out_act_direct_act_and_moe_rollback_match_unfused_exact() {
+        let (t, embd, m_hc, o_qkv) = (45usize, 64usize, 32usize, 96usize);
+        let k_hc = 4 * embd;
+        let (raw_dn, _) = make_q8_0_matrix(m_hc, k_hc);
+        let (raw_up, _) = make_q8_0_matrix(k_hc, m_hc);
+        let (raw_qkv, _) = make_q8_0_matrix(o_qkv, embd);
+
+        let ns = 3usize;
+        let pd_usage = Arc::new(PdUsage::new(ns));
+        let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+            inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL)),
+            usage: Arc::clone(&pd_usage),
+        });
+        let mut ctx = NpuCtx::new(
+            backend,
+            NpuConfig {
+                budget_bytes: ns * (64 << 20),
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 1,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 32 << 20,
+                audit: false,
+                act_bytes: QWEN4_NPU_ACT_BYTES,
+                out_bytes: QWEN4_NPU_OUT_BYTES,
+            },
+        )
+        .unwrap();
+
+        // Place layer 0 on s0, layer 14 on s1, layer 27 on s2 (contiguous ranges!).
+        let mut linears = HashMap::new();
+        for &(layer, want_s) in &[(0i32, 0usize), (14, 1), (27, 2)] {
+            assert_eq!(contiguous_layer_session(layer, 40, ns), want_s);
+            let dn_name = format!("blk.{layer}.hc_attn_down.weight");
+            let up_name = format!("blk.{layer}.hc_attn_up.weight");
+            let qkv_name = format!("blk.{layer}.attn_qkv_gate.fused");
+            let l_dn = ctx
+                .add_linear_w8_on_session(&dn_name, &raw_dn, m_hc, k_hc, None, Some(want_s))
+                .unwrap()
+                .unwrap();
+            let l_up = ctx
+                .add_linear_w8_on_session(&up_name, &raw_up, k_hc, m_hc, None, Some(want_s))
+                .unwrap()
+                .unwrap();
+            let l_qkv = ctx
+                .add_linear_w8_on_session(&qkv_name, &raw_qkv, o_qkv, embd, None, Some(want_s))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (l_dn.session, l_up.session, l_qkv.session),
+                (want_s, want_s, want_s)
+            );
+            linears.insert(dn_name, l_dn);
+            linears.insert(up_name, l_up);
+            linears.insert(qkv_name, l_qkv);
+        }
+
+        // Allocate per-session 16 MiB hc_out_buf + MoE staging across 3 sessions!
+        let hc_out_buf: Vec<Option<oxn::Buf>> = (0..ns)
+            .map(|s| ctx.alloc_aux_buf(s, 2 * QWEN4_NPU_HC_OUT_HALF_BYTES).ok())
+            .collect();
+        assert!(hc_out_buf.iter().all(Option::is_some));
+        let moe = Qwen4NpuPrefill::try_alloc_moe_staging(&ctx, &pd_usage, true);
+        let moe_st = moe.expect("multi-session MoE staging should succeed");
+        assert_eq!(moe_st.x.len, 16 << 20);
+        assert_eq!(moe_st.y.len, 16 << 20);
+        assert!(moe_st.w.len == 64 << 20 || moe_st.w.len == 32 << 20);
+        let moe_sess = moe_st.x.session as usize;
+
+        let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+        let next_act_buf = (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect();
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_done, moe_ready, async_thread) =
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), moe_sess);
+        let npu = Qwen4NpuPrefill {
+            ctx,
+            act_bufs,
+            next_act_buf,
+            last_dense_session: AtomicUsize::new(0),
+            direct_act_enabled: true,
+            direct_act: DirectActSlot::default(),
+            direct_act_hits: AtomicU64::new(0),
+            hc_out_buf,
+            hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
+            hc_out_pending: HcOutPending::default(),
+            hc_out_act_hits: AtomicU64::new(0),
+            pd_usage,
+            linears,
+            moe,
+            moe_slab_supported: true,
+            hc_chain_supported: true,
+            hc_pre_gated_supported: true,
+            hc_swiglu_supported: true,
+            batch_supported: true,
+            hc_out_act_supported: true,
+            w8a8_supported: true,
+            mt_bar: SpinBarrier::default(),
+            tile_next: CacheLine(AtomicUsize::new(0)),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
+            async_slot,
+            async_cv,
+            async_done,
+            moe_ready,
+            async_thread: Some(async_thread),
+            pack_err: AtomicBool::new(false),
+            unpack_err: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
+            min_tokens: 32,
+            fmt: WFmt::W8,
+            placed_bytes: 0,
+        };
+
+        let mut xn = vec![0.0f32; t * k_hc];
+        for (i, v) in xn.iter_mut().enumerate() {
+            *v = ((i * 23) % 89) as f32 * 0.01 - 0.44;
+        }
+        // Compute reference output on layer 0 (s0) without direct_act.
+        let mut mixed_ref = vec![0.0f32; t * embd];
+        let mut qkv_ref = vec![0.0f32; t * o_qkv];
+        npu.eval_hc_chain_mix_mt(
+            "blk.0.hc_attn_down.weight",
+            "blk.0.hc_attn_up.weight",
+            k_hc,
+            m_hc,
+            embd,
+            t,
+            0.25,
+            &xn,
+            mixed_ref.as_mut_ptr(),
+            0,
+            1,
+        )
+        .unwrap();
+        let hits0 = npu.hc_out_act_hits();
+        npu.eval(
+            "blk.0.attn_qkv_gate.fused",
+            embd,
+            o_qkv,
+            t,
+            &mixed_ref,
+            &mut qkv_ref,
+        )
+        .unwrap();
+        assert_eq!(npu.hc_out_act_hits(), hits0 + 1, "s0 hc_out_act hit");
+
+        // Now exercise cross-session boundary direct_act (producer targets s0, consumer is layer 14
+        // on s1, then producer targets s1, consumer is layer 27 on s2) with POISONED F32 `xn_fake`
+        // to prove direct_act NEVER reads unmaterialized F32 `xn` across session boundaries!
+        let xn_poison = vec![f32::NAN; t * k_hc];
+        for layer in [14i32, 27i32] {
+            let (act_ptr, ov_ptr) = npu
+                .acquire_direct_act_mt(xn_poison.as_ptr() as usize, t, k_hc, 0, 1)
+                .expect("direct_act acquire");
+            let lay = oxn::tiles::ActLayout::new(t, k_hc, k_hc);
+            for row in 0..t {
+                unsafe {
+                    oxn::tiles::write_act_row(
+                        act_ptr,
+                        &lay,
+                        row,
+                        0,
+                        &xn[row * k_hc..(row + 1) * k_hc],
+                    );
+                }
+            }
+            unsafe { *ov_ptr = 0 };
+
+            let dn = format!("blk.{layer}.hc_attn_down.weight");
+            let up = format!("blk.{layer}.hc_attn_up.weight");
+            let qkv = format!("blk.{layer}.attn_qkv_gate.fused");
+            let mut mixed_got = vec![0.0f32; t * embd];
+            let mut qkv_got = vec![0.0f32; t * o_qkv];
+            let dh_before = npu.direct_act_hits();
+            let oh_before = npu.hc_out_act_hits();
+            npu.launch_hc_chain_mt(&dn, &up, k_hc, m_hc, k_hc, t, 0.25, &xn_poison, 0, 1)
+                .unwrap();
+            npu.wait_hc_mix_mt(embd, t, xn_poison.as_ptr(), mixed_got.as_mut_ptr(), 0, 1)
+                .unwrap();
+            npu.eval(&qkv, embd, o_qkv, t, &mixed_got, &mut qkv_got)
+                .unwrap();
+            assert_eq!(
+                npu.direct_act_hits(),
+                dh_before + 1,
+                "layer {layer} direct_act hit"
+            );
+            assert_eq!(
+                npu.hc_out_act_hits(),
+                oh_before + 1,
+                "layer {layer} hc_out_act hit"
+            );
+            assert_eq!(
+                mixed_got, mixed_ref,
+                "layer {layer} mixed must match bit-exact"
+            );
+            assert_eq!(qkv_got, qkv_ref, "layer {layer} qkv must match bit-exact");
+        }
+
+        // Verify partial MoeStaging rollback leaves ZERO leaked bytes or slots when a session is
+        // too tight to hold all 4 MoE buffers.
+        struct CapFailBackend {
+            inner: oxn::emu::Emu,
+            cap_bytes: usize,
+            used: Vec<usize>,
+        }
+        impl Backend for CapFailBackend {
+            fn name(&self) -> &'static str {
+                "cap-fail"
+            }
+            fn sessions(&self) -> usize {
+                self.inner.sessions()
+            }
+            fn vtcm_bytes(&self) -> u32 {
+                self.inner.vtcm_bytes()
+            }
+            fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
+                if self.used[s] + bytes > self.cap_bytes {
+                    return Err("simulated fastrpc_mmap ENOMEM".into());
+                }
+                let b = self.inner.alloc(s, bytes)?;
+                self.used[s] += bytes;
+                Ok(b)
+            }
+            fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
+                self.inner.gemm(s, a)
+            }
+            fn supports_moe_ffn(&mut self) -> bool {
+                true
+            }
+            fn free_last(&mut self, b: oxn::Buf) -> Result<(), String> {
+                self.inner.free_last(b)?;
+                self.used[b.session as usize] -= b.len;
+                Ok(())
+            }
+        }
+        let pd2 = Arc::new(PdUsage::new(2));
+        // Staging = 2*1 MiB act + 1 MiB out = 3 MiB/session; allow 40 MiB so `w` (32 MiB) fits,
+        // `x` (16 MiB) fails, and `w` MUST be rolled back cleanly!
+        let cap_be = Box::new(BoundedBackend {
+            inner: Box::new(CapFailBackend {
+                inner: oxn::emu::Emu::with_moe_caps(8 << 20, 2, oxn::CAPS_ALL),
+                cap_bytes: 40 << 20,
+                used: vec![0; 2],
+            }),
+            usage: Arc::clone(&pd2),
+        });
+        let ctx2 = NpuCtx::new(
+            cap_be,
+            NpuConfig {
+                budget_bytes: 64 << 20,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 1,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 32 << 20,
+                audit: false,
+                act_bytes: 1 << 20,
+                out_bytes: 1 << 20,
+            },
+        )
+        .unwrap();
+        let before_bytes: Vec<usize> = (0..2).map(|s| pd2.reserved_bytes(s)).collect();
+        let before_slots: Vec<usize> = (0..2).map(|s| pd2.used_slots(s)).collect();
+        let moe2 = Qwen4NpuPrefill::try_alloc_moe_staging(&ctx2, &pd2, true);
+        assert!(moe2.is_none());
+        for s in 0..2 {
+            assert_eq!(
+                pd2.reserved_bytes(s),
+                before_bytes[s],
+                "no IOVA leak on s{s}"
+            );
+            assert_eq!(pd2.used_slots(s), before_slots[s], "no slot leak on s{s}");
+        }
     }
 }
