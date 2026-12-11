@@ -3878,10 +3878,10 @@ impl<'a> Engine<'a> {
             let wu_ptr = self.ws.get(f.up).ptr;
             let wd = *self.ws.get(f.down);
             if let Some(npu) = self.npu_prefill.as_ref() {
-                if let (Some(stg), Some(q6l)) = (
-                    npu.dense_q6k_staging(),
-                    npu.dense_q6k_layer(wg_ptr, wu_ptr, wd.ptr),
-                ) {
+                if let Some((q6l, stg)) = npu
+                    .dense_q6k_layer(wg_ptr, wu_ptr, wd.ptr)
+                    .and_then(|l| npu.dense_q6k_staging_for(l.session).map(|s| (l, s)))
+                {
                     let t_npu = crate::npu_prefill::dense_split_n(n, pf.nth, false);
                     if t_npu >= npu.min_rows() {
                         let ats = self.acts_of(&[f.gate, f.up]);
@@ -3972,7 +3972,7 @@ impl<'a> Engine<'a> {
                                         down_kind: oxn::MOE_KIND_Q6K_8X8,
                                         flags: oxn::MOE_F_PER_EXPERT_WSLOT,
                                     };
-                                    match npu.launch_moe_ffn(args) {
+                                    match npu.launch_moe_ffn_on(q6l.session, args) {
                                         Ok(()) => true,
                                         Err(e) => {
                                             npu.latch_fault(e);
