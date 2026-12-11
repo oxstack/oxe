@@ -1,0 +1,196 @@
+/* SPDX-License-Identifier: MIT
+ * Persistent QuRT HVX worker thread pool for overlapping HVX dequantization
+ * with HMX matrix multiply and UDMA streaming on Hexagon v73.
+ */
+#ifndef OXN_HVX_POOL_H
+#define OXN_HVX_POOL_H
+
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <qurt.h>
+#include <qurt_hvx.h>
+
+#define OXN_POOL_MAX_WORKERS 3u
+#define OXN_POOL_SIG_RUN     1u
+#define OXN_POOL_SIG_EXIT    2u
+
+typedef void (*oxn_pool_fn)(void *ctx, uint32_t tid, uint32_t nthreads);
+
+struct oxn_hvx_pool;
+
+struct oxn_hvx_worker {
+    struct oxn_hvx_pool *pool;
+    uint32_t tid;
+    void *stack;
+    qurt_thread_t thread;
+    qurt_anysignal_t sig;
+    atomic_int exited;
+    atomic_int parked;
+    int hvx_ok;
+};
+
+struct oxn_hvx_pool {
+    uint32_t n_workers;
+    uint32_t active_workers;
+    atomic_uint gen;
+    atomic_uint done;
+    atomic_int active;
+    atomic_int hvx_ready;
+    oxn_pool_fn fn;
+    void *ctx;
+    struct oxn_hvx_worker w[OXN_POOL_MAX_WORKERS];
+};
+
+static inline void oxn_hvx_worker_main(void *arg) {
+    struct oxn_hvx_worker *w = (struct oxn_hvx_worker *)arg;
+    struct oxn_hvx_pool *p = w->pool;
+    uint32_t seen_gen = 0;
+
+    for (;;) {
+        atomic_store_explicit(&w->parked, 1, memory_order_release);
+        unsigned int sigs = qurt_anysignal_wait(&w->sig, OXN_POOL_SIG_RUN | OXN_POOL_SIG_EXIT);
+        qurt_anysignal_clear(&w->sig, sigs);
+        if (sigs & OXN_POOL_SIG_EXIT) break;
+        atomic_store_explicit(&w->parked, 0, memory_order_release);
+
+        int locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == 0);
+        w->hvx_ok = locked;
+        seen_gen = atomic_load_explicit(&p->gen, memory_order_acquire);
+        atomic_fetch_add_explicit(&p->hvx_ready, 1, memory_order_release);
+
+        if (locked) {
+            while (atomic_load_explicit(&p->active, memory_order_acquire)) {
+                uint32_t g = atomic_load_explicit(&p->gen, memory_order_acquire);
+                if (g != seen_gen) {
+                    seen_gen = g;
+                    oxn_pool_fn fn = p->fn;
+                    void *ctx = p->ctx;
+                    uint32_t nw = p->active_workers;
+                    if (fn && w->tid < nw) {
+                        fn(ctx, w->tid, nw);
+                        asm volatile("syncht" ::: "memory");
+                    }
+                    atomic_fetch_add_explicit(&p->done, 1, memory_order_release);
+                }
+            }
+            qurt_hvx_unlock();
+        } else {
+            while (atomic_load_explicit(&p->active, memory_order_acquire)) {
+                uint32_t g = atomic_load_explicit(&p->gen, memory_order_acquire);
+                if (g != seen_gen) {
+                    seen_gen = g;
+                    atomic_fetch_add_explicit(&p->done, 1, memory_order_release);
+                }
+            }
+        }
+    }
+
+    atomic_store_explicit(&w->exited, 1, memory_order_release);
+    qurt_thread_exit(0);
+}
+
+static inline int oxn_hvx_pool_init(struct oxn_hvx_pool *p, uint32_t max_workers) {
+    memset(p, 0, sizeof(*p));
+    qurt_sysenv_max_hthreads_t mh;
+    mh.max_hthreads = 1;
+    qurt_sysenv_get_max_hw_threads(&mh);
+    uint32_t want = mh.max_hthreads > 1 ? mh.max_hthreads - 1 : 0;
+    if (want > max_workers) want = max_workers;
+    if (want > OXN_POOL_MAX_WORKERS) want = OXN_POOL_MAX_WORKERS;
+
+    atomic_init(&p->gen, 0);
+    atomic_init(&p->done, 0);
+    atomic_init(&p->active, 0);
+    atomic_init(&p->hvx_ready, 0);
+
+    int prio = qurt_thread_get_priority(qurt_thread_get_id());
+    for (uint32_t i = 0; i < want; i++) {
+        struct oxn_hvx_worker *w = &p->w[i];
+        w->pool = p;
+        w->tid = i;
+        atomic_init(&w->exited, 0);
+        atomic_init(&w->parked, 0);
+        w->stack = memalign(128, 16384);
+        if (!w->stack) break;
+        qurt_anysignal_init(&w->sig);
+        qurt_thread_attr_t attr;
+        qurt_thread_attr_init(&attr);
+        qurt_thread_attr_set_stack_addr(&attr, w->stack);
+        qurt_thread_attr_set_stack_size(&attr, 16384);
+        qurt_thread_attr_set_priority(&attr, prio);
+        if (qurt_thread_create(&w->thread, &attr, oxn_hvx_worker_main, w) != 0) {
+            qurt_anysignal_destroy(&w->sig);
+            free(w->stack);
+            w->stack = NULL;
+            break;
+        }
+        p->n_workers++;
+    }
+    return (int)p->n_workers;
+}
+
+static inline void oxn_hvx_pool_destroy(struct oxn_hvx_pool *p) {
+    if (!p || !p->n_workers) return;
+    for (uint32_t i = 0; i < p->n_workers; i++) {
+        qurt_anysignal_set(&p->w[i].sig, OXN_POOL_SIG_EXIT);
+    }
+    for (uint32_t i = 0; i < p->n_workers; i++) {
+        int st = 0;
+        int joined = qurt_thread_join(p->w[i].thread, &st);
+        if (joined && (joined != QURT_ENOTHREAD || !atomic_load_explicit(&p->w[i].exited, memory_order_acquire))) {
+            abort();
+        }
+        qurt_anysignal_destroy(&p->w[i].sig);
+        free(p->w[i].stack);
+        p->w[i].stack = NULL;
+    }
+    p->n_workers = 0;
+}
+
+/* Lock HVX on all worker threads for the duration of an op. Returns active worker count. */
+static inline uint32_t oxn_hvx_pool_enter(struct oxn_hvx_pool *p) {
+    if (!p || !p->n_workers) return 0;
+    atomic_store_explicit(&p->hvx_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->active, 1, memory_order_release);
+    for (uint32_t i = 0; i < p->n_workers; i++) {
+        qurt_anysignal_set(&p->w[i].sig, OXN_POOL_SIG_RUN);
+    }
+    while (atomic_load_explicit(&p->hvx_ready, memory_order_acquire) < (int)p->n_workers) {
+    }
+    uint32_t ok = 0;
+    for (uint32_t i = 0; i < p->n_workers; i++) {
+        if (p->w[i].hvx_ok) ok++;
+        else break;
+    }
+    p->active_workers = ok;
+    return ok;
+}
+
+static inline void oxn_hvx_pool_submit(struct oxn_hvx_pool *p, oxn_pool_fn fn, void *ctx) {
+    p->fn = fn;
+    p->ctx = ctx;
+    atomic_store_explicit(&p->done, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
+}
+
+static inline void oxn_hvx_pool_wait(struct oxn_hvx_pool *p) {
+    while (atomic_load_explicit(&p->done, memory_order_acquire) < p->n_workers) {
+    }
+    asm volatile("syncht" ::: "memory");
+}
+
+static inline void oxn_hvx_pool_leave(struct oxn_hvx_pool *p) {
+    if (!p || !p->n_workers) return;
+    p->fn = NULL;
+    p->ctx = NULL;
+    atomic_store_explicit(&p->active, 0, memory_order_release);
+    for (uint32_t i = 0; i < p->n_workers; i++) {
+        while (!atomic_load_explicit(&p->w[i].parked, memory_order_acquire)) {
+        }
+    }
+    p->active_workers = 0;
+}
+
+#endif /* OXN_HVX_POOL_H */
