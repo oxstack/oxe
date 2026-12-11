@@ -1172,12 +1172,47 @@ impl Drop for Qwen4Experts {
     }
 }
 
-fn mem_available_bytes() -> u64 {
+struct MemInfo {
+    total: u64,
+    avail: u64,
+    swap_free: u64,
+}
+
+fn read_meminfo() -> MemInfo {
+    let mut info = MemInfo {
+        total: 16u64 << 30,
+        avail: 8u64 << 30,
+        swap_free: 0,
+    };
     let Ok(s) = std::fs::read_to_string("/proc/meminfo") else {
-        return 8u64 << 30;
+        return info;
     };
     for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+        let parse_kb = |prefix: &str| -> Option<u64> {
+            line.strip_prefix(prefix)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|kb| kb * 1024)
+        };
+        if let Some(v) = parse_kb("MemTotal:") {
+            info.total = v;
+        } else if let Some(v) = parse_kb("MemAvailable:") {
+            info.avail = v;
+        } else if let Some(v) = parse_kb("SwapFree:") {
+            info.swap_free = v;
+        }
+    }
+    info
+}
+
+fn self_rss_bytes() -> u64 {
+    let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
             if let Some(kb) = rest
                 .split_whitespace()
                 .next()
@@ -1187,7 +1222,7 @@ fn mem_available_bytes() -> u64 {
             }
         }
     }
-    8u64 << 30
+    0
 }
 
 fn sidecar_path_for(model_path: &Path) -> PathBuf {
@@ -1647,16 +1682,36 @@ impl Qwen4Experts {
             })
             .map_err(|e| format!("{}: {e}", path.display()))?;
 
-        // Auto-size bounded LFU cache from current MemAvailable (keep >= 1.6 GiB OS floor + scratch/KV
-        // when >= 16 GiB is free so 32 GiB hosts reach 100% residency on UD-Q4_K_S, else >= 2.5 GiB).
-        let avail = mem_available_bytes();
-        let os_floor = if avail >= (16u64 << 30) {
+        // Auto-size bounded LFU cache from current MemAvailable + bounded reclaimable desktop swap.
+        // Because `oxe.service` runs with `MemorySwapMax=0`, the engine itself never swaps, while
+        // idle background desktop apps (browsers, editors) can safely page out to NVMe swap when
+        // SwapFree is plentiful. Cap strictly below `MemTotal - os_floor - self_rss` so the engine
+        // never exceeds physical RAM.
+        let mi = read_meminfo();
+        let has_swap = mi.swap_free >= (2u64 << 30);
+        let os_floor = if has_swap {
+            1024u64 << 20
+        } else if mi.avail >= (16u64 << 30) {
             1664u64 << 20
         } else {
             2560u64 << 20
         };
-        let reserve = os_floor.saturating_add(kv_budget_bytes);
-        let budget = avail
+        let reclaimable_desktop = if has_swap {
+            (mi.swap_free / 2).min(4u64 << 30)
+        } else {
+            0
+        };
+        let phys_cap = mi
+            .total
+            .saturating_sub(os_floor)
+            .saturating_sub(self_rss_bytes());
+        let effective_avail = mi.avail.saturating_add(reclaimable_desktop).min(phys_cap);
+        let reserve = if has_swap {
+            kv_budget_bytes.saturating_add(512u64 << 20)
+        } else {
+            os_floor.saturating_add(kv_budget_bytes)
+        };
+        let budget = effective_avail
             .saturating_sub(reserve)
             .clamp(2u64 << 30, total_sidecar_bytes);
         let sum_slot: usize = geom.iter().map(|g| g.slot).sum();

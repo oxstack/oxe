@@ -457,8 +457,18 @@ impl OxeEngine {
             g.release_range(t, 0, t.bytes() as usize);
             g.drop_cache(t);
         }
-        let backend: Box<dyn oxn::Backend> = if backend_mode == "emu" {
-            Box::new(oxn::emu::Emu::new(8 << 20, 1))
+        let stats = if backend_mode == "emu" {
+            let backend: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+            self.eng.enable_npu_prefill(
+                &g,
+                &sha,
+                backend,
+                model::npu_prefill::Config {
+                    weights,
+                    ..Default::default()
+                },
+                pack_cpus,
+            )?
         } else {
             if let Some(go) = go {
                 eprintln!("oxe-server: ready_before_device pid={}", std::process::id());
@@ -477,23 +487,54 @@ impl OxeEngine {
             }
             #[cfg(feature = "npu-device")]
             {
-                Box::new(oxn::device::Device::open(1)?)
+                let plan = [1usize, 3, 4];
+                let mut last_err = String::new();
+                let mut ok_stats = None;
+                for (attempt, &nsess) in plan.iter().enumerate() {
+                    let backend: Box<dyn oxn::Backend> =
+                        Box::new(oxn::device::Device::open(nsess)?);
+                    match self.eng.enable_npu_prefill(
+                        &g,
+                        &sha,
+                        backend,
+                        model::npu_prefill::Config {
+                            weights,
+                            ..Default::default()
+                        },
+                        pack_cpus,
+                    ) {
+                        Ok(s) => {
+                            if nsess > 1 {
+                                eprintln!(
+                                    "oxe-server: npu-prefill active across {nsess} CDSP sessions (32 MiB slabs — no reboot needed)"
+                                );
+                            }
+                            ok_stats = Some(s);
+                            break;
+                        }
+                        Err(e) => {
+                            let is_cap_err = e.contains("fastrpc_mmap")
+                                || e.contains("rpcmem_alloc")
+                                || e.contains("weight mappings exhausted")
+                                || e.contains("FastRPC table");
+                            last_err = e;
+                            if !is_cap_err || attempt + 1 >= plan.len() {
+                                return Err(last_err);
+                            }
+                            eprintln!(
+                                "oxe-server: {nsess}-session PD FastRPC window exhausted ({last_err}); auto-expanding to {} CDSP sessions (32 MiB slabs)",
+                                plan[attempt + 1]
+                            );
+                        }
+                    }
+                }
+                ok_stats.ok_or(last_err)?
             }
             #[cfg(not(feature = "npu-device"))]
             {
                 return Err("build with npu-device".into());
             }
         };
-        let stats = self.eng.enable_npu_prefill(
-            &g,
-            &sha,
-            backend,
-            model::npu_prefill::Config {
-                weights,
-                ..Default::default()
-            },
-            pack_cpus,
-        )?;
         self.npu_prefill_identity = Some(format!(
             "{}-v3-rec-{}-mask{:016x}-rows32-1024",
             stats.weights_fmt, stats.recurrent_mode, stats.recurrent_mask
