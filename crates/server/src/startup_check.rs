@@ -258,6 +258,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DSPARK_SAM", Kind::Any),
     ("OXE_DSPARK_TRACE", Kind::Any),
     ("OXE_DSPARK_TREE", Kind::Any),
+    ("OXE_NANBEIGE_SPEC", Kind::Bool01),
     ("OXE_ECHO_COMPACT_BYTES", Kind::Any),
     ("OXE_KV_V_THP", Kind::Any),
     ("OXE_LOOKUP_LANES", Kind::Any),

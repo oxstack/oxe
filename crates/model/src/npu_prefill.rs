@@ -23,7 +23,7 @@ use oxn::{
     Backend,
 };
 use std::cell::UnsafeCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -39,7 +39,9 @@ pub const HOT_TIER_PD_CAP: usize = 3072 << 20;
 pub const MAX_HOT_SLAB_BYTES: usize = 128 << 20;
 
 /// Default compact per-session activation staging buffer size (two buffers `act[0]`, `act[1]`).
-pub const DEFAULT_ACT_BYTES: usize = 16 << 20;
+/// 24 MiB fits `attn_output` (`K = 6144`) up to `T = 2048` in a single chunk while keeping
+/// staging well within the 3.5 GiB per-PD budget.
+pub const DEFAULT_ACT_BYTES: usize = 24 << 20;
 
 /// Default per-session output staging buffer size (64 MiB covers MiniCPM5 up to `T = 2048`
 /// and Nanbeige4.3 up to `T = 1024`).
@@ -88,9 +90,9 @@ pub struct Config {
     pub overlap_shared: bool,
     /// Dense weight format on Hexagon (`WFmt::W8` default, or `WFmt::Fp16`).
     pub weights: WFmt,
-    /// Per-session activation staging bytes (0 = `DEFAULT_ACT_BYTES` = 16 MiB).
+    /// Per-session activation staging bytes (0 = `DEFAULT_ACT_BYTES` = 24 MiB).
     pub act_bytes: usize,
-    /// Per-session output staging bytes (0 = `DEFAULT_OUT_BYTES` = 32 MiB).
+    /// Per-session output staging bytes (0 = `DEFAULT_OUT_BYTES` = 64 MiB).
     pub out_bytes: usize,
 }
 /// Default W8 weight budget for looped `Arch::Nanbeige` (3,400 MiB) so all 22 unique blocks fit.
@@ -1365,6 +1367,259 @@ pub(crate) unsafe fn unpack_moe_y_tile(
     }
 }
 
+/// Staging buffers for executing Q6_K dense FFNs (`K <= 4096`, `FF = E * FF_slice` with
+/// `FF_slice <= 4096`) via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8` + `MOE_F_PER_EXPERT_WSLOT`).
+#[derive(Clone, Copy)]
+pub(crate) struct DenseQ6kStaging {
+    pub x: oxn::Buf,
+    pub y: oxn::Buf,
+    pub d: oxn::Buf,
+    pub max_r_tiles: usize,
+}
+
+/// Zero-copy `rpcmem` slab placement for one unique physical Q6_K dense FFN block split into
+/// `e_slices` disjoint `FF_slice` experts (`[gate_s | up_s | down_s]` per slice).
+#[derive(Clone)]
+pub(crate) struct DenseQ6kLayer {
+    pub ff_slice: usize,
+    pub e_slices: usize,
+    /// Per-slice `(w_slot, w_off)` inside the zero-copy `rpcmem` slabs.
+    pub slices: Vec<(u32, u32)>,
+}
+
+/// Compute `(e_slices, ff_slice)` for running a Q6_K dense FFN (`K`, `FF`) through
+/// `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`): finds the smallest `e_slices` in `1..=8` with
+/// `FF = e_slices * ff_slice`, `ff_slice % 256 == 0`, `ff_slice <= 4096`.
+/// For Nanbeige4.3-3B (`K = 3072, FF = 10752`), returns `Some((3, 3584))`.
+pub(crate) fn dense_q6k_slice_plan(k: usize, ff: usize) -> Option<(usize, usize)> {
+    if k == 0 || k % 256 != 0 || k > 4096 || ff == 0 || ff % 256 != 0 {
+        return None;
+    }
+    for e in 1..=8usize {
+        if ff % e == 0 {
+            let ff_slice = ff / e;
+            if ff_slice > 0 && ff_slice % 256 == 0 && ff_slice <= 4096 {
+                return Some((e, ff_slice));
+            }
+        }
+    }
+    None
+}
+
+/// Copy slice `s` (`0..e_slices`) of a CPU `Layout::Packed(QType::Q6K)` dense FFN
+/// (`wg [FF, K]`, `wu [FF, K]`, `wd [K, FF]`) into `[gate_s | up_s | down_s]` at `dst`.
+///
+/// # Safety
+/// `dst` must be writable for `2 * gate_mat_bytes + down_mat_bytes` bytes.
+unsafe fn copy_dense_q6k_slice(
+    dst: *mut u8,
+    wg: WeightRef,
+    wu: WeightRef,
+    wd: WeightRef,
+    k: usize,
+    ff: usize,
+    ff_slice: usize,
+    s: usize,
+) {
+    const Q6K_BLK_8X8_BYTES: usize = 1680;
+    let gate_mat_bytes = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, ff_slice as u32, k as u32);
+    let nb_full = ff / 256;
+    let nb_slice = ff_slice / 256;
+    let slice_row_bytes = nb_slice * Q6K_BLK_8X8_BYTES;
+    let full_row_bytes = nb_full * Q6K_BLK_8X8_BYTES;
+    // `wg` and `wu` are row-sliced into `e_slices` contiguous blocks of `ff_slice` rows.
+    std::ptr::copy_nonoverlapping(
+        (wg.ptr as *const u8).add(s * gate_mat_bytes),
+        dst,
+        gate_mat_bytes,
+    );
+    std::ptr::copy_nonoverlapping(
+        (wu.ptr as *const u8).add(s * gate_mat_bytes),
+        dst.add(gate_mat_bytes),
+        gate_mat_bytes,
+    );
+    // `wd` is column-sliced across `K / 8` 8-row groups (taking `nb_slice` superblocks per group).
+    let wd_dst = dst.add(2 * gate_mat_bytes);
+    let wd_src = wd.ptr as *const u8;
+    let n_groups = k / 8;
+    for g in 0..n_groups {
+        std::ptr::copy_nonoverlapping(
+            wd_src.add(g * full_row_bytes + s * slice_row_bytes),
+            wd_dst.add(g * slice_row_bytes),
+            slice_row_bytes,
+        );
+    }
+}
+
+/// Unpack one 32-row fp16 HMX tile `rt` summed across `e_slices` `OXN_OP_MOE_FFN` outputs plus
+/// residual `add_base`, storing directly to `dst_base` with finiteness checking.
+///
+/// # Safety
+/// - `src_y_base` must be readable for `e_slices * y_slice_u16` u16 elements.
+/// - `add_base` and `dst_base` must be valid for `np * k` f32 elements and must not alias.
+pub(crate) unsafe fn unpack_moe_y_tile_sum_add(
+    src_y_base: *const u16,
+    y_slice_u16: usize,
+    e_slices: usize,
+    k: usize,
+    np: usize,
+    rt: usize,
+    add_base: *const f32,
+    dst_base: *mut f32,
+) -> bool {
+    let nkt = k / 32;
+    let m_base = rt * 32;
+    let tile_off = rt * nkt * 1024;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            float32x4_t, vaddq_f32, vandq_u16, vceqq_u16, vdupq_n_u16, vld1q_f32, vld2q_u16,
+            vmaxvq_u16, vorrq_u16, vst1q_f32,
+        };
+        let exp_m = vdupq_n_u16(0x7c00);
+        let mut bad = vdupq_n_u16(0);
+        for p in 0..16 {
+            let m0 = m_base + 2 * p;
+            if m0 >= np {
+                break;
+            }
+            let m1 = m0 + 1;
+            let a0_ptr = add_base.add(m0 * k);
+            let d0_ptr = dst_base.add(m0 * k);
+            if m1 < np {
+                let a1_ptr = add_base.add(m1 * k);
+                let d1_ptr = dst_base.add(m1 * k);
+                for kt in 0..nkt {
+                    let k0 = kt * 32;
+                    let tp_off = tile_off + kt * 1024 + p * 64;
+                    for c in 0..4 {
+                        let off = k0 + c * 8;
+                        let mut acc00 = vld1q_f32(a0_ptr.add(off));
+                        let mut acc01 = vld1q_f32(a0_ptr.add(off + 4));
+                        let mut acc10 = vld1q_f32(a1_ptr.add(off));
+                        let mut acc11 = vld1q_f32(a1_ptr.add(off + 4));
+                        for s in 0..e_slices {
+                            let tp = src_y_base.add(s * y_slice_u16 + tp_off + c * 16);
+                            let pair = vld2q_u16(tp);
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.0, exp_m), exp_m));
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.1, exp_m), exp_m));
+                            let f00: float32x4_t;
+                            let f01: float32x4_t;
+                            let f10: float32x4_t;
+                            let f11: float32x4_t;
+                            core::arch::asm!(
+                                "fcvtl  {0:v}.4s, {4:v}.4h",
+                                "fcvtl2 {1:v}.4s, {4:v}.8h",
+                                "fcvtl  {2:v}.4s, {5:v}.4h",
+                                "fcvtl2 {3:v}.4s, {5:v}.8h",
+                                out(vreg) f00,
+                                out(vreg) f01,
+                                out(vreg) f10,
+                                out(vreg) f11,
+                                in(vreg) pair.0,
+                                in(vreg) pair.1,
+                                options(pure, nomem, nostack),
+                            );
+                            acc00 = vaddq_f32(acc00, f00);
+                            acc01 = vaddq_f32(acc01, f01);
+                            acc10 = vaddq_f32(acc10, f10);
+                            acc11 = vaddq_f32(acc11, f11);
+                        }
+                        vst1q_f32(d0_ptr.add(off), acc00);
+                        vst1q_f32(d0_ptr.add(off + 4), acc01);
+                        vst1q_f32(d1_ptr.add(off), acc10);
+                        vst1q_f32(d1_ptr.add(off + 4), acc11);
+                    }
+                }
+            } else {
+                for kt in 0..nkt {
+                    let k0 = kt * 32;
+                    let tp_off = tile_off + kt * 1024 + p * 64;
+                    for c in 0..4 {
+                        let off = k0 + c * 8;
+                        let mut acc00 = vld1q_f32(a0_ptr.add(off));
+                        let mut acc01 = vld1q_f32(a0_ptr.add(off + 4));
+                        for s in 0..e_slices {
+                            let tp = src_y_base.add(s * y_slice_u16 + tp_off + c * 16);
+                            let pair = vld2q_u16(tp);
+                            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(pair.0, exp_m), exp_m));
+                            let f00: float32x4_t;
+                            let f01: float32x4_t;
+                            core::arch::asm!(
+                                "fcvtl  {0:v}.4s, {2:v}.4h",
+                                "fcvtl2 {1:v}.4s, {2:v}.8h",
+                                out(vreg) f00,
+                                out(vreg) f01,
+                                in(vreg) pair.0,
+                                options(pure, nomem, nostack),
+                            );
+                            acc00 = vaddq_f32(acc00, f00);
+                            acc01 = vaddq_f32(acc01, f01);
+                        }
+                        vst1q_f32(d0_ptr.add(off), acc00);
+                        vst1q_f32(d0_ptr.add(off + 4), acc01);
+                    }
+                }
+            }
+        }
+        vmaxvq_u16(bad) == 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut h0 = vec![0u16; k];
+        let mut h1 = vec![0u16; k];
+        let mut f0 = vec![0f32; k];
+        let mut f1 = vec![0f32; k];
+        for p in 0..16 {
+            let m0 = m_base + 2 * p;
+            if m0 >= np {
+                break;
+            }
+            let m1 = m0 + 1;
+            let d0 = std::slice::from_raw_parts_mut(dst_base.add(m0 * k), k);
+            let a0 = std::slice::from_raw_parts(add_base.add(m0 * k), k);
+            d0.copy_from_slice(a0);
+            if m1 < np {
+                let d1 = std::slice::from_raw_parts_mut(dst_base.add(m1 * k), k);
+                let a1 = std::slice::from_raw_parts(add_base.add(m1 * k), k);
+                d1.copy_from_slice(a1);
+            }
+            for s in 0..e_slices {
+                let tile_rt = src_y_base.add(s * y_slice_u16 + tile_off);
+                for kt in 0..nkt {
+                    let tile_p = tile_rt.add(kt * 1024 + p * 64);
+                    let k0 = kt * 32;
+                    for kk in 0..32 {
+                        h0[k0 + kk] = *tile_p.add(2 * kk);
+                        if m1 < np {
+                            h1[k0 + kk] = *tile_p.add(2 * kk + 1);
+                        }
+                    }
+                }
+                if h0.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                    return false;
+                }
+                oxn::tiles::halfs_to_f32s(&h0, &mut f0);
+                for i in 0..k {
+                    d0[i] += f0[i];
+                }
+                if m1 < np {
+                    if h1.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                        return false;
+                    }
+                    oxn::tiles::halfs_to_f32s(&h1, &mut f1);
+                    let d1 = std::slice::from_raw_parts_mut(dst_base.add(m1 * k), k);
+                    for i in 0..k {
+                        d1[i] += f1[i];
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Fused NEON `dst[i] = src[i] + add[i]` over `len` floats.
 #[inline]
 unsafe fn add_f32_slice(src: *const f32, add: *const f32, dst: *mut f32, len: usize) {
@@ -1444,6 +1699,10 @@ pub(crate) struct Prefill {
     moe_layers: Vec<Option<MoeLayerMeta>>,
     /// Per-layer dynamic hot-expert cache (`None` if hot tier not allocated for that layer).
     hot_caches: Vec<Option<UnsafeCell<LayerHotCache>>>,
+    /// Optional staging + zero-copy Q6_K dense FFN slabs (`OXN_OP_MOE_FFN`, e.g. Nanbeige4.3-3B).
+    dense_q6k_staging: Option<DenseQ6kStaging>,
+    dense_q6k_layers: HashMap<(usize, usize, usize), DenseQ6kLayer>,
+    dense_q6k_err: AtomicBool,
     /// Cooperative dense pack slots for `act[0]` and `act[1]` (written only by `tid == 0` before barrier).
     pack_slots: [UnsafeCell<PackSlot>; 2],
     pack_errs: [AtomicBool; 2],
@@ -1720,7 +1979,7 @@ impl Prefill {
                 pack_threads: cfg.pack_threads,
                 cpu_rows_pct: 0,
                 weights: cfg.weights,
-                max_blob_bytes: if ns > 1 { 32 << 20 } else { 128 << 20 },
+                max_blob_bytes: if ns > 1 { 64 << 20 } else { 128 << 20 },
                 audit: false,
                 act_bytes,
                 out_bytes,
@@ -1728,13 +1987,24 @@ impl Prefill {
         )?
         .with_pack_cpus(pack_cpus);
 
-        // Query MoE hardware capabilities upfront so we know which layers fuse `shexp` into slot 0.
+        // Query MoE hardware capabilities upfront so we know which layers fuse `shexp` into slot 0
+        // (or run Q6_K dense FFNs natively via `OXN_OP_MOE_FFN`).
+        let moe_hw_ok = npu_moe_env_enabled() && ns == 1 && ctx.supports_moe_ffn();
         let moe_want = npu_moe_env_enabled() && plan.desc.has_moe_ffn();
         // Multi-session PDs use OXN_RES_PEROP where per-wave MoE VTCM acquire/release hurts
         // throughput; keep MoE FFN offload for single-session OXN_RES_HOLD.
-        let moe_supported = moe_want && ns == 1 && ctx.supports_moe_ffn();
+        let moe_supported = moe_want && moe_hw_ok;
         let moe_slab_supported = moe_supported && ctx.supports_moe_ffn_slab();
         let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
+        let dense_q6k_plan = if !plan.desc.has_moe_ffn()
+            && moe_hw_ok
+            && ctx.supports_moe_ffn_slab()
+            && ctx.supports_moe_ffn_q6k()
+        {
+            dense_q6k_slice_plan(plan.desc.n_embd, plan.desc.ff_dense)
+        } else {
+            None
+        };
         let moe_dims_ok = plan.desc.n_embd > 0
             && plan.desc.n_embd % 256 == 0
             && plan.desc.n_embd <= 4096
@@ -1797,30 +2067,37 @@ impl Prefill {
             }
         }
 
-        // Collect deduplicated fused pairs and single dense tensors (`BTreeSet` prevents
+        // Collect deduplicated fused pairs and single dense tensors (`BTreeMap` prevents
         // duplicate-insert collisions on 2-loop `Arch::Nanbeige` where 44 logical layers share
-        // 22 physical blocks!).
-        let mut fused_pairs: BTreeSet<(Tid, Tid)> = BTreeSet::new();
-        let mut single_ids: BTreeSet<Tid> = BTreeSet::new();
+        // 22 physical blocks, while preserving physical block index `blk` for layer-local
+        // multi-session placement `blk % ns`!).
+        let n_phys_blocks = plan.desc.n_blocks.max(1);
+        let mut fused_pairs: BTreeMap<(Tid, Tid), usize> = BTreeMap::new();
+        let mut single_ids: BTreeMap<Tid, usize> = BTreeMap::new();
+        let mut dense_q6k_candidates: BTreeMap<(Tid, Tid, Tid), usize> = BTreeMap::new();
         for (index, l) in plan.layers.iter().enumerate() {
+            let blk = index % n_phys_blocks;
             match l.mixer {
                 Mixer::Recurrent { qkv, z, out, .. }
                     if cfg.recurrent == RecurrentMode::Hmx
                         || cfg.recurrent_mask & (1u64 << index) == 0 =>
                 {
-                    single_ids.extend([qkv, z, out]);
+                    for id in [qkv, z, out] {
+                        single_ids.entry(id).or_insert(blk);
+                    }
                 }
                 Mixer::Recurrent { .. } => {}
                 Mixer::Attention { q, gate, out, .. } => {
                     if let Some(g_id) = gate {
                         // Fuse attn_q + attn_gate (2048 -> 8192); run tiny attn_k/attn_v on CPU
                         // concurrently with HMX attn_q+gate (saves 31.5 MiB PD + 28 RPCs).
-                        fused_pairs.insert((q, g_id));
-                        single_ids.insert(out);
+                        fused_pairs.entry((q, g_id)).or_insert(blk);
+                        single_ids.entry(out).or_insert(blk);
                     } else {
                         // Run tiny attn_k/attn_v on CPU concurrently with cooperative HMX attn_q
                         // (saves PD budget + RPCs, letting all 22 Nanbeige blocks fit in W8!).
-                        single_ids.extend([q, out]);
+                        single_ids.entry(q).or_insert(blk);
+                        single_ids.entry(out).or_insert(blk);
                     }
                 }
             }
@@ -1829,13 +2106,34 @@ impl Prefill {
                     // Skip dense placement of shexp when fused into MoE slot 0 (saves ~86 MiB + 81 RPCs).
                     let fused_sh = moe_layers[index].is_some_and(|ml| ml.shexp_in_slot0);
                     if !fused_sh {
-                        single_ids.extend([m.gate_shexp, m.up_shexp, m.down_shexp]);
+                        for id in [m.gate_shexp, m.up_shexp, m.down_shexp] {
+                            single_ids.entry(id).or_insert(blk);
+                        }
                     }
                 }
                 Ffn::Dense(f) => {
-                    // Fuse blk.L.ffn_gate + blk.L.ffn_up (2048 -> 16384).
-                    fused_pairs.insert((f.gate, f.up));
-                    single_ids.insert(f.down);
+                    let wg = *ws.get(f.gate);
+                    let wu = *ws.get(f.up);
+                    let wd = *ws.get(f.down);
+                    let q6k_ok = dense_q6k_plan.is_some()
+                        && wg.layout == Layout::Packed(QType::Q6K)
+                        && wu.layout == Layout::Packed(QType::Q6K)
+                        && wd.layout == Layout::Packed(QType::Q6K)
+                        && wg.k == plan.desc.n_embd
+                        && wg.rows == plan.desc.ff_dense
+                        && wu.k == plan.desc.n_embd
+                        && wu.rows == plan.desc.ff_dense
+                        && wd.k == plan.desc.ff_dense
+                        && wd.rows == plan.desc.n_embd;
+                    if q6k_ok {
+                        dense_q6k_candidates
+                            .entry((f.gate, f.up, f.down))
+                            .or_insert(blk);
+                    } else {
+                        // Fuse blk.L.ffn_gate + blk.L.ffn_up (2048 -> 16384).
+                        fused_pairs.entry((f.gate, f.up)).or_insert(blk);
+                        single_ids.entry(f.down).or_insert(blk);
+                    }
                 }
             }
         }
@@ -1844,102 +2142,241 @@ impl Prefill {
         let mut fused_linears = HashMap::new();
         let mut audit = HashMap::new();
         let mut skipped = 0usize;
-        let mut fallback_singles: Vec<Tid> = Vec::new();
 
-        // Place fused pairs first.
-        for (id_a, id_b) in fused_pairs {
-            let ta = g
-                .header
-                .tensors
-                .get(id_a)
-                .ok_or("npu prefill: tensor index outside source")?;
-            let tb = g
-                .header
-                .tensors
-                .get(id_b)
-                .ok_or("npu prefill: tensor index outside source")?;
-            let wa = ws.get(id_a);
-            let wb = ws.get(id_b);
-            if ta.shape.len() != 2
-                || tb.shape.len() != 2
-                || wa.n_expert != 1
-                || wb.n_expert != 1
-                || wa.is_f32()
-                || wb.is_f32()
-                || wa.k != wb.k
-            {
-                fallback_singles.extend([id_a, id_b]);
-                continue;
-            }
-            if ta.shape[0] != wa.k as u64
-                || ta.shape[1] != wa.rows as u64
-                || tb.shape[0] != wb.k as u64
-                || tb.shape[1] != wb.rows as u64
-            {
-                return Err("npu prefill: source shape mismatch".into());
-            }
-            let rows = ConcatWeightRows {
-                a: GgufRows::new(ta, g.tensor_data(ta))?,
-                b: GgufRows::new(tb, g.tensor_data(tb))?,
-            };
-            let fused_name = format!("{}+{}.fused", ta.name, tb.name);
-            match ctx.add_linear_rows(&fused_name, &rows)? {
-                Some(lin) => {
-                    if fused_linears
-                        .insert(
-                            (wa.ptr, wb.ptr),
-                            FusedLinear {
-                                lin,
-                                o_a: wa.rows,
-                                o_b: wb.rows,
-                            },
-                        )
-                        .is_some()
-                    {
-                        return Err("npu prefill: aliased fused CPU tensors".into());
+        let mut place_dense = |ctx: &mut NpuCtx,
+                               pairs: BTreeMap<(Tid, Tid), usize>,
+                               mut singles: BTreeMap<Tid, usize>|
+         -> Result<(), String> {
+            let mut fallback_singles: Vec<(Tid, usize)> = Vec::new();
+            for ((id_a, id_b), blk) in pairs {
+                let ta = g
+                    .header
+                    .tensors
+                    .get(id_a)
+                    .ok_or("npu prefill: tensor index outside source")?;
+                let tb = g
+                    .header
+                    .tensors
+                    .get(id_b)
+                    .ok_or("npu prefill: tensor index outside source")?;
+                let wa = ws.get(id_a);
+                let wb = ws.get(id_b);
+                if ta.shape.len() != 2
+                    || tb.shape.len() != 2
+                    || wa.n_expert != 1
+                    || wb.n_expert != 1
+                    || wa.is_f32()
+                    || wb.is_f32()
+                    || wa.k != wb.k
+                {
+                    fallback_singles.push((id_a, blk));
+                    fallback_singles.push((id_b, blk));
+                    continue;
+                }
+                if ta.shape[0] != wa.k as u64
+                    || ta.shape[1] != wa.rows as u64
+                    || tb.shape[0] != wb.k as u64
+                    || tb.shape[1] != wb.rows as u64
+                {
+                    return Err("npu prefill: source shape mismatch".into());
+                }
+                let rows = ConcatWeightRows {
+                    a: GgufRows::new(ta, g.tensor_data(ta))?,
+                    b: GgufRows::new(tb, g.tensor_data(tb))?,
+                };
+                let fused_name = format!("{}+{}.fused", ta.name, tb.name);
+                let pref = if ns > 1 { Some(blk % ns) } else { None };
+                match ctx.add_linear_rows_on_session(&fused_name, &rows, pref)? {
+                    Some(lin) => {
+                        if fused_linears
+                            .insert(
+                                (wa.ptr, wb.ptr),
+                                FusedLinear {
+                                    lin,
+                                    o_a: wa.rows,
+                                    o_b: wb.rows,
+                                },
+                            )
+                            .is_some()
+                        {
+                            return Err("npu prefill: aliased fused CPU tensors".into());
+                        }
+                    }
+                    None => {
+                        skipped += 2;
                     }
                 }
-                None => {
-                    skipped += 2;
-                }
+                g.release_range(ta, 0, ta.bytes() as usize);
+                g.drop_cache(ta);
+                g.release_range(tb, 0, tb.bytes() as usize);
+                g.drop_cache(tb);
             }
-            g.release_range(ta, 0, ta.bytes() as usize);
-            g.drop_cache(ta);
-            g.release_range(tb, 0, tb.bytes() as usize);
-            g.drop_cache(tb);
-        }
 
-        single_ids.extend(fallback_singles);
-        for id in single_ids {
-            let t = g
-                .header
-                .tensors
-                .get(id)
-                .ok_or("npu prefill: tensor index outside source")?;
-            let w = ws.get(id);
-            if t.shape.len() != 2 || w.n_expert != 1 || w.is_f32() {
-                skipped += 1;
-                continue;
+            for (id, blk) in fallback_singles {
+                singles.entry(id).or_insert(blk);
             }
-            if t.shape[0] != w.k as u64 || t.shape[1] != w.rows as u64 {
-                return Err("npu prefill: source shape mismatch".into());
-            }
-            let rows = GgufRows::new(t, g.tensor_data(t))?;
-            match ctx.add_linear_rows(&t.name, &rows)? {
-                Some(l) => {
-                    if cfg.audit_original {
-                        audit.insert(w.ptr, AuditRows::prepare(&t.name, &rows)?);
+            for (id, blk) in singles {
+                let t = g
+                    .header
+                    .tensors
+                    .get(id)
+                    .ok_or("npu prefill: tensor index outside source")?;
+                let w = ws.get(id);
+                if t.shape.len() != 2 || w.n_expert != 1 || w.is_f32() {
+                    skipped += 1;
+                    continue;
+                }
+                if t.shape[0] != w.k as u64 || t.shape[1] != w.rows as u64 {
+                    return Err("npu prefill: source shape mismatch".into());
+                }
+                let rows = GgufRows::new(t, g.tensor_data(t))?;
+                let pref = if ns > 1 { Some(blk % ns) } else { None };
+                match ctx.add_linear_rows_on_session(&t.name, &rows, pref)? {
+                    Some(l) => {
+                        if cfg.audit_original {
+                            audit.insert(w.ptr, AuditRows::prepare(&t.name, &rows)?);
+                        }
+                        if linears.insert(w.ptr, l).is_some() {
+                            return Err("npu prefill: aliased CPU tensors".into());
+                        }
                     }
-                    if linears.insert(w.ptr, l).is_some() {
-                        return Err("npu prefill: aliased CPU tensors".into());
+                    None => skipped += 1,
+                }
+                g.release_range(t, 0, t.bytes() as usize);
+                g.drop_cache(t);
+            }
+            Ok(())
+        };
+
+        // Place attention and non-Q6K dense linears first.
+        place_dense(&mut ctx, fused_pairs, single_ids)?;
+
+        // Zero-copy native Q6_K dense FFN placement via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`):
+        // splits `FF = e_slices * ff_slice` (e.g. Nanbeige4.3-3B `10752 = 3 * 3584`) into `E`
+        // slices packed in 128 MiB `rpcmem` slabs so all 22 physical blocks fit in 1 single
+        // `OXN_RES_HOLD` CDSP session with zero host SwiGLU traffic. Falls back cleanly to dense
+        // W8 placement if slab/slot budget is insufficient.
+        let mut dense_q6k_staging: Option<DenseQ6kStaging> = None;
+        let mut dense_q6k_layers: HashMap<(usize, usize, usize), DenseQ6kLayer> = HashMap::new();
+        if let (Some((e_slices, ff_slice)), false) =
+            (dense_q6k_plan, dense_q6k_candidates.is_empty())
+        {
+            let k = plan.desc.n_embd;
+            let ff = plan.desc.ff_dense;
+            let gate_mat_bytes =
+                oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, ff_slice as u32, k as u32);
+            let down_mat_bytes =
+                oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff_slice as u32);
+            let slice_bytes = (2 * gate_mat_bytes + down_mat_bytes).div_ceil(4096) * 4096;
+            let slices_per_slab = (MAX_HOT_SLAB_BYTES / slice_bytes).max(1);
+            let total_slices = dense_q6k_candidates.len() * e_slices;
+            let n_slabs = total_slices.div_ceil(slices_per_slab);
+            let max_r_tiles = 16usize;
+            let x_bytes = (max_r_tiles * (k / 32) * 2048).div_ceil(4096) * 4096;
+            let y_bytes = (e_slices * max_r_tiles * (k / 32) * 2048).div_ceil(4096) * 4096;
+            let d_bytes = 64usize << 10;
+            let total_need = x_bytes + y_bytes + d_bytes + total_slices * slice_bytes;
+            let reserved = pd_usage.reserved_bytes(0);
+            let used_slots = pd_usage.used_slots(0);
+            let fits_pd = reserved.saturating_add(total_need) <= MAX_PD_BYTES
+                && used_slots.saturating_add(3 + n_slabs) <= oxn::MAX_SLOTS;
+            let mut allocated = false;
+            if fits_pd {
+                let stage_res = (|| -> Result<(DenseQ6kStaging, Vec<oxn::Buf>), String> {
+                    let x = ctx.alloc_aux_buf(0, x_bytes)?;
+                    let y = ctx.alloc_aux_buf(0, y_bytes)?;
+                    let d = ctx.alloc_aux_buf(0, d_bytes)?;
+                    let mut slabs = Vec::with_capacity(n_slabs);
+                    let mut rem = total_slices;
+                    for _ in 0..n_slabs {
+                        let cnt = rem.min(slices_per_slab);
+                        let sz = cnt * slice_bytes;
+                        slabs.push(ctx.alloc_aux_buf(0, sz)?);
+                        rem -= cnt;
+                    }
+                    Ok((
+                        DenseQ6kStaging {
+                            x,
+                            y,
+                            d,
+                            max_r_tiles,
+                        },
+                        slabs,
+                    ))
+                })();
+                match stage_res {
+                    Ok((stg, slabs)) => {
+                        let mut slab_idx = 0usize;
+                        let mut slice_in_slab = 0usize;
+                        for &(g_id, u_id, d_id) in dense_q6k_candidates.keys() {
+                            let wg = *ws.get(g_id);
+                            let wu = *ws.get(u_id);
+                            let wd = *ws.get(d_id);
+                            let mut slices = Vec::with_capacity(e_slices);
+                            for s in 0..e_slices {
+                                if slice_in_slab >= slices_per_slab {
+                                    slab_idx += 1;
+                                    slice_in_slab = 0;
+                                }
+                                let slab = slabs[slab_idx];
+                                let off = slice_in_slab * slice_bytes;
+                                // SAFETY: `off + slice_bytes <= slab.len`.
+                                unsafe {
+                                    copy_dense_q6k_slice(
+                                        slab.ptr.add(off),
+                                        wg,
+                                        wu,
+                                        wd,
+                                        k,
+                                        ff,
+                                        ff_slice,
+                                        s,
+                                    );
+                                }
+                                slices.push((slab.slot, off as u32));
+                                slice_in_slab += 1;
+                            }
+                            dense_q6k_layers.insert(
+                                (wg.ptr, wu.ptr, wd.ptr),
+                                DenseQ6kLayer {
+                                    ff_slice,
+                                    e_slices,
+                                    slices,
+                                },
+                            );
+                        }
+                        dense_q6k_staging = Some(stg);
+                        allocated = true;
+                        eprintln!(
+                            "oxe: npu-prefill native Q6_K dense FFN via OXN_OP_MOE_FFN ({} blocks x {} slices of FF={}, {} slabs, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                            dense_q6k_layers.len(),
+                            e_slices,
+                            ff_slice,
+                            n_slabs,
+                            pd_usage.reserved_bytes(0) as f64 / (1024.0 * 1024.0),
+                            MAX_PD_BYTES as f64 / (1024.0 * 1024.0),
+                            pd_usage.used_slots(0),
+                            oxn::MAX_SLOTS,
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "oxe: npu-prefill Q6_K dense FFN skipped ({e}); falling back to W8 dense FFN"
+                        );
                     }
                 }
-                None => skipped += 1,
             }
-            g.release_range(t, 0, t.bytes() as usize);
-            g.drop_cache(t);
+            if !allocated {
+                let mut fb_pairs = BTreeMap::new();
+                let mut fb_singles = BTreeMap::new();
+                for ((g_id, u_id, d_id), blk) in dense_q6k_candidates {
+                    fb_pairs.entry((g_id, u_id)).or_insert(blk);
+                    fb_singles.entry(d_id).or_insert(blk);
+                }
+                place_dense(&mut ctx, fb_pairs, fb_singles)?;
+            }
         }
-        if linears.is_empty() && fused_linears.is_empty() {
+        if linears.is_empty() && fused_linears.is_empty() && dense_q6k_layers.is_empty() {
             return Err("npu prefill: no eligible linears".into());
         }
 
@@ -2097,6 +2534,7 @@ impl Prefill {
             );
         }
 
+        let dense_q6k_count = dense_q6k_layers.len();
         let ctx = Arc::new(ctx);
         let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
         Ok(Self {
@@ -2110,6 +2548,9 @@ impl Prefill {
             moe_slab_supported,
             moe_layers,
             hot_caches,
+            dense_q6k_staging,
+            dense_q6k_layers,
+            dense_q6k_err: AtomicBool::new(false),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
                 UnsafeCell::new(PackSlot::default()),
@@ -2143,7 +2584,7 @@ impl Prefill {
                     recurrent_mode: cfg.recurrent.name().into(),
                     recurrent_mask: cfg.recurrent_mask,
                     cpu_f32_matrices,
-                    prepared: s.linears,
+                    prepared: s.linears + dense_q6k_count * 3,
                     skipped,
                     reserved_dma_bytes: reserved_pd,
                     occupied_weight_bytes: s.weights_bytes,
@@ -2152,9 +2593,9 @@ impl Prefill {
                         WFmt::Fp16 => "fp16".into(),
                     },
                     pd_used_slots: used_slots,
-                    moe_enabled: moe.is_some(),
-                    moe_slab_supported,
-                    moe_q6k_supported,
+                    moe_enabled: moe.is_some() || dense_q6k_staging.is_some(),
+                    moe_slab_supported: moe_slab_supported || dense_q6k_staging.is_some(),
+                    moe_q6k_supported: moe_q6k_supported || dense_q6k_staging.is_some(),
                     moe_hot_slots_per_layer,
                     moe_hot_slabs,
                     moe_hot_bytes,
@@ -2165,7 +2606,7 @@ impl Prefill {
     }
 
     #[inline]
-    fn fits_staging(&self, lin: &NpuLinear, n: usize) -> bool {
+    fn staging_limits(&self) -> (usize, usize) {
         let act_bytes = if self.cfg.act_bytes == 0 {
             DEFAULT_ACT_BYTES
         } else {
@@ -2176,9 +2617,60 @@ impl Prefill {
         } else {
             self.cfg.out_bytes
         };
+        (act_bytes, out_bytes)
+    }
+
+    #[inline]
+    fn fits_staging(&self, lin: &NpuLinear, n: usize) -> bool {
+        let (act_bytes, out_bytes) = self.staging_limits();
         let n_pad = (n + 31) & !31;
         n_pad.saturating_mul(lin.k).saturating_mul(2) <= act_bytes
             && n_pad.saturating_mul(lin.o).saturating_mul(2) <= out_bytes
+    }
+
+    /// Maximum tile-aligned chunk height (`multiple of 32`, `<= max_rows`) that fits per-session
+    /// activation and output staging buffers for `lin`.
+    #[inline]
+    fn max_fit_n(&self, lin: &NpuLinear) -> usize {
+        if lin.k == 0 || lin.o == 0 {
+            return 0;
+        }
+        let (act_bytes, out_bytes) = self.staging_limits();
+        let by_act = act_bytes / (lin.k * 2);
+        let by_out = out_bytes / (lin.o * 2);
+        (by_act.min(by_out) & !31).min(self.cfg.max_rows)
+    }
+
+    /// Largest tile-aligned cooperative chunk size `<= min(t_npu, max_fit_n(lin))` for single
+    /// linear `key`, or `0` if `key` is unavailable or cannot fit even `min_rows`.
+    pub(crate) fn dense_chunk_n(&self, key: usize, t_npu: usize) -> usize {
+        if t_npu < self.cfg.min_rows || t_npu > self.cfg.max_rows {
+            return 0;
+        }
+        let Some(lin) = self.linears.get(&key) else {
+            return 0;
+        };
+        let cap = self.max_fit_n(lin);
+        if cap < self.cfg.min_rows {
+            return 0;
+        }
+        t_npu.min(cap)
+    }
+
+    /// Largest tile-aligned cooperative chunk size `<= min(t_npu, max_fit_n(lin))` for fused pair
+    /// `(key_a, key_b)`, or `0` if unavailable or cannot fit even `min_rows`.
+    pub(crate) fn fused_chunk_n(&self, key_a: usize, key_b: usize, t_npu: usize) -> usize {
+        if t_npu < self.cfg.min_rows || t_npu > self.cfg.max_rows {
+            return 0;
+        }
+        let Some(fl) = self.fused_linears.get(&(key_a, key_b)) else {
+            return 0;
+        };
+        let cap = self.max_fit_n(&fl.lin);
+        if cap < self.cfg.min_rows {
+            return 0;
+        }
+        t_npu.min(cap)
     }
 
     pub(crate) fn selected(&self, key: usize, n: usize) -> bool {
@@ -2187,16 +2679,66 @@ impl Prefill {
             && self
                 .linears
                 .get(&key)
-                .is_some_and(|l| self.fits_staging(l, n))
+                .is_some_and(|l| self.max_fit_n(l) >= self.cfg.min_rows)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn fused_selected(&self, key_a: usize, key_b: usize, n: usize) -> bool {
         n >= self.cfg.min_rows
             && n <= self.cfg.max_rows
             && self
                 .fused_linears
                 .get(&(key_a, key_b))
-                .is_some_and(|l| self.fits_staging(&l.lin, n))
+                .is_some_and(|l| self.max_fit_n(&l.lin) >= self.cfg.min_rows)
+    }
+
+    #[inline]
+    pub(crate) fn dense_q6k_layer(
+        &self,
+        wg_ptr: usize,
+        wu_ptr: usize,
+        wd_ptr: usize,
+    ) -> Option<&DenseQ6kLayer> {
+        if self.is_failed() || self.dense_q6k_staging.is_none() {
+            return None;
+        }
+        self.dense_q6k_layers.get(&(wg_ptr, wu_ptr, wd_ptr))
+    }
+
+    #[inline]
+    pub(crate) fn dense_q6k_staging(&self) -> Option<DenseQ6kStaging> {
+        if self.is_failed() {
+            return None;
+        }
+        self.dense_q6k_staging
+    }
+
+    pub(crate) fn record_dense_q6k_chunk(&self, n: usize, k: usize, ff: usize, e_slices: usize) {
+        self.rows.fetch_add(n as u64, Ordering::Relaxed);
+        // Gate + Up + Down = 3 * 2 * n * k * ff FLOPs.
+        self.gemm_flops
+            .fetch_add(6 * n as u64 * k as u64 * ff as u64, Ordering::Relaxed);
+        self.record_moe_experts(e_slices as u64, e_slices as u64);
+    }
+
+    #[inline]
+    pub(crate) fn dense_q6k_reset_err(&self) {
+        self.dense_q6k_err.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn dense_q6k_mark_err(&self) {
+        self.dense_q6k_err.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn dense_q6k_has_err(&self) -> bool {
+        self.dense_q6k_err.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn latch_fault(&self, err: String) {
+        self.latch_error(err);
     }
 
     #[inline]
@@ -2298,7 +2840,7 @@ impl Prefill {
         self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
         self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
-        if self.is_failed() || !self.selected(key, n) {
+        if self.is_failed() || n == 0 || n > self.cfg.max_rows {
             slot.ok = false;
             slot.lin = None;
             slot.act = None;
@@ -2306,8 +2848,16 @@ impl Prefill {
         }
         let Some(lin) = self.linears.get(&key) else {
             slot.ok = false;
+            slot.lin = None;
+            slot.act = None;
             return false;
         };
+        if !self.fits_staging(lin, n) {
+            slot.ok = false;
+            slot.lin = None;
+            slot.act = None;
+            return false;
+        }
         match self
             .ctx
             .act_zero_pad(lin.session, act_buf_id, n, lin.k, lin.kc)
@@ -2346,7 +2896,7 @@ impl Prefill {
         self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
         self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
-        if self.is_failed() || !self.fused_selected(key_a, key_b, n) {
+        if self.is_failed() || n == 0 || n > self.cfg.max_rows {
             slot.ok = false;
             slot.lin = None;
             slot.act = None;
@@ -2354,8 +2904,16 @@ impl Prefill {
         }
         let Some(fl) = self.fused_linears.get(&(key_a, key_b)) else {
             slot.ok = false;
+            slot.lin = None;
+            slot.act = None;
             return false;
         };
+        if !self.fits_staging(&fl.lin, n) {
+            slot.ok = false;
+            slot.lin = None;
+            slot.act = None;
+            return false;
+        }
         match self
             .ctx
             .act_zero_pad(fl.lin.session, act_buf_id, n, fl.lin.k, fl.lin.kc)
@@ -2454,6 +3012,17 @@ impl Prefill {
         s.dense_job = Some((lin, act));
         self.async_cv.notify_all();
         true
+    }
+
+    /// Thread-0 before unpack barrier when `submit_active_dense` returned `false`: clear the
+    /// unpack slot so a prior chunk's `ok == true` cannot masquerade as the current chunk.
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` before the unpack barrier.
+    pub(crate) unsafe fn clear_unpack_slot(&self) {
+        let us = &mut *self.unpack_slot.get();
+        us.ok = false;
+        us.out = None;
     }
 
     /// Thread-0 before unpack barrier: await the in-flight dense job from `npu-rpc`.
@@ -2729,56 +3298,64 @@ impl Prefill {
         self.drain_async();
         let result = (|| -> Result<(), String> {
             let Inner { output, audit, .. } = &mut *inner;
-            if !self.selected(key, n) || os < lin.o {
+            let chunk_n = self.dense_chunk_n(key, n);
+            if chunk_n == 0 || os < lin.o {
                 return Err("npu prefill: projection bounds".into());
             }
-            let t = Instant::now();
-            let act = self.ctx.act_zero_pad(lin.session, 0, n, lin.k, lin.kc)?;
             let input = std::slice::from_raw_parts(x, n * lin.k);
-            for rt in 0..n / 32 {
-                if !act.put_tile_rows_checked(
-                    rt,
-                    0,
-                    lin.k,
-                    &input[rt * 32 * lin.k..(rt + 1) * 32 * lin.k],
-                ) {
-                    return Err("npu prefill: nonfinite/fp16-range input".into());
-                }
-            }
-            for row in n / 32 * 32..n {
-                if !act.put_checked(row, 0, &input[row * lin.k..(row + 1) * lin.k]) {
-                    return Err("npu prefill: nonfinite/fp16-range input".into());
-                }
-            }
-            phase[0] = t.elapsed().as_secs_f64();
-            let t = Instant::now();
-            let y = self.ctx.run(lin, &act)?;
-            phase[1] = t.elapsed().as_secs_f64();
-            let t = Instant::now();
             output.resize(
                 n.checked_mul(lin.o)
                     .ok_or("npu prefill: output size overflow")?,
                 0.0,
             );
-            for rt in 0..n / 32 {
-                if !y.tile_rows_checked(
-                    rt,
-                    0,
-                    lin.o,
-                    &mut output[rt * 32 * lin.o..(rt + 1) * 32 * lin.o],
-                ) {
-                    return Err("npu prefill: nonfinite output".into());
+            let mut row0 = 0usize;
+            while row0 < n {
+                let cn = chunk_n.min(n - row0);
+                let t = Instant::now();
+                let act = self.ctx.act_zero_pad(lin.session, 0, cn, lin.k, lin.kc)?;
+                let cin = &input[row0 * lin.k..(row0 + cn) * lin.k];
+                for rt in 0..cn / 32 {
+                    if !act.put_tile_rows_checked(
+                        rt,
+                        0,
+                        lin.k,
+                        &cin[rt * 32 * lin.k..(rt + 1) * 32 * lin.k],
+                    ) {
+                        return Err("npu prefill: nonfinite/fp16-range input".into());
+                    }
                 }
-            }
-            for row in n / 32 * 32..n {
-                if !y.row_checked(row, 0, &mut output[row * lin.o..(row + 1) * lin.o]) {
-                    return Err("npu prefill: nonfinite output".into());
+                for row in cn / 32 * 32..cn {
+                    if !act.put_checked(row, 0, &cin[row * lin.k..(row + 1) * lin.k]) {
+                        return Err("npu prefill: nonfinite/fp16-range input".into());
+                    }
                 }
+                phase[0] += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let y = self.ctx.run(lin, &act)?;
+                phase[1] += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let cout = &mut output[row0 * lin.o..(row0 + cn) * lin.o];
+                for rt in 0..cn / 32 {
+                    if !y.tile_rows_checked(
+                        rt,
+                        0,
+                        lin.o,
+                        &mut cout[rt * 32 * lin.o..(rt + 1) * 32 * lin.o],
+                    ) {
+                        return Err("npu prefill: nonfinite output".into());
+                    }
+                }
+                for row in cn / 32 * 32..cn {
+                    if !y.row_checked(row, 0, &mut cout[row * lin.o..(row + 1) * lin.o]) {
+                        return Err("npu prefill: nonfinite output".into());
+                    }
+                }
+                phase[2] += t.elapsed().as_secs_f64();
+                row0 += cn;
             }
             if let Some(a) = audit.get_mut(&key) {
                 a.observe(n, x, output);
             }
-            phase[2] = t.elapsed().as_secs_f64();
             let t = Instant::now();
             for row in 0..n {
                 if add.is_null() {
@@ -3047,6 +3624,9 @@ mod tests {
             moe_slab_supported: false,
             moe_layers: Vec::new(),
             hot_caches: Vec::new(),
+            dense_q6k_staging: None,
+            dense_q6k_layers: HashMap::new(),
+            dense_q6k_err: AtomicBool::new(false),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
                 UnsafeCell::new(PackSlot::default()),
@@ -3502,6 +4082,7 @@ mod tests {
         let cpu_kv8_logits = cpu_kv8.logits().to_vec();
 
         let mut dual_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts).unwrap();
+        dual_kv8.set_dual_microbatch(Some(true));
         let be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
             8 << 20,
             1,
@@ -3619,6 +4200,371 @@ mod tests {
             c_1024 > 0.999,
             "n=1024 DualPipe cosine {c_1024:.6} <= 0.999"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nanbeige_npu_chunk_tiling_multisession_and_q6k_moe_ffn_parity() {
+        use crate::desc::ModelDesc;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // Verify Nanbeige4.3-3B slice plan and single-session DMA/slot fit math:
+        // K = 3072, FF = 10752 = 3 * 3584 (`MOE_KIND_Q6K_8X8`), 21 Q6_K dense FFN blocks.
+        assert_eq!(dense_q6k_slice_plan(3072, 10752), Some((3, 3584)));
+        let gate_b = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, 3584, 3072);
+        let down_b = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, 3072, 3584);
+        let slice_b = (2 * gate_b + down_b).div_ceil(4096) * 4096;
+        let slices_per_slab = MAX_HOT_SLAB_BYTES / slice_b;
+        assert_eq!(slices_per_slab, 4);
+        let q6k_slabs = (21 * 3usize).div_ceil(slices_per_slab);
+        assert_eq!(q6k_slabs, 16);
+        let q6k_dma = 21 * 3 * slice_b + (3 + 9) * (1 << 20) + (64 << 10);
+        // 3 dense staging + 8 dense W8 slabs (attn + blk.1 FFN) + 3 Q6K staging + 16 Q6K slabs = 30 <= 32!
+        assert!(3 + 8 + 3 + q6k_slabs <= oxn::MAX_SLOTS);
+        assert!(
+            (2 * DEFAULT_ACT_BYTES + DEFAULT_OUT_BYTES) + (8 * (128 << 20)) + q6k_dma
+                <= MAX_PD_BYTES
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-nanbeige-q6k-tile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_q6k_2loop.gguf");
+
+        // 2-loop Nanbeige with Q6_K dense FFNs (`K = 256, FF = 768 = 3 * 256` on blk.0, Q8_0 down
+        // on blk.1 to mirror real Nanbeige4.3-3B's 21 Q6_K + 1 Q8_0 down mix!).
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 12u64, 2u64, 128u64, 768u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 201);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 202);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 203);
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 700 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            let dn_ty = if il == 0 {
+                GgmlType::Q6_K
+            } else {
+                GgmlType::Q8_0
+            };
+            w.tensor(&p("ffn_down.weight"), &[ff, e], dn_ty, s + 8);
+        }
+        // Real Q6_K weights have small super-block scales (~5e-4); scale down synthetic Q6_K
+        // super-block `d` from `0.0078` to `0.0005` (f16 0x1018) so 4 looped SwiGLU layers stay
+        // comfortably in FP16 range (just like real Nanbeige4.3-3B-Q6_K.gguf).
+        let small_d = [0x18u8, 0x10]; // f16 ~0.0005
+        for (_, _, ty, data) in &mut w.tensors {
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d);
+                }
+            }
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, 2, 512).unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let ws = WeightStore::load(gguf::Gguf::open(&path).unwrap(), &plan, &opt).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..128).map(|i| ((i * 19 + 5) % 64) as u32).collect();
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+
+        let cpu = Engine::new(&plan, &ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 128).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        // 1. Tight staging buffers (`act_bytes = 64 KiB`, `out_bytes = 128 KiB`) on 2-session W8:
+        //    forces multi-chunk cooperative auto-tiling on attn_output, ffn_gate+up, and ffn_down
+        //    (e.g. `ffn_gate+up` O=1536 -> max_fit_n=32, so `t_npu=96` splits into 3 chunks of 32!)
+        //    AND verifies 2-session `blk % 2` layer-local placement!
+        let mut eng_chunked = Engine::new(&plan, &ws, ecfg.clone()).unwrap();
+        let be_2s: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::new(8 << 20, 2));
+        eng_chunked
+            .enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                be_2s,
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    act_bytes: 128 << 10,
+                    out_bytes: 128 << 10,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let ch_tok = eng_chunked.prefill(&pool, &toks, 128).unwrap();
+        let ch_st = eng_chunked.npu_prefill_stats().unwrap();
+        assert!(ch_st.first_error.is_none(), "{:?}", ch_st.first_error);
+        // Must have executed multiple chunks across attn_q, attn_out, ffn_gate+up, ffn_down
+        // (far more than 16 unchunked calls, proving zero silent CPU fallback!).
+        assert!(
+            ch_st.calls >= 24,
+            "expected multi-chunk HMX calls >= 24, got {}",
+            ch_st.calls
+        );
+        let ch_cos = cos_sim(eng_chunked.logits(), &cpu_logits);
+        eprintln!(
+            "[nanbeige chunked 2-sess W8] calls={} rows={} cos={ch_cos:.6} tok={ch_tok} cpu={cpu_tok}",
+            ch_st.calls, ch_st.rows
+        );
+        assert_eq!(ch_tok, cpu_tok);
+        assert!(ch_cos >= 0.999, "chunked W8 cos {ch_cos:.6} < 0.999");
+
+        // 2. Single-session native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`):
+        //    blk.0 (all Q6_K) runs through `OXN_OP_MOE_FFN`, while blk.1 (Q8_0 down) runs on W8.
+        let mut eng_q6k = Engine::new(&plan, &ws, ecfg).unwrap();
+        let be_q6k: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+            8 << 20,
+            1,
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+        ));
+        eng_q6k
+            .enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                be_q6k,
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let q6_tok = eng_q6k.prefill(&pool, &toks, 128).unwrap();
+        let q6_st = eng_q6k.npu_prefill_stats().unwrap();
+        assert!(q6_st.first_error.is_none(), "{:?}", q6_st.first_error);
+        assert!(
+            q6_st.moe_enabled,
+            "Q6_K dense FFN should enable moe_enabled"
+        );
+        // blk.0 runs twice (Loop 1 + Loop 2) via OXN_OP_MOE_FFN -> at least 2 moe_calls!
+        assert!(
+            q6_st.moe_calls >= 2,
+            "expected >= 2 Q6_K dense FFN OXN_OP_MOE_FFN calls, got {}",
+            q6_st.moe_calls
+        );
+        let q6_cos = cos_sim(eng_q6k.logits(), &cpu_logits);
+        eprintln!(
+            "[nanbeige native Q6_K OXN_OP_MOE_FFN] dense_calls={} moe_calls={} moe_experts={} cos={q6_cos:.6} tok={q6_tok} cpu={cpu_tok}",
+            q6_st.calls, q6_st.moe_calls, q6_st.moe_experts
+        );
+        assert_eq!(q6_tok, cpu_tok);
+        assert!(
+            q6_cos >= 0.9995,
+            "native Q6_K dense FFN end-to-end cos {q6_cos:.6} < 0.9995"
+        );
+
+        // 3. Explicit E = 3 multi-slice (`FF = 768 = 3 * 256`) Q6_K dense FFN parity check
+        //    exercising `copy_dense_q6k_slice` (column-slicing `W_down` across 3 slices) +
+        //    `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`, `E = 3`) + `unpack_moe_y_tile_sum_add`
+        //    directly against CPU `Q6_K` dense FFN (`cos_sim >= 0.9999`)!
+        {
+            let Ffn::Dense(f0) = &plan.layers[0].ffn else {
+                unreachable!()
+            };
+            let wg = *ws.get(f0.gate);
+            let wu = *ws.get(f0.up);
+            let wd = *ws.get(f0.down);
+            let k = e as usize;
+            let ff_full = ff as usize;
+            let e_slices = 3usize;
+            let ff_slice = ff_full / e_slices; // 256
+            let t_rows = 45usize; // non-multiple of 32 to test tail rows too
+            let r_tiles = t_rows.div_ceil(32); // 2
+            let mut x_in = vec![0.0f32; t_rows * k];
+            let mut res_in = vec![0.0f32; t_rows * k];
+            for (i, v) in x_in.iter_mut().enumerate() {
+                *v = ((i * 37 % 101) as f32 - 50.0) * 0.02;
+            }
+            for (i, v) in res_in.iter_mut().enumerate() {
+                *v = ((i * 19 % 89) as f32 - 44.0) * 0.015;
+            }
+            // CPU Q6_K dense FFN reference using `kernels_sys::ops::mv` + `ops::swiglu` + residual
+            let mut cpu_out = vec![0.0f32; t_rows * k];
+            let act_ty = wg.qtype().act();
+            let mut aq = vec![0u8; act_ty.bytes(k)];
+            let mut hq = vec![0u8; wd.qtype().act().bytes(ff_full)];
+            let mut g_buf = vec![0.0f32; ff_full];
+            let mut u_buf = vec![0.0f32; ff_full];
+            let mut h_buf = vec![0.0f32; ff_full];
+            let mut d_buf = vec![0.0f32; k];
+            let wg_bytes =
+                unsafe { std::slice::from_raw_parts(wg.ptr as *const u8, wg.expert_bytes()) };
+            let wu_bytes =
+                unsafe { std::slice::from_raw_parts(wu.ptr as *const u8, wu.expert_bytes()) };
+            let wd_bytes =
+                unsafe { std::slice::from_raw_parts(wd.ptr as *const u8, wd.expert_bytes()) };
+            for r in 0..t_rows {
+                kernels_sys::quantize_act(act_ty, &x_in[r * k..(r + 1) * k], &mut aq);
+                kernels_sys::gemv(QType::Q6K, k, &mut g_buf, wg_bytes, &aq);
+                kernels_sys::gemv(QType::Q6K, k, &mut u_buf, wu_bytes, &aq);
+                kernels_sys::ops::swiglu(&g_buf, &u_buf, &mut h_buf);
+                kernels_sys::quantize_act(wd.qtype().act(), &h_buf, &mut hq);
+                kernels_sys::gemv(QType::Q6K, ff_full, &mut d_buf, wd_bytes, &hq);
+                for c in 0..k {
+                    cpu_out[r * k + c] = d_buf[c] + res_in[r * k + c];
+                }
+            }
+            // Emu OXN_OP_MOE_FFN (`E = 3`, `FF_slice = 256`)
+            let mut emu = oxn::emu::Emu::with_moe_caps(
+                8 << 20,
+                1,
+                oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+            );
+            let gate_b = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, ff_slice as u32, k as u32);
+            let down_b = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff_slice as u32);
+            let slice_b = (2 * gate_b + down_b).div_ceil(4096) * 4096;
+            let nkt = k / 32;
+            let y_slice_bytes = r_tiles * nkt * 2048;
+            let bx = emu.alloc(0, y_slice_bytes.div_ceil(4096) * 4096).unwrap();
+            let by = emu
+                .alloc(0, (e_slices * y_slice_bytes).div_ceil(4096) * 4096)
+                .unwrap();
+            let bd = emu.alloc(0, 64 << 10).unwrap();
+            let bw = emu.alloc(0, e_slices * slice_b).unwrap();
+            unsafe {
+                for rt in 0..r_tiles {
+                    assert!(pack_moe_x_tile(
+                        x_in.as_ptr(),
+                        k,
+                        t_rows,
+                        rt,
+                        |m| m,
+                        bx.ptr as *mut u16,
+                    ));
+                }
+                let descs = bd.ptr as *mut oxn::MoeDesc;
+                for s in 0..e_slices {
+                    copy_dense_q6k_slice(
+                        bw.ptr.add(s * slice_b),
+                        wg,
+                        wu,
+                        wd,
+                        k,
+                        ff_full,
+                        ff_slice,
+                        s,
+                    );
+                    std::ptr::write_unaligned(
+                        descs.add(s),
+                        oxn::MoeDesc::with_wslot(
+                            0,
+                            bw.slot,
+                            (s * slice_b) as u32,
+                            (s * y_slice_bytes) as u32,
+                            r_tiles as u32,
+                        ),
+                    );
+                }
+            }
+            emu.moe_ffn(
+                0,
+                &oxn::MoeFfnArgs {
+                    x_slot: bx.slot,
+                    x_off: 0,
+                    w_slot: bx.slot,
+                    w_off: 0,
+                    y_slot: by.slot,
+                    y_off: 0,
+                    d_slot: bd.slot,
+                    d_off: 0,
+                    k: k as u32,
+                    ff: ff_slice as u32,
+                    experts: e_slices as u32,
+                    gate_kind: oxn::MOE_KIND_Q6K_8X8,
+                    down_kind: oxn::MOE_KIND_Q6K_8X8,
+                    flags: oxn::MOE_F_PER_EXPERT_WSLOT,
+                },
+            )
+            .unwrap();
+            let mut npu_out = vec![0.0f32; t_rows * k];
+            unsafe {
+                for rt in 0..r_tiles {
+                    assert!(unpack_moe_y_tile_sum_add(
+                        by.ptr as *const u16,
+                        y_slice_bytes / 2,
+                        e_slices,
+                        k,
+                        t_rows,
+                        rt,
+                        res_in.as_ptr(),
+                        npu_out.as_mut_ptr(),
+                    ));
+                }
+            }
+            let cos3 = cos_sim(&npu_out, &cpu_out);
+            eprintln!("[nanbeige E=3 Q6_K dense FFN slice parity] cos={cos3:.7}");
+            assert!(
+                cos3 >= 0.9999,
+                "E=3 Q6_K dense FFN slice parity cos {cos3:.7} < 0.9999"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

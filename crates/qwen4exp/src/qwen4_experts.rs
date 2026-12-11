@@ -2760,6 +2760,175 @@ impl Qwen4Experts {
     }
 
     #[inline]
+    unsafe fn run_whole_expert_l1(
+        g: &LayerGeom,
+        ent_ptr: *const u8,
+        xq_ptr: *const u8,
+        out_ptr: *mut f32,
+    ) {
+        let mut gate_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+        let mut up_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+        let mut act_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+        let mut aq_local = std::mem::MaybeUninit::<[u8; 2 * 292]>::uninit();
+        let gate_ptr = gate_local.as_mut_ptr() as *mut f32;
+        let up_ptr = up_local.as_mut_ptr() as *mut f32;
+        let act_ptr = act_local.as_mut_ptr() as *mut f32;
+        let aq_ptr = aq_local.as_mut_ptr() as *mut u8;
+        Self::matvec_r4_or_dot(
+            g.gate_w,
+            g.gate_layout,
+            N_EMBD,
+            ent_ptr,
+            0,
+            FF_EXP,
+            xq_ptr,
+            gate_ptr,
+        );
+        Self::matvec_r4_or_dot(
+            g.gate_w,
+            g.gate_layout,
+            N_EMBD,
+            ent_ptr.add(g.gate_bytes),
+            0,
+            FF_EXP,
+            xq_ptr,
+            up_ptr,
+        );
+        fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
+        kernels_sys::quantize_row_raw(kernels_sys::ActType::Q8K, act_ptr, aq_ptr, FF_EXP);
+        Self::matvec_r4_or_dot(
+            g.down_w,
+            g.down_layout,
+            FF_EXP,
+            ent_ptr.add(2 * g.gate_bytes),
+            0,
+            N_EMBD,
+            aq_ptr,
+            out_ptr,
+        );
+    }
+
+    /// L1-fused T == 1 decode executor for ANY `nth >= 1` when all `TOP_K` experts are resident:
+    /// - Wave 1 runs `full = (TOP_K / nth) * nth` whole experts completely in L1 (0 barriers,
+    ///   0 shared scratch writes). For `nth >= TOP_K` or `TOP_K % nth == 0` (`nth = 1, 2, 4, 8, 12`),
+    ///   all `TOP_K` experts finish with 0 barriers.
+    /// - Wave 2 (only when `rem = TOP_K - full > 0`, e.g. `nth = 6` -> `rem = 2`) splits the
+    ///   remaining tail experts contiguously in 8-row groups across all `nth` threads with ONE
+    ///   barrier between Gate+Up and L1-local SwiGLU+Q8_K+Down (0 atomics, 0 DRAM `t1_aq`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_t1_l1_fused<F: Fn(usize) -> *const u8>(
+        &self,
+        g: &LayerGeom,
+        c: &FgExpertCall,
+        ith: usize,
+        nth: usize,
+        xq_ptr: *const u8,
+        ent_ptr_for_slot: F,
+    ) {
+        let full = if nth >= TOP_K {
+            TOP_K
+        } else {
+            (TOP_K / nth) * nth
+        };
+        let mut s = ith;
+        while s < full {
+            let ent_ptr = ent_ptr_for_slot(s);
+            let out = (c.dst as *mut u8).add(s * c.dst_nb1) as *mut f32;
+            Self::run_whole_expert_l1(g, ent_ptr, xq_ptr, out);
+            s += nth;
+        }
+        let rem = TOP_K - full;
+        if rem == 0 {
+            return;
+        }
+
+        const ROW_GRP: usize = 8;
+        const GU_GRPS: usize = FF_EXP / ROW_GRP; // 64
+        const DN_GRPS: usize = N_EMBD / ROW_GRP; // 256
+        let sh = &*self.sh.get();
+        let t1_gate = sh.t1_gate.as_ptr() as *mut f32;
+        let t1_up = sh.t1_up.as_ptr() as *mut f32;
+        debug_assert!(sh.t1_gate.len() >= TOP_K * FF_EXP && sh.t1_up.len() >= TOP_K * FF_EXP);
+
+        let gu_total = rem * GU_GRPS;
+        let g0 = gu_total * ith / nth;
+        let g1 = gu_total * (ith + 1) / nth;
+        let mut g_cur = g0;
+        while g_cur < g1 {
+            let ri = g_cur / GU_GRPS;
+            let slot = full + ri;
+            let g_next = g1.min((ri + 1) * GU_GRPS);
+            let r0 = (g_cur - ri * GU_GRPS) * ROW_GRP;
+            let nr = (g_next - g_cur) * ROW_GRP;
+            let ent_ptr = ent_ptr_for_slot(slot);
+            Self::matvec_r4_or_dot(
+                g.gate_w,
+                g.gate_layout,
+                N_EMBD,
+                ent_ptr,
+                r0,
+                nr,
+                xq_ptr,
+                t1_gate.add(slot * FF_EXP + r0),
+            );
+            Self::matvec_r4_or_dot(
+                g.gate_w,
+                g.gate_layout,
+                N_EMBD,
+                ent_ptr.add(g.gate_bytes),
+                r0,
+                nr,
+                xq_ptr,
+                t1_up.add(slot * FF_EXP + r0),
+            );
+            g_cur = g_next;
+        }
+
+        self.barrier.wait(nth);
+
+        let dn_total = rem * DN_GRPS;
+        let d0 = dn_total * ith / nth;
+        let d1 = dn_total * (ith + 1) / nth;
+        let mut act_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
+        let mut aq_local = std::mem::MaybeUninit::<[u8; 2 * 292]>::uninit();
+        let act_ptr = act_local.as_mut_ptr() as *mut f32;
+        let aq_ptr = aq_local.as_mut_ptr() as *mut u8;
+        let mut cached_slot = usize::MAX;
+        let mut d_cur = d0;
+        while d_cur < d1 {
+            let ri = d_cur / DN_GRPS;
+            let slot = full + ri;
+            let d_next = d1.min((ri + 1) * DN_GRPS);
+            let r0 = (d_cur - ri * DN_GRPS) * ROW_GRP;
+            let nr = (d_next - d_cur) * ROW_GRP;
+            if slot != cached_slot {
+                fg_vec_swiglu(
+                    FF_EXP as c_int,
+                    act_ptr,
+                    t1_gate.add(slot * FF_EXP),
+                    t1_up.add(slot * FF_EXP),
+                );
+                kernels_sys::quantize_row_raw(kernels_sys::ActType::Q8K, act_ptr, aq_ptr, FF_EXP);
+                cached_slot = slot;
+            }
+            let ent_ptr = ent_ptr_for_slot(slot);
+            let out = ((c.dst as *mut u8).add(slot * c.dst_nb1) as *mut f32).add(r0);
+            Self::matvec_r4_or_dot(
+                g.down_w,
+                g.down_layout,
+                FF_EXP,
+                ent_ptr.add(2 * g.gate_bytes),
+                r0,
+                nr,
+                aq_ptr,
+                out,
+            );
+            d_cur = d_next;
+        }
+    }
+
+    #[inline]
     unsafe fn matvec_r4_or_dot(
         w: W,
         layout: ExpertLayout,
@@ -2786,7 +2955,7 @@ impl Qwen4Experts {
                 );
             }
             ExpertLayout::Repack8x8(qt) => {
-                kernels_sys::gemv_raw(qt, k, out, w_ptr.add(r0 * rb), act, nrows);
+                kernels_sys::gemv_1lane_raw(qt, k, out, w_ptr.add(r0 * rb), act, nrows);
             }
             ExpertLayout::R4(ty) => {
                 if w == W::Iq3S {
@@ -2888,7 +3057,7 @@ impl Qwen4Experts {
                             break;
                         }
                     } else {
-                        kernels_sys::gemv_raw(qt, k, outs[i], wp, acts[i], nrows);
+                        kernels_sys::gemv_1lane_raw(qt, k, outs[i], wp, acts[i], nrows);
                     }
                     i += n;
                 }
@@ -3385,7 +3554,7 @@ impl Qwen4Experts {
             }
             ExpertLayout::Repack8x8(qt) => {
                 if np == 1 {
-                    kernels_sys::gemv_raw(qt, k, out_ptrs[0], w_ptr, act_ptrs[0], rows);
+                    kernels_sys::gemv_1lane_raw(qt, k, out_ptrs[0], w_ptr, act_ptrs[0], rows);
                     return;
                 }
                 if np <= kernels_sys::VL_MAX_LANES
@@ -3407,7 +3576,7 @@ impl Qwen4Experts {
                     }
                 }
                 for i in 0..np {
-                    kernels_sys::gemv_raw(qt, k, out_ptrs[i], w_ptr, act_ptrs[i], rows);
+                    kernels_sys::gemv_1lane_raw(qt, k, out_ptrs[i], w_ptr, act_ptrs[i], rows);
                 }
             }
             ExpertLayout::R4(ty) => {
@@ -4177,81 +4346,37 @@ impl Qwen4Experts {
                 let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
 
                 // Ultra-fast paths for T == 1 decode:
-                // 1) Zero-barrier L1-fused fast path when the layer is 100% resident (all_warm)
-                //    and nth == TOP_K (8 cores, 8 identical experts): each thread stack-quantizes
-                //    c.src (2.3 KiB) and executes its own expert gate+up -> SwiGLU+Q8_K -> down
-                //    completely in L1 cache with ZERO barriers and ZERO shared scratch writes.
-                // 2) Single-barrier L1-fused path when all TOP_K slots of this token are READY
-                //    and nth == TOP_K (cold start or SSD-streaming RAM hit): skips Barriers #2/#3.
-                // 3) Fallback 64-chunk resident-first work-stealing path for misses or nth != TOP_K.
+                // 1) L1-fused fast path when the layer is 100% resident (`all_warm`), for ANY `nth`:
+                //    - Wave 1 runs `full = (TOP_K / nth) * nth` whole experts completely in L1
+                //      with ZERO barriers and ZERO shared scratch writes (`nth = 1, 2, 4, 8, 12`
+                //      complete the entire layer with 0 barriers!).
+                //    - Wave 2 (when `nth < TOP_K` and `TOP_K % nth != 0`, e.g. `nth = 6` on 8-core
+                //      IdeaCentre Mini) splits the remaining `rem` tail experts across all `nth`
+                //      threads with 1 single barrier and L1-local SwiGLU+Q8_K (0 atomics, 0 DRAM t1_aq).
+                // 2) Single/two-barrier L1-fused path when all `TOP_K` slots of this token are READY
+                //    (cold start or SSD-streaming RAM hit) for ANY `nth`.
+                // 3) Fallback 64-chunk resident-first work-stealing path when any slot misses RAM.
                 if !is_prep_steal && !is_launch_only && !is_wait_only && nt == 1 {
-                    if nth >= TOP_K {
-                        let pool = &(&*self.pools.get())[l];
-                        if pool.all_warm {
-                            if ith >= TOP_K {
-                                return;
-                            }
-                            let e = *c.ids.add(ith) as usize;
-                            let s = pool.map[e] as usize;
-                            let ent_ptr = pool.slot_ptr(s);
-                            let mut xq_local = std::mem::MaybeUninit::<[u8; 8 * 292]>::uninit();
-                            let xq_ptr = xq_local.as_mut_ptr() as *mut u8;
-                            debug_assert_eq!(xq_rb, 8 * 292);
-                            kernels_sys::quantize_row_raw(
-                                kernels_sys::ActType::Q8K,
-                                c.src,
-                                xq_ptr,
-                                N_EMBD,
-                            );
-                            let mut gate_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
-                            let mut up_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
-                            let mut act_local = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
-                            let mut aq_local = std::mem::MaybeUninit::<[u8; 2 * 292]>::uninit();
-                            let gate_ptr = gate_local.as_mut_ptr() as *mut f32;
-                            let up_ptr = up_local.as_mut_ptr() as *mut f32;
-                            let act_ptr = act_local.as_mut_ptr() as *mut f32;
-                            let aq_ptr = aq_local.as_mut_ptr() as *mut u8;
-                            debug_assert_eq!(aq_rb, 2 * 292);
-                            Self::matvec_r4_or_dot(
-                                g.gate_w,
-                                g.gate_layout,
-                                N_EMBD,
-                                ent_ptr,
-                                0,
-                                FF_EXP,
-                                xq_ptr,
-                                gate_ptr,
-                            );
-                            Self::matvec_r4_or_dot(
-                                g.gate_w,
-                                g.gate_layout,
-                                N_EMBD,
-                                ent_ptr.add(g.gate_bytes),
-                                0,
-                                FF_EXP,
-                                xq_ptr,
-                                up_ptr,
-                            );
-                            fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
-                            kernels_sys::quantize_row_raw(
-                                kernels_sys::ActType::Q8K,
-                                act_ptr,
-                                aq_ptr,
-                                FF_EXP,
-                            );
-                            let out = (c.dst as *mut u8).add(ith * c.dst_nb1) as *mut f32;
-                            Self::matvec_r4_or_dot(
-                                g.down_w,
-                                g.down_layout,
-                                FF_EXP,
-                                ent_ptr.add(2 * g.gate_bytes),
-                                0,
-                                N_EMBD,
-                                aq_ptr,
-                                out,
-                            );
+                    let pool = &(&*self.pools.get())[l];
+                    if pool.all_warm {
+                        if ith >= TOP_K {
                             return;
                         }
+                        let mut xq_local = std::mem::MaybeUninit::<[u8; 8 * 292]>::uninit();
+                        let xq_ptr = xq_local.as_mut_ptr() as *mut u8;
+                        debug_assert_eq!(xq_rb, 8 * 292);
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            c.src,
+                            xq_ptr,
+                            N_EMBD,
+                        );
+                        self.run_t1_l1_fused(&g, c, ith, nth, xq_ptr, |slot| {
+                            let e = *c.ids.add(slot) as usize;
+                            let s = pool.map[e] as usize;
+                            pool.slot_ptr(s)
+                        });
+                        return;
                     }
 
                     if ith == 0 {
@@ -4321,59 +4446,13 @@ impl Qwen4Experts {
                     let xq_ptr = (*self.sh.get()).b_xq.as_ptr();
                     let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
 
-                    if nth >= TOP_K && (*self.sh.get()).dec_all_ready {
+                    if (*self.sh.get()).dec_all_ready {
                         if ith >= TOP_K {
                             return;
                         }
-                        let ent = *entries_ptr.add(ith);
-                        let mut gate_local = [0f32; FF_EXP];
-                        let mut up_local = [0f32; FF_EXP];
-                        let mut act_local = [0f32; FF_EXP];
-                        let mut aq_local = [0u8; 2 * 292];
-                        debug_assert_eq!(aq_rb, aq_local.len());
-                        Self::matvec_r4_or_dot(
-                            g.gate_w,
-                            g.gate_layout,
-                            N_EMBD,
-                            ent.ptr,
-                            0,
-                            FF_EXP,
-                            xq_ptr,
-                            gate_local.as_mut_ptr(),
-                        );
-                        Self::matvec_r4_or_dot(
-                            g.gate_w,
-                            g.gate_layout,
-                            N_EMBD,
-                            ent.ptr.add(g.gate_bytes),
-                            0,
-                            FF_EXP,
-                            xq_ptr,
-                            up_local.as_mut_ptr(),
-                        );
-                        fg_vec_swiglu(
-                            FF_EXP as c_int,
-                            act_local.as_mut_ptr(),
-                            gate_local.as_ptr(),
-                            up_local.as_ptr(),
-                        );
-                        kernels_sys::quantize_row_raw(
-                            kernels_sys::ActType::Q8K,
-                            act_local.as_ptr(),
-                            aq_local.as_mut_ptr(),
-                            FF_EXP,
-                        );
-                        let out = (c.dst as *mut u8).add(ith * c.dst_nb1) as *mut f32;
-                        Self::matvec_r4_or_dot(
-                            g.down_w,
-                            g.down_layout,
-                            FF_EXP,
-                            ent.ptr.add(2 * g.gate_bytes),
-                            0,
-                            N_EMBD,
-                            aq_local.as_ptr(),
-                            out,
-                        );
+                        self.run_t1_l1_fused(&g, c, ith, nth, xq_ptr, |slot| {
+                            (*entries_ptr.add(slot)).ptr
+                        });
                         return;
                     }
 
@@ -7382,6 +7461,255 @@ mod tests {
             let got_c1 = *(staging.y.ptr.add(w.x_offs[0] + 16 * r_tile_bytes) as *const u16);
             assert_eq!(got_c0, want0);
             assert_eq!(got_c1, want0);
+        }
+    }
+
+    /// Verify T == 1 L1-fused fast paths (`all_warm` and `dec_all_ready`) match the single-expert
+    /// reference bitwise across `nth = 1, 2, 3, 4, 5, 6, 7, 8, 12` with zero deadlocks on the
+    /// `all_warm` transition (including `nth = 6 < TOP_K` for 8-core IdeaCentre Mini).
+    #[test]
+    fn t1_l1_fused_all_nth_matches_reference_bitwise() {
+        let gate_w = W::Q4K;
+        let down_w = W::Q5K;
+        let gate_layout = ExpertLayout::for_weight(gate_w);
+        let down_layout = ExpertLayout::for_weight(down_w);
+        let gate_qt = kernels_sys::QType::Q4K;
+        let down_qt = kernels_sys::QType::Q5K;
+        let gate_bytes = FF_EXP * gate_layout.row_bytes(gate_w, N_EMBD);
+        let down_bytes = N_EMBD * down_layout.row_bytes(down_w, FF_EXP);
+        let record = 2 * gate_bytes + down_bytes;
+        let slot_sz = record.div_ceil(4096) * 4096;
+
+        let mut seed = 0xdead_beef_cafe_1234u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| ((next_u64(s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+
+        let make_repacked =
+            |qt: kernels_sys::QType, rows: usize, k: usize, s: &mut u64| -> Vec<u8> {
+                let rb = qt.row_bytes(k);
+                let mut raw = vec![0u8; rows * rb];
+                for b in &mut raw {
+                    *b = (next_u64(s) >> 56) as u8;
+                }
+                let nb = k / 256;
+                let bb = qt.block_bytes();
+                for r in 0..rows {
+                    for b in 0..nb {
+                        let off = r * rb + b * bb;
+                        raw[off] = 0x00;
+                        raw[off + 1] = 0x34; // d = 0.25
+                        raw[off + 2] = 0x00;
+                        raw[off + 3] = 0x30; // dmin = 0.125
+                    }
+                }
+                let mut packed = vec![0u8; raw.len()];
+                kernels_sys::repack(qt, &raw, &mut packed, rows, k);
+                packed
+            };
+
+        // Allocate backing for TOP_K distinct active experts inside a 256-slot pool.
+        let active_ids: [i32; TOP_K] = [3, 19, 42, 77, 108, 155, 201, 249];
+        let mut backing = vec![0u8; TOP_K * slot_sz];
+        for (slot, _) in active_ids.iter().enumerate() {
+            let g_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let u_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let d_p = make_repacked(down_qt, N_EMBD, FF_EXP, &mut seed);
+            let base = slot * slot_sz;
+            backing[base..base + gate_bytes].copy_from_slice(&g_p);
+            backing[base + gate_bytes..base + 2 * gate_bytes].copy_from_slice(&u_p);
+            backing[base + 2 * gate_bytes..base + 2 * gate_bytes + down_bytes]
+                .copy_from_slice(&d_p);
+        }
+
+        let mut src = vec![0f32; N_EMBD];
+        for v in &mut src {
+            *v = next_f32(&mut seed) * 2.5;
+        }
+
+        // Compute exact reference via `kernels_sys::gemv_raw`.
+        let mut xq_ref = vec![0u8; kernels_sys::ActType::Q8K.bytes(N_EMBD)];
+        unsafe {
+            kernels_sys::quantize_row_raw(
+                kernels_sys::ActType::Q8K,
+                src.as_ptr(),
+                xq_ref.as_mut_ptr(),
+                N_EMBD,
+            );
+        }
+        let mut want = vec![0f32; TOP_K * N_EMBD];
+        for s in 0..TOP_K {
+            let ent = unsafe { backing.as_ptr().add(s * slot_sz) };
+            let mut gate = vec![0f32; FF_EXP];
+            let mut up = vec![0f32; FF_EXP];
+            let mut act = vec![0f32; FF_EXP];
+            let mut aq = vec![0u8; kernels_sys::ActType::Q8K.bytes(FF_EXP)];
+            unsafe {
+                kernels_sys::gemv_raw(
+                    gate_qt,
+                    N_EMBD,
+                    gate.as_mut_ptr(),
+                    ent,
+                    xq_ref.as_ptr(),
+                    FF_EXP,
+                );
+                kernels_sys::gemv_raw(
+                    gate_qt,
+                    N_EMBD,
+                    up.as_mut_ptr(),
+                    ent.add(gate_bytes),
+                    xq_ref.as_ptr(),
+                    FF_EXP,
+                );
+                fg_vec_swiglu(
+                    FF_EXP as c_int,
+                    act.as_mut_ptr(),
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                );
+                kernels_sys::quantize_row_raw(
+                    kernels_sys::ActType::Q8K,
+                    act.as_ptr(),
+                    aq.as_mut_ptr(),
+                    FF_EXP,
+                );
+                kernels_sys::gemv_raw(
+                    down_qt,
+                    FF_EXP,
+                    want[s * N_EMBD..].as_mut_ptr(),
+                    ent.add(2 * gate_bytes),
+                    aq.as_ptr(),
+                    N_EMBD,
+                );
+            }
+        }
+        assert!(want.iter().all(|v| v.is_finite()));
+
+        let geom = vec![LayerGeom {
+            gate_w,
+            down_w,
+            gate_layout,
+            down_layout,
+            gate_bytes,
+            down_bytes,
+            record,
+            slot: slot_sz,
+            base_off: 0,
+        }];
+        let mut pool = LayerPool::new(slot_sz, TOP_K, backing.as_mut_ptr());
+        for (slot, &e) in active_ids.iter().enumerate() {
+            pool.map[e as usize] = slot as i32;
+            pool.owner[slot] = e as i32;
+            pool.state[slot].store(READY, Release);
+        }
+
+        let exp = Qwen4Experts {
+            geom,
+            pools: UnsafeCell::new(vec![pool]),
+            _arena: None,
+            sidecar_fd: -1,
+            io: Arc::new(IoQueue::new()),
+            io_thread: None,
+            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm_thread: None,
+            sh: UnsafeCell::new(Shared {
+                stamp: 1,
+                dec_entries: Vec::new(),
+                dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_all_ready: false,
+                dec_ids: Vec::new(),
+                dec_xq: Vec::new(),
+                t1_gate: vec![0.0; TOP_K * FF_EXP],
+                t1_up: vec![0.0; TOP_K * FF_EXP],
+                t1_aq: vec![0u8; TOP_K * kernels_sys::ActType::Q8K.bytes(FF_EXP)],
+                b_xq: Vec::new(),
+                b_buckets: Vec::new(),
+                b_first_seen: Vec::new(),
+                b_resident: Vec::new(),
+                b_missing: Vec::new(),
+                b_experts: Vec::new(),
+                b_pairs: Vec::new(),
+                b_work: Vec::new(),
+                b_wave_entries: [Vec::new(), Vec::new()],
+                b_wave_bounds: Vec::new(),
+                b_n_waves: 0,
+                b_wave_stamp: [0, 0],
+                b_bypass: false,
+                b_w0_all_ready: false,
+                b_next_idx: AtomicUsize::new(0),
+                b_next_dn: AtomicUsize::new(0),
+                b_claimed: Vec::new(),
+                b_io_reqs: Vec::new(),
+                fetched_layer: usize::MAX,
+                fetched_nt: 0,
+                fetched_stamp: 0,
+                promote_tmp: Vec::new(),
+                b_prep_layer: usize::MAX,
+                b_prep_nt: 0,
+                #[cfg(feature = "npu-prefill")]
+                moe_waves: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_staging: None,
+            }),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; 8]),
+            scratch: Vec::new(),
+            barrier: SpinBarrier::default(),
+            #[cfg(feature = "npu-prefill")]
+            npu: None,
+            verify_active_lanes: std::ptr::null_mut(),
+            verify_lane_surv: std::ptr::null(),
+            verify_drop_enabled: std::ptr::null(),
+            quota_per_layer: TOP_K,
+            hot_slots_per_layer: 0,
+            hot_tier_bytes: 0,
+            total_sidecar_bytes: 0,
+            cache_bytes: backing.len(),
+        };
+
+        for all_warm in [false, true] {
+            unsafe {
+                (&mut *exp.pools.get())[0].all_warm = all_warm;
+            }
+            for &nth in &[1usize, 2, 3, 4, 5, 6, 7, 8, 12] {
+                let mut got = vec![f32::NAN; TOP_K * N_EMBD];
+                let got_addr = got.as_mut_ptr() as usize;
+                let src_addr = src.as_ptr() as usize;
+                let ids_addr = active_ids.as_ptr() as usize;
+                let exp_ref = &exp;
+                std::thread::scope(|sc| {
+                    for ith in 0..nth {
+                        sc.spawn(move || {
+                            let call = FgExpertCall {
+                                kind: FG_EXP_BATCH,
+                                il: 0,
+                                ith: ith as c_int,
+                                nth: nth as c_int,
+                                n_tokens: 1,
+                                ids: ids_addr as *const i32,
+                                ids_nb1: TOP_K * std::mem::size_of::<i32>(),
+                                src: src_addr as *const f32,
+                                src_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                                src_nb2: N_EMBD * std::mem::size_of::<f32>(),
+                                dst: got_addr as *mut f32,
+                                dst_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                                dst_nb2: TOP_K * N_EMBD * std::mem::size_of::<f32>(),
+                            };
+                            unsafe {
+                                exp_ref.run(&call);
+                            }
+                        });
+                    }
+                });
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "t1 L1-fused mismatch for all_warm={all_warm} nth={nth}"
+                );
+            }
         }
     }
 }
