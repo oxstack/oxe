@@ -25,9 +25,11 @@
 #include "flash_dense.h"
 #include "pf_attn.h"
 #include "flash_fuse_common.h"
+#include <map>
 #include <unordered_set>
 #if defined(__linux__)
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -13022,6 +13024,75 @@ static bool ex_is_noop(ggml_op op) {
     return op == GGML_OP_NONE || op == GGML_OP_RESHAPE || op == GGML_OP_VIEW || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
 }
 
+#if defined(__linux__)
+struct OxeClusterStride {
+    bool enabled = false;
+    int n_allowed = 0;
+    cpu_set_t orig_mask{};
+    std::vector<int> cpus;
+};
+
+static const OxeClusterStride & oxe_cluster_stride() {
+    static const OxeClusterStride info = []() {
+        OxeClusterStride out;
+        const char * env = std::getenv("OXE_CLUSTER_STRIDE");
+        if (env) {
+            std::string v(env);
+            for (char & ch : v) ch = (char) std::tolower((unsigned char) ch);
+            if (v == "0" || v == "false" || v == "off" || v == "no") return out;
+        }
+        CPU_ZERO(&out.orig_mask);
+        if (sched_getaffinity(0, sizeof(out.orig_mask), &out.orig_mask) != 0) return out;
+        std::vector<int> allowed;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &out.orig_mask)) allowed.push_back(cpu);
+        }
+        out.n_allowed = (int) allowed.size();
+        if (out.n_allowed < 2) return out;
+        std::map<int, std::vector<int>> clusters;
+        for (int cpu : allowed) {
+            char path[128];
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index2/shared_cpu_list", cpu);
+            FILE * f = std::fopen(path, "r");
+            if (!f) return out;
+            char buf[256] = {};
+            const size_t nread = std::fread(buf, 1, sizeof(buf) - 1, f);
+            std::fclose(f);
+            if (nread == 0) return out;
+            int min_cpu = -1;
+            const char * p = buf;
+            while (*p) {
+                while (*p && !std::isdigit((unsigned char) *p)) ++p;
+                if (!*p) break;
+                int a = 0;
+                while (std::isdigit((unsigned char) *p)) { a = a * 10 + (*p - '0'); ++p; }
+                if (min_cpu < 0 || a < min_cpu) min_cpu = a;
+                if (*p == '-') {
+                    ++p;
+                    int b = 0;
+                    while (std::isdigit((unsigned char) *p)) { b = b * 10 + (*p - '0'); ++p; }
+                    if (b < min_cpu) min_cpu = b;
+                }
+            }
+            if (min_cpu < 0) return out;
+            clusters[min_cpu].push_back(cpu);
+        }
+        if (clusters.size() < 2) return out;
+        size_t max_len = 0;
+        for (const auto & kv : clusters) max_len = std::max(max_len, kv.second.size());
+        out.cpus.reserve(allowed.size());
+        for (size_t round = 0; round < max_len; ++round) {
+            for (const auto & kv : clusters) {
+                if (round < kv.second.size()) out.cpus.push_back(kv.second[round]);
+            }
+        }
+        out.enabled = (out.cpus.size() == allowed.size());
+        return out;
+    }();
+    return info;
+}
+#endif
+
 static void ex_build(fg_ctx * c, ggml_cgraph * gf, int nth) {
     auto & d = *c->cur_dc;
     d.ex_built = true;
@@ -13120,6 +13191,15 @@ static void ex_build(fg_ctx * c, ggml_cgraph * gf, int nth) {
     if (!c->ex_tp || c->ex_tp_nth != nth) {
         if (c->ex_tp) ggml_threadpool_free(c->ex_tp);
         ggml_threadpool_params tpp = ggml_threadpool_params_default(nth);
+#if defined(__linux__)
+        const auto & stride = oxe_cluster_stride();
+        if (stride.enabled && nth > 0 && nth < stride.n_allowed && (int) stride.cpus.size() >= nth) {
+            for (int i = 0; i < nth; ++i) {
+                const int cpu = stride.cpus[i];
+                if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tpp.cpumask[cpu] = true;
+            }
+        }
+#endif
         c->ex_tp = ggml_threadpool_new(&tpp);
         c->ex_tp_nth = nth;
         // one small compute sets tp->n_graph = nth (ggml_graph_compute does it under OpenMP). It must be a node ggml
@@ -13178,9 +13258,44 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
         waitv.assign((size_t) nth * n, 0);
     }
     const auto r0 = std::chrono::steady_clock::now();
+#if defined(__linux__)
+    // Spread sub-socket decode threads (e.g. 8 decode threads on 12-core X Elite ->
+    // [0,4,8,1,5,9,2,6]) round-robin across all L2 clusters (36 MiB L2 + all memory fabric ports).
+    // Never restrict full-machine prefill (`nth >= n_allowed`), and always restore caller thread 0's
+    // affinity on exit so future thread spawns inherit the full process affinity mask.
+    static std::atomic<bool> ex_any_worker_pinned{false};
+    const auto & ex_stride = oxe_cluster_stride();
+    const bool do_stride_pin =
+        ex_stride.enabled && nth > 0 && nth < ex_stride.n_allowed && (int) ex_stride.cpus.size() >= nth;
+    const bool do_unpin_workers = !do_stride_pin && ex_any_worker_pinned.load(std::memory_order_relaxed);
+    cpu_set_t saved_t0_mask{};
+    bool have_t0_mask = false;
+    if (do_stride_pin) {
+        CPU_ZERO(&saved_t0_mask);
+        have_t0_mask = (sched_getaffinity(0, sizeof(saved_t0_mask), &saved_t0_mask) == 0);
+    }
+#endif
 #pragma omp parallel num_threads(nth)
     {
         const int ith = omp_get_thread_num();
+#if defined(__linux__)
+        thread_local int tl_pinned_cpu = -1;
+        if (do_stride_pin) {
+            const int target_cpu = ex_stride.cpus[ith];
+            if (ith == 0 || tl_pinned_cpu != target_cpu) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(target_cpu, &set);
+                if (sched_setaffinity(0, sizeof(set), &set) == 0 && ith > 0) {
+                    tl_pinned_cpu = target_cpu;
+                    ex_any_worker_pinned.store(true, std::memory_order_relaxed);
+                }
+            }
+        } else if (do_unpin_workers && ith > 0 && tl_pinned_cpu >= 0) {
+            sched_setaffinity(0, sizeof(ex_stride.orig_mask), &ex_stride.orig_mask);
+            tl_pinned_cpu = -1;
+        }
+#endif
         ggml_compute_params p = {ith, nth, wsize, wdata, c->ex_tp, false};
         for (int k = 0; k < n; ++k) {
             if (d.ex_barrier[k]) {
@@ -13203,6 +13318,11 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
             if (tr) work[(size_t) ith * n + k] += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - w0).count();
         }
     }
+#if defined(__linux__)
+    if (do_stride_pin && have_t0_mask) {
+        sched_setaffinity(0, sizeof(saved_t0_mask), &saved_t0_mask);
+    }
+#endif
     if (tr) {
         c->tr_region_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
         for (int k = 0; k < n; ++k) {

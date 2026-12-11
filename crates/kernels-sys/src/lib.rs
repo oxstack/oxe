@@ -140,6 +140,8 @@ pub mod ffi {
         // verify-lane GEMVs (csrc/oxe_vl.inc)
         pub fn oxe_vl_gemv(ty: c_int, n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
         pub fn oxe_vl_q4k_1lane(n: c_int, s: *mut f32, vx: *const u8, vy: *const u8, nc: c_int);
+        pub fn oxe_vl_q5k_1lane(n: c_int, s: *mut f32, vx: *const u8, vy: *const u8, nc: c_int);
+        pub fn oxe_vl_q6k_1lane(n: c_int, s: *mut f32, vx: *const u8, vy: *const u8, nc: c_int);
 
         // csrc/oxe_ops.cpp
         pub fn oxe_rms_norm_f32(x: *const f32, y: *mut f32, n: i64, eps: f32);
@@ -679,6 +681,31 @@ pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *con
         QType::Q5K => ffi::ggml_gemv_q5_K_8x8_q8_K(k, out, 0, w, a, 1, nc),
         QType::Q6K => ffi::ggml_gemv_q6_K_8x8_q8_K(k, out, 0, w, a, 1, nc),
         QType::Q8_0 => ffi::ggml_gemv_q8_0_4x8_q8_0(k, out, 0, w, a, 1, nc),
+    }
+}
+
+/// Fast single-lane GEMV: dispatches Q4_K / Q5_K / Q6_K to the dedicated streaming-prefetch
+/// 1-lane NEON kernels (`oxe_vl_q4k_1lane` / `oxe_vl_q5k_1lane` / `oxe_vl_q6k_1lane`), and
+/// falls back to [`gemv_raw`] for other types. Bitwise equal to [`gemv_raw`].
+///
+/// # Safety
+/// Same requirements as [`gemv_raw`].
+#[inline]
+pub unsafe fn gemv_1lane_raw(
+    ty: QType,
+    k: usize,
+    out: *mut f32,
+    w: *const u8,
+    a: *const u8,
+    nc: usize,
+) {
+    debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
+    let (k_i, nc_i) = (k as c_int, nc as c_int);
+    match ty {
+        QType::Q4K => ffi::oxe_vl_q4k_1lane(k_i, out, w, a, nc_i),
+        QType::Q5K => ffi::oxe_vl_q5k_1lane(k_i, out, w, a, nc_i),
+        QType::Q6K => ffi::oxe_vl_q6k_1lane(k_i, out, w, a, nc_i),
+        _ => gemv_raw(ty, k, out, w, a, nc),
     }
 }
 
