@@ -34,12 +34,22 @@
 #define OXN_HC_F_YCOL      0u
 #define OXN_HC_F_PRE_GATED 0x01u
 #define OXN_HC_F_SWIGLU    0x02u
-#define OXN_HC_F_KNOWN     (OXN_HC_F_PRE_GATED | OXN_HC_F_SWIGLU)
+#define OXN_HC_F_OUT_ACT   0x04u /* write Y in row-major HMX activation tile order [rt][ot] instead of ycol [ot][rt] */
+#define OXN_HC_F_KNOWN     (OXN_HC_F_PRE_GATED | OXN_HC_F_SWIGLU | OXN_HC_F_OUT_ACT)
 
-/* Capability bits in OXN_OP_INFO rsp.v[4] */
+/* Capability bits in OXN_OP_INFO rsp.v[4] and OXN_OP_START rsp.v[6] */
+#ifndef OXN_CAP_HC_CHAIN
 #define OXN_CAP_HC_CHAIN     0x04u
+#endif
+#ifndef OXN_CAP_HC_PRE_GATED
 #define OXN_CAP_HC_PRE_GATED 0x10u
+#endif
+#ifndef OXN_CAP_HC_SWIGLU
 #define OXN_CAP_HC_SWIGLU    0x20u
+#endif
+#ifndef OXN_CAP_HC_OUT_ACT
+#define OXN_CAP_HC_OUT_ACT   0x200u
+#endif
 
 /* Argument indices into oxn_cmd.a[] */
 enum {

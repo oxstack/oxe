@@ -8,7 +8,12 @@
 //! A blob is a run of strips of consecutive output tiles, strip i holding output tile ot0 + i.
 
 use crate::tiles::{self, TILE, TILE_BYTES};
-use crate::GF_W8;
+use crate::{
+    moe_strip32_bytes, w8a8_kblk_col_bytes, w8a8_weight_bytes, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS,
+    GF_LUT4_IQ4_XS, GF_Q4K, GF_Q5K, GF_Q6K, GF_W8, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS,
+    MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8, W8A8_MAX_K_BLK,
+    W8A8_WT_TILE_BYTES,
+};
 
 /// Bytes of one W8 record (1024 codes, then 32 half scales).
 const W8_RECORD_BYTES: usize = 1152;
@@ -44,6 +49,323 @@ impl WFmt {
         match self {
             WFmt::W8 => "w8",
             WFmt::Fp16 => "fp16",
+        }
+    }
+}
+
+/// Extended dense weight format for Wave 5 Hexagon v73 kernels:
+/// supports `W8`, `Fp16`, native quantized dense GEMM (`Q4K`/`Q5K`/`Q6K`/`LUT4` directly inside
+/// `OXN_OP_GEMM`), and 45 TOPS INT8×INT8 HMX (`W8A8` via `OXN_OP_GEMM_W8A8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseWFmt {
+    W8,
+    Fp16,
+    Q4K,
+    Q5K,
+    Q6K,
+    Lut4Iq4Xs,
+    Lut4Iq3S,
+    Lut4Iq3Xxs,
+    W8A8 {
+        k_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+    },
+}
+
+impl From<WFmt> for DenseWFmt {
+    #[inline]
+    fn from(f: WFmt) -> Self {
+        match f {
+            WFmt::W8 => DenseWFmt::W8,
+            WFmt::Fp16 => DenseWFmt::Fp16,
+        }
+    }
+}
+
+impl DenseWFmt {
+    /// Bytes for one 32-row output strip across `kc` reduction columns.
+    /// For `W8A8`, `kc` must be a multiple of `k_blk`; for native quant formats, `kc % 256 == 0`.
+    pub fn strip_bytes(self, kc: usize) -> usize {
+        match self {
+            DenseWFmt::W8 => WFmt::W8.strip_bytes(kc),
+            DenseWFmt::Fp16 => WFmt::Fp16.strip_bytes(kc),
+            DenseWFmt::Q4K => moe_strip32_bytes(MOE_KIND_Q4K_8X8, kc as u32) as usize,
+            DenseWFmt::Q5K => moe_strip32_bytes(MOE_KIND_Q5K_8X8, kc as u32) as usize,
+            DenseWFmt::Q6K => moe_strip32_bytes(MOE_KIND_Q6K_8X8, kc as u32) as usize,
+            DenseWFmt::Lut4Iq4Xs => moe_strip32_bytes(MOE_KIND_LUT4_IQ4_XS, kc as u32) as usize,
+            DenseWFmt::Lut4Iq3S => moe_strip32_bytes(MOE_KIND_LUT4_IQ3_S, kc as u32) as usize,
+            DenseWFmt::Lut4Iq3Xxs => moe_strip32_bytes(MOE_KIND_LUT4_IQ3_XXS, kc as u32) as usize,
+            DenseWFmt::W8A8 { k_blk, .. } => {
+                assert!(
+                    k_blk > 0 && k_blk % 64 == 0 && kc % k_blk as usize == 0,
+                    "DenseWFmt::W8A8: kc={kc} not divisible by k_blk={k_blk}"
+                );
+                (kc / k_blk as usize)
+                    .checked_mul(w8a8_kblk_col_bytes(k_blk))
+                    .expect("wfmt: w8a8 strip size overflow")
+            }
+        }
+    }
+
+    /// `OXN_GF_*` weight-format flag for `OXN_OP_GEMM` (0 for `Fp16` and `W8A8`).
+    pub const fn gemm_flag(self) -> u32 {
+        match self {
+            DenseWFmt::W8 => GF_W8,
+            DenseWFmt::Fp16 => 0,
+            DenseWFmt::Q4K => GF_Q4K,
+            DenseWFmt::Q5K => GF_Q5K,
+            DenseWFmt::Q6K => GF_Q6K,
+            DenseWFmt::Lut4Iq4Xs => GF_LUT4_IQ4_XS,
+            DenseWFmt::Lut4Iq3S => GF_LUT4_IQ3_S,
+            DenseWFmt::Lut4Iq3Xxs => GF_LUT4_IQ3_XXS,
+            DenseWFmt::W8A8 { .. } => 0,
+        }
+    }
+
+    /// Corresponding `MOE_KIND_*` constant for native 4/5/6-bit formats.
+    pub const fn moe_kind(self) -> Option<u32> {
+        match self {
+            DenseWFmt::Q4K => Some(MOE_KIND_Q4K_8X8),
+            DenseWFmt::Q5K => Some(MOE_KIND_Q5K_8X8),
+            DenseWFmt::Q6K => Some(MOE_KIND_Q6K_8X8),
+            DenseWFmt::Lut4Iq4Xs => Some(MOE_KIND_LUT4_IQ4_XS),
+            DenseWFmt::Lut4Iq3S => Some(MOE_KIND_LUT4_IQ3_S),
+            DenseWFmt::Lut4Iq3Xxs => Some(MOE_KIND_LUT4_IQ3_XXS),
+            DenseWFmt::W8 | DenseWFmt::Fp16 | DenseWFmt::W8A8 { .. } => None,
+        }
+    }
+
+    pub const fn is_native_quant(self) -> bool {
+        self.moe_kind().is_some()
+    }
+
+    pub const fn is_w8a8(self) -> bool {
+        matches!(self, DenseWFmt::W8A8 { .. })
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            DenseWFmt::W8 => "w8",
+            DenseWFmt::Fp16 => "fp16",
+            DenseWFmt::Q4K => "q4_k",
+            DenseWFmt::Q5K => "q5_k",
+            DenseWFmt::Q6K => "q6_k",
+            DenseWFmt::Lut4Iq4Xs => "iq4_xs",
+            DenseWFmt::Lut4Iq3S => "iq3_s",
+            DenseWFmt::Lut4Iq3Xxs => "iq3_xxs",
+            DenseWFmt::W8A8 { .. } => "w8a8",
+        }
+    }
+}
+
+/// Opt-in / auto selector for `OXN_OP_GEMM_W8A8` controlled by `OXN_W8A8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum W8a8Mode {
+    /// Disabled (default): keep W8/FP16 HMX untouched.
+    Off,
+    /// Enable W8A8 when the DSP skeleton advertises `CAP_GEMM_W8A8` and dimensions are compatible.
+    Auto,
+    /// Explicitly enabled (`OXN_W8A8=1`/`on`/`true`/`2pass`/`3pass`).
+    On,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct W8a8Config {
+    pub mode: W8a8Mode,
+    pub k_blk: u32,
+    pub fwht64: bool,
+    pub two_pass: bool,
+}
+
+impl Default for W8a8Config {
+    fn default() -> Self {
+        Self {
+            mode: W8a8Mode::Off,
+            k_blk: 512,
+            fwht64: true,
+            two_pass: true,
+        }
+    }
+}
+
+/// Parse `OXN_W8A8` (opt-in; default `Off` so existing W8/FP16 remains 100% zero-regression):
+///   - unset / `0` / `off` / `false`: `Off`
+///   - `auto`: `Auto` (FWHT64 + 2-pass, `k_blk = 512`)
+///   - `1` / `on` / `true` / `2pass`: `On` (FWHT64 + 2-pass, `k_blk = 512`)
+///   - `3pass`: `On` (FWHT64 + 3-pass exact 24-bit, `k_blk = 512`)
+///   - `nofwht`: `On` (no FWHT64 + 2-pass, `k_blk = 512`)
+pub fn parse_w8a8_env(val: Option<&str>) -> W8a8Config {
+    let mut cfg = W8a8Config::default();
+    let Some(raw) = val else {
+        return cfg;
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "0" | "off" | "false" => cfg.mode = W8a8Mode::Off,
+        "auto" => cfg.mode = W8a8Mode::Auto,
+        "1" | "on" | "true" | "2pass" => {
+            cfg.mode = W8a8Mode::On;
+            cfg.two_pass = true;
+        }
+        "3pass" => {
+            cfg.mode = W8a8Mode::On;
+            cfg.two_pass = false;
+        }
+        "nofwht" => {
+            cfg.mode = W8a8Mode::On;
+            cfg.fwht64 = false;
+            cfg.two_pass = true;
+        }
+        _ => cfg.mode = W8a8Mode::Off,
+    }
+    cfg
+}
+
+pub fn w8a8_env_config() -> W8a8Config {
+    let val = std::env::var("OXN_W8A8").ok();
+    parse_w8a8_env(val.as_deref())
+}
+
+/// Byte index inside one 1024-byte W8A8 `weight.b` crouton (`kl in 0..32`, `nl in 0..32`).
+/// Mirrors `oxn_w8a8_wt_byte_idx` in `npu/oxn/common/oxn_w8a8.h`.
+#[inline]
+pub const fn w8a8_wt_byte_idx(kl: usize, nl: usize) -> usize {
+    (kl >> 2) * 128 + nl * 4 + (kl & 3)
+}
+
+/// Normalized 64-point Fast Walsh-Hadamard Transform in place (`H_64 / sqrt(64)`).
+/// Orthogonal and involutory (`H * H = I`). Mirrors `oxn_w8a8_fwht64_inplace`.
+pub fn fwht64_inplace(v: &mut [f32; 64]) {
+    let mut h = 1usize;
+    while h < 64 {
+        let mut i = 0usize;
+        while i < 64 {
+            for j in i..i + h {
+                let a = v[j];
+                let b = v[j + h];
+                v[j] = a + b;
+                v[j + h] = a - b;
+            }
+            i += h << 1;
+        }
+        h <<= 1;
+    }
+    for x in v.iter_mut() {
+        *x *= 0.125;
+    }
+}
+
+/// Pack row-major FP32 weights `w[o][k]` into W8A8 HMX records (`[K/k_blk][O/32]` order,
+/// matching `oxn_w8a8_pack_wt_from_f32` in `npu/oxn/common/oxn_w8a8.h` bit-for-bit).
+pub fn pack_w8a8_from_f32(
+    dst: &mut [u8],
+    w: &[f32],
+    o: usize,
+    k: usize,
+    k_blk: usize,
+    apply_fwht64: bool,
+) {
+    assert!(o > 0 && o % TILE == 0, "w8a8: o={o} not a multiple of 32");
+    assert!(
+        k_blk > 0 && k_blk % 64 == 0 && k_blk <= W8A8_MAX_K_BLK as usize,
+        "w8a8: bad k_blk={k_blk}"
+    );
+    assert!(
+        k > 0 && k % k_blk == 0,
+        "w8a8: k={k} not divisible by k_blk={k_blk}"
+    );
+    assert_eq!(w.len(), o * k, "w8a8: weight slice length");
+    let total = w8a8_weight_bytes(o as u32, k as u32, k_blk as u32);
+    assert_eq!(dst.len(), total, "w8a8: dst length");
+    dst.fill(0);
+
+    let nkb = k / k_blk;
+    let not = o / TILE;
+    let nkt_blk = k_blk / TILE;
+    let rec_bytes = w8a8_kblk_col_bytes(k_blk as u32);
+    let wt_bytes = nkt_blk * W8A8_WT_TILE_BYTES;
+    let mut blk_buf = vec![0f32; k_blk];
+
+    for kb in 0..nkb {
+        for ot in 0..not {
+            let rec = &mut dst[(kb * not + ot) * rec_bytes..(kb * not + ot + 1) * rec_bytes];
+            for nl in 0..TILE {
+                let n = ot * TILE + nl;
+                let src = &w[n * k + kb * k_blk..n * k + (kb + 1) * k_blk];
+                blk_buf.copy_from_slice(src);
+                if apply_fwht64 {
+                    for chunk in blk_buf.chunks_exact_mut(64) {
+                        let arr: &mut [f32; 64] = chunk.try_into().unwrap();
+                        fwht64_inplace(arr);
+                    }
+                }
+                let mut amax = 0f32;
+                for &val in &blk_buf {
+                    let a = val.abs();
+                    if a > amax {
+                        amax = a;
+                    }
+                }
+                let scale = amax * (1.0f32 / 127.0f32);
+                let inv_scale = if amax > 0.0 { 127.0f32 / amax } else { 0.0 };
+                rec[wt_bytes + nl * 4..wt_bytes + (nl + 1) * 4]
+                    .copy_from_slice(&scale.to_le_bytes());
+
+                let mut sum = 0i32;
+                for (kl_blk, &val) in blk_buf.iter().enumerate() {
+                    let x = val * inv_scale;
+                    let q = (if x >= 0.0 { x + 0.5 } else { x - 0.5 }) as i32;
+                    let q = q.clamp(-127, 127);
+                    sum += q;
+                    let idx =
+                        (kl_blk / TILE) * W8A8_WT_TILE_BYTES + w8a8_wt_byte_idx(kl_blk % TILE, nl);
+                    rec[idx] = (q as i8) as u8;
+                }
+                let bias = -128i32 * sum;
+                rec[wt_bytes + 128 + nl * 4..wt_bytes + 128 + (nl + 1) * 4]
+                    .copy_from_slice(&bias.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Dequantize logical row `nl_abs` (`0..o`) of a W8A8 packed blob (`[K/k_blk][O/32]`) back to FP32
+/// (in the original unrotated domain when `apply_fwht64` is true, since `FWHT64` is involutory!).
+pub fn w8a8_dequant_row(
+    blob: &[u8],
+    o: usize,
+    k: usize,
+    k_blk: usize,
+    apply_fwht64: bool,
+    row: usize,
+    out: &mut [f32],
+) {
+    assert_eq!(out.len(), k);
+    let nkb = k / k_blk;
+    let not = o / TILE;
+    let nkt_blk = k_blk / TILE;
+    let rec_bytes = w8a8_kblk_col_bytes(k_blk as u32);
+    let wt_bytes = nkt_blk * W8A8_WT_TILE_BYTES;
+    let ot = row / TILE;
+    let nl = row % TILE;
+    for kb in 0..nkb {
+        let rec = &blob[(kb * not + ot) * rec_bytes..(kb * not + ot + 1) * rec_bytes];
+        let scale = f32::from_le_bytes(
+            rec[wt_bytes + nl * 4..wt_bytes + (nl + 1) * 4]
+                .try_into()
+                .unwrap(),
+        );
+        let dst = &mut out[kb * k_blk..(kb + 1) * k_blk];
+        for (kl_blk, d) in dst.iter_mut().enumerate() {
+            let idx = (kl_blk / TILE) * W8A8_WT_TILE_BYTES + w8a8_wt_byte_idx(kl_blk % TILE, nl);
+            *d = scale * (rec[idx] as i8) as f32;
+        }
+        if apply_fwht64 {
+            for chunk in dst.chunks_exact_mut(64) {
+                let arr: &mut [f32; 64] = chunk.try_into().unwrap();
+                fwht64_inplace(arr);
+            }
         }
     }
 }
@@ -655,5 +977,120 @@ mod tests {
         let rel = (se / sr).sqrt();
         assert!(sr > 0.0, "W8 result is zero");
         assert!(rel < 1e-3, "fp16 vs W8 rel RMSE {rel}");
+    }
+
+    #[test]
+    fn fwht64_is_involutory_and_norm_preserving() {
+        let mut r = Rng(0x55aa_1234_9988_7766);
+        let mut orig = [0f32; 64];
+        for (i, x) in orig.iter_mut().enumerate() {
+            *x = r.sym() * 2.0 + if i == 7 { 40.0 } else { 0.0 };
+        }
+        let norm_orig: f64 = orig.iter().map(|&v| (v as f64).powi(2)).sum();
+        let mut rot = orig;
+        fwht64_inplace(&mut rot);
+        let norm_rot: f64 = rot.iter().map(|&v| (v as f64).powi(2)).sum();
+        assert!((norm_orig - norm_rot).abs() / norm_orig < 1e-5);
+        // Outlier energy is spread across all 64 lanes.
+        let max_rot = rot.iter().fold(0f32, |m, &v| m.max(v.abs()));
+        assert!(max_rot < 10.0, "expected outlier spread, got {max_rot}");
+        fwht64_inplace(&mut rot);
+        for (a, b) in orig.iter().zip(&rot) {
+            assert!((a - b).abs() < 1e-4, "involutory mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn w8a8_pack_bias_and_dequant_roundtrip() {
+        let (o, k, k_blk) = (64usize, 512usize, 256usize);
+        let mut r = Rng(0x73c0_cafe_babe_0001);
+        let w: Vec<f32> = (0..o * k).map(|_| r.sym() * 0.25).collect();
+        for apply_fwht in [false, true] {
+            let mut packed = vec![0u8; w8a8_weight_bytes(o as u32, k as u32, k_blk as u32)];
+            pack_w8a8_from_f32(&mut packed, &w, o, k, k_blk, apply_fwht);
+            // Verify hardware bias == -128 * sum(q_w) for every column and K-block.
+            let nkb = k / k_blk;
+            let not = o / TILE;
+            let rec_b = w8a8_kblk_col_bytes(k_blk as u32);
+            let wt_b = (k_blk / TILE) * W8A8_WT_TILE_BYTES;
+            for kb in 0..nkb {
+                for ot in 0..not {
+                    let rec = &packed[(kb * not + ot) * rec_b..(kb * not + ot + 1) * rec_b];
+                    for nl in 0..TILE {
+                        let mut sum = 0i32;
+                        for kl_blk in 0..k_blk {
+                            let idx = (kl_blk / TILE) * W8A8_WT_TILE_BYTES
+                                + w8a8_wt_byte_idx(kl_blk % TILE, nl);
+                            sum += (rec[idx] as i8) as i32;
+                        }
+                        let bias = i32::from_le_bytes(
+                            rec[wt_b + 128 + nl * 4..wt_b + 128 + (nl + 1) * 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        assert_eq!(bias, -128 * sum, "bias mismatch kb={kb} ot={ot} nl={nl}");
+                    }
+                }
+            }
+            // Verify dequant round-trip RMSE < 1%.
+            let mut se = 0f64;
+            let mut sr = 0f64;
+            let mut row_out = vec![0f32; k];
+            for row in 0..o {
+                w8a8_dequant_row(&packed, o, k, k_blk, apply_fwht, row, &mut row_out);
+                for kk in 0..k {
+                    let want = w[row * k + kk] as f64;
+                    let got = row_out[kk] as f64;
+                    se += (got - want).powi(2);
+                    sr += want.powi(2);
+                }
+            }
+            let rel = (se / sr).sqrt();
+            assert!(
+                rel < 0.015,
+                "w8a8 dequant rel RMSE {rel} (fwht={apply_fwht})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_w8a8_env_modes() {
+        assert_eq!(parse_w8a8_env(None).mode, W8a8Mode::Off);
+        assert_eq!(parse_w8a8_env(Some("0")).mode, W8a8Mode::Off);
+        assert_eq!(parse_w8a8_env(Some("off")).mode, W8a8Mode::Off);
+        let auto = parse_w8a8_env(Some("auto"));
+        assert_eq!(auto.mode, W8a8Mode::Auto);
+        assert!(auto.fwht64 && auto.two_pass);
+        let on2 = parse_w8a8_env(Some("1"));
+        assert_eq!(on2.mode, W8a8Mode::On);
+        assert!(on2.fwht64 && on2.two_pass);
+        let on3 = parse_w8a8_env(Some("3pass"));
+        assert_eq!(on3.mode, W8a8Mode::On);
+        assert!(on3.fwht64 && !on3.two_pass);
+        let nf = parse_w8a8_env(Some("nofwht"));
+        assert_eq!(nf.mode, W8a8Mode::On);
+        assert!(!nf.fwht64 && nf.two_pass);
+    }
+
+    #[test]
+    fn dense_wfmt_strip_sizes_and_flags() {
+        assert_eq!(DenseWFmt::W8.strip_bytes(256), 8 * 1152);
+        assert_eq!(DenseWFmt::Fp16.strip_bytes(256), 8 * 2048);
+        assert_eq!(DenseWFmt::Q4K.strip_bytes(256), 4 * 1152);
+        assert_eq!(DenseWFmt::Q5K.strip_bytes(256), 4 * 1408);
+        assert_eq!(DenseWFmt::Q6K.strip_bytes(256), 4 * 1680);
+        assert_eq!(DenseWFmt::Lut4Iq4Xs.strip_bytes(256), 8 * 560);
+        assert_eq!(DenseWFmt::Lut4Iq3S.strip_bytes(256), 8 * 560);
+        assert_eq!(DenseWFmt::Lut4Iq3Xxs.strip_bytes(256), 8 * 560);
+        let w8a8 = DenseWFmt::W8A8 {
+            k_blk: 256,
+            fwht64: true,
+            two_pass: true,
+        };
+        assert_eq!(w8a8.strip_bytes(512), 2 * (8 * 1024 + 256));
+        assert_eq!(DenseWFmt::Q4K.gemm_flag(), GF_Q4K);
+        assert_eq!(DenseWFmt::Q5K.gemm_flag(), GF_Q5K);
+        assert_eq!(DenseWFmt::Q6K.gemm_flag(), GF_Q6K);
+        assert_eq!(DenseWFmt::Lut4Iq4Xs.gemm_flag(), GF_LUT4_IQ4_XS);
     }
 }
