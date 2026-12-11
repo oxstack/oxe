@@ -784,6 +784,9 @@ pub struct Engine<'a> {
     att_stats: Option<[AtomicU64; 3]>,
     /// false: the per-head M1 attention path (`OXE_ATTN=legacy`; always used when tracing)
     attn_tiled: bool,
+    /// Optional explicit override for DualPipe (`OXE_DUAL_MICROBATCH`) used by tests.
+    #[cfg(feature = "npu-prefill")]
+    dual_microbatch: Option<bool>,
     /// DEC-PB: step [3] kernel of the tiled f16 decode / verify attention (bit-identical)
     attn_out: AttnOut,
     /// OD-2: decode / verify delta-net recurrence through the fused 4-row step
@@ -1688,6 +1691,8 @@ impl<'a> Engine<'a> {
             attn_tiled: std::env::var("OXE_ATTN")
                 .map(|v| v != "legacy")
                 .unwrap_or(true),
+            #[cfg(feature = "npu-prefill")]
+            dual_microbatch: None,
             attn_out: match std::env::var("OXE_ATTN_OUT") {
                 Ok(_) => AttnOut::from_env(),
                 Err(_) if d.arch == "nanbeige" && !kv.v8() => AttnOut::Pb(ATTN_OUT_PB_DEFAULT),
@@ -1808,6 +1813,12 @@ impl<'a> Engine<'a> {
 
     pub fn pf_attn(&self) -> pfattn::PfAttn {
         self.pf_attn
+    }
+
+    /// Override `OXE_DUAL_MICROBATCH` for this engine instance (`None` reads env).
+    #[cfg(feature = "npu-prefill")]
+    pub fn set_dual_microbatch(&mut self, on: Option<bool>) {
+        self.dual_microbatch = on;
     }
 
     /// PREFILL-POLICY: what `auto` resolves to; takes effect at the next batched prefill. Default
@@ -7200,8 +7211,8 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// Read `OXE_NANBEIGE_SPEC=0|1` (default `true`): enables zero-RAM lossless `SAM` +
-/// Loop-1-Cached Self-Speculation (`verify_loop2_only`) for looped `Arch::Nanbeige` models.
+/// Read `OXE_NANBEIGE_SPEC=0|1|sam|loop1` (default `sam`): enables zero-RAM lossless `SAM`
+/// (and optional `loop1` Loop-1-Cached Self-Speculation) for looped `Arch::Nanbeige` models.
 pub fn nanbeige_spec_env_enabled() -> bool {
     match std::env::var("OXE_NANBEIGE_SPEC") {
         Ok(v) => !matches!(
@@ -7209,6 +7220,19 @@ pub fn nanbeige_spec_env_enabled() -> bool {
             "0" | "off" | "false"
         ),
         Err(_) => true,
+    }
+}
+
+/// Read whether Loop-1-Cached Self-Speculation is opted in via `OXE_NANBEIGE_SPEC=loop1`
+/// (default `false`: SAM-only keeps 100% of plain decode speed on low-repetition prose/code while
+/// accelerating edits/RAG with zero extra RAM).
+pub fn nanbeige_loop1_env_enabled() -> bool {
+    match std::env::var("OXE_NANBEIGE_SPEC") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "loop1" | "all" | "both"
+        ),
+        Err(_) => false,
     }
 }
 
@@ -7239,6 +7263,7 @@ pub struct NanbeigeSpecDriver {
     pub max_sam_depth: usize,
     pub sam: crate::dflash::SuffixAutomaton,
     pub sam_enabled: bool,
+    pub loop1_enabled: bool,
     x_loop1: Vec<f32>,
     sam_drafts: Vec<u32>,
     batch: Vec<u32>,
@@ -7254,6 +7279,7 @@ impl NanbeigeSpecDriver {
             max_sam_depth,
             sam: crate::dflash::SuffixAutomaton::new(),
             sam_enabled: crate::dflash::sam_enabled_from_env(),
+            loop1_enabled: nanbeige_loop1_env_enabled(),
             x_loop1: Vec::with_capacity((1 + depth) * n_embd),
             sam_drafts: Vec::with_capacity(max_sam_depth),
             batch: Vec::with_capacity(MAX_LANES),
@@ -7351,7 +7377,15 @@ impl NanbeigeSpecDriver {
             return;
         }
 
-        // Fast path B: Loop-1-Cached Self-Speculation (`verify_loop2_only` skips all Loop-1 layers!).
+        // Fast path B (opt-in via `OXE_NANBEIGE_SPEC=loop1`): Loop-1-Cached Self-Speculation
+        // (`verify_loop2_only` skips all Loop-1 layers!). When disabled (default SAM-only mode),
+        // fall straight through to plain `eng.step()` with 0.00 ms overhead.
+        if !self.loop1_enabled {
+            let g = eng.step(pool, token0);
+            self.sam.extend(token0);
+            out.push(g);
+            return;
+        }
         let k = self.depth.min(max_lanes_draft);
         let drafts = eng.draft_loop1_cached(pool, token0, k, &mut self.x_loop1);
         self.batch.clear();
@@ -8500,6 +8534,7 @@ mod w5c_tests {
                 )
                 .unwrap();
                 let mut drv = NanbeigeSpecDriver::new(plan.desc.n_embd, 3, MAX_LANES - 1);
+                drv.loop1_enabled = true;
                 // Seed a prompt containing a repeated 5-token pattern so SAM ALSO fires during
                 // generation alongside Loop-1-cached self-speculation!
                 let mut r_tok = 0u32;

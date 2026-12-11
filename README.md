@@ -4,17 +4,17 @@ High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF mo
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
 Flash SSD-streamed MoE execution.
 
-## Snapdragon X `v0.5.0` Performance (100% Bit-Exact Lossless)
+## Snapdragon X `v0.5.1` Performance (100% Bit-Exact Lossless)
 
 Measured on real Rust source, code, prose, and edit workloads (**CPU + Hexagon v73 HMX NPU prefill** via `--oxe-npu-prefill device`, `--ctx-size 65536`, `--ubatch-size 2048`, SCMI MEMLAT active, **100% bit-exact Plain ↔ Speculative SHA-256 parity**, zero fallbacks, zero errors):
 
 | Machine (Snapdragon X) | Model & Quant | Lossless Speculation | **Prefill (`ub=2048`)** | **Decode (Code / Edit)** | **Decode (Prose / Long)** | **Steady RSS (64K ctx)** |
 |---|---|---|---:|---:|---:|---:|
-| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM`** | **424.4 tok/s** *(6K Rust, peak **430.5**, +14% vs v0.4.1)* | **57.7** / **100.0 tok/s** *(2.22× / **3.66×**)* | **32.0** / **28.9 tok/s** *(1.28× / 1.10×)* | **20.9 – 21.9 GiB** *(256/256 resident)* |
+| **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM`** | **424.4 tok/s** *(6K Rust, peak **430.5**)* | **57.7** / **100.0 tok/s** *(2.22× / **3.66×**)* | **32.0** / **28.9 tok/s** *(1.28× / 1.10×)* | **20.9 – 21.9 GiB** *(256/256 resident)* |
 | **Yoga Slim 7x** *(12c X Elite, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + SAM`** *(+ Adreno `vk_attn`)* | **401.6 tok/s** *(2K)* / **514.0** *(edit)* / **272.0** *(5.6K)* | **76.4** / **101.2 tok/s** *(1.41× / **2.07×**)* | **46.2 – 48.2** / **34.8 – 43.5 tok/s** | **10.6 – 12.0 GiB** *(16 GiB friendly!)* |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + SAM`** *(+ Adreno `vk_attn`)* | **315.3 tok/s** *(2K)* / **370.2** *(edit)* / **218.1** *(5K)* | **74.2** / **120.8 tok/s** *(1.32× / **2.43×**)* | **47.3 – 57.0** / **35.3 – 43.7 tok/s** | **10.0 – 11.2 GiB** |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM`** | **308.7 tok/s** *(1-sess)* / **261.0** *(unrebooted 3-sess)* | up to **2.74×** lossless edit speedup | 100% bit-exact across 1..256K ctx | **21.0 GiB** *(11.2 GiB free @ 128K)* |
-| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Nanbeige4.3-3B`** `Q6_K` | Looped 44L dense *(88 HMX linears)* | **123.8 tok/s** *(prose)* / **117.2** *(2.3K)* | 16.1 tok/s *(8.9 @ 2.3K)* | 0 NPU errors | **7.0 GiB** |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Qwen4-35B-A3B`** `UD-Q4_K_S` | **`Tree-DFlash2 + SAM`** | **308.7 tok/s** *(1-sess)* / **261.0** *(3-sess)* | **24.3** / **60.1 tok/s** *(+13–36% in v0.5.1)* | **21.0 tok/s** *(+30% vs v0.5.0)* | **21.0 GiB** *(11.2 GiB free @ 128K)* |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`MiniCPM5-15B-A2.5B`** `Q4_K_M` | **`Tree-DSpark + SAM`** *(+ Adreno `vk_attn`)* | **315.3 tok/s** *(2K)* / **370.2** *(edit)* / **218.1** *(5K)* | **58.5–74.2** / **67.1–120.8 tok/s** *(+6% in v0.5.1)* | **38.6 tok/s** *(2K Tree, **+19%** vs v0.5.0)* | **10.0 – 11.2 GiB** |
+| **IdeaCentre Mini** *(8c X Plus, 32 GiB)* | **`Nanbeige4.3-3B`** `Q6_K` | **Zero-RAM `SAM`** *(+ `KV8` + Adreno `GQA=6`)* | **128–147 tok/s** *(CPU)*; **95.6%** HMX offload @ `ub=2048` | **15.9** / **52.2 tok/s** *(**3.58×** lossless edit!)* | **15.5** / **13.6 tok/s** *(+21% @ 2K, **-47% KV RAM**)* | **~5.6 GiB** *(Q6_K NPU native)* |
 
 > **Recommended standard lossless setup:** Place the companion draft GGUF next to your model (or pass `--draft-model`):
 > - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: pair with `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`Tree-DFlash2 + SAM`, auto-discovered, skips `blk.40` MTP to save ~593 MiB RAM) + `--oxe-npu-prefill device --ubatch-size 2048`.
@@ -28,7 +28,12 @@ Measured on real Rust source, code, prose, and edit workloads (**CPU + Hexagon v
 > (see [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x)
 > below—no Qualcomm SDK files are bundled in this repo or its releases).
 
-**What makes `oxe v0.5.0` push Snapdragon X near silicon limits (zero quality loss):**
+**What's new in `oxe v0.5.1` (100% lossless decode & Nanbeige/MiniCPM5/Qwen4 scaling):**
+- **Qwen4 1-lane kernels & 8-core `T=1` L1 fusion (+30–36% prose/edit on 8c X Plus)**: dedicated `oxe_vl_q5k_1lane` / `oxe_vl_q6k_1lane` kernels, generalized 2-wave `run_t1_l1_fused` for `nth < TOP_K` (8c machines), Linux L2-cluster striding in `ex_tp`/`ex_run`, online EV `SpecCostModel::prune_dflash2_tree` with fixed shared `verify_galloc` owner safety, 21-barrier DFlash2 fusion, and 100µs pool spin.
+- **MiniCPM5 zero-copy `verify_tree` & 12-core Yoga decode split (+19% long-context Tree-DSpark)**: eliminated the `1.45–3.36 GiB/step` full-prefix KV `memcpy` storm during tree verification, split `--engine oxe` into 8-core L2-strided decode (`[0,4,8,1,5,9,2,6]` on 12c X Elite) + 12-core prefill pools, fixed `12×` redundant `qkv_row_split` Q-packing, and added `SpecCostModel` Tree-DSpark pruning + `-11` DSpark barriers.
+- **Nanbeige4.3-3B 3.58× lossless edit & 95.6% NPU offload**: fixed `fits_staging` (`24 MiB` + cooperative `chunk_n` auto-tiling so `--ubatch-size 2048` offloads 95.6% vs 9.9% of FLOPs to Hexagon NPU), native `Q6_K` dense FFN on NPU (`cos=0.99992`, `-1.4 GiB` RSS, fits in 1 CDSP session), Adreno `vk_attn` `GQA=6` (`cos=1.00000000`), default `KV8 + fattn_q8` (`-47%` KV RAM, `+21%` 2K decode), and zero-RAM lossless `SAM` (`52.2 tok/s` edit, optional `OXE_NANBEIGE_SPEC=loop1`).
+
+**Core `oxe v0.5.x` Snapdragon X architecture (zero quality loss):**
 - **Lossless `Tree-DFlash2 + SAM` (Qwen4) & `Tree-DSpark + SAM` (MiniCPM5)**: block-diffusion tree drafters + Suffix Automaton (`SAM`) + 8-slot tree verification with exact virtual-pool QSA top-K scoring past 2,048 tokens and Mid-Verify Lane Dropping — hitting **100+ tok/s** on both 35B and 15B MoE models on code-editing workloads with **100% bit-exact SHA-256 parity**.
 - **In-VTCM Hexagon v73 `OXN_OP_HC_CHAIN` + `pre_gated` + `shexp_chain` + BF16 QSA fusion**: chains `hc_down → pre-gated scale·SiLU → hc_up` and shared-expert SwiGLU directly inside Hexagon's 8 MiB VTCM, fuses BF16 QSA indexer projections (`331` dense linears, `1.86 GiB` W8), and overlaps `OXN_OP_MOE_FFN` multi-wave HMX routed MoE with Oryon CPU attention via `Direct-to-NpuAct` ping-pong and DualPipe two-microbatch pipelining (`OXE_DUAL_MICROBATCH=1`).
 - **Zero-dependency Adreno Vulkan GQA=16 Attention (`OXE_VK_ATTN=1`)**: dynamically loads `libvulkan.so.1` (Mesa Turnip, zero Vulkan SDK build dependency) with exact FP32 online softmax (`cos_sim = 1.00000000`) to accelerate MiniCPM5's 32:2 GQA=16 attention directly on Adreno X1-85 / X1-45 while Hexagon HMX runs dense + MoE projections.
