@@ -487,7 +487,7 @@ impl OxeEngine {
             }
             #[cfg(feature = "npu-device")]
             {
-                let plan = [1usize, 3, 4];
+                let plan = [1usize, 3, 5];
                 let mut last_err = String::new();
                 let mut ok_stats = None;
                 for (attempt, &nsess) in plan.iter().enumerate() {
