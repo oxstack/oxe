@@ -514,6 +514,9 @@ impl Host {
             "XDG_CONFIG_HOME",
             "LANG",
             "LC_ALL",
+            "OXN_ATTENDED",
+            "FASTRPC_LIB",
+            "DSP_LIBRARY_PATH",
         ] {
             if let Some(value) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
                 base_environment.insert(key.to_string(), value);
@@ -818,6 +821,11 @@ fn prepare_model(
         .iter()
         .map(|(key, value)| (OsString::from(key), OsString::from(value)))
         .collect();
+    inject_npu_env_if_needed(
+        &model.arguments,
+        &mut child_environment,
+        model::dflash::probe_npu_device,
+    );
     child_environment.insert("OXE_API_KEY_FILE".into(), auth.path().into_os_string());
     let config = LaunchConfig {
         executable: binary.to_path_buf(),
@@ -930,4 +938,121 @@ fn value<'a>(args: &'a [String], i: usize, flag: &str) -> &'a str {
 fn fail(message: &str) -> ! {
     eprintln!("oxe serve: {message}");
     std::process::exit(2)
+}
+
+/// Auto-inject Hexagon CDSP runtime environment variables (`OXN_ATTENDED`, `FASTRPC_LIB`,
+/// `DSP_LIBRARY_PATH`) for child processes configured with `--oxe-npu-prefill auto|device*`,
+/// strictly respecting any user override already present in `child_env`.
+fn inject_npu_env_if_needed(
+    arguments: &[String],
+    child_env: &mut BTreeMap<OsString, OsString>,
+    probe: impl FnOnce() -> Option<model::dflash::NpuDeviceInfo>,
+) {
+    let npu_mode = arguments
+        .windows(2)
+        .filter(|pair| pair[0] == "--oxe-npu-prefill")
+        .next_back()
+        .map(|pair| pair[1].trim().to_ascii_lowercase());
+    let wants_device = matches!(
+        npu_mode.as_deref(),
+        Some("auto") | Some("device") | Some("device:w8") | Some("device:fp16")
+    );
+    if !wants_device {
+        return;
+    }
+    if let Some(info) = probe() {
+        child_env
+            .entry(OsString::from("OXN_ATTENDED"))
+            .or_insert_with(|| OsString::from("1"));
+        child_env
+            .entry(OsString::from("FASTRPC_LIB"))
+            .or_insert_with(|| info.fastrpc_lib.into_os_string());
+        child_env
+            .entry(OsString::from("DSP_LIBRARY_PATH"))
+            .or_insert_with(|| OsString::from(info.dsp_library_path));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inject_npu_env_if_needed;
+    use model::dflash::NpuDeviceInfo;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn inject_npu_env_respects_overrides_and_falls_back_cleanly() {
+        let fake_info = || {
+            Some(NpuDeviceInfo {
+                fastrpc_lib: PathBuf::from("/usr/lib/libcdsprpc.so"),
+                dsp_library_path: "/home/u/.local/lib/oxe/dsp;/usr/share/qcom/hexagon/v73".into(),
+            })
+        };
+
+        // 1. `--oxe-npu-prefill auto` with NPU present injects defaults.
+        let mut env = BTreeMap::new();
+        inject_npu_env_if_needed(
+            &["--oxe-npu-prefill".into(), "auto".into()],
+            &mut env,
+            fake_info,
+        );
+        assert_eq!(
+            env.get(&OsString::from("OXN_ATTENDED")),
+            Some(&OsString::from("1"))
+        );
+        assert_eq!(
+            env.get(&OsString::from("FASTRPC_LIB")),
+            Some(&OsString::from("/usr/lib/libcdsprpc.so"))
+        );
+        assert_eq!(
+            env.get(&OsString::from("DSP_LIBRARY_PATH")),
+            Some(&OsString::from(
+                "/home/u/.local/lib/oxe/dsp;/usr/share/qcom/hexagon/v73"
+            ))
+        );
+
+        // 2. Existing user overrides win.
+        let mut env_ov = BTreeMap::new();
+        env_ov.insert(OsString::from("OXN_ATTENDED"), OsString::from("0"));
+        env_ov.insert(
+            OsString::from("FASTRPC_LIB"),
+            OsString::from("/custom/lib.so"),
+        );
+        env_ov.insert(
+            OsString::from("DSP_LIBRARY_PATH"),
+            OsString::from("/custom/dsp"),
+        );
+        inject_npu_env_if_needed(
+            &["--oxe-npu-prefill".into(), "auto".into()],
+            &mut env_ov,
+            fake_info,
+        );
+        assert_eq!(
+            env_ov.get(&OsString::from("OXN_ATTENDED")),
+            Some(&OsString::from("0"))
+        );
+        assert_eq!(
+            env_ov.get(&OsString::from("FASTRPC_LIB")),
+            Some(&OsString::from("/custom/lib.so"))
+        );
+        assert_eq!(
+            env_ov.get(&OsString::from("DSP_LIBRARY_PATH")),
+            Some(&OsString::from("/custom/dsp"))
+        );
+
+        // 3. Missing NPU hardware -> clean CPU-only fallback (no env injected).
+        let mut env_none = BTreeMap::new();
+        inject_npu_env_if_needed(
+            &["--oxe-npu-prefill".into(), "auto".into()],
+            &mut env_none,
+            || None,
+        );
+        assert!(env_none.is_empty());
+
+        // 4. CPU-only model args -> probe not needed, no env injected.
+        let mut env_cpu = BTreeMap::new();
+        inject_npu_env_if_needed(&["--engine".into(), "oxe".into()], &mut env_cpu, fake_info);
+        assert!(env_cpu.is_empty());
+    }
 }
