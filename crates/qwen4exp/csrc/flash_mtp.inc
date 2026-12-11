@@ -550,14 +550,24 @@ int fg_commit(fg_ctx * c, int m) {
 int fg_commit_tree(fg_ctx * c, const int32_t * path, int m) {
     auto & p = c->pend;
     if (!p.active || !path) return -1;
-    if (m < 1 || m > p.n || m > FG_GRAPH_SLOTS) return -2;
+    const int max_active = (p.active_n > 0) ? p.active_n : p.n;
+    if (m < 1 || m > max_active || m > FG_GRAPH_SLOTS) return -2;
     if (path[0] != 0) return -2;
     for (int r = 1; r < m; ++r) {
-        if (path[r] <= path[r - 1] || path[r] >= p.n) return -2;
+        if (path[r] <= path[r - 1] || path[r] >= max_active) return -2;
     }
     if (!p.two_bank) return -3;
 #if defined(__ARM_NEON)
-    if (path[m - 1] != p.tree_primary_leaf) {
+    bool need_replay = (path[m - 1] != p.tree_primary_leaf);
+    if (!need_replay) {
+        for (int il : p.gdn_layers) {
+            if (p.layer_n[il] <= p.tree_primary_leaf) {
+                need_replay = true;
+                break;
+            }
+        }
+    }
+    if (need_replay) {
         fg_gdn_replay_two_bank_path(c, path, m, c->gdn_bank, c->gdn_bank ^ 1);
     }
     c->gdn_bank ^= 1;
@@ -1484,6 +1494,125 @@ int fg_selftest_tree(int nth) {
                 }
             }
         }
+        // (b) Tree mid-verify lane dropping parity: drop T=8 -> T_eff=5 (pruning primary_leaf=7 and
+        //     nodes 5,6 mid-verify) using row-slab fg_gdn_steps_x4_tree and verify bitwise parity on
+        //     all surviving paths [0, 1, 3], [0, 1, 4], [0, 2]!
+        {
+            const int T_eff = 5;
+            const float * qp[T];
+            const float * kp[T];
+            const float * vp[T];
+            float * aop[T];
+            std::vector<float> out_drop(T * S_v, 0.0f);
+            std::vector<float> st_alt(S_v * S_v, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                qp[t] = q.data() + t * S_v;
+                kp[t] = k.data() + t * S_v;
+                vp[t] = v.data() + t * S_v;
+                aop[t] = out_drop.data() + t * S_v;
+            }
+            fg_gdn_steps_x4_tree(st_alt.data(), st0.data(), qp, kp, vp, g.data(), b.data(), aop,
+                                 parent, branch_slot, /*primary_leaf=*/7, T_eff, S_v);
+            for (int t = 0; t < T_eff; ++t) {
+                if (std::memcmp(out_drop.data() + t * S_v, out_tree.data() + t * S_v, (size_t) S_v * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_tree FAIL tree_lane_drop node %d\n", t);
+                    ok = false;
+                }
+            }
+            // Replay committed path [0, 1, 4] from pre-verify st0 and compare bitwise to sequential T=1!
+            const int32_t cpath[3] = {0, 1, 4};
+            std::vector<float> s_replay(S_v * S_v), s_seq = st0, s_tmp(S_v * S_v);
+            const float * rkp[3] = {kp[0], kp[1], kp[4]};
+            const float * rvp[3] = {vp[0], vp[1], vp[4]};
+            const float rg[3] = {g[0], g[1], g[4]};
+            const float rb[3] = {b[0], b[1], b[4]};
+            fg_gdn_steps_x4_linear(s_replay.data(), st0.data(), nullptr, rkp, rvp, rg, rb, nullptr, 3, S_v);
+            for (int r = 0; r < 3; ++r) {
+                const int t = cpath[r];
+                fg_gdn_step_x4_from(s_tmp.data(), s_seq.data(), nullptr, kp[t], vp[t], g[t], b[t], S_v, nullptr, false);
+                s_seq.swap(s_tmp);
+            }
+            if (std::memcmp(s_replay.data(), s_seq.data(), (size_t) (S_v * S_v) * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_tree FAIL tree_lane_drop replay state\n");
+                ok = false;
+            }
+        }
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        // (c) Exact Union-Pool Verify QSA parity (8 verify lanes, partially overlapping top-K selections,
+        //     both Q8_0 V and Q4_0 V, plus mid-verify lane drop active_lanes=4) vs per-token qwen4_attn_block_gqa!
+        {
+            const int64_t n_rows = 8, heads = 16, n_kvh = 2, n_kv = 640, sel_cap = 320;
+            const size_t mem = 64u << 20;
+            std::vector<uint8_t> buf(mem);
+            ggml_init_params ip = {mem, buf.data(), false};
+            ggml_context * qc = ggml_init(ip);
+            ggml_tensor * qt = ggml_new_tensor_3d(qc, GGML_TYPE_F32, HEAD_D, n_rows, heads);
+            for (int64_t i = 0; i < ggml_nelements(qt); ++i) ((float *) qt->data)[i] = rnd();
+            std::vector<float> kf((size_t) HEAD_D * (size_t) n_kv * (size_t) n_kvh);
+            std::vector<float> vf((size_t) HEAD_D * (size_t) n_kv * (size_t) n_kvh);
+            for (auto & x : kf) x = rnd();
+            for (auto & x : vf) x = rnd();
+            ggml_tensor * kt = ggml_new_tensor_3d(qc, GGML_TYPE_Q8_0, HEAD_D, n_kv, n_kvh);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, kf.data(), kt->data, 0, n_kv * n_kvh, HEAD_D, nullptr);
+            ggml_tensor * mask = ggml_new_tensor_2d(qc, GGML_TYPE_I32, sel_cap + 1, n_rows);
+            for (int64_t t = 0; t < n_rows; ++t) {
+                int32_t * row = (int32_t *) ((char *) mask->data + (size_t) t * mask->nb[1]);
+                std::vector<int32_t> pos;
+                // Shared core [0..160) + token-specific sparse indices + causal tree tail [600..600+t]
+                for (int32_t p = 0; p < 160; ++p) pos.push_back(p);
+                for (int32_t p = 0; p < 40; ++p) pos.push_back(180 + (int32_t) (t * 7 + p * 9) % 380);
+                for (int32_t p = 0; p <= (int32_t) t; ++p) pos.push_back(600 + p);
+                std::sort(pos.begin(), pos.end());
+                pos.erase(std::unique(pos.begin(), pos.end()), pos.end());
+                row[0] = (int32_t) pos.size();
+                for (size_t j = 0; j < pos.size(); ++j) row[1 + j] = pos[j];
+            }
+            const int n_t = std::max(1, nth);
+            for (int v_mode = 0; v_mode < 2; ++v_mode) {
+                const ggml_type vty = v_mode == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
+                ggml_tensor * vt = ggml_new_tensor_3d(qc, vty, HEAD_D, n_kv, n_kvh);
+                ggml_quantize_chunk(vty, vf.data(), vt->data, 0, n_kv * n_kvh, HEAD_D, nullptr);
+                ggml_tensor * dst_ref = ggml_new_tensor_3d(qc, GGML_TYPE_F32, HEAD_D, heads, n_rows);
+                ggml_tensor * dst_uni = ggml_new_tensor_3d(qc, GGML_TYPE_F32, HEAD_D, heads, n_rows);
+                dst_ref->src[0] = dst_uni->src[0] = qt;
+                dst_ref->src[1] = dst_uni->src[1] = kt;
+                dst_ref->src[2] = dst_uni->src[2] = vt;
+                dst_ref->src[3] = dst_uni->src[3] = mask;
+                // Reference: per-token qwen4_attention with ud = nullptr (no union path)
+                qwen4_attention(dst_ref, 0, 1, nullptr);
+                // Union-Pool Verify QSA across n_t threads (full 8 lanes + lane-drop 4 lanes)
+                Qwen4AttnShared sh;
+                fg_ctx dummy_c;
+                sh.ctx = &dummy_c;
+                for (int active_test : {8, 4}) {
+                    dummy_c.lane_drop_enabled = (active_test < 8) ? 1u : 0u;
+                    dummy_c.active_lanes.store(active_test, std::memory_order_relaxed);
+                    std::memset(dst_uni->data, 0, ggml_nbytes(dst_uni));
+#pragma omp parallel num_threads(n_t)
+                    {
+                        qwen4_attention(dst_uni, omp_get_thread_num(), n_t, &sh);
+                    }
+                    double max_d = 0.0;
+                    for (int64_t t = 0; t < active_test; ++t) {
+                        for (int64_t h = 0; h < heads; ++h) {
+                            const float * r0 = (const float *) ((const char *) dst_ref->data + (size_t) h * dst_ref->nb[1] + (size_t) t * dst_ref->nb[2]);
+                            const float * r1 = (const float *) ((const char *) dst_uni->data + (size_t) h * dst_uni->nb[1] + (size_t) t * dst_uni->nb[2]);
+                            for (int64_t d = 0; d < HEAD_D; ++d) {
+                                const double diff = std::fabs((double) r0[d] - (double) r1[d]);
+                                if (diff > max_d) max_d = diff;
+                            }
+                        }
+                    }
+                    if (!(max_d < 1e-5)) {
+                        std::fprintf(stderr, "fg_selftest_tree FAIL qsa_verify_union v_q4=%d active=%d nth=%d max_d=%.3e\n",
+                                     v_mode, active_test, n_t, max_d);
+                        ok = false;
+                    }
+                }
+            }
+            ggml_free(qc);
+        }
+#endif
     }
 #endif
     return ok ? 0 : 1;

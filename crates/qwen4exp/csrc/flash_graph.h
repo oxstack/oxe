@@ -104,6 +104,13 @@ void fg_ctx_timing(fg_ctx * c, double * out5, int reset);
 void fg_ctx_set_graph_reuse(fg_ctx * c, int on);
 // S-b executor: model-free bitwise check vs ggml_graph_compute (0 = pass); stats = graphs scheduled, nodes, barriers
 int fg_selftest_exec(int nth);
+// Pinned sched::Pool executor callback for ex_run (OXE_EX_POOL=1 default; 0 = OpenMP fallback).
+// Returns 0 if executed on the pool; non-zero falls back cleanly to OpenMP.
+typedef void (*fg_ex_barrier_fn)(void * bctx);
+typedef void (*fg_ex_worker_fn)(int ith, int nth, fg_ex_barrier_fn barrier, void * bctx, void * ud);
+typedef int  (*fg_ex_pool_run_fn)(int nth, fg_ex_worker_fn worker, void * ud, void * pool_ud);
+void fg_ctx_set_ex_pool_fn(fg_ctx * c, fg_ex_pool_run_fn fn, void * pool_ud);
+int  fg_selftest_exec_with_pool(int nth, fg_ex_pool_run_fn fn, void * pool_ud);
 // serving cancel: *flag != 0 aborts the running decode between graph nodes -> fg_decode returns -6, positions unchanged,
 // the context then returns -7 until fg_ctx_restore_recurrent / fg_ctx_clear. nullptr = off.
 void fg_ctx_set_abort(fg_ctx * c, const volatile unsigned char * flag); // a Rust AtomicBool

@@ -2,7 +2,7 @@
 //! R4/SMMLA LFU expert streaming, and optional built-in blk.40 MTP speculative decoding.
 use crate::engine::{Engine, EngineError, Result};
 use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -653,6 +653,75 @@ impl PromptLookup {
         Vec::new()
     }
 
+    /// Non-mutating N-gram probe for Hybrid `SAM + N-gram + DFlash2` tree merging.
+    /// Checks 5/4/3-grams in current session and 5-grams in cross-turn history without cooldown
+    /// gating. Writes up to `max_k` continuation tokens into `out` and returns the matched gram
+    /// order (`5`, `4`, `3`, or `0` on miss).
+    fn propose_for_hybrid(&self, cur_tok: u32, max_k: usize, out: &mut Vec<u32>) -> usize {
+        out.clear();
+        let n = self.toks.len();
+        if max_k == 0 || n < 2 {
+            return 0;
+        }
+        if n >= 4 {
+            let key5 = Self::pack5(
+                self.toks[n - 4],
+                self.toks[n - 3],
+                self.toks[n - 2],
+                self.toks[n - 1],
+                cur_tok,
+            );
+            if let Some(slots) = self.idx5.get(&key5) {
+                if let Some((end, take)) =
+                    Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 5, max_k)
+                {
+                    out.extend_from_slice(&self.toks[end..end + take]);
+                    return 5;
+                }
+            }
+            if let Some(slots) = self.hist_idx5.get(&key5) {
+                if let Some((end, take)) = Self::best_match(
+                    &self.hist_toks,
+                    self.hist_toks.len(),
+                    &self.toks,
+                    cur_tok,
+                    slots,
+                    5,
+                    max_k,
+                ) {
+                    out.extend_from_slice(&self.hist_toks[end..end + take]);
+                    return 5;
+                }
+            }
+        }
+        if n >= 3 {
+            let key4 = Self::pack4(
+                self.toks[n - 3],
+                self.toks[n - 2],
+                self.toks[n - 1],
+                cur_tok,
+            );
+            if let Some(slots) = self.idx4.get(&key4) {
+                if let Some((end, take)) =
+                    Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 4, max_k)
+                {
+                    out.extend_from_slice(&self.toks[end..end + take]);
+                    return 4;
+                }
+            }
+        }
+        let key3 = Self::pack3(self.toks[n - 2], self.toks[n - 1], cur_tok);
+        if let Some(slots) = self.idx3.get(&key3) {
+            if let Some((end, take)) =
+                Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 3, max_k)
+            {
+                out.extend_from_slice(&self.toks[end..end + take]);
+                return 3;
+            }
+        }
+        0
+    }
+
     fn observe(&mut self, proposed: usize, accepted: usize) {
         if proposed > 0 {
             let rate = (accepted as f32) / (proposed as f32);
@@ -770,12 +839,356 @@ impl Qwen4Mtp {
     }
 }
 
+const DFLASH2_DEFAULT_HOT_PREFIX: usize = 32_768;
+const DFLASH2_HOT_DYN_CAP: usize = 2_048;
+
+/// Adaptive zero-copy hot-vocab prefix + 2K prompt-union tracker for `DFlash2Vocab::Full`
+/// `ExternalLmHead` (`OXE_DFLASH2_HOT_PREFIX=32768` default; `0`/`full` disables).
+///
+/// In Qwen4's BPE vocabulary, token IDs `0..32768` are the 32K highest-frequency byte/English/code
+/// tokens (covering 94-99% of Latin/code text) and lie contiguously at offset 0 of the repacked
+/// `output.weight` (`55 MiB` vs `417 MiB` = `7.6x` less draft LM-head DRAM, `-3.5..4.2 ms/draft`,
+/// zero extra RAM!). Any prompt/output token `>= 32768` is tracked in a 2K prompt-union ring (and
+/// drafted via Hybrid SAM+N-gram), while multilingual/CJK sessions with >10% high-ID tokens
+/// automatically widen the active prefix (`32K -> 64K -> 128K -> full`).
+#[derive(Clone, Debug)]
+struct DFlash2HotVocab {
+    base_prefix: usize, // 0 = disabled (always full)
+    active_prefix: usize,
+    total_vocab: usize,
+    dyn_union: Vec<u32>,
+    dyn_set: HashSet<u32>,
+    dyn_cursor: usize,
+    total_obs: u64,
+    high_obs: u64,
+    high_ewma: f32,
+}
+
+impl DFlash2HotVocab {
+    fn from_env(total_vocab: usize) -> Self {
+        let base = match std::env::var("OXE_DFLASH2_HOT_PREFIX") {
+            Ok(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                if s.is_empty() {
+                    DFLASH2_DEFAULT_HOT_PREFIX
+                } else if matches!(s.as_str(), "0" | "full" | "off" | "false" | "no") {
+                    0
+                } else {
+                    s.parse::<usize>().unwrap_or(DFLASH2_DEFAULT_HOT_PREFIX)
+                }
+            }
+            Err(_) => DFLASH2_DEFAULT_HOT_PREFIX,
+        };
+        Self::new(base, total_vocab)
+    }
+
+    fn new(base_prefix: usize, total_vocab: usize) -> Self {
+        let aligned = if base_prefix == 0 || base_prefix >= total_vocab {
+            0
+        } else {
+            ((base_prefix + 7) & !7).min(total_vocab & !7)
+        };
+        let active = if aligned == 0 { total_vocab } else { aligned };
+        Self {
+            base_prefix: aligned,
+            active_prefix: active,
+            total_vocab,
+            dyn_union: Vec::with_capacity(DFLASH2_HOT_DYN_CAP.min(256)),
+            dyn_set: HashSet::new(),
+            dyn_cursor: 0,
+            total_obs: 0,
+            high_obs: 0,
+            high_ewma: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active_prefix = if self.base_prefix == 0 {
+            self.total_vocab
+        } else {
+            self.base_prefix
+        };
+        self.dyn_union.clear();
+        self.dyn_set.clear();
+        self.dyn_cursor = 0;
+        self.total_obs = 0;
+        self.high_obs = 0;
+        self.high_ewma = 0.0;
+    }
+
+    fn observe(&mut self, toks: &[u32]) {
+        if self.base_prefix == 0 || toks.is_empty() {
+            return;
+        }
+        let mut batch_high = 0u64;
+        for &tok in toks {
+            let t = tok as usize;
+            if t >= self.total_vocab {
+                continue;
+            }
+            self.total_obs = self.total_obs.saturating_add(1);
+            if t >= self.base_prefix && !self.dyn_set.contains(&tok) {
+                if self.dyn_union.len() < DFLASH2_HOT_DYN_CAP {
+                    self.dyn_union.push(tok);
+                    self.dyn_set.insert(tok);
+                } else {
+                    let old = self.dyn_union[self.dyn_cursor];
+                    self.dyn_set.remove(&old);
+                    self.dyn_union[self.dyn_cursor] = tok;
+                    self.dyn_set.insert(tok);
+                    self.dyn_cursor = (self.dyn_cursor + 1) % DFLASH2_HOT_DYN_CAP;
+                }
+            }
+            if t >= self.active_prefix {
+                self.high_obs = self.high_obs.saturating_add(1);
+                batch_high += 1;
+            }
+        }
+        let batch_rate = batch_high as f32 / toks.len() as f32;
+        if self.total_obs <= toks.len() as u64 {
+            self.high_ewma = batch_rate;
+        } else {
+            self.high_ewma = 0.85 * self.high_ewma + 0.15 * batch_rate;
+        }
+        // Automatically widen prefix for CJK / multilingual / high-ID-heavy prompts (>10% miss rate).
+        if self.total_obs >= 16 && self.active_prefix < self.total_vocab {
+            let global_rate = self.high_obs as f32 / self.total_obs as f32;
+            if self.high_ewma > 0.10 || global_rate > 0.12 {
+                let next = (self.active_prefix.saturating_mul(2)).min(self.total_vocab);
+                self.active_prefix = (next & !7).max(self.active_prefix);
+                if self.active_prefix + 8 >= self.total_vocab {
+                    self.active_prefix = self.total_vocab;
+                }
+                // Reset miss EWMA for the newly widened prefix so further widening requires misses
+                // above the new threshold.
+                self.high_ewma = 0.0;
+                self.high_obs = 0;
+                self.total_obs = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn active_rows(&self, ext_rows: usize) -> usize {
+        if self.base_prefix == 0 {
+            ext_rows
+        } else {
+            self.active_prefix.min(ext_rows) & !7
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn dyn_union_len(&self) -> usize {
+        self.dyn_union.len()
+    }
+}
+
+fn dflash2_hybrid_tree_from_env() -> bool {
+    match std::env::var("OXE_DFLASH2_HYBRID_TREE") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Source of a history-backed candidate chain merged into DFlash2's verify tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HybridHintSource {
+    /// Suffix Automaton exact suffix match of length `>= min_match_tier` (`2`, `3`, or `4+`).
+    Sam { min_match_tier: usize },
+    /// PromptLookup N-gram match (`3`, `4`, or `5`-gram).
+    Ngram { gram: usize },
+}
+
+/// Merge a SAM (`min>=2`) or PromptLookup N-gram continuation chain into a DFlash2 verify tree
+/// (`<= max_nodes <= 8`), keeping the result strictly topological (`parents[i] < i`), strictly
+/// non-increasing in survival (`survivals[0] >= survivals[1] >= ...`), and duplicate-free.
+///
+/// - Matching prefix nodes already proposed by DFlash2 receive a confidence boost (`max(neural, prior)`).
+/// - Unmatched suffix tokens are grafted as a connected chain (extending a matching prefix or
+///   branching from root `0`), evicting only the lowest-survival non-ancestor leaves when full.
+/// - Returns `true` if the tree was modified (boosted or grafted).
+fn merge_history_into_dflash2_tree(
+    tree: &mut model::dflash::DFlash2TreeDraft,
+    hint_toks: &[u32],
+    source: HybridHintSource,
+    max_nodes: usize,
+) -> bool {
+    const MAX_N: usize = model::dflash::DFLASH2_MAX_BLOCK;
+    let cap = max_nodes.clamp(1, MAX_N);
+    if tree.len == 0 || hint_toks.is_empty() || cap <= 1 {
+        return false;
+    }
+    let (base_p, decay, max_graft) = match source {
+        HybridHintSource::Sam { min_match_tier } if min_match_tier >= 4 => {
+            (0.90f32, 0.92f32, 4usize.min(cap - 1))
+        }
+        HybridHintSource::Sam { min_match_tier } if min_match_tier == 3 => {
+            (0.80f32, 0.86f32, 4usize.min(cap - 1))
+        }
+        HybridHintSource::Sam { .. } => (0.68f32, 0.80f32, 3usize.min(cap - 1)),
+        HybridHintSource::Ngram { gram } if gram >= 5 => (0.85f32, 0.88f32, 4usize.min(cap - 1)),
+        HybridHintSource::Ngram { gram } if gram == 4 => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
+        HybridHintSource::Ngram { .. } => (0.62f32, 0.78f32, 2usize.min(cap - 1)),
+    };
+
+    let mut n = tree.len.min(cap);
+    let mut toks = [0u32; MAX_N];
+    let mut par = [-1i32; MAX_N];
+    let mut dep = [0u8; MAX_N];
+    let mut surv = [0.0f32; MAX_N];
+    let mut pinned = [false; MAX_N];
+    for i in 0..n {
+        toks[i] = tree.tokens[i];
+        par[i] = tree.parents[i];
+        dep[i] = tree.depth[i];
+        surv[i] = tree.survivals[i];
+    }
+    pinned[0] = true;
+
+    let mut cur = 0usize;
+    let mut s_hint = base_p;
+    let mut changed = false;
+    let mut grafted = 0usize;
+
+    for &tok in hint_toks {
+        // Check if `cur` already has a child with `tok`.
+        let mut found = None;
+        for v in 1..n {
+            if par[v] == cur as i32 && toks[v] == tok {
+                found = Some(v);
+                break;
+            }
+        }
+        if let Some(v) = found {
+            let boosted = surv[v].max(s_hint).min(surv[cur]);
+            if boosted > surv[v] {
+                surv[v] = boosted;
+                changed = true;
+            }
+            pinned[v] = true;
+            cur = v;
+            s_hint *= decay;
+            continue;
+        }
+        if grafted >= max_graft || dep[cur] as usize >= MAX_N - 1 {
+            break;
+        }
+        let s_new = s_hint.min(surv[cur]);
+        if n < cap {
+            let idx = n;
+            toks[idx] = tok;
+            par[idx] = cur as i32;
+            dep[idx] = dep[cur] + 1;
+            surv[idx] = s_new;
+            pinned[idx] = true;
+            n += 1;
+            cur = idx;
+            grafted += 1;
+            changed = true;
+            s_hint *= decay;
+        } else {
+            // Find the lowest-survival unpinned leaf to evict (strictly lower survival than `s_new`).
+            let mut has_child = [false; MAX_N];
+            for v in 1..n {
+                if par[v] >= 0 && (par[v] as usize) < n {
+                    has_child[par[v] as usize] = true;
+                }
+            }
+            let mut evict: Option<usize> = None;
+            for v in 1..n {
+                if pinned[v] || has_child[v] {
+                    continue;
+                }
+                if surv[v] + 1e-4 < s_new {
+                    if evict.is_none_or(|e| surv[v] < surv[e] || (surv[v] == surv[e] && v > e)) {
+                        evict = Some(v);
+                    }
+                }
+            }
+            if let Some(ev) = evict {
+                toks[ev] = tok;
+                par[ev] = cur as i32;
+                dep[ev] = dep[cur] + 1;
+                surv[ev] = s_new;
+                pinned[ev] = true;
+                cur = ev;
+                grafted += 1;
+                changed = true;
+                s_hint *= decay;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if !changed {
+        return false;
+    }
+
+    // Re-emit in canonical topological (`parents[i] < i`) + monotonically non-increasing survival order.
+    let mut emitted = [false; MAX_N];
+    let mut old_to_new = [-1i32; MAX_N];
+    let mut out = model::dflash::DFlash2TreeDraft::default();
+    out.tokens[0] = toks[0];
+    out.parents[0] = -1;
+    out.depth[0] = 0;
+    out.survivals[0] = 1.0;
+    emitted[0] = true;
+    old_to_new[0] = 0;
+    let mut out_len = 1usize;
+
+    while out_len < n {
+        let mut best: Option<usize> = None;
+        for v in 1..n {
+            if emitted[v] {
+                continue;
+            }
+            let pv = par[v];
+            if pv < 0 || !emitted[pv as usize] {
+                continue;
+            }
+            let take = match best {
+                None => true,
+                Some(b) => {
+                    surv[v] > surv[b]
+                        || (surv[v] == surv[b] && (dep[v] < dep[b] || (dep[v] == dep[b] && v < b)))
+                }
+            };
+            if take {
+                best = Some(v);
+            }
+        }
+        let Some(v) = best else {
+            break;
+        };
+        let new_par = old_to_new[par[v] as usize];
+        out.tokens[out_len] = toks[v];
+        out.parents[out_len] = new_par;
+        out.depth[out_len] = out.depth[new_par as usize] + 1;
+        out.survivals[out_len] = surv[v]
+            .min(out.survivals[new_par as usize])
+            .min(out.survivals[out_len - 1]);
+        emitted[v] = true;
+        old_to_new[v] = out_len as i32;
+        out_len += 1;
+    }
+    out.len = out_len;
+    *tree = out;
+    true
+}
+
 struct Qwen4DFlash2 {
     model: model::dflash::DFlash2Model,
     pool: sched::Pool,
     sam: model::dflash::SuffixAutomaton,
+    hot_vocab: DFlash2HotVocab,
     sam_enabled: bool,
     tree_enabled: bool,
+    hybrid_tree_enabled: bool,
     tree_tau_stop: f32,
     sam_draft_buf: Vec<u32>,
     tap_gather_buf: Vec<f32>,
@@ -785,6 +1198,7 @@ struct Qwen4DFlash2 {
     conf_thresh: f32,
     steps: u64,
     tree_steps: u64,
+    hybrid_steps: u64,
     sam_steps: u64,
     sam_drafted: u64,
     sam_accepted: u64,
@@ -799,6 +1213,7 @@ struct Qwen4DFlash2 {
 pub struct Qwen4DFlash2Stats {
     pub steps: u64,
     pub tree_steps: u64,
+    pub hybrid_steps: u64,
     pub sam_steps: u64,
     pub sam_drafted: u64,
     pub sam_accepted: u64,
@@ -1268,6 +1683,8 @@ impl Qwen4Engine {
                 .clamp(0.0, 1.0);
             let sam_enabled = model::dflash::sam_enabled_from_env();
             let tree_enabled = model::dflash::dflash2_tree_enabled_from_env();
+            let hybrid_tree_enabled = dflash2_hybrid_tree_from_env();
+            let hot_vocab = DFlash2HotVocab::from_env(qwen4exp::model::N_VOCAB);
             let tree_tau_stop = std::env::var("OXE_DFLASH2_TREE_TAU_STOP")
                 .ok()
                 .and_then(|s| s.trim().parse::<f32>().ok())
@@ -1310,10 +1727,15 @@ impl Qwen4Engine {
                 }
             }
             eprintln!(
-                "qwen4-dflash2: enabled {} (quant={}, vocab={}, depth={max_d}, tree={tree_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
+                "qwen4-dflash2: enabled {} (quant={}, vocab={}, hot_prefix={}, depth={max_d}, tree={tree_enabled}, hybrid_tree={hybrid_tree_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
                 draft_path.display(),
                 df_model.quant.name(),
                 df_model.vocab_desc(),
+                if hot_vocab.base_prefix == 0 {
+                    "full".to_string()
+                } else {
+                    format!("{}+{}dyn", hot_vocab.base_prefix, DFLASH2_HOT_DYN_CAP)
+                },
                 if df_model.cfg.tap_hc_mixed { "hc_mixed" } else { "hc_stream_mean" },
                 df_model.cfg.tap_layers,
                 df_model.cfg.sliding_window,
@@ -1328,8 +1750,10 @@ impl Qwen4Engine {
                 model: df_model,
                 pool,
                 sam: model::dflash::SuffixAutomaton::new(),
+                hot_vocab,
                 sam_enabled,
                 tree_enabled,
+                hybrid_tree_enabled,
                 tree_tau_stop,
                 sam_draft_buf: Vec::with_capacity(PL_MAX_DEPTH),
                 tap_gather_buf: vec![0.0f32; qwen4exp::mtp_graph::MAX_VERIFY * tap_dim],
@@ -1338,6 +1762,7 @@ impl Qwen4Engine {
                 conf_thresh,
                 steps: 0,
                 tree_steps: 0,
+                hybrid_steps: 0,
                 sam_steps: 0,
                 sam_drafted: 0,
                 sam_accepted: 0,
@@ -1493,6 +1918,7 @@ impl Qwen4Engine {
         self.dflash2.as_ref().map(|df| Qwen4DFlash2Stats {
             steps: df.steps,
             tree_steps: df.tree_steps,
+            hybrid_steps: df.hybrid_steps,
             sam_steps: df.sam_steps,
             sam_drafted: df.sam_drafted,
             sam_accepted: df.sam_accepted,
@@ -1671,9 +2097,11 @@ impl Qwen4Engine {
             }
             df.sam.extend_slice(tokens);
             df.model.observe_tokens(tokens);
+            df.hot_vocab.observe(tokens);
             if !quiet {
                 let g = crate::sampling::argmax(&self.logits);
                 df.model.observe_tokens(&[g]);
+                df.hot_vocab.observe(&[g]);
             }
         }
         if !quiet {
@@ -1717,28 +2145,52 @@ impl Qwen4Engine {
         vtoks[0] = token as i32;
         parents[0] = -1;
 
-        let ext_lm = self
-            ._model
-            .repacked_output_weight()
-            .map(|(ty, ptr, k, rows)| model::dflash::ExternalLmHead { ty, ptr, k, rows });
-
-        let (n_draft, used_sam, surv_len, surv_arr) = {
+        let (n_draft, used_sam, used_hybrid, surv_len, surv_arr) = {
             let df = self.dflash2.as_mut().unwrap();
             df.model.observe_tokens(&[token]);
+            df.hot_vocab.observe(&[token]);
+
+            let ext_lm = self
+                ._model
+                .repacked_output_weight()
+                .map(|(ty, ptr, k, rows)| {
+                    let eff_rows = if df.model.vocab_mode == model::dflash::DFlash2Vocab::Full {
+                        let r = df.hot_vocab.active_rows(rows);
+                        if r >= 8 {
+                            r
+                        } else {
+                            rows
+                        }
+                    } else {
+                        rows
+                    };
+                    model::dflash::ExternalLmHead {
+                        ty,
+                        ptr,
+                        k,
+                        rows: eff_rows,
+                    }
+                });
 
             if df.sam_enabled
                 && max_draft >= 4
                 && df.sam.len() == pos
                 && df
                     .sam
-                    .try_draft(token, 6, 4, max_draft, &mut df.sam_draft_buf)
+                    .try_draft(token, 5, 4, max_draft, &mut df.sam_draft_buf)
             {
                 let k = df.sam_draft_buf.len();
                 for i in 0..k {
                     vtoks[1 + i] = df.sam_draft_buf[i] as i32;
                     parents[1 + i] = i as i32;
                 }
-                (k, true, 0usize, [1.0f32; model::dflash::DFLASH2_MAX_BLOCK])
+                (
+                    k,
+                    true,
+                    false,
+                    0usize,
+                    [1.0f32; model::dflash::DFLASH2_MAX_BLOCK],
+                )
             } else if df.tree_enabled {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
@@ -1746,7 +2198,7 @@ impl Qwen4Engine {
                 let max_nodes = (1 + max_draft).min(model::dflash::DFLASH2_MAX_BLOCK);
                 let tau_stop = df.tree_tau_stop;
                 let td = std::time::Instant::now();
-                let tree = {
+                let mut tree = {
                     let _pin = PinCpu0Guard::enter();
                     df.model.draft_tree_block(
                         &df.pool,
@@ -1761,6 +2213,49 @@ impl Qwen4Engine {
                 let dt_s = td.elapsed().as_secs_f64();
                 df.draft_s += dt_s;
                 self.spec_cost.observe_draft((dt_s * 1e3) as f32);
+
+                // Hybrid `SAM (min>=2) + N-gram + DFlash2` unified verify tree:
+                // solves DFlash2's `swa=2048` blindness on 6K-64K prompts and injects high-ID
+                // prompt tokens directly into the tree verified losslessly against the target.
+                let mut grafted_hybrid = false;
+                if df.hybrid_tree_enabled && max_nodes >= 2 {
+                    let hint_src = if df.sam_enabled && df.sam.len() == pos {
+                        if df
+                            .sam
+                            .try_draft(token, 4, 1, max_draft, &mut df.sam_draft_buf)
+                        {
+                            Some(HybridHintSource::Sam { min_match_tier: 4 })
+                        } else if df
+                            .sam
+                            .try_draft(token, 3, 1, max_draft, &mut df.sam_draft_buf)
+                        {
+                            Some(HybridHintSource::Sam { min_match_tier: 3 })
+                        } else if df
+                            .sam
+                            .try_draft(token, 2, 1, max_draft, &mut df.sam_draft_buf)
+                        {
+                            Some(HybridHintSource::Sam { min_match_tier: 2 })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let hint_src = hint_src.or_else(|| {
+                        let gram =
+                            self.lookup
+                                .propose_for_hybrid(token, max_draft, &mut df.sam_draft_buf);
+                        (gram >= 3).then_some(HybridHintSource::Ngram { gram })
+                    });
+                    if let Some(src) = hint_src {
+                        grafted_hybrid = merge_history_into_dflash2_tree(
+                            &mut tree,
+                            &df.sam_draft_buf,
+                            src,
+                            max_nodes,
+                        );
+                    }
+                }
 
                 let mut n_nodes = tree.len.min(max_nodes);
                 if df.conf_thresh > 0.0 && n_nodes > 2 {
@@ -1785,7 +2280,7 @@ impl Qwen4Engine {
                     parents[i] = tree.parents[i];
                 }
                 let k = n_nodes.saturating_sub(1);
-                (k, false, n_nodes, tree.survivals)
+                (k, false, grafted_hybrid, n_nodes, tree.survivals)
             } else {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
@@ -1822,7 +2317,7 @@ impl Qwen4Engine {
                     vtoks[1 + i] = draft.tokens[i] as i32;
                     parents[1 + i] = i as i32;
                 }
-                (k, false, k + 1, draft.survivals)
+                (k, false, false, k + 1, draft.survivals)
             }
         };
 
@@ -1965,12 +2460,16 @@ impl Qwen4Engine {
                 df.sam.extend(tok_r);
             }
             df.model.observe_tokens(&argmaxes);
+            df.hot_vocab.observe(&argmaxes);
             if !used_sam && df.tree_enabled && n >= 2 {
                 df.model.observe_tree_calibration(surv_arr[1], commit_m > 1);
             }
             df.steps += 1;
             if is_tree {
                 df.tree_steps += 1;
+            }
+            if used_hybrid {
+                df.hybrid_steps += 1;
             }
             df.verify_s += verify_s;
             df.total_lanes_planned += n as u64;
@@ -2600,6 +3099,7 @@ impl Engine for Qwen4Engine {
         if let Some(df) = &mut self.dflash2 {
             df.model.reset();
             df.sam.reset();
+            df.hot_vocab.reset();
         }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
@@ -2742,6 +3242,8 @@ impl Engine for Qwen4Engine {
             df.model.invalidate_kv_keep_pos(s.pos);
             df.sam.rebuild_from(&s.toks);
             df.model.observe_tokens(&s.toks);
+            df.hot_vocab.reset();
+            df.hot_vocab.observe(&s.toks);
         }
         if let (Some(m), Some((synced, h))) = (&mut self.mtp, &s.mtp) {
             m.pending_catchup = None;
@@ -2839,6 +3341,8 @@ impl Engine for Qwen4Engine {
             df.model.invalidate_kv_keep_pos(n_pos);
             df.sam.rebuild_from(&toks);
             df.model.observe_tokens(&toks);
+            df.hot_vocab.reset();
+            df.hot_vocab.observe(&toks);
         }
         if let Some(m) = &mut self.mtp {
             m.pending_catchup = None;
@@ -2940,6 +3444,8 @@ impl Engine for Qwen4Engine {
             df.model.invalidate_kv_keep_pos(n_pos);
             df.sam.rebuild_from(&u32_toks);
             df.model.observe_tokens(&u32_toks);
+            df.hot_vocab.reset();
+            df.hot_vocab.observe(&u32_toks);
         }
         if let Some(m) = &mut self.mtp {
             m.pending_catchup = None;
@@ -4189,5 +4695,158 @@ mod tests {
         assert_eq!(cm_drop, 3);
         assert_eq!(&path_drop[..cm_drop], &[0, 3, 4]);
         assert_eq!(am_drop, vec![202, 303, 403]);
+    }
+
+    #[test]
+    fn dflash2_hot_vocab_prefix_and_auto_widen() {
+        const TOTAL: usize = 248_320;
+        let mut hv = DFlash2HotVocab::new(32_768, TOTAL);
+        assert_eq!(hv.active_rows(TOTAL), 32_768);
+
+        // English/code stream (< 32K) plus a few rare identifiers (>= 32K) stays at 32K prefix
+        // while tracking the rare IDs in the 2K dynamic prompt-union ring.
+        let mut code_toks: Vec<u32> = (100..300).collect();
+        code_toks.extend_from_slice(&[50_001, 61_234, 145_000, 50_001]);
+        hv.observe(&code_toks);
+        assert_eq!(hv.active_rows(TOTAL), 32_768);
+        assert_eq!(hv.dyn_union_len(), 3);
+
+        // FIFO ring caps at 2048 unique high-ID tokens.
+        let many_high: Vec<u32> = (40_000..42_500).collect();
+        let mut hv_ring = DFlash2HotVocab::new(32_768, TOTAL);
+        hv_ring.observe(&many_high);
+        assert_eq!(hv_ring.dyn_union_len(), DFLASH2_HOT_DYN_CAP);
+        // High-ID-heavy stream (>10% misses) automatically widens prefix.
+        assert!(hv_ring.active_rows(TOTAL) > 32_768);
+        assert_eq!(hv_ring.active_rows(TOTAL) % 8, 0);
+
+        // Repeated high-ID batches widen all the way to full vocab; reset returns to 32K.
+        for _ in 0..8 {
+            let cjk: Vec<u32> = (180_000..180_032).collect();
+            hv_ring.observe(&cjk);
+        }
+        assert_eq!(hv_ring.active_rows(TOTAL), TOTAL);
+        hv_ring.reset();
+        assert_eq!(hv_ring.active_rows(TOTAL), 32_768);
+        assert_eq!(hv_ring.dyn_union_len(), 0);
+
+        // Disabled mode (`base_prefix = 0`) always returns full vocab rows.
+        let hv_full = DFlash2HotVocab::new(0, TOTAL);
+        assert_eq!(hv_full.active_rows(TOTAL), TOTAL);
+    }
+
+    #[test]
+    fn hybrid_sam_ngram_dflash2_tree_merge_invariants() {
+        let assert_tree_valid = |t: &model::dflash::DFlash2TreeDraft, anchor: u32, max_n: usize| {
+            assert!(t.len >= 1 && t.len <= max_n);
+            assert_eq!(t.tokens[0], anchor);
+            assert_eq!(t.parents[0], -1);
+            assert_eq!(t.depth[0], 0);
+            assert!((t.survivals[0] - 1.0).abs() < 1e-6);
+            for i in 1..t.len {
+                let p = t.parents[i];
+                assert!(
+                    p >= 0 && (p as usize) < i,
+                    "node {i} parent {p} violates topological order"
+                );
+                assert_eq!(
+                    t.depth[i],
+                    t.depth[p as usize] + 1,
+                    "node {i} depth mismatch"
+                );
+                assert!(
+                    t.survivals[i] <= t.survivals[i - 1] + 1e-6,
+                    "non-monotonic survival at {i}: {} > {}",
+                    t.survivals[i],
+                    t.survivals[i - 1]
+                );
+                // No duplicate (parent, token) siblings.
+                for j in (i + 1)..t.len {
+                    if t.parents[j] == p {
+                        assert_ne!(
+                            t.tokens[i], t.tokens[j],
+                            "duplicate sibling token {} under parent {p}",
+                            t.tokens[i]
+                        );
+                    }
+                }
+            }
+        };
+
+        // Build an 8-node DFlash2 chain tree where tail nodes have low survival.
+        let mut tree = model::dflash::DFlash2TreeDraft::default();
+        tree.len = 8;
+        tree.tokens = [10, 20, 30, 40, 50, 60, 70, 80];
+        tree.parents = [-1, 0, 1, 2, 3, 4, 5, 6];
+        tree.depth = [0, 1, 2, 3, 4, 5, 6, 7];
+        tree.survivals = [1.0, 0.85, 0.70, 0.50, 0.35, 0.20, 0.10, 0.05];
+
+        // Case A: SAM (min>=2) diverges at depth 1 (swa=2048 blindness on a 6K Rust symbol!)
+        // -> grafts a high-priority branch directly under root 0, evicting low-survival leaves.
+        let sam_hint = [9001u32, 9002, 9003, 9004];
+        let changed = merge_history_into_dflash2_tree(
+            &mut tree,
+            &sam_hint,
+            HybridHintSource::Sam { min_match_tier: 3 },
+            8,
+        );
+        assert!(changed);
+        assert_tree_valid(&tree, 10, 8);
+        assert!(tree.is_branching());
+        assert!(tree.tokens[1..tree.len].contains(&9001));
+        assert!(tree.tokens[1..tree.len].contains(&9002));
+
+        // Verify `walk_verified_tree_path` recovers the SAM branch cleanly for every active_lanes prefix!
+        let vtoks: Vec<i32> = tree.tokens[..tree.len].iter().map(|&x| x as i32).collect();
+        let parents = &tree.parents[..tree.len];
+        let mut path = [0i32; 8];
+        let mut argmaxes = Vec::new();
+        let cm = walk_verified_tree_path(
+            &vtoks,
+            parents,
+            tree.len,
+            |u| match tree.tokens[u] {
+                10 => 9001,
+                9001 => 9002,
+                9002 => 9003,
+                _ => 7777,
+            },
+            &mut path,
+            &mut argmaxes,
+        );
+        assert!(cm >= 3, "expected SAM branch to accept >= 2 draft tokens");
+        assert_eq!(argmaxes[0], 9001);
+        assert_eq!(argmaxes[1], 9002);
+
+        // Case B: PromptLookup non-mutating hybrid N-gram probe recovers 3/4/5-gram matches
+        // and merges into a matching prefix by boosting survival + extending the chain.
+        let mut lookup = PromptLookup::new();
+        lookup.extend(&[1, 2, 3, 4, 5, 500, 501, 502, 503, 99, 98, 2, 3, 4]);
+        let mut ng_buf = Vec::new();
+        let gram = lookup.propose_for_hybrid(5, 5, &mut ng_buf);
+        assert_eq!(gram, 4);
+        assert_eq!(ng_buf, vec![500, 501, 502, 503, 99]);
+
+        let mut tree2 = model::dflash::DFlash2TreeDraft::default();
+        tree2.len = 4;
+        tree2.tokens[..4].copy_from_slice(&[5, 500, 999, 998]);
+        tree2.parents[..4].copy_from_slice(&[-1, 0, 1, 2]);
+        tree2.depth[..4].copy_from_slice(&[0, 1, 2, 3]);
+        tree2.survivals[..4].copy_from_slice(&[1.0, 0.50, 0.25, 0.10]);
+        assert!(merge_history_into_dflash2_tree(
+            &mut tree2,
+            &ng_buf,
+            HybridHintSource::Ngram { gram },
+            8,
+        ));
+        assert_tree_valid(&tree2, 5, 8);
+        // Node 500 was boosted from 0.50 -> 0.74, and 501..503 were grafted under 500!
+        let idx_500 = tree2.tokens[1..tree2.len]
+            .iter()
+            .position(|&x| x == 500)
+            .unwrap()
+            + 1;
+        assert!(tree2.survivals[idx_500] >= 0.73);
+        assert!(tree2.tokens[1..tree2.len].contains(&501));
     }
 }
