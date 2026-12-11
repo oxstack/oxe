@@ -899,7 +899,6 @@ fn hidden_tap_matches_trace_step_verify_and_prefill() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "npu-prefill")]
 fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
     let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
