@@ -1305,24 +1305,30 @@ impl<'a> Engine<'a> {
         let nl = d.n_layer;
         let tap_last = self.hidden_tap.has_layer(nl - 1);
         #[cfg(feature = "npu-prefill")]
+        let vk_active = !matches!(
+            crate::vk_attn::VkAttnMode::from_env(),
+            crate::vk_attn::VkAttnMode::Off
+        );
+        #[cfg(feature = "npu-prefill")]
+        let dual_na = if vk_active && n >= 256 {
+            (n / 2) & !63
+        } else {
+            (n / 2) & !31
+        };
+        #[cfg(feature = "npu-prefill")]
         let dual_ok = {
             let env_on = self.dual_microbatch.unwrap_or_else(|| {
                 std::env::var("OXE_DUAL_MICROBATCH")
                     .map(|v| v.trim() != "0")
                     .unwrap_or(false)
             });
-            let vk_active = !matches!(
-                crate::vk_attn::VkAttnMode::from_env(),
-                crate::vk_attn::VkAttnMode::Off
-            );
             env_on
-                && !vk_active
                 && d.arch == "minicpm5_moe"
                 && self.trace.is_none()
                 && self.attn_tiled
                 && n >= 256
                 && self.npu_prefill.as_ref().is_some_and(|p| {
-                    let n_a = (n / 2) & !31;
+                    let n_a = dual_na;
                     let n_b = n - n_a;
                     p.moe_enabled()
                         && n <= p.max_rows()
@@ -1335,7 +1341,7 @@ impl<'a> Engine<'a> {
         for l in 0..nl {
             #[cfg(feature = "npu-prefill")]
             let ran_dual = if dual_ok && self.npu_prefill.as_ref().is_some_and(|p| !p.is_failed()) {
-                let n_a = (n / 2) & !31;
+                let n_a = dual_na;
                 self.pf_layer_dual(
                     ctx,
                     pf,
@@ -3059,86 +3065,112 @@ impl<'a> Engine<'a> {
                 None,
             );
         }
-        // Wave 3B: optional Adreno Vulkan Dense GQA FlashAttention-2 (`OXE_VK_ATTN=1|auto|0`,
-        // auto-falling back to CPU `pfg_kq_f32` if unavailable or `n_kv < 1024`).
+        // Adreno Vulkan Dense GQA FlashAttention-2 (`OXE_VK_ATTN=1|auto|0`) with cooperative
+        // multi-threaded staging and fused `attn_gate * sigmoid` epilogue (auto-falling back to
+        // CPU `pfg_kq_f32` if unavailable or `n_kv < 1024`).
         let vk_mode = crate::vk_attn::VkAttnMode::from_env();
         let vk_allow_auto = !d.has_qk_norm && self.pf_attn == pfattn::PfAttn::Auto;
         if !trace
             && matches!(self.kv, KvType::F16 | KvType::KV8)
             && vk_mode.should_try(p0 + n, hd, group, vk_allow_auto)
         {
+            let is_q8 = matches!(self.kv, KvType::KV8);
+            let scale = 1.0 / (hd as f32).sqrt();
             if tid == 0 {
-                let scale = 1.0 / (hd as f32).sqrt();
-                let ok = unsafe {
-                    match self.kv {
-                        KvType::F16 => crate::vk_attn::try_run_f16_vt(
+                unsafe {
+                    crate::vk_attn::mt_prepare(
+                        0,
+                        is_q8,
+                        n,
+                        nh,
+                        nkv,
+                        p0 + n,
+                        p0 + n,
+                        p0,
+                        scale,
+                        d.has_attn_gate,
+                        false,
+                    );
+                }
+            }
+            self.bar(ctx, pf, PH_ATT_CORE_TILED);
+            if crate::vk_attn::mt_slot_ok(0) {
+                let gate_in = if d.has_attn_gate {
+                    Some(if d.attn_gate_separate {
+                        crate::vk_attn::VkGateInput::contiguous(pf.qkv.p(pf.ub * att_w), nh)
+                    } else {
+                        crate::vk_attn::VkGateInput::interleaved(pf.qkv.p(hd), nh)
+                    })
+                } else {
+                    None
+                };
+                unsafe {
+                    if !is_q8 {
+                        crate::vk_attn::mt_stage_f16_vt(
+                            0,
                             n,
                             nh,
                             nkv,
+                            0,
                             p0 + n,
-                            p0,
-                            scale,
                             pf.qf.p(0),
                             self.kcache.ptr_at(ai * kv_len),
                             self.n_ctx * hd,
                             self.vcache.ptr_at(self.vrow(ai, 0)),
                             self.v_stride,
-                            pf.o.p(0),
-                        ),
-                        KvType::KV8 => {
-                            let rb = kv8::row_bytes(hd);
-                            crate::vk_attn::try_run_q8(
-                                n,
-                                nh,
-                                nkv,
-                                p0 + n,
-                                p0,
-                                scale,
-                                pf.qf.p(0),
-                                self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
-                                self.n_ctx * rb,
-                                self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
-                                self.n_ctx * rb,
-                                pf.o.p(0),
-                            )
-                        }
-                        _ => false,
+                            gate_in,
+                            tid,
+                            pf.nth,
+                        );
+                    } else {
+                        let rb = kv8::row_bytes(hd);
+                        crate::vk_attn::mt_stage_q8(
+                            0,
+                            n,
+                            nh,
+                            nkv,
+                            0,
+                            p0 + n,
+                            pf.qf.p(0),
+                            self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                            self.n_ctx * rb,
+                            self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                            self.n_ctx * rb,
+                            gate_in,
+                            tid,
+                            pf.nth,
+                        );
                     }
-                };
-                crate::vk_attn::set_last_ok(ok);
-            }
-            self.bar(ctx, pf, PH_ATT_CORE_TILED);
-            if crate::vk_attn::last_ok() {
-                if d.has_attn_gate {
-                    for t in share(pf, ts, n, 2, tid) {
-                        unsafe {
-                            for h in 0..nh {
-                                let gsrc = self.pf_gate(pf, t, h);
-                                ops::sigmoid(gsrc, &mut ts.gsig);
-                                let o = pf.o.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
-                                for dd in 0..hd {
-                                    o[dd] *= ts.gsig[dd];
-                                }
-                            }
-                        }
+                }
+                ctx.barrier();
+                if tid == 0 {
+                    unsafe {
+                        let ok = crate::vk_attn::mt_submit(0) && crate::vk_attn::mt_wait(0);
+                        crate::vk_attn::set_last_ok(ok);
+                    }
+                }
+                self.bar(ctx, pf, PH_ATT_CORE_TILED);
+                if crate::vk_attn::mt_slot_ok(0) {
+                    unsafe {
+                        crate::vk_attn::mt_copy_out(0, n, nh, nkv, pf.o.p(0), tid, pf.nth);
                     }
                     self.bar(ctx, pf, PH_ATT_CORE_TILED);
+                    #[cfg(any(test, feature = "f32-reference"))]
+                    self.pf_attn_check(ctx, pf, ts, l, n, p0);
+                    return self.pf_mixer_out(
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        n,
+                        out,
+                        att_w,
+                        "attn_output",
+                        PH_ATT_OUT_QUANT,
+                        PH_ATT_OUT_DENSE,
+                        None,
+                    );
                 }
-                #[cfg(any(test, feature = "f32-reference"))]
-                self.pf_attn_check(ctx, pf, ts, l, n, p0);
-                return self.pf_mixer_out(
-                    ctx,
-                    pf,
-                    ts,
-                    l,
-                    n,
-                    out,
-                    att_w,
-                    "attn_output",
-                    PH_ATT_OUT_QUANT,
-                    PH_ATT_OUT_DENSE,
-                    None,
-                );
             }
         }
         // PREFILL-LONG: fa2 units exist only when a token of this pass reaches beyond the cutoff
@@ -5953,95 +5985,374 @@ impl<'a> Engine<'a> {
             false
         };
 
-        // ---- Overlap 2: HMX uB attn_q+gate || CPU uA att_prep + uA pf_attention_tiled + uB attn_k,v + pack uA attn_output (act[0]) ----
-        self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
-        let op_kb = self.dense_cpu_at(
-            pf,
-            k,
-            n_a,
-            pf.xn.p(0),
-            None,
-            pf.kr.p(0),
-            kvw,
-            std::ptr::null(),
-        );
-        let op_vb = self.dense_cpu_at(
-            pf,
-            v,
-            n_a,
-            pf.xn.p(0),
-            None,
-            pf.vr.p(0),
-            kvw,
-            std::ptr::null(),
-        );
-        self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
-        ctx.barrier(); // STRICT CAUSAL BARRIER: uA K/V cache writes complete!
-        self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
-            padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
-        });
-        if tid == 0 {
-            unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
-        }
-        ctx.barrier();
-        unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
-        ctx.barrier();
+        // ---- Overlap 2 & 3: Tri-Heterogeneous (Adreno GPU + Hexagon HMX + Oryon CPU) ----
+        let vk_mode = crate::vk_attn::VkAttnMode::from_env();
+        let vk_allow_auto = !d.has_qk_norm && self.pf_attn == pfattn::PfAttn::Auto;
+        let vk_dual = matches!(self.kv, KvType::F16 | KvType::KV8)
+            && vk_mode.should_try(p0 + n, hd, nh / nkv, vk_allow_auto);
+        let sub_a_out = if vk_dual {
+            let is_q8 = matches!(self.kv, KvType::KV8);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let ai = self.att_index[l];
+            let kv_len = nkv * n_ctx * hd;
+            let rb = kv8::row_bytes(hd);
+            let gate_a = if d.has_attn_gate {
+                Some(crate::vk_attn::VkGateInput::contiguous(
+                    pf.qkv.p(pf.ub * att_w),
+                    nh,
+                ))
+            } else {
+                None
+            };
+            let gate_b = if d.has_attn_gate {
+                Some(crate::vk_attn::VkGateInput::contiguous(
+                    pf.qkv.p((pf.ub + n_a) * att_w),
+                    nh,
+                ))
+            } else {
+                None
+            };
 
-        // Wait & unpack uB attn_q+gate -> launch HMX uA attn_output (act[0] already packed!)
-        if tid == 0 && sub_b_qg {
-            unsafe { npu.wait_dense_begin_unpack() };
-        }
-        ctx.barrier();
-        unsafe {
-            npu.unpack_active_fused(
-                pf.qkv.p(n_a * att_w),
-                pf.qkv.p((pf.ub + n_a) * att_w),
-                tid,
-                nth,
-            );
-        }
-        ctx.barrier();
-        if !unsafe { npu.finish_unpack_dense(tid) } {
-            let fb_q = self.dense_cpu_at(
+            // Step A1: uA att_prep -> async-launch Adreno uA (slot 0, fused attn_gate) while HMX runs uB attn_q+gate!
+            self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
+            if tid == 0 {
+                unsafe {
+                    crate::vk_attn::mt_prepare(
+                        0,
+                        is_q8,
+                        n_a,
+                        nh,
+                        nkv,
+                        p0 + n_a,
+                        p0 + n,
+                        p0,
+                        scale,
+                        d.has_attn_gate,
+                        false,
+                    );
+                }
+            }
+            ctx.barrier(); // uA K/V cache writes + slot 0 prepare complete!
+            if crate::vk_attn::mt_slot_ok(0) {
+                unsafe {
+                    if !is_q8 {
+                        crate::vk_attn::mt_stage_f16_vt(
+                            0,
+                            n_a,
+                            nh,
+                            nkv,
+                            0,
+                            p0 + n_a,
+                            pf.qf.p(0),
+                            self.kcache.ptr_at(ai * kv_len),
+                            n_ctx * hd,
+                            self.vcache.ptr_at(self.vrow(ai, 0)),
+                            self.v_stride,
+                            gate_a,
+                            tid,
+                            nth,
+                        );
+                    } else {
+                        crate::vk_attn::mt_stage_q8(
+                            0,
+                            n_a,
+                            nh,
+                            nkv,
+                            0,
+                            p0 + n_a,
+                            pf.qf.p(0),
+                            self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                            n_ctx * rb,
+                            self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                            n_ctx * rb,
+                            gate_a,
+                            tid,
+                            nth,
+                        );
+                    }
+                }
+                ctx.barrier();
+                if tid == 0 {
+                    unsafe {
+                        crate::vk_attn::mt_submit(0);
+                    }
+                }
+            }
+
+            // Step A2 (CONCURRENT with Adreno uA attention AND HMX uB attn_q+gate!):
+            // Oryon CPU computes uB attn_k,v, unpacks HMX uB attn_q+gate, and runs uB att_prep!
+            let op_kb = self.dense_cpu_at(
                 pf,
-                q,
+                k,
                 n_a,
                 pf.xn.p(0),
                 None,
-                pf.qkv.p(0),
-                att_w,
+                pf.kr.p(0),
+                kvw,
                 std::ptr::null(),
             );
-            let fb_g = self.dense_cpu_at(
+            let op_vb = self.dense_cpu_at(
                 pf,
-                g,
+                v,
                 n_a,
                 pf.xn.p(0),
                 None,
-                pf.qkv.p(pf.ub * att_w),
-                att_w,
+                pf.vr.p(0),
+                kvw,
                 std::ptr::null(),
             );
-            self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+            self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
+            if tid == 0 && sub_b_qg {
+                unsafe { npu.wait_dense_begin_unpack() };
+            }
             ctx.barrier();
-        }
-        let sub_a_out = if tid == 0 {
-            unsafe { npu.submit_active_dense(0) }
-        } else {
-            false
-        };
+            unsafe {
+                npu.unpack_active_fused(
+                    pf.qkv.p(n_a * att_w),
+                    pf.qkv.p((pf.ub + n_a) * att_w),
+                    tid,
+                    nth,
+                );
+            }
+            ctx.barrier();
+            if !unsafe { npu.finish_unpack_dense(tid) } {
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                let fb_g = self.dense_cpu_at(
+                    pf,
+                    g,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(pf.ub * att_w),
+                    att_w,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+                ctx.barrier();
+            }
+            self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
 
-        // ---- Overlap 3: HMX uA attn_output || CPU uB att_prep + uB pf_attention_tiled + pack uB attn_output (act[1]) ----
-        self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
-        ctx.barrier(); // uB K/V cache writes complete (uA already complete above!)
-        self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
-            padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
-        });
-        if tid == 0 {
-            unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
-        }
-        ctx.barrier();
-        unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
+            // Step B1: async-launch Adreno uB (slot 1, fused attn_gate) right behind uA!
+            // When `(p0 + n_a) % 64 == 0`, slot 1 shares slot 0's KV bank and only stages `[p0+n_a..p0+n)`.
+            let share_kv = crate::vk_attn::mt_slot_ok(0) && (p0 + n_a) % 64 == 0;
+            let kv_begin_b = if share_kv { p0 + n_a } else { 0 };
+            if tid == 0 {
+                unsafe {
+                    crate::vk_attn::mt_prepare(
+                        1,
+                        is_q8,
+                        n_b,
+                        nh,
+                        nkv,
+                        p0 + n,
+                        p0 + n,
+                        p0 + n_a,
+                        scale,
+                        d.has_attn_gate,
+                        share_kv,
+                    );
+                }
+            }
+            ctx.barrier(); // uB K/V cache writes + slot 1 prepare complete!
+            if crate::vk_attn::mt_slot_ok(1) {
+                unsafe {
+                    if !is_q8 {
+                        crate::vk_attn::mt_stage_f16_vt(
+                            1,
+                            n_b,
+                            nh,
+                            nkv,
+                            kv_begin_b,
+                            p0 + n,
+                            pf.qf.p(n_a * att_w),
+                            self.kcache.ptr_at(ai * kv_len),
+                            n_ctx * hd,
+                            self.vcache.ptr_at(self.vrow(ai, 0)),
+                            self.v_stride,
+                            gate_b,
+                            tid,
+                            nth,
+                        );
+                    } else {
+                        crate::vk_attn::mt_stage_q8(
+                            1,
+                            n_b,
+                            nh,
+                            nkv,
+                            kv_begin_b,
+                            p0 + n,
+                            pf.qf.p(n_a * att_w),
+                            self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                            n_ctx * rb,
+                            self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                            n_ctx * rb,
+                            gate_b,
+                            tid,
+                            nth,
+                        );
+                    }
+                }
+                ctx.barrier();
+                if tid == 0 {
+                    unsafe {
+                        crate::vk_attn::mt_submit(1);
+                    }
+                }
+            }
+
+            // Step A3: Wait Adreno uA (slot 0) -> copy pf.o[0..n_a] -> launch HMX uA attn_output (act[0])
+            // while Adreno runs uB attention!
+            if tid == 0 && crate::vk_attn::mt_slot_ok(0) {
+                unsafe {
+                    crate::vk_attn::mt_wait(0);
+                }
+            }
+            ctx.barrier();
+            if crate::vk_attn::mt_slot_ok(0) {
+                unsafe {
+                    crate::vk_attn::mt_copy_out(0, n_a, nh, nkv, pf.o.p(0), tid, nth);
+                }
+            } else {
+                self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
+                    padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                });
+            }
+            if tid == 0 {
+                unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
+            }
+            ctx.barrier();
+            unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
+            ctx.barrier();
+            let sub_a = if tid == 0 {
+                unsafe { npu.submit_active_dense(0) }
+            } else {
+                false
+            };
+
+            // Step B2 (CONCURRENT with HMX uA attn_output!): Wait Adreno uB (slot 1) -> copy pf.o[n_a..n]
+            // -> pack HMX uB attn_output (act[1])!
+            if tid == 0 && crate::vk_attn::mt_slot_ok(1) {
+                unsafe {
+                    crate::vk_attn::mt_wait(1);
+                }
+            }
+            ctx.barrier();
+            if crate::vk_attn::mt_slot_ok(1) {
+                unsafe {
+                    crate::vk_attn::mt_copy_out(1, n_b, nh, nkv, pf.o.p(n_a * att_w), tid, nth);
+                }
+            } else {
+                self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
+                    padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
+                });
+            }
+            if tid == 0 {
+                unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
+            }
+            ctx.barrier();
+            unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
+            sub_a
+        } else {
+            // ---- Overlap 2: HMX uB attn_q+gate || CPU uA att_prep + uA pf_attention_tiled + uB attn_k,v + pack uA attn_output (act[0]) ----
+            self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
+            let op_kb = self.dense_cpu_at(
+                pf,
+                k,
+                n_a,
+                pf.xn.p(0),
+                None,
+                pf.kr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            let op_vb = self.dense_cpu_at(
+                pf,
+                v,
+                n_a,
+                pf.xn.p(0),
+                None,
+                pf.vr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
+            ctx.barrier(); // STRICT CAUSAL BARRIER: uA K/V cache writes complete!
+            self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
+                padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+            });
+            if tid == 0 {
+                unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
+            }
+            ctx.barrier();
+            unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
+            ctx.barrier();
+
+            // Wait & unpack uB attn_q+gate -> launch HMX uA attn_output (act[0] already packed!)
+            if tid == 0 && sub_b_qg {
+                unsafe { npu.wait_dense_begin_unpack() };
+            }
+            ctx.barrier();
+            unsafe {
+                npu.unpack_active_fused(
+                    pf.qkv.p(n_a * att_w),
+                    pf.qkv.p((pf.ub + n_a) * att_w),
+                    tid,
+                    nth,
+                );
+            }
+            ctx.barrier();
+            if !unsafe { npu.finish_unpack_dense(tid) } {
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                let fb_g = self.dense_cpu_at(
+                    pf,
+                    g,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(pf.ub * att_w),
+                    att_w,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+                ctx.barrier();
+            }
+            let sub_a = if tid == 0 {
+                unsafe { npu.submit_active_dense(0) }
+            } else {
+                false
+            };
+
+            // ---- Overlap 3: HMX uA attn_output || CPU uB att_prep + uB pf_attention_tiled + pack uB attn_output (act[1]) ----
+            self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
+            ctx.barrier(); // uB K/V cache writes complete (uA already complete above!)
+            self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
+                padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
+            });
+            if tid == 0 {
+                unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
+            }
+            ctx.barrier();
+            unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
+            sub_a
+        };
 
         // Wait & unpack uA attn_output + residual -> launch HMX uB attn_output (act[1] already packed!)
         if tid == 0 && sub_a_out {
