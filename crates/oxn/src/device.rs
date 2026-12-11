@@ -852,4 +852,14 @@ impl Backend for Device {
     fn supports_hc_chain(&mut self) -> bool {
         (self.query_info_caps() & crate::HC_CAP_CHAIN) != 0
     }
+
+    fn supports_hc_pre_gated(&mut self) -> bool {
+        let caps = self.query_info_caps();
+        (caps & crate::HC_CAP_CHAIN) != 0 && (caps & crate::HC_CAP_PRE_GATED) != 0
+    }
+
+    fn supports_hc_swiglu(&mut self) -> bool {
+        let caps = self.query_info_caps();
+        (caps & crate::HC_CAP_CHAIN) != 0 && (caps & crate::HC_CAP_SWIGLU) != 0
+    }
 }

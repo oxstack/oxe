@@ -9,10 +9,11 @@ use std::time::Instant;
 
 use crate::{
     moe_matrix_bytes, Backend, Buf, GemmArgs, GemmStats, HcChainArgs, MoeDesc, MoeFfnArgs,
-    GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_W8, GF_YCOL, HC_CAP_CHAIN, HC_MAX_M, MAX_SLOTS,
-    MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY,
-    MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS,
-    MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8,
+    GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_W8, GF_YCOL, HC_CAP_CHAIN, HC_CAP_PRE_GATED,
+    HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES,
+    MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY, MOE_F_KNOWN,
+    MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS,
+    MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8,
 };
 
 const ALIGN: usize = 4096;
@@ -479,6 +480,14 @@ impl Backend for Emu {
         (self.moe_caps & HC_CAP_CHAIN) != 0
     }
 
+    fn supports_hc_pre_gated(&mut self) -> bool {
+        (self.moe_caps & (HC_CAP_CHAIN | HC_CAP_PRE_GATED)) == (HC_CAP_CHAIN | HC_CAP_PRE_GATED)
+    }
+
+    fn supports_hc_swiglu(&mut self) -> bool {
+        (self.moe_caps & (HC_CAP_CHAIN | HC_CAP_SWIGLU)) == (HC_CAP_CHAIN | HC_CAP_SWIGLU)
+    }
+
     fn hc_chain(&mut self, session: usize, a: &HcChainArgs) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & HC_CAP_CHAIN) == 0 {
@@ -514,19 +523,38 @@ impl Backend for Emu {
                 a.scale_f32_bits
             ));
         }
-        if a.flags != 0 {
+        if (a.flags & !HC_F_KNOWN) != 0 {
             return Err(format!("HC_FLAGS: unknown flag bits 0x{:x}", a.flags));
+        }
+        let pre_gated = (a.flags & HC_F_PRE_GATED) != 0;
+        let swiglu = (a.flags & HC_F_SWIGLU) != 0;
+        if pre_gated && swiglu {
+            return Err("HC_FLAGS: HC_F_PRE_GATED and HC_F_SWIGLU are mutually exclusive".into());
+        }
+        if pre_gated && (self.moe_caps & HC_CAP_PRE_GATED) == 0 {
+            return Err("HC_FLAGS: HC_F_PRE_GATED unsupported by skeleton".into());
+        }
+        if swiglu && (self.moe_caps & HC_CAP_SWIGLU) == 0 {
+            return Err("HC_FLAGS: HC_F_SWIGLU unsupported by skeleton".into());
+        }
+        if pre_gated && (a.k != a.o || a.o % 128 != 0) {
+            return Err(format!(
+                "HC_DIMS: HC_F_PRE_GATED requires K == O and O % 128 == 0 (K={} O={})",
+                a.k, a.o
+            ));
         }
 
         let tab = &self.sessions[session];
         let (r_tot, k, m, o) = (a.r_tot as usize, a.k as usize, a.m as usize, a.o as usize);
         let t = r_tot * 32;
         let (nkt, nmt, not) = (k / 32, m / 32, o / 32);
+        let wd_nmt = if swiglu { 2 * nmt } else { nmt };
+        let y_not = if pre_gated { not / 4 } else { not };
         let len = [
             (r_tot * nkt * 2048) as u64,
-            (nmt * nkt * W8_TILE_BYTES) as u64,
+            (wd_nmt * nkt * W8_TILE_BYTES) as u64,
             (not * nmt * W8_TILE_BYTES) as u64,
-            (r_tot * not * 2048) as u64,
+            (r_tot * y_not * 2048) as u64,
         ];
         let slot = [a.x_slot, a.wd_slot, a.wu_slot, a.y_slot];
         let off = [
@@ -561,11 +589,24 @@ impl Backend for Emu {
             }
         }
         let au2048 = |v: u64| (v + 2047) & !2047;
-        let hdr = 2048 + au2048(nmt as u64 * 2048);
-        let s1 = au2048(nkt as u64 * 2048)
-            + 2 * (au2048(nkt as u64 * W8_TILE_BYTES as u64) + au2048(nkt as u64 * 2048));
-        let s3 = 2 * (au2048(nmt as u64 * W8_TILE_BYTES as u64) + au2048(nmt as u64 * 2048) + 2048);
-        let min_vtcm = hdr + s1.max(s3);
+        let min_vtcm = if pre_gated {
+            let hdr = 2048 + au2048(nmt as u64 * 2048) + au2048(nkt as u64 * 2048);
+            let s1 = 2 * (au2048(nkt as u64 * W8_TILE_BYTES as u64) + au2048(nkt as u64 * 2048));
+            let s3 = 2
+                * (au2048(4 * nmt as u64 * W8_TILE_BYTES as u64)
+                    + au2048(4 * nmt as u64 * 2048)
+                    + au2048(4 * 2048)
+                    + au2048(2048));
+            hdr + s1.max(s3)
+        } else {
+            let lo_nmt = if swiglu { 2 * nmt } else { nmt } as u64;
+            let hdr = 2048 + au2048(lo_nmt * 2048);
+            let s1 = au2048(nkt as u64 * 2048)
+                + 2 * (au2048(nkt as u64 * W8_TILE_BYTES as u64) + au2048(nkt as u64 * 2048));
+            let s3 =
+                2 * (au2048(nmt as u64 * W8_TILE_BYTES as u64) + au2048(nmt as u64 * 2048) + 2048);
+            hdr + s1.max(s3)
+        };
         if (self.vtcm as u64) < min_vtcm {
             return Err(format!(
                 "HC_VTCM_CAP: VTCM {} below minimum {} bytes",
@@ -590,8 +631,9 @@ impl Backend for Emu {
                 }
             }
         }
-        // Decode W_down [M, K] from W8 tiles
-        let mut wd = vec![0f32; m * k];
+        // Decode W_down [wd_rows, K] from W8 tiles (`2*M` rows for SwiGLU gate||up, `M` otherwise)
+        let wd_rows = if swiglu { 2 * m } else { m };
+        let mut wd = vec![0f32; wd_rows * k];
         {
             let wb = unsafe {
                 std::slice::from_raw_parts(
@@ -599,7 +641,7 @@ impl Backend for Emu {
                     len[1] as usize,
                 )
             };
-            for mm in 0..m {
+            for mm in 0..wd_rows {
                 for kk in 0..k {
                     let tile = (mm / 32) * nkt + kk / 32;
                     let rec = tile * W8_TILE_BYTES;
@@ -609,7 +651,7 @@ impl Backend for Emu {
                 }
             }
         }
-        // Decode W_up [O, M] from W8 tiles
+        // Decode W_up / W_down_shexp [O, M] from W8 tiles
         let mut wu = vec![0f32; o * m];
         {
             let wb = unsafe {
@@ -629,38 +671,85 @@ impl Backend for Emu {
             }
         }
 
-        // Stage 1 + 2: lo_raw -> fp16 -> scale * SiLU -> fp16
+        // Stage 1 + 2: compute lo [T, M] in fp16 domain
         let mut lo = vec![0f32; t * m];
-        for row in 0..t {
-            let xr = &x[row * k..(row + 1) * k];
-            for mm in 0..m {
-                let wr = &wd[mm * k..(mm + 1) * k];
-                let mut acc = 0f32;
-                for kk in 0..k {
-                    acc += xr[kk] * wr[kk];
+        if swiglu {
+            for row in 0..t {
+                let xr = &x[row * k..(row + 1) * k];
+                for mm in 0..m {
+                    let wgr = &wd[mm * k..(mm + 1) * k];
+                    let wur = &wd[(m + mm) * k..(m + mm + 1) * k];
+                    let mut ga = 0f32;
+                    let mut ua = 0f32;
+                    for kk in 0..k {
+                        ga += xr[kk] * wgr[kk];
+                        ua += xr[kk] * wur[kk];
+                    }
+                    let gh = half_to_f32(f32_to_half(ga));
+                    let uh = half_to_f32(f32_to_half(ua));
+                    let sig = 1.0f32 / (1.0f32 + (-gh).exp());
+                    lo[row * m + mm] = half_to_f32(f32_to_half(gh * sig * uh));
                 }
-                let raw_h = half_to_f32(f32_to_half(acc));
-                let g = scale * raw_h;
-                let sig = 1.0f32 / (1.0f32 + (-g).exp());
-                lo[row * m + mm] = half_to_f32(f32_to_half(g * sig));
+            }
+        } else {
+            for row in 0..t {
+                let xr = &x[row * k..(row + 1) * k];
+                for mm in 0..m {
+                    let wr = &wd[mm * k..(mm + 1) * k];
+                    let mut acc = 0f32;
+                    for kk in 0..k {
+                        acc += xr[kk] * wr[kk];
+                    }
+                    let raw_h = half_to_f32(f32_to_half(acc));
+                    let g = scale * raw_h;
+                    let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                    lo[row * m + mm] = half_to_f32(f32_to_half(g * sig));
+                }
             }
         }
 
-        // Stage 3: Y = lo * W_up^T -> fp16 ycol=1 tiles
+        // Stage 3: write Y in ycol=1 fp16 tiles
         let yb = tab[a.y_slot as usize].ptr;
-        for row in 0..t {
-            let lr = &lo[row * m..(row + 1) * m];
-            for oo in 0..o {
-                let wr = &wu[oo * m..(oo + 1) * m];
-                let mut acc = 0f32;
-                for mm in 0..m {
-                    acc += lr[mm] * wr[mm];
+        if pre_gated {
+            let embd = o / 4;
+            for row in 0..t {
+                let lr = &lo[row * m..(row + 1) * m];
+                let xr = &x[row * k..(row + 1) * k];
+                for d in 0..embd {
+                    let mut sum = 0f32;
+                    for s in 0..4 {
+                        let oo = s * embd + d;
+                        let wr = &wu[oo * m..(oo + 1) * m];
+                        let mut gate_acc = 0f32;
+                        for mm in 0..m {
+                            gate_acc += lr[mm] * wr[mm];
+                        }
+                        let gate_h = half_to_f32(f32_to_half(gate_acc));
+                        let sig = 1.0f32 / (1.0f32 + (-gate_h).exp());
+                        sum += xr[oo] * sig;
+                    }
+                    let yh = f32_to_half(0.25f32 * sum);
+                    let tile = (d / 32) * r_tot + row / 32;
+                    let pos = off[3] as usize + (tile * TILE_ELMS + tile_idx(row, d)) * 2;
+                    let bytes = yh.to_le_bytes();
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
                 }
-                let yh = f32_to_half(acc);
-                let tile = (oo / 32) * r_tot + row / 32;
-                let pos = off[3] as usize + (tile * TILE_ELMS + tile_idx(row, oo)) * 2;
-                let bytes = yh.to_le_bytes();
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+            }
+        } else {
+            for row in 0..t {
+                let lr = &lo[row * m..(row + 1) * m];
+                for oo in 0..o {
+                    let wr = &wu[oo * m..(oo + 1) * m];
+                    let mut acc = 0f32;
+                    for mm in 0..m {
+                        acc += lr[mm] * wr[mm];
+                    }
+                    let yh = f32_to_half(acc);
+                    let tile = (oo / 32) * r_tot + row / 32;
+                    let pos = off[3] as usize + (tile * TILE_ELMS + tile_idx(row, oo)) * 2;
+                    let bytes = yh.to_le_bytes();
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                }
             }
         }
 
@@ -1943,5 +2032,277 @@ mod tests {
                 "gk={gk} dk={dk} parity failed: max_abs={max_abs:.3e} max_rel={max_rel:.3e} rel_l2={rel_l2:.3e} cos={cos_sim:.8}"
             );
         }
+    }
+
+    #[test]
+    fn hc_chain_pre_gated_and_swiglu_emulation() {
+        // 1. Capability gating: legacy HC_CAP_CHAIN must reject PRE_GATED and SWIGLU.
+        let mut legacy = Emu::with_moe_caps(8 << 20, 1, HC_CAP_CHAIN);
+        assert!(legacy.supports_hc_chain());
+        assert!(!legacy.supports_hc_pre_gated());
+        assert!(!legacy.supports_hc_swiglu());
+        let x0 = legacy.alloc(0, 128 * 1024).unwrap();
+        let w0 = legacy.alloc(0, 128 * 1024).unwrap();
+        let w1 = legacy.alloc(0, 128 * 1024).unwrap();
+        let y0 = legacy.alloc(0, 128 * 1024).unwrap();
+        let base_args = HcChainArgs {
+            x_slot: x0.slot,
+            wd_slot: w0.slot,
+            wu_slot: w1.slot,
+            y_slot: y0.slot,
+            r_tot: 1,
+            k: 128,
+            m: 32,
+            o: 128,
+            scale_f32_bits: 0.25f32.to_bits(),
+            flags: HC_F_PRE_GATED,
+            ..Default::default()
+        };
+        assert!(legacy.hc_chain(0, &base_args).is_err());
+        assert!(legacy
+            .hc_chain(
+                0,
+                &HcChainArgs {
+                    flags: HC_F_SWIGLU,
+                    ..base_args
+                }
+            )
+            .is_err());
+
+        // 2. Full Wave 4A capabilities
+        let mut emu = Emu::with_moe_caps(
+            8 << 20,
+            1,
+            MOE_CAP_FFN
+                | MOE_CAP_PER_EXPERT_WSLOT
+                | HC_CAP_CHAIN
+                | MOE_CAP_Q6K_8X8
+                | HC_CAP_PRE_GATED
+                | HC_CAP_SWIGLU,
+        );
+        assert!(emu.supports_hc_pre_gated());
+        assert!(emu.supports_hc_swiglu());
+
+        // Reject mutually exclusive flags & bad PRE_GATED dims (K != O, O % 128 != 0)
+        let r_tot = 2usize;
+        let t = r_tot * 32;
+        let k = 256usize;
+        let m = 64usize;
+        let o = 256usize;
+        let embd = o / 4;
+        let scale = 0.25f32;
+
+        let x_buf = emu.alloc(0, (t * k * 2).div_ceil(4096) * 4096).unwrap();
+        let wd_buf = emu
+            .alloc(
+                0,
+                ((m / 32) * (k / 32) * W8_TILE_BYTES).div_ceil(4096) * 4096,
+            )
+            .unwrap();
+        let wu_buf = emu
+            .alloc(
+                0,
+                ((o / 32) * (m / 32) * W8_TILE_BYTES).div_ceil(4096) * 4096,
+            )
+            .unwrap();
+        let y_full = emu.alloc(0, (t * o * 2).div_ceil(4096) * 4096).unwrap();
+        // Exact 4x-smaller output buffer for PRE_GATED!
+        let y_small = emu.alloc(0, (t * embd * 2).div_ceil(4096) * 4096).unwrap();
+
+        let mut seed = 0x51a7_4242u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        unsafe {
+            let xp = std::slice::from_raw_parts_mut(x_buf.ptr as *mut u16, t * k);
+            for v in xp.iter_mut() {
+                let u = ((next() & 0xff) as f32 / 127.5) - 1.0;
+                *v = f32_to_half(u * 0.9);
+            }
+            for (buf, nt) in [
+                (&wd_buf, (m / 32) * (k / 32)),
+                (&wu_buf, (o / 32) * (m / 32)),
+            ] {
+                let wp = std::slice::from_raw_parts_mut(buf.ptr, nt * W8_TILE_BYTES);
+                for ti in 0..nt {
+                    let rec = &mut wp[ti * W8_TILE_BYTES..(ti + 1) * W8_TILE_BYTES];
+                    for b in &mut rec[..W8_SCALE_OFF] {
+                        *b = ((next() % 201) as i32 - 100) as i8 as u8;
+                    }
+                    for j in 0..32 {
+                        let sc = f32_to_half(0.002 + (j as f32) * 0.0001).to_le_bytes();
+                        rec[W8_SCALE_OFF + 2 * j] = sc[0];
+                        rec[W8_SCALE_OFF + 2 * j + 1] = sc[1];
+                    }
+                }
+            }
+        }
+
+        let pg_args = HcChainArgs {
+            x_slot: x_buf.slot,
+            wd_slot: wd_buf.slot,
+            wu_slot: wu_buf.slot,
+            y_slot: y_small.slot,
+            r_tot: r_tot as u32,
+            k: k as u32,
+            m: m as u32,
+            o: o as u32,
+            scale_f32_bits: scale.to_bits(),
+            flags: HC_F_PRE_GATED,
+            ..Default::default()
+        };
+        assert!(emu
+            .hc_chain(
+                0,
+                &HcChainArgs {
+                    flags: HC_F_PRE_GATED | HC_F_SWIGLU,
+                    ..pg_args
+                }
+            )
+            .is_err());
+        assert!(emu.hc_chain(0, &HcChainArgs { o: 128, ..pg_args }).is_err());
+        assert!(emu
+            .hc_chain(
+                0,
+                &HcChainArgs {
+                    k: 96,
+                    o: 96,
+                    ..pg_args
+                }
+            )
+            .is_err());
+
+        // Compare legacy HC_CHAIN + host pre_gated mix vs fused HC_F_PRE_GATED
+        emu.hc_chain(
+            0,
+            &HcChainArgs {
+                y_slot: y_full.slot,
+                flags: 0,
+                ..pg_args
+            },
+        )
+        .unwrap();
+        emu.hc_chain(0, &pg_args).unwrap();
+
+        let x_u16 = read_u16(&x_buf, 0, t * k);
+        let gate_u16 = read_u16(&y_full, 0, t * o);
+        let got_u16 = read_u16(&y_small, 0, t * embd);
+        let nkt = k / 32;
+        for row in 0..t {
+            for d in 0..embd {
+                let mut sum = 0.0f32;
+                for s in 0..4 {
+                    let oo = s * embd + d;
+                    let xtile = (row / 32) * nkt + oo / 32;
+                    let xv = half_to_f32(x_u16[xtile * TILE_ELMS + tile_idx(row, oo)]);
+                    let gtile = (oo / 32) * r_tot + row / 32;
+                    let gv = half_to_f32(gate_u16[gtile * TILE_ELMS + tile_idx(row, oo)]);
+                    let sig = 1.0f32 / (1.0f32 + (-gv).exp());
+                    sum += xv * sig;
+                }
+                let expected = f32_to_half(0.25f32 * sum);
+                let ytile = (d / 32) * r_tot + row / 32;
+                let got = got_u16[ytile * TILE_ELMS + tile_idx(row, d)];
+                assert_eq!(got, expected, "PRE_GATED mismatch at ({row}, {d})");
+            }
+        }
+
+        // 3. HC_F_SWIGLU parity vs 2 separate W8 GEMMs + SwiGLU
+        let wd2_buf = emu
+            .alloc(
+                0,
+                ((2 * m / 32) * (k / 32) * W8_TILE_BYTES).div_ceil(4096) * 4096,
+            )
+            .unwrap();
+        let gu_out = emu.alloc(0, (t * 2 * m * 2).div_ceil(4096) * 4096).unwrap();
+        let act_buf = emu.alloc(0, (t * m * 2).div_ceil(4096) * 4096).unwrap();
+        let y_sw_ref = emu.alloc(0, (t * o * 2).div_ceil(4096) * 4096).unwrap();
+        let y_sw_got = emu.alloc(0, (t * o * 2).div_ceil(4096) * 4096).unwrap();
+        unsafe {
+            let nt = (2 * m / 32) * (k / 32);
+            let wp = std::slice::from_raw_parts_mut(wd2_buf.ptr, nt * W8_TILE_BYTES);
+            for ti in 0..nt {
+                let rec = &mut wp[ti * W8_TILE_BYTES..(ti + 1) * W8_TILE_BYTES];
+                for b in &mut rec[..W8_SCALE_OFF] {
+                    *b = ((next() % 201) as i32 - 100) as i8 as u8;
+                }
+                for j in 0..32 {
+                    let sc = f32_to_half(0.002 + (j as f32) * 0.0001).to_le_bytes();
+                    rec[W8_SCALE_OFF + 2 * j] = sc[0];
+                    rec[W8_SCALE_OFF + 2 * j + 1] = sc[1];
+                }
+            }
+        }
+        // Reference: GEMM(x, wd2[2*m, k]) -> SwiGLU -> GEMM(act, wu[o, m], ycol=1)
+        emu.gemm(
+            0,
+            &GemmArgs {
+                x_slot: x_buf.slot,
+                w_slot: wd2_buf.slot,
+                y_slot: gu_out.slot,
+                t: t as u32,
+                k: k as u32,
+                o: (2 * m) as u32,
+                flags: GF_W8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gu_u16 = read_u16(&gu_out, 0, t * 2 * m);
+        let nmt = m / 32;
+        let mut act_u16 = vec![0u16; t * m];
+        for row in 0..t {
+            for mm in 0..m {
+                let gtile = (row / 32) * (2 * nmt) + mm / 32;
+                let utile = (row / 32) * (2 * nmt) + (nmt + mm / 32);
+                let g = half_to_f32(gu_u16[gtile * TILE_ELMS + tile_idx(row, mm)]);
+                let u = half_to_f32(gu_u16[utile * TILE_ELMS + tile_idx(row, mm)]);
+                let v = f32_to_half((g / (1.0f32 + (-g).exp())) * u);
+                let atile = (row / 32) * nmt + mm / 32;
+                act_u16[atile * TILE_ELMS + tile_idx(row, mm)] = v;
+            }
+        }
+        write_u16(&act_buf, 0, &act_u16);
+        emu.gemm(
+            0,
+            &GemmArgs {
+                x_slot: act_buf.slot,
+                w_slot: wu_buf.slot,
+                y_slot: y_sw_ref.slot,
+                t: t as u32,
+                k: m as u32,
+                o: o as u32,
+                flags: GF_W8 | GF_YCOL,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        emu.hc_chain(
+            0,
+            &HcChainArgs {
+                x_slot: x_buf.slot,
+                wd_slot: wd2_buf.slot,
+                wu_slot: wu_buf.slot,
+                y_slot: y_sw_got.slot,
+                r_tot: r_tot as u32,
+                k: k as u32,
+                m: m as u32,
+                o: o as u32,
+                scale_f32_bits: 1.0f32.to_bits(),
+                flags: HC_F_SWIGLU,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_u16(&y_sw_got, 0, t * o),
+            read_u16(&y_sw_ref, 0, t * o),
+            "HC_F_SWIGLU must match 2-GEMM + SwiGLU bit-for-bit in Emu"
+        );
     }
 }
