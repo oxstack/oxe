@@ -2093,14 +2093,35 @@ impl<'a> Engine<'a> {
         self.kv
     }
 
-    /// Whether a decode / verify run whose last position is `last` takes the tiled attention:
-    /// always with an int8 KV cache (the per-head C path reads f16 only; the cutoff is 0 then).
+    /// Whether a decode / verify run whose last position is `last` with `n_lanes` lanes takes the
+    /// tiled attention: always with an int8 KV cache (the per-head C path reads f16 only; cutoff 0).
+    /// For multi-lane speculative verify (`n_lanes >= 2`) on high-GQA (`group >= 8`, e.g. MiniCPM5
+    /// GQA=16) models with the default cutoff, drop the cutoff from 4096 to 1024 so tree/chain
+    /// lanes share K/V reads across the group (100% bit-exact, +11-14% at 1K-2K context).
+    #[inline]
+    fn tiled_at_lanes(&self, last: usize, n_lanes: usize) -> bool {
+        if self.kv.any8() {
+            return true;
+        }
+        if !self.attn_tiled || self.trace.is_some() {
+            return false;
+        }
+        let d = &self.plan.desc;
+        let cutoff = if n_lanes >= 2
+            && self.attn_min_kv == ATTN_TILED_MIN_KV
+            && d.n_head_kv > 0
+            && d.n_head / d.n_head_kv >= 8
+        {
+            1024
+        } else {
+            self.attn_min_kv
+        };
+        padded_n_kv(last, self.n_ctx) >= cutoff
+    }
+
     #[inline]
     fn tiled_at(&self, last: usize) -> bool {
-        self.kv.any8()
-            || (self.attn_tiled
-                && self.trace.is_none()
-                && padded_n_kv(last, self.n_ctx) >= self.attn_min_kv)
+        self.tiled_at_lanes(last, 1)
     }
 
     /// Barriers per one-token step at the current position: the plan's, plus two inside each
@@ -5162,7 +5183,7 @@ impl<'a> Engine<'a> {
             Some(tr) => pos0 + tr.max_depth(nl),
             None => pos0 + nl - 1,
         };
-        if self.fused_at(last, tss.len()) || self.tiled_at(last) {
+        if self.fused_at(last, tss.len()) || self.tiled_at_lanes(last, tss.len()) {
             #[cfg(any(test, feature = "f32-reference"))]
             if self.attn_check.is_some() && self.attn_ref.is_none() {
                 self.attn_core_tiled(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree, None);

@@ -4070,7 +4070,7 @@ impl Qwen4Experts {
                 st.d.ptr.add(w.args.d_off as usize).cast(),
                 w.descs.len(),
             );
-            if let Err(e) = (&*self.npu.unwrap()).launch_moe_ffn(w.args) {
+            if let Err(e) = (&*self.npu.unwrap()).launch_moe_ffn_on(st.x.session as usize, w.args) {
                 eprintln!("qwen4-npu: MoE wave {idx} launch fallback: {e}");
                 w.failed.store(true, Release);
             }
@@ -5104,7 +5104,7 @@ impl Qwen4Experts {
                                     g.down_layout.npu_moe_kind(),
                                 ) {
                                     let npu = &*npu_ptr;
-                                    if let Some(staging) = npu.moe_staging() {
+                                    if let Some(staging) = npu.moe_staging_for_layer(l) {
                                         let (w0_start, w0_end) = sh.b_wave_bounds[0];
                                         sh.moe_waves = plan_moe_waves(
                                             &sh.b_pairs[w0_start..w0_end],

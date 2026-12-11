@@ -692,7 +692,7 @@ struct AsyncSlot {
     job: Option<AsyncDenseJob>,
     in_flight: bool,
     result: Option<Result<NpuOut, String>>,
-    moe_queue: VecDeque<oxn::MoeFfnArgs>,
+    moe_queue: VecDeque<(usize, oxn::MoeFfnArgs)>,
     moe_in_flight: usize,
     moe_results: VecDeque<Result<oxn::GemmStats, String>>,
     shutdown: bool,
@@ -847,7 +847,8 @@ pub struct Qwen4NpuPrefill {
     hc_out_act_hits: AtomicU64,
     pd_usage: Arc<PdUsage>,
     linears: HashMap<String, NpuLinear>,
-    moe: Option<MoeStaging>,
+    moe: Vec<Option<MoeStaging>>,
+    n_trunk_layers: usize,
     moe_slab_supported: bool,
     hc_chain_supported: bool,
     hc_pre_gated_supported: bool,
@@ -1441,24 +1442,25 @@ impl Qwen4NpuPrefill {
                 direct_act_enabled
             );
         }
-        // With OXN_OP_RESMODE HOLD handoff, MoE FFN offload works across both single-session
-        // and multi-session PDs. Place staging on the session with the most free IOVA headroom
-        // using strict power-of-2 slabs (16 MiB x/y, 64->32 MiB w in multi-session) and roll back
-        // any partial allocations cleanly so init never fails or leaks IOVA.
-        let moe = if ctx.supports_moe_ffn() {
-            Self::try_alloc_moe_staging(&ctx, &pd_usage, moe_slab_supported)
+        // Allocate per-session MoE FFN staging so every transformer layer runs dense + HC_CHAIN +
+        // MoE FFN on its OWN contiguous CDSP session with ZERO cross-session `OXN_OP_RESMODE`
+        // VTCM/HMX ping-pong. Roll back any partial allocations cleanly so init never leaks IOVA.
+        let moe_env_on = std::env::var("OXE_NPU_MOE")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let moe = if moe_env_on && ctx.supports_moe_ffn() {
+            Self::try_alloc_moe_staging_all(&ctx, &pd_usage, moe_slab_supported)
         } else {
-            None
+            vec![None; ns]
         };
 
-        let moe_session = moe.map(|m| m.x.session as usize).unwrap_or(0);
         let act_bufs = Self::collect_act_bufs(&ctx);
         let next_act_buf = (0..act_bufs.len())
             .map(|_| CacheLine(AtomicUsize::new(0)))
             .collect();
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Self::spawn_async_worker(Arc::clone(&ctx), moe_session);
+            Self::spawn_async_worker(Arc::clone(&ctx));
         Ok(Box::new(Self {
             ctx,
             act_bufs,
@@ -1474,6 +1476,7 @@ impl Qwen4NpuPrefill {
             pd_usage,
             linears,
             moe,
+            n_trunk_layers,
             moe_slab_supported,
             hc_chain_supported,
             hc_pre_gated_supported,
@@ -1503,54 +1506,86 @@ impl Qwen4NpuPrefill {
         }))
     }
 
+    fn try_alloc_moe_staging_on(
+        ctx: &NpuCtx,
+        moe_sess: usize,
+        w_pref: usize,
+        w_min: usize,
+        xy_bytes: usize,
+    ) -> Result<MoeStaging, String> {
+        let mut allocated = Vec::<oxn::Buf>::with_capacity(4);
+        let alloc_res = (|| -> Result<MoeStaging, String> {
+            // Allocate the largest buffer (`w`) first so refusal fails fast without churn.
+            let w = ctx.alloc_aux_buf_adaptive(moe_sess, w_pref, w_min)?;
+            allocated.push(w);
+            let x = ctx.alloc_aux_buf(moe_sess, xy_bytes)?;
+            allocated.push(x);
+            let y = ctx.alloc_aux_buf(moe_sess, xy_bytes)?;
+            allocated.push(y);
+            let d = ctx.alloc_aux_buf(moe_sess, 64 << 10)?;
+            allocated.push(d);
+            Ok(MoeStaging { x, w, y, d })
+        })();
+        if alloc_res.is_err() {
+            while let Some(buf) = allocated.pop() {
+                let _ = ctx.free_aux_buf(buf);
+            }
+        }
+        alloc_res
+    }
+
+    fn try_alloc_moe_staging_all(
+        ctx: &NpuCtx,
+        _pd_usage: &PdUsage,
+        moe_slab_supported: bool,
+    ) -> Vec<Option<MoeStaging>> {
+        let ns = ctx.sessions();
+        // Multi-session PDs allocate compact strict power-of-2 staging (32->16 MiB w + 16 MiB x/y
+        // = 64 MiB) on EVERY session so each layer runs dense + MoE on its OWN session with zero
+        // cross-session `OXN_OP_RESMODE` ping-pong.
+        let (w_pref, w_min, xy_bytes) = if ns > 1 {
+            (32 << 20, 16 << 20, 16 << 20)
+        } else {
+            (128 << 20, 32 << 20, 32 << 20)
+        };
+        let mut out = Vec::with_capacity(ns);
+        let mut enabled_sessions = Vec::new();
+        let mut total_mib = 0usize;
+        let mut last_err = String::new();
+        for s in 0..ns {
+            match Self::try_alloc_moe_staging_on(ctx, s, w_pref, w_min, xy_bytes) {
+                Ok(m) => {
+                    total_mib += (m.x.len + m.w.len + m.y.len) >> 20;
+                    enabled_sessions.push(s);
+                    out.push(Some(m));
+                }
+                Err(e) => {
+                    last_err = e;
+                    out.push(None);
+                }
+            }
+        }
+        if !enabled_sessions.is_empty() {
+            eprintln!(
+                "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sessions={:?}/{}, {} MiB staging total, zero_copy_slab={})",
+                enabled_sessions, ns, total_mib, moe_slab_supported
+            );
+        } else {
+            eprintln!("qwen4-npu: MoE staging alloc skipped ({last_err}); dense-only NPU");
+        }
+        out
+    }
+
+    #[cfg(test)]
     fn try_alloc_moe_staging(
         ctx: &NpuCtx,
         pd_usage: &PdUsage,
         moe_slab_supported: bool,
     ) -> Option<MoeStaging> {
-        let ns = ctx.sessions();
-        let mut sessions: Vec<usize> = (0..ns).collect();
-        sessions.sort_by_key(|&s| (pd_usage.reserved_bytes(s), s));
-        let (w_pref, w_min, xy_bytes) = if ns > 1 {
-            (64 << 20, 32 << 20, 16 << 20)
-        } else {
-            (128 << 20, 32 << 20, 32 << 20)
-        };
-        let mut last_err = String::new();
-        for moe_sess in sessions {
-            let mut allocated = Vec::<oxn::Buf>::with_capacity(4);
-            let alloc_res = (|| -> Result<MoeStaging, String> {
-                // Allocate the largest buffer (`w`) first so refusal fails fast without churn.
-                let w = ctx.alloc_aux_buf_adaptive(moe_sess, w_pref, w_min)?;
-                allocated.push(w);
-                let x = ctx.alloc_aux_buf(moe_sess, xy_bytes)?;
-                allocated.push(x);
-                let y = ctx.alloc_aux_buf(moe_sess, xy_bytes)?;
-                allocated.push(y);
-                let d = ctx.alloc_aux_buf(moe_sess, 64 << 10)?;
-                allocated.push(d);
-                Ok(MoeStaging { x, w, y, d })
-            })();
-            match alloc_res {
-                Ok(m) => {
-                    eprintln!(
-                        "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sess={}, {} MiB staging, zero_copy_slab={})",
-                        moe_sess,
-                        (m.x.len + m.w.len + m.y.len) >> 20,
-                        moe_slab_supported
-                    );
-                    return Some(m);
-                }
-                Err(e) => {
-                    while let Some(buf) = allocated.pop() {
-                        let _ = ctx.free_aux_buf(buf);
-                    }
-                    last_err = e;
-                }
-            }
-        }
-        eprintln!("qwen4-npu: MoE staging alloc skipped ({last_err}); dense-only NPU");
-        None
+        Self::try_alloc_moe_staging_all(ctx, pd_usage, moe_slab_supported)
+            .into_iter()
+            .flatten()
+            .next()
     }
 
     fn collect_act_bufs(ctx: &NpuCtx) -> Vec<[oxn::Buf; 2]> {
@@ -1569,7 +1604,6 @@ impl Qwen4NpuPrefill {
 
     fn spawn_async_worker(
         ctx: Arc<Mutex<NpuCtx>>,
-        moe_session: usize,
     ) -> (
         Arc<Mutex<AsyncSlot>>,
         Arc<Condvar>,
@@ -1590,7 +1624,7 @@ impl Qwen4NpuPrefill {
             .spawn(move || loop {
                 enum Work {
                     Dense(AsyncDenseJob),
-                    Moe(oxn::MoeFfnArgs),
+                    Moe(usize, oxn::MoeFfnArgs),
                 }
                 let work = {
                     let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
@@ -1603,11 +1637,11 @@ impl Qwen4NpuPrefill {
                     if let Some(job) = s.job.take() {
                         Work::Dense(job)
                     } else {
-                        Work::Moe(
-                            s.moe_queue
-                                .pop_front()
-                                .expect("moe_queue checked non-empty"),
-                        )
+                        let (sess, args) = s
+                            .moe_queue
+                            .pop_front()
+                            .expect("moe_queue checked non-empty");
+                        Work::Moe(sess, args)
                     }
                 };
                 match work {
@@ -1645,7 +1679,7 @@ impl Qwen4NpuPrefill {
                         done_bg.store(true, Ordering::Release);
                         cv_bg.notify_all();
                     }
-                    Work::Moe(args) => {
+                    Work::Moe(moe_session, args) => {
                         let res = match ctx.lock() {
                             Ok(guard) => guard.run_moe_ffn(moe_session, &args),
                             Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
@@ -1692,13 +1726,25 @@ impl Qwen4NpuPrefill {
         if self.failed.load(Ordering::Acquire) {
             return None;
         }
-        self.moe
+        self.moe.iter().copied().flatten().next()
+    }
+
+    /// Return the session-local MoE staging buffer for transformer layer `layer`, matching its
+    /// contiguous CDSP dense session so dense + MoE never bounce across sessions.
+    pub fn moe_staging_for_layer(&self, layer: usize) -> Option<MoeStaging> {
+        if self.failed.load(Ordering::Acquire) || self.moe.is_empty() {
+            return None;
+        }
+        let s = contiguous_layer_session(layer as i32, self.n_trunk_layers, self.moe.len());
+        self.moe.get(s).copied().flatten()
     }
 
     /// True when the loaded accelerator skeleton supports `MOE_F_PER_EXPERT_WSLOT` (zero-copy
     /// multi-slab hot-expert weights) and MoE staging is active.
     pub fn supports_moe_ffn_slab(&self) -> bool {
-        !self.failed.load(Ordering::Acquire) && self.moe.is_some() && self.moe_slab_supported
+        !self.failed.load(Ordering::Acquire)
+            && self.moe.iter().any(Option::is_some)
+            && self.moe_slab_supported
     }
 
     /// True when the loaded accelerator skeleton supports `OXN_OP_HC_CHAIN` (in-VTCM `hc_down -> scale*SiLU -> hc_up`).
@@ -1805,85 +1851,135 @@ impl Qwen4NpuPrefill {
         {
             return Ok(Vec::new());
         }
-        let moe_sess = self.moe.map(|m| m.x.session as usize).unwrap_or(0);
+        let ns = self.moe.len().max(1);
+        // Every session must have MoE staging so every layer's zero-copy hot-expert slab lives on
+        // the SAME session that executes its MoE FFN (never referencing another PD's slot ID!).
+        if !self.moe.iter().all(Option::is_some) {
+            return Ok(Vec::new());
+        }
         let pd_cap = pd_cap.min(MAX_PD_BYTES);
-        let reserved = self.pd_usage.reserved_bytes(moe_sess);
-        let used_slots = self.pd_usage.used_slots(moe_sess);
-        let avail_bytes = pd_cap.saturating_sub(reserved);
-        let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
-        let eff_max_slab = if self.act_bufs.len() > 1 {
+        let eff_max_slab = if ns > 1 {
             max_slab_bytes.min(32 << 20)
         } else {
             max_slab_bytes
         }
         .min(oxn::MAX_SLOT_BYTES);
-        let (hot_n, slabs) = plan_hot_slabs(
-            layer_slot_bytes,
-            max_slots_per_layer,
-            avail_bytes,
-            avail_slots,
-            eff_max_slab,
-        );
-        if hot_n == 0 || slabs.is_empty() {
-            return Ok(Vec::new());
+        let n_layers = layer_slot_bytes.len();
+        let n_trunk = self.n_trunk_layers.max(n_layers);
+
+        // Partition contiguous layer ranges across sessions and compute the uniform maximum
+        // `hot_n` that fits in EVERY session's remaining IOVA & slot budget.
+        let mut sess_ranges: Vec<(usize, usize)> = Vec::with_capacity(ns);
+        let mut l_cur = 0usize;
+        for s in 0..ns {
+            let l_start = l_cur;
+            while l_cur < n_layers && contiguous_layer_session(l_cur as i32, n_trunk, ns) == s {
+                l_cur += 1;
+            }
+            sess_ranges.push((l_start, l_cur));
         }
+        let mut uniform_hot_n = max_slots_per_layer;
+        for (s, &(l0, l1)) in sess_ranges.iter().enumerate() {
+            if l0 >= l1 {
+                continue;
+            }
+            let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
+            let avail_slots = oxn::MAX_SLOTS.saturating_sub(self.pd_usage.used_slots(s));
+            let (hn, _) = plan_hot_slabs(
+                &layer_slot_bytes[l0..l1],
+                uniform_hot_n,
+                avail_bytes,
+                avail_slots,
+                eff_max_slab,
+            );
+            uniform_hot_n = uniform_hot_n.min(hn);
+            if uniform_hot_n == 0 {
+                return Ok(Vec::new());
+            }
+        }
+
         let ctx = self
             .ctx
             .lock()
             .map_err(|_| "qwen4-npu: ctx mutex poisoned")?;
-        let mut slices = Vec::with_capacity(layer_slot_bytes.len());
-        let mut allocated_slabs = Vec::with_capacity(slabs.len());
+        let mut slices = Vec::with_capacity(n_layers);
+        let mut allocated_slabs = Vec::new();
         let mut total_hot_bytes = 0usize;
-        for &(l0, l1, slab_bytes) in &slabs {
-            let buf = match ctx.alloc_aux_buf(moe_sess, slab_bytes) {
-                Ok(b) => {
-                    allocated_slabs.push(b);
-                    b
-                }
-                Err(e) => {
-                    // Roll back any partial hot-expert slabs in LIFO order so zero IOVA leaks,
-                    // and NEVER latch `self.failed`: the live Hexagon dense + HC_CHAIN + staged
-                    // MoE session remains 100% healthy!
-                    while let Some(prev) = allocated_slabs.pop() {
-                        let _ = ctx.free_aux_buf(prev);
-                    }
-                    return Err(format!(
-                        "qwen4-npu: hot-expert rpcmem slab ({slab_bytes} B for layers {l0}..{l1}) failed: {e}"
-                    ));
-                }
-            };
-            total_hot_bytes += slab_bytes;
-            let mut off = 0usize;
-            for &slot_bytes in &layer_slot_bytes[l0..l1] {
-                let layer_bytes = hot_n * slot_bytes;
-                // SAFETY: `off + layer_bytes <= slab_bytes == buf.len`.
-                let ptr = unsafe { buf.ptr.add(off) };
-                slices.push(MoeHotSlice {
-                    slab_slot: buf.slot,
-                    slab_off: off as u32,
-                    ptr,
-                    slots: hot_n,
-                    slot_bytes,
-                });
-                off += layer_bytes;
+        let mut total_slabs = 0usize;
+        for (s, &(l0, l1)) in sess_ranges.iter().enumerate() {
+            if l0 >= l1 {
+                continue;
             }
-            debug_assert_eq!(off, slab_bytes);
+            let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
+            let avail_slots = oxn::MAX_SLOTS.saturating_sub(self.pd_usage.used_slots(s));
+            let (hn, slabs) = plan_hot_slabs(
+                &layer_slot_bytes[l0..l1],
+                uniform_hot_n,
+                avail_bytes,
+                avail_slots,
+                eff_max_slab,
+            );
+            if hn != uniform_hot_n || slabs.is_empty() {
+                while let Some(prev) = allocated_slabs.pop() {
+                    let _ = ctx.free_aux_buf(prev);
+                }
+                return Ok(Vec::new());
+            }
+            for &(rel_l0, rel_l1, slab_bytes) in &slabs {
+                let buf = match ctx.alloc_aux_buf(s, slab_bytes) {
+                    Ok(b) => {
+                        allocated_slabs.push(b);
+                        b
+                    }
+                    Err(e) => {
+                        while let Some(prev) = allocated_slabs.pop() {
+                            let _ = ctx.free_aux_buf(prev);
+                        }
+                        return Err(format!(
+                            "qwen4-npu: hot-expert rpcmem slab (s={s}, {slab_bytes} B for layers {}..{}) failed: {e}",
+                            l0 + rel_l0,
+                            l0 + rel_l1
+                        ));
+                    }
+                };
+                total_hot_bytes += slab_bytes;
+                total_slabs += 1;
+                let mut off = 0usize;
+                for &slot_bytes in &layer_slot_bytes[l0 + rel_l0..l0 + rel_l1] {
+                    let layer_bytes = uniform_hot_n * slot_bytes;
+                    // SAFETY: `off + layer_bytes <= slab_bytes == buf.len`.
+                    let ptr = unsafe { buf.ptr.add(off) };
+                    slices.push(MoeHotSlice {
+                        slab_slot: buf.slot,
+                        slab_off: off as u32,
+                        ptr,
+                        slots: uniform_hot_n,
+                        slot_bytes,
+                    });
+                    off += layer_bytes;
+                }
+                debug_assert_eq!(off, slab_bytes);
+            }
         }
+        let max_pd = (0..ns)
+            .map(|s| self.pd_usage.reserved_bytes(s))
+            .max()
+            .unwrap_or(0);
+        let max_slots = (0..ns)
+            .map(|s| self.pd_usage.used_slots(s))
+            .max()
+            .unwrap_or(0);
         eprintln!(
-            "qwen4-npu: zero-copy hot-expert rpcmem tier enabled ({hot_n} slots/layer x {} layers = {:.2} GiB in {} slabs, sess={}, PD {:.2}/{:.2} GiB, {}/{} slots)",
-            layer_slot_bytes.len(),
+            "qwen4-npu: zero-copy hot-expert rpcmem tier enabled ({uniform_hot_n} slots/layer x {n_layers} layers = {:.2} GiB in {total_slabs} slabs across {ns} sessions, max PD {:.2}/{:.2} GiB, {max_slots}/{} slots)",
             total_hot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            slabs.len(),
-            moe_sess,
-            self.pd_usage.reserved_bytes(moe_sess) as f64 / (1024.0 * 1024.0 * 1024.0),
+            max_pd as f64 / (1024.0 * 1024.0 * 1024.0),
             MAX_PD_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
-            self.pd_usage.used_slots(moe_sess),
             oxn::MAX_SLOTS,
         );
         Ok(slices)
     }
 
-    pub fn launch_moe_ffn(&self, args: oxn::MoeFfnArgs) -> Result<(), String> {
+    pub fn launch_moe_ffn_on(&self, session: usize, args: oxn::MoeFfnArgs) -> Result<(), String> {
         if self.failed.load(Ordering::Acquire) {
             return Err("qwen4-npu: fault latched".into());
         }
@@ -1892,9 +1988,17 @@ impl Qwen4NpuPrefill {
             .lock()
             .expect("qwen4-npu: async_slot poisoned");
         s.moe_in_flight += 1;
-        s.moe_queue.push_back(args);
+        s.moe_queue.push_back((session, args));
         self.async_cv.notify_all();
         Ok(())
+    }
+
+    pub fn launch_moe_ffn(&self, args: oxn::MoeFfnArgs) -> Result<(), String> {
+        let sess = self
+            .moe_staging()
+            .map(|m| m.x.session as usize)
+            .unwrap_or(0);
+        self.launch_moe_ffn_on(sess, args)
     }
 
     pub fn wait_moe_ffn(&self) -> Result<oxn::GemmStats, String> {
@@ -1990,7 +2094,7 @@ impl Qwen4NpuPrefill {
         let hc_out_buf = vec![None; act_bufs.len()];
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Self::spawn_async_worker(Arc::clone(&ctx), 0);
+            Self::spawn_async_worker(Arc::clone(&ctx));
         Box::new(Self {
             ctx,
             act_bufs,
@@ -2005,7 +2109,8 @@ impl Qwen4NpuPrefill {
             hc_out_act_hits: AtomicU64::new(0),
             pd_usage,
             linears: HashMap::new(),
-            moe,
+            moe: vec![moe],
+            n_trunk_layers: 1,
             moe_slab_supported,
             hc_chain_supported,
             hc_pre_gated_supported,
@@ -4874,7 +4979,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -4905,7 +5010,8 @@ mod tests {
             min_tokens: 64,
             fmt: WFmt::W8,
             placed_bytes: o * k,
-            moe: None,
+            moe: vec![None],
+            n_trunk_layers: 1,
             moe_slab_supported: false,
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
@@ -5166,7 +5272,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -5181,7 +5287,8 @@ mod tests {
                 hc_out_act_hits: AtomicU64::new(0),
                 pd_usage,
                 linears: HashMap::new(),
-                moe,
+                moe: vec![moe],
+                n_trunk_layers: 1,
                 moe_slab_supported,
                 hc_chain_supported,
                 hc_pre_gated_supported,
@@ -5343,7 +5450,7 @@ mod tests {
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -5374,7 +5481,8 @@ mod tests {
             min_tokens: 32,
             fmt: WFmt::W8,
             placed_bytes: o * k,
-            moe: None,
+            moe: vec![None],
+            n_trunk_layers: 1,
             moe_slab_supported: false,
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
@@ -5599,7 +5707,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -5630,7 +5738,8 @@ mod tests {
                 min_tokens: 32,
                 fmt: WFmt::W8,
                 placed_bytes: m * k + o * m,
-                moe: None,
+                moe: vec![None],
+                n_trunk_layers: 1,
                 moe_slab_supported: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
@@ -5972,7 +6081,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -6003,7 +6112,8 @@ mod tests {
                 min_tokens: 32,
                 fmt: WFmt::W8,
                 placed_bytes: 0,
-                moe: None,
+                moe: vec![None],
+                n_trunk_layers: 1,
                 moe_slab_supported: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
@@ -6704,7 +6814,7 @@ mod tests {
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), 0);
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
             Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
@@ -6719,7 +6829,8 @@ mod tests {
                 hc_out_act_hits: AtomicU64::new(0),
                 pd_usage,
                 linears,
-                moe: None,
+                moe: vec![None],
+                n_trunk_layers: 1,
                 moe_slab_supported: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
@@ -7160,18 +7271,21 @@ mod tests {
             .map(|s| ctx.alloc_aux_buf(s, 2 * QWEN4_NPU_HC_OUT_HALF_BYTES).ok())
             .collect();
         assert!(hc_out_buf.iter().all(Option::is_some));
-        let moe = Qwen4NpuPrefill::try_alloc_moe_staging(&ctx, &pd_usage, true);
-        let moe_st = moe.expect("multi-session MoE staging should succeed");
+        let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true);
+        assert!(
+            moe.iter().all(Option::is_some),
+            "all 3 sessions should allocate MoE staging"
+        );
+        let moe_st = moe[0].expect("multi-session MoE staging should succeed");
         assert_eq!(moe_st.x.len, 16 << 20);
         assert_eq!(moe_st.y.len, 16 << 20);
-        assert!(moe_st.w.len == 64 << 20 || moe_st.w.len == 32 << 20);
-        let moe_sess = moe_st.x.session as usize;
+        assert!(moe_st.w.len == 32 << 20 || moe_st.w.len == 16 << 20);
 
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let next_act_buf = (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect();
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
-            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx), moe_sess);
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
         let npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
@@ -7187,6 +7301,7 @@ mod tests {
             pd_usage,
             linears,
             moe,
+            n_trunk_layers: 40,
             moe_slab_supported: true,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,

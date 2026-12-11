@@ -7001,6 +7001,8 @@ impl DsparkDriver {
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
+        self.cost_model =
+            SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
         self.last = None;
     }
 
@@ -13311,6 +13313,8 @@ impl DFlash2Driver {
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
+        self.cost_model =
+            SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
         self.last = None;
     }
 

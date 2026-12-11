@@ -2015,7 +2015,17 @@ impl Qwen4Engine {
             let sam_enabled = model::dflash::sam_enabled_from_env();
             let tree_enabled = model::dflash::dflash2_tree_enabled_from_env();
             let hybrid_tree_enabled = dflash2_hybrid_tree_from_env();
-            let two_block_enabled = model::dflash::spec_2block_enabled_from_env();
+            // On 256-expert Qwen4-35B-A3B, 2-block chaining (`T = 9..15`) activates ~2x more
+            // unique experts per verify step than 1-block (`T <= 8`) and hurts code decode; keep
+            // 2-block opt-in via explicit `OXE_SPEC_2BLOCK=1` on Qwen4 (SAM-15 still uses T <= 16).
+            let two_block_enabled = matches!(
+                std::env::var("OXE_SPEC_2BLOCK")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "true" | "on" | "yes"
+            );
             let hot_vocab = DFlash2HotVocab::from_env(qwen4exp::model::N_VOCAB);
             let tree_tau_stop = std::env::var("OXE_DFLASH2_TREE_TAU_STOP")
                 .ok()

@@ -425,7 +425,7 @@ impl Backend for BoundedBackend {
     }
     fn free_last(&mut self, buf: oxn::Buf) -> Result<(), String> {
         self.inner.free_last(buf)?;
-        let s = buf.session;
+        let s = buf.session as usize;
         if let Some(res) = self.usage.reserved.get(s) {
             let cur = res.load(Ordering::Acquire);
             res.store(cur.saturating_sub(buf.len), Ordering::Release);
@@ -2413,13 +2413,20 @@ impl Prefill {
             inner: backend,
             usage: Arc::clone(&pd_usage),
         });
-        let act_bytes = if cfg.act_bytes == 0 {
-            DEFAULT_ACT_BYTES
+        let act_bytes = if cfg.act_bytes == 0 || cfg.act_bytes == DEFAULT_ACT_BYTES {
+            if plan.desc.has_moe_ffn() && plan.desc.n_embd <= 4096 {
+                DEFAULT_ACT_BYTES
+            } else {
+                24usize << 20
+            }
         } else {
             cfg.act_bytes
         };
         let out_bytes = if cfg.out_bytes == 0 || cfg.out_bytes == DEFAULT_OUT_BYTES {
-            if ns > 1 || (plan.desc.has_moe_ffn() && plan.desc.n_embd <= 4096) {
+            // Compact output staging to strict power-of-2 32 MiB for MoE models with
+            // `n_embd <= 4096` (saves 96 MiB IOVA on MiniCPM5 for zero-copy hot-expert slabs),
+            // while keeping 64 MiB for wide dense models (e.g. Nanbeige fused gate+up O=21504).
+            if plan.desc.has_moe_ffn() && plan.desc.n_embd <= 4096 {
                 32usize << 20
             } else {
                 DEFAULT_OUT_BYTES
@@ -2462,11 +2469,12 @@ impl Prefill {
         let moe_supported = moe_want && moe_hw_ok;
         let moe_slab_supported = moe_supported && ctx.supports_moe_ffn_slab();
         let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
-        // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) works across `ns >= 1`
-        // with contiguous-range per-session slabs and per-session staging (unblocks Nanbeige4.3-3B
-        // across multi-session Purwa PDs without falling back to CPU SwiGLU).
+        // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) shines on single-session
+        // PDs (`ns == 1`, zero host SwiGLU traffic, all 22 blocks in 1 PD). On multi-session Purwa
+        // PDs (`ns > 1`), native Q6_K `OXN_OP_GEMM` fits all 132 linears in 3 sessions instead of
+        // 5 sessions and avoids dropping `attn_k`/`attn_v` to CPU.
         let dense_q6k_plan = if !plan.desc.has_moe_ffn()
-            && moe_hw_cap
+            && moe_hw_ok
             && ctx.supports_moe_ffn_slab()
             && ctx.supports_moe_ffn_q6k()
         {
@@ -6962,21 +6970,19 @@ mod tests {
             .unwrap();
         let st = eng.npu_prefill_stats().unwrap();
         assert!(st.first_error.is_none(), "{:?}", st.first_error);
-        assert!(st.moe_enabled, "4-session dense_q6k must be enabled");
         assert!(
-            st.moe_calls >= 8,
-            "expected >= 8 dense_q6k calls across 4 blocks x 2 loops, got {}",
-            st.moe_calls
+            !st.moe_enabled,
+            "multi-session dense models stay on native Q6_K OXN_OP_GEMM (3 sessions vs 5)"
+        );
+        assert!(
+            st.calls >= 8,
+            "expected >= 8 dense NPU calls across 4 blocks x 2 loops, got {}",
+            st.calls
         );
         for s in 0..4 {
             assert!(
-                moe_calls[s].load(Ordering::Relaxed) >= 2,
-                "session {s} expected >= 2 dense_q6k calls (2 loops), got {}",
-                moe_calls[s].load(Ordering::Relaxed)
-            );
-            assert!(
-                dense_calls[s].load(Ordering::Relaxed) >= 2,
-                "session {s} expected >= 2 dense attention calls, got {}",
+                dense_calls[s].load(Ordering::Relaxed) >= 4,
+                "session {s} expected >= 4 contiguous dense calls (2 loops), got {}",
                 dense_calls[s].load(Ordering::Relaxed)
             );
             assert!(
@@ -7042,9 +7048,9 @@ mod tests {
             "4-sess vs 1-sess hidden cos {hid_4_vs_1:.7} < 0.999999"
         );
 
-        // Also verify `verify_dense_ffn` executes `dense_q6k` on all 4 sessions!
+        // Also verify `verify` executes contiguous native Q6_K dense GEMM across all 4 sessions!
         let verify_toks = [3u32, 9, 15, 21, 27, 33, 39, 45];
-        let moe_before: Vec<usize> = moe_calls
+        let dense_before: Vec<usize> = dense_calls
             .iter()
             .map(|c| c.load(Ordering::Relaxed))
             .collect();
@@ -7053,8 +7059,8 @@ mod tests {
         let npu_1s_v = eng_1s.verify(&pool, &verify_toks);
         for s in 0..4 {
             assert!(
-                moe_calls[s].load(Ordering::Relaxed) >= moe_before[s] + 2,
-                "verify_dense_ffn did not dispatch dense_q6k on session {s}"
+                dense_calls[s].load(Ordering::Relaxed) >= dense_before[s] + 4,
+                "verify did not dispatch contiguous dense GEMMs on session {s}"
             );
         }
         for ln in 0..verify_toks.len() {
