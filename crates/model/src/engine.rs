@@ -543,6 +543,8 @@ struct Run<'r> {
     active_lanes: AtomicUsize,
     /// Optional per-lane survival probabilities (`verify_with_survivals`).
     survivals: Option<&'r [f32]>,
+    /// Optional start layer index (e.g., `Some(d.n_blocks)` for Loop-2-only verification).
+    start_at_layer: Option<usize>,
     /// Optional early exit after logical layer `stop_after_layer` (e.g., Loop-1 self-spec draft).
     stop_after_layer: Option<usize>,
 }
@@ -1372,7 +1374,11 @@ impl<'a> Engine<'a> {
         let ssm_len = d.ssm_n_vheads * hv * hv;
         let kv = match opt.kv_type {
             Some(t) => t,
-            None => KvType::from_env()?,
+            None => match std::env::var("OXE_KV_TYPE") {
+                Ok(_) => KvType::from_env()?,
+                Err(_) if d.arch == "nanbeige" && hd % kv8::QK == 0 => KvType::KV8,
+                Err(_) => KvType::F16,
+            },
         };
         if kv.any8() && hd % kv8::QK != 0 {
             return Err(format!("int8 KV needs head_dim % 32 == 0 (head_dim {hd})"));
@@ -1594,17 +1600,27 @@ impl<'a> Engine<'a> {
             kv8_pv: kv8::pv_mode_from_env(),
             aq8: Raw::new(&state, aq8.0, aq8.1),
             vpart: f(vpart),
-            // On minicpm5_moe + KvType::KV8, single-pass fattn_q8 saves 56 barriers/token and
-            // eliminates akq/ap16 DRAM scratch traffic at >= 4096 KV positions; OXE_ATTN=tiled
-            // overrides. Other architectures keep tiled default to preserve existing CI goldens.
+            // On minicpm5_moe and nanbeige + KvType::KV8, single-pass fattn_q8 saves barriers/token
+            // and eliminates akq/ap16 DRAM scratch traffic; OXE_ATTN=tiled overrides. On nanbeige,
+            // start fattn_q8 at n_kv >= 1024 to eliminate the 2.3K context decode cliff.
             attn_fused: match std::env::var("OXE_ATTN") {
                 Ok(v) => v == "fused",
-                Err(_) => d.arch == "minicpm5_moe" && kv == KvType::KV8,
+                Err(_) => {
+                    matches!(d.arch.as_str(), "minicpm5_moe" | "nanbeige") && kv == KvType::KV8
+                }
             },
             attn_fused_ch: fattn::chunk_from_env(),
-            attn_fused_min_kv: env_usize("OXE_ATTN_FUSED_MIN_KV").unwrap_or(ATTN_FUSED_MIN_KV),
+            attn_fused_min_kv: env_usize("OXE_ATTN_FUSED_MIN_KV").unwrap_or(
+                if d.arch == "nanbeige" && kv == KvType::KV8 {
+                    1024
+                } else {
+                    ATTN_FUSED_MIN_KV
+                },
+            ),
             attn_fused_min_kv1: env_usize("OXE_ATTN_FUSED_1LANE_MIN_KV").unwrap_or(
-                if d.arch == "minicpm5_moe" && kv == KvType::KV8 {
+                if d.arch == "nanbeige" && kv == KvType::KV8 {
+                    1024
+                } else if d.arch == "minicpm5_moe" && kv == KvType::KV8 {
                     ATTN_FUSED_MIN_KV
                 } else {
                     ATTN_FUSED_1LANE_MIN_KV
@@ -1670,7 +1686,11 @@ impl<'a> Engine<'a> {
             attn_tiled: std::env::var("OXE_ATTN")
                 .map(|v| v != "legacy")
                 .unwrap_or(true),
-            attn_out: AttnOut::from_env(),
+            attn_out: match std::env::var("OXE_ATTN_OUT") {
+                Ok(_) => AttnOut::from_env(),
+                Err(_) if d.arch == "nanbeige" && !kv.v8() => AttnOut::Pb(ATTN_OUT_PB_DEFAULT),
+                Err(_) => AttnOut::Legacy,
+            },
             dec_fused_dn: dec_fused_dn_default(),
             dec_vl: dec_vl_default(),
             attn_min_kv: std::env::var("OXE_ATTN_TILED_MIN_KV")
@@ -2837,11 +2857,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Run only Loop 1 (`0..n_blocks`) + `output_norm` + `output.weight` for one token at `pos`
-    /// on a looped transformer (`num_loops >= 2`, e.g. `Arch::Nanbeige`), returning the Loop-1
-    /// argmax token (and populating `self.logits()` if enabled) without advancing `self.pos`.
-    /// Uses ZERO extra RAM beyond the model's existing weights and KV cache.
-    pub fn decode_loop1_logits<P: Team + ?Sized>(&self, pool: &P, token: u32) -> u32 {
+    /// Run only Loop 1 (`0..n_blocks`) for one token at `pos` on a looped transformer
+    /// (`num_loops >= 2`, e.g. `Arch::Nanbeige`), optionally computing `output_norm` + `output.weight`
+    /// when `with_head` is true. Leaves Loop-1 KV populated at `pos` and `self.x2` holding the
+    /// exact post-Loop-1 hidden state without advancing `self.pos`.
+    fn decode_loop1_only<P: Team + ?Sized>(&self, pool: &P, token: u32, with_head: bool) -> u32 {
         let d = &self.plan.desc;
         assert!(
             d.num_loops >= 2,
@@ -2858,17 +2878,30 @@ impl<'a> Engine<'a> {
             phases: &self.plan.phases,
             toks: &toks,
             pos0: pos,
-            head_mask: 1,
+            head_mask: u32::from(with_head),
             head_norm: self.plan.out_norm,
             mtp: false,
             seed: false,
             tree: None,
             active_lanes: AtomicUsize::new(1),
             survivals: None,
+            start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
-        self.gather_argmax(0)
+        if with_head {
+            self.gather_argmax(0)
+        } else {
+            u32::MAX
+        }
+    }
+
+    /// Run only Loop 1 (`0..n_blocks`) + `output_norm` + `output.weight` for one token at `pos`
+    /// on a looped transformer (`num_loops >= 2`, e.g. `Arch::Nanbeige`), returning the Loop-1
+    /// argmax token (and populating `self.logits()` if enabled) without advancing `self.pos`.
+    /// Uses ZERO extra RAM beyond the model's existing weights and KV cache.
+    pub fn decode_loop1_logits<P: Team + ?Sized>(&self, pool: &P, token: u32) -> u32 {
+        self.decode_loop1_only(pool, token, true)
     }
 
     /// Loop-1 Zero-RAM Self-Speculative Draft helper for looped transformers (`Arch::Nanbeige`):
@@ -2902,6 +2935,133 @@ impl<'a> Engine<'a> {
             self.zero_v(pos0, pos0 + max_k);
         }
         drafts
+    }
+
+    /// **Loop-1-Cached Self-Speculation** draft step for looped transformers (`Arch::Nanbeige`):
+    /// proposes up to `max_draft` tokens using Loop 1 (`0..n_blocks`), **retaining** Loop-1 KV at
+    /// `pos0..pos0+1+k` and saving post-Loop-1 hidden states `x_loop1[0..=k]` into `x_loop1_out`
+    /// (`(1 + k) * n_embd` floats). The last draft token skips `output.weight` (`with_head = false`).
+    ///
+    /// Must be followed immediately by [`Engine::verify_loop2_only`] + [`Engine::commit`], which
+    /// skips all `n_blocks` Loop-1 layers during verification and rewinds rejected Loop-1 + Loop-2
+    /// KV slots `>= pos0 + accepted`, producing 100% bit-identical output and KV state to plain
+    /// sequential `step()`.
+    pub fn draft_loop1_cached<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        token0: u32,
+        max_draft: usize,
+        x_loop1_out: &mut Vec<f32>,
+    ) -> Vec<u32> {
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "draft_loop1_cached requires a looped architecture (num_loops >= 2)"
+        );
+        let pos0 = self.pos.load(Relaxed);
+        let max_k = max_draft
+            .min(self.n_ctx.saturating_sub(pos0 + 1))
+            .min(self.n_slots.saturating_sub(1));
+        let ne = d.n_embd;
+        x_loop1_out.resize((1 + max_k) * ne, 0.0);
+        let mut drafts = Vec::with_capacity(max_k);
+        let mut cur_tok = token0;
+        for step in 0..max_k {
+            self.pos.store(pos0 + step, Relaxed);
+            let next_tok = self.decode_loop1_only(pool, cur_tok, true);
+            // SAFETY: thread_run finished; lane 0 x2 holds exact post-Loop-1 hidden state.
+            let h = unsafe { self.x2.at(0, 0..ne) };
+            x_loop1_out[step * ne..(step + 1) * ne].copy_from_slice(h);
+            drafts.push(next_tok);
+            cur_tok = next_tok;
+        }
+        // Final lane `max_k`: compute Loop-1 KV and post-Loop-1 hidden state without Head GEMV.
+        self.pos.store(pos0 + max_k, Relaxed);
+        let _ = self.decode_loop1_only(pool, cur_tok, false);
+        // SAFETY: thread_run finished; lane 0 x2 holds exact post-Loop-1 hidden state.
+        let h_last = unsafe { self.x2.at(0, 0..ne) };
+        x_loop1_out[max_k * ne..(max_k + 1) * ne].copy_from_slice(h_last);
+        self.pos.store(pos0, Relaxed);
+        drafts
+    }
+
+    /// **Loop-2-Only Batched Verification** for Loop-1-Cached Self-Speculation (`Arch::Nanbeige`):
+    /// preloads `self.x2[0..n]` from `x_loop1` (computed by [`Engine::draft_loop1_cached`], which
+    /// already populated Loop-1 KV `0..n_blocks` at `pos0..pos0+n`), runs ONLY Loop 2
+    /// (`l = n_blocks..n_layer`: `inter_loop_norm` -> `blk.0..n_blocks-1` -> `output.weight`)
+    /// across all `n` lanes in one batched pass, and returns the exact full-model argmax per lane.
+    /// Follow with [`Engine::commit`] to advance `pos` and zero rejected Loop-1 + Loop-2 V slots.
+    pub fn verify_loop2_only<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        x_loop1: &[f32],
+    ) -> [u32; MAX_LANES] {
+        #[cfg(feature = "f32-reference")]
+        assert!(
+            self.f32_reference.is_none(),
+            "f32 reference uses sequential prefill/step, not quantized verify"
+        );
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "verify_loop2_only requires a looped architecture (num_loops >= 2)"
+        );
+        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let n = tokens.len();
+        assert!(
+            n >= 1 && n <= self.n_slots,
+            "verify_loop2_only of {n} tokens (engine has {} lanes)",
+            self.n_slots
+        );
+        let ne = d.n_embd;
+        assert!(
+            x_loop1.len() >= n * ne,
+            "verify_loop2_only x_loop1 len {} < {}",
+            x_loop1.len(),
+            n * ne
+        );
+        let pos = self.pos.load(Relaxed);
+        assert!(
+            pos + n <= self.n_ctx,
+            "context full ({} positions)",
+            self.n_ctx
+        );
+        self.note_kv(pos + n);
+        for ln in 0..n {
+            self.rope_init(ln, pos + ln);
+            // SAFETY: no run in flight; lane `ln` x2 feeds Loop 2 (`layer_entry` at `l = n_blocks`).
+            unsafe {
+                self.x2
+                    .at(ln, 0..ne)
+                    .copy_from_slice(&x_loop1[ln * ne..(ln + 1) * ne]);
+            }
+            self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
+        }
+        self.pend[0].store(pos, Relaxed);
+        self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
+        self.pend[2].store(n, Relaxed);
+        self.pend[3].store(0, Relaxed);
+        let run = Run {
+            phases: &self.plan.phases,
+            toks: tokens,
+            pos0: pos,
+            head_mask: (1u32 << n) - 1,
+            head_norm: self.plan.out_norm,
+            mtp: false,
+            seed: false,
+            tree: None,
+            active_lanes: AtomicUsize::new(n),
+            survivals: None,
+            start_at_layer: Some(d.n_blocks),
+            stop_after_layer: None,
+        };
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        let mut out = [u32::MAX; MAX_LANES];
+        for (ln, o) in out.iter_mut().enumerate().take(n) {
+            *o = self.gather_argmax(ln);
+        }
+        out
     }
 
     /// Run one token at the current position on all workers; returns the greedy argmax
@@ -2962,6 +3122,7 @@ impl<'a> Engine<'a> {
             tree: None,
             active_lanes: AtomicUsize::new(n),
             survivals: None,
+            start_at_layer: None,
             stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -3084,6 +3245,7 @@ impl<'a> Engine<'a> {
             tree,
             active_lanes: AtomicUsize::new(n),
             survivals,
+            start_at_layer: None,
             stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -3253,6 +3415,7 @@ impl<'a> Engine<'a> {
             tree: None,
             active_lanes: AtomicUsize::new(n),
             survivals: None,
+            start_at_layer: None,
             stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -3290,6 +3453,7 @@ impl<'a> Engine<'a> {
             tree: None,
             active_lanes: AtomicUsize::new(n),
             survivals: None,
+            start_at_layer: None,
             stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -3349,10 +3513,18 @@ impl<'a> Engine<'a> {
         let mut pending_moe_reduce: Option<usize> = None;
         let mut qkv_row_split = false;
         for phase in run.phases {
+            if let Some(start_l) = run.start_at_layer {
+                if phase.kind != PhaseKind::Head && phase.layer < start_l {
+                    continue;
+                }
+            }
             if let Some(stop_l) = run.stop_after_layer {
                 if phase.kind != PhaseKind::Head && phase.layer > stop_l {
                     continue;
                 }
+            }
+            if phase.kind == PhaseKind::Head && run.head_mask == 0 && !run.mtp {
+                continue;
             }
             if phase.kind == PhaseKind::MoeDown && use_moe_fused {
                 continue;
@@ -6781,6 +6953,193 @@ impl<'a> Engine<'a> {
     }
 }
 
+/// Read `OXE_NANBEIGE_SPEC=0|1` (default `true`): enables zero-RAM lossless `SAM` +
+/// Loop-1-Cached Self-Speculation (`verify_loop2_only`) for looped `Arch::Nanbeige` models.
+pub fn nanbeige_spec_env_enabled() -> bool {
+    match std::env::var("OXE_NANBEIGE_SPEC") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Counters for [`NanbeigeSpecDriver`].
+#[derive(Clone, Debug, Default)]
+pub struct NanbeigeSpecStats {
+    pub drafted: u64,
+    pub accepted: u64,
+    pub sam_steps: u64,
+    pub sam_drafted: u64,
+    pub sam_accepted: u64,
+    pub loop1_steps: u64,
+    pub loop1_drafted: u64,
+    pub loop1_accepted: u64,
+}
+
+/// Zero-RAM lossless speculative decoding driver for looped transformers (`Arch::Nanbeige`):
+/// - First tries O(1) `SAM` (`dflash::SuffixAutomaton`) for verbatim prompt/code/edit continuations
+///   (`0.00 ms` draft, up to `max_sam_depth` tokens verified in one batched 2-loop `Engine::verify`).
+/// - On SAM miss, runs **Loop-1-Cached Self-Speculation** (`Engine::draft_loop1_cached` +
+///   `Engine::verify_loop2_only`), retaining Loop-1 KV and post-Loop-1 hidden states across all
+///   `1 + k` lanes so verification skips all `n_blocks` Loop-1 layers!
+///
+/// 100% bit-exact greedy/sampled parity with plain sequential `Engine::step()` and zero extra
+/// weight or KV RAM.
+pub struct NanbeigeSpecDriver {
+    pub depth: usize,
+    pub max_sam_depth: usize,
+    pub sam: crate::dflash::SuffixAutomaton,
+    pub sam_enabled: bool,
+    x_loop1: Vec<f32>,
+    sam_drafts: Vec<u32>,
+    batch: Vec<u32>,
+    pub stats: NanbeigeSpecStats,
+}
+
+impl NanbeigeSpecDriver {
+    pub fn new(n_embd: usize, depth: usize, max_sam_depth: usize) -> Self {
+        let depth = depth.clamp(1, MAX_LANES - 1);
+        let max_sam_depth = max_sam_depth.clamp(1, MAX_LANES - 1);
+        Self {
+            depth,
+            max_sam_depth,
+            sam: crate::dflash::SuffixAutomaton::new(),
+            sam_enabled: crate::dflash::sam_enabled_from_env(),
+            x_loop1: Vec::with_capacity((1 + depth) * n_embd),
+            sam_drafts: Vec::with_capacity(max_sam_depth),
+            batch: Vec::with_capacity(MAX_LANES),
+            stats: NanbeigeSpecStats::default(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.sam.reset();
+    }
+
+    pub fn sync(&mut self, pos: usize) {
+        if self.sam.len() > pos {
+            self.sam.rewind(pos);
+        }
+    }
+
+    pub fn observe_prefill(&mut self, pos_before: usize, tokens: &[u32]) {
+        self.sync(pos_before);
+        self.sam.extend_slice(tokens);
+    }
+
+    pub fn restore_sam_tokens(&mut self, toks: &[u32]) {
+        self.sam.rebuild_from(toks);
+    }
+
+    pub fn sam_tokens(&self) -> Vec<u32> {
+        self.sam.tokens().to_vec()
+    }
+
+    pub fn step_plain<P: Team + ?Sized>(&mut self, eng: &Engine, pool: &P, token: u32) -> u32 {
+        self.sync(eng.pos());
+        let g = eng.step(pool, token);
+        self.sam.extend(token);
+        g
+    }
+
+    /// Execute one lossless speculative step starting from `token0`.
+    /// Appends `accepted + 1` tokens into `out`: `out[0..accepted]` are the accepted draft tokens
+    /// (committed into `eng` along with `token0`), and `out[accepted]` is the bonus token (NOT yet
+    /// fed into `eng`, matching `MtpDriver::step` / `DsparkDriver::step`).
+    /// After return, `eng.logits_lane(0..=accepted)` holds the exact target logits for each output.
+    pub fn step<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        token0: u32,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let pos0 = eng.pos();
+        self.sync(pos0);
+        let rem = eng.n_ctx.saturating_sub(pos0 + 1);
+        let max_lanes_draft = eng.n_slots.saturating_sub(1).min(rem);
+        if max_lanes_draft == 0 {
+            let g = eng.step(pool, token0);
+            self.sam.extend(token0);
+            out.push(g);
+            return;
+        }
+
+        // Fast path A: O(1) Suffix Automaton match (`0.00 ms` draft, up to `max_sam_depth` tokens).
+        let sam_k = self.max_sam_depth.min(max_lanes_draft);
+        if self.sam_enabled
+            && sam_k > 0
+            && self
+                .sam
+                .try_draft(token0, 3, 1, sam_k, &mut self.sam_drafts)
+        {
+            self.batch.clear();
+            self.batch.push(token0);
+            self.batch.extend_from_slice(&self.sam_drafts);
+            let verified = eng.verify(pool, &self.batch);
+            let mut accepted = 0usize;
+            for (i, &d) in self.sam_drafts.iter().enumerate() {
+                if verified[i] == d {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            eng.commit(accepted + 1);
+            for &tok in &self.batch[..=accepted] {
+                self.sam.extend(tok);
+            }
+            out.extend_from_slice(&self.sam_drafts[..accepted]);
+            out.push(verified[accepted]);
+            let nd = self.sam_drafts.len() as u64;
+            let na = accepted as u64;
+            self.stats.drafted += nd;
+            self.stats.accepted += na;
+            self.stats.sam_steps += 1;
+            self.stats.sam_drafted += nd;
+            self.stats.sam_accepted += na;
+            return;
+        }
+
+        // Fast path B: Loop-1-Cached Self-Speculation (`verify_loop2_only` skips all Loop-1 layers!).
+        let k = self.depth.min(max_lanes_draft);
+        let drafts = eng.draft_loop1_cached(pool, token0, k, &mut self.x_loop1);
+        self.batch.clear();
+        self.batch.push(token0);
+        self.batch.extend_from_slice(&drafts);
+        let verified = eng.verify_loop2_only(pool, &self.batch, &self.x_loop1);
+        let mut accepted = 0usize;
+        for (i, &d) in drafts.iter().enumerate() {
+            if verified[i] == d {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        eng.commit(accepted + 1);
+        for &tok in &self.batch[..=accepted] {
+            self.sam.extend(tok);
+        }
+        out.extend_from_slice(&drafts[..accepted]);
+        out.push(verified[accepted]);
+        let nd = drafts.len() as u64;
+        let na = accepted as u64;
+        self.stats.drafted += nd;
+        self.stats.accepted += na;
+        self.stats.loop1_steps += 1;
+        self.stats.loop1_drafted += nd;
+        self.stats.loop1_accepted += na;
+    }
+
+    pub fn rewind(&mut self, eng: &Engine, keep: usize) {
+        eng.commit(keep);
+        self.sync(eng.pos());
+    }
+}
+
 #[cfg(test)]
 mod w4c_oryon_tests {
     use super::*;
@@ -7540,6 +7899,43 @@ mod w5c_tests {
             assert_eq!(plan.layers[0].attn_norm, plan.layers[2].attn_norm);
             assert_eq!(plan.layers[1].post_norm, plan.layers[3].post_norm);
 
+            // Verify Nanbeige defaults: KV8 + fattn_q8 from n_kv >= 1024 when OXE_KV_TYPE unset,
+            // and AttnOut::Pb + PfKernel::Pfg beyond 1024 when F16 KV is requested!
+            if std::env::var_os("OXE_KV_TYPE").is_none() && std::env::var_os("OXE_ATTN").is_none() {
+                let def_eng = Engine::new(&plan, &ws, cfg512()).unwrap();
+                assert_eq!(def_eng.kv_type(), KvType::KV8);
+                assert!(def_eng.attn_fused());
+                assert_eq!(def_eng.attn_fused_min_kv(), (1024, 1024));
+            }
+            if std::env::var_os("OXE_ATTN_OUT").is_none()
+                && std::env::var_os("OXE_PF_ATTN").is_none()
+            {
+                let f16_eng = Engine::with_options(
+                    &plan,
+                    &ws,
+                    EngineConfig {
+                        n_ctx: 4096,
+                        logits: false,
+                        trace: false,
+                        profile: false,
+                    },
+                    EngineOptions {
+                        verify_lanes: 1,
+                        mtp: None,
+                        kv_type: Some(KvType::F16),
+                    },
+                )
+                .unwrap();
+                assert_eq!(f16_eng.attn_out(), AttnOut::Pb(ATTN_OUT_PB_DEFAULT));
+                assert_eq!(
+                    f16_eng.pf_attn_path(),
+                    pfattn::PfPath {
+                        kernel: pfattn::PfKernel::Pfg,
+                        cut: pfattn::PFA_MINICPM5_AUTO_MIN_KV,
+                    }
+                );
+            }
+
             let prompt = [2u32, 11, 25, 39, 51, 8];
             let eng_step = Engine::with_options(
                 &plan,
@@ -7672,6 +8068,154 @@ mod w5c_tests {
                 spec_gen, ref_gen,
                 "Loop-1 self-spec greedy sequence must match full 2-loop decode bit-identically"
             );
+
+            // 4) Loop-1-Cached Self-Speculation (`draft_loop1_cached` + `verify_loop2_only`) +
+            //    O(1) `SAM` (`NanbeigeSpecDriver`) MUST match plain sequential `step()` 100%
+            //    bit-identically in BOTH token sequence, per-step logits, AND final KV state!
+            for &kv_ty in &[KvType::KV8, KvType::F16] {
+                let eng_ref = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type: Some(kv_ty),
+                    },
+                )
+                .unwrap();
+                let eng_nb = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type: Some(kv_ty),
+                    },
+                )
+                .unwrap();
+                let mut drv = NanbeigeSpecDriver::new(plan.desc.n_embd, 3, MAX_LANES - 1);
+                // Seed a prompt containing a repeated 5-token pattern so SAM ALSO fires during
+                // generation alongside Loop-1-cached self-speculation!
+                let mut r_tok = 0u32;
+                for &t in &prompt {
+                    r_tok = eng_ref.step(&pool, t);
+                    eng_nb.step(&pool, t);
+                }
+                drv.observe_prefill(0, &prompt);
+                // Generate 20 tokens sequentially on reference engine, capturing exact tokens & logits
+                let mut r_seq = Vec::new();
+                let mut r_logits = Vec::new();
+                let mut cur_r = r_tok;
+                for _ in 0..20 {
+                    r_seq.push(cur_r);
+                    cur_r = eng_ref.step(&pool, cur_r);
+                    r_logits.push(eng_ref.logits().to_vec());
+                }
+                // Feed the reference sequence prefix into SAM once as a synthetic repeated history
+                // segment in a second check below, AND first verify pure Loop-1-cached self-spec
+                // + organic SAM on the exact same prompt!
+                let mut nb_seq = Vec::new();
+                let mut nb_logits = Vec::new();
+                let mut cur_nb = r_tok;
+                let mut out_buf = Vec::new();
+                while nb_seq.len() < 20 {
+                    let need = 20 - nb_seq.len();
+                    drv.step(&eng_nb, &pool, cur_nb, &mut out_buf);
+                    let produced = out_buf.len(); // accepted + 1
+                    if produced > need {
+                        // Exercise lossless rewind of unused accepted drafts too!
+                        drv.rewind(&eng_nb, need);
+                        out_buf.truncate(need);
+                    }
+                    // out_buf[0..keep-1] are accepted drafts; token `cur_nb` was lane 0,
+                    // out_buf[0] was lane 1, ..., and out_buf[last] is the bonus token for next step.
+                    nb_seq.push(cur_nb);
+                    nb_logits.push(eng_nb.logits_lane(0).to_vec());
+                    for i in 0..out_buf.len() - 1 {
+                        nb_seq.push(out_buf[i]);
+                        nb_logits.push(eng_nb.logits_lane(i + 1).to_vec());
+                    }
+                    cur_nb = *out_buf.last().unwrap();
+                }
+                assert_eq!(
+                    nb_seq, r_seq,
+                    "NanbeigeSpecDriver tokens mismatch vs step() (skip_norm={skip_norm}, kv={kv_ty:?})"
+                );
+                for (i, (a, b)) in nb_logits.iter().zip(&r_logits).enumerate() {
+                    assert!(
+                        same_bits(a, b),
+                        "NanbeigeSpecDriver logits bit mismatch at step {i} (skip_norm={skip_norm}, kv={kv_ty:?})"
+                    );
+                }
+                // Verify serialized KV state is 100% BYTE-FOR-BYTE IDENTICAL to plain `step()`!
+                assert_eq!(eng_nb.pos(), eng_ref.pos());
+                let mut kv_ref = Vec::new();
+                let mut kv_nb = Vec::new();
+                eng_ref.write_state(&mut kv_ref).unwrap();
+                eng_nb.write_state(&mut kv_nb).unwrap();
+                assert_eq!(
+                    kv_nb, kv_ref,
+                    "NanbeigeSpecDriver KV state not byte-identical to sequential step() (skip_norm={skip_norm}, kv={kv_ty:?})"
+                );
+                assert!(
+                    drv.stats.loop1_steps > 0,
+                    "expected Loop-1-cached self-spec steps > 0"
+                );
+                // Also verify SAM hit path explicitly by seeding a prompt ending with a substring
+                // already present in the prompt so SAM fires on step 0 (`sam_steps > 0`)!
+                let mut sam_prompt = prompt.to_vec();
+                sam_prompt.extend_from_slice(&[2, 11, 25]); // matches prefix [2, 11, 25, 39, 51, 8]
+                let eng_ref2 = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type: Some(kv_ty),
+                    },
+                )
+                .unwrap();
+                let eng_sam = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type: Some(kv_ty),
+                    },
+                )
+                .unwrap();
+                let mut drv_sam = NanbeigeSpecDriver::new(plan.desc.n_embd, 3, MAX_LANES - 1);
+                for &t in &sam_prompt[..sam_prompt.len() - 1] {
+                    eng_ref2.step(&pool, t);
+                    eng_sam.step(&pool, t);
+                }
+                drv_sam.observe_prefill(0, &sam_prompt[..sam_prompt.len() - 1]);
+                let anchor = *sam_prompt.last().unwrap();
+                drv_sam.step(&eng_sam, &pool, anchor, &mut out_buf);
+                assert!(
+                    drv_sam.stats.sam_steps >= 1,
+                    "expected SAM hit on repeated prompt suffix"
+                );
+                // Replay the exact same number of committed tokens on eng_ref2 and verify bit-exact KV & logits!
+                let n_comm = out_buf.len();
+                let mut cur_r2 = anchor;
+                for i in 0..n_comm {
+                    let g = eng_ref2.step(&pool, cur_r2);
+                    assert_eq!(g, out_buf[i], "SAM step token {i} mismatch");
+                    assert!(same_bits(eng_sam.logits_lane(i), eng_ref2.logits()));
+                    cur_r2 = g;
+                }
+                let mut kv_r2 = Vec::new();
+                let mut kv_s2 = Vec::new();
+                eng_ref2.write_state(&mut kv_r2).unwrap();
+                eng_sam.write_state(&mut kv_s2).unwrap();
+                assert_eq!(kv_s2, kv_r2, "SAM KV state not byte-identical");
+            }
         }
         std::fs::remove_dir_all(&dir).ok();
     }
