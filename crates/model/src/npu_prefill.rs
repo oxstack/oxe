@@ -50,6 +50,11 @@ pub const DEFAULT_OUT_BYTES: usize = 64 << 20;
 /// Maximum hot-tier expert promotions per layer per prefill pass (pure in-RAM `memcpy`).
 const MAX_HOT_SWAPS_PER_CALL: usize = 4;
 
+/// Minimum speculative verify batch length (`T`) to dispatch pure-dense (`n_expert == 0`)
+/// projections onto Hexagon HMX (`T* = 5` crossover on Nanbeige4.3-3B `Q6_K`: `309 ms` CPU vs
+/// `98 ms` HMX at `T = 16`, `3.15x` verify speedup).
+pub const NPU_DENSE_VERIFY_MIN_T: usize = 6;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecurrentMode {
     Hmx,
@@ -165,6 +170,12 @@ pub struct Stats {
     pub moe_calls: u64,
     pub moe_experts: u64,
     pub moe_zero_copy_experts: u64,
+    /// Number of dense linears placed in native 4/5/6-bit quantized format (`Q4_K`/`Q5_K`/`Q6_K`).
+    pub native_quant_linears: usize,
+    /// Number of multi-op `OXN_OP_BATCH` calls executed.
+    pub batch_calls: u64,
+    /// Number of speculative-verify dense HMX calls executed (`T >= NPU_DENSE_VERIFY_MIN_T`).
+    pub verify_calls: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -267,6 +278,10 @@ pub(crate) struct FusedLinear {
 struct PdUsage {
     reserved: Vec<AtomicUsize>,
     slots: Vec<AtomicUsize>,
+    /// Per-session `NpuCtx` output staging buffer (`slot == 2` allocated by `NpuCtx::new`),
+    /// captured transparently during `BoundedBackend::alloc` so `OXN_OP_BATCH` writes directly
+    /// into `NpuCtx`'s existing output buffer with zero extra FastRPC slots or DMA bytes.
+    out_bufs: Mutex<Vec<Option<oxn::Buf>>>,
 }
 
 impl PdUsage {
@@ -274,6 +289,7 @@ impl PdUsage {
         Self {
             reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+            out_bufs: Mutex::new(vec![None; n_sessions]),
         }
     }
 
@@ -289,6 +305,13 @@ impl PdUsage {
             .get(session)
             .map(|a| a.load(Ordering::Acquire))
             .unwrap_or(0)
+    }
+
+    fn out_buf(&self, session: usize) -> Option<oxn::Buf> {
+        self.out_bufs
+            .lock()
+            .ok()
+            .and_then(|v| v.get(session).copied().flatten())
     }
 }
 
@@ -331,6 +354,13 @@ impl Backend for BoundedBackend {
         let b = self.inner.alloc(s, bytes)?;
         self.usage.reserved[s].store(next, Ordering::Release);
         self.usage.slots[s].store(used_slots + 1, Ordering::Release);
+        if used_slots == 2 {
+            if let Ok(mut outs) = self.usage.out_bufs.lock() {
+                if let Some(entry) = outs.get_mut(s) {
+                    *entry = Some(b);
+                }
+            }
+        }
         Ok(b)
     }
     fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
@@ -353,6 +383,30 @@ impl Backend for BoundedBackend {
     }
     fn supports_hc_chain(&mut self) -> bool {
         self.inner.supports_hc_chain()
+    }
+    fn supports_hc_pre_gated(&mut self) -> bool {
+        self.inner.supports_hc_pre_gated()
+    }
+    fn supports_hc_swiglu(&mut self) -> bool {
+        self.inner.supports_hc_swiglu()
+    }
+    fn supports_gemm_native_quant(&mut self) -> bool {
+        self.inner.supports_gemm_native_quant()
+    }
+    fn batch(&mut self, s: usize, a: &oxn::BatchArgs) -> Result<oxn::GemmStats, String> {
+        self.inner.batch(s, a)
+    }
+    fn supports_batch(&mut self) -> bool {
+        self.inner.supports_batch()
+    }
+    fn gemm_w8a8(&mut self, s: usize, a: &oxn::GemmW8a8Args) -> Result<oxn::GemmStats, String> {
+        self.inner.gemm_w8a8(s, a)
+    }
+    fn supports_w8a8(&mut self) -> bool {
+        self.inner.supports_w8a8()
+    }
+    fn supports_hc_out_act(&mut self) -> bool {
+        self.inner.supports_hc_out_act()
     }
 }
 
@@ -1646,10 +1700,269 @@ unsafe fn add_f32_slice(src: *const f32, add: *const f32, dst: *mut f32, len: us
     }
 }
 
+/// Map a repacked CPU `Layout` to a native dense quantized `DenseWFmt` (`Q4_K`/`Q5_K`/`Q6_K`)
+/// for Wave 5 `OXN_OP_GEMM` (`CAP_GEMM_NATIVE_QUANT`).
+#[inline]
+fn native_dense_fmt(layout: Layout) -> Option<oxn::wfmt::DenseWFmt> {
+    match layout {
+        Layout::Packed(QType::Q4K) => Some(oxn::wfmt::DenseWFmt::Q4K),
+        Layout::Packed(QType::Q5K) => Some(oxn::wfmt::DenseWFmt::Q5K),
+        Layout::Packed(QType::Q6K) => Some(oxn::wfmt::DenseWFmt::Q6K),
+        _ => None,
+    }
+}
+
+/// Mirror `oxn::linear::pick_c_dense` so `OXN_OP_BATCH` GEMM commands choose the same VTCM-optimal
+/// column tile width `C in {4, 2, 1}` as `NpuCtx::run`.
+fn pick_c_dense_batch(
+    vtcm: usize,
+    t_pad: usize,
+    kc: usize,
+    o: usize,
+    fmt: oxn::wfmt::DenseWFmt,
+) -> u32 {
+    let pick_pass = |q_pipe: bool| -> u32 {
+        let (nrt, nkt, not) = (t_pad / 32, kc / 32, o / 32);
+        let tk = nkt * 2048;
+        let budget = vtcm.saturating_sub(4096);
+        if nrt == 0 || budget == 0 {
+            return 0;
+        }
+        let mut best = (usize::MAX, 0u32);
+        for c in [4usize, 2, 1] {
+            let c = c.min(not.max(1));
+            let fixed = match fmt {
+                oxn::wfmt::DenseWFmt::Fp16 => 2 * c * tk,
+                oxn::wfmt::DenseWFmt::W8A8 { .. } => return 0,
+                _ => {
+                    let s_pad = if fmt.is_native_quant() { 128 } else { 0 };
+                    let s_blk = (c * fmt.strip_bytes(kc) + s_pad).div_ceil(2048) * 2048;
+                    let w_blk = c * tk;
+                    if q_pipe {
+                        2 * (s_blk + w_blk)
+                    } else {
+                        s_blk + w_blk
+                    }
+                }
+            };
+            if fixed >= budget {
+                continue;
+            }
+            let r = ((budget - fixed) / (tk + 2 * c * 2048)).min(nrt);
+            if r == 0 {
+                continue;
+            }
+            let passes = nrt.div_ceil(r);
+            if passes < best.0 {
+                best = (passes, c as u32);
+            }
+        }
+        best.1
+    };
+    let c = pick_pass(true);
+    if c != 0 || fmt == oxn::wfmt::DenseWFmt::Fp16 || fmt.is_w8a8() {
+        c
+    } else {
+        pick_pass(false)
+    }
+}
+
+/// Output produced by either a single `ctx.run` or a multi-op `OXN_OP_BATCH` invocation.
+#[derive(Clone)]
+enum BatchOut {
+    Single(NpuOut),
+    Batched {
+        /// Base pointer to the session's shared `out` staging buffer.
+        base: *const u8,
+        /// Per-linear `(byte_offset_in_out, OutLayout)` in submission order.
+        entries: Vec<(usize, oxn::tiles::OutLayout)>,
+    },
+}
+unsafe impl Send for BatchOut {}
+unsafe impl Sync for BatchOut {}
+
+impl BatchOut {
+    #[inline]
+    fn entry_ptr_lay(&self, idx: usize) -> Option<(*const u16, oxn::tiles::OutLayout)> {
+        match self {
+            BatchOut::Single(_out) => {
+                if idx == 0 {
+                    // Single NpuOut is accessed via `NpuOut` methods directly; only used for batched.
+                    None
+                } else {
+                    None
+                }
+            }
+            BatchOut::Batched { base, entries } => entries
+                .get(idx)
+                .map(|&(off, lay)| (unsafe { base.add(off) as *const u16 }, lay)),
+        }
+    }
+}
+
+/// Execute 1..=N same-session dense linears sharing activation `x` in a SINGLE `OXN_OP_BATCH`
+/// FastRPC ioctl + DSP resource lock, writing their `GF_YCOL` outputs contiguously into `out_buf`.
+fn execute_batch_gemms(
+    ctx: &NpuCtx,
+    vtcm_bytes: usize,
+    out_buf: oxn::Buf,
+    cmd_buf: oxn::Buf,
+    lins: &[NpuLinear],
+    x: &NpuAct,
+) -> Result<BatchOut, String> {
+    if lins.is_empty() {
+        return Err("npu batch: empty linear list".into());
+    }
+    let session = x.session;
+    let col_bytes = (x.lay.t_pad / 32) * oxn::tiles::TILE_BYTES;
+    let mut cmds: Vec<oxn::BatchCmd> = Vec::new();
+    let mut entries: Vec<(usize, oxn::tiles::OutLayout)> = Vec::with_capacity(lins.len());
+    let mut y_cur = 0usize;
+
+    for lin in lins {
+        if lin.session != session {
+            return Err(format!(
+                "npu batch: linear '{}' session {} != act session {}",
+                lin.name, lin.session, session
+            ));
+        }
+        if lin.k != x.lay.k || lin.kc != x.lay.kc {
+            return Err(format!(
+                "npu batch: linear '{}' shape k={} kc={} != act k={} kc={}",
+                lin.name, lin.k, lin.kc, x.lay.k, x.lay.kc
+            ));
+        }
+        let nchunks = lin.k / lin.kc;
+        let lay = oxn::tiles::OutLayout {
+            t_pad: x.lay.t_pad,
+            o: lin.o,
+            nchunks,
+            ycol: true,
+        };
+        let y_off = y_cur.div_ceil(128) * 128;
+        let y_end = y_off
+            .checked_add(lay.bytes())
+            .ok_or("npu batch: output offset overflow")?;
+        if y_end > out_buf.len {
+            return Err(format!(
+                "npu batch: combined output {} B exceeds {} B buffer",
+                y_end, out_buf.len
+            ));
+        }
+        match lin.dense_fmt() {
+            oxn::wfmt::DenseWFmt::W8A8 {
+                k_blk,
+                fwht64,
+                two_pass,
+            } => {
+                let mut flags = oxn::W8A8_F_YCOL | oxn::W8A8_F_X_TILES;
+                if fwht64 {
+                    flags |= oxn::W8A8_F_FWHT64;
+                }
+                if two_pass {
+                    flags |= oxn::W8A8_F_2PASS;
+                }
+                for b in &lin.blobs {
+                    let c = b.chunk as usize;
+                    cmds.push(oxn::BatchCmd::gemm_w8a8(&oxn::GemmW8a8Args {
+                        x_slot: x.slot,
+                        x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                        w_slot: b.slot,
+                        w_off: b.off,
+                        y_slot: out_buf.slot,
+                        y_off: (y_off + c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                        t: x.lay.t_pad as u32,
+                        k: lin.kc as u32,
+                        o: 32 * b.nt,
+                        k_blk,
+                        flags,
+                        shift_plus_1: 0,
+                        vtcm_cap: 0,
+                    }));
+                }
+            }
+            fmt => {
+                let flags = fmt.gemm_flag() | oxn::GF_YCOL;
+                for b in &lin.blobs {
+                    let c = b.chunk as usize;
+                    cmds.push(oxn::BatchCmd::gemm(&oxn::GemmArgs {
+                        x_slot: x.slot,
+                        x_off: x.buf_off + (c * x.lay.chunk_bytes()) as u32,
+                        w_slot: b.slot,
+                        w_off: b.off,
+                        y_slot: out_buf.slot,
+                        y_off: (y_off + c * lay.chunk_bytes() + b.ot0 as usize * col_bytes) as u32,
+                        t: x.lay.t_pad as u32,
+                        k: lin.kc as u32,
+                        o: 32 * b.nt,
+                        flags,
+                        r: 0,
+                        c: pick_c_dense_batch(
+                            vtcm_bytes,
+                            x.lay.t_pad,
+                            lin.kc,
+                            32 * b.nt as usize,
+                            fmt,
+                        ),
+                    }));
+                }
+            }
+        }
+        entries.push((y_off, lay));
+        y_cur = y_end;
+    }
+
+    if cmds.is_empty() || cmds.len() > oxn::BATCH_MAX as usize {
+        return Err(format!(
+            "npu batch: command count {} out of 1..={}",
+            cmds.len(),
+            oxn::BATCH_MAX
+        ));
+    }
+    let cmd_bytes = cmds.len() * std::mem::size_of::<oxn::BatchCmd>();
+    if cmd_bytes > cmd_buf.len {
+        return Err(format!(
+            "npu batch: cmd buffer {} B < required {} B",
+            cmd_buf.len, cmd_bytes
+        ));
+    }
+    // SAFETY: `cmd_bytes <= cmd_buf.len`, and no concurrent batch is in flight on `session`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(cmds.as_ptr() as *const u8, cmd_buf.ptr, cmd_bytes);
+    }
+    ctx.run_batch(
+        session,
+        &oxn::BatchArgs {
+            cmd_slot: cmd_buf.slot,
+            cmd_off: 0,
+            count: cmds.len() as u32,
+            flags: 0,
+        },
+    )?;
+    Ok(BatchOut::Batched {
+        base: out_buf.ptr as *const u8,
+        entries,
+    })
+}
+
+/// Reusable host scratch for synchronous pure-dense Hexagon HMX speculative verify (`T = 6..16`).
+#[derive(Default)]
+struct VerifyScratch {
+    ok: bool,
+    kv_done: bool,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    x: Vec<f32>,
+    ffn_g: Vec<f32>,
+    ffn_h: Vec<f32>,
+    logits: Vec<f32>,
+}
+
 #[derive(Default)]
 struct PackSlot {
     ok: bool,
-    lin: Option<NpuLinear>,
+    lins: Vec<NpuLinear>,
     act: Option<NpuAct>,
     n: usize,
     o_a: usize,
@@ -1659,19 +1972,20 @@ struct PackSlot {
 #[derive(Default)]
 struct UnpackSlot {
     ok: bool,
-    out: Option<NpuOut>,
+    out: Option<BatchOut>,
     n: usize,
     k: usize,
     o: usize,
     o_a: usize,
     o_b: usize,
+    was_batch: bool,
 }
 
 #[derive(Default)]
 struct AsyncSlot {
-    dense_job: Option<(NpuLinear, NpuAct)>,
+    dense_job: Option<(Vec<NpuLinear>, NpuAct)>,
     dense_in_flight: bool,
-    dense_result: Option<Result<NpuOut, String>>,
+    dense_result: Option<Result<BatchOut, String>>,
     moe_queue: VecDeque<oxn::MoeFfnArgs>,
     moe_in_flight: usize,
     moe_results: VecDeque<Result<oxn::GemmStats, String>>,
@@ -1688,6 +2002,9 @@ pub(crate) struct Prefill {
     cfg: Config,
     ctx: Arc<NpuCtx>,
     pd_usage: Arc<PdUsage>,
+    vtcm_bytes: usize,
+    /// Per-session 4 KiB command-list buffer for `OXN_OP_BATCH` (`None` if unsupported/skipped).
+    cmd_bufs: Arc<Vec<Option<oxn::Buf>>>,
     // Keys are the immutable CPU WeightRef bases, not pointers into original GGUF.
     linears: HashMap<usize, NpuLinear>,
     // Keys are `(w_a.ptr, w_b.ptr)` for fused dense pairs (`attn_q+gate`, `ffn_gate+up`).
@@ -1703,6 +2020,9 @@ pub(crate) struct Prefill {
     dense_q6k_staging: Option<DenseQ6kStaging>,
     dense_q6k_layers: HashMap<(usize, usize, usize), DenseQ6kLayer>,
     dense_q6k_err: AtomicBool,
+    /// Reusable host scratch for synchronous pure-dense speculative verify (`tid == 0` writes
+    /// before barrier; all threads read after barrier).
+    verify_scratch: UnsafeCell<VerifyScratch>,
     /// Cooperative dense pack slots for `act[0]` and `act[1]` (written only by `tid == 0` before barrier).
     pack_slots: [UnsafeCell<PackSlot>; 2],
     pack_errs: [AtomicBool; 2],
@@ -1714,7 +2034,7 @@ pub(crate) struct Prefill {
     /// Cache-line padded dynamic tile-stealing counter for `unpack_active_single` / `unpack_active_fused`.
     unpack_tile_ctr: sched::Padded<AtomicUsize>,
     /// In-flight dense job metadata for `wait_dense_begin_unpack`.
-    in_flight_meta: UnsafeCell<(usize, usize, usize, usize, usize)>,
+    in_flight_meta: UnsafeCell<(usize, usize, usize, usize, usize, bool)>,
     /// Dedicated background `npu-rpc` thread state.
     async_slot: Arc<Mutex<AsyncSlot>>,
     async_cv: Arc<Condvar>,
@@ -1727,6 +2047,8 @@ pub(crate) struct Prefill {
     moe_calls: AtomicU64,
     moe_experts: AtomicU64,
     moe_zero_copy_experts: AtomicU64,
+    batch_calls: AtomicU64,
+    verify_calls: AtomicU64,
     shared_active: AtomicBool,
     experts_during_shared: AtomicU64,
     inner: Mutex<Inner>,
@@ -1796,6 +2118,9 @@ pub(crate) fn dense_split_n(n: usize, nth: usize, dual: bool) -> usize {
 impl Prefill {
     fn spawn_async_worker(
         ctx: Arc<NpuCtx>,
+        pd_usage: Arc<PdUsage>,
+        cmd_bufs: Arc<Vec<Option<oxn::Buf>>>,
+        vtcm_bytes: usize,
     ) -> (
         Arc<Mutex<AsyncSlot>>,
         Arc<Condvar>,
@@ -1809,7 +2134,7 @@ impl Prefill {
             .name("oxe-npu-rpc".into())
             .spawn(move || loop {
                 enum Work {
-                    Dense(NpuLinear, NpuAct),
+                    Dense(Vec<NpuLinear>, NpuAct),
                     Moe(oxn::MoeFfnArgs),
                 }
                 let work = {
@@ -1820,15 +2145,27 @@ impl Prefill {
                     if s.shutdown {
                         break;
                     }
-                    if let Some((lin, act)) = s.dense_job.take() {
-                        Work::Dense(lin, act)
+                    if let Some((lins, act)) = s.dense_job.take() {
+                        Work::Dense(lins, act)
                     } else {
                         Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
                     }
                 };
                 match work {
-                    Work::Dense(lin, act) => {
-                        let res = ctx.run(&lin, &act);
+                    Work::Dense(lins, act) => {
+                        let use_batch = (lins.len() > 1
+                            || (lins.len() == 1 && lins[0].blobs.len() > 1))
+                            && cmd_bufs.get(act.session).copied().flatten().is_some()
+                            && pd_usage.out_buf(act.session).is_some();
+                        let res = if use_batch {
+                            let out_buf = pd_usage.out_buf(act.session).unwrap();
+                            let cmd_buf = cmd_bufs[act.session].unwrap();
+                            execute_batch_gemms(&ctx, vtcm_bytes, out_buf, cmd_buf, &lins, &act)
+                        } else if let Some(lin) = lins.first() {
+                            ctx.run(lin, &act).map(BatchOut::Single)
+                        } else {
+                            Err("npu prefill: empty dense job".into())
+                        };
                         let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
                         s.dense_in_flight = false;
                         s.dense_result = Some(res);
@@ -1952,6 +2289,7 @@ impl Prefill {
         };
         let cpu_f32_matrices = cpu_f32.as_ref().map_or(0, |r| r.count());
         let ns = backend.sessions();
+        let vtcm_bytes = backend.vtcm_bytes() as usize;
         if ns == 0 || ns > 8 {
             return Err("npu prefill: backend session count must be 1..=8".into());
         }
@@ -1986,6 +2324,13 @@ impl Prefill {
             },
         )?
         .with_pack_cpus(pack_cpus);
+
+        // Wave 5 DSP capabilities (native Q4_K/Q5_K/Q6_K dense GEMM + OXN_OP_BATCH).
+        let w8a8_active =
+            oxn::wfmt::w8a8_env_config().mode != oxn::wfmt::W8a8Mode::Off && ctx.supports_w8a8();
+        let native_quant_ok =
+            cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
+        let batch_supported = ctx.supports_batch();
 
         // Query MoE hardware capabilities upfront so we know which layers fuse `shexp` into slot 0
         // (or run Q6_K dense FFNs natively via `OXN_OP_MOE_FFN`).
@@ -2087,17 +2432,24 @@ impl Prefill {
                     }
                 }
                 Mixer::Recurrent { .. } => {}
-                Mixer::Attention { q, gate, out, .. } => {
+                Mixer::Attention {
+                    q, k, v, gate, out, ..
+                } => {
                     if let Some(g_id) = gate {
                         // Fuse attn_q + attn_gate (2048 -> 8192); run tiny attn_k/attn_v on CPU
                         // concurrently with HMX attn_q+gate (saves 31.5 MiB PD + 28 RPCs).
                         fused_pairs.entry((q, g_id)).or_insert(blk);
                         single_ids.entry(out).or_insert(blk);
                     } else {
-                        // Run tiny attn_k/attn_v on CPU concurrently with cooperative HMX attn_q
-                        // (saves PD budget + RPCs, letting all 22 Nanbeige blocks fit in W8!).
                         single_ids.entry(q).or_insert(blk);
                         single_ids.entry(out).or_insert(blk);
+                        // On pure-dense models (e.g. Nanbeige4.3-3B) with Wave 5 native quant,
+                        // shrinking attn_q/out saves ~183-284 MiB so attn_k + attn_v fit easily
+                        // and batch with attn_q in ONE `OXN_OP_BATCH` ioctl (prefill & T=6..16 verify)!
+                        if !plan.desc.has_moe_ffn() && native_quant_ok {
+                            single_ids.entry(k).or_insert(blk);
+                            single_ids.entry(v).or_insert(blk);
+                        }
                     }
                 }
             }
@@ -2142,6 +2494,7 @@ impl Prefill {
         let mut fused_linears = HashMap::new();
         let mut audit = HashMap::new();
         let mut skipped = 0usize;
+        let mut native_quant_linears = 0usize;
 
         let mut place_dense = |ctx: &mut NpuCtx,
                                pairs: BTreeMap<(Tid, Tid), usize>,
@@ -2180,13 +2533,62 @@ impl Prefill {
                 {
                     return Err("npu prefill: source shape mismatch".into());
                 }
-                let rows = ConcatWeightRows {
-                    a: GgufRows::new(ta, g.tensor_data(ta))?,
-                    b: GgufRows::new(tb, g.tensor_data(tb))?,
-                };
                 let fused_name = format!("{}+{}.fused", ta.name, tb.name);
                 let pref = if ns > 1 { Some(blk % ns) } else { None };
-                match ctx.add_linear_rows_on_session(&fused_name, &rows, pref)? {
+                let native_pair = if native_quant_ok {
+                    match (native_dense_fmt(wa.layout), native_dense_fmt(wb.layout)) {
+                        (Some(fa), Some(fb))
+                            if fa == fb
+                                && wa.rows % 32 == 0
+                                && wb.rows % 32 == 0
+                                && wa.k % 256 == 0
+                                && wa.expert_bytes() == (wa.rows / 32) * fa.strip_bytes(wa.k)
+                                && wb.expert_bytes() == (wb.rows / 32) * fb.strip_bytes(wb.k) =>
+                        {
+                            Some(fa)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let placed = if let Some(nfmt) = native_pair {
+                    let a_bytes = wa.expert_bytes();
+                    let b_bytes = wb.expert_bytes();
+                    let mut packed = vec![0u8; a_bytes + b_bytes];
+                    // SAFETY: repacked WeightStore slices are immutable and exact length.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            wa.ptr as *const u8,
+                            packed.as_mut_ptr(),
+                            a_bytes,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            wb.ptr as *const u8,
+                            packed.as_mut_ptr().add(a_bytes),
+                            b_bytes,
+                        );
+                    }
+                    let res = ctx.add_linear_native_quant_on_session(
+                        &fused_name,
+                        &packed,
+                        wa.rows + wb.rows,
+                        wa.k,
+                        nfmt,
+                        pref,
+                    )?;
+                    if res.is_some() {
+                        native_quant_linears += 1;
+                    }
+                    res
+                } else {
+                    let rows = ConcatWeightRows {
+                        a: GgufRows::new(ta, g.tensor_data(ta))?,
+                        b: GgufRows::new(tb, g.tensor_data(tb))?,
+                    };
+                    ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
+                };
+                match placed {
                     Some(lin) => {
                         if fused_linears
                             .insert(
@@ -2229,11 +2631,35 @@ impl Prefill {
                 if t.shape[0] != w.k as u64 || t.shape[1] != w.rows as u64 {
                     return Err("npu prefill: source shape mismatch".into());
                 }
-                let rows = GgufRows::new(t, g.tensor_data(t))?;
                 let pref = if ns > 1 { Some(blk % ns) } else { None };
-                match ctx.add_linear_rows_on_session(&t.name, &rows, pref)? {
+                let native_fmt = if native_quant_ok {
+                    native_dense_fmt(w.layout).filter(|&f| {
+                        w.rows % 32 == 0
+                            && w.k % 256 == 0
+                            && w.expert_bytes() == (w.rows / 32) * f.strip_bytes(w.k)
+                    })
+                } else {
+                    None
+                };
+                let placed = if let Some(nfmt) = native_fmt {
+                    // SAFETY: repacked WeightStore slice is immutable and exact length.
+                    let packed =
+                        unsafe { std::slice::from_raw_parts(w.ptr as *const u8, w.expert_bytes()) };
+                    let res = ctx.add_linear_native_quant_on_session(
+                        &t.name, packed, w.rows, w.k, nfmt, pref,
+                    )?;
+                    if res.is_some() {
+                        native_quant_linears += 1;
+                    }
+                    res
+                } else {
+                    let rows = GgufRows::new(t, g.tensor_data(t))?;
+                    ctx.add_linear_rows_on_session(&t.name, &rows, pref)?
+                };
+                match placed {
                     Some(l) => {
                         if cfg.audit_original {
+                            let rows = GgufRows::new(t, g.tensor_data(t))?;
                             audit.insert(w.ptr, AuditRows::prepare(&t.name, &rows)?);
                         }
                         if linears.insert(w.ptr, l).is_some() {
@@ -2515,15 +2941,78 @@ impl Prefill {
             }
         }
 
+        // Optional pure-dense `lm_head` (`plan.output`) placement in PD0 when Wave 5 native quant
+        // freed enough headroom (e.g. Nanbeige4.3-3B saves ~183-284 MiB on 22L attn, leaving room
+        // for `lm_head` so `T=6..16` speculative verify runs `lm_head` on HMX too!).
+        if !plan.desc.has_moe_ffn() && native_quant_ok {
+            let out_w = ws.get(plan.output);
+            if let Some(t) = g.header.tensors.get(plan.output) {
+                if t.shape.len() == 2
+                    && out_w.n_expert == 1
+                    && !out_w.is_f32()
+                    && !linears.contains_key(&out_w.ptr)
+                    && t.shape[0] == out_w.k as u64
+                    && t.shape[1] == out_w.rows as u64
+                {
+                    if let Some(nfmt) = native_dense_fmt(out_w.layout).filter(|&f| {
+                        out_w.rows % 32 == 0
+                            && out_w.k % 256 == 0
+                            && out_w.expert_bytes() == (out_w.rows / 32) * f.strip_bytes(out_w.k)
+                    }) {
+                        let need_bytes = out_w.expert_bytes();
+                        let need_slabs = need_bytes.div_ceil(128 << 20);
+                        let reserved = pd_usage.reserved_bytes(0);
+                        let used_slots = pd_usage.used_slots(0);
+                        let reserve_cmd = usize::from(batch_supported);
+                        if reserved.saturating_add(need_bytes) <= MAX_PD_BYTES
+                            && used_slots.saturating_add(need_slabs + reserve_cmd) <= oxn::MAX_SLOTS
+                        {
+                            // SAFETY: immutable WeightStore slice of exact packed length.
+                            let packed = unsafe {
+                                std::slice::from_raw_parts(out_w.ptr as *const u8, need_bytes)
+                            };
+                            if let Ok(Some(lin)) = ctx.add_linear_native_quant_on_session(
+                                &t.name,
+                                packed,
+                                out_w.rows,
+                                out_w.k,
+                                nfmt,
+                                Some(0),
+                            ) {
+                                native_quant_linears += 1;
+                                linears.insert(out_w.ptr, lin);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Allocate one tiny 4 KiB command-list buffer per session for `OXN_OP_BATCH` (64 x 64 B).
+        // Refusal never poisons the session (falls back cleanly to per-blob `ctx.run`).
+        let mut cmd_bufs: Vec<Option<oxn::Buf>> = vec![None; ns];
+        if batch_supported {
+            for (s_idx, entry) in cmd_bufs.iter_mut().enumerate() {
+                if pd_usage.out_buf(s_idx).is_some() {
+                    if let Ok(buf) = ctx.alloc_aux_buf(s_idx, 4096) {
+                        *entry = Some(buf);
+                    }
+                }
+            }
+        }
+        let cmd_bufs = Arc::new(cmd_bufs);
+
         let s = ctx.stats();
         let reserved_pd = pd_usage.reserved_bytes(0);
         let used_slots = pd_usage.used_slots(0);
-        if moe.is_some() {
+        if moe.is_some() || native_quant_linears > 0 {
             eprintln!(
-                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, batch={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, PD {:.2}/{:.2} MiB, {}/{} slots)",
                 cfg.weights,
                 linears.len(),
                 fused_linears.len(),
+                native_quant_linears,
+                cmd_bufs.iter().any(|b| b.is_some()),
                 moe_q6k_supported,
                 moe_hot_slots_per_layer,
                 moe_hot_slabs,
@@ -2536,11 +3025,18 @@ impl Prefill {
 
         let dense_q6k_count = dense_q6k_layers.len();
         let ctx = Arc::new(ctx);
-        let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(Arc::clone(&ctx));
+        let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(
+            Arc::clone(&ctx),
+            Arc::clone(&pd_usage),
+            Arc::clone(&cmd_bufs),
+            vtcm_bytes,
+        );
         Ok(Self {
             cfg,
             ctx,
             pd_usage,
+            vtcm_bytes,
+            cmd_bufs,
             linears,
             fused_linears,
             cpu_f32,
@@ -2551,6 +3047,7 @@ impl Prefill {
             dense_q6k_staging,
             dense_q6k_layers,
             dense_q6k_err: AtomicBool::new(false),
+            verify_scratch: UnsafeCell::new(VerifyScratch::default()),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
                 UnsafeCell::new(PackSlot::default()),
@@ -2563,7 +3060,7 @@ impl Prefill {
             unpack_slot: UnsafeCell::new(UnpackSlot::default()),
             unpack_err: AtomicBool::new(false),
             unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
-            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0)),
+            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0, false)),
             async_slot,
             async_cv,
             async_thread: Some(async_thread),
@@ -2574,6 +3071,8 @@ impl Prefill {
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
+            batch_calls: AtomicU64::new(0),
+            verify_calls: AtomicU64::new(0),
             shared_active: AtomicBool::new(false),
             experts_during_shared: AtomicU64::new(0),
             inner: Mutex::new(Inner {
@@ -2599,6 +3098,7 @@ impl Prefill {
                     moe_hot_slots_per_layer,
                     moe_hot_slabs,
                     moe_hot_bytes,
+                    native_quant_linears,
                     ..Default::default()
                 },
             }),
@@ -2830,6 +3330,59 @@ impl Prefill {
 
     // ------------------------------------------------------------ cooperative async dense API
 
+    /// Largest tile-aligned cooperative chunk size `<= min(t_npu, max_fit_n)` for a 3-output
+    /// `OXN_OP_BATCH` (`[attn_q, attn_k, attn_v]`) sharing one input activation on the same session.
+    /// Returns `0` if `OXN_OP_BATCH` or any of the 3 linears is unavailable.
+    pub(crate) fn batch_qkv_chunk_n(
+        &self,
+        q_key: usize,
+        k_key: usize,
+        v_key: usize,
+        t_npu: usize,
+    ) -> usize {
+        if self.is_failed() || t_npu < self.cfg.min_rows || t_npu > self.cfg.max_rows {
+            return 0;
+        }
+        let (Some(lq), Some(lk), Some(lv)) = (
+            self.linears.get(&q_key),
+            self.linears.get(&k_key),
+            self.linears.get(&v_key),
+        ) else {
+            return 0;
+        };
+        if lq.session != lk.session
+            || lq.session != lv.session
+            || lq.k != lk.k
+            || lq.k != lv.k
+            || lq.kc != lk.kc
+            || lq.kc != lv.kc
+        {
+            return 0;
+        }
+        if self.cmd_bufs.get(lq.session).copied().flatten().is_none()
+            || self.pd_usage.out_buf(lq.session).is_none()
+        {
+            return 0;
+        }
+        let n_cmds = lq.blobs.len() + lk.blobs.len() + lv.blobs.len();
+        if n_cmds == 0 || n_cmds > oxn::BATCH_MAX as usize {
+            return 0;
+        }
+        let (act_bytes, out_bytes) = self.staging_limits();
+        let o_tot = lq.o + lk.o + lv.o;
+        if lq.k == 0 || o_tot == 0 {
+            return 0;
+        }
+        let by_act = act_bytes / (lq.k * 2);
+        // Reserve 512 bytes alignment slack between Q/K/V output regions.
+        let by_out = out_bytes.saturating_sub(512) / (o_tot * 2);
+        let cap = (by_act.min(by_out) & !31).min(self.cfg.max_rows);
+        if cap < self.cfg.min_rows {
+            return 0;
+        }
+        t_npu.min(cap)
+    }
+
     /// Thread-0 setup before barrier: prepare `act[act_buf_id]` for single dense linear `key`.
     /// Lock-free against an in-flight HMX run on the other activation buffer `1 - act_buf_id`!
     ///
@@ -2840,21 +3393,19 @@ impl Prefill {
         self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
         self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
+        slot.lins.clear();
         if self.is_failed() || n == 0 || n > self.cfg.max_rows {
             slot.ok = false;
-            slot.lin = None;
             slot.act = None;
             return false;
         }
         let Some(lin) = self.linears.get(&key) else {
             slot.ok = false;
-            slot.lin = None;
             slot.act = None;
             return false;
         };
         if !self.fits_staging(lin, n) {
             slot.ok = false;
-            slot.lin = None;
             slot.act = None;
             return false;
         }
@@ -2864,7 +3415,7 @@ impl Prefill {
         {
             Ok(act) => {
                 slot.ok = true;
-                slot.lin = Some(lin.clone());
+                slot.lins.push(lin.clone());
                 slot.act = Some(act);
                 slot.n = n;
                 slot.o_a = lin.o;
@@ -2874,7 +3425,6 @@ impl Prefill {
             Err(e) => {
                 self.latch_error(e);
                 slot.ok = false;
-                slot.lin = None;
                 slot.act = None;
                 false
             }
@@ -2896,21 +3446,19 @@ impl Prefill {
         self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
         self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
+        slot.lins.clear();
         if self.is_failed() || n == 0 || n > self.cfg.max_rows {
             slot.ok = false;
-            slot.lin = None;
             slot.act = None;
             return false;
         }
         let Some(fl) = self.fused_linears.get(&(key_a, key_b)) else {
             slot.ok = false;
-            slot.lin = None;
             slot.act = None;
             return false;
         };
         if !self.fits_staging(&fl.lin, n) {
             slot.ok = false;
-            slot.lin = None;
             slot.act = None;
             return false;
         }
@@ -2920,7 +3468,7 @@ impl Prefill {
         {
             Ok(act) => {
                 slot.ok = true;
-                slot.lin = Some(fl.lin.clone());
+                slot.lins.push(fl.lin.clone());
                 slot.act = Some(act);
                 slot.n = n;
                 slot.o_a = fl.o_a;
@@ -2930,7 +3478,88 @@ impl Prefill {
             Err(e) => {
                 self.latch_error(e);
                 slot.ok = false;
-                slot.lin = None;
+                slot.act = None;
+                false
+            }
+        }
+    }
+
+    /// Thread-0 setup before barrier: prepare `act[act_buf_id]` for a 3-output `OXN_OP_BATCH`
+    /// (`[q, k, v]` sharing one input activation on the same session).
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` while `act[act_buf_id]` is not read by an in-flight HMX job.
+    pub(crate) unsafe fn batch_qkv_begin_pack(
+        &self,
+        q_key: usize,
+        k_key: usize,
+        v_key: usize,
+        act_buf_id: usize,
+        n: usize,
+    ) -> bool {
+        debug_assert!(act_buf_id < 2);
+        self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
+        self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
+        let slot = &mut *self.pack_slots[act_buf_id].get();
+        slot.lins.clear();
+        if self.is_failed() || n == 0 || n > self.cfg.max_rows {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        }
+        let (Some(lq), Some(lk), Some(lv)) = (
+            self.linears.get(&q_key),
+            self.linears.get(&k_key),
+            self.linears.get(&v_key),
+        ) else {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        };
+        if lq.session != lk.session
+            || lq.session != lv.session
+            || lq.k != lk.k
+            || lq.k != lv.k
+            || lq.kc != lk.kc
+            || lq.kc != lv.kc
+            || self.cmd_bufs.get(lq.session).copied().flatten().is_none()
+            || self.pd_usage.out_buf(lq.session).is_none()
+        {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        }
+        let (act_bytes, out_bytes) = self.staging_limits();
+        let n_pad = (n + 31) & !31;
+        if n_pad.saturating_mul(lq.k).saturating_mul(2) > act_bytes
+            || n_pad
+                .saturating_mul(lq.o + lk.o + lv.o)
+                .saturating_mul(2)
+                .saturating_add(512)
+                > out_bytes
+        {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        }
+        match self
+            .ctx
+            .act_zero_pad(lq.session, act_buf_id, n, lq.k, lq.kc)
+        {
+            Ok(act) => {
+                slot.ok = true;
+                slot.lins.push(lq.clone());
+                slot.lins.push(lk.clone());
+                slot.lins.push(lv.clone());
+                slot.act = Some(act);
+                slot.n = n;
+                slot.o_a = lq.o;
+                slot.o_b = lk.o;
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                slot.ok = false;
                 slot.act = None;
                 false
             }
@@ -3001,15 +3630,24 @@ impl Prefill {
             slot.ok = false;
             return false;
         }
-        let (Some(lin), Some(act)) = (slot.lin.take(), slot.act.take()) else {
+        let Some(act) = slot.act.take() else {
             return false;
         };
-        *self.in_flight_meta.get() = (slot.n, lin.k, lin.o, slot.o_a, slot.o_b);
+        if slot.lins.is_empty() {
+            return false;
+        }
+        let lins = std::mem::take(&mut slot.lins);
+        let k = lins[0].k;
+        let o_tot: usize = lins.iter().map(|l| l.o).sum();
+        let was_batch = (lins.len() > 1 || (lins.len() == 1 && lins[0].blobs.len() > 1))
+            && self.cmd_bufs.get(act.session).copied().flatten().is_some()
+            && self.pd_usage.out_buf(act.session).is_some();
+        *self.in_flight_meta.get() = (slot.n, k, o_tot, slot.o_a, slot.o_b, was_batch);
         let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(!s.dense_in_flight && s.dense_job.is_none());
         s.dense_result = None;
         s.dense_in_flight = true;
-        s.dense_job = Some((lin, act));
+        s.dense_job = Some((lins, act));
         self.async_cv.notify_all();
         true
     }
@@ -3044,7 +3682,7 @@ impl Prefill {
                 .take()
                 .unwrap_or_else(|| Err("npu prefill: wait without pending dense launch".into()))
         };
-        let (n, k, o, o_a, o_b) = *self.in_flight_meta.get();
+        let (n, k, o, o_a, o_b, was_batch) = *self.in_flight_meta.get();
         let us = &mut *self.unpack_slot.get();
         match run_res {
             Ok(out) => {
@@ -3055,6 +3693,7 @@ impl Prefill {
                 us.o = o;
                 us.o_a = o_a;
                 us.o_b = o_b;
+                us.was_batch = was_batch;
                 true
             }
             Err(e) => {
@@ -3066,7 +3705,7 @@ impl Prefill {
         }
     }
 
-    /// All threads cooperatively unpack a single dense linear's `NpuOut` into `out` (stride `os`),
+    /// All threads cooperatively unpack a single dense linear's `BatchOut` into `out` (stride `os`),
     /// with L1-hot fused NEON residual add when `add` is non-null.
     ///
     /// # Safety
@@ -3084,13 +3723,36 @@ impl Prefill {
         if !us.ok {
             return;
         }
-        let Some(npu_out) = us.out else { return };
+        let Some(ref bout) = us.out else { return };
         let (t, o) = (us.n, us.o);
         let n_full = t / 32;
         let tail_start = n_full * 32;
         let tail_n = t - tail_start;
         let total_units = n_full + tail_n;
         let ctr = &self.unpack_tile_ctr.0;
+
+        let read_tile = |rt: usize, c0: usize, nc: usize, dst: &mut [f32]| -> bool {
+            match bout {
+                BatchOut::Single(no) => no.tile_rows_checked(rt, c0, nc, dst),
+                BatchOut::Batched { .. } => {
+                    let Some((ptr, lay)) = bout.entry_ptr_lay(0) else {
+                        return false;
+                    };
+                    oxn::tiles::read_out_tile_rows_checked(ptr, &lay, rt, c0, nc, dst)
+                }
+            }
+        };
+        let read_row = |row: usize, c0: usize, dst: &mut [f32]| -> bool {
+            match bout {
+                BatchOut::Single(no) => no.row_checked(row, c0, dst),
+                BatchOut::Batched { .. } => {
+                    let Some((ptr, lay)) = bout.entry_ptr_lay(0) else {
+                        return false;
+                    };
+                    oxn::tiles::read_out_row_checked(ptr, &lay, row, c0, dst)
+                }
+            }
+        };
 
         if add.is_null() && os == o {
             loop {
@@ -3101,14 +3763,14 @@ impl Prefill {
                 if u < n_full {
                     let rt = u;
                     let dst = std::slice::from_raw_parts_mut(out.add(rt * 32 * o), 32 * o);
-                    if !npu_out.tile_rows_checked(rt, 0, o, dst) {
+                    if !read_tile(rt, 0, o, dst) {
                         self.unpack_err.store(true, Ordering::Release);
                         return;
                     }
                 } else {
                     let row = tail_start + (u - n_full);
                     let dst = std::slice::from_raw_parts_mut(out.add(row * o), o);
-                    if !npu_out.row_checked(row, 0, dst) {
+                    if !read_row(row, 0, dst) {
                         self.unpack_err.store(true, Ordering::Release);
                         return;
                     }
@@ -3129,7 +3791,7 @@ impl Prefill {
                     let mut c0 = 0usize;
                     while c0 < o {
                         let nc = STRIP_C.min(o - c0);
-                        if !npu_out.tile_rows_checked(rt, c0, nc, &mut buf[..32 * nc]) {
+                        if !read_tile(rt, c0, nc, &mut buf[..32 * nc]) {
                             self.unpack_err.store(true, Ordering::Release);
                             return;
                         }
@@ -3150,7 +3812,7 @@ impl Prefill {
                     let mut c0 = 0usize;
                     while c0 < o {
                         let nc = STRIP_C.min(o - c0);
-                        if !npu_out.row_checked(row, c0, &mut rbuf[..nc]) {
+                        if !read_row(row, c0, &mut rbuf[..nc]) {
                             self.unpack_err.store(true, Ordering::Release);
                             return;
                         }
@@ -3167,7 +3829,7 @@ impl Prefill {
         }
     }
 
-    /// All threads cooperatively unpack a fused two-output linear's `NpuOut` directly into
+    /// All threads cooperatively unpack a fused two-output linear's `BatchOut` directly into
     /// `out_a` (`[0..o_a)`) and `out_b` (`[o_a..o_a+o_b)`) with zero extra copy!
     ///
     /// # Safety
@@ -3183,13 +3845,35 @@ impl Prefill {
         if !us.ok {
             return;
         }
-        let Some(npu_out) = us.out else { return };
+        let Some(ref bout) = us.out else { return };
         let (t, oa, ob) = (us.n, us.o_a, us.o_b);
         let n_full = t / 32;
         let tail_start = n_full * 32;
         let tail_n = t - tail_start;
         let total_units = n_full + tail_n;
         let ctr = &self.unpack_tile_ctr.0;
+        let read_tile = |rt: usize, c0: usize, nc: usize, dst: &mut [f32]| -> bool {
+            match bout {
+                BatchOut::Single(no) => no.tile_rows_checked(rt, c0, nc, dst),
+                BatchOut::Batched { .. } => {
+                    let Some((ptr, lay)) = bout.entry_ptr_lay(0) else {
+                        return false;
+                    };
+                    oxn::tiles::read_out_tile_rows_checked(ptr, &lay, rt, c0, nc, dst)
+                }
+            }
+        };
+        let read_row = |row: usize, c0: usize, dst: &mut [f32]| -> bool {
+            match bout {
+                BatchOut::Single(no) => no.row_checked(row, c0, dst),
+                BatchOut::Batched { .. } => {
+                    let Some((ptr, lay)) = bout.entry_ptr_lay(0) else {
+                        return false;
+                    };
+                    oxn::tiles::read_out_row_checked(ptr, &lay, row, c0, dst)
+                }
+            }
+        };
         loop {
             let u = ctr.fetch_add(1, Ordering::Relaxed);
             if u >= total_units {
@@ -3199,9 +3883,7 @@ impl Prefill {
                 let rt = u;
                 let da = std::slice::from_raw_parts_mut(out_a.add(rt * 32 * oa), 32 * oa);
                 let db = std::slice::from_raw_parts_mut(out_b.add(rt * 32 * ob), 32 * ob);
-                if !npu_out.tile_rows_checked(rt, 0, oa, da)
-                    || !npu_out.tile_rows_checked(rt, oa, ob, db)
-                {
+                if !read_tile(rt, 0, oa, da) || !read_tile(rt, oa, ob, db) {
                     self.unpack_err.store(true, Ordering::Release);
                     return;
                 }
@@ -3209,7 +3891,101 @@ impl Prefill {
                 let row = tail_start + (u - n_full);
                 let da = std::slice::from_raw_parts_mut(out_a.add(row * oa), oa);
                 let db = std::slice::from_raw_parts_mut(out_b.add(row * ob), ob);
-                if !npu_out.row_checked(row, 0, da) || !npu_out.row_checked(row, oa, db) {
+                if !read_row(row, 0, da) || !read_row(row, oa, db) {
+                    self.unpack_err.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// All threads cooperatively unpack a 3-output `OXN_OP_BATCH` (`[Q, K, V]`) into
+    /// `(out_q, out_k, out_v)`.
+    ///
+    /// # Safety
+    /// Called by all threads `0..nth` after `wait_dense_begin_unpack` + barrier on a 3-output
+    /// batch job started with `batch_qkv_begin_pack`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn unpack_active_batch3(
+        &self,
+        out_q: *mut f32,
+        q_stride: usize,
+        out_k: *mut f32,
+        k_stride: usize,
+        out_v: *mut f32,
+        v_stride: usize,
+        _tid: usize,
+        _nth: usize,
+    ) {
+        let us = &*self.unpack_slot.get();
+        if !us.ok {
+            return;
+        }
+        let Some(ref bout) = us.out else { return };
+        let (Some((pq, lq)), Some((pk, lk)), Some((pv, lv))) = (
+            bout.entry_ptr_lay(0),
+            bout.entry_ptr_lay(1),
+            bout.entry_ptr_lay(2),
+        ) else {
+            self.unpack_err.store(true, Ordering::Release);
+            return;
+        };
+        let t = us.n;
+        let n_full = t / 32;
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        let total_units = n_full + tail_n;
+        let ctr = &self.unpack_tile_ctr.0;
+        let mut q_tile = if q_stride != lq.o {
+            vec![0.0f32; 32 * lq.o]
+        } else {
+            Vec::new()
+        };
+        loop {
+            let u = ctr.fetch_add(1, Ordering::Relaxed);
+            if u >= total_units {
+                break;
+            }
+            if u < n_full {
+                let rt = u;
+                if q_stride == lq.o {
+                    let dq = std::slice::from_raw_parts_mut(out_q.add(rt * 32 * lq.o), 32 * lq.o);
+                    if !oxn::tiles::read_out_tile_rows_checked(pq, &lq, rt, 0, lq.o, dq) {
+                        self.unpack_err.store(true, Ordering::Release);
+                        return;
+                    }
+                } else {
+                    if !oxn::tiles::read_out_tile_rows_checked(pq, &lq, rt, 0, lq.o, &mut q_tile) {
+                        self.unpack_err.store(true, Ordering::Release);
+                        return;
+                    }
+                    for r in 0..32 {
+                        std::ptr::copy_nonoverlapping(
+                            q_tile.as_ptr().add(r * lq.o),
+                            out_q.add((rt * 32 + r) * q_stride),
+                            lq.o,
+                        );
+                    }
+                }
+                let dk = std::slice::from_raw_parts_mut(out_k.add(rt * 32 * k_stride), 32 * lk.o);
+                let dv = std::slice::from_raw_parts_mut(out_v.add(rt * 32 * v_stride), 32 * lv.o);
+                debug_assert_eq!(k_stride, lk.o);
+                debug_assert_eq!(v_stride, lv.o);
+                if !oxn::tiles::read_out_tile_rows_checked(pk, &lk, rt, 0, lk.o, dk)
+                    || !oxn::tiles::read_out_tile_rows_checked(pv, &lv, rt, 0, lv.o, dv)
+                {
+                    self.unpack_err.store(true, Ordering::Release);
+                    return;
+                }
+            } else {
+                let row = tail_start + (u - n_full);
+                let dq = std::slice::from_raw_parts_mut(out_q.add(row * q_stride), lq.o);
+                let dk = std::slice::from_raw_parts_mut(out_k.add(row * k_stride), lk.o);
+                let dv = std::slice::from_raw_parts_mut(out_v.add(row * v_stride), lv.o);
+                if !oxn::tiles::read_out_row_checked(pq, &lq, row, 0, dq)
+                    || !oxn::tiles::read_out_row_checked(pk, &lk, row, 0, dk)
+                    || !oxn::tiles::read_out_row_checked(pv, &lv, row, 0, dv)
+                {
                     self.unpack_err.store(true, Ordering::Release);
                     return;
                 }
@@ -3237,8 +4013,503 @@ impl Prefill {
                 2 * us.n as u64 * us.k as u64 * us.o as u64,
                 Ordering::Relaxed,
             );
+            if us.was_batch {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            }
         }
         true
+    }
+
+    // ------------------------------------------------------------ T=6..16 pure-dense speculative verify API
+
+    /// True if `key` is placed as a single dense linear on the NPU.
+    #[inline]
+    pub(crate) fn has_linear(&self, key: usize) -> bool {
+        !self.is_failed() && self.linears.contains_key(&key)
+    }
+
+    /// Read whether the last `verify_*` call on `tid == 0` succeeded (safe on all threads after barrier).
+    #[inline]
+    pub(crate) unsafe fn verify_ok(&self) -> bool {
+        (*self.verify_scratch.get()).ok
+    }
+
+    /// Read whether `verify_attn_qkv` also computed `K` and `V` via `OXN_OP_BATCH` (safe after barrier).
+    #[inline]
+    pub(crate) unsafe fn verify_kv_done(&self) -> bool {
+        (*self.verify_scratch.get()).kv_done
+    }
+
+    /// Read `Q` row for lane `ln` produced by `verify_attn_qkv` (safe on all threads after barrier).
+    #[inline]
+    pub(crate) unsafe fn verify_q_row(&self, ln: usize, q_stride: usize) -> &[f32] {
+        let sc = &*self.verify_scratch.get();
+        &sc.q[ln * q_stride..(ln + 1) * q_stride]
+    }
+
+    /// Read `K` row for lane `ln` produced by `verify_attn_qkv` when `verify_kv_done()`.
+    #[inline]
+    pub(crate) unsafe fn verify_k_row(&self, ln: usize, kvw: usize) -> &[f32] {
+        let sc = &*self.verify_scratch.get();
+        &sc.k[ln * kvw..(ln + 1) * kvw]
+    }
+
+    /// Read `V` row for lane `ln` produced by `verify_attn_qkv` when `verify_kv_done()`.
+    #[inline]
+    pub(crate) unsafe fn verify_v_row(&self, ln: usize, kvw: usize) -> &[f32] {
+        let sc = &*self.verify_scratch.get();
+        &sc.v[ln * kvw..(ln + 1) * kvw]
+    }
+
+    /// Read `logits` slice for lane `ln` produced by `verify_lm_head` (safe on all threads after barrier).
+    #[inline]
+    pub(crate) unsafe fn verify_logits_row(&self, ln: usize, vocab: usize) -> &[f32] {
+        let sc = &*self.verify_scratch.get();
+        &sc.logits[ln * vocab..(ln + 1) * vocab]
+    }
+
+    /// Run a single dense linear synchronously for `n <= 32` verify lanes (using `OXN_OP_BATCH`
+    /// automatically when the linear has multiple blobs and `cmd_buf` is available).
+    unsafe fn run_verify_single(
+        &self,
+        lin: &NpuLinear,
+        n: usize,
+        x_row: impl Fn(usize) -> *const f32,
+        dst: &mut [f32],
+    ) -> Result<bool, String> {
+        if !self.fits_staging(lin, n) {
+            return Err("npu verify: linear exceeds staging buffer".into());
+        }
+        let act = self.ctx.act_zero_pad(lin.session, 0, n, lin.k, lin.kc)?;
+        for ln in 0..n {
+            let row = std::slice::from_raw_parts(x_row(ln), lin.k);
+            if !act.put_checked(ln, 0, row) {
+                return Err("npu verify: nonfinite/fp16-range input".into());
+            }
+        }
+        let use_batch = lin.blobs.len() > 1
+            && self.cmd_bufs.get(lin.session).copied().flatten().is_some()
+            && self.pd_usage.out_buf(lin.session).is_some();
+        let bout = if use_batch {
+            let out_buf = self.pd_usage.out_buf(lin.session).unwrap();
+            let cmd_buf = self.cmd_bufs[lin.session].unwrap();
+            execute_batch_gemms(
+                &self.ctx,
+                self.vtcm_bytes,
+                out_buf,
+                cmd_buf,
+                std::slice::from_ref(lin),
+                &act,
+            )?
+        } else {
+            BatchOut::Single(self.ctx.run(lin, &act)?)
+        };
+        for ln in 0..n {
+            let out_row = &mut dst[ln * lin.o..(ln + 1) * lin.o];
+            let ok = match &bout {
+                BatchOut::Single(no) => no.row_checked(ln, 0, out_row),
+                BatchOut::Batched { .. } => {
+                    let (ptr, lay) = bout.entry_ptr_lay(0).unwrap();
+                    oxn::tiles::read_out_row_checked(ptr, &lay, ln, 0, out_row)
+                }
+            };
+            if !ok {
+                return Err("npu verify: nonfinite output".into());
+            }
+        }
+        Ok(use_batch)
+    }
+
+    /// Synchronous `tid == 0` pure-dense speculative verify `AttnQkv` (`T = 6..16`):
+    /// packs `xn[0..n]` ONCE and runs `[Q, K, V]` in ONE `OXN_OP_BATCH` ioctl when `K, V` are
+    /// co-located with `Q`, or `Q`-only (leaving `K, V` for CPU) otherwise.
+    ///
+    /// # Safety
+    /// Called ONLY on `tid == 0` before a team barrier.
+    pub(crate) unsafe fn verify_attn_qkv(
+        &self,
+        q_key: usize,
+        k_key: usize,
+        v_key: usize,
+        n: usize,
+        x_row: impl Fn(usize) -> *const f32,
+    ) -> bool {
+        let sc = &mut *self.verify_scratch.get();
+        sc.ok = false;
+        sc.kv_done = false;
+        if self.is_failed() || n < NPU_DENSE_VERIFY_MIN_T || n > self.cfg.max_rows {
+            return false;
+        }
+        let Some(lq) = self.linears.get(&q_key) else {
+            return false;
+        };
+        self.drain_async();
+
+        // Check if [Q, K, V] can execute together in ONE `OXN_OP_BATCH`!
+        let batch_kv = match (self.linears.get(&k_key), self.linears.get(&v_key)) {
+            (Some(lk), Some(lv))
+                if lq.session == lk.session
+                    && lq.session == lv.session
+                    && lq.k == lk.k
+                    && lq.k == lv.k
+                    && lq.kc == lk.kc
+                    && lq.kc == lv.kc
+                    && lq.blobs.len() + lk.blobs.len() + lv.blobs.len()
+                        <= oxn::BATCH_MAX as usize
+                    && self.cmd_bufs.get(lq.session).copied().flatten().is_some()
+                    && self.pd_usage.out_buf(lq.session).is_some() =>
+            {
+                Some((lk, lv))
+            }
+            _ => None,
+        };
+
+        let res: Result<(usize, bool), String> = if let Some((lk, lv)) = batch_kv {
+            (|| {
+                let act = self.ctx.act_zero_pad(lq.session, 0, n, lq.k, lq.kc)?;
+                for ln in 0..n {
+                    let row = std::slice::from_raw_parts(x_row(ln), lq.k);
+                    if !act.put_checked(ln, 0, row) {
+                        return Err("npu verify qkv: nonfinite/fp16-range input".into());
+                    }
+                }
+                let out_buf = self.pd_usage.out_buf(lq.session).unwrap();
+                let cmd_buf = self.cmd_bufs[lq.session].unwrap();
+                let lins = [lq.clone(), lk.clone(), lv.clone()];
+                let bout =
+                    execute_batch_gemms(&self.ctx, self.vtcm_bytes, out_buf, cmd_buf, &lins, &act)?;
+                sc.q.resize(n * lq.o, 0.0);
+                sc.k.resize(n * lk.o, 0.0);
+                sc.v.resize(n * lv.o, 0.0);
+                let (pq, lay_q) = bout.entry_ptr_lay(0).unwrap();
+                let (pk, lay_k) = bout.entry_ptr_lay(1).unwrap();
+                let (pv, lay_v) = bout.entry_ptr_lay(2).unwrap();
+                for ln in 0..n {
+                    if !oxn::tiles::read_out_row_checked(
+                        pq,
+                        &lay_q,
+                        ln,
+                        0,
+                        &mut sc.q[ln * lq.o..(ln + 1) * lq.o],
+                    ) || !oxn::tiles::read_out_row_checked(
+                        pk,
+                        &lay_k,
+                        ln,
+                        0,
+                        &mut sc.k[ln * lk.o..(ln + 1) * lk.o],
+                    ) || !oxn::tiles::read_out_row_checked(
+                        pv,
+                        &lay_v,
+                        ln,
+                        0,
+                        &mut sc.v[ln * lv.o..(ln + 1) * lv.o],
+                    ) {
+                        return Err("npu verify qkv: nonfinite output".into());
+                    }
+                }
+                sc.kv_done = true;
+                Ok((lq.o + lk.o + lv.o, true))
+            })()
+        } else {
+            sc.q.resize(n * lq.o, 0.0);
+            self.run_verify_single(lq, n, x_row, &mut sc.q)
+                .map(|batched| (lq.o, batched))
+        };
+
+        match res {
+            Ok((o_tot, batched)) => {
+                sc.ok = true;
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(n as u64, Ordering::Relaxed);
+                self.gemm_flops
+                    .fetch_add(2 * n as u64 * lq.k as u64 * o_tot as u64, Ordering::Relaxed);
+                if batched {
+                    self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                self.verify_calls.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                false
+            }
+        }
+    }
+
+    /// Synchronous `tid == 0` pure-dense speculative verify `AttnOut`:
+    /// computes `dst[ln] = W_out * o[ln] + res[ln]` for `ln in 0..n` atomically (only commits
+    /// after verifying all outputs are finite).
+    ///
+    /// # Safety
+    /// Called ONLY on `tid == 0` before a team barrier.
+    pub(crate) unsafe fn verify_dense_out(
+        &self,
+        out_key: usize,
+        n: usize,
+        o_row: impl Fn(usize) -> *const f32,
+        res_row: impl Fn(usize) -> *const f32,
+        dst_row: impl Fn(usize) -> *mut f32,
+    ) -> bool {
+        let sc = &mut *self.verify_scratch.get();
+        sc.ok = false;
+        if self.is_failed() || n < NPU_DENSE_VERIFY_MIN_T || n > self.cfg.max_rows {
+            return false;
+        }
+        let Some(lin) = self.linears.get(&out_key) else {
+            return false;
+        };
+        self.drain_async();
+        sc.x.resize(n * lin.o, 0.0);
+        match self.run_verify_single(lin, n, o_row, &mut sc.x) {
+            Ok(batched) => {
+                for ln in 0..n {
+                    add_f32_slice(
+                        sc.x.as_ptr().add(ln * lin.o),
+                        res_row(ln),
+                        dst_row(ln),
+                        lin.o,
+                    );
+                }
+                sc.ok = true;
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(n as u64, Ordering::Relaxed);
+                self.gemm_flops.fetch_add(
+                    2 * n as u64 * lin.k as u64 * lin.o as u64,
+                    Ordering::Relaxed,
+                );
+                if batched {
+                    self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                self.verify_calls.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                false
+            }
+        }
+    }
+
+    /// Synchronous `tid == 0` pure-dense speculative verify FFN (`DenseQ6kLayer` via single
+    /// `OXN_OP_MOE_FFN`, OR dense `fused(gate, up) -> SwiGLU -> down` via HMX), committing
+    /// `x2[ln] = ffn(xn[ln]) + x1[ln]` atomically after checking finiteness.
+    ///
+    /// # Safety
+    /// Called ONLY on `tid == 0` before a team barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn verify_dense_ffn(
+        &self,
+        g_key: usize,
+        u_key: usize,
+        d_key: usize,
+        n: usize,
+        k: usize,
+        ff: usize,
+        xn_row: impl Fn(usize) -> *const f32,
+        x1_row: impl Fn(usize) -> *const f32,
+        x2_row: impl Fn(usize) -> *mut f32,
+    ) -> bool {
+        let sc = &mut *self.verify_scratch.get();
+        sc.ok = false;
+        if self.is_failed() || n < NPU_DENSE_VERIFY_MIN_T || n > self.cfg.max_rows {
+            return false;
+        }
+        self.drain_async();
+
+        // Fast path A: native Q6_K dense FFN via single `OXN_OP_MOE_FFN` (in-VTCM SwiGLU!)
+        if let (Some(stg), Some(q6l)) = (
+            self.dense_q6k_staging,
+            self.dense_q6k_layers.get(&(g_key, u_key, d_key)),
+        ) {
+            let r_tiles = n.div_ceil(32);
+            if r_tiles <= stg.max_r_tiles {
+                let res = (|| -> Result<(), String> {
+                    sc.x.resize(n * k, 0.0);
+                    for ln in 0..n {
+                        std::ptr::copy_nonoverlapping(xn_row(ln), sc.x.as_mut_ptr().add(ln * k), k);
+                    }
+                    for rt in 0..r_tiles {
+                        if !pack_moe_x_tile(sc.x.as_ptr(), k, n, rt, |m| m, stg.x.ptr as *mut u16) {
+                            return Err("npu verify q6k ffn: nonfinite/fp16-range input".into());
+                        }
+                    }
+                    let y_slice_bytes = r_tiles * (k / 32) * 2048;
+                    let descs = stg.d.ptr as *mut oxn::MoeDesc;
+                    for (s, &(w_slot, w_off)) in q6l.slices.iter().enumerate() {
+                        std::ptr::write_unaligned(
+                            descs.add(s),
+                            oxn::MoeDesc::with_wslot(
+                                0,
+                                w_slot,
+                                w_off,
+                                (s * y_slice_bytes) as u32,
+                                r_tiles as u32,
+                            ),
+                        );
+                    }
+                    self.ctx.run_moe_ffn(
+                        0,
+                        &oxn::MoeFfnArgs {
+                            x_slot: stg.x.slot,
+                            x_off: 0,
+                            w_slot: stg.x.slot,
+                            w_off: 0,
+                            y_slot: stg.y.slot,
+                            y_off: 0,
+                            d_slot: stg.d.slot,
+                            d_off: 0,
+                            k: k as u32,
+                            ff: q6l.ff_slice as u32,
+                            experts: q6l.e_slices as u32,
+                            gate_kind: oxn::MOE_KIND_Q6K_8X8,
+                            down_kind: oxn::MOE_KIND_Q6K_8X8,
+                            flags: oxn::MOE_F_PER_EXPERT_WSLOT,
+                        },
+                    )?;
+                    // Copy x1 into contiguous `ffn_g` (size `n * k`) so unpack_moe_y_tile_sum_add
+                    // writes summed output+residual into `sc.x` without touching `x2` until verified!
+                    sc.ffn_g.resize(n * k, 0.0);
+                    for ln in 0..n {
+                        std::ptr::copy_nonoverlapping(
+                            x1_row(ln),
+                            sc.ffn_g.as_mut_ptr().add(ln * k),
+                            k,
+                        );
+                    }
+                    let y_slice_u16 = y_slice_bytes / 2;
+                    for rt in 0..r_tiles {
+                        if !unpack_moe_y_tile_sum_add(
+                            stg.y.ptr as *const u16,
+                            y_slice_u16,
+                            q6l.e_slices,
+                            k,
+                            n,
+                            rt,
+                            sc.ffn_g.as_ptr(),
+                            sc.x.as_mut_ptr(),
+                        ) {
+                            return Err("npu verify q6k ffn: nonfinite output".into());
+                        }
+                    }
+                    for ln in 0..n {
+                        std::ptr::copy_nonoverlapping(sc.x.as_ptr().add(ln * k), x2_row(ln), k);
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        sc.ok = true;
+                        self.moe_calls.fetch_add(1, Ordering::Relaxed);
+                        self.record_dense_q6k_chunk(n, k, ff, q6l.e_slices);
+                        self.verify_calls.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    Err(e) => {
+                        self.latch_error(e);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Fast path B: fused `(gate, up)` + `down` dense HMX linears
+        let (Some(fl_gu), Some(lin_d)) = (
+            self.fused_linears.get(&(g_key, u_key)),
+            self.linears.get(&d_key),
+        ) else {
+            return false;
+        };
+        if fl_gu.o_a != ff || fl_gu.o_b != ff || lin_d.k != ff || lin_d.o != k {
+            return false;
+        }
+        let res = (|| -> Result<u64, String> {
+            let mut bcalls = 0u64;
+            sc.ffn_g.resize(n * (2 * ff), 0.0);
+            if self.run_verify_single(&fl_gu.lin, n, xn_row, &mut sc.ffn_g)? {
+                bcalls += 1;
+            }
+            sc.ffn_h.resize(n * ff, 0.0);
+            for ln in 0..n {
+                let row = &sc.ffn_g[ln * 2 * ff..(ln + 1) * 2 * ff];
+                kernels_sys::ops::swiglu(
+                    &row[..ff],
+                    &row[ff..2 * ff],
+                    &mut sc.ffn_h[ln * ff..(ln + 1) * ff],
+                );
+            }
+            sc.x.resize(n * k, 0.0);
+            if self.run_verify_single(lin_d, n, |ln| sc.ffn_h.as_ptr().add(ln * ff), &mut sc.x)? {
+                bcalls += 1;
+            }
+            for ln in 0..n {
+                add_f32_slice(sc.x.as_ptr().add(ln * k), x1_row(ln), x2_row(ln), k);
+            }
+            Ok(bcalls)
+        })();
+        match res {
+            Ok(bcalls) => {
+                sc.ok = true;
+                self.calls.fetch_add(2, Ordering::Relaxed);
+                self.rows.fetch_add((2 * n) as u64, Ordering::Relaxed);
+                self.gemm_flops
+                    .fetch_add(6 * n as u64 * k as u64 * ff as u64, Ordering::Relaxed);
+                if bcalls > 0 {
+                    self.batch_calls.fetch_add(bcalls, Ordering::Relaxed);
+                }
+                self.verify_calls.fetch_add(2, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                false
+            }
+        }
+    }
+
+    /// Synchronous `tid == 0` pure-dense speculative verify `lm_head` (`T = 6..16`):
+    /// computes `verify_scratch.logits[0..n * vocab]` on HMX when `plan.output` was placed in PD0.
+    ///
+    /// # Safety
+    /// Called ONLY on `tid == 0` before a team barrier.
+    pub(crate) unsafe fn verify_lm_head(
+        &self,
+        out_key: usize,
+        n: usize,
+        xn_row: impl Fn(usize) -> *const f32,
+    ) -> bool {
+        let sc = &mut *self.verify_scratch.get();
+        sc.ok = false;
+        if self.is_failed() || n < NPU_DENSE_VERIFY_MIN_T || n > self.cfg.max_rows {
+            return false;
+        }
+        let Some(lin) = self.linears.get(&out_key) else {
+            return false;
+        };
+        if !self.fits_staging(lin, n) {
+            return false;
+        }
+        self.drain_async();
+        sc.logits.resize(n * lin.o, 0.0);
+        match self.run_verify_single(lin, n, xn_row, &mut sc.logits) {
+            Ok(batched) => {
+                sc.ok = true;
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.rows.fetch_add(n as u64, Ordering::Relaxed);
+                self.gemm_flops.fetch_add(
+                    2 * n as u64 * lin.k as u64 * lin.o as u64,
+                    Ordering::Relaxed,
+                );
+                if batched {
+                    self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                self.verify_calls.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                false
+            }
+        }
     }
 
     // ------------------------------------------------------------ legacy sync + cpu_f32 paths
@@ -3410,6 +4681,8 @@ impl Prefill {
         s.moe_calls = self.moe_calls.load(Ordering::Relaxed);
         s.moe_experts = self.moe_experts.load(Ordering::Relaxed);
         s.moe_zero_copy_experts = self.moe_zero_copy_experts.load(Ordering::Relaxed);
+        s.batch_calls = self.batch_calls.load(Ordering::Relaxed);
+        s.verify_calls = self.verify_calls.load(Ordering::Relaxed);
         s.reserved_dma_bytes = self.pd_usage.reserved_bytes(0);
         s.pd_used_slots = self.pd_usage.used_slots(0);
         s.expert_units_started_during_shared = self.experts_during_shared.load(Ordering::Relaxed);
@@ -3612,11 +4885,19 @@ mod tests {
         let linear = ctx.add_linear_rows("fixture", &Rows).unwrap().unwrap();
         let st = ctx.stats();
         let ctx = Arc::new(ctx);
-        let (async_slot, async_cv, async_thread) = Prefill::spawn_async_worker(Arc::clone(&ctx));
+        let cmd_bufs = Arc::new(vec![None]);
+        let (async_slot, async_cv, async_thread) = Prefill::spawn_async_worker(
+            Arc::clone(&ctx),
+            Arc::clone(&pd_usage),
+            Arc::clone(&cmd_bufs),
+            8 << 20,
+        );
         let p = Prefill {
             cfg: Config::default(),
             ctx,
             pd_usage,
+            vtcm_bytes: 8 << 20,
+            cmd_bufs,
             linears: HashMap::from([(1, linear)]),
             fused_linears: HashMap::new(),
             cpu_f32: None,
@@ -3627,6 +4908,7 @@ mod tests {
             dense_q6k_staging: None,
             dense_q6k_layers: HashMap::new(),
             dense_q6k_err: AtomicBool::new(false),
+            verify_scratch: UnsafeCell::new(VerifyScratch::default()),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
                 UnsafeCell::new(PackSlot::default()),
@@ -3639,7 +4921,7 @@ mod tests {
             unpack_slot: UnsafeCell::new(UnpackSlot::default()),
             unpack_err: AtomicBool::new(false),
             unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
-            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0)),
+            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0, false)),
             async_slot,
             async_cv,
             async_thread: Some(async_thread),
@@ -3650,6 +4932,8 @@ mod tests {
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
+            batch_calls: AtomicU64::new(0),
+            verify_calls: AtomicU64::new(0),
             shared_active: AtomicBool::new(false),
             experts_during_shared: AtomicU64::new(0),
             inner: Mutex::new(Inner {
@@ -4565,6 +5849,506 @@ mod tests {
                 "E=3 Q6_K dense FFN slice parity cos {cos3:.7} < 0.9999"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_backend_forwards_all_wave5_capabilities_and_ops() {
+        let caps_be = oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL);
+        let usage = Arc::new(PdUsage::new(1));
+        let mut bb_on = BoundedBackend {
+            inner: Box::new(caps_be),
+            usage: Arc::clone(&usage),
+        };
+        assert!(bb_on.supports_moe_ffn());
+        assert!(bb_on.supports_moe_ffn_slab());
+        assert!(bb_on.supports_moe_ffn_q6k());
+        assert!(bb_on.supports_hc_chain());
+        assert!(bb_on.supports_hc_pre_gated());
+        assert!(bb_on.supports_hc_swiglu());
+        assert!(bb_on.supports_gemm_native_quant());
+        assert!(bb_on.supports_batch());
+        assert!(bb_on.supports_w8a8());
+        assert!(bb_on.supports_hc_out_act());
+
+        // Verify `batch()` forwards cleanly instead of hitting the default "unsupported" stub.
+        let bx = bb_on.alloc(0, 64 << 10).unwrap();
+        let bw = bb_on.alloc(0, 64 << 10).unwrap();
+        let by = bb_on.alloc(0, 64 << 10).unwrap();
+        let bc = bb_on.alloc(0, 4096).unwrap();
+        // Also verify `PdUsage` captured the `slot == 2` output buffer transparently.
+        assert_eq!(by.slot, 2);
+        assert_eq!(usage.out_buf(0).map(|b| b.slot), Some(2));
+        let cmd = oxn::BatchCmd::gemm(&oxn::GemmArgs {
+            x_slot: bx.slot,
+            x_off: 0,
+            w_slot: bw.slot,
+            w_off: 0,
+            y_slot: by.slot,
+            y_off: 0,
+            t: 32,
+            k: 64,
+            o: 32,
+            flags: oxn::GF_YCOL,
+            r: 0,
+            c: 0,
+        });
+        unsafe {
+            std::ptr::write_unaligned(bc.ptr as *mut oxn::BatchCmd, cmd);
+        }
+        bb_on
+            .batch(
+                0,
+                &oxn::BatchArgs {
+                    cmd_slot: bc.slot,
+                    cmd_off: 0,
+                    count: 1,
+                    flags: 0,
+                },
+            )
+            .expect("BoundedBackend::batch must forward to inner backend");
+        // Verify `gemm_w8a8()` forwards cleanly (Emu returns its own error or Ok, never the
+        // default trait stub "w8a8 gemm unsupported on this backend").
+        let w8a8_res = bb_on.gemm_w8a8(
+            0,
+            &oxn::GemmW8a8Args {
+                x_slot: bx.slot,
+                x_off: 0,
+                w_slot: bw.slot,
+                w_off: 0,
+                y_slot: by.slot,
+                y_off: 0,
+                t: 32,
+                k: 64,
+                o: 32,
+                k_blk: 64,
+                flags: oxn::W8A8_F_YCOL | oxn::W8A8_F_X_TILES,
+                shift_plus_1: 0,
+                vtcm_cap: 0,
+            },
+        );
+        if let Err(ref e) = w8a8_res {
+            assert!(
+                !e.contains("unsupported"),
+                "BoundedBackend::gemm_w8a8 hit default unsupported stub: {e}"
+            );
+        }
+
+        // And with a legacy backend (`caps == 0`), all capability queries return `false`.
+        let mut legacy = BoundedBackend {
+            inner: Box::new(oxn::emu::Emu::new(8 << 20, 1)),
+            usage: Arc::new(PdUsage::new(1)),
+        };
+        assert!(!legacy.supports_moe_ffn());
+        assert!(!legacy.supports_hc_pre_gated());
+        assert!(!legacy.supports_hc_swiglu());
+        assert!(!legacy.supports_gemm_native_quant());
+        assert!(!legacy.supports_batch());
+        assert!(!legacy.supports_w8a8());
+        assert!(!legacy.supports_hc_out_act());
+    }
+
+    #[test]
+    fn wave5_native_quant_dense_and_oxn_op_batch_parity_and_pd_savings() {
+        use crate::desc::ModelDesc;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // Verify analytical native-quant PD weight compression vs W8:
+        // - Q4_K (MiniCPM5): 4.5 bpw vs 8.0 bpw (~46% reduction: 881 -> 476 MiB)
+        // - Q6_K (Nanbeige): 6.56 bpw vs 8.0 bpw (~18% reduction: -183 MiB on 22L attn)
+        let q4_bytes = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, 4096, 4096);
+        let q6_bytes = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, 3072, 3072);
+        let w8_4k = 4096 * 4096usize;
+        let w8_3k = 3072 * 3072usize;
+        assert!(
+            q4_bytes * 100 < w8_4k * 60,
+            "Q4_K native bytes {q4_bytes} should be <60% of W8 {w8_4k}"
+        );
+        assert!(
+            q6_bytes * 100 < w8_3k * 85,
+            "Q6_K native bytes {q6_bytes} should be <85% of W8 {w8_3k}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("oxe-wave5-nq-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_wave5.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 12u64, 2u64, 128u64, 768u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 301);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 302);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 303);
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 900 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            // Mix Q4_K (blk.0 attn) and Q6_K (blk.1 attn) to exercise both native quant formats!
+            let att_ty = if il == 0 {
+                GgmlType::Q4_K
+            } else {
+                GgmlType::Q6_K
+            };
+            w.tensor(&p("attn_q.weight"), &[e, aw], att_ty, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], att_ty, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], att_ty, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], att_ty, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            let dn_ty = if il == 0 {
+                GgmlType::Q6_K
+            } else {
+                GgmlType::Q8_0
+            };
+            w.tensor(&p("ffn_down.weight"), &[ff, e], dn_ty, s + 8);
+        }
+        let small_d = [0x18u8, 0x10]; // f16 ~0.0005
+        for (_, _, ty, data) in &mut w.tensors {
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d);
+                }
+            } else if *ty == GgmlType::Q4_K {
+                for blk in data.chunks_mut(144) {
+                    blk[0..2].copy_from_slice(&small_d);
+                    blk[2..4].copy_from_slice(&small_d);
+                }
+            }
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, 2, 512).unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let ws = WeightStore::load(gguf::Gguf::open(&path).unwrap(), &plan, &opt).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..128).map(|i| ((i * 23 + 7) % 64) as u32).collect();
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+
+        let cpu = Engine::new(&plan, &ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 128).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        // Wave 5 native Q4_K/Q6_K dense GEMM + OXN_OP_BATCH Q+K+V
+        let mut eng_w5 = Engine::new(&plan, &ws, ecfg).unwrap();
+        let be_w5: Box<dyn oxn::Backend> =
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL));
+        eng_w5
+            .enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                be_w5,
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+        let w5_tok = eng_w5.prefill(&pool, &toks, 128).unwrap();
+        let st = eng_w5.npu_prefill_stats().unwrap();
+        assert!(st.first_error.is_none(), "{:?}", st.first_error);
+        // blk.0 (Q,K,V,O = 4 Q4_K) + blk.1 (Q,K,V,O,gate+up = 5 Q6_K) + lm_head (1 Q6_K) = 10 native quant linears!
+        assert!(
+            st.native_quant_linears >= 9,
+            "expected >= 9 native quant dense linears, got {}",
+            st.native_quant_linears
+        );
+        // 4 looped attention layers batched Q+K+V in ONE OXN_OP_BATCH each -> >= 4 batch calls!
+        assert!(
+            st.batch_calls >= 4,
+            "expected >= 4 OXN_OP_BATCH Q+K+V calls, got {}",
+            st.batch_calls
+        );
+        let w5_cos = cos_sim(eng_w5.logits(), &cpu_logits);
+        eprintln!(
+            "[wave5 native Q4_K/Q6_K + OXN_OP_BATCH] nq_linears={} batch_calls={} calls={} moe_calls={} cos={w5_cos:.6} tok={w5_tok} cpu={cpu_tok}",
+            st.native_quant_linears, st.batch_calls, st.calls, st.moe_calls
+        );
+        assert_eq!(w5_tok, cpu_tok);
+        assert!(
+            w5_cos >= 0.9995,
+            "wave5 native quant + batch prefill cos {w5_cos:.6} < 0.9995"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nanbeige_npu_dense_speculative_verify_tree_and_chain_parity() {
+        use crate::desc::ModelDesc;
+        use crate::engine::{Engine, EngineConfig, EngineOptions};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        let dir = std::env::temp_dir().join(format!("oxe-nanbeige-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_verify_2loop.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 12u64, 2u64, 128u64, 768u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 401);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 402);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 403);
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 1100 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            let dn_ty = if il == 0 {
+                GgmlType::Q6_K
+            } else {
+                GgmlType::Q8_0
+            };
+            w.tensor(&p("ffn_down.weight"), &[ff, e], dn_ty, s + 8);
+        }
+        let small_d = [0x18u8, 0x10]; // f16 ~0.0005
+        for (_, _, ty, data) in &mut w.tensors {
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d);
+                }
+            }
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, 2, 512).unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let ws = WeightStore::load(gguf::Gguf::open(&path).unwrap(), &plan, &opt).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt = EngineOptions {
+            verify_lanes: 12,
+            ..EngineOptions::default()
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+
+        let cpu = Engine::with_options(&plan, &ws, ecfg.clone(), eopt).unwrap();
+        let mut npu = Engine::with_options(&plan, &ws, ecfg, eopt).unwrap();
+        let be: Box<dyn oxn::Backend> =
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL));
+        npu.enable_npu_prefill(
+            &g,
+            &ws.info.model_sha256,
+            be,
+            Config {
+                pack_threads: 2,
+                weights: WFmt::W8,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+
+        // Prefill identical prefix on both engines
+        let prefix: Vec<u32> = (0..48).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+        let _ = cpu.prefill(&pool, &prefix, 48).unwrap();
+        let _ = npu.prefill(&pool, &prefix, 48).unwrap();
+
+        // 1. T = 4 < NPU_DENSE_VERIFY_MIN_T (6) must stay on CPU (`verify_calls == 0`)
+        let small_toks = [1u32, 2, 3, 4];
+        let small_parents = [-1i32, 0, 1, 0];
+        let cpu_s = cpu.verify_tree(&pool, &small_toks, &small_parents);
+        let npu_s = npu.verify_tree(&pool, &small_toks, &small_parents);
+        let st_small = npu.npu_prefill_stats().unwrap();
+        assert_eq!(
+            st_small.verify_calls, 0,
+            "T=4 < NPU_DENSE_VERIFY_MIN_T must not dispatch to NPU verify"
+        );
+        for ln in 0..4 {
+            assert_eq!(npu_s[ln], cpu_s[ln]);
+        }
+
+        // 2. Linear chain verify at T = 8 (>= NPU_DENSE_VERIFY_MIN_T)
+        let chain_toks = [5u32, 11, 17, 23, 29, 31, 37, 41];
+        let cpu_c = cpu.verify(&pool, &chain_toks);
+        let batch_before = npu.npu_prefill_stats().unwrap().batch_calls;
+        let npu_c = npu.verify(&pool, &chain_toks);
+        let st_chain = npu.npu_prefill_stats().unwrap();
+        assert!(st_chain.first_error.is_none(), "{:?}", st_chain.first_error);
+        assert!(
+            st_chain.verify_calls >= 12,
+            "expected >= 12 HMX verify calls across 4 looped layers + head, got {}",
+            st_chain.verify_calls
+        );
+        assert!(
+            st_chain.batch_calls >= batch_before + 4,
+            "expected >= 4 OXN_OP_BATCH Q+K+V calls in verify, got {} -> {}",
+            batch_before,
+            st_chain.batch_calls
+        );
+        for ln in 0..chain_toks.len() {
+            let c = cos_sim(npu.logits_lane(ln), cpu.logits_lane(ln));
+            assert!(
+                c >= 0.9995,
+                "chain verify lane {ln} cos {c:.6} < 0.9995 (npu_tok={} cpu_tok={})",
+                npu_c[ln],
+                cpu_c[ln]
+            );
+            assert_eq!(
+                npu_c[ln], cpu_c[ln],
+                "chain verify lane {ln} argmax mismatch"
+            );
+        }
+
+        // 3. Branching tree verify at T = 12 (non-linear multi-branch tree)
+        let tree_toks = [7u32, 13, 19, 25, 31, 37, 43, 49, 55, 61, 3, 9];
+        let tree_parents = [-1i32, 0, 1, 2, 0, 4, 5, 1, 7, 4, 9, 2];
+        let vc_before = st_chain.verify_calls;
+        let cpu_t = cpu.verify_tree(&pool, &tree_toks, &tree_parents);
+        let npu_t = npu.verify_tree(&pool, &tree_toks, &tree_parents);
+        let st_tree = npu.npu_prefill_stats().unwrap();
+        assert!(st_tree.first_error.is_none(), "{:?}", st_tree.first_error);
+        assert!(
+            st_tree.verify_calls > vc_before,
+            "tree verify T=12 should dispatch to NPU verify"
+        );
+        let mut min_tree_cos = 1.0f64;
+        for ln in 0..tree_toks.len() {
+            let c = cos_sim(npu.logits_lane(ln), cpu.logits_lane(ln));
+            min_tree_cos = min_tree_cos.min(c);
+            assert!(
+                c >= 0.9995,
+                "tree verify lane {ln} cos {c:.6} < 0.9995 (npu_tok={} cpu_tok={})",
+                npu_t[ln],
+                cpu_t[ln]
+            );
+            assert_eq!(
+                npu_t[ln], cpu_t[ln],
+                "tree verify lane {ln} argmax mismatch"
+            );
+        }
+
+        // 4. Commit a non-linear branch [0, 4, 5] and verify follow-up 1-token step parity!
+        cpu.commit_tree(&[0, 4, 5]);
+        npu.commit_tree(&[0, 4, 5]);
+        let next_tok = cpu_t[5];
+        let cpu_next = cpu.step(&pool, next_tok);
+        let npu_next = npu.step(&pool, next_tok);
+        let next_cos = cos_sim(npu.logits(), cpu.logits());
+        eprintln!(
+            "[nanbeige HMX T=8..12 verify] verify_calls={} batch_calls={} min_tree_cos={min_tree_cos:.6} post_commit_cos={next_cos:.6} next={npu_next}/{cpu_next}",
+            st_tree.verify_calls, st_tree.batch_calls
+        );
+        assert_eq!(npu_next, cpu_next);
+        assert!(
+            next_cos >= 0.9995,
+            "post-commit_tree step cos {next_cos:.6} < 0.9995"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
