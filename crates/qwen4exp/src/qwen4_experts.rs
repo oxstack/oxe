@@ -968,6 +968,10 @@ pub struct Qwen4Experts {
     io: Arc<IoQueue>,
     io_thread: Option<std::thread::JoinHandle<()>>,
     sh: UnsafeCell<Shared>,
+    /// Fixed cacheline-stable Q8_K input activation buffer for small verify batches (`nt <= 8`),
+    /// allowing all worker threads to quantize input tokens in parallel with Thread 0's bucket
+    /// planning before the existing single barrier (zero extra barriers, zero aliasing with `sh`).
+    dec_verify_xq: UnsafeCell<[[u8; 8 * 292]; 8]>,
     scratch: Vec<Line<UnsafeCell<ThreadScratch>>>,
     barrier: SpinBarrier,
     #[cfg(feature = "npu-prefill")]
@@ -1678,6 +1682,7 @@ impl Qwen4Experts {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
             }),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; 8]),
             scratch,
             barrier: SpinBarrier::default(),
             #[cfg(feature = "npu-prefill")]
@@ -3541,9 +3546,12 @@ impl Qwen4Experts {
                 //    and nth == TOP_K (cold start or SSD-streaming RAM hit): skips Barriers #2/#3.
                 // 3) Fallback 64-chunk resident-first work-stealing path for misses or nth != TOP_K.
                 if !is_prep_steal && !is_launch_only && !is_wait_only && nt == 1 {
-                    if nth == TOP_K {
+                    if nth >= TOP_K {
                         let pool = &(&*self.pools.get())[l];
                         if pool.all_warm {
+                            if ith >= TOP_K {
+                                return;
+                            }
                             let e = *c.ids.add(ith) as usize;
                             let s = pool.map[e] as usize;
                             let ent_ptr = pool.slot_ptr(s);
@@ -3668,7 +3676,10 @@ impl Qwen4Experts {
                     let xq_ptr = (*self.sh.get()).b_xq.as_ptr();
                     let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
 
-                    if nth == TOP_K && (*self.sh.get()).dec_all_ready {
+                    if nth >= TOP_K && (*self.sh.get()).dec_all_ready {
+                        if ith >= TOP_K {
+                            return;
+                        }
                         let ent = *entries_ptr.add(ith);
                         let mut gate_local = [0f32; FF_EXP];
                         let mut up_local = [0f32; FF_EXP];
@@ -3850,13 +3861,40 @@ impl Qwen4Experts {
                     && (2..=8).contains(&nt)
                     && (&(&*self.pools.get())[l]).all_warm
                 {
+                    debug_assert_eq!(xq_rb, 8 * 292);
+                    // Parallel input Q8_K quantization overlapped with Thread 0's expert bucket
+                    // planning before the existing single barrier (0 extra barriers). When
+                    // `nth > nt` (e.g. 12-core Yoga with `nt <= 8`), threads `1..=nt` quantize
+                    // every row so Thread 0 finishes bucket planning with zero quant delay.
+                    let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
+                    if nth > nt {
+                        if ith >= 1 && ith <= nt {
+                            let t = ith - 1;
+                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                            kernels_sys::quantize_row_raw(
+                                kernels_sys::ActType::Q8K,
+                                x,
+                                dec_xq_base.add(t * xq_rb),
+                                N_EMBD,
+                            );
+                        }
+                    } else if ith != 0 {
+                        let mut t = ith;
+                        while t < nt {
+                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                            kernels_sys::quantize_row_raw(
+                                kernels_sys::ActType::Q8K,
+                                x,
+                                dec_xq_base.add(t * xq_rb),
+                                N_EMBD,
+                            );
+                            t += nth;
+                        }
+                    }
                     if ith == 0 {
                         let pool_ref = &(&*self.pools.get())[l];
                         let nt_eff = self.maybe_shrink_verify_lanes(c, nt, pool_ref);
                         let sh = &mut *self.sh.get();
-                        if sh.b_xq.len() < nt_eff * xq_rb {
-                            sh.b_xq.resize(nt_eff * xq_rb, 0);
-                        }
                         sh.fetched_layer = usize::MAX;
                         sh.b_experts.clear();
                         for t in 0..nt_eff {
@@ -3886,20 +3924,24 @@ impl Qwen4Experts {
                             sh.b_buckets[e].clear();
                         }
                         sh.b_next_idx.store(0, Relaxed);
-                        for t in 0..nt_eff {
-                            let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
-                            kernels_sys::quantize_row_raw(
-                                kernels_sys::ActType::Q8K,
-                                x,
-                                sh.b_xq.as_mut_ptr().add(t * xq_rb),
-                                N_EMBD,
-                            );
+                        if nth <= nt {
+                            let mut t = 0usize;
+                            while t < nt_eff {
+                                let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                                kernels_sys::quantize_row_raw(
+                                    kernels_sys::ActType::Q8K,
+                                    x,
+                                    dec_xq_base.add(t * xq_rb),
+                                    N_EMBD,
+                                );
+                                t += nth;
+                            }
                         }
                     }
                     self.barrier.wait(nth);
 
                     let pool = &(&*self.pools.get())[l];
-                    let xq_base = (*self.sh.get()).b_xq.as_ptr();
+                    let xq_base = (*self.dec_verify_xq.get()).as_ptr() as *const u8;
                     let nd = (*self.sh.get()).b_experts.len();
                     let mut g_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 8]>::uninit();
                     let mut u_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 8]>::uninit();
@@ -3910,16 +3952,15 @@ impl Qwen4Experts {
                     let act_ptr = act_buf.as_mut_ptr() as *mut f32;
                     let aq_base = aq_buf.as_mut_ptr() as *mut u8;
                     debug_assert_eq!(aq_rb, 2 * 292);
-                    loop {
-                        let e_idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
-                        if e_idx >= nd {
-                            break;
-                        }
+                    let mut e_idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                    while e_idx < nd {
                         let e = (&(*self.sh.get()).b_experts)[e_idx] as usize;
                         let s = pool.map[e] as usize;
                         let ent_ptr = pool.slot_ptr(s);
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        for grp in pairs.chunks(8) {
+                        let n_chunks = pairs.len().div_ceil(8);
+                        let mut next_e_idx = usize::MAX;
+                        for (ci, grp) in pairs.chunks(8).enumerate() {
                             let np = grp.len();
                             let mut acts = [std::ptr::null::<u8>(); 8];
                             let mut g_outs = [std::ptr::null_mut::<f32>(); 8];
@@ -3987,6 +4028,17 @@ impl Qwen4Experts {
                                     FF_EXP,
                                 );
                             }
+                            // Steal-1-ahead prefetch right before `down` on the last chunk so the
+                            // next expert's first 2 KiB of gate weights streams into L1/L2 while
+                            // this expert's down projection runs.
+                            if ci + 1 == n_chunks {
+                                next_e_idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                                if next_e_idx < nd {
+                                    let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
+                                    let ns = pool.map[ne] as usize;
+                                    prefetch_expert_head(pool.slot_ptr(ns), g.gate_bytes);
+                                }
+                            }
                             if np == 1 {
                                 Self::matvec_r4_or_dot(
                                     g.down_w,
@@ -4011,6 +4063,11 @@ impl Qwen4Experts {
                                 );
                             }
                         }
+                        e_idx = if next_e_idx != usize::MAX {
+                            next_e_idx
+                        } else {
+                            (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed)
+                        };
                     }
                     return;
                 }
@@ -4051,6 +4108,34 @@ impl Qwen4Experts {
 
                 // Step 0: thread 0 sizes shared xq buffer & plans waves; barrier before parallel quantize
                 if !is_wait_only {
+                    if nt <= 8 {
+                        debug_assert_eq!(xq_rb, 8 * 292);
+                        let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
+                        if nth > nt {
+                            if ith >= 1 && ith <= nt {
+                                let t = ith - 1;
+                                let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                                kernels_sys::quantize_row_raw(
+                                    kernels_sys::ActType::Q8K,
+                                    x,
+                                    dec_xq_base.add(t * xq_rb),
+                                    N_EMBD,
+                                );
+                            }
+                        } else if ith != 0 {
+                            let mut t = ith;
+                            while t < nt {
+                                let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                                kernels_sys::quantize_row_raw(
+                                    kernels_sys::ActType::Q8K,
+                                    x,
+                                    dec_xq_base.add(t * xq_rb),
+                                    N_EMBD,
+                                );
+                                t += nth;
+                            }
+                        }
+                    }
                     if ith == 0 {
                         let pools = &mut *self.pools.get();
                         let pool = &mut pools[l];
@@ -4358,17 +4443,20 @@ impl Qwen4Experts {
                                 f.store(u8::from(idx < npu_moe_e), Relaxed);
                             }
                         }
-                        // For small verify batches (nt <= 8), quantizing <= 8 input rows on thread 0
-                        // takes ~1-2 us with NEON and eliminates an entire 8-core barrier per layer.
-                        if nt <= 8 {
-                            for t in 0..nt_eff {
+                        // Finish Thread 0's share of small-batch quantization when `nth <= nt`
+                        // (when `nth > nt`, worker threads `1..=nt` already quantized all rows).
+                        if nt <= 8 && nth <= nt {
+                            let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
+                            let mut t = 0usize;
+                            while t < nt_eff {
                                 let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                                 kernels_sys::quantize_row_raw(
                                     kernels_sys::ActType::Q8K,
                                     x,
-                                    sh.b_xq.as_mut_ptr().add(t * xq_rb),
+                                    dec_xq_base.add(t * xq_rb),
                                     N_EMBD,
                                 );
+                                t += nth;
                             }
                         }
                     }
@@ -4427,7 +4515,11 @@ impl Qwen4Experts {
                     }
                 } // !is_wait_only
 
-                let xq_base = (*self.sh.get()).b_xq.as_mut_ptr();
+                let xq_base = if nt <= 8 {
+                    (*self.dec_verify_xq.get()).as_ptr() as *const u8
+                } else {
+                    (*self.sh.get()).b_xq.as_ptr()
+                };
                 let n_waves = (*self.sh.get()).b_n_waves;
                 let nd = (*self.sh.get()).b_experts.len();
                 let ts = &mut *self.scratch[ith % self.scratch.len()].get();
@@ -5094,6 +5186,35 @@ pub(crate) fn decide_mid_verify_active_lanes(
         }
     }
     nt
+}
+
+#[inline(always)]
+unsafe fn prefetch_expert_head(ptr: *const u8, bytes: usize) {
+    let lim = bytes.min(2048);
+    let mut off = 0usize;
+    while off < lim {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let p = ptr.add(off);
+            std::arch::asm!(
+                "prfm pldl1strm, [{p}]",
+                p = in(reg) p,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::x86_64::_mm_prefetch(
+                ptr.add(off) as *const i8,
+                std::arch::x86_64::_MM_HINT_NTA,
+            );
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = ptr;
+        }
+        off += 64;
+    }
 }
 
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
