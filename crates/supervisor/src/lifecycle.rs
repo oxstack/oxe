@@ -410,19 +410,55 @@ impl Lifecycle {
         {
             return Err(io::Error::other("invalid local model name"));
         }
-        let sample = self.admit(memory?, model.required_available_bytes)?;
+        let running_pid = self.supervisor.as_ref().and_then(Supervisor::pid);
+        let sample = if let Some(pid) = running_pid {
+            // Model switch: the running child will be stopped and its memory freed before the
+            // replacement is spawned, and `poll()` re-runs exact admission on a fresh post-exit
+            // sample once `State::Stopped` is reached. Account for the running child's reclaimable
+            // memory here so switching from a large model (e.g. Qwen4 22 GiB) to a smaller one
+            // (e.g. MiniCPM5 12.6 GiB) does not spuriously refuse with 503 before stopping the old
+            // child, while still refusing impossible models, bad swap policy, or bad launch config
+            // before evicting the running model.
+            let raw = memory?;
+            let mut projected = raw;
+            projected.available_bytes = raw
+                .available_bytes
+                .saturating_add(self.reclaimable_child_bytes(pid));
+            self.admit(projected, model.required_available_bytes)?;
+            raw
+        } else {
+            self.admit(memory?, model.required_available_bytes)?
+        };
         // Validate launch policy before evicting the old model.
         let candidate = Supervisor::new(model.config.clone())?;
         self.control = Some(lease);
         self.retain_ready = retain_ready;
         self.stop_reason = None;
-        if self.supervisor.as_ref().is_some_and(|s| s.pid().is_some()) {
+        if running_pid.is_some() {
             self.next = Some(model);
             self.stop(now, StopReason::Switch)?;
         } else {
             self.install(model, candidate, sample, now)?;
         }
         Ok(())
+    }
+    fn reclaimable_child_bytes(&self, pid: u32) -> u64 {
+        let budget = self
+            .model
+            .as_ref()
+            .map_or(0, |m| m.required_available_bytes);
+        #[cfg(target_os = "linux")]
+        let rss = if self.platform.is_some() {
+            crate::memory::process_rss_bytes(pid).unwrap_or(0)
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let rss = {
+            let _ = pid;
+            0
+        };
+        budget.max(rss)
     }
     fn admit(&self, sample: MemorySample, required: u64) -> io::Result<MemorySample> {
         if self.platform.is_some() {
@@ -717,5 +753,96 @@ mod tests {
             "request release must start a fresh idle interval"
         );
         assert!(queue.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn model_switch_accounts_for_running_child_memory_before_refusing() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mk_model = |name: &str, req: u64| Model {
+            name: name.into(),
+            required_available_bytes: req,
+            config: Config {
+                environment: Default::default(),
+                executable: "/bin/sleep".into(),
+                arguments: vec!["60".into()],
+                startup_timeout: Duration::from_secs(10),
+                health_interval: Duration::from_secs(1),
+                unhealthy_limit: 2,
+                term_grace: Duration::ZERO,
+                restart_backoff: Duration::from_secs(1),
+                max_restarts: 0,
+            },
+        };
+        let mk_sample = |avail: u64| MemorySample {
+            available_bytes: avail,
+            swap_free_bytes: 4 * GIB,
+            psi_full_avg10: 0.0,
+            swap_current_bytes: 0,
+            swap_limit_zero: true,
+            oom_events: 0,
+            host_oom_kills: 0,
+            pids_max_events: 0,
+        };
+
+        let now = Instant::now();
+        let mut owner = Lifecycle::new(1, Policy::default());
+        // 1. Load Qwen4 (24 GiB required) on a 32 GiB host with 26 GiB available.
+        owner
+            .load(
+                mk_model("qwen4-35b-a3b-local", 24 * GIB),
+                now,
+                Ok(mk_sample(26 * GIB)),
+            )
+            .unwrap();
+        owner
+            .poll(now, Ok(mk_sample(26 * GIB)), || Ok(true))
+            .unwrap();
+        assert_eq!(owner.status().state, State::Ready);
+        let qwen_pid = owner.status().pid.unwrap();
+
+        // 2. While Qwen4 is loaded, host only has 1.15 GiB MemAvailable. Requesting MiniCPM5
+        //    (12.6 GiB) MUST admit the switch by accounting for Qwen4's reclaimable memory,
+        //    stop Qwen4, then verify post-exit admission (~23 GiB available) and start MiniCPM5!
+        let avail_while_qwen = (1.15 * GIB as f64) as u64;
+        let minicpm_req = (12.6 * GIB as f64) as u64;
+        owner
+            .load(
+                mk_model("minicpm5-15b-local", minicpm_req),
+                now,
+                Ok(mk_sample(avail_while_qwen)),
+            )
+            .expect(
+                "switch from large resident model to smaller model must not refuse before stop",
+            );
+        assert_eq!(owner.status().state, State::Stopping);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.status().model != Some("minicpm5-15b-local") {
+            owner
+                .poll(now, Ok(mk_sample(23 * GIB)), || Ok(true))
+                .unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        owner
+            .poll(now, Ok(mk_sample(23 * GIB)), || Ok(true))
+            .unwrap();
+        assert_eq!(owner.status().state, State::Ready);
+        let minicpm_pid = owner.status().pid.unwrap();
+        assert_ne!(minicpm_pid, qwen_pid);
+
+        // 3. Requesting an impossible 45 GiB model while MiniCPM5 (12.6 GiB) is resident with
+        //    12 GiB available (12 + 12.6 = 24.6 < 45) MUST refuse BEFORE stopping MiniCPM5!
+        let err = owner
+            .load(
+                mk_model("impossible-70b", 45 * GIB),
+                now,
+                Ok(mk_sample(12 * GIB)),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(owner.status().state, State::Ready);
+        assert_eq!(owner.status().model, Some("minicpm5-15b-local"));
+        assert_eq!(owner.status().pid, Some(minicpm_pid));
     }
 }

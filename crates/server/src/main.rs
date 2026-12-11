@@ -8,8 +8,8 @@ use server::service::{Config, State};
 use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
-  [--ctx-size N] [--ctx-checkpoints N] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill (SX-2, off by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
+  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
@@ -19,7 +19,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
   [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
-  [--turn-checkpoints N (4; only checkpoint slots beyond 4 are used for them)]
+  [--turn-checkpoints N (8; only checkpoint slots beyond 4 are used for them)]
   [--session-ram-bytes N (0 = off: RAM for parked sessions)] [--park-min-tokens N (512)]
   [--park-disk-min-bytes N (0 = off; LONG-CTX: a session whose state is >= N bytes parks to the --session-cache,
    streamed, instead of a RAM copy; e.g. 536870912 for 128K contexts)]
@@ -71,7 +71,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0
    attention; pb = position-blocked oxe_dot_f16_tile_pb, bit-identical, not in the state identity]
   (per request: \"speculative\": false turns speculation off, \"spec_draft_n_max\": n sets the depth)
   [--oxe-weights file|anon (anon: weights copied in chunks into a huge-page anonymous arena)] [--mlock (lock weights or fail)]
-  [--prefill-split grid|messages (grid; flash: messages = split the prefill at message starts, anchor exactly at the first user message)]
+  [--prefill-split grid|messages (default messages: split the prefill at message starts, anchor exactly at the first user message; grid: ubatch-grid schedule)]
   [--flash-hotset FILE|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/flash/hotset.bin: expert ids, written after requests and at shutdown)]
   [--flash-warmup 0|1 (0: the hot-set file is written but never read back; 1: re-read the expert hot set at start and on state resume)]
   [--flash-attn-tile 0|1] [--flash-dense-gemm 0|1] [--flash-expert-tile 0|1] (flash prefill compute, fast path; default 1 each)
@@ -160,6 +160,37 @@ fn apply_npu_env_defaults(info: &model::dflash::NpuDeviceInfo) {
     }
 }
 
+/// Default `--ctx-checkpoints` (v0.5.5: raised from 4 to 12 so 8 turn checkpoints survive cleanly
+/// beyond the 4 slots reserved for anchor/query/tail).
+const DEFAULT_CTX_CHECKPOINTS: usize = 12;
+
+/// Default `--turn-checkpoints` (v0.5.5: up to 8 turn checkpoints in the 12-slot default budget).
+const DEFAULT_TURN_CHECKPOINTS: usize = 8;
+
+/// Resolve effective turn checkpoints from `--ctx-checkpoints` and `--turn-checkpoints`.
+fn resolved_turn_checkpoints(checkpoints: usize, turn_checkpoints: usize) -> usize {
+    turn_checkpoints.min(checkpoints.saturating_sub(4))
+}
+
+/// Default `--prefill-split` (`messages` by default; explicit `--prefill-split grid` opts out).
+fn resolved_msg_split(prefill_split: Option<bool>) -> bool {
+    prefill_split.unwrap_or(true)
+}
+
+/// Parse `--idle-reprefill [on|off|true|false|1|0]` or `--no-idle-reprefill`.
+/// Returns `(enabled, args_consumed)` when recognized.
+fn parse_idle_reprefill_flag(flag: &str, next: Option<&str>) -> Option<(bool, usize)> {
+    match flag {
+        "--idle-reprefill" => match next {
+            Some("off" | "0" | "false") => Some((false, 2)),
+            Some("on" | "1" | "true") => Some((true, 2)),
+            _ => Some((true, 1)),
+        },
+        "--no-idle-reprefill" => Some((false, 1)),
+        _ => None,
+    }
+}
+
 fn main() {
     if std::env::args().skip(1).collect::<Vec<_>>() == ["--version"] {
         // Before any CPU, model or port work: a release check must work on any machine.
@@ -176,12 +207,12 @@ fn main() {
     let mut allow_hosts: Vec<String> = Vec::new();
     let mut port: u16 = 8080;
     let mut n_ctx: usize = 16384;
-    let mut checkpoints: usize = 4;
+    let mut checkpoints: usize = DEFAULT_CTX_CHECKPOINTS;
     let mut kwargs = Map::new();
     let mut reasoning_format = chat::ReasoningFormat::Deepseek;
     let mut enable_thinking = true;
     let mut slots = false;
-    let mut idle_reprefill = false;
+    let mut idle_reprefill = true;
     // #23: the stub is a protocol fixture, never a silent default. Without --engine, the native
     // engine is selected and an absent or unsupported architecture refuses before any weights
     // are mapped.
@@ -266,7 +297,7 @@ fn main() {
     let mut prefix_min: usize = 1024;
     let mut prefix_ttl_h: u64 = 0;
     let mut prefix_save_floor_mib: Option<u64> = None;
-    let mut turn_checkpoints: usize = 4;
+    let mut turn_checkpoints: usize = DEFAULT_TURN_CHECKPOINTS;
     let mut session_ram: usize = 0;
     let mut park_min: usize = 512;
     let mut park_disk_min: usize = 0;
@@ -331,9 +362,11 @@ fn main() {
                 slots = true;
                 used = 1
             }
-            "--idle-reprefill" => {
-                idle_reprefill = true;
-                used = 1
+            "--idle-reprefill" | "--no-idle-reprefill" => {
+                let (on, n) =
+                    parse_idle_reprefill_flag(a, args.get(i + 1).map(String::as_str)).unwrap();
+                idle_reprefill = on;
+                used = n;
             }
             "--engine" => engine = need(i),
             "--prefix-cache" => prefix_dir = Some(need(i)),
@@ -1077,7 +1110,7 @@ fn main() {
         max_bytes: session_max,
         ttl_h: session_ttl_h,
         model: std::path::PathBuf::from(&model),
-        msg_split: prefill_split.unwrap_or(engine == "flash"),
+        msg_split: resolved_msg_split(prefill_split),
         warm,
         ledger: ledger.map(std::path::PathBuf::from),
         state_dir: state_dir.map(|d| {
@@ -1750,9 +1783,7 @@ fn serve<E: Engine>(
         eprintln!("oxe-server: repetition watchdog on (window {repeat_watchdog} tokens)");
     }
     // turn checkpoints only use slots beyond the 4 the anchor/query/tail checkpoints need
-    let turns = sess
-        .turn_checkpoints
-        .min(sess.checkpoints.saturating_sub(4));
+    let turns = resolved_turn_checkpoints(sess.checkpoints, sess.turn_checkpoints);
     w.turn_checkpoints = turns;
     w.cache.max_turn = turns;
     w.cache.park_budget = sess.session_ram;
@@ -2094,5 +2125,58 @@ mod default_pool_tests {
         assert_eq!(pf8, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v055_ttft_defaults_keep_8_turn_checkpoints_msg_split_and_idle_reprefill() {
+        use super::{
+            parse_idle_reprefill_flag, resolved_msg_split, resolved_turn_checkpoints,
+            DEFAULT_CTX_CHECKPOINTS, DEFAULT_TURN_CHECKPOINTS,
+        };
+        assert_eq!(DEFAULT_CTX_CHECKPOINTS, 12);
+        assert_eq!(DEFAULT_TURN_CHECKPOINTS, 8);
+        assert_eq!(
+            resolved_turn_checkpoints(DEFAULT_CTX_CHECKPOINTS, DEFAULT_TURN_CHECKPOINTS),
+            8
+        );
+        // Explicit user --ctx-checkpoints N is respected and still clamped beyond the 4 reserved slots.
+        assert_eq!(resolved_turn_checkpoints(4, DEFAULT_TURN_CHECKPOINTS), 0);
+        assert_eq!(resolved_turn_checkpoints(8, DEFAULT_TURN_CHECKPOINTS), 4);
+        assert_eq!(resolved_turn_checkpoints(16, 10), 10);
+
+        // --prefill-split defaults to messages; explicit grid opts out.
+        assert!(resolved_msg_split(None));
+        assert!(!resolved_msg_split(Some(false)));
+        assert!(resolved_msg_split(Some(true)));
+
+        // --idle-reprefill defaults ON and supports bare flag, explicit bool, and --no-idle-reprefill.
+        assert_eq!(
+            parse_idle_reprefill_flag("--idle-reprefill", None),
+            Some((true, 1))
+        );
+        assert_eq!(
+            parse_idle_reprefill_flag("--idle-reprefill", Some("--slots")),
+            Some((true, 1))
+        );
+        assert_eq!(
+            parse_idle_reprefill_flag("--idle-reprefill", Some("false")),
+            Some((false, 2))
+        );
+        assert_eq!(
+            parse_idle_reprefill_flag("--idle-reprefill", Some("off")),
+            Some((false, 2))
+        );
+        assert_eq!(
+            parse_idle_reprefill_flag("--idle-reprefill", Some("0")),
+            Some((false, 2))
+        );
+        assert_eq!(
+            parse_idle_reprefill_flag("--idle-reprefill", Some("on")),
+            Some((true, 2))
+        );
+        assert_eq!(
+            parse_idle_reprefill_flag("--no-idle-reprefill", Some("--slots")),
+            Some((false, 1))
+        );
     }
 }

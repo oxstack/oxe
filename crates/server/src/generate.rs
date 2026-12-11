@@ -1122,8 +1122,14 @@ impl<E: Engine> Worker<E> {
     }
 
     /// Load the longest entry of the session cache (`sessions`) or the prefix store that
-    /// beats `n_cached`; returns the new n_cached.
-    fn load_stored(&mut self, sessions: bool, prompt: &[Token], n_cached: usize) -> usize {
+    /// beats `n_cached`; returns the new n_cached. Seeds `WorkspaceSam` when restored from disk.
+    fn load_stored(
+        &mut self,
+        sessions: bool,
+        prompt: &[Token],
+        n_cached: usize,
+        sam_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    ) -> usize {
         let st = if sessions {
             self.sessions.as_ref()
         } else {
@@ -1138,7 +1144,7 @@ impl<E: Engine> Worker<E> {
         } else {
             "prefix store"
         };
-        match st.load(&mut self.engine, prompt, n) {
+        match st.load_and_seed(&mut self.engine, prompt, n, sam_scope) {
             Ok(l) => {
                 eprintln!(
                     "oxe-server: {what}: loaded {} tokens in {:.0} ms",
@@ -1201,7 +1207,12 @@ impl<E: Engine> Worker<E> {
     /// CACHE-PERFECT P2: restore the deepest stored snapshot of `prompt` that beats `n_cached`
     /// (blocks + snapshot, verified); returns the new n_cached. A bad file is dropped and the next
     /// best one is tried once; after a failed load the engine starts cold (never a wrong state).
-    fn load_states(&mut self, prompt: &[Token], mut n_cached: usize) -> usize {
+    fn load_states(
+        &mut self,
+        prompt: &[Token],
+        mut n_cached: usize,
+        sam_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    ) -> usize {
         if self.engine.kv_row_bytes() == 0 || self.states.as_ref().is_none_or(|s| s.budget == 0) {
             return n_cached;
         }
@@ -1215,6 +1226,9 @@ impl<E: Engine> Worker<E> {
                 Ok(ms) => {
                     let pos = plan.snap.pos;
                     eprintln!("oxe-server: state cache: resumed {pos} tokens ({} blocks + {} snapshot) in {ms:.0} ms", plan.blocks.len(), plan.snap.class);
+                    if let Some(scope) = sam_scope {
+                        scope.observe_tokens(&prompt[..pos]);
+                    }
                     self.cache.adopt(&prompt[..pos], plan.snap.clean);
                     self.cache.last_src = "state";
                     self.live_blocks = plan.blocks.clone();
@@ -2274,6 +2288,11 @@ impl<E: Engine> Worker<E> {
         let unpark0 = self.cache.stats.unpark_ms;
         // P2b preload: the state the preload loaded is adopted when this prompt continues it
         let pre = self.adopt_preloaded(prompt, p.cache_prompt);
+        if pre.is_some() {
+            if let Some(scope) = p.sam_scope.as_ref() {
+                scope.observe_tokens(&self.cache.tokens);
+            }
+        }
         if p.cache_prompt {
             self.park_large(prompt);
         }
@@ -2300,9 +2319,13 @@ impl<E: Engine> Worker<E> {
             for src in order {
                 let before = n_cached;
                 n_cached = match src {
-                    RestoreSrc::State => self.load_states(prompt, n_cached),
-                    RestoreSrc::Session => self.load_stored(true, prompt, n_cached),
-                    RestoreSrc::Prefix => self.load_stored(false, prompt, n_cached),
+                    RestoreSrc::State => self.load_states(prompt, n_cached, p.sam_scope.as_ref()),
+                    RestoreSrc::Session => {
+                        self.load_stored(true, prompt, n_cached, p.sam_scope.as_ref())
+                    }
+                    RestoreSrc::Prefix => {
+                        self.load_stored(false, prompt, n_cached, p.sam_scope.as_ref())
+                    }
                 };
                 self.restores += 1;
                 if n_cached > before {
@@ -2346,17 +2369,15 @@ impl<E: Engine> Worker<E> {
         } else {
             self.plan_grid(p, n_cached, n)
         };
-        // v0.1.3 exact points (grid schedule only): the pre-think point and a compaction request's cut.
-        // Off the ubatch grid: the state AT such a point is still that of a cold grid prefill (the
-        // segment up to it starts on the grid), the positions after it are not (`clean` false).
-        // Both are functions of the prompt, so the request's numerics are deterministic.
-        if !self.msg_split {
+        // v0.1.3 / v0.5.5 exact pre-think checkpoint (both grid and message schedules): right
+        // before the generation prompt's `<think>`, so a subsequent turn whose reasoning was
+        // stripped resumes right after `<|im_start|>assistant\n` instead of re-prefilling from an
+        // earlier message or grid boundary.
+        {
             let ok = |x: usize| x > n_cached && x < n - 1;
             if let Some(pt) = p.pre_think.filter(|&x| ok(x) && self.cache.max_pre > 0) {
                 splits.push((pt, Some(crate::cache::PRIO_PRETHINK)));
             }
-            // v0.2.0 H5: `X-Oxe-Turn-Kind` is a ledger label only and places no checkpoint (it used to
-            // place the compaction cut here); a client marks a point it will cut back to with H4
         }
         // v0.2.0 H4: the client's snapshot point. A hint never changes the arithmetic, so no split is
         // added off the request's own schedule: the point is the deepest boundary this request
@@ -2433,13 +2454,22 @@ impl<E: Engine> Worker<E> {
                                 "oxe-server: prefix store: save of {pos} tokens skipped: {why}"
                             );
                         } else {
-                            // v0.1.3 (lane G ask): streamed into the entry file, no state-sized
-                            // buffer (285 MB for a Flash anchor); written here, on the request path
-                            let eng = &mut self.engine;
-                            if let Err(e) = st.save_stream(&prompt[..pos], &mut |w| {
-                                eng.save_state(w).map_err(|e| e.0)
-                            }) {
-                                eprintln!("oxe-server: prefix store: {e}");
+                            // v0.5.5: non-blocking PRIO_ANCHOR save via `save_async` so disk I/O +
+                            // fsync never stall Token #1 TTFT; fall back to `save_stream` only for
+                            // giant multi-GiB states (> 512 MiB) to keep RAM bounded.
+                            const ASYNC_ANCHOR_MAX_BYTES: u64 = 512 << 20;
+                            if hint <= ASYNC_ANCHOR_MAX_BYTES {
+                                match self.engine.save_state_vec() {
+                                    Ok(state) => st.save_async(prompt[..pos].to_vec(), state),
+                                    Err(e) => eprintln!("oxe-server: prefix store: {}", e.0),
+                                }
+                            } else {
+                                let eng = &mut self.engine;
+                                if let Err(e) = st.save_stream(&prompt[..pos], &mut |w| {
+                                    eng.save_state(w).map_err(|e| e.0)
+                                }) {
+                                    eprintln!("oxe-server: prefix store: {e}");
+                                }
                             }
                         }
                     }
@@ -2550,16 +2580,85 @@ impl<E: Engine> Worker<E> {
     }
 
     fn prefill_idle_inner(&mut self, hist: &[Token], p: &GenParams) -> Result<usize, GenError> {
-        // grid schedule only: the message schedule (Flash) splits at message starts, not on this lattice
-        if self.msg_split || hist.len() < 2 || hist.len() >= self.engine.n_ctx() {
+        /// Minimum uncached tokens worth running idle re-prefill for (v0.5.5: lowered from
+        /// `> ubatch` = 4096 tokens so `<think>`-stripped turns actually re-prefill in the
+        /// background; clamped by `ubatch` for tiny-ubatch tests).
+        const IDLE_MIN_UNCACHED: usize = 64;
+        if hist.len() < 2 || hist.len() >= self.engine.n_ctx() {
             return Ok(0);
+        }
+        let u = self.ubatch.max(1);
+        let min_gain = u.min(IDLE_MIN_UNCACHED);
+        if self.msg_split {
+            // Already resident in the live engine up to `hist.len()`: nothing to re-prefill.
+            if self.cache.tokens.len() >= hist.len() && self.cache.tokens[..hist.len()] == hist[..]
+            {
+                return Ok(0);
+            }
+            if self.cache.tokens.len() <= hist.len()
+                && hist.starts_with(&self.cache.tokens)
+                && hist.len() - self.cache.tokens.len() < min_gain
+            {
+                return Ok(0);
+            }
+            let mut n0 = self.cache.prepare(&mut self.engine, hist, p.cache_prompt)?;
+            if p.cache_prompt {
+                n0 = self.load_stored(true, hist, n0, p.sam_scope.as_ref());
+                n0 = self.load_stored(false, hist, n0, p.sam_scope.as_ref());
+            }
+            if hist.len().saturating_sub(n0) < min_gain {
+                return Ok(0);
+            }
+            // Prefill `hist[n0..hist.len()]` along the exact message-boundary schedule so the next
+            // turn continues from `hist.len()` (its next message start) with zero recompute and
+            // bit-identical ubatch boundaries.
+            let mut b: Vec<usize> = p
+                .msg_starts
+                .iter()
+                .copied()
+                .chain(p.first_user)
+                .filter(|&x| x > 0 && x < hist.len())
+                .collect();
+            b.sort_unstable();
+            b.dedup();
+            let canonical = self.cache.clean && (n0 == 0 || b.binary_search(&n0).is_ok());
+            let new: Vec<usize> = b.into_iter().filter(|&x| x > n0).collect();
+            let is_turn = |x: usize| Some(x) != p.first_user;
+            let n_turn = new.iter().filter(|&&x| is_turn(x)).count();
+            let mut skip = n_turn.saturating_sub(self.turn_checkpoints);
+            for x in new {
+                let start = self.cache.tokens.len();
+                let seg = &hist[start..x];
+                if !seg.is_empty() {
+                    self.prefill_chunks(seg, start, u, p)?;
+                }
+                self.cache.clean = canonical;
+                let prio = if Some(x) == p.first_user {
+                    Some(crate::cache::PRIO_ANCHOR)
+                } else if skip > 0 {
+                    skip -= 1;
+                    None
+                } else {
+                    Some(crate::cache::PRIO_TURN)
+                };
+                if let Some(prio) = prio {
+                    self.timed_checkpoint(prio, canonical)?;
+                }
+            }
+            let start = self.cache.tokens.len();
+            let tail = &hist[start..];
+            if !tail.is_empty() {
+                self.prefill_chunks(tail, start, u, p)?;
+                self.cache.clean = canonical;
+                self.timed_checkpoint(crate::cache::PRIO_TAIL, canonical)?;
+            }
+            return Ok(hist.len().saturating_sub(n0));
         }
         let mut n0 = self.cache.prepare(&mut self.engine, hist, p.cache_prompt)?;
         if p.cache_prompt {
-            n0 = self.load_stored(true, hist, n0);
-            n0 = self.load_stored(false, hist, n0);
+            n0 = self.load_stored(true, hist, n0, p.sam_scope.as_ref());
+            n0 = self.load_stored(false, hist, n0, p.sam_scope.as_ref());
         }
-        let u = self.ubatch.max(1);
         // the lattice the request would prefill on: from the restore point (or 0 when aligned)
         let base = if self.cache.clean && n0 % u == 0 {
             0
@@ -2569,8 +2668,8 @@ impl<E: Engine> Worker<E> {
         // the last grid point strictly inside `hist` (prefill_head needs g + 1 tokens): an exactly
         // aligned history used to give g == len and slice past the end (abort in release)
         let g = base + (hist.len() - 1).saturating_sub(base) / u * u;
-        if g <= n0 + u {
-            return Ok(0); // less than one ubatch to gain
+        if g.saturating_sub(n0) < min_gain {
+            return Ok(0); // too few uncached tokens to gain
         }
         // prefill_head stops at its prompt's len-1 and checkpoints there (a grid point)
         let n_cached = self.prefill_head(&hist[..g + 1], p)?;
@@ -3561,4 +3660,144 @@ struct Suspended<S> {
     /// the cache's counters then
     stats: crate::cache::CacheStats,
     bytes: usize,
+}
+
+#[cfg(test)]
+mod v055_ttft_tests {
+    use super::*;
+    use crate::cache::{PRIO_ANCHOR, PRIO_PRETHINK};
+    use crate::engine::StubEngine;
+    use crate::prefix_store::PrefixStore;
+    use crate::sampling::SamplingParams;
+    use crate::tests_echo::synth_tokenizer;
+
+    fn greedy() -> GenParams {
+        GenParams {
+            n_predict: 4,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn idle_reprefill_works_under_msg_split_with_64_tok_floor_and_keeps_prethink() {
+        let tok = synth_tokenizer();
+        let mut w = Worker::new(
+            StubEngine::new(16384, tok.n_vocab(), tok.eos.unwrap(), vec![10, 11, 12]),
+            12,
+        );
+        w.msg_split = true;
+        w.ubatch = 2048;
+
+        // 1. PRIO_PRETHINK must be placed under msg_split (previously skipped when msg_split=true).
+        let prompt1: Vec<u32> = (10..90).collect();
+        let mut gp1 = greedy();
+        gp1.first_user = Some(40);
+        gp1.msg_starts = vec![0, 40, 70];
+        gp1.pre_think = Some(76);
+        gp1.query_start = true;
+        w.generate(&tok, &prompt1, &gp1, &mut |_| true).unwrap();
+        let info = w.cache.snapshot_info();
+        assert!(
+            info.contains(&(40, PRIO_ANCHOR)),
+            "anchor must be at first_user=40: {info:?}"
+        );
+        assert!(
+            info.contains(&(76, PRIO_PRETHINK)),
+            "PRIO_PRETHINK must stay active under msg_split: {info:?}"
+        );
+
+        // 2. Idle re-prefill under msg_split with ubatch=2048 and only 100 uncached tokens
+        //    (e.g. a <think>-stripped turn): must run (>= 64 floor) instead of bailing with 0!
+        let mut hist = prompt1[..76].to_vec();
+        hist.extend(100u32..200u32); // 100 uncached tokens << 2048 ubatch
+        let mut gp_idle = greedy();
+        gp_idle.first_user = Some(40);
+        gp_idle.msg_starts = vec![0, 40, 70];
+        let evaluated = w.prefill_idle(&hist, &gp_idle).unwrap();
+        assert_eq!(
+            evaluated, 100,
+            "idle re-prefill under msg_split must evaluate the 100 uncached tokens"
+        );
+        assert_eq!(w.cache.tokens, hist);
+
+        // Next turn starting with `hist` hits 100% live cache (0 recompute of `hist`)!
+        let mut prompt2 = hist.clone();
+        prompt2.extend(210u32..220u32);
+        let mut gp2 = greedy();
+        gp2.first_user = Some(40);
+        gp2.msg_starts = vec![0, 40, 70, hist.len()];
+        let r2 = w.generate(&tok, &prompt2, &gp2, &mut |_| true).unwrap();
+        assert_eq!(r2.timings.cache_n, hist.len());
+
+        // 3. Below 64 uncached tokens under ubatch=2048: idle re-prefill skips cleanly.
+        let mut tiny_hist = prompt2.clone();
+        tiny_hist.extend(230u32..240u32); // only 10 new tokens (< 64)
+        assert_eq!(w.prefill_idle(&tiny_hist, &gp_idle).unwrap(), 0);
+    }
+
+    #[test]
+    fn prio_anchor_saves_asynchronously_without_blocking_and_seeds_cold_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-v055-async-anchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tok = synth_tokenizer();
+        let id = "v055-async-anchor-id".to_string();
+
+        let mut w = Worker::new(
+            StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), vec![10, 11]),
+            12,
+        );
+        w.msg_split = true;
+        w.ubatch = 2048;
+        w.store = Some(PrefixStore::open(&dir, id.clone(), 1 << 24, 32).unwrap());
+
+        let prompt: Vec<u32> = (20..100).collect();
+        let mut gp = greedy();
+        gp.first_user = Some(48);
+        gp.msg_starts = vec![0, 48];
+        w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        // Immediately queued/tracked via save_async.
+        assert!(w.store.as_ref().unwrap().contains(&prompt[..48]));
+        w.store.as_mut().unwrap().flush();
+        assert_eq!(w.store.as_ref().unwrap().n_entries(), 1);
+
+        // Cold worker restores anchor from disk AND seeds WorkspaceSam!
+        let ws_store = std::sync::Arc::new(crate::workspace_sam::WorkspaceSamStore::with_limits(
+            true, 8, 4096,
+        ));
+        let scope = crate::workspace_sam::WorkspaceSamScope::new(
+            crate::workspace_sam::WorkspaceSamKey::new(1, "anchor-cold"),
+            ws_store,
+        );
+        let mut w2 = Worker::new(
+            StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), vec![10, 11]),
+            12,
+        );
+        w2.msg_split = true;
+        w2.ubatch = 2048;
+        w2.store = Some(PrefixStore::open(&dir, id, 1 << 24, 32).unwrap());
+        let mut gp2 = gp.clone();
+        gp2.sam_scope = Some(scope.clone());
+        let r2 = w2.generate(&tok, &prompt, &gp2, &mut |_| true).unwrap();
+        assert_eq!(r2.timings.cache_n, 48);
+
+        let mut draft = Vec::new();
+        assert!(
+            scope.try_draft_min_avail(&prompt[10..18], 6, 4, 15, &mut draft),
+            "PrefixStore::load on cold restart must seed WorkspaceSam"
+        );
+        assert_eq!(&draft[..15], &prompt[18..33]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

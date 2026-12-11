@@ -86,6 +86,16 @@ impl MemorySource {
         })
     }
 }
+/// Best-effort resident set size (bytes) of `pid` from `/proc/<pid>/status` (`VmRSS:`).
+pub(crate) fn process_rss_bytes(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_vm_rss_bytes(&text)
+}
+
+pub(crate) fn parse_vm_rss_bytes(status_text: &str) -> Option<u64> {
+    kib(status_text, "VmRSS:").ok()
+}
+
 fn invalid() -> io::Error {
     io::Error::other("local memory metadata is missing or invalid; use a no-swap cgroup")
 }
@@ -162,5 +172,12 @@ mod tests {
         assert!(source.sample().is_err());
         env.write("work/proc/self/cgroup", "0::/missing\n");
         assert!(source.sample().is_err());
+    }
+
+    #[test]
+    fn parses_proc_status_vm_rss_bytes() {
+        let status = "Name:\toxe-server\nVmPeak:\t25000000 kB\nVmRSS:\t22548578 kB\nThreads:\t12\n";
+        assert_eq!(parse_vm_rss_bytes(status), Some(22_548_578 * 1024));
+        assert_eq!(parse_vm_rss_bytes("Name:\tempty\n"), None);
     }
 }

@@ -1005,6 +1005,10 @@ enum HybridHintSource {
     Sam { min_match_tier: usize },
     /// PromptLookup N-gram match (`3`, `4`, or `5`-gram).
     Ngram { gram: usize },
+    /// Ouroboros target-verified phrase continuation (`2` = bigram key, `1` = unigram key).
+    Ouroboros { match_tier: usize },
+    /// TokenRecycler MRU adjacency continuation.
+    Recycled,
 }
 
 /// Unified verify tree holding up to `qwen4exp::mtp_graph::MAX_VERIFY` (16) topological nodes.
@@ -1088,6 +1092,21 @@ fn merge_history_into_verify_tree(
         ),
         HybridHintSource::Ngram { gram } if gram == 4 => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
         HybridHintSource::Ngram { .. } => (0.62f32, 0.78f32, 2usize.min(cap - 1)),
+        HybridHintSource::Ouroboros { match_tier } if match_tier >= 2 => (
+            0.74f32,
+            0.85f32,
+            (if wide { 5usize } else { 3usize }).min(cap - 1),
+        ),
+        HybridHintSource::Ouroboros { .. } => (
+            0.52f32,
+            0.78f32,
+            (if wide { 3usize } else { 2usize }).min(cap - 1),
+        ),
+        HybridHintSource::Recycled => (
+            0.48f32,
+            0.72f32,
+            (if wide { 3usize } else { 2usize }).min(cap - 1),
+        ),
     };
 
     let mut n = tree.len.min(cap);
@@ -1306,12 +1325,17 @@ struct Qwen4DFlash2 {
     model: model::dflash::DFlash2Model,
     pool: sched::Pool,
     sam: model::dflash::SuffixAutomaton,
+    recycler: model::dflash::TokenRecycler,
+    ouroboros: model::dflash::OuroborosPool,
+    copyro_bandit: model::dflash::CoPyroBandit,
     hot_vocab: DFlash2HotVocab,
     sam_enabled: bool,
     tree_enabled: bool,
     hybrid_tree_enabled: bool,
     tree_tau_stop: f32,
     sam_draft_buf: Vec<u32>,
+    copyro_seed_buf: Vec<u32>,
+    copyro_emb_buf: Vec<f32>,
     tap_gather_buf: Vec<f32>,
     anchor_emb: Vec<f32>,
     max_depth: usize,
@@ -1886,17 +1910,23 @@ impl Qwen4Engine {
                 t_ld.elapsed().as_secs_f64() * 1e3,
             );
             let tap_dim = df_model.tap_dim();
+            let de = df_model.cfg.n_embd;
             Some(Qwen4DFlash2 {
-                anchor_emb: vec![0.0f32; df_model.cfg.n_embd],
+                anchor_emb: vec![0.0f32; de],
                 model: df_model,
                 pool,
                 sam: model::dflash::SuffixAutomaton::new(),
+                recycler: model::dflash::TokenRecycler::new(),
+                ouroboros: model::dflash::OuroborosPool::new(),
+                copyro_bandit: model::dflash::CoPyroBandit::new(),
                 hot_vocab,
                 sam_enabled,
                 tree_enabled,
                 hybrid_tree_enabled,
                 tree_tau_stop,
                 sam_draft_buf: Vec::with_capacity(qwen4exp::mtp_graph::MAX_VERIFY),
+                copyro_seed_buf: Vec::with_capacity(model::dflash::COPYRO_MAX_SEED_SLOTS),
+                copyro_emb_buf: vec![0.0f32; model::dflash::COPYRO_MAX_SEED_SLOTS * de],
                 tap_gather_buf: vec![0.0f32; qwen4exp::mtp_graph::MAX_VERIFY * tap_dim],
                 max_depth: max_d,
                 depth: max_d,
@@ -2328,11 +2358,12 @@ impl Qwen4Engine {
         parents[0] = -1;
 
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
-        let (n_draft, used_sam, used_ws_sam, used_hybrid, surv_len, surv_arr) = {
+        let (n_draft, used_sam, used_ws_sam, used_hybrid, copyro_arm, surv_len, surv_arr) = {
             let df = self.dflash2.as_mut().unwrap();
             df.model.observe_tokens(&[token]);
             df.hot_vocab.observe(&[token]);
 
+            let prev_tok = df.sam.tokens().last().copied();
             let tail_len = build_workspace_sam_tail(df.sam.tokens(), token, &mut tail_buf);
             let tail_slice = &tail_buf[..tail_len];
 
@@ -2386,6 +2417,7 @@ impl Qwen4Engine {
                     true,
                     ws_sam_hit,
                     false,
+                    None,
                     0usize,
                     [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
                 )
@@ -2393,13 +2425,58 @@ impl Qwen4Engine {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
                     .map_err(EngineError)?;
+                let de = df.model.cfg.n_embd;
+                let mut copyro_arm: Option<model::dflash::CoPyroArm> = None;
+                let seed_embs: Option<&[f32]> = if model::dflash::query_copyro_seed(
+                    &df.sam,
+                    df.sam_enabled && df.sam.len() == pos,
+                    &df.ouroboros,
+                    prev_tok,
+                    token,
+                    neural_max_draft
+                        .saturating_sub(1)
+                        .max(2)
+                        .min(neural_max_draft),
+                    &mut df.copyro_seed_buf,
+                ) {
+                    let arm = df.copyro_bandit.choose_arm();
+                    copyro_arm = Some(arm);
+                    if arm == model::dflash::CoPyroArm::Seeded {
+                        let n_seed = df
+                            .copyro_seed_buf
+                            .len()
+                            .min(model::dflash::COPYRO_MAX_SEED_SLOTS);
+                        if df.copyro_emb_buf.len() < n_seed * de {
+                            df.copyro_emb_buf.resize(n_seed * de, 0.0);
+                        }
+                        let mut valid_seed = 0usize;
+                        for (i, &stok) in df.copyro_seed_buf[..n_seed].iter().enumerate() {
+                            if (stok as usize) >= self.logits.len() {
+                                break;
+                            }
+                            self._model
+                                .embed_token(stok, &mut df.copyro_emb_buf[i * de..(i + 1) * de])
+                                .map_err(EngineError)?;
+                            valid_seed += 1;
+                        }
+                        if valid_seed >= 2 {
+                            Some(&df.copyro_emb_buf[..valid_seed * de])
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let neural_max_nodes = (1 + neural_max_draft).min(model::dflash::DFLASH2_MAX_BLOCK);
                 let hybrid_max_nodes = verify_max_nodes.min(1 + sam_max_draft);
                 let tau_stop = df.tree_tau_stop;
                 let td = std::time::Instant::now();
                 let tree = {
                     let _pin = PinCpu0Guard::enter();
-                    df.model.draft_tree_block(
+                    df.model.draft_tree_block_seeded(
                         &df.pool,
                         token,
                         &df.anchor_emb,
@@ -2407,6 +2484,7 @@ impl Qwen4Engine {
                         neural_max_nodes,
                         tau_stop,
                         ext_lm,
+                        seed_embs,
                     )
                 };
                 let dt_s = td.elapsed().as_secs_f64();
@@ -2505,6 +2583,37 @@ impl Qwen4Engine {
                             );
                         }
                     }
+
+                    // Graft zero-draft-cost Ouroboros verified phrases + TokenRecycler chains
+                    // into remaining verify slots (still 100% verified by exact target model).
+                    let ouro_tier =
+                        df.ouroboros
+                            .query(prev_tok, token, sam_max_draft, &mut df.sam_draft_buf);
+                    if ouro_tier > 0
+                        && merge_history_into_verify_tree(
+                            &mut vtree,
+                            &df.sam_draft_buf,
+                            HybridHintSource::Ouroboros {
+                                match_tier: ouro_tier,
+                            },
+                            hybrid_max_nodes,
+                        )
+                    {
+                        grafted_hybrid = true;
+                    }
+                    if df
+                        .recycler
+                        .propose_chain(token, 4.min(sam_max_draft), &mut df.sam_draft_buf)
+                        > 0
+                        && merge_history_into_verify_tree(
+                            &mut vtree,
+                            &df.sam_draft_buf,
+                            HybridHintSource::Recycled,
+                            hybrid_max_nodes,
+                        )
+                    {
+                        grafted_hybrid = true;
+                    }
                 }
 
                 let mut n_nodes = vtree.len.min(hybrid_max_nodes);
@@ -2530,7 +2639,15 @@ impl Qwen4Engine {
                     parents[i] = vtree.parents[i];
                 }
                 let k = n_nodes.saturating_sub(1);
-                (k, false, false, grafted_hybrid, n_nodes, vtree.survivals)
+                (
+                    k,
+                    false,
+                    false,
+                    grafted_hybrid,
+                    copyro_arm,
+                    n_nodes,
+                    vtree.survivals,
+                )
             } else {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
@@ -2576,7 +2693,7 @@ impl Qwen4Engine {
                 let mut surv_full = [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
                 let copy_n = (k + 1).min(draft.survivals.len());
                 surv_full[..copy_n].copy_from_slice(&draft.survivals[..copy_n]);
-                (k, false, false, false, copy_n, surv_full)
+                (k, false, false, false, None, copy_n, surv_full)
             }
         };
 
@@ -2602,6 +2719,7 @@ impl Qwen4Engine {
         }
 
         let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut all_am = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
         let mut argmaxes = Vec::<u32>::with_capacity(n);
         let tv = std::time::Instant::now();
         let (n_active, commit_m) = if need_all_logits {
@@ -2628,11 +2746,14 @@ impl Qwen4Engine {
             }
             let na = self.ctx.active_lanes().clamp(1, n);
             let spec_lbuf = &self.spec_lbuf;
+            for i in 0..na {
+                all_am[i] = crate::sampling::argmax(&spec_lbuf[i * n_vocab..(i + 1) * n_vocab]);
+            }
             let cm = walk_verified_tree_path(
                 vslice,
                 pslice,
                 na,
-                |cur| crate::sampling::argmax(&spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab]),
+                |cur| all_am[cur],
                 &mut path,
                 &mut argmaxes,
             );
@@ -2659,11 +2780,14 @@ impl Qwen4Engine {
                     .map_err(EngineError)?;
             }
             let na = self.ctx.active_lanes().clamp(1, n);
+            for i in 0..na {
+                all_am[i] = am[i] as u32;
+            }
             let cm = walk_verified_tree_path(
                 vslice,
                 pslice,
                 na,
-                |cur| am[cur] as u32,
+                |cur| all_am[cur],
                 &mut path,
                 &mut argmaxes,
             );
@@ -2717,6 +2841,20 @@ impl Qwen4Engine {
             }
             for &tok_r in &committed_toks[..commit_m] {
                 df.sam.extend(tok_r);
+            }
+            let mut vtoks_u32 = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
+            for i in 0..n_active {
+                vtoks_u32[i] = vtoks[i] as u32;
+            }
+            df.recycler
+                .observe_verify(&vtoks_u32[..n_active], &all_am[..n_active]);
+            df.ouroboros.harvest_verify_tree(
+                &vtoks_u32[..n_active],
+                &parents[..n_active],
+                &all_am[..n_active],
+            );
+            if let Some(arm) = copyro_arm {
+                df.copyro_bandit.observe(arm, accepted);
             }
             df.model.observe_tokens(&argmaxes);
             df.hot_vocab.observe(&argmaxes);
@@ -3368,6 +3506,9 @@ impl Engine for Qwen4Engine {
         if let Some(df) = &mut self.dflash2 {
             df.model.reset();
             df.sam.reset();
+            df.recycler.reset();
+            df.ouroboros.reset();
+            df.copyro_bandit.reset();
             df.hot_vocab.reset();
         }
     }
@@ -3528,6 +3669,9 @@ impl Engine for Qwen4Engine {
         if let Some(df) = &mut self.dflash2 {
             df.model.invalidate_kv_keep_pos(s.pos);
             df.sam.rebuild_from(&s.toks);
+            df.recycler.reset();
+            df.ouroboros.reset();
+            df.copyro_bandit.reset();
             df.model.observe_tokens(&s.toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&s.toks);
@@ -3630,6 +3774,9 @@ impl Engine for Qwen4Engine {
         if let Some(df) = &mut self.dflash2 {
             df.model.invalidate_kv_keep_pos(n_pos);
             df.sam.rebuild_from(&toks);
+            df.recycler.reset();
+            df.ouroboros.reset();
+            df.copyro_bandit.reset();
             df.model.observe_tokens(&toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&toks);
@@ -3736,6 +3883,9 @@ impl Engine for Qwen4Engine {
         if let Some(df) = &mut self.dflash2 {
             df.model.invalidate_kv_keep_pos(n_pos);
             df.sam.rebuild_from(&u32_toks);
+            df.recycler.reset();
+            df.ouroboros.reset();
+            df.copyro_bandit.reset();
             df.model.observe_tokens(&u32_toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&u32_toks);
@@ -5141,6 +5291,26 @@ mod tests {
             + 1;
         assert!(tree2.survivals[idx_500] >= 0.73);
         assert!(tree2.tokens[1..tree2.len].contains(&501));
+
+        // Case C: Ouroboros + TokenRecycler hints graft into wider VerifyTree (<= 16) cleanly.
+        let mut vt = VerifyTree::from_dflash2(&tree2);
+        assert!(merge_history_into_verify_tree(
+            &mut vt,
+            &[201, 202, 203],
+            HybridHintSource::Ouroboros { match_tier: 2 },
+            16,
+        ));
+        assert!(merge_history_into_verify_tree(
+            &mut vt,
+            &[301, 302],
+            HybridHintSource::Recycled,
+            16,
+        ));
+        assert!(vt.len <= 16 && vt.is_branching());
+        for i in 1..vt.len {
+            assert!(vt.parents[i] >= 0 && (vt.parents[i] as usize) < i);
+            assert!(vt.survivals[i] <= vt.survivals[i - 1] + 1e-6);
+        }
     }
 
     #[test]

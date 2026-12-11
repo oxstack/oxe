@@ -2361,6 +2361,83 @@ impl<'a> Engine<'a> {
         true
     }
 
+    /// Cooperative chunked HMX 3-output `OXN_OP_BATCH` (`[attn_q, attn_k, attn_v]`) over
+    /// `[0..t_npu)`, overlapping chunk 0 with `on_chunk0_cpu` on all CPU workers.
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_npu_batch_qkv_chunks(
+        &self,
+        ctx: &mut Ctx,
+        npu: &crate::npu_prefill::Prefill,
+        q_key: usize,
+        k_key: usize,
+        v_key: usize,
+        t_npu: usize,
+        chunk_n: usize,
+        k: usize,
+        x_base: *const f32,
+        out_q: *mut f32,
+        q_stride: usize,
+        out_k: *mut f32,
+        k_stride: usize,
+        out_v: *mut f32,
+        v_stride: usize,
+        nth: usize,
+        mut on_chunk0_cpu: impl FnMut(&mut Ctx),
+    ) -> bool {
+        let tid = ctx.tid;
+        let mut row0 = 0usize;
+        while row0 < t_npu {
+            let cn = chunk_n.min(t_npu - row0);
+            if tid == 0 {
+                // SAFETY: tid == 0 owns act[0] setup before barrier.
+                unsafe { npu.batch_qkv_begin_pack(q_key, k_key, v_key, 0, cn) };
+            }
+            ctx.barrier();
+            // SAFETY: disjoint 32-row tiles across threads.
+            unsafe { npu.pack_active_slice(0, x_base.add(row0 * k), tid, nth) };
+            ctx.barrier();
+            let submitted = if tid == 0 {
+                // SAFETY: pack barrier complete.
+                unsafe { npu.submit_active_dense(0) }
+            } else {
+                false
+            };
+            if row0 == 0 {
+                on_chunk0_cpu(ctx);
+            }
+            if tid == 0 {
+                if submitted {
+                    // SAFETY: tid == 0 awaits the single in-flight batched dense job.
+                    unsafe { npu.wait_dense_begin_unpack() };
+                } else {
+                    // SAFETY: prevent stale unpack_slot.ok from an earlier chunk.
+                    unsafe { npu.clear_unpack_slot() };
+                }
+            }
+            ctx.barrier();
+            // SAFETY: disjoint tiles across threads; zero extra copy.
+            unsafe {
+                npu.unpack_active_batch3(
+                    out_q.add(row0 * q_stride),
+                    q_stride,
+                    out_k.add(row0 * k_stride),
+                    k_stride,
+                    out_v.add(row0 * v_stride),
+                    v_stride,
+                    tid,
+                    nth,
+                );
+            }
+            ctx.barrier();
+            if !unsafe { npu.finish_unpack_dense(tid) } {
+                return false;
+            }
+            row0 += cn;
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pf_mixer_out(
         &self,
@@ -2738,55 +2815,42 @@ impl<'a> Engine<'a> {
             }
         } else {
             // Ungated cooperative HMX attention (e.g. `Arch::Nanbeige` and `Qwen3.5` when
-            // `gate == None`): overlap HMX `attn_q` [0..t_npu) with CPU `attn_k`, `attn_v` [0..n)
-            // and CPU tail `attn_q` [t_npu..n)!
+            // `gate == None`): when `OXN_OP_BATCH` + native quant placed `[attn_q, attn_k, attn_v]`
+            // together, run all 3 in ONE `OXN_OP_BATCH` ioctl for `[0..t_npu)` while CPU computes
+            // `[t_npu..n)`; otherwise overlap HMX `attn_q` `[0..t_npu)` with CPU `attn_k,v` `[0..n)`.
             let wq_ptr = self.ws.get(q).ptr;
+            let wk_ptr = self.ws.get(k).ptr;
+            let wv_ptr = self.ws.get(v).ptr;
             let de = d.n_embd;
             if !trace {
                 if let Some(npu) = self.npu_prefill.as_ref() {
                     let q_stride = if d.has_attn_gate { 2 * att_w } else { att_w };
                     let t_npu = crate::npu_prefill::dense_split_n(n, pf.nth, false);
-                    let chunk_n = if !npu.is_failed() {
-                        npu.dense_chunk_n(wq_ptr, t_npu)
+                    let batch_chunk = if !npu.is_failed() {
+                        npu.batch_qkv_chunk_n(wq_ptr, wk_ptr, wv_ptr, t_npu)
                     } else {
                         0
                     };
-                    if chunk_n > 0 {
+                    if batch_chunk > 0 {
                         let nth = pf.nth;
-                        let ok = self.pf_npu_dense_chunks(
+                        let ok = self.pf_npu_batch_qkv_chunks(
                             ctx,
                             npu,
                             wq_ptr,
+                            wk_ptr,
+                            wv_ptr,
                             t_npu,
-                            chunk_n,
+                            batch_chunk,
                             de,
                             xn,
                             pf.qkv.p(0),
                             q_stride,
-                            std::ptr::null(),
+                            pf.kr.p(0),
+                            kvw,
+                            pf.vr.p(0),
+                            kvw,
                             nth,
                             |_ctx| {
-                                let op_k = self.dense_cpu_at(
-                                    pf,
-                                    k,
-                                    0,
-                                    xn,
-                                    None,
-                                    pf.kr.p(0),
-                                    kvw,
-                                    std::ptr::null(),
-                                );
-                                let op_v = self.dense_cpu_at(
-                                    pf,
-                                    v,
-                                    0,
-                                    xn,
-                                    None,
-                                    pf.vr.p(0),
-                                    kvw,
-                                    std::ptr::null(),
-                                );
-                                self.pf_dense(pf, ts, &[op_k, op_v], n);
                                 if t_npu < n {
                                     let n_cpu = n - t_npu;
                                     let op_q = self.dense_cpu_at(
@@ -2799,7 +2863,27 @@ impl<'a> Engine<'a> {
                                         q_stride,
                                         std::ptr::null(),
                                     );
-                                    self.pf_dense(pf, ts, &[op_q], n_cpu);
+                                    let op_k = self.dense_cpu_at(
+                                        pf,
+                                        k,
+                                        t_npu,
+                                        xn,
+                                        None,
+                                        pf.kr.p(0),
+                                        kvw,
+                                        std::ptr::null(),
+                                    );
+                                    let op_v = self.dense_cpu_at(
+                                        pf,
+                                        v,
+                                        t_npu,
+                                        xn,
+                                        None,
+                                        pf.vr.p(0),
+                                        kvw,
+                                        std::ptr::null(),
+                                    );
+                                    self.pf_dense(pf, ts, &[op_q, op_k, op_v], n_cpu);
                                 }
                             },
                         );
@@ -2814,11 +2898,104 @@ impl<'a> Engine<'a> {
                                 q_stride,
                                 std::ptr::null(),
                             );
-                            self.pf_dense(pf, ts, &[fb_q], t_npu);
+                            let fb_k = self.dense_cpu_at(
+                                pf,
+                                k,
+                                0,
+                                xn,
+                                None,
+                                pf.kr.p(0),
+                                kvw,
+                                std::ptr::null(),
+                            );
+                            let fb_v = self.dense_cpu_at(
+                                pf,
+                                v,
+                                0,
+                                xn,
+                                None,
+                                pf.vr.p(0),
+                                kvw,
+                                std::ptr::null(),
+                            );
+                            self.pf_dense(pf, ts, &[fb_q, fb_k, fb_v], t_npu);
                         }
                         true
                     } else {
-                        false
+                        let chunk_n = if !npu.is_failed() {
+                            npu.dense_chunk_n(wq_ptr, t_npu)
+                        } else {
+                            0
+                        };
+                        if chunk_n > 0 {
+                            let nth = pf.nth;
+                            let ok = self.pf_npu_dense_chunks(
+                                ctx,
+                                npu,
+                                wq_ptr,
+                                t_npu,
+                                chunk_n,
+                                de,
+                                xn,
+                                pf.qkv.p(0),
+                                q_stride,
+                                std::ptr::null(),
+                                nth,
+                                |_ctx| {
+                                    let op_k = self.dense_cpu_at(
+                                        pf,
+                                        k,
+                                        0,
+                                        xn,
+                                        None,
+                                        pf.kr.p(0),
+                                        kvw,
+                                        std::ptr::null(),
+                                    );
+                                    let op_v = self.dense_cpu_at(
+                                        pf,
+                                        v,
+                                        0,
+                                        xn,
+                                        None,
+                                        pf.vr.p(0),
+                                        kvw,
+                                        std::ptr::null(),
+                                    );
+                                    self.pf_dense(pf, ts, &[op_k, op_v], n);
+                                    if t_npu < n {
+                                        let n_cpu = n - t_npu;
+                                        let op_q = self.dense_cpu_at(
+                                            pf,
+                                            q,
+                                            t_npu,
+                                            xn,
+                                            None,
+                                            pf.qkv.p(0),
+                                            q_stride,
+                                            std::ptr::null(),
+                                        );
+                                        self.pf_dense(pf, ts, &[op_q], n_cpu);
+                                    }
+                                },
+                            );
+                            if !ok {
+                                let fb_q = self.dense_cpu_at(
+                                    pf,
+                                    q,
+                                    0,
+                                    xn,
+                                    None,
+                                    pf.qkv.p(0),
+                                    q_stride,
+                                    std::ptr::null(),
+                                );
+                                self.pf_dense(pf, ts, &[fb_q], t_npu);
+                            }
+                            true
+                        } else {
+                            false
+                        }
                     }
                 } else {
                     false

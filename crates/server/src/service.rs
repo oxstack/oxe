@@ -1314,14 +1314,19 @@ where
     r
 }
 
-/// SX-2 idle speculative re-prefill. After a chat turn that ended the query (`stop`, no tool
-/// call), the next request will be this conversation + the reply + a new user message, and the
-/// template renders the earlier assistant turns differently once a user message follows (the
-/// empty think blocks are dropped), so that request would re-prefill the whole query. Render that
-/// history form now (messages + reply + an empty user turn, cut before the user message) and
-/// prefill it while the client reads. Lossless: the tokens are the next prompt's prefix; the
-/// raw session is parked (a retry still finds it); any request preempts the job.
-fn spawn_idle_reprefill<E: Engine>(st: &Arc<State<E>>, b: &Json, reply: Json, req_no: u64) {
+/// SX-2 idle speculative re-prefill. After a chat turn that ended in `stop` or `tool_calls`, the
+/// next request will be this conversation + the reply + a new user or tool message. Render that
+/// history form now (messages + reply + an empty user/tool turn, cut before the new message) and
+/// prefill it while the client reads or executes tools. Lossless: the tokens are the next
+/// prompt's prefix; the raw session is parked (a retry still finds it); any request preempts the
+/// job.
+fn spawn_idle_reprefill<E: Engine>(
+    st: &Arc<State<E>>,
+    b: &Json,
+    reply: Json,
+    req_no: u64,
+    is_tool_call: bool,
+) {
     if !st.cfg.idle_reprefill {
         return;
     }
@@ -1332,14 +1337,36 @@ fn spawn_idle_reprefill<E: Engine>(st: &Arc<State<E>>, b: &Json, reply: Json, re
     let Some(msgs) = body.get_mut("messages").and_then(Json::as_array_mut) else {
         return;
     };
+    let next_msg = if is_tool_call {
+        let tc_id = reply
+            .pointer("/tool_calls/0/id")
+            .and_then(Json::as_str)
+            .unwrap_or("call_0");
+        json!({"role": "tool", "tool_call_id": tc_id, "content": ""})
+    } else {
+        json!({"role": "user", "content": ""})
+    };
     msgs.push(reply);
-    msgs.push(json!({"role": "user", "content": ""}));
+    msgs.push(next_msg);
     let Ok(pc) = prepare_chat(st, &body) else {
         return;
     };
     let r = st.render(&pc);
     let (toks, rep) = st.splice(&r, &pc.inputs);
-    let Some(cut) = r.last_user.map(|c| rep.map_pos(c)) else {
+    let cut_raw = if is_tool_call {
+        if pc.inputs.add_generation_prompt {
+            r.msg_starts
+                .len()
+                .checked_sub(2)
+                .map(|i| r.msg_starts[i])
+                .or(r.last_user)
+        } else {
+            r.msg_starts.last().copied().or(r.last_user)
+        }
+    } else {
+        r.last_user
+    };
+    let Some(cut) = cut_raw.map(|c| rep.map_pos(c)) else {
         return;
     };
     let hist = toks[..cut.min(toks.len())].to_vec();
@@ -2309,11 +2336,15 @@ async fn chat_completion<E: Engine>(
             }
             spawn_persist(&st, session.clone(), req_no);
         }
-        if !ephemeral
-            && !prefill_only
-            && api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty()) == "stop"
-        {
-            spawn_idle_reprefill(&st, &b, sess.msg().to_json(), req_no);
+        let fin_reason = api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty());
+        if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
+            spawn_idle_reprefill(
+                &st,
+                &b,
+                sess.msg().to_json(),
+                req_no,
+                fin_reason == "tool_calls",
+            );
         }
         let mut resp = api::chat_response(&meta, sess.msg(), &r, want_probs, false);
         add_echo_timings(&mut resp, &echo_json);
@@ -2443,9 +2474,10 @@ async fn chat_completion<E: Engine>(
             }
             spawn_persist(&st, session.clone(), req_no);
         }
-        if !ephemeral && !prefill_only && api::finish_reason(r.stop, has_calls) == "stop" {
+        let fin_reason = api::finish_reason(r.stop, has_calls);
+        if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
             let reply = sess.lock().unwrap().msg().to_json();
-            spawn_idle_reprefill(&st, &b, reply, req_no);
+            spawn_idle_reprefill(&st, &b, reply, req_no, fin_reason == "tool_calls");
         }
         if include_usage {
             frames.push(api::chat_usage_chunk(&meta, &r));
@@ -2464,4 +2496,85 @@ async fn chat_completion<E: Engine>(
         let _ = send_final(&tx, "data: [DONE]\n\n".to_string(), stall).await;
     });
     Reply::Stream(rx)
+}
+
+#[cfg(test)]
+mod v055_idle_tool_call_tests {
+    use super::*;
+    use crate::engine::StubEngine;
+    use crate::generate::Worker;
+    use crate::tests_echo::synth_tokenizer;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_reprefill_triggers_on_tool_calls_finish_reason() {
+        let tok = synth_tokenizer();
+        let tool_reply = "Let me read the file first so I can inspect the implementation in detail.\n</think>\n\n<tool_call>\n<function=read_file>\n<parameter=path>\n/tmp/demo.rs\n</parameter>\n</function>\n</tool_call>";
+        let mut eng = StubEngine::new(
+            16384,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            tok.encode("Done.", false, true),
+        );
+        eng.scripts.push_back(tok.encode(tool_reply, false, true));
+        let cfg = Config {
+            model_name: "synth".into(),
+            model_path: "/synth.gguf".into(),
+            chat_opts: chat::ServerChatOptions {
+                enable_thinking: true,
+                ..Default::default()
+            },
+            fingerprint: "oxe-test".into(),
+            slots: false,
+            idle_reprefill: true,
+            engine_status: None,
+        };
+        let mut w = Worker::new(eng, 12);
+        w.ubatch = 16;
+        w.msg_split = true;
+        let st = Arc::new(State::new(cfg, tok, w).unwrap());
+        let body = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "system", "content": "You are a coding assistant."},
+                {"role": "user", "content": "Inspect /tmp/demo.rs"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            }],
+            "temperature": 0
+        }))
+        .unwrap();
+        let Reply::Json(code, resp) = handle_request(
+            st.clone(),
+            "POST",
+            "/v1/chat/completions",
+            "",
+            &body,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("expected JSON response");
+        };
+        assert_eq!(code, 200, "{resp}");
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while st.idle_done.load(Ordering::SeqCst) < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawn_idle_reprefill did not trigger on finish_reason == tool_calls"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
 }

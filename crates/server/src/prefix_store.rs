@@ -294,6 +294,7 @@ pub struct PrefixStore {
     pub mem_available: fn() -> Option<u64>,
     identity: String,
     entries: Arc<Mutex<Vec<Entry>>>,
+    in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
     writers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -360,6 +361,7 @@ impl PrefixStore {
             mem_available: proc_mem_available,
             identity,
             entries: Arc::new(Mutex::new(entries)),
+            in_flight: Arc::new(Mutex::new(std::collections::HashSet::new())),
             writers: Vec::new(),
         };
         prune(&st.dir, st.max_bytes, None, &st.entries);
@@ -474,11 +476,33 @@ impl PrefixStore {
     }
 
     pub fn contains(&self, tokens: &[u32]) -> bool {
-        self.entries
+        if self
+            .entries
             .lock()
             .unwrap()
             .iter()
             .any(|e| e.tokens == tokens)
+        {
+            return true;
+        }
+        let key = entry_key(&self.identity, tokens);
+        self.in_flight.lock().unwrap().contains(&key)
+    }
+
+    /// Load the entry for `prompt[..n]` into `eng`, and on success seed `prompt[..n]` into the
+    /// active tenant-scoped `WorkspaceSam` (if any) so cold restarts immediately get `SAM-15` hits.
+    pub fn load_and_seed<E: Engine>(
+        &self,
+        eng: &mut E,
+        prompt: &[u32],
+        n: usize,
+        sam_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    ) -> Result<Loaded, String> {
+        let loaded = self.load(eng, prompt, n)?;
+        if let Some(scope) = sam_scope {
+            scope.observe_tokens(&prompt[..n]);
+        }
+        Ok(loaded)
     }
 
     /// Load the entry for `prompt[..n]` into `eng`. On error the entry is discarded and the
@@ -552,14 +576,37 @@ impl PrefixStore {
     /// Store `state` (bytes of [`Engine::save_state`]) for `tokens` in the background.
     pub fn save_async(&mut self, tokens: Vec<u32>, state: Vec<u8>) {
         self.writers.retain(|h| !h.is_finished());
-        let (dir, identity, entries, max_bytes) = (
+        let key = entry_key(&self.identity, &tokens);
+        {
+            let mut fl = self.in_flight.lock().unwrap();
+            if !fl.insert(key.clone()) {
+                return; // already being written in the background
+            }
+        }
+        let (dir, identity, entries, in_flight, max_bytes) = (
             self.dir.clone(),
             self.identity.clone(),
             self.entries.clone(),
+            self.in_flight.clone(),
             self.max_bytes,
         );
         let h = std::thread::spawn(move || {
-            let key = entry_key(&identity, &tokens);
+            struct InFlightGuard {
+                set: Arc<Mutex<std::collections::HashSet<String>>>,
+                key: String,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.set
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&self.key);
+                }
+            }
+            let _guard = InFlightGuard {
+                set: in_flight,
+                key: key.clone(),
+            };
             let pending = dir.join(format!("{key}.pending"));
             let fin = dir.join(format!("{key}.bin"));
             let w = (|| -> std::io::Result<()> {
@@ -880,5 +927,63 @@ pub fn model_id(model: &Path) -> String {
                 mtime
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod v055_prefix_sam_tests {
+    use super::*;
+    use crate::engine::StubEngine;
+    use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+    #[test]
+    fn load_and_seed_populates_workspace_sam_on_cold_restart_and_skips_ephemeral() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-v055-pfx-sam-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let id = "v055-test-prefix-sam".to_string();
+        let prompt: Vec<u32> = (10..90).collect();
+
+        // Save a cached prefix to disk (simulating previous server process).
+        {
+            let mut st = PrefixStore::open(&dir, id.clone(), 1 << 24, 16).unwrap();
+            let mut eng = StubEngine::new(1024, 256, 255, vec![]);
+            eng.prefill(&prompt[..64]).unwrap();
+            let state = eng.save_state_vec().unwrap();
+            st.save_async(prompt[..64].to_vec(), state);
+            // In-flight deduplication: `contains` sees the entry before flush completes.
+            assert!(st.contains(&prompt[..64]));
+            st.flush();
+            assert_eq!(st.n_entries(), 1);
+        }
+
+        // Cold restart: fresh PrefixStore + fresh WorkspaceSamStore.
+        let st = PrefixStore::open(&dir, id, 1 << 24, 16).unwrap();
+        let ws_store = Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(7, "cold-restart"), ws_store);
+
+        // Ephemeral load (`None`) must NOT populate WorkspaceSam.
+        let mut eng_eph = StubEngine::new(1024, 256, 255, vec![]);
+        st.load_and_seed(&mut eng_eph, &prompt, 64, None).unwrap();
+        let mut draft = Vec::new();
+        assert!(!scope.try_draft_min_avail(&prompt[20..28], 6, 4, 15, &mut draft));
+
+        // Scoped load (`Some(&scope)`) seeds `prompt[..64]` into WorkspaceSam immediately!
+        let mut eng_warm = StubEngine::new(1024, 256, 255, vec![]);
+        st.load_and_seed(&mut eng_warm, &prompt, 64, Some(&scope))
+            .unwrap();
+        assert!(
+            scope.try_draft_min_avail(&prompt[20..28], 6, 4, 15, &mut draft),
+            "cold restart PrefixStore::load must immediately seed WorkspaceSam for SAM-15 hits"
+        );
+        assert_eq!(&draft[..15], &prompt[28..43]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
