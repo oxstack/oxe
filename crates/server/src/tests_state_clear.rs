@@ -379,6 +379,11 @@ async fn hint_clear_keeps_a_lineage_another_hint_still_owns() {
             ],
             1 << 40,
         );
+        if !extend {
+            // StubEngine pops its second scripted reply inside prefill(); use strict_t1_tail so
+            // the identical-prompt fork evaluates the last token instead of reusing cached logits.
+            a.worker.lock().unwrap().strict_t1_tail = true;
+        }
         let parent = json!([{"role":"system","content":sys()},{"role":"user","content":"the shared conversation asks this"}]);
         chat_h(&a, parent.clone(), "parent").await;
         let child = if extend {

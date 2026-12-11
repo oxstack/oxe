@@ -542,9 +542,80 @@ fn quiet_prefill() -> bool {
     static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *Q.get_or_init(|| {
         std::env::var("OXE_PREFILL_QUIET")
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false)
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
     })
+}
+
+/// Defer DSpark's 5-layer prompt K/V projection out of `prefill` into `queue_target_features`
+/// so Token #1 logits return with 0.0 ms speculative TTFT overhead (default ON; `=0` disables).
+fn dspark_defer_prefill() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("OXE_DSPARK_DEFER_PREFILL")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
+/// bounded in RAM while keeping the final prompt tail deferred past Token #1.
+const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
+
+/// Run batched target prefill (either `prefill_state_only` for intermediate chunks or full
+/// `prefill` for the final chunk) while capturing hidden taps for DSpark and deferring the
+/// 5-layer draft K/V projection via `queue_target_features` for zero-TTFT overhead.
+fn dspark_prefill_batched(
+    eng: &Core<'static>,
+    d: &mut DsparkDriver,
+    team: &DetachedPool,
+    tokens: &[u32],
+    ubatch: usize,
+    state_only: bool,
+) {
+    let p0 = eng.pos();
+    // No-op when kv_len == p0 && sam.len() == p0; clears any stale speculative rewind state.
+    d.sync(p0);
+    let t0 = std::time::Instant::now();
+    let g = if state_only {
+        eng.prefill_state_only(team, tokens, ubatch);
+        None
+    } else {
+        eng.prefill(team, tokens, ubatch)
+    };
+    let t1 = std::time::Instant::now();
+    let tapped = eng.tapped_prefill();
+    let max_ctx = model::dflash::dspark_max_ctx_from_env();
+    let tap_dim = if tokens.is_empty() {
+        0
+    } else {
+        tapped.len() / tokens.len()
+    };
+    if tokens.len() > max_ctx {
+        let skip = tokens.len() - max_ctx;
+        d.model
+            .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
+    } else if dspark_defer_prefill() && d.model.kv_len() == p0 {
+        let cur_pending = d
+            .model
+            .kv_len()
+            .saturating_sub(d.model.materialized_kv_len());
+        if cur_pending > 0 && cur_pending + tokens.len() > DSPARK_DEFER_MAX_TOKENS {
+            d.model.flush_pending(team);
+        }
+        d.model.queue_target_features(tapped, p0, tokens.len());
+    } else {
+        d.model.push_target_features(team, tapped, p0, tokens.len());
+    }
+    d.sam.extend_slice(tokens);
+    d.model.observe_tokens(tokens);
+    if let Some(tok) = g {
+        d.model.observe_tokens(&[tok]);
+    }
+    let t2 = std::time::Instant::now();
+    d.stats.prefill_s += (t1 - t0).as_secs_f64();
+    d.stats.prefill_inject_s += (t2 - t1).as_secs_f64();
+    d.stats.prefill_tokens += tokens.len() as u64;
 }
 
 /// The team for a prompt segment of `n_tokens` (fields, not `&self`: the caller also borrows `mtp`).
@@ -580,6 +651,12 @@ impl OxeEngine {
     }
     pub fn mtp_identity(&self) -> Option<&str> {
         self.mtp_id.as_deref()
+    }
+    #[cfg(test)]
+    pub(crate) fn dspark_kv_lens(&self) -> Option<(usize, usize)> {
+        self.dspark
+            .as_ref()
+            .map(|d| (d.model.materialized_kv_len(), d.model.kv_len()))
     }
 }
 
@@ -630,7 +707,7 @@ impl Engine for OxeEngine {
                 let mut out = Vec::new();
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
             } else {
-                d.prefill_batched(&self.eng, team, &self.pool, tokens, self.ubatch);
+                dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, false);
             }
         } else {
             match &mut self.mtp {
@@ -653,11 +730,12 @@ impl Engine for OxeEngine {
         self.log_npu_prefill();
         Ok(self.eng.logits())
     }
-    /// MAGIC-PLAN MP-5: with `OXE_PREFILL_QUIET=1` a multi-token segment whose logits are not read
-    /// skips the output head (`Core::prefill_state_only`: same KV and recurrent state). MTP/DSpark
-    /// engines keep the normal path (their prefill also seeds the draft KV).
+    /// MAGIC-PLAN MP-5: a multi-token segment whose logits are not read skips the output head
+    /// (`Core::prefill_state_only`: same KV, recurrent state, and hidden taps; disable with
+    /// `OXE_PREFILL_QUIET=0`). DSpark stays on `prefill_state_only` (capturing hidden taps without
+    /// computing discarded intermediate logits) and queues taps lazily; MTP keeps the normal path.
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
-        if self.mtp.is_some() || self.dspark.is_some() || tokens.len() < 2 || !quiet_prefill() {
+        if self.mtp.is_some() || tokens.len() < 2 || !quiet_prefill() {
             return self.prefill(tokens).map(|_| ());
         }
         if self.eng.pos() + tokens.len() > self.eng.n_ctx {
@@ -667,7 +745,11 @@ impl Engine for OxeEngine {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
-        self.eng.prefill_state_only(team, tokens, self.ubatch);
+        if let Some(d) = &mut self.dspark {
+            dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, true);
+        } else {
+            self.eng.prefill_state_only(team, tokens, self.ubatch);
+        }
         #[cfg(feature = "npu-prefill")]
         self.log_npu_prefill();
         Ok(())
@@ -922,6 +1004,14 @@ impl Engine for OxeEngine {
         }
         let mut out = Vec::new();
         if let Some(d) = &mut self.dspark {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
             d.step(&self.eng, &self.pool, token, &mut out);
         } else if let Some(d) = &mut self.mtp {
             d.step(&self.eng, &self.pool, token, &mut out);
@@ -967,6 +1057,14 @@ impl Engine for OxeEngine {
         }
         let mut out = Vec::new();
         if let Some(d) = &mut self.dspark {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
             d.step(&self.eng, &self.pool, token, &mut out);
         } else if let Some(d) = &mut self.mtp {
             d.step(&self.eng, &self.pool, token, &mut out);
