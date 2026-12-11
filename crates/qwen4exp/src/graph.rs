@@ -61,6 +61,20 @@ pub enum FgModel {}
 pub enum FgCtx {}
 pub enum GgmlTensor {}
 pub type ExpertFn = unsafe extern "C" fn(call: *const crate::stream::FgExpertCall, ud: *mut c_void);
+pub type FgExBarrierFn = unsafe extern "C" fn(bctx: *mut c_void);
+pub type FgExWorkerFn = unsafe extern "C" fn(
+    ith: c_int,
+    nth: c_int,
+    barrier: FgExBarrierFn,
+    bctx: *mut c_void,
+    ud: *mut c_void,
+);
+pub type FgExPoolRunFn = unsafe extern "C" fn(
+    nth: c_int,
+    worker: FgExWorkerFn,
+    ud: *mut c_void,
+    pool_ud: *mut c_void,
+) -> c_int;
 
 #[repr(C)]
 pub struct FgRepackOps {
@@ -230,6 +244,12 @@ kernel_decls! {
     fn fg_ctx_timing(c: *mut FgCtx, out5: *mut f64, reset: c_int);
     fn fg_ctx_set_graph_reuse(c: *mut FgCtx, on: c_int);
     fn fg_selftest_exec(nth: c_int) -> c_int;
+    fn fg_ctx_set_ex_pool_fn(c: *mut FgCtx, f: Option<FgExPoolRunFn>, pool_ud: *mut c_void);
+    fn fg_selftest_exec_with_pool(
+        nth: c_int,
+        f: Option<FgExPoolRunFn>,
+        pool_ud: *mut c_void,
+    ) -> c_int;
     fn fg_selftest_fuse_hc(nth: c_int) -> c_int;
     fn fg_selftest_fuse_ffn(nth: c_int) -> c_int;
     fn fg_selftest_fuse_hcpost(nth: c_int) -> c_int;
@@ -1201,12 +1221,166 @@ pub(crate) fn kv_slab_load(
     Ok(())
 }
 
+/// Whether the pinned `sched::Pool` executor for `ex_run` is enabled (`OXE_EX_POOL=1` default; `0` falls back to OpenMP).
+pub fn ex_pool_enabled() -> bool {
+    match std::env::var("OXE_EX_POOL") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// RAII guard that temporarily pins the calling thread to `cpu` and restores its previous affinity mask on drop.
+struct PinCpuGuard {
+    #[cfg(target_os = "linux")]
+    saved: Option<libc::cpu_set_t>,
+}
+
+impl PinCpuGuard {
+    fn enter(cpu: usize) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let saved = sched::thread_affinity(0).ok();
+            let _ = sched::pin_current_thread(cpu);
+            Self { saved }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cpu;
+            Self {}
+        }
+    }
+}
+
+impl Drop for PinCpuGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref set) = self.saved {
+            let _ = sched::set_thread_affinity(0, set);
+        }
+    }
+}
+
+/// Persistent L2-cluster-strided `sched::Pool` cache backing `ex_run` in `flash_graph.cpp`.
+/// Lazily constructs one pinned pool per requested thread count `nth` (`2 <= nth <= allowed_cpus`),
+/// saving and restoring caller thread affinity so other thread pools / OpenMP never inherit a 1-core mask.
+pub(crate) struct ExPoolCache {
+    pools: std::sync::Mutex<Vec<(usize, usize, sched::Pool)>>,
+}
+
+impl ExPoolCache {
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(Self {
+            pools: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn run_c_worker(
+        &self,
+        nth: usize,
+        worker: FgExWorkerFn,
+        ud: *mut c_void,
+    ) -> Result<(), ()> {
+        if nth == 0 {
+            return Err(());
+        }
+        if nth == 1 {
+            // SAFETY: caller guarantees `worker` and `ud` are valid for single-thread execution.
+            unsafe {
+                worker(0, 1, ex_pool_noop_barrier, std::ptr::null_mut(), ud);
+            }
+            return Ok(());
+        }
+        // `try_lock` prevents deadlock if a custom op ever re-entered `ex_run` (falls back to OpenMP).
+        let mut guard = self.pools.try_lock().map_err(|_| ())?;
+        let idx = if let Some(i) = guard.iter().position(|(n, _, _)| *n == nth) {
+            i
+        } else {
+            let n_avail = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(nth)
+                .max(nth);
+            let all_cpus: Vec<usize> = (0..n_avail).collect();
+            let (allowed, _) = sched::clamp_to_allowed(&all_cpus);
+            let base = if allowed.is_empty() {
+                all_cpus
+            } else {
+                allowed
+            };
+            // Never oversubscribe spin barriers on fewer allowed cores than `nth`.
+            if nth > base.len() {
+                return Err(());
+            }
+            let mut cpus = sched::placement::cluster_strided_cpus(&base);
+            cpus.truncate(nth);
+            let cpu0 = cpus[0];
+            // Save caller affinity before `Pool::new` (which pins caller to `cpus[0]`), and restore immediately.
+            #[cfg(target_os = "linux")]
+            let saved = sched::thread_affinity(0).ok();
+            let pool =
+                sched::Pool::new(&cpus, std::time::Duration::from_micros(150)).map_err(|_| ())?;
+            #[cfg(target_os = "linux")]
+            if let Some(ref set) = saved {
+                let _ = sched::set_thread_affinity(0, set);
+            }
+            guard.push((nth, cpu0, pool));
+            guard.len() - 1
+        };
+        let (_, cpu0, ref pool) = guard[idx];
+        let _pin = PinCpuGuard::enter(cpu0);
+        let worker_addr = worker as usize;
+        let ud_addr = ud as usize;
+        pool.run(|ctx: &mut sched::Ctx| {
+            let f: FgExWorkerFn = unsafe { std::mem::transmute(worker_addr) };
+            let ctx_ptr = (ctx as *mut sched::Ctx) as *mut c_void;
+            // SAFETY: `f` and `ud_addr` remain valid until `pool.run` join barrier finishes.
+            unsafe {
+                f(
+                    ctx.tid as c_int,
+                    ctx.nthreads as c_int,
+                    ex_pool_barrier,
+                    ctx_ptr,
+                    ud_addr as *mut c_void,
+                );
+            }
+        });
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn ex_pool_noop_barrier(_bctx: *mut c_void) {}
+
+unsafe extern "C" fn ex_pool_barrier(bctx: *mut c_void) {
+    let ctx = &mut *(bctx as *mut sched::Ctx);
+    ctx.barrier();
+}
+
+unsafe extern "C" fn ex_pool_run_cb(
+    nth: c_int,
+    worker: FgExWorkerFn,
+    ud: *mut c_void,
+    pool_ud: *mut c_void,
+) -> c_int {
+    if pool_ud.is_null() || nth <= 0 {
+        return -1;
+    }
+    let cache = &*(pool_ud as *const ExPoolCache);
+    match cache.run_c_worker(nth as usize, worker, ud) {
+        Ok(()) => 0,
+        Err(()) => -1,
+    }
+}
+
 pub struct GraphCtx {
     pub(crate) c: *mut FgCtx,
     /// serving cancel flag (kept alive while registered)
     abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Probed KV/indexer slab layout inside `c->sbuf` for 256-token segmented `StateStore`.
     kv_layout: Option<KvLayout>,
+    /// Pinned `sched::Pool` executor cache registered on `self.c` (unregistered before `fg_ctx_free`).
+    _ex_pool: Option<Box<ExPoolCache>>,
 }
 
 /// `GraphCtx::decode` error text of a cancelled decode (positions unchanged; restore the recurrent snapshot or clear
@@ -1245,10 +1419,20 @@ impl GraphCtx {
         // SAFETY: `c` is a newly allocated, non-null context.
         unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
         let kv_layout = unsafe { KvLayout::probe(c, n_ctx as usize) };
+        let ex_pool = if ex_pool_enabled() {
+            let mut cache = ExPoolCache::new();
+            let ptr = (&mut *cache as *mut ExPoolCache) as *mut c_void;
+            // SAFETY: `cache` is heap-pinned inside `Box` and lives in `GraphCtx` until after `fg_ctx_set_ex_pool_fn(None)`.
+            unsafe { fg_ctx_set_ex_pool_fn(c, Some(ex_pool_run_cb), ptr) };
+            Some(cache)
+        } else {
+            None
+        };
         Ok(GraphCtx {
             c,
             abort: None,
             kv_layout,
+            _ex_pool: ex_pool,
         })
     }
     pub fn clear(&mut self) {
@@ -1872,7 +2056,10 @@ impl GraphCtx {
 }
 impl Drop for GraphCtx {
     fn drop(&mut self) {
-        unsafe { fg_ctx_free(self.c) };
+        unsafe {
+            fg_ctx_set_ex_pool_fn(self.c, None, std::ptr::null_mut());
+            fg_ctx_free(self.c);
+        }
     }
 }
 
@@ -1884,6 +2071,14 @@ pub fn selftest_abort() -> bool {
 /// S-b executor self-test (synthetic graph, no model): bitwise equal to ggml_graph_compute.
 pub fn selftest_exec(nth: usize) -> bool {
     unsafe { fg_selftest_exec(nth as c_int) == 0 }
+}
+
+/// S-b executor self-test backed by the pinned `sched::Pool` executor: bitwise equal to `ggml_graph_compute`.
+pub fn selftest_exec_pool(nth: usize) -> bool {
+    let mut cache = ExPoolCache::new();
+    let ptr = (&mut *cache as *mut ExPoolCache) as *mut c_void;
+    // SAFETY: `cache` outlives the synchronous C selftest call.
+    unsafe { fg_selftest_exec_with_pool(nth as c_int, Some(ex_pool_run_cb), ptr) == 0 }
 }
 
 /// PREFILL FP-1: process-wide switch of the register-tile attention part op for prefill ubatches (>= 16 rows, mode
@@ -2620,5 +2815,51 @@ mod s1_tests {
         assert!(kv_slab_save(&src, n_ctx, &tensors, 256, 128, &mut Vec::new()).is_err());
         assert!(kv_slab_save(&src, n_ctx, &tensors, 0, n_ctx + 1, &mut Vec::new()).is_err());
         assert!(kv_slab_load(&mut dst, n_ctx, &tensors, 0, n_ctx + 1, &mut &[][..]).is_err());
+    }
+
+    #[test]
+    fn ex_pool_executor_bitwise_parity_and_affinity_preservation() {
+        let allowed = sched::allowed_cpus().max(1);
+        #[cfg(target_os = "linux")]
+        let before_mask = sched::thread_affinity(0).ok();
+
+        // Test 1-thread inline, 2-thread, 4-thread, and full-machine pinned sched::Pool ex_run,
+        // plus oversubscribed fallback (`allowed + 2`, which must cleanly fall back to OpenMP without deadlock).
+        let mut widths = vec![1usize, 2usize.min(allowed), 4usize.min(allowed), allowed];
+        widths.sort_unstable();
+        widths.dedup();
+        for nth in widths {
+            assert!(
+                super::selftest_exec_pool(nth),
+                "pinned sched::Pool ex_run bitwise parity failed at nth={nth}"
+            );
+            assert!(
+                super::selftest_exec(nth),
+                "OpenMP fallback ex_run bitwise parity failed at nth={nth}"
+            );
+        }
+        // Oversubscribed request must fall back cleanly instead of spin-livelocking.
+        assert!(
+            super::selftest_exec_pool(allowed + 2),
+            "oversubscribed ex_run fallback failed at nth={}",
+            allowed + 2
+        );
+
+        #[cfg(target_os = "linux")]
+        if let (Some(before), Ok(after)) = (before_mask, sched::thread_affinity(0)) {
+            let mut same = true;
+            for cpu in 0..libc::CPU_SETSIZE as usize {
+                let b = unsafe { libc::CPU_ISSET(cpu, &before) };
+                let a = unsafe { libc::CPU_ISSET(cpu, &after) };
+                if b != a {
+                    same = false;
+                    break;
+                }
+            }
+            assert!(
+                same,
+                "caller CPU affinity mask must be identically preserved after ExPoolCache run & drop"
+            );
+        }
     }
 }

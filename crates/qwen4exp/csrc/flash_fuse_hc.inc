@@ -133,9 +133,11 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         return ty == GGML_TYPE_F32 ? (const void *) (xn_buf + t * xn_stride)
                                    : (const void *) (qbuf + t * ggml_row_size(ty, D));
     };
+    const float * lo_src = g_fuse_lo;
+    const uint8_t * qu_src = g_fuse_qu;
     auto lo_row = [&](int64_t t) -> const void * {
-        return vu == GGML_TYPE_F32 ? (const void *) (g_fuse_lo + t * R)
-                                   : (const void *) (g_fuse_qu + t * ggml_row_size(vu, R));
+        return vu == GGML_TYPE_F32 ? (const void *) (lo_src + t * R)
+                                   : (const void *) (qu_src + t * ggml_row_size(vu, R));
     };
     auto hc_matvec_slice = [&](const ggml_tensor * w, const ggml_type_traits_cpu * tr, int64_t K,
                                auto && act_fn, float * dst_base, int64_t dst_stride, int64_t r0, int64_t nc,
@@ -188,9 +190,9 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const float * wnf = (const float *) wn->data;
 
 #if defined(__ARM_NEON)
-    if (folded && nt >= 2 && (embd % ggml_blck_size(vd)) == 0 && (!ti || inj_shares_d || (embd % ggml_blck_size(vi)) == 0)) {
-        // (a)+(b) Fused NEON RMSNorm + scale + L1 quantise per (token, hc) row -> 1 barrier instead of 3!
-        // Only when nt >= 2 (nt*HC >= 8) so all 8 cores stay saturated.
+    if (folded && (embd % ggml_blck_size(vd)) == 0 && (!ti || inj_shares_d || (embd % ggml_blck_size(vi)) == 0)) {
+        // (a)+(b) Fused NEON RMSNorm + scale + L1 quantise per (token, hc) row -> 1 barrier instead of 2-3!
+        // Works for nt >= 1 (at nt == 1, 4 threads process the 4 HC rows in ~1.2 us, saving 81 barriers/tok).
         const size_t qd_row_sz = (vd != GGML_TYPE_F32) ? ggml_row_size(vd, D) : 0;
         const size_t qd_hc_sz  = (vd != GGML_TYPE_F32) ? ggml_row_size(vd, embd) : 0;
         const size_t qi_row_sz = (ti && !inj_shares_d && vi != GGML_TYPE_F32) ? ggml_row_size(vi, D) : 0;
@@ -218,39 +220,6 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
         bar->wait(ith, nth); // barrier 1
-    } else if (folded && nt == 1) {
-        // nt == 1: 4 threads compute NEON rms scale (0.3 us), then ALL 8 threads fuse scale+quantise (1024 floats/core).
-        fuse_split(HC, ith, nth, 1, lo, hi);
-        for (int64_t hc = lo; hc < hi; ++hc) {
-            const float * xr = (const float *) ((const char *) x->data + hc * x->nb[1]);
-            const double mean = fg_neon_sum_sq_f64(xr, embd) / (double) embd;
-            g_fuse_rs[hc] = 1.0f / sqrtf((float) mean + EPS);
-        }
-        bar->wait(ith, nth); // barrier 1
-        const int64_t bs_d = vd != GGML_TYPE_F32 ? ggml_blck_size(vd) : 4;
-        const int64_t bs_i = (ti && !inj_shares_d && vi != GGML_TYPE_F32) ? ggml_blck_size(vi) : 4;
-        const int64_t blk = std::max<int64_t>(bs_d, bs_i);
-        int64_t k0 = 0, k1 = 0;
-        fuse_split(D, ith, nth, blk, k0, k1);
-        for (int64_t k = k0; k < k1; k += blk) {
-            const int64_t hc = k / embd;
-            const int64_t i0 = k % embd;
-            const int64_t kn = std::min<int64_t>(blk, k1 - k);
-            const float * xr = (const float *) ((const char *) x->data + hc * x->nb[1]) + i0;
-            const float * wr = wnf + k;
-            float * yr = xn_buf + k;
-            const float32x4_t vs = vdupq_n_f32(g_fuse_rs[hc]);
-            for (int64_t j = 0; j < kn; j += 4) {
-                vst1q_f32(yr + j, vmulq_f32(vmulq_f32(vld1q_f32(xr + j), vs), vld1q_f32(wr + j)));
-            }
-            if (vd != GGML_TYPE_F32) {
-                qfn_d(yr, g_fuse_qd + ggml_row_size(vd, k), kn);
-            }
-            if (ti && !inj_shares_d && vi != GGML_TYPE_F32) {
-                qfn_i(yr, g_fuse_qi + ggml_row_size(vi, k), kn);
-            }
-        }
-        bar->wait(ith, nth); // barrier 2
     } else
 #endif
     {
@@ -302,16 +271,30 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     bar->wait(ith, nth); // barrier 4 (2 in folded mode)
 
-    // (d)+(e) lo = silu(pre) + quantise lo for w_up in a single barrier (R = 256 floats/token):
-    // each thread processes whole tokens it owns, eliminating one 80x/step spin barrier.
+    // (d)+(e) lo = silu(pre) + quantise lo for w_up:
+    // For nt <= 4 (R = 256 -> <= 1024 floats), replicate locally on each thread's L1 stack to eliminate
+    // a full global barrier (-81 barriers/step, 100% bitwise identical; folded T=1..4 -> 2 barriers total!).
     const size_t qu_stride = (vu != GGML_TYPE_F32) ? ggml_row_size(vu, R) : 0;
-    for (int64_t t = ith; t < nt; t += nth) {
-        ggml_vec_silu_f32((int) R, g_fuse_lo + t * R, g_fuse_pre + t * R);
-        if (vu != GGML_TYPE_F32) {
-            qfn_u(g_fuse_lo + t * R, g_fuse_qu + t * qu_stride, R);
+    alignas(64) float lo_loc[4 * HC_LR];
+    alignas(64) uint8_t qu_loc[4 * HC_LR * sizeof(float)];
+    if (nt <= 4 && qu_stride <= (size_t) HC_LR * sizeof(float)) {
+        for (int64_t t = 0; t < nt; ++t) {
+            ggml_vec_silu_f32((int) R, lo_loc + t * R, g_fuse_pre + t * R);
+            if (vu != GGML_TYPE_F32) {
+                qfn_u(lo_loc + t * R, qu_loc + t * qu_stride, R);
+            }
         }
+        lo_src = lo_loc;
+        qu_src = qu_loc;
+    } else {
+        for (int64_t t = ith; t < nt; t += nth) {
+            ggml_vec_silu_f32((int) R, g_fuse_lo + t * R, g_fuse_pre + t * R);
+            if (vu != GGML_TYPE_F32) {
+                qfn_u(g_fuse_lo + t * R, g_fuse_qu + t * qu_stride, R);
+            }
+        }
+        bar->wait(ith, nth); // barrier 5 (3 in folded mode for nt > 4)
     }
-    bar->wait(ith, nth); // barrier 5 (3 in folded mode)
 
     // (f) gate rows (or folded gate + hc_pre_gated directly into contiguous mixed [embd, nt])
     const int64_t align_u = fg_is_repacked(wu) ? repack_nr_group(wu->type) : 4;

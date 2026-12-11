@@ -114,7 +114,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let all = out.join("fg_prod_all.o");
     let mut ld = Command::new("ld");
-    ld.arg("-r").arg("-o").arg(&all);
+    ld.arg("-r").arg("--wrap=GOMP_barrier").arg("-o").arg(&all);
     for o in objs.iter().chain(pf_objs.iter()) {
         ld.arg(o);
     }
