@@ -41,8 +41,9 @@ pub const MAX_HOT_SLAB_BYTES: usize = 128 << 20;
 /// Default compact per-session activation staging buffer size (two buffers `act[0]`, `act[1]`).
 pub const DEFAULT_ACT_BYTES: usize = 16 << 20;
 
-/// Default compact per-session output staging buffer size.
-pub const DEFAULT_OUT_BYTES: usize = 32 << 20;
+/// Default per-session output staging buffer size (64 MiB covers MiniCPM5 up to `T = 2048`
+/// and Nanbeige4.3 up to `T = 1024`).
+pub const DEFAULT_OUT_BYTES: usize = 64 << 20;
 
 /// Maximum hot-tier expert promotions per layer per prefill pass (pure in-RAM `memcpy`).
 const MAX_HOT_SWAPS_PER_CALL: usize = 4;
@@ -2163,14 +2164,39 @@ impl Prefill {
         })
     }
 
+    #[inline]
+    fn fits_staging(&self, lin: &NpuLinear, n: usize) -> bool {
+        let act_bytes = if self.cfg.act_bytes == 0 {
+            DEFAULT_ACT_BYTES
+        } else {
+            self.cfg.act_bytes
+        };
+        let out_bytes = if self.cfg.out_bytes == 0 {
+            DEFAULT_OUT_BYTES
+        } else {
+            self.cfg.out_bytes
+        };
+        let n_pad = (n + 31) & !31;
+        n_pad.saturating_mul(lin.k).saturating_mul(2) <= act_bytes
+            && n_pad.saturating_mul(lin.o).saturating_mul(2) <= out_bytes
+    }
+
     pub(crate) fn selected(&self, key: usize, n: usize) -> bool {
-        n >= self.cfg.min_rows && n <= self.cfg.max_rows && self.linears.contains_key(&key)
+        n >= self.cfg.min_rows
+            && n <= self.cfg.max_rows
+            && self
+                .linears
+                .get(&key)
+                .is_some_and(|l| self.fits_staging(l, n))
     }
 
     pub(crate) fn fused_selected(&self, key_a: usize, key_b: usize, n: usize) -> bool {
         n >= self.cfg.min_rows
             && n <= self.cfg.max_rows
-            && self.fused_linears.contains_key(&(key_a, key_b))
+            && self
+                .fused_linears
+                .get(&(key_a, key_b))
+                .is_some_and(|l| self.fits_staging(&l.lin, n))
     }
 
     #[inline]
