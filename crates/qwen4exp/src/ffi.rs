@@ -247,7 +247,7 @@ kernel_decls! {
         s: *const *mut f32,
         scratch: *mut c_void,
     );
-    /// 1..=6-lane verify GEMV/SMMLA for transcoded block_lut4 expert matrices (zero dead-lane padding).
+    /// 1..=8-lane verify GEMV/SMMLA for transcoded block_lut4 expert matrices (zero dead-lane padding).
     pub fn pf_expert_lut4_vl(
         kind: c_int,
         ne00: i64,
@@ -255,6 +255,18 @@ kernel_decls! {
         nrows: i64,
         vy: *const *const u8,
         s: *const *mut f32,
+        nl: c_int,
+    );
+    /// Paired gate+up multi-lane GEMV/SMMLA sharing one L1D-resident `xp_buf` activation interleave.
+    pub fn pf_expert_lut4_vl_gate_up(
+        kind: c_int,
+        ne00: i64,
+        vx_gate: *const u8,
+        vx_up: *const u8,
+        nrows: i64,
+        vy: *const *const u8,
+        s_gate: *const *mut f32,
+        s_up: *const *mut f32,
         nl: c_int,
     );
 }
@@ -1457,6 +1469,216 @@ mod tests {
                     0.0
                 };
                 assert!(diff <= tol, "{label} pf idx={idx}: diff {diff:e}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn lut4_vl_gate_up_bitwise_parity_and_bench() {
+        let k = 2048usize;
+        let rows = 512usize;
+        let nb = k / 256;
+        let act_rb = nb * 292;
+        let lut4_bytes = (rows / 4) * nb * 560;
+
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut acts = vec![0u8; 8 * act_rb];
+        let mut fx = vec![0f32; k];
+        for t in 0..8 {
+            for v in &mut fx {
+                *v = (((next_u64() >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0) * 0.5;
+            }
+            unsafe {
+                kernels_sys::quantize_row_raw(
+                    kernels_sys::ActType::Q8K,
+                    fx.as_ptr(),
+                    acts[t * act_rb..].as_mut_ptr(),
+                    k,
+                );
+            }
+        }
+
+        for &(w, kind, label) in &[
+            (W::Iq4Xs, 0 as c_int, "IQ4_XS"),
+            (W::Iq3S, 1 as c_int, "IQ3_S"),
+            (W::Iq3Xxs, 2 as c_int, "IQ3_XXS"),
+        ] {
+            let raw_rb = w.row_bytes(k);
+            let mut raw_g = vec![0u8; rows * raw_rb];
+            let mut raw_u = vec![0u8; rows * raw_rb];
+            for b in &mut raw_g {
+                *b = (next_u64() >> 56) as u8;
+            }
+            for b in &mut raw_u {
+                *b = (next_u64() >> 56) as u8;
+            }
+            // Sanitize fp16 block scales to clean finite values
+            let bsz = raw_rb / nb;
+            for raw in [&mut raw_g, &mut raw_u] {
+                for r in 0..rows {
+                    for bi in 0..nb {
+                        let off = r * raw_rb + bi * bsz;
+                        raw[off] = 0x00;
+                        raw[off + 1] = 0x2c + ((r + bi) % 6) as u8;
+                    }
+                }
+            }
+            let mut lut4_g = vec![0u8; lut4_bytes];
+            let mut lut4_u = vec![0u8; lut4_bytes];
+            assert_eq!(
+                unsafe {
+                    pf_lut4_transcode_rows(
+                        kind,
+                        k as i64,
+                        rows as i64,
+                        raw_g.as_ptr(),
+                        lut4_g.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                unsafe {
+                    pf_lut4_transcode_rows(
+                        kind,
+                        k as i64,
+                        rows as i64,
+                        raw_u.as_ptr(),
+                        lut4_u.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+
+            for nl in 1..=8usize {
+                let vy: Vec<*const u8> = (0..nl).map(|t| acts[t * act_rb..].as_ptr()).collect();
+                let mut ref_g = vec![0f32; nl * rows];
+                let mut ref_u = vec![0f32; nl * rows];
+                let mut got_g = vec![0f32; nl * rows];
+                let mut got_u = vec![0f32; nl * rows];
+                let rg_p: Vec<*mut f32> = (0..nl)
+                    .map(|t| unsafe { ref_g.as_mut_ptr().add(t * rows) })
+                    .collect();
+                let ru_p: Vec<*mut f32> = (0..nl)
+                    .map(|t| unsafe { ref_u.as_mut_ptr().add(t * rows) })
+                    .collect();
+                let gg_p: Vec<*mut f32> = (0..nl)
+                    .map(|t| unsafe { got_g.as_mut_ptr().add(t * rows) })
+                    .collect();
+                let gu_p: Vec<*mut f32> = (0..nl)
+                    .map(|t| unsafe { got_u.as_mut_ptr().add(t * rows) })
+                    .collect();
+                unsafe {
+                    pf_expert_lut4_vl(
+                        kind,
+                        k as i64,
+                        lut4_g.as_ptr(),
+                        rows as i64,
+                        vy.as_ptr(),
+                        rg_p.as_ptr(),
+                        nl as c_int,
+                    );
+                    pf_expert_lut4_vl(
+                        kind,
+                        k as i64,
+                        lut4_u.as_ptr(),
+                        rows as i64,
+                        vy.as_ptr(),
+                        ru_p.as_ptr(),
+                        nl as c_int,
+                    );
+                    pf_expert_lut4_vl_gate_up(
+                        kind,
+                        k as i64,
+                        lut4_g.as_ptr(),
+                        lut4_u.as_ptr(),
+                        rows as i64,
+                        vy.as_ptr(),
+                        gg_p.as_ptr(),
+                        gu_p.as_ptr(),
+                        nl as c_int,
+                    );
+                }
+                assert_eq!(
+                    got_g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label} nl={nl}: gate output must be bitwise identical"
+                );
+                assert_eq!(
+                    got_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label} nl={nl}: up output must be bitwise identical"
+                );
+
+                // Microbenchmark at nl=4 and nl=8 on IQ4_XS (per-thread rows=64 and full rows=512)
+                if kind == 0 && (nl == 4 || nl == 8) {
+                    for &bench_rows in &[64usize, rows] {
+                        let reps = 80usize;
+                        let warm = 10usize;
+                        let mut dt_before = 0.0f64;
+                        let mut dt_after = 0.0f64;
+                        for r in 0..reps {
+                            let t0 = std::time::Instant::now();
+                            unsafe {
+                                pf_expert_lut4_vl(
+                                    kind,
+                                    k as i64,
+                                    lut4_g.as_ptr(),
+                                    bench_rows as i64,
+                                    vy.as_ptr(),
+                                    rg_p.as_ptr(),
+                                    nl as c_int,
+                                );
+                                pf_expert_lut4_vl(
+                                    kind,
+                                    k as i64,
+                                    lut4_u.as_ptr(),
+                                    bench_rows as i64,
+                                    vy.as_ptr(),
+                                    ru_p.as_ptr(),
+                                    nl as c_int,
+                                );
+                            }
+                            if r >= warm {
+                                dt_before += t0.elapsed().as_secs_f64() * 1e6;
+                            }
+                        }
+                        for r in 0..reps {
+                            let t0 = std::time::Instant::now();
+                            unsafe {
+                                pf_expert_lut4_vl_gate_up(
+                                    kind,
+                                    k as i64,
+                                    lut4_g.as_ptr(),
+                                    lut4_u.as_ptr(),
+                                    bench_rows as i64,
+                                    vy.as_ptr(),
+                                    gg_p.as_ptr(),
+                                    gu_p.as_ptr(),
+                                    nl as c_int,
+                                );
+                            }
+                            if r >= warm {
+                                dt_after += t0.elapsed().as_secs_f64() * 1e6;
+                            }
+                        }
+                        let meas = (reps - warm) as f64;
+                        let us_b = dt_before / meas;
+                        let us_a = dt_after / meas;
+                        eprintln!(
+                            "[wave5a lut4_vl_gate_up {label} K={k} rows={bench_rows} nl={nl}] before(2x vl)={us_b:.1}us after(gate_up)={us_a:.1}us speedup={:.3}x",
+                            us_b / us_a
+                        );
+                    }
+                }
             }
         }
     }
