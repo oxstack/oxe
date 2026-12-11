@@ -26,14 +26,15 @@ use crate::stream::{
 use crate::uring::Arena;
 use serde_json::json;
 use std::cell::UnsafeCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::raw::c_int;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const LAYERS: usize = 40;
@@ -310,6 +311,103 @@ impl LayerPool {
     fn is_resident(&self, e: usize) -> bool {
         let s = self.map[e];
         s >= 0 && self.state[s as usize].load(Relaxed) == READY
+    }
+
+    /// Pick an empty slot for background pre-warm or warm-hint restore without evicting any
+    /// already-mapped expert. When `prefer_hot` is true (restoring LFU hot-set hints), fills the
+    /// zero-copy `rpcmem` hot tier `[0..hot_n)` first; otherwise fills CPU-arena slots first and
+    /// uses `[0..hot_n)` only once CPU slots are full so full-residency layers reach `all_warm`.
+    fn warm_alloc_slot(&self, e: usize, prefer_hot: bool) -> Option<usize> {
+        if e >= EXPERTS || self.map[e] >= 0 {
+            return None;
+        }
+        let scan_limit = if self.n == EXPERTS {
+            self.n
+        } else {
+            self.main_n
+        };
+        if self.n == EXPERTS && self.hot_n == 0 {
+            return (self.owner[e] < 0 && self.state[e].load(Acquire) == EMPTY).then_some(e);
+        }
+        let find_empty = |lo: usize, hi: usize| -> Option<usize> {
+            (lo..hi).find(|&s| self.owner[s] < 0 && self.state[s].load(Acquire) == EMPTY)
+        };
+        if prefer_hot && self.hot_n > 0 {
+            find_empty(0, self.hot_n.min(scan_limit))
+                .or_else(|| find_empty(self.hot_n.min(scan_limit), scan_limit))
+        } else {
+            find_empty(self.hot_n.min(scan_limit), scan_limit)
+                .or_else(|| find_empty(0, self.hot_n.min(scan_limit)))
+        }
+    }
+
+    /// Pre-touch anonymous CPU-arena pages (if backed by CPU arena) and enqueue a low-priority
+    /// `ReqClass::Prefetch` read for expert `e` into an empty slot. Returns `true` if queued.
+    #[allow(clippy::too_many_arguments)]
+    fn warm_enqueue_expert(
+        &mut self,
+        e: usize,
+        prefer_hot: bool,
+        seed_lfu: bool,
+        fd: i32,
+        geom: &LayerGeom,
+        out_reqs: &mut Vec<Req>,
+    ) -> bool {
+        let Some(s) = self.warm_alloc_slot(e, prefer_hot) else {
+            return false;
+        };
+        let buf = self.slot_ptr(s);
+        if s >= self.hot_n {
+            // SAFETY: slot `s` is EMPTY and exclusively owned under `prewarm.lock`; touching
+            // page-0 of every 4 KiB page faults the anonymous THP arena eagerly before O_DIRECT IO.
+            unsafe { touch_slot_pages(buf, geom.slot) };
+        }
+        self.owner[s] = e as i32;
+        self.map[e] = s as i32;
+        self.stamp[s] = 0;
+        if seed_lfu {
+            self.cnt[e] = self.cnt[e].max(1);
+        }
+        self.state[s].store(PENDING, Release);
+        out_reqs.push(Req {
+            class: ReqClass::Prefetch,
+            fd,
+            buf,
+            len: geom.slot as u32,
+            off: geom.base_off + (e * geom.slot) as u64,
+            state: &self.state[s] as *const AtomicU8,
+        });
+        true
+    }
+
+    /// Return `true` when every resident target slot of this layer is `READY` (for full-residency
+    /// layers, advances `warm_cursor` and flips `all_warm = true`).
+    fn is_warm_complete(&mut self) -> bool {
+        self.refresh_all_warm();
+        if self.n == EXPERTS {
+            self.all_warm
+        } else {
+            (0..self.main_n).all(|s| self.owner[s] >= 0 && self.state[s].load(Acquire) == READY)
+        }
+    }
+
+    /// Return up to `limit` hottest experts in this layer ranked by `(cnt DESC, hot_score DESC, e ASC)`.
+    fn top_lfu_experts(&self, limit: usize) -> Vec<u16> {
+        let mut ranked: Vec<(u32, u32, u16)> = Vec::new();
+        for e in 0..EXPERTS {
+            let c = self.cnt[e];
+            let hs = self.hot_score[e];
+            if c > 0 || hs > 0 {
+                ranked.push((c, hs, e as u16));
+            }
+        }
+        ranked.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        ranked.truncate(limit);
+        ranked.into_iter().map(|(_, _, e)| e).collect()
     }
 
     /// Drain any in-flight `PENDING` reads and clear only CPU-arena slots `[hot_n..n)`,
@@ -960,6 +1058,77 @@ struct ThreadScratch {
     sp: Vec<*mut f32>,
 }
 
+#[inline]
+unsafe fn touch_slot_pages(buf: *mut u8, len: usize) {
+    let mut off = 0usize;
+    while off < len {
+        std::ptr::write_volatile(buf.add(off), 0);
+        off += 4096;
+    }
+}
+
+/// Outcome of one preemptible `Qwen4Experts::warm_step()` micro-step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmStepStatus {
+    /// Queued `n` low-priority `io_uring` Prefetch reads (after pre-touching CPU-arena pages).
+    Issued(usize),
+    /// All target slots are already mapped; waiting for in-flight `io_uring` completions.
+    WaitingIo,
+    /// Yielded immediately because an inference call set `busy = true` or teardown began.
+    Yielded,
+    /// Every layer reached full resident warmth (`pool.all_warm` or full Main LFU residency).
+    Complete,
+}
+
+struct PrewarmCtl {
+    busy: AtomicBool,
+    stop: AtomicBool,
+    in_step: AtomicBool,
+    done: AtomicBool,
+    lock: Mutex<()>,
+    wake_mu: Mutex<bool>,
+    wake_cv: Condvar,
+    priority: Mutex<VecDeque<(u16, u16)>>,
+    layer_cursor: AtomicUsize,
+}
+
+impl PrewarmCtl {
+    fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            in_step: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            wake_mu: Mutex::new(false),
+            wake_cv: Condvar::new(),
+            priority: Mutex::new(VecDeque::new()),
+            layer_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    fn wake(&self) {
+        let mut flag = self.wake_mu.lock().unwrap();
+        *flag = true;
+        self.wake_cv.notify_all();
+    }
+}
+
+/// RAII guard pausing background pre-warm for the duration of an inference or mutation call.
+/// Holds an `Arc<PrewarmCtl>` so callers do not keep `&Qwen4Experts` borrowed across `&mut self`.
+pub struct PrewarmPauseGuard {
+    ctl: Arc<PrewarmCtl>,
+}
+
+impl Drop for PrewarmPauseGuard {
+    fn drop(&mut self) {
+        self.ctl.busy.store(false, SeqCst);
+        if !self.ctl.done.load(Acquire) && !self.ctl.stop.load(Acquire) {
+            self.ctl.wake();
+        }
+    }
+}
+
 pub struct Qwen4Experts {
     geom: Vec<LayerGeom>,
     pools: UnsafeCell<Vec<LayerPool>>,
@@ -967,6 +1136,8 @@ pub struct Qwen4Experts {
     sidecar_fd: i32,
     io: Arc<IoQueue>,
     io_thread: Option<std::thread::JoinHandle<()>>,
+    prewarm: Arc<PrewarmCtl>,
+    prewarm_thread: Option<std::thread::JoinHandle<()>>,
     sh: UnsafeCell<Shared>,
     /// Fixed cacheline-stable Q8_K input activation buffer for small verify batches (`nt <= 8`),
     /// allowing all worker threads to quantize input tokens in parallel with Thread 0's bucket
@@ -991,6 +1162,7 @@ unsafe impl Sync for Qwen4Experts {}
 
 impl Drop for Qwen4Experts {
     fn drop(&mut self) {
+        self.stop_prewarm();
         self.io.stop();
         if let Some(h) = self.io_thread.take() {
             let _ = h.join();
@@ -1643,6 +1815,8 @@ impl Qwen4Experts {
             sidecar_fd,
             io,
             io_thread: Some(io_thread),
+            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
@@ -1702,6 +1876,351 @@ impl Qwen4Experts {
         self.quota_per_layer >= EXPERTS
     }
 
+    /// Whether background expert pre-warming is enabled (`OXE_PREWARM`, default ON `1`;
+    /// automatically skipped inside unit tests unless explicitly invoked).
+    pub fn prewarm_enabled_from_env() -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        std::env::var("OXE_PREWARM")
+            .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    }
+
+    /// Pause background pre-warming for the duration of an inference or cache mutation call.
+    /// Zero-lock fast path (~2 ns) once pre-warm completes; `<0.1 ms` preemption while active.
+    #[inline]
+    pub fn pause_prewarm(&self) -> PrewarmPauseGuard {
+        self.prewarm.busy.store(true, SeqCst);
+        if self.prewarm.in_step.load(SeqCst) || !self.prewarm.done.load(Acquire) {
+            let _g = self.prewarm.lock.lock().unwrap();
+        }
+        PrewarmPauseGuard {
+            ctl: Arc::clone(&self.prewarm),
+        }
+    }
+
+    /// Stop and join the background pre-warm thread (idempotent; also called on `Drop`).
+    pub fn stop_prewarm(&mut self) {
+        self.prewarm.stop.store(true, SeqCst);
+        self.prewarm.busy.store(true, SeqCst);
+        self.prewarm.wake();
+        if let Some(h) = self.prewarm_thread.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Spawn the low-priority preemptible background pre-warm thread for a heap-pinned
+    /// `Box<Qwen4Experts>`. Yields immediately whenever `pause_prewarm()` is held by inference.
+    pub fn start_background_prewarm(exp: &mut Box<Self>) {
+        if exp.prewarm_thread.is_some() || exp.prewarm.stop.load(Acquire) {
+            return;
+        }
+        let exp_addr = (&**exp as *const Self) as usize;
+        match std::thread::Builder::new()
+            .name("qwen4-prewarm".into())
+            .spawn(move || {
+                // SAFETY: `exp` is heap-pinned in `Box<Qwen4Experts>` and `Drop`/`stop_prewarm`
+                // joins this thread before freeing any field of `Qwen4Experts`.
+                let this = unsafe { &*(exp_addr as *const Qwen4Experts) };
+                this.background_prewarm();
+            }) {
+            Ok(handle) => {
+                exp.prewarm_thread = Some(handle);
+            }
+            Err(e) => {
+                eprintln!("qwen4-prewarm: thread spawn skipped ({e})");
+            }
+        }
+    }
+
+    /// Preemptible background pre-warm loop: lowers thread priority, yields immediately whenever
+    /// `busy == true`, paces in-flight prefetch reads against `io_uring`, and advances every
+    /// layer through hot-hint experts first and then remaining resident experts until `all_warm`.
+    pub fn background_prewarm(&self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Best-effort nice +10 so foreground inference threads always win CPU scheduling.
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        }
+        let t0 = Instant::now();
+        let mut logged_done = false;
+        loop {
+            if self.prewarm.stop.load(SeqCst) {
+                break;
+            }
+            if self.prewarm.busy.load(SeqCst) || self.prewarm.done.load(Acquire) {
+                let mut flag = self.prewarm.wake_mu.lock().unwrap();
+                if !self.prewarm.stop.load(SeqCst)
+                    && (self.prewarm.busy.load(SeqCst) || self.prewarm.done.load(Acquire))
+                {
+                    let (mut g, _) = self
+                        .prewarm
+                        .wake_cv
+                        .wait_timeout(flag, Duration::from_millis(50))
+                        .unwrap();
+                    *g = false;
+                } else {
+                    *flag = false;
+                }
+                continue;
+            }
+            // Keep at most ~64 background prefetch reads in flight so any arriving request sees
+            // near-instant NVMe preemption while idle streaming still saturates 4 io_uring workers.
+            match self.warm_step_bounded(16, 64) {
+                WarmStepStatus::Issued(_) => {
+                    logged_done = false;
+                    std::thread::yield_now();
+                }
+                WarmStepStatus::WaitingIo => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                WarmStepStatus::Yielded => {
+                    // Inference started; outer loop will park cleanly on wake_cv.
+                }
+                WarmStepStatus::Complete => {
+                    if !logged_done {
+                        let (warm_l, total_l) = self.warm_progress();
+                        eprintln!(
+                            "qwen4-prewarm: complete ({warm_l}/{total_l} layers all_warm, quota={}/{EXPERTS}, {:.2}s)",
+                            self.quota_per_layer,
+                            t0.elapsed().as_secs_f64(),
+                        );
+                        logged_done = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute ONE preemptible pre-warm micro-step: acquires `prewarm.lock`, checks `busy`/`stop`,
+    /// pre-touches anonymous CPU-arena pages and queues up to `max_reqs` low-priority `io_uring`
+    /// `Prefetch` reads (priority hot-hint experts first, then ascending `warm_cursor` experts),
+    /// and advances `pool.warm_cursor` / `pool.all_warm`.
+    pub fn warm_step(&self, max_reqs: usize) -> WarmStepStatus {
+        self.warm_step_bounded(max_reqs, usize::MAX)
+    }
+
+    fn warm_step_bounded(&self, max_reqs: usize, max_inflight: usize) -> WarmStepStatus {
+        let _lock = self.prewarm.lock.lock().unwrap();
+        if self.prewarm.busy.load(SeqCst) || self.prewarm.stop.load(SeqCst) {
+            return WarmStepStatus::Yielded;
+        }
+        struct ClearInStep<'a>(&'a AtomicBool);
+        impl Drop for ClearInStep<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, SeqCst);
+            }
+        }
+        self.prewarm.in_step.store(true, SeqCst);
+        let _clear = ClearInStep(&self.prewarm.in_step);
+
+        // SAFETY: `prewarm.lock` + `busy == false` guarantees exclusive access to `self.pools`.
+        let pools = unsafe { &mut *self.pools.get() };
+
+        // Exact in-flight cap: never queue more than `max_inflight` PENDING slots across all layers
+        // (immune to Prefetch->Demand promotions or retries).
+        if max_inflight < usize::MAX {
+            let mut pending = 0usize;
+            'scan: for p in pools.iter() {
+                for st in &p.state {
+                    if st.load(Acquire) == PENDING {
+                        pending += 1;
+                        if pending >= max_inflight {
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if pending >= max_inflight {
+                return WarmStepStatus::WaitingIo;
+            }
+        }
+
+        let mut reqs = Vec::with_capacity(max_reqs.min(64));
+        let mut issued = 0usize;
+
+        // Phase 1: drain priority LFU hot-hint queue first so hottest Zipfian experts land in
+        // zero-copy `rpcmem` `[0..hot_n)` and Main LFU before sequential cold-fill.
+        if issued < max_reqs {
+            let mut pq = self.prewarm.priority.lock().unwrap();
+            while issued < max_reqs {
+                let Some((l_u16, e_u16)) = pq.pop_front() else {
+                    break;
+                };
+                let (l, e) = (l_u16 as usize, e_u16 as usize);
+                if l >= pools.len() || e >= EXPERTS {
+                    continue;
+                }
+                if pools[l].warm_enqueue_expert(
+                    e,
+                    true,
+                    true,
+                    self.sidecar_fd,
+                    &self.geom[l],
+                    &mut reqs,
+                ) {
+                    issued += 1;
+                }
+            }
+        }
+
+        // Phase 2: sequential cold-fill across layers starting from `layer_cursor` and each
+        // layer's `warm_cursor`, advancing `pool.warm_cursor` / `pool.all_warm` monotonically.
+        let n_layers = pools.len();
+        if n_layers > 0 && issued < max_reqs {
+            let start_l = self.prewarm.layer_cursor.load(Relaxed) % n_layers;
+            let mut next_l = start_l;
+            for step in 0..n_layers {
+                if issued >= max_reqs {
+                    break;
+                }
+                let l = (start_l + step) % n_layers;
+                let pool = &mut pools[l];
+                pool.refresh_all_warm();
+                if pool.all_warm {
+                    next_l = (l + 1) % n_layers;
+                    continue;
+                }
+                let scan_start = if pool.n == EXPERTS {
+                    pool.warm_cursor
+                } else {
+                    0
+                };
+                let mut layer_full = true;
+                for e in scan_start..EXPERTS {
+                    if issued >= max_reqs {
+                        layer_full = false;
+                        break;
+                    }
+                    if pool.map[e] >= 0 {
+                        continue;
+                    }
+                    if pool.warm_enqueue_expert(
+                        e,
+                        false,
+                        false,
+                        self.sidecar_fd,
+                        &self.geom[l],
+                        &mut reqs,
+                    ) {
+                        issued += 1;
+                    } else {
+                        break;
+                    }
+                }
+                next_l = if layer_full { (l + 1) % n_layers } else { l };
+            }
+            self.prewarm.layer_cursor.store(next_l, Relaxed);
+        }
+
+        if !reqs.is_empty() {
+            if reqs.len() > 1 {
+                reqs.sort_unstable_by_key(|r| r.off);
+            }
+            self.io.push_batch(&mut reqs);
+        }
+
+        let all_complete = pools.iter_mut().all(|p| p.is_warm_complete());
+        if all_complete {
+            self.prewarm.done.store(true, Release);
+            WarmStepStatus::Complete
+        } else if issued > 0 {
+            WarmStepStatus::Issued(issued)
+        } else {
+            WarmStepStatus::WaitingIo
+        }
+    }
+
+    /// Return `(layers_all_warm, total_layers)` for diagnostics and tests.
+    pub fn warm_progress(&self) -> (usize, usize) {
+        let _lock = self.prewarm.lock.lock().unwrap();
+        // SAFETY: serialized under `prewarm.lock` when called from control/prewarm thread.
+        let pools = unsafe { &*self.pools.get() };
+        let warm = pools.iter().filter(|p| p.all_warm).count();
+        (warm, pools.len())
+    }
+
+    /// Snapshot each layer's top LFU expert IDs (`pool.cnt[]`) in rank-major order (`(layer, expert)`)
+    /// for `--flash-hotset` / `Engine::warm_hint()` persistence. Top-`hot_n` experts per layer
+    /// always appear first so restoring populates zero-copy `rpcmem` slots `[0..hot_n)` first.
+    pub fn warm_hint_list(&self) -> Vec<(u16, u16)> {
+        let _pause = self.pause_prewarm();
+        // SAFETY: `pause_prewarm` guarantees exclusive access to `self.pools` on the engine thread.
+        let pools = unsafe { &*self.pools.get() };
+        let mut per_layer: Vec<Vec<u16>> = Vec::with_capacity(pools.len());
+        let mut max_rank = 0usize;
+        for pool in pools.iter() {
+            let limit = if pool.hot_n > 0 {
+                pool.hot_n.max(pool.main_n.min(64))
+            } else {
+                pool.main_n
+            };
+            let top = pool.top_lfu_experts(limit);
+            max_rank = max_rank.max(top.len());
+            per_layer.push(top);
+        }
+        let mut out = Vec::new();
+        for rank in 0..max_rank {
+            for (l, top) in per_layer.iter().enumerate() {
+                if let Some(&e) = top.get(rank) {
+                    out.push((l as u16, e));
+                }
+            }
+        }
+        out
+    }
+
+    /// Restore persisted `(layer, expert)` LFU hot-set hints: immediately queues an initial
+    /// non-blocking `io_uring` `Prefetch` burst into empty hot/Main slots (seeding `cnt[e] >= 1`)
+    /// and places any remainder at the head of the background pre-warm priority queue.
+    pub fn apply_warm_hint_list(&self, pairs: &[(u16, u16)]) -> usize {
+        let _pause = self.pause_prewarm();
+        // SAFETY: `pause_prewarm` guarantees exclusive access to `self.pools` on the engine thread.
+        let pools = unsafe { &mut *self.pools.get() };
+        let mut seen = vec![[false; EXPERTS]; pools.len()];
+        let mut reqs = Vec::with_capacity(64);
+        let mut immediate = 0usize;
+        let mut deferred = Vec::new();
+        const IMMEDIATE_BURST: usize = 64;
+        for &(l_u16, e_u16) in pairs {
+            let (l, e) = (l_u16 as usize, e_u16 as usize);
+            if l >= pools.len() || e >= EXPERTS || seen[l][e] {
+                continue;
+            }
+            seen[l][e] = true;
+            if immediate < IMMEDIATE_BURST {
+                if pools[l].warm_enqueue_expert(
+                    e,
+                    true,
+                    true,
+                    self.sidecar_fd,
+                    &self.geom[l],
+                    &mut reqs,
+                ) {
+                    immediate += 1;
+                }
+            } else {
+                deferred.push((l_u16, e_u16));
+            }
+        }
+        if !reqs.is_empty() {
+            if reqs.len() > 1 {
+                reqs.sort_unstable_by_key(|r| r.off);
+            }
+            self.io.push_batch(&mut reqs);
+        }
+        let deferred_n = deferred.len();
+        if deferred_n > 0 {
+            let mut pq = self.prewarm.priority.lock().unwrap();
+            for pair in deferred.into_iter().rev() {
+                pq.push_front(pair);
+            }
+            self.prewarm.done.store(false, Release);
+        }
+        immediate + deferred_n
+    }
+
     /// Attach `fg_ctx` mid-verify lane-dropping handles (`active_lanes`, `lane_surv[8]`,
     /// `lane_drop_enabled`) so `expert_cb` can shrink `active_lanes` before cold NVMe IO or
     /// expert GEMV when trailing verify lanes have low cumulative survival probability.
@@ -1718,6 +2237,20 @@ impl Qwen4Experts {
         self.verify_active_lanes = active_lanes as *mut std::sync::atomic::AtomicI32;
         self.verify_lane_surv = lane_surv;
         self.verify_drop_enabled = drop_enabled;
+    }
+
+    #[inline]
+    unsafe fn active_verify_survival(&self, nt_eff: usize, pool: &LayerPool) -> Option<&[f32]> {
+        if !(2..=8).contains(&nt_eff)
+            || pool.all_warm
+            || pool.n >= EXPERTS
+            || self.verify_lane_surv.is_null()
+            || self.verify_drop_enabled.is_null()
+            || *self.verify_drop_enabled == 0
+        {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(self.verify_lane_surv, nt_eff))
     }
 
     #[inline]
@@ -2092,6 +2625,10 @@ impl Qwen4Experts {
     /// resetting CPU-arena slots `[hot_n..n)` so the next request re-streams only cold CPU experts.
     /// Must only be called when no inference callback is active on this engine.
     pub fn release_pages(&self) {
+        let _pause = self.pause_prewarm();
+        // Keep background pre-warm parked after explicit idle memory release so pages stay freed
+        // until a new request or warm-hint restore runs.
+        self.prewarm.done.store(true, Release);
         // SAFETY: caller guarantees exclusive quiesced access; drain any in-flight `PENDING`
         // slot reads and reset CPU-arena slots `[hot_n..n)` before discarding CPU-arena pages so
         // `all_warm` / `READY` entries can never observe zeroed memory, while keeping `rpcmem`
@@ -3374,40 +3911,71 @@ impl Qwen4Experts {
                 let sh = &mut *self.sh.get();
                 let pools = &mut *self.pools.get();
                 let pool = &mut pools[l];
+                // Shrink low-survival trailing verify lanes BEFORE submitting any io_uring reads!
+                let nt_eff = if (2..=8).contains(&nt) {
+                    self.maybe_shrink_verify_lanes(c, nt, pool)
+                } else {
+                    nt
+                };
+                let surv_opt = self.active_verify_survival(nt_eff, pool);
+                let mut max_surv = [1.0f32; EXPERTS];
+                if let Some(surv) = surv_opt {
+                    max_surv.fill(0.0);
+                    for t in 0..nt_eff {
+                        let s_t = if t == 0 { 1.0 } else { surv[t] };
+                        let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
+                        for s in 0..TOP_K {
+                            let e = (*row.add(s)).max(0) as usize;
+                            if e < EXPERTS && s_t > max_surv[e] {
+                                max_surv[e] = s_t;
+                            }
+                        }
+                    }
+                }
                 sh.stamp += 1;
                 let stamp = sh.stamp;
-                let pairs = nt * TOP_K;
+                let pairs = nt_eff * TOP_K;
                 sh.dec_entries.clear();
                 sh.dec_entries.reserve(pairs);
                 sh.dec_ids.clear();
                 sh.dec_ids.reserve(pairs);
-                for t in 0..nt {
+                sh.b_io_reqs.clear();
+                for t in 0..nt_eff {
                     let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                     for s in 0..TOP_K {
                         let e = *row.add(s);
+                        let eu = e as usize;
                         sh.dec_ids.push(e);
-                        let ent = pool.lookup(
-                            e as usize,
+                        let e_ephemeral = surv_opt.is_some()
+                            && eu < EXPERTS
+                            && spec_expert_is_ephemeral(pool.all_warm, pool.n, max_surv[eu]);
+                        let ent = pool.lookup_into(
+                            eu,
                             stamp,
                             stamp,
                             ReqClass::Demand,
-                            false,
-                            true,
+                            e_ephemeral,
+                            !e_ephemeral,
                             self.sidecar_fd,
                             &g,
                             &self.io,
+                            Some(&mut sh.b_io_reqs),
                         );
                         sh.dec_entries.push(ent);
                     }
                 }
+                if sh.b_io_reqs.len() > 1 {
+                    sh.b_io_reqs.sort_unstable_by_key(|r| r.off);
+                }
+                self.io.push_batch(&mut sh.b_io_reqs);
                 sh.fetched_layer = l;
-                sh.fetched_nt = nt;
+                sh.fetched_nt = nt_eff;
                 sh.fetched_stamp = stamp;
                 let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
-                if sh.dec_xq.len() < nt * xq_rb {
-                    sh.dec_xq.resize(nt * xq_rb, 0);
+                if sh.dec_xq.len() < nt_eff * xq_rb {
+                    sh.dec_xq.resize(nt_eff * xq_rb, 0);
                 }
-                for t in 0..nt {
+                for t in 0..nt_eff {
                     let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                     kernels_sys::quantize_row_raw(
                         kernels_sys::ActType::Q8K,
@@ -4286,7 +4854,11 @@ impl Qwen4Experts {
                             }
                         }
 
-                        // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps
+                        // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps.
+                        // On partial-residency verify batches, experts touched ONLY by low-survival
+                        // speculative lanes (`surv[t] < 0.70`) stream through the Window ring
+                        // (`bypass = true, count_lfu = false`) so rejected drafts never pollute Main LFU.
+                        let surv_opt = self.active_verify_survival(nt_eff, pool);
                         let mut w0_all_ready = n_waves > 0;
                         if n_waves > 0 {
                             let s0 = if pre_fetched && n_waves == 1 {
@@ -4301,13 +4873,26 @@ impl Qwen4Experts {
                             sh.b_io_reqs.clear();
                             for idx in w0_start..w0_end {
                                 let e = sh.b_experts[idx] as usize;
+                                let e_ephemeral = if let Some(surv) = surv_opt {
+                                    let mut max_s = 0.0f32;
+                                    for &(tok, _) in &sh.b_pairs[idx] {
+                                        let tu = tok as usize;
+                                        let s_t = if tu == 0 { 1.0 } else { surv[tu] };
+                                        if s_t > max_s {
+                                            max_s = s_t;
+                                        }
+                                    }
+                                    spec_expert_is_ephemeral(pool.all_warm, pool.n, max_s)
+                                } else {
+                                    false
+                                };
                                 let ent = pool.lookup_into(
                                     e,
                                     s0,
                                     s0,
                                     ReqClass::Demand,
-                                    bypass,
-                                    count_lfu,
+                                    bypass || e_ephemeral,
+                                    count_lfu && !e_ephemeral,
                                     self.sidecar_fd,
                                     &g,
                                     &self.io,
@@ -4401,12 +4986,25 @@ impl Qwen4Experts {
                             sh.b_io_reqs.clear();
                             for idx in w1_start..w1_end {
                                 let e = sh.b_experts[idx] as usize;
+                                let e_ephemeral = if let Some(surv) = surv_opt {
+                                    let mut max_s = 0.0f32;
+                                    for &(tok, _) in &sh.b_pairs[idx] {
+                                        let tu = tok as usize;
+                                        let s_t = if tu == 0 { 1.0 } else { surv[tu] };
+                                        if s_t > max_s {
+                                            max_s = s_t;
+                                        }
+                                    }
+                                    spec_expert_is_ephemeral(pool.all_warm, pool.n, max_s)
+                                } else {
+                                    false
+                                };
                                 let ent = pool.lookup_into(
                                     e,
                                     s1,
                                     keep,
                                     ReqClass::Prefetch,
-                                    bypass,
+                                    bypass || e_ephemeral,
                                     false,
                                     self.sidecar_fd,
                                     &g,
@@ -5140,10 +5738,25 @@ fn mid_verify_drop_enabled_env() -> bool {
     })
 }
 
+const SPEC_BYPASS_SURV_THRESH: f32 = 0.70;
+
+/// Return `true` when an expert in a speculative verify batch should use LFU-safe ephemeral
+/// Window-ring bypass (`bypass = true, count_lfu = false`): on partial-residency pools
+/// (`!all_warm && pool_n < EXPERTS`), experts routed ONLY by unconfirmed speculative lanes
+/// `t >= 1` with `max_surv < 0.70` never increment LFU counts or evict hot Zipfian Main experts.
+#[inline]
+pub(crate) fn spec_expert_is_ephemeral(
+    all_warm: bool,
+    pool_n: usize,
+    max_surv_for_expert: f32,
+) -> bool {
+    !all_warm && pool_n < EXPERTS && max_surv_for_expert < SPEC_BYPASS_SURV_THRESH
+}
+
 /// Decide whether to shrink active verify lanes mid-verify before cold NVMe IO or expert GEMV.
 ///
-/// - Partial residency (`!all_warm`): drop at first lane `k >= 2` adding `delta_miss >= 3` cold
-///   NVMe misses with cumulative survival probability `surv[k] < 0.35`.
+/// - Partial residency (`!all_warm`): drop at first lane `k >= 2` adding `delta_miss >= 2` cold
+///   NVMe misses with cumulative survival probability `surv[k] < 0.55`.
 /// - Full residency (`all_warm`): drop at first lane `k >= 3` adding `delta_exp >= 6` new unique
 ///   experts with cumulative survival probability `surv[k] < 0.25`.
 pub(crate) fn decide_mid_verify_active_lanes(
@@ -5177,7 +5790,7 @@ pub(crate) fn decide_mid_verify_active_lanes(
         }
         let s_t = surv[t];
         let drop = if !all_warm {
-            t >= 2 && delta_miss >= 3 && s_t < 0.35
+            t >= 2 && delta_miss >= 2 && s_t < 0.55
         } else {
             t >= 3 && delta_exp >= 6 && s_t < 0.25
         };
@@ -5276,6 +5889,352 @@ mod mid_verify_tests {
             decide_mid_verify_active_lanes(8, false, &surv_high, ids, |_| false),
             8
         );
+    }
+
+    #[test]
+    fn mid_verify_partial_residency_nvme_miss_threshold() {
+        let ids = |t: usize| std::array::from_fn::<usize, TOP_K, _>(|s| (t * TOP_K + s) % EXPERTS);
+        // Partial residency: lane 2 has surv=0.50 (< 0.55) and triggers exactly 2 NVMe misses
+        // (experts 22 and 23 non-resident; 0..22 resident) -> drops to 2 BEFORE submitting io_uring.
+        let surv = [1.0f32, 0.80, 0.50, 0.40, 0.30, 0.20, 0.10, 0.05];
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, false, &surv, ids, |e| e < 22),
+            2
+        );
+        // With only 1 NVMe miss on lane 2 (e < 23 resident -> only expert 23 misses), lane 2 is kept;
+        // lane 3 adds 8 misses with surv=0.40 < 0.55 -> drops at lane 3.
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, false, &surv, ids, |e| e < 23),
+            3
+        );
+        // At exact boundary surv[2] == 0.55 (NOT < 0.55), lane 2 is kept even with 8 misses.
+        let surv_boundary = [1.0f32, 0.80, 0.55, 0.54, 0.30, 0.20, 0.10, 0.05];
+        assert_eq!(
+            decide_mid_verify_active_lanes(8, false, &surv_boundary, ids, |_| false),
+            3
+        );
+    }
+
+    #[test]
+    fn spec_ephemeral_bypass_protects_partial_residency_lfu() {
+        // Pure predicate checks across partial vs full residency and survival threshold 0.70.
+        assert!(spec_expert_is_ephemeral(false, 64, 0.69));
+        assert!(!spec_expert_is_ephemeral(false, 64, 0.70));
+        assert!(!spec_expert_is_ephemeral(false, 64, 1.00));
+        assert!(!spec_expert_is_ephemeral(true, EXPERTS, 0.10));
+        assert!(!spec_expert_is_ephemeral(false, EXPERTS, 0.10));
+
+        // Partial-residency pool (64 slots: 48 Main + 16 Window): fill Main with hot Zipfian 0..48.
+        let mut backing = vec![0u8; 64 * 64];
+        let mut pool = LayerPool::new(64, 64, backing.as_mut_ptr());
+        assert_eq!(pool.main_n, 48);
+        assert_eq!(pool.window_slots(), 16);
+        let io = IoQueue::new();
+        let geom = LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: 64,
+            base_off: 0,
+        };
+        let mark_ready = |p: &LayerPool| {
+            for st in &p.state {
+                if st.load(Acquire) == PENDING {
+                    st.store(READY, Release);
+                }
+            }
+        };
+        let mut stamp = 1u64;
+        for _ in 0..5 {
+            for e in 0..48 {
+                stamp += 1;
+                pool.lookup(
+                    e,
+                    stamp,
+                    stamp,
+                    ReqClass::Demand,
+                    false,
+                    true,
+                    -1,
+                    &geom,
+                    &io,
+                );
+            }
+            mark_ready(&pool);
+        }
+        assert_eq!(pool.empty_main_slots(), 0);
+        assert_eq!(pool.cnt[0], 5);
+
+        // Simulate unconfirmed speculative lanes (surv = 0.45 < 0.70) missing on cold experts
+        // 100..130 and hitting resident expert 0: ephemeral bypass must NEVER evict Main 0..48
+        // and must NEVER increment pool.cnt[] for either missing or resident speculative touches!
+        let eph = spec_expert_is_ephemeral(pool.all_warm, pool.n, 0.45);
+        assert!(eph);
+        for chunk in (100..130).step_by(8) {
+            stamp += 1;
+            pool.lookup(0, stamp, stamp, ReqClass::Demand, eph, !eph, -1, &geom, &io);
+            for e in chunk..(chunk + 8).min(130) {
+                pool.lookup(e, stamp, stamp, ReqClass::Demand, eph, !eph, -1, &geom, &io);
+            }
+            mark_ready(&pool);
+        }
+        for e in 0..48 {
+            assert!(
+                pool.is_resident(e),
+                "speculative ephemeral miss evicted hot Main expert {e}"
+            );
+            assert_eq!(
+                pool.cnt[e], 5,
+                "speculative ephemeral touch polluted Main LFU count for expert {e}"
+            );
+        }
+        for e in 100..130 {
+            assert_eq!(
+                pool.cnt[e], 0,
+                "unconfirmed speculative miss incremented LFU count for cold expert {e}"
+            );
+        }
+
+        // Confirmed anchor lane (surv = 1.0) still updates LFU normally.
+        let eph_anchor = spec_expert_is_ephemeral(pool.all_warm, pool.n, 1.0);
+        assert!(!eph_anchor);
+        stamp += 1;
+        pool.lookup(
+            0,
+            stamp,
+            stamp,
+            ReqClass::Demand,
+            eph_anchor,
+            !eph_anchor,
+            -1,
+            &geom,
+            &io,
+        );
+        assert_eq!(pool.cnt[0], 6);
+    }
+
+    #[test]
+    fn layer_pool_warm_hint_ranking_and_prewarm_to_all_warm() {
+        let slot_sz = 64usize;
+        let hot_n = 4usize;
+        let mut hot_slab = vec![0xAAu8; hot_n * slot_sz];
+        let mut cpu_slab = vec![0xBBu8; (EXPERTS - hot_n) * slot_sz];
+        let hb = HotBacking {
+            slab_slot: 1,
+            slab_off: 0,
+            base: hot_slab.as_mut_ptr(),
+        };
+        let geom = LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: slot_sz,
+            base_off: 4096,
+        };
+        let mut pool =
+            LayerPool::new_tiered(slot_sz, EXPERTS, cpu_slab.as_mut_ptr(), hot_n, Some(hb));
+
+        // Seed LFU counts and verify top_lfu_experts ranks (cnt DESC, hot_score DESC, e ASC).
+        pool.cnt[17] = 10;
+        pool.cnt[5] = 40;
+        pool.cnt[99] = 40;
+        pool.hot_score[99] = 20;
+        pool.hot_score[5] = 5;
+        pool.cnt[200] = 25;
+        assert_eq!(pool.top_lfu_experts(4), vec![99, 5, 200, 17]);
+        assert_eq!(pool.top_lfu_experts(2), vec![99, 5]);
+
+        // Reset into a fresh tiered pool and restore hot hints [99, 5, 200, 17] into [0..hot_n).
+        let mut fresh =
+            LayerPool::new_tiered(slot_sz, EXPERTS, cpu_slab.as_mut_ptr(), hot_n, Some(hb));
+        let mut reqs = Vec::new();
+        for &e in &[99usize, 5, 200, 17] {
+            assert!(fresh.warm_enqueue_expert(e, true, true, -1, &geom, &mut reqs));
+            assert!((fresh.map[e] as usize) < hot_n);
+            assert!(fresh.cnt[e] >= 1);
+        }
+        assert_eq!(reqs.len(), 4);
+
+        // Sequential cold-fill enqueues remaining 252 experts into CPU arena, pre-touching page 0.
+        reqs.clear();
+        for e in 0..EXPERTS {
+            fresh.warm_enqueue_expert(e, false, false, -1, &geom, &mut reqs);
+        }
+        assert_eq!(reqs.len(), EXPERTS - 4);
+        assert_eq!(
+            cpu_slab[0], 0,
+            "anonymous CPU slot page must be pre-touched"
+        );
+        assert!(!fresh.is_warm_complete());
+        for st in &fresh.state {
+            st.store(READY, Release);
+        }
+        assert!(fresh.is_warm_complete());
+        assert!(fresh.all_warm);
+        assert_eq!(fresh.warm_cursor, EXPERTS);
+    }
+
+    #[test]
+    fn qwen4_experts_warm_step_preempts_on_busy_and_completes() {
+        let slot_sz = 4096usize;
+        let n_layers = 2usize;
+        let total_bytes = n_layers * EXPERTS * slot_sz;
+        let tmp =
+            std::env::temp_dir().join(format!("oxe-qwen4-prewarm-test-{}.bin", std::process::id()));
+        {
+            let mut f = File::create(&tmp).unwrap();
+            let mut page = vec![0u8; slot_sz];
+            for l in 0..n_layers {
+                for e in 0..EXPERTS {
+                    page[0] = (l as u8).wrapping_mul(31).wrapping_add(e as u8);
+                    std::io::Write::write_all(&mut f, &page).unwrap();
+                }
+            }
+        }
+        let file = File::open(&tmp).unwrap();
+        let fd = unsafe { libc::dup(file.as_raw_fd()) };
+        assert!(fd >= 0);
+        let arena = Arena::new(total_bytes, false).unwrap();
+        let mut geom = Vec::with_capacity(n_layers);
+        let mut pools = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let base_off = (l * EXPERTS * slot_sz) as u64;
+            geom.push(LayerGeom {
+                gate_w: W::Iq3S,
+                down_w: W::Iq3S,
+                gate_layout: ExpertLayout::Raw,
+                down_layout: ExpertLayout::Raw,
+                gate_bytes: 1024,
+                down_bytes: 1024,
+                record: 3072,
+                slot: slot_sz,
+                base_off,
+            });
+            let cpu_base = unsafe { arena.ptr.add(l * EXPERTS * slot_sz) };
+            pools.push(LayerPool::new(slot_sz, EXPERTS, cpu_base));
+        }
+        let io = Arc::new(IoQueue::new());
+        let io_thread = io::spawn(
+            Arc::clone(&io),
+            IoConfig {
+                qd: 32,
+                prefetch_qd: 16,
+                cpu: None,
+            },
+        );
+        let exp = Box::new(Qwen4Experts {
+            geom,
+            pools: UnsafeCell::new(pools),
+            _arena: Some(arena),
+            sidecar_fd: fd,
+            io,
+            io_thread: Some(io_thread),
+            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm_thread: None,
+            sh: UnsafeCell::new(Shared {
+                stamp: 1,
+                dec_entries: Vec::new(),
+                dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_all_ready: false,
+                dec_ids: Vec::new(),
+                dec_xq: Vec::new(),
+                t1_gate: Vec::new(),
+                t1_up: Vec::new(),
+                t1_aq: Vec::new(),
+                b_xq: Vec::new(),
+                b_buckets: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_first_seen: Vec::new(),
+                b_resident: Vec::new(),
+                b_missing: Vec::new(),
+                b_experts: Vec::new(),
+                b_pairs: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_work: Vec::new(),
+                b_wave_entries: [Vec::new(), Vec::new()],
+                b_wave_bounds: Vec::new(),
+                b_n_waves: 0,
+                b_wave_stamp: [0, 0],
+                b_bypass: false,
+                b_w0_all_ready: false,
+                b_next_idx: AtomicUsize::new(0),
+                b_next_dn: AtomicUsize::new(0),
+                b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
+                b_io_reqs: Vec::new(),
+                fetched_layer: usize::MAX,
+                fetched_nt: 0,
+                fetched_stamp: 0,
+                promote_tmp: Vec::new(),
+                b_prep_layer: usize::MAX,
+                b_prep_nt: 0,
+                #[cfg(feature = "npu-prefill")]
+                moe_waves: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_staging: None,
+            }),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; 8]),
+            scratch: Vec::new(),
+            barrier: SpinBarrier::default(),
+            #[cfg(feature = "npu-prefill")]
+            npu: None,
+            verify_active_lanes: std::ptr::null_mut(),
+            verify_lane_surv: std::ptr::null(),
+            verify_drop_enabled: std::ptr::null(),
+            quota_per_layer: EXPERTS,
+            hot_slots_per_layer: 0,
+            hot_tier_bytes: 0,
+            total_sidecar_bytes: total_bytes as u64,
+            cache_bytes: total_bytes,
+        });
+
+        // 1. Preemption check: holding `pause_prewarm()` forces immediate Yielded.
+        {
+            let _busy = exp.pause_prewarm();
+            assert_eq!(exp.warm_step(16), WarmStepStatus::Yielded);
+        }
+
+        // 2. Apply hot-set warm hint, then drive warm_step() until all layers reach all_warm.
+        let queued = exp.apply_warm_hint_list(&[(0, 42), (1, 7), (0, 13)]);
+        assert_eq!(queued, 3);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match exp.warm_step(32) {
+                WarmStepStatus::Complete => break,
+                WarmStepStatus::Issued(_) | WarmStepStatus::WaitingIo => {
+                    assert!(Instant::now() < deadline, "prewarm timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                WarmStepStatus::Yielded => panic!("unexpected Yielded while idle"),
+            }
+        }
+        assert_eq!(exp.warm_progress(), (n_layers, n_layers));
+
+        // 3. Verify warm_hint_list() reports seeded hot LFU experts and loaded bytes match sidecar!
+        let hints = exp.warm_hint_list();
+        assert!(hints.contains(&(0, 42)));
+        assert!(hints.contains(&(1, 7)));
+        assert!(hints.contains(&(0, 13)));
+        unsafe {
+            let pools = &*exp.pools.get();
+            for l in 0..n_layers {
+                assert!(pools[l].all_warm);
+                for e in 0..EXPERTS {
+                    let s = pools[l].map[e] as usize;
+                    let got = *pools[l].slot_ptr(s);
+                    let want = (l as u8).wrapping_mul(31).wrapping_add(e as u8);
+                    assert_eq!(got, want, "corrupt prewarm byte at layer {l} expert {e}");
+                }
+            }
+        }
+
+        drop(exp);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

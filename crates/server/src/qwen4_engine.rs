@@ -15,6 +15,11 @@ const MTP_CUM_PROB_FLOOR: f32 = 0.35;
 const MTP_SIBLING_PROB_FLOOR: f32 = 0.25;
 // Bumped to MTP5 when Qwen4-35B replaced dead 512 B/tok ik_l with compact pk_l + ik_tail.
 const MTP_STATE_MAGIC: &[u8; 4] = b"MTP5";
+const QWEN4_SNAP_MAGIC: &[u8; 4] = b"Q4S1";
+const QWEN4_SNAP_NO_MTP: u8 = 0;
+const QWEN4_SNAP_MTP_UNSYNCED: u8 = 1;
+const QWEN4_SNAP_MTP_COMPACT: u8 = 2;
+const QWEN4_WARM_MAGIC: &[u8; 4] = b"QW4H";
 const PL_MAX_DEPTH: usize = 7; // T = 8 (matches 8-slot verify graph & DFlash2 block_size = 8)
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
@@ -803,6 +808,25 @@ fn gather_path_taps(taps: &[f32], path: &[i32], tap_dim: usize, out: &mut Vec<f3
     }
 }
 
+/// Trim a captured prompt-tail tap slice to the trailing `min(n_cap, sliding_window)` tokens so
+/// `prefill_inner()` can queue them lazily via `DFlash2Model::queue_target_features` (`<0.2 ms`
+/// memcpy, `0.0 ms` speculative TTFT tax on Token #1) and flush on the first `decode_spec` call.
+fn slice_dflash_prompt_tail(
+    taps: &[f32],
+    tap_start: usize,
+    n_cap: usize,
+    tap_dim: usize,
+    sliding_window: usize,
+) -> (&[f32], usize, usize) {
+    let swa = sliding_window.max(1);
+    if n_cap > swa {
+        let skip = n_cap - swa;
+        (&taps[skip * tap_dim..], tap_start + skip, swa)
+    } else {
+        (taps, tap_start, n_cap)
+    }
+}
+
 /// Temporarily pin the caller thread to CPU 0 while executing a `sched::Pool` job whose workers
 /// are pinned to CPUs `1..N`, preventing `tid = 0` from colliding on the same core as a worker
 /// thread while leaving the process's default affinity mask unpinned for OpenMP / ggml threads.
@@ -864,6 +888,7 @@ pub struct Qwen4Engine {
     logits: Vec<f32>,
     logits_dirty_row: Option<usize>,
     state_id: Option<String>,
+    arith_id: String,
     spec_enabled: bool,
     mtp: Option<Qwen4Mtp>,
     dflash2: Option<Qwen4DFlash2>,
@@ -880,6 +905,8 @@ pub struct Qwen4Engine {
 impl Drop for Qwen4Engine {
     fn drop(&mut self) {
         if let Some(exp) = &mut self._experts {
+            // Stop and join the background pre-warm thread before clearing handles or dropping ctx.
+            exp.stop_prewarm();
             // SAFETY: clear raw pointers into `self.ctx` before `self.ctx` drops.
             unsafe {
                 exp.set_verify_drop_handles(
@@ -1305,6 +1332,9 @@ impl Qwen4Engine {
                         );
                     }
                     ctx.set_expert_async(true);
+                    if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
+                        qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
+                    }
                     Some(exp)
                 }
                 Err(e) => {
@@ -1352,6 +1382,13 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
+        let npu_tag = npu_mode.unwrap_or("none");
+        let gpu_tag = gpu_mode.unwrap_or("none");
+        let arith_id = format!(
+            "qwen4-seg-v1 arch={} npu={npu_tag} gpu={gpu_tag} kv_v_q4={}",
+            std::env::consts::ARCH,
+            usize::from(kv_v_q4),
+        );
         if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
             eprintln!(
@@ -1371,6 +1408,7 @@ impl Qwen4Engine {
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
             state_id,
+            arith_id,
             spec_enabled: spec_depth > 0,
             mtp,
             dflash2,
@@ -1455,6 +1493,7 @@ impl Qwen4Engine {
     }
 
     fn prefill_inner(&mut self, tokens: &[u32], quiet: bool) -> Result<()> {
+        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         if tokens.is_empty()
             || tokens.len() > self.context.saturating_sub(self.n_past())
             || tokens.iter().any(|&t| t as usize >= self.n_vocab())
@@ -1552,13 +1591,17 @@ impl Qwen4Engine {
             let tap_dim = df.model.tap_dim();
             if n_cap > 0 && taps.len() == n_cap * tap_dim {
                 let tap_start = cur_pos + tokens.len() - n_cap;
-                if tokens.len() == 1 {
-                    df.model.queue_target_features(taps, tap_start, 1);
-                } else {
-                    let _pin = PinCpu0Guard::enter();
-                    df.model
-                        .push_target_features(&df.pool, taps, tap_start, n_cap);
-                }
+                let (eff_taps, eff_start, eff_n) = slice_dflash_prompt_tail(
+                    taps,
+                    tap_start,
+                    n_cap,
+                    tap_dim,
+                    df.model.cfg.sliding_window,
+                );
+                // Zero-TTFT deferred DFlash2 prompt-tail injection: memcpy only the trailing
+                // `min(n_cap, sliding_window)` taps now (0.0 ms neural projection on Token #1);
+                // `draft_tree_block` / `draft_block` flushes `pending_taps` on Token #2!
+                df.model.queue_target_features(eff_taps, eff_start, eff_n);
             }
             df.sam.extend_slice(tokens);
             df.model.observe_tokens(tokens);
@@ -1875,6 +1918,7 @@ impl Qwen4Engine {
         token: u32,
         need_all_logits: bool,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         self.spec_win.invalidate();
         if !self.spec_enabled {
             return Ok(None);
@@ -2595,7 +2639,7 @@ impl Engine for Qwen4Engine {
         self.flush_mtp_catchup()?;
         let (pos, rec) = self.ctx.save_recurrent();
         let mtp = self.mtp.as_ref().map(|m| (m.synced, m.pending_h.clone()));
-        let toks = self.lookup.toks.clone();
+        let toks = self.ctx.tokens_u32();
         Ok(Qwen4Snapshot {
             pos,
             rec,
@@ -2629,6 +2673,117 @@ impl Engine for Qwen4Engine {
     }
     fn state_id(&self) -> Option<String> {
         self.state_id.clone()
+    }
+    fn arith_id(&self) -> String {
+        self.arith_id.clone()
+    }
+    fn kv_row_bytes(&self) -> usize {
+        self.ctx.kv_row_bytes()
+    }
+    fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn Write) -> Result<()> {
+        self.ctx.kv_rows_save(a, b, w).map_err(state_io_error)
+    }
+    fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn Read) -> Result<()> {
+        self.ctx.kv_rows_load(a, b, r).map_err(state_io_error)
+    }
+    fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn Write) -> Result<()> {
+        if self.mtp.is_some() {
+            if s.pos == self.ctx.pos() {
+                if let Some((true, ref h)) = s.mtp {
+                    self.flush_mtp_catchup()?;
+                    let mtp_buf = self.ctx.mtp_save_compact(s.pos).map_err(EngineError)?;
+                    return write_qwen4_snap(
+                        w,
+                        s.pos,
+                        &s.rec,
+                        &s.toks,
+                        Qwen4SnapMtp::Compact(&mtp_buf, h),
+                    );
+                }
+            }
+            return write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::Unsynced);
+        }
+        write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::None)
+    }
+    fn snap_save_live(&mut self, w: &mut dyn Write) -> Result<()> {
+        self.flush_mtp_catchup()?;
+        let (pos, rec) = self.ctx.save_recurrent();
+        let toks = self.ctx.tokens_u32();
+        if let Some(m) = &self.mtp {
+            if m.synced {
+                let mtp_buf = self.ctx.mtp_save_compact(pos).map_err(EngineError)?;
+                return write_qwen4_snap(
+                    w,
+                    pos,
+                    &rec,
+                    &toks,
+                    Qwen4SnapMtp::Compact(&mtp_buf, &m.pending_h),
+                );
+            }
+            return write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::Unsynced);
+        }
+        write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::None)
+    }
+    fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        if n_pos > self.context {
+            return Err(EngineError(
+                "Qwen4 segmented snapshot exceeds context".into(),
+            ));
+        }
+        let expected_rec = self.ctx.recurrent_bytes();
+        let mtp_h_dim = self.mtp.as_ref().map(|m| m.h_dim);
+        let expected_mtp = self
+            .mtp
+            .as_ref()
+            .map(|_| self.ctx.mtp_compact_bytes_at(n_pos));
+        let (rec, toks, mtp_opt) = read_qwen4_snap(
+            r,
+            n_pos,
+            expected_rec,
+            self.n_vocab(),
+            mtp_h_dim,
+            expected_mtp,
+        )?;
+        let toks_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        self.ctx
+            .restore_segmented_snapshot(&toks_i32, &rec)
+            .map_err(EngineError)?;
+        self.spec_win.invalidate();
+        self.logits_dirty_row = None;
+        self.lookup.rebuild(&toks);
+        if let Some(df) = &mut self.dflash2 {
+            df.model.invalidate_kv_keep_pos(n_pos);
+            df.sam.rebuild_from(&toks);
+            df.model.observe_tokens(&toks);
+        }
+        if let Some(m) = &mut self.mtp {
+            m.pending_catchup = None;
+            m.synced = false;
+            if let Some((mtp_buf, h)) = mtp_opt {
+                self.ctx
+                    .mtp_load_compact(n_pos, &mtp_buf)
+                    .map_err(EngineError)?;
+                m.pending_h.copy_from_slice(&h);
+                m.synced = true;
+            }
+        }
+        Ok(())
+    }
+    fn warm_hint(&mut self) -> Option<Vec<u8>> {
+        let exp = self._experts.as_ref()?;
+        let list = exp.warm_hint_list();
+        (!list.is_empty()).then(|| warm_hint_bytes(&list))
+    }
+    fn apply_warm_hint(&mut self, hint: &[u8]) -> Result<String> {
+        let pairs = read_warm_hint_bytes(hint)?;
+        let Some(exp) = self._experts.as_ref() else {
+            return Ok("qwen4 hot-set restore skipped: expert streamer disabled".into());
+        };
+        let queued = exp.apply_warm_hint_list(&pairs);
+        Ok(format!(
+            "qwen4 hot-set restore: {queued} expert reads queued ({} listed)",
+            pairs.len()
+        ))
     }
     fn state_size_hint(&self) -> usize {
         let base = 8 + 4 * self.ctx.pos() + self.ctx.compact_bytes() + 4 * self.logits.len();
@@ -2757,6 +2912,179 @@ fn write_f32_le(w: &mut dyn Write, xs: &[f32]) -> std::io::Result<()> {
         }
         Ok(())
     }
+}
+
+enum Qwen4SnapMtp<'a> {
+    None,
+    Unsynced,
+    Compact(&'a [u8], &'a [f32]),
+}
+
+fn write_qwen4_snap(
+    w: &mut dyn Write,
+    pos: usize,
+    rec: &[u8],
+    toks: &[u32],
+    mtp: Qwen4SnapMtp<'_>,
+) -> Result<()> {
+    if toks.len() != pos {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot token count mismatch: {} != {pos}",
+            toks.len()
+        )));
+    }
+    w.write_all(QWEN4_SNAP_MAGIC).map_err(state_io_error)?;
+    w.write_all(&(pos as u64).to_le_bytes())
+        .map_err(state_io_error)?;
+    w.write_all(&(rec.len() as u64).to_le_bytes())
+        .map_err(state_io_error)?;
+    w.write_all(rec).map_err(state_io_error)?;
+    w.write_all(&(toks.len() as u64).to_le_bytes())
+        .map_err(state_io_error)?;
+    for &t in toks {
+        w.write_all(&t.to_le_bytes()).map_err(state_io_error)?;
+    }
+    match mtp {
+        Qwen4SnapMtp::None => {
+            w.write_all(&[QWEN4_SNAP_NO_MTP]).map_err(state_io_error)?;
+        }
+        Qwen4SnapMtp::Unsynced => {
+            w.write_all(&[QWEN4_SNAP_MTP_UNSYNCED])
+                .map_err(state_io_error)?;
+        }
+        Qwen4SnapMtp::Compact(buf, h) => {
+            w.write_all(&[QWEN4_SNAP_MTP_COMPACT])
+                .map_err(state_io_error)?;
+            w.write_all(&(buf.len() as u64).to_le_bytes())
+                .map_err(state_io_error)?;
+            w.write_all(buf).map_err(state_io_error)?;
+            write_f32_le(w, h).map_err(state_io_error)?;
+        }
+    }
+    Ok(())
+}
+
+type Qwen4SnapRead = (Vec<u8>, Vec<u32>, Option<(Vec<u8>, Vec<f32>)>);
+
+fn read_qwen4_snap(
+    r: &mut dyn Read,
+    expected_pos: usize,
+    expected_rec_len: usize,
+    n_vocab: usize,
+    mtp_h_dim: Option<usize>,
+    expected_mtp_len: Option<usize>,
+) -> Result<Qwen4SnapRead> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(state_io_error)?;
+    if &magic != QWEN4_SNAP_MAGIC {
+        return Err(EngineError("Qwen4 segmented snapshot: bad magic".into()));
+    }
+    let mut u8b = [0u8; 8];
+    r.read_exact(&mut u8b).map_err(state_io_error)?;
+    let pos = u64::from_le_bytes(u8b) as usize;
+    if pos != expected_pos {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot position mismatch: got {pos}, expected {expected_pos}"
+        )));
+    }
+    r.read_exact(&mut u8b).map_err(state_io_error)?;
+    let rec_len = u64::from_le_bytes(u8b) as usize;
+    if rec_len != expected_rec_len {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot recurrent length mismatch: got {rec_len}, expected {expected_rec_len}"
+        )));
+    }
+    let mut rec = vec![0u8; rec_len];
+    r.read_exact(&mut rec).map_err(state_io_error)?;
+    r.read_exact(&mut u8b).map_err(state_io_error)?;
+    let toks_len = u64::from_le_bytes(u8b) as usize;
+    if toks_len != expected_pos {
+        return Err(EngineError(format!(
+            "Qwen4 segmented snapshot token length mismatch: got {toks_len}, expected {expected_pos}"
+        )));
+    }
+    let mut tok_bytes = vec![0u8; toks_len * 4];
+    r.read_exact(&mut tok_bytes).map_err(state_io_error)?;
+    let mut toks = Vec::with_capacity(toks_len);
+    for c in tok_bytes.chunks_exact(4) {
+        let t = u32::from_le_bytes(c.try_into().unwrap());
+        if t as usize >= n_vocab {
+            return Err(EngineError(format!(
+                "Qwen4 segmented snapshot invalid token id {t}"
+            )));
+        }
+        toks.push(t);
+    }
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag).map_err(state_io_error)?;
+    match tag[0] {
+        QWEN4_SNAP_NO_MTP | QWEN4_SNAP_MTP_UNSYNCED => Ok((rec, toks, None)),
+        QWEN4_SNAP_MTP_COMPACT => {
+            let (Some(h_dim), Some(exp_mtp)) = (mtp_h_dim, expected_mtp_len) else {
+                return Err(EngineError(
+                    "Qwen4 segmented snapshot carries MTP state for non-MTP engine".into(),
+                ));
+            };
+            r.read_exact(&mut u8b).map_err(state_io_error)?;
+            let mlen = u64::from_le_bytes(u8b) as usize;
+            if mlen != exp_mtp {
+                return Err(EngineError(format!(
+                    "Qwen4 segmented snapshot MTP length mismatch: got {mlen}, expected {exp_mtp}"
+                )));
+            }
+            let mut mtp_buf = vec![0u8; mlen];
+            r.read_exact(&mut mtp_buf).map_err(state_io_error)?;
+            let mut h_bytes = vec![0u8; h_dim * 4];
+            r.read_exact(&mut h_bytes).map_err(state_io_error)?;
+            let h = h_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            Ok((rec, toks, Some((mtp_buf, h))))
+        }
+        other => Err(EngineError(format!(
+            "Qwen4 segmented snapshot: unknown spec tag {other}"
+        ))),
+    }
+}
+
+fn warm_hint_bytes(pairs: &[(u16, u16)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + pairs.len() * 4);
+    out.extend_from_slice(QWEN4_WARM_MAGIC);
+    out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+    for &(l, e) in pairs {
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    out
+}
+
+fn read_warm_hint_bytes(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
+    if bytes.len() < 8 || &bytes[..4] != QWEN4_WARM_MAGIC {
+        return Err(EngineError("Qwen4 warm hint: bad magic or header".into()));
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let max_pairs = qwen4exp::qwen4_experts::LAYERS * qwen4exp::qwen4_experts::EXPERTS;
+    if count > max_pairs || bytes.len() != 8 + count * 4 {
+        return Err(EngineError(format!(
+            "Qwen4 warm hint: invalid count {count} for {} bytes",
+            bytes.len()
+        )));
+    }
+    let mut pairs = Vec::with_capacity(count);
+    for c in bytes[8..].chunks_exact(4) {
+        let l = u16::from_le_bytes([c[0], c[1]]);
+        let e = u16::from_le_bytes([c[2], c[3]]);
+        if (l as usize) >= qwen4exp::qwen4_experts::LAYERS
+            || (e as usize) >= qwen4exp::qwen4_experts::EXPERTS
+        {
+            return Err(EngineError(format!(
+                "Qwen4 warm hint: out-of-range entry (layer={l}, expert={e})"
+            )));
+        }
+        pairs.push((l, e));
+    }
+    Ok(pairs)
 }
 
 fn state_io_error(error: std::io::Error) -> EngineError {
@@ -3187,6 +3515,303 @@ mod tests {
             .iter()
             .map(|v| v.to_bits())
             .eq(next_logits));
+    }
+
+    #[test]
+    fn dflash2_prompt_tail_slice_trims_to_sliding_window() {
+        let tap_dim = 4usize;
+        let taps: Vec<f32> = (0..10 * tap_dim).map(|i| i as f32).collect();
+        // Within sliding window: keep entire slice & start position.
+        let (s1, st1, n1) = slice_dflash_prompt_tail(&taps, 100, 10, tap_dim, 16);
+        assert_eq!((st1, n1), (100, 10));
+        assert_eq!(s1, &taps[..]);
+        // Exceeding sliding window: keep exact trailing `sliding_window` tokens.
+        let (s2, st2, n2) = slice_dflash_prompt_tail(&taps, 100, 10, tap_dim, 4);
+        assert_eq!((st2, n2), (106, 4));
+        assert_eq!(s2, &taps[6 * tap_dim..]);
+    }
+
+    #[test]
+    fn qwen4_warm_hint_wire_roundtrip_and_validation() {
+        let pairs = vec![(0u16, 42u16), (1, 7), (39, 255), (12, 0)];
+        let bytes = warm_hint_bytes(&pairs);
+        assert_eq!(read_warm_hint_bytes(&bytes).unwrap(), pairs);
+        // Reject bad magic, truncated buffer, trailing byte, and out-of-range layer/expert.
+        assert!(read_warm_hint_bytes(b"NOPE\x00\x00\x00\x00").is_err());
+        assert!(read_warm_hint_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(read_warm_hint_bytes(&trailing).is_err());
+        let bad_layer = warm_hint_bytes(&[(qwen4exp::qwen4_experts::LAYERS as u16, 0)]);
+        assert!(read_warm_hint_bytes(&bad_layer).is_err());
+        let bad_expert = warm_hint_bytes(&[(0, qwen4exp::qwen4_experts::EXPERTS as u16)]);
+        assert!(read_warm_hint_bytes(&bad_expert).is_err());
+    }
+
+    #[test]
+    fn qwen4_segmented_snap_roundtrip_and_state_store_e2e() {
+        use crate::state_store::{
+            chain, snap_key, Identity, Manifest, Plan, SnapRef, StateStore, BLOCK,
+        };
+
+        // 1. Direct wire roundtrip for NoMtp, Unsynced, and Compact MTP snapshot payloads.
+        let rec = vec![0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let toks = vec![10u32, 20, 30, 40];
+        let mut buf = Vec::new();
+        write_qwen4_snap(&mut buf, 4, &rec, &toks, Qwen4SnapMtp::None).unwrap();
+        let (r_rec, r_toks, r_mtp) =
+            read_qwen4_snap(&mut &buf[..], 4, rec.len(), 1000, None, None).unwrap();
+        assert_eq!(r_rec, rec);
+        assert_eq!(r_toks, toks);
+        assert!(r_mtp.is_none());
+        // Position mismatch and bad magic must fail cleanly before allocation.
+        assert!(read_qwen4_snap(&mut &buf[..], 5, rec.len(), 1000, None, None).is_err());
+        let mut bad = buf.clone();
+        bad[0] ^= 0xFF;
+        assert!(read_qwen4_snap(&mut &bad[..], 4, rec.len(), 1000, None, None).is_err());
+
+        let mtp_blob = vec![0xABu8; 32];
+        let mtp_h = vec![1.25f32, -0.5, 3.5, 0.0];
+        let mut mbuf = Vec::new();
+        write_qwen4_snap(
+            &mut mbuf,
+            4,
+            &rec,
+            &toks,
+            Qwen4SnapMtp::Compact(&mtp_blob, &mtp_h),
+        )
+        .unwrap();
+        let (mr_rec, mr_toks, mr_mtp) =
+            read_qwen4_snap(&mut &mbuf[..], 4, rec.len(), 1000, Some(4), Some(32)).unwrap();
+        assert_eq!(mr_rec, rec);
+        assert_eq!(mr_toks, toks);
+        let (got_mb, got_h) = mr_mtp.unwrap();
+        assert_eq!(got_mb, mtp_blob);
+        assert_eq!(
+            got_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            mtp_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // 2. End-to-end 256-token StateStore save + restore exercising Qwen4's exact `Q4S1` snap
+        // format across 2 full 256-token blocks + a 91-token partial block (pos = 603).
+        struct SegMockQwen4 {
+            kv: Vec<[u8; 16]>,
+            rec: Vec<u8>,
+            toks: Vec<u32>,
+            logits: Vec<f32>,
+        }
+        struct SegMockSnap {
+            pos: usize,
+            rec: Vec<u8>,
+            toks: Vec<u32>,
+        }
+        impl SegMockQwen4 {
+            fn new() -> Self {
+                Self {
+                    kv: vec![[0u8; 16]; 1024],
+                    rec: vec![0u8; 32],
+                    toks: Vec::new(),
+                    logits: vec![0.0; 128],
+                }
+            }
+            fn step(&mut self, t: u32) {
+                let p = self.toks.len();
+                for (i, b) in self.kv[p].iter_mut().enumerate() {
+                    *b = ((t as usize).wrapping_mul(31).wrapping_add(p * 7 + i)) as u8;
+                }
+                for (i, b) in self.rec.iter_mut().enumerate() {
+                    *b = b.wrapping_add(((t as u8).wrapping_mul(13)).wrapping_add(i as u8));
+                }
+                self.toks.push(t);
+                let next = ((self.rec[0] as usize) ^ (self.kv[p][0] as usize)) % self.logits.len();
+                self.logits.fill(0.0);
+                self.logits[next] = 10.0;
+            }
+        }
+        impl Engine for SegMockQwen4 {
+            type Snapshot = SegMockSnap;
+            fn n_ctx(&self) -> usize {
+                1024
+            }
+            fn n_vocab(&self) -> usize {
+                128
+            }
+            fn n_past(&self) -> usize {
+                self.toks.len()
+            }
+            fn reset(&mut self) {
+                self.kv.fill([0u8; 16]);
+                self.rec.fill(0);
+                self.toks.clear();
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+                for &t in tokens {
+                    self.step(t);
+                }
+                Ok(&self.logits)
+            }
+            fn snapshot(&mut self) -> Result<SegMockSnap> {
+                Ok(SegMockSnap {
+                    pos: self.toks.len(),
+                    rec: self.rec.clone(),
+                    toks: self.toks.clone(),
+                })
+            }
+            fn restore(&mut self, s: &SegMockSnap) -> Result<()> {
+                self.rec.clone_from(&s.rec);
+                self.toks.clone_from(&s.toks);
+                Ok(())
+            }
+            fn state_id(&self) -> Option<String> {
+                Some("qwen4-seg-mock-v1".into())
+            }
+            fn kv_row_bytes(&self) -> usize {
+                16
+            }
+            fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn Write) -> Result<()> {
+                for row in &self.kv[a..b] {
+                    w.write_all(row).map_err(state_io_error)?;
+                }
+                Ok(())
+            }
+            fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn Read) -> Result<()> {
+                for row in &mut self.kv[a..b] {
+                    r.read_exact(row).map_err(state_io_error)?;
+                }
+                Ok(())
+            }
+            fn snap_save(&mut self, s: &SegMockSnap, w: &mut dyn Write) -> Result<()> {
+                write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::None)
+            }
+            fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+                let (rec, toks, _) =
+                    read_qwen4_snap(r, n_pos, self.rec.len(), self.n_vocab(), None, None)?;
+                self.rec = rec;
+                self.toks = toks;
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("oxe-qwen4-seg-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = Identity::new(
+            "sha256:qwen4mock",
+            "qwen4-seg-mock-v1",
+            256,
+            "qwen4",
+            "b",
+            false,
+        );
+        let mut st = StateStore::open(&dir, id, 1 << 30, 3600, true).unwrap();
+        st.min_free_bytes = 0;
+        st.min_mem_bytes = 0;
+
+        let prompt: Vec<u32> = (0..603).map(|i| ((i * 17 + 5) % 128) as u32).collect();
+        let mut src = SegMockQwen4::new();
+        src.prefill(&prompt).unwrap();
+        let hs = chain(&st.ident.hash, &prompt);
+        let mut scratch = Vec::new();
+        let blocks: Vec<(String, String)> = (0..prompt.len() / BLOCK)
+            .map(|i| {
+                (
+                    hs[i].clone(),
+                    st.write_block(&mut src, &hs[i], i, &mut scratch).unwrap(),
+                )
+            })
+            .collect();
+        let sk = snap_key(&st.ident.hash, &hs, &prompt, prompt.len());
+        let (sc, sb) = st.write_snap(&mut src, &sk, prompt.len(), None).unwrap();
+        let snap_ref = SnapRef {
+            pos: prompt.len(),
+            class: "head".into(),
+            key: sk,
+            c: sc,
+            clean: true,
+            bytes: sb,
+        };
+        st.put_manifest(Manifest {
+            sid: "a".repeat(32),
+            hint: None,
+            owners: vec![],
+            created: 0,
+            atime: crate::state_store::now_s(),
+            n_tokens: prompt.len(),
+            blocks: blocks.clone(),
+            snaps: vec![snap_ref.clone()],
+        })
+        .unwrap();
+
+        let want_next: Vec<u32> = src
+            .prefill(&[77])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let mut dst = SegMockQwen4::new();
+        dst.prefill(&[1, 2, 3, 4, 5]).unwrap(); // dirty prior state
+        st.load(
+            &mut dst,
+            &Plan {
+                sid: "a".repeat(32),
+                blocks,
+                snap: snap_ref,
+            },
+        )
+        .unwrap();
+        assert_eq!(dst.n_past(), prompt.len());
+        assert_eq!(&dst.kv[..prompt.len()], &src.kv[..prompt.len()]);
+        assert_eq!(dst.toks, prompt);
+        let got_next: Vec<u32> = dst
+            .prefill(&[77])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(got_next, want_next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4_segmented_state_store_live_roundtrip() {
+        let Some(path) = std::env::var_os("OXE_MODEL_QWEN4") else {
+            return;
+        };
+        let path = Path::new(&path);
+        let mut original = Qwen4Engine::open(path, 512, 4, 6).unwrap();
+        let rb = original.kv_row_bytes();
+        assert!(rb > 0, "Qwen4Engine must expose positive kv_row_bytes()");
+        let prompt: Vec<u32> = (0..265).map(|i| (42 + i * 7) as u32).collect();
+        original.prefill(&prompt).unwrap();
+        let mut blk0 = Vec::new();
+        let mut part = Vec::new();
+        let mut snap = Vec::new();
+        original.kv_rows_save(0, 256, &mut blk0).unwrap();
+        original.kv_rows_save(256, prompt.len(), &mut part).unwrap();
+        original.snap_save_live(&mut snap).unwrap();
+        assert_eq!(blk0.len(), 256 * rb);
+        assert_eq!(part.len(), (prompt.len() - 256) * rb);
+        let want_logits: Vec<u32> = original
+            .prefill(&[69])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        drop(original);
+
+        let mut restored = Qwen4Engine::open(path, 512, 4, 6).unwrap();
+        restored.kv_rows_load(0, 256, &mut &blk0[..]).unwrap();
+        restored
+            .kv_rows_load(256, prompt.len(), &mut &part[..])
+            .unwrap();
+        restored.snap_load(&mut &snap[..], prompt.len()).unwrap();
+        assert_eq!(restored.n_past(), prompt.len());
+        let got_logits: Vec<u32> = restored
+            .prefill(&[69])
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(got_logits, want_logits);
     }
 
     #[test]
