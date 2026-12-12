@@ -299,6 +299,7 @@ kernel_decls! {
         wait_fn: Option<VkQsaWaitFn>,
         ud: *mut c_void,
     );
+    fn fg_set_vk_qsa_hybrid(mode: c_int);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
@@ -311,6 +312,7 @@ kernel_decls! {
     fn fg_selftest_compact_idx(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_router_6x8(nth: c_int, out4: *mut f64) -> c_int;
+    fn fg_selftest_qsa_skip_iq(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_quantize_test_rows(
         ggml_ty: i32,
@@ -1418,11 +1420,11 @@ impl GraphCtx {
             .unwrap_or(true);
         // SAFETY: `c` is a newly allocated, non-null context.
         unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
-        // Keep Adreno Vulkan QSA opt-in by default (`OXE_VK_QSA=auto` for n_kv >= 2048,
-        // `OXE_VK_QSA=1` for all n_kv, `OXE_VK_QSA=0` off): live Adreno X1-45 A/B at T=1024
-        // (1107 MHz, parallel build_union_4 + KvSyncCache[10]) runs 95-181 ms vs 33-71 ms on
-        // 8c Oryon `qsa_union.inc` because the 31 KiB LDS shader is 1 WG/SP on 2-SP X1-45.
-        if crate::vk_qsa::is_enabled(false) {
+        // Enable concurrent hybrid Adreno GPU (KV head 0, 14.75 KiB 2 WG/SP `VK_QSA_SPARSE_SPV`) +
+        // Oryon CPU (KV head 1) QSA prefill by default when Vulkan DP4A is available (`T >= 256` &
+        // `n_kv >= 1024`). `OXE_VK_QSA=0` opts out; `OXE_VK_QSA=hybrid` forces hybrid; `OXE_VK_QSA=1|full`
+        // runs all KV heads on GPU.
+        if crate::vk_qsa::is_enabled(true) {
             crate::vk_qsa::ensure_global_hooks_installed();
         }
         let kv_layout = unsafe { KvLayout::probe(c, n_ctx as usize) };
@@ -1970,6 +1972,11 @@ impl GraphCtx {
         ud: *mut c_void,
     ) {
         fg_set_vk_qsa_async_fns(submit_fn, wait_fn, ud)
+    }
+    /// Configure hybrid Adreno GPU + Oryon CPU KV-head-split QSA mode (`0` = full GPU,
+    /// `1` = auto-hybrid for `T >= 256 && n_kv >= 1024`, `2` = forced hybrid for `T >= 8`).
+    pub fn set_vk_qsa_hybrid(mode: i32) {
+        unsafe { fg_set_vk_qsa_hybrid(mode as c_int) }
     }
     /// Attach an optional Vulkan GPU dense prefill offload callback (e.g. Adreno X1-45).
     /// # Safety
@@ -2868,5 +2875,19 @@ mod s1_tests {
                 "caller CPU affinity mask must be identically preserved after ExPoolCache run & drop"
             );
         }
+    }
+
+    #[test]
+    fn selftest_qsa_skip_iq_short_ctx_boundary_tree_rewind() {
+        assert_eq!(
+            unsafe { super::fg_selftest_qsa_skip_iq(1) },
+            0,
+            "fg_selftest_qsa_skip_iq(1) failed"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_qsa_skip_iq(4) },
+            0,
+            "fg_selftest_qsa_skip_iq(4) failed"
+        );
     }
 }

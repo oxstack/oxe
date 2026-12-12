@@ -12,29 +12,63 @@
 //! enables for all `n_kv`), falling back cleanly to CPU Union-Pool QSA if Vulkan initialization
 //! or dispatch fails.
 
-/// Default minimum KV length for automatic async Adreno Vulkan QSA dispatch when `OXE_VK_QSA` is
-/// unset or `auto`. Below this threshold CPU Union-Pool QSA is used automatically.
-pub const DEFAULT_AUTO_MIN_N_KV: usize = 2048;
+/// Default minimum KV length for automatic hybrid Adreno GPU + Oryon CPU QSA dispatch when
+/// `OXE_VK_QSA` is unset or `auto`. Below this threshold CPU Union-Pool QSA is used automatically.
+pub const DEFAULT_AUTO_MIN_N_KV: usize = 1024;
 
-fn parse_vk_qsa_env(val: Option<&str>, default_on: bool) -> (bool, usize) {
+/// Dispatch mode parsed from `OXE_VK_QSA`:
+/// - `Off`: disabled (`0|false|off`)
+/// - `AutoHybrid`: default on Linux when `VK_QSA_SPARSE_SPV` (`14.75 KiB` 2 WG/SP DP4A) is active;
+///   splits KV head 0 (8 Q heads) onto Adreno GPU concurrently with KV head 1 (8 Q heads) on Oryon
+///   CPU when `T >= 256 && n_kv >= 1024` (`unset|auto`)
+/// - `ForceHybrid`: forces KV-head-split GPU||CPU hybrid for all `T >= 8` (`hybrid`)
+/// - `Full`: all KV heads on Adreno GPU for all `n_kv` (`1|true|on|full`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VkQsaMode {
+    Off,
+    AutoHybrid,
+    ForceHybrid,
+    Full,
+}
+
+fn parse_vk_qsa_mode(val: Option<&str>, default_on: bool) -> (VkQsaMode, usize) {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1") | Some("true") | Some("on") => (true, 0),
-        Some("auto") => (true, DEFAULT_AUTO_MIN_N_KV),
-        Some("0") | Some("false") | Some("off") => (false, usize::MAX),
-        _ => (default_on, DEFAULT_AUTO_MIN_N_KV),
+        Some("1") | Some("true") | Some("on") | Some("full") => (VkQsaMode::Full, 0),
+        Some("hybrid") => (VkQsaMode::ForceHybrid, 0),
+        Some("auto") => (VkQsaMode::AutoHybrid, DEFAULT_AUTO_MIN_N_KV),
+        Some("0") | Some("false") | Some("off") => (VkQsaMode::Off, usize::MAX),
+        _ => (
+            if default_on {
+                VkQsaMode::AutoHybrid
+            } else {
+                VkQsaMode::Off
+            },
+            DEFAULT_AUTO_MIN_N_KV,
+        ),
     }
 }
 
+fn parse_vk_qsa_env(val: Option<&str>, default_on: bool) -> (bool, usize) {
+    let (mode, min_n_kv) = parse_vk_qsa_mode(val, default_on);
+    (mode != VkQsaMode::Off, min_n_kv)
+}
+
+/// Returns the parsed Vulkan QSA mode and `min_n_kv` threshold from `OXE_VK_QSA`.
+pub fn env_mode(default_on: bool) -> (VkQsaMode, usize) {
+    parse_vk_qsa_mode(std::env::var("OXE_VK_QSA").ok().as_deref(), default_on)
+}
+
 /// Returns whether Vulkan QSA offload should be enabled.
-/// `OXE_VK_QSA=1|true|on` enables it for all `n_kv`, `OXE_VK_QSA=0|false|off` disables it,
-/// and unset/`auto` auto-enables on Linux (gating dispatch to `n_kv >= 2048` and falling back
-/// gracefully to CPU if Vulkan initialization fails).
+/// `OXE_VK_QSA=1|true|on|full` enables full GPU for all `n_kv`, `OXE_VK_QSA=hybrid` forces
+/// concurrent GPU+CPU head-split hybrid, `OXE_VK_QSA=0|false|off` disables it, and unset/`auto`
+/// auto-enables hybrid GPU+CPU head-split on Linux when `VK_QSA_SPARSE_SPV` is available
+/// (`T >= 256 && n_kv >= 1024`), falling back gracefully to CPU if Vulkan initialization fails.
 pub fn is_enabled(default_on: bool) -> bool {
     parse_vk_qsa_env(std::env::var("OXE_VK_QSA").ok().as_deref(), default_on).0
 }
 
-/// Minimum `n_kv` threshold for automatic Vulkan QSA dispatch (`2048` by default, `0` when
-/// explicitly forced on via `OXE_VK_QSA=1|true|on`).
+/// Minimum `n_kv` threshold for automatic Vulkan QSA dispatch (`1024` by default, `0` when
+/// explicitly forced on via `OXE_VK_QSA=1|true|on|full|hybrid`).
 pub fn auto_min_n_kv() -> usize {
     parse_vk_qsa_env(std::env::var("OXE_VK_QSA").ok().as_deref(), false).1
 }
@@ -48,6 +82,17 @@ extern "C" {
         nth: std::ffi::c_int,
         reps: std::ffi::c_int,
         out6: *mut f64,
+    ) -> std::ffi::c_int;
+
+    /// Model-free parity & microbenchmark for concurrent Hybrid GPU (KV head 0) + CPU (KV head 1) QSA.
+    pub fn fg_selftest_qsa_hybrid(
+        n_kv: std::ffi::c_int,
+        n_rows: std::ffi::c_int,
+        nth: std::ffi::c_int,
+        submit_fn: crate::graph::VkQsaSubmitFn,
+        wait_fn: crate::graph::VkQsaWaitFn,
+        ud: *mut std::ffi::c_void,
+        out5: *mut f64,
     ) -> std::ffi::c_int;
 
     fn fg_set_vk_qsa_fn(fn_ptr: Option<FgVkQsaFn>, userdata: *mut std::ffi::c_void);
@@ -4470,6 +4515,9 @@ mod imp {
         failed: AtomicBool,
         in_flight: AtomicBool,
         use_dp4a: bool,
+        /// Deterministic static GPU token share (%) for concurrent hybrid GPU+CPU QSA split:
+        /// `25` on 2-SP Adreno X1-45 (`T_gpu ≈ 3× T_cpu`), `44` on 6-SP Adreno X1-85 / X2.
+        hybrid_gpu_pct: i32,
         last_n_grp: AtomicUsize,
         kv_cache_hits: AtomicU64,
         kv_cache_misses: AtomicU64,
@@ -4622,6 +4670,7 @@ mod imp {
                 p_queue_priorities: &prio,
             };
             let mut use_dp4a = false;
+            let mut hybrid_gpu_pct: i32 = 25; // balanced 25% GPU / 75% CPU on 2-SP Adreno X1-45
             if vk13 {
                 if let (Some(get_f2), Some(get_p2)) = (
                     f.vkGetPhysicalDeviceFeatures2,
@@ -4658,6 +4707,19 @@ mod imp {
                         && (idp_p.flags[5] != 0 || idp_p.flags[20] != 0)
                     {
                         use_dp4a = true;
+                    }
+                    // `VkPhysicalDeviceProperties.deviceName[256]` sits at byte offset 20 in `raw`.
+                    let name_bytes = &p2.raw[20..276];
+                    let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(256);
+                    if let Ok(dev_name) = std::str::from_utf8(&name_bytes[..nul]) {
+                        let up = dev_name.to_ascii_uppercase();
+                        if up.contains("X1-85")
+                            || up.contains("X2-")
+                            || up.contains("830")
+                            || up.contains("840")
+                        {
+                            hybrid_gpu_pct = 44; // 6-SP high-throughput Adreno (Yoga / X2)
+                        }
                     }
                 }
             }
@@ -5028,6 +5090,7 @@ mod imp {
                 failed: AtomicBool::new(false),
                 in_flight: AtomicBool::new(false),
                 use_dp4a,
+                hybrid_gpu_pct,
                 last_n_grp: AtomicUsize::new(0),
                 kv_cache_hits: AtomicU64::new(0),
                 kv_cache_misses: AtomicU64::new(0),
@@ -6517,11 +6580,28 @@ mod imp {
 
     /// Open (once per process) the global Adreno Vulkan QSA engine and install both the async
     /// DualPipe (`fg_set_vk_qsa_async_fns`) and sync fallback (`fg_set_vk_qsa_fn`) hooks.
+    /// In auto/default mode (`OXE_VK_QSA` unset or `auto`), enables concurrent hybrid GPU+CPU
+    /// KV-head-split (`T >= 256 && n_kv >= 1024`) only when the `14.75 KiB` 2 WG/SP DP4A shader
+    /// (`VK_QSA_SPARSE_SPV`) is supported by the device.
     /// Returns `true` if Vulkan QSA is active, `false` if unavailable (CPU QSA stays active).
     pub fn ensure_global_hooks_installed() -> bool {
-        GLOBAL_VK_QSA_MIN_N_KV.store(super::auto_min_n_kv(), Ordering::Release);
+        let (mode, min_n_kv) = super::env_mode(true);
+        if mode == super::VkQsaMode::Off {
+            return false;
+        }
+        GLOBAL_VK_QSA_MIN_N_KV.store(min_n_kv, Ordering::Release);
         let eng_opt = GLOBAL_VK_QSA.get_or_init(|| Qwen4VkQsa::open().ok());
         if let Some(eng) = eng_opt.as_deref() {
+            if mode == super::VkQsaMode::AutoHybrid && !eng.use_dp4a {
+                return false;
+            }
+            let hybrid_mode = match mode {
+                super::VkQsaMode::AutoHybrid => eng.hybrid_gpu_pct,
+                super::VkQsaMode::ForceHybrid => 100 + eng.hybrid_gpu_pct,
+                super::VkQsaMode::Full => 0,
+                super::VkQsaMode::Off => return false,
+            };
+            GraphCtx::set_vk_qsa_hybrid(hybrid_mode);
             unsafe {
                 Qwen4VkQsa::install_fg_async_hooks(eng);
                 Qwen4VkQsa::install_fg_hook(eng);
@@ -7643,10 +7723,26 @@ mod imp {
             for off in ["0", "false", "OFF", " False "] {
                 assert!(!super::super::parse_vk_qsa_env(Some(off), true).0);
             }
-            // Explicit opt-in enables for all `n_kv` (`min_n_kv = 0`).
-            for on in ["1", "true", "ON"] {
+            // Explicit opt-in enables full GPU for all `n_kv` (`min_n_kv = 0`).
+            for on in ["1", "true", "ON", "full"] {
+                assert_eq!(
+                    super::super::parse_vk_qsa_mode(Some(on), false),
+                    (super::super::VkQsaMode::Full, 0)
+                );
                 assert_eq!(super::super::parse_vk_qsa_env(Some(on), false), (true, 0));
             }
+            // Explicit hybrid forces KV-head-split GPU||CPU (`min_n_kv = 0`).
+            assert_eq!(
+                super::super::parse_vk_qsa_mode(Some("hybrid"), false),
+                (super::super::VkQsaMode::ForceHybrid, 0)
+            );
+            assert_eq!(
+                super::super::parse_vk_qsa_mode(Some("auto"), false),
+                (
+                    super::super::VkQsaMode::AutoHybrid,
+                    super::super::DEFAULT_AUTO_MIN_N_KV
+                )
+            );
             // Trampoline gates `n_kv < min_n_kv` cleanly (returns 1 -> CPU fallback without touching userdata).
             let prev =
                 GLOBAL_VK_QSA_MIN_N_KV.swap(super::super::DEFAULT_AUTO_MIN_N_KV, Ordering::AcqRel);
@@ -7656,7 +7752,7 @@ mod imp {
                     32,
                     16,
                     2,
-                    2047,
+                    (super::super::DEFAULT_AUTO_MIN_N_KV - 1) as i64,
                     null(),
                     0,
                     0,
@@ -7680,7 +7776,7 @@ mod imp {
                     32,
                     16,
                     2,
-                    2047,
+                    (super::super::DEFAULT_AUTO_MIN_N_KV - 1) as i64,
                     null(),
                     0,
                     0,
@@ -8549,6 +8645,43 @@ mod imp {
                 "[vk_qsa] VK_QSA_SPARSE_SPV verified: LocalSize={local_size:?}, LDS={lds_bytes} B ({:.2} KiB <= 16.00 KiB -> 2 WG/SP)",
                 lds_bytes as f64 / 1024.0
             );
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[test]
+        fn vk_qsa_hybrid_gpu_cpu_head_split_parity_and_speed() {
+            let Ok(eng) = Qwen4VkQsa::open() else {
+                eprintln!("[vk_qsa] skipping hybrid GPU+CPU test (Vulkan device unavailable)");
+                return;
+            };
+            let prev_min = GLOBAL_VK_QSA_MIN_N_KV.swap(0, Ordering::AcqRel);
+            let ud = (&*eng as *const Qwen4VkQsa) as *mut c_void;
+            for &(n_kv, n_rows) in &[(2560i32, 256i32), (4096i32, 1024i32)] {
+                let mut out5 = [0.0f64; 5];
+                let rc = unsafe {
+                    super::super::fg_selftest_qsa_hybrid(
+                        n_kv,
+                        n_rows,
+                        8,
+                        fg_vk_qsa_submit_trampoline,
+                        fg_vk_qsa_wait_trampoline,
+                        ud,
+                        out5.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(
+                    rc, 0,
+                    "fg_selftest_qsa_hybrid(n_kv={n_kv}, n_rows={n_rows}) failed: rc={rc} stats={out5:?}"
+                );
+                let speedup = out5[2] / out5[3].max(1e-6);
+                eprintln!(
+                    "[vk_qsa hybrid {n_kv}x{n_rows}] cos={:.9} max_abs={:.3e} am_mismatch={} cpu_union={:.2}ms hybrid={:.2}ms speedup={:.2}x",
+                    out5[0], out5[1], out5[4] as i64, out5[2], out5[3], speedup
+                );
+                assert!(out5[0] >= 0.999_999_9, "hybrid cos {} < 0.9999999", out5[0]);
+                assert_eq!(out5[4] as i64, 0, "hybrid argmax mismatches != 0");
+            }
+            GLOBAL_VK_QSA_MIN_N_KV.store(prev_min, Ordering::Release);
         }
     }
 }
