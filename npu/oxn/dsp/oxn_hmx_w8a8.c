@@ -965,8 +965,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const uint32_t rec_b   = (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
 
     /* Choose (R64, C32) maximizing R64 (fewer weight passes) then C32 (larger HMX blocks).
-     * Cap R64 <= 12 (24 32-row tiles) so per-row 1-D DMAs always stay well within the 64-entry ring. */
-    const uint32_t r64_cap_lim = (n_r64 < 12u) ? n_r64 : 12u;
+     * Cap R64 <= 16 (32 32-row tiles = 1024 tokens in a single weight pass when VTCM allows);
+     * all multi-descriptor loops throttle pushed - popped < 48 inside the 64-entry DMA ring. */
+    const uint32_t r64_cap_lim = (n_r64 < 16u) ? n_r64 : 16u;
     uint32_t best_passes = 0xffffffffu, best_R64 = 0u, best_C32 = 0u;
     static const uint32_t c_cands[4] = { 8u, 4u, 2u, 1u };
     for (int ci = 0; ci < 4; ++ci) {

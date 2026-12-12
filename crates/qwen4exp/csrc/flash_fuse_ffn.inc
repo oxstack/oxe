@@ -102,20 +102,25 @@ static void fuse_matvec_rows_at(const ggml_tensor * w, const char * qin, size_t 
     if (nc <= 0) return;
     const int K = (int) w->ne[0];
     if (fg_is_repacked(w)) {
-        const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
-        for (int64_t t0 = 0; t0 < nt; t0 += 8) {
-            const int64_t gn = std::min<int64_t>(8, nt - t0);
-            if (gn == 1 && w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q4_K) {
-                repack_gemv(w->type, K, out + t0 * ldo, wp, qin + (size_t) t0 * qin_stride, (int) nc);
-            } else {
-                float * outs[8];
-                const void * acts[8];
-                for (int64_t i = 0; i < gn; ++i) {
-                    outs[i] = out + (t0 + i) * ldo;
-                    acts[i] = qin + (size_t) (t0 + i) * qin_stride;
-                }
-                if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), K, outs, wp, acts, (int) gn, (int) nc)) {
-                    for (int64_t i = 0; i < gn; ++i) repack_gemv(w->type, K, outs[i], wp, acts[i], (int) nc);
+        const uint8_t * wp_base = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
+        const int64_t strip = (nt > 8) ? repack_l2_strip(w) : nc;
+        for (int64_t s0 = 0; s0 < nc; s0 += strip) {
+            const int64_t sc = std::min<int64_t>(strip, nc - s0);
+            const uint8_t * wp = wp_base + (size_t) s0 * w->nb[1];
+            for (int64_t t0 = 0; t0 < nt; t0 += 8) {
+                const int64_t gn = std::min<int64_t>(8, nt - t0);
+                if (gn == 1 && !repack_vl_1lane_ok(w->type)) {
+                    repack_gemv(w->type, K, out + t0 * ldo + s0, wp, qin + (size_t) t0 * qin_stride, (int) sc);
+                } else {
+                    float * outs[8];
+                    const void * acts[8];
+                    for (int64_t i = 0; i < gn; ++i) {
+                        outs[i] = out + (t0 + i) * ldo + s0;
+                        acts[i] = qin + (size_t) (t0 + i) * qin_stride;
+                    }
+                    if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(repack_vl_ty(w->type), K, outs, wp, acts, (int) gn, (int) sc)) {
+                        for (int64_t i = 0; i < gn; ++i) repack_gemv(w->type, K, outs[i], wp, acts[i], (int) sc);
+                    }
                 }
             }
         }

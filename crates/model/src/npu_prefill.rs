@@ -1122,10 +1122,13 @@ fn plan_moe_single_wave(
         if p_sum >= target_pairs && !plan.routed_experts.is_empty() {
             break;
         }
+        if r_sum >= max_r_tiles || raw_descs.len() >= MAX_DESCS {
+            break;
+        }
         let r_e = np.div_ceil(32);
         let n_chunks = r_e.div_ceil(MAX_R_PER_DESC);
         if r_sum + r_e > max_r_tiles || raw_descs.len() + n_chunks > MAX_DESCS {
-            break;
+            continue;
         }
         let (w_slot, w_off) = if slab_supported {
             if let Some((hs, ho)) = hot.and_then(|h| h.routed_wslot(e as usize)) {
@@ -2129,6 +2132,7 @@ pub(crate) struct Prefill {
     dense_q6k_staging: Vec<Option<DenseQ6kStaging>>,
     dense_q6k_layers: HashMap<(usize, usize, usize), DenseQ6kLayer>,
     dense_q6k_err: AtomicBool,
+    w8a8_active: bool,
     /// Reusable host scratch for synchronous pure-dense speculative verify (`tid == 0` writes
     /// before barrier; all threads read after barrier).
     verify_scratch: UnsafeCell<VerifyScratch>,
@@ -2201,9 +2205,23 @@ fn npu_moe_env_enabled() -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_W8A8_CFG: std::cell::Cell<Option<oxn::wfmt::W8a8Config>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn w8a8_prepare_config() -> oxn::wfmt::W8a8Config {
+    #[cfg(test)]
+    if let Some(cfg) = TEST_W8A8_CFG.with(|c| c.get()) {
+        return cfg;
+    }
+    oxn::wfmt::w8a8_env_config()
+}
+
 /// Compute how many tokens `[0..t_npu)` of an `n`-token dense projection go to Hexagon HMX
 /// while CPU threads concurrently process `[t_npu..n)`.
-pub(crate) fn dense_split_n(n: usize, nth: usize, dual: bool) -> usize {
+pub(crate) fn dense_split_n(n: usize, nth: usize, dual: bool, w8a8: bool) -> usize {
     if n < 32 {
         return 0;
     }
@@ -2214,7 +2232,13 @@ pub(crate) fn dense_split_n(n: usize, nth: usize, dual: bool) -> usize {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|p| p.min(100))
-        .unwrap_or(if nth <= 8 { 75 } else { 65 });
+        .unwrap_or(if w8a8 {
+            90
+        } else if nth <= 8 {
+            75
+        } else {
+            65
+        });
     if pct == 0 {
         return 0;
     }
@@ -2328,6 +2352,33 @@ impl Prefill {
     }
 
     #[inline]
+    pub(crate) fn w8a8_active(&self) -> bool {
+        self.w8a8_active
+    }
+
+    /// True when pure-dense DualPipe (`uA`/`uB` async `vk_attn` || HMX) can run every placed dense
+    /// linear of a layer in a single unsplit staging chunk without falling back to CPU or `dense_q6k`.
+    pub(crate) fn dense_dual_fits(&self, n_a: usize, n_b: usize) -> bool {
+        if self.is_failed()
+            || !self.dense_q6k_layers.is_empty()
+            || self.linears.is_empty()
+            || self.fused_linears.is_empty()
+            || n_a < self.cfg.min_rows
+            || n_b < self.cfg.min_rows
+            || n_a + n_b > self.cfg.max_rows
+        {
+            return false;
+        }
+        self.linears
+            .values()
+            .all(|lin| self.fits_staging(lin, n_a) && self.fits_staging(lin, n_b))
+            && self
+                .fused_linears
+                .values()
+                .all(|fl| self.fits_staging(&fl.lin, n_a) && self.fits_staging(&fl.lin, n_b))
+    }
+
+    #[inline]
     pub(crate) fn min_rows(&self) -> usize {
         self.cfg.min_rows
     }
@@ -2417,7 +2468,10 @@ impl Prefill {
             if plan.desc.has_moe_ffn() && plan.desc.n_embd <= 4096 {
                 DEFAULT_ACT_BYTES
             } else {
-                24usize << 20
+                // Strict power-of-2 32 MiB matches what Linux `iommu_dma_alloc_iova` already
+                // allocated for 24 MiB while letting Nanbeige `ffn_down` (`K = 10752`) fit
+                // `T_npu = 1536` in a single unsplit chunk!
+                32usize << 20
             }
         } else {
             cfg.act_bytes
@@ -2453,9 +2507,11 @@ impl Prefill {
         )?
         .with_pack_cpus(pack_cpus);
 
-        // Wave 5 DSP capabilities (native Q4_K/Q5_K/Q6_K dense GEMM + OXN_OP_BATCH).
-        let w8a8_active =
-            oxn::wfmt::w8a8_env_config().mode != oxn::wfmt::W8a8Mode::Off && ctx.supports_w8a8();
+        // Wave 5 DSP capabilities (native Q4_K/Q5_K/Q6_K dense GEMM + OXN_OP_BATCH + W8A8).
+        let w8a8_cfg = w8a8_prepare_config();
+        let w8a8_active = cfg.weights == WFmt::W8
+            && w8a8_cfg.mode != oxn::wfmt::W8a8Mode::Off
+            && ctx.supports_w8a8();
         let native_quant_ok =
             cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
         let batch_supported = ctx.supports_batch();
@@ -2471,9 +2527,10 @@ impl Prefill {
         let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
         // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) shines on single-session
         // PDs (`ns == 1`, zero host SwiGLU traffic, all 22 blocks in 1 PD). On multi-session Purwa
-        // PDs (`ns > 1`), native Q6_K `OXN_OP_GEMM` fits all 132 linears in 3 sessions instead of
-        // 5 sessions and avoids dropping `attn_k`/`attn_v` to CPU.
+        // PDs (`ns > 1`) or when `OXN_W8A8` is active, dense `OXN_OP_GEMM`/`OXN_OP_GEMM_W8A8`
+        // places all 132 linears (including `attn_k`/`attn_v`) cleanly without CPU fallback.
         let dense_q6k_plan = if !plan.desc.has_moe_ffn()
+            && !w8a8_active
             && moe_hw_ok
             && ctx.supports_moe_ffn_slab()
             && ctx.supports_moe_ffn_q6k()
@@ -2577,12 +2634,12 @@ impl Prefill {
                     } else {
                         single_ids.entry(q).or_insert(blk);
                         single_ids.entry(out).or_insert(blk);
-                        // On pure-dense models (e.g. Nanbeige4.3-3B) with Wave 5 native quant,
-                        // only place tiny attn_k/attn_v on NPU when native Q6_K dense FFN slabs
-                        // aren't reserving 19+ of the 32 per-PD FastRPC mapping slots (preserving
-                        // 1-session `OXN_OP_MOE_FFN` FFN offload, which carries ~75% of FLOPs!).
+                        // On pure-dense models (e.g. Nanbeige4.3-3B) with Wave 5 native quant or
+                        // W8A8 (`OXN_W8A8=auto`), place `attn_k`/`attn_v` on NPU for batched
+                        // QKV (`OXN_OP_BATCH`) whenever native Q6_K dense FFN slabs aren't
+                        // reserving 19+ of the 32 per-PD FastRPC mapping slots.
                         if !plan.desc.has_moe_ffn()
-                            && native_quant_ok
+                            && (native_quant_ok || w8a8_active)
                             && (dense_q6k_plan.is_none() || cfg.dense_verify || n_phys_blocks <= 4)
                         {
                             single_ids.entry(k).or_insert(blk);
@@ -2728,7 +2785,18 @@ impl Prefill {
                         a: GgufRows::new(ta, g.tensor_data(ta))?,
                         b: GgufRows::new(tb, g.tensor_data(tb))?,
                     };
-                    ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
+                    if w8a8_active && wa.k % w8a8_cfg.k_blk as usize == 0 {
+                        ctx.add_linear_w8a8_rows_on_session(
+                            &fused_name,
+                            &rows,
+                            w8a8_cfg.k_blk,
+                            w8a8_cfg.fwht64,
+                            w8a8_cfg.two_pass,
+                            pref,
+                        )?
+                    } else {
+                        ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
+                    }
                 };
                 match placed {
                     Some(lin) => {
@@ -2800,7 +2868,18 @@ impl Prefill {
                     res
                 } else {
                     let rows = GgufRows::new(t, g.tensor_data(t))?;
-                    ctx.add_linear_rows_on_session(&t.name, &rows, pref)?
+                    if w8a8_active && w.k % w8a8_cfg.k_blk as usize == 0 {
+                        ctx.add_linear_w8a8_rows_on_session(
+                            &t.name,
+                            &rows,
+                            w8a8_cfg.k_blk,
+                            w8a8_cfg.fwht64,
+                            w8a8_cfg.two_pass,
+                            pref,
+                        )?
+                    } else {
+                        ctx.add_linear_rows_on_session(&t.name, &rows, pref)?
+                    }
                 };
                 match placed {
                     Some(l) => {
@@ -2869,7 +2948,8 @@ impl Prefill {
                 let sess_slices = items.len() * e_slices;
                 let reserved = pd_usage.reserved_bytes(s_idx);
                 let used_slots = pd_usage.used_slots(s_idx);
-                let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+                // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
+                let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
                 let avail_bytes = MAX_PD_BYTES.saturating_sub(reserved);
                 let min_slab_cap = slice_bytes.next_power_of_two();
                 let slab_cap_64 = (64usize << 20).max(min_slab_cap);
@@ -3087,7 +3167,8 @@ impl Prefill {
             let reserved = pd_usage.reserved_bytes(0);
             let used_slots = pd_usage.used_slots(0);
             let avail_bytes = HOT_TIER_PD_CAP.saturating_sub(reserved);
-            let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+            // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
+            let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
             let max_slots = plan.desc.n_expert + 1;
             let max_useful_bytes = sum_slot.saturating_mul(max_slots).min(avail_bytes);
 
@@ -3351,13 +3432,14 @@ impl Prefill {
         let s = ctx.stats();
         let reserved_pd = pd_usage.reserved_bytes(0);
         let used_slots = pd_usage.used_slots(0);
-        if moe.is_some() || native_quant_linears > 0 {
+        if moe.is_some() || native_quant_linears > 0 || w8a8_active {
             eprintln!(
-                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, batch={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, PD {:.2}/{:.2} MiB, {}/{} slots)",
                 cfg.weights,
                 linears.len(),
                 fused_linears.len(),
                 native_quant_linears,
+                w8a8_active,
                 cmd_bufs.iter().any(|b| b.is_some()),
                 moe_q6k_supported,
                 moe_hot_slots_per_layer,
@@ -3394,6 +3476,7 @@ impl Prefill {
             dense_q6k_staging,
             dense_q6k_layers,
             dense_q6k_err: AtomicBool::new(false),
+            w8a8_active,
             verify_scratch: UnsafeCell::new(VerifyScratch::default()),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
@@ -5281,6 +5364,7 @@ mod tests {
             dense_q6k_staging: Vec::new(),
             dense_q6k_layers: HashMap::new(),
             dense_q6k_err: AtomicBool::new(false),
+            w8a8_active: false,
             verify_scratch: UnsafeCell::new(VerifyScratch::default()),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
@@ -7338,6 +7422,405 @@ mod tests {
             );
             assert_eq!(assigns.len(), 27);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_moe_waves_minicpm5_n2048_16mib_halfbank_exceeds_75_pct() {
+        // Real MiniCPM5-15B-A2.5B geometry at `n = 2048` with strict Po2 `16 MiB` X/Y staging
+        // (`8 MiB` half-bank = 64 tiles) and `32 MiB` W staging (`16 MiB` half-bank = 7 cold
+        // experts), with `shexp_in_slot0 = true` occupying all 64 tiles of Wave 0!
+        let k = 2048usize;
+        let ff = 512usize;
+        let n = 2048usize;
+        let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
+        let meta = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q6K_8X8,
+            exp_w_bytes,
+            shexp_in_slot0: true,
+        };
+        // 160 active experts, ~16,384 total pairs (`2048 * 8`), realistic Zipf distribution.
+        let mut active_ex: Vec<(u32, u32)> = (0..160u32)
+            .map(|i| {
+                let c = if i < 20 {
+                    260 - i * 4
+                } else if i < 60 {
+                    150 - (i - 20) * 2
+                } else if i < 120 {
+                    70 - (i - 60) / 2
+                } else {
+                    32
+                };
+                (c, i)
+            })
+            .collect();
+        active_ex.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
+
+        let make_half = |base: usize| MoeStagingView {
+            x_slot: 1,
+            x_base: base,
+            x_len: 8 << 20, // 16 MiB / 2 -> 64 tiles at K = 2048
+            x_ptr: std::ptr::null_mut(),
+            w_slot: 2,
+            w_base: base,
+            w_len: 16 << 20, // 32 MiB / 2 -> 7 cold experts
+            w_ptr: std::ptr::null_mut(),
+            y_slot: 3,
+            y_base: base,
+            y_len: 8 << 20,
+            y_ptr: std::ptr::null_mut(),
+            d_slot: 4,
+            d_base: base,
+            d_ptr: std::ptr::null_mut(),
+        };
+        let banks = [make_half(0), make_half(8 << 20)];
+
+        // Real Purwa MiniCPM5 hot tier: 28 slots/layer (slot 0 = shexp, slots 1..28 = 27 routed).
+        let mut exp_to_slot = vec![-1i32; 160];
+        let mut slot_to_exp = vec![-1i32; 28];
+        for s in 1..28usize {
+            let e = s - 1;
+            slot_to_exp[s] = e as i32;
+            exp_to_slot[e] = s as i32;
+        }
+        let hot = LayerHotCache {
+            slice: MoeHotSlice {
+                slab_slot: 5,
+                slab_off: 0,
+                ptr: std::ptr::null_mut(),
+                slots: 28,
+                slot_bytes: exp_w_bytes.div_ceil(4096) * 4096,
+            },
+            shexp_in_slot0: true,
+            first_routed_slot: 1,
+            slot_to_exp,
+            exp_to_slot,
+            freq: vec![0u64; 160],
+        };
+
+        // Old cap `max_waves = 3`: Wave 0 is 100% shexp (64/64 tiles), leaving only Waves 1..2.
+        let capped3 = plan_moe_waves(
+            n,
+            k,
+            ff,
+            &active_ex,
+            meta,
+            &banks,
+            Some(&hot),
+            true,
+            8,
+            2048,
+            false,
+            3,
+        )
+        .expect("3-wave plan");
+        assert!(capped3.has_shexp);
+        assert!(
+            capped3.waves[0].routed_experts.is_empty(),
+            "shexp at n=2048 occupies all 64 tiles of Wave 0"
+        );
+        let pairs3: usize = capped3
+            .waves
+            .iter()
+            .flat_map(|w| w.routed_experts.iter())
+            .map(|&e| active_ex.iter().find(|&&(_, id)| id == e).unwrap().0 as usize)
+            .sum();
+
+        // Uncapped `max_waves = 16`: offloads > 75% of routed pairs even with 16 MiB staging!
+        let uncapped = plan_moe_waves(
+            n,
+            k,
+            ff,
+            &active_ex,
+            meta,
+            &banks,
+            Some(&hot),
+            true,
+            8,
+            2048,
+            false,
+            16,
+        )
+        .expect("16-wave plan");
+        assert!(uncapped.has_shexp);
+        assert!(
+            uncapped.waves.len() > 3 && uncapped.waves.len() <= 16,
+            "expected 4..=16 waves at n=2048, got {}",
+            uncapped.waves.len()
+        );
+        let mut seen = HashSet::new();
+        let mut pairs16 = 0usize;
+        for w in &uncapped.waves {
+            for &e in &w.routed_experts {
+                assert!(seen.insert(e), "duplicate expert {e} across waves");
+                pairs16 += active_ex.iter().find(|&&(_, id)| id == e).unwrap().0 as usize;
+            }
+        }
+        let cpu_pairs: usize = uncapped.cpu_experts.iter().map(|&(c, _)| c as usize).sum();
+        assert_eq!(pairs16 + cpu_pairs, total_pairs);
+        let pct3 = pairs3 as f64 * 100.0 / total_pairs as f64;
+        let pct16 = pairs16 as f64 * 100.0 / total_pairs as f64;
+        assert!(
+            pct16 >= 75.0 && pct16 > pct3 + 20.0,
+            "16-wave offload {pct16:.1}% must exceed 75% and beat 3-wave {pct3:.1}%"
+        );
+
+        // Also verify `continue`-based tile bin-packing: when a 5-tile expert cannot fit in 3
+        // remaining tiles of a wave, a smaller 2-tile expert later in `active_ex` IS packed!
+        let tight_view = MoeStagingView {
+            x_len: 8 * (k / 32) * 2048, // exactly 8 tiles
+            y_len: 8 * (k / 32) * 2048,
+            w_len: 32 << 20,
+            ..make_half(0)
+        };
+        let pack_ex = vec![(160u32, 0u32), (128, 1), (64, 2), (32, 3)]; // 5, 4, 2, 1 tiles
+        let pack_meta = MoeLayerMeta {
+            shexp_in_slot0: false,
+            ..meta
+        };
+        let packed = plan_moe_waves(
+            256,
+            k,
+            ff,
+            &pack_ex,
+            pack_meta,
+            &[tight_view],
+            None,
+            true,
+            8,
+            512,
+            true,
+            1,
+        )
+        .expect("packed single wave");
+        assert_eq!(
+            packed.waves[0].routed_experts,
+            vec![0, 2, 3],
+            "5-tile + 2-tile + 1-tile must bin-pack all 8 tiles (skipping 4-tile expert 1 via continue)"
+        );
+    }
+
+    #[test]
+    fn nanbeige_w8a8_4sess_places_all_linears_and_dense_dualpipe_parity() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 1. Verify `dense_split_n`: 75% default on <=8c (65% on >8c), 90% when `w8a8` is active.
+        assert_eq!(dense_split_n(2048, 8, false, false), 1536);
+        assert_eq!(dense_split_n(1024, 8, false, true), 896);
+        assert_eq!(dense_split_n(256, 8, false, true), 224);
+
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-nanbeige-w8a8-dual-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_w8a8_4blk_2loop.gguf");
+
+        // 2-loop Nanbeige with `K = 512` (`K % 512 == 0` -> W8A8-eligible on every linear!),
+        // `FF = 1024`, `nh = 8, nkv = 2, hd = 64` (`att_w = 512, kvw = 128`), 4 physical blocks
+        // across 4 sessions (6 unique linears/block = 24/24 total, mirroring 132/132 for 22 blocks!).
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 512u64, 8u64, 2u64, 64u64, 1024u64, 4u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.u32(&format!("{a}.vocab_size"), vocab as u32);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 201);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 202);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 203);
+        for blk in 0..n_blocks {
+            let p = |s: &str| format!("blk.{blk}.{s}");
+            let s = 900 * (blk + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            // Mix Q8_0 on blk.0 and Q6_K on blk.1..3 just like real Nanbeige4.3-3B!
+            let ty = if blk == 0 {
+                GgmlType::Q8_0
+            } else {
+                GgmlType::Q6_K
+            };
+            w.tensor(&p("attn_q.weight"), &[e, aw], ty, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], ty, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], ty, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], ty, s + 4);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], ty, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], ty, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], ty, s + 8);
+        }
+        // Keep synthetic Q6_K/Q8_0 weights in realistic small-magnitude range for 8 looped layers.
+        let small_d_q6 = [0x18u8, 0x10]; // f16 ~0.0005
+        let small_d_q8 = [0x00u8, 0x14]; // f16 ~0.001
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d_q6);
+                }
+            } else if *ty == GgmlType::Q8_0 {
+                for blk in data.chunks_mut(34) {
+                    blk[0..2].copy_from_slice(&small_d_q8);
+                }
+            }
+        }
+        w.write(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 512, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..256).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 256).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        // Thread-local W8A8 auto override (zero global env mutation -> safe under parallel tests!).
+        let auto_w8a8 = oxn::wfmt::W8a8Config {
+            mode: oxn::wfmt::W8a8Mode::Auto,
+            k_blk: 512,
+            fwht64: true,
+            two_pass: true,
+        };
+        let make_4sess_w8a8 = |dual: bool| -> Engine<'_> {
+            let mut eng = Engine::new(plan, ws, ecfg.clone()).unwrap();
+            eng.set_dual_microbatch(Some(dual));
+            let be: Box<dyn oxn::Backend> =
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL));
+            TEST_W8A8_CFG.with(|c| c.set(Some(auto_w8a8)));
+            let res = eng.enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            );
+            TEST_W8A8_CFG.with(|c| c.set(None));
+            res.unwrap();
+            eng
+        };
+
+        let single = make_4sess_w8a8(false);
+        let dual = make_4sess_w8a8(true);
+
+        // Verify ALL 24/24 unique linears (6 per physical block: q, k, v, out, gate+up, down)
+        // placed cleanly across 4 sessions with ZERO skipped linears and strict Po2 32 MiB act_bytes!
+        let st_pre = dual.npu_prefill_stats().unwrap();
+        assert_eq!(
+            st_pre.prepared,
+            n_blocks as usize * 6,
+            "OXN_W8A8=auto must place ALL 6*n_blocks linears (including attn_k/attn_v!), got {}/{}",
+            st_pre.prepared,
+            n_blocks as usize * 6
+        );
+        assert_eq!(
+            st_pre.skipped, 0,
+            "OXN_W8A8=auto must have ZERO CPU fallback"
+        );
+
+        let single_tok = single.prefill(&pool, &toks, 256).unwrap();
+        let dual_tok = dual.prefill(&pool, &toks, 256).unwrap();
+        let st_s = single.npu_prefill_stats().unwrap();
+        let st_d = dual.npu_prefill_stats().unwrap();
+        assert!(st_s.first_error.is_none());
+        assert!(st_d.first_error.is_none());
+        assert!(
+            st_d.batch_calls >= 16,
+            "Nanbeige Dense DualPipe must use OXN_OP_BATCH for uA/uB QKV (got batch_calls={})",
+            st_d.batch_calls
+        );
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+        let cos_dual_vs_single = cos_sim(dual.logits(), single.logits());
+        let cos_dual_vs_cpu = cos_sim(dual.logits(), &cpu_logits);
+        assert_eq!(
+            dual_tok, single_tok,
+            "Nanbeige Dense DualPipe top-1 mismatch vs single-batch"
+        );
+        assert_eq!(
+            dual_tok, cpu_tok,
+            "Nanbeige Dense DualPipe top-1 mismatch vs CPU"
+        );
+        // Note: `single` runs [224..256) on CPU Q6_K/Q8_0 (90% W8A8 split), whereas `dual` runs
+        // 100% of tokens [0..256) on HMX W8A8; verify strict parity vs full-100% single-batch too!
+        assert!(
+            cos_dual_vs_cpu > 0.99,
+            "Nanbeige W8A8 DualPipe vs CPU cosine {cos_dual_vs_cpu:.6} <= 0.99"
+        );
+        assert!(
+            cos_dual_vs_single > 0.999,
+            "Nanbeige W8A8 DualPipe vs 90%-split single cosine {cos_dual_vs_single:.6} <= 0.999"
+        );
+
+        // Compare Dense DualPipe (100% HMX) vs single-batch at `nth = 1` (100% HMX): cos >= 0.99999!
+        let pool1 = sched::Pool::new(&[0], std::time::Duration::from_micros(50)).unwrap();
+        let single_100 = make_4sess_w8a8(false);
+        let single_100_tok = single_100.prefill(&pool1, &toks, 256).unwrap();
+        let cos_exact = cos_sim(dual.logits(), single_100.logits());
+        assert_eq!(
+            dual_tok, single_100_tok,
+            "Nanbeige Dense DualPipe vs 100%-HMX single top-1 mismatch"
+        );
+        assert!(
+            cos_exact >= 0.99999,
+            "Nanbeige Dense DualPipe vs 100%-HMX single cosine {cos_exact:.7} < 0.99999"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

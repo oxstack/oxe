@@ -675,8 +675,40 @@ static inline size_t repack_act_row_bytes(ggml_type wty, int64_t K) {
     return wty == GGML_TYPE_Q8_0 ? (size_t) (K / 32) * 34u : (size_t) (K / 256) * 292u;
 }
 
+static inline bool repack_vl_1lane_ok(ggml_type ty) {
+    return ty == GGML_TYPE_Q4_K || ty == GGML_TYPE_Q5_K || ty == GGML_TYPE_Q6_K || ty == GGML_TYPE_Q8_0;
+}
+
 static inline int64_t repack_nr_group(ggml_type wty) {
     return wty == GGML_TYPE_Q8_0 ? 4 : 8;
+}
+
+// Rows per L2-resident slab for T=9..16 verify-lane strip-mining (<= 256 KiB/core, aligned to
+// repack_nr_group) so t0=8..16 hits L2 instead of re-reading weights from DRAM.
+static inline int64_t repack_l2_strip(const ggml_tensor * w) {
+    const int64_t nr_grp = repack_nr_group(w->type);
+    const size_t rb = w->nb[1] > 0 ? w->nb[1] : 1u;
+    const int64_t rows = (int64_t) ((256u * 1024u) / rb);
+    const int64_t aligned = (rows / nr_grp) * nr_grp;
+    return aligned > nr_grp ? aligned : nr_grp;
+}
+
+// Stream L1 strip buffer to DRAM via non-temporal `stnp` (zero L2 eviction of weights while
+// preserving bit-exact logits in `Y` for callers such as `fg_verify_copy_row`).
+static inline void fg_stream_store_f32(float * dst, const float * src, int64_t n) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if ((((uintptr_t) dst & 15u) == 0)) {
+        int64_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const float32x4_t v0 = vld1q_f32(src + i);
+            const float32x4_t v1 = vld1q_f32(src + i + 4);
+            asm volatile("stnp %q0, %q1, [%2]" :: "w"(v0), "w"(v1), "r"(dst + i) : "memory");
+        }
+        if (i < n) std::memcpy(dst + i, src + i, (size_t) (n - i) * sizeof(float));
+        return;
+    }
+#endif
+    std::memcpy(dst, src, (size_t) n * sizeof(float));
 }
 
 static inline void repack_quant_row(ggml_type wty, const float * x, void * y, int64_t K) {
@@ -3592,12 +3624,19 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             b_val[t] = -INFINITY;
         }
         const int vl_ty = repack_vl_ty(wty);
-        // For T_eff > 8 (e.g. T=9..16 verify), strip-mine in L2-resident 64/128-row slabs
-        // (~105-270 KiB/core) so both t0=0..8 and t0=8..16 passes hit L2 instead of re-reading
-        // `output.weight` from DRAM a second time (~417 MiB saved per verify step).
+        // L1-resident strip buffer (16 KiB = 4096 floats): GEMV writes strictly into contiguous
+        // L1D (avoiding 8-way DRAM page RFO + L1 set-aliasing across `Y`'s ~1 MiB row stride),
+        // NEON argmax reduces directly out of L1D, and non-temporal `stnp` streams the strip to
+        // `Y` without evicting weights from L2 while preserving exact logits for `fg_verify_copy_row`.
+        // For T_eff > 8 (T=9..16 verify), strip-mine in L2-resident <= 256 KiB slabs (64/128 rows)
+        // so both t0=0..8 and t0=8..16 passes hit L2 instead of re-reading `output.weight` from DRAM.
+        constexpr int64_t STRIP_BUF_FLOATS = 4096;
+        alignas(64) float strip_buf[STRIP_BUF_FLOATS];
+        const int64_t max_lanes_in_group = std::min<int64_t>(8, T_eff);
+        const int64_t max_strip_l1 = ((STRIP_BUF_FLOATS / max_lanes_in_group) / nr_grp) * nr_grp;
         const int64_t strip = (T_eff > 8)
-            ? (((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)
-            : ((2048 / nr_grp) * nr_grp);
+            ? std::min<int64_t>(max_strip_l1, std::min<int64_t>(repack_l2_strip(w), std::max<int64_t>(nr_grp, ((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)))
+            : std::min<int64_t>(max_strip_l1, ((2048 / nr_grp) * nr_grp));
         for (int64_t s0 = 0; s0 < nc; s0 += strip) {
             const int64_t sc = std::min<int64_t>(strip, nc - s0);
             const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
@@ -3606,10 +3645,10 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 float * outs[8];
                 const void * acts[8];
                 for (int l = 0; l < nl; ++l) {
-                    outs[l] = Y + (size_t) (t0 + l) * bs + r0 + s0;
+                    outs[l] = strip_buf + (size_t) l * (size_t) strip;
                     acts[l] = qbuf.data() + (size_t) (t0 + l) * act_rb;
                 }
-                if (nl == 1 && wty != GGML_TYPE_Q6_K && wty != GGML_TYPE_Q4_K) {
+                if (nl == 1 && !repack_vl_1lane_ok(wty)) {
                     repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
                 } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
                     for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
@@ -3621,6 +3660,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         b_val[t0 + l] = v;
                         b_idx[t0 + l] = (int32_t) (r0 + s0) + loc;
                     }
+                    fg_stream_store_f32(Y + (size_t) (t0 + l) * bs + r0 + s0, outs[l], sc);
                 }
             }
         }
@@ -3643,7 +3683,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float * xp = (const float *) src1->data;
         if (T_eff == 1) {
             repack_quant_row(wty, xp, qbuf.data(), K);
-            if ((wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && g_repack_ops.vl_gemv) {
+            if (repack_vl_1lane_ok(wty) && g_repack_ops.vl_gemv) {
                 float * out0 = Y + r0;
                 const void * act0 = qbuf.data();
                 if (g_repack_ops.vl_gemv(repack_vl_ty(wty), (int) K, &out0, wp, &act0, 1, (int) nc)) {
@@ -3656,11 +3696,10 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 repack_quant_row(wty, xp + (size_t) t * K, qbuf.data() + (size_t) t * act_rb, K);
             }
             const int vl_ty = repack_vl_ty(wty);
-            // For T_eff > 8 (T=9..16 verify), strip-mine outer rows in L2-resident 64/128-row
-            // slabs (~105-270 KiB/core) so t0=0..8 and t0=8..16 share L2 weights instead of
-            // streaming every dense matrix from DRAM twice (~1.35 GB saved per verify step).
+            // For T_eff > 8 (T=9..16 verify), strip-mine outer rows in L2-resident <= 256 KiB
+            // slabs so t0=0..8 and t0=8..16 share L2 weights instead of streaming from DRAM twice.
             const int64_t strip = (T_eff > 8)
-                ? (((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)
+                ? std::min<int64_t>(repack_l2_strip(w), std::max<int64_t>(nr_grp, ((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp))
                 : nc;
             for (int64_t s0 = 0; s0 < nc; s0 += strip) {
                 const int64_t sc = std::min<int64_t>(strip, nc - s0);
@@ -3673,7 +3712,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         outs[l] = Y + (size_t) (t0 + l) * bs + r0 + s0;
                         acts[l] = qbuf.data() + (size_t) (t0 + l) * act_rb;
                     }
-                    if (nl == 1 && wty != GGML_TYPE_Q6_K && wty != GGML_TYPE_Q4_K) {
+                    if (nl == 1 && !repack_vl_1lane_ok(wty)) {
                         repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
                     } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
                         for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
@@ -3805,7 +3844,7 @@ static inline void repack_mm_slice_f32(
             acts[l] = dst_q;
         }
         const int vl_ty = repack_vl_ty(wty);
-        if (rem == 1 && wty != GGML_TYPE_Q6_K) {
+        if (rem == 1 && !repack_vl_1lane_ok(wty)) {
             repack_gemv(wty, (int) K, outs[0], wp, acts[0], (int) R);
         } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wp, acts, (int) rem, (int) R)) {
             for (int l = 0; l < (int) rem; ++l) repack_gemv(wty, (int) K, outs[l], wp, acts[l], (int) R);
@@ -3869,7 +3908,7 @@ static inline void repack_mm_slice_pair_f32(
         }
         auto run_rem = [&](ggml_type wty, const uint8_t * wp, int64_t R, float ** outs) {
             const int vl_ty = repack_vl_ty(wty);
-            if (rem == 1 && wty != GGML_TYPE_Q6_K) {
+            if (rem == 1 && !repack_vl_1lane_ok(wty)) {
                 repack_gemv(wty, (int) K, outs[0], wp, acts[0], (int) R);
             } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wp, acts, (int) rem, (int) R)) {
                 for (int l = 0; l < (int) rem; ++l) repack_gemv(wty, (int) K, outs[l], wp, acts[l], (int) R);
@@ -4125,7 +4164,7 @@ static inline void repack_hc_up_mix_slice_f32(
             acts[l] = dst_q;
         }
         const int vl_ty = repack_vl_ty(wty);
-        if (rem == 1 && wty != GGML_TYPE_Q6_K) {
+        if (rem == 1 && !repack_vl_1lane_ok(wty)) {
             repack_gemv(wty, (int) K, outs[0], wp, acts[0], (int) O);
         } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wp, acts, (int) rem, (int) O)) {
             for (int l = 0; l < (int) rem; ++l) repack_gemv(wty, (int) K, outs[l], wp, acts[l], (int) O);

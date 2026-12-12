@@ -1320,13 +1320,10 @@ impl<'a> Engine<'a> {
             let env_on = self.dual_microbatch.unwrap_or_else(|| {
                 std::env::var("OXE_DUAL_MICROBATCH")
                     .map(|v| v.trim() != "0")
-                    .unwrap_or(false)
+                    .unwrap_or(true)
             });
-            env_on
-                && d.arch == "minicpm5_moe"
-                && self.trace.is_none()
-                && self.attn_tiled
-                && n >= 256
+            let minicpm5_dual = d.arch == "minicpm5_moe"
+                && (n >= 1536 || (self.dual_microbatch == Some(true) && n >= 256))
                 && self.npu_prefill.as_ref().is_some_and(|p| {
                     let n_a = dual_na;
                     let n_b = n - n_a;
@@ -1334,7 +1331,16 @@ impl<'a> Engine<'a> {
                         && n <= p.max_rows()
                         && n_a >= p.min_rows()
                         && n_b >= p.min_rows()
-                })
+                });
+            let nanbeige_dual = d.arch == "nanbeige"
+                && !d.has_attn_gate
+                && ((vk_active && n >= 512) || (self.dual_microbatch == Some(true) && n >= 256))
+                && self.npu_prefill.as_ref().is_some_and(|p| {
+                    let n_a = dual_na;
+                    let n_b = n - n_a;
+                    p.dense_dual_fits(n_a, n_b)
+                });
+            env_on && self.trace.is_none() && self.attn_tiled && (minicpm5_dual || nanbeige_dual)
         };
         #[cfg(not(feature = "npu-prefill"))]
         let _dual_ok = false;
@@ -2459,7 +2465,8 @@ impl<'a> Engine<'a> {
         {
             if self.trace.is_none() && !w.is_f32() {
                 if let Some(npu) = self.npu_prefill.as_ref() {
-                    let t_npu = crate::npu_prefill::dense_split_n(n, pf.nth, false);
+                    let t_npu =
+                        crate::npu_prefill::dense_split_n(n, pf.nth, false, npu.w8a8_active());
                     let chunk_n = if !npu.is_failed() && !npu.cpu_f32_selected(w.ptr, false) {
                         npu.dense_chunk_n(w.ptr, t_npu)
                     } else {
@@ -2708,7 +2715,8 @@ impl<'a> Engine<'a> {
             let de = d.n_embd;
             if !trace {
                 if let Some(npu) = self.npu_prefill.as_ref() {
-                    let t_npu = crate::npu_prefill::dense_split_n(n, pf.nth, false);
+                    let t_npu =
+                        crate::npu_prefill::dense_split_n(n, pf.nth, false, npu.w8a8_active());
                     let chunk_n = if !npu.is_failed() {
                         npu.fused_chunk_n(wq_ptr, wg_ptr, t_npu)
                     } else {
@@ -2825,7 +2833,8 @@ impl<'a> Engine<'a> {
             if !trace {
                 if let Some(npu) = self.npu_prefill.as_ref() {
                     let q_stride = if d.has_attn_gate { 2 * att_w } else { att_w };
-                    let t_npu = crate::npu_prefill::dense_split_n(n, pf.nth, false);
+                    let t_npu =
+                        crate::npu_prefill::dense_split_n(n, pf.nth, false, npu.w8a8_active());
                     let batch_chunk = if !npu.is_failed() {
                         npu.batch_qkv_chunk_n(wq_ptr, wk_ptr, wv_ptr, t_npu)
                     } else {
@@ -3882,7 +3891,8 @@ impl<'a> Engine<'a> {
                     .dense_q6k_layer(wg_ptr, wu_ptr, wd.ptr)
                     .and_then(|l| npu.dense_q6k_staging_for(l.session).map(|s| (l, s)))
                 {
-                    let t_npu = crate::npu_prefill::dense_split_n(n, pf.nth, false);
+                    let t_npu =
+                        crate::npu_prefill::dense_split_n(n, pf.nth, false, npu.w8a8_active());
                     if t_npu >= npu.min_rows() {
                         let ats = self.acts_of(&[f.gate, f.up]);
                         let at_down = if wd.is_f32() {
@@ -4195,7 +4205,7 @@ impl<'a> Engine<'a> {
             let wu_ptr = self.ws.get(f.up).ptr;
             if self.trace.is_none() && rows.r0 == 0 {
                 if let Some(npu) = self.npu_prefill.as_ref() {
-                    let t = crate::npu_prefill::dense_split_n(n, pf.nth, false);
+                    let t = crate::npu_prefill::dense_split_n(n, pf.nth, false, npu.w8a8_active());
                     let cn = if !npu.is_failed() {
                         npu.fused_chunk_n(wg_ptr, wu_ptr, t)
                     } else {
@@ -4354,7 +4364,7 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         let (npu_down, t_npu_d, chunk_d) = if self.trace.is_none() && rows.r0 == 0 && !wd.is_f32() {
             if let Some(npu) = self.npu_prefill.as_ref() {
-                let t = crate::npu_prefill::dense_split_n(n, pf.nth, false);
+                let t = crate::npu_prefill::dense_split_n(n, pf.nth, false, npu.w8a8_active());
                 let cn = if !npu.is_failed() {
                     npu.dense_chunk_n(wd.ptr, t)
                 } else {
@@ -5866,7 +5876,9 @@ impl<'a> Engine<'a> {
         self.pf_moe_route_range(pf, ts, l, 0, n, tid);
         self.bar(ctx, pf, PH_MOE_ROUTE_SWIGLU);
 
-        // [3b] thread 0: build routing table, dynamically promote hot experts, plan 1..=3 wave MoE
+        const MAX_MOE_WAVES: usize = 16;
+
+        // [3b] thread 0: build routing table, dynamically promote hot experts, plan 1..=16 wave MoE
         if tid == 0 {
             pf.npu_moe_pack_err[0].store(false, Relaxed);
             pf.npu_moe_unpack_err[0].store(false, Relaxed);
@@ -5883,7 +5895,7 @@ impl<'a> Engine<'a> {
             let full_v = [staging.full_view()];
             let (views, max_waves): (&[crate::npu_prefill::MoeStagingView], usize) =
                 if use_multi_wave {
-                    (&banks, 3)
+                    (&banks, MAX_MOE_WAVES)
                 } else {
                     (&full_v, 1)
                 };
@@ -5935,7 +5947,7 @@ impl<'a> Engine<'a> {
             }
         };
         let n_waves = plan.waves.len();
-        let mut wave_rpcs = [0usize; 4];
+        let mut wave_rpcs = [0usize; MAX_MOE_WAVES];
         for (w, wave) in plan.waves.iter().enumerate() {
             if w >= 2 {
                 // Reclaim bank `w % 2` from wave `w - 2` before writing wave `w` into it.
@@ -6026,19 +6038,11 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let lt = &self.plan.layers[l];
         let Mixer::Attention {
-            q,
-            gate: Some(g),
-            k,
-            v,
-            out,
-            ..
+            q, gate, k, v, out, ..
         } = lt.mixer
         else {
-            // Non-separate-gate layer: fall back to single-batch.
-            match lt.mixer {
-                Mixer::Recurrent { .. } => self.pf_recurrent(ctx, pf, ts, l, n),
-                Mixer::Attention { .. } => self.pf_attention(ctx, pf, ts, l, n, p0),
-            }
+            // Non-attention layer: fall back to single-batch.
+            self.pf_recurrent(ctx, pf, ts, l, n);
             if run_full_ffn {
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
             } else if last {
@@ -6046,6 +6050,16 @@ impl<'a> Engine<'a> {
             }
             return;
         };
+        if gate.is_none() && d.has_attn_gate {
+            // Fused-Q+gate layout (Qwen3.5) is handled by single-batch `pf_attention`.
+            self.pf_attention(ctx, pf, ts, l, n, p0);
+            if run_full_ffn {
+                self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
+            } else if last {
+                self.pf_ffn(ctx, pf, ts, l, Rows { r0: n - 1, n: 1 });
+            }
+            return;
+        }
 
         let (tid, nth) = (ctx.tid, pf.nth);
         let n_b = n - n_a;
@@ -6053,15 +6067,26 @@ impl<'a> Engine<'a> {
         let (att_w, kvw) = (nh * hd, nkv * hd);
         let npu = self.npu_prefill.as_ref().unwrap();
         let wq_ptr = self.ws.get(q).ptr;
-        let wg_ptr = self.ws.get(g).ptr;
+        let wk_ptr = self.ws.get(k).ptr;
+        let wv_ptr = self.ws.get(v).ptr;
+        let wg_ptr = gate.map(|g| self.ws.get(g).ptr);
         let wout = *self.ws.get(out);
-        let ats_kv = self.acts_of(&[q, g, k, v]);
+        let use_batch_qkv = gate.is_none()
+            && npu.batch_qkv_chunk_n(wq_ptr, wk_ptr, wv_ptr, n_a) == n_a
+            && npu.batch_qkv_chunk_n(wq_ptr, wk_ptr, wv_ptr, n_b) == n_b;
+        let ats_kv = if let Some(g) = gate {
+            self.acts_of(&[q, g, k, v])
+        } else if use_batch_qkv {
+            Vec::new()
+        } else {
+            self.acts_of(&[q, k, v])
+        };
         let lub = pf.lub.load(Relaxed).max(1);
         let n_ctx = self.n_ctx;
         let fa2_a = pf.fa2 && padded_n_kv(p0 + n_a - 1, n_ctx) > pf.cap;
         let fa2_b = pf.fa2 && padded_n_kv(p0 + n - 1, n_ctx) > pf.cap;
 
-        // ---- Step 0: uA attn_norm + pack uA attn_q+gate into act[0] ----
+        // ---- Step 0: uA attn_norm + pack uA Q(+gate/+K+V) into act[0] ----
         self.pf_norm_act_sub(
             pf,
             ts,
@@ -6076,7 +6101,13 @@ impl<'a> Engine<'a> {
             tid,
         );
         if tid == 0 {
-            unsafe { npu.fused_begin_pack(wq_ptr, wg_ptr, 0, n_a) };
+            if let Some(wg) = wg_ptr {
+                unsafe { npu.fused_begin_pack(wq_ptr, wg, 0, n_a) };
+            } else if use_batch_qkv {
+                unsafe { npu.batch_qkv_begin_pack(wq_ptr, wk_ptr, wv_ptr, 0, n_a) };
+            } else {
+                unsafe { npu.dense_begin_pack(wq_ptr, 0, n_a) };
+            }
         }
         ctx.barrier();
         unsafe { npu.pack_active_slice(0, pf.xn.p(0), tid, nth) };
@@ -6087,28 +6118,30 @@ impl<'a> Engine<'a> {
             false
         };
 
-        // ---- Overlap 1: HMX uA attn_q+gate || CPU uA attn_k,v + uB attn_norm + pack uB attn_q+gate (act[1]) ----
-        let op_ka = self.dense_cpu_at(
-            pf,
-            k,
-            0,
-            pf.xn.p(0),
-            None,
-            pf.kr.p(0),
-            kvw,
-            std::ptr::null(),
-        );
-        let op_va = self.dense_cpu_at(
-            pf,
-            v,
-            0,
-            pf.xn.p(0),
-            None,
-            pf.vr.p(0),
-            kvw,
-            std::ptr::null(),
-        );
-        self.pf_dense(pf, ts, &[op_ka, op_va], n_a);
+        // ---- Overlap 1: HMX uA Q(+gate/+K+V) || CPU (uA K,V if !batch_qkv) + uB attn_norm + pack uB (act[1]) ----
+        if !use_batch_qkv {
+            let op_ka = self.dense_cpu_at(
+                pf,
+                k,
+                0,
+                pf.xn.p(0),
+                None,
+                pf.kr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            let op_va = self.dense_cpu_at(
+                pf,
+                v,
+                0,
+                pf.xn.p(0),
+                None,
+                pf.vr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            self.pf_dense(pf, ts, &[op_ka, op_va], n_a);
+        }
         self.pf_norm_act_sub(
             pf,
             ts,
@@ -6124,41 +6157,116 @@ impl<'a> Engine<'a> {
         );
         if tid == 0 {
             // LOCK-FREE: act[1] setup while HMX runs act[0]!
-            unsafe { npu.fused_begin_pack(wq_ptr, wg_ptr, 1, n_b) };
+            if let Some(wg) = wg_ptr {
+                unsafe { npu.fused_begin_pack(wq_ptr, wg, 1, n_b) };
+            } else if use_batch_qkv {
+                unsafe { npu.batch_qkv_begin_pack(wq_ptr, wk_ptr, wv_ptr, 1, n_b) };
+            } else {
+                unsafe { npu.dense_begin_pack(wq_ptr, 1, n_b) };
+            }
         }
         ctx.barrier();
         unsafe { npu.pack_active_slice(1, pf.xn.p(n_a * de), tid, nth) };
         ctx.barrier();
 
-        // Wait & unpack uA attn_q+gate -> launch HMX uB attn_q+gate (act[1] already packed!)
+        // Wait & unpack uA Q(+gate/+K+V) -> launch HMX uB Q(+gate/+K+V) (act[1] already packed!)
         if tid == 0 && sub_a_qg {
             unsafe { npu.wait_dense_begin_unpack() };
         }
         ctx.barrier();
-        unsafe { npu.unpack_active_fused(pf.qkv.p(0), pf.qkv.p(pf.ub * att_w), tid, nth) };
+        if gate.is_some() {
+            unsafe { npu.unpack_active_fused(pf.qkv.p(0), pf.qkv.p(pf.ub * att_w), tid, nth) };
+        } else if use_batch_qkv {
+            unsafe {
+                npu.unpack_active_batch3(
+                    pf.qkv.p(0),
+                    att_w,
+                    pf.kr.p(0),
+                    kvw,
+                    pf.vr.p(0),
+                    kvw,
+                    tid,
+                    nth,
+                );
+            }
+        } else {
+            unsafe { npu.unpack_active_single(pf.qkv.p(0), att_w, std::ptr::null(), tid, nth) };
+        }
         ctx.barrier();
         if !unsafe { npu.finish_unpack_dense(tid) } {
-            let fb_q = self.dense_cpu_at(
-                pf,
-                q,
-                0,
-                pf.xn.p(0),
-                None,
-                pf.qkv.p(0),
-                att_w,
-                std::ptr::null(),
-            );
-            let fb_g = self.dense_cpu_at(
-                pf,
-                g,
-                0,
-                pf.xn.p(0),
-                None,
-                pf.qkv.p(pf.ub * att_w),
-                att_w,
-                std::ptr::null(),
-            );
-            self.pf_dense(pf, ts, &[fb_q, fb_g], n_a);
+            if let Some(g) = gate {
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    0,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                let fb_g = self.dense_cpu_at(
+                    pf,
+                    g,
+                    0,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(pf.ub * att_w),
+                    att_w,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q, fb_g], n_a);
+            } else if use_batch_qkv {
+                let ats_fb = self.acts_of(&[q, k, v]);
+                for &at in &ats_fb {
+                    let buf = self.act_buf(pf, at);
+                    self.pf_quant_mat_range(pf, ts, at, pf.xn.p(0), buf.p(0), 0, n_a, de, tid);
+                }
+                ctx.barrier();
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    0,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                let fb_k = self.dense_cpu_at(
+                    pf,
+                    k,
+                    0,
+                    pf.xn.p(0),
+                    None,
+                    pf.kr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                let fb_v = self.dense_cpu_at(
+                    pf,
+                    v,
+                    0,
+                    pf.xn.p(0),
+                    None,
+                    pf.vr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q, fb_k, fb_v], n_a);
+            } else {
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    0,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q], n_a);
+            }
             ctx.barrier();
         }
         let sub_b_qg = if tid == 0 {
@@ -6261,64 +6369,153 @@ impl<'a> Engine<'a> {
                 }
             }
 
-            // Step A2 (CONCURRENT with Adreno uA attention AND HMX uB attn_q+gate!):
-            // Oryon CPU computes uB attn_k,v, unpacks HMX uB attn_q+gate, and runs uB att_prep!
-            let op_kb = self.dense_cpu_at(
-                pf,
-                k,
-                n_a,
-                pf.xn.p(0),
-                None,
-                pf.kr.p(0),
-                kvw,
-                std::ptr::null(),
-            );
-            let op_vb = self.dense_cpu_at(
-                pf,
-                v,
-                n_a,
-                pf.xn.p(0),
-                None,
-                pf.vr.p(0),
-                kvw,
-                std::ptr::null(),
-            );
-            self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
+            // Step A2 (CONCURRENT with Adreno uA attention AND HMX uB Q(+gate/+K+V)!):
+            // Oryon CPU computes uB attn_k,v (if !batch_qkv), unpacks HMX uB, and runs uB att_prep!
+            if !use_batch_qkv {
+                let op_kb = self.dense_cpu_at(
+                    pf,
+                    k,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.kr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                let op_vb = self.dense_cpu_at(
+                    pf,
+                    v,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.vr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
+            }
             if tid == 0 && sub_b_qg {
                 unsafe { npu.wait_dense_begin_unpack() };
             }
             ctx.barrier();
-            unsafe {
-                npu.unpack_active_fused(
-                    pf.qkv.p(n_a * att_w),
-                    pf.qkv.p((pf.ub + n_a) * att_w),
-                    tid,
-                    nth,
-                );
+            if gate.is_some() {
+                unsafe {
+                    npu.unpack_active_fused(
+                        pf.qkv.p(n_a * att_w),
+                        pf.qkv.p((pf.ub + n_a) * att_w),
+                        tid,
+                        nth,
+                    );
+                }
+            } else if use_batch_qkv {
+                unsafe {
+                    npu.unpack_active_batch3(
+                        pf.qkv.p(n_a * att_w),
+                        att_w,
+                        pf.kr.p(n_a * kvw),
+                        kvw,
+                        pf.vr.p(n_a * kvw),
+                        kvw,
+                        tid,
+                        nth,
+                    );
+                }
+            } else {
+                unsafe {
+                    npu.unpack_active_single(
+                        pf.qkv.p(n_a * att_w),
+                        att_w,
+                        std::ptr::null(),
+                        tid,
+                        nth,
+                    );
+                }
             }
             ctx.barrier();
             if !unsafe { npu.finish_unpack_dense(tid) } {
-                let fb_q = self.dense_cpu_at(
-                    pf,
-                    q,
-                    n_a,
-                    pf.xn.p(0),
-                    None,
-                    pf.qkv.p(0),
-                    att_w,
-                    std::ptr::null(),
-                );
-                let fb_g = self.dense_cpu_at(
-                    pf,
-                    g,
-                    n_a,
-                    pf.xn.p(0),
-                    None,
-                    pf.qkv.p(pf.ub * att_w),
-                    att_w,
-                    std::ptr::null(),
-                );
-                self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+                if let Some(g) = gate {
+                    let fb_q = self.dense_cpu_at(
+                        pf,
+                        q,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(0),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    let fb_g = self.dense_cpu_at(
+                        pf,
+                        g,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(pf.ub * att_w),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+                } else if use_batch_qkv {
+                    let ats_fb = self.acts_of(&[q, k, v]);
+                    for &at in &ats_fb {
+                        let buf = self.act_buf(pf, at);
+                        self.pf_quant_mat_range(
+                            pf,
+                            ts,
+                            at,
+                            pf.xn.p(0),
+                            buf.p(0),
+                            n_a,
+                            n_b,
+                            de,
+                            tid,
+                        );
+                    }
+                    ctx.barrier();
+                    let fb_q = self.dense_cpu_at(
+                        pf,
+                        q,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(0),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    let fb_k = self.dense_cpu_at(
+                        pf,
+                        k,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.kr.p(0),
+                        kvw,
+                        std::ptr::null(),
+                    );
+                    let fb_v = self.dense_cpu_at(
+                        pf,
+                        v,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.vr.p(0),
+                        kvw,
+                        std::ptr::null(),
+                    );
+                    self.pf_dense(pf, ts, &[fb_q, fb_k, fb_v], n_b);
+                } else {
+                    let fb_q = self.dense_cpu_at(
+                        pf,
+                        q,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(0),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    self.pf_dense(pf, ts, &[fb_q], n_b);
+                }
                 ctx.barrier();
             }
             self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
@@ -6444,29 +6641,31 @@ impl<'a> Engine<'a> {
             unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
             sub_a
         } else {
-            // ---- Overlap 2: HMX uB attn_q+gate || CPU uA att_prep + uA pf_attention_tiled + uB attn_k,v + pack uA attn_output (act[0]) ----
+            // ---- Overlap 2: HMX uB Q(+gate/+K+V) || CPU uA att_prep + uA pf_attention_tiled + (uB K,V if !batch_qkv) + pack uA attn_output (act[0]) ----
             self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
-            let op_kb = self.dense_cpu_at(
-                pf,
-                k,
-                n_a,
-                pf.xn.p(0),
-                None,
-                pf.kr.p(0),
-                kvw,
-                std::ptr::null(),
-            );
-            let op_vb = self.dense_cpu_at(
-                pf,
-                v,
-                n_a,
-                pf.xn.p(0),
-                None,
-                pf.vr.p(0),
-                kvw,
-                std::ptr::null(),
-            );
-            self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
+            if !use_batch_qkv {
+                let op_kb = self.dense_cpu_at(
+                    pf,
+                    k,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.kr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                let op_vb = self.dense_cpu_at(
+                    pf,
+                    v,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.vr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
+            }
             ctx.barrier(); // STRICT CAUSAL BARRIER: uA K/V cache writes complete!
             self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
                 padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
@@ -6478,42 +6677,129 @@ impl<'a> Engine<'a> {
             unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
             ctx.barrier();
 
-            // Wait & unpack uB attn_q+gate -> launch HMX uA attn_output (act[0] already packed!)
+            // Wait & unpack uB Q(+gate/+K+V) -> launch HMX uA attn_output (act[0] already packed!)
             if tid == 0 && sub_b_qg {
                 unsafe { npu.wait_dense_begin_unpack() };
             }
             ctx.barrier();
-            unsafe {
-                npu.unpack_active_fused(
-                    pf.qkv.p(n_a * att_w),
-                    pf.qkv.p((pf.ub + n_a) * att_w),
-                    tid,
-                    nth,
-                );
+            if gate.is_some() {
+                unsafe {
+                    npu.unpack_active_fused(
+                        pf.qkv.p(n_a * att_w),
+                        pf.qkv.p((pf.ub + n_a) * att_w),
+                        tid,
+                        nth,
+                    );
+                }
+            } else if use_batch_qkv {
+                unsafe {
+                    npu.unpack_active_batch3(
+                        pf.qkv.p(n_a * att_w),
+                        att_w,
+                        pf.kr.p(n_a * kvw),
+                        kvw,
+                        pf.vr.p(n_a * kvw),
+                        kvw,
+                        tid,
+                        nth,
+                    );
+                }
+            } else {
+                unsafe {
+                    npu.unpack_active_single(
+                        pf.qkv.p(n_a * att_w),
+                        att_w,
+                        std::ptr::null(),
+                        tid,
+                        nth,
+                    );
+                }
             }
             ctx.barrier();
             if !unsafe { npu.finish_unpack_dense(tid) } {
-                let fb_q = self.dense_cpu_at(
-                    pf,
-                    q,
-                    n_a,
-                    pf.xn.p(0),
-                    None,
-                    pf.qkv.p(0),
-                    att_w,
-                    std::ptr::null(),
-                );
-                let fb_g = self.dense_cpu_at(
-                    pf,
-                    g,
-                    n_a,
-                    pf.xn.p(0),
-                    None,
-                    pf.qkv.p(pf.ub * att_w),
-                    att_w,
-                    std::ptr::null(),
-                );
-                self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+                if let Some(g) = gate {
+                    let fb_q = self.dense_cpu_at(
+                        pf,
+                        q,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(0),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    let fb_g = self.dense_cpu_at(
+                        pf,
+                        g,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(pf.ub * att_w),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+                } else if use_batch_qkv {
+                    let ats_fb = self.acts_of(&[q, k, v]);
+                    for &at in &ats_fb {
+                        let buf = self.act_buf(pf, at);
+                        self.pf_quant_mat_range(
+                            pf,
+                            ts,
+                            at,
+                            pf.xn.p(0),
+                            buf.p(0),
+                            n_a,
+                            n_b,
+                            de,
+                            tid,
+                        );
+                    }
+                    ctx.barrier();
+                    let fb_q = self.dense_cpu_at(
+                        pf,
+                        q,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(0),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    let fb_k = self.dense_cpu_at(
+                        pf,
+                        k,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.kr.p(0),
+                        kvw,
+                        std::ptr::null(),
+                    );
+                    let fb_v = self.dense_cpu_at(
+                        pf,
+                        v,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.vr.p(0),
+                        kvw,
+                        std::ptr::null(),
+                    );
+                    self.pf_dense(pf, ts, &[fb_q, fb_k, fb_v], n_b);
+                } else {
+                    let fb_q = self.dense_cpu_at(
+                        pf,
+                        q,
+                        n_a,
+                        pf.xn.p(0),
+                        None,
+                        pf.qkv.p(0),
+                        att_w,
+                        std::ptr::null(),
+                    );
+                    self.pf_dense(pf, ts, &[fb_q], n_b);
+                }
                 ctx.barrier();
             }
             let sub_a = if tid == 0 {
@@ -6847,9 +7133,10 @@ impl<'a> Engine<'a> {
                     self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
                     return;
                 };
+                const MAX_MOE_WAVES: usize = 16;
                 let banks = [staging.half_view(0), staging.half_view(1)];
-                let max_waves_a = if n_a >= 512 { 3 } else { 1 };
-                let max_waves_b = if n_b >= 512 { 3 } else { 1 };
+                let max_waves_a = MAX_MOE_WAVES;
+                let max_waves_b = MAX_MOE_WAVES;
                 let ctx_pos = p0 + n;
 
                 // ---- Overlap 4: HMX uB attn_output || CPU uA post_norm + router + routing + pack uA Wave 0 Batch A (bank 0) ----
@@ -6941,9 +7228,9 @@ impl<'a> Engine<'a> {
                 // Finish HMX uB attn_output before launching HMX uA MoE (keeps DSP queue ordered).
                 finish_b_out(ctx, ts);
 
-                // ---- Overlap 5: HMX uA MoE (1..=3 waves across banks[0..1]) || CPU uA Wave 0 Batch B + Waves 1.. + uA cold MoE + uB prep ----
+                // ---- Overlap 5: HMX uA MoE (1..=16 waves across banks[0..1]) || CPU uA Wave 0 Batch B + Waves 1.. + uA cold MoE + uB prep ----
                 let n_waves_a = plan_a_opt.as_ref().map_or(0, |p| p.waves.len());
-                let mut na_rpc = [0usize; 4];
+                let mut na_rpc = [0usize; MAX_MOE_WAVES];
                 if let Some(plan_a) = plan_a_opt.as_ref() {
                     let w0 = &plan_a.waves[0];
                     if tid == 0 && !pf.npu_moe_pack_err[0].load(Acquire) {
@@ -7106,7 +7393,7 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
                 let plan_b_opt = unsafe { &*pf.npu_moe_plans[1].get() };
                 let n_waves_b = plan_b_opt.as_ref().map_or(0, |p| p.waves.len());
-                let mut nb_rpc = [0usize; 4];
+                let mut nb_rpc = [0usize; MAX_MOE_WAVES];
                 if let Some(plan_b) = plan_b_opt.as_ref() {
                     // Queue uB Wave 0 immediately behind uA on `npu-rpc` (ZERO gap on Hexagon HMX!)
                     nb_rpc[0] = self.pf_moe_pack_and_launch_wave(

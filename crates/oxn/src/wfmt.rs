@@ -184,17 +184,30 @@ impl Default for W8a8Config {
             mode: W8a8Mode::Off,
             k_blk: 512,
             fwht64: true,
-            two_pass: true,
+            two_pass: false,
         }
     }
 }
 
-/// Parse `OXN_W8A8` (opt-in; default `Off` so existing W8/FP16 remains 100% zero-regression):
-///   - unset / `0` / `off` / `false`: `Off`
-///   - `auto`: `Auto` (FWHT64 + 2-pass, `k_blk = 512`)
-///   - `1` / `on` / `true` / `2pass`: `On` (FWHT64 + 2-pass, `k_blk = 512`)
-///   - `3pass`: `On` (FWHT64 + 3-pass exact 24-bit, `k_blk = 512`)
-///   - `nofwht`: `On` (no FWHT64 + 2-pass, `k_blk = 512`)
+impl W8a8Config {
+    /// Safe wrap-impossible 3-pass exact 24-bit W8A8 (`±8,388,608 > 512 * 127^2`),
+    /// with FWHT-64 rotation and `k_blk = 512`.
+    pub const fn safe_auto() -> Self {
+        Self {
+            mode: W8a8Mode::Auto,
+            k_blk: 512,
+            fwht64: true,
+            two_pass: false,
+        }
+    }
+}
+
+/// Parse `OXN_W8A8` (opt-in; default `Off` so callers opt in explicitly or via `*_default_safe`):
+///   - unset / `""` / `0` / `off` / `false`: `Off`
+///   - `auto`: `Auto` (FWHT64 + 3-pass exact 24-bit, `k_blk = 512`, 0% wrap risk)
+///   - `1` / `on` / `true` / `3pass`: `On` (FWHT64 + 3-pass exact 24-bit, `k_blk = 512`)
+///   - `2pass`: `On` (FWHT64 + 2-pass shifted 16-bit, `k_blk = 512`, explicit opt-in)
+///   - `nofwht`: `On` (no FWHT64 + 3-pass exact 24-bit, `k_blk = 512`)
 pub fn parse_w8a8_env(val: Option<&str>) -> W8a8Config {
     let mut cfg = W8a8Config::default();
     let Some(raw) = val else {
@@ -203,19 +216,22 @@ pub fn parse_w8a8_env(val: Option<&str>) -> W8a8Config {
     let s = raw.trim().to_ascii_lowercase();
     match s.as_str() {
         "" | "0" | "off" | "false" => cfg.mode = W8a8Mode::Off,
-        "auto" => cfg.mode = W8a8Mode::Auto,
-        "1" | "on" | "true" | "2pass" => {
-            cfg.mode = W8a8Mode::On;
-            cfg.two_pass = true;
+        "auto" => {
+            cfg.mode = W8a8Mode::Auto;
+            cfg.two_pass = false;
         }
-        "3pass" => {
+        "1" | "on" | "true" | "3pass" => {
             cfg.mode = W8a8Mode::On;
             cfg.two_pass = false;
+        }
+        "2pass" => {
+            cfg.mode = W8a8Mode::On;
+            cfg.two_pass = true;
         }
         "nofwht" => {
             cfg.mode = W8a8Mode::On;
             cfg.fwht64 = false;
-            cfg.two_pass = true;
+            cfg.two_pass = false;
         }
         _ => cfg.mode = W8a8Mode::Off,
     }
@@ -225,6 +241,21 @@ pub fn parse_w8a8_env(val: Option<&str>) -> W8a8Config {
 pub fn w8a8_env_config() -> W8a8Config {
     let val = std::env::var("OXN_W8A8").ok();
     parse_w8a8_env(val.as_deref())
+}
+
+/// Resolve `OXN_W8A8` for model-level safe auto-enable: defaults to [`W8a8Config::safe_auto`]
+/// (3-pass exact 24-bit + FWHT64 + `k_blk = 512`) when `OXN_W8A8` is unset or empty, while
+/// strictly respecting the `OXN_W8A8=0|off|false` kill-switch and any explicit mode override.
+pub fn parse_w8a8_env_default_safe(val: Option<&str>) -> W8a8Config {
+    match val.map(str::trim) {
+        None | Some("") => W8a8Config::safe_auto(),
+        Some(s) => parse_w8a8_env(Some(s)),
+    }
+}
+
+pub fn w8a8_env_config_default_safe() -> W8a8Config {
+    let val = std::env::var("OXN_W8A8").ok();
+    parse_w8a8_env_default_safe(val.as_deref())
 }
 
 /// Byte index inside one 1024-byte W8A8 `weight.b` crouton (`kl in 0..32`, `nl in 0..32`).
@@ -1076,16 +1107,46 @@ mod tests {
         assert_eq!(parse_w8a8_env(Some("off")).mode, W8a8Mode::Off);
         let auto = parse_w8a8_env(Some("auto"));
         assert_eq!(auto.mode, W8a8Mode::Auto);
-        assert!(auto.fwht64 && auto.two_pass);
-        let on2 = parse_w8a8_env(Some("1"));
-        assert_eq!(on2.mode, W8a8Mode::On);
-        assert!(on2.fwht64 && on2.two_pass);
+        assert_eq!(auto.k_blk, 512);
+        assert!(auto.fwht64 && !auto.two_pass);
+        let on1 = parse_w8a8_env(Some("1"));
+        assert_eq!(on1.mode, W8a8Mode::On);
+        assert_eq!(on1.k_blk, 512);
+        assert!(on1.fwht64 && !on1.two_pass);
+        let on_kw = parse_w8a8_env(Some("on"));
+        assert_eq!(on_kw.mode, W8a8Mode::On);
+        assert!(on_kw.fwht64 && !on_kw.two_pass);
         let on3 = parse_w8a8_env(Some("3pass"));
         assert_eq!(on3.mode, W8a8Mode::On);
         assert!(on3.fwht64 && !on3.two_pass);
+        let on2 = parse_w8a8_env(Some("2pass"));
+        assert_eq!(on2.mode, W8a8Mode::On);
+        assert_eq!(on2.k_blk, 512);
+        assert!(on2.fwht64 && on2.two_pass);
         let nf = parse_w8a8_env(Some("nofwht"));
         assert_eq!(nf.mode, W8a8Mode::On);
-        assert!(!nf.fwht64 && nf.two_pass);
+        assert!(!nf.fwht64 && !nf.two_pass);
+
+        // Default-safe resolution: unset/empty enables safe 3-pass; 0/off kill-switch disables;
+        // explicit modes override cleanly.
+        let ds_none = parse_w8a8_env_default_safe(None);
+        assert_eq!(ds_none, W8a8Config::safe_auto());
+        assert_eq!(ds_none.mode, W8a8Mode::Auto);
+        assert_eq!(ds_none.k_blk, 512);
+        assert!(ds_none.fwht64 && !ds_none.two_pass);
+        assert_eq!(
+            parse_w8a8_env_default_safe(Some("")),
+            W8a8Config::safe_auto()
+        );
+        assert_eq!(parse_w8a8_env_default_safe(Some("0")).mode, W8a8Mode::Off);
+        assert_eq!(parse_w8a8_env_default_safe(Some("off")).mode, W8a8Mode::Off);
+        assert_eq!(
+            parse_w8a8_env_default_safe(Some("false")).mode,
+            W8a8Mode::Off
+        );
+        let ds_2p = parse_w8a8_env_default_safe(Some("2pass"));
+        assert_eq!(ds_2p.mode, W8a8Mode::On);
+        assert!(ds_2p.fwht64 && ds_2p.two_pass);
     }
 
     #[test]
