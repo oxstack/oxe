@@ -856,18 +856,18 @@ impl Qwen4Mtp {
     }
 }
 
-const DFLASH2_DEFAULT_HOT_PREFIX: usize = 32_768;
+const DFLASH2_DEFAULT_HOT_PREFIX: usize = 16_384;
 const DFLASH2_HOT_DYN_CAP: usize = 2_048;
 
 /// Adaptive zero-copy hot-vocab prefix + 2K prompt-union tracker for `DFlash2Vocab::Full`
-/// `ExternalLmHead` (`OXE_DFLASH2_HOT_PREFIX=32768` default; `0`/`full` disables).
+/// `ExternalLmHead` (`OXE_DFLASH2_HOT_PREFIX=16384` default; `0`/`full` disables).
 ///
-/// In Qwen4's BPE vocabulary, token IDs `0..32768` are the 32K highest-frequency byte/English/code
-/// tokens (covering 94-99% of Latin/code text) and lie contiguously at offset 0 of the repacked
-/// `output.weight` (`55 MiB` vs `417 MiB` = `7.6x` less draft LM-head DRAM, `-3.5..4.2 ms/draft`,
-/// zero extra RAM!). Any prompt/output token `>= 32768` is tracked in a 2K prompt-union ring (and
+/// In Qwen4's BPE vocabulary, token IDs `0..16384` are the 16K highest-frequency byte/English/code
+/// tokens (covering ~90-97% of Latin/code text) and lie contiguously at offset 0 of the repacked
+/// `output.weight` (`~28 MiB` vs `417 MiB` = `15x` less draft LM-head DRAM, `-27 MiB`/draft vs 32K,
+/// zero extra RAM!). Any prompt/output token `>= 16384` is tracked in a 2K prompt-union ring (and
 /// drafted via Hybrid SAM+N-gram), while multilingual/CJK sessions with >10% high-ID tokens
-/// automatically widen the active prefix (`32K -> 64K -> 128K -> full`).
+/// automatically widen the active prefix (`16K -> 32K -> 64K -> 128K -> full`).
 #[derive(Clone, Debug)]
 struct DFlash2HotVocab {
     base_prefix: usize, // 0 = disabled (always full)
@@ -1484,8 +1484,38 @@ fn build_workspace_sam_tail(
     hist.len() + 1
 }
 
+/// Arbitrate `0.00 ms` verbatim SAM bypass (`SAM-15`): query live `sam` first (`min_match`),
+/// then fall back to tenant-scoped `WorkspaceSam` (`ws_min_match`). Returns `(hit, from_workspace)`.
+#[allow(clippy::too_many_arguments)]
+fn try_sam_bypass_with_min_match(
+    sam: &model::dflash::SuffixAutomaton,
+    sam_len_matches_pos: bool,
+    workspace_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    tail_slice: &[u32],
+    anchor: u32,
+    min_match: usize,
+    ws_min_match: usize,
+    max_draft: usize,
+    out: &mut Vec<u32>,
+) -> (bool, bool) {
+    if max_draft < 4 {
+        out.clear();
+        return (false, false);
+    }
+    if sam_len_matches_pos && sam.try_draft(anchor, min_match, 4, max_draft, out) {
+        return (true, false);
+    }
+    if let Some(scope) = workspace_scope {
+        if scope.try_draft_min_avail(tail_slice, ws_min_match, 4, max_draft, out) {
+            return (true, true);
+        }
+    }
+    (false, false)
+}
+
 /// Arbitrate `0.00 ms` verbatim SAM bypass (`SAM-15`): query live `sam` first (`min_match >= 5`),
 /// then fall back to tenant-scoped `WorkspaceSam` (`min_match >= 6`). Returns `(hit, from_workspace)`.
+#[cfg(test)]
 fn try_sam_bypass(
     sam: &model::dflash::SuffixAutomaton,
     sam_len_matches_pos: bool,
@@ -1495,19 +1525,201 @@ fn try_sam_bypass(
     max_draft: usize,
     out: &mut Vec<u32>,
 ) -> (bool, bool) {
-    if max_draft < 4 {
-        out.clear();
-        return (false, false);
-    }
-    if sam_len_matches_pos && sam.try_draft(anchor, 5, 4, max_draft, out) {
-        return (true, false);
-    }
-    if let Some(scope) = workspace_scope {
-        if scope.try_draft_min_avail(tail_slice, 6, 4, max_draft, out) {
-            return (true, true);
+    try_sam_bypass_with_min_match(
+        sam,
+        sam_len_matches_pos,
+        workspace_scope,
+        tail_slice,
+        anchor,
+        5,
+        6,
+        max_draft,
+        out,
+    )
+}
+
+/// Deterministic `<tool_call>` jump-forward draft table (0.00 ms draft cost, 100% lossless via
+/// target verify): when recent output ends with Qwen4 XML tool-call structural markers
+/// (`<tool_call>`, `<tool_call>\n`, `<function=`, `\n<parameter=`, `</parameter>`, `</function>`),
+/// emits the exact multi-token structural run straight into target verification.
+#[derive(Clone, Debug, Default)]
+struct ToolCallJumpTable {
+    /// Static `(trigger_suffix, continuation)` pairs sorted longest trigger first.
+    rules: Vec<(Vec<u32>, Vec<u32>)>,
+    /// Tokenized `<function=` prefix (used to match schema function names from history/prompt).
+    fn_prefix: Vec<u32>,
+    /// Tokenized `\n<parameter=` prefix (used to match schema parameter names from history/prompt).
+    param_prefix: Vec<u32>,
+    /// Tokenized `>\n` tag closer (stop token sequence when harvesting schema names from prompt).
+    tag_close: Vec<u32>,
+    /// Tokenized `<parameter=` continuation appended after `<function=NAME>\n`.
+    param_open_cont: Vec<u32>,
+}
+
+impl ToolCallJumpTable {
+    fn from_gguf_path(path: &Path) -> Self {
+        match tokenizer::Tokenizer::from_gguf(path) {
+            Ok(tok) => Self::from_tokenizer(&tok),
+            Err(_) => Self::default(),
         }
     }
-    (false, false)
+
+    fn from_tokenizer(tok: &tokenizer::Tokenizer) -> Self {
+        let mut t = Self::default();
+        let mut add_rule = |prefix: &str, full: &str| {
+            let p = tok.encode(prefix, false, true);
+            let f = tok.encode(full, false, true);
+            if !p.is_empty() && f.len() > p.len() && f.starts_with(&p) {
+                let cont = f[p.len()..].to_vec();
+                t.rules.push((p, cont));
+            }
+        };
+        add_rule("<tool_call>\n", "<tool_call>\n<function=");
+        add_rule("<tool_call>", "<tool_call>\n<function=");
+        add_rule("</function>\n", "</function>\n</tool_call>");
+        add_rule("</function>", "</function>\n</tool_call>");
+        add_rule("</parameter>", "</parameter>\n</function>\n</tool_call>");
+        // Sort longest trigger first so `<tool_call>\n` matches before `<tool_call>`.
+        t.rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let fn_full = tok.encode("<tool_call>\n<function=", false, true);
+        let tc_nl = tok.encode("<tool_call>\n", false, true);
+        if fn_full.len() > tc_nl.len() && fn_full.starts_with(&tc_nl) {
+            t.fn_prefix = fn_full[tc_nl.len()..].to_vec();
+        } else {
+            t.fn_prefix = tok.encode("<function=", false, true);
+        }
+        t.param_prefix = tok.encode("\n<parameter=", false, true);
+        t.tag_close = tok.encode(">\n", false, true);
+        let after_fn = tok.encode(">\n<parameter=", false, true);
+        if after_fn.len() > t.tag_close.len() && after_fn.starts_with(&t.tag_close) {
+            t.param_open_cont = after_fn[t.tag_close.len()..].to_vec();
+        }
+        t
+    }
+
+    /// Emit deterministic multi-token tool-call boilerplate into `out` at 0 ms draft cost.
+    /// Returns `true` if at least 1 token was emitted.
+    fn try_jump(
+        &self,
+        history: &[u32],
+        tail: &[u32],
+        max_draft: usize,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        out.clear();
+        if max_draft == 0 || tail.is_empty() {
+            return false;
+        }
+        // 1. Static deterministic boilerplate rules (`<tool_call>\n` -> `<function=`, etc.).
+        for (trig, cont) in &self.rules {
+            if tail.len() >= trig.len() && tail.ends_with(trig) {
+                let k = cont.len().min(max_draft);
+                if k > 0 {
+                    out.extend_from_slice(&cont[..k]);
+                    return true;
+                }
+            }
+        }
+        // 2. Dynamic `<function=` / `\n<parameter=` schema harvest from prompt/history:
+        // scan backwards through `history` (excluding the current tail itself) for the most recent
+        // `<function=NAME>\n` or `\n<parameter=PARAM>\n` occurrence and jump straight across it.
+        let search_prefix = |prefix: &[u32], append_param_open: bool, out: &mut Vec<u32>| -> bool {
+            if prefix.is_empty() || tail.len() < prefix.len() || !tail.ends_with(prefix) {
+                return false;
+            }
+            if history.len() <= prefix.len() {
+                return false;
+            }
+            let scan_end = history.len().saturating_sub(prefix.len());
+            for pos in (0..scan_end).rev() {
+                if history[pos..].starts_with(prefix) {
+                    let after = &history[pos + prefix.len()..];
+                    if let Some(close_idx) = if !self.tag_close.is_empty() {
+                        after
+                            .windows(self.tag_close.len())
+                            .take(12)
+                            .position(|w| w == self.tag_close.as_slice())
+                    } else {
+                        None
+                    } {
+                        let span_len = close_idx + self.tag_close.len();
+                        if span_len > 0 {
+                            let take = span_len.min(max_draft);
+                            out.extend_from_slice(&after[..take]);
+                            if append_param_open && out.len() < max_draft {
+                                let rem = (max_draft - out.len()).min(self.param_open_cont.len());
+                                out.extend_from_slice(&self.param_open_cont[..rem]);
+                            }
+                            return !out.is_empty();
+                        }
+                    }
+                }
+            }
+            false
+        };
+        if search_prefix(&self.fn_prefix, true, out) {
+            return true;
+        }
+        if search_prefix(&self.param_prefix, false, out) {
+            return true;
+        }
+        false
+    }
+}
+
+/// Select DFlash2 worker pool CPUs using `sched::placement::select` so hybrid CPUs
+/// (e.g. Snapdragon X2 Elite) automatically run on Prime cores first, while homogeneous CPUs
+/// (e.g. Snapdragon X1) keep the exact cluster-strided selection (no-op).
+fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usize) -> Vec<usize> {
+    if let Ok(data) = sched::placement::read_cpu_tree(sysfs_root) {
+        if let Ok(pl) = sched::placement::select(&data, None, Some(base_cpus), threads) {
+            if !pl.cpus.is_empty() {
+                return pl.cpus;
+            }
+        }
+    }
+    let mut cpus = sched::placement::cluster_strided_cpus_from(
+        sysfs_root,
+        base_cpus,
+        sched::placement::cluster_stride_enabled(),
+    );
+    cpus.truncate(threads);
+    cpus
+}
+
+/// Decide whether to chain Block 2 (`T = 15`) for DFlash2.
+/// In `:strict`, delegates to the exact `SpecCostModel::should_chain_second_block_cost`.
+/// In `:fast` / `:turbo`, unlocks 2-block chaining (`T = 15`) even when `draft_ms > 4.5`
+/// (up to `8.0 ms`) whenever depth-7 survival `S_7 >= 0.35`.
+#[allow(clippy::too_many_arguments)]
+fn should_chain_second_block_for_mode(
+    spec_cost: &model::dflash::SpecCostModel,
+    fast_mode: bool,
+    two_block_enabled: bool,
+    two_block_explicit: bool,
+    budget: usize,
+    s7: f32,
+    b1_exp_toks: f64,
+    b1_nodes: usize,
+    b1_draft_ms: f64,
+) -> bool {
+    if spec_cost.should_chain_second_block_cost(
+        two_block_enabled,
+        two_block_explicit,
+        false,
+        budget,
+        s7,
+        b1_exp_toks,
+        b1_nodes,
+    ) {
+        return true;
+    }
+    fast_mode
+        && two_block_enabled
+        && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY
+        && s7 >= 0.35
+        && b1_draft_ms <= 8.0
 }
 
 /// Merge a SAM (`min>=2`) or PromptLookup N-gram continuation chain into a DFlash2 verify tree
@@ -1549,6 +1761,7 @@ struct Qwen4DFlash2 {
     hybrid_tree_enabled: bool,
     two_block_enabled: bool,
     two_block_explicit: bool,
+    two_block_disabled_by_env: bool,
     tree_tau_stop: f32,
     sam_draft_buf: Vec<u32>,
     copyro_seed_buf: Vec<u32>,
@@ -1594,28 +1807,80 @@ pub struct Qwen4DFlash2Stats {
     pub guard_cal_plain_steps: u64,
 }
 
-/// Walk the accepted root-to-node path through a topological verify tree (or linear chain)
-/// considering only verified active lanes `0..n_active`, with optional Lever A relaxed
-/// speculative acceptance (`relax_delta > 0.0`).
-///
-/// Rule at each visited node `cur` with target argmax `pred = argmax_for_node(cur)`:
-/// 1. Exact argmax child preferred (`parents[v] == cur && vtoks[v] == pred`).
-/// 2. Else if `relax_delta > 0.0` and `!strict_tokens.contains(&pred)`, pick child `v` of `cur`
-///    with highest `cand_val_for_lane(v) >= max_val_for_node(cur) - relax_delta` (lowest lane `v`
-///    breaks ties; synchronized identically with C++ Two-Wave Conditional `Head` Wave-A walk).
-/// 3. On acceptance of child `v`, emit `vtoks[v] as u32` into `argmaxes_out` and advance `cur = v`.
-/// 4. On rejection (no accepted child), emit exact `pred` into `argmaxes_out` and stop.
-///
-/// When `relax_delta == 0.0`, behavior is 100% bit-exact with strict greedy acceptance.
+/// Decode a token's 2-bit lock tier (`0 = HARD_LOCK (0.0)`, `1 = TIGHT (0.35)`,
+/// `2/3 = NORMAL (1.0)`), synchronized identically with C++ `repack_mm_op` Wave-A walk.
+#[inline]
+fn token_lock_tier(tok: u32, strict_tokens: &[u32], tok_tiers: &[u8]) -> u8 {
+    if strict_tokens.contains(&tok) {
+        return 0;
+    }
+    let bi = (tok as usize) >> 2;
+    if bi >= tok_tiers.len() {
+        return 2;
+    }
+    (tok_tiers[bi] >> (((tok as usize) & 3) * 2)) & 3
+}
+
+/// Compute Gap12-adaptive + 2-bit tier-scaled effective relaxation margin `delta_eff`,
+/// synchronized identically with C++ Two-Wave Conditional `Head` Wave-A walk:
+/// ```text
+/// if tier(pred)==0 || tier(cand)==0 || (gap_lock > 0 && (max_val - second_val) >= gap_lock):
+///     delta_eff = 0.0
+/// else:
+///     delta_eff = relax_delta * tier_scale(pred) * clamp(1.0 - gap12 / gap_lock, 0.25, 1.0)
+/// ```
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn walk_verified_tree_path_relaxed(
+fn effective_relax_delta(
+    relax_delta: f32,
+    gap_lock: f32,
+    max_val: f32,
+    second_val: f32,
+    pred: u32,
+    cand: u32,
+    strict_tokens: &[u32],
+    tok_tiers: &[u8],
+) -> f32 {
+    if !(relax_delta.is_finite() && relax_delta > 0.0) {
+        return 0.0;
+    }
+    let pred_tier = token_lock_tier(pred, strict_tokens, tok_tiers);
+    let cand_tier = token_lock_tier(cand, strict_tokens, tok_tiers);
+    if pred_tier == 0 || cand_tier == 0 {
+        return 0.0;
+    }
+    let gap12 = (max_val - second_val).max(0.0);
+    if gap_lock.is_finite() && gap_lock > 0.0 && gap12 >= gap_lock {
+        return 0.0;
+    }
+    let tier_scale = match pred_tier {
+        0 => 0.0,
+        1 => 0.35,
+        _ => 1.0,
+    };
+    let gap_factor = if gap_lock.is_finite() && gap_lock > 0.0 {
+        (1.0 - gap12 / gap_lock).clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    relax_delta * tier_scale * gap_factor
+}
+
+/// Walk the accepted root-to-node path through a topological verify tree (or linear chain)
+/// considering only verified active lanes `0..n_active`, with Gap12-adaptive + 2-bit token-tier
+/// relaxed speculative acceptance (synchronized identically with C++ Wave-A walk).
+#[allow(clippy::too_many_arguments)]
+fn walk_verified_tree_path_relaxed_v2(
     vtoks: &[i32],
     parents: &[i32],
     n_active: usize,
     mut argmax_for_node: impl FnMut(usize) -> u32,
     relax_delta: f32,
+    gap_lock: f32,
     strict_tokens: &[u32],
+    tok_tiers: &[u8],
     mut max_val_for_node: impl FnMut(usize) -> f32,
+    mut second_val_for_node: impl FnMut(usize) -> f32,
     mut cand_val_for_lane: impl FnMut(usize) -> f32,
     path_out: &mut [i32],
     argmaxes_out: &mut Vec<u32>,
@@ -1634,11 +1899,27 @@ fn walk_verified_tree_path_relaxed(
                 break;
             }
         }
-        if next_node.is_none() && relax_on && !strict_tokens.contains(&pred) {
-            let thresh = max_val_for_node(cur) - relax_delta;
+        if next_node.is_none() && relax_on && token_lock_tier(pred, strict_tokens, tok_tiers) != 0 {
+            let mv = max_val_for_node(cur);
+            let sv = second_val_for_node(cur);
             let mut best_cv = f32::NEG_INFINITY;
             for v in (cur + 1)..n_active {
                 if parents[v] == cur as i32 {
+                    let cand = vtoks[v] as u32;
+                    let delta_eff = effective_relax_delta(
+                        relax_delta,
+                        gap_lock,
+                        mv,
+                        sv,
+                        pred,
+                        cand,
+                        strict_tokens,
+                        tok_tiers,
+                    );
+                    if delta_eff <= 0.0 {
+                        continue;
+                    }
+                    let thresh = mv - delta_eff;
                     let cv = cand_val_for_lane(v);
                     if cv >= thresh && cv > best_cv {
                         best_cv = cv;
@@ -1658,6 +1939,37 @@ fn walk_verified_tree_path_relaxed(
         }
     }
     path_len
+}
+
+/// Legacy Lever A wrapper around [`walk_verified_tree_path_relaxed_v2`] (`gap_lock = 0.0`, no tier table).
+#[allow(clippy::too_many_arguments)]
+fn walk_verified_tree_path_relaxed(
+    vtoks: &[i32],
+    parents: &[i32],
+    n_active: usize,
+    argmax_for_node: impl FnMut(usize) -> u32,
+    relax_delta: f32,
+    strict_tokens: &[u32],
+    max_val_for_node: impl FnMut(usize) -> f32,
+    cand_val_for_lane: impl FnMut(usize) -> f32,
+    path_out: &mut [i32],
+    argmaxes_out: &mut Vec<u32>,
+) -> usize {
+    walk_verified_tree_path_relaxed_v2(
+        vtoks,
+        parents,
+        n_active,
+        argmax_for_node,
+        relax_delta,
+        0.0,
+        strict_tokens,
+        &[],
+        max_val_for_node,
+        |_| f32::NEG_INFINITY,
+        cand_val_for_lane,
+        path_out,
+        argmaxes_out,
+    )
 }
 
 /// Strict greedy wrapper around [`walk_verified_tree_path_relaxed`] (`relax_delta = 0.0`).
@@ -1789,9 +2101,17 @@ pub struct Qwen4Engine {
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
     fast_relax_delta: f32,
+    fast_gap_lock: f32,
     fast_moe_prune_tau: f32,
+    fast_moe_prune_tau_solo: f32,
     fast_moe_min_k: usize,
+    fast_moe_edge_first: usize,
+    fast_moe_edge_last: usize,
+    fast_qsa_top_k: usize,
+    fast_vocab_cap: usize,
     strict_tokens: Vec<u32>,
+    token_lock_tiers: Vec<u8>,
+    tool_call_jump: ToolCallJumpTable,
     cold_mmap_tick: u64,
     sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
     sam_scope_new_turn: bool,
@@ -2130,14 +2450,13 @@ impl Qwen4Engine {
             // On 256-expert Qwen4-35B-A3B, 2-block chaining (`T = 9..15`) activates ~2x more
             // unique experts per verify step than 1-block (`T <= 8`) and hurts code decode; keep
             // 2-block opt-in via explicit `OXE_SPEC_2BLOCK=1` on Qwen4 (SAM-15 still uses T <= 16).
-            let two_block_enabled = matches!(
-                std::env::var("OXE_SPEC_2BLOCK")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true" | "on" | "yes"
-            );
+            let two_block_env = std::env::var("OXE_SPEC_2BLOCK")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let two_block_enabled = matches!(two_block_env.as_str(), "1" | "true" | "on" | "yes");
+            let two_block_disabled_by_env =
+                matches!(two_block_env.as_str(), "0" | "false" | "off" | "no");
             let hot_vocab = DFlash2HotVocab::from_env(qwen4exp::model::N_VOCAB);
             let tree_tau_stop = std::env::var("OXE_DFLASH2_TREE_TAU_STOP")
                 .ok()
@@ -2155,8 +2474,8 @@ impl Qwen4Engine {
             } else {
                 allowed_cpus
             };
-            let mut cpus = sched::placement::cluster_strided_cpus(&base_cpus);
-            cpus.truncate(threads);
+            let cpus =
+                select_dflash2_pool_cpus(Path::new("/sys/devices/system/cpu"), &base_cpus, threads);
             // Short 100 us idle spin so DFlash2's worker threads stay warm across consecutive
             // layer barriers during drafting, then park cleanly during ggml's verify!
             // `sched::Pool::new` pins the caller thread to `cpus[0]`; save & restore the caller's
@@ -2215,6 +2534,7 @@ impl Qwen4Engine {
                 hybrid_tree_enabled,
                 two_block_enabled,
                 two_block_explicit: two_block_enabled,
+                two_block_disabled_by_env,
                 tree_tau_stop,
                 sam_draft_buf: Vec::with_capacity(qwen4exp::mtp_graph::MAX_VERIFY),
                 copyro_seed_buf: Vec::with_capacity(model::dflash::COPYRO_MAX_SEED_SLOTS),
@@ -2351,6 +2671,7 @@ impl Qwen4Engine {
                 "qwen4-spec: standalone prompt-lookup enabled (max_depth={PL_MAX_DEPTH}, no blk.40 MTP head)"
             );
         }
+        let tool_call_jump = ToolCallJumpTable::from_gguf_path(path);
         Ok(Self {
             ctx,
             _experts: experts,
@@ -2376,13 +2697,30 @@ impl Qwen4Engine {
             spec_accepted: 0,
             spec_cost: ModeSpecCost::new(),
             fast_relax_delta: 0.0,
+            fast_gap_lock: 0.0,
             fast_moe_prune_tau: 0.0,
+            fast_moe_prune_tau_solo: 0.0,
             fast_moe_min_k: 0,
+            fast_moe_edge_first: 0,
+            fast_moe_edge_last: 0,
+            fast_qsa_top_k: 0,
+            fast_vocab_cap: 0,
             strict_tokens: Vec::new(),
+            token_lock_tiers: Vec::new(),
+            tool_call_jump,
             cold_mmap_tick: 0,
             sam_scope: None,
             sam_scope_new_turn: false,
         })
+    }
+
+    #[inline]
+    fn is_fast_mode_active(&self) -> bool {
+        self.fast_relax_delta > 0.0
+            || self.fast_moe_prune_tau > 0.0
+            || self.fast_moe_prune_tau_solo > 0.0
+            || self.fast_qsa_top_k > 0
+            || self.fast_vocab_cap > 0
     }
 
     /// Configure per-request near-lossless fast levers (0 ms switch, 0 B extra RAM):
@@ -2395,8 +2733,35 @@ impl Qwen4Engine {
         moe_prune_tau: f32,
         moe_min_k: usize,
     ) {
+        self.configure_fast_mode_v2(relax_delta, 0.0, moe_prune_tau, 0.0, moe_min_k, 0, 0, 0, 0);
+    }
+
+    /// Configure v2 `:fast` / `:turbo` per-request levers (0 ms switch, 0 B extra model RAM):
+    /// - `relax_delta` / `gap_lock`: Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
+    /// - `moe_prune_tau` / `moe_prune_tau_solo` / `moe_min_k` / `moe_edge_first` / `moe_edge_last`:
+    ///   layer-adaptive + batch-aware singleton tail MoE pruning (edge layers stay at full `k = 8`).
+    /// - `qsa_top_k`: decode/verify QSA token cap (`0` = strict `2048`, `512` = `:fast`, `256` = `:turbo`).
+    /// - `fast_vocab_cap`: draft LM-head vocab row cap in `:fast` (`0` = default hot prefix, e.g. `12288`).
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn configure_fast_mode_v2(
+        &mut self,
+        relax_delta: f32,
+        gap_lock: f32,
+        moe_prune_tau: f32,
+        moe_prune_tau_solo: f32,
+        moe_min_k: usize,
+        moe_edge_first: usize,
+        moe_edge_last: usize,
+        qsa_top_k: usize,
+        fast_vocab_cap: usize,
+    ) {
         self.fast_relax_delta = if relax_delta.is_finite() && relax_delta > 0.0 {
             relax_delta
+        } else {
+            0.0
+        };
+        self.fast_gap_lock = if gap_lock.is_finite() && gap_lock > 0.0 {
+            gap_lock
         } else {
             0.0
         };
@@ -2405,13 +2770,40 @@ impl Qwen4Engine {
         } else {
             0.0
         };
+        self.fast_moe_prune_tau_solo = if moe_prune_tau_solo.is_finite() && moe_prune_tau_solo > 0.0
+        {
+            moe_prune_tau_solo
+        } else {
+            0.0
+        };
         self.fast_moe_min_k = moe_min_k;
-        self.spec_cost
-            .set_fast(self.fast_relax_delta > 0.0 || self.fast_moe_prune_tau > 0.0);
-        self.ctx
-            .set_verify_relax(self.fast_relax_delta, &self.strict_tokens);
-        self.ctx
-            .set_moe_prune(self.fast_moe_prune_tau, self.fast_moe_min_k);
+        self.fast_moe_edge_first = moe_edge_first;
+        self.fast_moe_edge_last = moe_edge_last;
+        self.fast_qsa_top_k = qsa_top_k;
+        self.fast_vocab_cap = fast_vocab_cap;
+        self.spec_cost.set_fast(self.is_fast_mode_active());
+        self.ctx.set_verify_relax_v2(
+            self.fast_relax_delta,
+            self.fast_gap_lock,
+            &self.strict_tokens,
+        );
+        self.ctx.set_moe_prune_v2(
+            self.fast_moe_prune_tau,
+            self.fast_moe_prune_tau_solo,
+            self.fast_moe_min_k,
+            self.fast_moe_edge_first,
+            self.fast_moe_edge_last,
+        );
+        self.ctx.set_qsa_topk(self.fast_qsa_top_k);
+    }
+
+    /// Install the packed 64 KiB 2-bit syntax/digit/operator token-lock table
+    /// (`0 = HARD_LOCK (0.0)`, `1 = TIGHT (0.35)`, `2 = NORMAL (1.0)`).
+    #[allow(dead_code)]
+    pub(crate) fn configure_token_lock_tiers(&mut self, tiers: &[u8]) {
+        self.token_lock_tiers.clear();
+        self.token_lock_tiers.extend_from_slice(tiers);
+        self.ctx.set_token_lock_tiers(&self.token_lock_tiers);
     }
 
     /// Register special tokens (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`,
@@ -2426,8 +2818,11 @@ impl Qwen4Engine {
                 }
             }
         }
-        self.ctx
-            .set_verify_relax(self.fast_relax_delta, &self.strict_tokens);
+        self.ctx.set_verify_relax_v2(
+            self.fast_relax_delta,
+            self.fast_gap_lock,
+            &self.strict_tokens,
+        );
     }
 
     pub fn dflash2_stats(&self) -> Option<Qwen4DFlash2Stats> {
@@ -2747,6 +3142,12 @@ impl Qwen4Engine {
             raw_surv_arr,
             neural_draft_ms,
         ) = {
+            let fast_active = self.fast_relax_delta > 0.0
+                || self.fast_moe_prune_tau > 0.0
+                || self.fast_moe_prune_tau_solo > 0.0
+                || self.fast_qsa_top_k > 0
+                || self.fast_vocab_cap > 0;
+            let fast_vocab_cap = self.fast_vocab_cap;
             let df = self.dflash2.as_mut().unwrap();
             df.model.observe_tokens(&[token]);
             df.hot_vocab.observe(&[token]);
@@ -2760,7 +3161,10 @@ impl Qwen4Engine {
                 .repacked_output_weight()
                 .map(|(ty, ptr, k, rows)| {
                     let eff_rows = if df.model.vocab_mode == model::dflash::DFlash2Vocab::Full {
-                        let r = df.hot_vocab.active_rows(rows);
+                        let mut r = df.hot_vocab.active_rows(rows);
+                        if fast_vocab_cap >= 8 && fast_vocab_cap < r {
+                            r = (fast_vocab_cap / 8) * 8;
+                        }
                         if r >= 8 {
                             r
                         } else {
@@ -2777,21 +3181,35 @@ impl Qwen4Engine {
                     }
                 });
 
+            let sam_min_match = if fast_active { 3 } else { 5 };
+            let ws_min_match = if fast_active { 4 } else { 6 };
             let (sam_hit, ws_sam_hit) = if df.sam_enabled {
-                try_sam_bypass(
+                try_sam_bypass_with_min_match(
                     &df.sam,
                     df.sam.len() == pos,
                     self.sam_scope.as_ref(),
                     tail_slice,
                     token,
+                    sam_min_match,
+                    ws_min_match,
                     sam_max_draft,
                     &mut df.sam_draft_buf,
                 )
             } else {
                 (false, false)
             };
+            let tool_jump_hit = if !sam_hit {
+                self.tool_call_jump.try_jump(
+                    df.sam.tokens(),
+                    tail_slice,
+                    sam_max_draft,
+                    &mut df.sam_draft_buf,
+                )
+            } else {
+                false
+            };
 
-            if sam_hit {
+            if sam_hit || tool_jump_hit {
                 let k = df
                     .sam_draft_buf
                     .len()
@@ -2835,9 +3253,11 @@ impl Qwen4Engine {
                 let mut copyro_arm: Option<model::dflash::CoPyroArm> = None;
                 let mut grafted_hybrid = false;
                 let b1_draft_ms;
+                let effective_two_block =
+                    df.two_block_enabled || (fast_active && !df.two_block_disabled_by_env);
                 let b1_cand_cap = if neural_max_draft < single_cap {
                     (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
-                } else if df.two_block_enabled && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY {
+                } else if effective_two_block && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY {
                     (budget * 2)
                         .clamp(16, model::dflash::TREE_DP_MAX_CAND)
                         .min(model::dflash::TREE_DP_MAX_CAND.saturating_sub(single_cap))
@@ -3046,14 +3466,16 @@ impl Qwen4Engine {
                         }
                         walk = par as usize;
                     }
-                    if self.spec_cost.inner().should_chain_second_block_cost(
-                        df.two_block_enabled,
-                        df.two_block_explicit,
-                        false,
+                    if should_chain_second_block_for_mode(
+                        self.spec_cost.inner(),
+                        fast_active,
+                        effective_two_block,
+                        df.two_block_explicit || fast_active,
                         budget,
                         s7,
                         b1_exp_toks,
                         b1_depth as usize + 1,
+                        b1_draft_ms,
                     ) && (d7_tok as usize) < self.logits.len()
                         && pos + (b1_depth as usize) + 1 < self.context
                     {
@@ -3210,14 +3632,17 @@ impl Qwen4Engine {
             for i in 0..na {
                 all_am[i] = am[i] as u32;
             }
-            let cm = walk_verified_tree_path_relaxed(
+            let cm = walk_verified_tree_path_relaxed_v2(
                 vslice,
                 pslice,
                 na,
                 |cur| all_am[cur],
                 self.fast_relax_delta,
+                self.fast_gap_lock,
                 &self.strict_tokens,
+                &self.token_lock_tiers,
                 |cur| self.ctx.verify_max_val(cur),
+                |cur| self.ctx.verify_second_val(cur),
                 |ln| self.ctx.verify_cand_val(ln),
                 &mut path,
                 &mut argmaxes,
@@ -3813,14 +4238,17 @@ impl Qwen4Engine {
             }
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
-            path_len = walk_verified_tree_path_relaxed(
+            path_len = walk_verified_tree_path_relaxed_v2(
                 vslice,
                 &parents[..n],
                 n,
                 |cur| am[cur] as u32,
                 self.fast_relax_delta,
+                self.fast_gap_lock,
                 &self.strict_tokens,
+                &self.token_lock_tiers,
                 |cur| self.ctx.verify_max_val(cur),
+                |cur| self.ctx.verify_second_val(cur),
                 |ln| self.ctx.verify_cand_val(ln),
                 &mut path,
                 &mut argmaxes,
@@ -3947,6 +4375,43 @@ impl Engine for Qwen4Engine {
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.configure_strict_tokens(ids);
+    }
+    #[cfg(feature = "npu-prefill")]
+    fn release_accelerators(&mut self) {
+        #[cfg(feature = "flash-npu")]
+        {
+            // Tear down in strict reverse dependency order so Hexagon FastRPC CDSP PDs close
+            // cleanly on SIGTERM before process exit:
+            // 1. Detach all NPU and routed-expert callbacks from `self.ctx`.
+            // SAFETY: setting callback function pointers to None / null is always safe.
+            unsafe {
+                self.ctx.set_npu_mm_fn(None, std::ptr::null_mut(), 0);
+                self.ctx.set_npu_hc_mix_fn(None, std::ptr::null_mut());
+                self.ctx.set_npu_hc_chain_fn(None, std::ptr::null_mut());
+                self.ctx.set_npu_shexp_chain_fn(None, std::ptr::null_mut());
+                self.ctx.set_npu_direct_act_fn(None, std::ptr::null_mut());
+                self.ctx.set_expert_fn(None, std::ptr::null_mut());
+            }
+            // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
+            if let Some(mut exp) = self._experts.take() {
+                exp.stop_prewarm();
+                // SAFETY: clearing verify drop handles and NPU raw pointer before dropping.
+                unsafe {
+                    exp.set_verify_drop_handles(
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    );
+                    exp.set_npu(std::ptr::null());
+                }
+                drop(exp);
+            }
+            // 3. Drop `_npu` so all Hexagon FastRPC CDSP sessions close cleanly.
+            if let Some(npu) = self._npu.take() {
+                drop(npu);
+                eprintln!("qwen4-npu: released Hexagon FastRPC CDSP sessions");
+            }
+        }
     }
     fn reset(&mut self) {
         self.ctx.clear();
@@ -6503,5 +6968,208 @@ mod tests {
             strict_v5_before.to_bits(),
             "fast observations must never drift strict verify latency curve"
         );
+    }
+
+    #[test]
+    fn v0511_gap12_adaptive_relax_and_2bit_token_lock_tiers() {
+        // Pack a 2-bit table covering tokens 0..128 with default tier 2 (NORMAL).
+        let mut tiers = vec![0xAAu8; 32]; // 0b10_10_10_10 -> NORMAL (2)
+        let set_tier = |tbl: &mut [u8], tok: u32, tr: u8| {
+            let bi = (tok as usize) >> 2;
+            let sh = ((tok as usize) & 3) * 2;
+            tbl[bi] = (tbl[bi] & !(3u8 << sh)) | ((tr & 3u8) << sh);
+        };
+        set_tier(&mut tiers, 10, 0); // HARD_LOCK (syntax/digit/op)
+        set_tier(&mut tiers, 20, 1); // TIGHT (0.35x)
+        set_tier(&mut tiers, 30, 2); // NORMAL (1.0x)
+
+        assert_eq!(token_lock_tier(10, &[], &tiers), 0);
+        assert_eq!(token_lock_tier(20, &[], &tiers), 1);
+        assert_eq!(token_lock_tier(30, &[], &tiers), 2);
+        // strict_tokens always forces tier 0 regardless of table.
+        assert_eq!(token_lock_tier(30, &[30], &tiers), 0);
+
+        // gap_lock = 2.0, relax_delta = 1.0:
+        // - pred=30 (NORMAL), cand=31 (NORMAL), gap12=0.5 -> gf = 1.0 - 0.25 = 0.75 -> delta_eff = 0.75
+        let d1 = effective_relax_delta(1.0, 2.0, 10.0, 9.5, 30, 31, &[], &tiers);
+        assert!((d1 - 0.75).abs() < 1e-6, "got {d1}");
+        // - gap12 = 1.8 -> gf = clamp(1 - 0.9, 0.25, 1.0) = 0.25 -> delta_eff = 0.25
+        let d2 = effective_relax_delta(1.0, 2.0, 10.0, 8.2, 30, 31, &[], &tiers);
+        assert!((d2 - 0.25).abs() < 1e-6, "got {d2}");
+        // - gap12 = 2.0 >= gap_lock -> locked (0.0)
+        assert_eq!(
+            effective_relax_delta(1.0, 2.0, 10.0, 8.0, 30, 31, &[], &tiers),
+            0.0
+        );
+        // - pred HARD_LOCK or cand HARD_LOCK -> 0.0
+        assert_eq!(
+            effective_relax_delta(1.0, 2.0, 10.0, 9.9, 10, 31, &[], &tiers),
+            0.0
+        );
+        assert_eq!(
+            effective_relax_delta(1.0, 2.0, 10.0, 9.9, 30, 10, &[], &tiers),
+            0.0
+        );
+        // - pred TIGHT (scale 0.35), gap12 = 0.0 -> delta_eff = 0.35
+        let d3 = effective_relax_delta(1.0, 2.0, 10.0, 10.0, 20, 31, &[], &tiers);
+        assert!((d3 - 0.35).abs() < 1e-6, "got {d3}");
+
+        // End-to-end tree walk with gap_lock + 2-bit tiers:
+        // Chain 0 -> 1(tok=31) -> 2(tok=32); node 0 pred=30 (max=10.0, sec=9.5, gap12=0.5),
+        // cand 1 has val 9.30 (diff = 0.70 <= delta_eff=0.75 -> accepted!).
+        let vtoks = [1i32, 31, 32];
+        let parents = [-1i32, 0, 1];
+        let max_v = [10.0f32, 10.0, 10.0];
+        let sec_v = [9.5f32, 7.0, 9.0]; // node 1 has gap12=3.0 >= gap_lock=2.0 -> locked!
+        let cand_v = [0.0f32, 9.30, 9.95]; // lane 2 diff=0.05 would relax without gap_lock!
+        let am = [30u32, 40, 50];
+        let mut path = [0i32; 4];
+        let mut out = Vec::new();
+        let cm = walk_verified_tree_path_relaxed_v2(
+            &vtoks,
+            &parents,
+            3,
+            |u| am[u],
+            1.0,
+            2.0,
+            &[],
+            &tiers,
+            |u| max_v[u],
+            |u| sec_v[u],
+            |ln| cand_v[ln],
+            &mut path,
+            &mut out,
+        );
+        assert_eq!(cm, 2, "node 0 relaxes to 1, node 1 is gap_locked -> stop");
+        assert_eq!(&path[..cm], &[0, 1]);
+        assert_eq!(out, vec![31, 40]);
+    }
+
+    #[test]
+    fn v0511_fast_two_block_unlock_sam3_and_hot_prefix_16k() {
+        assert_eq!(DFLASH2_DEFAULT_HOT_PREFIX, 16_384);
+
+        // 1. 2-block chaining unlock in :fast even when draft_ms = 6.5 (> 4.5) and s7 = 0.40 (>= 0.35).
+        let mut cost = model::dflash::SpecCostModel::new();
+        // Push draft_ms up to 6.5 ms where strict cost model refuses 2-block chaining.
+        for _ in 0..32 {
+            cost.observe_draft(6.5);
+        }
+        assert!(
+            !should_chain_second_block_for_mode(&cost, false, true, true, 16, 0.40, 4.5, 8, 6.5),
+            "strict mode must keep cost-model gate when draft_ms=6.5 and s7=0.40"
+        );
+        assert!(
+            should_chain_second_block_for_mode(&cost, true, true, true, 16, 0.40, 4.5, 8, 6.5),
+            "fast mode must unlock 2-block chaining (T=15) at draft_ms=6.5 <= 8.0 and s7=0.40 >= 0.35"
+        );
+        assert!(
+            !should_chain_second_block_for_mode(&cost, true, true, true, 16, 0.30, 4.5, 8, 6.5),
+            "fast mode must not chain when s7 < 0.35"
+        );
+        assert!(
+            !should_chain_second_block_for_mode(&cost, true, true, true, 16, 0.50, 4.5, 8, 8.5),
+            "fast mode must not chain when draft_ms > 8.0"
+        );
+
+        // 2. SAM_MIN_MATCH=3 in :fast vs 5 in :strict.
+        let mut sam = model::dflash::SuffixAutomaton::new();
+        // History: [100, 101, 102, 201, 202, 203, 204, 205] then repeat 3-token trigger [100, 101, 102].
+        for &tok in &[100u32, 101, 102, 201, 202, 203, 204, 205, 999, 100, 101] {
+            sam.extend(tok);
+        }
+        let mut out = Vec::new();
+        let (hit_strict, _) = try_sam_bypass_with_min_match(
+            &sam,
+            true,
+            None,
+            &[100, 101, 102],
+            102,
+            5,
+            6,
+            8,
+            &mut out,
+        );
+        assert!(
+            !hit_strict,
+            "3-token match must not trigger strict SAM (min=5)"
+        );
+        let (hit_fast, _) = try_sam_bypass_with_min_match(
+            &sam,
+            true,
+            None,
+            &[100, 101, 102],
+            102,
+            3,
+            4,
+            8,
+            &mut out,
+        );
+        assert!(hit_fast, "3-token match must trigger fast SAM (min=3)");
+        assert_eq!(&out[..4], &[201, 202, 203, 204]);
+    }
+
+    #[test]
+    fn v0511_tool_call_jump_forward_draft_and_hybrid_placement() {
+        // 1. Deterministic <tool_call> jump-forward draft table.
+        let tbl = ToolCallJumpTable {
+            rules: vec![
+                (vec![1000, 10], vec![1001, 1002]), // <tool_call>\n -> <function=
+                (vec![1000], vec![10, 1001, 1002]), // <tool_call> -> \n<function=
+                (vec![1010], vec![10, 1011]),       // </function> -> \n</tool_call>
+            ],
+            fn_prefix: vec![1001, 1002],
+            param_prefix: vec![10, 1003, 1004],
+            tag_close: vec![1005, 10],         // >\n
+            param_open_cont: vec![1003, 1004], // <parameter=
+        };
+        let history = vec![
+            1001, 1002, 500, 501, 1005, 10, // <function=read_file>\n
+            10, 1003, 1004, 600, 1005, 10, // \n<parameter=path>\n
+            999, 998, 1001, 1002, // current output ending in <function=
+        ];
+        let mut out = Vec::new();
+        assert!(tbl.try_jump(&history, &[55, 1000, 10], 8, &mut out));
+        assert_eq!(out, vec![1001, 1002]);
+        assert!(tbl.try_jump(&history, &[55, 1000], 8, &mut out));
+        assert_eq!(out, vec![10, 1001, 1002]);
+        assert!(tbl.try_jump(&history, &[55, 1001, 1002], 8, &mut out));
+        assert_eq!(out, vec![500, 501, 1005, 10, 1003, 1004]);
+        assert!(tbl.try_jump(&history, &[55, 10, 1003, 1004], 8, &mut out));
+        assert_eq!(out, vec![600, 1005, 10]);
+        assert!(!tbl.try_jump(&history, &[1, 2, 3], 8, &mut out));
+
+        // 2. Hybrid Prime-core placement prefers Prime cores (capacity=1024) over Efficiency (512).
+        let root = std::env::temp_dir().join(format!(
+            "oxe-qwen4-hybrid-placement-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // CPUs 0..4 efficiency (cap=512), CPUs 4..12 prime across two L2 clusters (cap=1024).
+        for id in 0..12usize {
+            let cdir = root.join(format!("cpu{id}"));
+            std::fs::create_dir_all(cdir.join("cache/index2")).unwrap();
+            let (cap, list) = if id < 4 {
+                ("512\n", "0-3\n")
+            } else if id < 8 {
+                ("1024\n", "4-7\n")
+            } else {
+                ("1024\n", "8-11\n")
+            };
+            std::fs::write(cdir.join("cpu_capacity"), cap).unwrap();
+            std::fs::write(cdir.join("cache/index2/shared_cpu_list"), list).unwrap();
+        }
+        let base: Vec<usize> = (0..12).collect();
+        let chosen = select_dflash2_pool_cpus(&root, &base, 6);
+        assert_eq!(chosen.len(), 6);
+        assert!(
+            chosen.iter().all(|&c| c >= 4),
+            "hybrid placement must pick Prime cores 4..12, got {chosen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
