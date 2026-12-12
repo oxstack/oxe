@@ -188,6 +188,7 @@ pub fn configured_local_engine(
         let fast_alias = fast_aliases.get(alias).cloned().flatten();
         let turbo_alias = turbo_aliases.get(alias).cloned().flatten();
         let fast_alias_launch = fast_alias.clone();
+        let turbo_alias_launch = turbo_alias.clone();
         let layout = layout.clone();
         let user = user.clone();
         models.push(LocalModel {
@@ -202,16 +203,11 @@ pub fn configured_local_engine(
                 let mut profile =
                     from_user_settings(&user, &layout, &alias_owned, port).map_err(|_| invalid())?;
                 crate::admission::bind_context(&mut profile.arguments, context)?;
-                if let Some(ref fa) = fast_alias_launch {
-                    if !profile.arguments.iter().any(|word| {
-                        word == "--fast-alias"
-                            || word.to_string_lossy().starts_with("--fast-alias=")
-                    }) {
-                        profile
-                            .arguments
-                            .extend(["--fast-alias".into(), fa.into()]);
-                    }
-                }
+                append_mode_aliases(
+                    &mut profile.arguments,
+                    fast_alias_launch.as_deref(),
+                    turbo_alias_launch.as_deref(),
+                );
                 // Check only at cold load/switch, before creating child authentication.
                 // Discovery never inspects weights or runs the engine.
                 let required = required_for_weights(&profile.model, &budget, context)?;
@@ -252,6 +248,27 @@ pub fn configured_local_engine(
         policy,
     )?))
 }
+fn append_mode_aliases(
+    arguments: &mut Vec<std::ffi::OsString>,
+    fast_alias: Option<&str>,
+    turbo_alias: Option<&str>,
+) {
+    if let Some(fa) = fast_alias {
+        if !arguments.iter().any(|word| {
+            word == "--fast-alias" || word.to_string_lossy().starts_with("--fast-alias=")
+        }) {
+            arguments.extend(["--fast-alias".into(), fa.into()]);
+        }
+    }
+    if let Some(ta) = turbo_alias {
+        if !arguments.iter().any(|word| {
+            word == "--turbo-alias" || word.to_string_lossy().starts_with("--turbo-alias=")
+        }) {
+            arguments.extend(["--turbo-alias".into(), ta.into()]);
+        }
+    }
+}
+
 fn required_for_weights(
     model: &std::path::Path,
     budget: &Value,
@@ -563,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn turbo_mode_and_turbo_alias_advertise_side_by_side_without_launching() {
+    fn turbo_mode_and_turbo_alias_advertise_side_by_side_and_forward_launch_arg() {
         let env = TestEnv::new();
         let mut local = settings();
         local["models"]["synthetic"]["fast_mode"] = serde_json::json!(true);
@@ -580,5 +597,27 @@ mod tests {
         assert_eq!(info.n_ctx, 4096);
         assert_eq!(info.max_output, 64);
         assert!(!private.exists());
+
+        // Verify both --fast-alias and --turbo-alias are appended (and deduplicated if present).
+        let mut args = vec![std::ffi::OsString::from("--ctx-size"), "4096".into()];
+        append_mode_aliases(&mut args, Some("synthetic:fast"), Some("synthetic:turbo"));
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            strs.windows(2)
+                .any(|w| w[0] == "--fast-alias" && w[1] == "synthetic:fast"),
+            "expected --fast-alias synthetic:fast in {strs:?}"
+        );
+        assert!(
+            strs.windows(2)
+                .any(|w| w[0] == "--turbo-alias" && w[1] == "synthetic:turbo"),
+            "expected --turbo-alias synthetic:turbo in {strs:?}"
+        );
+        // Calling again must not duplicate either flag.
+        let before = args.len();
+        append_mode_aliases(&mut args, Some("synthetic:fast"), Some("synthetic:turbo"));
+        assert_eq!(args.len(), before);
     }
 }
