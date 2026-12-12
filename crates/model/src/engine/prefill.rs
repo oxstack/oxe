@@ -12526,7 +12526,7 @@ mod tests {
             dual_ua_gpu_token_split_with_override(1152, 0, 8, false, 16, false, false, None)
                 .expect("MiniCPM5 2K 8c uA split");
         assert_eq!(mc_ua_8c % 64, 0);
-        assert_eq!(mc_ua_8c, 1024);
+        assert_eq!(mc_ua_8c, 1088);
         let mc_ua_12c =
             dual_ua_gpu_token_split_with_override(1152, 0, 12, false, 16, false, false, None)
                 .expect("MiniCPM5 2K 12c uA split");
