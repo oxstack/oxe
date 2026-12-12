@@ -12,7 +12,7 @@
 #include <qurt.h>
 #include <qurt_hvx.h>
 
-#define OXN_POOL_MAX_WORKERS 3u
+#define OXN_POOL_MAX_WORKERS 7u
 #define OXN_POOL_SIG_RUN     1u
 #define OXN_POOL_SIG_EXIT    2u
 
@@ -34,6 +34,8 @@ struct oxn_hvx_worker {
 struct oxn_hvx_pool {
     uint32_t n_workers;
     uint32_t active_workers;
+    uint32_t hvx_units;
+    uint32_t hw_threads;
     uint32_t enter_depth;
     uint32_t t0_hvx_depth;
     atomic_uint gen;
@@ -98,7 +100,18 @@ static inline int oxn_hvx_pool_init(struct oxn_hvx_pool *p, uint32_t max_workers
     qurt_sysenv_max_hthreads_t mh;
     mh.max_hthreads = 1;
     qurt_sysenv_get_max_hw_threads(&mh);
-    uint32_t want = mh.max_hthreads > 1 ? mh.max_hthreads - 1 : 0;
+    uint32_t hvx_u = ((uint32_t)qurt_hvx_get_units() >> 8) & 0xffu;
+    if (hvx_u == 0u) hvx_u = 4u; /* safe v73+ default */
+    p->hw_threads = mh.max_hthreads;
+    p->hvx_units  = hvx_u;
+
+    /* Spawn up to min(max_hw_threads - 1, hvx_units, max_workers, OXN_POOL_MAX_WORKERS):
+     * - 4-thread / 4-HVX v73: 3 HVX workers + T0 HVX (4 HVX total, 0 oversubscription).
+     * - 6-thread / 4-HVX v73: 4 HVX workers + dedicated non-HVX HMX/DMA T0 (all 4 HVX units
+     *   dequantize concurrently while T0 drives HMX+UDMA!).
+     * - 8-thread / 8-HVX v81: 7 HVX workers + T0 HVX (8 HVX total). */
+    uint32_t want = mh.max_hthreads > 1u ? mh.max_hthreads - 1u : 0u;
+    if (want > hvx_u) want = hvx_u;
     if (want > max_workers) want = max_workers;
     if (want > OXN_POOL_MAX_WORKERS) want = OXN_POOL_MAX_WORKERS;
 
@@ -211,11 +224,17 @@ static inline void oxn_hvx_pool_leave(struct oxn_hvx_pool *p) {
     p->active_workers = 0;
 }
 
-/* Re-entrant Thread-0 HVX lock so OXN_OP_BATCH holds HVX once across all sub-ops. */
+/* Re-entrant Thread-0 HVX lock so OXN_OP_BATCH holds HVX once across all sub-ops.
+ * In dedicated non-HVX T0 mode (active pool workers already own all hardware HVX units,
+ * e.g. 4 HVX workers on 6-thread/4-HVX Hexagon v73), returns 0 so T0 avoids oversubscribing
+ * HVX and drives HMX+UDMA uninterrupted while all hardware HVX units dequantize. */
 static inline int oxn_hvx_t0_lock(struct oxn_hvx_pool *p) {
     if (p && p->t0_hvx_depth > 0u) {
         p->t0_hvx_depth++;
         return 1;
+    }
+    if (p && p->enter_depth > 0u && p->hvx_units > 0u && p->active_workers >= p->hvx_units) {
+        return 0;
     }
     if (qurt_hvx_lock(QURT_HVX_MODE_128B) == 0) {
         if (p) p->t0_hvx_depth = 1u;
