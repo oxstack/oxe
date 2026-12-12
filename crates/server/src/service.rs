@@ -627,7 +627,7 @@ impl<E: Engine> State<E> {
     /// the template's own delimiter offsets (CACHE-PERFECT M1, `chat::request::template_marks`):
     /// delimiter text inside a message becomes delimiter tokens too, so it is never counted. The
     /// tokens are exactly `encode(prompt, true, true)`.
-    fn render(&self, pc: &PreparedChat) -> Rendered {
+    fn render(&self, pc: &PreparedChat, use_cache: bool) -> Rendered {
         let text = &pc.applied.prompt;
         // Avoid doubling BOS when the chat template already emitted `bos_token` (e.g. MiniCPM5).
         let add_special = !self
@@ -680,7 +680,11 @@ impl<E: Engine> State<E> {
         let mut cuts: Vec<usize> = starts.iter().chain(&ends).copied().collect();
         cuts.sort_unstable();
         cuts.dedup();
-        let (tokens, at) = self.encode_cuts_cached(text, add_special, &starts, &cuts);
+        let (tokens, at) = if use_cache {
+            self.encode_cuts_cached(text, add_special, &starts, &cuts)
+        } else {
+            self.tok.encode_cuts(text, add_special, true, &cuts)
+        };
         let tok_at = |b: usize| cuts.binary_search(&b).ok().and_then(|i| at[i]);
         let is = |b: usize, role: &str| text[b + chat::request::IM_START.len()..].starts_with(role);
         let msg_starts: Vec<usize> = starts.iter().filter_map(|&b| tok_at(b)).collect();
@@ -1314,6 +1318,11 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                     return Ok(json!({"budget_bytes": s.budget, "used_bytes": s.refresh_usage(), "freed_bytes": freed, "legacy_stores": if w.legacy_off.is_some() { "off" } else { "on" }}));
                 }
                 let scope = b.get("scope").and_then(Json::as_str).unwrap_or("all").to_string();
+                // Purge in-memory turn-prefix tokenization LRU so cleared sessions leave zero text behind.
+                st2.tok_cut_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
                 let s = w.states.as_mut().unwrap();
                 let other_model = b.get("model").and_then(Json::as_str).filter(|m| *m != s.ident.model_key());
                 if scope == "session" {
@@ -1422,7 +1431,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                     // `"count_only": true` (v0.2.0): the exact prompt length and the context size only; the
                     // count is the length of the same render `return_tokens` reports, nothing else
                     if b.get("count_only").and_then(Json::as_bool).unwrap_or(false) {
-                        let r = st.render(&pc);
+                        let r = st.render(&pc, false);
                         let mut out = json!({"n_prompt_tokens": r.tokens.len(), "n_ctx": st.n_ctx});
                         if b.get("echo").and_then(Json::as_bool).unwrap_or(false) {
                             let (sp, _) = st.splice(&r, &pc.inputs);
@@ -1435,7 +1444,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                         .and_then(Json::as_bool)
                         .unwrap_or(false)
                     {
-                        let r = st.render(&pc);
+                        let r = st.render(&pc, false);
                         out["generation_prompt"] =
                             Json::String(pc.applied.generation_prompt.clone());
                         out["msg_starts"] = json!(r.msg_starts);
@@ -1699,7 +1708,7 @@ fn spawn_idle_reprefill<E: Engine>(
             if flag.load(Ordering::Relaxed) || st2.reqs.load(Ordering::SeqCst) != req_no {
                 return;
             }
-            let r = st2.render(&pc);
+            let r = st2.render(&pc, true);
             let (toks, rep) = st2.splice(&r, &pc.inputs);
             let cut_raw = if is_tool_call {
                 if pc.inputs.add_generation_prompt {
@@ -2556,7 +2565,8 @@ async fn chat_completion<E: Engine>(
         );
     }
     let t_tok = std::time::Instant::now();
-    let rendered = st.render(&pc);
+    // Ephemeral requests must never read or populate the shared tokenization prefix cache.
+    let rendered = st.render(&pc, !ephemeral);
     // ECHO: earlier assistant turns as their exact generated ids (cache keeps every token); an
     // ephemeral request never looks at this machine's echo records (its prompt is the plain render)
     let (prompt, echo) = if ephemeral {
@@ -3262,6 +3272,36 @@ mod v055_idle_tool_call_tests {
             assert_eq!(got_at, want_at, "cut index mismatch for {text}");
         }
         assert!(st.tok_cut_cache.lock().unwrap().len() <= TOK_CUT_CACHE_CAP);
+
+        // 5b. Ephemeral requests (`X-Oxe-State-Policy: ephemeral`) must never read or populate
+        //     `tok_cut_cache` (Codex P1 review: no surviving ephemeral text or prefix timing oracle).
+        st.tok_cut_cache.lock().unwrap().clear();
+        let eph_body = serde_json::to_vec(&json!({
+            "model": "qwen4-local",
+            "messages": [{"role": "user", "content": "secret ephemeral prompt"}],
+            "max_tokens": 4,
+            "temperature": 0.0
+        }))
+        .unwrap();
+        let Reply::Json(200, _) = handle_hints(
+            st.clone(),
+            "POST",
+            "/v1/chat/completions",
+            "",
+            &eph_body,
+            None,
+            None,
+            true,
+            Hints::default(),
+        )
+        .await
+        else {
+            panic!("expected 200 on ephemeral chat request");
+        };
+        assert!(
+            st.tok_cut_cache.lock().unwrap().is_empty(),
+            "ephemeral chat request must not populate tok_cut_cache"
+        );
 
         // 6. Event-driven `cancel_on_close`: dropping `rx` triggers cancel immediately (< 50 ms).
         let (tx, rx) = mpsc::channel::<String>(8);
