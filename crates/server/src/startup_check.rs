@@ -167,6 +167,16 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_PF_GROUP_UNALIGNED", Kind::Bool01),
     ("OXE_PF_MMID_MIN", Kind::Uint(0, 64)),
     ("OXE_PF_ATTN_PB", Kind::Uint(1, 1 << 20)),
+    // Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`)
+    (
+        "OXE_NPU_ATTN",
+        Kind::Word(&[
+            "auto", "hybrid", "only", "hmx", "npu", "off", "0", "false", "no",
+        ]),
+    ),
+    ("OXE_NPU_ATTN_HYBRID_GPU_PERMILLE", Kind::Uint(0, 1000)),
+    ("OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE", Kind::Uint(0, 1000)),
+    ("OXE_NPU_ATTN_HYBRID_CPU_PERMILLE", Kind::Uint(0, 1000)),
     // v0.1.3 PREFILL-POLICY: prefill attention mode and what `auto` resolves to
     (
         "OXE_PF_ATTN",

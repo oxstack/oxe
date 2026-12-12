@@ -22,8 +22,9 @@ use std::time::Instant;
 use crate::tiles::{self, ActLayout, OutLayout};
 use crate::wfmt::{self, DenseWFmt, W8a8Mode, WFmt};
 use crate::{
-    Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeFfnArgs,
-    BATCH_MAX, GF_YCOL, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_X_TILES, W8A8_F_YCOL,
+    AttnFlags, AttnParams, Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args,
+    HcChainArgs, MoeFfnArgs, BATCH_MAX, GF_YCOL, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_X_TILES,
+    W8A8_F_YCOL,
 };
 
 /// Default activation buffer size per session (two buffers `a0`, `a1` are allocated per session).
@@ -589,6 +590,14 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// True if the underlying backend advertises `OXN_CAP_ATTN` (Wave 10 HMX FlashAttention-2).
+    pub fn supports_attn(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.be.supports_attn())
+            .unwrap_or(false)
+    }
+
     /// Fused in-VTCM HyperConnections chain: `Y = SiLU(scale * (X * W_down^T)) * W_up^T`.
     /// Returns an `NpuOut` with the exact `ycol=1` layout produced by [`NpuCtx::run`].
     pub fn run_hc_chain(
@@ -1105,6 +1114,108 @@ impl NpuCtx {
                 }));
             }
             Self::push_linear_cmds(down, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
+            let s = st.run_batch_cmds(session, &cmds)?;
+            (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
+        };
+        self.record_gemm_stats(ioctls, &s);
+        Ok(NpuOut {
+            ptr: out.ptr as *const u16,
+            lay: out_lay,
+        })
+    }
+
+    /// Execute Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`) on `session`.
+    pub fn run_attn(&self, session: usize, params: &AttnParams) -> Result<GemmStats, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        let s = {
+            let mut st = self
+                .backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            st.ensure_hold_session(session)?;
+            st.be.attn(session, params)?
+        };
+        self.record_gemm_stats(1, &s);
+        Ok(s)
+    }
+
+    /// Execute Wave 10 `OXN_OP_ATTN(OUT_HMX_TILES) -> out_proj` in a **single `OXN_OP_BATCH`
+    /// FastRPC ioctl** with zero intermediate DRAM writeback and zero host tile repack!
+    ///
+    /// `params` must have [`AttnFlags::OUT_HMX_TILES`] set and write into `mid_act` (typically
+    /// placed inside `sess.out` past the `out_proj` output region so `act[0]`/`act[1]` stay free),
+    /// immediately followed by `out_proj` reading `mid_act` and writing into `sess.out[0..]`.
+    pub fn run_attn_and_linear(
+        &self,
+        params: &AttnParams,
+        out_proj: &NpuLinear,
+        mid_act: &NpuAct,
+    ) -> Result<NpuOut, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        let session = out_proj.session;
+        if mid_act.session != session {
+            return Err("npu: chained attn -> out_proj session mismatch".into());
+        }
+        if !params.flags.contains(AttnFlags::OUT_HMX_TILES) {
+            return Err("npu: chained attn -> out_proj requires ATTN_F_OUT_HMX_TILES".into());
+        }
+        if params.o_slot != mid_act.slot || params.o_off != mid_act.buf_off {
+            return Err("npu: chained attn output slot/off must match mid_act".into());
+        }
+        let att_w = (params.hq as usize).saturating_mul(params.head_dim as usize);
+        if out_proj.k != out_proj.kc || out_proj.k != att_w {
+            return Err(format!(
+                "npu: chained attn -> out_proj requires single-chunk K == Hq*D (out_proj={}x{}/{}, Hq*D={})",
+                out_proj.o, out_proj.k, out_proj.kc, att_w
+            ));
+        }
+        let t_pad = (params.nq as usize).div_ceil(32) * 32;
+        if mid_act.lay.t_pad != t_pad
+            || mid_act.lay.k != out_proj.k
+            || mid_act.lay.kc != out_proj.kc
+        {
+            return Err(format!(
+                "npu: chained attn mid_act ({}x{}/{}) must match out_proj ({}x{}/{})",
+                mid_act.lay.t_pad, mid_act.lay.k, mid_act.lay.kc, t_pad, out_proj.k, out_proj.kc
+            ));
+        }
+        let out = self.sess[session].out;
+        let out_lay = OutLayout {
+            t_pad,
+            o: out_proj.o,
+            nchunks: 1,
+            ycol: true,
+        };
+        if out_lay.bytes() > out.len {
+            return Err(format!(
+                "npu: chained attn out_proj output ({} MiB) does not fit the {} MiB buffer",
+                out_lay.bytes() >> 20,
+                out.len >> 20
+            ));
+        }
+        if mid_act.slot == out.slot {
+            let m0 = mid_act.buf_off as usize;
+            let m1 = m0 + mid_act.lay.bytes();
+            if m0 < out_lay.bytes() && 0 < m1 {
+                return Err("npu: chained attn mid_act overlaps session output buffer".into());
+            }
+        }
+        let (s, ioctls) = {
+            let mut st = self
+                .backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            if !st.be.supports_attn() || !st.be.supports_batch() {
+                return Err("npu: backend lacks CAP_ATTN or CAP_BATCH".into());
+            }
+            let vtcm = st.be.vtcm_bytes() as usize;
+            let mut cmds = Vec::with_capacity(1 + out_proj.blobs.len());
+            cmds.push(BatchCmd::attn(params));
+            Self::push_linear_cmds(out_proj, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
             let s = st.run_batch_cmds(session, &cmds)?;
             (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
         };

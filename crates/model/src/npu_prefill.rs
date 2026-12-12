@@ -83,6 +83,76 @@ impl RecurrentMode {
     }
 }
 
+/// Execution policy for Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`),
+/// controlled via `OXE_NPU_ATTN=auto|hybrid|only|off` (default `auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NpuAttnMode {
+    /// Empirically fastest lossless mode per architecture/chunk size (auto-selected).
+    Auto,
+    /// 3-way `HMX || Adreno || CPU` DualPipe: Adreno runs a free prefix while HMX executes FFN,
+    /// and Hexagon `OXN_OP_ATTN` sweeps the remaining tail.
+    Hybrid,
+    /// 100% Hexagon HMX attention via single-ioctl `Attn(OUT_HMX_TILES) -> out_proj` chain.
+    Only,
+    /// Disable Wave 10 HMX attention (fall back to Wave 4 Adreno `vk_attn` / CPU).
+    Off,
+}
+
+impl NpuAttnMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Hybrid => "hybrid",
+            Self::Only => "only",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hybrid" => Self::Hybrid,
+            "only" | "hmx" | "npu" => Self::Only,
+            "off" | "0" | "false" | "no" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        #[cfg(test)]
+        if let Some(m) = TEST_NPU_ATTN_MODE.with(|c| c.get()) {
+            return m;
+        }
+        std::env::var("OXE_NPU_ATTN")
+            .map(|v| Self::parse(&v))
+            .unwrap_or(Self::Auto)
+    }
+}
+
+/// Zero-copy staging view into existing `act[act_buf_id]` (`Q` + optional `Gate`) and compact
+/// per-session `attn_kv` (`K`, `V`) buffers for Wave 10 `OXN_OP_ATTN = 19`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NpuAttnStaging {
+    pub session: usize,
+    pub q_slot: u32,
+    pub q_ptr: *mut u16,
+    pub q_off: u32,
+    pub gate_ptr: *mut u16,
+    pub gate_off: u32,
+    pub kv_slot: u32,
+    pub k_ptr: *mut u16,
+    pub k_off: u32,
+    pub v_ptr: *mut u16,
+    pub v_off: u32,
+    pub kv_stride_tok: usize,
+    pub kv_stride_elems: u32,
+    pub nq: usize,
+    pub hq: usize,
+    pub hkv: usize,
+    pub hd: usize,
+}
+unsafe impl Send for NpuAttnStaging {}
+unsafe impl Sync for NpuAttnStaging {}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub min_rows: usize,
@@ -188,6 +258,8 @@ pub struct Stats {
     pub batch_calls: u64,
     /// Number of speculative-verify dense HMX calls executed (`T >= NPU_DENSE_VERIFY_MIN_T`).
     pub verify_calls: u64,
+    /// Number of Wave 10 Hexagon HMX FlashAttention-2 (`OXN_OP_ATTN = 19`) calls executed.
+    pub attn_calls: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -453,6 +525,12 @@ impl Backend for BoundedBackend {
     }
     fn supports_moe_ffn_gather_rows(&mut self) -> bool {
         self.inner.supports_moe_ffn_gather_rows()
+    }
+    fn attn(&mut self, s: usize, a: &oxn::AttnParams) -> Result<oxn::GemmStats, String> {
+        self.inner.attn(s, a)
+    }
+    fn supports_attn(&mut self) -> bool {
+        self.inner.supports_attn()
     }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
         self.inner.set_resmode(s, hold)
@@ -2494,6 +2572,12 @@ enum BatchOut {
         /// Per-linear `(byte_offset_in_out, OutLayout)` in submission order.
         entries: Vec<(usize, oxn::tiles::OutLayout)>,
     },
+    /// Standalone Wave 10 `OXN_OP_ATTN` row-major FP16 `[nq, hq * D]` output in `sess.out`.
+    AttnF16 {
+        ptr: *const u16,
+        nq: usize,
+        att_w: usize,
+    },
 }
 unsafe impl Send for BatchOut {}
 unsafe impl Sync for BatchOut {}
@@ -2502,13 +2586,9 @@ impl BatchOut {
     #[inline]
     fn entry_ptr_lay(&self, idx: usize) -> Option<(*const u16, oxn::tiles::OutLayout)> {
         match self {
-            BatchOut::Single(_out) => {
-                if idx == 0 {
-                    // Single NpuOut is accessed via `NpuOut` methods directly; only used for batched.
-                    None
-                } else {
-                    None
-                }
+            BatchOut::Single(_) | BatchOut::AttnF16 { .. } => {
+                let _ = idx;
+                None
             }
             BatchOut::Batched { base, entries } => entries
                 .get(idx)
@@ -2721,7 +2801,22 @@ enum DenseJob {
         act: NpuAct,
         mid_act: NpuAct,
     },
+    /// Wave 10 standalone `OXN_OP_ATTN = 19` returning row-major FP16 `[nq, hq * D]` in `sess.out`.
+    Attn {
+        session: usize,
+        params: oxn::AttnParams,
+        out_ptr: *const u16,
+        nq: usize,
+        att_w: usize,
+    },
+    /// Wave 10 single-ioctl `OXN_OP_BATCH`: `Attn(OUT_HMX_TILES) -> out_proj` with zero DRAM writeback!
+    AttnOutProj {
+        params: oxn::AttnParams,
+        out_proj: NpuLinear,
+        mid_act: NpuAct,
+    },
 }
+unsafe impl Send for DenseJob {}
 
 #[derive(Default)]
 struct AsyncSlot {
@@ -2786,6 +2881,22 @@ pub(crate) struct Prefill {
     vtcm_bytes: usize,
     /// Per-session 4 KiB command-list buffer for `OXN_OP_BATCH` (`None` if unsupported/skipped).
     cmd_bufs: Arc<Vec<Option<oxn::Buf>>>,
+    /// True when the loaded backend advertises Wave 10 `OXN_CAP_ATTN` (`OXN_OP_ATTN = 19`).
+    attn_supported: bool,
+    /// Captured `OXE_NPU_ATTN` policy at prepare time (consistent across all worker threads, zero env lookups in hot loop).
+    attn_mode: NpuAttnMode,
+    /// Captured `OXE_NPU_ATTN_HYBRID_GPU_PERMILLE` override at prepare time.
+    attn_hybrid_gpu_permille: Option<usize>,
+    /// Captured `OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE` override at prepare time.
+    attn_hybrid_ua_gpu_permille: Option<usize>,
+    /// Captured `OXE_NPU_ATTN_HYBRID_CPU_PERMILLE` override at prepare time (3-way dense FFN CPU middle slice).
+    attn_hybrid_cpu_permille: Option<usize>,
+    /// Per-session compact shared `attn_kv` staging slot for `K` and `V` (`[hkv, kv_stride_tok, D]`).
+    /// `Q` (+ optional `Gate`) reuses `act[0]`/`act[1]`, and `O` reuses `sess.out`, keeping the
+    /// FastRPC slot overhead to at most 1 slot per session!
+    attn_kv_bufs: Vec<Option<oxn::Buf>>,
+    /// Count of Wave 10 `OXN_OP_ATTN` calls executed (standalone or chained with `out_proj`).
+    attn_calls: AtomicU64,
     // Keys are the immutable CPU WeightRef bases, not pointers into original GGUF.
     linears: HashMap<usize, NpuLinear>,
     // Keys are `(w_a.ptr, w_b.ptr)` for fused dense pairs (`attn_q+gate`, `ffn_gate+up`).
@@ -2890,6 +3001,76 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_DENSE_Q6K_MOE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    static TEST_NPU_ATTN_MODE: std::cell::Cell<Option<NpuAttnMode>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_NPU_ATTN_HYBRID_GPU_PERMILLE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_NPU_ATTN_HYBRID_UA_GPU_PERMILLE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestNpuAttnGuard {
+    prev_mode: Option<NpuAttnMode>,
+    prev_gpu_p: Option<usize>,
+    prev_ua_gpu_p: Option<usize>,
+}
+
+#[cfg(test)]
+impl TestNpuAttnGuard {
+    pub(crate) fn new(
+        mode: NpuAttnMode,
+        gpu_permille: Option<usize>,
+        ua_gpu_permille: Option<usize>,
+    ) -> Self {
+        let prev_mode = TEST_NPU_ATTN_MODE.with(|c| c.replace(Some(mode)));
+        let prev_gpu_p = TEST_NPU_ATTN_HYBRID_GPU_PERMILLE.with(|c| c.replace(gpu_permille));
+        let prev_ua_gpu_p =
+            TEST_NPU_ATTN_HYBRID_UA_GPU_PERMILLE.with(|c| c.replace(ua_gpu_permille));
+        Self {
+            prev_mode,
+            prev_gpu_p,
+            prev_ua_gpu_p,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestNpuAttnGuard {
+    fn drop(&mut self) {
+        TEST_NPU_ATTN_MODE.with(|c| c.set(self.prev_mode));
+        TEST_NPU_ATTN_HYBRID_GPU_PERMILLE.with(|c| c.set(self.prev_gpu_p));
+        TEST_NPU_ATTN_HYBRID_UA_GPU_PERMILLE.with(|c| c.set(self.prev_ua_gpu_p));
+    }
+}
+
+pub(crate) fn npu_attn_hybrid_gpu_permille_env() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(v) = TEST_NPU_ATTN_HYBRID_GPU_PERMILLE.with(|c| c.get()) {
+        return Some(v.min(1000));
+    }
+    std::env::var("OXE_NPU_ATTN_HYBRID_GPU_PERMILLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.min(1000))
+}
+
+pub(crate) fn npu_attn_hybrid_ua_gpu_permille_env() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(v) = TEST_NPU_ATTN_HYBRID_UA_GPU_PERMILLE.with(|c| c.get()) {
+        return Some(v.min(1000));
+    }
+    std::env::var("OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.min(1000))
+}
+
+pub(crate) fn npu_attn_hybrid_cpu_permille_env() -> Option<usize> {
+    std::env::var("OXE_NPU_ATTN_HYBRID_CPU_PERMILLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.min(1000))
 }
 
 /// Read opt-in `OXE_NPU_DENSE_Q6K_MOE` env switch (`"1"`/`"true"`/`"on"` enables; default off
@@ -3005,6 +3186,24 @@ impl Prefill {
                                 mid_act,
                             } => ctx
                                 .run_swiglu_and_down(&gate_up, &down, &act, &mid_act)
+                                .map(BatchOut::Single),
+                            DenseJob::Attn {
+                                session,
+                                params,
+                                out_ptr,
+                                nq,
+                                att_w,
+                            } => ctx.run_attn(session, &params).map(|_| BatchOut::AttnF16 {
+                                ptr: out_ptr,
+                                nq,
+                                att_w,
+                            }),
+                            DenseJob::AttnOutProj {
+                                params,
+                                out_proj,
+                                mid_act,
+                            } => ctx
+                                .run_attn_and_linear(&params, &out_proj, &mid_act)
                                 .map(BatchOut::Single),
                         };
                         let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -3283,6 +3482,11 @@ impl Prefill {
             cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
         let batch_supported = ctx.supports_batch();
         let swiglu_supported = !w8a8_active && batch_supported && ctx.supports_gemm_swiglu();
+        let attn_supported = ctx.supports_attn();
+        let attn_mode = NpuAttnMode::from_env();
+        let attn_hybrid_gpu_permille = npu_attn_hybrid_gpu_permille_env();
+        let attn_hybrid_ua_gpu_permille = npu_attn_hybrid_ua_gpu_permille_env();
+        let attn_hybrid_cpu_permille = npu_attn_hybrid_cpu_permille_env();
 
         // Query MoE hardware capabilities upfront so we know which layers fuse `shexp` into slot 0
         // (or run Q6_K dense FFNs natively via `OXN_OP_MOE_FFN`).
@@ -4340,6 +4544,35 @@ impl Prefill {
         }
         let cmd_bufs = Arc::new(cmd_bufs);
 
+        // Wave 10: Allocate at most 1 compact shared `attn_kv` staging slot per session ONLY when
+        // the loaded DSP skeleton advertises `CAP_ATTN` and the model has `head_dim == 128`
+        // attention layers (`Q`/`Gate` reuse `act[0]`/`act[1]`, `O` reuses `sess.out`).
+        // Refusal never poisons the session (cleanly falls back to Adreno `vk_attn` / CPU).
+        let mut attn_kv_bufs: Vec<Option<oxn::Buf>> = vec![None; ns];
+        let has_attn_128 = plan.desc.head_dim == oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            && plan
+                .desc
+                .layers
+                .iter()
+                .any(|&k| k == crate::desc::LayerKind::Attention);
+        if attn_supported && has_attn_128 {
+            let (kv_pref, kv_min) = if plan.desc.n_embd < 1024 {
+                (4usize << 20, 1usize << 20)
+            } else if plan.desc.has_moe_ffn() {
+                (16usize << 20, 4usize << 20)
+            } else {
+                (32usize << 20, 8usize << 20)
+            };
+            for (s_idx, entry) in attn_kv_bufs.iter_mut().enumerate() {
+                if pd_usage.out_buf(s_idx).is_some() && pd_usage.used_slots(s_idx) < oxn::MAX_SLOTS
+                {
+                    if let Ok(buf) = ctx.alloc_aux_buf_adaptive(s_idx, kv_pref, kv_min) {
+                        *entry = Some(buf);
+                    }
+                }
+            }
+        }
+
         // Stage 2: Allocate coalesced `MoeStaging` (`xyd` + `w` = 2 FastRPC slots, reclaiming 2
         // slots vs separate `x`/`w`/`y`/`d`) and optional zero-copy `rpcmem` hot-expert tier.
         // Refusal of optional MoE or hot-tier buffers NEVER poisons the dense NPU session!
@@ -4775,9 +5008,19 @@ impl Prefill {
                 "oxe: npu-prefill WARNING: {swiglu_split} swiglu_interleaved FFN(s) missed co-located down ({swiglu_ffns} active); falling back to unfused FFN on split blocks"
             );
         }
-        if moe.is_some() || native_quant_linears > 0 || w8a8_active || swiglu_ffns > 0 {
+        let attn_kv_sessions = attn_kv_bufs.iter().filter(|b| b.is_some()).count();
+        let attn_kv_mib: usize = attn_kv_bufs
+            .iter()
+            .filter_map(|b| b.as_ref().map(|x| x.len >> 20))
+            .sum();
+        if moe.is_some()
+            || native_quant_linears > 0
+            || w8a8_active
+            || swiglu_ffns > 0
+            || attn_kv_sessions > 0
+        {
             eprintln!(
-                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, swiglu={}, gather={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, swiglu={}, gather={}, attn={}/{} ({} MiB kv, mode={}), MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
                 cfg.weights,
                 linears.len(),
                 fused_linears.len(),
@@ -4786,6 +5029,10 @@ impl Prefill {
                 cmd_bufs.iter().any(|b| b.is_some()),
                 swiglu_ffns,
                 moe_gather_rows_supported,
+                attn_kv_sessions,
+                ns,
+                attn_kv_mib,
+                attn_mode.name(),
                 moe_q6k_supported,
                 moe_hot_slots_per_layer,
                 moe_hot_slabs,
@@ -4813,6 +5060,13 @@ impl Prefill {
             pd_usage,
             vtcm_bytes,
             cmd_bufs,
+            attn_supported,
+            attn_mode,
+            attn_hybrid_gpu_permille,
+            attn_hybrid_ua_gpu_permille,
+            attn_hybrid_cpu_permille,
+            attn_kv_bufs,
+            attn_calls: AtomicU64::new(0),
             linears,
             fused_linears,
             lm_head_ptr,
@@ -5836,6 +6090,7 @@ impl Prefill {
                     };
                     oxn::tiles::read_out_tile_rows_checked(ptr, &lay, rt, c0, nc, dst)
                 }
+                BatchOut::AttnF16 { .. } => false,
             }
         };
         let read_row = |row: usize, c0: usize, dst: &mut [f32]| -> bool {
@@ -5847,6 +6102,7 @@ impl Prefill {
                     };
                     oxn::tiles::read_out_row_checked(ptr, &lay, row, c0, dst)
                 }
+                BatchOut::AttnF16 { .. } => false,
             }
         };
 
@@ -5957,6 +6213,7 @@ impl Prefill {
                     };
                     oxn::tiles::read_out_tile_rows_checked(ptr, &lay, rt, c0, nc, dst)
                 }
+                BatchOut::AttnF16 { .. } => false,
             }
         };
         let read_row = |row: usize, c0: usize, dst: &mut [f32]| -> bool {
@@ -5968,6 +6225,7 @@ impl Prefill {
                     };
                     oxn::tiles::read_out_row_checked(ptr, &lay, row, c0, dst)
                 }
+                BatchOut::AttnF16 { .. } => false,
             }
         };
         if us.swiglu_interleaved {
@@ -6175,6 +6433,588 @@ impl Prefill {
         true
     }
 
+    // ------------------------------------------------------------ Wave 10 Hexagon HMX FlashAttention-2 API
+
+    /// True when the loaded backend advertises `CAP_ATTN` (`OXN_OP_ATTN = 19`) and at least one
+    /// session has a mapped `attn_kv` staging buffer.
+    #[inline]
+    pub(crate) fn has_attn(&self) -> bool {
+        self.attn_supported && self.attn_kv_bufs.iter().any(|b| b.is_some())
+    }
+
+    /// Current `OXE_NPU_ATTN` execution mode (`auto|hybrid|only|off`).
+    #[inline]
+    pub(crate) fn attn_mode(&self) -> NpuAttnMode {
+        self.attn_mode
+    }
+
+    /// Optional `OXE_NPU_ATTN_HYBRID_GPU_PERMILLE` override captured at prepare time.
+    #[inline]
+    pub(crate) fn attn_hybrid_gpu_permille(&self) -> Option<usize> {
+        self.attn_hybrid_gpu_permille
+    }
+
+    /// Optional `OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE` override captured at prepare time.
+    #[inline]
+    pub(crate) fn attn_hybrid_ua_gpu_permille(&self) -> Option<usize> {
+        self.attn_hybrid_ua_gpu_permille
+    }
+
+    /// Optional `OXE_NPU_ATTN_HYBRID_CPU_PERMILLE` override captured at prepare time.
+    #[inline]
+    pub(crate) fn attn_hybrid_cpu_permille(&self) -> Option<usize> {
+        self.attn_hybrid_cpu_permille
+    }
+
+    /// True when Wave 10 HMX FlashAttention-2 is supported, healthy, and not disabled by env.
+    #[inline]
+    pub(crate) fn attn_enabled(&self) -> bool {
+        self.has_attn() && !self.is_failed() && self.attn_mode() != NpuAttnMode::Off
+    }
+
+    /// Per-session activation staging buffer size in bytes (`act[0]` / `act[1]`).
+    #[inline]
+    pub(crate) fn act_bytes(&self) -> usize {
+        self.ctx.act_bytes()
+    }
+
+    /// Total Wave 10 `OXN_OP_ATTN` invocations completed (standalone + chained `Attn -> out_proj`).
+    #[inline]
+    pub(crate) fn attn_calls(&self) -> u64 {
+        self.attn_calls.load(Ordering::Relaxed)
+    }
+
+    /// Compute zero-copy staging pointers/offsets into `act[act_buf_id]` (`Q` + optional `Gate`)
+    /// and `attn_kv[session]` (`K`, `V`) for a Wave 10 `OXN_OP_ATTN` call.
+    /// Returns `None` if dims/bounds exceed the session's mapped staging buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attn_staging_for(
+        &self,
+        out_key: usize,
+        act_buf_id: usize,
+        nq: usize,
+        kv_stride_tok: usize,
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        gated: bool,
+    ) -> Option<NpuAttnStaging> {
+        if !self.attn_enabled()
+            || act_buf_id >= 2
+            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || nq == 0
+            || nq > 0xffff
+            || kv_stride_tok == 0
+            || kv_stride_tok > 0xffff
+            || hq == 0
+            || hq > 0xff
+            || hkv == 0
+            || hkv > 0xff
+            || !hq.is_multiple_of(hkv)
+        {
+            return None;
+        }
+        let session = self.linears.get(&out_key).map(|l| l.session).unwrap_or(0);
+        let act_buf = self.ctx.act_buf_info(session, act_buf_id).ok()?;
+        let kv_buf = self.attn_kv_bufs.get(session).copied().flatten()?;
+        let out_buf = self.pd_usage.out_buf(session)?;
+        let q_bytes = nq.checked_mul(hq)?.checked_mul(hd)?.checked_mul(2)?;
+        if q_bytes > out_buf.len {
+            return None;
+        }
+        let gate_off = if gated {
+            (q_bytes.checked_add(127)?) & !127
+        } else {
+            oxn::ATTN_GATE_NONE as usize
+        };
+        let q_total = if gated {
+            gate_off.checked_add(q_bytes)?
+        } else {
+            q_bytes
+        };
+        if q_total > act_buf.len {
+            return None;
+        }
+        let kv_stride_elems = kv_stride_tok.checked_mul(hd)?;
+        let k_bytes = hkv.checked_mul(kv_stride_elems)?.checked_mul(2)?;
+        let v_off = (k_bytes.checked_add(127)?) & !127;
+        let kv_total = v_off.checked_add(k_bytes)?;
+        if kv_total > kv_buf.len {
+            return None;
+        }
+        // SAFETY: `gate_off + q_bytes <= act_buf.len` and `v_off + k_bytes <= kv_buf.len`.
+        let gate_ptr = if gated {
+            unsafe { act_buf.ptr.add(gate_off) as *mut u16 }
+        } else {
+            std::ptr::null_mut()
+        };
+        let v_ptr = unsafe { kv_buf.ptr.add(v_off) as *mut u16 };
+        Some(NpuAttnStaging {
+            session,
+            q_slot: act_buf.slot,
+            q_ptr: act_buf.ptr as *mut u16,
+            q_off: 0,
+            gate_ptr,
+            gate_off: gate_off as u32,
+            kv_slot: kv_buf.slot,
+            k_ptr: kv_buf.ptr as *mut u16,
+            k_off: 0,
+            v_ptr,
+            v_off: v_off as u32,
+            kv_stride_tok,
+            kv_stride_elems: kv_stride_elems as u32,
+            nq,
+            hq,
+            hkv,
+            hd,
+        })
+    }
+
+    /// Compute a KV-only staging view into `attn_kv[session]` (no `Q`/`Gate` allocation) so
+    /// `uA att_prep` can still populate `K/V[0..p0+n_a)` zero-copy for `uB`'s HMX tail even when
+    /// `uA` itself runs 100% on Adreno GPU (`q_gpu_a == n_a`).
+    pub(crate) fn attn_kv_only_staging_for(
+        &self,
+        out_key: usize,
+        kv_stride_tok: usize,
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+    ) -> Option<NpuAttnStaging> {
+        if !self.attn_enabled()
+            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || kv_stride_tok == 0
+            || kv_stride_tok > 0xffff
+            || hq == 0
+            || hq > 0xff
+            || hkv == 0
+            || hkv > 0xff
+            || !hq.is_multiple_of(hkv)
+        {
+            return None;
+        }
+        let session = self.linears.get(&out_key).map(|l| l.session).unwrap_or(0);
+        let kv_buf = self.attn_kv_bufs.get(session).copied().flatten()?;
+        let kv_stride_elems = kv_stride_tok.checked_mul(hd)?;
+        let k_bytes = hkv.checked_mul(kv_stride_elems)?.checked_mul(2)?;
+        let v_off = (k_bytes.checked_add(127)?) & !127;
+        let kv_total = v_off.checked_add(k_bytes)?;
+        if kv_total > kv_buf.len {
+            return None;
+        }
+        // SAFETY: `v_off + k_bytes <= kv_buf.len`.
+        let v_ptr = unsafe { kv_buf.ptr.add(v_off) as *mut u16 };
+        Some(NpuAttnStaging {
+            session,
+            q_slot: 0,
+            q_ptr: std::ptr::null_mut(),
+            q_off: 0,
+            gate_ptr: std::ptr::null_mut(),
+            gate_off: oxn::ATTN_GATE_NONE,
+            kv_slot: kv_buf.slot,
+            k_ptr: kv_buf.ptr as *mut u16,
+            k_off: 0,
+            v_ptr,
+            v_off: v_off as u32,
+            kv_stride_tok,
+            kv_stride_elems: kv_stride_elems as u32,
+            nq: 0,
+            hq,
+            hkv,
+            hd,
+        })
+    }
+
+    /// Maximum query rows `nq` that fit in `act[act_buf_id]` (`Q` + optional `Gate`) and `sess.out`
+    /// for a single `OXN_OP_ATTN` tile (rounded down to a multiple of 32 when `>= 32`).
+    pub(crate) fn attn_max_nq(
+        &self,
+        out_key: usize,
+        act_buf_id: usize,
+        hq: usize,
+        hd: usize,
+        gated: bool,
+    ) -> usize {
+        if !self.attn_enabled()
+            || act_buf_id >= 2
+            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || hq == 0
+        {
+            return 0;
+        }
+        let session = self.linears.get(&out_key).map(|l| l.session).unwrap_or(0);
+        let Ok(act_buf) = self.ctx.act_buf_info(session, act_buf_id) else {
+            return 0;
+        };
+        let Some(out_buf) = self.pd_usage.out_buf(session) else {
+            return 0;
+        };
+        let row_bytes = hq.saturating_mul(hd).saturating_mul(2);
+        if row_bytes == 0 {
+            return 0;
+        }
+        let max_by_out = out_buf.len / row_bytes;
+        let max_by_act = if gated {
+            act_buf.len.saturating_sub(128) / row_bytes.saturating_mul(2)
+        } else {
+            act_buf.len / row_bytes
+        };
+        let raw = max_by_out
+            .min(max_by_act)
+            .min(self.cfg.max_rows)
+            .min(0xffff);
+        if raw >= 32 {
+            raw & !31
+        } else {
+            raw
+        }
+    }
+
+    /// True when `BatchOp::Attn(OUT_HMX_TILES) -> BatchOp::Gemm(out_proj)` fits in a single
+    /// `OXN_OP_BATCH` ioctl with `mid_act` placed inside `sess.out` past `out_proj`'s output.
+    pub(crate) fn attn_out_proj_fits(
+        &self,
+        out_key: usize,
+        nq: usize,
+        hq: usize,
+        hd: usize,
+    ) -> bool {
+        if !self.attn_enabled()
+            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || nq == 0
+            || nq > 0xffff
+            || nq > self.cfg.max_rows
+        {
+            return false;
+        }
+        let Some(lin) = self.linears.get(&out_key) else {
+            return false;
+        };
+        let session = lin.session;
+        if self.cmd_bufs.get(session).copied().flatten().is_none() {
+            return false;
+        }
+        let Some(out_buf) = self.pd_usage.out_buf(session) else {
+            return false;
+        };
+        if lin.k != lin.kc || lin.k != hq.saturating_mul(hd) {
+            return false;
+        }
+        if 1 + lin.blobs.len() > oxn::BATCH_MAX as usize {
+            return false;
+        }
+        let t_pad = (nq + 31) & !31;
+        let y_bytes = t_pad * lin.o * 2;
+        let mid_off = (y_bytes + 127) & !127;
+        let o_bytes = t_pad * lin.k * 2;
+        mid_off.saturating_add(o_bytes) <= out_buf.len
+    }
+
+    /// Thread-0 async launch of standalone `OXN_OP_ATTN = 19` returning FP16 `[nq, hq, D]` in `sess.out`.
+    /// Call `wait_dense_begin_unpack()` + `unpack_active_attn_f16()` + `finish_unpack_dense()`.
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` after all threads have finished staging `Q/(Gate)/K/V` into `staging`
+    /// and while no other dense job is in flight on `oxe-npu-rpc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn submit_attn(
+        &self,
+        staging: NpuAttnStaging,
+        nkv: usize,
+        q_pos0: usize,
+        scale: f32,
+        causal: bool,
+        gated: bool,
+    ) -> bool {
+        if !self.attn_enabled()
+            || nkv == 0
+            || nkv > staging.kv_stride_tok
+            || nkv > 0xffff
+            || q_pos0 > 0xffff
+        {
+            return false;
+        }
+        let Some(out_buf) = self.pd_usage.out_buf(staging.session) else {
+            return false;
+        };
+        let att_w = staging.hq * staging.hd;
+        let o_bytes = staging.nq * att_w * 2;
+        if o_bytes > out_buf.len {
+            return false;
+        }
+        let mut flags = oxn::AttnFlags::NONE;
+        if causal {
+            flags |= oxn::AttnFlags::CAUSAL;
+        }
+        if gated {
+            if staging.gate_ptr.is_null() {
+                return false;
+            }
+            flags |= oxn::AttnFlags::GATED;
+        }
+        let params = oxn::AttnParams {
+            q_slot: staging.q_slot,
+            q_off: staging.q_off,
+            kv_slot: staging.kv_slot,
+            k_off: staging.k_off,
+            v_off: staging.v_off,
+            o_slot: out_buf.slot,
+            o_off: 0,
+            gate_off: if gated {
+                staging.gate_off
+            } else {
+                oxn::ATTN_GATE_NONE
+            },
+            nq: staging.nq as u32,
+            nkv: nkv as u32,
+            hq: staging.hq as u32,
+            hkv: staging.hkv as u32,
+            q_pos0: q_pos0 as u32,
+            kv_head_stride_elems: staging.kv_stride_elems,
+            scale_f32_bits: scale.to_bits(),
+            flags,
+            head_dim: staging.hd as u32,
+        };
+        *self.in_flight_meta.get() = InFlightMeta {
+            n: staging.nq,
+            o: att_w,
+            o_a: att_w,
+            o_b: 0,
+            flops: 0,
+            was_batch: false,
+            swiglu_interleaved: false,
+        };
+        self.attn_calls.fetch_add(1, Ordering::Relaxed);
+        let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(!s.dense_in_flight && s.dense_job.is_none());
+        s.dense_result = None;
+        s.dense_in_flight = true;
+        s.dense_job = Some(DenseJob::Attn {
+            session: staging.session,
+            params,
+            out_ptr: out_buf.ptr as *const u16,
+            nq: staging.nq,
+            att_w,
+        });
+        self.async_cv.notify_all();
+        true
+    }
+
+    /// Thread-0 async launch of single-ioctl `OXN_OP_BATCH`:
+    /// `BatchOp::Attn(ATTN_F_OUT_HMX_TILES) -> BatchOp::Gemm(out_proj)` with zero DRAM writeback
+    /// and zero host `pack_active_slice`!
+    /// Call `wait_dense_begin_unpack()` + `unpack_active_single(dst, de, residual, tid, nth)` + `finish_unpack_dense()`.
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` after all threads have finished staging `Q/(Gate)/K/V` into `staging`
+    /// and while no other dense job is in flight on `oxe-npu-rpc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn submit_attn_and_out_proj(
+        &self,
+        out_key: usize,
+        staging: NpuAttnStaging,
+        nkv: usize,
+        q_pos0: usize,
+        scale: f32,
+        causal: bool,
+        gated: bool,
+    ) -> bool {
+        if !self.attn_out_proj_fits(out_key, staging.nq, staging.hq, staging.hd)
+            || nkv == 0
+            || nkv > staging.kv_stride_tok
+            || nkv > 0xffff
+            || q_pos0 > 0xffff
+        {
+            return false;
+        }
+        let Some(lin) = self.linears.get(&out_key) else {
+            return false;
+        };
+        if lin.session != staging.session {
+            return false;
+        }
+        let Some(out_buf) = self.pd_usage.out_buf(lin.session) else {
+            return false;
+        };
+        let t_pad = (staging.nq + 31) & !31;
+        let y_bytes = t_pad * lin.o * 2;
+        let mid_off = (y_bytes + 127) & !127;
+        let mid_act = match NpuAct::from_raw_prepacked_at(
+            out_buf,
+            mid_off as u32,
+            lin.session,
+            staging.nq,
+            lin.k,
+            lin.kc,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                self.latch_error(e);
+                return false;
+            }
+        };
+        let mut flags = oxn::AttnFlags::OUT_HMX_TILES;
+        if causal {
+            flags |= oxn::AttnFlags::CAUSAL;
+        }
+        if gated {
+            if staging.gate_ptr.is_null() {
+                return false;
+            }
+            flags |= oxn::AttnFlags::GATED;
+        }
+        let params = oxn::AttnParams {
+            q_slot: staging.q_slot,
+            q_off: staging.q_off,
+            kv_slot: staging.kv_slot,
+            k_off: staging.k_off,
+            v_off: staging.v_off,
+            o_slot: mid_act.slot,
+            o_off: mid_act.buf_off,
+            gate_off: if gated {
+                staging.gate_off
+            } else {
+                oxn::ATTN_GATE_NONE
+            },
+            nq: staging.nq as u32,
+            nkv: nkv as u32,
+            hq: staging.hq as u32,
+            hkv: staging.hkv as u32,
+            q_pos0: q_pos0 as u32,
+            kv_head_stride_elems: staging.kv_stride_elems,
+            scale_f32_bits: scale.to_bits(),
+            flags,
+            head_dim: staging.hd as u32,
+        };
+        *self.in_flight_meta.get() = InFlightMeta {
+            n: staging.nq,
+            o: lin.o,
+            o_a: lin.o,
+            o_b: 0,
+            flops: 2u64 * staging.nq as u64 * lin.k as u64 * lin.o as u64,
+            was_batch: true,
+            swiglu_interleaved: false,
+        };
+        self.attn_calls.fetch_add(1, Ordering::Relaxed);
+        let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(!s.dense_in_flight && s.dense_job.is_none());
+        s.dense_result = None;
+        s.dense_in_flight = true;
+        s.dense_job = Some(DenseJob::AttnOutProj {
+            params,
+            out_proj: lin.clone(),
+            mid_act,
+        });
+        self.async_cv.notify_all();
+        true
+    }
+
+    /// All threads cooperatively unpack standalone `DenseJob::Attn` row-major FP16 `[nq, hq * D]`
+    /// output into row-major FP32 `out` (`[nq, att_w]`), flagging any non-finite half value.
+    ///
+    /// # Safety
+    /// Called by all threads `0..nth` after `wait_dense_begin_unpack` + barrier.
+    pub(crate) unsafe fn unpack_active_attn_f16(&self, out: *mut f32, _tid: usize, _nth: usize) {
+        let us = &*self.unpack_slot.get();
+        if !us.ok {
+            return;
+        }
+        let Some(BatchOut::AttnF16 { ptr, nq, att_w }) = us.out else {
+            self.unpack_err.store(true, Ordering::Release);
+            return;
+        };
+        const ROW_CHUNK: usize = 8;
+        let total_chunks = nq.div_ceil(ROW_CHUNK);
+        let ctr = &self.unpack_tile_ctr.0;
+        loop {
+            let c = ctr.fetch_add(1, Ordering::Relaxed);
+            if c >= total_chunks {
+                break;
+            }
+            let r0 = c * ROW_CHUNK;
+            let r1 = (r0 + ROW_CHUNK).min(nq);
+            let n_elems = (r1 - r0) * att_w;
+            let src = std::slice::from_raw_parts(ptr.add(r0 * att_w), n_elems);
+            let dst = std::slice::from_raw_parts_mut(out.add(r0 * att_w), n_elems);
+            if src.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                self.unpack_err.store(true, Ordering::Release);
+                return;
+            }
+            oxn::tiles::halfs_to_f32s(src, dst);
+        }
+    }
+
+    /// Synchronous convenience wrapper for standalone `OXN_OP_ATTN` (tests / direct callers).
+    ///
+    /// # Safety
+    /// No other dense/attn job may be in flight on `oxe-npu-rpc`.
+    #[cfg(test)]
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) unsafe fn run_attn(
+        &self,
+        staging: NpuAttnStaging,
+        nkv: usize,
+        q_pos0: usize,
+        scale: f32,
+        causal: bool,
+        gated: bool,
+        dst_f32: &mut [f32],
+    ) -> Result<(), String> {
+        let att_w = staging.hq * staging.hd;
+        if dst_f32.len() < staging.nq * att_w {
+            return Err("npu attn: output slice too small".into());
+        }
+        if !self.submit_attn(staging, nkv, q_pos0, scale, causal, gated) {
+            return Err("npu attn: submit_attn rejected".into());
+        }
+        if !self.wait_dense_begin_unpack() {
+            return Err("npu attn: DSP execution failed".into());
+        }
+        self.unpack_active_attn_f16(dst_f32.as_mut_ptr(), 0, 1);
+        if !self.finish_unpack_dense(0) {
+            return Err("npu attn: nonfinite output".into());
+        }
+        Ok(())
+    }
+
+    /// Synchronous convenience wrapper for chained `Attn(OUT_HMX_TILES) -> out_proj` (tests / direct callers).
+    ///
+    /// # Safety
+    /// No other dense/attn job may be in flight on `oxe-npu-rpc`.
+    #[cfg(test)]
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) unsafe fn run_attn_and_out_proj(
+        &self,
+        out_key: usize,
+        staging: NpuAttnStaging,
+        nkv: usize,
+        q_pos0: usize,
+        scale: f32,
+        causal: bool,
+        gated: bool,
+        dst_f32: &mut [f32],
+        add_f32: Option<&[f32]>,
+    ) -> Result<(), String> {
+        let Some(lin) = self.linears.get(&out_key) else {
+            return Err("npu attn+out_proj: out_proj linear not on NPU".into());
+        };
+        if dst_f32.len() < staging.nq * lin.o {
+            return Err("npu attn+out_proj: output slice too small".into());
+        }
+        if !self.submit_attn_and_out_proj(out_key, staging, nkv, q_pos0, scale, causal, gated) {
+            return Err("npu attn+out_proj: submit_attn_and_out_proj rejected".into());
+        }
+        if !self.wait_dense_begin_unpack() {
+            return Err("npu attn+out_proj: DSP execution failed".into());
+        }
+        let add_ptr = add_f32.map_or(std::ptr::null(), |s| s.as_ptr());
+        self.unpack_active_single(dst_f32.as_mut_ptr(), lin.o, add_ptr, 0, 1);
+        if !self.finish_unpack_dense(0) {
+            return Err("npu attn+out_proj: nonfinite output".into());
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------ T=6..16 pure-dense speculative verify API
 
     /// True if `key` is placed as a single dense linear on the NPU.
@@ -6267,6 +7107,7 @@ impl Prefill {
                     let (ptr, lay) = bout.entry_ptr_lay(0).unwrap();
                     oxn::tiles::read_out_row_checked(ptr, &lay, ln, 0, out_row)
                 }
+                BatchOut::AttnF16 { .. } => false,
             };
             if !ok {
                 return Err("npu verify: nonfinite output".into());
@@ -6862,6 +7703,7 @@ impl Prefill {
         s.moe_zero_copy_experts = self.moe_zero_copy_experts.load(Ordering::Relaxed);
         s.batch_calls = self.batch_calls.load(Ordering::Relaxed);
         s.verify_calls = self.verify_calls.load(Ordering::Relaxed);
+        s.attn_calls = self.attn_calls();
         s.reserved_dma_bytes = self.pd_usage.reserved_bytes(0);
         s.pd_used_slots = self.pd_usage.used_slots(0);
         s.expert_units_started_during_shared = self.experts_during_shared.load(Ordering::Relaxed);
@@ -7077,6 +7919,13 @@ mod tests {
             pd_usage,
             vtcm_bytes: 8 << 20,
             cmd_bufs,
+            attn_supported: false,
+            attn_mode: NpuAttnMode::Off,
+            attn_hybrid_gpu_permille: None,
+            attn_hybrid_ua_gpu_permille: None,
+            attn_hybrid_cpu_permille: None,
+            attn_kv_bufs: Vec::new(),
+            attn_calls: AtomicU64::new(0),
             linears: HashMap::from([(1, linear)]),
             fused_linears: HashMap::new(),
             lm_head_ptr: None,
@@ -12133,5 +12982,516 @@ mod tests {
         drop(prep_step);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let (xf, yf) = (x as f64, y as f64);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        if na == 0.0 || nb == 0.0 {
+            1.0
+        } else {
+            dot / (na.sqrt() * nb.sqrt())
+        }
+    }
+
+    #[test]
+    fn v0514_t2_npu_attn_minicpm5_gqa16_gated_only_and_hybrid_parity() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 2-layer MiniCPM5 MoE model with REAL `head_dim = 128`, `GQA = 16` (`nh = 16, nkv = 1`),
+        // separate `attn_gate.weight` (`ATTN_F_GATED`), and F16 KV cache!
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0514-t2-minicpm5-attn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_gqa16.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "minicpm5_moe";
+        let (vocab, e, nh, nkvh, hd, ffe, ne, ku, nl) =
+            (64u64, 512u64, 16u64, 1u64, 128u64, 256u64, 4u64, 2u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", nl as u32),
+            ("embedding_length", e as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("expert_count", ne as u32),
+            ("expert_used_count", ku as u32),
+            ("expert_shared_count", 1u32),
+            ("expert_feed_forward_length", ffe as u32),
+            ("expert_shared_feed_forward_length", ffe as u32),
+            ("expert_gating_func", 2u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 101);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 102);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q8_0, 103);
+        for l in 0..nl {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let s = 3100 * (l + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 1);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q4_K, s + 2);
+            w.tensor(&p("attn_gate.weight"), &[e, aw], GgmlType::Q4_K, s + 3);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q4_K, s + 4);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q4_K, s + 5);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q4_K, s + 6);
+            w.tensor(&p("ffn_gate_inp.weight"), &[e, ne], GgmlType::F32, s + 7);
+            w.tensor(&p("exp_probs_b.bias"), &[ne], GgmlType::F32, s + 14);
+            w.tensor(
+                &p("ffn_gate_exps.weight"),
+                &[e, ffe, ne],
+                GgmlType::Q4_K,
+                s + 8,
+            );
+            w.tensor(
+                &p("ffn_up_exps.weight"),
+                &[e, ffe, ne],
+                GgmlType::Q4_K,
+                s + 9,
+            );
+            w.tensor(
+                &p("ffn_down_exps.weight"),
+                &[ffe, e, ne],
+                GgmlType::Q4_K,
+                s + 10,
+            );
+            w.tensor(
+                &p("ffn_gate_shexp.weight"),
+                &[e, ffe],
+                GgmlType::Q4_K,
+                s + 11,
+            );
+            w.tensor(&p("ffn_up_shexp.weight"), &[e, ffe], GgmlType::Q4_K, s + 12);
+            w.tensor(
+                &p("ffn_down_shexp.weight"),
+                &[ffe, e],
+                GgmlType::Q4_K,
+                s + 13,
+            );
+        }
+        // Keep Q4_K block scales moderate so activations stay well within FP16 range.
+        let small_d_q4 = [0x18u8, 0x10];
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q4_K {
+                for blk in data.chunks_mut(144) {
+                    blk[0..2].copy_from_slice(&small_d_q4);
+                    blk[2..4].copy_from_slice(&small_d_q4);
+                }
+            }
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Box::leak(Box::new(
+            crate::plan::Plan::build(&g.header, &desc, 2, 512).unwrap(),
+        ));
+        let ws = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g,
+                plan,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g = gguf::Gguf::open(&path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt = EngineOptions {
+            verify_lanes: 8,
+            mtp: None,
+            kv_type: Some(crate::engine::KvType::F16),
+        };
+
+        let mk_eng = |caps: u32| -> Engine<'_> {
+            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt).unwrap();
+            eng.set_dual_microbatch(Some(true));
+            eng.enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+
+        // 256-token chunk (DualPipe `uA=128, uB=128`) followed by 64-token tail chunk (`p0=256`,
+        // exercising single-batch `p0 > 0` F16 prefix K copy + NEON V^T -> V transpose!).
+        let toks_c1: Vec<u32> = (0..256).map(|i| ((i * 17 + 5) % 64) as u32).collect();
+        let toks_c2: Vec<u32> = (0..64).map(|i| ((i * 23 + 11) % 64) as u32).collect();
+
+        // 1. Baseline: Wave 9 skeleton (`!CAP_ATTN`, clean fallback, zero `attn_calls`).
+        let eng_w9 = mk_eng(oxn::CAPS_ALL & !oxn::CAP_ATTN);
+        let tok_w9_c1 = eng_w9.prefill(&pool, &toks_c1, 256).unwrap();
+        let log_w9_c1 = eng_w9.logits().to_vec();
+        let tok_w9_c2 = eng_w9.prefill(&pool, &toks_c2, 64).unwrap();
+        let log_w9_c2 = eng_w9.logits().to_vec();
+        let st_w9 = eng_w9.npu_prefill_stats().unwrap();
+        assert!(st_w9.first_error.is_none(), "{:?}", st_w9.first_error);
+        assert_eq!(
+            st_w9.attn_calls, 0,
+            "Wave 9 skeleton must not call OXN_OP_ATTN"
+        );
+
+        // 2. Wave 10 Mode 1 (`Only`: 100% HMX `Attn(OUT_HMX_TILES) -> out_proj`).
+        {
+            let _guard = TestNpuAttnGuard::new(NpuAttnMode::Only, None, None);
+            let eng_only = mk_eng(oxn::CAPS_ALL);
+            let tok_only_c1 = eng_only.prefill(&pool, &toks_c1, 256).unwrap();
+            let log_only_c1 = eng_only.logits().to_vec();
+            let tok_only_c2 = eng_only.prefill(&pool, &toks_c2, 64).unwrap();
+            let log_only_c2 = eng_only.logits().to_vec();
+            let st_only = eng_only.npu_prefill_stats().unwrap();
+            assert!(st_only.first_error.is_none(), "{:?}", st_only.first_error);
+            // 2 layers * 2 microbatches (chunk 1) + 2 layers * 1 single-batch (chunk 2) = 6 calls!
+            assert_eq!(
+                st_only.attn_calls, 6,
+                "expected 6 OXN_OP_ATTN calls in Only mode, got {}",
+                st_only.attn_calls
+            );
+            let cos1 = cosine_sim(&log_w9_c1, &log_only_c1);
+            let cos2 = cosine_sim(&log_w9_c2, &log_only_c2);
+            assert!(cos1 >= 0.9999, "MiniCPM5 Only chunk1 cos={cos1:.6}");
+            assert!(
+                cos2 >= 0.9999,
+                "MiniCPM5 Only chunk2 (p0=256) cos={cos2:.6}"
+            );
+            assert_eq!(
+                tok_only_c1, tok_w9_c1,
+                "MiniCPM5 Only chunk1 argmax mismatch"
+            );
+            assert_eq!(
+                tok_only_c2, tok_w9_c2,
+                "MiniCPM5 Only chunk2 argmax mismatch"
+            );
+        }
+
+        // 3. Wave 10 Mode 2 (`Hybrid`: 3-way split `uA` & `uB` via `test_force_vk_dual`).
+        {
+            let _guard = TestNpuAttnGuard::new(NpuAttnMode::Hybrid, Some(500), Some(500));
+            let eng_hyb = mk_eng(oxn::CAPS_ALL);
+            let _vk_guard = eng_hyb.test_force_vk_dual();
+            let tok_hyb_c1 = eng_hyb.prefill(&pool, &toks_c1, 256).unwrap();
+            let log_hyb_c1 = eng_hyb.logits().to_vec();
+            let tok_hyb_c2 = eng_hyb.prefill(&pool, &toks_c2, 64).unwrap();
+            let log_hyb_c2 = eng_hyb.logits().to_vec();
+            let st_hyb = eng_hyb.npu_prefill_stats().unwrap();
+            assert!(st_hyb.first_error.is_none(), "{:?}", st_hyb.first_error);
+            assert_eq!(
+                st_hyb.attn_calls, 6,
+                "expected 6 OXN_OP_ATTN calls in Hybrid mode (2L*(uA+uB) + 2L tail), got {}",
+                st_hyb.attn_calls
+            );
+            let cos1 = cosine_sim(&log_w9_c1, &log_hyb_c1);
+            let cos2 = cosine_sim(&log_w9_c2, &log_hyb_c2);
+            assert!(cos1 >= 0.9999, "MiniCPM5 Hybrid chunk1 cos={cos1:.6}");
+            assert!(
+                cos2 >= 0.9999,
+                "MiniCPM5 Hybrid chunk2 (p0=256) cos={cos2:.6}"
+            );
+            assert_eq!(
+                tok_hyb_c1, tok_w9_c1,
+                "MiniCPM5 Hybrid chunk1 argmax mismatch"
+            );
+            assert_eq!(
+                tok_hyb_c2, tok_w9_c2,
+                "MiniCPM5 Hybrid chunk2 argmax mismatch"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0514_t2_npu_attn_nanbeige_gqa6_kv8_only_and_hybrid_parity() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 2-block 2-loop (4 layers) Nanbeige Q6_K model with REAL `head_dim = 128`,
+        // `GQA = 6` (`nh = 12, nkv = 2`), `KV8` cache, and `ns = 2` multi-session placement!
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0514-t2-nanbeige-attn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_gqa6_kv8.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 512u64, 12u64, 2u64, 128u64, 512u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 201);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 202);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 203);
+        for blk in 0..n_blocks {
+            let p = |s: &str| format!("blk.{blk}.{s}");
+            let s = 4100 * (blk + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q6_K, s + 8);
+        }
+        let small_d_q6 = [0x18u8, 0x10];
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d_q6);
+                }
+            }
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Box::leak(Box::new(
+            crate::plan::Plan::build(&g.header, &desc, 2, 512).unwrap(),
+        ));
+        let ws = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g,
+                plan,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g = gguf::Gguf::open(&path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt = EngineOptions {
+            verify_lanes: 8,
+            mtp: None,
+            kv_type: Some(crate::engine::KvType::KV8),
+        };
+
+        let mk_eng = |caps: u32| -> Engine<'_> {
+            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt).unwrap();
+            eng.set_dual_microbatch(Some(true));
+            eng.enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 2, caps)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+
+        let toks_c1: Vec<u32> = (0..256).map(|i| ((i * 19 + 3) % 64) as u32).collect();
+        let toks_c2: Vec<u32> = (0..64).map(|i| ((i * 29 + 7) % 64) as u32).collect();
+
+        // 1. Baseline: `OXE_NPU_ATTN=off`
+        let (tok_off_c1, log_off_c1, tok_off_c2, log_off_c2) = {
+            let _guard = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
+            let eng_off = mk_eng(oxn::CAPS_ALL);
+            let t1 = eng_off.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng_off.logits().to_vec();
+            let t2 = eng_off.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng_off.logits().to_vec();
+            let st = eng_off.npu_prefill_stats().unwrap();
+            assert!(st.first_error.is_none(), "{:?}", st.first_error);
+            assert_eq!(st.attn_calls, 0);
+            (t1, l1, t2, l2)
+        };
+
+        // 2. Wave 10 Mode 1 (`Only`): 4 layers * 2 microbatches + 4 layers * 1 tail = 12 calls!
+        {
+            let _guard = TestNpuAttnGuard::new(NpuAttnMode::Only, None, None);
+            let eng_only = mk_eng(oxn::CAPS_ALL);
+            let t1 = eng_only.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng_only.logits().to_vec();
+            let t2 = eng_only.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng_only.logits().to_vec();
+            let st = eng_only.npu_prefill_stats().unwrap();
+            assert!(st.first_error.is_none(), "{:?}", st.first_error);
+            assert_eq!(st.attn_calls, 12);
+            let cos1 = cosine_sim(&log_off_c1, &l1);
+            let cos2 = cosine_sim(&log_off_c2, &l2);
+            // Note: `OXN_OP_ATTN` writes freshly computed FP16 K/V for `[p0..p0+n)` (strictly higher
+            // fidelity than Q8_0 KV8!), so vs KV8 baseline cosine reflects Q8_0 noise (~0.9998+).
+            // Also verify `>= 0.9999` vs exact F16 KV reference below!
+            assert!(cos1 >= 0.9995, "Nanbeige Only chunk1 vs KV8 cos={cos1:.6}");
+            assert!(
+                cos2 >= 0.9995,
+                "Nanbeige Only chunk2 (p0=256 KV8) cos={cos2:.6}"
+            );
+            assert_eq!(t1, tok_off_c1, "Nanbeige Only chunk1 argmax mismatch");
+            assert_eq!(t2, tok_off_c2, "Nanbeige Only chunk2 argmax mismatch");
+        }
+
+        // 2b. Verify `>= 0.9999` cosine vs exact F16 KV reference on chunk 1 (`p0=0`)!
+        {
+            let eopt_f16 = EngineOptions {
+                verify_lanes: 8,
+                mtp: None,
+                kv_type: Some(crate::engine::KvType::F16),
+            };
+            let _g_off = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
+            let mut eng_f16 = Engine::with_options(plan, ws, ecfg.clone(), eopt_f16).unwrap();
+            eng_f16.set_dual_microbatch(Some(true));
+            eng_f16
+                .enable_npu_prefill(
+                    &g,
+                    &ws.info.model_sha256,
+                    Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 2, oxn::CAPS_ALL)),
+                    Config {
+                        pack_threads: 2,
+                        weights: WFmt::W8,
+                        ..Default::default()
+                    },
+                    pool.cpus(),
+                )
+                .unwrap();
+            let t_f16 = eng_f16.prefill(&pool, &toks_c1, 256).unwrap();
+            let l_f16 = eng_f16.logits().to_vec();
+            drop(_g_off);
+            let _g_only = TestNpuAttnGuard::new(NpuAttnMode::Only, None, None);
+            let eng_only_kv8 = mk_eng(oxn::CAPS_ALL);
+            let t_only = eng_only_kv8.prefill(&pool, &toks_c1, 256).unwrap();
+            let l_only = eng_only_kv8.logits().to_vec();
+            let cos_f16 = cosine_sim(&l_f16, &l_only);
+            assert!(
+                cos_f16 >= 0.9999,
+                "Nanbeige Only (KV8) vs exact F16 KV ref cos={cos_f16:.6}"
+            );
+            assert_eq!(t_only, t_f16, "Nanbeige Only vs F16 ref argmax mismatch");
+        }
+
+        // 3. Wave 10 Mode 2 (`Hybrid`): `uA` 100% GPU (`ua_permille=1000`, testing KV-only staging!)
+        //    + `uB` 45% GPU / 55% HMX (`ub_permille=450`) -> 4 layers * 1 (`uB`) + 4 layers * 1 tail = 8 calls!
+        {
+            let _guard = TestNpuAttnGuard::new(NpuAttnMode::Hybrid, Some(450), Some(1000));
+            let eng_hyb = mk_eng(oxn::CAPS_ALL);
+            let _vk_guard = eng_hyb.test_force_vk_dual();
+            let t1 = eng_hyb.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng_hyb.logits().to_vec();
+            let t2 = eng_hyb.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng_hyb.logits().to_vec();
+            let st = eng_hyb.npu_prefill_stats().unwrap();
+            assert!(st.first_error.is_none(), "{:?}", st.first_error);
+            assert_eq!(
+                st.attn_calls, 8,
+                "expected 8 OXN_OP_ATTN calls (4L uB-only + 4L tail), got {}",
+                st.attn_calls
+            );
+            let cos1 = cosine_sim(&log_off_c1, &l1);
+            let cos2 = cosine_sim(&log_off_c2, &l2);
+            assert!(
+                cos1 >= 0.9995,
+                "Nanbeige Hybrid chunk1 vs KV8 cos={cos1:.6}"
+            );
+            assert!(
+                cos2 >= 0.9995,
+                "Nanbeige Hybrid chunk2 (p0=256 KV8) cos={cos2:.6}"
+            );
+            assert_eq!(t1, tok_off_c1, "Nanbeige Hybrid chunk1 argmax mismatch");
+            assert_eq!(t2, tok_off_c2, "Nanbeige Hybrid chunk2 argmax mismatch");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0514_t2_npu_attn_mode_parsing_and_wave9_compat() {
+        assert_eq!(NpuAttnMode::parse("auto"), NpuAttnMode::Auto);
+        assert_eq!(NpuAttnMode::parse("AUTO"), NpuAttnMode::Auto);
+        assert_eq!(NpuAttnMode::parse("hybrid"), NpuAttnMode::Hybrid);
+        assert_eq!(NpuAttnMode::parse("only"), NpuAttnMode::Only);
+        assert_eq!(NpuAttnMode::parse("off"), NpuAttnMode::Off);
+        assert_eq!(NpuAttnMode::parse("0"), NpuAttnMode::Off);
+        assert_eq!(NpuAttnMode::parse("false"), NpuAttnMode::Off);
+        assert_eq!(NpuAttnMode::parse("unknown"), NpuAttnMode::Auto);
     }
 }

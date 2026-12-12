@@ -1144,7 +1144,12 @@ pub(crate) fn compute_dual_na(
                 if arch == "nanbeige" {
                     p.dense_dual_fits(biased, nb)
                 } else {
-                    biased >= p.min_rows() && nb >= p.min_rows() && n <= p.max_rows()
+                    // Wave 10: MiniCPM5 gated `Q + Gate` (`biased * 32 * 128 * 2 * 2 = biased * 16384`)
+                    // lives inside `act[0]` (`16 MiB` -> max `1024` tokens). Keep balanced `1024/1024`
+                    // when `OXN_OP_ATTN` is enabled so zero-copy `Attn -> out_proj` fits `act[0]`.
+                    let attn_q_ok =
+                        !p.attn_enabled() || biased.saturating_mul(16384) <= p.act_bytes();
+                    attn_q_ok && biased >= p.min_rows() && nb >= p.min_rows() && n <= p.max_rows()
                 }
             });
             if fits {
@@ -1433,6 +1438,130 @@ pub(crate) fn dual_ub_gpu_token_split(
     )
 }
 
+/// Wave 10 resolved attention execution plan for one layer of `pf_layer_dual`.
+#[cfg(feature = "npu-prefill")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DualAttnPlan {
+    /// Legacy Wave 4/9 path (Adreno `vk_attn` + Oryon CPU tail, or CPU-only when `!vk_dual`).
+    Legacy,
+    /// Mode 1 (`only`): 100% Hexagon HMX FlashAttention-2 with zero-copy single-ioctl
+    /// `BatchOp::Attn(ATTN_F_OUT_HMX_TILES) -> BatchOp::Gemm(out_proj)`!
+    NpuOnly,
+    /// Mode 2 (`hybrid`): 3-way `HMX || Adreno || CPU` DualPipe.
+    /// - `uA`: Adreno `[0..q_gpu_a)`, and either Oryon CPU `[q_gpu_a..n_a)` (`ua_use_cpu_tail`,
+    ///   hidden inside `uB FFN` on Dense FFN models!) or Hexagon HMX `[q_gpu_a..n_a)`.
+    /// - `uB`: Adreno `[0..q_gpu_b)` || Oryon CPU `[q_gpu_b..q_gpu_b + q_cpu_b)` (both hidden
+    ///   inside `uA FFN`!), then Hexagon HMX `OXN_OP_ATTN` sweeps `[q_gpu_b + q_cpu_b..n_b)`!
+    NpuHybrid {
+        q_gpu_a: usize,
+        q_gpu_b: usize,
+        q_cpu_b: usize,
+        ua_use_cpu_tail: bool,
+    },
+}
+
+/// Compute `(q_gpu_a, q_gpu_b, q_cpu_b, ua_use_cpu_tail)` token-range splits for Wave 10 Mode 2
+/// (`hybrid`: 3-way `Adreno || Oryon-CPU || Hexagon-HMX` DualPipe).
+///
+/// - On MoE (`MiniCPM5`), Oryon CPU is busy with `uA MoE` (`moe_tail` + staging), so `q_cpu_b = 0`
+///   and Adreno runs `~75%` of `uB` for free during `uA MoE` while HMX sweeps the remaining `~25%`.
+/// - On Dense FFN (`Nanbeige`), Oryon CPU is completely free during `ffn_swiglu_uA` (`~30 ms`),
+///   so Adreno (`~45%`) AND Oryon CPU (`~30%`) BOTH run in parallel with `ffn_swiglu_uA` for free,
+///   leaving only `~25%` for Hexagon HMX `OXN_OP_ATTN` (`~8 ms`)!
+#[cfg(feature = "npu-prefill")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn dual_npu_hybrid_splits(
+    n_a: usize,
+    n_b: usize,
+    p0: usize,
+    nth: usize,
+    is_dense_ffn: bool,
+    group: usize,
+    ub_override: Option<usize>,
+    ua_override: Option<usize>,
+    cpu_override: Option<usize>,
+) -> (usize, usize, usize, bool) {
+    let is_moe_like = !is_dense_ffn || group >= 16;
+    let default_ub_p = if is_moe_like {
+        if nth <= 8 {
+            700
+        } else {
+            750
+        }
+    } else if nth <= 8 {
+        400
+    } else {
+        500
+    };
+    let ub_p = ub_override.unwrap_or(default_ub_p);
+    let ub_align = if n_b >= 128 { 32 } else { 16 };
+    let q_gpu_b = if ub_p == 0 {
+        0
+    } else if ub_p >= 1000 {
+        n_b
+    } else {
+        hybrid_gpu_token_split_aligned(n_b, p0 + n_a, ub_p, ub_align).unwrap_or(0)
+    };
+    // Optional Oryon CPU middle slice `[q_gpu_b .. q_gpu_b + q_cpu_b)` hidden inside `ffn_swiglu_uA`.
+    let default_cpu_p = if !is_moe_like && ua_override.is_none() && n_b >= 256 {
+        350
+    } else {
+        0
+    };
+    let cpu_p = cpu_override.unwrap_or(default_cpu_p);
+    let q_cpu_b = if cpu_p > 0 && q_gpu_b < n_b && ub_p + cpu_p < 990 {
+        let gpu_plus_cpu =
+            hybrid_gpu_token_split_aligned(n_b, p0 + n_a, (ub_p + cpu_p).min(950), ub_align)
+                .unwrap_or(q_gpu_b);
+        if gpu_plus_cpu > q_gpu_b && gpu_plus_cpu < n_b {
+            gpu_plus_cpu - q_gpu_b
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let ua_align = if p0 % 64 == 0 && n_a >= 128 { 64 } else { 16 };
+    let (q_gpu_a, ua_use_cpu_tail) = if let Some(ua_p) = ua_override {
+        let qa = if ua_p == 0 {
+            0
+        } else if ua_p >= 1000 {
+            n_a
+        } else {
+            hybrid_gpu_token_split_aligned(n_a, p0, ua_p, ua_align).unwrap_or(0)
+        };
+        (qa, false)
+    } else if ub_p == 0 {
+        (0, false)
+    } else if ub_p >= 1000 {
+        (n_a, false)
+    } else if !is_moe_like && q_cpu_b > 0 {
+        // Dense FFN 3-way: run `[0..q_gpu_a)` on Adreno || `[q_gpu_a..n_a)` on Oryon CPU during
+        // `ffn_swiglu_uB(l-1)` (100% hidden, zero HMX attention overhead on `uA`, zero GPU stall!).
+        let ua_p = if p0 == 0 { 650 } else { 550 };
+        let qa = hybrid_gpu_token_split_aligned(n_a, p0, ua_p, ua_align).unwrap_or(n_a);
+        (qa, qa < n_a)
+    } else {
+        let w_a = (n_a as f64) * (p0 as f64) + 0.5 * (n_a as f64) * ((n_a + 1) as f64);
+        let w_b = (n_b as f64) * ((p0 + n_a) as f64) + 0.5 * (n_b as f64) * ((n_b + 1) as f64);
+        let ua_p = if w_a > 0.0 {
+            ((ub_p as f64) * (w_b / w_a)).round() as usize
+        } else {
+            0
+        };
+        let qa = if ua_p >= 960 {
+            n_a
+        } else if ua_p == 0 {
+            0
+        } else {
+            hybrid_gpu_token_split_aligned(n_a, p0, ua_p.min(950), ua_align).unwrap_or(0)
+        };
+        (qa, false)
+    };
+    (q_gpu_a, q_gpu_b, q_cpu_b, ua_use_cpu_tail)
+}
+
 #[cfg(any(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -1714,6 +1843,156 @@ struct CrossLayerDualState {
     /// True when layer `l`'s `uA` CPU tail `[ua_q_gpu..n_a)` already executed during layer
     /// `l - 1`'s `uB FFN` (3-way HMX || GPU || CPU overlap on dense FFN layers).
     ua_cpu_tail_done: bool,
+    /// Wave 10: True when layer `l`'s `uA att_prep` already populated `attn_kv[0..p0+n_a)` and
+    /// (when `ua_q_gpu < n_a`) staged FP16 `Q/(Gate)[ua_q_gpu..n_a)` into `act[0]`.
+    ua_npu_staged: bool,
+}
+
+/// Zero-extra-pass Wave 10 `OXN_OP_ATTN` staging parameters passed into `pf_att_prep_range`.
+#[cfg(feature = "npu-prefill")]
+#[derive(Clone, Copy)]
+struct NpuAttnPrepStage {
+    staging: crate::npu_prefill::NpuAttnStaging,
+    /// Relative start token inside `0..n_sub` where NPU `Q` (+ `Gate`) staging starts
+    /// (`0` for full HMX; `q_gpu` for hybrid tail; `n_sub` for KV-only staging).
+    q_start_rel: usize,
+    /// Separate attention gate base pointer (`pf.qkv.p(pf.ub * att_w)`), or null if ungated.
+    gate_base: *const f32,
+}
+
+/// Transpose a block of `n_toks` positions × `hd` dims of one KV head from `V^T` FP16
+/// (`vt_base[d * v_stride + p_start + tl]`) into row-major `V` FP16 (`dst_base[tl * hd + d]`).
+/// Uses 8×8 NEON `vtrn` on aarch64 for `< 0.05 ms` 2K prefix transpose.
+#[cfg(feature = "npu-prefill")]
+#[inline]
+unsafe fn vt_f16_to_v_f16_block(
+    vt_base: *const u16,
+    v_stride: usize,
+    p_start: usize,
+    n_toks: usize,
+    hd: usize,
+    dst_base: *mut u16,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n8 = n_toks & !7;
+        let d8 = hd & !7;
+        let mut t0 = 0usize;
+        while t0 < n8 {
+            let mut d0 = 0usize;
+            while d0 < d8 {
+                let r0 = vld1q_u16(vt_base.add((d0) * v_stride + p_start + t0));
+                let r1 = vld1q_u16(vt_base.add((d0 + 1) * v_stride + p_start + t0));
+                let r2 = vld1q_u16(vt_base.add((d0 + 2) * v_stride + p_start + t0));
+                let r3 = vld1q_u16(vt_base.add((d0 + 3) * v_stride + p_start + t0));
+                let r4 = vld1q_u16(vt_base.add((d0 + 4) * v_stride + p_start + t0));
+                let r5 = vld1q_u16(vt_base.add((d0 + 5) * v_stride + p_start + t0));
+                let r6 = vld1q_u16(vt_base.add((d0 + 6) * v_stride + p_start + t0));
+                let r7 = vld1q_u16(vt_base.add((d0 + 7) * v_stride + p_start + t0));
+
+                let t_0 = vtrn1q_u16(r0, r1);
+                let t_1 = vtrn2q_u16(r0, r1);
+                let t_2 = vtrn1q_u16(r2, r3);
+                let t_3 = vtrn2q_u16(r2, r3);
+                let t_4 = vtrn1q_u16(r4, r5);
+                let t_5 = vtrn2q_u16(r4, r5);
+                let t_6 = vtrn1q_u16(r6, r7);
+                let t_7 = vtrn2q_u16(r6, r7);
+
+                let u0 = vreinterpretq_u64_u32(vtrn1q_u32(
+                    vreinterpretq_u32_u16(t_0),
+                    vreinterpretq_u32_u16(t_2),
+                ));
+                let u1 = vreinterpretq_u64_u32(vtrn2q_u32(
+                    vreinterpretq_u32_u16(t_0),
+                    vreinterpretq_u32_u16(t_2),
+                ));
+                let u2 = vreinterpretq_u64_u32(vtrn1q_u32(
+                    vreinterpretq_u32_u16(t_1),
+                    vreinterpretq_u32_u16(t_3),
+                ));
+                let u3 = vreinterpretq_u64_u32(vtrn2q_u32(
+                    vreinterpretq_u32_u16(t_1),
+                    vreinterpretq_u32_u16(t_3),
+                ));
+                let u4 = vreinterpretq_u64_u32(vtrn1q_u32(
+                    vreinterpretq_u32_u16(t_4),
+                    vreinterpretq_u32_u16(t_6),
+                ));
+                let u5 = vreinterpretq_u64_u32(vtrn2q_u32(
+                    vreinterpretq_u32_u16(t_4),
+                    vreinterpretq_u32_u16(t_6),
+                ));
+                let u6 = vreinterpretq_u64_u32(vtrn1q_u32(
+                    vreinterpretq_u32_u16(t_5),
+                    vreinterpretq_u32_u16(t_7),
+                ));
+                let u7 = vreinterpretq_u64_u32(vtrn2q_u32(
+                    vreinterpretq_u32_u16(t_5),
+                    vreinterpretq_u32_u16(t_7),
+                ));
+
+                vst1q_u16(
+                    dst_base.add((t0) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn1q_u64(u0, u4)),
+                );
+                vst1q_u16(
+                    dst_base.add((t0 + 4) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn2q_u64(u0, u4)),
+                );
+                vst1q_u16(
+                    dst_base.add((t0 + 2) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn1q_u64(u1, u5)),
+                );
+                vst1q_u16(
+                    dst_base.add((t0 + 6) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn2q_u64(u1, u5)),
+                );
+                vst1q_u16(
+                    dst_base.add((t0 + 1) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn1q_u64(u2, u6)),
+                );
+                vst1q_u16(
+                    dst_base.add((t0 + 5) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn2q_u64(u2, u6)),
+                );
+                vst1q_u16(
+                    dst_base.add((t0 + 3) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn1q_u64(u3, u7)),
+                );
+                vst1q_u16(
+                    dst_base.add((t0 + 7) * hd + d0),
+                    vreinterpretq_u16_u64(vtrn2q_u64(u3, u7)),
+                );
+                d0 += 8;
+            }
+            for d in d8..hd {
+                for dt in 0..8 {
+                    *dst_base.add((t0 + dt) * hd + d) =
+                        *vt_base.add(d * v_stride + p_start + t0 + dt);
+                }
+            }
+            t0 += 8;
+        }
+        for tl in n8..n_toks {
+            let p = p_start + tl;
+            let dst_row = dst_base.add(tl * hd);
+            for d in 0..hd {
+                *dst_row.add(d) = *vt_base.add(d * v_stride + p);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for tl in 0..n_toks {
+            let p = p_start + tl;
+            let dst_row = dst_base.add(tl * hd);
+            for d in 0..hd {
+                *dst_row.add(d) = *vt_base.add(d * v_stride + p);
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2426,6 +2705,8 @@ impl<'a> Engine<'a> {
             crate::vk_attn::VkAttnMode::Off
         );
         #[cfg(feature = "npu-prefill")]
+        let npu_attn_active = self.npu_prefill.as_ref().is_some_and(|p| p.attn_enabled());
+        #[cfg(feature = "npu-prefill")]
         let dual_na = compute_dual_na(&d.arch, n, p0, vk_active, self.npu_prefill.as_ref());
         #[cfg(feature = "npu-prefill")]
         let dual_ok = {
@@ -2446,7 +2727,8 @@ impl<'a> Engine<'a> {
                 });
             let nanbeige_dual = d.arch == "nanbeige"
                 && !d.has_attn_gate
-                && ((vk_active && n >= 512) || (self.dual_microbatch == Some(true) && n >= 256))
+                && (((vk_active || npu_attn_active) && n >= 512)
+                    || (self.dual_microbatch == Some(true) && n >= 256))
                 && self.npu_prefill.as_ref().is_some_and(|p| {
                     let n_a = dual_na;
                     let n_b = n - n_a;
@@ -4564,6 +4846,241 @@ impl<'a> Engine<'a> {
                 None,
             );
         }
+        // Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`) for single-batch chunks
+        // (both trailing tail chunks `n = 32..511` AND full 2K chunks when DualPipe isn't active):
+        // stages K/V ONCE into `attn_kv`, then loops query tiles (`<= attn_max_nq`, e.g. 1024 on
+        // gated MiniCPM5) executing single-ioctl `Attn(OUT_HMX_TILES) -> out_proj` (or standalone
+        // `Attn` + `pf_mixer_out`). Cleanly falls through on failure or tiny/decode chunks.
+        #[cfg(feature = "npu-prefill")]
+        if !trace
+            && n >= 32
+            && p0 + n >= 128
+            && matches!(self.kv, KvType::F16 | KvType::KV8)
+            && !(gate.is_none() && d.has_attn_gate)
+        {
+            if let Some(npu) = self.npu_prefill.as_ref() {
+                let vk_mode_s = crate::vk_attn::VkAttnMode::from_env();
+                let vk_allow_s = !d.has_qk_norm && self.pf_attn == pfattn::PfAttn::Auto;
+                let vk_active_s = vk_mode_s.should_try(p0 + n, hd, group, vk_allow_s);
+                let allow_single_npu = match npu.attn_mode() {
+                    crate::npu_prefill::NpuAttnMode::Off => false,
+                    crate::npu_prefill::NpuAttnMode::Only
+                    | crate::npu_prefill::NpuAttnMode::Hybrid => true,
+                    crate::npu_prefill::NpuAttnMode::Auto => {
+                        !vk_active_s
+                            || group >= 16
+                            || !matches!(self.plan.layers[l].ffn, Ffn::Dense(_))
+                    }
+                };
+                let wout_ptr = self.ws.get(out).ptr;
+                let gated = gate.is_some();
+                let q_tile = if allow_single_npu {
+                    npu.attn_max_nq(wout_ptr, 0, nh, hd, gated)
+                } else {
+                    0
+                };
+                if q_tile >= 32 {
+                    if let Some(kv_st) = npu.attn_kv_only_staging_for(wout_ptr, p0 + n, nh, nkv, hd)
+                    {
+                        let nth = pf.nth;
+                        let de = d.n_embd;
+                        let scale = 1.0 / (hd as f32).sqrt();
+                        let k8 = self.kv.k8();
+                        let v8 = self.kv.v8();
+                        let rb = kv8::row_bytes(hd);
+                        let gate_base = if gated {
+                            pf.qkv.p(pf.ub * att_w)
+                        } else {
+                            std::ptr::null()
+                        };
+                        // Stage K/V ONCE for all `[0..p0+n)`.
+                        for t in share(pf, ts, n, 4, tid) {
+                            unsafe {
+                                let pos = p0 + t;
+                                for kvh in 0..nkv {
+                                    let k_dst = kv_st
+                                        .k_ptr
+                                        .add(kvh * kv_st.kv_stride_elems as usize + pos * hd);
+                                    let v_dst = kv_st
+                                        .v_ptr
+                                        .add(kvh * kv_st.kv_stride_elems as usize + pos * hd);
+                                    if k8 {
+                                        let at = self.k8row(ai, kvh, pos);
+                                        kv8::deq_f16(
+                                            self.kcache8.at(at..at + rb),
+                                            hd,
+                                            &mut ts.tmpn[..hd],
+                                            std::slice::from_raw_parts_mut(k_dst, hd),
+                                        );
+                                    } else {
+                                        let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
+                                        std::ptr::copy_nonoverlapping(
+                                            self.kcache.ptr_at(at),
+                                            k_dst,
+                                            hd,
+                                        );
+                                    }
+                                    ops::fp32_to_fp16(
+                                        pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
+                                        std::slice::from_raw_parts_mut(v_dst, hd),
+                                    );
+                                }
+                            }
+                        }
+                        if p0 > 0 {
+                            self.pf_npu_attn_stage_prefix_kv(pf, ts, l, p0, kv_st, tid);
+                        }
+                        let chain_all = npu.attn_out_proj_fits(wout_ptr, n.min(q_tile), nh, hd);
+                        let mut all_ok = true;
+                        let mut q0 = 0usize;
+                        while q0 < n {
+                            let nq_sub = (n - q0).min(q_tile);
+                            let Some(st) = npu.attn_staging_for(
+                                wout_ptr,
+                                0,
+                                nq_sub,
+                                p0 + n,
+                                nh,
+                                nkv,
+                                hd,
+                                gated,
+                            ) else {
+                                all_ok = false;
+                                break;
+                            };
+                            for t_rel in share(pf, ts, nq_sub, 4, tid) {
+                                let t = q0 + t_rel;
+                                unsafe {
+                                    let q_src_base = pf.qf.p(t * att_w);
+                                    for h in 0..nh {
+                                        let kvh = h / group;
+                                        let g = h % group;
+                                        let q_idx = ((kvh * nq_sub + t_rel) * group + g) * hd;
+                                        ops::fp32_to_fp16(
+                                            std::slice::from_raw_parts(q_src_base.add(h * hd), hd),
+                                            std::slice::from_raw_parts_mut(st.q_ptr.add(q_idx), hd),
+                                        );
+                                        if gated {
+                                            ops::fp32_to_fp16(
+                                                std::slice::from_raw_parts(
+                                                    gate_base.add(t * att_w + h * hd),
+                                                    hd,
+                                                ),
+                                                std::slice::from_raw_parts_mut(
+                                                    st.gate_ptr.add(q_idx),
+                                                    hd,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            ctx.barrier();
+                            if chain_all {
+                                if tid == 0 {
+                                    let dsp0 = npu.dsp_us_total();
+                                    let ok = unsafe {
+                                        npu.submit_attn_and_out_proj(
+                                            wout_ptr,
+                                            st,
+                                            p0 + q0 + nq_sub,
+                                            p0 + q0,
+                                            scale,
+                                            true,
+                                            gated,
+                                        )
+                                    };
+                                    if ok {
+                                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                            tr.mark_hmx_dense_submit(
+                                                l,
+                                                "npu_attn_out_single",
+                                                dsp0,
+                                            );
+                                        }
+                                        unsafe { npu.wait_dense_begin_unpack() };
+                                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                            tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                                        }
+                                    } else {
+                                        unsafe { npu.clear_unpack_slot() };
+                                    }
+                                }
+                                ctx.barrier();
+                                unsafe {
+                                    npu.unpack_active_single(
+                                        pf.x1.p(q0 * de),
+                                        de,
+                                        pf.x.p(q0 * de),
+                                        tid,
+                                        nth,
+                                    );
+                                }
+                                ctx.barrier();
+                                if !unsafe { npu.finish_unpack_dense(tid) } {
+                                    all_ok = false;
+                                    break;
+                                }
+                            } else {
+                                if tid == 0 {
+                                    let dsp0 = npu.dsp_us_total();
+                                    let ok = unsafe {
+                                        npu.submit_attn(
+                                            st,
+                                            p0 + q0 + nq_sub,
+                                            p0 + q0,
+                                            scale,
+                                            true,
+                                            gated,
+                                        )
+                                    };
+                                    if ok {
+                                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                            tr.mark_hmx_dense_submit(l, "npu_attn_single", dsp0);
+                                        }
+                                        unsafe { npu.wait_dense_begin_unpack() };
+                                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                            tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                                        }
+                                    } else {
+                                        unsafe { npu.clear_unpack_slot() };
+                                    }
+                                }
+                                ctx.barrier();
+                                unsafe { npu.unpack_active_attn_f16(pf.o.p(q0 * att_w), tid, nth) };
+                                ctx.barrier();
+                                if !unsafe { npu.finish_unpack_dense(tid) } {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            q0 += nq_sub;
+                        }
+                        if all_ok {
+                            if chain_all {
+                                let _ = v8;
+                                return;
+                            }
+                            self.bar(ctx, pf, PH_ATT_CORE);
+                            return self.pf_mixer_out(
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                n,
+                                out,
+                                att_w,
+                                "attn_output",
+                                PH_ATT_OUT_QUANT,
+                                PH_ATT_OUT_DENSE,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // PREFILL-LONG: fa2 units exist only when a token of this pass reaches beyond the cutoff
         // (`pf.cap` under fa2: PFA_MIN_KV or the auto cutoff; pf.fa2 implies f16 KV, no trace, no
         // f32 reference); the rest stays on today's kernels
@@ -6676,6 +7193,84 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Cooperatively populate prefix KV positions `[0..p0)` into Wave 10 `attn_kv` staging
+    /// (`[hkv, kv_stride_tok, hd]` row-major FP16):
+    /// - `F16` KV (`MiniCPM5`): `memcpy` contiguous `K` rows + NEON 8×8 transpose `V^T -> V`.
+    /// - `KV8` (`Nanbeige`): 8T parallel Q8_0 -> FP16 dequantization (`< 0.1 ms` at 2K).
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_npu_attn_stage_prefix_kv(
+        &self,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l: usize,
+        p0: usize,
+        st: crate::npu_prefill::NpuAttnStaging,
+        tid: usize,
+    ) {
+        if p0 == 0 {
+            return;
+        }
+        let d = &self.plan.desc;
+        let (hd, nkv) = (d.head_dim, d.n_head_kv);
+        let ai = self.att_index[l];
+        let kv_len = nkv * self.n_ctx * hd;
+        let k8 = self.kv.k8();
+        let v8 = self.kv.v8();
+        let rb = kv8::row_bytes(hd);
+        const PBLK: usize = 32;
+        let n_pblk = p0.div_ceil(PBLK);
+        let total_units = nkv * n_pblk;
+        let kv_stride = st.kv_stride_elems as usize;
+        for u in share(pf, ts, total_units, 1, tid) {
+            let kvh = u / n_pblk;
+            let pb = u % n_pblk;
+            let p_start = pb * PBLK;
+            let p_end = (p_start + PBLK).min(p0);
+            let count = p_end - p_start;
+            unsafe {
+                let k_head_dst = st.k_ptr.add(kvh * kv_stride + p_start * hd);
+                let v_head_dst = st.v_ptr.add(kvh * kv_stride + p_start * hd);
+                if k8 {
+                    for i in 0..count {
+                        let pos = p_start + i;
+                        let at = self.k8row(ai, kvh, pos);
+                        kv8::deq_f16(
+                            self.kcache8.at(at..at + rb),
+                            hd,
+                            &mut ts.tmpn[..hd],
+                            std::slice::from_raw_parts_mut(k_head_dst.add(i * hd), hd),
+                        );
+                    }
+                } else {
+                    let at = ai * kv_len + (kvh * self.n_ctx + p_start) * hd;
+                    std::ptr::copy_nonoverlapping(self.kcache.ptr_at(at), k_head_dst, count * hd);
+                }
+                if v8 {
+                    for i in 0..count {
+                        let pos = p_start + i;
+                        let at = self.v8row(ai, kvh, pos);
+                        kv8::deq_f16(
+                            self.vcache8.at(at..at + rb),
+                            hd,
+                            &mut ts.tmpn[..hd],
+                            std::slice::from_raw_parts_mut(v_head_dst.add(i * hd), hd),
+                        );
+                    }
+                } else {
+                    vt_f16_to_v_f16_block(
+                        self.vcache.ptr_at(self.vrow(ai, kvh * hd)),
+                        self.v_stride,
+                        p_start,
+                        count,
+                        hd,
+                        v_head_dst,
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "npu-prefill"))]
     #[allow(clippy::too_many_arguments)]
     fn pf_att_prep_range(
@@ -6688,6 +7283,34 @@ impl<'a> Engine<'a> {
         p0_sub: usize,
         tid: usize,
         cpu_q_start: usize,
+    ) {
+        self.pf_att_prep_range_impl(
+            pf,
+            ts,
+            l,
+            t_off,
+            n_sub,
+            p0_sub,
+            tid,
+            cpu_q_start..n_sub,
+            #[cfg(feature = "npu-prefill")]
+            None,
+        );
+    }
+
+    #[cfg(any(test, feature = "npu-prefill"))]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_att_prep_range_impl(
+        &self,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l: usize,
+        t_off: usize,
+        n_sub: usize,
+        p0_sub: usize,
+        tid: usize,
+        cpu_q_range: std::ops::Range<usize>,
+        #[cfg(feature = "npu-prefill")] npu_stage: Option<NpuAttnPrepStage>,
     ) {
         let d = &self.plan.desc;
         let lt = &self.plan.layers[l];
@@ -6742,7 +7365,7 @@ impl<'a> Engine<'a> {
                     for tl in tl_start..tl_end {
                         let t = t_off + tl;
                         let pos = p0_sub + tl;
-                        let need_cpu_q = tl >= cpu_q_start;
+                        let need_cpu_q = tl >= cpu_q_range.start && tl < cpu_q_range.end;
                         rope_load_cs_neon(
                             pf.rope.p(t * hd),
                             cos_v.as_mut_ptr(),
@@ -6751,6 +7374,11 @@ impl<'a> Engine<'a> {
                         );
                         let q_src_base = pf.qkv.p(t * att_w);
                         let q_dst_base = pf.qf.p(t * att_w);
+                        #[cfg(feature = "npu-prefill")]
+                        let want_npu_q = npu_stage
+                            .is_some_and(|s| !s.staging.q_ptr.is_null() && tl >= s.q_start_rel);
+                        #[cfg(not(feature = "npu-prefill"))]
+                        let want_npu_q = false;
                         for h in 0..nh {
                             let src = q_src_base.add(h * hd);
                             let dst = q_dst_base.add(h * hd);
@@ -6779,6 +7407,72 @@ impl<'a> Engine<'a> {
                                 if k8 {
                                     let qf_s = std::slice::from_raw_parts(dst, hd);
                                     kv8::quant_row(qf_s, pf.q8.s(c * rb..(c + 1) * rb));
+                                }
+                                #[cfg(feature = "npu-prefill")]
+                                if want_npu_q {
+                                    let ns = npu_stage.unwrap();
+                                    let tq = tl - ns.q_start_rel;
+                                    let q_idx = (((h / group) * ns.staging.nq + tq) * group
+                                        + h % group)
+                                        * hd;
+                                    std::ptr::copy_nonoverlapping(
+                                        q16_ptr,
+                                        ns.staging.q_ptr.add(q_idx),
+                                        hd,
+                                    );
+                                    if !ns.staging.gate_ptr.is_null() {
+                                        ops::fp32_to_fp16(
+                                            std::slice::from_raw_parts(
+                                                ns.gate_base.add(t * att_w + h * hd),
+                                                hd,
+                                            ),
+                                            std::slice::from_raw_parts_mut(
+                                                ns.staging.gate_ptr.add(q_idx),
+                                                hd,
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else if want_npu_q {
+                                #[cfg(feature = "npu-prefill")]
+                                {
+                                    let ns = npu_stage.unwrap();
+                                    let tq = tl - ns.q_start_rel;
+                                    let q_idx = (((h / group) * ns.staging.nq + tq) * group
+                                        + h % group)
+                                        * hd;
+                                    let npu_q_ptr = ns.staging.q_ptr.add(q_idx);
+                                    if d.rope_neox {
+                                        rope_neox_neon_head::<true, true>(
+                                            src,
+                                            dst,
+                                            npu_q_ptr,
+                                            cos_v.as_ptr(),
+                                            sin_v.as_ptr(),
+                                            half,
+                                        );
+                                    } else {
+                                        rope_llama_neon_head::<true, true>(
+                                            src,
+                                            dst,
+                                            npu_q_ptr,
+                                            cos_v.as_ptr(),
+                                            sin_v.as_ptr(),
+                                            half,
+                                        );
+                                    }
+                                    if !ns.staging.gate_ptr.is_null() {
+                                        ops::fp32_to_fp16(
+                                            std::slice::from_raw_parts(
+                                                ns.gate_base.add(t * att_w + h * hd),
+                                                hd,
+                                            ),
+                                            std::slice::from_raw_parts_mut(
+                                                ns.staging.gate_ptr.add(q_idx),
+                                                hd,
+                                            ),
+                                        );
+                                    }
                                 }
                             } else if d.rope_neox {
                                 rope_neox_neon_head::<true, false>(
@@ -6826,6 +7520,17 @@ impl<'a> Engine<'a> {
                                 }
                                 let at = self.k8row(ai, kvh, pos);
                                 kv8::quant_row(&ts.tmpn[..hd], self.kcache8.at(at..at + rb));
+                                #[cfg(feature = "npu-prefill")]
+                                if let Some(ns) = npu_stage {
+                                    let k_dst = ns
+                                        .staging
+                                        .k_ptr
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                    ops::fp32_to_fp16(
+                                        &ts.tmpn[..hd],
+                                        std::slice::from_raw_parts_mut(k_dst, hd),
+                                    );
+                                }
                             } else {
                                 let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
                                 let k16_ptr = self.kcache.ptr_at(at);
@@ -6848,15 +7553,48 @@ impl<'a> Engine<'a> {
                                         half,
                                     );
                                 }
+                                #[cfg(feature = "npu-prefill")]
+                                if let Some(ns) = npu_stage {
+                                    let k_dst = ns
+                                        .staging
+                                        .k_ptr
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                    std::ptr::copy_nonoverlapping(k16_ptr, k_dst, hd);
+                                }
                             }
                         }
                         if v8 {
                             for kvh in 0..nkv {
+                                let v_src = pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
                                 let at = self.v8row(ai, kvh, pos);
-                                kv8::quant_row(
-                                    pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
-                                    self.vcache8.at(at..at + rb),
-                                );
+                                kv8::quant_row(v_src, self.vcache8.at(at..at + rb));
+                                #[cfg(feature = "npu-prefill")]
+                                if let Some(ns) = npu_stage {
+                                    let v_dst = ns
+                                        .staging
+                                        .v_ptr
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                    ops::fp32_to_fp16(
+                                        v_src,
+                                        std::slice::from_raw_parts_mut(v_dst, hd),
+                                    );
+                                }
+                            }
+                        } else {
+                            #[cfg(feature = "npu-prefill")]
+                            if let Some(ns) = npu_stage {
+                                for kvh in 0..nkv {
+                                    let v_src =
+                                        pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
+                                    let v_dst = ns
+                                        .staging
+                                        .v_ptr
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                    ops::fp32_to_fp16(
+                                        v_src,
+                                        std::slice::from_raw_parts_mut(v_dst, hd),
+                                    );
+                                }
                             }
                         }
                     }
@@ -6868,10 +7606,13 @@ impl<'a> Engine<'a> {
             for tl in share(pf, ts, n_sub, 2, tid) {
                 let t = t_off + tl;
                 let pos = p0_sub + tl;
-                let need_cpu_q = tl >= cpu_q_start;
+                let need_cpu_q = tl >= cpu_q_range.start && tl < cpu_q_range.end;
                 // SAFETY: token `t` / position `pos` rows are owned by this thread.
                 unsafe {
                     let cache = pf.rope.s(t * hd..(t + 1) * hd);
+                    #[cfg(feature = "npu-prefill")]
+                    let want_npu_q = npu_stage
+                        .is_some_and(|s| !s.staging.q_ptr.is_null() && tl >= s.q_start_rel);
                     for h in 0..nh {
                         let src = if gate.is_some() || !d.has_attn_gate {
                             pf.qkv.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
@@ -6896,6 +7637,29 @@ impl<'a> Engine<'a> {
                                 kv8::quant_row(qn, pf.q8.s(c * rb..(c + 1) * rb));
                             }
                         }
+                        #[cfg(feature = "npu-prefill")]
+                        if want_npu_q {
+                            let ns = npu_stage.unwrap();
+                            let tq = tl - ns.q_start_rel;
+                            let q_idx =
+                                (((h / group) * ns.staging.nq + tq) * group + h % group) * hd;
+                            ops::fp32_to_fp16(
+                                qn,
+                                std::slice::from_raw_parts_mut(ns.staging.q_ptr.add(q_idx), hd),
+                            );
+                            if !ns.staging.gate_ptr.is_null() {
+                                ops::fp32_to_fp16(
+                                    std::slice::from_raw_parts(
+                                        ns.gate_base.add(t * att_w + h * hd),
+                                        hd,
+                                    ),
+                                    std::slice::from_raw_parts_mut(
+                                        ns.staging.gate_ptr.add(q_idx),
+                                        hd,
+                                    ),
+                                );
+                            }
+                        }
                     }
                     for kvh in 0..nkv {
                         let src = pf.kr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
@@ -6909,18 +7673,52 @@ impl<'a> Engine<'a> {
                         if k8 {
                             let at = self.k8row(ai, kvh, pos);
                             kv8::quant_row(kn, self.kcache8.at(at..at + rb));
+                            #[cfg(feature = "npu-prefill")]
+                            if let Some(ns) = npu_stage {
+                                let k_dst = ns
+                                    .staging
+                                    .k_ptr
+                                    .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                ops::fp32_to_fp16(kn, std::slice::from_raw_parts_mut(k_dst, hd));
+                            }
                         } else {
                             let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
                             ops::fp32_to_fp16(kn, self.kcache.at(at..at + hd));
+                            #[cfg(feature = "npu-prefill")]
+                            if let Some(ns) = npu_stage {
+                                let k_dst = ns
+                                    .staging
+                                    .k_ptr
+                                    .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                std::ptr::copy_nonoverlapping(self.kcache.ptr_at(at), k_dst, hd);
+                            }
                         }
                     }
                     if v8 {
                         for kvh in 0..nkv {
+                            let v_src = pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
                             let at = self.v8row(ai, kvh, pos);
-                            kv8::quant_row(
-                                pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
-                                self.vcache8.at(at..at + rb),
-                            );
+                            kv8::quant_row(v_src, self.vcache8.at(at..at + rb));
+                            #[cfg(feature = "npu-prefill")]
+                            if let Some(ns) = npu_stage {
+                                let v_dst = ns
+                                    .staging
+                                    .v_ptr
+                                    .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                ops::fp32_to_fp16(v_src, std::slice::from_raw_parts_mut(v_dst, hd));
+                            }
+                        }
+                    } else {
+                        #[cfg(feature = "npu-prefill")]
+                        if let Some(ns) = npu_stage {
+                            for kvh in 0..nkv {
+                                let v_src = pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
+                                let v_dst = ns
+                                    .staging
+                                    .v_ptr
+                                    .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                ops::fp32_to_fp16(v_src, std::slice::from_raw_parts_mut(v_dst, hd));
+                            }
                         }
                     }
                 }
@@ -6942,6 +7740,14 @@ impl<'a> Engine<'a> {
                         tr.len(),
                     );
                 }
+            }
+        }
+
+        // Wave 10: Populate prefix KV `[0..p0)` ONCE per layer (during `uA`, `t_off == 0 && p0_sub > 0`).
+        #[cfg(feature = "npu-prefill")]
+        if let Some(ns) = npu_stage {
+            if t_off == 0 && p0_sub > 0 {
+                self.pf_npu_attn_stage_prefix_kv(pf, ts, l, p0_sub, ns.staging, tid);
             }
         }
     }
@@ -8415,10 +9221,136 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Wave 9 (W9-2) + v0.5.13 Track 1B: Run `uA att_prep` for `l_target` (skipping `q16`/`q8`
-    /// for GPU-owned `[0..q_gpu_a)`) and async-launch Adreno `slot 0` (`0..nkv`, `[0..q_gpu_a)`).
-    /// Used both for cross-layer prelaunch (`uA Attn(l+1) || uB FFN(l)`) and layer-0 `!ua_was_prelaunched`.
-    /// Returns `(q_gpu_a, ua_prepared)` — both identical across all worker threads.
+    /// Wave 10: Resolve whether layer `l` in `pf_layer_dual` should execute:
+    /// - `DualAttnPlan::NpuOnly` (Mode 1: 100% HMX `Attn(OUT_HMX_TILES) -> out_proj`),
+    /// - `DualAttnPlan::NpuHybrid { q_gpu_a, q_gpu_b }` (Mode 2: 3-way `HMX || Adreno || CPU`),
+    /// - `DualAttnPlan::Legacy` (Wave 4/9 Adreno + Oryon CPU, or CPU-only).
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_dual_resolve_attn_plan(
+        &self,
+        npu: &crate::npu_prefill::Prefill,
+        l: usize,
+        n: usize,
+        n_a: usize,
+        p0: usize,
+        nth: usize,
+        vk_dual: bool,
+    ) -> DualAttnPlan {
+        let d = &self.plan.desc;
+        let lt = &self.plan.layers[l];
+        let Mixer::Attention { gate, out, .. } = lt.mixer else {
+            return DualAttnPlan::Legacy;
+        };
+        if gate.is_none() && d.has_attn_gate {
+            return DualAttnPlan::Legacy;
+        }
+        let (hd, nh, nkv) = (d.head_dim, d.n_head, d.n_head_kv);
+        let n_b = n - n_a;
+        if !npu.attn_enabled()
+            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || p0 + n > 0xffff
+            || n_a < 32
+            || n_b < 32
+            || !matches!(self.kv, KvType::F16 | KvType::KV8)
+        {
+            return DualAttnPlan::Legacy;
+        }
+        let wout_ptr = self.ws.get(out).ptr;
+        let gated = gate.is_some();
+        let kv_stride_tok = p0 + n;
+        let only_fits = npu
+            .attn_staging_for(wout_ptr, 0, n_a, kv_stride_tok, nh, nkv, hd, gated)
+            .is_some()
+            && npu
+                .attn_staging_for(wout_ptr, 1, n_b, kv_stride_tok, nh, nkv, hd, gated)
+                .is_some();
+
+        let is_dense_ffn = matches!(lt.ffn, Ffn::Dense(_));
+        let mode = npu.attn_mode();
+        let want_hybrid = match mode {
+            crate::npu_prefill::NpuAttnMode::Off => return DualAttnPlan::Legacy,
+            crate::npu_prefill::NpuAttnMode::Only => false,
+            crate::npu_prefill::NpuAttnMode::Hybrid => vk_dual,
+            crate::npu_prefill::NpuAttnMode::Auto => {
+                if !vk_dual {
+                    // No Adreno GPU: 100% Hexagon HMX FlashAttention-2 crushes CPU-only by 2-3x!
+                    false
+                } else if is_dense_ffn && (nh / nkv) < 16 {
+                    // Dense FFN with Adreno GPU (e.g. Nanbeige4.3-3B): HMX is already 84% saturated
+                    // by `ffn_swiglu`, while Adreno + Oryon hide 91% of attention in parallel for
+                    // free; Legacy DualPipe is empirically fastest and 100% lossless!
+                    return DualAttnPlan::Legacy;
+                } else {
+                    // MoE / high-GQA (e.g. MiniCPM5-15B-A2.5B): Hybrid overlaps Adreno uB prefix
+                    // with uA MoE while HMX runs zero-copy `Attn -> out_proj` on uA + uB tail!
+                    true
+                }
+            }
+        };
+
+        if want_hybrid {
+            let (q_gpu_a, q_gpu_b, q_cpu_b, ua_use_cpu_tail) = dual_npu_hybrid_splits(
+                n_a,
+                n_b,
+                p0,
+                nth,
+                is_dense_ffn,
+                nh / nkv,
+                npu.attn_hybrid_gpu_permille(),
+                npu.attn_hybrid_ua_gpu_permille(),
+                npu.attn_hybrid_cpu_permille(),
+            );
+            let hmx_start_b = q_gpu_b + q_cpu_b;
+            if q_gpu_a == 0 && hmx_start_b == 0 {
+                return if only_fits {
+                    DualAttnPlan::NpuOnly
+                } else {
+                    DualAttnPlan::Legacy
+                };
+            }
+            if (q_gpu_a == n_a || ua_use_cpu_tail) && hmx_start_b >= n_b {
+                return DualAttnPlan::Legacy;
+            }
+            let kv_ok = npu
+                .attn_kv_only_staging_for(wout_ptr, kv_stride_tok, nh, nkv, hd)
+                .is_some();
+            let a_ok = if !ua_use_cpu_tail && q_gpu_a < n_a {
+                let n_hmx_a = n_a - q_gpu_a;
+                npu.attn_staging_for(wout_ptr, 0, n_hmx_a, kv_stride_tok, nh, nkv, hd, gated)
+                    .is_some()
+            } else {
+                true
+            };
+            let b_ok = if hmx_start_b < n_b {
+                let n_hmx_b = n_b - hmx_start_b;
+                npu.attn_staging_for(wout_ptr, 1, n_hmx_b, kv_stride_tok, nh, nkv, hd, gated)
+                    .is_some()
+            } else {
+                true
+            };
+            if kv_ok && a_ok && b_ok {
+                return DualAttnPlan::NpuHybrid {
+                    q_gpu_a,
+                    q_gpu_b,
+                    q_cpu_b,
+                    ua_use_cpu_tail,
+                };
+            }
+        }
+
+        if only_fits {
+            DualAttnPlan::NpuOnly
+        } else {
+            DualAttnPlan::Legacy
+        }
+    }
+
+    /// Wave 9 (W9-2) + v0.5.13 Track 1B + Wave 10: Run `uA att_prep` for `l_target` (skipping
+    /// `q16`/`q8` for GPU/NPU-owned rows, and in Wave 10 `NpuHybrid` staging `attn_kv[0..p0+n_a)`
+    /// + optional `Q/(Gate)[q_gpu_a..n_a)` in the SAME NEON RoPE pass!) and async-launch Adreno
+    /// `slot 0` (`0..nkv`, `[0..q_gpu_a)`).
+    /// Returns `(q_gpu_a, ua_prepared, ua_npu_staged, ua_use_cpu_tail)` — identical across all worker threads.
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
     fn pf_dual_launch_ua_vk_slot0(
@@ -8431,7 +9363,7 @@ impl<'a> Engine<'a> {
         n_a: usize,
         p0: usize,
         force_vk_dual_cpu: bool,
-    ) -> (usize, bool) {
+    ) -> (usize, bool, bool, bool) {
         let d = &self.plan.desc;
         let (tid, nth) = (ctx.tid, pf.nth);
         let (hd, nh, nkv) = (d.head_dim, d.n_head, d.n_head_kv);
@@ -8444,18 +9376,80 @@ impl<'a> Engine<'a> {
         let rb = kv8::row_bytes(hd);
         let kv_gen = self.kv_gen.load(Acquire);
         let is_dense_target = matches!(self.plan.layers[l_target].ffn, Ffn::Dense(_));
-        let q_gpu_a = dual_ua_gpu_token_split(
-            n_a,
-            p0,
-            nth,
-            is_dense_target,
-            nh / nkv,
-            is_q8,
-            force_vk_dual_cpu,
-        )
-        .unwrap_or(n_a);
+        let vk_mode = crate::vk_attn::VkAttnMode::from_env();
+        let vk_allow_auto = !d.has_qk_norm && self.pf_attn == pfattn::PfAttn::Auto;
+        let vk_dual_target = force_vk_dual_cpu
+            || (matches!(self.kv, KvType::F16 | KvType::KV8)
+                && vk_mode.should_try(p0 + n, hd, nh / nkv, vk_allow_auto));
+        let npu_plan_target = self
+            .npu_prefill
+            .as_ref()
+            .map(|npu| {
+                self.pf_dual_resolve_attn_plan(npu, l_target, n, n_a, p0, nth, vk_dual_target)
+            })
+            .unwrap_or(DualAttnPlan::Legacy);
+        let (q_gpu_a, npu_stage_a, ua_use_cpu_tail) = match npu_plan_target {
+            DualAttnPlan::NpuHybrid {
+                q_gpu_a,
+                ua_use_cpu_tail,
+                ..
+            } => {
+                let npu = self.npu_prefill.as_ref().unwrap();
+                let Mixer::Attention { gate, out, .. } = self.plan.layers[l_target].mixer else {
+                    unreachable!()
+                };
+                let wout_ptr = self.ws.get(out).ptr;
+                let gated = gate.is_some();
+                let gate_base = if gated {
+                    pf.qkv.p(pf.ub * att_w)
+                } else {
+                    std::ptr::null()
+                };
+                let st_opt = if !ua_use_cpu_tail && q_gpu_a < n_a {
+                    npu.attn_staging_for(wout_ptr, 0, n_a - q_gpu_a, p0 + n, nh, nkv, hd, gated)
+                        .map(|staging| NpuAttnPrepStage {
+                            staging,
+                            q_start_rel: q_gpu_a,
+                            gate_base,
+                        })
+                } else {
+                    npu.attn_kv_only_staging_for(wout_ptr, p0 + n, nh, nkv, hd)
+                        .map(|staging| NpuAttnPrepStage {
+                            staging,
+                            q_start_rel: n_a,
+                            gate_base,
+                        })
+                };
+                (q_gpu_a, st_opt, ua_use_cpu_tail)
+            }
+            _ => (
+                dual_ua_gpu_token_split(
+                    n_a,
+                    p0,
+                    nth,
+                    is_dense_target,
+                    nh / nkv,
+                    is_q8,
+                    force_vk_dual_cpu,
+                )
+                .unwrap_or(n_a),
+                None,
+                false,
+            ),
+        };
+        let ua_npu_staged = npu_stage_a.is_some();
         let use_vk_a = !force_vk_dual_cpu && q_gpu_a > 0;
-        let cpu_q_start = if use_vk_a { q_gpu_a } else { 0 };
+        let cpu_q_range = if ua_npu_staged {
+            if ua_use_cpu_tail {
+                q_gpu_a..n_a
+            } else {
+                n_a..n_a
+            }
+        } else if use_vk_a {
+            q_gpu_a..n_a
+        } else {
+            0..n_a
+        };
         let gate_a = if d.has_attn_gate {
             Some(crate::vk_attn::VkGateInput::contiguous(
                 pf.qkv.p(pf.ub * att_w),
@@ -8465,7 +9459,7 @@ impl<'a> Engine<'a> {
             None
         };
         let prep_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-        self.pf_att_prep_range(pf, ts, l_target, 0, n_a, p0, tid, cpu_q_start);
+        self.pf_att_prep_range_impl(pf, ts, l_target, 0, n_a, p0, tid, cpu_q_range, npu_stage_a);
         if use_vk_a && tid == 0 {
             let zc_hints_a = Some(crate::vk_attn::VkMtZeroCopyHints {
                 q_f32: pf.qf.p(0),
@@ -8587,7 +9581,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        (q_gpu_a, ua_prepared)
+        (q_gpu_a, ua_prepared, ua_npu_staged, ua_use_cpu_tail)
     }
 
     /// Run Oryon CPU attention tail `[q_gpu_a..n_a)` for DualPipe `uA` of `l_target` and record
@@ -8702,6 +9696,1164 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Wave 10 Mode 1 (`only`): 100% Hexagon v73 HMX FlashAttention-2 with zero-copy single-ioctl
+    /// `BatchOp::Attn(ATTN_F_OUT_HMX_TILES) -> BatchOp::Gemm(out_proj)` for both `uA` and `uB`.
+    /// Eliminates Adreno GPU contention AND `out_proj` host tile repacking while overlapping
+    /// `att_prep_uA || qkv_uB`, `att_prep_uB || npu_attn_out_uA`, and `uA FFN prep || npu_attn_out_uB`!
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_layer_dual_npu_only(
+        &self,
+        ctx: &mut Ctx,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l: usize,
+        n: usize,
+        n_a: usize,
+        p0: usize,
+        run_full_ffn: bool,
+        last: bool,
+    ) {
+        let d = &self.plan.desc;
+        let lt = &self.plan.layers[l];
+        let Mixer::Attention {
+            q, gate, k, v, out, ..
+        } = lt.mixer
+        else {
+            unreachable!()
+        };
+        let (tid, nth) = (ctx.tid, pf.nth);
+        let n_b = n - n_a;
+        let (de, hd, nh, nkv) = (d.n_embd, d.head_dim, d.n_head, d.n_head_kv);
+        let (att_w, kvw) = (nh * hd, nkv * hd);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let npu = self.npu_prefill.as_ref().unwrap();
+        let wq_ptr = self.ws.get(q).ptr;
+        let wk_ptr = self.ws.get(k).ptr;
+        let wv_ptr = self.ws.get(v).ptr;
+        let wg_ptr = gate.map(|g| self.ws.get(g).ptr);
+        let wout = *self.ws.get(out);
+        let gated = gate.is_some();
+        let gate_base = if gated {
+            pf.qkv.p(pf.ub * att_w)
+        } else {
+            std::ptr::null()
+        };
+        let Some(st_a) = npu.attn_staging_for(wout.ptr, 0, n_a, p0 + n, nh, nkv, hd, gated) else {
+            self.pf_attention(ctx, pf, ts, l, n, p0);
+            if run_full_ffn {
+                self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
+            } else if last {
+                self.pf_ffn(ctx, pf, ts, l, Rows { r0: n - 1, n: 1 });
+            }
+            return;
+        };
+        let Some(st_b) = npu.attn_staging_for(wout.ptr, 1, n_b, p0 + n, nh, nkv, hd, gated) else {
+            self.pf_attention(ctx, pf, ts, l, n, p0);
+            if run_full_ffn {
+                self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
+            } else if last {
+                self.pf_ffn(ctx, pf, ts, l, Rows { r0: n - 1, n: 1 });
+            }
+            return;
+        };
+        let chain_out_a = npu.attn_out_proj_fits(wout.ptr, n_a, nh, hd);
+        let chain_out_b = npu.attn_out_proj_fits(wout.ptr, n_b, nh, hd);
+        let use_batch_qkv = gate.is_none()
+            && npu.batch_qkv_chunk_n(wq_ptr, wk_ptr, wv_ptr, n_a) == n_a
+            && npu.batch_qkv_chunk_n(wq_ptr, wk_ptr, wv_ptr, n_b) == n_b;
+        let ats_kv = if let Some(g) = gate {
+            self.acts_of(&[q, g, k, v])
+        } else if use_batch_qkv {
+            Vec::new()
+        } else {
+            self.acts_of(&[q, k, v])
+        };
+        let lub = pf.lub.load(Relaxed).max(1);
+        let n_ctx = self.n_ctx;
+        let fa2_a = pf.fa2 && padded_n_kv(p0 + n_a - 1, n_ctx) > pf.cap;
+        let fa2_b = pf.fa2 && padded_n_kv(p0 + n - 1, n_ctx) > pf.cap;
+
+        // ---- Step 0: uA attn_norm + pack & submit HMX uA QKV (`act[0]`) ----
+        self.pf_norm_act_sub(
+            pf,
+            ts,
+            &pf.x,
+            0,
+            0,
+            n_a,
+            lt.attn_norm,
+            &ats_kv,
+            0,
+            None,
+            tid,
+        );
+        if tid == 0 {
+            if let Some(wg) = wg_ptr {
+                unsafe { npu.fused_begin_pack(wq_ptr, wg, 0, n_a) };
+            } else if use_batch_qkv {
+                unsafe { npu.batch_qkv_begin_pack(wq_ptr, wk_ptr, wv_ptr, 0, n_a) };
+            } else {
+                unsafe { npu.dense_begin_pack(wq_ptr, 0, n_a) };
+            }
+        }
+        ctx.barrier();
+        unsafe { npu.pack_active_slice(0, pf.xn.p(0), tid, nth) };
+        ctx.barrier();
+        let sub_a_qg = if tid == 0 {
+            let dsp0 = npu.dsp_us_total();
+            let ok = unsafe { npu.submit_active_dense(0) };
+            if ok {
+                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                    tr.mark_hmx_dense_submit(l, "qkv_uA", dsp0);
+                }
+            }
+            ok
+        } else {
+            false
+        };
+
+        // ---- Overlap 1: HMX qkv_uA || CPU (uA K,V if !batch_qkv) + uB attn_norm + pack qkv_uB (`act[1]`) ----
+        if !use_batch_qkv {
+            let op_ka = self.dense_cpu_at(
+                pf,
+                k,
+                0,
+                pf.xn.p(0),
+                None,
+                pf.kr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            let op_va = self.dense_cpu_at(
+                pf,
+                v,
+                0,
+                pf.xn.p(0),
+                None,
+                pf.vr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            self.pf_dense(pf, ts, &[op_ka, op_va], n_a);
+        }
+        self.pf_norm_act_sub(
+            pf,
+            ts,
+            &pf.x,
+            n_a,
+            n_a,
+            n_b,
+            lt.attn_norm,
+            &ats_kv,
+            0,
+            None,
+            tid,
+        );
+        if tid == 0 {
+            if let Some(wg) = wg_ptr {
+                unsafe { npu.fused_begin_pack(wq_ptr, wg, 1, n_b) };
+            } else if use_batch_qkv {
+                unsafe { npu.batch_qkv_begin_pack(wq_ptr, wk_ptr, wv_ptr, 1, n_b) };
+            } else {
+                unsafe { npu.dense_begin_pack(wq_ptr, 1, n_b) };
+            }
+        }
+        ctx.barrier();
+        unsafe { npu.pack_active_slice(1, pf.xn.p(n_a * de), tid, nth) };
+        ctx.barrier();
+
+        // Wait & unpack qkv_uA -> submit HMX qkv_uB (`act[1]`)
+        self.pf_dual_unpack_ua_qkv(ctx, pf, ts, npu, l, n, n_a, sub_a_qg);
+        let sub_b_qg = if tid == 0 {
+            let dsp0 = npu.dsp_us_total();
+            let ok = unsafe { npu.submit_active_dense(1) };
+            if ok {
+                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                    tr.mark_hmx_dense_submit(l, "qkv_uB", dsp0);
+                }
+            }
+            ok
+        } else {
+            false
+        };
+
+        // ---- Overlap 2: HMX qkv_uB (`act[1]` -> `out`) || CPU uA att_prep (direct stage `act[0]` + `attn_kv`) + uB K,V ----
+        let prep_a_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+        self.pf_att_prep_range_impl(
+            pf,
+            ts,
+            l,
+            0,
+            n_a,
+            p0,
+            tid,
+            n_a..n_a,
+            Some(NpuAttnPrepStage {
+                staging: st_a,
+                q_start_rel: 0,
+                gate_base,
+            }),
+        );
+        if let (Some(tr), Some(p0_t)) = (pf_tracer_mut(pf, tid), prep_a_t0) {
+            let dur = tr.now_us() - p0_t;
+            tr.record_span("att_prep_uA", "cpu", PF_TRACE_LANE_CPU, l, p0_t, dur, None);
+        }
+        if !use_batch_qkv {
+            let op_kb = self.dense_cpu_at(
+                pf,
+                k,
+                n_a,
+                pf.xn.p(0),
+                None,
+                pf.kr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            let op_vb = self.dense_cpu_at(
+                pf,
+                v,
+                n_a,
+                pf.xn.p(0),
+                None,
+                pf.vr.p(0),
+                kvw,
+                std::ptr::null(),
+            );
+            self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
+        }
+        if tid == 0 {
+            if sub_b_qg {
+                unsafe { npu.wait_dense_begin_unpack() };
+                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                    tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                }
+            } else {
+                unsafe { npu.clear_unpack_slot() };
+            }
+        }
+        ctx.barrier(); // syncs `uA` K/V + `act[0]` staging AND `qkv_uB` wait!
+        if gate.is_some() {
+            unsafe {
+                npu.unpack_active_fused(
+                    pf.qkv.p(n_a * att_w),
+                    pf.qkv.p((pf.ub + n_a) * att_w),
+                    tid,
+                    nth,
+                );
+            }
+        } else if use_batch_qkv {
+            unsafe {
+                npu.unpack_active_batch3(
+                    pf.qkv.p(n_a * att_w),
+                    att_w,
+                    pf.kr.p(n_a * kvw),
+                    kvw,
+                    pf.vr.p(n_a * kvw),
+                    kvw,
+                    tid,
+                    nth,
+                );
+            }
+        } else {
+            unsafe {
+                npu.unpack_active_single(pf.qkv.p(n_a * att_w), att_w, std::ptr::null(), tid, nth);
+            }
+        }
+        ctx.barrier();
+        if !unsafe { npu.finish_unpack_dense(tid) } {
+            if let Some(g) = gate {
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                let fb_g = self.dense_cpu_at(
+                    pf,
+                    g,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(pf.ub * att_w),
+                    att_w,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q, fb_g], n_b);
+            } else if use_batch_qkv {
+                let ats_fb = self.acts_of(&[q, k, v]);
+                for &at in &ats_fb {
+                    let buf = self.act_buf(pf, at);
+                    self.pf_quant_mat_range(pf, ts, at, pf.xn.p(0), buf.p(0), n_a, n_b, de, tid);
+                }
+                ctx.barrier();
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                let fb_k = self.dense_cpu_at(
+                    pf,
+                    k,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.kr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                let fb_v = self.dense_cpu_at(
+                    pf,
+                    v,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.vr.p(0),
+                    kvw,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q, fb_k, fb_v], n_b);
+            } else {
+                let fb_q = self.dense_cpu_at(
+                    pf,
+                    q,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.qkv.p(0),
+                    att_w,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[fb_q], n_b);
+            }
+            ctx.barrier();
+        }
+
+        // ---- Overlap 3: HMX `uA Attn` (chained `-> out_proj` when `k == kc`, else standalone) || CPU `uB att_prep` ----
+        let sub_a_attn = if tid == 0 {
+            let dsp0 = npu.dsp_us_total();
+            let ok = if chain_out_a {
+                unsafe {
+                    npu.submit_attn_and_out_proj(wout.ptr, st_a, p0 + n_a, p0, scale, true, gated)
+                }
+            } else {
+                unsafe { npu.submit_attn(st_a, p0 + n_a, p0, scale, true, gated) }
+            };
+            if ok {
+                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                    tr.mark_hmx_dense_submit(
+                        l,
+                        if chain_out_a {
+                            "npu_attn_out_uA"
+                        } else {
+                            "npu_attn_uA"
+                        },
+                        dsp0,
+                    );
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        let prep_b_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+        self.pf_att_prep_range_impl(
+            pf,
+            ts,
+            l,
+            n_a,
+            n_b,
+            p0 + n_a,
+            tid,
+            n_b..n_b,
+            Some(NpuAttnPrepStage {
+                staging: st_b,
+                q_start_rel: 0,
+                gate_base,
+            }),
+        );
+        if let (Some(tr), Some(pb0)) = (pf_tracer_mut(pf, tid), prep_b_t0) {
+            let dur = tr.now_us() - pb0;
+            tr.record_span("att_prep_uB", "cpu", PF_TRACE_LANE_CPU, l, pb0, dur, None);
+        }
+        if tid == 0 {
+            if sub_a_attn {
+                unsafe { npu.wait_dense_begin_unpack() };
+                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                    tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                }
+            } else {
+                unsafe { npu.clear_unpack_slot() };
+            }
+        }
+        ctx.barrier(); // syncs `uB` staging (`act[1]` + `attn_kv[p0+n_a..p0+n)`) AND `uA Attn`!
+        if chain_out_a {
+            unsafe { npu.unpack_active_single(pf.x1.p(0), de, pf.x.p(0), tid, nth) };
+            ctx.barrier();
+            if !unsafe { npu.finish_unpack_dense(tid) } {
+                self.pf_materialize_cpu_q_range(pf, ts, 0, n_a, tid);
+                ctx.barrier();
+                self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
+                    padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                });
+                ctx.barrier();
+                if !wout.is_f32() {
+                    let at = wout.qtype().act();
+                    let buf = self.act_buf(pf, at);
+                    self.pf_quant_mat_range(pf, ts, at, pf.o.p(0), buf.p(0), 0, n_a, att_w, tid);
+                    ctx.barrier();
+                }
+                let fb = self.dense_cpu_at(pf, out, 0, pf.o.p(0), None, pf.x1.p(0), de, pf.x.p(0));
+                self.pf_dense(pf, ts, &[fb], n_a);
+                ctx.barrier();
+            }
+        } else {
+            // Standalone `npu_attn_uA` -> unpack FP16 -> pack & run K-chunked `out_uA` on HMX!
+            unsafe { npu.unpack_active_attn_f16(pf.o.p(0), tid, nth) };
+            ctx.barrier();
+            if !unsafe { npu.finish_unpack_dense(tid) } {
+                self.pf_materialize_cpu_q_range(pf, ts, 0, n_a, tid);
+                ctx.barrier();
+                self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
+                    padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                });
+                ctx.barrier();
+            }
+            if tid == 0 {
+                unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
+            }
+            ctx.barrier();
+            unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
+            ctx.barrier();
+            let sub_a_out = if tid == 0 {
+                let dsp0 = npu.dsp_us_total();
+                let ok = unsafe { npu.submit_active_dense(0) };
+                if ok {
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_submit(l, "out_uA", dsp0);
+                    }
+                    unsafe { npu.wait_dense_begin_unpack() };
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                    }
+                } else {
+                    unsafe { npu.clear_unpack_slot() };
+                }
+                ok
+            } else {
+                false
+            };
+            let _ = sub_a_out;
+            ctx.barrier();
+            unsafe { npu.unpack_active_single(pf.x1.p(0), de, pf.x.p(0), tid, nth) };
+            ctx.barrier();
+            if !unsafe { npu.finish_unpack_dense(tid) } {
+                if !wout.is_f32() {
+                    let at = wout.qtype().act();
+                    let buf = self.act_buf(pf, at);
+                    self.pf_quant_mat_range(pf, ts, at, pf.o.p(0), buf.p(0), 0, n_a, att_w, tid);
+                    ctx.barrier();
+                }
+                let fb = self.dense_cpu_at(pf, out, 0, pf.o.p(0), None, pf.x1.p(0), de, pf.x.p(0));
+                self.pf_dense(pf, ts, &[fb], n_a);
+                ctx.barrier();
+            }
+        }
+
+        // ---- Overlap 4: HMX `uB Attn` (chained `-> out_proj` when `k == kc`, else standalone) || CPU `uA FFN` prep! ----
+        let sub_b_attn_out = if tid == 0 {
+            let dsp0 = npu.dsp_us_total();
+            let ok = if chain_out_b {
+                unsafe {
+                    npu.submit_attn_and_out_proj(
+                        wout.ptr,
+                        st_b,
+                        p0 + n,
+                        p0 + n_a,
+                        scale,
+                        true,
+                        gated,
+                    )
+                }
+            } else {
+                unsafe { npu.submit_attn(st_b, p0 + n, p0 + n_a, scale, true, gated) }
+            };
+            if ok {
+                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                    tr.mark_hmx_dense_submit(
+                        l,
+                        if chain_out_b {
+                            "npu_attn_out_uB"
+                        } else {
+                            "npu_attn_uB"
+                        },
+                        dsp0,
+                    );
+                }
+            }
+            ok
+        } else {
+            false
+        };
+
+        let finish_b_attn_out = |ctx: &mut Ctx, ts: &mut PfThread, sub_ok: bool| {
+            if tid == 0 {
+                if sub_ok {
+                    unsafe { npu.wait_dense_begin_unpack() };
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                    }
+                } else {
+                    unsafe { npu.clear_unpack_slot() };
+                }
+            }
+            ctx.barrier();
+            if chain_out_b {
+                unsafe {
+                    npu.unpack_active_single(pf.x1.p(n_a * de), de, pf.x.p(n_a * de), tid, nth);
+                }
+                ctx.barrier();
+                if !unsafe { npu.finish_unpack_dense(tid) } {
+                    self.pf_materialize_cpu_q_range(pf, ts, n_a, n_b, tid);
+                    ctx.barrier();
+                    self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
+                        padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
+                    });
+                    ctx.barrier();
+                    if !wout.is_f32() {
+                        let at = wout.qtype().act();
+                        let buf = self.act_buf(pf, at);
+                        self.pf_quant_mat_range(
+                            pf,
+                            ts,
+                            at,
+                            pf.o.p(0),
+                            buf.p(0),
+                            n_a,
+                            n_b,
+                            att_w,
+                            tid,
+                        );
+                        ctx.barrier();
+                    }
+                    let fb =
+                        self.dense_cpu_at(pf, out, n_a, pf.o.p(0), None, pf.x1.p(0), de, pf.x.p(0));
+                    self.pf_dense(pf, ts, &[fb], n_b);
+                    ctx.barrier();
+                }
+            } else {
+                unsafe { npu.unpack_active_attn_f16(pf.o.p(n_a * att_w), tid, nth) };
+                ctx.barrier();
+                if !unsafe { npu.finish_unpack_dense(tid) } {
+                    self.pf_materialize_cpu_q_range(pf, ts, n_a, n_b, tid);
+                    ctx.barrier();
+                    self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
+                        padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
+                    });
+                    ctx.barrier();
+                }
+                if tid == 0 {
+                    unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
+                }
+                ctx.barrier();
+                unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
+                ctx.barrier();
+                if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe { npu.submit_active_dense(1) };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
+                        }
+                        unsafe { npu.wait_dense_begin_unpack() };
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                        }
+                    } else {
+                        unsafe { npu.clear_unpack_slot() };
+                    }
+                }
+                ctx.barrier();
+                unsafe {
+                    npu.unpack_active_single(pf.x1.p(n_a * de), de, pf.x.p(n_a * de), tid, nth);
+                }
+                ctx.barrier();
+                if !unsafe { npu.finish_unpack_dense(tid) } {
+                    if !wout.is_f32() {
+                        let at = wout.qtype().act();
+                        let buf = self.act_buf(pf, at);
+                        self.pf_quant_mat_range(
+                            pf,
+                            ts,
+                            at,
+                            pf.o.p(0),
+                            buf.p(0),
+                            n_a,
+                            n_b,
+                            att_w,
+                            tid,
+                        );
+                        ctx.barrier();
+                    }
+                    let fb =
+                        self.dense_cpu_at(pf, out, n_a, pf.o.p(0), None, pf.x1.p(0), de, pf.x.p(0));
+                    self.pf_dense(pf, ts, &[fb], n_b);
+                    ctx.barrier();
+                }
+            }
+        };
+
+        if !run_full_ffn {
+            finish_b_attn_out(ctx, ts, sub_b_attn_out);
+            if last {
+                self.pf_ffn(ctx, pf, ts, l, Rows { r0: n - 1, n: 1 });
+            }
+            return;
+        }
+
+        match &lt.ffn {
+            Ffn::Dense(f) => {
+                let ff = d.ff_dense;
+                let wfg_ptr = self.ws.get(f.gate).ptr;
+                let wfu_ptr = self.ws.get(f.up).ptr;
+                let wfd = *self.ws.get(f.down);
+                let use_swiglu_down = npu.swiglu_down_fits_static(wfg_ptr, wfu_ptr, wfd.ptr, n_a)
+                    && npu.swiglu_down_fits_static(wfg_ptr, wfu_ptr, wfd.ptr, n_b);
+                if use_swiglu_down {
+                    // CONCURRENT with HMX `npu_attn_out_uB`: uA post_norm + pack `ffn_swiglu_uA` into `act[0]`!
+                    self.pf_norm_act_sub(
+                        pf,
+                        ts,
+                        &pf.x1,
+                        0,
+                        0,
+                        n_a,
+                        lt.post_norm,
+                        &[],
+                        0,
+                        None,
+                        tid,
+                    );
+                    if tid == 0 {
+                        unsafe { npu.swiglu_down_begin_pack(wfg_ptr, wfu_ptr, wfd.ptr, 0, n_a) };
+                    }
+                    ctx.barrier();
+                    unsafe { npu.pack_active_slice(0, pf.xn.p(0), tid, nth) };
+                    // Finish `npu_attn_out_uB` (barrier syncs `act[0]` too!)
+                    finish_b_attn_out(ctx, ts, sub_b_attn_out);
+                    // Launch `ffn_swiglu_uA` (`act[0]`)!
+                    let sub_a_ffn = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe { npu.submit_active_dense(0) };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "ffn_swiglu_uA", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    // CONCURRENT with HMX `ffn_swiglu_uA`: uB post_norm + pack `ffn_swiglu_uB` into `act[1]`!
+                    self.pf_norm_act_sub(
+                        pf,
+                        ts,
+                        &pf.x1,
+                        n_a,
+                        n_a,
+                        n_b,
+                        lt.post_norm,
+                        &[],
+                        0,
+                        None,
+                        tid,
+                    );
+                    if tid == 0 {
+                        unsafe { npu.swiglu_down_begin_pack(wfg_ptr, wfu_ptr, wfd.ptr, 1, n_b) };
+                    }
+                    ctx.barrier();
+                    unsafe { npu.pack_active_slice(1, pf.xn.p(n_a * de), tid, nth) };
+                    // Finish `ffn_swiglu_uA` (barrier syncs `act[1]`!) -> launch & finish `ffn_swiglu_uB`!
+                    self.pf_dual_dense_swiglu_down_finish(ctx, pf, ts, npu, f, 0, n_a, sub_a_ffn);
+                    let sub_b_ffn = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe { npu.submit_active_dense(1) };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "ffn_swiglu_uB", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    self.pf_dual_dense_swiglu_down_finish(ctx, pf, ts, npu, f, n_a, n_b, sub_b_ffn);
+                } else {
+                    // Unfused Dense FFN fallback: overlap `uA gate+up` pack with `npu_attn_out_uB`.
+                    self.pf_norm_act_sub(
+                        pf,
+                        ts,
+                        &pf.x1,
+                        0,
+                        0,
+                        n_a,
+                        lt.post_norm,
+                        &[],
+                        0,
+                        None,
+                        tid,
+                    );
+                    if tid == 0 {
+                        unsafe { npu.fused_begin_pack(wfg_ptr, wfu_ptr, 0, n_a) };
+                    }
+                    ctx.barrier();
+                    unsafe { npu.pack_active_slice(0, pf.xn.p(0), tid, nth) };
+                    finish_b_attn_out(ctx, ts, sub_b_attn_out);
+                    let sub_a_gu = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe { npu.submit_active_dense(0) };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "ffn_gu_uA", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    self.pf_norm_act_sub(
+                        pf,
+                        ts,
+                        &pf.x1,
+                        n_a,
+                        n_a,
+                        n_b,
+                        lt.post_norm,
+                        &[],
+                        0,
+                        None,
+                        tid,
+                    );
+                    if tid == 0 {
+                        unsafe { npu.fused_begin_pack(wfg_ptr, wfu_ptr, 1, n_b) };
+                    }
+                    ctx.barrier();
+                    unsafe { npu.pack_active_slice(1, pf.xn.p(n_a * de), tid, nth) };
+                    self.pf_dual_dense_gate_up_finish(ctx, pf, ts, npu, f, 0, n_a, sub_a_gu);
+                    let sub_b_gu = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe { npu.submit_active_dense(1) };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "ffn_gu_uB", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    for t in share(pf, ts, n_a, 4, tid) {
+                        unsafe {
+                            ops::swiglu(
+                                pf.shg.s(t * ff..(t + 1) * ff),
+                                pf.shu.s(t * ff..(t + 1) * ff),
+                                pf.shh.s(t * ff..(t + 1) * ff),
+                            );
+                        }
+                    }
+                    if tid == 0 {
+                        unsafe { npu.dense_begin_pack(wfd.ptr, 0, n_a) };
+                    }
+                    ctx.barrier();
+                    unsafe { npu.pack_active_slice(0, pf.shh.p(0), tid, nth) };
+                    self.pf_dual_dense_gate_up_finish(ctx, pf, ts, npu, f, n_a, n_b, sub_b_gu);
+                    let sub_a_dn = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe { npu.submit_active_dense(0) };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "ffn_dn_uA", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    for tl in share(pf, ts, n_b, 4, tid) {
+                        let t = n_a + tl;
+                        unsafe {
+                            ops::swiglu(
+                                pf.shg.s(t * ff..(t + 1) * ff),
+                                pf.shu.s(t * ff..(t + 1) * ff),
+                                pf.shh.s(t * ff..(t + 1) * ff),
+                            );
+                        }
+                    }
+                    if tid == 0 {
+                        unsafe { npu.dense_begin_pack(wfd.ptr, 1, n_b) };
+                    }
+                    ctx.barrier();
+                    unsafe { npu.pack_active_slice(1, pf.shh.p(n_a * ff), tid, nth) };
+                    self.pf_dual_dense_down_finish(ctx, pf, ts, npu, f, 0, n_a, sub_a_dn);
+                    let sub_b_dn = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe { npu.submit_active_dense(1) };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "ffn_dn_uB", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    self.pf_dual_dense_down_finish(ctx, pf, ts, npu, f, n_a, n_b, sub_b_dn);
+                }
+            }
+            Ffn::Moe(m) => {
+                let (ne, ku, ffe) = (d.n_expert, d.n_expert_used, d.ff_exp);
+                let wge = *self.ws.get(m.gate_exps);
+                let wue = *self.ws.get(m.up_exps);
+                let wde = *self.ws.get(m.down_exps);
+                let rat = wge.qtype().act();
+                let (Some(meta), Some(staging)) = (npu.moe_layer_meta(l), npu.moe_staging()) else {
+                    finish_b_attn_out(ctx, ts, sub_b_attn_out);
+                    self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
+                    return;
+                };
+                const MAX_MOE_WAVES: usize = 24;
+                let banks = [staging.half_view(0), staging.half_view(1)];
+                let ctx_pos = p0 + n;
+                let dual_gather_ok = npu
+                    .moe_gather_x_for(
+                        n_a.max(n_b),
+                        de,
+                        ffe,
+                        meta,
+                        banks[0].x_slot,
+                        banks[0].x_base,
+                        banks[0].x_len.min(banks[1].x_len),
+                    )
+                    .is_some();
+                let gather_x_a = dual_gather_ok.then_some((banks[0].x_slot, banks[0].x_base));
+                let gather_x_b = dual_gather_ok.then_some((banks[1].x_slot, banks[1].x_base));
+
+                // CONCURRENT with HMX `npu_attn_out_uB`: uA post_norm + router + route + plan + pack Wave 0!
+                let rt_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+                self.pf_norm_act_sub(
+                    pf,
+                    ts,
+                    &pf.x1,
+                    0,
+                    0,
+                    n_a,
+                    lt.post_norm,
+                    &[],
+                    0,
+                    Some(rat),
+                    tid,
+                );
+                ctx.barrier();
+                let router_a = self.dense_cpu_at(
+                    pf,
+                    m.router,
+                    0,
+                    pf.xn.p(0),
+                    None,
+                    pf.router.p(0),
+                    ne,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[router_a], n_a);
+                ctx.barrier();
+                self.pf_moe_route_range(pf, ts, l, 0, n_a, tid);
+                ctx.barrier();
+                if let (Some(tr), Some(r0)) = (pf_tracer_mut(pf, tid), rt_t0) {
+                    let dur = tr.now_us() - r0;
+                    tr.record_span("router_uA", "cpu", PF_TRACE_LANE_CPU, l, r0, dur, None);
+                }
+                if tid == 0 {
+                    pf.npu_moe_pack_err[0].store(false, Relaxed);
+                    pf.npu_moe_unpack_err[0].store(false, Relaxed);
+                    pf.npu_moe_ok[0].store(false, Relaxed);
+                    let active_a = self.pf_moe_build_order(pf, 0, n_a, 0, ku, ne);
+                    unsafe {
+                        if let Some(hc) = npu.hot_cache_mut(l) {
+                            hc.update_and_promote(&active_a, wge, wue, wde);
+                        }
+                    }
+                    let hot_ref = unsafe { npu.hot_cache_ref(l) };
+                    let win_ref = unsafe {
+                        let mut w = npu.layer_window_mut(l);
+                        if let Some(wb) = w.as_deref_mut() {
+                            wb.prepare_layer(l);
+                        }
+                        w
+                    };
+                    let plan_a = crate::npu_prefill::plan_moe_waves_with_window(
+                        n_a,
+                        de,
+                        ffe,
+                        &active_a,
+                        meta,
+                        &banks,
+                        hot_ref,
+                        win_ref,
+                        npu.moe_slab_supported(),
+                        gather_x_a,
+                        nth,
+                        ctx_pos,
+                        true,
+                        MAX_MOE_WAVES,
+                    );
+                    unsafe { *pf.npu_moe_plans[0].get() = plan_a };
+                }
+                ctx.barrier();
+                let plan_a_opt = unsafe { &*pf.npu_moe_plans[0].get() };
+                let shared_x_a_ok = if let Some(plan_a) = plan_a_opt.as_ref() {
+                    if plan_a.waves[0].gather_rows {
+                        let ok = self.pf_moe_pack_shared_x(
+                            ctx,
+                            pf,
+                            ts,
+                            l,
+                            banks[0].x_ptr as *mut u16,
+                            0,
+                            0,
+                            n_a,
+                            de,
+                        );
+                        if !ok && tid == 0 {
+                            npu.latch_fault("npu prefill: nonfinite/fp16-range MoE input".into());
+                            if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
+                                wb.invalidate();
+                            }
+                        }
+                        ok
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                let plan_a_use = plan_a_opt.as_ref().filter(|_| shared_x_a_ok);
+                if let Some(plan_a) = plan_a_use {
+                    let w0 = &plan_a.waves[0];
+                    self.pf_moe_pack_range(
+                        pf,
+                        ts,
+                        banks[0],
+                        w0,
+                        0,
+                        0,
+                        de,
+                        ku,
+                        0..w0.tiles.len(),
+                        0..w0.stage_list.len(),
+                        0..w0.window_stage_list.len(),
+                        wge,
+                        wue,
+                        wde,
+                    );
+                    if tid == 0 {
+                        unsafe {
+                            self.pf_moe_write_wave_descs(pf, banks[0], w0, 0, 0, ku, 0..w0.da, 0);
+                        }
+                    }
+                }
+                // Finish `npu_attn_out_uB` (barrier syncs `banks[0]` pack too!)
+                finish_b_attn_out(ctx, ts, sub_b_attn_out);
+                // Immediately launch `uA` MoE Wave 0 -> remaining waves!
+                let ua_w0_rpc = if let Some(plan_a) = plan_a_use {
+                    let w0 = &plan_a.waves[0];
+                    if tid == 0 {
+                        if pf.npu_moe_pack_err[0].load(Acquire) {
+                            if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
+                                wb.invalidate();
+                            }
+                            0
+                        } else {
+                            usize::from(npu.launch_moe_ffn(w0.args_a).is_ok())
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let last_a_rpc = if let Some(plan_a) = plan_a_use {
+                    self.pf_moe_run_dual_waves(
+                        ctx, pf, ts, l, npu, banks, plan_a, 0, 0, n_a, wge, wue, wde, 1, ua_w0_rpc,
+                    )
+                } else {
+                    let fb_a: Vec<(u32, u32)> = unsafe {
+                        let off = pf.off.s(0..ne + 1);
+                        (0..ne)
+                            .filter(|&e| off[e + 1] > off[e])
+                            .map(|e| (off[e + 1] - off[e], e as u32))
+                            .collect()
+                    };
+                    self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 0, &fb_a);
+                    ctx.barrier();
+                    self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, 0, n_a);
+                    ctx.barrier();
+                    0
+                };
+                // CONCURRENT with HMX `uA`'s last MoE wave: `uB` post_norm + router + route!
+                let rtb_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+                self.pf_norm_act_sub(
+                    pf,
+                    ts,
+                    &pf.x1,
+                    n_a,
+                    n_a,
+                    n_b,
+                    lt.post_norm,
+                    &[],
+                    0,
+                    Some(rat),
+                    tid,
+                );
+                ctx.barrier();
+                let router_b = self.dense_cpu_at(
+                    pf,
+                    m.router,
+                    n_a,
+                    pf.xn.p(0),
+                    None,
+                    pf.router.p(0),
+                    ne,
+                    std::ptr::null(),
+                );
+                self.pf_dense(pf, ts, &[router_b], n_b);
+                ctx.barrier();
+                self.pf_moe_route_range(pf, ts, l, n_a, n_b, tid);
+                ctx.barrier();
+                if let (Some(tr), Some(r0)) = (pf_tracer_mut(pf, tid), rtb_t0) {
+                    let dur = tr.now_us() - r0;
+                    tr.record_span("router_uB", "cpu", PF_TRACE_LANE_CPU, l, r0, dur, None);
+                }
+                if let Some(plan_a) = plan_a_use {
+                    let last_w = plan_a.waves.len() - 1;
+                    self.pf_moe_finish_wave(
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        npu,
+                        banks[last_w % 2],
+                        &plan_a.waves[last_w],
+                        0,
+                        0,
+                        n_a,
+                        de,
+                        ne,
+                        last_a_rpc,
+                    );
+                }
+                self.pf_moe_sum_residual_range(pf, ts, l, 0, n_a, tid);
+
+                if tid == 0 {
+                    pf.npu_moe_pack_err[1].store(false, Relaxed);
+                    pf.npu_moe_unpack_err[1].store(false, Relaxed);
+                    pf.npu_moe_ok[1].store(false, Relaxed);
+                    let active_b = self.pf_moe_build_order(pf, n_a, n_b, 1, ku, ne);
+                    let hot_ref = unsafe { npu.hot_cache_ref(l) };
+                    let win_ref = unsafe { npu.layer_window_mut(l) };
+                    let plan_b = crate::npu_prefill::plan_moe_waves_with_window(
+                        n_b,
+                        de,
+                        ffe,
+                        &active_b,
+                        meta,
+                        &banks,
+                        hot_ref,
+                        win_ref,
+                        npu.moe_slab_supported(),
+                        gather_x_b,
+                        nth,
+                        ctx_pos,
+                        true,
+                        MAX_MOE_WAVES,
+                    );
+                    unsafe { *pf.npu_moe_plans[1].get() = plan_b };
+                }
+                ctx.barrier();
+                let plan_b_opt = unsafe { &*pf.npu_moe_plans[1].get() };
+                let shared_x_b_ok = if let Some(plan_b) = plan_b_opt.as_ref() {
+                    if plan_b.waves[0].gather_rows {
+                        let ok = self.pf_moe_pack_shared_x(
+                            ctx,
+                            pf,
+                            ts,
+                            l,
+                            banks[1].x_ptr as *mut u16,
+                            1,
+                            n_a,
+                            n_b,
+                            de,
+                        );
+                        if !ok && tid == 0 {
+                            npu.latch_fault("npu prefill: nonfinite/fp16-range MoE input".into());
+                            if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
+                                wb.invalidate();
+                            }
+                        }
+                        ok
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if let Some(plan_b) = plan_b_opt.as_ref().filter(|_| shared_x_b_ok) {
+                    let last_b_rpc = self.pf_moe_run_dual_waves(
+                        ctx, pf, ts, l, npu, banks, plan_b, 1, n_a, n_b, wge, wue, wde, 0, 0,
+                    );
+                    let last_wb = plan_b.waves.len() - 1;
+                    self.pf_moe_finish_wave(
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        npu,
+                        banks[last_wb % 2],
+                        &plan_b.waves[last_wb],
+                        1,
+                        n_a,
+                        n_b,
+                        de,
+                        ne,
+                        last_b_rpc,
+                    );
+                } else {
+                    let fb_b: Vec<(u32, u32)> = unsafe {
+                        let off = pf.off_b.s(0..ne + 1);
+                        (0..ne)
+                            .filter(|&e| off[e + 1] > off[e])
+                            .map(|e| (off[e + 1] - off[e], e as u32))
+                            .collect()
+                    };
+                    self.pf_moe_run_cpu_subset(ctx, pf, ts, l, 1, &fb_b);
+                    ctx.barrier();
+                    self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, n_a, n_b);
+                    ctx.barrier();
+                }
+                self.pf_moe_sum_residual_range(pf, ts, l, n_a, n_b, tid);
+                self.bar(ctx, pf, PH_MOE_SUM_RESIDUAL);
+            }
+        }
+    }
+
     /// Stage 3 + Wave 9 (W9-2): Cross-Layer DualPipe two-microbatch (`uA = [0..n_a)`, `uB = [n_a..n)`)
     /// CPU↔HMX↔GPU half-step overlap for `minicpm5_moe` and `nanbeige`, overlapping `uA FFN(L) || uB Attn(L)`
     /// AND `uB FFN(L) || uA Attn(L+1)` while preserving 100% bit-exact causal KV ordering.
@@ -8798,9 +10950,33 @@ impl<'a> Engine<'a> {
         let vk_dual = force_vk_dual_cpu
             || (matches!(self.kv, KvType::F16 | KvType::KV8)
                 && vk_mode.should_try(p0 + n, hd, nh / nkv, vk_allow_auto));
+        let attn_plan = self.pf_dual_resolve_attn_plan(npu, l, n, n_a, p0, nth, vk_dual);
+        if attn_plan == DualAttnPlan::NpuOnly {
+            if cross.ua_prelaunched {
+                if tid == 0 && cross.ua_vk_submitted && crate::vk_attn::mt_slot_ok(0) {
+                    unsafe {
+                        crate::vk_attn::mt_wait(0);
+                    }
+                }
+                ctx.barrier();
+                *cross = CrossLayerDualState::default();
+            }
+            self.pf_layer_dual_npu_only(ctx, pf, ts, l, n, n_a, p0, run_full_ffn, last);
+            return;
+        }
+        let npu_hybrid_splits = match attn_plan {
+            DualAttnPlan::NpuHybrid {
+                q_gpu_a,
+                q_gpu_b,
+                q_cpu_b,
+                ua_use_cpu_tail,
+            } => Some((q_gpu_a, q_gpu_b, q_cpu_b, ua_use_cpu_tail)),
+            _ => None,
+        };
 
         // Consume cross-layer pre-launched `uA` state (set by layer `l - 1`'s `uB FFN`).
-        if cross.ua_prelaunched && !vk_dual {
+        let plan_matches_cross = vk_dual && (npu_hybrid_splits.is_some() == cross.ua_npu_staged);
+        if cross.ua_prelaunched && !plan_matches_cross {
             if tid == 0 && cross.ua_vk_submitted && crate::vk_attn::mt_slot_ok(0) {
                 unsafe {
                     crate::vk_attn::mt_wait(0);
@@ -8808,9 +10984,10 @@ impl<'a> Engine<'a> {
             }
             ctx.barrier();
         }
-        let ua_was_prelaunched = cross.ua_prelaunched && vk_dual;
+        let ua_was_prelaunched = cross.ua_prelaunched && plan_matches_cross;
         let ua_prelaunched_q_gpu = cross.ua_q_gpu;
         let ua_cpu_tail_done = ua_was_prelaunched && cross.ua_cpu_tail_done;
+        let ua_was_npu_staged = ua_was_prelaunched && cross.ua_npu_staged;
         *cross = CrossLayerDualState::default();
 
         let sub_b_qg = if ua_was_prelaunched {
@@ -8963,23 +11140,38 @@ impl<'a> Engine<'a> {
         // ---- Overlap 2 & 3: Tri-Heterogeneous (Adreno GPU + Hexagon HMX + Oryon CPU) ----
         let is_dense_ffn = matches!(lt.ffn, Ffn::Dense(_));
         let is_q8_kv = matches!(self.kv, KvType::KV8);
-        let q_gpu_b = if vk_dual {
-            dual_ub_gpu_token_split(
-                n_b,
-                p0 + n_a,
-                nth,
-                is_dense_ffn,
-                nh / nkv,
-                is_q8_kv,
-                force_vk_dual_cpu,
-            )
-            .unwrap_or(n_b)
+        let (q_gpu_b, q_cpu_b, ua_use_cpu_tail_plan) =
+            if let Some((_, qb, qcb, ua_cpu)) = npu_hybrid_splits {
+                (qb, qcb, ua_cpu)
+            } else if vk_dual {
+                (
+                    dual_ub_gpu_token_split(
+                        n_b,
+                        p0 + n_a,
+                        nth,
+                        is_dense_ffn,
+                        nh / nkv,
+                        is_q8_kv,
+                        force_vk_dual_cpu,
+                    )
+                    .unwrap_or(n_b),
+                    0,
+                    false,
+                )
+            } else {
+                (n_b, 0, false)
+            };
+        let hmx_start_b = q_gpu_b + q_cpu_b;
+        let is_npu_hybrid_b = npu_hybrid_splits.is_some() && hmx_start_b < n_b;
+        let gated = gate.is_some();
+        let gate_base = if gated {
+            pf.qkv.p(pf.ub * att_w)
         } else {
-            n_b
+            std::ptr::null()
         };
+        let scale = 1.0 / (hd as f32).sqrt();
         let sub_a_out = if vk_dual {
             let is_q8 = is_q8_kv;
-            let scale = 1.0 / (hd as f32).sqrt();
             let ai = self.att_index[l];
             let kv_len = nkv * n_ctx * hd;
             let rb = kv8::row_bytes(hd);
@@ -8995,11 +11187,16 @@ impl<'a> Engine<'a> {
 
             // Step A1: If `uA` was NOT pre-launched by layer `l - 1`, run `uA att_prep` and
             // async-launch Adreno `uA` (`slot 0`, token-split `[0..q_gpu_a)`) while HMX runs `uB QKV`!
-            let q_gpu_a = if ua_was_prelaunched {
-                ua_prelaunched_q_gpu
+            let (q_gpu_a, ua_npu_staged, ua_use_cpu_tail) = if ua_was_prelaunched {
+                (
+                    ua_prelaunched_q_gpu,
+                    ua_was_npu_staged,
+                    ua_use_cpu_tail_plan,
+                )
             } else {
-                self.pf_dual_launch_ua_vk_slot0(ctx, pf, ts, l, n, n_a, p0, force_vk_dual_cpu)
-                    .0
+                let (qa, _, staged, use_cpu) =
+                    self.pf_dual_launch_ua_vk_slot0(ctx, pf, ts, l, n, n_a, p0, force_vk_dual_cpu);
+                (qa, staged, use_cpu)
             };
 
             // Step A2 (CONCURRENT with Adreno uA attention AND HMX uB Q(+gate/+K+V)!):
@@ -9155,9 +11352,35 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
             }
             let use_vk_b = !force_vk_dual_cpu && q_gpu_b > 0;
-            let cpu_q_start_b = if use_vk_b { q_gpu_b } else { 0 };
+            let npu_stage_b = if is_npu_hybrid_b {
+                npu.attn_staging_for(wout.ptr, 1, n_b - hmx_start_b, p0 + n, nh, nkv, hd, gated)
+                    .map(|staging| NpuAttnPrepStage {
+                        staging,
+                        q_start_rel: hmx_start_b,
+                        gate_base,
+                    })
+            } else {
+                None
+            };
+            let cpu_q_range_b = if npu_stage_b.is_some() {
+                q_gpu_b..hmx_start_b
+            } else if use_vk_b {
+                q_gpu_b..n_b
+            } else {
+                0..n_b
+            };
             let prep_b_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-            self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, cpu_q_start_b);
+            self.pf_att_prep_range_impl(
+                pf,
+                ts,
+                l,
+                n_a,
+                n_b,
+                p0 + n_a,
+                tid,
+                cpu_q_range_b,
+                npu_stage_b,
+            );
 
             // Step B1: async-launch Adreno uB (slot 1, fused attn_gate) right behind uA!
             // On 2K+ chunks where `q_gpu_b < n_b`, Adreno computes `[0..q_gpu_b)` of `uB`
@@ -9280,69 +11503,191 @@ impl<'a> Engine<'a> {
                 }
             }
 
-            // Step A3: If `cpu_attn_uA_tail[q_gpu_a..n_a)` has not run yet (MoE FFN or layer 0),
-            // run it now right after `mt_submit(1)` while Adreno finishes `slot 0` (`[0..q_gpu_a)`),
-            // then wait Adreno `uA` (slot 0) -> copy `pf.o[0..q_gpu_a)` -> launch HMX `uA attn_output`.
+            // Step A3: Finish `uA` attention -> launch HMX `uA attn_output`.
+            // In Wave 10 `NpuHybrid` (`ua_npu_staged && q_gpu_a < n_a`), Hexagon HMX `OXN_OP_ATTN`
+            // sweeps `[q_gpu_a..n_a)` concurrently with Adreno `slot 0` (`[0..q_gpu_a)`) — or fuses
+            // `Attn(OUT_HMX_TILES) -> out_proj` in ONE ioctl when `q_gpu_a == 0`!
             let ua_vk_ok = !force_vk_dual_cpu && q_gpu_a > 0 && crate::vk_attn::mt_slot_ok(0);
-            let mut ua_tail_done = ua_cpu_tail_done;
-            if !ua_tail_done && (ua_vk_ok || q_gpu_a == 0) && q_gpu_a < n_a {
-                self.pf_dual_run_ua_cpu_tail(pf, ts, l, q_gpu_a, n_a, p0, fa2_a, lub, tid);
-                ua_tail_done = true;
-            }
-            if ua_vk_ok && tid == 0 {
-                unsafe {
-                    crate::vk_attn::mt_wait(0);
+            let st_a_opt = if ua_npu_staged && !ua_use_cpu_tail && q_gpu_a < n_a {
+                npu.attn_staging_for(wout.ptr, 0, n_a - q_gpu_a, p0 + n, nh, nkv, hd, gated)
+            } else {
+                None
+            };
+            let ua_chain_out =
+                q_gpu_a == 0 && st_a_opt.is_some() && npu.attn_out_proj_fits(wout.ptr, n_a, nh, hd);
+            if ua_chain_out {
+                let st_a = st_a_opt.unwrap();
+                if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe {
+                        npu.submit_attn_and_out_proj(
+                            wout.ptr,
+                            st_a,
+                            p0 + n_a,
+                            p0,
+                            scale,
+                            true,
+                            gated,
+                        )
+                    };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "npu_attn_out_uA", dsp0);
+                        }
+                    }
+                    ok
+                } else {
+                    false
                 }
-                if let Some(tr) = pf_tracer_mut(pf, tid) {
-                    tr.mark_gpu_wait(
-                        0,
-                        Some(format!(
-                            "\"q_gpu_a\":{q_gpu_a},\"prelaunched\":{}",
-                            usize::from(ua_was_prelaunched)
-                        )),
-                    );
+            } else if let Some(st_a) = st_a_opt {
+                let sub_a_attn = if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe {
+                        npu.submit_attn(st_a, p0 + n_a, p0 + q_gpu_a, scale, true, gated)
+                    };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "npu_attn_uA", dsp0);
+                        }
+                    }
+                    ok
+                } else {
+                    false
+                };
+                // CONCURRENT with HMX `npu_attn_uA`: wait Adreno `slot 0` (`[0..q_gpu_a)`) + copy `pf.o[0..q_gpu_a)`.
+                if ua_vk_ok && tid == 0 {
+                    unsafe {
+                        crate::vk_attn::mt_wait(0);
+                    }
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_gpu_wait(
+                            0,
+                            Some(format!(
+                                "\"q_gpu_a\":{q_gpu_a},\"prelaunched\":{}",
+                                usize::from(ua_was_prelaunched)
+                            )),
+                        );
+                    }
                 }
-            }
-            ctx.barrier();
-            if ua_vk_ok && crate::vk_attn::mt_slot_ok(0) {
-                unsafe {
-                    crate::vk_attn::mt_copy_out(0, q_gpu_a, nh, nkv, pf.o.p(0), tid, nth);
-                }
-            } else if q_gpu_a > 0 {
-                if !force_vk_dual_cpu {
-                    // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_a)`; materialize lazily now.
+                ctx.barrier();
+                if ua_vk_ok && crate::vk_attn::mt_slot_ok(0) {
+                    unsafe {
+                        crate::vk_attn::mt_copy_out(0, q_gpu_a, nh, nkv, pf.o.p(0), tid, nth);
+                    }
+                } else if q_gpu_a > 0 {
                     self.pf_materialize_cpu_q_range(pf, ts, 0, q_gpu_a, tid);
                     ctx.barrier();
-                }
-                if ua_tail_done {
-                    // CPU already computed `[q_gpu_a..n_a)`; fill only `[0..q_gpu_a)`.
                     let fa2_ag = pf.fa2 && padded_n_kv(p0 + q_gpu_a - 1, n_ctx) > pf.cap;
                     self.pf_attention_tiled_range(pf, ts, l, 0, q_gpu_a, p0, tid, fa2_ag, |t| {
                         padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
                     });
-                } else {
-                    self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
-                        padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
-                    });
                 }
-            }
-            if tid == 0 {
-                unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
-            }
-            ctx.barrier();
-            unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
-            ctx.barrier();
-            if tid == 0 {
-                let dsp0 = npu.dsp_us_total();
-                let ok = unsafe { npu.submit_active_dense(0) };
-                if ok {
-                    if let Some(tr) = pf_tracer_mut(pf, tid) {
-                        tr.mark_hmx_dense_submit(l, "out_uA", dsp0);
+                if tid == 0 {
+                    if sub_a_attn {
+                        unsafe { npu.wait_dense_begin_unpack() };
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                        }
+                    } else {
+                        unsafe { npu.clear_unpack_slot() };
                     }
                 }
-                ok
+                ctx.barrier();
+                unsafe { npu.unpack_active_attn_f16(pf.o.p(q_gpu_a * att_w), tid, nth) };
+                ctx.barrier();
+                if !unsafe { npu.finish_unpack_dense(tid) } {
+                    self.pf_materialize_cpu_q_range(pf, ts, q_gpu_a, n_a - q_gpu_a, tid);
+                    ctx.barrier();
+                    self.pf_dual_run_ua_cpu_tail(pf, ts, l, q_gpu_a, n_a, p0, fa2_a, lub, tid);
+                    ctx.barrier();
+                }
+                if tid == 0 {
+                    unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
+                }
+                ctx.barrier();
+                unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
+                ctx.barrier();
+                if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe { npu.submit_active_dense(0) };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "out_uA", dsp0);
+                        }
+                    }
+                    ok
+                } else {
+                    false
+                }
             } else {
-                false
+                let mut ua_tail_done = ua_cpu_tail_done;
+                if !ua_tail_done && (ua_vk_ok || q_gpu_a == 0) && q_gpu_a < n_a {
+                    self.pf_dual_run_ua_cpu_tail(pf, ts, l, q_gpu_a, n_a, p0, fa2_a, lub, tid);
+                    ua_tail_done = true;
+                }
+                if ua_vk_ok && tid == 0 {
+                    unsafe {
+                        crate::vk_attn::mt_wait(0);
+                    }
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_gpu_wait(
+                            0,
+                            Some(format!(
+                                "\"q_gpu_a\":{q_gpu_a},\"prelaunched\":{}",
+                                usize::from(ua_was_prelaunched)
+                            )),
+                        );
+                    }
+                }
+                ctx.barrier();
+                if ua_vk_ok && crate::vk_attn::mt_slot_ok(0) {
+                    unsafe {
+                        crate::vk_attn::mt_copy_out(0, q_gpu_a, nh, nkv, pf.o.p(0), tid, nth);
+                    }
+                } else if q_gpu_a > 0 {
+                    if !force_vk_dual_cpu || ua_npu_staged {
+                        // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_a)`; materialize lazily now.
+                        self.pf_materialize_cpu_q_range(pf, ts, 0, q_gpu_a, tid);
+                        ctx.barrier();
+                    }
+                    if ua_tail_done {
+                        // CPU already computed `[q_gpu_a..n_a)`; fill only `[0..q_gpu_a)`.
+                        let fa2_ag = pf.fa2 && padded_n_kv(p0 + q_gpu_a - 1, n_ctx) > pf.cap;
+                        self.pf_attention_tiled_range(
+                            pf,
+                            ts,
+                            l,
+                            0,
+                            q_gpu_a,
+                            p0,
+                            tid,
+                            fa2_ag,
+                            |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx),
+                        );
+                    } else {
+                        self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
+                            padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                        });
+                    }
+                }
+                if tid == 0 {
+                    unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
+                }
+                ctx.barrier();
+                unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
+                ctx.barrier();
+                if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe { npu.submit_active_dense(0) };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "out_uA", dsp0);
+                        }
+                    }
+                    ok
+                } else {
+                    false
+                }
             }
         } else {
             // ---- Overlap 2: HMX uB Q(+gate/+K+V) || CPU uA att_prep + uA pf_attention_tiled + (uB K,V if !batch_qkv) + pack uA attn_output (act[0]) ----
@@ -9541,6 +11886,16 @@ impl<'a> Engine<'a> {
         unsafe { npu.unpack_active_single(pf.x1.p(0), de, pf.x.p(0), tid, nth) };
         ctx.barrier();
         if !unsafe { npu.finish_unpack_dense(tid) } {
+            if matches!(attn_plan, DualAttnPlan::NpuHybrid { q_gpu_a: 0, .. })
+                && npu.attn_out_proj_fits(wout.ptr, n_a, nh, hd)
+            {
+                self.pf_materialize_cpu_q_range(pf, ts, 0, n_a, tid);
+                ctx.barrier();
+                self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
+                    padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                });
+                ctx.barrier();
+            }
             if !wout.is_f32() {
                 let at = wout.qtype().act();
                 let buf = self.act_buf(pf, at);
@@ -9552,11 +11907,88 @@ impl<'a> Engine<'a> {
             ctx.barrier();
         }
 
-        // Helper closure (vk_dual only): if `q_gpu_b < n_b`, run Oryon CPU tail `[q_gpu_b..n_b)`
-        // concurrently while Adreno finishes `[0..q_gpu_b)`, then wait Adreno uB (slot 1) -> copy
-        // GPU rows -> pack HMX uB attn_output into act[1].
+        // Helper closure (vk_dual only):
+        // - In Legacy mode (`!is_npu_hybrid_b`): run Oryon CPU tail `[q_gpu_b..n_b)` if `q_gpu_b < n_b`,
+        //   wait Adreno `slot 1`, copy GPU rows, and pack HMX `uB attn_output` into `act[1]`.
+        // - In Wave 10 `NpuHybrid` mode (`is_npu_hybrid_b`):
+        //   1. If `q_cpu_b > 0` (Dense FFN 3-way!), run Oryon CPU middle slice `[q_gpu_b..hmx_start_b)`
+        //      CONCURRENTLY with HMX `ffn_swiglu_uA` and Adreno `slot 1`!
+        //   2. Wait Adreno `slot 1` (if `q_gpu_b > 0`) and copy `[0..q_gpu_b)` into `pf.o[n_a..n_a+q_gpu_b)`,
+        //      leaving `act[1]` intact (it holds staged `uB` `Q/(Gate)` tail `[hmx_start_b..n_b)`!).
         let finish_vk_b_and_pack_out = |ctx: &mut Ctx, ts: &mut PfThread| {
             let ub_vk_ok = !force_vk_dual_cpu && q_gpu_b > 0 && crate::vk_attn::mt_slot_ok(1);
+            if is_npu_hybrid_b {
+                if q_cpu_b > 0 {
+                    let cpu_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+                    self.pf_attention_tiled_range(
+                        pf,
+                        ts,
+                        l,
+                        n_a + q_gpu_b,
+                        q_cpu_b,
+                        p0 + n_a + q_gpu_b,
+                        tid,
+                        fa2_b,
+                        |t| {
+                            padded_n_kv(
+                                p0 + n_a + (((q_gpu_b + t) / lub + 1) * lub).min(n_b) - 1,
+                                n_ctx,
+                            )
+                        },
+                    );
+                    if let (Some(tr), Some(c0)) = (pf_tracer_mut(pf, tid), cpu_t0) {
+                        let dur = tr.now_us() - c0;
+                        tr.record_span(
+                            "cpu_attn_uB_mid",
+                            "cpu",
+                            PF_TRACE_LANE_CPU,
+                            l,
+                            c0,
+                            dur,
+                            Some(format!("\"q_cpu_b\":{q_cpu_b}")),
+                        );
+                    }
+                }
+                if ub_vk_ok && tid == 0 {
+                    unsafe {
+                        crate::vk_attn::mt_wait(1);
+                    }
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_gpu_wait(1, Some(format!("\"q_gpu_b\":{q_gpu_b}")));
+                    }
+                }
+                ctx.barrier();
+                if ub_vk_ok && crate::vk_attn::mt_slot_ok(1) {
+                    unsafe {
+                        crate::vk_attn::mt_copy_out(
+                            1,
+                            q_gpu_b,
+                            nh,
+                            nkv,
+                            pf.o.p(n_a * att_w),
+                            tid,
+                            nth,
+                        );
+                    }
+                } else if q_gpu_b > 0 {
+                    // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_b)`; materialize lazily now.
+                    self.pf_materialize_cpu_q_range(pf, ts, n_a, q_gpu_b, tid);
+                    ctx.barrier();
+                    let fa2_bg = pf.fa2 && padded_n_kv(p0 + n_a + q_gpu_b - 1, n_ctx) > pf.cap;
+                    self.pf_attention_tiled_range(
+                        pf,
+                        ts,
+                        l,
+                        n_a,
+                        q_gpu_b,
+                        p0 + n_a,
+                        tid,
+                        fa2_bg,
+                        |t| padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx),
+                    );
+                }
+                return;
+            }
             let ub_token_split = ub_vk_ok && q_gpu_b < n_b;
             if ub_token_split || (!ub_vk_ok && q_gpu_b == 0) {
                 let cpu_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
@@ -9636,6 +12068,158 @@ impl<'a> Engine<'a> {
             unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
         };
 
+        // Wave 10 `NpuHybrid` helper: run Hexagon HMX `OXN_OP_ATTN` on `uB[q_gpu_b..n_b)` right
+        // after `uA FFN` releases HMX, then submit `out_uB` (or fuse `Attn -> out_proj` in ONE
+        // ioctl when `q_gpu_b == 0`). When `overlap_prep_next` is true and `q_gpu_b > 0`, overlaps
+        // `pf_dual_prep_ua_qkv_pack(l + 1)` into `act[0]` CONCURRENTLY with HMX `npu_attn_uB`!
+        // Returns `(sub_b_out, prep_next_already_done)`.
+        let run_npu_b_and_submit_out = |ctx: &mut Ctx,
+                                        ts: &mut PfThread,
+                                        overlap_prep_next: bool|
+         -> (bool, bool) {
+            if !is_npu_hybrid_b {
+                let ok = if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe { npu.submit_active_dense(1) };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
+                        }
+                    }
+                    ok
+                } else {
+                    false
+                };
+                return (ok, false);
+            }
+            let Some(st_b) =
+                npu.attn_staging_for(wout.ptr, 1, n_b - hmx_start_b, p0 + n, nh, nkv, hd, gated)
+            else {
+                // Mid-layer NPU fault (e.g. `ffn_swiglu_uA` overflowed FP16): cleanly run
+                // `[hmx_start_b..n_b)` on CPU and let `finish_b_out` run CPU `out_proj`!
+                let n_cpu_b = n_b - hmx_start_b;
+                self.pf_materialize_cpu_q_range(pf, ts, n_a + hmx_start_b, n_cpu_b, tid);
+                ctx.barrier();
+                self.pf_attention_tiled_range(
+                    pf,
+                    ts,
+                    l,
+                    n_a + hmx_start_b,
+                    n_cpu_b,
+                    p0 + n_a + hmx_start_b,
+                    tid,
+                    fa2_b,
+                    |t| {
+                        padded_n_kv(
+                            p0 + n_a + (((hmx_start_b + t) / lub + 1) * lub).min(n_b) - 1,
+                            n_ctx,
+                        )
+                    },
+                );
+                ctx.barrier();
+                return (false, false);
+            };
+            if hmx_start_b == 0 && npu.attn_out_proj_fits(wout.ptr, n_b, nh, hd) {
+                let ok = if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe {
+                        npu.submit_attn_and_out_proj(
+                            wout.ptr,
+                            st_b,
+                            p0 + n,
+                            p0 + n_a,
+                            scale,
+                            true,
+                            gated,
+                        )
+                    };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "npu_attn_out_uB", dsp0);
+                        }
+                    }
+                    ok
+                } else {
+                    false
+                };
+                return (ok, false);
+            }
+            let sub_b_attn = if tid == 0 {
+                let dsp0 = npu.dsp_us_total();
+                let ok = unsafe {
+                    npu.submit_attn(st_b, p0 + n, p0 + n_a + hmx_start_b, scale, true, gated)
+                };
+                if ok {
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_submit(l, "npu_attn_uB", dsp0);
+                    }
+                }
+                ok
+            } else {
+                false
+            };
+            if overlap_prep_next {
+                // `act[0]` is 100% free while HMX runs `npu_attn_uB` (`act[1]` + `attn_kv` -> `out`)!
+                self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+            }
+            if tid == 0 {
+                if sub_b_attn {
+                    unsafe { npu.wait_dense_begin_unpack() };
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                    }
+                } else {
+                    unsafe { npu.clear_unpack_slot() };
+                }
+            }
+            ctx.barrier();
+            unsafe {
+                npu.unpack_active_attn_f16(pf.o.p((n_a + hmx_start_b) * att_w), tid, nth);
+            }
+            ctx.barrier();
+            if !unsafe { npu.finish_unpack_dense(tid) } {
+                let n_cpu_b = n_b - hmx_start_b;
+                self.pf_materialize_cpu_q_range(pf, ts, n_a + hmx_start_b, n_cpu_b, tid);
+                ctx.barrier();
+                self.pf_attention_tiled_range(
+                    pf,
+                    ts,
+                    l,
+                    n_a + hmx_start_b,
+                    n_cpu_b,
+                    p0 + n_a + hmx_start_b,
+                    tid,
+                    fa2_b,
+                    |t| {
+                        padded_n_kv(
+                            p0 + n_a + (((hmx_start_b + t) / lub + 1) * lub).min(n_b) - 1,
+                            n_ctx,
+                        )
+                    },
+                );
+                ctx.barrier();
+            }
+            if tid == 0 {
+                unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
+            }
+            ctx.barrier();
+            unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
+            ctx.barrier();
+            let ok = if tid == 0 {
+                let dsp0 = npu.dsp_us_total();
+                let ok = unsafe { npu.submit_active_dense(1) };
+                if ok {
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
+                    }
+                }
+                ok
+            } else {
+                false
+            };
+            (ok, overlap_prep_next)
+        };
+
         // Helper closure to finalize HMX uB attn_output + residual -> pf.x1[n_a..n]
         let finish_b_out = |ctx: &mut Ctx, ts: &mut PfThread, sub_b_out: bool| {
             if tid == 0 {
@@ -9654,6 +12238,17 @@ impl<'a> Engine<'a> {
             }
             ctx.barrier();
             if !unsafe { npu.finish_unpack_dense(tid) } {
+                if is_npu_hybrid_b
+                    && hmx_start_b == 0
+                    && npu.attn_out_proj_fits(wout.ptr, n_b, nh, hd)
+                {
+                    self.pf_materialize_cpu_q_range(pf, ts, n_a, n_b, tid);
+                    ctx.barrier();
+                    self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
+                        padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
+                    });
+                    ctx.barrier();
+                }
                 if !wout.is_f32() {
                     let at = wout.qtype().act();
                     let buf = self.act_buf(pf, at);
@@ -9672,18 +12267,7 @@ impl<'a> Engine<'a> {
                 finish_vk_b_and_pack_out(ctx, ts);
                 ctx.barrier();
             }
-            let sub_b_out = if tid == 0 {
-                let dsp0 = npu.dsp_us_total();
-                let ok = unsafe { npu.submit_active_dense(1) };
-                if ok {
-                    if let Some(tr) = pf_tracer_mut(pf, tid) {
-                        tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
-                    }
-                }
-                ok
-            } else {
-                false
-            };
+            let (sub_b_out, _) = run_npu_b_and_submit_out(ctx, ts, false);
             finish_b_out(ctx, ts, sub_b_out);
             if last {
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: n - 1, n: 1 });
@@ -9756,22 +12340,14 @@ impl<'a> Engine<'a> {
                         }
                         ctx.barrier();
                         let prefetch_next = pf.dual_prefetch_next.load(Acquire);
-                        let sub_b_out = if tid == 0 {
-                            let dsp0 = npu.dsp_us_total();
-                            let ok = unsafe { npu.submit_active_dense(1) };
-                            if ok {
-                                if let Some(tr) = pf_tracer_mut(pf, tid) {
-                                    tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
-                                }
-                            }
-                            ok
-                        } else {
-                            false
-                        };
+                        let (sub_b_out, prep_next_done) =
+                            run_npu_b_and_submit_out(ctx, ts, prefetch_next);
                         if prefetch_next {
                             // Cross-Layer DualPipe Half-Step:
                             // (5a) CONCURRENT with HMX uB out(l): prep & pack uA QKV(l+1) into act[0]!
-                            self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                            if !prep_next_done {
+                                self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                            }
                             // (5b) Finish HMX uB out(l) -> pf.x1[n_a..n] (barrier syncs act[0]!)
                             finish_b_out(ctx, ts, sub_b_out);
                             // (5c) Submit HMX uA QKV(l+1) (`act[0]`)!
@@ -9834,17 +12410,20 @@ impl<'a> Engine<'a> {
                             };
                             // (6d) CONCURRENT with HMX uB ffn_swiglu_down(l): launch Adreno uA Attn(l+1) [slot 0]
                             //      AND run Oryon CPU tail `[q_gpu_next..n_a)` in 3-way HMX || GPU || CPU overlap!
-                            let (q_gpu_next, ua_prepared) = self.pf_dual_launch_ua_vk_slot0(
-                                ctx,
-                                pf,
-                                ts,
-                                l + 1,
-                                n,
-                                n_a,
-                                p0,
-                                force_vk_dual_cpu,
-                            );
-                            let ran_tail = (ua_prepared || q_gpu_next == 0) && q_gpu_next < n_a;
+                            let (q_gpu_next, ua_prepared, ua_npu_staged_next, ua_cpu_next) = self
+                                .pf_dual_launch_ua_vk_slot0(
+                                    ctx,
+                                    pf,
+                                    ts,
+                                    l + 1,
+                                    n,
+                                    n_a,
+                                    p0,
+                                    force_vk_dual_cpu,
+                                );
+                            let ran_tail = (!ua_npu_staged_next || ua_cpu_next)
+                                && (ua_prepared || q_gpu_next == 0)
+                                && q_gpu_next < n_a;
                             if ran_tail {
                                 self.pf_dual_run_ua_cpu_tail(
                                     pf,
@@ -9866,6 +12445,7 @@ impl<'a> Engine<'a> {
                             cross.ua_vk_submitted = !force_vk_dual_cpu && q_gpu_next > 0;
                             cross.ua_q_gpu = q_gpu_next;
                             cross.ua_cpu_tail_done = ran_tail;
+                            cross.ua_npu_staged = ua_npu_staged_next;
                         } else {
                             finish_b_out(ctx, ts, sub_b_out);
                             self.pf_norm_act_sub(
@@ -9958,23 +12538,15 @@ impl<'a> Engine<'a> {
                         }
                         ctx.barrier();
                         let prefetch_next = pf.dual_prefetch_next.load(Acquire);
-                        // 5. Launch HMX uB attn_output (`act[1]`)!
-                        let sub_b_out = if tid == 0 {
-                            let dsp0 = npu.dsp_us_total();
-                            let ok = unsafe { npu.submit_active_dense(1) };
-                            if ok {
-                                if let Some(tr) = pf_tracer_mut(pf, tid) {
-                                    tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
-                                }
-                            }
-                            ok
-                        } else {
-                            false
-                        };
+                        // 5. Launch HMX uB attn_output (`act[1]`) (preceded by HMX `npu_attn_uB` in Hybrid)!
+                        let (sub_b_out, prep_next_done) =
+                            run_npu_b_and_submit_out(ctx, ts, prefetch_next);
                         if prefetch_next {
                             // Cross-Layer DualPipe Half-Step:
                             // (5a) CONCURRENT with HMX uB out(l): prep & pack uA QKV(l+1) into act[0]!
-                            self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                            if !prep_next_done {
+                                self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                            }
                             // (5b) Finish HMX uB out(l) -> pf.x1[n_a..n] (barrier syncs act[0]!)
                             finish_b_out(ctx, ts, sub_b_out);
                             // (5c) Submit HMX uA QKV(l+1) (`act[0]`)!
@@ -10035,17 +12607,20 @@ impl<'a> Engine<'a> {
                             };
                             // (6d) CONCURRENT with HMX uB ffn_gate+up(l): uA att_prep(l+1) + launch Adreno
                             //      uA Attn(l+1) [slot 0] + Oryon CPU tail `[q_gpu_next..n_a)` (3-way overlap)!
-                            let (q_gpu_next, ua_prepared) = self.pf_dual_launch_ua_vk_slot0(
-                                ctx,
-                                pf,
-                                ts,
-                                l + 1,
-                                n,
-                                n_a,
-                                p0,
-                                force_vk_dual_cpu,
-                            );
-                            let ran_tail = (ua_prepared || q_gpu_next == 0) && q_gpu_next < n_a;
+                            let (q_gpu_next, ua_prepared, ua_npu_staged_next, ua_cpu_next) = self
+                                .pf_dual_launch_ua_vk_slot0(
+                                    ctx,
+                                    pf,
+                                    ts,
+                                    l + 1,
+                                    n,
+                                    n_a,
+                                    p0,
+                                    force_vk_dual_cpu,
+                                );
+                            let ran_tail = (!ua_npu_staged_next || ua_cpu_next)
+                                && (ua_prepared || q_gpu_next == 0)
+                                && q_gpu_next < n_a;
                             if ran_tail {
                                 self.pf_dual_run_ua_cpu_tail(
                                     pf,
@@ -10068,6 +12643,7 @@ impl<'a> Engine<'a> {
                             cross.ua_vk_submitted = !force_vk_dual_cpu && q_gpu_next > 0;
                             cross.ua_q_gpu = q_gpu_next;
                             cross.ua_cpu_tail_done = ran_tail;
+                            cross.ua_npu_staged = ua_npu_staged_next;
                         } else {
                             finish_b_out(ctx, ts, sub_b_out);
                             // 6. uB post_norm + HMX uB ffn_gate+up
@@ -10125,11 +12701,7 @@ impl<'a> Engine<'a> {
                     else {
                         finish_vk_b_and_pack_out(ctx, ts);
                         ctx.barrier();
-                        let sub_b_out = if tid == 0 {
-                            unsafe { npu.submit_active_dense(1) }
-                        } else {
-                            false
-                        };
+                        let (sub_b_out, _) = run_npu_b_and_submit_out(ctx, ts, false);
                         finish_b_out(ctx, ts, sub_b_out);
                         self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
                         return;
@@ -10274,56 +12846,90 @@ impl<'a> Engine<'a> {
                     };
 
                     // 2. CONCURRENT with HMX uA's last MoE wave:
-                    //    Wait Adreno uB (slot 1) -> copy pf.o[n_a..n] -> pack & queue HMX uB attn_output (act[1])!
+                    //    Wait Adreno uB (slot 1) -> copy pf.o[n_a..n_a+q_gpu_b) (and pack `out_uB`
+                    //    if `!is_npu_hybrid_b`; in Wave 10 `NpuHybrid`, `act[1]` holds `uB`'s Q/Gate
+                    //    tail until HMX finishes `uA`'s last MoE wave!).
                     finish_vk_b_and_pack_out(ctx, ts);
                     ctx.barrier();
-                    let sub_b_out = if tid == 0 {
-                        let dsp0 = npu.dsp_us_total();
-                        let ok = unsafe { npu.submit_active_dense(1) };
-                        if ok {
-                            if let Some(tr) = pf_tracer_mut(pf, tid) {
-                                tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
+                    let (sub_b_out, prep_next_done, prefetch_next) = if !is_npu_hybrid_b {
+                        let sub = if tid == 0 {
+                            let dsp0 = npu.dsp_us_total();
+                            let ok = unsafe { npu.submit_active_dense(1) };
+                            if ok {
+                                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                    tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
+                                }
                             }
+                            ok
+                        } else {
+                            false
+                        };
+                        // 3. CONCURRENT with HMX uB attn_output:
+                        //    Unpack uA's last MoE wave + uA weighted sum + residual -> pf.x[0..n_a]!
+                        if let Some(plan_a) = plan_a_use {
+                            let last_w = plan_a.waves.len() - 1;
+                            self.pf_moe_finish_wave(
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                npu,
+                                banks[last_w % 2],
+                                &plan_a.waves[last_w],
+                                0,
+                                0,
+                                n_a,
+                                de,
+                                ne,
+                                last_a_rpc,
+                            );
                         }
-                        ok
+                        self.pf_moe_sum_residual_range(pf, ts, l, 0, n_a, tid);
+                        if tid == 0 {
+                            pf.dual_prefetch_next
+                                .store(can_prefetch_next_hint && !npu.is_failed(), Release);
+                        }
+                        ctx.barrier();
+                        (sub, false, pf.dual_prefetch_next.load(Acquire))
                     } else {
-                        false
+                        // 3. Finish uA's last MoE wave + residual -> pf.x[0..n_a], then IMMEDIATELY
+                        //    sweep `uB[q_gpu_b..n_b)` on Hexagon HMX (`npu_attn_uB` overlapped with
+                        //    `pf_dual_prep_ua_qkv_pack(l+1)` into `act[0]`, or single-ioctl `npu_attn_out_uB`)!
+                        if let Some(plan_a) = plan_a_use {
+                            let last_w = plan_a.waves.len() - 1;
+                            self.pf_moe_finish_wave(
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                npu,
+                                banks[last_w % 2],
+                                &plan_a.waves[last_w],
+                                0,
+                                0,
+                                n_a,
+                                de,
+                                ne,
+                                last_a_rpc,
+                            );
+                        }
+                        self.pf_moe_sum_residual_range(pf, ts, l, 0, n_a, tid);
+                        if tid == 0 {
+                            pf.dual_prefetch_next
+                                .store(can_prefetch_next_hint && !npu.is_failed(), Release);
+                        }
+                        ctx.barrier();
+                        let pref = pf.dual_prefetch_next.load(Acquire);
+                        let (sub, prep_done) = run_npu_b_and_submit_out(ctx, ts, pref);
+                        (sub, prep_done, pref)
                     };
-
-                    // 3. CONCURRENT with HMX uB attn_output:
-                    //    Unpack uA's last MoE wave + uA weighted sum + residual -> pf.x[0..n_a]!
-                    if let Some(plan_a) = plan_a_use {
-                        let last_w = plan_a.waves.len() - 1;
-                        self.pf_moe_finish_wave(
-                            ctx,
-                            pf,
-                            ts,
-                            l,
-                            npu,
-                            banks[last_w % 2],
-                            &plan_a.waves[last_w],
-                            0,
-                            0,
-                            n_a,
-                            de,
-                            ne,
-                            last_a_rpc,
-                        );
-                    }
-                    self.pf_moe_sum_residual_range(pf, ts, l, 0, n_a, tid);
-
-                    // Broadcast `prefetch_next` cleanly before deciding whether to pipeline `uA(l+1)`.
-                    if tid == 0 {
-                        pf.dual_prefetch_next
-                            .store(can_prefetch_next_hint && !npu.is_failed(), Release);
-                    }
-                    ctx.barrier();
-                    let prefetch_next = pf.dual_prefetch_next.load(Acquire);
 
                     if prefetch_next {
                         // Cross-Layer DualPipe Half-Step (`uB MoE(l) || Adreno uA Attn(l+1)`):
                         // (4a) CONCURRENT with HMX uB out(l): prep & pack uA QKV(l+1) (`act[0]`)!
-                        self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                        if !prep_next_done {
+                            self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                        }
                         // (4b) Finish HMX uB out(l) -> pf.x1[n_a..n] (barrier syncs act[0]!)
                         finish_b_out(ctx, ts, sub_b_out);
                         // (4c) Submit HMX uA QKV(l+1) (`act[0]`)!
@@ -10486,16 +13092,17 @@ impl<'a> Engine<'a> {
                         };
                         // (5d) CONCURRENT with HMX uB Wave 0(l):
                         //      uA att_prep(l+1) + stage & launch Adreno uA Attn(l+1) [slot 0]!
-                        let (q_gpu_next, _) = self.pf_dual_launch_ua_vk_slot0(
-                            ctx,
-                            pf,
-                            ts,
-                            l + 1,
-                            n,
-                            n_a,
-                            p0,
-                            force_vk_dual_cpu,
-                        );
+                        let (q_gpu_next, _, ua_npu_staged_next, _) = self
+                            .pf_dual_launch_ua_vk_slot0(
+                                ctx,
+                                pf,
+                                ts,
+                                l + 1,
+                                n,
+                                n_a,
+                                p0,
+                                force_vk_dual_cpu,
+                            );
                         // (5e) Finish remaining uB MoE waves 1..W(l) + residual
                         //      100% OVERLAPPED with Adreno uA Attn(l+1) [slot 0]!
                         if let Some(plan_b) = plan_b_use {
@@ -10538,6 +13145,7 @@ impl<'a> Engine<'a> {
                         cross.ua_vk_submitted = !force_vk_dual_cpu && q_gpu_next > 0;
                         cross.ua_q_gpu = q_gpu_next;
                         cross.ua_cpu_tail_done = false;
+                        cross.ua_npu_staged = ua_npu_staged_next;
                     } else {
                         // 4. Finish HMX uB attn_output + residual -> pf.x1[n_a..n]
                         finish_b_out(ctx, ts, sub_b_out);
@@ -13926,5 +16534,34 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn v0514_t2_vt_f16_to_v_f16_block_bit_exact() {
+        let hd = 128usize;
+        let v_stride = 96usize;
+        let mut vt = vec![0u16; hd * v_stride];
+        for d in 0..hd {
+            for p in 0..v_stride {
+                vt[d * v_stride + p] = ((d * 131 + p * 17 + 7) & 0x7bff) as u16;
+            }
+        }
+        for &(p_start, n_toks) in &[(0usize, 32usize), (13, 37), (5, 7), (24, 64)] {
+            let mut dst = vec![0u16; n_toks * hd];
+            unsafe {
+                vt_f16_to_v_f16_block(vt.as_ptr(), v_stride, p_start, n_toks, hd, dst.as_mut_ptr());
+            }
+            for tl in 0..n_toks {
+                for d in 0..hd {
+                    let got = dst[tl * hd + d];
+                    let exp = vt[d * v_stride + p_start + tl];
+                    assert_eq!(
+                        got, exp,
+                        "mismatch at p_start={p_start} n_toks={n_toks} tl={tl} d={d}"
+                    );
+                }
+            }
+        }
     }
 }
