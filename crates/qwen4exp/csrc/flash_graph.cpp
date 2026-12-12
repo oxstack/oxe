@@ -568,7 +568,8 @@ struct fg_ctx {
         bool    done = false;
     } fused_am;
 
-    // Lever B: Layer-adaptive + batch-aware MoE expert pruning (decode/verify nt <= 16 only; 0.0f = strict disabled!)
+    // Lever B: Layer-adaptive + batch-aware MoE expert pruning (decode/verify only; 0.0f = strict disabled!)
+    bool  allow_fast_decode = true;
     float moe_prune_tau = 0.0f;
     float moe_prune_tau_solo = 0.0f;
     int   moe_prune_min_k = 0;
@@ -2185,7 +2186,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t n_pool          = pool_cells->ne[0];
     auto * sh = static_cast<Qwen4AttnShared *>(ud);
     const int64_t nt_full    = dst->ne[1];
-    const int64_t fast_pools = (sh && sh->ctx && nt_full <= FG_GRAPH_SLOTS && sh->ctx->qsa_fast_top_pools > 0)
+    const int64_t fast_pools = (sh && sh->ctx && sh->ctx->allow_fast_decode && nt_full <= FG_GRAPH_SLOTS && sh->ctx->qsa_fast_top_pools > 0)
         ? (int64_t) sh->ctx->qsa_fast_top_pools
         : 0;
     const bool pin_sink_local = (fast_pools > 0 && fast_pools < n_top_pool_base);
@@ -11159,7 +11160,8 @@ struct G {
         FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
         if (rbar) {
             rbar->layer_idx = il;
-            if (c.expert_fn && n_tokens <= FG_GRAPH_SLOTS) rbar->tap_ctx = &c;
+            const bool allow_fast_decode = (vmode == 1) || (vmode == 0 && n_tokens == 1);
+            if (c.expert_fn && allow_fast_decode && n_tokens <= FG_GRAPH_SLOTS) rbar->tap_ctx = &c;
         }
         ggml_tensor * fr = rbar ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact) : nullptr;
         ggml_tensor * selected_experts;
@@ -15168,14 +15170,17 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             if (ext->tree_parent[i] < 0 || ext->tree_parent[i] >= i) return -5;
         }
     }
-    // Always clear ephemeral tree execution flags on every exit path.
+    const bool allow_fast_decode = (vmode == 1) || (vmode == 0 && n_tokens == 1);
+    // Always clear ephemeral tree/fast-decode execution flags on every exit path.
     struct TreeGuard {
         fg_ctx * c;
         ~TreeGuard() {
             c->tree.active = false;
+            c->allow_fast_decode = true;
             if (c->qwen4_attn) c->qwen4_attn->tree_active = false;
         }
     } tree_guard{c};
+    c->allow_fast_decode = allow_fast_decode;
     if (is_tree) {
         c->tree.active = true;
         c->tree.n = n_tokens;
@@ -15331,7 +15336,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     // has at most `n_cells / KPOOL` legal pools. When that fits in `eff_top_pool`, QSA selects ALL legal pools
     // without scoring, so skip building `index_q_proj` + `index_q_norm` + `index_q` RoPE while still populating
     // `index_k` and pooled keys for later context growth past 2048.
-    const int64_t eff_top_pool = (n_tokens <= FG_GRAPH_SLOTS && c->qsa_fast_top_pools > 0 && c->qsa_fast_top_pools < n_top_pool)
+    const int64_t eff_top_pool = (allow_fast_decode && n_tokens <= FG_GRAPH_SLOTS && c->qsa_fast_top_pools > 0 && c->qsa_fast_top_pools < n_top_pool)
         ? (int64_t) c->qsa_fast_top_pools
         : n_top_pool;
     const bool skip_index_q = fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() &&
@@ -19594,6 +19599,45 @@ int fg_selftest_moe_prune(int nth) {
                 if (sdec[t * NU + 0] != 0 || sdec[t * NU + 7] != -1) {
                     std::fprintf(stderr, "fg_selftest_moe_prune FAIL decode nt=%lld tok %lld not pruned (s0=%d s7=%d)\n",
                                  (long long) NT_DEC, (long long) t, sdec[t * NU + 0], sdec[t * NU + 7]);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        // 3b. Short 20-token prompt prefill (`17..=25` inside FG_GRAPH_SLOTS) MUST NOT prune when
+        //     `allow_fast_decode == false`, whereas Burst-24 verify (`allow_fast_decode == true`) DOES prune!
+        {
+            const int64_t NT_SHORT_PF = 20;
+            ggml_tensor * x_20 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NT_SHORT_PF);
+            for (int64_t i = 0; i < E * NT_SHORT_PF; ++i) ((float *) x_20->data)[i] = (i % E == 0) ? 1.0f : 0.0f;
+            FuseBarrier b20_pf, b20_ver;
+            b20_pf.tap_ctx = fc.get();
+            b20_ver.tap_ctx = fc.get();
+            ggml_tensor * rn20_pf  = fuse_build_router(ctx, &b20_pf,  x_20, w_rtr, NU, false);
+            ggml_tensor * rn20_ver = fuse_build_router(ctx, &b20_ver, x_20, w_rtr, NU, false);
+            ggml_tensor * sel20_pf  = fuse_router_selected(ctx, rn20_pf,  NT_SHORT_PF, NU);
+            ggml_tensor * sel20_ver = fuse_router_selected(ctx, rn20_ver, NT_SHORT_PF, NU);
+            fc->allow_fast_decode = false;
+            ggml_cgraph * gf_pf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf_pf, sel20_pf);
+            ggml_graph_compute_with_ctx(ctx, gf_pf, nth);
+            const int32_t * sp20 = (const int32_t *) sel20_pf->data;
+            for (int64_t i = 0; i < NT_SHORT_PF * NU; ++i) {
+                if (sp20[i] < 0) {
+                    std::fprintf(stderr, "fg_selftest_moe_prune FAIL short prompt nt=20 pruned slot %lld!\n", (long long) i);
+                    ok = false;
+                    break;
+                }
+            }
+            fc->allow_fast_decode = true;
+            ggml_cgraph * gf_ver = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf_ver, sel20_ver);
+            ggml_graph_compute_with_ctx(ctx, gf_ver, nth);
+            const int32_t * sv20 = (const int32_t *) sel20_ver->data;
+            for (int64_t t = 0; t < NT_SHORT_PF; ++t) {
+                if (sv20[t * NU + 0] != 0 || sv20[t * NU + 7] != -1) {
+                    std::fprintf(stderr, "fg_selftest_moe_prune FAIL burst-24 verify nt=20 tok %lld not pruned!\n", (long long) t);
                     ok = false;
                     break;
                 }
