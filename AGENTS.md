@@ -14,7 +14,7 @@
   - Disk `StateStore` / `PrefixStore` must never persist KV past `fast_taint_pos`.
 
 ### 2. Two-Sided Control & Syntax Locks in `:fast` / `:turbo` (P0)
-- Any relaxed speculative acceptance check (in both C++ Two-Wave `Head` and Rust tree/linear verify walks) MUST guard **both** `pred` (target winner) and `cand` (draft candidate): never relax *out of* OR *into* a hard-locked token (`EOS`/`EOG`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, digits, operators, delimiters, negations).
+- Any relaxed speculative acceptance check (in both C++ Two-Wave `Head` and Rust tree/linear verify walks) MUST guard **both** `pred` (target winner) and `cand` (draft candidate): never relax *out of* OR *into* a hard-locked token (`EOS`/`EOG`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, digits `0–9`, logic/comparison operators `= < > ! & |`, and logical/control keywords `not`/`no`/`never`/`true`/`false`/`null`/`none`/`return`/`break`). High-frequency prose/code punctuation/delimiters and identifiers use `TOKEN_LOCK_TIGHT` (`0.35×` margin).
 - Dynamic MoE pruning must guard against zero-weight / `NaN` combines (`if (wj == 0.0f) continue;`), preserve edge layers, renormalize surviving weights, and never fire on prompt prefill (`nt > 16`).
 
 ### 3. Memory, `MemorySwapMax=0` OOM, CMA & FastRPC Safety (P0)

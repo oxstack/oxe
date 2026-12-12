@@ -272,20 +272,15 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
     let mut has_tight = false;
     for &b in piece {
         match b {
-            // Hard-lock digits (numbers/IDs/indices must never drift even under :turbo).
-            b'0'..=b'9' => return TOKEN_LOCK_HARD,
-            // Tight-lock operators, delimiters, identifiers, and capitalized tokens so they get
-            // conservative 0.35x margin without fragmenting every code/markdown speculative chain.
-            b'='
-            | b'+'
+            // Hard-lock digits and logic/comparison operators (numbers, boolean/equality logic,
+            // and assignments must never drift even under :turbo).
+            b'0'..=b'9' | b'=' | b'<' | b'>' | b'!' | b'&' | b'|' => return TOKEN_LOCK_HARD,
+            // Tight-lock high-frequency punctuation/delimiters, identifiers, and capitalized tokens
+            // so they get conservative 0.35x margin without fragmenting speculative chains.
+            b'+'
             | b'-'
             | b'*'
             | b'/'
-            | b'<'
-            | b'>'
-            | b'!'
-            | b'&'
-            | b'|'
             | b'^'
             | b'%'
             | b'~'
@@ -305,7 +300,8 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
             _ => {}
         }
     }
-    // Tight-lock logical/control keywords (trimmed of leading/trailing ASCII whitespace).
+    // Hard-lock logical/control keywords (trimmed of leading/trailing ASCII whitespace) so
+    // relaxed acceptance can never invert meaning (`not`/`true`/`false`) or control flow.
     let trimmed = piece.trim_ascii();
     if trimmed.len() <= 6
         && (trimmed.eq_ignore_ascii_case(b"not")
@@ -318,7 +314,7 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
             || trimmed.eq_ignore_ascii_case(b"return")
             || trimmed.eq_ignore_ascii_case(b"break"))
     {
-        return TOKEN_LOCK_TIGHT;
+        return TOKEN_LOCK_HARD;
     }
     if has_tight {
         TOKEN_LOCK_TIGHT
@@ -4713,7 +4709,25 @@ mod v055_ttft_tests {
             TOKEN_LOCK_HARD
         );
 
-        for hard in [b"0".as_slice(), b"a9", b"42"] {
+        for hard in [
+            b"0".as_slice(),
+            b"a9",
+            b"42",
+            b" =",
+            b"<>",
+            b"!=",
+            b"&&",
+            b"|",
+            b" not",
+            b"no",
+            b"never",
+            b"true",
+            b"false",
+            b"null",
+            b"None",
+            b" return",
+            b"break",
+        ] {
             assert_eq!(
                 classify_token_piece_tier(hard),
                 TOKEN_LOCK_HARD,
@@ -4722,15 +4736,10 @@ mod v055_ttft_tests {
             );
         }
         for tight in [
-            b" =".as_slice(),
-            b"+",
+            b"+".as_slice(),
             b"-",
             b"*",
             b"/",
-            b"<>",
-            b"!=",
-            b"&&",
-            b"|",
             b"^",
             b"%",
             b"~",
@@ -4745,15 +4754,6 @@ mod v055_ttft_tests {
             b",",
             b"\"",
             b"'",
-            b" not",
-            b"no",
-            b"never",
-            b"true",
-            b"false",
-            b"null",
-            b"None",
-            b" return",
-            b"break",
             b"Hello",
             b" fooBar",
             b"snake_case",
