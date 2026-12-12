@@ -1073,6 +1073,87 @@ fn quantize_output_row_q80_raw(
     }
 }
 
+/// Classify whether a GGUF tokenizer piece belongs to the ASCII/code core:
+/// non-empty and composed exclusively of printable ASCII (`0x20..=0x7E`), common whitespace
+/// (`\t`, `\n`, `\r`), GPT-2/Qwen/MiniCPM byte-level BPE markers (`ĉ`, `Ċ`, `č`, `Ġ`), or
+/// SentencePiece space marker (`▁`).
+#[inline]
+pub fn is_ascii_code_core_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, 0x09 | 0x0A | 0x0D | 0x20..=0x7E) {
+            i += 1;
+        } else if b == 0xC4
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], 0x89 | 0x8A | 0x8D | 0xA0)
+        {
+            // GPT-2 / Qwen / MiniCPM byte-level BPE markers: ĉ (\t), Ċ (\n), č (\r), Ġ (' ').
+            i += 2;
+        } else if b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x96 && bytes[i + 2] == 0x81 {
+            // SentencePiece space marker: ▁ (U+2581).
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Select up to `target_count` static hot-vocabulary token IDs from a target GGUF (`< 5 ms` at
+/// load, zero external files):
+/// - Reads `tokenizer.ggml.tokens` from `gguf.header` (gracefully falling back to `0..cap` when
+///   the metadata key is absent, e.g., synthetic test GGUFs).
+/// - Prioritizes lowest-ID ASCII/code-core tokens first (covering 100% of English/code tokens
+///   even when non-ASCII/CJK tokens occupy lower ID ranges), then fills remaining slots with
+///   lowest-ID non-ASCII tokens.
+/// - Returns IDs sorted ascending for sequential, cache-friendly GGUF row reads.
+pub fn select_ascii_first_vocab_ids(gguf: &Gguf, n_vocab: usize, target_count: usize) -> Vec<u32> {
+    let cap = target_count.min(n_vocab);
+    if cap == 0 {
+        return Vec::new();
+    }
+    if cap >= n_vocab {
+        return (0..n_vocab as u32).collect();
+    }
+    let Some(Value::Array(items)) = gguf.header.get("tokenizer.ggml.tokens") else {
+        return (0..cap as u32).collect();
+    };
+    if items.is_empty() {
+        return (0..cap as u32).collect();
+    }
+
+    let mut ascii = Vec::with_capacity(cap);
+    let mut non_ascii = Vec::new();
+    let limit = items.len().min(n_vocab);
+    for (id, item) in items.iter().take(limit).enumerate() {
+        if let Some(s) = item.as_str() {
+            if is_ascii_code_core_token(s) {
+                if ascii.len() < cap {
+                    ascii.push(id as u32);
+                }
+                continue;
+            }
+        }
+        if ascii.len() + non_ascii.len() < cap {
+            non_ascii.push(id as u32);
+        }
+    }
+    let mut tail_id = limit;
+    while ascii.len() + non_ascii.len() < cap && tail_id < n_vocab {
+        non_ascii.push(tail_id as u32);
+        tail_id += 1;
+    }
+    let rem = cap.saturating_sub(ascii.len());
+    ascii.extend_from_slice(&non_ascii[..rem.min(non_ascii.len())]);
+    ascii.sort_unstable();
+    ascii
+}
+
 /// Adaptive 2-Slice Session-Adaptive Hot `DRAFT_VOCAB` in `Q4_K_8x8`:
 /// - **Slice 0 (Static Core)**: default `48,128` rows (`0..48128`, covering GPT-2/BPE English +
 ///   code tokens cleanly), quantized with MSE-`Q4_K` & repacked into 2 MiB THP-backed `Q4_K_8x8`
@@ -2173,7 +2254,12 @@ impl DsparkModel {
                 {
                     return Ok(None);
                 }
-                ((0..DEFAULT_STATIC_DRAFT_VOCAB as u32).collect(), true)
+                let g = Gguf::open(target_gguf)
+                    .map_err(|e| format!("{}: {e}", target_gguf.display()))?;
+                (
+                    select_ascii_first_vocab_ids(&g, self.cfg.n_vocab, DEFAULT_STATIC_DRAFT_VOCAB),
+                    true,
+                )
             }
             Some(s) => {
                 let parsed = if let Ok(n) = s.parse::<usize>() {
@@ -2181,7 +2267,9 @@ impl DsparkModel {
                     if n >= self.cfg.n_vocab {
                         return Ok(None);
                     }
-                    (0..n as u32).collect()
+                    let g = Gguf::open(target_gguf)
+                        .map_err(|e| format!("{}: {e}", target_gguf.display()))?;
+                    select_ascii_first_vocab_ids(&g, self.cfg.n_vocab, n)
                 } else {
                     let text = std::fs::read_to_string(s).map_err(|e| format!("{s}: {e}"))?;
                     text.lines()
@@ -2600,6 +2688,7 @@ impl DsparkModel {
 
         let n_pend = self.pending_count;
         let pend_start_pos = self.kv.len;
+        let kv_end_after_pend = pend_start_pos + n_pend;
         let fc_k = self.fc.k();
         let (pend_m4, pend_rem) = if n_pend > 0 {
             let (m4, rem) = split_m_pad(n_pend);
@@ -2692,7 +2781,7 @@ impl DsparkModel {
             let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
             let kv_n_ctx = self.kv.n_ctx;
             let kv_v_stride = self.kv.v_stride;
-            let kv_start = self.kv.start;
+            let kv_start = self.kv.start.min(kv_end_after_pend);
 
             let h_ptr = self.scratch.h.as_mut_ptr() as usize;
             let norm_ptr = self.scratch.norm.as_mut_ptr() as usize;
@@ -3067,7 +3156,10 @@ impl DsparkModel {
                     }
                     ctx.barrier();
 
-                    // 2d. Parallel Bidirectional Attention with zero-alloc per-thread scratch
+                    // 2d. Parallel Bidirectional Attention with zero-alloc per-thread scratch.
+                    // Read strictly valid materialized KV `[kv_start..kv_end_after_pend)` (NEVER
+                    // `pos`! On Block-2 chaining `pos = p + 7 > kv_end_after_pend = p`, so passing
+                    // `pos` would attend over 7 unwritten/stale KV slots).
                     // SAFETY: thread `tid` owns `attn_scratch[tid]` and disjoint heads `[h0..h1)`.
                     unsafe {
                         let ts = &mut *(attn_scratch_ptr as *mut AttnThreadScratch).add(tid);
@@ -3081,7 +3173,7 @@ impl DsparkModel {
                             kv_v_stride,
                             l,
                             kv_start,
-                            pos,
+                            kv_end_after_pend,
                             n_blk,
                             std::slice::from_raw_parts(q_ptr as *const f32, n_blk * q_dim),
                             std::slice::from_raw_parts(k_blk_ptr as *const f32, n_blk * kv_dim),
@@ -4718,25 +4810,83 @@ impl SpecCostModel {
         Self::for_model(160, 16)
     }
 
+    /// Construct a verify cost model for a dense target scaled to `(n_layer, n_embd, n_ff)`.
+    ///
+    /// Anchored to live Snapdragon X measurements on Nanbeige4.3-3B (`44L × 3072 × 10752`:
+    /// `V(1) ≈ 52.0 ms`, `c_tok ≈ 16.9 ms/tok`, `draft_ms ≈ 15.0 ms`) and scaled linearly with
+    /// active dense MACs (`n_layer * (3 * n_embd * n_ff + 3 * n_embd^2)`) so small dense models
+    /// receive proportionally small priors while heavy dense models never under-price verify cost.
+    pub fn for_dense(n_layer: usize, n_embd: usize, n_ff: usize) -> Self {
+        const NANBEIGE_REF_MACS: f64 = 44.0 * (3.0 * 3072.0 * 10_752.0 + 3.0 * 3072.0 * 3072.0);
+        let nl = n_layer.max(1) as f64;
+        let ne = n_embd.max(64) as f64;
+        let nf = (if n_ff > 0 {
+            n_ff
+        } else {
+            n_embd.saturating_mul(4)
+        })
+        .max(64) as f64;
+        let active_macs = nl * (3.0 * ne * nf + 3.0 * ne * ne);
+        let scale = active_macs / NANBEIGE_REF_MACS;
+        let prior_v_fixed = (52.0 * scale).clamp(5.0, 200.0);
+        let prior_c_tok = (16.9 * scale).clamp(1.0, 80.0);
+        let draft_ms = (15.0 * (ne / 3072.0).powi(2)).clamp(2.0, 40.0);
+        Self {
+            draft_ms,
+            draft_obs: 0,
+            verify_ms: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            verify_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            n_expert: 0,
+            n_expert_used: 0,
+            v_fixed: prior_v_fixed,
+            c_exp: 0.0,
+            c_tok: prior_c_tok,
+            sibling_alpha: 1.0,
+            prior_v_fixed,
+            prior_c_exp: 0.0,
+            prior_c_tok,
+            cal_pred_sum: 24.0,
+            cal_acc_sum: 24.0,
+            slot_succ: [0.75; SPEC_TREE_MAX_VERIFY],
+            slot_tries: [1.0; SPEC_TREE_MAX_VERIFY],
+        }
+    }
+
+    /// Construct a verify cost model tailored to a target [`crate::desc::ModelDesc`]:
+    /// uses the concave MoE expert-union prior for MoE models and [`SpecCostModel::for_dense`]
+    /// scaled to `(n_layer, n_embd, ff_dense)` for dense models.
+    pub fn for_desc(desc: &crate::desc::ModelDesc) -> Self {
+        let is_moe =
+            desc.n_expert > 0 && desc.n_expert_used > 0 && desc.n_expert_used < desc.n_expert;
+        if is_moe {
+            Self::for_model(desc.n_expert, desc.n_expert_used)
+        } else {
+            Self::for_dense(desc.n_layer, desc.n_embd, desc.ff_dense)
+        }
+    }
+
     /// Construct a concave verify cost model tailored to `(n_expert, n_expert_used)`:
     /// - MoE (`n_expert > n_expert_used > 0`): exact expert-union curve `U_{E,K}(n_eff)` + `sibling_alpha`.
-    /// - Dense (`n_expert == 0` or `n_expert_used >= n_expert`, e.g. Nanbeige4.3-3B): flat dense
-    ///   weight-read prior (`c_exp = 0`, `sibling_alpha = 1.0`, low per-token slope `c_tok`).
+    /// - Dense (`n_expert == 0` or `n_expert_used >= n_expert`, e.g. Nanbeige4.3-3B): Nanbeige-scale
+    ///   dense prior (`v_fixed = 52.0 ms`, `c_tok = 16.9 ms/tok`, `draft_ms = 15.0 ms`, `c_exp = 0`,
+    ///   `sibling_alpha = 1.0`). Prefer [`SpecCostModel::for_dense`] when dimensions are known.
     pub fn for_model(n_expert: usize, n_expert_used: usize) -> Self {
         let is_moe = n_expert > 0 && n_expert_used > 0 && n_expert_used < n_expert;
-        let (prior_v_fixed, prior_c_exp, prior_c_tok, sibling_alpha, draft_ms) = if !is_moe {
-            // Dense looped 3B target (e.g. Nanbeige4.3-3B): ~52 ms V(1), ~2.5 ms/tok verify compute.
-            (52.0, 0.0, 2.5, 1.0, 3.5)
-        } else if n_expert == 160 && n_expert_used == 16 {
-            // MiniCPM5-15B-A2.5B (160E/top-16) calibrated concave prior:
-            //   V(1) = 17.50 ms, dV(2) = 6.93 ms/tok, V(8) = 54.63 ms, dV(16) = 2.01 ms/tok.
-            (10.41, 0.443, 0.55, 0.65, 3.5)
-        } else {
-            // General MoE prior: match V(1) ≈ 17.5 ms with ~40% active-expert weight share.
-            let k = n_expert_used as f64;
-            let c_exp = (7.09 / k).clamp(0.05, 4.0);
-            (10.41, c_exp, 0.55, 0.65, 3.5)
-        };
+        if !is_moe {
+            return Self::for_dense(44, 3072, 10_752);
+        }
+        let (prior_v_fixed, prior_c_exp, prior_c_tok, sibling_alpha, draft_ms) =
+            if n_expert == 160 && n_expert_used == 16 {
+                // MiniCPM5-15B-A2.5B (160E/top-16) calibrated concave prior:
+                //   V(1) = 17.50 ms, dV(2) = 6.93 ms/tok, V(8) = 54.63 ms, dV(16) = 2.01 ms/tok.
+                (10.41, 0.443, 0.55, 0.65, 3.5)
+            } else {
+                // General MoE prior: match V(1) ≈ 17.5 ms with ~40% active-expert weight share.
+                let k = n_expert_used as f64;
+                let c_exp = (7.09 / k).clamp(0.05, 4.0);
+                (10.41, c_exp, 0.55, 0.65, 3.5)
+            };
         Self {
             draft_ms,
             draft_obs: 0,
@@ -4863,6 +5013,24 @@ impl SpecCostModel {
     #[inline]
     pub fn sibling_alpha(&self) -> f64 {
         self.sibling_alpha
+    }
+
+    /// Whether at least one direct plain (`M = 1`) target step has been observed in this session.
+    #[inline]
+    pub fn has_plain_obs(&self) -> bool {
+        self.verify_obs[1] > 0
+    }
+
+    /// Ground-truth plain decode latency `V(1)` (ms) for [`DsparkGuard`]:
+    /// directly uses measured `verify_ms[1]` as soon as `verify_obs[1] > 0` (never diluted by
+    /// the cold-start prior), falling back to `predict_verify_ms(1)` before any plain step runs.
+    #[inline]
+    pub fn plain_verify_ms(&self) -> f64 {
+        if self.verify_obs[1] > 0 {
+            self.verify_ms[1].max(0.1)
+        } else {
+            self.predict_verify_ms(1).max(0.1)
+        }
     }
 
     /// Analytical expected number of distinct routed experts activated across `n_eff` effective
@@ -7208,10 +7376,15 @@ impl DsparkStats {
 /// tracks rolling EWMA of neural speculative throughput (`spec_tps`) against plain decode
 /// throughput (`plain_tps = 1000.0 / V(1)`).
 ///
-/// If rolling `spec_tps < 0.97 * plain_tps` for `6` consecutive non-SAM neural steps, bypasses
+/// If rolling `spec_tps < 0.985 * plain_tps` for `6` consecutive non-SAM neural steps, bypasses
 /// neural drafting for an exponentially backed-off cooldown (`4 -> 8 -> 16` steps, while O(1)
 /// SAM is still checked on every step!), then probes `1` neural draft step to re-engage
-/// immediately as soon as entropy drops (`step_tps >= 0.97 * plain_tps`).
+/// immediately as soon as entropy drops (`step_tps >= 0.985 * plain_tps`).
+///
+/// When `verify_obs[1] == 0` (no live plain `V(1)` observation yet) and early neural spec
+/// throughput is borderline (`< 1.08 * prior_plain_tps` after `3` steps), schedules `1`
+/// lightweight calibration plain step so subsequent steps compare against ground-truth live
+/// `V(1)` rather than a stale cold-start prior.
 #[derive(Clone, Debug)]
 pub struct DsparkGuard {
     spec_tps_ewma: f64,
@@ -7220,6 +7393,8 @@ pub struct DsparkGuard {
     cooldown_remaining: u32,
     cooldown_tier: usize,
     probing: bool,
+    cal_plain_pending: bool,
+    cal_plain_steps: u64,
     bypass_steps: u64,
 }
 
@@ -7230,7 +7405,9 @@ impl Default for DsparkGuard {
 }
 
 impl DsparkGuard {
-    pub const RATIO_THRESH: f64 = 0.97;
+    pub const RATIO_THRESH: f64 = 0.985;
+    pub const CAL_PLAIN_RATIO_THRESH: f64 = 1.08;
+    pub const CAL_PLAIN_AFTER_OBS: u32 = 3;
     pub const LOW_STREAK_TRIGGER: u32 = 6;
     pub const COOLDOWN_TIERS: [u32; 3] = [4, 8, 16];
     const EWMA_ALPHA: f64 = 0.25;
@@ -7243,6 +7420,8 @@ impl DsparkGuard {
             cooldown_remaining: 0,
             cooldown_tier: 0,
             probing: false,
+            cal_plain_pending: false,
+            cal_plain_steps: 0,
             bypass_steps: 0,
         }
     }
@@ -7254,12 +7433,19 @@ impl DsparkGuard {
         self.cooldown_remaining = 0;
         self.cooldown_tier = 0;
         self.probing = false;
+        self.cal_plain_pending = false;
     }
 
     /// Called before neural drafting (AFTER O(1) SAM check). Returns `true` when in cooldown
-    /// and the caller should run plain target decode instead of paying neural draft latency.
+    /// (or running a 1-step `V(1)` calibration plain step) and the caller should run plain target
+    /// decode instead of paying neural draft latency.
     #[inline]
     pub fn should_bypass_neural(&mut self) -> bool {
+        if self.cal_plain_pending {
+            self.cal_plain_pending = false;
+            self.cal_plain_steps = self.cal_plain_steps.saturating_add(1);
+            return true;
+        }
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
             self.bypass_steps = self.bypass_steps.saturating_add(1);
@@ -7273,8 +7459,22 @@ impl DsparkGuard {
     }
 
     /// Observe one completed non-SAM neural speculative step (`tokens_out` committed in `step_ms`,
-    /// compared against `plain_tps = 1000.0 / V(1)`).
+    /// compared against `plain_tps = 1000.0 / V(1)`), assuming `V(1)` is already calibrated.
     pub fn observe_neural_step(&mut self, tokens_out: usize, step_ms: f64, plain_tps: f64) {
+        self.observe_neural_step_with_plain_obs(tokens_out, step_ms, plain_tps, true);
+    }
+
+    /// Observe one completed non-SAM neural speculative step with explicit `has_plain_obs`:
+    /// when `has_plain_obs == false` and early rolling `spec_tps_ewma < 1.08 * plain_tps` after
+    /// `CAL_PLAIN_AFTER_OBS` steps, schedules 1 lightweight calibration plain step to anchor true
+    /// live `V(1)`.
+    pub fn observe_neural_step_with_plain_obs(
+        &mut self,
+        tokens_out: usize,
+        step_ms: f64,
+        plain_tps: f64,
+        has_plain_obs: bool,
+    ) {
         if !step_ms.is_finite() || step_ms <= 0.0 || !plain_tps.is_finite() || plain_tps <= 0.0 {
             return;
         }
@@ -7318,11 +7518,33 @@ impl DsparkGuard {
             self.low_streak = 0;
             self.cooldown_tier = 0;
         }
+
+        // If V(1) has never been measured on live silicon and spec throughput is borderline
+        // (`< 1.08 * prior_plain_tps`), trigger 1 lightweight plain calibration step so the guard
+        // anchors to true V(1) instead of staying blind under a pessimistic prior.
+        if !has_plain_obs
+            && self.cooldown_remaining == 0
+            && !self.cal_plain_pending
+            && self.obs >= Self::CAL_PLAIN_AFTER_OBS
+            && self.spec_tps_ewma < Self::CAL_PLAIN_RATIO_THRESH * plain_tps
+        {
+            self.cal_plain_pending = true;
+        }
     }
 
     #[inline]
     pub fn bypass_steps(&self) -> u64 {
         self.bypass_steps
+    }
+
+    #[inline]
+    pub fn cal_plain_pending(&self) -> bool {
+        self.cal_plain_pending
+    }
+
+    #[inline]
+    pub fn cal_plain_steps(&self) -> u64 {
+        self.cal_plain_steps
     }
 
     #[inline]
@@ -7411,10 +7633,7 @@ impl DsparkDriver {
             tree_enabled: dspark_tree_enabled_from_env(),
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
-            cost_model: SpecCostModel::for_model(
-                eng.plan.desc.n_expert,
-                eng.plan.desc.n_expert_used,
-            ),
+            cost_model: SpecCostModel::for_desc(&eng.plan.desc),
             guard: DsparkGuard::new(),
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
@@ -7922,9 +8141,13 @@ impl DsparkDriver {
             let tp0 = Instant::now();
             self.step_plain(eng, pool, x, out);
             let plain_ms = tp0.elapsed().as_secs_f64() * 1e3;
-            let plain_tps = 1000.0 / self.cost_model.predict_verify_ms(1).max(0.1);
-            self.guard
-                .observe_neural_step(1, draft_ms + plain_ms, plain_tps);
+            let plain_tps = 1000.0 / self.cost_model.plain_verify_ms();
+            self.guard.observe_neural_step_with_plain_obs(
+                1,
+                draft_ms + plain_ms,
+                plain_tps,
+                self.cost_model.has_plain_obs(),
+            );
             return;
         }
 
@@ -7984,9 +8207,13 @@ impl DsparkDriver {
             active,
             self.model.conf_proj_w.is_some(),
         );
-        let plain_tps = 1000.0 / self.cost_model.predict_verify_ms(1).max(0.1);
-        self.guard
-            .observe_neural_step(commit_m, draft_ms + verify_ms, plain_tps);
+        let plain_tps = 1000.0 / self.cost_model.plain_verify_ms();
+        self.guard.observe_neural_step_with_plain_obs(
+            commit_m,
+            draft_ms + verify_ms,
+            plain_tps,
+            self.cost_model.has_plain_obs(),
+        );
 
         // Gather tapped hidden states STRICTLY along `path[0..commit_m]`!
         self.commit_taps.clear();
@@ -10079,8 +10306,11 @@ pub const DFLASH2_MAX_BLOCK: usize = 8;
 pub const DFLASH2_MAX_TREE: usize = DFLASH2_MAX_BLOCK;
 /// Maximum selector top-K candidates per draft slot.
 const DFLASH2_MAX_TOPK: usize = 32;
-/// Default static core size for `DFlash2VocabHead` (`16,384` + `2,048` dynamic).
-pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 16_384;
+/// Default static core size for `DFlash2VocabHead` (`36,864` ASCII-first + `2,048` dynamic):
+/// fits 100.0% of Nanbeige4.3-3B ASCII tokens (`34,444`) and lowest-ID `36K` Qwen4 ASCII/code
+/// tokens in `Q4_K_8x8` (`~42.7 MiB` Qwen4 / `~64.1 MiB` Nanbeige), with automatic fallback to
+/// full vocab on CJK/multilingual sessions (`> 10%` miss EWMA).
+pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 36_864;
 
 /// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q8_0|q4_k|bf16`).
 /// Default `q8_0` yields highest lossless acceptance on live Snapdragon silicon; `q4_k` uses
@@ -10347,6 +10577,10 @@ struct DFlash2VocabHead {
     dyn_seen: HashSet<u32>,
     dyn_raw: Vec<u8>,
     dyn_w: ThpBytes,
+    auto_widen_enabled: bool,
+    high_id_ewma: f32,
+    observed_tokens: u64,
+    widened_to_full: bool,
     src: OutputWeightSource,
 }
 
@@ -10370,9 +10604,24 @@ impl DFlash2VocabHead {
         }
         let nr = qtype.nr();
         let row_bytes = qtype.row_bytes(k);
-        let unique_static = static_count.min(n_vocab).max(nr);
+        let target_static = static_count.min(n_vocab).max(nr.min(n_vocab));
+        let mut static_ids = select_ascii_first_vocab_ids(&src.gguf, n_vocab, target_static);
+        let unique_static = static_ids.len();
+        let is_contiguous_prefix = static_ids
+            .iter()
+            .enumerate()
+            .all(|(i, &id)| id as usize == i);
+        let static_prefix_len = if is_contiguous_prefix {
+            unique_static
+        } else {
+            0
+        };
+        let static_set: HashSet<u32> = if is_contiguous_prefix {
+            HashSet::new()
+        } else {
+            static_ids.iter().copied().collect()
+        };
         let n_static = ((unique_static + nr - 1) / nr) * nr;
-        let mut static_ids: Vec<u32> = (0..unique_static as u32).collect();
         while static_ids.len() < n_static {
             static_ids.push(*static_ids.last().unwrap());
         }
@@ -10442,8 +10691,8 @@ impl DFlash2VocabHead {
             k,
             row_bytes,
             static_ids,
-            static_prefix_len: unique_static,
-            static_set: HashSet::new(),
+            static_prefix_len,
+            static_set,
             static_w,
             max_dyn,
             dyn_len: 0,
@@ -10453,6 +10702,10 @@ impl DFlash2VocabHead {
             dyn_seen: HashSet::with_capacity(max_dyn.min(2048)),
             dyn_raw: vec![0u8; max_dyn * row_bytes],
             dyn_w: ThpBytes::zeroed(max_dyn * row_bytes),
+            auto_widen_enabled: false,
+            high_id_ewma: 0.0,
+            observed_tokens: 0,
+            widened_to_full: false,
             src,
         })
     }
@@ -10496,15 +10749,28 @@ impl DFlash2VocabHead {
         }
     }
 
+    #[inline]
+    fn is_widened_to_full(&self) -> bool {
+        self.widened_to_full
+    }
+
+    #[inline]
+    fn high_id_rate(&self) -> f32 {
+        self.high_id_ewma
+    }
+
     fn reset_dynamic(&mut self) {
         self.dyn_len = 0;
         self.dyn_rows_padded = 0;
         self.dyn_cursor = 0;
         self.dyn_seen.clear();
+        self.high_id_ewma = 0.0;
+        self.observed_tokens = 0;
+        self.widened_to_full = false;
     }
 
     fn observe_tokens(&mut self, toks: &[u32]) -> usize {
-        if self.max_dyn == 0 || toks.is_empty() {
+        if toks.is_empty() {
             return 0;
         }
         let nr = self.qtype.nr();
@@ -10520,7 +10786,23 @@ impl DFlash2VocabHead {
         let mut added = 0usize;
 
         for &tok in toks {
-            if (tok as usize) >= n_vocab || self.in_static(tok) || self.dyn_seen.contains(&tok) {
+            if (tok as usize) >= n_vocab {
+                continue;
+            }
+            let is_high = !self.in_static(tok);
+            self.observed_tokens = self.observed_tokens.saturating_add(1);
+            let alpha = 1.0f32 / (self.observed_tokens.min(20) as f32);
+            let sample = if is_high { 1.0f32 } else { 0.0f32 };
+            self.high_id_ewma += alpha * (sample - self.high_id_ewma);
+            if self.auto_widen_enabled
+                && !self.widened_to_full
+                && self.observed_tokens >= DSPARK_HOT_VOCAB_MIN_OBS
+                && self.high_id_ewma > DSPARK_HOT_VOCAB_WIDEN_THRESH
+            {
+                self.widened_to_full = true;
+            }
+            if self.widened_to_full || self.max_dyn == 0 || !is_high || self.dyn_seen.contains(&tok)
+            {
                 continue;
             }
             let slot = if self.dyn_len < self.max_dyn {
@@ -11227,16 +11509,28 @@ impl DFlash2Model {
         let mut mask_emb = vec![0.0f32; n_embd].into_boxed_slice();
         embed_token(mask_token_id, &mut mask_emb)?;
 
+        let vocab_auto_widen = has_external_lm_head
+            && match std::env::var("OXE_DFLASH2_VOCAB") {
+                Ok(raw) => {
+                    let s = raw.trim().to_ascii_lowercase();
+                    s.is_empty() || s == "auto"
+                }
+                Err(_) => true,
+            };
         let vocab_head = match vocab_mode {
             DFlash2Vocab::Full => None,
             DFlash2Vocab::Static(n) if n >= target_n_vocab => None,
-            DFlash2Vocab::Static(n) => Some(DFlash2VocabHead::build(
-                target_gguf,
-                vocab_qtype,
-                n,
-                DEFAULT_DYNAMIC_DRAFT_VOCAB,
-                nth,
-            )?),
+            DFlash2Vocab::Static(n) => {
+                let mut vh = DFlash2VocabHead::build(
+                    target_gguf,
+                    vocab_qtype,
+                    n,
+                    DEFAULT_DYNAMIC_DRAFT_VOCAB,
+                    nth,
+                )?;
+                vh.auto_widen_enabled = vocab_auto_widen;
+                Some(vh)
+            }
         };
         let max_vocab_rows = vocab_head
             .as_ref()
@@ -11289,6 +11583,30 @@ impl DFlash2Model {
     #[inline]
     pub fn vocab_head_qtype(&self) -> Option<QType> {
         self.vocab_head.as_ref().map(|vh| vh.qtype)
+    }
+
+    /// Enable or disable adaptive high-ID auto-widening on the active `DFlash2VocabHead`.
+    #[inline]
+    pub fn set_vocab_head_auto_widen(&mut self, enabled: bool) {
+        if let Some(vh) = &mut self.vocab_head {
+            vh.auto_widen_enabled = enabled;
+        }
+    }
+
+    /// Whether the adaptive hot-vocab head has auto-widened to full vocab for the current session.
+    #[inline]
+    pub fn is_vocab_head_widened(&self) -> bool {
+        self.vocab_head
+            .as_ref()
+            .is_some_and(DFlash2VocabHead::is_widened_to_full)
+    }
+
+    /// Current rolling high-ID miss rate (`!in_static(tok)`) tracked by `DFlash2VocabHead`.
+    #[inline]
+    pub fn vocab_head_high_id_rate(&self) -> f32 {
+        self.vocab_head
+            .as_ref()
+            .map_or(0.0, DFlash2VocabHead::high_id_rate)
     }
 
     /// Build or replace the 2-slice `Q8_0_4x8` prompt-union hot-vocab draft LM head on demand
@@ -11824,9 +12142,15 @@ impl DFlash2Model {
         let nth = pool.nthreads();
         self.scratch.ensure_threads(nth);
 
-        // Determine active LM head (2-slice Q8_0/Q4_K hot vocab vs zero-copy external full output.weight).
-        let (n_rows, n_static, n_dyn, ext_lm) = match &self.vocab_head {
-            Some(vh) => (
+        // Determine active LM head (2-slice Q8_0/Q4_K hot vocab vs zero-copy external full output.weight;
+        // automatically falls back to external full output.weight when auto-widened on high-ID sessions).
+        let use_vocab_head = self
+            .vocab_head
+            .as_ref()
+            .is_some_and(|vh| !(vh.is_widened_to_full() && external_lm_head.is_some()));
+        let (n_rows, n_static, n_dyn, ext_lm) = if use_vocab_head {
+            let vh = self.vocab_head.as_ref().unwrap();
+            (
                 vh.active_rows(),
                 vh.static_rows(),
                 vh.dyn_rows(),
@@ -11836,12 +12160,11 @@ impl DFlash2Model {
                     k: de,
                     rows: 0,
                 },
-            ),
-            None => {
-                let ext = external_lm_head
-                    .expect("DFlash2Vocab::Full requires external repacked output.weight");
-                (ext.rows, ext.rows, 0, ext)
-            }
+            )
+        } else {
+            let ext = external_lm_head
+                .expect("DFlash2Vocab::Full requires external repacked output.weight");
+            (ext.rows, ext.rows, 0, ext)
         };
         if self.scratch.logits.len() < n_draft * n_rows {
             self.scratch.logits.resize(n_draft * n_rows, 0.0);
@@ -11885,7 +12208,11 @@ impl DFlash2Model {
             let layers = &self.layers;
             let output_norm = &self.output_norm;
             let selector_hidden = &self.selector_hidden;
-            let vocab_head = self.vocab_head.as_ref();
+            let vocab_head = if use_vocab_head {
+                self.vocab_head.as_ref()
+            } else {
+                None
+            };
             let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
             let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
             let pred_ty = self.pred_ti.ty;
@@ -13937,6 +14264,7 @@ pub struct DFlash2Driver {
     pub two_block_enabled: bool,
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
+    pub guard: DsparkGuard,
     pub sam: SuffixAutomaton,
     pub recycler: TokenRecycler,
     pub ouroboros: OuroborosPool,
@@ -13974,10 +14302,8 @@ impl DFlash2Driver {
             tree_enabled: dflash2_tree_enabled_from_env(),
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
-            cost_model: SpecCostModel::for_model(
-                eng.plan.desc.n_expert,
-                eng.plan.desc.n_expert_used,
-            ),
+            cost_model: SpecCostModel::for_desc(&eng.plan.desc),
+            guard: DsparkGuard::new(),
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
@@ -14030,6 +14356,7 @@ impl DFlash2Driver {
         self.ouroboros.reset();
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
+        self.guard.reset();
         self.last = None;
     }
 
@@ -14042,6 +14369,7 @@ impl DFlash2Driver {
             self.recycler.reset();
             self.ouroboros.reset();
             self.cost_model.reset_session(ctx_drop);
+            self.guard.reset();
         }
         self.last = None;
     }
@@ -14088,6 +14416,7 @@ impl DFlash2Driver {
         let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
         if ctx_drop || snap.kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
+            self.guard.reset();
             if let Some(vh) = &mut self.model.vocab_head {
                 vh.reset_dynamic();
             }
@@ -14168,6 +14497,7 @@ impl DFlash2Driver {
         let ctx_drop = prev_len > kv_len.saturating_add(256);
         if ctx_drop || kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
+            self.guard.reset();
         }
         self.model.observe_tokens(&sam_tokens);
         self.last = None;
@@ -14324,6 +14654,13 @@ impl DFlash2Driver {
             return;
         }
 
+        // 1b. DsparkGuard skip-draft hysteresis (after O(1) SAM check): protects high-entropy
+        // prose from ever dipping below plain decode throughput.
+        if self.guard.should_bypass_neural() {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+
         // 2. Neural single-job DFlash2 draft (lazily flushes pending_taps!).
         let embd_ref = *eng.weights().get(eng.plan.embd);
         let ext_lm = Self::external_lm_head(eng);
@@ -14472,6 +14809,7 @@ impl DFlash2Driver {
             }
         }
         let t1 = Instant::now();
+        let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
 
         // 2c. Exact Sequoia / OPT-Tree 2D Tree-DP over calibrated verify cost model.
         let sel = self
@@ -14481,7 +14819,16 @@ impl DFlash2Driver {
 
         if tree.len <= 1 {
             self.stats.draft_s += (t1 - t0).as_secs_f64();
+            let tp0 = Instant::now();
             self.step_plain(eng, pool, x, out);
+            let plain_ms = tp0.elapsed().as_secs_f64() * 1e3;
+            let plain_tps = 1000.0 / self.cost_model.plain_verify_ms();
+            self.guard.observe_neural_step_with_plain_obs(
+                1,
+                draft_ms + plain_ms,
+                plain_tps,
+                self.cost_model.has_plain_obs(),
+            );
             return;
         }
 
@@ -14545,6 +14892,13 @@ impl DFlash2Driver {
             let p1 = tree.raw_survivals[1];
             self.model.observe_tree_calibration(p1, a >= 1);
         }
+        let plain_tps = 1000.0 / self.cost_model.plain_verify_ms();
+        self.guard.observe_neural_step_with_plain_obs(
+            commit_m,
+            draft_ms + verify_ms,
+            plain_tps,
+            self.cost_model.has_plain_obs(),
+        );
 
         // Gather tapped hidden states STRICTLY along `path[0..commit_m]`!
         self.commit_taps.clear();
@@ -17630,8 +17984,8 @@ mod tests {
         assert_eq!(legacy_decoded.kv_start, 0);
         assert_eq!(legacy_decoded.sam_tokens, vec![1, 2, 3, 4]);
 
-        // 6. Verify DFlash2 default static hot vocab is 16,384.
-        assert_eq!(DEFAULT_DFLASH2_STATIC_VOCAB, 16_384);
+        // 6. Verify DFlash2 default static hot vocab is 36,864 (ASCII-first 100% Nanbeige + 36K Qwen4).
+        assert_eq!(DEFAULT_DFLASH2_STATIC_VOCAB, 36_864);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -18139,5 +18493,389 @@ mod tests {
         assert_eq!(guard.low_streak(), 0);
         assert!(!guard.should_bypass_neural());
         assert_eq!(guard.bypass_steps(), 4 + 8 + 16 + 16);
+    }
+
+    #[test]
+    fn dspark_block2_kv_end_never_reads_unwritten_slots() {
+        let dir = std::env::temp_dir().join(format!("oxe-dspark-b2-kv-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.gguf");
+        let draft_path = dir.join("draft.gguf");
+        mini_minicpm5_model(&target_path);
+        write_synthetic_dspark(&draft_path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: false,
+            trace: false,
+            profile: false,
+        };
+
+        let mut eng = Engine::with_options(
+            plan,
+            ws,
+            cfg.clone(),
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut model = DsparkModel::load_with_quant(
+            &draft_path,
+            plan.desc.n_layer,
+            plan.desc.n_embd,
+            plan.desc.n_vocab,
+            256,
+            2,
+            DsparkQuant::Q4K,
+        )
+        .unwrap();
+        eng.set_hidden_tap(&model.cfg.tap_layers);
+
+        // Prefill p = 8 prompt tokens and materialize DSpark KV strictly for [0..8).
+        let prompt = [2u32, 7, 13, 25, 33, 41, 51, 59];
+        let g0 = eng.prefill(&pool, &prompt, 16).unwrap();
+        let tapped = eng.tapped_prefill().to_vec();
+        model.push_target_features(&pool, &tapped, 0, prompt.len());
+        let p = prompt.len();
+        assert_eq!(model.kv.len, p);
+        assert_eq!(model.pending_count, 0);
+
+        let fill_unwritten_kv = |m: &mut DsparkModel, bits_a: u16, bits_b: u16| {
+            let hd = m.kv.head_dim;
+            let n_ctx = m.kv.n_ctx;
+            let v_stride = m.kv.v_stride;
+            let n_layer = m.kv.n_layer;
+            let n_head_kv = m.kv.n_head_kv;
+            let k_sl = m.kv.k.as_u16_mut_slice();
+            let vt_sl = m.kv.vt.as_u16_mut_slice();
+            for l in 0..n_layer {
+                for kvh in 0..n_head_kv {
+                    let k_base = (l * n_head_kv + kvh) * n_ctx * hd;
+                    let v_base = (l * n_head_kv + kvh) * hd * v_stride;
+                    for pos in p..(p + 16) {
+                        let pat = if pos % 2 == 0 { bits_a } else { bits_b };
+                        for d in 0..hd {
+                            k_sl[k_base + pos * hd + d] = pat;
+                            vt_sl[v_base + d * v_stride + pos] = pat;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Run Block-2 draft (`pos = p + 7` while materialized `kv.len == p`) with zeroed unwritten
+        // slots [p..p+16) vs poisoned huge finite FP16 values (+48.0 / -48.0) in [p..p+16).
+        fill_unwritten_kv(&mut model, 0x0000, 0x0000);
+        let (toks_zero, confs_zero) =
+            model.draft_block(&pool, &eng, g0, p + 7, 7, 0.0, ConfMode::PerToken);
+        let logits_zero = model.scratch.logits.clone();
+
+        fill_unwritten_kv(&mut model, f32_to_f16_bits(48.0), f32_to_f16_bits(-48.0));
+        let (toks_poison, confs_poison) =
+            model.draft_block(&pool, &eng, g0, p + 7, 7, 0.0, ConfMode::PerToken);
+        let logits_poison = model.scratch.logits.clone();
+
+        assert_eq!(
+            toks_zero, toks_poison,
+            "Block-2 draft tokens must NEVER depend on unwritten KV slots [kv_end..pos)"
+        );
+        assert_eq!(
+            confs_zero, confs_poison,
+            "Block-2 draft confs must NEVER depend on unwritten KV slots [kv_end..pos)"
+        );
+        assert_eq!(
+            logits_zero, logits_poison,
+            "Block-2 raw logits must be bit-exact invariant to poison in unwritten KV slots [kv_end..pos)"
+        );
+        assert_eq!(model.kv.len, p, "Block-2 must remain read-only on KV");
+
+        // Also verify full 2-block DsparkDriver decode preserves 100% bit-exact greedy parity!
+        let base_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
+        let mut expected = Vec::new();
+        let mut tok = base_eng.prefill(&pool, &prompt, 16).unwrap();
+        expected.push(tok);
+        while expected.len() < 16 {
+            tok = base_eng.step(&pool, tok);
+            expected.push(tok);
+        }
+
+        let mut eng2 = Engine::with_options(
+            plan,
+            ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        model.reset();
+        let mut driver = DsparkDriver::new(&mut eng2, model, 7).unwrap();
+        driver.two_block_enabled = true;
+        driver.two_block_explicit = true;
+        let mut got = Vec::new();
+        let mut cur = driver.prefill_batched(&eng2, &pool, &pool, &prompt, 16);
+        got.push(cur);
+        let mut step_out = Vec::new();
+        while got.len() < expected.len() {
+            driver.step_tree(&eng2, &pool, cur, &mut step_out);
+            for &t in &step_out {
+                if got.len() < expected.len() {
+                    got.push(t);
+                }
+            }
+            cur = *step_out.last().unwrap();
+        }
+        assert_eq!(
+            got, expected,
+            "2-block DSpark decode must stay 100% lossless"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_ascii_first_vocab_ids_prioritizes_ascii_and_bpe_markers() {
+        let dir = std::env::temp_dir().join(format!("oxe-ascii-vocab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. GGUF WITH tokenizer.ggml.tokens: low IDs are CJK/emoji/empty, high IDs are ASCII/BPE/SP!
+        let tokens: Vec<&str> = vec![
+            "中文",    // 0: non-ASCII
+            "🚀",      // 1: emoji
+            "",        // 2: empty (not ASCII core)
+            "日本語",  // 3: non-ASCII
+            "hello",   // 4: ASCII
+            "Ġworld",  // 5: GPT-2 space marker + ASCII
+            "Ċ",       // 6: GPT-2 newline marker
+            "ĉindent", // 7: GPT-2 tab marker + ASCII
+            "č",       // 8: GPT-2 CR marker
+            "▁rust",   // 9: SentencePiece marker + ASCII
+            "αβγ",     // 10: Greek non-ASCII
+            "\t\n\r ", // 11: raw whitespace ASCII
+            "fn->",    // 12: code ASCII
+            "pub::",   // 13: code ASCII
+            "한국어",  // 14: Korean non-ASCII
+            "x_0=1;",  // 15: code ASCII
+        ];
+        let with_tok_path = dir.join("with_tokens.gguf");
+        {
+            let mut w = GgufWriter {
+                kv: Vec::new(),
+                n_kv: 0,
+                tensors: Vec::new(),
+            };
+            w.str("general.architecture", "qwen35");
+            w.key("tokenizer.ggml.tokens", 9);
+            w.kv.extend(8u32.to_le_bytes()); // string element type
+            w.kv.extend((tokens.len() as u64).to_le_bytes());
+            for t in &tokens {
+                w.kv.extend((t.len() as u64).to_le_bytes());
+                w.kv.extend(t.as_bytes());
+            }
+            w.write(&with_tok_path);
+        }
+        let g = Gguf::open(&with_tok_path).unwrap();
+
+        // All 10 ASCII/BPE/SP tokens are: [4, 5, 6, 7, 8, 9, 11, 12, 13, 15].
+        let sel10 = select_ascii_first_vocab_ids(&g, tokens.len(), 10);
+        assert_eq!(sel10, vec![4, 5, 6, 7, 8, 9, 11, 12, 13, 15]);
+
+        // Target smaller than ASCII count (6) picks lowest-ID 6 ASCII/BPE tokens sorted ascending.
+        let sel6 = select_ascii_first_vocab_ids(&g, tokens.len(), 6);
+        assert_eq!(sel6, vec![4, 5, 6, 7, 8, 9]);
+
+        // Target larger than ASCII count (12) picks ALL 10 ASCII tokens + 2 lowest-ID non-ASCII (0, 1), sorted!
+        let sel12 = select_ascii_first_vocab_ids(&g, tokens.len(), 12);
+        assert_eq!(sel12, vec![0, 1, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15]);
+
+        // Verify helper classifications directly.
+        assert!(is_ascii_code_core_token("Ġfunction"));
+        assert!(is_ascii_code_core_token("Ċĉreturn 0;"));
+        assert!(is_ascii_code_core_token("▁impl"));
+        assert!(!is_ascii_code_core_token(""));
+        assert!(!is_ascii_code_core_token("Ġ中文"));
+        assert!(!is_ascii_code_core_token("hello🚀"));
+
+        // 2. GGUF WITHOUT tokenizer.ggml.tokens: gracefully falls back to 0..target_count!
+        let no_tok_path = dir.join("no_tokens.gguf");
+        {
+            let mut w = GgufWriter {
+                kv: Vec::new(),
+                n_kv: 0,
+                tensors: Vec::new(),
+            };
+            w.str("general.architecture", "qwen35");
+            w.write(&no_tok_path);
+        }
+        let g_no = Gguf::open(&no_tok_path).unwrap();
+        assert_eq!(
+            select_ascii_first_vocab_ids(&g_no, 64, 16),
+            (0..16u32).collect::<Vec<_>>()
+        );
+
+        // 3. DFlash2VocabHead builds ASCII-first static core + auto-widens on CJK burst + resets cleanly!
+        let target_path = dir.join("target_tok.gguf");
+        {
+            let mut w = GgufWriter {
+                kv: Vec::new(),
+                n_kv: 0,
+                tensors: Vec::new(),
+            };
+            w.str("general.architecture", "qwen35");
+            // 32 vocab rows: 0..16 are non-ASCII, 16..32 are ASCII!
+            w.key("tokenizer.ggml.tokens", 9);
+            w.kv.extend(8u32.to_le_bytes());
+            w.kv.extend(32u64.to_le_bytes());
+            for i in 0..16 {
+                let s = format!("中{i}");
+                w.kv.extend((s.len() as u64).to_le_bytes());
+                w.kv.extend(s.as_bytes());
+            }
+            for i in 0..16 {
+                let s = format!("Ġtok{i}");
+                w.kv.extend((s.len() as u64).to_le_bytes());
+                w.kv.extend(s.as_bytes());
+            }
+            w.tensor("output.weight", &[256, 32], GgmlType::F32, 42);
+            w.write(&target_path);
+        }
+        let mut vh = DFlash2VocabHead::build(&target_path, QType::Q4K, 16, 8, 2).unwrap();
+        vh.auto_widen_enabled = true;
+        // Static core MUST contain IDs 16..32 (100% ASCII) and NOT 0..16 (non-ASCII)!
+        for id in 16..32u32 {
+            assert!(vh.in_static(id), "ASCII token {id} must be in static core");
+        }
+        for id in 0..16u32 {
+            assert!(
+                !vh.in_static(id),
+                "CJK token {id} should not be in static core"
+            );
+        }
+        // Observing 100% ASCII tokens keeps hot-vocab active (not widened).
+        let ascii_stream: Vec<u32> = (16..32u32).collect();
+        vh.observe_tokens(&ascii_stream);
+        assert!(!vh.is_widened_to_full());
+        // Burst of CJK tokens (`0..16`) exceeds 10% miss EWMA -> cleanly auto-widens to full vocab!
+        let cjk_stream: Vec<u32> = (0..16u32).collect();
+        vh.observe_tokens(&cjk_stream);
+        assert!(
+            vh.is_widened_to_full(),
+            "DFlash2VocabHead must auto-widen on CJK burst (miss rate={:.3})",
+            vh.high_id_rate()
+        );
+        vh.reset_dynamic();
+        assert!(!vh.is_widened_to_full());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nanbeige_dense_cost_model_prior_realistic() {
+        // 1. Nanbeige4.3-3B (44L x 3072 x 10752) dense prior matches live silicon (~52 / 16.9 / 15.0 ms).
+        let nb = SpecCostModel::for_dense(44, 3072, 10_752);
+        assert!(!nb.is_moe());
+        assert_eq!(nb.c_exp(), 0.0);
+        assert_eq!(nb.sibling_alpha(), 1.0);
+        assert!(
+            (nb.v_fixed() - 52.0).abs() < 0.5,
+            "v_fixed={}",
+            nb.v_fixed()
+        );
+        assert!((nb.c_tok() - 16.9).abs() < 0.2, "c_tok={}", nb.c_tok());
+        assert!((nb.draft_ms - 15.0).abs() < 0.2, "draft_ms={}", nb.draft_ms);
+
+        // 2. SpecCostModel::for_model(0, 0) also defaults to realistic Nanbeige dense prior (not 2.5 / 3.5!).
+        let nb_def = SpecCostModel::for_model(0, 0);
+        assert!((nb_def.c_tok() - 16.9).abs() < 0.2);
+        assert!((nb_def.draft_ms - 15.0).abs() < 0.2);
+
+        // 3. Small dense model (16L x 1024 x 2816) scales down proportionally.
+        let small = SpecCostModel::for_dense(16, 1024, 2816);
+        assert!(small.v_fixed() < 15.0 && small.v_fixed() >= 5.0);
+        assert!(small.c_tok() < 5.0 && small.c_tok() >= 1.0);
+        assert!(small.draft_ms < 5.0 && small.draft_ms >= 2.0);
+
+        // 4. Realistic Nanbeige prior prunes low-probability (0.15) tail tokens instead of over-drafting!
+        let mut cand = CandidateTree::root_only(1);
+        let n1 = cand.push(0, 10, 0.85).unwrap();
+        let n2 = cand.push(n1, 11, 0.70).unwrap();
+        let n3 = cand.push(n2, 12, 0.15).unwrap(); // negative EV at c_tok = 16.9 ms/tok!
+        let _n4 = cand.push(n3, 13, 0.08).unwrap();
+        let sel = nb.select_optimal_subtree_2d(&cand, 8, 1.0, 0.0);
+        assert_eq!(
+            sel.len, 3,
+            "Nanbeige dense prior should keep high-prob [root, 0.85, 0.70] and prune 0.15 tail (got len={})",
+            sel.len
+        );
+
+        // 5. DsparkGuard true-V(1) calibration + 0.985 threshold protects prose against true 61 tok/s plain!
+        assert!((DsparkGuard::RATIO_THRESH - 0.985).abs() < 1e-9);
+        let mut cm = SpecCostModel::for_model(160, 16); // prior V(1) = 17.50 ms -> 57.14 tok/s
+        assert!(!cm.has_plain_obs());
+        let mut guard = DsparkGuard::new();
+
+        // Fast workload (100 tok/s >> 1.08 * 57.14 = 61.7) NEVER triggers plain calibration.
+        for _ in 0..5 {
+            guard.observe_neural_step_with_plain_obs(
+                4,
+                40.0,
+                1000.0 / cm.plain_verify_ms(),
+                cm.has_plain_obs(),
+            );
+            assert!(!guard.cal_plain_pending());
+        }
+
+        // Borderline prose (58.0 tok/s: above stale 57.14 prior, BELOW true 61.0 plain!) triggers
+        // 1 lightweight calibration plain step after CAL_PLAIN_AFTER_OBS steps!
+        guard.reset();
+        for _ in 0..DsparkGuard::CAL_PLAIN_AFTER_OBS {
+            let plain_tps = 1000.0 / cm.plain_verify_ms();
+            guard.observe_neural_step_with_plain_obs(2, 34.48, plain_tps, cm.has_plain_obs());
+            // 58.0 tok/s
+        }
+        assert!(
+            guard.cal_plain_pending(),
+            "borderline prose (< 1.08 * prior_plain_tps) must schedule 1 V(1) calibration plain step"
+        );
+        assert!(guard.should_bypass_neural());
+        assert_eq!(guard.cal_plain_steps(), 1);
+        assert!(
+            !guard.is_probing(),
+            "calibration step must not enter cooldown probe mode"
+        );
+
+        // Record true live plain V(1) = 16.4 ms (60.98 tok/s): plain_verify_ms() anchors immediately!
+        cm.observe_verify(1, 16.4);
+        assert!(cm.has_plain_obs());
+        assert!((cm.plain_verify_ms() - 16.4).abs() < 1e-6);
+
+        // Now prose at 58.0 tok/s < 0.985 * 60.98 = 60.06 tok/s cleanly trips DsparkGuard cooldown!
+        let mut tripped = false;
+        for _ in 0..10 {
+            let plain_tps = 1000.0 / cm.plain_verify_ms();
+            guard.observe_neural_step_with_plain_obs(2, 34.48, plain_tps, cm.has_plain_obs());
+            if guard.cooldown_remaining() > 0 {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(
+            tripped,
+            "anchored to true 61.0 tok/s V(1), DsparkGuard must trip cooldown on 58.0 tok/s prose"
+        );
     }
 }

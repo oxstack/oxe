@@ -62,7 +62,6 @@ impl Qwen4SpecCost {
         *self = Self::new();
     }
 
-    #[cfg(test)]
     #[inline]
     fn inner(&self) -> &model::dflash::SpecCostModel {
         &self.inner
@@ -1496,6 +1495,7 @@ struct Qwen4DFlash2 {
     tree_enabled: bool,
     hybrid_tree_enabled: bool,
     two_block_enabled: bool,
+    two_block_explicit: bool,
     tree_tau_stop: f32,
     sam_draft_buf: Vec<u32>,
     copyro_seed_buf: Vec<u32>,
@@ -2101,6 +2101,7 @@ impl Qwen4Engine {
                 tree_enabled,
                 hybrid_tree_enabled,
                 two_block_enabled,
+                two_block_explicit: two_block_enabled,
                 tree_tau_stop,
                 sam_draft_buf: Vec::with_capacity(qwen4exp::mtp_graph::MAX_VERIFY),
                 copyro_seed_buf: Vec::with_capacity(model::dflash::COPYRO_MAX_SEED_SLOTS),
@@ -2836,19 +2837,33 @@ impl Qwen4Engine {
                     c
                 };
 
-                // Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`, default ON when `budget >= 12`
-                // and Block 1 depth-7 survival `S_7 >= 0.55`): run a read-only Block 2 pass
+                // Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`, cost-gated via
+                // `SpecCostModel::should_chain_second_block_cost`): run a read-only Block 2 pass
                 // anchored at Block 1's highest-probability depth-7 leaf (strictly without mutating
-                // DFlash2 KV state since Block 1 already flushed `pending_taps`) for up to 14
-                // neural drafts (`T <= 15`).
+                // DFlash2 KV state since Block 1 already flushed `pending_taps`) ONLY when Block 2's
+                // projected marginal throughput beats Block 1's expected throughput.
+                let cal = self.spec_cost.calibration_factor(true);
                 let mut block2_ms = 0.0f64;
                 let b1_depth = single_cap.min(7) as u8;
                 if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
-                    if model::dflash::should_chain_second_block(
+                    let mut b1_exp_toks = 1.0f64;
+                    let mut walk = d7_idx;
+                    while walk > 0 {
+                        b1_exp_toks += (cand.raw_survivals[walk] as f64 * cal).clamp(0.0, 1.0);
+                        let par = cand.parents[walk];
+                        if par < 0 {
+                            break;
+                        }
+                        walk = par as usize;
+                    }
+                    if self.spec_cost.inner().should_chain_second_block_cost(
                         df.two_block_enabled,
+                        df.two_block_explicit,
                         false,
                         budget,
                         s7,
+                        b1_exp_toks,
+                        b1_depth as usize + 1,
                     ) && (d7_tok as usize) < self.logits.len()
                         && pos + (b1_depth as usize) + 1 < self.context
                     {
@@ -2892,7 +2907,6 @@ impl Qwen4Engine {
                 let vtree = if df.conf_thresh > 0.0 {
                     VerifyTree::from_candidate_conf_thresh(&cand, budget, df.conf_thresh)
                 } else {
-                    let cal = self.spec_cost.calibration_factor(true);
                     let sel = self
                         .spec_cost
                         .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
@@ -5992,6 +6006,51 @@ mod tests {
             "2-block chain must respect max_verify=12 while extending past Block 1 (len={}, max_depth={})",
             vt12.len,
             sel12.max_depth()
+        );
+    }
+
+    #[test]
+    fn qwen4_two_wave_conditional_head_bitwise_exact() {
+        // 1. C++ Qwen4 Two-Wave Conditional Head inside `repack_mm_op` / `repack_mm_head_op`:
+        //    verifies Wave-B skip (`entry_prob <= 0.35`, path stays in Wave A), Wave-B execute
+        //    (`entry_prob <= 0.35`, branching path enters Wave B), and high-entry single-wave
+        //    fallback (`entry_prob > 0.35`) are 100% bitwise exact vs single-wave full `T = 14`
+        //    at both single-threaded (`nth = 1`) and multi-threaded (`nth = 8`)!
+        extern "C" {
+            fn fg_selftest_two_wave_head(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        assert_eq!(
+            unsafe { fg_selftest_two_wave_head(1) },
+            0,
+            "Qwen4 Two-Wave Conditional Head selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { fg_selftest_two_wave_head(8) },
+            0,
+            "Qwen4 Two-Wave Conditional Head selftest failed at nth=8"
+        );
+
+        // 2. Cost-gated 2-block chaining on Qwen4 (`256E/top-8`, `draft_ms = 6.5 ms`):
+        //    rejects negative-EV borderline `S_7 = 0.56` Block 2 while allowing high-yield `S_7 = 0.90`!
+        let mut cost = Qwen4SpecCost::new();
+        for _ in 0..8 {
+            cost.observe_verify(1, 20.0);
+            cost.observe_verify(8, 52.0);
+            cost.observe_verify(15, 74.0);
+        }
+        cost.observe_draft(6.5);
+        // Borderline S_7 = 0.56 with strong Block 1 (b1_exp_toks = 6.2): marginal Block 2 cannot beat Block 1!
+        assert!(
+            !cost
+                .inner()
+                .should_chain_second_block_cost(true, true, false, 16, 0.56, 6.2, 8),
+            "cost gate must block marginal S_7=0.56 Block 2 on Qwen4"
+        );
+        // Strong edit/copy S_7 = 0.92 with b1_exp_toks = 7.4: marginal Block 2 cleanly beats Block 1!
+        assert!(
+            cost.inner()
+                .should_chain_second_block_cost(true, true, false, 16, 0.92, 7.4, 8),
+            "cost gate should permit strong S_7=0.92 Block 2 on Qwen4"
         );
     }
 }
