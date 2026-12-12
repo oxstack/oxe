@@ -1,6 +1,6 @@
 //! Qwen4-35B-A3B text inference on OXE's native CPU graph, with repacked i8mm dense weights,
 //! R4/SMMLA LFU expert streaming, and optional built-in blk.40 MTP speculative decoding.
-use crate::engine::{Engine, EngineError, Result};
+use crate::engine::{Engine, EngineError, FastMode, Result};
 use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -46,6 +46,58 @@ struct Qwen4SpecCost {
     chain_obs: [u32; qwen4exp::mtp_graph::MAX_VERIFY + 1],
     calibrated: bool,
     draft_calibrated: bool,
+}
+
+/// Separate strict vs fast cost + tree acceptance calibration models so `fast` mode's relaxed
+/// acceptance (`relax_delta > 0`) and MoE expert pruning (`moe_prune_tau > 0`) never bias
+/// `strict` mode's verify latency curve or tree acceptance EMA.
+struct ModeSpecCost {
+    strict: Qwen4SpecCost,
+    fast: Qwen4SpecCost,
+    is_fast: bool,
+}
+
+impl ModeSpecCost {
+    fn new() -> Self {
+        Self {
+            strict: Qwen4SpecCost::new(),
+            fast: Qwen4SpecCost::new(),
+            is_fast: false,
+        }
+    }
+
+    #[inline]
+    fn set_fast(&mut self, fast: bool) {
+        self.is_fast = fast;
+    }
+
+    fn reset(&mut self) {
+        self.strict.reset();
+        self.fast.reset();
+    }
+}
+
+impl std::ops::Deref for ModeSpecCost {
+    type Target = Qwen4SpecCost;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        if self.is_fast {
+            &self.fast
+        } else {
+            &self.strict
+        }
+    }
+}
+
+impl std::ops::DerefMut for ModeSpecCost {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if self.is_fast {
+            &mut self.fast
+        } else {
+            &mut self.strict
+        }
+    }
 }
 
 impl Qwen4SpecCost {
@@ -1543,39 +1595,92 @@ pub struct Qwen4DFlash2Stats {
 }
 
 /// Walk the accepted root-to-node path through a topological verify tree (or linear chain)
-/// considering only verified active lanes `0..n_active`. Writes `path_out[0..commit_m]` and
-/// appends each visited node's target argmax token into `argmaxes_out`. Returns `commit_m >= 1`.
-fn walk_verified_tree_path(
+/// considering only verified active lanes `0..n_active`, with optional Lever A relaxed
+/// speculative acceptance (`relax_delta > 0.0`).
+///
+/// Rule at each visited node `cur` with target argmax `pred = argmax_for_node(cur)`:
+/// 1. Exact argmax child preferred (`parents[v] == cur && vtoks[v] == pred`).
+/// 2. Else if `relax_delta > 0.0` and `!strict_tokens.contains(&pred)`, pick child `v` of `cur`
+///    with highest `cand_val_for_lane(v) >= max_val_for_node(cur) - relax_delta` (lowest lane `v`
+///    breaks ties; synchronized identically with C++ Two-Wave Conditional `Head` Wave-A walk).
+/// 3. On acceptance of child `v`, emit `vtoks[v] as u32` into `argmaxes_out` and advance `cur = v`.
+/// 4. On rejection (no accepted child), emit exact `pred` into `argmaxes_out` and stop.
+///
+/// When `relax_delta == 0.0`, behavior is 100% bit-exact with strict greedy acceptance.
+#[allow(clippy::too_many_arguments)]
+fn walk_verified_tree_path_relaxed(
     vtoks: &[i32],
     parents: &[i32],
     n_active: usize,
     mut argmax_for_node: impl FnMut(usize) -> u32,
+    relax_delta: f32,
+    strict_tokens: &[u32],
+    mut max_val_for_node: impl FnMut(usize) -> f32,
+    mut cand_val_for_lane: impl FnMut(usize) -> f32,
     path_out: &mut [i32],
     argmaxes_out: &mut Vec<u32>,
 ) -> usize {
     debug_assert!(n_active >= 1 && n_active <= vtoks.len() && n_active <= parents.len());
+    let relax_on = relax_delta.is_finite() && relax_delta > 0.0;
     path_out[0] = 0;
     let mut path_len = 1usize;
     let mut cur = 0usize;
     loop {
-        let g = argmax_for_node(cur);
-        argmaxes_out.push(g);
+        let pred = argmax_for_node(cur);
         let mut next_node = None;
         for v in (cur + 1)..n_active {
-            if parents[v] == cur as i32 && vtoks[v] == g as i32 {
+            if parents[v] == cur as i32 && vtoks[v] == pred as i32 {
                 next_node = Some(v);
                 break;
             }
         }
+        if next_node.is_none() && relax_on && !strict_tokens.contains(&pred) {
+            let thresh = max_val_for_node(cur) - relax_delta;
+            let mut best_cv = f32::NEG_INFINITY;
+            for v in (cur + 1)..n_active {
+                if parents[v] == cur as i32 {
+                    let cv = cand_val_for_lane(v);
+                    if cv >= thresh && cv > best_cv {
+                        best_cv = cv;
+                        next_node = Some(v);
+                    }
+                }
+            }
+        }
         if let Some(v) = next_node {
+            argmaxes_out.push(vtoks[v] as u32);
             path_out[path_len] = v as i32;
             path_len += 1;
             cur = v;
         } else {
+            argmaxes_out.push(pred);
             break;
         }
     }
     path_len
+}
+
+/// Strict greedy wrapper around [`walk_verified_tree_path_relaxed`] (`relax_delta = 0.0`).
+fn walk_verified_tree_path(
+    vtoks: &[i32],
+    parents: &[i32],
+    n_active: usize,
+    argmax_for_node: impl FnMut(usize) -> u32,
+    path_out: &mut [i32],
+    argmaxes_out: &mut Vec<u32>,
+) -> usize {
+    walk_verified_tree_path_relaxed(
+        vtoks,
+        parents,
+        n_active,
+        argmax_for_node,
+        0.0,
+        &[],
+        |_| f32::NEG_INFINITY,
+        |_| f32::NEG_INFINITY,
+        path_out,
+        argmaxes_out,
+    )
 }
 
 /// Gather non-contiguous DFlash2 target hidden-state taps strictly along the committed tree
@@ -1682,7 +1787,11 @@ pub struct Qwen4Engine {
     spec_win: SpecRewindWindow,
     spec_drafted: u64,
     spec_accepted: u64,
-    spec_cost: Qwen4SpecCost,
+    spec_cost: ModeSpecCost,
+    fast_relax_delta: f32,
+    fast_moe_prune_tau: f32,
+    fast_moe_min_k: usize,
+    strict_tokens: Vec<u32>,
     cold_mmap_tick: u64,
     sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
     sam_scope_new_turn: bool,
@@ -2265,11 +2374,60 @@ impl Qwen4Engine {
             spec_win: SpecRewindWindow::new(),
             spec_drafted: 0,
             spec_accepted: 0,
-            spec_cost: Qwen4SpecCost::new(),
+            spec_cost: ModeSpecCost::new(),
+            fast_relax_delta: 0.0,
+            fast_moe_prune_tau: 0.0,
+            fast_moe_min_k: 0,
+            strict_tokens: Vec::new(),
             cold_mmap_tick: 0,
             sam_scope: None,
             sam_scope_new_turn: false,
         })
+    }
+
+    /// Configure per-request near-lossless fast levers (0 ms switch, 0 B extra RAM):
+    /// - `relax_delta`: Lever A L1 relaxed speculative acceptance logit margin (`0.0` = strict bit-exact).
+    /// - `moe_prune_tau`: Lever B dynamic MoE router weight threshold for decode/verify (`0.0` = strict).
+    /// - `moe_min_k`: hard floor on surviving routed experts per token when pruning (`0` -> default `6`).
+    pub(crate) fn configure_fast_mode(
+        &mut self,
+        relax_delta: f32,
+        moe_prune_tau: f32,
+        moe_min_k: usize,
+    ) {
+        self.fast_relax_delta = if relax_delta.is_finite() && relax_delta > 0.0 {
+            relax_delta
+        } else {
+            0.0
+        };
+        self.fast_moe_prune_tau = if moe_prune_tau.is_finite() && moe_prune_tau > 0.0 {
+            moe_prune_tau
+        } else {
+            0.0
+        };
+        self.fast_moe_min_k = moe_min_k;
+        self.spec_cost
+            .set_fast(self.fast_relax_delta > 0.0 || self.fast_moe_prune_tau > 0.0);
+        self.ctx
+            .set_verify_relax(self.fast_relax_delta, &self.strict_tokens);
+        self.ctx
+            .set_moe_prune(self.fast_moe_prune_tau, self.fast_moe_min_k);
+    }
+
+    /// Register special tokens (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`,
+    /// `</tool_call>`) that always force `relax_delta = 0.0` (never relaxed).
+    pub(crate) fn configure_strict_tokens(&mut self, ids: &[u32]) {
+        self.strict_tokens.clear();
+        for &id in ids {
+            if !self.strict_tokens.contains(&id) {
+                self.strict_tokens.push(id);
+                if self.strict_tokens.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        self.ctx
+            .set_verify_relax(self.fast_relax_delta, &self.strict_tokens);
     }
 
     pub fn dflash2_stats(&self) -> Option<Qwen4DFlash2Stats> {
@@ -3052,11 +3210,15 @@ impl Qwen4Engine {
             for i in 0..na {
                 all_am[i] = am[i] as u32;
             }
-            let cm = walk_verified_tree_path(
+            let cm = walk_verified_tree_path_relaxed(
                 vslice,
                 pslice,
                 na,
                 |cur| all_am[cur],
+                self.fast_relax_delta,
+                &self.strict_tokens,
+                |cur| self.ctx.verify_max_val(cur),
+                |ln| self.ctx.verify_cand_val(ln),
                 &mut path,
                 &mut argmaxes,
             );
@@ -3151,7 +3313,7 @@ impl Qwen4Engine {
             }
             df.model.observe_tokens(&argmaxes);
             df.hot_vocab.observe(&argmaxes);
-            if !used_sam && df.tree_enabled && n >= 2 {
+            if !used_sam && df.tree_enabled && n >= 2 && self.fast_relax_delta == 0.0 {
                 df.model.observe_tree_calibration(surv_arr[1], commit_m > 1);
             }
             df.steps += 1;
@@ -3651,25 +3813,18 @@ impl Qwen4Engine {
             }
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
-            let mut cur = 0usize;
-            loop {
-                let g = am[cur] as u32;
-                argmaxes.push(g);
-                let mut next_node = None;
-                for v in (cur + 1)..n {
-                    if parents[v] == cur as i32 && vtoks[v] == g as i32 {
-                        next_node = Some(v);
-                        break;
-                    }
-                }
-                if let Some(v) = next_node {
-                    path[path_len] = v as i32;
-                    path_len += 1;
-                    cur = v;
-                } else {
-                    break;
-                }
-            }
+            path_len = walk_verified_tree_path_relaxed(
+                vslice,
+                &parents[..n],
+                n,
+                |cur| am[cur] as u32,
+                self.fast_relax_delta,
+                &self.strict_tokens,
+                |cur| self.ctx.verify_max_val(cur),
+                |ln| self.ctx.verify_cand_val(ln),
+                &mut path,
+                &mut argmaxes,
+            );
             let last_node = path[path_len - 1] as usize;
             self.logits_dirty_row = Some(last_node);
         }
@@ -3781,6 +3936,17 @@ impl Engine for Qwen4Engine {
     }
     fn n_past(&self) -> usize {
         self.ctx.pos()
+    }
+    fn set_fast_mode(&mut self, mode: FastMode) {
+        match mode {
+            FastMode::Strict => self.configure_fast_mode(0.0, 0.0, 0),
+            FastMode::NearLossless(cfg) => {
+                self.configure_fast_mode(cfg.relax_delta, cfg.moe_prune_tau, cfg.moe_min_k)
+            }
+        }
+    }
+    fn set_strict_tokens(&mut self, ids: &[u32]) {
+        self.configure_strict_tokens(ids);
     }
     fn reset(&mut self) {
         self.ctx.clear();
@@ -6169,5 +6335,173 @@ mod tests {
         assert_eq!(guard.low_streak(), 0);
         assert!(!guard.is_probing());
         assert!(!guard.cal_plain_pending());
+    }
+
+    #[test]
+    fn qwen4_lever_a_verify_relax_cpp_and_rust_walk() {
+        // 1. C++ Lever A selftest: L1 cand_val capture, strict_toks lock, relax_delta == 0.0
+        //    bit-exactness, and Two-Wave Conditional Head Wave-A/Wave-B synchronization!
+        extern "C" {
+            fn fg_selftest_verify_relax(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        assert_eq!(
+            unsafe { fg_selftest_verify_relax(1) },
+            0,
+            "Lever A verify_relax C++ selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { fg_selftest_verify_relax(8) },
+            0,
+            "Lever A verify_relax C++ selftest failed at nth=8"
+        );
+
+        // 2. Rust `walk_verified_tree_path_relaxed` semantics:
+        // Tree: 0 -> 1 -> 2, plus sibling 0 -> 3 -> 4.
+        let vtoks = [10i32, 20, 30, 21, 40];
+        let parents = [-1i32, 0, 1, 0, 3];
+        // Target argmaxes: node 0 predicts 99 (near-tie with child 3 tok=21, gap 0.12; child 1 gap 0.35),
+        // node 3 predicts 40 (exact match with child 4), node 4 predicts 55 (no child -> reject!).
+        let am = [99u32, 30, 77, 40, 55];
+        let max_vals = [10.0f32, 8.0, 6.0, 9.0, 7.5];
+        let cand_vals = [f32::NEG_INFINITY, 9.65, 8.0, 9.88, 9.0];
+
+        // 2a. Strict (`relax_delta == 0.0`): rejects immediately at root, 100% identical to `walk_verified_tree_path`.
+        let mut p_strict = [0i32; 8];
+        let mut am_strict = Vec::new();
+        let cm_strict = walk_verified_tree_path_relaxed(
+            &vtoks,
+            &parents,
+            5,
+            |u| am[u],
+            0.0,
+            &[],
+            |u| max_vals[u],
+            |ln| cand_vals[ln],
+            &mut p_strict,
+            &mut am_strict,
+        );
+        let mut p_ref = [0i32; 8];
+        let mut am_ref = Vec::new();
+        let cm_ref =
+            walk_verified_tree_path(&vtoks, &parents, 5, |u| am[u], &mut p_ref, &mut am_ref);
+        assert_eq!(cm_strict, cm_ref);
+        assert_eq!(&p_strict[..cm_strict], &p_ref[..cm_ref]);
+        assert_eq!(am_strict, am_ref);
+        assert_eq!(cm_strict, 1);
+        assert_eq!(am_strict, vec![99]);
+
+        // 2b. Fast (`relax_delta == 0.20`): accepts child 3 (gap 0.12 <= 0.20), then exact child 4,
+        //     and emits exact `55` on final rejection! Emitted sequence matches committed child tokens!
+        let mut p_fast = [0i32; 8];
+        let mut am_fast = Vec::new();
+        let cm_fast = walk_verified_tree_path_relaxed(
+            &vtoks,
+            &parents,
+            5,
+            |u| am[u],
+            0.20,
+            &[151645, 151657], // EOG / <tool_call> (99 not locked)
+            |u| max_vals[u],
+            |ln| cand_vals[ln],
+            &mut p_fast,
+            &mut am_fast,
+        );
+        assert_eq!(cm_fast, 3);
+        assert_eq!(&p_fast[..cm_fast], &[0, 3, 4]);
+        assert_eq!(am_fast, vec![21, 40, 55]);
+
+        // 2c. Special-token lock (`99` in `strict_tokens`, e.g. EOG or `<tool_call>`):
+        //     NEVER relaxes at root; stops at commit_m == 1 and emits exact `99`!
+        let mut p_lock = [0i32; 8];
+        let mut am_lock = Vec::new();
+        let cm_lock = walk_verified_tree_path_relaxed(
+            &vtoks,
+            &parents,
+            5,
+            |u| am[u],
+            0.20,
+            &[99, 151645],
+            |u| max_vals[u],
+            |ln| cand_vals[ln],
+            &mut p_lock,
+            &mut am_lock,
+        );
+        assert_eq!(cm_lock, 1);
+        assert_eq!(&p_lock[..cm_lock], &[0]);
+        assert_eq!(am_lock, vec![99]);
+
+        // 2d. Exact argmax child is ALWAYS preferred over a higher-cand_val relaxed sibling,
+        //     and among multiple passing relaxed siblings the highest `cand_val` wins!
+        let am_exact = [20u32, 30, 77, 40, 55];
+        let mut p_exact = [0i32; 8];
+        let mut am_out_exact = Vec::new();
+        let cm_exact = walk_verified_tree_path_relaxed(
+            &vtoks,
+            &parents,
+            5,
+            |u| am_exact[u],
+            0.20,
+            &[],
+            |u| max_vals[u],
+            |ln| cand_vals[ln],
+            &mut p_exact,
+            &mut am_out_exact,
+        );
+        assert_eq!(cm_exact, 3);
+        assert_eq!(&p_exact[..cm_exact], &[0, 1, 2]);
+        assert_eq!(am_out_exact, vec![20, 30, 77]);
+    }
+
+    #[test]
+    fn qwen4_mode_spec_cost_isolates_strict_and_fast_calibration_emas() {
+        let mut cost = ModeSpecCost::new();
+        let parents = [-1i32, 0, 1, 2, 3];
+        let raw_surv = [1.0f32, 0.50, 0.25, 0.125, 0.0625];
+
+        // Calibrate strict mode with moderate acceptance (commit_m = 2, 1 draft accepted).
+        cost.set_fast(false);
+        for _ in 0..16 {
+            cost.observe_verify_tree(5, 0, 48.0);
+            cost.observe_tree_acceptance_raw(&parents, &raw_surv, &raw_surv, &[0, 1], 5, true);
+        }
+        let strict_cal_before = cost.calibration_factor(true);
+        let strict_v5_before = cost.predict_verify_ms(5);
+
+        // Switch to fast mode: observe 100% acceptance (commit_m = 5) and faster pruned MoE verify (34 ms).
+        cost.set_fast(true);
+        for _ in 0..32 {
+            cost.observe_verify_tree(5, 0, 34.0);
+            cost.observe_tree_acceptance_raw(
+                &parents,
+                &raw_surv,
+                &raw_surv,
+                &[0, 1, 2, 3, 4],
+                5,
+                true,
+            );
+        }
+        let fast_cal = cost.calibration_factor(true);
+        let fast_v5 = cost.predict_verify_ms(5);
+        assert!(
+            fast_cal > strict_cal_before + 0.10,
+            "fast mode EMA should learn higher acceptance: fast={fast_cal:.3} vs strict={strict_cal_before:.3}"
+        );
+        assert!(
+            fast_v5 < strict_v5_before - 5.0,
+            "fast mode latency curve should track pruned verify speed: fast={fast_v5:.2}ms vs strict={strict_v5_before:.2}ms"
+        );
+
+        // Switch back to strict mode: strict EMA and latency curve MUST be 100% unchanged!
+        cost.set_fast(false);
+        assert_eq!(
+            cost.calibration_factor(true).to_bits(),
+            strict_cal_before.to_bits(),
+            "fast observations must never drift strict tree acceptance EMA"
+        );
+        assert_eq!(
+            cost.predict_verify_ms(5).to_bits(),
+            strict_v5_before.to_bits(),
+            "fast observations must never drift strict verify latency curve"
+        );
     }
 }

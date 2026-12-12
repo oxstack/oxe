@@ -44,6 +44,7 @@ async fn req<E: Engine>(
         false,
         Hints {
             snapshot_keep: snap,
+            fast_mode: false,
         },
     )
     .await
@@ -270,6 +271,7 @@ fn mini_state(
     }
     let cfg = Config {
         model_name: "mini".into(),
+        fast_alias: None,
         model_path: model.display().to_string(),
         chat_opts: chat::ServerChatOptions {
             enable_thinking: thinking,
@@ -374,6 +376,7 @@ async fn append_after_a_tool_tail_rewrite_keeps_every_token() {
                     false,
                     Hints {
                         snapshot_keep: true,
+                        fast_mode: false,
                     },
                 )
                 .await;

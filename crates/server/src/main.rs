@@ -7,7 +7,7 @@ use server::generate::Worker;
 use server::service::{Config, State};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
+const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
@@ -201,6 +201,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut model = None;
     let mut alias = None;
+    let mut fast_alias: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut api_key_file: Option<String> = None;
     let mut api_keys: Vec<Vec<u8>> = Vec::new();
@@ -334,6 +335,14 @@ fn main() {
         match a {
             "--model" | "-m" => model = Some(need(i)),
             "--alias" | "-a" => alias = Some(need(i)),
+            "--fast-alias" => {
+                let v = need(i);
+                if v.trim().is_empty() {
+                    eprintln!("oxe-server: --fast-alias must be non-empty");
+                    std::process::exit(2);
+                }
+                fast_alias = Some(v);
+            }
             "--host" => host = need(i),
             "--port" => port = need(i).parse().expect("--port"),
             "--ctx-size" | "-c" => n_ctx = need(i).parse().expect("--ctx-size"),
@@ -1062,6 +1071,7 @@ fn main() {
     });
     let cfg = Config {
         model_name,
+        fast_alias,
         model_path: model.clone(),
         chat_opts: chat::ServerChatOptions {
             chat_template_kwargs: kwargs,

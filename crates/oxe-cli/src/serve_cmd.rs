@@ -171,6 +171,11 @@ async fn handle(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBo
 }
 
 async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Response<ServeBody> {
+    let oxe_mode = request
+        .headers()
+        .get("x-oxe-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body = match read_body(request.into_body()).await {
         Ok(body) => body,
         Err(error) => return error_response(error),
@@ -196,15 +201,15 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             )
         }
     };
-    if !host.models.contains_key(&model) {
+    let Some(base_id) = host.resolve_base(&model).map(str::to_owned) else {
         return openai_error(
             StatusCode::NOT_FOUND,
             format!("model {model:?} is not configured; GET /v1/models lists the available ids"),
             "invalid_request_error",
             "model_not_found",
         );
-    }
-    let active = match host.acquire(&model).await {
+    };
+    let active = match host.acquire(&base_id).await {
         Ok(active) => active,
         Err(ServeError::Busy) => return busy_response(),
         Err(ServeError::Unknown) => {
@@ -227,9 +232,9 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     let (send, mut receive) = tokio::sync::mpsc::channel::<Upstream>(16);
     let cancel = CancelToken::new();
     let worker_cancel = cancel.clone();
-    let endpoint = host.endpoints[&model].clone();
+    let endpoint = host.endpoints[&base_id].clone();
     tokio::task::spawn_blocking(move || {
-        upstream(active, endpoint, path, body, send, worker_cancel);
+        upstream(active, endpoint, path, oxe_mode, body, send, worker_cancel);
     });
     let first = match receive.recv().await {
         Some(first) => first,
@@ -299,6 +304,7 @@ fn upstream(
     active: Active,
     endpoint: Endpoint,
     path: String,
+    oxe_mode: Option<String>,
     body: Vec<u8>,
     send: tokio::sync::mpsc::Sender<Upstream>,
     cancel: CancelToken,
@@ -308,7 +314,10 @@ fn upstream(
         port: endpoint.port,
         base_path: String::new(),
     };
-    let headers = [("Authorization", format!("Bearer {}", endpoint.token))];
+    let mut headers = vec![("Authorization", format!("Bearer {}", endpoint.token))];
+    if let Some(mode) = oxe_mode {
+        headers.push(("X-Oxe-Mode", mode));
+    }
     let opts = StreamOpts {
         connect_timeout_ms: 5_000,
         silence_limit_ms: 600_000,
@@ -446,6 +455,8 @@ struct Host {
     cfg: Config,
     binary: PathBuf,
     models: BTreeMap<String, Model>,
+    /// Maps each configured `:fast` alias to its base model id (zero-reload routing).
+    route_base: BTreeMap<String, String>,
     endpoints: BTreeMap<String, Endpoint>,
     _auths: Vec<ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
@@ -500,6 +511,7 @@ impl Host {
             .build()
             .new_agent();
         let mut models = BTreeMap::new();
+        let mut route_base = BTreeMap::new();
         let mut endpoints = BTreeMap::new();
         let mut auths = Vec::new();
         // The child runs with a cleared environment. Forward only the harmless base it needs
@@ -524,9 +536,19 @@ impl Host {
         }
         base_environment.extend(cfg.environment.clone());
         for (id, model) in &cfg.models {
+            let fast_alias = model.resolved_fast_alias(id);
+            if let Some(ref fa) = fast_alias {
+                if cfg.models.contains_key(fa) || route_base.contains_key(fa) {
+                    return Err(format!(
+                        "models.{id}: fast alias {fa:?} collides with another model id"
+                    ));
+                }
+                route_base.insert(fa.clone(), id.clone());
+            }
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
+                fast_alias.as_deref(),
                 &binary,
                 &base_environment,
                 &run_dir,
@@ -540,6 +562,7 @@ impl Host {
             cfg,
             binary,
             models,
+            route_base,
             endpoints,
             _auths: auths,
             lifecycle: Mutex::new(lifecycle),
@@ -548,6 +571,14 @@ impl Host {
             agent,
             ticker: AtomicBool::new(false),
         })
+    }
+
+    fn resolve_base<'a>(&'a self, requested: &'a str) -> Option<&'a str> {
+        if self.models.contains_key(requested) {
+            Some(requested)
+        } else {
+            self.route_base.get(requested).map(String::as_str)
+        }
     }
 
     fn health_body(&self) -> Value {
@@ -562,24 +593,26 @@ impl Host {
     }
 
     fn models_body(&self) -> Value {
-        let data: Vec<Value> = self
-            .cfg
-            .models
-            .iter()
-            .map(|(id, model)| {
-                json!({
-                    "id": id,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "local",
-                    "context_window": model.context_window,
-                    // OpenRouter-style spelling: clients that only know this one (ox, Claude Code)
-                    // otherwise fall back to a 1M context instead of the configured window.
-                    "context_length": model.context_window,
-                    "max_output": model.max_output,
-                })
+        let mut data = Vec::with_capacity(self.cfg.models.len() + self.route_base.len());
+        let row = |id: &str, model: &ModelConfig| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "local",
+                "context_window": model.context_window,
+                // OpenRouter-style spelling: clients that only know this one (ox, Claude Code)
+                // otherwise fall back to a 1M context instead of the configured window.
+                "context_length": model.context_window,
+                "max_output": model.max_output,
             })
-            .collect();
+        };
+        for (id, model) in &self.cfg.models {
+            data.push(row(id, model));
+            if let Some(fa) = model.resolved_fast_alias(id) {
+                data.push(row(&fa, model));
+            }
+        }
         json!({"object": "list", "data": data})
     }
 
@@ -744,6 +777,7 @@ fn describe(status: &oxe_supervisor::lifecycle::Status<'_>) -> String {
 fn prepare_model(
     id: &str,
     model: &ModelConfig,
+    fast_alias: Option<&str>,
     binary: &Path,
     environment: &BTreeMap<String, String>,
     run_dir: &Path,
@@ -817,6 +851,13 @@ fn prepare_model(
         "--alias".into(),
         id.into(),
     ]);
+    if let Some(fa) = fast_alias {
+        if !arguments.iter().any(|word| {
+            word == "--fast-alias" || word.to_string_lossy().starts_with("--fast-alias=")
+        }) {
+            arguments.extend(["--fast-alias".into(), fa.into()]);
+        }
+    }
     let mut child_environment: BTreeMap<OsString, OsString> = environment
         .iter()
         .map(|(key, value)| (OsString::from(key), OsString::from(value)))
@@ -1054,5 +1095,68 @@ mod tests {
         let mut env_cpu = BTreeMap::new();
         inject_npu_env_if_needed(&["--engine".into(), "oxe".into()], &mut env_cpu, fake_info);
         assert!(env_cpu.is_empty());
+    }
+
+    #[test]
+    fn fast_alias_maps_to_base_id_advertises_both_and_passes_cli_flag() {
+        use super::Host;
+        use crate::models_cmd::{Budget, Config, ModelConfig};
+
+        let dir = std::env::temp_dir().join(format!("oxe-v0510-serve-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let weights = dir.join("demo.gguf");
+        std::fs::write(&weights, b"synthetic weights").unwrap();
+        let bin = dir.join("oxe-server");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        let mut cfg = Config::empty(dir.join("models.toml"));
+        cfg.binary = Some(bin);
+        cfg.models.insert(
+            "demo".into(),
+            ModelConfig {
+                model: weights,
+                arguments: vec!["--engine".into(), "stub".into()],
+                context_window: 4096,
+                max_output: 1024,
+                allocation_budget: Budget {
+                    kv_bytes_per_position: 1024,
+                    scratch_bytes: 0,
+                    mtp_state_bytes: 0,
+                    margin_bytes: 1048576,
+                },
+                fast_alias: None,
+                fast_mode: true,
+            },
+        );
+
+        let host = Host::new(cfg).unwrap();
+        assert_eq!(host.resolve_base("demo"), Some("demo"));
+        assert_eq!(host.resolve_base("demo:fast"), Some("demo"));
+        assert_eq!(host.resolve_base("unknown"), None);
+
+        let list = host.models_body();
+        let ids: Vec<&str> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["demo", "demo:fast"]);
+
+        // Host::new passes `--fast-alias demo:fast` to oxe-server argv.
+        let args: Vec<String> = host.models["demo"]
+            .config
+            .arguments
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--fast-alias" && w[1] == "demo:fast"),
+            "missing --fast-alias demo:fast in {args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

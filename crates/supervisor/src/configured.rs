@@ -73,6 +73,12 @@ pub fn configured_local_engine(
             .collect::<Result<_, OxaError>>()?,
     };
     let mut installed = BTreeMap::new();
+    let mut fast_aliases: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut sanitized_local = local.clone();
+    let sanitized_models = sanitized_local
+        .get_mut("models")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(invalid)?;
     for (alias, entry) in entries {
         let model = PathBuf::from(
             entry
@@ -89,6 +95,26 @@ pub fn configured_local_engine(
                 .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid))
                 .collect::<Result<_, _>>()?,
         };
+        let explicit_fast = match entry.get("fast_alias") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                Some(s.to_owned())
+            }
+        };
+        let fast_mode = match entry.get("fast_mode") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(invalid)?,
+        };
+        let resolved_fast = explicit_fast.or_else(|| fast_mode.then(|| format!("{alias}:fast")));
+        fast_aliases.insert(alias.clone(), resolved_fast);
+        if let Some(obj) = sanitized_models
+            .get_mut(alias)
+            .and_then(Value::as_object_mut)
+        {
+            obj.remove("fast_alias");
+            obj.remove("fast_mode");
+        }
         installed.insert(alias.clone(), InstalledModel { model, arguments });
     }
     let layout = Arc::new(InstalledLayout {
@@ -96,7 +122,7 @@ pub fn configured_local_engine(
         models: installed,
         environment,
     });
-    let user = Arc::new(serde_json::json!({"oxa":{"local":local}}));
+    let user = Arc::new(serde_json::json!({"oxa":{"local":sanitized_local}}));
     let startup = duration(
         local.get("startup_timeout_seconds"),
         Duration::from_secs(180),
@@ -142,10 +168,13 @@ pub fn configured_local_engine(
             return Err(invalid());
         }
         let alias_owned = alias.clone();
+        let fast_alias = fast_aliases.get(alias).cloned().flatten();
+        let fast_alias_launch = fast_alias.clone();
         let layout = layout.clone();
         let user = user.clone();
         models.push(LocalModel {
             alias: alias.clone(),
+            fast_alias,
             context_window: context,
             max_output: limit(value, "max_output")?,
             thinking: optional_bool(value, "thinking")?,
@@ -154,6 +183,16 @@ pub fn configured_local_engine(
                 let mut profile =
                     from_user_settings(&user, &layout, &alias_owned, port).map_err(|_| invalid())?;
                 crate::admission::bind_context(&mut profile.arguments, context)?;
+                if let Some(ref fa) = fast_alias_launch {
+                    if !profile.arguments.iter().any(|word| {
+                        word == "--fast-alias"
+                            || word.to_string_lossy().starts_with("--fast-alias=")
+                    }) {
+                        profile
+                            .arguments
+                            .extend(["--fast-alias".into(), fa.into()]);
+                    }
+                }
                 // Check only at cold load/switch, before creating child authentication.
                 // Discovery never inspects weights or runs the engine.
                 let required = required_for_weights(&profile.model, &budget, context)?;
@@ -486,5 +525,21 @@ mod tests {
             .is_err());
         }
         assert!(!env.work().join("private").exists());
+    }
+
+    #[test]
+    fn fast_mode_and_fast_alias_advertise_side_by_side_without_launching() {
+        let env = TestEnv::new();
+        let mut local = settings();
+        local["models"]["synthetic"]["fast_mode"] = serde_json::json!(true);
+        let private = env.work().join("private");
+        let engine =
+            configured_engine(Some(&local), private.clone(), StreamOpts::default()).unwrap();
+        let info = engine.info(Some("synthetic:fast")).unwrap();
+        assert_eq!(info.models, vec!["synthetic", "synthetic:fast"]);
+        assert_eq!(info.limits_for, "synthetic:fast");
+        assert_eq!(info.n_ctx, 4096);
+        assert_eq!(info.max_output, 64);
+        assert!(!private.exists());
     }
 }

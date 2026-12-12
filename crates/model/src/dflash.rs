@@ -4557,12 +4557,18 @@ pub struct SpecCostModel {
     prior_v_fixed: f64,
     prior_c_exp: f64,
     prior_c_tok: f64,
-    /// Online confidence calibration (`cal_acc / cal_pred`).
+    /// Online confidence calibration (`cal_acc / cal_pred`) — strict mode.
     cal_pred_sum: f64,
     cal_acc_sum: f64,
-    /// Per-slot fallback empirical conditional acceptance when `conf_proj` is absent.
+    /// Per-slot fallback empirical conditional acceptance when `conf_proj` is absent — strict mode.
     slot_succ: [f64; SPEC_TREE_MAX_VERIFY],
     slot_tries: [f64; SPEC_TREE_MAX_VERIFY],
+    /// Separate online confidence calibration for near-lossless `:fast` mode so relaxed acceptance
+    /// never distorts strict tree sizing.
+    cal_pred_sum_fast: f64,
+    cal_acc_sum_fast: f64,
+    slot_succ_fast: [f64; SPEC_TREE_MAX_VERIFY],
+    slot_tries_fast: [f64; SPEC_TREE_MAX_VERIFY],
 }
 
 /// Fixed-capacity stack candidate tree (`<= TREE_DP_MAX_CAND = 32` nodes, zero heap allocations)
@@ -4850,6 +4856,10 @@ impl SpecCostModel {
             cal_acc_sum: 24.0,
             slot_succ: [0.75; SPEC_TREE_MAX_VERIFY],
             slot_tries: [1.0; SPEC_TREE_MAX_VERIFY],
+            cal_pred_sum_fast: 24.0,
+            cal_acc_sum_fast: 24.0,
+            slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
+            slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
 
@@ -4907,6 +4917,10 @@ impl SpecCostModel {
             cal_acc_sum: 24.0,
             slot_succ: [0.75; SPEC_TREE_MAX_VERIFY],
             slot_tries: [1.0; SPEC_TREE_MAX_VERIFY],
+            cal_pred_sum_fast: 24.0,
+            cal_acc_sum_fast: 24.0,
+            slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
+            slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
 
@@ -4923,6 +4937,10 @@ impl SpecCostModel {
         self.cal_acc_sum = 24.0;
         self.slot_succ = [0.75; SPEC_TREE_MAX_VERIFY];
         self.slot_tries = [1.0; SPEC_TREE_MAX_VERIFY];
+        self.cal_pred_sum_fast = 24.0;
+        self.cal_acc_sum_fast = 24.0;
+        self.slot_succ_fast = [0.75; SPEC_TREE_MAX_VERIFY];
+        self.slot_tries_fast = [1.0; SPEC_TREE_MAX_VERIFY];
         if reset_verify_for_ctx_drop {
             self.verify_ms = [0.0; SPEC_TREE_MAX_VERIFY + 1];
             self.verify_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
@@ -5391,16 +5409,42 @@ impl SpecCostModel {
     /// Update confidence calibration & per-slot acceptance rates after verifying `k` drafts where
     /// `accepted` were accepted (`0 <= accepted <= k`).
     pub fn observe_acceptance(&mut self, confs: &[f32], accepted: usize, has_conf_head: bool) {
+        self.observe_acceptance_for(confs, accepted, has_conf_head, false);
+    }
+
+    /// Mode-separated variant of [`Self::observe_acceptance`] (`fast = false` strict, `true` fast).
+    pub fn observe_acceptance_for(
+        &mut self,
+        confs: &[f32],
+        accepted: usize,
+        has_conf_head: bool,
+        fast: bool,
+    ) {
         let k = confs.len().min(SPEC_TREE_MAX_VERIFY);
         let tested = (accepted + 1).min(k);
+        let (slot_succ, slot_tries, cal_pred, cal_acc) = if fast {
+            (
+                &mut self.slot_succ_fast,
+                &mut self.slot_tries_fast,
+                &mut self.cal_pred_sum_fast,
+                &mut self.cal_acc_sum_fast,
+            )
+        } else {
+            (
+                &mut self.slot_succ,
+                &mut self.slot_tries,
+                &mut self.cal_pred_sum,
+                &mut self.cal_acc_sum,
+            )
+        };
         for i in 0..tested {
             let y = if i < accepted { 1.0 } else { 0.0 };
-            self.slot_succ[i] = 0.94 * self.slot_succ[i] + y;
-            self.slot_tries[i] = 0.94 * self.slot_tries[i] + 1.0;
+            slot_succ[i] = 0.94 * slot_succ[i] + y;
+            slot_tries[i] = 0.94 * slot_tries[i] + 1.0;
             if has_conf_head {
                 let c = (confs[i] as f64).clamp(0.01, 0.999);
-                self.cal_pred_sum = 0.98 * self.cal_pred_sum + c;
-                self.cal_acc_sum = 0.98 * self.cal_acc_sum + y;
+                *cal_pred = 0.98 * *cal_pred + c;
+                *cal_acc = 0.98 * *cal_acc + y;
             }
         }
     }
@@ -5408,12 +5452,32 @@ impl SpecCostModel {
     /// Choose optimal draft count `k* in 0..=confs.len()` maximizing steady-state tokens/ms:
     ///   `k* = argmax_k (1 + sum_{i=1}^k S_i) / (T_draft + V(k + 1, 0))`.
     pub fn choose_k(&self, confs: &[f32], has_conf_head: bool) -> usize {
+        self.choose_k_for(confs, has_conf_head, false)
+    }
+
+    /// Mode-separated variant of [`Self::choose_k`].
+    pub fn choose_k_for(&self, confs: &[f32], has_conf_head: bool, fast: bool) -> usize {
         let max_k = confs.len().min(SPEC_TREE_MAX_VERIFY - 1);
         if max_k == 0 {
             return 0;
         }
+        let (slot_succ, slot_tries, cal_pred, cal_acc) = if fast {
+            (
+                &self.slot_succ_fast,
+                &self.slot_tries_fast,
+                self.cal_pred_sum_fast,
+                self.cal_acc_sum_fast,
+            )
+        } else {
+            (
+                &self.slot_succ,
+                &self.slot_tries,
+                self.cal_pred_sum,
+                self.cal_acc_sum,
+            )
+        };
         let cal = if has_conf_head {
-            (self.cal_acc_sum / self.cal_pred_sum.max(1e-6)).clamp(0.92, 1.15)
+            (cal_acc / cal_pred.max(1e-6)).clamp(0.92, 1.15)
         } else {
             1.0
         };
@@ -5430,7 +5494,7 @@ impl SpecCostModel {
             let p_i = if has_conf_head {
                 (confs[k - 1] as f64 * cal).clamp(0.0, 1.0)
             } else {
-                (self.slot_succ[k - 1] / self.slot_tries[k - 1].max(1e-6)).clamp(0.0, 1.0)
+                (slot_succ[k - 1] / slot_tries[k - 1].max(1e-6)).clamp(0.0, 1.0)
             };
             survival *= p_i;
             expected_toks += survival;
@@ -5464,8 +5528,19 @@ impl SpecCostModel {
     /// Online confidence calibration factor (`cal_acc / cal_pred`, clamped to `[0.85, 1.15]`).
     #[inline]
     pub fn calibration_factor(&self, has_conf_head: bool) -> f64 {
+        self.calibration_factor_for(has_conf_head, false)
+    }
+
+    /// Mode-separated online confidence calibration factor (`fast = false` strict, `true` fast).
+    #[inline]
+    pub fn calibration_factor_for(&self, has_conf_head: bool, fast: bool) -> f64 {
         if has_conf_head {
-            (self.cal_acc_sum / self.cal_pred_sum.max(1e-6)).clamp(0.85, 1.15)
+            let (acc, pred) = if fast {
+                (self.cal_acc_sum_fast, self.cal_pred_sum_fast)
+            } else {
+                (self.cal_acc_sum, self.cal_pred_sum)
+            };
+            (acc / pred.max(1e-6)).clamp(0.85, 1.15)
         } else {
             1.0
         }
@@ -5482,13 +5557,26 @@ impl SpecCostModel {
         active: usize,
         has_conf_head: bool,
     ) {
-        self.observe_tree_acceptance_raw(
+        self.observe_tree_acceptance_for(tree, path, active, has_conf_head, false);
+    }
+
+    /// Mode-separated variant of [`Self::observe_tree_acceptance`].
+    pub fn observe_tree_acceptance_for(
+        &mut self,
+        tree: &DsparkTreeDraft,
+        path: &[usize],
+        active: usize,
+        has_conf_head: bool,
+        fast: bool,
+    ) {
+        self.observe_tree_acceptance_raw_for(
             &tree.parents[..tree.len],
             &tree.raw_survivals[..tree.len],
             &tree.survivals[..tree.len],
             path,
             active,
             has_conf_head,
+            fast,
         );
     }
 
@@ -5503,9 +5591,37 @@ impl SpecCostModel {
         active: usize,
         has_conf_head: bool,
     ) {
+        self.observe_tree_acceptance_raw_for(
+            parents,
+            raw_survivals,
+            survivals,
+            path,
+            active,
+            has_conf_head,
+            false,
+        );
+    }
+
+    /// Mode-separated variant of [`Self::observe_tree_acceptance_raw`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_tree_acceptance_raw_for(
+        &mut self,
+        parents: &[i32],
+        raw_survivals: &[f32],
+        survivals: &[f32],
+        path: &[usize],
+        active: usize,
+        has_conf_head: bool,
+        fast: bool,
+    ) {
         if !has_conf_head || path.is_empty() || active <= 1 {
             return;
         }
+        let (cal_pred, cal_acc) = if fast {
+            (&mut self.cal_pred_sum_fast, &mut self.cal_acc_sum_fast)
+        } else {
+            (&mut self.cal_pred_sum, &mut self.cal_acc_sum)
+        };
         let n = active.min(parents.len());
         for (step, &u) in path.iter().enumerate() {
             if u >= n {
@@ -5537,8 +5653,8 @@ impl SpecCostModel {
             }
             let y = if step + 1 < path.len() { 1.0 } else { 0.0 };
             let c = sum_cond.clamp(0.01, 0.999);
-            self.cal_pred_sum = 0.98 * self.cal_pred_sum + c;
-            self.cal_acc_sum = 0.98 * self.cal_acc_sum + y;
+            *cal_pred = 0.98 * *cal_pred + c;
+            *cal_acc = 0.98 * *cal_acc + y;
         }
     }
 
@@ -7961,9 +8077,23 @@ impl DsparkDriver {
             let g = eng.verify(pool, &vt[..=k]);
             self.recycler.observe_verify(&vt[..=k], &g[..=k]);
             self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
+            let relaxed = eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k && self.sam_draft_buf[a] == g[a] {
-                a += 1;
+            while a < k {
+                let d = self.sam_draft_buf[a];
+                let ok = if d == g[a] {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+                } else {
+                    false
+                };
+                if ok {
+                    a += 1;
+                } else {
+                    break;
+                }
             }
             eng.commit(a + 1);
             let t2 = Instant::now();
@@ -7980,7 +8110,9 @@ impl DsparkDriver {
             for i in 0..a {
                 self.sam.extend(self.sam_draft_buf[i]);
             }
-            self.model.observe_tokens(&g[..=a]);
+            out.extend_from_slice(&self.sam_draft_buf[..a]);
+            out.push(g[a]);
+            self.model.observe_tokens(out);
             let t3 = Instant::now();
 
             self.last = Some((p, a + 1));
@@ -7999,7 +8131,6 @@ impl DsparkDriver {
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
 
-            out.extend_from_slice(&g[..=a]);
             return;
         }
 
@@ -8072,9 +8203,10 @@ impl DsparkDriver {
         // when SAM did not bypass, `budget >= 12`, Block 1 depth-7 survival `S_7 >= 0.55`, AND
         // the economic cost gate passes (default OFF on MoE when `draft_ms > 4.5 ms`),
         // chain a 2nd DSpark micro-pass anchored at `d_7` (`pos = p + 7`) for up to 14 drafts (`T <= 15`).
+        let fast = eng.relax_delta() > 0.0;
         let cal = self
             .cost_model
-            .calibration_factor(self.model.conf_proj_w.is_some());
+            .calibration_factor_for(self.model.conf_proj_w.is_some(), fast);
         let mut block2_ms = 0.0f64;
         let b1_depth = single_cap.min(7) as u8;
         if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
@@ -8172,23 +8304,43 @@ impl DsparkDriver {
         let mut commit_m = 1usize;
         path[0] = 0;
         let mut cur = 0usize;
+        let relaxed = eng.relax_delta() > 0.0;
         loop {
-            let pred = g[cur];
-            out.push(pred);
+            let (pred_id, pred_val) = if relaxed {
+                eng.gather_argmax_val(cur)
+            } else {
+                (g[cur], 0.0)
+            };
             let mut next_lane = None;
+            let mut best_relaxed = f32::NEG_INFINITY;
             for ln in (cur + 1)..active {
-                if tree.parents[ln] == cur as i32 && tree.tokens[ln] == pred {
-                    next_lane = Some(ln);
-                    break;
+                if tree.parents[ln] == cur as i32 {
+                    let tok = tree.tokens[ln];
+                    if tok == pred_id {
+                        next_lane = Some(ln);
+                        break;
+                    }
+                    if relaxed {
+                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                            if val > best_relaxed {
+                                best_relaxed = val;
+                                next_lane = Some(ln);
+                            }
+                        }
+                    }
                 }
             }
             match next_lane {
                 Some(ln) => {
+                    out.push(tree.tokens[ln]);
                     path[commit_m] = ln;
                     commit_m += 1;
                     cur = ln;
                 }
-                None => break,
+                None => {
+                    out.push(pred_id);
+                    break;
+                }
             }
         }
         let a = commit_m - 1;
@@ -8201,11 +8353,12 @@ impl DsparkDriver {
         let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
         self.cost_model
             .observe_verify_tree(active, active_sibs, verify_ms);
-        self.cost_model.observe_tree_acceptance(
+        self.cost_model.observe_tree_acceptance_for(
             &tree,
             &path[..commit_m],
             active,
             self.model.conf_proj_w.is_some(),
+            fast,
         );
         let plain_tps = 1000.0 / self.cost_model.plain_verify_ms();
         self.guard.observe_neural_step_with_plain_obs(
@@ -8305,9 +8458,23 @@ impl DsparkDriver {
             let g = eng.verify(pool, &vt[..=k]);
             self.recycler.observe_verify(&vt[..=k], &g[..=k]);
             self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
+            let relaxed = eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k && self.sam_draft_buf[a] == g[a] {
-                a += 1;
+            while a < k {
+                let d = self.sam_draft_buf[a];
+                let ok = if d == g[a] {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+                } else {
+                    false
+                };
+                if ok {
+                    a += 1;
+                } else {
+                    break;
+                }
             }
             eng.commit(a + 1);
             let t2 = Instant::now();
@@ -8325,7 +8492,9 @@ impl DsparkDriver {
             for i in 0..a {
                 self.sam.extend(self.sam_draft_buf[i]);
             }
-            self.model.observe_tokens(&g[..=a]);
+            out.extend_from_slice(&self.sam_draft_buf[..a]);
+            out.push(g[a]);
+            self.model.observe_tokens(out);
             let t3 = Instant::now();
 
             self.last = Some((p, a + 1));
@@ -8352,7 +8521,6 @@ impl DsparkDriver {
                 );
             }
 
-            out.extend_from_slice(&g[..=a]);
             return;
         }
 
@@ -8371,10 +8539,11 @@ impl DsparkDriver {
         self.cost_model.observe_draft(draft_ms);
 
         // Apply online SpecCostModel optimal stopping when enabled.
+        let fast = eng.relax_delta() > 0.0;
         if self.use_optimal_stop && !drafts.is_empty() {
-            let k_opt = self
-                .cost_model
-                .choose_k(&confs, self.model.conf_proj_w.is_some());
+            let k_opt =
+                self.cost_model
+                    .choose_k_for(&confs, self.model.conf_proj_w.is_some(), fast);
             drafts.truncate(k_opt);
             confs.truncate(k_opt);
         }
@@ -8393,15 +8562,28 @@ impl DsparkDriver {
         self.recycler.observe_verify(&vt[..=k], &g[..=k]);
         self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
         let mut a = 0usize;
-        while a < k && drafts[a] == g[a] {
-            a += 1;
+        while a < k {
+            let d = drafts[a];
+            let ok = if d == g[a] {
+                true
+            } else if fast {
+                let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+            } else {
+                false
+            };
+            if ok {
+                a += 1;
+            } else {
+                break;
+            }
         }
         eng.commit(a + 1);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.cost_model.observe_verify(k + 1, verify_ms);
         self.cost_model
-            .observe_acceptance(&confs, a, self.model.conf_proj_w.is_some());
+            .observe_acceptance_for(&confs, a, self.model.conf_proj_w.is_some(), fast);
 
         // Lazily queue the `a + 1` committed tapped hidden states (flushed on next neural draft!).
         self.commit_taps.clear();
@@ -8416,7 +8598,9 @@ impl DsparkDriver {
                 self.sam.extend(drafts[i]);
             }
         }
-        self.model.observe_tokens(&g[..=a]);
+        out.extend_from_slice(&drafts[..a]);
+        out.push(g[a]);
+        self.model.observe_tokens(out);
         let t3 = Instant::now();
 
         self.last = Some((p, a + 1));
@@ -8443,8 +8627,6 @@ impl DsparkDriver {
                 (t3 - t2).as_secs_f64() * 1e3,
             );
         }
-
-        out.extend_from_slice(&g[..=a]);
     }
 
     /// Standard 100% mathematically lossless speculative rejection sampling step for `temp > 0`.
@@ -11156,6 +11338,10 @@ pub struct DFlash2Model {
     tree_cal_pred_ewma: f32,
     tree_cal_acc_ewma: f32,
     tree_cal_steps: u32,
+    tree_tau_fast: f32,
+    tree_cal_pred_ewma_fast: f32,
+    tree_cal_acc_ewma_fast: f32,
+    tree_cal_steps_fast: u32,
     scratch: DFlash2Scratch,
 }
 
@@ -11570,6 +11756,10 @@ impl DFlash2Model {
             tree_cal_pred_ewma: 0.75,
             tree_cal_acc_ewma: 0.75,
             tree_cal_steps: 0,
+            tree_tau_fast: tree_tau,
+            tree_cal_pred_ewma_fast: 0.75,
+            tree_cal_acc_ewma_fast: 0.75,
+            tree_cal_steps_fast: 0,
             scratch,
         })
     }
@@ -11577,6 +11767,15 @@ impl DFlash2Model {
     #[inline]
     pub fn tree_tau(&self) -> f32 {
         self.tree_tau
+    }
+
+    #[inline]
+    pub fn tree_tau_for(&self, fast: bool) -> f32 {
+        if fast {
+            self.tree_tau_fast
+        } else {
+            self.tree_tau
+        }
     }
 
     /// Quantization type of the active 2-slice prompt-union hot-vocab draft LM head, if enabled.
@@ -11644,22 +11843,47 @@ impl DFlash2Model {
     /// Gently calibrate pairwise softmax temperature `tree_tau` online from empirical depth-1
     /// acceptance vs predicted survival probability (starts at `1.0`).
     pub fn observe_tree_calibration(&mut self, predicted_p1: f32, accepted_d1: bool) {
+        self.observe_tree_calibration_for(predicted_p1, accepted_d1, false);
+    }
+
+    /// Mode-separated variant of [`Self::observe_tree_calibration`] (`fast = false` strict, `true` fast).
+    pub fn observe_tree_calibration_for(
+        &mut self,
+        predicted_p1: f32,
+        accepted_d1: bool,
+        fast: bool,
+    ) {
         if !predicted_p1.is_finite() {
             return;
         }
         let p = predicted_p1.clamp(0.01, 0.99);
         let y = if accepted_d1 { 1.0f32 } else { 0.0f32 };
-        self.tree_cal_pred_ewma = 0.92 * self.tree_cal_pred_ewma + 0.08 * p;
-        self.tree_cal_acc_ewma = 0.92 * self.tree_cal_acc_ewma + 0.08 * y;
-        self.tree_cal_steps = self.tree_cal_steps.saturating_add(1);
-        if self.tree_cal_steps >= 16 && self.tree_cal_steps % 8 == 0 {
-            let err = self.tree_cal_pred_ewma - self.tree_cal_acc_ewma;
+        let (pred_ewma, acc_ewma, steps, tau) = if fast {
+            (
+                &mut self.tree_cal_pred_ewma_fast,
+                &mut self.tree_cal_acc_ewma_fast,
+                &mut self.tree_cal_steps_fast,
+                &mut self.tree_tau_fast,
+            )
+        } else {
+            (
+                &mut self.tree_cal_pred_ewma,
+                &mut self.tree_cal_acc_ewma,
+                &mut self.tree_cal_steps,
+                &mut self.tree_tau,
+            )
+        };
+        *pred_ewma = 0.92 * *pred_ewma + 0.08 * p;
+        *acc_ewma = 0.92 * *acc_ewma + 0.08 * y;
+        *steps = steps.saturating_add(1);
+        if *steps >= 16 && *steps % 8 == 0 {
+            let err = *pred_ewma - *acc_ewma;
             if err > 0.06 {
                 // Over-confident: warm temperature slightly to encourage helpful siblings.
-                self.tree_tau = (self.tree_tau * 1.03).clamp(0.70, 1.80);
+                *tau = (*tau * 1.03).clamp(0.70, 1.80);
             } else if err < -0.06 {
                 // Under-confident: cool temperature slightly to focus on deeper chain.
-                self.tree_tau = (self.tree_tau * 0.97).clamp(0.70, 1.80);
+                *tau = (*tau * 0.97).clamp(0.70, 1.80);
             }
         }
     }
@@ -12058,13 +12282,40 @@ impl DFlash2Model {
         external_lm_head: Option<ExternalLmHead>,
         seed_embs: Option<&[f32]>,
     ) -> CandidateTree {
+        self.draft_candidate_tree_seeded_with_mode(
+            pool,
+            x_anchor,
+            anchor_emb,
+            pos,
+            max_nodes,
+            tau_stop,
+            external_lm_head,
+            seed_embs,
+            false,
+        )
+    }
+
+    /// Mode-separated variant of [`Self::draft_candidate_tree_seeded`] using strict or fast `tree_tau`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_candidate_tree_seeded_with_mode<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        external_lm_head: Option<ExternalLmHead>,
+        seed_embs: Option<&[f32]>,
+        fast: bool,
+    ) -> CandidateTree {
         let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
         let max_drafts = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
         let mut out = CandidateTree::root_only(x_anchor);
         if max_drafts == 0 {
             return out;
         }
-        let tau = self.tree_tau;
+        let tau = self.tree_tau_for(fast);
         self.draft_block_impl(
             pool,
             x_anchor,
@@ -14612,9 +14863,23 @@ impl DFlash2Driver {
             let g = eng.verify(pool, &vt[..=k]);
             self.recycler.observe_verify(&vt[..=k], &g[..=k]);
             self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
+            let relaxed = eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k && self.sam_draft_buf[a] == g[a] {
-                a += 1;
+            while a < k {
+                let d = self.sam_draft_buf[a];
+                let ok = if d == g[a] {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+                } else {
+                    false
+                };
+                if ok {
+                    a += 1;
+                } else {
+                    break;
+                }
             }
             eng.commit(a + 1);
             let t2 = Instant::now();
@@ -14631,7 +14896,9 @@ impl DFlash2Driver {
             for i in 0..a {
                 self.sam.extend(self.sam_draft_buf[i]);
             }
-            self.model.observe_tokens(&g[..=a]);
+            out.extend_from_slice(&self.sam_draft_buf[..a]);
+            out.push(g[a]);
+            self.model.observe_tokens(out);
             let t3 = Instant::now();
 
             self.last = Some((p, a + 1));
@@ -14650,7 +14917,6 @@ impl DFlash2Driver {
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
 
-            out.extend_from_slice(&g[..=a]);
             return;
         }
 
@@ -14709,7 +14975,8 @@ impl DFlash2Driver {
             } else {
                 None
             };
-            let mut c = self.model.draft_candidate_tree_seeded(
+            let fast = eng.relax_delta() > 0.0;
+            let mut c = self.model.draft_candidate_tree_seeded_with_mode(
                 pool,
                 x,
                 &self.anchor_emb_buf,
@@ -14718,6 +14985,7 @@ impl DFlash2Driver {
                 DEFAULT_DFLASH2_TREE_TAU_STOP,
                 ext_lm,
                 seed_embs,
+                fast,
             );
             if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
                 merge_sam_into_candidate_tree(
@@ -14757,7 +15025,8 @@ impl DFlash2Driver {
         // when SAM did not bypass, `budget >= 12`, Block 1 depth-7 survival `S_7 >= 0.55`, AND
         // the economic cost gate passes (default OFF on MoE when `draft_ms > 4.5 ms`),
         // chain a 2nd DFlash2 micro-pass anchored at `d_7` (`pos = p + 7`) for up to 14 drafts (`T <= 15`).
-        let cal = self.cost_model.calibration_factor(true);
+        let fast = eng.relax_delta() > 0.0;
+        let cal = self.cost_model.calibration_factor_for(true, fast);
         let mut block2_ms = 0.0f64;
         let b1_depth = single_cap.min(7) as u8;
         if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
@@ -14853,23 +15122,43 @@ impl DFlash2Driver {
         let mut commit_m = 1usize;
         path[0] = 0;
         let mut cur = 0usize;
+        let relaxed = eng.relax_delta() > 0.0;
         loop {
-            let pred = g[cur];
-            out.push(pred);
+            let (pred_id, pred_val) = if relaxed {
+                eng.gather_argmax_val(cur)
+            } else {
+                (g[cur], 0.0)
+            };
             let mut next_lane = None;
+            let mut best_relaxed = f32::NEG_INFINITY;
             for ln in (cur + 1)..active {
-                if tree.parents[ln] == cur as i32 && tree.tokens[ln] == pred {
-                    next_lane = Some(ln);
-                    break;
+                if tree.parents[ln] == cur as i32 {
+                    let tok = tree.tokens[ln];
+                    if tok == pred_id {
+                        next_lane = Some(ln);
+                        break;
+                    }
+                    if relaxed {
+                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                            if val > best_relaxed {
+                                best_relaxed = val;
+                                next_lane = Some(ln);
+                            }
+                        }
+                    }
                 }
             }
             match next_lane {
                 Some(ln) => {
+                    out.push(tree.tokens[ln]);
                     path[commit_m] = ln;
                     commit_m += 1;
                     cur = ln;
                 }
-                None => break,
+                None => {
+                    out.push(pred_id);
+                    break;
+                }
             }
         }
         let a = commit_m - 1;
@@ -14887,10 +15176,10 @@ impl DFlash2Driver {
         self.cost_model
             .observe_verify_tree(active, active_sibs, verify_ms);
         self.cost_model
-            .observe_tree_acceptance(&tree, &path[..commit_m], active, true);
+            .observe_tree_acceptance_for(&tree, &path[..commit_m], active, true, fast);
         if active >= 2 {
             let p1 = tree.raw_survivals[1];
-            self.model.observe_tree_calibration(p1, a >= 1);
+            self.model.observe_tree_calibration_for(p1, a >= 1, fast);
         }
         let plain_tps = 1000.0 / self.cost_model.plain_verify_ms();
         self.guard.observe_neural_step_with_plain_obs(
@@ -18882,5 +19171,52 @@ mod tests {
             tripped,
             "anchored to true 61.0 tok/s V(1), DsparkGuard must trip cooldown on 58.0 tok/s prose"
         );
+    }
+
+    #[test]
+    fn strict_and_fast_calibration_emas_are_isolated() {
+        let mut cm = SpecCostModel::for_model(160, 16);
+        let strict_cal0 = cm.calibration_factor_for(true, false);
+        let fast_cal0 = cm.calibration_factor_for(true, true);
+        assert_eq!(strict_cal0.to_bits(), fast_cal0.to_bits());
+
+        // Feed many high-acceptance fast-mode tree observations: fast calibration rises while
+        // strict calibration remains 100% bit-identical!
+        let mut tree = DsparkTreeDraft::default();
+        tree.len = 4;
+        tree.parents[..4].copy_from_slice(&[-1, 0, 1, 2]);
+        tree.raw_survivals[..4].copy_from_slice(&[1.0, 0.4, 0.16, 0.064]);
+        tree.survivals[..4].copy_from_slice(&[1.0, 0.4, 0.16, 0.064]);
+        for _ in 0..40 {
+            cm.observe_tree_acceptance_for(&tree, &[0, 1, 2, 3], 4, true, true);
+            cm.observe_acceptance_for(&[0.4, 0.4, 0.4], 3, true, true);
+        }
+        assert_eq!(
+            cm.calibration_factor_for(true, false).to_bits(),
+            strict_cal0.to_bits(),
+            "fast-mode observations must never distort strict calibration EMA"
+        );
+        assert!(
+            cm.calibration_factor_for(true, true) > 1.10,
+            "fast-mode calibration should adapt upward on relaxed high acceptance, got {}",
+            cm.calibration_factor_for(true, true)
+        );
+        assert_eq!(
+            cm.choose_k_for(&[0.5, 0.5, 0.5, 0.5], false, false),
+            SpecCostModel::for_model(160, 16).choose_k(&[0.5, 0.5, 0.5, 0.5], false),
+            "fast-mode slot acceptance must never alter strict choose_k"
+        );
+
+        // Now feed low-acceptance strict observations: strict calibration drops while fast stays unchanged!
+        let fast_cal_before_strict = cm.calibration_factor_for(true, true);
+        for _ in 0..40 {
+            cm.observe_tree_acceptance_for(&tree, &[0], 4, true, false);
+        }
+        assert_eq!(
+            cm.calibration_factor_for(true, true).to_bits(),
+            fast_cal_before_strict.to_bits(),
+            "strict-mode observations must never distort fast calibration EMA"
+        );
+        assert!(cm.calibration_factor_for(true, false) < 0.95);
     }
 }

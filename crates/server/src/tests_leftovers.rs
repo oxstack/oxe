@@ -120,6 +120,7 @@ fn state_carries_the_worker_knobs() {
     w.diag.legacy = true;
     let cfg = crate::service::Config {
         model_name: "m".into(),
+        fast_alias: None,
         model_path: "/m.gguf".into(),
         chat_opts: Default::default(),
         fingerprint: "oxe-test".into(),

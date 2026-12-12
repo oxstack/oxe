@@ -16,7 +16,7 @@
 //!   [`default_mtp_depth`]): greedy requests (and sampled ones with `--mtp-sampled`) go through
 //!   [`Engine::decode_spec`]; output is bit-identical to MTP off.
 
-use crate::engine::{Engine, EngineError, Result};
+use crate::engine::{Engine, EngineError, FastMode, Result};
 use model::dflash::{
     embed_token_from_weights, is_dflash2_gguf, is_dflash_gguf, DFlash2Driver, DFlash2Model,
     DsparkDriver, DsparkModel, DsparkSnapshot,
@@ -962,9 +962,25 @@ impl OxeEngine {
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
             let t1 = std::time::Instant::now();
             let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let relaxed = self.eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k && self.ws_sam_draft_buf[a] == g[a] {
-                a += 1;
+            while a < k {
+                let tok = self.ws_sam_draft_buf[a];
+                let ok = if tok == g[a] {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = self.eng.gather_argmax_val(a);
+                    self.eng
+                        .accepts_child(a, a + 1, tok, pred_id, pred_val)
+                        .is_some()
+                } else {
+                    false
+                };
+                if ok {
+                    a += 1;
+                } else {
+                    break;
+                }
             }
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
@@ -991,8 +1007,11 @@ impl OxeEngine {
                     d.sam.extend(tok);
                 }
             }
+            out.clear();
+            out.extend_from_slice(&self.ws_sam_draft_buf[..a]);
+            out.push(g[a]);
             d.model.observe_tokens(&[token]);
-            d.model.observe_tokens(&g[..=a]);
+            d.model.observe_tokens(out);
             let t3 = std::time::Instant::now();
             let s = &mut d.stats;
             s.steps += 1;
@@ -1008,8 +1027,6 @@ impl OxeEngine {
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
             self.ws_last_step = Some((p, a + 1));
-            out.clear();
-            out.extend_from_slice(&g[..=a]);
             self.observe_sam_scope(&vt[..=a]);
             return true;
         }
@@ -1041,9 +1058,25 @@ impl OxeEngine {
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
             let t1 = std::time::Instant::now();
             let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let relaxed = self.eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k && self.ws_sam_draft_buf[a] == g[a] {
-                a += 1;
+            while a < k {
+                let tok = self.ws_sam_draft_buf[a];
+                let ok = if tok == g[a] {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = self.eng.gather_argmax_val(a);
+                    self.eng
+                        .accepts_child(a, a + 1, tok, pred_id, pred_val)
+                        .is_some()
+                } else {
+                    false
+                };
+                if ok {
+                    a += 1;
+                } else {
+                    break;
+                }
             }
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
@@ -1070,8 +1103,11 @@ impl OxeEngine {
                     d.sam.extend(tok);
                 }
             }
+            out.clear();
+            out.extend_from_slice(&self.ws_sam_draft_buf[..a]);
+            out.push(g[a]);
             d.model.observe_tokens(&[token]);
-            d.model.observe_tokens(&g[..=a]);
+            d.model.observe_tokens(out);
             let t3 = std::time::Instant::now();
             let s = &mut d.stats;
             s.steps += 1;
@@ -1087,8 +1123,6 @@ impl OxeEngine {
             s.verify_s += (t2 - t1).as_secs_f64();
             s.inject_s += (t3 - t2).as_secs_f64();
             self.ws_last_step = Some((p, a + 1));
-            out.clear();
-            out.extend_from_slice(&g[..=a]);
             self.observe_sam_scope(&vt[..=a]);
             return true;
         }
@@ -1115,9 +1149,25 @@ impl OxeEngine {
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
             let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let relaxed = self.eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k && self.ws_sam_draft_buf[a] == g[a] {
-                a += 1;
+            while a < k {
+                let tok = self.ws_sam_draft_buf[a];
+                let ok = if tok == g[a] {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = self.eng.gather_argmax_val(a);
+                    self.eng
+                        .accepts_child(a, a + 1, tok, pred_id, pred_val)
+                        .is_some()
+                } else {
+                    false
+                };
+                if ok {
+                    a += 1;
+                } else {
+                    break;
+                }
             }
             self.eng.commit(a + 1);
             for &tok in &vt[..=a] {
@@ -1130,11 +1180,31 @@ impl OxeEngine {
             d.stats.sam_accepted += a as u64;
             self.ws_last_step = Some((p, a + 1));
             out.clear();
-            out.extend_from_slice(&g[..=a]);
+            out.extend_from_slice(&self.ws_sam_draft_buf[..a]);
+            out.push(g[a]);
             self.observe_sam_scope(&vt[..=a]);
             return true;
         }
         false
+    }
+
+    /// Configure per-request v0.5.10 near-lossless fast-mode levers on the inner `model::Engine`.
+    /// Strict mode is `(0.0, 0.0, 0, false)`.
+    pub(crate) fn configure_fast_mode(
+        &mut self,
+        relax_delta: f32,
+        moe_prune_tau: f32,
+        moe_min_k: usize,
+        npu_verify: bool,
+    ) {
+        self.eng
+            .set_fast_config(relax_delta, moe_prune_tau, moe_min_k, npu_verify);
+    }
+
+    /// Configure the sorted special-token lock list (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`,
+    /// `<tool_call>`, `</tool_call>`) that always forces `relax_delta = 0.0`.
+    pub(crate) fn configure_strict_tokens(&mut self, tokens: &[u32]) {
+        self.eng.set_strict_tokens(tokens);
     }
 
     /// The MTP head identity used in the session identity ("true" for the model's own head,
@@ -1191,6 +1261,20 @@ impl Engine for OxeEngine {
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
+    }
+    fn set_fast_mode(&mut self, mode: FastMode) {
+        match mode {
+            FastMode::Strict => self.configure_fast_mode(0.0, 0.0, 0, false),
+            FastMode::NearLossless(cfg) => self.configure_fast_mode(
+                cfg.relax_delta,
+                cfg.moe_prune_tau,
+                cfg.moe_min_k,
+                cfg.npu_verify,
+            ),
+        }
+    }
+    fn set_strict_tokens(&mut self, ids: &[u32]) {
+        self.configure_strict_tokens(ids);
     }
     fn reset(&mut self) {
         self.ws_last_step = None;

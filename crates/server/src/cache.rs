@@ -158,6 +158,8 @@ struct ParkedSession<S> {
     prompt_len: usize,
     used: u64,
     pinned: bool,
+    /// First KV position computed under `FastMode::NearLossless` (`None` = 100% strict).
+    fast_taint_pos: Option<usize>,
 }
 
 impl<S> ParkedSession<S> {
@@ -611,11 +613,17 @@ impl<S> RadixPrefixCache<S> {
         node_id: RadixNodeId,
         prompt: &[u32],
         lim: usize,
+        allow_fast_taint: bool,
         best: &mut Option<RadixMatch>,
     ) {
         let n = self.node(node_id);
         for s in &n.sessions {
-            let l = common_prefix(&s.tokens, prompt).min(lim);
+            let eff_lim = if allow_fast_taint {
+                lim
+            } else {
+                s.fast_taint_pos.map_or(lim, |t| lim.min(t))
+            };
+            let l = common_prefix(&s.tokens, prompt).min(eff_lim);
             let pos = if l == s.tokens.len() {
                 l
             } else {
@@ -638,6 +646,7 @@ impl<S> RadixPrefixCache<S> {
         node_id: RadixNodeId,
         prompt: &[u32],
         lim: usize,
+        allow_fast_taint: bool,
         best: &mut Option<RadixMatch>,
     ) {
         let n = self.node(node_id);
@@ -646,18 +655,23 @@ impl<S> RadixPrefixCache<S> {
             if child.kv_block.is_none() {
                 continue;
             }
-            self.check_node_sessions(cid, prompt, lim, best);
-            self.check_subtree_checkpoints(cid, prompt, lim, best);
+            self.check_node_sessions(cid, prompt, lim, allow_fast_taint, best);
+            self.check_subtree_checkpoints(cid, prompt, lim, allow_fast_taint, best);
         }
     }
 
     /// `O(depth)` longest-prefix match across all RAM-resident parked sessions in the radix tree.
     /// Walks down the SHA-256 block chain via `HashMap` lookups; only inspects the subtree at the
     /// deepest matched full-block node (never unrelated sibling branches).
-    fn longest_match(&self, prompt: &[u32], lim: usize) -> Option<RadixMatch> {
+    fn longest_match(
+        &self,
+        prompt: &[u32],
+        lim: usize,
+        allow_fast_taint: bool,
+    ) -> Option<RadixMatch> {
         let mut best: Option<RadixMatch> = None;
         // Root sessions (< 256 tokens or monolithic fallback)
-        self.check_node_sessions(0, prompt, lim, &mut best);
+        self.check_node_sessions(0, prompt, lim, allow_fast_taint, &mut best);
 
         // O(depth) block-by-block SHA-256 chain descent (stops at first diverging 256-token block)
         let mut cur = 0usize;
@@ -680,13 +694,13 @@ impl<S> RadixPrefixCache<S> {
             }
             cur = cid;
             prev_hash = h;
-            self.check_node_sessions(cur, prompt, lim, &mut best);
+            self.check_node_sessions(cur, prompt, lim, allow_fast_taint, &mut best);
         }
 
         // At the deepest matched full-block node `cur`, check resident children for sessions
         // whose checkpoints lie inside the matched prefix or partial next block.
         if cur != 0 {
-            self.check_subtree_checkpoints(cur, prompt, lim, &mut best);
+            self.check_subtree_checkpoints(cur, prompt, lim, allow_fast_taint, &mut best);
         } else {
             // Even when block 0 diverges before token 256, a child of root may share a prefix
             // < 256 tokens with a checkpoint inside block 0.
@@ -700,8 +714,14 @@ impl<S> RadixPrefixCache<S> {
                     && !child.block_tokens.is_empty()
                     && child.block_tokens[0] == prompt[0]
                 {
-                    self.check_node_sessions(cid, prompt, lim, &mut best_child);
-                    self.check_subtree_checkpoints(cid, prompt, lim, &mut best_child);
+                    self.check_node_sessions(cid, prompt, lim, allow_fast_taint, &mut best_child);
+                    self.check_subtree_checkpoints(
+                        cid,
+                        prompt,
+                        lim,
+                        allow_fast_taint,
+                        &mut best_child,
+                    );
                 }
             }
             best = best_child;
@@ -899,8 +919,9 @@ impl<S> RadixPrefixCache<S> {
         }
         self.prune_or_demote_up(nid);
         let mono = match sess.kind {
-            ParkedKind::Mono { state } => Some(state),
-            ParkedKind::Radix { .. } => None,
+            // Never spill fast-tainted monolithic states to the disk session cache.
+            ParkedKind::Mono { state } if sess.fast_taint_pos.is_none() => Some(state),
+            _ => None,
         };
         Some((sess.tokens, mono))
     }
@@ -976,6 +997,10 @@ impl<S> RadixPrefixCache<S> {
         let mut out = Vec::new();
         for n in self.nodes.iter_mut().flatten() {
             for s in n.sessions.drain(..) {
+                // Never persist fast-tainted states into the disk session cache.
+                if s.fast_taint_pos.is_some() {
+                    continue;
+                }
                 let len = s.tokens.len();
                 let pts = persist_points(s.snaps, len);
                 if let ParkedKind::Mono { state } = s.kind {
@@ -1004,6 +1029,7 @@ pub struct Held<S> {
     prompt_len: usize,
     used: u64,
     low_water: usize,
+    fast_taint_pos: Option<usize>,
 }
 
 impl<S> Held<S> {
@@ -1087,6 +1113,10 @@ pub struct PrefixCache<S> {
     pub last_src: &'static str,
     /// CACHE-PERFECT P2: the lowest length `tokens` had since the state store last marked it
     pub low_water: usize,
+    /// v0.5.10: first KV position decoded under `FastMode::NearLossless` (`None` = 100% strict).
+    /// Prompt prefill runs strictly; `Strict` requests clamp prefix reuse to `<= fast_taint_pos`
+    /// and disk stores never persist KV past `fast_taint_pos`.
+    pub fast_taint_pos: Option<usize>,
 }
 
 fn common_prefix(a: &[u32], b: &[u32]) -> usize {
@@ -1152,6 +1182,22 @@ impl<S> PrefixCache<S> {
             skip_park_once: false,
             last_src: "none",
             low_water: 0,
+            fast_taint_pos: None,
+        }
+    }
+
+    /// Record that KV positions `>= pos` were computed under `FastMode::NearLossless`.
+    pub fn mark_fast_taint(&mut self, pos: usize) {
+        self.fast_taint_pos = Some(match self.fast_taint_pos {
+            Some(cur) => cur.min(pos),
+            None => pos,
+        });
+    }
+
+    /// Clear `fast_taint_pos` once the live state is rewound to `pos <= taint_pos`.
+    fn clamp_taint_to(&mut self, pos: usize) {
+        if self.fast_taint_pos.is_some_and(|t| pos <= t) {
+            self.fast_taint_pos = None;
         }
     }
 
@@ -1202,16 +1248,28 @@ impl<S> PrefixCache<S> {
         eng: &mut E,
         prompt: &[u32],
     ) -> Result<Option<Vec<f32>>> {
+        self.try_exact_prompt_repeat_for(eng, prompt, false)
+    }
+
+    /// [`PrefixCache::try_exact_prompt_repeat`] with `allow_fast_taint`: when `false` (`Strict`),
+    /// never reuses a state whose KV is fast-tainted below `prompt.len()`.
+    pub fn try_exact_prompt_repeat_for<E: Engine<Snapshot = S>>(
+        &mut self,
+        eng: &mut E,
+        prompt: &[u32],
+        allow_fast_taint: bool,
+    ) -> Result<Option<Vec<f32>>> {
         let n = prompt.len();
         let Some(logits) = self.cached_prompt_logits(prompt).map(|l| l.to_vec()) else {
             return Ok(None);
         };
-        if self.tokens.len() == n && self.tokens.as_slice() == prompt {
+        let live_ok = allow_fast_taint || self.fast_taint_pos.is_none_or(|t| n <= t);
+        if live_ok && self.tokens.len() == n && self.tokens.as_slice() == prompt {
             self.clock += 1;
             self.last_src = "live";
             return Ok(Some(logits));
         }
-        if self.tokens.len() > n && self.tokens[..n] == prompt[..] {
+        if live_ok && self.tokens.len() > n && self.tokens[..n] == prompt[..] {
             if self.has_snapshot_at(n) {
                 self.clock += 1;
                 self.restore_live(eng, n)?;
@@ -1227,7 +1285,11 @@ impl<S> PrefixCache<S> {
             }
         }
         // Check parked sessions in the radix tree for an exact checkpoint/end at `n`.
-        if let Some(m) = self.radix.longest_match(prompt, n).filter(|m| m.pos == n) {
+        if let Some(m) = self
+            .radix
+            .longest_match(prompt, n, allow_fast_taint)
+            .filter(|m| m.pos == n)
+        {
             if let Some(taken) = self.radix.take_session(m.node_id, m.session_id) {
                 self.clock += 1;
                 let skip_park = std::mem::take(&mut self.skip_park_once);
@@ -1331,18 +1393,27 @@ impl<S> PrefixCache<S> {
     /// parks it (`Some(keep)`), None when it would not park. Pure: same decision as
     /// [`PrefixCache::prepare`].
     pub fn park_keep(&self, prompt: &[u32]) -> Option<usize> {
+        self.park_keep_for(prompt, false)
+    }
+
+    pub fn park_keep_for(&self, prompt: &[u32], allow_fast_taint: bool) -> Option<usize> {
         if self.park_budget == 0 || prompt.is_empty() || self.skip_park_once {
             return None;
         }
         let lim = prompt.len() - 1;
-        let limit = common_prefix(&self.tokens, prompt).min(lim);
+        let taint_cap = if allow_fast_taint {
+            usize::MAX
+        } else {
+            self.fast_taint_pos.unwrap_or(usize::MAX)
+        };
+        let limit = common_prefix(&self.tokens, prompt).min(lim).min(taint_cap);
         if limit == self.tokens.len() {
             return None;
         }
         let live = deepest(&self.snaps, limit);
         let parked_best = self
             .radix
-            .longest_match(prompt, lim)
+            .longest_match(prompt, lim, allow_fast_taint)
             .map(|m| m.pos)
             .unwrap_or(0);
         let keep = if parked_best > live { 0 } else { live };
@@ -1374,6 +1445,19 @@ impl<S> PrefixCache<S> {
         prompt: &[u32],
         use_cache: bool,
     ) -> Result<usize> {
+        self.prepare_for(eng, prompt, use_cache, false)
+    }
+
+    /// [`PrefixCache::prepare`] with `allow_fast_taint`: when `false` (`Strict`), clamps reusable
+    /// prefix length to `<= fast_taint_pos` so fast-decoded KV never leaks into a strict request;
+    /// when `true` (`Fast`), allows full KV reuse across fast-decoded turns.
+    pub fn prepare_for<E: Engine<Snapshot = S>>(
+        &mut self,
+        eng: &mut E,
+        prompt: &[u32],
+        use_cache: bool,
+        allow_fast_taint: bool,
+    ) -> Result<usize> {
         self.clock += 1;
         self.last_src = "none";
         let skip_park = std::mem::take(&mut self.skip_park_once);
@@ -1384,7 +1468,12 @@ impl<S> PrefixCache<S> {
         debug_assert_eq!(eng.n_past(), self.tokens.len());
         let lim = prompt.len() - 1;
         let lcp = common_prefix(&self.tokens, prompt);
-        let limit = lcp.min(lim);
+        let taint_cap = if allow_fast_taint {
+            usize::MAX
+        } else {
+            self.fast_taint_pos.unwrap_or(usize::MAX)
+        };
+        let limit = lcp.min(lim).min(taint_cap);
         if limit == self.tokens.len() {
             self.last_src = if limit > 0 { "live" } else { "none" };
             return Ok(limit);
@@ -1402,7 +1491,7 @@ impl<S> PrefixCache<S> {
         // to save <0.1 ms; re-prefilling <64 tokens fresh keeps drafters 100% clean.
         let can_truncate = limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng);
         let live = if can_truncate { limit } else { live_snap };
-        let best_parked = self.radix.longest_match(prompt, lim);
+        let best_parked = self.radix.longest_match(prompt, lim, allow_fast_taint);
         // Take the parked session (and zero-copy Arcs to its KV blocks) out first: parking the
         // live session may evict other sessions.
         let from_parked = best_parked.filter(|m| m.pos > live).and_then(|m| {
@@ -1460,6 +1549,7 @@ impl<S> PrefixCache<S> {
             prompt_len: self.prompt_len,
             used: self.clock,
             low_water: self.low_water,
+            fast_taint_pos: self.fast_taint_pos,
         })
     }
 
@@ -1482,6 +1572,7 @@ impl<S> PrefixCache<S> {
                 prompt_len: h.prompt_len,
                 used: h.used,
                 pinned: false,
+                fast_taint_pos: h.fast_taint_pos,
             },
             blocks: Vec::new(),
         };
@@ -1511,6 +1602,7 @@ impl<S> PrefixCache<S> {
         self.low_water = self.low_water.min(pos);
         self.prompt_len = self.prompt_len.min(pos);
         self.snaps.retain(|s| s.pos <= pos);
+        self.clamp_taint_to(pos);
         Ok(pos)
     }
 
@@ -1535,6 +1627,7 @@ impl<S> PrefixCache<S> {
         self.low_water = self.low_water.min(pos);
         self.prompt_len = self.prompt_len.min(pos);
         self.snaps.retain(|s| s.pos <= pos);
+        self.clamp_taint_to(pos);
         Ok(pos)
     }
 
@@ -1573,6 +1666,7 @@ impl<S> PrefixCache<S> {
             prompt_len: h.prompt_len,
             used: self.clock,
             pinned: false,
+            fast_taint_pos: h.fast_taint_pos,
         };
         let pinned = self.radix.supersede_prefixes(&[], &sess.tokens);
         let mut sess = sess;
@@ -1791,6 +1885,10 @@ impl<S> PrefixCache<S> {
 
         for (k, (h, plan)) in hs.into_iter().zip(plans.into_iter()).enumerate() {
             let pin_this = k < anchor_blocks;
+            let blk_clean = clean
+                && self
+                    .fast_taint_pos
+                    .is_none_or(|t| (k + 1) * RADIX_BLOCK <= t);
             let (nid, chk) = match plan {
                 BlockPlan::Reuse { node_id, check } => {
                     let node = self.radix.node_mut(node_id);
@@ -1808,7 +1906,7 @@ impl<S> PrefixCache<S> {
                     let node = self.radix.node_mut(node_id);
                     node.kv_block = Some(bytes);
                     node.block_check = check;
-                    node.clean = clean;
+                    node.clean = blk_clean;
                     node.last_used = clock;
                     if pin_this {
                         node.pinned = true;
@@ -1844,7 +1942,7 @@ impl<S> PrefixCache<S> {
                         kv_block: Some(bytes),
                         disk_ref: None,
                         pinned: pin_this,
-                        clean,
+                        clean: blk_clean,
                         last_used: clock,
                         sessions: Vec::new(),
                     });
@@ -1885,6 +1983,7 @@ impl<S> PrefixCache<S> {
             prompt_len: self.prompt_len,
             used: clock,
             pinned: superseded_pin,
+            fast_taint_pos: self.fast_taint_pos,
         };
         let sess_len = sess.tokens.len();
         self.radix.node_mut(cur).sessions.push(sess);
@@ -1934,6 +2033,7 @@ impl<S> PrefixCache<S> {
             prompt_len: self.prompt_len,
             used: self.clock,
             pinned: false,
+            fast_taint_pos: self.fast_taint_pos,
         };
         if p.own_bytes().saturating_add(self.reserved) > self.park_budget {
             return Ok(());
@@ -2078,6 +2178,7 @@ impl<S> PrefixCache<S> {
         self.tokens = taken.session.tokens.clone();
         self.prompt_len = taken.session.prompt_len;
         self.clean = taken.session.clean;
+        self.fast_taint_pos = taken.session.fast_taint_pos.filter(|&t| t < n);
         let got = if pos == n {
             self.snaps = taken.session.snaps;
             // Prune any orphaned unpinned blocks left behind when a full radix session is taken
@@ -2137,6 +2238,7 @@ impl<S> PrefixCache<S> {
         self.snaps.clear();
         self.clean = true;
         self.prompt_len = 0;
+        self.fast_taint_pos = None;
     }
 
     /// The engine state was replaced wholesale (a prefix-store load): it now holds `tokens`,
@@ -2150,6 +2252,7 @@ impl<S> PrefixCache<S> {
         self.snaps.clear();
         self.clean = clean;
         self.prompt_len = tokens.len();
+        self.fast_taint_pos = None;
     }
 
     /// (position, priority, clean, snapshot) of every live checkpoint (the state store persists them).
@@ -2387,5 +2490,67 @@ mod kv_truncate_tests {
         assert_eq!(cache.last_src, "none");
         assert_eq!(eng.n_past(), 0);
         assert!(cache.tokens.is_empty());
+    }
+
+    #[test]
+    fn fast_taint_pos_isolates_fast_to_strict_while_preserving_fast_to_fast_reuse() {
+        let prompt: Vec<u32> = (1..=100).collect();
+        let fast_reply: Vec<u32> = (101..=120).collect();
+        let mut next_turn = prompt.clone();
+        next_turn.extend_from_slice(&fast_reply);
+        next_turn.extend_from_slice(&[201, 202, 203]);
+
+        // 1. Recurrent engine (checkpoint-based): strict prompt (0..100) + fast reply (100..120).
+        let mut eng = KvStub::new(false);
+        let mut cache = PrefixCache::new(8);
+        eng.prefill(&prompt).unwrap();
+        cache.appended(&prompt);
+        cache.prompt_len = prompt.len();
+        cache.checkpoint(&mut eng).unwrap(); // strict checkpoint at 100
+        assert_eq!(cache.fast_taint_pos, None);
+
+        // Simulate fast-decoded reply tokens at positions 100..120.
+        cache.mark_fast_taint(cache.tokens.len());
+        eng.prefill(&fast_reply).unwrap();
+        cache.appended(&fast_reply);
+        cache.checkpoint(&mut eng).unwrap(); // fast-tainted checkpoint at 120
+        assert_eq!(cache.fast_taint_pos, Some(100));
+
+        // 1a. Fast -> Fast: gets 100% KV reuse across the entire 120-token prefix.
+        let n_fast = cache.prepare_for(&mut eng, &next_turn, true, true).unwrap();
+        assert_eq!(n_fast, 120);
+        assert_eq!(cache.last_src, "live");
+        assert_eq!(cache.fast_taint_pos, Some(100));
+
+        // 1b. Fast -> Strict: clamps reusable prefix to <= fast_taint_pos (100), keeping 100%
+        //     of the strict prompt cached and clearing fast_taint_pos!
+        let n_strict = cache
+            .prepare_for(&mut eng, &next_turn, true, false)
+            .unwrap();
+        assert_eq!(n_strict, 100);
+        assert_eq!(cache.last_src, "checkpoint");
+        assert_eq!(eng.n_past(), 100);
+        assert_eq!(cache.tokens, prompt);
+        assert_eq!(cache.fast_taint_pos, None);
+
+        // 2. Pure-attention engine (`conv=0 ssm=0`): clamps via exact KV truncation at 100 even
+        //    without a checkpoint at 100.
+        let mut pure_eng = KvStub::new(true);
+        let mut pure_cache = PrefixCache::new(8);
+        pure_eng.prefill(&prompt).unwrap();
+        pure_cache.appended(&prompt);
+        pure_cache.prompt_len = prompt.len();
+        pure_cache.mark_fast_taint(pure_cache.tokens.len());
+        pure_eng.prefill(&fast_reply).unwrap();
+        pure_cache.appended(&fast_reply);
+        assert_eq!(pure_cache.fast_taint_pos, Some(100));
+
+        let n_pure_strict = pure_cache
+            .prepare_for(&mut pure_eng, &next_turn, true, false)
+            .unwrap();
+        assert_eq!(n_pure_strict, 100);
+        assert_eq!(pure_cache.last_src, "kv-truncate");
+        assert_eq!(pure_eng.n_past(), 100);
+        assert_eq!(pure_cache.fast_taint_pos, None);
     }
 }

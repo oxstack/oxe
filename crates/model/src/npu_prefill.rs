@@ -2462,6 +2462,45 @@ impl Prefill {
         self.cfg.dense_verify && !self.is_failed()
     }
 
+    /// True when all layer dense linears (`attn_q`, `attn_out`, and either `dense_q6k` or
+    /// `fused(gate, up) + down`) are resident on NPU for per-request fast dense verify.
+    pub(crate) fn verify_ready(&self, plan: &Plan, ws: &WeightStore) -> bool {
+        if self.is_failed() || (self.linears.is_empty() && self.dense_q6k_layers.is_empty()) {
+            return false;
+        }
+        for l in &plan.layers {
+            match l.mixer {
+                Mixer::Attention { q, out, gate, .. } => {
+                    if gate.is_some()
+                        || !self.linears.contains_key(&ws.get(q).ptr)
+                        || !self.linears.contains_key(&ws.get(out).ptr)
+                    {
+                        return false;
+                    }
+                }
+                Mixer::Recurrent { .. } => return false,
+            }
+            match &l.ffn {
+                Ffn::Dense(f) => {
+                    let (gp, up, dp) = (ws.get(f.gate).ptr, ws.get(f.up).ptr, ws.get(f.down).ptr);
+                    let has_q6k = self.dense_q6k_layers.contains_key(&(gp, up, dp));
+                    let has_fused = self.fused_linears.contains_key(&(gp, up))
+                        && self.linears.contains_key(&dp);
+                    if !has_q6k && !has_fused {
+                        return false;
+                    }
+                }
+                Ffn::Moe(_) => return false,
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn verify_enabled_for(&self, req: bool, plan: &Plan, ws: &WeightStore) -> bool {
+        self.verify_enabled() || (req && self.verify_ready(plan, ws))
+    }
+
     #[inline]
     pub(crate) fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
@@ -8699,6 +8738,217 @@ mod tests {
             cos_cpu > 0.997,
             "MiniCPM5 vk_dual vs CPU cosine {cos_cpu:.6} <= 0.997"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lever_c_per_request_npu_verify_toggle_and_strict_cpu_parity() {
+        use crate::desc::ModelDesc;
+        use crate::engine::{Engine, EngineConfig, EngineOptions};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        let dir = std::env::temp_dir().join(format!("oxe-v0510-lever-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_lever_c.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 12u64, 2u64, 128u64, 768u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 401);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 402);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 403);
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 1100 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            let dn_ty = if il == 0 {
+                GgmlType::Q6_K
+            } else {
+                GgmlType::Q8_0
+            };
+            w.tensor(&p("ffn_down.weight"), &[ff, e], dn_ty, s + 8);
+        }
+        let small_d = [0x18u8, 0x10];
+        for (_, _, ty, data) in &mut w.tensors {
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d);
+                }
+            }
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, 2, 512).unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let ws = WeightStore::load(gguf::Gguf::open(&path).unwrap(), &plan, &opt).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt = EngineOptions {
+            verify_lanes: 12,
+            ..EngineOptions::default()
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+
+        let cpu = Engine::with_options(&plan, &ws, ecfg.clone(), eopt).unwrap();
+        let mut npu = Engine::with_options(&plan, &ws, ecfg, eopt).unwrap();
+        let be: Box<dyn oxn::Backend> =
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL));
+        // NOTE: `dense_verify: false` (strict default)!
+        npu.enable_npu_prefill(
+            &g,
+            &ws.info.model_sha256,
+            be,
+            Config {
+                pack_threads: 2,
+                weights: WFmt::W8,
+                dense_verify: false,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+
+        // Seed identical CPU KV prefix (using CPU steps so both engines start bit-identical!)
+        let prefix: Vec<u32> = (0..12).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+        for &tok in &prefix {
+            cpu.step(&pool, tok);
+            npu.step(&pool, tok);
+        }
+
+        // 1. Strict default (`npu_verify_req == false`): T=8 verify MUST stay 100% CPU bit-exact!
+        let chain_toks = [5u32, 11, 17, 23, 29, 31, 37, 41];
+        let cpu_s = cpu.verify(&pool, &chain_toks);
+        let npu_s = npu.verify(&pool, &chain_toks);
+        assert_eq!(
+            npu.npu_prefill_stats().unwrap().verify_calls,
+            0,
+            "strict default must NOT invoke HMX verify"
+        );
+        for ln in 0..chain_toks.len() {
+            assert_eq!(npu_s[ln], cpu_s[ln]);
+            assert_eq!(
+                npu.logits_lane(ln)
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                cpu.logits_lane(ln)
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                "strict verify must be bit-identical to CPU ln={ln}"
+            );
+        }
+
+        // 2. Toggle fast mode ON (`relax_delta = 0.20, npu_verify = true`):
+        //    T=8 verify lazily allocates `verify_scratch`, runs on emulated HMX, AND captures
+        //    Lever A `cand_logit` inside `head_npu_verify`!
+        npu.set_fast_config(0.20, 0.0, 0, true);
+        let npu_fast = npu.verify(&pool, &chain_toks);
+        let st_fast = npu.npu_prefill_stats().unwrap();
+        assert!(st_fast.first_error.is_none(), "{:?}", st_fast.first_error);
+        assert!(
+            st_fast.verify_calls >= 12,
+            "per-request npu_verify=true must dispatch to HMX (>=12 calls), got {}",
+            st_fast.verify_calls
+        );
+        for ln in 0..chain_toks.len() {
+            let cos = cos_sim(npu.logits_lane(ln), cpu.logits_lane(ln));
+            assert!(cos > 0.995, "HMX verify cosine {cos:.6} too low at ln={ln}");
+        }
+        for child_ln in 1..chain_toks.len() {
+            let expected = npu.logits_lane(child_ln - 1)[chain_toks[child_ln] as usize];
+            assert_eq!(
+                npu.cand_logit(child_ln).to_bits(),
+                expected.to_bits(),
+                "head_npu_verify must capture exact L1 cand_logit for child_ln={child_ln}"
+            );
+        }
+        let _ = npu_fast;
+
+        // 3. Toggle back to strict (`set_fast_config(0.0, 0.0, 0, false)`):
+        //    MUST revert cleanly back to 100% bit-exact CPU with zero additional HMX verify calls!
+        let calls_before_revert = npu.npu_prefill_stats().unwrap().verify_calls;
+        npu.set_fast_config(0.0, 0.0, 0, false);
+        let npu_rev = npu.verify(&pool, &chain_toks);
+        assert_eq!(
+            npu.npu_prefill_stats().unwrap().verify_calls,
+            calls_before_revert,
+            "reverted strict verify must not invoke HMX"
+        );
+        for ln in 0..chain_toks.len() {
+            assert_eq!(npu_rev[ln], cpu_s[ln]);
+            assert_eq!(
+                npu.logits_lane(ln)
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                cpu.logits_lane(ln)
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                "reverted strict verify must be 100% bit-identical to CPU ln={ln}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

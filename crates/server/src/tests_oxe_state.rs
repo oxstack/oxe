@@ -279,6 +279,7 @@ async fn chat_render_does_not_double_bos_when_template_emits_bos() {
     let eng = crate::engine::StubEngine::new(256, tok.n_vocab(), 1, vec![6]);
     let cfg = Config {
         model_name: "minicpm5".into(),
+        fast_alias: None,
         model_path: "/m.gguf".into(),
         chat_opts: chat::ServerChatOptions::default(),
         fingerprint: "oxe-test".into(),

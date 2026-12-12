@@ -36,6 +36,23 @@ pub struct ModelConfig {
     pub context_window: u32,
     pub max_output: u32,
     pub allocation_budget: Budget,
+    /// Optional explicit `:fast` alias routed to the same loaded child (zero reload).
+    pub fast_alias: Option<String>,
+    /// When `true` and `fast_alias` is `None`, auto-derives `"{id}:fast"`.
+    pub fast_mode: bool,
+}
+
+impl ModelConfig {
+    /// Resolve the effective `:fast` alias for model `id`, if enabled.
+    pub fn resolved_fast_alias(&self, id: &str) -> Option<String> {
+        if let Some(alias) = self.fast_alias.as_deref().filter(|s| !s.is_empty()) {
+            Some(alias.to_string())
+        } else if self.fast_mode {
+            Some(format!("{id}:fast"))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +187,33 @@ impl Config {
                 )
             })?;
             let allocation_budget = budget_from_toml(budget_value, id, path)?;
+            let fast_alias = match table.get("fast_alias") {
+                None => None,
+                Some(value) => {
+                    let s = value.as_str().ok_or_else(|| {
+                        format!(
+                            "{}: models.{id}.fast_alias must be a string",
+                            path.display()
+                        )
+                    })?;
+                    if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
+                        return Err(format!(
+                            "{}: models.{id}.fast_alias {s:?} is invalid",
+                            path.display()
+                        ));
+                    }
+                    Some(s.to_string())
+                }
+            };
+            let fast_mode = match table.get("fast_mode") {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(|| {
+                    format!(
+                        "{}: models.{id}.fast_mode must be a boolean",
+                        path.display()
+                    )
+                })?,
+            };
             cfg.models.insert(
                 id.to_string(),
                 ModelConfig {
@@ -178,8 +222,21 @@ impl Config {
                     context_window,
                     max_output,
                     allocation_budget,
+                    fast_alias,
+                    fast_mode,
                 },
             );
+        }
+        let mut seen_fast = std::collections::BTreeSet::new();
+        for (id, model) in &cfg.models {
+            if let Some(fa) = model.resolved_fast_alias(id) {
+                if cfg.models.contains_key(&fa) || !seen_fast.insert(fa.clone()) {
+                    return Err(format!(
+                        "{}: models.{id} fast alias {fa:?} collides with another model id",
+                        path.display()
+                    ));
+                }
+            }
         }
         Ok(cfg)
     }
@@ -223,6 +280,12 @@ impl Config {
                 toml_edit::value(model.allocation_budget.mtp_state_bytes as i64);
             budget["margin_bytes"] = toml_edit::value(model.allocation_budget.margin_bytes as i64);
             table["allocation_budget"] = toml_edit::Item::Table(budget);
+            if let Some(fast_alias) = &model.fast_alias {
+                table["fast_alias"] = toml_edit::value(fast_alias.as_str());
+            }
+            if model.fast_mode {
+                table["fast_mode"] = toml_edit::value(true);
+            }
             models[id] = toml_edit::Item::Table(table);
         }
         doc["models"] = toml_edit::Item::Table(models);
@@ -569,6 +632,8 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             mtp_state_bytes: bytes("mtp_state_bytes")?,
             margin_bytes: bytes("margin_bytes")?,
         },
+        fast_alias: None,
+        fast_mode: false,
     })
 }
 
@@ -747,6 +812,24 @@ fn import_value(value: &Value) -> Result<Config, String> {
                 "oxa.local.limits.{id}.max_output ({max_output}) exceeds context_window ({context_window})"
             ));
         }
+        let fast_alias = match entry.get("fast_alias") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s))
+                if !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control) =>
+            {
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(format!(
+                    "oxa.local.models.{id}.fast_alias must be a valid non-empty string"
+                ))
+            }
+        };
+        let fast_mode = match entry.get("fast_mode") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(format!("oxa.local.models.{id}.fast_mode must be a boolean")),
+        };
         cfg.models.insert(
             id.clone(),
             ModelConfig {
@@ -760,6 +843,8 @@ fn import_value(value: &Value) -> Result<Config, String> {
                     mtp_state_bytes: bytes("mtp_state_bytes")?,
                     margin_bytes: bytes("margin_bytes")?,
                 },
+                fast_alias,
+                fast_mode,
             },
         );
     }
@@ -780,4 +865,65 @@ fn usage(message: &str) -> ! {
 fn fail(message: &str) -> ! {
     eprintln!("oxe: {message}");
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod fast_alias_tests {
+    use super::*;
+
+    #[test]
+    fn fast_mode_auto_derives_alias_explicit_overrides_and_collisions_fail() {
+        let toml = r#"
+version = 1
+
+[models.qwen4]
+model = "/models/qwen4.gguf"
+arguments = ["--engine", "qwen4"]
+context_window = 16384
+max_output = 4096
+fast_mode = true
+
+[models.qwen4.allocation_budget]
+kv_bytes_per_position = 1024
+scratch_bytes = 1024
+mtp_state_bytes = 0
+margin_bytes = 1048576
+
+[models.minicpm5]
+model = "/models/minicpm5.gguf"
+arguments = ["--engine", "oxe"]
+context_window = 16384
+max_output = 4096
+fast_alias = "minicpm5-turbo"
+
+[models.minicpm5.allocation_budget]
+kv_bytes_per_position = 1024
+scratch_bytes = 1024
+mtp_state_bytes = 0
+margin_bytes = 1048576
+"#;
+        let cfg = Config::parse(Path::new("/tmp/models.toml"), toml).unwrap();
+        assert_eq!(
+            cfg.models["qwen4"].resolved_fast_alias("qwen4").as_deref(),
+            Some("qwen4:fast")
+        );
+        assert_eq!(
+            cfg.models["minicpm5"]
+                .resolved_fast_alias("minicpm5")
+                .as_deref(),
+            Some("minicpm5-turbo")
+        );
+        // Round-trip through to_toml() preserves both fast_mode and explicit fast_alias.
+        let reparsed = Config::parse(Path::new("/tmp/models.toml"), &cfg.to_toml()).unwrap();
+        assert_eq!(reparsed.models["qwen4"].fast_mode, true);
+        assert_eq!(reparsed.models["qwen4"].fast_alias, None);
+        assert_eq!(
+            reparsed.models["minicpm5"].fast_alias.as_deref(),
+            Some("minicpm5-turbo")
+        );
+
+        // Collision between fast_alias and another model id is refused.
+        let colliding = toml.replace("minicpm5-turbo", "qwen4");
+        assert!(Config::parse(Path::new("/tmp/models.toml"), &colliding).is_err());
+    }
 }

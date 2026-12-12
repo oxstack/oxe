@@ -1217,6 +1217,7 @@ mod tests {
         };
         let cfg = Config {
             model_name: "stub".into(),
+            fast_alias: None,
             model_path: "stub".into(),
             chat_opts: Default::default(),
             fingerprint: "fp".into(),

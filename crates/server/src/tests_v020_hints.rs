@@ -56,6 +56,7 @@ async fn chat(st: &Arc<State<StubEngine>>, b: &[u8], snap: bool) -> Json {
         false,
         Hints {
             snapshot_keep: snap,
+            fast_mode: false,
         },
     )
     .await
@@ -81,6 +82,7 @@ async fn chat_stream(st: &Arc<State<StubEngine>>, b: &[u8], snap: bool) -> (Vec<
         false,
         Hints {
             snapshot_keep: snap,
+            fast_mode: false,
         },
     )
     .await;
@@ -419,6 +421,7 @@ async fn h4_snap_pos_truth_table() {
                     false,
                     Hints {
                         snapshot_keep: true,
+                        fast_mode: false,
                     },
                 )
                 .await;
@@ -832,7 +835,10 @@ async fn two_turns(hints: Option<bool>) -> Seen {
                     Some("h".into()),
                     None,
                     false,
-                    Hints { snapshot_keep: h },
+                    Hints {
+                        snapshot_keep: h,
+                        fast_mode: false,
+                    },
                 )
                 .await
             }
@@ -938,6 +944,7 @@ fn srv_raising(scripts: &[&str]) -> Arc<State<StubEngine>> {
     }
     let cfg = crate::service::Config {
         model_name: "synth".into(),
+        fast_alias: None,
         model_path: "/synth.gguf".into(),
         chat_opts: chat::ServerChatOptions {
             enable_thinking: true,

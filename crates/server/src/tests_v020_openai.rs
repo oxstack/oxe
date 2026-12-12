@@ -464,6 +464,7 @@ fn draft_mtp_without_an_mtp_block_degrades_to_none() {
     let tok = crate::tests_echo::synth_tokenizer();
     let cfg = crate::service::Config {
         model_name: "plain".into(),
+        fast_alias: None,
         model_path: "/plain.gguf".into(),
         chat_opts: chat::ServerChatOptions::default(),
         fingerprint: "oxe-test".into(),

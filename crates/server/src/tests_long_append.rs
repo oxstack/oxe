@@ -26,6 +26,7 @@ fn slow_state(per_token: Duration, every: Duration) -> Arc<State<StubEngine>> {
     eng.prefill_sleep_per_token = per_token;
     let cfg = Config {
         model_name: "synthetic".into(),
+        fast_alias: None,
         model_path: "/m.gguf".into(),
         chat_opts: Default::default(),
         fingerprint: "oxe-test".into(),

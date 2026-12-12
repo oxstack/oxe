@@ -60,6 +60,7 @@ fn state_with(
     kw.insert("enable_thinking".into(), Json::Bool(false));
     let cfg = Config {
         model_name: "ornith".into(),
+        fast_alias: None,
         model_path: "/m.gguf".into(),
         chat_opts: chat::ServerChatOptions {
             chat_template_kwargs: kw,

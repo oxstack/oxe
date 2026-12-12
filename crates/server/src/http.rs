@@ -273,6 +273,14 @@ pub fn snapshot_keep(headers: &HeaderMap) -> bool {
         .any(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"keep"))
 }
 
+/// v0.5.10 `X-Oxe-Mode: fast` (case-insensitive): opt into per-request near-lossless `:fast` decode.
+pub fn fast_mode_header(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("x-oxe-mode")
+        .iter()
+        .any(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"fast"))
+}
+
 /// Parse an API key file (llama-server's `--api-key-file` format): every non-empty line,
 /// whitespace trimmed, is a key. An empty result is an error (fail closed).
 pub fn parse_key_file(text: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -409,9 +417,10 @@ async fn answer<E: Engine>(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(64).collect::<String>())
         .filter(|s| !s.is_empty());
-    // v0.2.0 H4: the client's snapshot hint
+    // v0.2.0 H4: the client's snapshot hint & v0.5.10 X-Oxe-Mode: fast
     let hints = crate::service::Hints {
         snapshot_keep: snapshot_keep(req.headers()),
+        fast_mode: fast_mode_header(req.headers()),
     };
     let api_key_hash = access.api_key_hash(req.headers());
     let capacity = body_capacity(
