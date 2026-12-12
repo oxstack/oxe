@@ -6210,6 +6210,18 @@ mod imp {
     /// Strict RAM ceiling for persistent split-Q8 KV staging under `MemorySwapMax=0`.
     const MAX_PERSIST_Q8_KV_BYTES: usize = 512 << 20;
 
+    /// Returns true if a host-import cache of length `current` lacks room for `needed` additional
+    /// entries without exceeding `cap` and must therefore be evicted *before* acquiring any handles
+    /// for the upcoming dispatch.
+    #[inline]
+    pub(crate) const fn host_import_needs_eviction(
+        current: usize,
+        needed: usize,
+        cap: usize,
+    ) -> bool {
+        current.saturating_add(needed) > cap
+    }
+
     // SAFETY: External callers hold `&mut VkGqaAttn` (or synchronize via the global `Mutex`).
     unsafe impl Send for VkGqaAttn {}
 
@@ -7304,9 +7316,54 @@ mod imp {
             }
         }
 
+        /// Evict `scratch_host_cache` and/or `kv_host_cache` *before* a dispatch acquires any
+        /// zero-copy buffer handles so importing a second or third buffer for the same dispatch
+        /// (e.g. `Out`/`Gate` after `Q`, or `V` after `K`) can never drain and destroy a handle
+        /// already captured for this dispatch.
+        unsafe fn ensure_host_import_cache_headroom(
+            &mut self,
+            scratch_needed: usize,
+            kv_needed: usize,
+        ) {
+            if !self.zerocopy_enabled || self.ext_mem_host.is_none() {
+                return;
+            }
+            let evict_scratch = scratch_needed > 0
+                && host_import_needs_eviction(
+                    self.scratch_host_cache.len(),
+                    scratch_needed,
+                    MAX_SCRATCH_HOST_CACHE,
+                );
+            let evict_kv = kv_needed > 0
+                && host_import_needs_eviction(
+                    self.kv_host_cache.len(),
+                    kv_needed,
+                    MAX_KV_HOST_CACHE,
+                );
+            if !evict_scratch && !evict_kv {
+                return;
+            }
+            let _ = self.wait_slot(0);
+            let _ = self.wait_slot(1);
+            if evict_scratch {
+                for (_, hb) in self.scratch_host_cache.drain() {
+                    hb.destroy(&self.f, self.dev);
+                }
+            }
+            if evict_kv {
+                for (_, hb) in self.kv_host_cache.drain() {
+                    hb.destroy(&self.f, self.dev);
+                }
+            }
+        }
+
         /// Look up or import a persistent `Pf` scratch buffer (`qf`/`o`/`gate`) via
         /// `VK_EXT_external_memory_host`, reusing its `VkBuffer`/`VkDeviceMemory` across all
         /// layers of a prefill pass instead of re-importing on every layer.
+        ///
+        /// Callers MUST invoke [`Self::ensure_host_import_cache_headroom`] before acquiring any
+        /// handles for a dispatch; this helper never drains mid-dispatch so previously acquired
+        /// `VkBuffer` handles remain valid.
         unsafe fn get_or_import_scratch_host_buf(
             &mut self,
             ptr: *const c_void,
@@ -7324,11 +7381,7 @@ mod imp {
                 return Some((hb.buf, hb.size));
             }
             if self.scratch_host_cache.len() >= MAX_SCRATCH_HOST_CACHE {
-                let _ = self.wait_slot(0);
-                let _ = self.wait_slot(1);
-                for (_, hb) in self.scratch_host_cache.drain() {
-                    hb.destroy(&self.f, self.dev);
-                }
+                return None;
             }
             let hb = VkHostBuf::try_import(&self.f, self.dev, &ext, ptr, byte_len)?;
             let out = (hb.buf, hb.size);
@@ -7492,20 +7545,7 @@ mod imp {
                 return Some((hb.buf, hb.size));
             }
             if self.kv_host_cache.len() >= MAX_KV_HOST_CACHE {
-                // Evict cleanly only when both slots are idle so no in-flight GPU work references
-                // a destroyed cached descriptor.
-                let _ = self.wait_slot(0);
-                let _ = self.wait_slot(1);
-                for (_, hb) in self.kv_host_cache.drain() {
-                    hb.destroy(&self.f, self.dev);
-                }
-                for (_, hb) in self.scratch_host_cache.drain() {
-                    hb.destroy(&self.f, self.dev);
-                }
-                for (_, pl) in self.persist_q8_layers.drain() {
-                    pl.destroy(&self.f, self.dev);
-                }
-                self.persist_q8_bytes = 0;
+                return None;
             }
             let hb = VkHostBuf::try_import(&self.f, self.dev, &ext, ptr, byte_len)?;
             let out = (hb.buf, hb.size);
@@ -8689,6 +8729,19 @@ mod imp {
 
             if self.zerocopy_enabled {
                 if let (Some(_ext), Some(hints)) = (self.ext_mem_host, zc_hints) {
+                    let scratch_needed = if is_full_range && group_pad == group {
+                        usize::from(!hints.q_f32.is_null())
+                            + usize::from(!hints.out_f32.is_null())
+                            + usize::from(has_gate && hints.gate.is_some())
+                    } else {
+                        0
+                    };
+                    let kv_needed = if !is_q8 {
+                        usize::from(!hints.k_f16.is_null()) + usize::from(!hints.vt_f16.is_null())
+                    } else {
+                        0
+                    };
+                    self.ensure_host_import_cache_headroom(scratch_needed, kv_needed);
                     let q_bytes = t * h * VK_ATTN_HD * 4;
                     if is_full_range && group_pad == group {
                         if !hints.q_f32.is_null() {
@@ -9587,6 +9640,9 @@ mod imp {
             let mut zc_v_stride: usize = 0;
             if !is_q8 && self.zerocopy_enabled && self.ext_mem_host.is_some() {
                 if let Some((k_base, k_head_stride, vt_base, v_stride)) = kv_hints {
+                    let kv_needed =
+                        usize::from(!k_base.is_null()) + usize::from(!vt_base.is_null());
+                    self.ensure_host_import_cache_headroom(0, kv_needed);
                     if !k_base.is_null() {
                         if let Some(kb) = Self::f16_k_import_bytes(h_kv, k_head_stride, pos0) {
                             if let Some(info) = self.get_or_import_kv_host_buf(k_base.cast(), kb) {
@@ -12111,6 +12167,34 @@ mod imp {
             assert!(!host_import_eligible(0x10000, 4092, 4096));
             assert!(!host_import_eligible(0x10000, 4096, 0));
             assert!(!host_import_eligible(0x10000, 4096, 3000));
+
+            // Pre-dispatch cache headroom must evict BEFORE acquiring Q/Out/Gate or K/V so a
+            // second import in the same dispatch can never destroy the first handle (Codex P1).
+            assert!(!host_import_needs_eviction(
+                MAX_SCRATCH_HOST_CACHE - 3,
+                3,
+                MAX_SCRATCH_HOST_CACHE
+            ));
+            assert!(host_import_needs_eviction(
+                MAX_SCRATCH_HOST_CACHE - 2,
+                3,
+                MAX_SCRATCH_HOST_CACHE
+            ));
+            assert!(host_import_needs_eviction(
+                MAX_SCRATCH_HOST_CACHE - 1,
+                2,
+                MAX_SCRATCH_HOST_CACHE
+            ));
+            assert!(!host_import_needs_eviction(
+                MAX_KV_HOST_CACHE - 2,
+                2,
+                MAX_KV_HOST_CACHE
+            ));
+            assert!(host_import_needs_eviction(
+                MAX_KV_HOST_CACHE - 1,
+                2,
+                MAX_KV_HOST_CACHE
+            ));
         }
 
         #[test]
