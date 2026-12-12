@@ -9161,11 +9161,14 @@ impl DsparkDriver {
                 return Some((LinearCopySource::ReanchoredSam, ml));
             }
         }
+        // 1-token skip-anchor re-anchoring requires strong structural framing (`>= 3` left + `>= 2`
+        // right, `>= 6` total) so it recovers code-edit renames without firing false prose matches.
+        let skip_min_total = sam_min_match.max(6);
         if let Some(ml) = self.sam.try_draft_reanchored(
             x,
+            3,
             2,
-            2,
-            reanchor_min,
+            skip_min_total,
             SAM_MIN_AVAIL,
             sam_k_max,
             &mut self.sam_draft_buf,
@@ -9909,31 +9912,6 @@ impl DsparkDriver {
                     budget,
                     extra_hints,
                 );
-                if cheap_cand.len >= 2 {
-                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
-                        &cheap_cand,
-                        budget,
-                        1.0,
-                        0.0,
-                    );
-                    if cheap_sel.len >= 2 {
-                        let tree = cheap_sel.to_dspark_tree();
-                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
-                        return;
-                    }
-                }
-                self.step_plain(eng, pool, x, out);
-                return;
-            }
-            GuardDecision::RunNeural => {
-                let cheap_cand = self.build_cheap_candidate_tree(
-                    x,
-                    p,
-                    prev_tok,
-                    allow_branching,
-                    budget,
-                    extra_hints,
-                );
                 if cheap_cand.len >= 3 {
                     let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
                         &cheap_cand,
@@ -9947,6 +9925,12 @@ impl DsparkDriver {
                         return;
                     }
                 }
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::RunNeural => {
+                // Cheap hints are grafted into Arm 3 (`NeuralPlusHints`) alongside DSpark; never
+                // bypass neural drafting with uncalibrated 2-token hint trees during `RunNeural`.
             }
         }
 
@@ -16909,11 +16893,14 @@ impl DFlash2Driver {
                 return Some((LinearCopySource::ReanchoredSam, ml));
             }
         }
+        // 1-token skip-anchor re-anchoring requires strong structural framing (`>= 3` left + `>= 2`
+        // right, `>= 6` total) so it recovers code-edit renames without firing false prose matches.
+        let skip_min_total = sam_min_match.max(6);
         if let Some(ml) = self.sam.try_draft_reanchored(
             x,
+            3,
             2,
-            2,
-            reanchor_min,
+            skip_min_total,
             SAM_MIN_AVAIL,
             sam_k_max,
             &mut self.sam_draft_buf,
@@ -17260,31 +17247,6 @@ impl DFlash2Driver {
                     cand_cap,
                     extra_hints,
                 );
-                if cheap_cand.len >= 2 {
-                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
-                        &cheap_cand,
-                        budget,
-                        1.0,
-                        0.0,
-                    );
-                    if cheap_sel.len >= 2 {
-                        let tree = cheap_sel.to_dspark_tree();
-                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
-                        return;
-                    }
-                }
-                self.step_plain(eng, pool, x, out);
-                return;
-            }
-            GuardDecision::RunNeural => {
-                let cheap_cand = self.build_cheap_candidate_tree(
-                    x,
-                    p,
-                    prev_tok,
-                    use_tree,
-                    cand_cap,
-                    extra_hints,
-                );
                 if cheap_cand.len >= 3 {
                     let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
                         &cheap_cand,
@@ -17298,6 +17260,12 @@ impl DFlash2Driver {
                         return;
                     }
                 }
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::RunNeural => {
+                // Cheap hints are grafted into Arm 3 (`NeuralPlusHints`) alongside DFlash2; never
+                // bypass neural drafting with uncalibrated 2-token hint trees during `RunNeural`.
             }
         }
 

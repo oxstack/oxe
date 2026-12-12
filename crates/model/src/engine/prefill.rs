@@ -569,6 +569,9 @@ pub(super) struct Pf {
     /// Optional lightweight Chrome-trace timeline recorder (`OXE_PF_TRACE=path`; `None` = zero overhead).
     /// Mutated solely on `tid == 0` (and between runs).
     pf_trace: UnsafeCell<Option<PfTracer>>,
+    /// Largest prefill chunk size already flushed to `OXE_PF_TRACE` so trailing tail chunks
+    /// (`n = 1` or `n = 81`) never overwrite the full `n = 2048` DualPipe trace.
+    pf_trace_max_n: AtomicUsize,
     /// Broadcast flag set by `tid == 0` before a barrier so all worker threads agree on whether
     /// layer `l` may cross-layer pre-launch layer `l + 1`'s `uA` attention.
     #[cfg(feature = "npu-prefill")]
@@ -786,6 +789,9 @@ impl PfTracer {
     }
 
     pub(crate) fn flush_to_file(&self) {
+        if self.events.is_empty() {
+            return;
+        }
         let json = self.to_chrome_trace_json();
         if let Err(e) = std::fs::write(&self.path, json) {
             eprintln!(
@@ -1084,6 +1090,7 @@ impl Pf {
                 .map(|_| UnsafeCell::new(PfProf::default()))
                 .collect(),
             pf_trace: UnsafeCell::new(None),
+            pf_trace_max_n: AtomicUsize::new(0),
             #[cfg(feature = "npu-prefill")]
             dual_prefetch_next: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1183,6 +1190,7 @@ pub(crate) fn hybrid_gpu_kvh_split(h_kv: usize, nth: usize) -> Option<usize> {
 /// - `None`: skip Vulkan and run CPU attention.
 /// - `Some(k)` with `k == h_kv`: full GPU (`0..h_kv`).
 /// - `Some(k)` with `1 <= k < h_kv`: hybrid GPU (`0..k`) || CPU (`k..h_kv`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn single_batch_vk_gpu_kvh(
@@ -1224,7 +1232,9 @@ pub(crate) fn single_batch_vk_gpu_kvh(
 pub(crate) enum VkSplitPlan {
     /// Full GPU for all query rows `[0..n)` and all KV heads `[0..h_kv)`.
     FullGpu,
-    /// KV-head split: Adreno GPU computes KV heads `[0..gpu_kvh)`, Oryon CPU computes `[gpu_kvh..h_kv)`.
+    /// KV-head split (test-only harness override): Adreno GPU computes KV heads `[0..gpu_kvh)`,
+    /// Oryon CPU computes `[gpu_kvh..h_kv)`.
+    #[cfg(test)]
     HeadSplit { gpu_kvh: usize },
     /// Token-range (query-row) split: Adreno GPU computes query rows `[0..q_gpu)` (all KV heads,
     /// preserving full zero-copy `Q`/`Out`/`Gate` imports and persistent append-only Q8 KV!),
@@ -1935,7 +1945,12 @@ impl<'a> Engine<'a> {
         });
         // SAFETY: all worker threads have joined.
         if let Some(tr) = unsafe { (*pf.pf_trace.get()).take() } {
-            tr.flush_to_file();
+            let prev_max = pf.pf_trace_max_n.load(std::sync::atomic::Ordering::Relaxed);
+            if !tr.events.is_empty() && n >= prev_max {
+                pf.pf_trace_max_n
+                    .store(n, std::sync::atomic::Ordering::Relaxed);
+                tr.flush_to_file();
+            }
         }
         if !last {
             return None;
@@ -4185,6 +4200,7 @@ impl<'a> Engine<'a> {
             let is_q8 = matches!(self.kv, KvType::KV8);
             let (q_gpu, gpu_kvh) = match split_plan {
                 VkSplitPlan::FullGpu => (n, nkv),
+                #[cfg(test)]
                 VkSplitPlan::HeadSplit { gpu_kvh } => (n, gpu_kvh),
                 VkSplitPlan::TokenSplit { q_gpu } => (q_gpu, nkv),
             };

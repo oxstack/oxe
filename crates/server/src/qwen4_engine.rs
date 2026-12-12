@@ -1692,10 +1692,11 @@ fn try_sam_bypass_reanchored(
             return Some((model::dflash::LinearCopySource::ReanchoredSam, ml, from_ws));
         }
     }
-    // 1-token skip-anchor re-anchoring on live SAM (recovers after 1-token rename/insert/delete).
+    // 1-token skip-anchor re-anchoring on live SAM requires strong structural framing
+    // (`>= 3` left + `>= 2` right, `>= 6` total) to recover code-edit renames without false prose hits.
     if sam_len_matches_pos {
-        if let Some(ml) =
-            sam.try_draft_reanchored(anchor, 2, 2, reanchor_live_min, 4, max_draft, out)
+        let skip_min_total = min_match.max(6);
+        if let Some(ml) = sam.try_draft_reanchored(anchor, 3, 2, skip_min_total, 4, max_draft, out)
         {
             return Some((model::dflash::LinearCopySource::ReanchoredSam, ml, false));
         }
@@ -3541,8 +3542,9 @@ impl Qwen4Engine {
                         )
                     }
                     model::dflash::GuardDecision::Cooldown => {
-                        // Neural cooldown: keep Arm 2 (`CheapTree`) alive at 0.00 ms draft cost!
-                        if let Some(vtree) = try_cheap_tree(df, false) {
+                        // Neural cooldown: keep Arm 2 (`CheapTree`) alive at 0.00 ms draft cost
+                        // ONLY when cheap hints clear the high-confidence `cheap_tree_beats_neural` bar!
+                        if let Some(vtree) = try_cheap_tree(df, true) {
                             let n_nodes = vtree.len.min(verify_max_nodes);
                             for i in 0..n_nodes {
                                 vtoks[i] = vtree.tokens[i] as i32;
@@ -3577,28 +3579,10 @@ impl Qwen4Engine {
                         }
                     }
                     model::dflash::GuardDecision::RunNeural => {
-                        // Fast Arm 2 (`CheapTree`) bypass when 0.00 ms hints alone already beat
-                        // neural draft throughput!
-                        if let Some(vtree) = try_cheap_tree(df, true) {
-                            let n_nodes = vtree.len.min(verify_max_nodes);
-                            for i in 0..n_nodes {
-                                vtoks[i] = vtree.tokens[i] as i32;
-                                parents[i] = vtree.parents[i];
-                            }
-                            (
-                                model::dflash::DraftArm::CheapTree,
-                                n_nodes.saturating_sub(1),
-                                None,
-                                false,
-                                true,
-                                None,
-                                n_nodes,
-                                vtree.survivals,
-                                vtree.raw_survivals,
-                                0.0f64,
-                            )
-                        } else {
-                            // Arm 3: `NeuralPlusHints` (DFlash2 + cheap hints + exact Sequoia 2D Tree-DP).
+                        // Arm 3: `NeuralPlusHints` (DFlash2 + cheap hints + exact Sequoia 2D Tree-DP).
+                        // Cheap hints are grafted alongside DFlash2; never bypass neural drafting
+                        // with uncalibrated 2-token hint trees during `RunNeural`.
+                        {
                             self._model
                                 .embed_token(token, &mut df.anchor_emb)
                                 .map_err(EngineError)?;

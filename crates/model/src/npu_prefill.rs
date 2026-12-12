@@ -977,11 +977,13 @@ impl LayerWindowBank {
         self.slots.len()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn slot_bytes(&self) -> usize {
         self.slot_bytes
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn staged_count(&self) -> usize {
         self.next_free
@@ -1117,6 +1119,7 @@ pub(crate) struct MoeMultiWavePlan {
 }
 
 /// Build a 1..=`max_waves` pipelined `OXN_OP_MOE_FFN` plan across `views` (1 or 2 staging banks).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_moe_waves(
     n: usize,
@@ -1181,14 +1184,14 @@ pub(crate) fn plan_moe_waves_with_window(
         return None;
     }
 
-    // Wave 9 (W9-1): Default 100% HMX MoE share under both DualPipe and single-batch (HMX beats
-    // CPU from >=4 pairs/expert, eliminating the 36.5-45.8 ms/layer CPU MoE tail). Tiny <4-pair
-    // experts remain on CPU via `min_np`. Env override `OXE_NPU_MOE_PCT` (1..=100) still applies.
+    // Wave 9 (W9-1): Default 70% HMX + 30% Oryon CPU parallel MoE share (empirically peak on
+    // Snapdragon X: 434.8 tok/s at 70% vs 380.2 at 100% where 8 Oryon cores sit idle). Tiny
+    // <4-pair experts remain on CPU via `min_np`. Env override `OXE_NPU_MOE_PCT` (1..=100) applies.
     let pct = std::env::var("OXE_NPU_MOE_PCT")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|p| p.clamp(1, 100))
-        .unwrap_or(100);
+        .unwrap_or(70);
 
     let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
     let target_pairs = total_pairs * pct / 100;
@@ -6067,70 +6070,10 @@ impl Prefill {
         if fl_gu.o_a != ff || fl_gu.o_b != ff || lin_d.k != ff || lin_d.o != k {
             return false;
         }
-        // W9-3: Single-ioctl chained `OXN_GF_SWIGLU -> down` when interleaved & staging fits!
-        if fl_gu.swiglu_interleaved
-            && self.swiglu_supported
-            && swiglu_down_blobs_ok(&fl_gu.lin, lin_d)
-            && self.fits_swiglu_down_staging(&fl_gu.lin, lin_d, n)
-        {
-            if let Some(out_buf) = self.pd_usage.out_buf(fl_gu.lin.session) {
-                let res = (|| -> Result<(), String> {
-                    let act = self.ctx.act_zero_pad(
-                        fl_gu.lin.session,
-                        0,
-                        n,
-                        fl_gu.lin.k,
-                        fl_gu.lin.kc,
-                    )?;
-                    for ln in 0..n {
-                        let row = std::slice::from_raw_parts(xn_row(ln), fl_gu.lin.k);
-                        if !act.put_checked(ln, 0, row) {
-                            return Err("npu verify swiglu: nonfinite/fp16-range input".into());
-                        }
-                    }
-                    let n_pad = (n + 31) & !31;
-                    let nchunks = lin_d.k / lin_d.kc;
-                    let mid_off = (n_pad * lin_d.o * 2 * nchunks + 127) & !127;
-                    let mid_act = NpuAct::from_raw_prepacked_at(
-                        out_buf,
-                        mid_off as u32,
-                        fl_gu.lin.session,
-                        n,
-                        lin_d.k,
-                        lin_d.kc,
-                    )?;
-                    let out = self
-                        .ctx
-                        .run_swiglu_and_down(&fl_gu.lin, lin_d, &act, &mid_act)?;
-                    sc.x.resize(n * k, 0.0);
-                    for ln in 0..n {
-                        if !out.row_checked(ln, 0, &mut sc.x[ln * k..(ln + 1) * k]) {
-                            return Err("npu verify swiglu: nonfinite output".into());
-                        }
-                    }
-                    for ln in 0..n {
-                        add_f32_slice(sc.x.as_ptr().add(ln * k), x1_row(ln), x2_row(ln), k);
-                    }
-                    Ok(())
-                })();
-                match res {
-                    Ok(()) => {
-                        sc.ok = true;
-                        self.calls.fetch_add(1, Ordering::Relaxed);
-                        self.rows.fetch_add(n as u64, Ordering::Relaxed);
-                        self.gemm_flops
-                            .fetch_add(6 * n as u64 * k as u64 * ff as u64, Ordering::Relaxed);
-                        self.batch_calls.fetch_add(1, Ordering::Relaxed);
-                        self.verify_calls.fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                    Err(e) => {
-                        self.latch_error(e);
-                        return false;
-                    }
-                }
-            }
-        }
+        // Keep `verify_dense_ffn` on the exact unfused `gate_up -> CPU f32 SwiGLU -> down` path
+        // (unpacking interleaved `[g_j, u_j]` tiles transparently below!) so strict speculative
+        // decode maintains 100% bit-exact SHA-256 parity against plain CPU `T=1` decode (`f32::exp`),
+        // while ALL prefills (`pf_dense_ffn` / `pf_layer_dual`) run full-speed W9-3 `OXN_GF_SWIGLU`.
         let res = (|| -> Result<u64, String> {
             let mut bcalls = 0u64;
             sc.ffn_g.resize(n * (2 * ff), 0.0);
@@ -10109,7 +10052,8 @@ mod tests {
         assert_eq!(wb.slot_bytes(), slot_bytes);
         wb.prepare_layer(3);
 
-        // 1. uA plan on layer 3: 100% of >=4-pair experts (150/150) offloaded to HMX!
+        // 1. uA plan on layer 3: default 70% HMX parallel split offloads top >=4-pair experts
+        //    into the layer window while keeping ~30% CPU MoE overlap on Oryon!
         let plan_a = plan_moe_waves_with_window(
             512,
             k,
@@ -10130,18 +10074,18 @@ mod tests {
         let a_routed: usize = plan_a.waves.iter().map(|w| w.routed_experts.len()).sum();
         let a_win_staged: usize = plan_a.waves.iter().map(|w| w.window_stage_list.len()).sum();
         let a_transient: usize = plan_a.waves.iter().map(|w| w.stage_list.len()).sum();
-        assert_eq!(
-            a_routed, 150,
-            "default 100% HMX must offload all 150 >=4-pair experts"
+        assert!(
+            (80..=120).contains(&a_routed),
+            "default 70% HMX balanced split must offload top ~70% pair share (got {a_routed}/150 experts)"
+        );
+        assert!(
+            plan_a.cpu_experts.len() > 5,
+            "30% CPU tail + 5 tiny <4-pair experts should overlap on Oryon (got {})",
+            plan_a.cpu_experts.len()
         );
         assert_eq!(
-            plan_a.cpu_experts.len(),
-            5,
-            "only the 5 tiny <4-pair experts should stay on CPU"
-        );
-        assert_eq!(
-            a_win_staged, 150,
-            "uA stages all 150 cold experts once into layer window"
+            a_win_staged, a_routed,
+            "uA stages all HMX cold experts once into layer window"
         );
         assert_eq!(
             a_transient, 0,
@@ -10152,9 +10096,9 @@ mod tests {
             "layer window eliminates 7-expert half-bank wave cap (got {} waves)",
             plan_a.waves.len()
         );
-        assert_eq!(wb.staged_count(), 150);
+        assert_eq!(wb.staged_count(), a_routed);
 
-        // 2. uB plan on SAME layer 3: 150/155 experts HIT zero-copy in layer window!
+        // 2. uB plan on SAME layer 3: every overlapping expert HITS zero-copy in layer window!
         wb.prepare_layer(3);
         let plan_b = plan_moe_waves_with_window(
             512,
@@ -10177,17 +10121,17 @@ mod tests {
         let b_win_hits: u64 = plan_b.waves.iter().map(|w| w.window_hits).sum();
         let b_win_staged: usize = plan_b.waves.iter().map(|w| w.window_stage_list.len()).sum();
         let b_transient: usize = plan_b.waves.iter().map(|w| w.stage_list.len()).sum();
-        assert_eq!(b_routed, 155);
-        assert_eq!(
-            b_win_hits, 150,
-            "uB must reuse all 150 experts staged by uA ZERO-COPY"
+        assert!(
+            b_win_hits >= (a_routed as u64).min(b_routed as u64) - 5,
+            "uB must reuse uA's window-staged experts ZERO-COPY (hits={b_win_hits}, a_routed={a_routed}, b_routed={b_routed})"
         );
         assert_eq!(
-            b_win_staged, 5,
-            "uB must only stage the 5 new experts not touched by uA"
+            b_win_hits as usize + b_win_staged,
+            b_routed,
+            "every uB HMX expert is either a zero-copy hit or newly staged into the window"
         );
         assert_eq!(b_transient, 0);
-        assert_eq!(wb.staged_count(), 155);
+        assert_eq!(wb.staged_count(), a_routed + b_win_staged);
 
         // 3. Switching to layer 4 resets the bank cleanly, and invalidate() clears state.
         wb.prepare_layer(4);
@@ -10561,19 +10505,12 @@ mod tests {
             "DualPipe W9-3 SwiGLU vs unfused cosine {cos_d:.9} < 0.999999"
         );
 
-        // 3. Speculative verify (`T = 8`, exercising `verify_dense_ffn` W9-3 fast path!):
+        // 3. Speculative verify (`T = 8`, unpacking interleaved `[g_j, u_j]` tiles transparently
+        //    through exact CPU `f32::exp` SwiGLU so strict decode stays 100% bit-exact vs plain!):
         let draft: Vec<u32> = (0..8).map(|i| ((i * 11 + 5) % 64) as u32).collect();
         let vf = eng_fused_d.verify(&pool, &draft);
         let vu = eng_unfused_d.verify(&pool, &draft);
         assert_eq!(vf, vu, "W9-3 verify_dense_ffn argmax must match unfused");
-        let st_vf = eng_fused_d.npu_prefill_stats().unwrap();
-        let st_vu = eng_unfused_d.npu_prefill_stats().unwrap();
-        assert!(
-            st_vf.verify_calls < st_vu.verify_calls,
-            "W9-3 verify_dense_ffn must issue fewer verify calls ({}) than unfused ({})",
-            st_vf.verify_calls,
-            st_vu.verify_calls
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

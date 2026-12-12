@@ -312,6 +312,7 @@ kernel_decls! {
     fn fg_selftest_compact_idx(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_router_6x8(nth: c_int, out4: *mut f64) -> c_int;
+    #[allow(dead_code)]
     fn fg_selftest_qsa_skip_iq(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_quantize_test_rows(

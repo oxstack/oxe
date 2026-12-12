@@ -6159,7 +6159,7 @@ struct MoeWave {
 ///    staging geometry)` — NEVER branching on `w0_ready_prefix`, runtime-mutated
 ///    `is_npu_zero_copy()` state, or `MoeWBankCache` tags. Both zero-copy hot-tier slots and
 ///    layer-shared `MoeStaging.w` cache hits ONLY skip redundant weight `memcpy`s into `staging.w`.
-#[cfg(feature = "npu-prefill")]
+#[cfg(all(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
 fn plan_moe_waves(
     pairs: &[Vec<(u32, u32)>],
