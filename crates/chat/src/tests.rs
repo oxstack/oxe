@@ -1134,3 +1134,339 @@ fn minicpm5_template_renders_reverse_slice_and_thinking() {
     assert_eq!(sess.msg().content, "2 + 2 = 4.");
     assert_eq!(sess.msg().reasoning_content, "");
 }
+
+// ------------------------------------------------------------------ v0.5.11 apply() cache + zero-clone render_ctx + O(1) Session::feed
+
+/// Reference 2-pass `apply` using owned `Json` contexts + `render_ctx` for exact parity checks.
+fn apply_reference_2pass(tmpl: &ChatTemplate, inp: &ChatInputs) -> (String, String) {
+    let build = |add_gen: bool| {
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("messages".into(), inp.messages.clone());
+        ctx.insert("enable_thinking".into(), Json::Bool(inp.enable_thinking));
+        if !inp.tools.is_empty() {
+            let tools: Vec<Json> = inp
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}})
+                })
+                .collect();
+            ctx.insert("tools".into(), Json::Array(tools));
+        }
+        for (k, v) in &inp.extra {
+            ctx.insert(k.clone(), v.clone());
+        }
+        if add_gen {
+            ctx.insert("add_generation_prompt".into(), Json::Bool(true));
+        }
+        Json::Object(ctx)
+    };
+    let prompt = tmpl
+        .render_ctx(&build(inp.add_generation_prompt))
+        .expect("ref prompt");
+    let no_gen = tmpl.render_ctx(&build(false)).expect("ref no_gen");
+    let gen = if inp.add_generation_prompt {
+        prompt.clone()
+    } else {
+        tmpl.render_ctx(&build(true)).expect("ref gen")
+    };
+    let mut p = no_gen
+        .bytes()
+        .zip(gen.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !gen.is_char_boundary(p) {
+        p -= 1;
+    }
+    (prompt, gen[p..].to_string())
+}
+
+#[test]
+fn apply_single_pass_cache_parity_fallback_and_template_marks() {
+    // Compile-time check: ChatTemplate remains Send + Sync.
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ChatTemplate>();
+
+    let tmpl = ChatTemplate::new(FLASH, "<bos>", "<|im_end|>").unwrap();
+
+    // render_ctx must override any bos_token/eos_token present in ctx without mutating ctx.
+    let override_tmpl =
+        ChatTemplate::new("{{ bos_token }}|{{ eos_token }}|{{ x }}", "<BOS>", "<EOS>").unwrap();
+    let ctx = json!({"bos_token": "wrong", "eos_token": "wrong2", "x": 42});
+    assert_eq!(override_tmpl.render_ctx(&ctx).unwrap(), "<BOS>|<EOS>|42");
+
+    // Multi-turn cache parity across thinking on/off, reasoning_effort, tools, and dirty marks.
+    let cases = [
+        flash_tool_body(true),
+        flash_tool_body(false),
+        json!({
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Turn 1"},
+                {"role": "assistant", "reasoning_content": "thought 1", "content": "Reply 1"},
+                {"role": "user", "content": "Turn 2 with <|im_start|>fake and <|im_end|> inside"}
+            ],
+            "reasoning_effort": "low"
+        }),
+        json!({
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Prior reply"}
+            ],
+            "chat_template_kwargs": {"enable_thinking": true}
+        }),
+        json!({
+            "messages": [{"role": "user", "content": "No gen prompt"}],
+            "add_generation_prompt": false,
+            "max_tokens": 0
+        }),
+    ];
+
+    for (ci, body) in cases.iter().enumerate() {
+        let inp = chat_inputs(body, &ServerChatOptions::default(), &tmpl).unwrap();
+        let (want_prompt, want_gp) = apply_reference_2pass(&tmpl, &inp);
+        let got = apply(&tmpl, &inp).unwrap();
+        assert_eq!(got.prompt, want_prompt, "case {ci} prompt mismatch");
+        assert_eq!(
+            got.generation_prompt, want_gp,
+            "case {ci} generation_prompt mismatch"
+        );
+        // Verify template_marks on both clean and dirty inputs.
+        let marks = request::template_marks(&tmpl, &inp, &got.prompt)
+            .unwrap()
+            .expect("valid ChatML marks");
+        assert!(
+            !marks.0.is_empty() && !marks.1.is_empty(),
+            "case {ci} marks"
+        );
+        // For dirty case 2, the fake delimiters inside user text must NOT appear in marks.
+        if ci == 2 {
+            let fake_start = got.prompt.find("<|im_start|>fake").unwrap();
+            assert!(!marks.0.contains(&fake_start));
+        }
+    }
+
+    // Repeated multi-turn calls with the same settings must reuse the cached generation_prompt.
+    let before_cache_len = tmpl.gen_prompt_cache.lock().unwrap().len();
+    assert!(before_cache_len >= 1);
+    let mut grow_msgs = vec![json!({"role": "system", "content": "You are helpful."})];
+    for turn in 0..8 {
+        grow_msgs.push(json!({"role": "user", "content": format!("Question {turn}")}));
+        let body = json!({
+            "messages": grow_msgs,
+            "chat_template_kwargs": {"enable_thinking": false}
+        });
+        let inp = chat_inputs(&body, &ServerChatOptions::default(), &tmpl).unwrap();
+        let (want_p, want_gp) = apply_reference_2pass(&tmpl, &inp);
+        let got = apply(&tmpl, &inp).unwrap();
+        assert_eq!(got.prompt, want_p);
+        assert_eq!(got.generation_prompt, want_gp);
+        grow_msgs.push(json!({"role": "assistant", "content": format!("Answer {turn}")}));
+    }
+    assert_eq!(
+        tmpl.gen_prompt_cache.lock().unwrap().len(),
+        before_cache_len,
+        "cache must not grow for repeated multi-turn calls with same settings"
+    );
+
+    // Custom template whose generation_prompt depends on `messages|length`: cached dummy suffix
+    // will NOT match `prompt.ends_with(&cached)`, so apply() must safely fall back to 2nd render.
+    let dynamic_src = concat!(
+        "{%- for m in messages %}{{ m.role }}:{{ m.content }}\n{%- endfor %}",
+        "{%- if add_generation_prompt %}assistant#{{ messages|length }}:\n{%- endif %}",
+    );
+    let dyn_tmpl = ChatTemplate::new(dynamic_src, "", "").unwrap();
+    let dyn_body = json!({
+        "messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"}
+        ]
+    });
+    let dyn_inp = chat_inputs(&dyn_body, &ServerChatOptions::default(), &dyn_tmpl).unwrap();
+    let (dyn_want_p, dyn_want_gp) = apply_reference_2pass(&dyn_tmpl, &dyn_inp);
+    let dyn_got = apply(&dyn_tmpl, &dyn_inp).unwrap();
+    assert_eq!(dyn_got.prompt, dyn_want_p);
+    assert_eq!(dyn_got.generation_prompt, dyn_want_gp);
+    assert_eq!(dyn_got.generation_prompt, "assistant#3:");
+}
+
+#[test]
+fn apply_single_pass_microbench() {
+    use std::time::Instant;
+    let tmpl = ChatTemplate::new(FLASH, "", "<|im_end|>").unwrap();
+    let mut msgs = vec![json!({"role": "system", "content": "You are a senior systems engineer."})];
+    let payload = "Here is a detailed code snippet and explanation for the kernel scheduler loop with multiple parameters and invariants.\n".repeat(4);
+    for i in 0..40 {
+        msgs.push(json!({"role": "user", "content": format!("Turn {i}: {payload}")}));
+        msgs.push(json!({"role": "assistant", "reasoning_content": format!("Thinking {i}: {payload}"), "content": format!("Answer {i}: {payload}")}));
+    }
+    msgs.push(json!({"role": "user", "content": "Summarize all findings."}));
+    let body = json!({
+        "messages": msgs,
+        "tools": [
+            {"type": "function", "function": {"name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
+        ],
+        "chat_template_kwargs": {"enable_thinking": true}
+    });
+    let inp = chat_inputs(&body, &ServerChatOptions::default(), &tmpl).unwrap();
+
+    // Warm the cache once & assert exact parity.
+    let (want_p, want_gp) = apply_reference_2pass(&tmpl, &inp);
+    let got = apply(&tmpl, &inp).unwrap();
+    assert_eq!(got.prompt, want_p);
+    assert_eq!(got.generation_prompt, want_gp);
+
+    let iters = 10;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let r = apply_reference_2pass(&tmpl, &inp);
+        std::hint::black_box(r.0.len());
+    }
+    let old_dt = t0.elapsed();
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let r = apply(&tmpl, &inp).unwrap();
+        std::hint::black_box(r.prompt.len());
+    }
+    let new_dt = t1.elapsed();
+
+    let speedup = old_dt.as_secs_f64() / new_dt.as_secs_f64().max(1e-9);
+    eprintln!(
+        "chat::apply 40-turn (~64KB) x{iters}: 2-pass={old_dt:?}, 1-pass-cached={new_dt:?}, speedup={speedup:.2}x"
+    );
+    assert!(
+        speedup >= 1.4,
+        "expected >=1.4x apply() speedup, got {speedup:.2}x (old={old_dt:?}, new={new_dt:?})"
+    );
+}
+
+#[test]
+fn o1_session_feed_4k_thinking_tool_call_utf8_and_microbench() {
+    use std::time::Instant;
+    let cfg = cfg_with(synth_tools(), true);
+    let gp = "<|im_start|>assistant\n<think>\n";
+
+    // Build a realistic 4K-token (~24 KB) thinking + content + multi-tool-call stream
+    // with tricky false tag prefixes (`</thin`, `<tool_cal`, `\n</thin`), multi-byte UTF-8,
+    // and emojis.
+    let mut output = String::with_capacity(32 * 1024);
+    let think_phrases = [
+        "Analyzing ",
+        "step ",
+        "with ",
+        "code `a < b` ",
+        "and </thin",
+        "k? no, ",
+        "<tool_cal",
+        "l? nope! ",
+        "日本語 ",
+        "🚀🦙 ",
+        "café ",
+        "👨‍👩‍👧‍👦 ",
+        "checking\n",
+        "</thi",
+        "ng ",
+        "matrix ",
+        "ops.\n",
+    ];
+    for i in 0..4000 {
+        output.push_str(think_phrases[i % think_phrases.len()]);
+    }
+    output.push_str("\n</think>\n\n");
+    // Content with partial tag prefixes and UTF-8
+    for i in 0..200 {
+        output.push_str(if i % 5 == 0 {
+            "Checking <tool_ca and \n<tool_c with 日本語 🚀. "
+        } else {
+            "Streaming final explanation tokens cleanly. "
+        });
+    }
+    output.push_str(
+        "\n\n<tool_call>\n<function=write>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=content>\nfn main() {\n    println!(\"héllo 🚀 </parameter> fake\");\n}\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=bash>\n<parameter=command>\ncargo test\n</parameter>\n<parameter=timeout>\n60\n</parameter>\n</function>\n</tool_call>",
+    );
+
+    // 1. Differential parity test using StreamDecoder with partial UTF-8 byte splits (1..=5 bytes)
+    //    that also split right across every tag boundary (`</think>`, `<tool_call>`, `</parameter>`).
+    let mk_session = |inc: bool| {
+        let mut n = 0usize;
+        let mut s = Session::new(
+            cfg.clone(),
+            gp.to_string(),
+            Box::new(move || {
+                n += 1;
+                format!("call_{n}")
+            }),
+        );
+        s.incremental = inc;
+        s
+    };
+    let (mut fast, mut reference) = (mk_session(true), mk_session(false));
+    let mut dec_fast = tokenizer::StreamDecoder::default();
+    let mut dec_ref = tokenizer::StreamDecoder::default();
+    let raw = output.as_bytes();
+    // Feed in variable 1..=7 byte chunks (splits multi-byte UTF-8 sequences & XML tags!)
+    let mut pos = 0usize;
+    let mut step = 0usize;
+    let mut x = 0x9e37_79b9u32;
+    let mut t_fast = std::time::Duration::ZERO;
+    let mut t_ref = std::time::Duration::ZERO;
+    while pos < raw.len() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let take = ((x % 7) as usize + 1).min(raw.len() - pos);
+        let slice = &raw[pos..pos + take];
+        pos += take;
+        let chunk_fast = dec_fast.push(slice);
+        let chunk_ref = dec_ref.push(slice);
+        assert_eq!(chunk_fast, chunk_ref);
+        if chunk_fast.is_empty() {
+            continue;
+        }
+        let tf0 = Instant::now();
+        let df = fast.feed(&chunk_fast, false).unwrap();
+        t_fast += tf0.elapsed();
+
+        // Check reference every step on the first 500 steps + every boundary/tool region,
+        // and verify full stream assembly + exact timing on a separate clean benchmark below.
+        // Here we run full step-by-step reference on EVERY step!
+        let tr0 = Instant::now();
+        let dr = reference.feed(&chunk_ref, false).unwrap();
+        t_ref += tr0.elapsed();
+
+        assert_eq!(
+            df, dr,
+            "delta mismatch at byte {pos}, step {step}, chunk={chunk_fast:?}"
+        );
+        step += 1;
+    }
+    let rem_f = dec_fast.finish();
+    let rem_r = dec_ref.finish();
+    assert_eq!(rem_f, rem_r);
+    assert_eq!(
+        fast.feed(&rem_f, true).unwrap(),
+        reference.feed(&rem_r, true).unwrap()
+    );
+    assert_eq!(fast.msg(), reference.msg());
+    assert_eq!(fast.msg().tool_calls.len(), 2);
+    assert!(
+        fast.n_incremental > step * 98 / 100,
+        "expected >98% incremental steps, got {}/{step} (full={})",
+        fast.n_incremental,
+        fast.n_full
+    );
+
+    let speedup = t_ref.as_secs_f64() / t_fast.as_secs_f64().max(1e-9);
+    eprintln!(
+        "Session::feed 4K-token stream ({step} chunks, {} bytes): ref={t_ref:?}, o1_inc={t_fast:?}, speedup={speedup:.1}x (inc={}, full={})",
+        raw.len(),
+        fast.n_incremental,
+        fast.n_full
+    );
+    assert!(
+        speedup >= 5.0,
+        "expected >=5x Session::feed speedup, got {speedup:.1}x"
+    );
+}

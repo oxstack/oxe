@@ -72,6 +72,12 @@ pub struct Tokenizer {
     unk: Option<Token>,
     /// special tokens for partitioning, longest text first.
     special_cache: Vec<Token>,
+    /// single-pass special-token index (all specials: parse_special = true)
+    special_idx_all: SpecialIndex,
+    /// single-pass special-token index (user-defined only: parse_special = false)
+    special_idx_user: SpecialIndex,
+    /// precomputed token ID for each single byte-encoded char (`u32::MAX` if absent)
+    byte_tok_id: [u32; 256],
     pub bos: Option<Token>,
     pub eos: Option<Token>,
     pub eot: Option<Token>,
@@ -334,6 +340,18 @@ impl Tokenizer {
                 .then(a.cmp(&b))
         });
 
+        let special_idx_all = SpecialIndex::build(&tokens, &attrs, &special_cache, true);
+        let special_idx_user = SpecialIndex::build(&tokens, &attrs, &special_cache, false);
+        let bmap = unicode::byte_to_cpt_table();
+        let mut byte_tok_id = [u32::MAX; 256];
+        let mut utf8_buf = [0u8; 4];
+        for (b, slot) in byte_tok_id.iter_mut().enumerate() {
+            let s = bmap[b].encode_utf8(&mut utf8_buf);
+            if let Some(&id) = token_to_id.get(s) {
+                *slot = id;
+            }
+        }
+
         let chat_template = md
             .get("tokenizer.chat_template")
             .and_then(Meta::as_str)
@@ -353,6 +371,9 @@ impl Tokenizer {
             add_space_prefix,
             unk,
             special_cache,
+            special_idx_all,
+            special_idx_user,
+            byte_tok_id,
             bos,
             eos,
             eot,
@@ -399,13 +420,14 @@ impl Tokenizer {
             }
         }
         if !text.is_empty() {
+            let mut scratch = BpeScratch::default();
             for (fi, frag) in self.partition(text, parse_special).into_iter().enumerate() {
                 match frag {
                     Frag::Text(s) => {
                         if self.pre == PreType::Spm {
                             self.spm(s, fi == 0 && self.add_space_prefix, &mut out);
                         } else {
-                            self.bpe(s, &mut out);
+                            self.bpe(s, &mut scratch, &mut out);
                         }
                     }
                     Frag::Tok(t, _) => out.push(t),
@@ -440,13 +462,14 @@ impl Tokenizer {
             }
         }
         if !text.is_empty() {
+            let mut scratch = BpeScratch::default();
             for (fi, frag) in self.partition(text, parse_special).into_iter().enumerate() {
                 match frag {
                     Frag::Text(s) => {
                         if self.pre == PreType::Spm {
                             self.spm(s, fi == 0 && self.add_space_prefix, &mut out);
                         } else {
-                            self.bpe(s, &mut out);
+                            self.bpe(s, &mut scratch, &mut out);
                         }
                     }
                     Frag::Tok(t, off) => {
@@ -466,9 +489,109 @@ impl Tokenizer {
         (out, at)
     }
 
-    /// Port of `tokenizer_st_partition`.
+    /// Single-pass port of `tokenizer_st_partition` matching the exact greedy priority
+    /// order `(len DESC, id ASC)` of `special_cache`.
     fn partition<'a>(&self, text: &'a str, parse_special: bool) -> Vec<Frag<'a>> {
-        let mut buf: Vec<Frag<'a>> = vec![Frag::Text(text)];
+        let idx = if parse_special {
+            &self.special_idx_all
+        } else {
+            &self.special_idx_user
+        };
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if idx.entries.is_empty() {
+            return vec![Frag::Text(text)];
+        }
+        if idx.any_strip {
+            return self.partition_multipass(text, parse_special);
+        }
+        let bytes = text.as_bytes();
+        let mut out: Vec<Frag<'a>> = Vec::new();
+        let mut text_start = 0usize;
+        let mut i = 0usize;
+        while let Some(pos) = idx.next_candidate(bytes, i) {
+            let Some(m) = idx.longest_match_at(bytes, pos) else {
+                i = pos + 1;
+                continue;
+            };
+            let m_end = pos + m.len as usize;
+            // Check if any strictly higher-priority special token starts inside (pos, m_end).
+            let mut conflict_end = 0usize;
+            if m.prio > 0 {
+                let mut j = pos + 1;
+                while j < m_end {
+                    if idx.root[bytes[j] as usize] != u32::MAX {
+                        if let Some(m2) = idx.longest_match_at(bytes, j) {
+                            if m2.prio < m.prio {
+                                conflict_end = m_end.max(j + m2.len as usize);
+                                break;
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            if conflict_end == 0 {
+                if pos > text_start {
+                    out.push(Frag::Text(&text[text_start..pos]));
+                }
+                out.push(Frag::Tok(m.token, pos));
+                text_start = m_end;
+                i = m_end;
+            } else {
+                // Rare overlapping-priority cluster: extend to maximal overlap boundary
+                // [pos, cluster_end) and resolve only that tiny slice in exact priority order.
+                let mut cluster_end = conflict_end;
+                let mut j = pos + 1;
+                while j < cluster_end {
+                    if idx.root[bytes[j] as usize] != u32::MAX {
+                        if let Some(mj) = idx.longest_match_at(bytes, j) {
+                            let je = j + mj.len as usize;
+                            if je > cluster_end {
+                                cluster_end = je;
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+                let cluster_frags =
+                    self.partition_multipass_slice(text, pos, cluster_end, parse_special);
+                for cf in cluster_frags {
+                    if let Frag::Tok(t, off) = cf {
+                        if off > text_start {
+                            out.push(Frag::Text(&text[text_start..off]));
+                        }
+                        out.push(Frag::Tok(t, off));
+                        text_start = off + self.tokens[t as usize].len();
+                    }
+                }
+                i = cluster_end;
+            }
+        }
+        if text_start < text.len() {
+            out.push(Frag::Text(&text[text_start..]));
+        }
+        out
+    }
+
+    /// Reference multi-pass `tokenizer_st_partition` (used for LSTRIP/RSTRIP vocabs,
+    /// tiny overlapping-priority clusters, and differential tests).
+    fn partition_multipass<'a>(&self, text: &'a str, parse_special: bool) -> Vec<Frag<'a>> {
+        self.partition_multipass_slice(text, 0, text.len(), parse_special)
+    }
+
+    fn partition_multipass_slice<'a>(
+        &self,
+        full_text: &'a str,
+        start: usize,
+        end: usize,
+        parse_special: bool,
+    ) -> Vec<Frag<'a>> {
+        if start == end {
+            return Vec::new();
+        }
+        let mut buf: Vec<Frag<'a>> = vec![Frag::Text(&full_text[start..end])];
         for &sid in &self.special_cache {
             let a = self.attrs[sid as usize];
             if !parse_special && a & (attr::CONTROL | attr::UNKNOWN) != 0 {
@@ -490,10 +613,10 @@ impl Tokenizer {
                     if !left.is_empty() {
                         next.push(Frag::Text(left));
                     }
-                    // byte offset of the special token's text in `text` (s is a subslice of it)
+                    // byte offset of the special token's text in `full_text` (s is a subslice of it)
                     next.push(Frag::Tok(
                         sid,
-                        s.as_ptr() as usize - text.as_ptr() as usize + m,
+                        s.as_ptr() as usize - full_text.as_ptr() as usize + m,
                     ));
                     s = &s[m + needle.len()..];
                     if a & attr::RSTRIP != 0 {
@@ -509,13 +632,18 @@ impl Tokenizer {
         buf
     }
 
-    fn rank(&self, a: &str, b: &str) -> Option<u32> {
-        match (self.token_to_id.get(a), self.token_to_id.get(b)) {
-            (Some(&x), Some(&y)) => self.ranks.get(&(x, y)).copied(),
-            _ if !self.ranks_str.is_empty() => {
-                self.ranks_str.get(&(a.to_string(), b.to_string())).copied()
-            }
-            _ => None,
+    #[inline]
+    fn rank_syms(&self, word: &str, a: BpeSym, b: BpeSym) -> Option<u32> {
+        if a.id != u32::MAX && b.id != u32::MAX {
+            self.ranks.get(&(a.id, b.id)).copied()
+        } else if !self.ranks_str.is_empty() {
+            let lt = &word[a.start..a.start + a.n];
+            let rt = &word[b.start..b.start + b.n];
+            self.ranks_str
+                .get(&(lt.to_string(), rt.to_string()))
+                .copied()
+        } else {
+            None
         }
     }
 
@@ -636,83 +764,93 @@ impl Tokenizer {
     }
 
     /// Port of `llm_tokenizer_bpe_session::tokenize` for one raw-text fragment.
-    fn bpe(&self, text: &str, out: &mut Vec<Token>) {
-        let cpts: Vec<u32> = text.chars().map(|c| c as u32).collect();
+    fn bpe(&self, text: &str, scratch: &mut BpeScratch, out: &mut Vec<Token>) {
+        scratch.cpts.clear();
+        scratch.cpts.extend(text.chars().map(|c| c as u32));
         let lens = if self.pre == PreType::MiniCpm5 {
-            unicode::split_minicpm5(&cpts)
+            unicode::split_minicpm5(&scratch.cpts)
         } else {
-            unicode::split_qwen(&cpts, self.pre != PreType::Qwen2)
+            unicode::split_qwen(&scratch.cpts, self.pre != PreType::Qwen2)
         };
         let bmap = unicode::byte_to_cpt_table();
         let mut start = 0usize;
-        let mut word = String::new();
         for len in lens {
-            word.clear();
-            for &c in &cpts[start..start + len] {
-                let mut b = [0u8; 4];
+            scratch.word.clear();
+            scratch.syms.clear();
+            let mut b = [0u8; 4];
+            for &c in &scratch.cpts[start..start + len] {
                 for &x in char::from_u32(c).unwrap().encode_utf8(&mut b).as_bytes() {
-                    word.push(bmap[x as usize]);
+                    let ch = bmap[x as usize];
+                    let w_off = scratch.word.len();
+                    scratch.word.push(ch);
+                    let sym_idx = scratch.syms.len() as i32;
+                    scratch.syms.push(BpeSym {
+                        prev: sym_idx - 1,
+                        next: -1,
+                        start: w_off,
+                        n: ch.len_utf8(),
+                        id: self.byte_tok_id[x as usize],
+                    });
                 }
             }
             start += len;
             // Qwen4 and MiniCPM5 set ignore_merges = true: prefer a complete pre-token
             // already in the vocabulary over running BPE merges.
             if matches!(self.pre, PreType::Qwen4 | PreType::MiniCpm5) {
-                if let Some(&id) = self.token_to_id.get(&word) {
+                if let Some(&id) = self.token_to_id.get(&scratch.word) {
                     out.push(id);
                     continue;
                 }
             }
-            self.bpe_word(&word, out);
+            self.bpe_word(scratch, out);
         }
     }
 
-    fn bpe_word(&self, word: &str, out: &mut Vec<Token>) {
-        // fast path: whole word is a token and it has a single symbol, or the merges
-        // would rebuild it; we still run the merge loop to stay exact (ignore_merges=false).
-        #[derive(Clone, Copy)]
-        struct Sym {
-            prev: i32,
-            next: i32,
-            start: usize,
-            n: usize,
-        }
-        let mut syms: Vec<Sym> = Vec::with_capacity(word.len());
-        let mut off = 0usize;
-        for (i, ch) in word.char_indices() {
-            let l = ch.len_utf8();
-            syms.push(Sym {
-                prev: syms.len() as i32 - 1,
-                next: -1,
-                start: i,
-                n: l,
-            });
-            off = i + l;
-        }
+    fn bpe_word(&self, scratch: &mut BpeScratch, out: &mut Vec<Token>) {
+        let word = scratch.word.as_str();
+        let syms = &mut scratch.syms;
         let ns = syms.len();
+        if ns == 0 {
+            return;
+        }
+        if ns == 1 {
+            let s = syms[0];
+            if s.id != u32::MAX {
+                out.push(s.id);
+            } else {
+                let t = &word[s.start..s.start + s.n];
+                for &b in t.as_bytes() {
+                    let one = [b];
+                    if let Ok(s1) = std::str::from_utf8(&one) {
+                        if let Some(&id) = self.token_to_id.get(s1) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for (i, s) in syms.iter_mut().enumerate() {
             s.next = if i + 1 == ns { -1 } else { i as i32 + 1 };
         }
-        debug_assert_eq!(off, word.len());
 
         // (rank, left, right, text_len) ; min-heap on (rank, left)
-        let mut heap: BinaryHeap<Reverse<(u32, i32, i32, usize)>> = BinaryHeap::new();
+        let heap = &mut scratch.heap;
+        heap.clear();
         let push = |heap: &mut BinaryHeap<Reverse<(u32, i32, i32, usize)>>,
-                    syms: &Vec<Sym>,
+                    syms: &[BpeSym],
                     l: i32,
                     r: i32| {
             if l < 0 || r < 0 {
                 return;
             }
             let (a, b) = (syms[l as usize], syms[r as usize]);
-            let lt = &word[a.start..a.start + a.n];
-            let rt = &word[b.start..b.start + b.n];
-            if let Some(rank) = self.rank(lt, rt) {
+            if let Some(rank) = self.rank_syms(word, a, b) {
                 heap.push(Reverse((rank, l, r, a.n + b.n)));
             }
         };
         for i in 1..ns {
-            push(&mut heap, &syms, i as i32 - 1, i as i32);
+            push(heap, syms, i as i32 - 1, i as i32);
         }
         while let Some(Reverse((_, l, r, size))) = heap.pop() {
             let (ls, rs) = (syms[l as usize], syms[r as usize]);
@@ -725,7 +863,13 @@ impl Tokenizer {
             if ls.next != r || ls.n + rs.n != size {
                 continue;
             }
-            syms[l as usize].n += rs.n;
+            let new_n = ls.n + rs.n;
+            syms[l as usize].n = new_n;
+            syms[l as usize].id = self
+                .token_to_id
+                .get(&word[ls.start..ls.start + new_n])
+                .copied()
+                .unwrap_or(u32::MAX);
             syms[r as usize].n = 0;
             syms[l as usize].next = rs.next;
             if rs.next >= 0 {
@@ -733,28 +877,27 @@ impl Tokenizer {
             }
             let lp = syms[l as usize].prev;
             let ln = syms[l as usize].next;
-            push(&mut heap, &syms, lp, l);
-            push(&mut heap, &syms, l, ln);
+            push(heap, syms, lp, l);
+            push(heap, syms, l, ln);
         }
 
-        let mut i: i32 = if ns > 0 { 0 } else { -1 };
+        let mut i: i32 = 0;
         while i >= 0 {
             let s = syms[i as usize];
             i = s.next;
             if s.n == 0 {
                 continue;
             }
-            let t = &word[s.start..s.start + s.n];
-            match self.token_to_id.get(t) {
-                Some(&id) => out.push(id),
-                None => {
-                    // byte fallback: each byte as a single-char token (byte_encode=true)
-                    for &b in t.as_bytes() {
-                        let one = [b];
-                        if let Ok(s1) = std::str::from_utf8(&one) {
-                            if let Some(&id) = self.token_to_id.get(s1) {
-                                out.push(id);
-                            }
+            if s.id != u32::MAX {
+                out.push(s.id);
+            } else {
+                let t = &word[s.start..s.start + s.n];
+                // byte fallback: each byte as a single-char token (byte_encode=true)
+                for &b in t.as_bytes() {
+                    let one = [b];
+                    if let Ok(s1) = std::str::from_utf8(&one) {
+                        if let Some(&id) = self.token_to_id.get(s1) {
+                            out.push(id);
                         }
                     }
                 }
@@ -822,10 +965,206 @@ impl Tokenizer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Frag<'a> {
     Text(&'a str),
     /// special token and the byte offset of its text in the partitioned string
     Tok(Token, usize),
+}
+
+#[derive(Clone, Copy)]
+struct BpeSym {
+    prev: i32,
+    next: i32,
+    start: usize,
+    n: usize,
+    id: u32,
+}
+
+#[derive(Default)]
+struct BpeScratch {
+    cpts: Vec<u32>,
+    word: String,
+    syms: Vec<BpeSym>,
+    heap: BinaryHeap<Reverse<(u32, i32, i32, usize)>>,
+}
+
+#[derive(Clone, Copy)]
+struct SpecialEntry {
+    token: Token,
+    prio: u32,
+    len: u32,
+}
+
+struct TrieNode {
+    match_idx: u32,
+    edge_start: u32,
+    edge_len: u16,
+}
+
+struct SpecialIndex {
+    entries: Vec<SpecialEntry>,
+    root: [u32; 256],
+    first_bytes: Vec<u8>,
+    nodes: Vec<TrieNode>,
+    edge_bytes: Vec<u8>,
+    edge_targets: Vec<u32>,
+    any_strip: bool,
+}
+
+impl SpecialIndex {
+    fn build(
+        tokens: &[String],
+        attrs: &[u32],
+        special_cache: &[Token],
+        parse_special: bool,
+    ) -> Self {
+        let mut entries = Vec::new();
+        let mut any_strip = false;
+        for (prio, &sid) in special_cache.iter().enumerate() {
+            let a = attrs[sid as usize];
+            if !parse_special && a & (attr::CONTROL | attr::UNKNOWN) != 0 {
+                continue;
+            }
+            let bytes = tokens[sid as usize].as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            if a & (attr::LSTRIP | attr::RSTRIP) != 0 {
+                any_strip = true;
+            }
+            entries.push(SpecialEntry {
+                token: sid,
+                prio: prio as u32,
+                len: bytes.len() as u32,
+            });
+        }
+        struct TempNode {
+            match_idx: u32,
+            edges: Vec<(u8, u32)>,
+        }
+        let mut temp = vec![TempNode {
+            match_idx: u32::MAX,
+            edges: Vec::new(),
+        }];
+        for (ei, e) in entries.iter().enumerate() {
+            let mut cur = 0usize;
+            for &b in tokens[e.token as usize].as_bytes() {
+                if let Some(&(_, next)) = temp[cur].edges.iter().find(|&&(eb, _)| eb == b) {
+                    cur = next as usize;
+                } else {
+                    let next = temp.len() as u32;
+                    temp[cur].edges.push((b, next));
+                    temp.push(TempNode {
+                        match_idx: u32::MAX,
+                        edges: Vec::new(),
+                    });
+                    cur = next as usize;
+                }
+            }
+            if temp[cur].match_idx == u32::MAX {
+                temp[cur].match_idx = ei as u32;
+            }
+        }
+        for n in &mut temp {
+            n.edges.sort_unstable_by_key(|&(b, _)| b);
+        }
+        let mut root = [u32::MAX; 256];
+        let mut first_bytes = Vec::with_capacity(temp[0].edges.len());
+        for &(b, target) in &temp[0].edges {
+            root[b as usize] = target;
+            first_bytes.push(b);
+        }
+        let mut nodes = Vec::with_capacity(temp.len());
+        let mut edge_bytes = Vec::new();
+        let mut edge_targets = Vec::new();
+        for n in &temp {
+            let edge_start = edge_bytes.len() as u32;
+            let edge_len = n.edges.len() as u16;
+            for &(b, target) in &n.edges {
+                edge_bytes.push(b);
+                edge_targets.push(target);
+            }
+            nodes.push(TrieNode {
+                match_idx: n.match_idx,
+                edge_start,
+                edge_len,
+            });
+        }
+        SpecialIndex {
+            entries,
+            root,
+            first_bytes,
+            nodes,
+            edge_bytes,
+            edge_targets,
+            any_strip,
+        }
+    }
+
+    #[inline]
+    fn next_candidate(&self, bytes: &[u8], from: usize) -> Option<usize> {
+        let slice = &bytes[from..];
+        let rel = match self.first_bytes.as_slice() {
+            [] => return None,
+            &[b0] => slice.iter().position(|&b| b == b0),
+            &[b0, b1] => slice.iter().position(|&b| b == b0 || b == b1),
+            &[b0, b1, b2] => slice.iter().position(|&b| b == b0 || b == b1 || b == b2),
+            _ => slice
+                .iter()
+                .position(|&b| self.root[b as usize] != u32::MAX),
+        };
+        rel.map(|r| from + r)
+    }
+
+    #[inline]
+    fn longest_match_at(&self, bytes: &[u8], pos: usize) -> Option<SpecialEntry> {
+        let mut node_idx = self.root[bytes[pos] as usize];
+        if node_idx == u32::MAX {
+            return None;
+        }
+        let mut best = self.nodes[node_idx as usize].match_idx;
+        let mut i = pos + 1;
+        while i < bytes.len() {
+            let node = &self.nodes[node_idx as usize];
+            let len = node.edge_len as usize;
+            if len == 0 {
+                break;
+            }
+            let start = node.edge_start as usize;
+            let b = bytes[i];
+            let next = if len == 1 {
+                if self.edge_bytes[start] == b {
+                    self.edge_targets[start]
+                } else {
+                    break;
+                }
+            } else if len <= 8 {
+                let eb = &self.edge_bytes[start..start + len];
+                match eb.iter().position(|&x| x == b) {
+                    Some(k) => self.edge_targets[start + k],
+                    None => break,
+                }
+            } else {
+                let eb = &self.edge_bytes[start..start + len];
+                match eb.binary_search(&b) {
+                    Ok(k) => self.edge_targets[start + k],
+                    Err(_) => break,
+                }
+            };
+            node_idx = next;
+            let m = self.nodes[node_idx as usize].match_idx;
+            if m != u32::MAX {
+                best = m;
+            }
+            i += 1;
+        }
+        if best != u32::MAX {
+            Some(self.entries[best as usize])
+        } else {
+            None
+        }
+    }
 }
 
 /// Incremental detokenizer for streaming: holds back incomplete UTF-8 sequences

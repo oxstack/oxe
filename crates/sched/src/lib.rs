@@ -520,7 +520,9 @@ pub struct DetachedPool {
 
 struct Detached {
     /// 0 idle, 1 job posted, 2 done, 3 shutdown
-    state: AtomicU32,
+    state: Padded<AtomicU32>,
+    /// number of threads preparing to sleep or sleeping on `cv` (leader and/or submitter)
+    sleepers: Padded<AtomicU32>,
     job: UnsafeCell<Option<JobPtr>>,
     episodes: AtomicU64,
     lock: std::sync::Mutex<()>,
@@ -539,7 +541,8 @@ unsafe impl Send for Detached {}
 impl DetachedPool {
     pub fn new(cpus: &[usize], idle_spin: Duration) -> std::io::Result<DetachedPool> {
         let d = Arc::new(Detached {
-            state: AtomicU32::new(0),
+            state: Padded(AtomicU32::new(0)),
+            sleepers: Padded(AtomicU32::new(0)),
             job: UnsafeCell::new(None),
             episodes: AtomicU64::new(0),
             lock: std::sync::Mutex::new(()),
@@ -565,24 +568,31 @@ impl DetachedPool {
                 };
                 loop {
                     // wait for a job: spin, then sleep on the condvar
-                    let start = Instant::now();
-                    let mut spins = 0u32;
-                    loop {
-                        let s = dd.state.load(Acquire);
-                        if s == 1 || s == 3 {
-                            break;
-                        }
-                        spin_loop();
-                        spins = spins.wrapping_add(1);
-                        if spins.is_multiple_of(1024) && start.elapsed() >= dd.spin {
-                            let g = dd.lock.lock().unwrap();
-                            let s = dd.state.load(Acquire);
-                            if s != 1 && s != 3 {
-                                let _g = dd.cv.wait_timeout(g, Duration::from_millis(50)).unwrap();
+                    let mut s = dd.state.load(Acquire);
+                    if s != 1 && s != 3 {
+                        let start = Instant::now();
+                        let mut spins = 0u32;
+                        loop {
+                            s = dd.state.load(Acquire);
+                            if s == 1 || s == 3 {
+                                break;
+                            }
+                            spin_loop();
+                            spins = spins.wrapping_add(1);
+                            if spins.is_multiple_of(1024) && start.elapsed() >= dd.spin {
+                                let g = dd.lock.lock().unwrap();
+                                dd.sleepers.fetch_add(1, SeqCst);
+                                let s2 = dd.state.load(SeqCst);
+                                let _g = if s2 != 1 && s2 != 3 {
+                                    dd.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0
+                                } else {
+                                    g
+                                };
+                                dd.sleepers.fetch_sub(1, SeqCst);
                             }
                         }
                     }
-                    if dd.state.load(Acquire) == 3 {
+                    if s == 3 {
                         return;
                     }
                     // SAFETY: published before state = 1 (see Detached).
@@ -599,11 +609,11 @@ impl DetachedPool {
                     let j = J(job);
                     pool.run(|c| j.call(c));
                     dd.episodes.store(pool.barrier_episodes(), Relaxed);
-                    {
+                    dd.state.store(2, SeqCst);
+                    if dd.sleepers.load(SeqCst) > 0 {
                         let _g = dd.lock.lock().unwrap();
-                        dd.state.store(2, Release);
+                        dd.cv.notify_all();
                     }
-                    dd.cv.notify_all();
                 }
             })?;
         rx.recv()
@@ -633,20 +643,26 @@ impl Team for DetachedPool {
         let _turn = d.submit.lock().unwrap();
         // SAFETY: state == 0: the leader does not read `job` now.
         unsafe { *d.job.get() = Some(ptr) };
-        {
+        d.state.store(1, SeqCst);
+        if d.sleepers.load(SeqCst) > 0 {
             let _g = d.lock.lock().unwrap();
-            d.state.store(1, Release);
+            d.cv.notify_all();
         }
-        d.cv.notify_all();
-        let start = Instant::now();
-        let mut spins = 0u32;
-        while d.state.load(Acquire) != 2 {
-            spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(1024) && start.elapsed() >= d.spin {
-                let g = d.lock.lock().unwrap();
-                if d.state.load(Acquire) != 2 {
-                    let _g = d.cv.wait_timeout(g, Duration::from_millis(50)).unwrap();
+        if d.state.load(Acquire) != 2 {
+            let start = Instant::now();
+            let mut spins = 0u32;
+            while d.state.load(Acquire) != 2 {
+                spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(1024) && start.elapsed() >= d.spin {
+                    let g = d.lock.lock().unwrap();
+                    d.sleepers.fetch_add(1, SeqCst);
+                    let _g = if d.state.load(SeqCst) != 2 {
+                        d.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0
+                    } else {
+                        g
+                    };
+                    d.sleepers.fetch_sub(1, SeqCst);
                 }
             }
         }
@@ -659,11 +675,11 @@ impl Team for DetachedPool {
 
 impl Drop for DetachedPool {
     fn drop(&mut self) {
+        self.inner.state.store(3, SeqCst);
         {
             let _g = self.inner.lock.lock().unwrap();
-            self.inner.state.store(3, Release);
+            self.inner.cv.notify_all();
         }
-        self.inner.cv.notify_all();
         if let Some(h) = self.leader.take() {
             let _ = h.join();
         }

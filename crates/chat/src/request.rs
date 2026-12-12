@@ -3,7 +3,8 @@
 //! `common_chat_msg` and its `to_json_oaicompat`, tools through `common_chat_tool`, then the
 //! llama.cpp workarounds are applied).
 
-use crate::template::{ChatTemplate, Format};
+use crate::template::{ChatTemplate, Format, GenPromptKey};
+use minijinja::Value;
 use serde_json::{json, Map, Value as Json};
 
 #[derive(Debug)]
@@ -471,6 +472,81 @@ pub fn chat_inputs(
     })
 }
 
+#[derive(Debug)]
+struct OrderedMap(Vec<(String, Value)>);
+
+impl minijinja::value::Object for OrderedMap {
+    fn repr(self: &std::sync::Arc<Self>) -> minijinja::value::ObjectRepr {
+        minijinja::value::ObjectRepr::Map
+    }
+
+    fn get_value(self: &std::sync::Arc<Self>, key: &Value) -> Option<Value> {
+        let k = key.as_str()?;
+        self.0
+            .iter()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn enumerate(self: &std::sync::Arc<Self>) -> minijinja::value::Enumerator {
+        minijinja::value::Enumerator::Values(
+            self.0
+                .iter()
+                .map(|(k, _)| Value::from(k.as_str()))
+                .collect(),
+        )
+    }
+}
+
+fn tools_to_value(tools: &[Tool]) -> Value {
+    let items: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            let func = Value::from_object(OrderedMap(vec![
+                ("name".into(), Value::from(t.name.as_str())),
+                ("description".into(), Value::from(t.description.as_str())),
+                (
+                    "parameters".into(),
+                    Value::from(minijinja::value::Serde(&t.parameters)),
+                ),
+            ]));
+            Value::from_object(OrderedMap(vec![
+                ("type".into(), Value::from("function")),
+                ("function".into(), func),
+            ]))
+        })
+        .collect();
+    Value::from(items)
+}
+
+/// Build the minijinja context directly from `&ChatInputs` without cloning `messages`,
+/// `tools` parameters, or `extra` JSON trees. Key precedence matches [`context`].
+fn inputs_value(inp: &ChatInputs, add_generation_prompt: bool) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(inp.extra.len() + 4);
+    if !inp.extra.contains_key("messages") {
+        pairs.push((
+            "messages".into(),
+            Value::from(minijinja::value::Serde(&inp.messages)),
+        ));
+    }
+    if !inp.extra.contains_key("enable_thinking") {
+        pairs.push(("enable_thinking".into(), Value::from(inp.enable_thinking)));
+    }
+    if !inp.tools.is_empty() && !inp.extra.contains_key("tools") {
+        pairs.push(("tools".into(), tools_to_value(&inp.tools)));
+    }
+    for (k, v) in &inp.extra {
+        if add_generation_prompt && k == "add_generation_prompt" {
+            continue;
+        }
+        pairs.push((k.clone(), Value::from(minijinja::value::Serde(v))));
+    }
+    if add_generation_prompt {
+        pairs.push(("add_generation_prompt".into(), Value::from(true)));
+    }
+    Value::from_object(OrderedMap(pairs))
+}
+
 fn context(inp: &ChatInputs, add_generation_prompt: bool) -> Json {
     let mut ctx = Map::new();
     ctx.insert("messages".into(), inp.messages.clone());
@@ -485,6 +561,90 @@ fn context(inp: &ChatInputs, add_generation_prompt: bool) -> Json {
         ctx.insert("add_generation_prompt".into(), Json::Bool(true));
     }
     Json::Object(ctx)
+}
+
+fn diff_generation_prompt(no_gen: &str, gen: &str) -> String {
+    let mut p = no_gen
+        .bytes()
+        .zip(gen.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !gen.is_char_boundary(p) {
+        p -= 1;
+    }
+    gen[p..].to_string()
+}
+
+/// Cache the template's `generation_prompt` suffix per `(enable_thinking, last_is_assistant, extra)`
+/// using a tiny 1- or 2-message dummy render. Returns `Some(suffix)` when the template appends a
+/// constant suffix for `add_generation_prompt = true`, or `None` when the caller should fall back
+/// to a full second render.
+fn cached_generation_prompt(tmpl: &ChatTemplate, inp: &ChatInputs) -> Option<String> {
+    if !tmpl.source.contains("add_generation_prompt") {
+        return Some(String::new());
+    }
+    if inp.extra.contains_key("messages")
+        || inp.extra.contains_key("add_generation_prompt")
+        || inp.extra.contains_key("tools")
+    {
+        return None;
+    }
+    let last_is_assistant = inp
+        .messages
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|m| m.get("role"))
+        .and_then(Json::as_str)
+        == Some("assistant");
+    let extra_key = serde_json::to_string(&inp.extra).unwrap_or_default();
+    let key = GenPromptKey {
+        enable_thinking: inp.enable_thinking,
+        last_is_assistant,
+        extra_key,
+    };
+    if let Some(hit) = tmpl.gen_prompt_cache.lock().unwrap().get(&key).cloned() {
+        return hit;
+    }
+    let dummy_msgs = if last_is_assistant {
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"}
+        ])
+    } else {
+        json!([{"role": "user", "content": "hi"}])
+    };
+    let dummy_val = |add_gen: bool| -> Value {
+        let mut pairs: Vec<(String, Value)> = Vec::with_capacity(inp.extra.len() + 3);
+        pairs.push((
+            "messages".into(),
+            Value::from(minijinja::value::Serde(&dummy_msgs)),
+        ));
+        if !inp.extra.contains_key("enable_thinking") {
+            pairs.push(("enable_thinking".into(), Value::from(inp.enable_thinking)));
+        }
+        for (k, v) in &inp.extra {
+            pairs.push((k.clone(), Value::from(minijinja::value::Serde(v))));
+        }
+        if add_gen {
+            pairs.push(("add_generation_prompt".into(), Value::from(true)));
+        }
+        Value::from_object(OrderedMap(pairs))
+    };
+    let computed = match (
+        tmpl.render_value(dummy_val(false)),
+        tmpl.render_value(dummy_val(true)),
+    ) {
+        (Ok(no_gen), Ok(gen)) if gen.len() > no_gen.len() && gen.starts_with(&no_gen) => {
+            Some(gen[no_gen.len()..].to_string())
+        }
+        _ => None,
+    };
+    let mut cache = tmpl.gen_prompt_cache.lock().unwrap();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key, computed.clone());
+    computed
 }
 
 /// Placeholder user turn of [`prefix_only_render`] (never part of the returned prompt).
@@ -525,7 +685,7 @@ fn prefix_only_render(tmpl: &ChatTemplate, inp: &ChatInputs) -> Option<String> {
 
 /// `common_chat_templates_apply` for the supported formats.
 pub fn apply(tmpl: &ChatTemplate, inp: &ChatInputs) -> Result<Applied, minijinja::Error> {
-    let prompt = match tmpl.render_ctx(&context(inp, inp.add_generation_prompt)) {
+    let prompt = match tmpl.render_value(inputs_value(inp, inp.add_generation_prompt)) {
         Ok(p) => p,
         Err(e) => match prefix_only_render(tmpl, inp) {
             // nothing is generated, so there is no generation prompt to parse
@@ -542,22 +702,20 @@ pub fn apply(tmpl: &ChatTemplate, inp: &ChatInputs) -> Result<Applied, minijinja
             None => return Err(e),
         },
     };
-    let no_gen = tmpl.render_ctx(&context(inp, false))?;
-    let gen = if inp.add_generation_prompt {
-        prompt.clone()
+    let generation_prompt = if inp.add_generation_prompt {
+        match cached_generation_prompt(tmpl, inp) {
+            Some(cached) if prompt.ends_with(&cached) => cached,
+            _ => {
+                let no_gen = tmpl.render_value(inputs_value(inp, false))?;
+                diff_generation_prompt(&no_gen, &prompt)
+            }
+        }
+    } else if !tmpl.source.contains("add_generation_prompt") {
+        String::new()
     } else {
-        tmpl.render_ctx(&context(inp, true))?
+        let gen = tmpl.render_value(inputs_value(inp, true))?;
+        diff_generation_prompt(&prompt, &gen)
     };
-    let p = no_gen
-        .bytes()
-        .zip(gen.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut p = p;
-    while !gen.is_char_boundary(p) {
-        p -= 1;
-    }
-    let generation_prompt = gen[p..].to_string();
     let (thinking_start, thinking_end) = thinking_marks(tmpl);
     Ok(Applied {
         prompt,
@@ -604,15 +762,24 @@ pub fn template_marks(
     inp: &ChatInputs,
     prompt: &str,
 ) -> Result<Option<(Vec<usize>, Vec<usize>)>, minijinja::Error> {
+    fn dirty_str(s: &str) -> bool {
+        s.contains(IM_START) || s.contains(IM_END)
+    }
     fn dirty(v: &Json) -> bool {
         match v {
-            Json::String(s) => s.contains(IM_START) || s.contains(IM_END),
+            Json::String(s) => dirty_str(s),
             Json::Array(a) => a.iter().any(dirty),
-            Json::Object(m) => m
-                .iter()
-                .any(|(k, v)| k.contains(IM_START) || k.contains(IM_END) || dirty(v)),
+            Json::Object(m) => m.iter().any(|(k, v)| dirty_str(k) || dirty(v)),
             _ => false,
         }
+    }
+    fn dirty_inputs(inp: &ChatInputs) -> bool {
+        dirty(&inp.messages)
+            || inp
+                .tools
+                .iter()
+                .any(|t| dirty_str(&t.name) || dirty_str(&t.description) || dirty(&t.parameters))
+            || inp.extra.iter().any(|(k, v)| dirty_str(k) || dirty(v))
     }
     fn clean(v: &mut Json) {
         match v {
@@ -642,10 +809,9 @@ pub fn template_marks(
             _ => {}
         }
     }
-    let ctx = context(inp, inp.add_generation_prompt);
     let owned;
-    let san: &str = if dirty(&ctx) {
-        let mut c = ctx;
+    let san: &str = if dirty_inputs(inp) {
+        let mut c = context(inp, inp.add_generation_prompt);
         clean(&mut c);
         owned = tmpl.render_ctx(&c)?;
         if owned.len() != prompt.len() {

@@ -9,6 +9,8 @@
 use minijinja::value::{Kwargs, Rest, Value, ValueKind};
 use minijinja::{Environment, Error, ErrorKind};
 use serde_json::Value as Json;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Python `repr(float)` (shortest round-trip digits, `1.0`, `1e+20`, `1e-05`).
 pub fn float_repr(v: f64) -> String {
@@ -320,6 +322,13 @@ pub enum Format {
     ContentOnly,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GenPromptKey {
+    pub(crate) enable_thinking: bool,
+    pub(crate) last_is_assistant: bool,
+    pub(crate) extra_key: String,
+}
+
 pub struct ChatTemplate {
     env: Environment<'static>,
     pub source: String,
@@ -329,6 +338,7 @@ pub struct ChatTemplate {
     /// template mentions `<think>`
     pub supports_thinking: bool,
     pub(crate) qwen4_efforts: bool,
+    pub(crate) gen_prompt_cache: Mutex<HashMap<GenPromptKey, Option<String>>>,
 }
 
 impl ChatTemplate {
@@ -368,18 +378,34 @@ impl ChatTemplate {
             supports_thinking: source.contains("<think>"),
             qwen4_efforts: source
                 .contains("reasoning_effort not in ('xhigh', 'high', 'low', 'off')"),
+            gen_prompt_cache: Mutex::new(HashMap::new()),
         })
     }
 
     /// Render with an explicit context object (already normalized, see [`crate::request`]).
     pub fn render_ctx(&self, ctx: &Json) -> Result<String, Error> {
         let t = self.env.get_template("chat")?;
-        let mut v = ctx.clone();
-        if let Json::Object(m) = &mut v {
-            m.insert("bos_token".into(), Json::String(self.bos_token.clone()));
-            m.insert("eos_token".into(), Json::String(self.eos_token.clone()));
+        let base = Value::from(minijinja::value::Serde(ctx));
+        if ctx.is_object() {
+            t.render(minijinja::context! {
+                bos_token => self.bos_token.as_str(),
+                eos_token => self.eos_token.as_str(),
+                ..base
+            })
+        } else {
+            t.render(base)
         }
-        t.render(Value::from(minijinja::value::Serde(&v)))
+    }
+
+    /// Render a pre-built minijinja context value, injecting `bos_token` and `eos_token`
+    /// without cloning any `serde_json::Value`.
+    pub(crate) fn render_value(&self, ctx: Value) -> Result<String, Error> {
+        let t = self.env.get_template("chat")?;
+        t.render(minijinja::context! {
+            bos_token => self.bos_token.as_str(),
+            eos_token => self.eos_token.as_str(),
+            ..ctx
+        })
     }
 }
 
