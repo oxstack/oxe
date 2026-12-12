@@ -26,159 +26,188 @@ const DEFAULT_GRAPH_VERIFY_SLOTS: usize = qwen4exp::mtp_graph::MAX_VERIFY;
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
 const MTP_CUM_PRIOR: [f32; 4] = [0.75, 0.55, 0.40, 0.28];
-const VERIFY_COST_PRIOR: [f32; qwen4exp::mtp_graph::MAX_VERIFY] = [
-    1.00, 1.16, 1.30, 1.44, 1.58, 1.72, 1.86, 2.00, 2.13, 2.25, 2.37, 2.48, 2.59, 2.70, 2.80, 2.90,
-];
 const MTP_DRAFT_COST_PRIOR: f32 = 0.04;
-const MOE_N_EXPERTS: f32 = 256.0;
-const MOE_TOP_K: f32 = 8.0;
-const SIBLING_EXPERT_ALPHA_PRIOR: f32 = 0.65;
-const SIBLING_EXPERT_ALPHA_MIN: f32 = 0.45;
-const SIBLING_EXPERT_ALPHA_MAX: f32 = 0.90;
+const QWEN4_N_EXPERTS: usize = 256;
+const QWEN4_N_EXPERTS_USED: usize = 8;
 
-/// Online EWMA speculative cost model measuring actual verify wall time per batch width `T = 1..=16`,
-/// per-token `blk.40` draft cost, and an expert-union sibling overlap discount (`sibling_alpha`)
-/// grounded in the 256-expert / top-8 MoE occupancy curve `256 * (1 - (1 - 8/256)^n_eff)`.
+/// Concave `256E/top-8` MoE speculative cost model for Qwen4-35B-A3B, backed by
+/// [`model::dflash::SpecCostModel::for_model(256, 8)`].
 ///
-/// Picks `argmax(E[tokens] / ms)` across MTP depths, arbitrates PromptLookup vs MTP on real
-/// hardware timings, and distinguishes zero-draft-cost sibling branches (higher shared-prefix MoE
-/// expert overlap) from depth extensions (new position + serial `blk.40` draft cost).
-struct SpecCostModel {
-    verify_ms: [f32; qwen4exp::mtp_graph::MAX_VERIFY],
-    draft_ms: f32,
-    sibling_alpha: f32,
+/// Calibrates `(V_fixed, c_exp, c_tok, sibling_alpha)` online to live post-L2-fix Qwen4 verify
+/// timings across batch widths `T = 1..=16`, including branching verify trees (`s > 0`): widths
+/// without linear-chain (`s == 0`) observations project `wall_ms` through the concave MoE
+/// expert-union ratio `V_concave(m, 0) / V_concave(m, s)` so the 3-parameter curve never stays
+/// frozen on cold-start priors when 100% of DFlash2 steps branch.
+///
+/// Feeds exact Sequoia / OPT-Tree 2D Tree-DP (`select_optimal_subtree_2d`) for DFlash2 and
+/// arbitrates PromptLookup vs `blk.40` MTP trees on measured hardware timings.
+struct Qwen4SpecCost {
+    inner: model::dflash::SpecCostModel,
+    chain_obs: [u32; qwen4exp::mtp_graph::MAX_VERIFY + 1],
     calibrated: bool,
     draft_calibrated: bool,
 }
 
-impl SpecCostModel {
+impl Qwen4SpecCost {
     fn new() -> Self {
         Self {
-            verify_ms: VERIFY_COST_PRIOR,
-            draft_ms: MTP_DRAFT_COST_PRIOR,
-            sibling_alpha: SIBLING_EXPERT_ALPHA_PRIOR,
+            inner: model::dflash::SpecCostModel::for_model(QWEN4_N_EXPERTS, QWEN4_N_EXPERTS_USED),
+            chain_obs: [0; qwen4exp::mtp_graph::MAX_VERIFY + 1],
             calibrated: false,
             draft_calibrated: false,
         }
     }
 
-    /// Analytical expected number of distinct routed experts activated across `n_eff` effective
-    /// independent tokens in a 256-expert / top-8 MoE layer: `256 * (1 - (1 - 8/256)^n_eff)`.
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[cfg(test)]
     #[inline]
-    fn expected_expert_union(n_eff: f32) -> f32 {
-        if n_eff <= 0.0 {
-            return 0.0;
-        }
-        let p_miss = 1.0 - (MOE_TOP_K / MOE_N_EXPERTS);
-        MOE_N_EXPERTS * (1.0 - p_miss.powf(n_eff))
+    fn inner(&self) -> &model::dflash::SpecCostModel {
+        &self.inner
+    }
+
+    /// Analytical expected number of distinct routed experts activated across `n_eff` effective
+    /// independent tokens in Qwen4's 256-expert / top-8 MoE layer: `256 * (1 - (1 - 8/256)^n_eff)`.
+    #[inline]
+    fn expected_expert_union(&self, n_eff: f64) -> f64 {
+        self.inner.expected_expert_union(n_eff)
     }
 
     /// Count sibling branches in a rooted verify tree (`parents[0] == -1`, `0 <= parents[i] < i`).
-    /// Each parent's first child is a depth continuation; additional children are sibling branches.
     #[inline]
     fn count_tree_siblings(parents: &[i32]) -> usize {
-        if parents.len() <= 2 {
-            return 0;
-        }
-        let mut seen_parents = 0u32;
-        let mut distinct_parents = 0usize;
-        for &p in &parents[1..] {
-            if p >= 0 && (p as u32) < 32 {
-                let bit = 1u32 << (p as u32);
-                if (seen_parents & bit) == 0 {
-                    seen_parents |= bit;
-                    distinct_parents += 1;
-                }
-            }
-        }
-        (parents.len() - 1).saturating_sub(distinct_parents)
+        model::dflash::SpecCostModel::count_tree_siblings(parents)
     }
 
-    fn observe_verify(&mut self, width: usize, wall_ms: f32) {
+    #[inline]
+    fn sibling_alpha(&self) -> f64 {
+        self.inner.sibling_alpha()
+    }
+
+    #[inline]
+    fn predict_verify_ms(&self, width: usize) -> f64 {
+        self.inner.predict_verify_ms(width)
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn predict_verify_tree_ms(&self, width: usize, n_siblings: usize) -> f64 {
+        self.inner.predict_verify_tree_ms(width, n_siblings)
+    }
+
+    #[inline]
+    fn mtp_draft_ms(&self) -> f32 {
+        if self.draft_calibrated {
+            (self.inner.draft_ms as f32).max(0.01)
+        } else {
+            ((self.inner.predict_verify_ms(1) as f32) * MTP_DRAFT_COST_PRIOR).max(0.01)
+        }
+    }
+
+    fn observe_verify(&mut self, width: usize, wall_ms: f64) {
         self.observe_verify_tree(width, 0, wall_ms);
     }
 
-    fn observe_verify_tree(&mut self, width: usize, n_siblings: usize, wall_ms: f32) {
-        if width == 0 || width > self.verify_ms.len() || !wall_ms.is_finite() || wall_ms <= 0.0 {
+    fn observe_verify_tree(&mut self, width: usize, n_siblings: usize, wall_ms: f64) {
+        if width == 0
+            || width > qwen4exp::mtp_graph::MAX_VERIFY
+            || !wall_ms.is_finite()
+            || wall_ms <= 0.0
+        {
             return;
         }
-        let idx = width - 1;
         let s = n_siblings.min(width.saturating_sub(2));
-        if !self.calibrated {
-            let base_ratio = if s > 0 {
-                let n_eff = (width - s) as f32 + (s as f32) * self.sibling_alpha;
-                let u1 = Self::expected_expert_union(1.0);
-                let un = Self::expected_expert_union(width as f32);
-                let ue = Self::expected_expert_union(n_eff);
-                let frac = ((ue - u1) / (un - u1).max(1e-3)).clamp(0.40, 1.0);
-                VERIFY_COST_PRIOR[0] + (VERIFY_COST_PRIOR[idx] - VERIFY_COST_PRIOR[0]) * frac
-            } else {
-                VERIFY_COST_PRIOR[idx]
-            };
-            let base = wall_ms / base_ratio;
-            for (i, &ratio) in VERIFY_COST_PRIOR.iter().enumerate() {
-                self.verify_ms[i] = (base * ratio).max(0.05);
-            }
-            if !self.draft_calibrated {
-                self.draft_ms = (base * MTP_DRAFT_COST_PRIOR).max(0.01);
-            }
+        if s == 0 {
+            self.inner.observe_verify_tree(width, 0, wall_ms);
+            self.chain_obs[width] = self.chain_obs[width].saturating_add(1);
             self.calibrated = true;
+        } else if self.chain_obs[width] > 0 {
+            // Width `width` already has direct linear-chain observations: calibrate
+            // `sibling_alpha` cleanly against the grounded chain curve.
+            self.inner.observe_verify_tree(width, s, wall_ms);
+        } else {
+            // Branching tree at a width without linear-chain (`s == 0`) observations yet:
+            // project `wall_ms` through the concave MoE occupancy ratio so `(v_fixed, c_exp,
+            // c_tok)` calibrates live to post-L2-fix Qwen4 timings on every verify step.
+            let curve_chain = self.inner.concave_verify_ms(width, 0);
+            let curve_tree = self.inner.concave_verify_ms(width, s).max(0.5);
+            let ratio = (curve_chain / curve_tree).clamp(1.0, 1.40);
+            self.inner.observe_verify_tree(width, 0, wall_ms * ratio);
+            self.calibrated = true;
+        }
+    }
+
+    fn observe_draft(&mut self, wall_ms: f64) {
+        if !wall_ms.is_finite() || wall_ms <= 0.0 {
             return;
         }
-        if s == 0 {
-            self.verify_ms[idx] = (0.80 * self.verify_ms[idx] + 0.20 * wall_ms).max(0.05);
-            // Keep cost curve monotonically non-decreasing around the updated width.
-            for i in (idx + 1)..self.verify_ms.len() {
-                if self.verify_ms[i] < self.verify_ms[i - 1] {
-                    self.verify_ms[i] = self.verify_ms[i - 1];
-                }
-            }
-            for i in (0..idx).rev() {
-                if self.verify_ms[i] > self.verify_ms[i + 1] {
-                    self.verify_ms[i] = self.verify_ms[i + 1];
-                }
-            }
-        } else {
-            // Tree verify with `s` sibling branches: invert the MoE occupancy curve against the
-            // calibrated chain curve to update `sibling_alpha` cleanly via bounded EMA.
-            let v0 = self.verify_ms[0];
-            let chain_inc = self.verify_ms[idx] - v0;
-            if chain_inc > 0.05 * v0 {
-                let u1 = Self::expected_expert_union(1.0);
-                let un = Self::expected_expert_union(width as f32);
-                let tree_inc = (wall_ms - v0).max(0.0);
-                let u_target = u1 + (un - u1) * (tree_inc / chain_inc);
-                let p_miss = 1.0 - (MOE_TOP_K / MOE_N_EXPERTS);
-                let ratio = (1.0 - u_target / MOE_N_EXPERTS).clamp(0.01, 0.99);
-                let n_eff_obs = ratio.ln() / p_miss.ln();
-                let n_chain_nodes = (width - s) as f32;
-                let alpha_obs = ((n_eff_obs - n_chain_nodes) / (s as f32))
-                    .clamp(SIBLING_EXPERT_ALPHA_MIN, SIBLING_EXPERT_ALPHA_MAX);
-                self.sibling_alpha = (0.85 * self.sibling_alpha + 0.15 * alpha_obs)
-                    .clamp(SIBLING_EXPERT_ALPHA_MIN, SIBLING_EXPERT_ALPHA_MAX);
-            }
-        }
+        self.inner.observe_draft(wall_ms);
+        self.draft_calibrated = true;
+    }
+
+    fn observe_tree_acceptance_raw(
+        &mut self,
+        parents: &[i32],
+        raw_survivals: &[f32],
+        survivals: &[f32],
+        path: &[usize],
+        active: usize,
+        has_conf_head: bool,
+    ) {
+        self.inner.observe_tree_acceptance_raw(
+            parents,
+            raw_survivals,
+            survivals,
+            path,
+            active,
+            has_conf_head,
+        );
+    }
+
+    #[inline]
+    fn calibration_factor(&self, has_conf_head: bool) -> f64 {
+        self.inner.calibration_factor(has_conf_head)
+    }
+
+    fn select_optimal_subtree_2d(
+        &self,
+        cand: &model::dflash::CandidateTree,
+        max_verify: usize,
+        cal: f64,
+        extra_draft_ms: f64,
+    ) -> model::dflash::SelectedTree {
+        self.inner
+            .select_optimal_subtree_2d(cand, max_verify, cal, extra_draft_ms)
     }
 
     /// Marginal verify latency (ms) of adding one node to a tree currently containing `cur_n`
     /// nodes (`cur_n_eff` effective independent MoE tokens). Sibling branches share parent prefix
     /// context and add fewer novel MoE experts across the 40 layers (`delta_eff = sibling_alpha`).
     fn marginal_verify_ms(&self, cur_n: usize, cur_n_eff: f32, is_sibling: bool) -> f32 {
+        let v1 = self.inner.predict_verify_ms(1);
         if cur_n == 0 {
-            return self.verify_ms[0];
+            return v1 as f32;
         }
-        let idx = cur_n.min(self.verify_ms.len() - 1);
-        let prev = idx.saturating_sub(1);
-        let chain_step = (self.verify_ms[idx] - self.verify_ms[prev]).max(0.05 * self.verify_ms[0]);
-        let delta_eff = if is_sibling { self.sibling_alpha } else { 1.0 };
-        let du_ref = (Self::expected_expert_union(cur_n as f32 + 1.0)
-            - Self::expected_expert_union(cur_n as f32))
+        let m_cur = cur_n.min(qwen4exp::mtp_graph::MAX_VERIFY);
+        let m_next = (cur_n + 1).min(qwen4exp::mtp_graph::MAX_VERIFY);
+        let chain_step = (self.inner.predict_verify_ms(m_next)
+            - self.inner.predict_verify_ms(m_cur))
+        .max(0.05 * v1);
+        let delta_eff = if is_sibling {
+            self.inner.sibling_alpha()
+        } else {
+            1.0
+        };
+        let du_ref = (self.expected_expert_union(cur_n as f64 + 1.0)
+            - self.expected_expert_union(cur_n as f64))
         .max(1e-3);
-        let du_cand = (Self::expected_expert_union(cur_n_eff + delta_eff)
-            - Self::expected_expert_union(cur_n_eff))
+        let du_cand = (self.expected_expert_union(cur_n_eff as f64 + delta_eff)
+            - self.expected_expert_union(cur_n_eff as f64))
         .max(1e-3);
         let scale = (du_cand / du_ref).clamp(0.40, 1.15);
-        (chain_step * scale).max(0.02 * self.verify_ms[0])
+        (chain_step * scale).max(0.02 * v1) as f32
     }
 
     /// Total marginal wall-time cost (ms) of adding a candidate node, including serial `blk.40`
@@ -192,7 +221,7 @@ impl SpecCostModel {
     ) -> f32 {
         let v_ms = self.marginal_verify_ms(cur_n, cur_n_eff, is_sibling);
         if needs_draft {
-            v_ms + self.draft_ms
+            v_ms + self.mtp_draft_ms()
         } else {
             v_ms
         }
@@ -217,84 +246,22 @@ impl SpecCostModel {
         new_rate - cur_rate
     }
 
-    /// Prune negative-EV tail nodes from a topologically-ordered DFlash2 tree (or linear chain)
-    /// whose `survivals[0..n_nodes]` are monotonically non-increasing (node 0 is the anchor).
-    /// Keeps at least 2 nodes (anchor + highest-probability draft token) when `n_nodes >= 2`.
-    /// Because DFlash2 drafts the entire block in one parallel pass, adding a node to the verify
-    /// batch has `needs_draft = false`. Returns the prefix length `keep` (`2..=n_nodes`) that
-    /// maximizes expected `tokens / ms`.
-    fn prune_dflash2_tree(&self, n_nodes: usize, parents: &[i32], survivals: &[f32]) -> usize {
-        if n_nodes <= 2 {
-            return n_nodes;
-        }
-        let mut seen_parents = 0u32;
-        let p1 = parents[1];
-        if p1 >= 0 && (p1 as u32) < 32 {
-            seen_parents |= 1u32 << (p1 as u32);
-        }
-        // Before the first verify calibrates `verify_ms` into real ms, keep draft cost on the same
-        // dimensionless scale as `VERIFY_COST_PRIOR` so token 0 never mixes ms with prior units.
-        let d_ms = if self.calibrated {
-            self.draft_ms
-        } else {
-            0.25 * self.verify_ms[0]
-        };
-        let mut exp_tokens = 1.0f32 + survivals[1].clamp(0.0, 1.0);
-        let mut exp_ms = self.verify_ms[0] + d_ms + self.marginal_verify_ms(1, 1.0, false);
-        let mut cur_n_eff = 2.0f32;
-        let mut best_keep = 2usize;
-        let mut best_rate = exp_tokens / exp_ms.max(1e-3);
-
-        for k in 2..n_nodes {
-            let pk = parents[k];
-            let bit = if pk >= 0 && (pk as u32) < 32 {
-                1u32 << (pk as u32)
-            } else {
-                0
-            };
-            let is_sibling = (seen_parents & bit) != 0;
-            let s_k = survivals[k].clamp(0.0, 1.0);
-            let gain =
-                self.marginal_value_gain(exp_tokens, exp_ms, k, cur_n_eff, s_k, is_sibling, false);
-            let m_ms = self.marginal_verify_ms(k, cur_n_eff, is_sibling);
-            exp_tokens += s_k;
-            exp_ms += m_ms;
-            cur_n_eff += if is_sibling { self.sibling_alpha } else { 1.0 };
-            seen_parents |= bit;
-            let rate = exp_tokens / exp_ms.max(1e-3);
-            if gain > 0.0 && rate > best_rate {
-                best_rate = rate;
-                best_keep = k + 1;
-            }
-        }
-        best_keep
-    }
-
-    fn observe_draft(&mut self, wall_ms: f32) {
-        if !wall_ms.is_finite() || wall_ms <= 0.0 {
-            return;
-        }
-        if !self.draft_calibrated {
-            self.draft_ms = wall_ms.max(0.01);
-            self.draft_calibrated = true;
-        } else {
-            self.draft_ms = (0.80 * self.draft_ms + 0.20 * wall_ms).max(0.01);
-        }
-    }
-
     /// Return `(best_depth, expected_tokens_per_ms)` for MTP depth `1..=cap`.
     fn best_mtp(&self, cum_accept: &[f32; 4], cap: usize) -> (usize, f32) {
-        let cap = cap.min(cum_accept.len()).min(self.verify_ms.len() - 1);
+        let cap = cap
+            .min(cum_accept.len())
+            .min(qwen4exp::mtp_graph::MAX_VERIFY - 1);
         if cap == 0 {
-            return (0, 1.0 / self.verify_ms[0]);
+            return (0, 1.0 / (self.inner.predict_verify_ms(1) as f32).max(1e-3));
         }
+        let d_ms = self.mtp_draft_ms();
         let mut best_k = 1usize;
         let mut best_tps = 0.0f32;
         let mut expected = 1.0f32;
         for k in 1..=cap {
             expected += cum_accept[k - 1];
-            let cost = self.verify_ms[k] + self.draft_ms * (k as f32);
-            let tps = expected / cost;
+            let cost = (self.inner.predict_verify_ms(k + 1) as f32) + d_ms * (k as f32);
+            let tps = expected / cost.max(1e-3);
             if tps > best_tps {
                 best_tps = tps;
                 best_k = k;
@@ -303,23 +270,18 @@ impl SpecCostModel {
         (best_k, best_tps)
     }
 
-    /// Choose the optimal PromptLookup draft length `2..=pl_max` maximizing `E[tokens] / verify_ms[l]`.
-    /// A multi-token N-gram match (already past `PromptLookup`'s own miss cooldown) is never suppressed
-    /// by a stale prose `hit_ewma`; on flat resident curves this keeps full `pl_max` (up to 5 tokens),
-    /// while on steep SSD-streaming curves it trims to the fastest verify width.
+    /// Choose the optimal PromptLookup draft length `2..=pl_max` maximizing `E[tokens] / V(l + 1)`.
     fn best_pl(&self, pl_max: usize, pl_hit_ewma: f32) -> Option<usize> {
-        let cap = pl_max.min(self.verify_ms.len().saturating_sub(1));
+        let cap = pl_max.min(qwen4exp::mtp_graph::MAX_VERIFY.saturating_sub(1));
         if cap < 2 {
             return None;
         }
-        // Floor effective hit rate at 0.70 so transitions from prose into verbatim code/edit blocks
-        // immediately exploit full N-gram matches instead of being starved by prior non-matching turns.
         let eff_hit = pl_hit_ewma.clamp(0.70, 0.98);
         let mut best_l = 2usize;
         let mut best_tps = 0.0f32;
         for l in 2..=cap {
             let pl_expected = 1.0 + (l as f32) * eff_hit;
-            let tps = pl_expected / self.verify_ms[l];
+            let tps = pl_expected / (self.inner.predict_verify_ms(l + 1) as f32).max(1e-3);
             if tps >= best_tps {
                 best_tps = tps;
                 best_l = l;
@@ -826,7 +788,7 @@ impl Qwen4Mtp {
     }
 
     #[cfg(test)]
-    fn effective_depth(&self, cap: usize, cost: &SpecCostModel) -> usize {
+    fn effective_depth(&self, cap: usize, cost: &Qwen4SpecCost) -> usize {
         cost.best_mtp(&self.cum_accept, cap).0
     }
 
@@ -998,7 +960,7 @@ fn dflash2_hybrid_tree_from_env() -> bool {
     }
 }
 
-/// Source of a history-backed candidate chain merged into DFlash2's verify tree.
+/// Source of a history-backed candidate chain merged into DFlash2's candidate / verify tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HybridHintSource {
     /// Suffix Automaton exact suffix match of length `>= min_match_tier` (`2`, `3`, or `4+`).
@@ -1006,14 +968,16 @@ enum HybridHintSource {
     /// PromptLookup N-gram match (`3`, `4`, or `5`-gram).
     Ngram { gram: usize },
     /// Ouroboros target-verified phrase continuation (`2` = bigram key, `1` = unigram key).
+    #[cfg_attr(not(test), allow(dead_code))]
     Ouroboros { match_tier: usize },
     /// TokenRecycler MRU adjacency continuation.
+    #[cfg_attr(not(test), allow(dead_code))]
     Recycled,
 }
 
 /// Unified verify tree holding up to `qwen4exp::mtp_graph::MAX_VERIFY` (16) topological nodes.
-/// Allows hybrid grafting (`live SAM` + `WorkspaceSam` + `PromptLookup`) to expand beyond
-/// `DFLASH2_MAX_BLOCK` (8) up to `MAX_VERIFY` (16) cleanly without evicting neural branches.
+/// Emitted by exact Sequoia 2D Tree-DP ([`VerifyTree::from_selected`]) or explicit confidence
+/// threshold filtering ([`VerifyTree::from_candidate_conf_thresh`]).
 #[derive(Clone, Debug)]
 struct VerifyTree {
     len: usize,
@@ -1021,6 +985,7 @@ struct VerifyTree {
     parents: [i32; qwen4exp::mtp_graph::MAX_VERIFY],
     depth: [u8; qwen4exp::mtp_graph::MAX_VERIFY],
     survivals: [f32; qwen4exp::mtp_graph::MAX_VERIFY],
+    raw_survivals: [f32; qwen4exp::mtp_graph::MAX_VERIFY],
 }
 
 impl Default for VerifyTree {
@@ -1031,11 +996,98 @@ impl Default for VerifyTree {
             parents: [-1; qwen4exp::mtp_graph::MAX_VERIFY],
             depth: [0; qwen4exp::mtp_graph::MAX_VERIFY],
             survivals: [0.0; qwen4exp::mtp_graph::MAX_VERIFY],
+            raw_survivals: [0.0; qwen4exp::mtp_graph::MAX_VERIFY],
         }
     }
 }
 
 impl VerifyTree {
+    fn from_selected(sel: &model::dflash::SelectedTree) -> Self {
+        let mut out = Self::default();
+        let n = sel.len.min(qwen4exp::mtp_graph::MAX_VERIFY);
+        out.len = n;
+        out.tokens[..n].copy_from_slice(&sel.tokens[..n]);
+        out.parents[..n].copy_from_slice(&sel.parents[..n]);
+        out.depth[..n].copy_from_slice(&sel.depth[..n]);
+        out.survivals[..n].copy_from_slice(&sel.survivals[..n]);
+        out.raw_survivals[..n].copy_from_slice(&sel.raw_survivals[..n]);
+        out
+    }
+
+    /// Build a strictly topological + monotonically non-increasing `VerifyTree` (`<= max_nodes <= 16`)
+    /// from a [`model::dflash::CandidateTree`] when an explicit `OXE_DFLASH2_CONF_THRESH > 0`
+    /// override is configured. Keeps at least 2 nodes when `cand.len >= 2`.
+    fn from_candidate_conf_thresh(
+        cand: &model::dflash::CandidateTree,
+        max_nodes: usize,
+        conf_thresh: f32,
+    ) -> Self {
+        let cap = max_nodes.clamp(1, qwen4exp::mtp_graph::MAX_VERIFY);
+        let n = cand.len.min(model::dflash::TREE_DP_MAX_CAND);
+        let mut out = Self::default();
+        if n == 0 {
+            return out;
+        }
+        out.tokens[0] = cand.tokens[0];
+        out.parents[0] = -1;
+        out.depth[0] = 0;
+        out.survivals[0] = 1.0;
+        out.raw_survivals[0] = 1.0;
+        out.len = 1;
+        if n == 1 || cap == 1 {
+            return out;
+        }
+
+        let mut placed = [false; model::dflash::TREE_DP_MAX_CAND];
+        let mut cand_to_out = [-1i32; model::dflash::TREE_DP_MAX_CAND];
+        placed[0] = true;
+        cand_to_out[0] = 0;
+
+        while out.len < cap {
+            let mut best_u = None;
+            let mut best_rs = f32::NEG_INFINITY;
+            let mut best_d = u8::MAX;
+            for u in 1..n {
+                if placed[u] {
+                    continue;
+                }
+                let p = cand.parents[u];
+                if p < 0 || cand_to_out[p as usize] < 0 {
+                    continue;
+                }
+                let rs = cand.raw_survivals[u];
+                let d = cand.depth[u];
+                let better = rs > best_rs + 1e-7 || ((rs - best_rs).abs() <= 1e-7 && d < best_d);
+                if better {
+                    best_u = Some(u);
+                    best_rs = rs;
+                    best_d = d;
+                }
+            }
+            let Some(u) = best_u else {
+                break;
+            };
+            if out.len >= 2 && best_rs < conf_thresh {
+                break;
+            }
+            let par_out = cand_to_out[cand.parents[u] as usize];
+            let rs = cand.raw_survivals[u];
+            let idx = out.len;
+            out.tokens[idx] = cand.tokens[u];
+            out.parents[idx] = par_out;
+            out.depth[idx] = out.depth[par_out as usize] + 1;
+            out.raw_survivals[idx] = rs.min(out.raw_survivals[par_out as usize]);
+            out.survivals[idx] = rs
+                .min(out.survivals[idx - 1])
+                .min(out.survivals[par_out as usize]);
+            placed[u] = true;
+            cand_to_out[u] = idx as i32;
+            out.len = idx + 1;
+        }
+        out
+    }
+
+    #[cfg(test)]
     fn from_dflash2(tree: &model::dflash::DFlash2TreeDraft) -> Self {
         let mut out = Self::default();
         let n = tree.len.min(qwen4exp::mtp_graph::MAX_VERIFY);
@@ -1044,6 +1096,15 @@ impl VerifyTree {
         out.parents[..n].copy_from_slice(&tree.parents[..n]);
         out.depth[..n].copy_from_slice(&tree.depth[..n]);
         out.survivals[..n].copy_from_slice(&tree.survivals[..n]);
+        for i in 0..n {
+            out.raw_survivals[i] = if i == 0 {
+                1.0
+            } else if tree.raw_survivals[i] > 0.0 {
+                tree.raw_survivals[i]
+            } else {
+                tree.survivals[i]
+            };
+        }
         out
     }
 
@@ -1053,10 +1114,112 @@ impl VerifyTree {
     }
 }
 
+/// Graft a history-backed continuation chain (WorkspaceSam, live SAM, PromptLookup N-gram,
+/// Ouroboros, or TokenRecycler) into a [`model::dflash::CandidateTree`] (`<= max_nodes <= 32`)
+/// before exact Sequoia 2D Tree-DP selection (`select_optimal_subtree_2d`).
+///
+/// Preserves strict topological ordering (`0 <= parents[i] < i`), duplicate-free siblings, and
+/// parent-to-child monotonic `raw_survivals`, boosting shared prefixes without prematurely
+/// evicting neural Block 1 / Block 2 branches.
+fn merge_history_into_candidate_tree(
+    cand: &mut model::dflash::CandidateTree,
+    hint_toks: &[u32],
+    source: HybridHintSource,
+    max_nodes: usize,
+) -> bool {
+    let cap = max_nodes.clamp(1, model::dflash::TREE_DP_MAX_CAND);
+    if cand.len == 0 || hint_toks.is_empty() || cap <= 1 {
+        return false;
+    }
+    let wide = cap > model::dflash::DFLASH2_MAX_BLOCK;
+    let (base_p, decay, max_graft) = match source {
+        HybridHintSource::Sam { min_match_tier } if min_match_tier >= 4 => (
+            0.90f32,
+            0.92f32,
+            (if wide { 8usize } else { 4usize }).min(cap - 1),
+        ),
+        HybridHintSource::Sam { min_match_tier } if min_match_tier == 3 => (
+            0.80f32,
+            0.86f32,
+            (if wide { 6usize } else { 4usize }).min(cap - 1),
+        ),
+        HybridHintSource::Sam { .. } => (
+            0.68f32,
+            0.80f32,
+            (if wide { 4usize } else { 3usize }).min(cap - 1),
+        ),
+        HybridHintSource::Ngram { gram } if gram >= 5 => (
+            0.85f32,
+            0.88f32,
+            (if wide { 6usize } else { 4usize }).min(cap - 1),
+        ),
+        HybridHintSource::Ngram { gram } if gram == 4 => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
+        HybridHintSource::Ngram { .. } => (0.62f32, 0.78f32, 2usize.min(cap - 1)),
+        HybridHintSource::Ouroboros { match_tier } if match_tier >= 2 => (
+            0.74f32,
+            0.85f32,
+            (if wide { 5usize } else { 3usize }).min(cap - 1),
+        ),
+        HybridHintSource::Ouroboros { .. } => (
+            0.52f32,
+            0.78f32,
+            (if wide { 3usize } else { 2usize }).min(cap - 1),
+        ),
+        HybridHintSource::Recycled => (
+            0.48f32,
+            0.72f32,
+            (if wide { 3usize } else { 2usize }).min(cap - 1),
+        ),
+    };
+
+    let mut cur = 0usize;
+    let mut s_hint = base_p;
+    let mut changed = false;
+    let mut grafted = 0usize;
+
+    for &tok in hint_toks {
+        let mut found = None;
+        for v in 1..cand.len {
+            if cand.parents[v] == cur as i32 && cand.tokens[v] == tok {
+                found = Some(v);
+                break;
+            }
+        }
+        if let Some(v) = found {
+            let boosted = cand.raw_survivals[v]
+                .max(s_hint)
+                .min(cand.raw_survivals[cur]);
+            if boosted > cand.raw_survivals[v] {
+                cand.raw_survivals[v] = boosted;
+                changed = true;
+            }
+            cur = v;
+            s_hint *= decay;
+            continue;
+        }
+        if grafted >= max_graft
+            || cand.len >= cap
+            || cand.depth[cur] as usize >= qwen4exp::mtp_graph::MAX_VERIFY - 1
+        {
+            break;
+        }
+        if let Some(idx) = cand.push(cur, tok, s_hint) {
+            cur = idx;
+            grafted += 1;
+            changed = true;
+            s_hint *= decay;
+        } else {
+            break;
+        }
+    }
+    changed
+}
+
 /// Merge a SAM (`min>=2`), cross-turn `WorkspaceSam` (`min>=4`), or PromptLookup N-gram
 /// continuation chain into a [`VerifyTree`] (`<= max_nodes <= MAX_VERIFY = 16`), keeping the
 /// result strictly topological (`parents[i] < i`), strictly non-increasing in survival
 /// (`survivals[0] >= survivals[1] >= ...`), and duplicate-free.
+#[cfg(test)]
 fn merge_history_into_verify_tree(
     tree: &mut VerifyTree,
     hint_toks: &[u32],
@@ -1332,6 +1495,7 @@ struct Qwen4DFlash2 {
     sam_enabled: bool,
     tree_enabled: bool,
     hybrid_tree_enabled: bool,
+    two_block_enabled: bool,
     tree_tau_stop: f32,
     sam_draft_buf: Vec<u32>,
     copyro_seed_buf: Vec<u32>,
@@ -1344,6 +1508,7 @@ struct Qwen4DFlash2 {
     steps: u64,
     tree_steps: u64,
     hybrid_steps: u64,
+    two_block_steps: u64,
     sam_steps: u64,
     workspace_sam_steps: u64,
     sam_drafted: u64,
@@ -1360,6 +1525,7 @@ pub struct Qwen4DFlash2Stats {
     pub steps: u64,
     pub tree_steps: u64,
     pub hybrid_steps: u64,
+    pub two_block_steps: u64,
     pub sam_steps: u64,
     pub workspace_sam_steps: u64,
     pub sam_drafted: u64,
@@ -1513,7 +1679,7 @@ pub struct Qwen4Engine {
     spec_win: SpecRewindWindow,
     spec_drafted: u64,
     spec_accepted: u64,
-    spec_cost: SpecCostModel,
+    spec_cost: Qwen4SpecCost,
     cold_mmap_tick: u64,
     sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
     sam_scope_new_turn: bool,
@@ -1849,6 +2015,17 @@ impl Qwen4Engine {
             let sam_enabled = model::dflash::sam_enabled_from_env();
             let tree_enabled = model::dflash::dflash2_tree_enabled_from_env();
             let hybrid_tree_enabled = dflash2_hybrid_tree_from_env();
+            // On 256-expert Qwen4-35B-A3B, 2-block chaining (`T = 9..15`) activates ~2x more
+            // unique experts per verify step than 1-block (`T <= 8`) and hurts code decode; keep
+            // 2-block opt-in via explicit `OXE_SPEC_2BLOCK=1` on Qwen4 (SAM-15 still uses T <= 16).
+            let two_block_enabled = matches!(
+                std::env::var("OXE_SPEC_2BLOCK")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "true" | "on" | "yes"
+            );
             let hot_vocab = DFlash2HotVocab::from_env(qwen4exp::model::N_VOCAB);
             let tree_tau_stop = std::env::var("OXE_DFLASH2_TREE_TAU_STOP")
                 .ok()
@@ -1892,7 +2069,7 @@ impl Qwen4Engine {
                 }
             }
             eprintln!(
-                "qwen4-dflash2: enabled {} (quant={}, vocab={}, hot_prefix={}, depth={max_d}, tree={tree_enabled}, hybrid_tree={hybrid_tree_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
+                "qwen4-dflash2: enabled {} (quant={}, vocab={}, hot_prefix={}, depth={max_d}, tree={tree_enabled}, hybrid_tree={hybrid_tree_enabled}, two_block={two_block_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
                 draft_path.display(),
                 df_model.quant.name(),
                 df_model.vocab_desc(),
@@ -1923,6 +2100,7 @@ impl Qwen4Engine {
                 sam_enabled,
                 tree_enabled,
                 hybrid_tree_enabled,
+                two_block_enabled,
                 tree_tau_stop,
                 sam_draft_buf: Vec::with_capacity(qwen4exp::mtp_graph::MAX_VERIFY),
                 copyro_seed_buf: Vec::with_capacity(model::dflash::COPYRO_MAX_SEED_SLOTS),
@@ -1934,6 +2112,7 @@ impl Qwen4Engine {
                 steps: 0,
                 tree_steps: 0,
                 hybrid_steps: 0,
+                two_block_steps: 0,
                 sam_steps: 0,
                 workspace_sam_steps: 0,
                 sam_drafted: 0,
@@ -2081,7 +2260,7 @@ impl Qwen4Engine {
             spec_win: SpecRewindWindow::new(),
             spec_drafted: 0,
             spec_accepted: 0,
-            spec_cost: SpecCostModel::new(),
+            spec_cost: Qwen4SpecCost::new(),
             cold_mmap_tick: 0,
             sam_scope: None,
             sam_scope_new_turn: false,
@@ -2093,6 +2272,7 @@ impl Qwen4Engine {
             steps: df.steps,
             tree_steps: df.tree_steps,
             hybrid_steps: df.hybrid_steps,
+            two_block_steps: df.two_block_steps,
             sam_steps: df.sam_steps,
             workspace_sam_steps: df.workspace_sam_steps,
             sam_drafted: df.sam_drafted,
@@ -2236,7 +2416,7 @@ impl Qwen4Engine {
                         .verify(&ids, n_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
                         .map_err(EngineError)?;
                     self.spec_cost
-                        .observe_verify(1, tv.elapsed().as_secs_f32() * 1e3);
+                        .observe_verify(1, tv.elapsed().as_secs_f64() * 1e3);
                     self.ctx.commit(1).map_err(EngineError)?;
                     self.logits.copy_from_slice(&self.spec_lbuf[..n_vocab]);
                 } else {
@@ -2279,9 +2459,14 @@ impl Qwen4Engine {
                 .decode_quiet(&ids, n_threads)
                 .map_err(EngineError)?;
         } else {
+            let tv = std::time::Instant::now();
             self.ctx
                 .decode(&ids, n_threads, &mut self.logits, None)
                 .map_err(EngineError)?;
+            if ids.len() == 1 {
+                self.spec_cost
+                    .observe_verify(1, tv.elapsed().as_secs_f64() * 1e3);
+            }
         }
         if let Some(df) = &mut self.dflash2 {
             let n_cap = self.ctx.dflash_taps_n();
@@ -2322,13 +2507,18 @@ impl Qwen4Engine {
     /// Run one 100% lossless Qwen4 DFlash2 speculative cycle:
     /// 1. O(1) Suffix Automaton (`live SAM` `min>=5`, fallback to scoped `WorkspaceSam` `min>=6`)
     ///    fast-path bypass (`0.00 ms` draft, up to `SAM-15` when `MAX_VERIFY=16` + lazy tap queue),
-    /// 2. Otherwise single-job `DFlash2Model::draft_tree_block` (default ON via `OXE_DFLASH2_TREE=1`,
-    ///    falling back to linear `draft_block` when `OXE_DFLASH2_TREE=0`), grafting `live SAM`
-    ///    (`min>=2`), cross-turn `WorkspaceSam` (`min>=4`), or `PromptLookup` (`gram>=3`) into a
-    ///    unified `VerifyTree` up to `verify_max_nodes <= MAX_VERIFY` (16),
-    /// 3. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run tree/chain verify,
-    /// 4. Walk accepted path within `0..n_active`, `commit_tree`/`commit`, gather `dflash_taps` along
-    ///    `path[0..commit_m]` (NEVER contiguous on trees!), and update live SAM + `WorkspaceSam`.
+    /// 2. Otherwise single-job `DFlash2Model::draft_candidate_tree_seeded` (`<= 32` nodes, default ON
+    ///    via `OXE_DFLASH2_TREE=1`, falling back to linear `draft_block` when `OXE_DFLASH2_TREE=0`),
+    ///    grafting `live SAM` (`min>=2`), cross-turn `WorkspaceSam` (`min>=4`), `PromptLookup`
+    ///    (`gram>=3`), `Ouroboros`, and `TokenRecycler` into a unified `CandidateTree`,
+    /// 3. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`, default ON when `budget >= 12` and
+    ///    Block 1 depth-7 survival `S_7 >= 0.55`): anchors a read-only Block 2 pass at the best
+    ///    depth-7 leaf for up to 14 neural drafts (`T <= 15`),
+    /// 4. Exact Sequoia / OPT-Tree 2D Tree-DP (`select_optimal_subtree_2d`) over the concave
+    ///    `256E/top-8` `SpecCostModel` selects the EV-optimal `VerifyTree` (`<= budget <= 16`),
+    /// 5. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run tree/chain verify,
+    ///    calibrate `spec_cost` on ALL verify steps (`s == 0` and `s > 0`), commit along `path`,
+    ///    gather `dflash_taps` along `path[0..commit_m]`, and update live SAM + `WorkspaceSam`.
     fn run_dflash2_cycle(
         &mut self,
         token: u32,
@@ -2336,15 +2526,34 @@ impl Qwen4Engine {
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let pos = self.ctx.pos();
         let avail = self.context.saturating_sub(pos + 1);
-        let df_depth = self.dflash2.as_ref().unwrap().depth;
+        let (df_depth, single_cap) = {
+            let df = self.dflash2.as_ref().unwrap();
+            (
+                df.depth,
+                df.model
+                    .cfg
+                    .max_draft_tokens()
+                    .min(PL_MAX_DEPTH)
+                    .min(model::dflash::DFLASH2_MAX_DRAFT),
+            )
+        };
         let verify_max_nodes = self
             .verify_cap()
             .min(qwen4exp::mtp_graph::MAX_VERIFY)
             .min(1 + avail);
-        let sam_max_draft = verify_max_nodes.saturating_sub(1).min(df_depth);
-        let neural_max_draft = sam_max_draft
-            .min(self.dflash2.as_ref().unwrap().max_depth)
-            .min(model::dflash::DFLASH2_MAX_DRAFT);
+        let sam_max_draft = if df_depth >= single_cap {
+            verify_max_nodes.saturating_sub(1)
+        } else {
+            verify_max_nodes.saturating_sub(1).min(df_depth)
+        };
+        let budget = if df_depth >= single_cap {
+            verify_max_nodes
+        } else {
+            (df_depth + 1).min(verify_max_nodes)
+        };
+        let neural_max_draft = df_depth
+            .min(single_cap)
+            .min(verify_max_nodes.saturating_sub(1));
         if sam_max_draft == 0 {
             return Ok(None);
         }
@@ -2358,7 +2567,16 @@ impl Qwen4Engine {
         parents[0] = -1;
 
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
-        let (n_draft, used_sam, used_ws_sam, used_hybrid, copyro_arm, surv_len, surv_arr) = {
+        let (
+            n_draft,
+            used_sam,
+            used_ws_sam,
+            used_hybrid,
+            copyro_arm,
+            surv_len,
+            surv_arr,
+            raw_surv_arr,
+        ) = {
             let df = self.dflash2.as_mut().unwrap();
             df.model.observe_tokens(&[token]);
             df.hot_vocab.observe(&[token]);
@@ -2420,136 +2638,141 @@ impl Qwen4Engine {
                     None,
                     0usize,
                     [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
                 )
-            } else if df.tree_enabled && neural_max_draft > 0 {
+            } else {
                 self._model
                     .embed_token(token, &mut df.anchor_emb)
                     .map_err(EngineError)?;
-                let de = df.model.cfg.n_embd;
                 let mut copyro_arm: Option<model::dflash::CoPyroArm> = None;
-                let seed_embs: Option<&[f32]> = if model::dflash::query_copyro_seed(
-                    &df.sam,
-                    df.sam_enabled && df.sam.len() == pos,
-                    &df.ouroboros,
-                    prev_tok,
-                    token,
-                    neural_max_draft
-                        .saturating_sub(1)
-                        .max(2)
-                        .min(neural_max_draft),
-                    &mut df.copyro_seed_buf,
-                ) {
-                    let arm = df.copyro_bandit.choose_arm();
-                    copyro_arm = Some(arm);
-                    if arm == model::dflash::CoPyroArm::Seeded {
-                        let n_seed = df
-                            .copyro_seed_buf
-                            .len()
-                            .min(model::dflash::COPYRO_MAX_SEED_SLOTS);
-                        if df.copyro_emb_buf.len() < n_seed * de {
-                            df.copyro_emb_buf.resize(n_seed * de, 0.0);
-                        }
-                        let mut valid_seed = 0usize;
-                        for (i, &stok) in df.copyro_seed_buf[..n_seed].iter().enumerate() {
-                            if (stok as usize) >= self.logits.len() {
-                                break;
-                            }
-                            self._model
-                                .embed_token(stok, &mut df.copyro_emb_buf[i * de..(i + 1) * de])
-                                .map_err(EngineError)?;
-                            valid_seed += 1;
-                        }
-                        if valid_seed >= 2 {
-                            Some(&df.copyro_emb_buf[..valid_seed * de])
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let neural_max_nodes = (1 + neural_max_draft).min(model::dflash::DFLASH2_MAX_BLOCK);
-                let hybrid_max_nodes = verify_max_nodes.min(1 + sam_max_draft);
-                let tau_stop = df.tree_tau_stop;
-                let td = std::time::Instant::now();
-                let tree = {
-                    let _pin = PinCpu0Guard::enter();
-                    df.model.draft_tree_block_seeded(
-                        &df.pool,
-                        token,
-                        &df.anchor_emb,
-                        pos,
-                        neural_max_nodes,
-                        tau_stop,
-                        ext_lm,
-                        seed_embs,
-                    )
-                };
-                let dt_s = td.elapsed().as_secs_f64();
-                df.draft_s += dt_s;
-                self.spec_cost.observe_draft((dt_s * 1e3) as f32);
-
-                let mut vtree = VerifyTree::from_dflash2(&tree);
-
-                // Hybrid `live SAM (min>=2) + WorkspaceSam (min>=4) + N-gram + DFlash2` unified
-                // verify tree (expands cleanly up to `verify_max_nodes <= 16`): solves DFlash2's
-                // `swa=2048` blindness on 6K-64K prompts and multi-turn coding sessions.
                 let mut grafted_hybrid = false;
-                if df.hybrid_tree_enabled && hybrid_max_nodes >= 2 {
-                    let live_hint = if df.sam_enabled && df.sam.len() == pos {
-                        if df
-                            .sam
-                            .try_draft(token, 4, 1, sam_max_draft, &mut df.sam_draft_buf)
-                        {
-                            Some(HybridHintSource::Sam { min_match_tier: 4 })
-                        } else if df.sam.try_draft(
-                            token,
-                            3,
-                            1,
-                            sam_max_draft,
-                            &mut df.sam_draft_buf,
-                        ) {
-                            Some(HybridHintSource::Sam { min_match_tier: 3 })
-                        } else if df.sam.try_draft(
-                            token,
-                            2,
-                            1,
-                            sam_max_draft,
-                            &mut df.sam_draft_buf,
-                        ) {
-                            Some(HybridHintSource::Sam { min_match_tier: 2 })
+                let b1_cand_cap = if neural_max_draft < single_cap {
+                    (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
+                } else if df.two_block_enabled && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY {
+                    (budget * 2)
+                        .clamp(16, model::dflash::TREE_DP_MAX_CAND)
+                        .min(model::dflash::TREE_DP_MAX_CAND.saturating_sub(single_cap))
+                } else {
+                    (budget * 2).clamp(16, model::dflash::TREE_DP_MAX_CAND)
+                };
+
+                let mut cand = if df.tree_enabled && neural_max_draft > 0 {
+                    let de = df.model.cfg.n_embd;
+                    let seed_embs: Option<&[f32]> = if model::dflash::query_copyro_seed(
+                        &df.sam,
+                        df.sam_enabled && df.sam.len() == pos,
+                        &df.ouroboros,
+                        prev_tok,
+                        token,
+                        neural_max_draft
+                            .saturating_sub(1)
+                            .max(2)
+                            .min(neural_max_draft),
+                        &mut df.copyro_seed_buf,
+                    ) {
+                        let arm = df.copyro_bandit.choose_arm();
+                        copyro_arm = Some(arm);
+                        if arm == model::dflash::CoPyroArm::Seeded {
+                            let n_seed = df
+                                .copyro_seed_buf
+                                .len()
+                                .min(model::dflash::COPYRO_MAX_SEED_SLOTS);
+                            if df.copyro_emb_buf.len() < n_seed * de {
+                                df.copyro_emb_buf.resize(n_seed * de, 0.0);
+                            }
+                            let mut valid_seed = 0usize;
+                            for (i, &stok) in df.copyro_seed_buf[..n_seed].iter().enumerate() {
+                                if (stok as usize) >= self.logits.len() {
+                                    break;
+                                }
+                                self._model
+                                    .embed_token(stok, &mut df.copyro_emb_buf[i * de..(i + 1) * de])
+                                    .map_err(EngineError)?;
+                                valid_seed += 1;
+                            }
+                            if valid_seed >= 2 {
+                                Some(&df.copyro_emb_buf[..valid_seed * de])
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
                     } else {
                         None
                     };
-                    if let Some(src) = live_hint {
-                        grafted_hybrid = merge_history_into_verify_tree(
-                            &mut vtree,
-                            &df.sam_draft_buf,
-                            src,
-                            hybrid_max_nodes,
-                        );
-                    } else if df.sam_enabled {
-                        // Cross-turn WorkspaceSam hybrid tree grafting (`min_match >= 4`).
-                        let ws_branches = self
-                            .sam_scope
-                            .as_ref()
-                            .map(|scope| scope.query_tree_branches(tail_slice, 4, 2, sam_max_draft))
-                            .unwrap_or_default();
-                        if !ws_branches.is_empty() {
-                            for (match_len, branch) in &ws_branches {
-                                if merge_history_into_verify_tree(
-                                    &mut vtree,
-                                    branch,
-                                    HybridHintSource::Sam {
-                                        min_match_tier: (*match_len).min(6),
-                                    },
-                                    hybrid_max_nodes,
-                                ) {
+                    let tau_stop = df.tree_tau_stop;
+                    let td = std::time::Instant::now();
+                    let mut c = {
+                        let _pin = PinCpu0Guard::enter();
+                        df.model.draft_candidate_tree_seeded(
+                            &df.pool,
+                            token,
+                            &df.anchor_emb,
+                            pos,
+                            b1_cand_cap,
+                            tau_stop,
+                            ext_lm,
+                            seed_embs,
+                        )
+                    };
+                    let dt_s = td.elapsed().as_secs_f64();
+                    df.draft_s += dt_s;
+                    self.spec_cost.observe_draft(dt_s * 1e3);
+
+                    // Hybrid `live SAM (min>=2) + WorkspaceSam (min>=4) + N-gram + Ouroboros +
+                    // TokenRecycler` grafting directly into `CandidateTree` (<= 32 nodes) before
+                    // exact Sequoia 2D Tree-DP selects the optimal <= 16-node `VerifyTree`.
+                    if df.hybrid_tree_enabled && budget >= 2 {
+                        let live_sam_hits = if df.sam_enabled && df.sam.len() == pos {
+                            model::dflash::merge_sam_into_candidate_tree(
+                                &df.sam,
+                                token,
+                                2,
+                                b1_cand_cap,
+                                &mut c,
+                            )
+                        } else {
+                            0
+                        };
+                        if live_sam_hits > 0 {
+                            grafted_hybrid = true;
+                        } else if df.sam_enabled {
+                            // Cross-turn WorkspaceSam hybrid tree grafting (`min_match >= 4`).
+                            let ws_branches = self
+                                .sam_scope
+                                .as_ref()
+                                .map(|scope| {
+                                    scope.query_tree_branches(tail_slice, 4, 2, sam_max_draft)
+                                })
+                                .unwrap_or_default();
+                            if !ws_branches.is_empty() {
+                                for (match_len, branch) in &ws_branches {
+                                    if merge_history_into_candidate_tree(
+                                        &mut c,
+                                        branch,
+                                        HybridHintSource::Sam {
+                                            min_match_tier: (*match_len).min(6),
+                                        },
+                                        b1_cand_cap,
+                                    ) {
+                                        grafted_hybrid = true;
+                                    }
+                                }
+                            } else {
+                                let gram = self.lookup.propose_for_hybrid(
+                                    token,
+                                    sam_max_draft,
+                                    &mut df.sam_draft_buf,
+                                );
+                                if gram >= 3
+                                    && merge_history_into_candidate_tree(
+                                        &mut c,
+                                        &df.sam_draft_buf,
+                                        HybridHintSource::Ngram { gram },
+                                        b1_cand_cap,
+                                    )
+                                {
                                     grafted_hybrid = true;
                                 }
                             }
@@ -2559,81 +2782,124 @@ impl Qwen4Engine {
                                 sam_max_draft,
                                 &mut df.sam_draft_buf,
                             );
-                            if gram >= 3 {
-                                grafted_hybrid = merge_history_into_verify_tree(
-                                    &mut vtree,
+                            if gram >= 3
+                                && merge_history_into_candidate_tree(
+                                    &mut c,
                                     &df.sam_draft_buf,
                                     HybridHintSource::Ngram { gram },
-                                    hybrid_max_nodes,
-                                );
+                                    b1_cand_cap,
+                                )
+                            {
+                                grafted_hybrid = true;
                             }
                         }
-                    } else {
-                        let gram = self.lookup.propose_for_hybrid(
+
+                        // Graft zero-draft-cost Ouroboros verified phrases + TokenRecycler chains
+                        // into `CandidateTree` (still 100% verified by exact target model).
+                        if model::dflash::merge_recycled_into_candidate_tree(
+                            &df.ouroboros,
+                            &df.recycler,
+                            prev_tok,
                             token,
-                            sam_max_draft,
-                            &mut df.sam_draft_buf,
-                        );
-                        if gram >= 3 {
-                            grafted_hybrid = merge_history_into_verify_tree(
-                                &mut vtree,
-                                &df.sam_draft_buf,
-                                HybridHintSource::Ngram { gram },
-                                hybrid_max_nodes,
-                            );
+                            b1_cand_cap,
+                            &mut c,
+                        ) > 0
+                        {
+                            grafted_hybrid = true;
                         }
                     }
+                    c
+                } else {
+                    let td = std::time::Instant::now();
+                    let draft = {
+                        let _pin = PinCpu0Guard::enter();
+                        df.model.draft_block(
+                            &df.pool,
+                            token,
+                            &df.anchor_emb,
+                            pos,
+                            neural_max_draft,
+                            ext_lm,
+                        )
+                    };
+                    let dt_s = td.elapsed().as_secs_f64();
+                    df.draft_s += dt_s;
+                    self.spec_cost.observe_draft(dt_s * 1e3);
 
-                    // Graft zero-draft-cost Ouroboros verified phrases + TokenRecycler chains
-                    // into remaining verify slots (still 100% verified by exact target model).
-                    let ouro_tier =
-                        df.ouroboros
-                            .query(prev_tok, token, sam_max_draft, &mut df.sam_draft_buf);
-                    if ouro_tier > 0
-                        && merge_history_into_verify_tree(
-                            &mut vtree,
-                            &df.sam_draft_buf,
-                            HybridHintSource::Ouroboros {
-                                match_tier: ouro_tier,
-                            },
-                            hybrid_max_nodes,
-                        )
-                    {
-                        grafted_hybrid = true;
+                    let mut c = model::dflash::CandidateTree::root_only(token);
+                    let mut par = 0usize;
+                    for i in 0..draft.len {
+                        if let Some(idx) = c.push(par, draft.tokens[i], draft.survivals[i + 1]) {
+                            par = idx;
+                        }
                     }
-                    if df
-                        .recycler
-                        .propose_chain(token, 4.min(sam_max_draft), &mut df.sam_draft_buf)
-                        > 0
-                        && merge_history_into_verify_tree(
-                            &mut vtree,
-                            &df.sam_draft_buf,
-                            HybridHintSource::Recycled,
-                            hybrid_max_nodes,
-                        )
+                    c
+                };
+
+                // Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`, default ON when `budget >= 12`
+                // and Block 1 depth-7 survival `S_7 >= 0.55`): run a read-only Block 2 pass
+                // anchored at Block 1's highest-probability depth-7 leaf (strictly without mutating
+                // DFlash2 KV state since Block 1 already flushed `pending_taps`) for up to 14
+                // neural drafts (`T <= 15`).
+                let mut block2_ms = 0.0f64;
+                let b1_depth = single_cap.min(7) as u8;
+                if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
+                    if model::dflash::should_chain_second_block(
+                        df.two_block_enabled,
+                        false,
+                        budget,
+                        s7,
+                    ) && (d7_tok as usize) < self.logits.len()
+                        && pos + (b1_depth as usize) + 1 < self.context
                     {
-                        grafted_hybrid = true;
+                        let rem_drafts = (budget - 1)
+                            .saturating_sub(b1_depth as usize)
+                            .min(single_cap)
+                            .min(self.context.saturating_sub(pos + (b1_depth as usize) + 1));
+                        if rem_drafts > 0 {
+                            self._model
+                                .embed_token(d7_tok, &mut df.anchor_emb)
+                                .map_err(EngineError)?;
+                            let tb2 = std::time::Instant::now();
+                            let b2 = {
+                                let _pin = PinCpu0Guard::enter();
+                                df.model.draft_block(
+                                    &df.pool,
+                                    d7_tok,
+                                    &df.anchor_emb,
+                                    pos + (b1_depth as usize),
+                                    rem_drafts,
+                                    ext_lm,
+                                )
+                            };
+                            let b2_s = tb2.elapsed().as_secs_f64();
+                            df.draft_s += b2_s;
+                            block2_ms = b2_s * 1e3;
+                            if cand.chain_linear_block2(
+                                d7_idx,
+                                &b2.tokens[..b2.len],
+                                &b2.survivals[1..=b2.len],
+                            ) > 0
+                            {
+                                df.two_block_steps += 1;
+                            }
+                        }
                     }
                 }
 
-                let mut n_nodes = vtree.len.min(hybrid_max_nodes);
-                if df.conf_thresh > 0.0 && n_nodes > 2 {
-                    // Because `vtree.survivals` is monotonically non-increasing and topological,
-                    // every prefix `0..keep` is a valid connected rooted subtree.
-                    let mut keep = 2usize;
-                    while keep < n_nodes && vtree.survivals[keep] >= df.conf_thresh {
-                        keep += 1;
-                    }
-                    n_nodes = keep;
-                } else if n_nodes > 2 {
-                    // Online EV-based pruning: trim negative-EV tail nodes using measured verify/draft
-                    // wall-times and sibling MoE overlap while keeping 100% width on high-acceptance spans.
-                    n_nodes = self.spec_cost.prune_dflash2_tree(
-                        n_nodes,
-                        &vtree.parents[..n_nodes],
-                        &vtree.survivals[..n_nodes],
-                    );
-                }
+                // Exact Sequoia / OPT-Tree 2D Tree-DP over the concave `256E/top-8` cost model
+                // (or explicit confidence threshold override if `OXE_DFLASH2_CONF_THRESH > 0`).
+                let vtree = if df.conf_thresh > 0.0 {
+                    VerifyTree::from_candidate_conf_thresh(&cand, budget, df.conf_thresh)
+                } else {
+                    let cal = self.spec_cost.calibration_factor(true);
+                    let sel = self
+                        .spec_cost
+                        .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
+                    VerifyTree::from_selected(&sel)
+                };
+
+                let n_nodes = vtree.len.min(verify_max_nodes);
                 for i in 0..n_nodes {
                     vtoks[i] = vtree.tokens[i] as i32;
                     parents[i] = vtree.parents[i];
@@ -2647,57 +2913,12 @@ impl Qwen4Engine {
                     copyro_arm,
                     n_nodes,
                     vtree.survivals,
+                    vtree.raw_survivals,
                 )
-            } else {
-                self._model
-                    .embed_token(token, &mut df.anchor_emb)
-                    .map_err(EngineError)?;
-                let td = std::time::Instant::now();
-                let draft = {
-                    let _pin = PinCpu0Guard::enter();
-                    df.model.draft_block(
-                        &df.pool,
-                        token,
-                        &df.anchor_emb,
-                        pos,
-                        neural_max_draft,
-                        ext_lm,
-                    )
-                };
-                let dt_s = td.elapsed().as_secs_f64();
-                df.draft_s += dt_s;
-                self.spec_cost.observe_draft((dt_s * 1e3) as f32);
-
-                let mut k = draft.len;
-                if df.conf_thresh > 0.0 && k > 1 {
-                    let mut keep = 1usize;
-                    while keep < k && draft.probs[keep] >= df.conf_thresh {
-                        keep += 1;
-                    }
-                    k = keep;
-                } else if k > 1 {
-                    const CHAIN_PARENTS: [i32; qwen4exp::mtp_graph::MAX_VERIFY] =
-                        [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
-                    let n_nodes = (k + 1).min(model::dflash::DFLASH2_MAX_BLOCK);
-                    let keep = self.spec_cost.prune_dflash2_tree(
-                        n_nodes,
-                        &CHAIN_PARENTS[..n_nodes],
-                        &draft.survivals[..n_nodes],
-                    );
-                    k = keep.saturating_sub(1);
-                }
-                for i in 0..k {
-                    vtoks[1 + i] = draft.tokens[i] as i32;
-                    parents[1 + i] = i as i32;
-                }
-                let mut surv_full = [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
-                let copy_n = (k + 1).min(draft.survivals.len());
-                surv_full[..copy_n].copy_from_slice(&draft.survivals[..copy_n]);
-                (k, false, false, false, None, copy_n, surv_full)
             }
         };
 
-        if n_draft == 0 {
+        if surv_len == 0 && n_draft == 0 {
             eprintln!(
                 "qwen4-dflash2: empty draft at pos={pos} token={token} max_draft={sam_max_draft} used_sam={used_sam} kv_len={}",
                 self.dflash2.as_ref().unwrap().model.kv_len()
@@ -2796,9 +3017,23 @@ impl Qwen4Engine {
             (na, cm)
         };
         let verify_s = tv.elapsed().as_secs_f64();
-        let n_siblings = SpecCostModel::count_tree_siblings(&parents[..n_active]);
+        let n_siblings = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
         self.spec_cost
-            .observe_verify_tree(n_active, n_siblings, (verify_s * 1e3) as f32);
+            .observe_verify_tree(n_active, n_siblings, verify_s * 1e3);
+        if !used_sam && n >= 2 {
+            let mut path_u = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
+            for r in 0..commit_m {
+                path_u[r] = path[r] as usize;
+            }
+            self.spec_cost.observe_tree_acceptance_raw(
+                &parents[..n],
+                &raw_surv_arr[..n],
+                &surv_arr[..n],
+                &path_u[..commit_m],
+                n_active,
+                true,
+            );
+        }
 
         let accepted = commit_m - 1;
         if is_tree {
@@ -3009,7 +3244,7 @@ impl Qwen4Engine {
                 }
             };
             this.spec_cost
-                .observe_draft(td.elapsed().as_secs_f32() * 1e3);
+                .observe_draft(td.elapsed().as_secs_f64() * 1e3);
             res.map_err(EngineError)
         };
 
@@ -3044,7 +3279,7 @@ impl Qwen4Engine {
                     if n_nodes < max_nodes && rprobs[1] >= MTP_SIBLING_PROB_FLOOR {
                         let exp_pl_toks =
                             1.0 + (pl_take as f32) * self.lookup.hit_ewma.clamp(0.70, 0.98);
-                        let base_ms = self.spec_cost.verify_ms[n_nodes - 1];
+                        let base_ms = self.spec_cost.predict_verify_ms(n_nodes) as f32;
                         if self.spec_cost.marginal_value_gain(
                             exp_pl_toks,
                             base_ms,
@@ -3104,7 +3339,7 @@ impl Qwen4Engine {
                                 )
                             };
                             self.spec_cost
-                                .observe_draft(td.elapsed().as_secs_f32() * 1e3);
+                                .observe_draft(td.elapsed().as_secs_f64() * 1e3);
                             res.map_err(EngineError)?;
                             if bprobs[0] >= MTP_PROB_FLOOR
                                 && rprobs[0] * bprobs[0] >= MTP_CUM_PROB_FLOOR
@@ -3134,7 +3369,8 @@ impl Qwen4Engine {
             let mut alt_cands = [(0i32, 0usize, 0.0f32); 12];
             let mut alt_len = 0usize;
             let mut exp_tokens = 1.0f32;
-            let mut exp_ms = self.spec_cost.verify_ms[0] + self.spec_cost.draft_ms;
+            let mut exp_ms =
+                self.spec_cost.predict_verify_ms(1) as f32 + self.spec_cost.mtp_draft_ms();
             let mut cur_n_eff = 1.0f32;
             let mut cur_tok = token as i32;
             let mut cur_cum_p = 1.0f32;
@@ -3201,9 +3437,9 @@ impl Qwen4Engine {
                             &mut m.h_tree[i * h_dim..(i + 1) * h_dim],
                         )
                     };
-                    let dt = td.elapsed().as_secs_f32() * 1e3;
+                    let dt = td.elapsed().as_secs_f64() * 1e3;
                     self.spec_cost.observe_draft(dt);
-                    exp_ms += dt;
+                    exp_ms += dt as f32;
                     res.map_err(EngineError)?;
                     (ti, pi)
                 };
@@ -3268,7 +3504,7 @@ impl Qwen4Engine {
                     cum_ps[idx] = cp;
                     exp_tokens += cp;
                     exp_ms += m_sib_ms;
-                    cur_n_eff += self.spec_cost.sibling_alpha;
+                    cur_n_eff += self.spec_cost.sibling_alpha() as f32;
                     n_nodes += 1;
                 }
             }
@@ -3277,7 +3513,7 @@ impl Qwen4Engine {
         // Determine if the verified topology is a branching tree or a simple linear chain.
         let n = n_nodes;
         let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
-        let n_siblings = SpecCostModel::count_tree_siblings(&parents[..n]);
+        let n_siblings = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let n_drafts = n - 1;
         let vslice = &vtoks[..n];
         let n_vocab = self.logits.len();
@@ -3313,7 +3549,7 @@ impl Qwen4Engine {
                     .map_err(EngineError)?;
             }
             self.spec_cost
-                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f32() * 1e3);
+                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
             let mut cur = 0usize;
             loop {
                 let row = &self.spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab];
@@ -3356,7 +3592,7 @@ impl Qwen4Engine {
                     .map_err(EngineError)?;
             }
             self.spec_cost
-                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f32() * 1e3);
+                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
             let mut cur = 0usize;
             loop {
                 let g = am[cur] as u32;
@@ -3493,6 +3729,7 @@ impl Engine for Qwen4Engine {
         self.ctx.release_prefill_scratch();
         self.lookup.clear();
         self.spec_win.invalidate();
+        self.spec_cost.reset();
         self.logits_dirty_row = None;
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
@@ -3609,7 +3846,7 @@ impl Engine for Qwen4Engine {
         }
         if let Some(df) = &self.dflash2 {
             let hw_max = self.verify_cap().saturating_sub(1);
-            return if df.sam_enabled {
+            return if df.sam_enabled || df.two_block_enabled {
                 hw_max
             } else {
                 df.max_depth.min(hw_max)
@@ -3623,7 +3860,7 @@ impl Engine for Qwen4Engine {
     fn spec_set_depth(&mut self, depth: usize) {
         let hw_max = self.verify_cap().saturating_sub(1).max(1);
         if let Some(df) = &mut self.dflash2 {
-            let cap = if df.sam_enabled {
+            let cap = if df.sam_enabled || df.two_block_enabled {
                 hw_max
             } else {
                 df.max_depth.min(hw_max)
@@ -3657,6 +3894,7 @@ impl Engine for Qwen4Engine {
         })
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        let prev_pos = self.ctx.pos();
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
         if self.sam_scope.is_some() {
@@ -3665,6 +3903,9 @@ impl Engine for Qwen4Engine {
         self.ctx
             .restore_recurrent(s.pos, &s.rec)
             .map_err(EngineError)?;
+        if prev_pos > s.pos.saturating_add(256) || s.pos < 64 {
+            self.spec_cost.reset();
+        }
         self.lookup.rebuild(&s.toks);
         if let Some(df) = &mut self.dflash2 {
             df.model.invalidate_kv_keep_pos(s.pos);
@@ -3761,11 +4002,15 @@ impl Engine for Qwen4Engine {
             mtp_h_dim,
             expected_mtp,
         )?;
+        let prev_pos = self.ctx.pos();
         let toks_i32: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
         self.ctx
             .restore_segmented_snapshot(&toks_i32, &rec)
             .map_err(EngineError)?;
         self.spec_win.invalidate();
+        if prev_pos > n_pos.saturating_add(256) || n_pos < 64 {
+            self.spec_cost.reset();
+        }
         self.logits_dirty_row = None;
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
@@ -3867,6 +4112,7 @@ impl Engine for Qwen4Engine {
         r.read_exact(&mut state).map_err(state_io_error)?;
         let mut logits = vec![0; 4 * self.logits.len()];
         r.read_exact(&mut logits).map_err(state_io_error)?;
+        let prev_pos = self.ctx.pos();
         self.ctx
             .load_compact(&tokens, &state)
             .map_err(EngineError)?;
@@ -3874,6 +4120,9 @@ impl Engine for Qwen4Engine {
             *value = f32::from_le_bytes(bytes.try_into().unwrap());
         }
         self.spec_win.invalidate();
+        if prev_pos > n_pos.saturating_add(256) || n_pos < 64 {
+            self.spec_cost.reset();
+        }
         self.logits_dirty_row = None;
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
@@ -4180,10 +4429,10 @@ mod tests {
 
     #[test]
     fn mtp_adaptive_depth_responds_to_acceptance() {
-        let cost = SpecCostModel::new();
+        let cost = Qwen4SpecCost::new();
         let mut m = Qwen4Mtp::new(16, 4, 4);
-        // Prior selects depth 3.
-        assert_eq!(m.effective_depth(4, &cost), 3);
+        // Cold-start concave 256E/top-8 prior selects depth 2.
+        assert_eq!(m.effective_depth(4, &cost), 2);
         // Repeated full acceptance at depth 4 unlocks depth 4.
         for _ in 0..20 {
             m.observe(4, 4);
@@ -4198,12 +4447,12 @@ mod tests {
 
     #[test]
     fn spec_cost_model_calibrates_and_arbitrates_pl_vs_mtp() {
-        let mut cost = SpecCostModel::new();
-        // First verify at T=4 (40 ms) scales the entire curve monotonically.
+        let mut cost = Qwen4SpecCost::new();
+        // First verify at T=4 (40 ms) scales the entire concave 256E/top-8 curve monotonically.
         cost.observe_verify(4, 40.0);
         assert!(cost.calibrated);
-        for i in 1..cost.verify_ms.len() {
-            assert!(cost.verify_ms[i] >= cost.verify_ms[i - 1]);
+        for m in 2..=qwen4exp::mtp_graph::MAX_VERIFY {
+            assert!(cost.predict_verify_ms(m) >= cost.predict_verify_ms(m - 1));
         }
         // Steep extra-lane verify cost shrinks MTP depth.
         for _ in 0..20 {
@@ -4219,13 +4468,13 @@ mod tests {
         assert_eq!(cost.best_pl(3, 0.0), Some(2));
         assert_eq!(cost.best_pl(1, 0.9), None);
         assert_eq!(cost.best_pl(4, 0.85), Some(2));
-        let flat = SpecCostModel::new();
+        let flat = Qwen4SpecCost::new();
         assert_eq!(flat.best_pl(5, 0.15), Some(5));
     }
 
     #[test]
     fn spec_cost_model_prefers_high_prob_sibling_over_low_prob_depth() {
-        let mut cost = SpecCostModel::new();
+        let mut cost = Qwen4SpecCost::new();
         // Calibrate to realistic 12-core X Elite verify timings (ms) and blk.40 draft latency.
         cost.observe_verify(1, 30.0);
         for _ in 0..20 {
@@ -4238,9 +4487,9 @@ mod tests {
         cost.observe_draft(2.0);
 
         // Analytical occupancy curve: u(1) == 8, strictly increasing and concave (diminishing marginal).
-        let u1 = SpecCostModel::expected_expert_union(1.0);
-        let u2 = SpecCostModel::expected_expert_union(2.0);
-        let u3 = SpecCostModel::expected_expert_union(3.0);
+        let u1 = cost.expected_expert_union(1.0);
+        let u2 = cost.expected_expert_union(2.0);
+        let u3 = cost.expected_expert_union(3.0);
         assert!((u1 - 8.0).abs() < 1e-4);
         assert!(u2 > u1 && u3 > u2);
         assert!((u3 - u2) < (u2 - u1));
@@ -4275,73 +4524,91 @@ mod tests {
     #[test]
     fn spec_cost_model_tree_ema_converges_and_stays_bounded() {
         // Case 1: true sibling alpha = 0.52 (strong shared-prefix expert overlap).
-        let mut cost = SpecCostModel::new();
-        let v0 = 25.0f32;
-        let v4_chain = 40.0f32;
+        let mut cost = Qwen4SpecCost::new();
+        let v0 = 25.0f64;
+        let v4_chain = 40.0f64;
         cost.observe_verify(1, v0);
         for _ in 0..30 {
             cost.observe_verify(4, v4_chain);
         }
-        let u1 = SpecCostModel::expected_expert_union(1.0);
-        let u4 = SpecCostModel::expected_expert_union(4.0);
-        let true_alpha = 0.52f32;
-        let u_tree = SpecCostModel::expected_expert_union(3.0 + true_alpha); // width=4, 1 sibling
-        let tree_ms = v0 + (v4_chain - v0) * ((u_tree - u1) / (u4 - u1));
+        let v1_pred = cost.predict_verify_ms(1);
+        let v4_pred = cost.predict_verify_ms(4);
+        let tok_inc = cost.inner().c_tok() * 3.0;
+        let u1 = cost.expected_expert_union(1.0);
+        let u4 = cost.expected_expert_union(4.0);
+        let true_alpha = 0.52f64;
+        let u_tree = cost.expected_expert_union(3.0 + true_alpha); // width=4, 1 sibling
+        let tree_ms =
+            v1_pred + tok_inc + (v4_pred - v1_pred - tok_inc) * ((u_tree - u1) / (u4 - u1));
         for _ in 0..40 {
             cost.observe_verify_tree(4, 1, tree_ms);
         }
         assert!(
-            (cost.sibling_alpha - true_alpha).abs() < 0.03,
+            (cost.sibling_alpha() - true_alpha).abs() < 0.03,
             "sibling_alpha failed to converge to {true_alpha}: got {}",
-            cost.sibling_alpha
+            cost.sibling_alpha()
         );
 
         // Extreme outliers and non-finite inputs must keep sibling_alpha strictly within bounds.
-        for &bad in &[f32::NAN, f32::INFINITY, -10.0, 0.0, 0.001, 50_000.0] {
+        for &bad in &[f64::NAN, f64::INFINITY, -10.0, 0.0, 0.001, 50_000.0] {
             cost.observe_verify_tree(4, 1, bad);
             assert!(
-                cost.sibling_alpha.is_finite()
-                    && cost.sibling_alpha >= SIBLING_EXPERT_ALPHA_MIN
-                    && cost.sibling_alpha <= SIBLING_EXPERT_ALPHA_MAX
+                cost.sibling_alpha().is_finite()
+                    && cost.sibling_alpha() >= 0.40
+                    && cost.sibling_alpha() <= 0.92
             );
         }
 
         // Verify sibling topology counting.
-        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 1, 2, 3]), 0);
-        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 0]), 1);
-        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 1, 2, 0, 1]), 2);
-        assert_eq!(SpecCostModel::count_tree_siblings(&[-1, 0, 0, 0]), 2);
+        assert_eq!(Qwen4SpecCost::count_tree_siblings(&[-1, 0, 1, 2, 3]), 0);
+        assert_eq!(Qwen4SpecCost::count_tree_siblings(&[-1, 0, 0]), 1);
+        assert_eq!(Qwen4SpecCost::count_tree_siblings(&[-1, 0, 1, 2, 0, 1]), 2);
+        assert_eq!(Qwen4SpecCost::count_tree_siblings(&[-1, 0, 0, 0]), 2);
     }
 
     #[test]
     fn spec_cost_model_prunes_negative_ev_dflash2_tail_and_keeps_high_accept() {
-        let mut cost = SpecCostModel::new();
-        // Calibrate realistic Qwen4-35B-A3B verify/draft timings (~22 ms T=1, ~5 ms draft).
+        let mut cost = Qwen4SpecCost::new();
+        // Calibrate realistic post-L2-fix Qwen4-35B-A3B verify/draft timings (~22 ms T=1, ~5 ms draft).
         cost.observe_verify(1, 22.0);
+        cost.observe_verify(4, 34.0);
+        cost.observe_verify(8, 46.0);
         cost.observe_draft(5.0);
+
+        let build_cand = |parents: &[i32; 8], survs: &[f32; 8]| -> model::dflash::CandidateTree {
+            let mut cand = model::dflash::CandidateTree::root_only(100);
+            for i in 1..8 {
+                cand.push(parents[i] as usize, 100 + i as u32, survs[i]);
+            }
+            cand
+        };
 
         let chain_parents = [-1, 0, 1, 2, 3, 4, 5, 6];
         // High-acceptance edit/code span: all 8 nodes have positive EV -> keep full width!
         let high_surv = [1.0, 0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.86];
-        assert_eq!(
-            cost.prune_dflash2_tree(8, &chain_parents, &high_surv),
-            8,
-            "high-acceptance span must keep full width"
-        );
+        let high_cand = build_cand(&chain_parents, &high_surv);
+        let sel_high = cost.select_optimal_subtree_2d(&high_cand, 8, 1.0, 0.0);
+        assert_eq!(sel_high.len, 8, "high-acceptance span must keep full width");
 
         // Low-acceptance prose/hard-code tail: nodes 3..7 are negative EV -> pruned cleanly!
         let low_surv = [1.0, 0.50, 0.22, 0.08, 0.03, 0.01, 0.005, 0.002];
-        let keep_low = cost.prune_dflash2_tree(8, &chain_parents, &low_surv);
+        let low_cand = build_cand(&chain_parents, &low_surv);
+        let sel_low = cost.select_optimal_subtree_2d(&low_cand, 8, 1.0, 0.0);
         assert!(
-            (2..=4).contains(&keep_low),
-            "low-acceptance tail should prune to 2..=4 nodes, got {keep_low}"
+            (2..=4).contains(&sel_low.len),
+            "low-acceptance tail should prune to 2..=4 nodes, got {}",
+            sel_low.len
         );
 
         // Sibling branch has lower marginal MoE cost than depth extension at identical survival.
         let sib_parents = [-1, 0, 0, 0, 1, 2, 3, 4];
-        let border_surv = [1.0, 0.55, 0.14, 0.13, 0.02, 0.01, 0.005, 0.002];
-        let keep_chain = cost.prune_dflash2_tree(8, &chain_parents, &border_surv);
-        let keep_sib = cost.prune_dflash2_tree(8, &sib_parents, &border_surv);
+        let border_surv = [1.0, 0.55, 0.18, 0.17, 0.02, 0.01, 0.005, 0.002];
+        let keep_chain = cost
+            .select_optimal_subtree_2d(&build_cand(&chain_parents, &border_surv), 8, 1.0, 0.0)
+            .len;
+        let keep_sib = cost
+            .select_optimal_subtree_2d(&build_cand(&sib_parents, &border_surv), 8, 1.0, 0.0)
+            .len;
         assert!(
             keep_sib >= keep_chain,
             "sibling overlap discount should keep >= as many nodes as chain ({keep_sib} vs {keep_chain})"
@@ -5461,18 +5728,270 @@ mod tests {
             }
         }
 
-        // SpecCostModel calibrates and prunes cleanly up to 16 nodes!
-        let mut cost = SpecCostModel::new();
-        cost.observe_verify_tree(
-            16,
-            SpecCostModel::count_tree_siblings(&vtree.parents[..vtree.len]),
-            42.0,
+        // Concave 256E/top-8 Qwen4SpecCost calibrates on branching trees and selects cleanly via 2D Tree-DP!
+        let mut cost = Qwen4SpecCost::new();
+        let sibs = Qwen4SpecCost::count_tree_siblings(&vtree.parents[..vtree.len]);
+        cost.observe_verify_tree(16, sibs, 42.0);
+        cost.observe_draft(4.5);
+        let mut cand = model::dflash::CandidateTree::root_only(vtree.tokens[0]);
+        for i in 1..vtree.len {
+            cand.push(
+                vtree.parents[i] as usize,
+                vtree.tokens[i],
+                vtree.survivals[i],
+            );
+        }
+        let sel = cost.select_optimal_subtree_2d(&cand, 16, 1.0, 0.0);
+        assert!(sel.len >= 8 && sel.len <= vtree.len);
+    }
+
+    fn assert_verify_tree_invariants(vt: &VerifyTree, expected_root: u32, max_nodes: usize) {
+        assert!(vt.len >= 1 && vt.len <= max_nodes && vt.len <= qwen4exp::mtp_graph::MAX_VERIFY);
+        assert_eq!(vt.tokens[0], expected_root);
+        assert_eq!(vt.parents[0], -1);
+        assert_eq!(vt.depth[0], 0);
+        assert!((vt.survivals[0] - 1.0).abs() < 1e-6);
+        assert!((vt.raw_survivals[0] - 1.0).abs() < 1e-6);
+        for i in 1..vt.len {
+            let p = vt.parents[i];
+            assert!(
+                p >= 0 && (p as usize) < i,
+                "non-topological parent at {i}: parent={p}"
+            );
+            let pu = p as usize;
+            assert_eq!(vt.depth[i], vt.depth[pu] + 1);
+            assert!(
+                vt.survivals[i] <= vt.survivals[i - 1] + 1e-6,
+                "non-monotonic survival at {i}: {} > {}",
+                vt.survivals[i],
+                vt.survivals[i - 1]
+            );
+            assert!(
+                vt.raw_survivals[i] <= vt.raw_survivals[pu] + 1e-6,
+                "non-monotonic parent->child raw_survival at {i}: {} > {}",
+                vt.raw_survivals[i],
+                vt.raw_survivals[pu]
+            );
+            for j in (i + 1)..vt.len {
+                if vt.parents[j] == p {
+                    assert_ne!(
+                        vt.tokens[i], vt.tokens[j],
+                        "duplicate sibling {} under parent {p}",
+                        vt.tokens[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_concave_256e_cost_model_calibrates_on_branching_trees() {
+        let mut cost = Qwen4SpecCost::new();
+        assert_eq!(cost.inner().n_expert(), 256);
+        assert_eq!(cost.inner().n_expert_used(), 8);
+        assert!(cost.inner().is_moe());
+
+        // Concave 256E/top-8 occupancy curve: U(1) == 8, strictly diminishing marginal experts.
+        let u1 = cost.expected_expert_union(1.0);
+        let u2 = cost.expected_expert_union(2.0);
+        let u8 = cost.expected_expert_union(8.0);
+        let u9 = cost.expected_expert_union(9.0);
+        let u15 = cost.expected_expert_union(15.0);
+        let u16 = cost.expected_expert_union(16.0);
+        assert!((u1 - 8.0).abs() < 1e-6);
+        assert!((u2 - u1) > (u9 - u8) && (u9 - u8) > (u16 - u15));
+
+        // Feed ONLY branching-tree verify observations (s > 0) at post-L2-fix Qwen4 timings
+        // across widths T=8, 12, 16 (zero s==0 linear-chain observations!).
+        // Previously `verify_ms[8..15]` stayed frozen on stale 2.13x..2.90x priors whenever s > 0.
+        let obs = [(8usize, 2usize, 36.0f64), (12, 3, 44.0), (16, 4, 51.0)];
+        for _ in 0..25 {
+            for &(w, s, ms) in &obs {
+                cost.observe_verify_tree(w, s, ms);
+            }
+        }
+        assert!(cost.calibrated);
+        for &(w, s, ms) in &obs {
+            let pred_tree = cost.predict_verify_tree_ms(w, s);
+            let pred_chain = cost.predict_verify_ms(w);
+            assert!(
+                (pred_tree - ms).abs() < 2.5,
+                "branching calibration drifted at T={w},s={s}: pred={pred_tree:.2}ms vs obs={ms:.2}ms"
+            );
+            assert!(
+                pred_tree < pred_chain,
+                "branching tree must keep sibling MoE overlap discount at T={w},s={s}: tree={pred_tree:.2}ms >= chain={pred_chain:.2}ms"
+            );
+        }
+        // Reset cleanly restores the cold-start 256E/top-8 prior.
+        cost.reset();
+        assert!(!cost.calibrated);
+        assert_eq!(cost.inner().n_expert(), 256);
+        assert_eq!(cost.inner().n_expert_used(), 8);
+    }
+
+    #[test]
+    fn qwen4_2d_tree_dp_hybrid_dflash2_ouroboros_sam_invariants() {
+        let mut cost = Qwen4SpecCost::new();
+        // Realistic post-L2-fix Qwen4 concave timings (ms).
+        for _ in 0..10 {
+            cost.observe_verify(1, 24.0);
+            cost.observe_verify(8, 44.0);
+            cost.observe_verify(16, 58.0);
+        }
+        cost.observe_draft(4.0);
+
+        // Start from a DFlash2 neural candidate tree whose deep tail (depths 4..7) has very low EV.
+        let mut cand = model::dflash::CandidateTree::root_only(10);
+        let n1 = cand.push(0, 20, 0.88).unwrap();
+        let n2 = cand.push(n1, 30, 0.72).unwrap();
+        let n3 = cand.push(n2, 40, 0.45).unwrap();
+        let n4 = cand.push(n3, 50, 0.04).unwrap();
+        let n5 = cand.push(n4, 60, 0.01).unwrap();
+        let n6 = cand.push(n5, 70, 0.005).unwrap();
+        let _n7 = cand.push(n6, 80, 0.002).unwrap();
+
+        // Graft high-EV SAM + Ouroboros + TokenRecycler branches into `CandidateTree` (> 16 total!).
+        assert!(merge_history_into_candidate_tree(
+            &mut cand,
+            &[901, 902, 903, 904, 905, 906],
+            HybridHintSource::Sam { min_match_tier: 4 },
+            model::dflash::TREE_DP_MAX_CAND,
+        ));
+
+        let mut ouro = model::dflash::OuroborosPool::new();
+        ouro.harvest_verify_linear(&[9, 10, 501, 502, 503, 504], &[10, 501, 502, 503, 504, 505]);
+        let mut recycler = model::dflash::TokenRecycler::new();
+        recycler.observe_verify(&[10, 601, 602], &[601, 602, 603]);
+
+        assert!(
+            model::dflash::merge_recycled_into_candidate_tree(
+                &ouro,
+                &recycler,
+                Some(9),
+                10,
+                model::dflash::TREE_DP_MAX_CAND,
+                &mut cand,
+            ) > 0
         );
-        let kept = cost.prune_dflash2_tree(
-            vtree.len,
-            &vtree.parents[..vtree.len],
-            &vtree.survivals[..vtree.len],
+        assert!(cand.len > 16 && cand.len <= model::dflash::TREE_DP_MAX_CAND);
+
+        // Exact 2D Tree-DP selects the optimal <= 16-node VerifyTree, dropping the dead neural
+        // tail (50/60/70/80) while retaining the high-EV neural prefix + SAM + Ouroboros branches!
+        let sel = cost.select_optimal_subtree_2d(&cand, qwen4exp::mtp_graph::MAX_VERIFY, 1.0, 0.0);
+        let vtree = VerifyTree::from_selected(&sel);
+        assert_verify_tree_invariants(&vtree, 10, qwen4exp::mtp_graph::MAX_VERIFY);
+        assert!(vtree.is_branching());
+        assert!(vtree.tokens[1..vtree.len].contains(&20));
+        assert!(vtree.tokens[1..vtree.len].contains(&901));
+        assert!(vtree.tokens[1..vtree.len].contains(&501));
+        assert!(
+            !vtree.tokens[1..vtree.len].contains(&80),
+            "2D Tree-DP must drop negative-EV neural depth-7 leaf (s=0.002)"
         );
-        assert!(kept >= 8 && kept <= vtree.len);
+
+        // Explicit `OXE_DFLASH2_CONF_THRESH` fallback also preserves every VerifyTree invariant.
+        let v_thresh = VerifyTree::from_candidate_conf_thresh(&cand, 16, 0.50);
+        assert_verify_tree_invariants(&v_thresh, 10, 16);
+        for i in 2..v_thresh.len {
+            assert!(v_thresh.raw_survivals[i] >= 0.50 - 1e-6);
+        }
+    }
+
+    #[test]
+    fn qwen4_conditional_2block_chaining_and_exact_budget_cap() {
+        // 1. Verify conditional 2-block gate (`OXE_SPEC_2BLOCK` + budget >= 12 + S_7 >= 0.55).
+        assert!(!model::dflash::should_chain_second_block(
+            false, false, 16, 0.80
+        ));
+        assert!(!model::dflash::should_chain_second_block(
+            true, true, 16, 0.80
+        ));
+        assert!(!model::dflash::should_chain_second_block(
+            true, false, 11, 0.80
+        ));
+        assert!(!model::dflash::should_chain_second_block(
+            true, false, 16, 0.40
+        ));
+        assert!(model::dflash::should_chain_second_block(
+            true, false, 12, 0.55
+        ));
+        assert!(model::dflash::should_chain_second_block(
+            true, false, 16, 0.75
+        ));
+
+        // 2. Build Block 1 (depths 1..=7 plus a runner-up sibling at depth 1) with high S_7 = 0.74.
+        let mut cand = model::dflash::CandidateTree::root_only(1000);
+        let mut par = 0usize;
+        let b1_survs = [0.96f32, 0.93, 0.89, 0.85, 0.81, 0.78, 0.74];
+        for (i, &s) in b1_survs.iter().enumerate() {
+            par = cand.push(par, 1001 + i as u32, s).unwrap();
+        }
+        // Add a secondary Block 1 sibling so `d7_idx` is checked via `best_node_at_depth(7)`.
+        let _alt = cand.push(0, 2001, 0.20).unwrap();
+
+        let (d7_idx, d7_tok, s7) = cand.best_node_at_depth(7).expect("depth-7 leaf");
+        assert_eq!(d7_tok, 1007);
+        assert!((s7 - 0.74).abs() < 1e-6);
+        assert!(model::dflash::should_chain_second_block(
+            true, false, 16, s7
+        ));
+
+        // 3. Attach Block 2 (7 tokens, depths 8..=14) scaled by S_7.
+        let b2_toks = [1008u32, 1009, 1010, 1011, 1012, 1013, 1014];
+        let b2_rel = [0.95f32, 0.91, 0.87, 0.83, 0.79, 0.75, 0.71];
+        let added = cand.chain_linear_block2(d7_idx, &b2_toks, &b2_rel);
+        assert_eq!(added, 7);
+
+        // Verify depths 1..=14 exist with strictly monotonic parent->child raw_survivals and exact S_7 scaling.
+        let mut seen_depths = [false; 15];
+        seen_depths[0] = true;
+        for i in 1..cand.len {
+            let p = cand.parents[i];
+            assert!(p >= 0 && (p as usize) < i);
+            let d = cand.depth[i] as usize;
+            assert_eq!(d, cand.depth[p as usize] as usize + 1);
+            assert!(cand.raw_survivals[i] <= cand.raw_survivals[p as usize] + 1e-6);
+            if d <= 14 {
+                seen_depths[d] = true;
+            }
+        }
+        assert!(
+            seen_depths.iter().all(|&x| x),
+            "expected full depths 0..=14"
+        );
+        let (_, d14_tok, s14) = cand.best_node_at_depth(14).expect("depth-14 leaf");
+        assert_eq!(d14_tok, 1014);
+        assert!((s14 - s7 * b2_rel[6]).abs() < 1e-5);
+
+        // 4. Calibrate concave 256E/top-8 cost model and verify 2D Tree-DP exploits T=10..15
+        //    under `max_verify = 16` AND strictly respects `max_verify = 12`!
+        let mut cost = Qwen4SpecCost::new();
+        for _ in 0..10 {
+            cost.observe_verify(1, 24.0);
+            cost.observe_verify(8, 42.0);
+            cost.observe_verify(16, 56.0);
+        }
+        cost.observe_draft(4.0);
+
+        let sel16 = cost.select_optimal_subtree_2d(&cand, 16, 1.0, 4.0);
+        let vt16 = VerifyTree::from_selected(&sel16);
+        assert_verify_tree_invariants(&vt16, 1000, 16);
+        assert!(
+            sel16.max_depth() >= 10 && vt16.len >= 11 && vt16.len <= 16,
+            "2-block chain should unlock depth >= 10 under budget=16 (got len={}, max_depth={})",
+            vt16.len,
+            sel16.max_depth()
+        );
+
+        let sel12 = cost.select_optimal_subtree_2d(&cand, 12, 1.0, 4.0);
+        let vt12 = VerifyTree::from_selected(&sel12);
+        assert_verify_tree_invariants(&vt12, 1000, 12);
+        assert!(
+            vt12.len <= 12 && sel12.max_depth() >= 9,
+            "2-block chain must respect max_verify=12 while extending past Block 1 (len={}, max_depth={})",
+            vt12.len,
+            sel12.max_depth()
+        );
     }
 }
