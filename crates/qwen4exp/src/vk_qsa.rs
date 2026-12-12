@@ -100,7 +100,7 @@ mod imp {
     use super::{fg_set_vk_qsa_fn, VkQsaPending};
     use crate::graph::{GraphCtx, VkQsaSubmitFn, VkQsaWaitFn};
     use std::cell::UnsafeCell;
-    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::OnceLock;
@@ -111,6 +111,39 @@ mod imp {
     const Q4_0_BLK_BYTES: usize = 18;
     const Q8_0_NBLK: usize = QSA_HEAD_D / 32; // 8
     const Q8_0_ROW_BYTES: usize = Q8_0_NBLK * Q8_0_BLK_BYTES; // 272
+
+    /// Number of per-layer KV cache slots matching Qwen4-35B-A3B's 10 full-attention QSA layers.
+    const KV_CACHE_SLOTS: usize = 10;
+    /// Maximum KV length cached across multiple layer slots before collapsing to 1 shared slot.
+    const MAX_CACHED_KV_LEN: usize = 32_768;
+    /// Total Vulkan KV buffer pool budget (~204 MiB) across all cached QSA layer slots:
+    /// - n_kv <=  4096: 10 slots x  4.25 MiB =  42.5 MiB
+    /// - n_kv <=  8192: 10 slots x  8.50 MiB =  85.0 MiB
+    /// - n_kv <= 12288: 10 slots x 12.75 MiB = 127.5 MiB
+    /// - n_kv <= 16384: 10 slots x 17.00 MiB = 170.0 MiB
+    /// - 16384 < n_kv <= 32768: pinned slots + 1 rotating slot within 204 MiB (zero LRU thrashing)
+    /// - n_kv >  32768: 1 shared slot (releases slots 1..9 so RSS stays small)
+    const MAX_KV_POOL_BYTES: usize = 204 * 1024 * 1024;
+
+    const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: u32 = 1000072000;
+    const VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: u32 = 1000178000;
+    const VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT: u32 = 1000178001;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT: u32 = 1000178002;
+    const VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: u32 = 0x0000_0080;
+    const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
+    const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x0000_0008;
+    const VK_EXT_EXTERNAL_MEMORY_HOST_NAME: &str = "VK_EXT_external_memory_host";
+
+    fn parse_vk_zerocopy_env(val: Option<&str>) -> bool {
+        match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("0") | Some("false") | Some("off") => false,
+            _ => true,
+        }
+    }
+
+    fn zerocopy_enabled_from_env() -> bool {
+        parse_vk_zerocopy_env(std::env::var("OXE_VK_ZEROCOPY").ok().as_deref())
+    }
 
     // GLSL source (reproduce SPIR-V with: `glslc --target-env=vulkan1.2 -O vk_qsa.comp -o vk_qsa.spv`):
     //
@@ -4020,6 +4053,44 @@ mod imp {
         p_next: *const c_void,
         flags: VkFlags,
     }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VkExtensionProperties {
+        extension_name: [c_char; 256],
+        spec_version: u32,
+    }
+    #[repr(C)]
+    struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+        s_type: u32,
+        p_next: *mut c_void,
+        min_imported_host_pointer_alignment: VkDeviceSize,
+    }
+    #[repr(C)]
+    struct VkExternalMemoryBufferCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        handle_types: VkFlags,
+    }
+    #[repr(C)]
+    struct VkImportMemoryHostPointerInfoEXT {
+        s_type: u32,
+        p_next: *const c_void,
+        handle_type: VkFlags,
+        p_host_pointer: *mut c_void,
+    }
+    #[repr(C)]
+    struct VkMemoryHostPointerPropertiesEXT {
+        s_type: u32,
+        p_next: *mut c_void,
+        memory_type_bits: u32,
+    }
+
+    type PfnVkGetMemoryHostPointerPropertiesEXT = unsafe extern "C" fn(
+        VkDevice,
+        VkFlags,
+        *const c_void,
+        *mut VkMemoryHostPointerPropertiesEXT,
+    ) -> i32;
 
     #[repr(C)]
     struct PushConstants {
@@ -4052,6 +4123,15 @@ mod imp {
             Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2)>,
         vkGetPhysicalDeviceProperties2:
             Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2)>,
+        vkEnumerateDeviceExtensionProperties: Option<
+            unsafe extern "C" fn(
+                VkPhysicalDevice,
+                *const c_char,
+                *mut u32,
+                *mut VkExtensionProperties,
+            ) -> i32,
+        >,
+        vkGetDeviceProcAddr: Option<unsafe extern "C" fn(VkDevice, *const c_char) -> *const c_void>,
         vkCreateDevice: unsafe extern "C" fn(
             VkPhysicalDevice,
             *const VkDeviceCreateInfo,
@@ -4223,6 +4303,24 @@ mod imp {
                         Some(std::mem::transmute(p))
                     }
                 },
+                vkEnumerateDeviceExtensionProperties: {
+                    let cs = CString::new("vkEnumerateDeviceExtensionProperties").unwrap();
+                    let p = libc::dlsym(lib, cs.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute(p))
+                    }
+                },
+                vkGetDeviceProcAddr: {
+                    let cs = CString::new("vkGetDeviceProcAddr").unwrap();
+                    let p = libc::dlsym(lib, cs.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute(p))
+                    }
+                },
                 vkCreateDevice: sym!(vkCreateDevice),
                 vkDestroyDevice: sym!(vkDestroyDevice),
                 vkGetDeviceQueue: sym!(vkGetDeviceQueue),
@@ -4333,6 +4431,283 @@ mod imp {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct ExtMemHost {
+        min_align: usize,
+        get_host_ptr_props: PfnVkGetMemoryHostPointerPropertiesEXT,
+        mem_type_count: u32,
+        mem_type_flags: [VkFlags; 32],
+    }
+
+    /// True when `[ptr, ptr + byte_len)` can be imported safely via `VK_EXT_external_memory_host`
+    /// without touching a single byte outside the caller's slice.
+    #[inline]
+    pub(crate) const fn host_import_eligible(
+        ptr: usize,
+        byte_len: usize,
+        min_align: usize,
+    ) -> bool {
+        ptr != 0
+            && byte_len > 0
+            && min_align > 0
+            && min_align.is_power_of_two()
+            && (ptr & (min_align - 1)) == 0
+            && (byte_len & (min_align - 1)) == 0
+    }
+
+    struct VkHostBuf {
+        buf: VkBuffer,
+        mem: VkDeviceMemory,
+        size: VkDeviceSize,
+    }
+
+    impl VkHostBuf {
+        unsafe fn try_import(
+            f: &VkFns,
+            dev: VkDevice,
+            ext: &ExtMemHost,
+            ptr: *const c_void,
+            byte_len: usize,
+        ) -> Option<Self> {
+            if !host_import_eligible(ptr as usize, byte_len, ext.min_align) {
+                return None;
+            }
+            let mut hp = VkMemoryHostPointerPropertiesEXT {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+                p_next: null_mut(),
+                memory_type_bits: 0,
+            };
+            if (ext.get_host_ptr_props)(
+                dev,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                ptr,
+                &mut hp,
+            ) != 0
+                || hp.memory_type_bits == 0
+            {
+                return None;
+            }
+
+            let embci = VkExternalMemoryBufferCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                p_next: null(),
+                handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            };
+            let bci = VkBufferCreateInfo {
+                s_type: 12,
+                p_next: (&embci as *const VkExternalMemoryBufferCreateInfo).cast(),
+                flags: 0,
+                size: byte_len as VkDeviceSize,
+                usage: 0x80,
+                sharing_mode: 0,
+                queue_family_index_count: 0,
+                p_queue_family_indices: null(),
+            };
+            let mut buf: VkBuffer = 0;
+            if (f.vkCreateBuffer)(dev, &bci, null(), &mut buf) != 0 {
+                return None;
+            }
+            let mut mr = VkMemoryRequirements::default();
+            (f.vkGetBufferMemoryRequirements)(dev, buf, &mut mr);
+            if mr.size > byte_len as VkDeviceSize || mr.alignment > ext.min_align as VkDeviceSize {
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            }
+            let valid_bits = mr.memory_type_bits & hp.memory_type_bits;
+            let n_types = ext.mem_type_count.min(32) as usize;
+            let want_cached =
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            let mem_idx = (0..n_types)
+                .find(|&i| {
+                    (valid_bits & (1u32 << i)) != 0
+                        && (ext.mem_type_flags[i] & want_cached) == want_cached
+                })
+                .or_else(|| {
+                    (0..n_types).find(|&i| {
+                        (valid_bits & (1u32 << i)) != 0
+                            && (ext.mem_type_flags[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                == VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                    })
+                });
+            let Some(mem_idx) = mem_idx else {
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            };
+            let import_info = VkImportMemoryHostPointerInfoEXT {
+                s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                p_next: null(),
+                handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                p_host_pointer: ptr as *mut c_void,
+            };
+            let mai = VkMemoryAllocateInfo {
+                s_type: 5,
+                p_next: (&import_info as *const VkImportMemoryHostPointerInfoEXT).cast(),
+                allocation_size: byte_len as VkDeviceSize,
+                memory_type_index: mem_idx as u32,
+            };
+            let mut mem: VkDeviceMemory = 0;
+            if (f.vkAllocateMemory)(dev, &mai, null(), &mut mem) != 0 {
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            }
+            if (f.vkBindBufferMemory)(dev, buf, mem, 0) != 0 {
+                (f.vkFreeMemory)(dev, mem, null());
+                (f.vkDestroyBuffer)(dev, buf, null());
+                return None;
+            }
+            Some(Self {
+                buf,
+                mem,
+                size: byte_len as VkDeviceSize,
+            })
+        }
+
+        unsafe fn destroy(&self, f: &VkFns, dev: VkDevice) {
+            (f.vkFreeMemory)(dev, self.mem, null());
+            (f.vkDestroyBuffer)(dev, self.buf, null());
+        }
+    }
+
+    #[inline]
+    fn round_kv_stride(n_kv: usize) -> usize {
+        if n_kv <= 4096 {
+            4096
+        } else if n_kv <= 8192 {
+            8192
+        } else if n_kv <= 12288 {
+            12288
+        } else if n_kv <= 16384 {
+            16384
+        } else if n_kv <= 24576 {
+            24576
+        } else if n_kv <= 32768 {
+            32768
+        } else {
+            n_kv.next_multiple_of(1024)
+        }
+    }
+
+    #[inline]
+    fn kv_slot_pool_limit(n_kvh: usize, n_kv: usize, target_stride: usize) -> usize {
+        if n_kv > MAX_CACHED_KV_LEN {
+            return 1;
+        }
+        let per_slot_bytes = n_kvh
+            .saturating_mul(target_stride)
+            .saturating_mul(2 * QSA_HEAD_D + 2 * Q8_0_NBLK * 2);
+        if per_slot_bytes == 0 {
+            return KV_CACHE_SLOTS;
+        }
+        (MAX_KV_POOL_BYTES / per_slot_bytes).clamp(1, KV_CACHE_SLOTS)
+    }
+
+    struct VkKvBufs {
+        buf_kq: VkBuf,
+        buf_ks: VkBuf,
+        buf_vq: VkBuf,
+        buf_vs: VkBuf,
+        h_kv: usize,
+        kv_stride: usize,
+    }
+
+    impl VkKvBufs {
+        unsafe fn new(
+            f: &VkFns,
+            dev: VkDevice,
+            mem_idx: u32,
+            h_kv: usize,
+            kv_stride: usize,
+        ) -> Result<Self, String> {
+            let rows = h_kv.max(1) * kv_stride.max(1);
+            let kq_sz = (rows * QSA_HEAD_D) as VkDeviceSize;
+            let ks_sz = (rows * Q8_0_NBLK * 2) as VkDeviceSize;
+            let buf_kq = VkBuf::new(f, dev, mem_idx, kq_sz)?;
+            let buf_ks = match VkBuf::new(f, dev, mem_idx, ks_sz) {
+                Ok(b) => b,
+                Err(e) => {
+                    buf_kq.destroy(f, dev);
+                    return Err(e);
+                }
+            };
+            let buf_vq = match VkBuf::new(f, dev, mem_idx, kq_sz) {
+                Ok(b) => b,
+                Err(e) => {
+                    buf_ks.destroy(f, dev);
+                    buf_kq.destroy(f, dev);
+                    return Err(e);
+                }
+            };
+            let buf_vs = match VkBuf::new(f, dev, mem_idx, ks_sz) {
+                Ok(b) => b,
+                Err(e) => {
+                    buf_vq.destroy(f, dev);
+                    buf_ks.destroy(f, dev);
+                    buf_kq.destroy(f, dev);
+                    return Err(e);
+                }
+            };
+            Ok(Self {
+                buf_kq,
+                buf_ks,
+                buf_vq,
+                buf_vs,
+                h_kv,
+                kv_stride,
+            })
+        }
+
+        /// Migrate already-unpacked `[0..synced_kv)` rows per KV head into a larger `kv_stride`
+        /// buffer so stride growth (e.g. 4096 -> 8192 -> 16384) preserves the incremental KV cache.
+        unsafe fn copy_prefix_from(&self, old: &Self, synced_kv: usize) {
+            if synced_kv == 0 || old.h_kv != self.h_kv {
+                return;
+            }
+            let n_rows = synced_kv.min(old.kv_stride).min(self.kv_stride);
+            let q_bytes = n_rows * QSA_HEAD_D;
+            let s_bytes = n_rows * Q8_0_NBLK * 2;
+            for g in 0..self.h_kv {
+                let old_q_off = g * old.kv_stride * QSA_HEAD_D;
+                let new_q_off = g * self.kv_stride * QSA_HEAD_D;
+                std::ptr::copy_nonoverlapping(
+                    (old.buf_kq.ptr as *const u8).add(old_q_off),
+                    (self.buf_kq.ptr as *mut u8).add(new_q_off),
+                    q_bytes,
+                );
+                std::ptr::copy_nonoverlapping(
+                    (old.buf_vq.ptr as *const u8).add(old_q_off),
+                    (self.buf_vq.ptr as *mut u8).add(new_q_off),
+                    q_bytes,
+                );
+                let old_s_off = g * old.kv_stride * Q8_0_NBLK * 2;
+                let new_s_off = g * self.kv_stride * Q8_0_NBLK * 2;
+                std::ptr::copy_nonoverlapping(
+                    (old.buf_ks.ptr as *const u8).add(old_s_off),
+                    (self.buf_ks.ptr as *mut u8).add(new_s_off),
+                    s_bytes,
+                );
+                std::ptr::copy_nonoverlapping(
+                    (old.buf_vs.ptr as *const u8).add(old_s_off),
+                    (self.buf_vs.ptr as *mut u8).add(new_s_off),
+                    s_bytes,
+                );
+            }
+        }
+
+        unsafe fn destroy(&self, f: &VkFns, dev: VkDevice) {
+            self.buf_vs.destroy(f, dev);
+            self.buf_vq.destroy(f, dev);
+            self.buf_ks.destroy(f, dev);
+            self.buf_kq.destroy(f, dev);
+        }
+    }
+
+    #[derive(Default)]
+    struct KvSlot {
+        bufs: Option<VkKvBufs>,
+        sync: KvSyncCache,
+        last_used: u64,
+    }
+
     #[derive(Default)]
     #[repr(align(128))]
     struct CacheLine<T>(T);
@@ -4376,7 +4751,6 @@ mod imp {
         v_nb1: usize,
         v_nb2: usize,
         n_kvh: usize,
-        n_kv_stride: usize,
         v_q40: bool,
         synced_kv: usize,
         fp: [u64; 8],
@@ -4385,6 +4759,13 @@ mod imp {
     impl KvSyncCache {
         #[inline]
         fn invalidate(&mut self) {
+            self.synced_kv = 0;
+        }
+
+        #[inline]
+        fn clear(&mut self) {
+            self.k_data = 0;
+            self.v_data = 0;
             self.synced_kv = 0;
         }
 
@@ -4403,16 +4784,26 @@ mod imp {
                 return [0u64; 8];
             }
             let last = synced_kv - 1;
-            let pos = [0, synced_kv / 3, (synced_kv * 2) / 3, last];
+            let pos = [
+                0,
+                1.min(last),
+                last / 6,
+                last / 3,
+                last / 2,
+                (last * 2) / 3,
+                (last * 5) / 6,
+                last,
+            ];
             let mut out = [0u64; 8];
             for (i, &p) in pos.iter().enumerate() {
                 let g = i % n_kvh;
                 let kp = k_data.add(g * k_nb2 + p * k_nb1);
                 let vp = v_data.add(g * v_nb2 + p * v_nb1);
-                out[i] = std::ptr::read_unaligned(kp as *const u64)
+                let kh = std::ptr::read_unaligned(kp as *const u64)
                     ^ std::ptr::read_unaligned(kp.add(8) as *const u64).rotate_left(17);
-                out[4 + i] = std::ptr::read_unaligned(vp as *const u64)
+                let vh = std::ptr::read_unaligned(vp as *const u64)
                     ^ std::ptr::read_unaligned(vp.add(8) as *const u64).rotate_left(23);
+                out[i] = kh ^ vh.rotate_left(31);
             }
             out
         }
@@ -4427,7 +4818,6 @@ mod imp {
             v_nb1: usize,
             v_nb2: usize,
             n_kvh: usize,
-            n_kv_stride: usize,
             v_q40: bool,
             max_kv_used: usize,
         ) -> usize {
@@ -4440,7 +4830,6 @@ mod imp {
                 && self.v_nb1 == v_nb1
                 && self.v_nb2 == v_nb2
                 && self.n_kvh == n_kvh
-                && self.n_kv_stride == n_kv_stride
                 && self.v_q40 == v_q40
             {
                 let cur_fp = Self::compute_fp(
@@ -4470,7 +4859,6 @@ mod imp {
             v_nb1: usize,
             v_nb2: usize,
             n_kvh: usize,
-            n_kv_stride: usize,
             v_q40: bool,
             synced_kv: usize,
         ) {
@@ -4481,7 +4869,6 @@ mod imp {
             self.v_nb1 = v_nb1;
             self.v_nb2 = v_nb2;
             self.n_kvh = n_kvh;
-            self.n_kv_stride = n_kv_stride;
             self.v_q40 = v_q40;
             self.synced_kv = synced_kv;
             self.fp =
@@ -4489,14 +4876,55 @@ mod imp {
         }
     }
 
+    #[repr(align(128))]
+    struct UnionWorkerScratch {
+        seen: Vec<u8>,
+        base_pos: Vec<i32>,
+        extra_pos: Vec<i32>,
+        merged: Vec<i32>,
+        solo_buf: [Vec<u32>; 4],
+        pm: Vec<[u32; 2]>,
+        meta8: Vec<[u32; 8]>,
+        meta2: Vec<[u32; 2]>,
+        max_kv_used: usize,
+        g0: usize,
+        g1: usize,
+        pm_off: usize,
+    }
+
+    impl Default for UnionWorkerScratch {
+        fn default() -> Self {
+            Self {
+                seen: Vec::new(),
+                base_pos: Vec::with_capacity(2060),
+                extra_pos: Vec::with_capacity(2060),
+                merged: Vec::with_capacity(4120),
+                solo_buf: std::array::from_fn(|_| Vec::with_capacity(1024)),
+                pm: Vec::new(),
+                meta8: Vec::new(),
+                meta2: Vec::new(),
+                max_kv_used: 0,
+                g0: 0,
+                g1: 0,
+                pm_off: 0,
+            }
+        }
+    }
+
     #[derive(Default)]
     struct MtQsaState {
         ok: bool,
+        union_start: usize,
+        union_n_grp: usize,
+        union_scratch_ptr: usize,
+        kv_slot: usize,
+        kv_stride: usize,
         kv_begin: usize,
         kv_end: usize,
+        q_zc: bool,
+        out_zc: bool,
         pending_rows: usize,
         pending_heads: usize,
-        kv_sync: KvSyncCache,
     }
 
     /// Split one Q8_0 row (256 dims = 8 blocks of 34 bytes) into aligned int8 payload (256 B) + 8 f16 scales (16 B).
@@ -4528,23 +4956,25 @@ mod imp {
 
     struct VkQsaBufs {
         buf_q: VkBuf,
-        buf_kq: VkBuf,
-        buf_ks: VkBuf,
-        buf_vq: VkBuf,
-        buf_vs: VkBuf,
         buf_umeta: VkBuf,
         buf_upm: VkBuf,
         buf_out: VkBuf,
     }
 
-    /// Adreno Vulkan 1.2 Zero-Copy QSA FlashAttention engine (`D=256, GQA=8, Q8_0 KV`).
+    /// Adreno Vulkan 1.2/1.3 Zero-Copy QSA FlashAttention engine (`D=256, GQA=8, Q8_0/Q4_0 KV`).
     pub struct Qwen4VkQsa {
         f: VkFns,
         inst: VkInstance,
         dev: VkDevice,
         queue: VkQueue,
         mem_idx: u32,
+        ext_mem_host: Option<ExtMemHost>,
+        zerocopy_enabled: bool,
         bufs: UnsafeCell<VkQsaBufs>,
+        kv_slots: UnsafeCell<[KvSlot; KV_CACHE_SLOTS]>,
+        kv_tick: UnsafeCell<u64>,
+        in_flight_zc: UnsafeCell<Vec<VkHostBuf>>,
+        last_bound: UnsafeCell<[(VkBuffer, VkDeviceSize); 8]>,
         shader: VkShaderModule,
         shader_dense: VkShaderModule,
         dsl: VkDescriptorSetLayout,
@@ -4556,17 +4986,22 @@ mod imp {
         cpool: VkCommandPool,
         cb: VkCommandBuffer,
         fence: VkFence,
-        seen_mask: UnsafeCell<Vec<u8>>,
+        union_scratch: UnsafeCell<Vec<UnionWorkerScratch>>,
         bar: SpinBarrier,
         mt: UnsafeCell<MtQsaState>,
         failed: AtomicBool,
         in_flight: AtomicBool,
         use_dp4a: bool,
         last_n_grp: AtomicUsize,
+        kv_cache_hits: AtomicU64,
+        kv_cache_misses: AtomicU64,
+        kv_rows_unpacked: AtomicU64,
+        kv_rows_skipped: AtomicU64,
     }
 
     // SAFETY: Multi-threaded `flash_graph.cpp` calls synchronize through `bar` (only `ith == 0`
-    // mutates buffers/descriptors/queue). Direct Rust callers hold `&mut Qwen4VkQsa`.
+    // mutates buffers/descriptors/queue; workers only touch disjoint `union_scratch[ith]` and
+    // disjoint output ranges). Direct Rust callers hold `&mut Qwen4VkQsa`.
     unsafe impl Send for Qwen4VkQsa {}
     unsafe impl Sync for Qwen4VkQsa {}
 
@@ -4576,6 +5011,9 @@ mod imp {
                 if self.in_flight.load(Ordering::Acquire) {
                     let _ = (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 10_000_000_000);
                     self.in_flight.store(false, Ordering::Release);
+                }
+                for hb in (*self.in_flight_zc.get()).drain(..) {
+                    hb.destroy(&self.f, self.dev);
                 }
                 (self.f.vkDestroyFence)(self.dev, self.fence, null());
                 (self.f.vkDestroyCommandPool)(self.dev, self.cpool, null());
@@ -4590,14 +5028,15 @@ mod imp {
                     (self.f.vkDestroyShaderModule)(self.dev, self.shader_dense, null());
                 }
                 (self.f.vkDestroyShaderModule)(self.dev, self.shader, null());
+                for slot in (*self.kv_slots.get()).iter_mut() {
+                    if let Some(kb) = slot.bufs.take() {
+                        kb.destroy(&self.f, self.dev);
+                    }
+                }
                 let b = &*self.bufs.get();
                 b.buf_out.destroy(&self.f, self.dev);
                 b.buf_upm.destroy(&self.f, self.dev);
                 b.buf_umeta.destroy(&self.f, self.dev);
-                b.buf_vs.destroy(&self.f, self.dev);
-                b.buf_vq.destroy(&self.f, self.dev);
-                b.buf_ks.destroy(&self.f, self.dev);
-                b.buf_kq.destroy(&self.f, self.dev);
                 b.buf_q.destroy(&self.f, self.dev);
                 (self.f.vkDestroyDevice)(self.dev, null());
                 (self.f.vkDestroyInstance)(self.inst, null());
@@ -4768,6 +5207,61 @@ mod imp {
                 storage_push_constant_16: 0,
                 storage_input_output_16: 0,
             };
+            // Probe `VK_EXT_external_memory_host` support when `OXE_VK_ZEROCOPY` is enabled.
+            // ICDs that advertise it get zero-copy host-pointer import for contiguous Q & Out;
+            // ICDs without it (e.g. Mesa Turnip 26.x) fall back cleanly to coherent staging.
+            let zerocopy_enabled = zerocopy_enabled_from_env();
+            let mut host_mem_min_align: usize = 0;
+            if zerocopy_enabled {
+                if let (Some(enum_ext), Some(get_p2), Some(_)) = (
+                    f.vkEnumerateDeviceExtensionProperties,
+                    f.vkGetPhysicalDeviceProperties2,
+                    f.vkGetDeviceProcAddr,
+                ) {
+                    let mut n_ext = 0u32;
+                    if enum_ext(pdev, null(), &mut n_ext, null_mut()) == 0 && n_ext > 0 {
+                        let mut exts = vec![
+                            VkExtensionProperties {
+                                extension_name: [0; 256],
+                                spec_version: 0,
+                            };
+                            n_ext as usize
+                        ];
+                        if enum_ext(pdev, null(), &mut n_ext, exts.as_mut_ptr()) == 0 {
+                            let has_ext = exts[..n_ext as usize].iter().any(|e| {
+                                CStr::from_ptr(e.extension_name.as_ptr())
+                                    .to_str()
+                                    .map(|s| s == VK_EXT_EXTERNAL_MEMORY_HOST_NAME)
+                                    .unwrap_or(false)
+                            });
+                            if has_ext {
+                                let mut emhp = VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+                                    s_type:
+                                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+                                    p_next: null_mut(),
+                                    min_imported_host_pointer_alignment: 0,
+                                };
+                                let mut p2 = VkPhysicalDeviceProperties2 {
+                                    s_type: 1000059001,
+                                    p_next: (&mut emhp
+                                        as *mut VkPhysicalDeviceExternalMemoryHostPropertiesEXT)
+                                        .cast(),
+                                    raw: [0u8; 1024],
+                                };
+                                get_p2(pdev, &mut p2);
+                                let align = emhp.min_imported_host_pointer_alignment as usize;
+                                if align > 0 && align.is_power_of_two() {
+                                    host_mem_min_align = align;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let ext_host_cstr = CString::new(VK_EXT_EXTERNAL_MEMORY_HOST_NAME).unwrap();
+            let ext_ptrs = [ext_host_cstr.as_ptr()];
+            let mut ext_host_active = host_mem_min_align > 0;
+
             let dci = VkDeviceCreateInfo {
                 s_type: 3,
                 p_next: (&f16s as *const VkPhysicalDevice16BitStorageFeatures).cast(),
@@ -4776,37 +5270,78 @@ mod imp {
                 p_queue_create_infos: &dqci,
                 layer_cnt: 0,
                 pp_layers: null(),
-                ext_cnt: 0,
-                pp_exts: null(),
+                ext_cnt: if ext_host_active { 1 } else { 0 },
+                pp_exts: if ext_host_active {
+                    ext_ptrs.as_ptr()
+                } else {
+                    null()
+                },
                 p_enabled_features: null(),
             };
             let mut dev: VkDevice = null_mut();
             if (f.vkCreateDevice)(pdev, &dci, null(), &mut dev) != 0 || dev.is_null() {
-                (f.vkDestroyInstance)(inst, null());
-                libc::dlclose(f.lib);
-                return Err("vk-qsa: vkCreateDevice (FP16 compute) failed".into());
+                if ext_host_active {
+                    ext_host_active = false;
+                    let dci_fb = VkDeviceCreateInfo {
+                        ext_cnt: 0,
+                        pp_exts: null(),
+                        ..dci
+                    };
+                    if (f.vkCreateDevice)(pdev, &dci_fb, null(), &mut dev) != 0 || dev.is_null() {
+                        (f.vkDestroyInstance)(inst, null());
+                        libc::dlclose(f.lib);
+                        return Err("vk-qsa: vkCreateDevice (FP16 compute) failed".into());
+                    }
+                } else {
+                    (f.vkDestroyInstance)(inst, null());
+                    libc::dlclose(f.lib);
+                    return Err("vk-qsa: vkCreateDevice (FP16 compute) failed".into());
+                }
             }
+            let ext_mem_host = if ext_host_active {
+                f.vkGetDeviceProcAddr.and_then(|get_pa| {
+                    let sym_name = CString::new("vkGetMemoryHostPointerPropertiesEXT").unwrap();
+                    let p = get_pa(dev, sym_name.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        let mut mem_type_flags = [0u32; 32];
+                        for (dst, mt) in mem_type_flags.iter_mut().zip(mp.memory_types.iter()) {
+                            *dst = mt.property_flags;
+                        }
+                        Some(ExtMemHost {
+                            min_align: host_mem_min_align,
+                            get_host_ptr_props: std::mem::transmute::<
+                                *const c_void,
+                                PfnVkGetMemoryHostPointerPropertiesEXT,
+                            >(p),
+                            mem_type_count: mp.memory_type_count,
+                            mem_type_flags,
+                        })
+                    }
+                })
+            } else {
+                None
+            };
             let mut queue: VkQueue = null_mut();
             (f.vkGetDeviceQueue)(dev, qfi, 0, &mut queue);
 
-            // Initial capacities sized for Qwen4 chunk (T=2048, H=16, H_kv=2, n_kv=8192).
+            // Initial capacities sized modestly (Q/Out for T=1024, KV slot 0 for n_kv=4096 = 4.25 MiB;
+            // slots 1..9 are allocated lazily on demand for each distinct QSA layer).
             let buf_q = VkBuf::new(
                 &f,
                 dev,
                 mem_idx,
-                (2048 * 16 * QSA_HEAD_D * 4) as VkDeviceSize,
+                (1024 * 16 * QSA_HEAD_D * 4) as VkDeviceSize,
             )?;
-            let buf_kq = VkBuf::new(&f, dev, mem_idx, (2 * 8192 * QSA_HEAD_D) as VkDeviceSize)?;
-            let buf_ks = VkBuf::new(&f, dev, mem_idx, (2 * 8192 * Q8_0_NBLK * 2) as VkDeviceSize)?;
-            let buf_vq = VkBuf::new(&f, dev, mem_idx, (2 * 8192 * QSA_HEAD_D) as VkDeviceSize)?;
-            let buf_vs = VkBuf::new(&f, dev, mem_idx, (2 * 8192 * Q8_0_NBLK * 2) as VkDeviceSize)?;
+            let kv0 = VkKvBufs::new(&f, dev, mem_idx, 2, 4096)?;
             let buf_umeta = VkBuf::new(&f, dev, mem_idx, (1024 * 32) as VkDeviceSize)?;
             let buf_upm = VkBuf::new(&f, dev, mem_idx, (512 * 4096 * 8) as VkDeviceSize)?;
             let buf_out = VkBuf::new(
                 &f,
                 dev,
                 mem_idx,
-                (2048 * 16 * QSA_HEAD_D * 4) as VkDeviceSize,
+                (1024 * 16 * QSA_HEAD_D * 4) as VkDeviceSize,
             )?;
 
             let spv_words = if use_dp4a {
@@ -4977,22 +5512,27 @@ mod imp {
                 return Err("vk-qsa: vkCreateFence failed".into());
             }
 
+            let mut kv_slots: [KvSlot; KV_CACHE_SLOTS] = std::array::from_fn(|_| KvSlot::default());
+            kv_slots[0].bufs = Some(kv0);
+
             let eng = Self {
                 f,
                 inst,
                 dev,
                 queue,
                 mem_idx,
+                ext_mem_host,
+                zerocopy_enabled,
                 bufs: UnsafeCell::new(VkQsaBufs {
                     buf_q,
-                    buf_kq,
-                    buf_ks,
-                    buf_vq,
-                    buf_vs,
                     buf_umeta,
                     buf_upm,
                     buf_out,
                 }),
+                kv_slots: UnsafeCell::new(kv_slots),
+                kv_tick: UnsafeCell::new(0),
+                in_flight_zc: UnsafeCell::new(Vec::with_capacity(2)),
+                last_bound: UnsafeCell::new([(0, 0); 8]),
                 shader,
                 shader_dense,
                 dsl,
@@ -5004,35 +5544,80 @@ mod imp {
                 cpool,
                 cb,
                 fence,
-                seen_mask: UnsafeCell::new(Vec::new()),
+                union_scratch: UnsafeCell::new(Vec::new()),
                 bar: SpinBarrier::default(),
                 mt: UnsafeCell::new(MtQsaState::default()),
                 failed: AtomicBool::new(false),
                 in_flight: AtomicBool::new(false),
                 use_dp4a,
                 last_n_grp: AtomicUsize::new(0),
+                kv_cache_hits: AtomicU64::new(0),
+                kv_cache_misses: AtomicU64::new(0),
+                kv_rows_unpacked: AtomicU64::new(0),
+                kv_rows_skipped: AtomicU64::new(0),
             };
-            eng.update_descriptors();
+            eng.bind_descriptors(0, None, None);
             Ok(eng)
         }
 
-        unsafe fn update_descriptors(&self) {
+        /// True if the live Vulkan ICD enabled `VK_EXT_external_memory_host`.
+        pub fn has_external_memory_host(&self) -> bool {
+            self.ext_mem_host.is_some()
+        }
+
+        /// True if `OXE_VK_ZEROCOPY` is enabled for this engine instance.
+        pub fn zerocopy_enabled(&self) -> bool {
+            self.zerocopy_enabled
+        }
+
+        unsafe fn destroy_in_flight_zc(&self) {
+            let zc = &mut *self.in_flight_zc.get();
+            if !zc.is_empty() {
+                for hb in zc.drain(..) {
+                    hb.destroy(&self.f, self.dev);
+                }
+                // Clear cached descriptor bindings so a recycled driver VkBuffer handle cannot alias.
+                *self.last_bound.get() = [(0, 0); 8];
+            }
+        }
+
+        unsafe fn bind_descriptors(
+            &self,
+            kv_slot: usize,
+            q_zc: Option<&VkHostBuf>,
+            out_zc: Option<&VkHostBuf>,
+        ) {
             let b = &*self.bufs.get();
-            let bufs = [
-                &b.buf_q,
-                &b.buf_kq,
-                &b.buf_ks,
-                &b.buf_vq,
-                &b.buf_vs,
-                &b.buf_umeta,
-                &b.buf_upm,
-                &b.buf_out,
+            let slots = &*self.kv_slots.get();
+            let kb = slots[kv_slot]
+                .bufs
+                .as_ref()
+                .expect("vk-qsa: selected KV slot must be allocated");
+            let pairs: [(VkBuffer, VkDeviceSize); 8] = [
+                match q_zc {
+                    Some(hb) => (hb.buf, hb.size),
+                    None => (b.buf_q.buf, b.buf_q.size),
+                },
+                (kb.buf_kq.buf, kb.buf_kq.size),
+                (kb.buf_ks.buf, kb.buf_ks.size),
+                (kb.buf_vq.buf, kb.buf_vq.size),
+                (kb.buf_vs.buf, kb.buf_vs.size),
+                (b.buf_umeta.buf, b.buf_umeta.size),
+                (b.buf_upm.buf, b.buf_upm.size),
+                match out_zc {
+                    Some(hb) => (hb.buf, hb.size),
+                    None => (b.buf_out.buf, b.buf_out.size),
+                },
             ];
+            let prev = &mut *self.last_bound.get();
+            if *prev == pairs {
+                return;
+            }
             let bis: [VkDescriptorBufferInfo; 8] =
                 std::array::from_fn(|i| VkDescriptorBufferInfo {
-                    buffer: bufs[i].buf,
+                    buffer: pairs[i].0,
                     offset: 0,
-                    range: bufs[i].size,
+                    range: pairs[i].1,
                 });
             let wds: [VkWriteDescriptorSet; 8] = std::array::from_fn(|i| VkWriteDescriptorSet {
                 s_type: 35,
@@ -5047,75 +5632,185 @@ mod imp {
                 p_texel_buffer_view: null(),
             });
             (self.f.vkUpdateDescriptorSets)(self.dev, 8, wds.as_ptr(), 0, null());
+            *prev = pairs;
         }
 
-        unsafe fn ensure_capacity(
+        unsafe fn ensure_non_kv_capacity(
             &self,
             t: usize,
             h: usize,
-            h_kv: usize,
-            n_kv: usize,
             n_grp: usize,
             total_u: usize,
+            need_q_staging: bool,
+            need_out_staging: bool,
         ) -> Result<(), String> {
             let q_need = (t * h * QSA_HEAD_D * 4) as VkDeviceSize;
-            let kq_need = (h_kv * n_kv * QSA_HEAD_D) as VkDeviceSize;
-            let ks_need = (h_kv * n_kv * Q8_0_NBLK * 2) as VkDeviceSize;
             let meta_need = (n_grp.max(1) * 32) as VkDeviceSize;
             let pm_need = (total_u.max(1) * 8) as VkDeviceSize;
 
             let mut changed = false;
-            let mut kv_changed = false;
             let b = &mut *self.bufs.get();
             macro_rules! grow {
-                ($field:ident, $need:expr, $is_kv:expr) => {
+                ($field:ident, $need:expr) => {
                     if b.$field.size < $need {
                         let new_sz = ($need * 3 / 2).max(4096);
                         let nb = VkBuf::new(&self.f, self.dev, self.mem_idx, new_sz)?;
                         b.$field.destroy(&self.f, self.dev);
                         b.$field = nb;
                         changed = true;
-                        if $is_kv {
-                            kv_changed = true;
-                        }
                     }
                 };
             }
-            grow!(buf_q, q_need, false);
-            grow!(buf_out, q_need, false);
-            grow!(buf_kq, kq_need, true);
-            grow!(buf_ks, ks_need, true);
-            grow!(buf_vq, kq_need, true);
-            grow!(buf_vs, ks_need, true);
-            grow!(buf_umeta, meta_need, false);
-            grow!(buf_upm, pm_need, false);
-
-            if kv_changed {
-                (*self.mt.get()).kv_sync.invalidate();
+            if need_q_staging {
+                grow!(buf_q, q_need);
             }
+            if need_out_staging {
+                grow!(buf_out, q_need);
+            }
+            grow!(buf_umeta, meta_need);
+            grow!(buf_upm, pm_need);
             if changed {
-                self.update_descriptors();
+                *self.last_bound.get() = [(0, 0); 8];
             }
             Ok(())
         }
 
-        /// Build union `(grp_meta, u_pm)` from compact selector rows (`row[0]=na, row[1..1+na]=pos`).
-        /// When DP4A is active, aligns 4-token groups to 4-token QSA pool boundaries, separates
-        /// `common` (`popcount >= 2`) from `solo` (`popcount == 1`), and caps imbalanced single-token
-        /// solo tails into `common` so parallel solo execution stays balanced.
-        /// Returns `(total_u, n_grp, max_kv_used)`.
+        /// Ensure slot 0 has enough capacity for direct (`submit_qsa` / `run_qsa`) KV staging and
+        /// invalidate slot 0's ggml cache metadata so subsequent ggml calls never read stale rows.
+        unsafe fn ensure_slot0_direct(&self, h_kv: usize, n_kv: usize) -> Result<(), String> {
+            let slots = &mut *self.kv_slots.get();
+            slots[0].sync.invalidate();
+            let need_rows = h_kv * n_kv;
+            let need_realloc = match slots[0].bufs.as_ref() {
+                Some(kb) => kb.h_kv * kb.kv_stride < need_rows,
+                None => true,
+            };
+            if need_realloc {
+                let stride = round_kv_stride(n_kv);
+                let nb = VkKvBufs::new(&self.f, self.dev, self.mem_idx, h_kv, stride)?;
+                if let Some(old) = slots[0].bufs.replace(nb) {
+                    old.destroy(&self.f, self.dev);
+                }
+                *self.last_bound.get() = [(0, 0); 8];
+            }
+            Ok(())
+        }
+
+        /// Select (or lazily allocate/grow) the per-layer KV cache slot matching `(k_data, v_data)`.
+        /// Returns `(slot_idx, kv_begin, kv_stride)` where only `[kv_begin..kv_end)` need unpacking.
         #[allow(clippy::too_many_arguments)]
-        unsafe fn build_union_4(
+        unsafe fn select_kv_slot(
             &self,
-            t: usize,
-            h: usize,
-            h_kv: usize,
+            k_data: *const u8,
+            k_nb1: usize,
+            k_nb2: usize,
+            v_data: *const u8,
+            v_nb1: usize,
+            v_nb2: usize,
+            n_kvh: usize,
             n_kv: usize,
+            v_q40: bool,
+            kv_end: usize,
+        ) -> Result<(usize, usize, usize), String> {
+            let target_stride = round_kv_stride(n_kv);
+            let max_slots = kv_slot_pool_limit(n_kvh, n_kv, target_stride);
+            let slots = &mut *self.kv_slots.get();
+
+            // Release excess slots when context exceeds the pool budget (e.g. n_kv > 32768)
+            // so Vulkan RSS stays strictly bounded.
+            let mut released = false;
+            for slot in slots.iter_mut().skip(max_slots) {
+                if let Some(kb) = slot.bufs.take() {
+                    kb.destroy(&self.f, self.dev);
+                    released = true;
+                }
+                slot.sync.clear();
+                slot.last_used = 0;
+            }
+            if released {
+                *self.last_bound.get() = [(0, 0); 8];
+            }
+
+            let k_addr = k_data as usize;
+            let v_addr = v_data as usize;
+            let hit_idx = (0..max_slots)
+                .find(|&i| slots[i].sync.k_data == k_addr && slots[i].sync.v_data == v_addr);
+
+            let (idx, mut kv_begin) = if let Some(i) = hit_idx {
+                let beg = slots[i].sync.incremental_begin(
+                    k_data, k_nb1, k_nb2, v_data, v_nb1, v_nb2, n_kvh, v_q40, kv_end,
+                );
+                (i, beg)
+            } else {
+                // Prefer an unused slot, else LRU when all 10 layers fit, else rotating last slot
+                // so slots `0..max_slots-1` stay pinned and avoid 0%-hit-rate round-robin thrashing.
+                let victim = (0..max_slots)
+                    .find(|&i| slots[i].sync.k_data == 0 || slots[i].bufs.is_none())
+                    .unwrap_or_else(|| {
+                        if max_slots == KV_CACHE_SLOTS {
+                            (0..max_slots)
+                                .min_by_key(|&i| slots[i].last_used)
+                                .unwrap_or(0)
+                        } else {
+                            max_slots - 1
+                        }
+                    });
+                slots[victim].sync.invalidate();
+                (victim, 0usize)
+            };
+
+            let needs_alloc_or_grow = match slots[idx].bufs.as_ref() {
+                Some(kb) => kb.h_kv != n_kvh || kb.kv_stride < n_kv,
+                None => true,
+            };
+            if needs_alloc_or_grow {
+                let nb = VkKvBufs::new(&self.f, self.dev, self.mem_idx, n_kvh, target_stride)?;
+                if let Some(old) = slots[idx].bufs.replace(nb) {
+                    if kv_begin > 0 && old.h_kv == n_kvh {
+                        slots[idx]
+                            .bufs
+                            .as_ref()
+                            .unwrap()
+                            .copy_prefix_from(&old, kv_begin);
+                    } else {
+                        kv_begin = 0;
+                    }
+                    old.destroy(&self.f, self.dev);
+                } else {
+                    kv_begin = 0;
+                }
+                *self.last_bound.get() = [(0, 0); 8];
+            }
+
+            let tick = &mut *self.kv_tick.get();
+            *tick = tick.wrapping_add(1);
+            slots[idx].last_used = *tick;
+
+            if kv_begin > 0 {
+                self.kv_cache_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.kv_cache_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            self.kv_rows_skipped
+                .fetch_add((n_kvh * kv_begin) as u64, Ordering::Relaxed);
+            self.kv_rows_unpacked.fetch_add(
+                (n_kvh * kv_end.saturating_sub(kv_begin)) as u64,
+                Ordering::Relaxed,
+            );
+
+            let kv_stride = slots[idx].bufs.as_ref().unwrap().kv_stride;
+            Ok((idx, kv_begin, kv_stride))
+        }
+
+        #[inline]
+        unsafe fn compute_union_start_and_ngrp(
+            use_dp4a: bool,
+            t: usize,
             sel_data: *const i32,
             sel_nb1: usize,
-        ) -> Result<(usize, usize, usize), String> {
+        ) -> (usize, usize) {
             let mut start = 0usize;
-            if self.use_dp4a && t > 4 {
+            if use_dp4a && t > 4 {
                 let last_pool = |ti: usize| -> usize {
                     let row = (sel_data as *const u8).add(ti * sel_nb1) as *const i32;
                     let na = (*row).max(0) as usize;
@@ -5138,31 +5833,98 @@ mod imp {
             } else {
                 (t + 3) / 4
             };
-            let seen = &mut *self.seen_mask.get();
-            if seen.len() < n_kv {
-                seen.resize(n_kv, 0u8);
+            (start, n_grp)
+        }
+
+        /// Partition `[0..n_grp)` into `nth` contiguous work-balanced intervals `[g0..g1)`.
+        /// Contiguous ranges keep Phase 2 staging to a single `memcpy` per thread and preserve
+        /// bit-for-bit identical output ordering with serial `build_union_4`.
+        unsafe fn plan_union_groups(
+            scratches: &mut [UnionWorkerScratch],
+            nth: usize,
+            start: usize,
+            n_grp: usize,
+            sel_data: *const i32,
+            sel_nb1: usize,
+        ) {
+            if nth <= 1 || n_grp == 0 {
+                for (tid, sc) in scratches.iter_mut().enumerate().take(nth) {
+                    sc.g0 = if tid == 0 { 0 } else { n_grp };
+                    sc.g1 = n_grp;
+                }
+                return;
+            }
+            let mut total_w = 0usize;
+            for grp in 0..n_grp {
+                let tb = if start > 0 {
+                    if grp == 0 {
+                        0
+                    } else {
+                        start + (grp - 1) * 4
+                    }
+                } else {
+                    grp * 4
+                };
+                let row = (sel_data as *const u8).add(tb * sel_nb1) as *const i32;
+                total_w += ((*row).max(0) as usize).max(1);
+            }
+            let mut cur_grp = 0usize;
+            let mut acc_w = 0usize;
+            for (tid, sc) in scratches.iter_mut().enumerate().take(nth) {
+                sc.g0 = cur_grp;
+                if tid + 1 == nth {
+                    cur_grp = n_grp;
+                } else {
+                    let target = total_w * (tid + 1) / nth;
+                    while cur_grp < n_grp && acc_w < target {
+                        let tb = if start > 0 {
+                            if cur_grp == 0 {
+                                0
+                            } else {
+                                start + (cur_grp - 1) * 4
+                            }
+                        } else {
+                            cur_grp * 4
+                        };
+                        let row = (sel_data as *const u8).add(tb * sel_nb1) as *const i32;
+                        acc_w += ((*row).max(0) as usize).max(1);
+                        cur_grp += 1;
+                    }
+                }
+                sc.g1 = cur_grp;
+            }
+        }
+
+        /// Phase 1 (parallel per-thread): build union `common`/`solo` lists for `[scratch.g0..scratch.g1)`
+        /// into thread-local `scratch.pm` and `scratch.meta{2,8}` (zero shared writes, bit-exact).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn build_union_range(
+            scratch: &mut UnionWorkerScratch,
+            use_dp4a: bool,
+            t: usize,
+            n_kv: usize,
+            start: usize,
+            sel_data: *const i32,
+            sel_nb1: usize,
+        ) {
+            if scratch.seen.len() < n_kv {
+                scratch.seen.resize(n_kv, 0u8);
+            }
+            scratch.pm.clear();
+            scratch.meta8.clear();
+            scratch.meta2.clear();
+            scratch.max_kv_used = 0;
+
+            let g0 = scratch.g0;
+            let g1 = scratch.g1;
+            if g0 >= g1 {
+                return;
             }
 
-            let mut max_u = 0usize;
-            for ti in 0..t {
-                let row = (sel_data as *const u8).add(ti * sel_nb1) as *const i32;
-                let na = (*row).max(0) as usize;
-                max_u += na;
-            }
-            self.ensure_capacity(t, h, h_kv, n_kv, n_grp, max_u.max(1))?;
-
-            let b = &*self.bufs.get();
-            let meta_ptr2 = b.buf_umeta.ptr as *mut [u32; 2];
-            let meta_ptr8 = b.buf_umeta.ptr as *mut [u32; 8];
-            let pm_ptr = b.buf_upm.ptr as *mut [u32; 2];
-            let mut base_pos = Vec::<i32>::with_capacity(2060);
-            let mut extra_pos = Vec::<i32>::with_capacity(2060);
-            let mut merged = Vec::<i32>::with_capacity(4120);
-            let mut solo_buf: [Vec<u32>; 4] = std::array::from_fn(|_| Vec::with_capacity(1024));
-            let mut cursor = 0usize;
+            let seen = scratch.seen.as_mut_slice();
             let mut max_kv_used = 0usize;
 
-            for grp in 0..n_grp {
+            for grp in g0..g1 {
                 let (tb, qn) = if start > 0 {
                     if grp == 0 {
                         (0usize, start)
@@ -5174,9 +5936,9 @@ mod imp {
                     let b0 = grp * 4;
                     (b0, (t - b0).min(4))
                 };
-                base_pos.clear();
-                extra_pos.clear();
-                merged.clear();
+                scratch.base_pos.clear();
+                scratch.extra_pos.clear();
+                scratch.merged.clear();
 
                 let mut first = None;
                 for qt in 0..qn {
@@ -5187,11 +5949,14 @@ mod imp {
                         break;
                     }
                 }
+                let local_u_off = scratch.pm.len() as u32;
                 let Some(qt0) = first else {
-                    if self.use_dp4a {
-                        *meta_ptr8.add(grp) = [cursor as u32, 0, 0, 0, 0, 0, tb as u32, qn as u32];
+                    if use_dp4a {
+                        scratch
+                            .meta8
+                            .push([local_u_off, 0, 0, 0, 0, 0, tb as u32, qn as u32]);
                     } else {
-                        *meta_ptr2.add(grp) = [cursor as u32, 0];
+                        scratch.meta2.push([local_u_off, 0]);
                     }
                     continue;
                 };
@@ -5207,10 +5972,10 @@ mod imp {
                             if pu + 1 > max_kv_used {
                                 max_kv_used = pu + 1;
                             }
-                            if seen[pu] == 0 {
-                                base_pos.push(p);
+                            if *seen.get_unchecked(pu) == 0 {
+                                scratch.base_pos.push(p);
                             }
-                            seen[pu] |= bit0;
+                            *seen.get_unchecked_mut(pu) |= bit0;
                         }
                     }
                 }
@@ -5225,51 +5990,52 @@ mod imp {
                             if pu + 1 > max_kv_used {
                                 max_kv_used = pu + 1;
                             }
-                            if seen[pu] == 0 {
-                                extra_pos.push(p);
+                            if *seen.get_unchecked(pu) == 0 {
+                                scratch.extra_pos.push(p);
                             }
-                            seen[pu] |= bit;
+                            *seen.get_unchecked_mut(pu) |= bit;
                         }
                     }
                 }
 
-                let u_slice: &[i32] = if extra_pos.is_empty() {
-                    &base_pos
+                let u_slice: &[i32] = if scratch.extra_pos.is_empty() {
+                    &scratch.base_pos
                 } else {
-                    extra_pos.sort_unstable();
+                    scratch.extra_pos.sort_unstable();
+                    let bp = &scratch.base_pos;
+                    let ep = &scratch.extra_pos;
                     let (mut i, mut j) = (0usize, 0usize);
-                    while i < base_pos.len() && j < extra_pos.len() {
-                        if base_pos[i] < extra_pos[j] {
-                            merged.push(base_pos[i]);
+                    while i < bp.len() && j < ep.len() {
+                        if bp[i] < ep[j] {
+                            scratch.merged.push(bp[i]);
                             i += 1;
                         } else {
-                            merged.push(extra_pos[j]);
+                            scratch.merged.push(ep[j]);
                             j += 1;
                         }
                     }
-                    merged.extend_from_slice(&base_pos[i..]);
-                    merged.extend_from_slice(&extra_pos[j..]);
-                    &merged
+                    scratch.merged.extend_from_slice(&bp[i..]);
+                    scratch.merged.extend_from_slice(&ep[j..]);
+                    &scratch.merged
                 };
 
-                let u_off = cursor;
-                if self.use_dp4a {
-                    for sb in &mut solo_buf {
+                let u_start = scratch.pm.len();
+                if use_dp4a {
+                    for sb in &mut scratch.solo_buf {
                         sb.clear();
                     }
                     for &p in u_slice {
                         let pu = p as usize;
-                        let m = seen[pu] as u32;
-                        seen[pu] = 0;
+                        let m = *seen.get_unchecked(pu) as u32;
+                        *seen.get_unchecked_mut(pu) = 0;
                         if m == 0 {
                             continue;
                         }
                         if (m & (m - 1)) != 0 {
-                            *pm_ptr.add(cursor) = [p as u32, m];
-                            cursor += 1;
+                            scratch.pm.push([p as u32, m]);
                         } else {
                             let qt = m.trailing_zeros() as usize;
-                            solo_buf[qt].push(p as u32);
+                            scratch.solo_buf[qt].push(p as u32);
                         }
                     }
                     // Fold any single-token solo overflow above the 2nd-largest solo count into
@@ -5278,7 +6044,7 @@ mod imp {
                     let mut max2 = 0usize;
                     let mut max1_qt = 0usize;
                     for qt in 0..4 {
-                        let len = solo_buf[qt].len();
+                        let len = scratch.solo_buf[qt].len();
                         if len > max1 {
                             max2 = max1;
                             max1 = len;
@@ -5288,47 +6054,190 @@ mod imp {
                         }
                     }
                     let cap = (max2 + 15) & !15;
-                    if solo_buf[max1_qt].len() > cap {
+                    if scratch.solo_buf[max1_qt].len() > cap {
                         let bit = 1u32 << max1_qt;
-                        for &p in &solo_buf[max1_qt][cap..] {
-                            *pm_ptr.add(cursor) = [p, bit];
-                            cursor += 1;
+                        for &p in &scratch.solo_buf[max1_qt][cap..] {
+                            scratch.pm.push([p, bit]);
                         }
-                        solo_buf[max1_qt].truncate(cap);
+                        scratch.solo_buf[max1_qt].truncate(cap);
                     }
-                    let common_len = (cursor - u_off) as u32;
+                    let common_len = (scratch.pm.len() - u_start) as u32;
                     for qt in 0..4 {
                         let bit = 1u32 << qt;
-                        for &p in &solo_buf[qt] {
-                            *pm_ptr.add(cursor) = [p, bit];
-                            cursor += 1;
+                        for &p in &scratch.solo_buf[qt] {
+                            scratch.pm.push([p, bit]);
                         }
                     }
-                    *meta_ptr8.add(grp) = [
-                        u_off as u32,
+                    scratch.meta8.push([
+                        local_u_off,
                         common_len,
-                        solo_buf[0].len() as u32,
-                        solo_buf[1].len() as u32,
-                        solo_buf[2].len() as u32,
-                        solo_buf[3].len() as u32,
+                        scratch.solo_buf[0].len() as u32,
+                        scratch.solo_buf[1].len() as u32,
+                        scratch.solo_buf[2].len() as u32,
+                        scratch.solo_buf[3].len() as u32,
                         tb as u32,
                         qn as u32,
-                    ];
+                    ]);
                 } else {
                     for &p in u_slice {
                         let pu = p as usize;
-                        let m = seen[pu] as u32;
-                        seen[pu] = 0;
+                        let m = *seen.get_unchecked(pu) as u32;
+                        *seen.get_unchecked_mut(pu) = 0;
                         if m != 0 {
-                            *pm_ptr.add(cursor) = [p as u32, m];
-                            cursor += 1;
+                            scratch.pm.push([p as u32, m]);
                         }
                     }
-                    *meta_ptr2.add(grp) = [u_off as u32, (cursor - u_off) as u32];
+                    scratch
+                        .meta2
+                        .push([local_u_off, (scratch.pm.len() - u_start) as u32]);
                 }
             }
+            scratch.max_kv_used = max_kv_used;
+        }
+
+        /// Phase 2 (parallel per-thread): copy this worker's disjoint `u_pm` and `grp_meta` slices
+        /// into the coherent Vulkan staging buffers using prefix-summed `scratch.pm_off`.
+        unsafe fn copy_union_range(
+            scratch: &UnionWorkerScratch,
+            use_dp4a: bool,
+            meta_ptr2: *mut [u32; 2],
+            meta_ptr8: *mut [u32; 8],
+            pm_ptr: *mut [u32; 2],
+        ) {
+            let g0 = scratch.g0;
+            let g1 = scratch.g1;
+            if g0 >= g1 {
+                return;
+            }
+            let base_off = scratch.pm_off;
+            if !scratch.pm.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    scratch.pm.as_ptr(),
+                    pm_ptr.add(base_off),
+                    scratch.pm.len(),
+                );
+            }
+            let off32 = base_off as u32;
+            if use_dp4a {
+                for (i, m) in scratch.meta8.iter().enumerate() {
+                    let mut out = *m;
+                    out[0] += off32;
+                    *meta_ptr8.add(g0 + i) = out;
+                }
+            } else {
+                for (i, m) in scratch.meta2.iter().enumerate() {
+                    let mut out = *m;
+                    out[0] += off32;
+                    *meta_ptr2.add(g0 + i) = out;
+                }
+            }
+        }
+
+        /// Build union `(grp_meta, u_pm)` for direct Rust callers (`submit_qsa` / `run_qsa`),
+        /// parallelized with `std::thread::scope` across up to `max_nth` cores when `n_grp >= 32`.
+        /// Returns `(total_u, n_grp, max_kv_used)`.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn build_union_4_scoped(
+            &self,
+            t: usize,
+            h: usize,
+            n_kv: usize,
+            sel_data: *const i32,
+            sel_nb1: usize,
+            need_q_staging: bool,
+            need_out_staging: bool,
+            max_nth: usize,
+        ) -> Result<(usize, usize, usize), String> {
+            let (start, n_grp) =
+                Self::compute_union_start_and_ngrp(self.use_dp4a, t, sel_data, sel_nb1);
+            let nth = if n_grp >= 32 {
+                max_nth.clamp(1, 8).min(n_grp)
+            } else {
+                1
+            };
+            let scratches = &mut *self.union_scratch.get();
+            if scratches.len() < nth {
+                scratches.resize_with(nth, UnionWorkerScratch::default);
+            }
+            Self::plan_union_groups(scratches, nth, start, n_grp, sel_data, sel_nb1);
+
+            let use_dp4a = self.use_dp4a;
+            let sel_addr = sel_data as usize;
+            if nth == 1 {
+                Self::build_union_range(
+                    &mut scratches[0],
+                    use_dp4a,
+                    t,
+                    n_kv,
+                    start,
+                    sel_data,
+                    sel_nb1,
+                );
+            } else {
+                let sc_base = scratches.as_mut_ptr() as usize;
+                std::thread::scope(|s| {
+                    for tid in 0..nth {
+                        s.spawn(move || {
+                            let sc = &mut *(sc_base as *mut UnionWorkerScratch).add(tid);
+                            Self::build_union_range(
+                                sc,
+                                use_dp4a,
+                                t,
+                                n_kv,
+                                start,
+                                sel_addr as *const i32,
+                                sel_nb1,
+                            );
+                        });
+                    }
+                });
+            }
+
+            let mut total_u = 0usize;
+            let mut max_kv_used = 0usize;
+            for sc in scratches.iter_mut().take(nth) {
+                sc.pm_off = total_u;
+                total_u += sc.pm.len();
+                max_kv_used = max_kv_used.max(sc.max_kv_used);
+            }
+            self.ensure_non_kv_capacity(
+                t,
+                h,
+                n_grp,
+                total_u.max(1),
+                need_q_staging,
+                need_out_staging,
+            )?;
+
+            let b = &*self.bufs.get();
+            let meta_ptr2 = b.buf_umeta.ptr as *mut [u32; 2];
+            let meta_ptr8 = b.buf_umeta.ptr as *mut [u32; 8];
+            let pm_ptr = b.buf_upm.ptr as *mut [u32; 2];
+            if nth == 1 {
+                Self::copy_union_range(&scratches[0], use_dp4a, meta_ptr2, meta_ptr8, pm_ptr);
+            } else {
+                let sc_base = scratches.as_ptr() as usize;
+                let m2_addr = meta_ptr2 as usize;
+                let m8_addr = meta_ptr8 as usize;
+                let pm_addr = pm_ptr as usize;
+                std::thread::scope(|s| {
+                    for tid in 0..nth {
+                        s.spawn(move || {
+                            let sc = &*(sc_base as *const UnionWorkerScratch).add(tid);
+                            Self::copy_union_range(
+                                sc,
+                                use_dp4a,
+                                m2_addr as *mut [u32; 2],
+                                m8_addr as *mut [u32; 8],
+                                pm_addr as *mut [u32; 2],
+                            );
+                        });
+                    }
+                });
+            }
+
             self.last_n_grp.store(n_grp, Ordering::Release);
-            Ok((cursor, n_grp, max_kv_used))
+            Ok((total_u, n_grp, max_kv_used))
         }
 
         unsafe fn record_and_submit(
@@ -5389,10 +6298,194 @@ mod imp {
         unsafe fn wait_fence(&self) -> Result<(), String> {
             let rc = (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 10_000_000_000);
             self.in_flight.store(false, Ordering::Release);
+            self.destroy_in_flight_zc();
             if rc != 0 {
                 return Err(format!("vk-qsa: vkWaitForFences failed ({rc})"));
             }
             Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn submit_qsa_inner(
+            &mut self,
+            t: usize,
+            h: usize,
+            h_kv: usize,
+            n_kv: usize,
+            q_f32: &[f32],
+            k_q8: &[u8],
+            v_q8: &[u8],
+            sel: Option<(&[i32], usize)>,
+            pos0: usize,
+            scale: f32,
+            allow_q_zc: bool,
+            out_zc_ptr: Option<(*mut f32, usize)>,
+        ) -> Result<(VkQsaPending, bool), String> {
+            if h != h_kv * QSA_GQA || t == 0 || n_kv == 0 {
+                return Err("vk-qsa: unsupported shape".into());
+            }
+            if q_f32.len() < t * h * QSA_HEAD_D
+                || k_q8.len() < h_kv * n_kv * Q8_0_ROW_BYTES
+                || v_q8.len() < h_kv * n_kv * Q8_0_ROW_BYTES
+            {
+                return Err("vk-qsa: input slice too short".into());
+            }
+            if self.in_flight.load(Ordering::Acquire) {
+                self.wait_fence()?;
+            }
+            self.destroy_in_flight_zc();
+            self.ensure_slot0_direct(h_kv, n_kv)?;
+
+            let q_bytes = t * h * QSA_HEAD_D * 4;
+            let mut zc_q: Option<VkHostBuf> = None;
+            let mut zc_out: Option<VkHostBuf> = None;
+            if let Some(ext) = self.ext_mem_host.as_ref() {
+                if allow_q_zc {
+                    zc_q = VkHostBuf::try_import(
+                        &self.f,
+                        self.dev,
+                        ext,
+                        q_f32.as_ptr().cast(),
+                        q_bytes,
+                    );
+                }
+                if let Some((out_ptr, out_bytes)) = out_zc_ptr {
+                    if out_bytes >= q_bytes {
+                        zc_out =
+                            VkHostBuf::try_import(&self.f, self.dev, ext, out_ptr.cast(), q_bytes);
+                    }
+                }
+            }
+            let out_was_zc = zc_out.is_some();
+
+            let nth = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(8);
+            let union_res = if let Some((sel_slice, sel_stride)) = sel {
+                if sel_slice.len() < t * sel_stride {
+                    Err("vk-qsa: sel slice too short".to_string())
+                } else {
+                    self.build_union_4_scoped(
+                        t,
+                        h,
+                        n_kv,
+                        sel_slice.as_ptr(),
+                        sel_stride * 4,
+                        zc_q.is_none(),
+                        zc_out.is_none(),
+                        nth,
+                    )
+                    .map(|(_, ng, _)| (0u32, ng))
+                }
+            } else {
+                let ng = (t + 3) / 4;
+                self.ensure_non_kv_capacity(t, h, ng, 1, zc_q.is_none(), zc_out.is_none())
+                    .map(|_| {
+                        self.last_n_grp.store(ng, Ordering::Release);
+                        (1u32, ng)
+                    })
+            };
+            let (dense_causal, n_grp) = match union_res {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(hb) = zc_q {
+                        hb.destroy(&self.f, self.dev);
+                    }
+                    if let Some(hb) = zc_out {
+                        hb.destroy(&self.f, self.dev);
+                    }
+                    return Err(e);
+                }
+            };
+
+            self.bind_descriptors(0, zc_q.as_ref(), zc_out.as_ref());
+            let in_flight_zc = &mut *self.in_flight_zc.get();
+            if let Some(hb) = zc_q {
+                in_flight_zc.push(hb);
+            } else {
+                // Upload Q (contiguous F32 [T, H, 256]).
+                let b = &*self.bufs.get();
+                std::ptr::copy_nonoverlapping(
+                    q_f32.as_ptr(),
+                    b.buf_q.ptr as *mut f32,
+                    t * h * QSA_HEAD_D,
+                );
+            }
+            if let Some(hb) = zc_out {
+                in_flight_zc.push(hb);
+            }
+
+            // Split Q8_0 K & V into aligned int8 payload + f16 scales (parallelized for large KV).
+            let total_rows = h_kv * n_kv;
+            let kb = (*self.kv_slots.get())[0].bufs.as_ref().unwrap();
+            let kq_dst = kb.buf_kq.ptr as usize;
+            let ks_dst = kb.buf_ks.ptr as usize;
+            let vq_dst = kb.buf_vq.ptr as usize;
+            let vs_dst = kb.buf_vs.ptr as usize;
+            let k_src_base = k_q8.as_ptr() as usize;
+            let v_src_base = v_q8.as_ptr() as usize;
+            if total_rows >= 1024 {
+                let chunk = total_rows.div_ceil(nth);
+                std::thread::scope(|s| {
+                    for tid in 0..nth {
+                        let r0 = tid * chunk;
+                        let r1 = (r0 + chunk).min(total_rows);
+                        if r0 >= r1 {
+                            continue;
+                        }
+                        s.spawn(move || {
+                            for row in r0..r1 {
+                                split_q8_0_row(
+                                    (k_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
+                                    (kq_dst as *mut u8).add(row * QSA_HEAD_D),
+                                    (ks_dst as *mut u16).add(row * Q8_0_NBLK),
+                                );
+                                split_q8_0_row(
+                                    (v_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
+                                    (vq_dst as *mut u8).add(row * QSA_HEAD_D),
+                                    (vs_dst as *mut u16).add(row * Q8_0_NBLK),
+                                );
+                            }
+                        });
+                    }
+                });
+            } else {
+                for row in 0..total_rows {
+                    split_q8_0_row(
+                        (k_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
+                        (kq_dst as *mut u8).add(row * QSA_HEAD_D),
+                        (ks_dst as *mut u16).add(row * Q8_0_NBLK),
+                    );
+                    split_q8_0_row(
+                        (v_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
+                        (vq_dst as *mut u8).add(row * QSA_HEAD_D),
+                        (vs_dst as *mut u16).add(row * Q8_0_NBLK),
+                    );
+                }
+            }
+
+            let pc = PushConstants {
+                t: t as u32,
+                h: h as u32,
+                n_kv: n_kv as u32,
+                pos0: pos0 as u32,
+                scale,
+                dense_causal,
+                pad0: 0,
+                pad1: 0,
+            };
+            if let Err(e) = self.record_and_submit(&pc, n_grp as u32, h_kv as u32) {
+                self.destroy_in_flight_zc();
+                return Err(e);
+            }
+            Ok((
+                VkQsaPending {
+                    t,
+                    h,
+                    d: QSA_HEAD_D,
+                },
+                out_was_zc,
+            ))
         }
 
         /// Asynchronous QSA GPU launch: uploads `Q [T, H, 256]` (F32), `K [H_kv, n_kv, 272]` (Q8_0),
@@ -5412,109 +6505,13 @@ mod imp {
             pos0: usize,
             scale: f32,
         ) -> Result<VkQsaPending, String> {
-            if h != h_kv * QSA_GQA || t == 0 || n_kv == 0 {
-                return Err("vk-qsa: unsupported shape".into());
-            }
-            if q_f32.len() < t * h * QSA_HEAD_D
-                || k_q8.len() < h_kv * n_kv * Q8_0_ROW_BYTES
-                || v_q8.len() < h_kv * n_kv * Q8_0_ROW_BYTES
-            {
-                return Err("vk-qsa: input slice too short".into());
-            }
+            // Caller may drop `q_f32` before calling `wait_qsa`, so always use staging for Q here.
             unsafe {
-                if self.in_flight.load(Ordering::Acquire) {
-                    self.wait_fence()?;
-                }
-                (*self.mt.get()).kv_sync.invalidate();
-                let (dense_causal, n_grp) = if let Some((sel_slice, sel_stride)) = sel {
-                    if sel_slice.len() < t * sel_stride {
-                        return Err("vk-qsa: sel slice too short".into());
-                    }
-                    let (_, ng, _) =
-                        self.build_union_4(t, h, h_kv, n_kv, sel_slice.as_ptr(), sel_stride * 4)?;
-                    (0u32, ng)
-                } else {
-                    let ng = (t + 3) / 4;
-                    self.ensure_capacity(t, h, h_kv, n_kv, ng, 1)?;
-                    self.last_n_grp.store(ng, Ordering::Release);
-                    (1u32, ng)
-                };
-
-                // Upload Q (contiguous F32 [T, H, 256]).
-                let b = &*self.bufs.get();
-                std::ptr::copy_nonoverlapping(
-                    q_f32.as_ptr(),
-                    b.buf_q.ptr as *mut f32,
-                    t * h * QSA_HEAD_D,
-                );
-                // Split Q8_0 K & V into aligned int8 payload + f16 scales (parallelized for large KV).
-                let total_rows = h_kv * n_kv;
-                let kq_dst = b.buf_kq.ptr as usize;
-                let ks_dst = b.buf_ks.ptr as usize;
-                let vq_dst = b.buf_vq.ptr as usize;
-                let vs_dst = b.buf_vs.ptr as usize;
-                let k_src_base = k_q8.as_ptr() as usize;
-                let v_src_base = v_q8.as_ptr() as usize;
-                if total_rows >= 1024 {
-                    let nth = std::thread::available_parallelism()
-                        .map_or(4, |n| n.get())
-                        .min(8);
-                    let chunk = total_rows.div_ceil(nth);
-                    std::thread::scope(|s| {
-                        for tid in 0..nth {
-                            let r0 = tid * chunk;
-                            let r1 = (r0 + chunk).min(total_rows);
-                            if r0 >= r1 {
-                                continue;
-                            }
-                            s.spawn(move || {
-                                for row in r0..r1 {
-                                    split_q8_0_row(
-                                        (k_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
-                                        (kq_dst as *mut u8).add(row * QSA_HEAD_D),
-                                        (ks_dst as *mut u16).add(row * Q8_0_NBLK),
-                                    );
-                                    split_q8_0_row(
-                                        (v_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
-                                        (vq_dst as *mut u8).add(row * QSA_HEAD_D),
-                                        (vs_dst as *mut u16).add(row * Q8_0_NBLK),
-                                    );
-                                }
-                            });
-                        }
-                    });
-                } else {
-                    for row in 0..total_rows {
-                        split_q8_0_row(
-                            (k_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
-                            (kq_dst as *mut u8).add(row * QSA_HEAD_D),
-                            (ks_dst as *mut u16).add(row * Q8_0_NBLK),
-                        );
-                        split_q8_0_row(
-                            (v_src_base as *const u8).add(row * Q8_0_ROW_BYTES),
-                            (vq_dst as *mut u8).add(row * QSA_HEAD_D),
-                            (vs_dst as *mut u16).add(row * Q8_0_NBLK),
-                        );
-                    }
-                }
-
-                let pc = PushConstants {
-                    t: t as u32,
-                    h: h as u32,
-                    n_kv: n_kv as u32,
-                    pos0: pos0 as u32,
-                    scale,
-                    dense_causal,
-                    pad0: 0,
-                    pad1: 0,
-                };
-                self.record_and_submit(&pc, n_grp as u32, h_kv as u32)?;
+                self.submit_qsa_inner(
+                    t, h, h_kv, n_kv, q_f32, k_q8, v_q8, sel, pos0, scale, false, None,
+                )
+                .map(|(p, _)| p)
             }
-            Ok(VkQsaPending {
-                t,
-                h,
-                d: QSA_HEAD_D,
-            })
         }
 
         /// Wait for an in-flight [`submit_qsa`] submission and copy `[T, H, 256]` FP32 results to `out`.
@@ -5531,7 +6528,8 @@ mod imp {
             Ok(())
         }
 
-        /// Synchronous QSA GPU execution (`submit_qsa` + `wait_qsa`).
+        /// Synchronous QSA GPU execution (`submit_qsa` + `wait_qsa`, using zero-copy
+        /// `VK_EXT_external_memory_host` for `Q` & `out` when supported and aligned).
         #[allow(clippy::too_many_arguments)]
         pub fn run_qsa(
             &mut self,
@@ -5547,21 +6545,52 @@ mod imp {
             scale: f32,
             out: &mut [f32],
         ) -> Result<(), String> {
-            let pending = self.submit_qsa(t, h, h_kv, n_kv, q_f32, k_q8, v_q8, sel, pos0, scale)?;
-            self.wait_qsa(pending, out)
+            let need = t * h * QSA_HEAD_D;
+            if out.len() < need {
+                return Err("vk-qsa: output slice too short".into());
+            }
+            unsafe {
+                let (pending, out_was_zc) = self.submit_qsa_inner(
+                    t,
+                    h,
+                    h_kv,
+                    n_kv,
+                    q_f32,
+                    k_q8,
+                    v_q8,
+                    sel,
+                    pos0,
+                    scale,
+                    true,
+                    Some((out.as_mut_ptr(), out.len() * 4)),
+                )?;
+                self.wait_fence()?;
+                if !out_was_zc {
+                    let b = &*self.bufs.get();
+                    std::ptr::copy_nonoverlapping(
+                        b.buf_out.ptr as *const f32,
+                        out.as_mut_ptr(),
+                        pending.t * pending.h * pending.d,
+                    );
+                }
+            }
+            Ok(())
         }
 
-        /// Non-blocking multi-threaded ggml `FG_VK_QSA_LAUNCH` handler (called on all `ith in 0..nth`).
-        ///
-        /// Cooperatively stages `Q` and incremental `K/V` (`[kv_begin..max_kv_used)` only, never
-        /// reading uninitialized tail KV rows during DualPipe `uA` and avoiding duplicate KV split
-        /// on `uB`), submits the Vulkan compute command buffer on `ith == 0`, and returns immediately
-        /// so CPU + Hexagon HMX can execute FFN/MoE concurrently!
+        /// Internal multi-threaded ggml QSA submitter used by both async (`FG_VK_QSA_LAUNCH`) and
+        /// sync (`qwen4_attention`) paths:
+        ///   - Phase 1 (parallel `0..nth`): build union `common`/`solo` lists for work-balanced
+        ///     disjoint group ranges `[g0..g1)` into per-thread cache-line-aligned scratch.
+        ///   - Prefix-sum + capacity + per-layer `KvSyncCache[10]` slot selection + optional
+        ///     `VK_EXT_external_memory_host` zero-copy `Q`/`Out` import (`ith == 0`, `< 15 us`).
+        ///   - Phase 2 (parallel `0..nth`): stage `u_pm` & `grp_meta`, pack `Q` (unless zero-copy),
+        ///     and incrementally unpack ONLY `[kv_begin..kv_end)` K/V into the layer's cached slot.
+        ///   - Submit compute command buffer on `ith == 0` and return immediately.
         ///
         /// Barrier discipline: NEVER reads mutable `failed`/`in_flight` state before the first
         /// `self.bar.wait(nth)`, eliminating any `SpinBarrier` early-return deadlock hazard.
         #[allow(clippy::too_many_arguments)]
-        pub(crate) unsafe fn submit_ggml_async(
+        unsafe fn submit_ggml_inner(
             &self,
             n_rows: usize,
             heads: usize,
@@ -5578,17 +6607,21 @@ mod imp {
             v_nb2: usize,
             sel_data: *const i32,
             sel_nb1: usize,
+            dst_opt: Option<(*mut f32, usize, usize)>,
             scale: f32,
             v_q40: bool,
             ith: usize,
             nth: usize,
         ) -> i32 {
             // Pure argument-invariant shape guard (identical across all `0..nth` threads).
-            if heads != n_kvh * QSA_GQA || n_rows == 0 || n_kv == 0 {
+            if heads != n_kvh * QSA_GQA || n_rows == 0 || n_kv == 0 || nth == 0 || ith >= nth {
                 return 1;
             }
+            // Step 0 (`ith == 0`): drain previous in-flight work and plan group ranges.
             if ith == 0 {
                 let mt = &mut *self.mt.get();
+                mt.q_zc = false;
+                mt.out_zc = false;
                 if self.failed.load(Ordering::Acquire) {
                     mt.ok = false;
                 } else {
@@ -5597,19 +6630,24 @@ mod imp {
                     } else {
                         Ok(())
                     };
-                    match drained.and_then(|_| {
-                        self.build_union_4(n_rows, heads, n_kvh, n_kv, sel_data, sel_nb1)
-                    }) {
-                        Ok((_, _, max_kv_used)) => {
-                            let kv_end = max_kv_used.min(n_kv);
-                            let kv_begin = mt.kv_sync.incremental_begin(
-                                k_data, k_nb1, k_nb2, v_data, v_nb1, v_nb2, n_kvh, n_kv, v_q40,
-                                kv_end,
+                    match drained {
+                        Ok(()) => {
+                            let (start, n_grp) = Self::compute_union_start_and_ngrp(
+                                self.use_dp4a,
+                                n_rows,
+                                sel_data,
+                                sel_nb1,
                             );
-                            mt.kv_begin = kv_begin;
-                            mt.kv_end = kv_end;
-                            mt.pending_rows = n_rows;
-                            mt.pending_heads = heads;
+                            let scratches = &mut *self.union_scratch.get();
+                            if scratches.len() < nth {
+                                scratches.resize_with(nth, UnionWorkerScratch::default);
+                            }
+                            Self::plan_union_groups(
+                                scratches, nth, start, n_grp, sel_data, sel_nb1,
+                            );
+                            mt.union_start = start;
+                            mt.union_n_grp = n_grp;
+                            mt.union_scratch_ptr = scratches.as_mut_ptr() as usize;
                             mt.ok = true;
                         }
                         Err(_) => {
@@ -5624,34 +6662,164 @@ mod imp {
             if !mt_ref.ok {
                 return 1;
             }
+            let union_start = mt_ref.union_start;
+            let union_n_grp = mt_ref.union_n_grp;
+            let scratch_base = mt_ref.union_scratch_ptr;
+
+            // Phase 1 (parallel across `0..nth`): build union lists for this thread's disjoint groups.
+            {
+                let sc = &mut *(scratch_base as *mut UnionWorkerScratch).add(ith);
+                Self::build_union_range(
+                    sc,
+                    self.use_dp4a,
+                    n_rows,
+                    n_kv,
+                    union_start,
+                    sel_data,
+                    sel_nb1,
+                );
+            }
+            self.bar.wait(nth);
+
+            // Prefix-sum offsets + capacity + per-layer KV slot + optional zero-copy Q/Out (`ith == 0`).
+            if ith == 0 {
+                let mt = &mut *self.mt.get();
+                let scratches = &mut *self.union_scratch.get();
+                let mut total_u = 0usize;
+                let mut max_kv_used = 0usize;
+                for sc in scratches.iter_mut().take(nth) {
+                    sc.pm_off = total_u;
+                    total_u += sc.pm.len();
+                    max_kv_used = max_kv_used.max(sc.max_kv_used);
+                }
+                let kv_end = max_kv_used.min(n_kv);
+
+                // Attempt zero-copy host import for contiguous, aligned Q and (when sync) Out.
+                self.destroy_in_flight_zc();
+                let q_bytes = n_rows * heads * QSA_HEAD_D * 4;
+                let q_contig = q_nb2 == QSA_HEAD_D * 4 && q_nb1 == heads * QSA_HEAD_D * 4;
+                let mut zc_q: Option<VkHostBuf> = None;
+                let mut zc_out: Option<VkHostBuf> = None;
+                if let Some(ext) = self.ext_mem_host.as_ref() {
+                    if q_contig {
+                        zc_q =
+                            VkHostBuf::try_import(&self.f, self.dev, ext, q_data.cast(), q_bytes);
+                    }
+                    if let Some((dst_data, dst_nb1, dst_nb2)) = dst_opt {
+                        let dst_contig =
+                            dst_nb1 == QSA_HEAD_D * 4 && dst_nb2 == heads * QSA_HEAD_D * 4;
+                        if dst_contig {
+                            zc_out = VkHostBuf::try_import(
+                                &self.f,
+                                self.dev,
+                                ext,
+                                dst_data.cast(),
+                                q_bytes,
+                            );
+                        }
+                    }
+                }
+
+                let prep = self
+                    .ensure_non_kv_capacity(
+                        n_rows,
+                        heads,
+                        union_n_grp,
+                        total_u.max(1),
+                        zc_q.is_none(),
+                        zc_out.is_none(),
+                    )
+                    .and_then(|_| {
+                        self.select_kv_slot(
+                            k_data, k_nb1, k_nb2, v_data, v_nb1, v_nb2, n_kvh, n_kv, v_q40, kv_end,
+                        )
+                    });
+
+                match prep {
+                    Ok((kv_slot, kv_begin, kv_stride)) => {
+                        self.bind_descriptors(kv_slot, zc_q.as_ref(), zc_out.as_ref());
+                        let zc_vec = &mut *self.in_flight_zc.get();
+                        mt.q_zc = zc_q.is_some();
+                        mt.out_zc = zc_out.is_some();
+                        if let Some(hb) = zc_q {
+                            zc_vec.push(hb);
+                        }
+                        if let Some(hb) = zc_out {
+                            zc_vec.push(hb);
+                        }
+                        self.last_n_grp.store(union_n_grp, Ordering::Release);
+                        mt.kv_slot = kv_slot;
+                        mt.kv_stride = kv_stride;
+                        mt.kv_begin = kv_begin;
+                        mt.kv_end = kv_end;
+                        mt.pending_rows = n_rows;
+                        mt.pending_heads = heads;
+                        mt.ok = true;
+                    }
+                    Err(_) => {
+                        if let Some(hb) = zc_q {
+                            hb.destroy(&self.f, self.dev);
+                        }
+                        if let Some(hb) = zc_out {
+                            hb.destroy(&self.f, self.dev);
+                        }
+                        mt.ok = false;
+                        self.failed.store(true, Ordering::Release);
+                    }
+                }
+            }
+            self.bar.wait(nth);
+            let mt_ref = &*self.mt.get();
+            if !mt_ref.ok {
+                return 1;
+            }
+            let kv_slot = mt_ref.kv_slot;
+            let kv_stride = mt_ref.kv_stride;
             let kv_begin = mt_ref.kv_begin;
             let kv_end = mt_ref.kv_end;
+            let q_zc = mt_ref.q_zc;
 
-            // All threads cooperatively pack strided ggml Q and incremental [kv_begin..kv_end) K/V.
+            // Phase 2 (parallel across `0..nth`): copy union buffers, stage Q (unless zero-copy),
+            // and unpack incremental [kv_begin..kv_end) K/V rows into the layer's cached slot.
             let b = &*self.bufs.get();
-            let q_dst = b.buf_q.ptr as *mut f32;
-            let mut t_idx = ith;
-            while t_idx < n_rows {
-                for hi in 0..heads {
-                    let src = (q_data as *const u8).add(t_idx * q_nb1 + hi * q_nb2) as *const f32;
-                    let dst = q_dst.add((t_idx * heads + hi) * QSA_HEAD_D);
-                    std::ptr::copy_nonoverlapping(src, dst, QSA_HEAD_D);
+            {
+                let sc = &*(scratch_base as *const UnionWorkerScratch).add(ith);
+                Self::copy_union_range(
+                    sc,
+                    self.use_dp4a,
+                    b.buf_umeta.ptr as *mut [u32; 2],
+                    b.buf_umeta.ptr as *mut [u32; 8],
+                    b.buf_upm.ptr as *mut [u32; 2],
+                );
+            }
+
+            if !q_zc {
+                let q_dst = b.buf_q.ptr as *mut f32;
+                let mut t_idx = ith;
+                while t_idx < n_rows {
+                    for hi in 0..heads {
+                        let src =
+                            (q_data as *const u8).add(t_idx * q_nb1 + hi * q_nb2) as *const f32;
+                        let dst = q_dst.add((t_idx * heads + hi) * QSA_HEAD_D);
+                        std::ptr::copy_nonoverlapping(src, dst, QSA_HEAD_D);
+                    }
+                    t_idx += nth;
                 }
-                t_idx += nth;
             }
 
             if kv_begin < kv_end {
-                let kq_dst = b.buf_kq.ptr as *mut u8;
-                let ks_dst = b.buf_ks.ptr as *mut u16;
-                let vq_dst = b.buf_vq.ptr as *mut u8;
-                let vs_dst = b.buf_vs.ptr as *mut u16;
+                let kb = (*self.kv_slots.get())[kv_slot].bufs.as_ref().unwrap();
+                let kq_dst = kb.buf_kq.ptr as *mut u8;
+                let ks_dst = kb.buf_ks.ptr as *mut u16;
+                let vq_dst = kb.buf_vq.ptr as *mut u8;
+                let vs_dst = kb.buf_vs.ptr as *mut u16;
                 let span = kv_end - kv_begin;
                 let total_kv = n_kvh * span;
                 let mut kv_u = ith;
                 while kv_u < total_kv {
                     let g = kv_u / span;
                     let p = kv_begin + (kv_u % span);
-                    let dst_row = g * n_kv + p;
+                    let dst_row = g * kv_stride + p;
                     let ksrc = k_data.add(g * k_nb2 + p * k_nb1);
                     let vsrc = v_data.add(g * v_nb2 + p * v_nb1);
                     split_q8_0_row(
@@ -5679,10 +6847,13 @@ mod imp {
 
             if ith == 0 {
                 let mt = &mut *self.mt.get();
+                // In sparse mode (`dense_causal == 0`), `pc.n_kv` is the KV-head row stride
+                // (`g * pc.n_kv + p`), allowing per-layer slots to retain cached prefix rows
+                // across chunks as `n_kv` grows (`2048 -> 4096 -> 6144 -> ...`).
                 let pc = PushConstants {
                     t: n_rows as u32,
                     h: heads as u32,
-                    n_kv: n_kv as u32,
+                    n_kv: kv_stride as u32,
                     pos0: 0,
                     scale,
                     dense_causal: 0,
@@ -5697,12 +6868,14 @@ mod imp {
                     )
                     .is_ok();
                 mt.ok = ok;
+                let slot = &mut (*self.kv_slots.get())[kv_slot];
                 if ok {
-                    mt.kv_sync.record(
-                        k_data, k_nb1, k_nb2, v_data, v_nb1, v_nb2, n_kvh, n_kv, v_q40, kv_end,
+                    slot.sync.record(
+                        k_data, k_nb1, k_nb2, v_data, v_nb1, v_nb2, n_kvh, v_q40, kv_end,
                     );
                 } else {
-                    mt.kv_sync.invalidate();
+                    slot.sync.invalidate();
+                    self.destroy_in_flight_zc();
                     self.failed.store(true, Ordering::Release);
                 }
             }
@@ -5714,10 +6887,41 @@ mod imp {
             }
         }
 
+        /// Non-blocking multi-threaded ggml `FG_VK_QSA_LAUNCH` handler (called on all `ith in 0..nth`).
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) unsafe fn submit_ggml_async(
+            &self,
+            n_rows: usize,
+            heads: usize,
+            n_kvh: usize,
+            n_kv: usize,
+            q_data: *const f32,
+            q_nb1: usize,
+            q_nb2: usize,
+            k_data: *const u8,
+            k_nb1: usize,
+            k_nb2: usize,
+            v_data: *const u8,
+            v_nb1: usize,
+            v_nb2: usize,
+            sel_data: *const i32,
+            sel_nb1: usize,
+            scale: f32,
+            v_q40: bool,
+            ith: usize,
+            nth: usize,
+        ) -> i32 {
+            self.submit_ggml_inner(
+                n_rows, heads, n_kvh, n_kv, q_data, q_nb1, q_nb2, k_data, k_nb1, k_nb2, v_data,
+                v_nb1, v_nb2, sel_data, sel_nb1, None, scale, v_q40, ith, nth,
+            )
+        }
+
         /// Multi-threaded ggml `FG_VK_QSA_WAIT` handler (called on all `ith in 0..nth`).
         /// Waits for the in-flight Adreno fence on `ith == 0`, then cooperatively scatters
-        /// `[T, H, 256]` results into ggml `dst[d, h, t]`. Returns `0` on success, `1` on
-        /// error (causing `fg_vk_qsa_wait_op` to fall back seamlessly to CPU Union-Pool QSA).
+        /// `[T, H, 256]` results into ggml `dst[d, h, t]` (skipped when zero-copy `Out` wrote
+        /// directly into `dst_data`). Returns `0` on success, `1` on error (causing
+        /// `fg_vk_qsa_wait_op` to fall back seamlessly to CPU Union-Pool QSA).
         #[allow(clippy::too_many_arguments)]
         pub(crate) unsafe fn wait_ggml_async(
             &self,
@@ -5729,7 +6933,7 @@ mod imp {
             ith: usize,
             nth: usize,
         ) -> i32 {
-            if n_rows == 0 || heads == 0 {
+            if n_rows == 0 || heads == 0 || nth == 0 || ith >= nth {
                 return 1;
             }
             if ith == 0 {
@@ -5748,28 +6952,32 @@ mod imp {
                 }
             }
             self.bar.wait(nth);
-            if !(*self.mt.get()).ok {
+            let mt_ref = &*self.mt.get();
+            if !mt_ref.ok {
                 return 1;
             }
 
-            let b = &*self.bufs.get();
-            let out_src = b.buf_out.ptr as *const f32;
-            let mut ti = ith;
-            while ti < n_rows {
-                for hi in 0..heads {
-                    let src = out_src.add((ti * heads + hi) * QSA_HEAD_D);
-                    let dst = (dst_data as *mut u8).add(hi * dst_nb1 + ti * dst_nb2) as *mut f32;
-                    std::ptr::copy_nonoverlapping(src, dst, QSA_HEAD_D);
+            if !mt_ref.out_zc {
+                let b = &*self.bufs.get();
+                let out_src = b.buf_out.ptr as *const f32;
+                let mut ti = ith;
+                while ti < n_rows {
+                    for hi in 0..heads {
+                        let src = out_src.add((ti * heads + hi) * QSA_HEAD_D);
+                        let dst =
+                            (dst_data as *mut u8).add(hi * dst_nb1 + ti * dst_nb2) as *mut f32;
+                        std::ptr::copy_nonoverlapping(src, dst, QSA_HEAD_D);
+                    }
+                    ti += nth;
                 }
-                ti += nth;
+                self.bar.wait(nth);
             }
-            self.bar.wait(nth);
             0
         }
 
         /// Synchronous multi-threaded ggml `qwen4_attention` callback handler (called on all
-        /// `ith in 0..nth`). Reuses the exact deadlock-free `submit_ggml_async` + `wait_ggml_async`
-        /// protocol.
+        /// `ith in 0..nth`). Reuses the exact deadlock-free `submit_ggml_inner` + `wait_ggml_async`
+        /// protocol, enabling zero-copy `VK_EXT_external_memory_host` for both `Q` and `Out`.
         #[allow(clippy::too_many_arguments)]
         pub(crate) unsafe fn dispatch_ggml(
             &self,
@@ -5796,9 +7004,27 @@ mod imp {
             ith: usize,
             nth: usize,
         ) -> i32 {
-            let rc = self.submit_ggml_async(
-                n_rows, heads, n_kvh, n_kv, q_data, q_nb1, q_nb2, k_data, k_nb1, k_nb2, v_data,
-                v_nb1, v_nb2, sel_data, sel_nb1, scale, v_q40, ith, nth,
+            let rc = self.submit_ggml_inner(
+                n_rows,
+                heads,
+                n_kvh,
+                n_kv,
+                q_data,
+                q_nb1,
+                q_nb2,
+                k_data,
+                k_nb1,
+                k_nb2,
+                v_data,
+                v_nb1,
+                v_nb2,
+                sel_data,
+                sel_nb1,
+                Some((dst_data, dst_nb1, dst_nb2)),
+                scale,
+                v_q40,
+                ith,
+                nth,
             );
             if rc != 0 {
                 return rc;
@@ -7043,6 +8269,759 @@ mod imp {
                 "auto vk_qsa sync must fall back for n_kv < 2048"
             );
         }
+
+        #[test]
+        fn vk_qsa_parallel_build_union_4_bit_exact_and_speedup() {
+            let Ok(eng) = Qwen4VkQsa::open() else {
+                eprintln!("[vk_qsa] skipping parallel build_union_4 test (Vulkan unavailable)");
+                return;
+            };
+            let h = 16usize;
+            let max_sel = 2052usize;
+            let sel_stride = 1 + max_sel;
+
+            // 1. Bit-for-bit parity across diverse shapes (odd T, empty rows, causal ramp, DualPipe 1024, full 2048).
+            let cases: &[(usize, usize, bool)] = &[
+                (37, 2560, true),
+                (1024, 1024, false),
+                (1024, 6144, false),
+                (2048, 6842, false),
+            ];
+            for &(t, n_kv, inject_empty) in cases {
+                let mut sel = build_realistic_sel(t, n_kv, max_sel);
+                if inject_empty {
+                    sel[0] = 0;
+                    sel[5 * sel_stride] = 0;
+                }
+                let (u1, ng1, mk1, meta1, pm1) = unsafe {
+                    let (u, ng, mk) = eng
+                        .build_union_4_scoped(
+                            t,
+                            h,
+                            n_kv,
+                            sel.as_ptr(),
+                            sel_stride * 4,
+                            false,
+                            false,
+                            1,
+                        )
+                        .expect("serial build_union_4");
+                    let b = &*eng.bufs.get();
+                    let meta_words = if eng.use_dp4a { ng * 8 } else { ng * 2 };
+                    let meta =
+                        std::slice::from_raw_parts(b.buf_umeta.ptr as *const u32, meta_words)
+                            .to_vec();
+                    let pm =
+                        std::slice::from_raw_parts(b.buf_upm.ptr as *const u32, u * 2).to_vec();
+                    (u, ng, mk, meta, pm)
+                };
+                let (u8, ng8, mk8, meta8, pm8) = unsafe {
+                    let (u, ng, mk) = eng
+                        .build_union_4_scoped(
+                            t,
+                            h,
+                            n_kv,
+                            sel.as_ptr(),
+                            sel_stride * 4,
+                            false,
+                            false,
+                            8,
+                        )
+                        .expect("parallel build_union_4");
+                    let b = &*eng.bufs.get();
+                    let meta_words = if eng.use_dp4a { ng * 8 } else { ng * 2 };
+                    let meta =
+                        std::slice::from_raw_parts(b.buf_umeta.ptr as *const u32, meta_words)
+                            .to_vec();
+                    let pm =
+                        std::slice::from_raw_parts(b.buf_upm.ptr as *const u32, u * 2).to_vec();
+                    (u, ng, mk, meta, pm)
+                };
+                assert_eq!(
+                    (u1, ng1, mk1),
+                    (u8, ng8, mk8),
+                    "union header mismatch for t={t} n_kv={n_kv}"
+                );
+                assert_eq!(meta1, meta8, "grp_meta not bit-exact for t={t} n_kv={n_kv}");
+                assert_eq!(pm1, pm8, "u_pm not bit-exact for t={t} n_kv={n_kv}");
+            }
+
+            // 2. Wall-time speedup benchmark (1T vs 8T) at DualPipe slice (T=1024, n_kv=6144) & full chunk (T=2048, n_kv=6842).
+            for &(t, n_kv) in &[(1024usize, 6144usize), (2048, 6842)] {
+                let sel = build_realistic_sel(t, n_kv, max_sel);
+                // Warmup scratch buffers.
+                unsafe {
+                    eng.build_union_4_scoped(
+                        t,
+                        h,
+                        n_kv,
+                        sel.as_ptr(),
+                        sel_stride * 4,
+                        false,
+                        false,
+                        8,
+                    )
+                    .unwrap();
+                }
+                let mut best_1t = f64::INFINITY;
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    unsafe {
+                        eng.build_union_4_scoped(
+                            t,
+                            h,
+                            n_kv,
+                            sel.as_ptr(),
+                            sel_stride * 4,
+                            false,
+                            false,
+                            1,
+                        )
+                        .unwrap();
+                    }
+                    best_1t = best_1t.min(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let mut best_8t = f64::INFINITY;
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    unsafe {
+                        eng.build_union_4_scoped(
+                            t,
+                            h,
+                            n_kv,
+                            sel.as_ptr(),
+                            sel_stride * 4,
+                            false,
+                            false,
+                            8,
+                        )
+                        .unwrap();
+                    }
+                    best_8t = best_8t.min(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                eprintln!(
+                    "[build_union_4 T={t} n_kv={n_kv}] serial(1T)={best_1t:.2} ms | parallel(8T)={best_8t:.2} ms | speedup={:.2}x",
+                    best_1t / best_8t.max(1e-6)
+                );
+            }
+        }
+
+        #[test]
+        fn vk_qsa_per_layer_kv_sync_cache_10_and_ram_cap() {
+            // Verify bounded RAM slot limits across context lengths.
+            assert_eq!(kv_slot_pool_limit(2, 4096, round_kv_stride(4096)), 10);
+            assert_eq!(kv_slot_pool_limit(2, 8192, round_kv_stride(8192)), 10);
+            assert_eq!(kv_slot_pool_limit(2, 16384, round_kv_stride(16384)), 10);
+            let slots_32k = kv_slot_pool_limit(2, 32768, round_kv_stride(32768));
+            assert!((1..=10).contains(&slots_32k));
+            assert!(
+                slots_32k * 2 * 32768 * (2 * QSA_HEAD_D + 2 * Q8_0_NBLK * 2) <= MAX_KV_POOL_BYTES
+            );
+            assert_eq!(kv_slot_pool_limit(2, 32769, round_kv_stride(32769)), 1);
+
+            let Ok(eng) = Qwen4VkQsa::open() else {
+                eprintln!("[vk_qsa] skipping KvSyncCache[10] live test (Vulkan unavailable)");
+                return;
+            };
+            let h = 16usize;
+            let h_kv = 2usize;
+            let scale = 1.0f32 / (QSA_HEAD_D as f32).sqrt();
+            let n_layers = KV_CACHE_SLOTS;
+            let max_kv = 512usize;
+            let n_rows = 16usize;
+            let max_sel = 256usize;
+            let sel_stride = 1 + max_sel;
+            let mut rng = 0x9191_a5a5_3333_7777u64;
+
+            let mut q = vec![0.0f32; n_rows * h * QSA_HEAD_D];
+            for x in &mut q {
+                *x = lcg_f32(&mut rng);
+            }
+            // Allocate 10 distinct per-layer K/V buffers (matching Qwen4's 10 QSA layers).
+            let mut k_layers: Vec<Vec<u8>> = Vec::with_capacity(n_layers);
+            let mut v_layers: Vec<Vec<u8>> = Vec::with_capacity(n_layers);
+            let mut tmp = vec![0.0f32; QSA_HEAD_D];
+            for _ in 0..n_layers {
+                let mut kb = vec![0u8; h_kv * max_kv * Q8_0_ROW_BYTES];
+                let mut vb = vec![0u8; h_kv * max_kv * Q8_0_ROW_BYTES];
+                for row in 0..(h_kv * max_kv) {
+                    for x in &mut tmp {
+                        *x = lcg_f32(&mut rng);
+                    }
+                    quantize_q8_0_row(
+                        &tmp,
+                        &mut kb[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                    );
+                    for x in &mut tmp {
+                        *x = lcg_f32(&mut rng);
+                    }
+                    quantize_q8_0_row(
+                        &tmp,
+                        &mut vb[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                    );
+                }
+                k_layers.push(kb);
+                v_layers.push(vb);
+            }
+
+            let run_layer = |k_buf: &[u8], v_buf: &[u8], cur_kv: usize, sel: &[i32]| -> Vec<f32> {
+                let mut dst = vec![0.0f32; n_rows * h * QSA_HEAD_D];
+                let q_addr = q.as_ptr() as usize;
+                let k_addr = k_buf.as_ptr() as usize;
+                let v_addr = v_buf.as_ptr() as usize;
+                let s_addr = sel.as_ptr() as usize;
+                let d_addr = dst.as_mut_ptr() as usize;
+                let eng_ref: &Qwen4VkQsa = &eng;
+                std::thread::scope(|sc| {
+                    for ith in 0..4usize {
+                        sc.spawn(move || unsafe {
+                            let rc = eng_ref.dispatch_ggml(
+                                n_rows,
+                                h,
+                                h_kv,
+                                cur_kv,
+                                q_addr as *const f32,
+                                h * QSA_HEAD_D * 4,
+                                QSA_HEAD_D * 4,
+                                k_addr as *const u8,
+                                Q8_0_ROW_BYTES,
+                                max_kv * Q8_0_ROW_BYTES,
+                                v_addr as *const u8,
+                                Q8_0_ROW_BYTES,
+                                max_kv * Q8_0_ROW_BYTES,
+                                s_addr as *const i32,
+                                sel_stride * 4,
+                                d_addr as *mut f32,
+                                QSA_HEAD_D * 4,
+                                h * QSA_HEAD_D * 4,
+                                scale,
+                                false,
+                                ith,
+                                4,
+                            );
+                            assert_eq!(rc, 0);
+                        });
+                    }
+                });
+                dst
+            };
+
+            let make_sel = |cur_kv: usize| -> Vec<i32> {
+                let mut sel = vec![0i32; n_rows * sel_stride];
+                for ti in 0..n_rows {
+                    let qpos = cur_kv - n_rows + ti;
+                    let row = &mut sel[ti * sel_stride..(ti + 1) * sel_stride];
+                    let start_p = qpos.saturating_sub(max_sel - 1);
+                    let mut na = 0usize;
+                    for p in start_p..=qpos {
+                        row[1 + na] = p as i32;
+                        na += 1;
+                    }
+                    row[0] = na as i32;
+                }
+                sel
+            };
+
+            // Chunk 1: cur_kv = 256 across all 10 layers (10 cold misses).
+            let sel1 = make_sel(256);
+            for l in 0..n_layers {
+                let _ = run_layer(&k_layers[l], &v_layers[l], 256, &sel1);
+            }
+            assert_eq!(eng.kv_cache_misses.load(Ordering::Relaxed), 10);
+            assert_eq!(eng.kv_cache_hits.load(Ordering::Relaxed), 0);
+
+            // Chunk 2: cur_kv = 384 across all 10 layers -> ALL 10 layers must HIT and unpack ONLY [256..384)!
+            let sel2 = make_sel(384);
+            let unpacked_before = eng.kv_rows_unpacked.load(Ordering::Relaxed);
+            let skipped_before = eng.kv_rows_skipped.load(Ordering::Relaxed);
+            for l in 0..n_layers {
+                let _ = run_layer(&k_layers[l], &v_layers[l], 384, &sel2);
+            }
+            assert_eq!(eng.kv_cache_hits.load(Ordering::Relaxed), 10);
+            assert_eq!(eng.kv_cache_misses.load(Ordering::Relaxed), 10);
+            assert_eq!(
+                eng.kv_rows_unpacked.load(Ordering::Relaxed) - unpacked_before,
+                (n_layers * h_kv * (384 - 256)) as u64
+            );
+            assert_eq!(
+                eng.kv_rows_skipped.load(Ordering::Relaxed) - skipped_before,
+                (n_layers * h_kv * 256) as u64
+            );
+
+            // Chunk 3: cur_kv = 512 across all 10 layers -> ALL 10 layers HIT again! Verify exact FP64 parity on layer 9.
+            let sel3 = make_sel(512);
+            let mut out_l9 = Vec::new();
+            for l in 0..n_layers {
+                let out = run_layer(&k_layers[l], &v_layers[l], 512, &sel3);
+                if l == n_layers - 1 {
+                    out_l9 = out;
+                }
+            }
+            assert_eq!(eng.kv_cache_hits.load(Ordering::Relaxed), 20);
+
+            // FP64 reference for layer 9 at cur_kv = 512.
+            let mut ref_l9 = vec![0.0f32; n_rows * h * QSA_HEAD_D];
+            let mut kf = [0.0f32; QSA_HEAD_D];
+            let mut vf = [0.0f32; QSA_HEAD_D];
+            for ti in 0..n_rows {
+                let srow = &sel3[ti * sel_stride..(ti + 1) * sel_stride];
+                let na = srow[0] as usize;
+                for hi in 0..h {
+                    let g = hi / QSA_GQA;
+                    let qv = &q[(ti * h + hi) * QSA_HEAD_D..(ti * h + hi + 1) * QSA_HEAD_D];
+                    let mut scores = Vec::with_capacity(na);
+                    let mut m = f64::NEG_INFINITY;
+                    for j in 0..na {
+                        let p = srow[1 + j] as usize;
+                        dequant_q8_0_row(
+                            &k_layers[n_layers - 1][(g * max_kv + p) * Q8_0_ROW_BYTES..],
+                            &mut kf,
+                        );
+                        let mut d = 0.0f64;
+                        for di in 0..QSA_HEAD_D {
+                            d += (qv[di] as f64) * (kf[di] as f64);
+                        }
+                        let s = d * (scale as f64);
+                        m = m.max(s);
+                        scores.push(s);
+                    }
+                    let mut l = 0.0f64;
+                    let mut acc = [0.0f64; QSA_HEAD_D];
+                    for j in 0..na {
+                        let w = (scores[j] - m).exp();
+                        l += w;
+                        let p = srow[1 + j] as usize;
+                        dequant_q8_0_row(
+                            &v_layers[n_layers - 1][(g * max_kv + p) * Q8_0_ROW_BYTES..],
+                            &mut vf,
+                        );
+                        for di in 0..QSA_HEAD_D {
+                            acc[di] += w * (vf[di] as f64);
+                        }
+                    }
+                    let dst =
+                        &mut ref_l9[(ti * h + hi) * QSA_HEAD_D..(ti * h + hi + 1) * QSA_HEAD_D];
+                    for di in 0..QSA_HEAD_D {
+                        dst[di] = (acc[di] / l) as f32;
+                    }
+                }
+            }
+            let (ma9, cos9) = compare_f32(&ref_l9, &out_l9);
+            assert!(
+                ma9 < 2e-4 && cos9 >= 0.99999,
+                "layer 9 incremental parity failed: max_abs={ma9:.3e} cos={cos9:.8}"
+            );
+
+            // New prompt invalidation: overwrite layer 0 KV in-place at same cur_kv = 512 -> fingerprint catches it!
+            for row in 0..(h_kv * max_kv) {
+                for x in &mut tmp {
+                    *x = lcg_f32(&mut rng);
+                }
+                quantize_q8_0_row(
+                    &tmp,
+                    &mut k_layers[0][row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                );
+            }
+            let misses_before = eng.kv_cache_misses.load(Ordering::Relaxed);
+            let _ = run_layer(&k_layers[0], &v_layers[0], 512, &sel3);
+            assert_eq!(
+                eng.kv_cache_misses.load(Ordering::Relaxed),
+                misses_before + 1,
+                "in-place prompt overwrite must invalidate KvSyncCache via fingerprint"
+            );
+
+            // Rewind invalidation: cur_kv = 128 < synced_kv (512) -> must invalidate!
+            let sel_short = make_sel(128);
+            let misses_before2 = eng.kv_cache_misses.load(Ordering::Relaxed);
+            let _ = run_layer(&k_layers[0], &v_layers[0], 128, &sel_short);
+            assert_eq!(
+                eng.kv_cache_misses.load(Ordering::Relaxed),
+                misses_before2 + 1,
+                "kv_end < synced_kv must invalidate KvSyncCache"
+            );
+
+            // Stride-growth migration test (`4096 -> 8192`): growing past 4096 must preserve
+            // the cached [0..4096) prefix via `copy_prefix_from` and match FP64 reference!
+            let grow_max_kv = 4128usize;
+            let mut k_grow = vec![0u8; h_kv * grow_max_kv * Q8_0_ROW_BYTES];
+            let mut v_grow = vec![0u8; h_kv * grow_max_kv * Q8_0_ROW_BYTES];
+            for row in 0..(h_kv * grow_max_kv) {
+                for x in &mut tmp {
+                    *x = lcg_f32(&mut rng);
+                }
+                quantize_q8_0_row(
+                    &tmp,
+                    &mut k_grow[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                );
+                for x in &mut tmp {
+                    *x = lcg_f32(&mut rng);
+                }
+                quantize_q8_0_row(
+                    &tmp,
+                    &mut v_grow[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                );
+            }
+            let run_grow = |cur_kv: usize, sel: &[i32]| -> Vec<f32> {
+                let mut dst = vec![0.0f32; n_rows * h * QSA_HEAD_D];
+                let q_addr = q.as_ptr() as usize;
+                let k_addr = k_grow.as_ptr() as usize;
+                let v_addr = v_grow.as_ptr() as usize;
+                let s_addr = sel.as_ptr() as usize;
+                let d_addr = dst.as_mut_ptr() as usize;
+                let eng_ref: &Qwen4VkQsa = &eng;
+                std::thread::scope(|sc| {
+                    for ith in 0..4usize {
+                        sc.spawn(move || unsafe {
+                            let rc = eng_ref.dispatch_ggml(
+                                n_rows,
+                                h,
+                                h_kv,
+                                cur_kv,
+                                q_addr as *const f32,
+                                h * QSA_HEAD_D * 4,
+                                QSA_HEAD_D * 4,
+                                k_addr as *const u8,
+                                Q8_0_ROW_BYTES,
+                                grow_max_kv * Q8_0_ROW_BYTES,
+                                v_addr as *const u8,
+                                Q8_0_ROW_BYTES,
+                                grow_max_kv * Q8_0_ROW_BYTES,
+                                s_addr as *const i32,
+                                sel_stride * 4,
+                                d_addr as *mut f32,
+                                QSA_HEAD_D * 4,
+                                h * QSA_HEAD_D * 4,
+                                scale,
+                                false,
+                                ith,
+                                4,
+                            );
+                            assert_eq!(rc, 0);
+                        });
+                    }
+                });
+                dst
+            };
+            // Populate at cur_kv = 4096 (stride 4096), then grow to cur_kv = 4128 (stride 8192)
+            // with selectors referencing BOTH early prefix keys (< 4096) and newly appended keys!
+            let sel_4096 = make_sel(4096);
+            let _ = run_grow(4096, &sel_4096);
+            let mut sel_4128 = vec![0i32; n_rows * sel_stride];
+            for ti in 0..n_rows {
+                let row = &mut sel_4128[ti * sel_stride..(ti + 1) * sel_stride];
+                let mut na = 0usize;
+                for p in 0..32usize {
+                    row[1 + na] = p as i32;
+                    na += 1;
+                }
+                for p in 4064..(4128 - n_rows + ti + 1) {
+                    row[1 + na] = p as i32;
+                    na += 1;
+                }
+                row[0] = na as i32;
+            }
+            let hits_before_grow = eng.kv_cache_hits.load(Ordering::Relaxed);
+            let unpacked_before_grow = eng.kv_rows_unpacked.load(Ordering::Relaxed);
+            let out_4128 = run_grow(4128, &sel_4128);
+            assert_eq!(
+                eng.kv_cache_hits.load(Ordering::Relaxed),
+                hits_before_grow + 1,
+                "stride growth 4096 -> 8192 must hit and migrate prefix"
+            );
+            assert_eq!(
+                eng.kv_rows_unpacked.load(Ordering::Relaxed) - unpacked_before_grow,
+                (h_kv * (4128 - 4096)) as u64,
+                "stride growth must only unpack the 32 newly appended positions per KV head"
+            );
+            let mut ref_4128 = vec![0.0f32; n_rows * h * QSA_HEAD_D];
+            for ti in 0..n_rows {
+                let srow = &sel_4128[ti * sel_stride..(ti + 1) * sel_stride];
+                let na = srow[0] as usize;
+                for hi in 0..h {
+                    let g = hi / QSA_GQA;
+                    let qv = &q[(ti * h + hi) * QSA_HEAD_D..(ti * h + hi + 1) * QSA_HEAD_D];
+                    let mut scores = Vec::with_capacity(na);
+                    let mut m = f64::NEG_INFINITY;
+                    for j in 0..na {
+                        let p = srow[1 + j] as usize;
+                        dequant_q8_0_row(
+                            &k_grow[(g * grow_max_kv + p) * Q8_0_ROW_BYTES..],
+                            &mut kf,
+                        );
+                        let mut d = 0.0f64;
+                        for di in 0..QSA_HEAD_D {
+                            d += (qv[di] as f64) * (kf[di] as f64);
+                        }
+                        let s = d * (scale as f64);
+                        m = m.max(s);
+                        scores.push(s);
+                    }
+                    let mut l = 0.0f64;
+                    let mut acc = [0.0f64; QSA_HEAD_D];
+                    for j in 0..na {
+                        let w = (scores[j] - m).exp();
+                        l += w;
+                        let p = srow[1 + j] as usize;
+                        dequant_q8_0_row(
+                            &v_grow[(g * grow_max_kv + p) * Q8_0_ROW_BYTES..],
+                            &mut vf,
+                        );
+                        for di in 0..QSA_HEAD_D {
+                            acc[di] += w * (vf[di] as f64);
+                        }
+                    }
+                    let dst =
+                        &mut ref_4128[(ti * h + hi) * QSA_HEAD_D..(ti * h + hi + 1) * QSA_HEAD_D];
+                    for di in 0..QSA_HEAD_D {
+                        dst[di] = (acc[di] / l) as f32;
+                    }
+                }
+            }
+            let (ma_grow, cos_grow) = compare_f32(&ref_4128, &out_4128);
+            assert!(
+                ma_grow < 2e-4 && cos_grow >= 0.99999,
+                "stride growth 4096->8192 parity failed: max_abs={ma_grow:.3e} cos={cos_grow:.8}"
+            );
+            eprintln!(
+                "[KvSyncCache[10]] hits={} misses={} skipped_rows={} unpacked_rows={} | L9 max_abs={ma9:.3e} cos={cos9:.8} | grow(4096->8192) max_abs={ma_grow:.3e} cos={cos_grow:.8}",
+                eng.kv_cache_hits.load(Ordering::Relaxed),
+                eng.kv_cache_misses.load(Ordering::Relaxed),
+                eng.kv_rows_skipped.load(Ordering::Relaxed),
+                eng.kv_rows_unpacked.load(Ordering::Relaxed),
+            );
+        }
+
+        #[test]
+        fn vk_qsa_zerocopy_host_import_policy_and_parity() {
+            assert!(host_import_eligible(4096, 16384, 4096));
+            assert!(!host_import_eligible(0, 16384, 4096));
+            assert!(!host_import_eligible(4096, 0, 4096));
+            assert!(!host_import_eligible(4100, 16384, 4096));
+            assert!(!host_import_eligible(4096, 16380, 4096));
+            assert!(!host_import_eligible(4096, 16384, 3000));
+            assert!(parse_vk_zerocopy_env(None));
+            assert!(parse_vk_zerocopy_env(Some("1")));
+            assert!(parse_vk_zerocopy_env(Some("auto")));
+            assert!(!parse_vk_zerocopy_env(Some("0")));
+            assert!(!parse_vk_zerocopy_env(Some("false")));
+            assert!(!parse_vk_zerocopy_env(Some("OFF")));
+
+            let Ok(mut eng) = Qwen4VkQsa::open() else {
+                eprintln!("[vk_qsa] skipping zerocopy live test (Vulkan unavailable)");
+                return;
+            };
+            let h = 16usize;
+            let h_kv = 2usize;
+            let t = 16usize;
+            let n_kv = 128usize;
+            let max_sel = 128usize;
+            let sel_stride = 1 + max_sel;
+            let scale = 1.0f32 / (QSA_HEAD_D as f32).sqrt();
+            let mut rng = 0xdead_beef_cafe_1234u64;
+
+            // Allocate 4096-aligned Q and Out buffers to exercise the zero-copy path when supported.
+            let n_elems = t * h * QSA_HEAD_D; // 65536 floats = 256 KiB (multiple of 4096)
+            let layout = std::alloc::Layout::from_size_align(n_elems * 4, 4096).unwrap();
+            let q_ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut f32 };
+            let out_zc_ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut f32 };
+            assert!(!q_ptr.is_null() && !out_zc_ptr.is_null());
+            let q_slice = unsafe { std::slice::from_raw_parts_mut(q_ptr, n_elems) };
+            for x in q_slice.iter_mut() {
+                *x = lcg_f32(&mut rng);
+            }
+            let mut k_q8 = vec![0u8; h_kv * n_kv * Q8_0_ROW_BYTES];
+            let mut v_q8 = vec![0u8; h_kv * n_kv * Q8_0_ROW_BYTES];
+            let mut tmp = vec![0.0f32; QSA_HEAD_D];
+            for row in 0..(h_kv * n_kv) {
+                for x in &mut tmp {
+                    *x = lcg_f32(&mut rng);
+                }
+                quantize_q8_0_row(
+                    &tmp,
+                    &mut k_q8[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                );
+                for x in &mut tmp {
+                    *x = lcg_f32(&mut rng);
+                }
+                quantize_q8_0_row(
+                    &tmp,
+                    &mut v_q8[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                );
+            }
+            let sel = build_realistic_sel(t, n_kv, max_sel);
+
+            let out_zc_slice = unsafe { std::slice::from_raw_parts_mut(out_zc_ptr, n_elems) };
+            eng.run_qsa(
+                t,
+                h,
+                h_kv,
+                n_kv,
+                q_slice,
+                &k_q8,
+                &v_q8,
+                Some((&sel, sel_stride)),
+                0,
+                scale,
+                out_zc_slice,
+            )
+            .expect("run_qsa aligned failed");
+
+            // Compare against staging-only `submit_qsa` + `wait_qsa`.
+            let mut out_stg = vec![0.0f32; n_elems];
+            let pend = eng
+                .submit_qsa(
+                    t,
+                    h,
+                    h_kv,
+                    n_kv,
+                    q_slice,
+                    &k_q8,
+                    &v_q8,
+                    Some((&sel, sel_stride)),
+                    0,
+                    scale,
+                )
+                .expect("submit_qsa failed");
+            eng.wait_qsa(pend, &mut out_stg).expect("wait_qsa failed");
+            assert_eq!(out_zc_slice, out_stg.as_slice());
+
+            eprintln!(
+                "[vk_qsa zerocopy (ext_mem_host={})] aligned run_qsa vs staging: bitwise exact",
+                eng.has_external_memory_host()
+            );
+            unsafe {
+                std::alloc::dealloc(q_ptr as *mut u8, layout);
+                std::alloc::dealloc(out_zc_ptr as *mut u8, layout);
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[test]
+        fn vk_qsa_live_adreno_vs_cpu_ab_1024() {
+            let Ok(eng) = Qwen4VkQsa::open() else {
+                eprintln!("[vk_qsa] skipping live A/B test (Vulkan unavailable)");
+                return;
+            };
+            let t = 1024usize;
+            let h = 16usize;
+            let h_kv = 2usize;
+            let max_sel = 2052usize;
+            let sel_stride = 1 + max_sel;
+            let scale = 1.0f32 / (QSA_HEAD_D as f32).sqrt();
+            let mut rng = 0x1024_2048_4096_6144u64;
+
+            let max_kv = 6144usize;
+            let mut q = vec![0.0f32; t * h * QSA_HEAD_D];
+            for x in &mut q {
+                *x = lcg_f32(&mut rng);
+            }
+            let mut k_q8 = vec![0u8; h_kv * max_kv * Q8_0_ROW_BYTES];
+            let mut v_q8 = vec![0u8; h_kv * max_kv * Q8_0_ROW_BYTES];
+            let mut tmp = vec![0.0f32; QSA_HEAD_D];
+            for row in 0..(h_kv * max_kv) {
+                for x in &mut tmp {
+                    *x = lcg_f32(&mut rng);
+                }
+                quantize_q8_0_row(
+                    &tmp,
+                    &mut k_q8[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                );
+                for x in &mut tmp {
+                    *x = lcg_f32(&mut rng);
+                }
+                quantize_q8_0_row(
+                    &tmp,
+                    &mut v_q8[row * Q8_0_ROW_BYTES..(row + 1) * Q8_0_ROW_BYTES],
+                );
+            }
+
+            let mut dst = vec![0.0f32; t * h * QSA_HEAD_D];
+            let eng_ref: &Qwen4VkQsa = &eng;
+
+            for &n_kv in &[2048usize, 4096, 6144] {
+                let mut cpu_stats = [0.0f64; 6];
+                let rc = unsafe {
+                    super::super::fg_selftest_qsa_union(
+                        n_kv as i32,
+                        t as i32,
+                        8,
+                        2,
+                        cpu_stats.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(rc, 0, "fg_selftest_qsa_union failed at n_kv={n_kv}");
+                let cpu_union_ms = cpu_stats[3];
+
+                let sel = build_realistic_sel(t, n_kv, max_sel);
+                let q_addr = q.as_ptr() as usize;
+                let k_addr = k_q8.as_ptr() as usize;
+                let v_addr = v_q8.as_ptr() as usize;
+                let s_addr = sel.as_ptr() as usize;
+                let d_addr = dst.as_mut_ptr() as usize;
+
+                // Warmup + measure async submit (CPU-side) and total (submit + wait) on 8T.
+                let mut best_submit_ms = f64::INFINITY;
+                let mut best_total_ms = f64::INFINITY;
+                for rep in 0..4 {
+                    let t0 = Instant::now();
+                    let sub_t = AtomicU64::new(0);
+                    let sub_ref = &sub_t;
+                    std::thread::scope(|sc| {
+                        for ith in 0..8usize {
+                            sc.spawn(move || unsafe {
+                                let rc_s = eng_ref.submit_ggml_async(
+                                    t,
+                                    h,
+                                    h_kv,
+                                    n_kv,
+                                    q_addr as *const f32,
+                                    h * QSA_HEAD_D * 4,
+                                    QSA_HEAD_D * 4,
+                                    k_addr as *const u8,
+                                    Q8_0_ROW_BYTES,
+                                    max_kv * Q8_0_ROW_BYTES,
+                                    v_addr as *const u8,
+                                    Q8_0_ROW_BYTES,
+                                    max_kv * Q8_0_ROW_BYTES,
+                                    s_addr as *const i32,
+                                    sel_stride * 4,
+                                    scale,
+                                    false,
+                                    ith,
+                                    8,
+                                );
+                                assert_eq!(rc_s, 0);
+                                if ith == 0 {
+                                    sub_ref
+                                        .store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                }
+                                let rc_w = eng_ref.wait_ggml_async(
+                                    t,
+                                    h,
+                                    d_addr as *mut f32,
+                                    QSA_HEAD_D * 4,
+                                    h * QSA_HEAD_D * 4,
+                                    ith,
+                                    8,
+                                );
+                                assert_eq!(rc_w, 0);
+                            });
+                        }
+                    });
+                    let submit_ms = sub_t.load(Ordering::Relaxed) as f64 / 1e6;
+                    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if rep > 0 {
+                        best_submit_ms = best_submit_ms.min(submit_ms);
+                        best_total_ms = best_total_ms.min(total_ms);
+                    }
+                }
+                eprintln!(
+                    "[Live A/B T=1024 n_kv={n_kv}] CPU qsa_union={cpu_union_ms:.2} ms | Adreno vk_qsa total={best_total_ms:.2} ms (submit_cpu={best_submit_ms:.2} ms, gpu+wait={:.2} ms) | ratio(CPU/GPU)={:.2}x",
+                    best_total_ms - best_submit_ms,
+                    cpu_union_ms / best_total_ms.max(1e-6),
+                );
+            }
+        }
     }
 }
 
@@ -7058,6 +9037,14 @@ mod imp {
     impl Qwen4VkQsa {
         pub fn open() -> Result<Box<Self>, String> {
             Err("vk-qsa: Linux only".into())
+        }
+
+        pub fn has_external_memory_host(&self) -> bool {
+            false
+        }
+
+        pub fn zerocopy_enabled(&self) -> bool {
+            false
         }
 
         #[allow(clippy::too_many_arguments)]
