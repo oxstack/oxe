@@ -14,6 +14,13 @@
 #include "../common/oxn_tiles.h"
 #include "../common/oxn_moe_check.h"
 
+/* Wave 8 HMX FP16 weight scale boost (must match oxn_w8_hvx.h and HMX column scale). */
+#ifndef OXN_HMX_W_BOOST_FP16
+#define OXN_HMX_W_BOOST_FP16 0x5400u      /* 64.0 in IEEE FP16 */
+#define OXN_HMX_W_BOOST_F32  64.0f
+#define OXN_HMX_W_INV_SCALE  0x00002400u  /* 1/64 in IEEE FP16 (HMX bias.lo scale) */
+#endif
+
 /* 16-entry signed int8 LUTs formatted for Q6_Vb_vlut32_VbVbI(..., lut, 0):
  * entry i (0..15) sits at even byte offset 2*i. Copied into VTCM once per op. */
 static inline void oxn_moe_init_lut_vtcm(uint8_t *vtcm_lut128, uint32_t kind) {
@@ -58,10 +65,12 @@ static inline HVX_Vector oxn_moe_lut4_vscale_hvx(const uint8_t *const blk[8], ui
         s67 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(h7, sc_rot), Q6_V_vror_VR(h6, sc_rot), -4));
     }
 
-    /* Combine 8 x 16B float d[4] -> 128B vector v_d (all 32 float d values!) */
+    /* Combine 8 x 16B float d[4] -> 128B vector v_d (all 32 float d values, boosted 64x!) */
     HVX_Vector d03 = Q6_V_lo_W(Q6_W_vshuff_VVR(d23, d01, -32));
     HVX_Vector d47 = Q6_V_lo_W(Q6_W_vshuff_VVR(d67, d45, -32));
-    HVX_Vector v_d = Q6_V_lo_W(Q6_W_vshuff_VVR(d47, d03, -64));
+    HVX_Vector v_d = hvx_vec_mul_f32_f32(
+        Q6_V_lo_W(Q6_W_vshuff_VVR(d47, d03, -64)),
+        hvx_vec_splat_f32(OXN_HMX_W_BOOST_F32));
 
     /* Combine 8 x 4B int8 sc[4] -> bytes 0..31 of v_sb */
     HVX_Vector s03 = Q6_V_lo_W(Q6_W_vshuff_VVR(s23, s01, -8));
@@ -126,7 +135,7 @@ static inline void oxn_moe_lut4_k256_hvx(uint16_t * restrict dst8, const uint8_t
         HVX_VectorPair p03 = Q6_W_vshuff_VVR(d23, d01, -32);
         HVX_VectorPair p47 = Q6_W_vshuff_VVR(d67, d45, -32);
         HVX_VectorPair p_lo = Q6_W_vshuff_VVR(Q6_V_lo_W(p47), Q6_V_lo_W(p03), -64);
-        v_d   = Q6_V_lo_W(p_lo);
+        v_d   = hvx_vec_mul_f32_f32(Q6_V_lo_W(p_lo), hvx_vec_splat_f32(OXN_HMX_W_BOOST_F32));
         sc_lo = Q6_V_hi_W(p_lo); /* [g0..g7], each 16B = ib 0..3 x 4B */
         sc_hi = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(p47), Q6_V_hi_W(p03), -64)); /* [g0..g7], each 16B = ib 4..7 x 4B */
     }
@@ -293,10 +302,12 @@ static inline void oxn_moe_q45k_vscales_hvx(const uint8_t *const blk[4], uint32_
     HVX_Vector h2 = hvx_vmem(blk[2]);
     HVX_Vector h3 = hvx_vmem(blk[3]);
 
-    /* 1. Extract all 32 fp16 d[0..31] and all 32 fp16 dmin[0..31] */
+    /* 1. Extract all 32 fp16 d[0..31] and all 32 fp16 dmin[0..31] (boosted 64x, exact in qf32) */
     HVX_Vector d01 = Q6_V_lo_W(Q6_W_vshuff_VVR(h1, h0, -16)); /* [d0(16B), d1(16B), dm0(16B), dm1(16B), ...] */
     HVX_Vector d23 = Q6_V_lo_W(Q6_W_vshuff_VVR(h3, h2, -16)); /* [d2(16B), d3(16B), dm2(16B), dm3(16B), ...] */
-    HVX_Vector dm_all = Q6_V_lo_W(Q6_W_vshuff_VVR(d23, d01, -32)); /* [d0..3(64B), dm0..3(64B)] */
+    HVX_Vector dm_all = hvx_vec_mul_f16_f16(
+        Q6_V_lo_W(Q6_W_vshuff_VVR(d23, d01, -32)),
+        Q6_Vh_vsplat_R(OXN_HMX_W_BOOST_FP16)); /* [64*d0..3(64B), 64*dm0..3(64B)] */
     HVX_Vector v_d  = dm_all;                      /* halfwords 0..31 = d[0..31] */
     HVX_Vector v_dm = Q6_V_vror_VR(dm_all, 64);    /* halfwords 0..31 = dmin[0..31] */
 
@@ -371,7 +382,9 @@ static inline __attribute__((always_inline)) void oxn_moe_q45k_k256_hvx(uint16_t
 
     HVX_Vector d01 = Q6_V_lo_W(Q6_W_vshuff_VVR(h1, h0, -16));
     HVX_Vector d23 = Q6_V_lo_W(Q6_W_vshuff_VVR(h3, h2, -16));
-    const HVX_Vector dm_all = Q6_V_lo_W(Q6_W_vshuff_VVR(d23, d01, -32));
+    const HVX_Vector dm_all = hvx_vec_mul_f16_f16(
+        Q6_V_lo_W(Q6_W_vshuff_VVR(d23, d01, -32)),
+        Q6_Vh_vsplat_R(OXN_HMX_W_BOOST_FP16));
 
     const HVX_Vector mask0f = Q6_Vb_vsplat_R(0x0f);
     const HVX_Vector mask01 = Q6_Vb_vsplat_R(0x01);
@@ -647,7 +660,9 @@ static inline __attribute__((always_inline)) void oxn_moe_q6k_k256_hvx(uint16_t 
 
         HVX_Vector d01 = Q6_V_lo_W(Q6_W_vshuff_VVR(hd1, hd0, -16));
         HVX_Vector d23 = Q6_V_lo_W(Q6_W_vshuff_VVR(hd3, hd2, -16));
-        HVX_Vector v_d = Q6_V_lo_W(Q6_W_vshuff_VVR(d23, d01, -32));
+        HVX_Vector v_d = hvx_vec_mul_f16_f16(
+            Q6_V_lo_W(Q6_W_vshuff_VVR(d23, d01, -32)),
+            Q6_Vh_vsplat_R(OXN_HMX_W_BOOST_FP16));
         v_d_2 = Q6_V_lo_W(Q6_W_vshuff_VVR(v_d, v_d, -64));
 
         HVX_VectorPair p01 = Q6_W_vshuff_VVR(sc1, sc0, -8);

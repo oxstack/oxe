@@ -46,9 +46,13 @@ pub(crate) fn spawn(mut command: Command) -> io::Result<Child> {
         .map_err(|_| io::Error::other("engine spawner thread dropped the spawn"))?
 }
 
-/// Arms `PR_SET_PDEATHSIG(SIGKILL)` in the child and closes the window in which the owner could
+/// Arms `PR_SET_PDEATHSIG(SIGTERM)` in the child and closes the window in which the owner could
 /// have died between `fork` and `prctl`: if `getppid()` inside the child is no longer us, the
 /// child refuses to exec instead of becoming an orphan.
+///
+/// Using `SIGTERM` instead of `SIGKILL` gives Hexagon CDSP FastRPC protection domains a chance
+/// to tear down cleanly and release `dma_buf`/CMA allocations instead of leaking CMA on abrupt
+/// parent death.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)] // `CommandExt::pre_exec` is unsafe by contract; the body is nix's safe API.
 fn arm_parent_death(command: &mut Command) {
@@ -64,7 +68,7 @@ fn arm_parent_death(command: &mut Command) {
     // wrappers, allocates nothing and shares no state with the parent's other threads.
     unsafe {
         command.pre_exec(move || {
-            set_pdeathsig(Signal::SIGKILL).map_err(io::Error::from)?;
+            set_pdeathsig(Signal::SIGTERM).map_err(io::Error::from)?;
             if getppid().as_raw() != parent {
                 // The owner is already gone; `std` reports this as a failed spawn, never an orphan.
                 return Err(io::Error::from(Errno::ESRCH));

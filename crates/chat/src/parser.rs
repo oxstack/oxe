@@ -382,22 +382,48 @@ fn skip_space(s: &str, mut p: usize) -> usize {
 
 /// `until_one_of`: returns (end of text, Some(delim index) if a delimiter matched fully).
 /// With partial input a trailing prefix of a delimiter is held back.
-fn until_one_of(s: &str, from: usize, delims: &[String], partial: bool) -> (usize, Option<usize>) {
+fn until_one_of<S: AsRef<str>>(
+    s: &str,
+    from: usize,
+    delims: &[S],
+    partial: bool,
+) -> (usize, Option<usize>) {
     let b = s.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        for (k, d) in delims.iter().enumerate() {
-            if b[i..].starts_with(d.as_bytes()) {
-                return (i, Some(k));
+    let mut lo = 0u128;
+    let mut hi = 0u128;
+    for d in delims {
+        if let Some(&first) = d.as_ref().as_bytes().first() {
+            if first < 128 {
+                lo |= 1u128 << first;
+            } else {
+                hi |= 1u128 << (first - 128);
             }
         }
-        if partial && delims.iter().any(|d| d.as_bytes().starts_with(&b[i..])) {
-            return (i, None);
+    }
+    let mut i = from;
+    while i < b.len() {
+        let c = b[i];
+        let hit_first = if c < 128 {
+            (lo >> c) & 1 != 0
+        } else {
+            (hi >> (c - 128)) & 1 != 0
+        };
+        if hit_first {
+            let rest = &b[i..];
+            for (k, d) in delims.iter().enumerate() {
+                if rest.starts_with(d.as_ref().as_bytes()) {
+                    return (i, Some(k));
+                }
+            }
+            if partial
+                && delims
+                    .iter()
+                    .any(|d| d.as_ref().as_bytes().starts_with(rest))
+            {
+                return (i, None);
+            }
         }
         i += 1;
-        while i < b.len() && !s.is_char_boundary(i) {
-            i += 1;
-        }
     }
     (b.len(), None)
 }
@@ -615,25 +641,28 @@ fn escape_inner(s: &str) -> String {
 /// longer move when text is appended (see `parse_full`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Tail {
-    /// unclosed think block: `reasoning_content == s[q..end]`, `end` = where the scan for
-    /// the reasoning ends stopped (no delimiter starts before it)
-    Reasoning { q: usize, end: usize },
-    /// `content == s[p..end]`, no tool call; `tools`: content ends at a tool-call start (else
+    /// unclosed think block: `end` = where the scan for the reasoning ends stopped
+    /// (no delimiter starts before it)
+    Reasoning { end: usize },
+    /// open content, no tool call; `tools`: content ends at a tool-call start (else
     /// content runs to the end of the text)
-    Content { p: usize, end: usize, tools: bool },
+    Content { end: usize, tools: bool },
     /// the last tool call's last argument is an open string-only value:
-    /// `arguments == prefix + escape_inner(s[q..end])`
-    StrArg { q: usize, end: usize },
+    /// `end` = where the scan for `PARAM_CLOSE` stopped
+    StrArg { end: usize },
 }
 
 /// Parameter value close tag (Qwen3-Coder format).
 const PARAM_CLOSE: &str = "\n</parameter>\n";
+const PARAM_CLOSE_SLICE: &[&str] = &[PARAM_CLOSE];
+const REASONING_ENDS_QWEN3_CODER: &[&str] = &["\n</think>", "</think>", "<tool_call>"];
+const REASONING_ENDS_PLAIN: &[&str] = &["</think>"];
 
-pub(crate) fn reasoning_ends(cfg: &ParserConfig) -> Vec<String> {
+pub(crate) fn reasoning_ends(cfg: &ParserConfig) -> &'static [&'static str] {
     if cfg.format == Format::Qwen3Coder {
-        vec!["\n</think>".into(), "</think>".into(), "<tool_call>".into()]
+        REASONING_ENDS_QWEN3_CODER
     } else {
-        vec!["</think>".into()]
+        REASONING_ENDS_PLAIN
     }
 }
 
@@ -644,7 +673,7 @@ pub(crate) fn content_ends(cfg: &ParserConfig) -> Vec<String> {
             starts.push(format!("<function={}>", t.name));
         }
     }
-    let mut content_ends = Vec::new();
+    let mut content_ends = Vec::with_capacity(starts.len() * 3);
     for st in &starts {
         content_ends.push(format!("\n\n{st}"));
         content_ends.push(format!("\n{st}"));
@@ -653,9 +682,17 @@ pub(crate) fn content_ends(cfg: &ParserConfig) -> Vec<String> {
     content_ends
 }
 
-/// Incremental step: `s` = the previous parse's string with text appended, `tail` = that
-/// parse's [`Tail`] and `prev` its message. Returns the message `parse_full(s, partial=true)`
-/// would return, or None when the step leaves the tail's state (then run the full parse).
+/// Incremental delta emitted by [`parse_step_in_place`], borrowing directly from `s`.
+pub(crate) enum StepDelta<'a> {
+    Reasoning(&'a str),
+    Content(&'a str),
+    None,
+}
+
+/// O(delta_len) incremental step: `s` = the previous parse's string with text appended,
+/// `tail` = that parse's [`Tail`] (updated in place on success). Returns the newly emitted
+/// slice (borrowing from `s`), or `None` when a delimiter was hit and the caller must fall
+/// back to a full parse.
 ///
 /// Why this equals the full parse: the full parse reaches the same tail position by the same
 /// decisions, because everything before the tail start was decided on complete input (a
@@ -665,79 +702,60 @@ pub(crate) fn content_ends(cfg: &ParserConfig) -> Vec<String> {
 /// neither a full delimiter match nor (partial) a prefix of one, so the bytes from i to the
 /// old end of text already differ from every delimiter, and appending cannot create a match
 /// at i. Resuming the scan at `end` therefore gives the full scan's result. If it hits a
-/// delimiter, None (the full parse handles the transition). If not, the string grows to the
-/// new `end` and nothing after it is produced (the rest of the text is entirely a prefix of
-/// a delimiter, which cannot contain a complete tool-call opener). For string arguments,
-/// `escape_inner` maps each char independently and `end` is a char boundary, so the escape
-/// of the longer slice is the old escape plus the escape of the new part.
-pub(crate) fn parse_step(
+/// delimiter, None (the full parse handles the transition). If not, the string grows by
+/// `&s[old_end..new_end]` and nothing after it is produced (the rest of the text is entirely
+/// a prefix of a delimiter, which cannot contain a complete tool-call opener). For `StrArg`,
+/// the incomplete tool call is truncated before diffing in `Session::feed`, so no visible
+/// delta is emitted until the closing tag triggers a full parse.
+pub(crate) fn parse_step_in_place<'a>(
     cfg: &ParserConfig,
-    s: &str,
-    tail: &Tail,
-    prev: &ChatMsg,
-) -> Option<(ChatMsg, Tail, usize)> {
-    match *tail {
-        Tail::Reasoning { q, end } => {
-            let (e, hit) = until_one_of(s, end, &reasoning_ends(cfg), true);
+    s: &'a str,
+    tail: &mut Tail,
+    content_ends_cache: &[String],
+) -> Option<StepDelta<'a>> {
+    match tail {
+        Tail::Reasoning { end } => {
+            let (e, hit) = until_one_of(s, *end, reasoning_ends(cfg), true);
             if hit.is_some() {
                 return None;
             }
-            let mut m = prev.clone();
-            m.reasoning_content.push_str(&s[end..e]);
-            debug_assert_eq!(m.reasoning_content, &s[q..e]);
-            Some((m, Tail::Reasoning { q, end: e }, 0))
+            let delta = &s[*end..e];
+            *end = e;
+            Some(if delta.is_empty() {
+                StepDelta::None
+            } else {
+                StepDelta::Reasoning(delta)
+            })
         }
-        Tail::Content {
-            p,
-            end,
-            tools: false,
-        } => {
-            let mut m = prev.clone();
-            m.content.push_str(&s[end..]);
-            debug_assert_eq!(m.content, &s[p..]);
-            Some((
-                m,
-                Tail::Content {
-                    p,
-                    end: s.len(),
-                    tools: false,
-                },
-                0,
-            ))
+        Tail::Content { end, tools: false } => {
+            let delta = &s[*end..];
+            *end = s.len();
+            Some(if delta.is_empty() {
+                StepDelta::None
+            } else {
+                StepDelta::Content(delta)
+            })
         }
-        Tail::Content {
-            p,
-            end,
-            tools: true,
-        } => {
-            let (e, hit) = until_one_of(s, end, &content_ends(cfg), true);
+        Tail::Content { end, tools: true } => {
+            let (e, hit) = until_one_of(s, *end, content_ends_cache, true);
             if hit.is_some() {
                 return None;
             }
-            let mut m = prev.clone();
-            m.content.push_str(&s[end..e]);
-            debug_assert_eq!(m.content, &s[p..e]);
-            Some((
-                m,
-                Tail::Content {
-                    p,
-                    end: e,
-                    tools: true,
-                },
-                0,
-            ))
+            let delta = &s[*end..e];
+            *end = e;
+            Some(if delta.is_empty() {
+                StepDelta::None
+            } else {
+                StepDelta::Content(delta)
+            })
         }
-        Tail::StrArg { q, end } => {
-            let (e, hit) = until_one_of(s, end, &[PARAM_CLOSE.to_string()], true);
+        Tail::StrArg { end } => {
+            let (e, hit) = until_one_of(s, *end, PARAM_CLOSE_SLICE, true);
             if hit.is_some() {
                 return None;
             }
-            let mut m = prev.clone();
-            let tc = m.tool_calls.last_mut()?;
-            tc.arguments += &escape_inner(&s[end..e]);
-            let _ = q;
-            let complete = m.tool_calls.len() - 1;
-            Some((m, Tail::StrArg { q, end: e }, complete))
+            *end = e;
+            Some(StepDelta::None)
         }
     }
 }
@@ -764,6 +782,15 @@ pub(crate) fn parse_full(
     s: &str,
     partial: bool,
 ) -> Result<(ChatMsg, Option<Tail>, usize), ParseError> {
+    parse_full_with_delims(cfg, s, partial, None)
+}
+
+pub(crate) fn parse_full_with_delims(
+    cfg: &ParserConfig,
+    s: &str,
+    partial: bool,
+    content_ends_cache: Option<&[String]>,
+) -> Result<(ChatMsg, Option<Tail>, usize), ParseError> {
     let mut msg = ChatMsg::default();
 
     let (st, mut p) = lit(s, 0, GEN_PREFIX, partial);
@@ -786,7 +813,7 @@ pub(crate) fn parse_full(
         match st {
             St::Ok => {
                 let q = skip_space(s, q);
-                let (end, hit) = until_one_of(s, q, &ends, partial);
+                let (end, hit) = until_one_of(s, q, ends, partial);
                 let body = &s[q..end];
                 match hit {
                     Some(k) => {
@@ -805,7 +832,7 @@ pub(crate) fn parse_full(
                         clear_ws_reasoning(&mut msg);
                         // q is fixed once a non-space byte follows it (then the body is either
                         // empty or starts with that byte, so clear_ws_reasoning is a no-op)
-                        let tail = (partial && q < s.len()).then_some(Tail::Reasoning { q, end });
+                        let tail = (partial && q < s.len()).then_some(Tail::Reasoning { end });
                         return Ok((msg, tail, 0));
                     }
                 }
@@ -821,7 +848,6 @@ pub(crate) fn parse_full(
     if !tools_active {
         msg.content = s[p..].to_string();
         let tail = (partial && p < s.len()).then_some(Tail::Content {
-            p,
             end: s.len(),
             tools: false,
         });
@@ -829,14 +855,18 @@ pub(crate) fn parse_full(
     }
 
     let is_qwen3_coder_model = !cfg.supports_thinking;
-    let content_ends = content_ends(cfg);
-    let (end, hit) = until_one_of(s, p, &content_ends, partial);
+    let owned_ends;
+    let ce: &[String] = match content_ends_cache {
+        Some(cached) => cached,
+        None => {
+            owned_ends = content_ends(cfg);
+            &owned_ends
+        }
+    };
+    let (end, hit) = until_one_of(s, p, ce, partial);
     msg.content = s[p..end].to_string();
-    let content_tail = (partial && hit.is_none() && p < s.len()).then_some(Tail::Content {
-        p,
-        end,
-        tools: true,
-    });
+    let content_tail =
+        (partial && hit.is_none() && p < s.len()).then_some(Tail::Content { end, tools: true });
     p = skip_space(s, end);
 
     let max_calls = if cfg.parallel_tool_calls {
@@ -866,7 +896,7 @@ pub(crate) fn parse_full(
             St::More => {
                 if let Some(c) = call {
                     msg.tool_calls.push(c);
-                    tail = str_tail.map(|(q, end)| Tail::StrArg { q, end });
+                    tail = str_tail.map(|(_, end)| Tail::StrArg { end });
                 }
                 break;
             }
@@ -1122,7 +1152,7 @@ fn parse_call(
             }
             if fallback {
                 // the whole value up to the close tag, atomic: withheld until closed
-                let (end, hit) = until_one_of(s, q, &[close.to_string()], partial);
+                let (end, hit) = until_one_of(s, q, PARAM_CLOSE_SLICE, partial);
                 if hit.is_none() {
                     return if partial {
                         (St::More, s.len(), Some(call))
@@ -1141,7 +1171,7 @@ fn parse_call(
         }
         if val_end == usize::MAX {
             // string value: until("\n</parameter>\n") then close
-            let (end, hit) = until_one_of(s, q, &[close.to_string()], partial);
+            let (end, hit) = until_one_of(s, q, PARAM_CLOSE_SLICE, partial);
             call.arguments.push('"');
             call.arguments += &escape_inner(&s[q..end]);
             match hit {

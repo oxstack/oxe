@@ -7,7 +7,7 @@ use server::generate::Worker;
 use server::service::{Config, State};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
+const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
@@ -66,7 +66,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias
   [--pf-pfg-fold 16|32|QK:PV (16:32) --pf-pfg-ch N (128; 32..256, multiple of 32) --pf-pfg-tb 8|16|32 (16)
    --pf-pfg-mk ld1r|elem (ld1r): pfg kernel parameters (env OXE_PF_PFG_FOLD / _CH / _TB / _MK)]
   [--mtp-max-ctx N (no MTP speculation at or beyond context position N; decided per verify)]
-  [--mtp-sampled (MTP speculation also for sampled requests, temperature > 0; same tokens at a fixed seed; default off)]
+  [--mtp-sampled | --no-mtp-sampled (exact Leviathan T>0 speculation for sampled requests; default on)]
   [--attn-out legacy|pb (env OXE_ATTN_OUT; default legacy): V^T . p kernel of the tiled decode / verify
    attention; pb = position-blocked oxe_dot_f16_tile_pb, bit-identical, not in the state identity]
   (per request: \"speculative\": false turns speculation off, \"spec_draft_n_max\": n sets the depth)
@@ -116,26 +116,83 @@ fn build_version() -> &'static str {
 }
 
 /// Default CPU pools for `--engine oxe` when `--oxe-cpus` is not explicitly set:
-/// - On `> 8`-core hosts (e.g. 12-core Yoga X Elite): decode defaults to 8 L2-cluster-strided
-///   cores (`[0, 4, 8, 1, 5, 9, 2, 6]` on 3x4 Oryon clusters, leaving 4 cores free for OS/IRQ/tokio
-///   while keeping `32 % 8 == 0` & `16 % 8 == 0` for 0-barrier L1-fused MoE), and prefill defaults
-///   to all available cores (`0-11`).
-/// - On `<= 8`-core hosts (e.g. 8-core IdeaCentre Mini): decode uses `0..n` (`0-7`) and prefill
-///   shares the decode pool.
+/// - Queries `sched::placement::select_with_stride` over `sysfs_cpu_root` so heterogeneous hosts
+///   (e.g. Snapdragon X2 Elite with Prime + Performance cores) filter automatically to the highest
+///   `cpu_capacity` Prime class (exact no-op on homogeneous X1 Elite / X Plus).
+/// - On `> 8`-core homogeneous hosts (e.g. 12-core Yoga X Elite): decode defaults to 8
+///   L2-cluster-strided cores (`[0, 4, 8, 1, 5, 9, 2, 6]` on 3x4 Oryon clusters) and prefill
+///   defaults to all available cores (`0-11`).
+/// - On `<= 8`-core homogeneous hosts (e.g. 8-core IdeaCentre Mini): decode uses `0..n` (`0-7`)
+///   and prefill shares the decode pool.
 fn default_oxe_cpu_pools_from(
     all_cpus: &[usize],
     sysfs_cpu_root: &std::path::Path,
     cluster_stride: bool,
 ) -> (Vec<usize>, Option<Vec<usize>>) {
     const DEFAULT_DECODE_MAX: usize = 8;
+    const DEFAULT_PREFILL_MAX: usize = 12;
+    if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
+        if !data.is_empty() {
+            if let Ok(placed) = sched::placement::select_with_stride(
+                &data,
+                None,
+                Some(all_cpus),
+                all_cpus.len(),
+                cluster_stride,
+            ) {
+                let heterogeneous = placed.cpus.len() < all_cpus.len();
+                if heterogeneous {
+                    // Heterogeneous host (e.g. X2 Elite): keep decode & prefill on Prime cores.
+                    let prime = placed.cpus;
+                    if prime.len() > DEFAULT_DECODE_MAX {
+                        let decode = prime[..DEFAULT_DECODE_MAX].to_vec();
+                        let prefill = prime[..prime.len().min(DEFAULT_PREFILL_MAX)].to_vec();
+                        return (decode, Some(prefill));
+                    } else {
+                        return (prime, None);
+                    }
+                }
+                // Homogeneous host (exact no-op vs v0.5.10 X1 Elite / X Plus):
+                if all_cpus.len() > DEFAULT_DECODE_MAX {
+                    let decode = placed.cpus[..DEFAULT_DECODE_MAX].to_vec();
+                    let prefill = all_cpus[..all_cpus.len().min(DEFAULT_PREFILL_MAX)].to_vec();
+                    return (decode, Some(prefill));
+                } else {
+                    return (all_cpus.to_vec(), None);
+                }
+            }
+        }
+    }
     if all_cpus.len() > DEFAULT_DECODE_MAX {
         let mut decode =
             sched::placement::cluster_strided_cpus_from(sysfs_cpu_root, all_cpus, cluster_stride);
         decode.truncate(DEFAULT_DECODE_MAX);
-        (decode, Some(all_cpus.to_vec()))
+        let prefill = all_cpus[..all_cpus.len().min(DEFAULT_PREFILL_MAX)].to_vec();
+        (decode, Some(prefill))
     } else {
         (all_cpus.to_vec(), None)
     }
+}
+
+/// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
+/// when heterogeneous, preserving exact X1 Elite (`8` / `12`) and X Plus (`6` / `8`) defaults.
+#[allow(dead_code)]
+fn default_qwen4_threads_from(
+    total_cpus: usize,
+    sysfs_cpu_root: &std::path::Path,
+) -> (usize, usize) {
+    let all: Vec<usize> = (0..total_cpus).collect();
+    if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
+        if let Ok(placed) =
+            sched::placement::select_with_stride(&data, None, Some(&all), total_cpus, false)
+        {
+            if placed.cpus.len() < total_cpus {
+                let prime_n = placed.cpus.len();
+                return (prime_n.clamp(1, 8), prime_n.min(16));
+            }
+        }
+    }
+    (total_cpus.saturating_sub(2).clamp(4, 8), total_cpus.min(16))
 }
 
 fn default_oxe_cpu_pools(all_cpus: &[usize]) -> (Vec<usize>, Option<Vec<usize>>) {
@@ -202,6 +259,7 @@ fn main() {
     let mut model = None;
     let mut alias = None;
     let mut fast_alias: Option<String> = None;
+    let mut turbo_alias: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut api_key_file: Option<String> = None;
     let mut api_keys: Vec<Vec<u8>> = Vec::new();
@@ -291,8 +349,8 @@ fn main() {
     let mut mtp_tune: Option<String> = None;
     // F82: no MTP speculation at or beyond this context position (--mtp-max-ctx N; unset = no cap)
     let mut mtp_max_ctx: Option<usize> = None;
-    // #462: MTP speculation for sampled requests too (default off until measured on hardware)
-    let mut mtp_sampled = false;
+    // v0.5.11: exact Leviathan rejection sampling (T > 0) enabled by default (`--no-mtp-sampled` disables)
+    let mut mtp_sampled = true;
     let mut prefix_dir: Option<String> = None;
     let mut prefix_max: u64 = 4 << 30;
     let mut prefix_min: usize = 1024;
@@ -342,6 +400,14 @@ fn main() {
                     std::process::exit(2);
                 }
                 fast_alias = Some(v);
+            }
+            "--turbo-alias" => {
+                let v = need(i);
+                if v.trim().is_empty() {
+                    eprintln!("oxe-server: --turbo-alias must be non-empty");
+                    std::process::exit(2);
+                }
+                turbo_alias = Some(v);
             }
             "--host" => host = need(i),
             "--port" => port = need(i).parse().expect("--port"),
@@ -777,6 +843,10 @@ fn main() {
                 mtp_sampled = true;
                 used = 1
             }
+            "--no-mtp-sampled" => {
+                mtp_sampled = false;
+                used = 1
+            }
             "--mtp" => {
                 spec_mtp = Some(true);
                 used = 1
@@ -1144,6 +1214,7 @@ fn main() {
         budget_global,
         session_writes,
         idle_release_secs: oxe_idle_release_secs,
+        turbo_alias,
     };
     match engine.as_str() {
         "stub" => {
@@ -1195,7 +1266,7 @@ fn main() {
                     let n = std::thread::available_parallelism()
                         .map(|c| c.get())
                         .unwrap_or(8)
-                        .clamp(1, 12);
+                        .clamp(1, 32);
                     let all = clamp("--oxe-cpus", (0..n).collect());
                     default_oxe_cpu_pools(&all)
                 }
@@ -1490,18 +1561,17 @@ fn main() {
             let cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
+            let (default_qwen4_dec, default_qwen4_batch) =
+                default_qwen4_threads_from(cpus, std::path::Path::new("/sys/devices/system/cpu"));
             let qwen4_threads = if flash_threads_set {
                 flash_threads
             } else {
-                // Keep decode/verify within <=8 cores (2 Oryon clusters on 12-core X Elite, 6 on
-                // 8-core X Plus) to avoid 3rd-cluster barrier overhead and OS/IO oversubscription
-                // on memory-bound T=1..8 steps, while batched prefill uses all cores (up to 16).
-                cpus.saturating_sub(2).clamp(4, 8)
+                default_qwen4_dec
             };
             let qwen4_threads_batch = if flash_threads_batch_set {
                 flash_threads_batch
             } else {
-                cpus.min(16)
+                default_qwen4_batch
             };
             let qwen4_npu_auto = oxe_npu_prefill
                 .as_deref()
@@ -1739,12 +1809,49 @@ struct SessionOpts {
     session_writes: String,
     /// `--oxe-idle-release-secs N` (0 = off)
     idle_release_secs: u64,
+    /// `--turbo-alias NAME`
+    turbo_alias: Option<String>,
 }
 
 static TERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TERM_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 extern "C" fn on_term(_sig: libc::c_int) {
     TERM.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fd = TERM_PIPE_WR.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let b = 1u8;
+        // SAFETY: `write` on a non-blocking pipe fd is POSIX async-signal-safe.
+        unsafe {
+            let _ = libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+/// Wait for [`TERM`] using an event-driven POSIX self-pipe (zero 50 ms polling wakeups).
+fn wait_for_term(read_fd: libc::c_int) {
+    if read_fd < 0 {
+        while !TERM.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        return;
+    }
+    let mut buf = [0u8; 16];
+    while !TERM.load(std::sync::atomic::Ordering::SeqCst) {
+        // SAFETY: `read_fd` is the valid read end of the shutdown self-pipe.
+        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n > 0 {
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        // EINTR or spurious wakeup: loop and recheck TERM.
+    }
+    // SAFETY: close our read end once awakened.
+    unsafe {
+        libc::close(read_fd);
+    }
 }
 
 struct PrefixOpts {
@@ -1971,10 +2078,11 @@ fn serve<E: Engine>(
         );
         w.legacy_off = Some((w.store.take(), w.sessions.take()));
     }
-    let st = State::new(cfg, tok, w).unwrap_or_else(|e| {
+    let mut st = State::new(cfg, tok, w).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1)
     });
+    st.set_turbo_alias(sess.turbo_alias.clone());
     if let Some((d, id)) = echo_dir {
         // M3: echo records next to the state cache, under the same identity (M4)
         let mut es = st.echo.lock().unwrap();
@@ -2023,7 +2131,22 @@ fn serve<E: Engine>(
             }
         });
     }
-    // SIGTERM/SIGINT (controller unload, model switch): write the sessions, then exit
+    // SIGTERM/SIGINT (controller unload, model switch): event-driven self-pipe wakeup -> cancel
+    // in-flight work, persist sessions, and cleanly release accelerators (FastRPC/DSP) before exit.
+    let mut term_fds = [-1 as libc::c_int; 2];
+    let term_rd = unsafe {
+        if libc::pipe(term_fds.as_mut_ptr()) == 0 {
+            // Make write end non-blocking so `on_term` never blocks in signal context.
+            let flags = libc::fcntl(term_fds[1], libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(term_fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            TERM_PIPE_WR.store(term_fds[1], std::sync::atomic::Ordering::SeqCst);
+            term_fds[0]
+        } else {
+            -1
+        }
+    };
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -2035,49 +2158,44 @@ fn serve<E: Engine>(
         );
     }
     let st_term = st.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        if !TERM.load(std::sync::atomic::Ordering::SeqCst) {
-            continue;
-        }
-        if session_cache || warm_file || state_cache || cfg!(feature = "npu-prefill") {
-            // P2b M2: a guard trip allows 3 s (unload 10 s). Cancel the running generation (it stops
-            // within one prefill chunk or one token, leaving a consistent prefix), take the worker
-            // within 1 s, then write only what is not on disk yet (with M1 at most ~4K tokens of
-            // blocks + the head snapshot, streamed: no state-sized buffer) until 2.5 s after the
-            // signal; the manifest of what was written goes last. Logged in one line.
-            let t0 = std::time::Instant::now();
-            let deadline = t0 + std::time::Duration::from_millis(2500);
-            for f in [
-                &st_term.running,
-                &st_term.idle,
-                &st_term.persist,
-                &st_term.preload,
-            ] {
-                if let Some(f) = f.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                    f.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+    std::thread::spawn(move || {
+        wait_for_term(term_rd);
+        // P2b M2: a guard trip allows 3 s (unload 10 s). Cancel the running generation (it stops
+        // within one prefill chunk or one token, leaving a consistent prefix), acquire the worker
+        // cleanly, flush state/session/warm files within deadline, and ALWAYS release accelerators
+        // (FastRPC/DSP/Vulkan) before exiting.
+        let t0 = std::time::Instant::now();
+        let deadline = t0 + std::time::Duration::from_millis(2500);
+        for f in [
+            &st_term.running,
+            &st_term.idle,
+            &st_term.persist,
+            &st_term.preload,
+        ] {
+            if let Some(f) = f.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                f.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            // fair slicing: the queued and suspended generations too (a suspended one gives its
-            // held session to the RAM park and lets go of the worker at once)
-            st_term.fair.cancel_all();
-            loop {
-                if let Ok(mut w) = st_term.worker.try_lock() {
+        }
+        // fair slicing: the queued and suspended generations too (a suspended one gives its
+        // held session to the RAM park and lets go of the worker at once)
+        st_term.fair.cancel_all();
+        loop {
+            if let Ok(mut w) = st_term.worker.try_lock() {
+                if session_cache || warm_file || state_cache {
                     for l in w.shutdown_writes(state_cache, session_cache, t0, deadline, &mut |w| {
                         w.persist_sessions()
                     }) {
                         eprintln!("oxe-server: {l}");
                     }
-                    #[cfg(feature = "npu-prefill")]
-                    w.engine.release_accelerators();
-                    break;
                 }
-                if t0.elapsed().as_millis() >= 1000 {
-                    eprintln!("oxe-server: shutdown: worker busy after 1 s, nothing written (the last prefill-progress and post-reply writes stay valid)");
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                w.engine.release_accelerators();
+                break;
             }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("oxe-server: shutdown: worker still busy after 2.5 s, exiting cleanly (last checkpointed state stays valid)");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::process::exit(0);
     });
@@ -2188,5 +2306,44 @@ mod default_pool_tests {
             parse_idle_reprefill_flag("--no-idle-reprefill", Some("--slots")),
             Some((false, 1))
         );
+    }
+
+    #[test]
+    fn x2_elite_heterogeneous_prime_core_placement_filters_perf_cores() {
+        use super::{default_oxe_cpu_pools_from, default_qwen4_threads_from};
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0511-x2-prime-pools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Synthetic 18-core X2 Elite: 6 Perf cores (0..6, cap=750) + 12 Prime cores (6..18,
+        // cap=1024) arranged in three 4-core L2 clusters ({6..9}, {10..13}, {14..17}).
+        for cpu in 0..6 {
+            let p = dir.join(format!("cpu{cpu}/cache/index2"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(dir.join(format!("cpu{cpu}/cpu_capacity")), "750\n").unwrap();
+            std::fs::write(p.join("shared_cpu_list"), "0-5\n").unwrap();
+        }
+        for (start, list) in [(6, "6-9\n"), (10, "10-13\n"), (14, "14-17\n")] {
+            for cpu in start..start + 4 {
+                let p = dir.join(format!("cpu{cpu}/cache/index2"));
+                std::fs::create_dir_all(&p).unwrap();
+                std::fs::write(dir.join(format!("cpu{cpu}/cpu_capacity")), "1024\n").unwrap();
+                std::fs::write(p.join("shared_cpu_list"), list).unwrap();
+            }
+        }
+        let all18: Vec<usize> = (0..18).collect();
+        let (dec, pf) = default_oxe_cpu_pools_from(&all18, &dir, true);
+        // Decode gets 8 cluster-strided Prime cores; Perf cores 0..6 are completely excluded!
+        assert_eq!(dec, vec![6, 10, 14, 7, 11, 15, 8, 12]);
+        assert!(dec.iter().all(|&c| c >= 6));
+        // Prefill gets all 12 Prime cores (cluster-strided).
+        let pf = pf.expect("separate prefill pool on 12 Prime cores");
+        assert_eq!(pf.len(), 12);
+        assert!(pf.iter().all(|&c| c >= 6));
+
+        // Qwen4 default threads size from the 12 Prime cores -> (8, 12).
+        assert_eq!(default_qwen4_threads_from(18, &dir), (8, 12));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

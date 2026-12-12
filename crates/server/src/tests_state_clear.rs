@@ -2,7 +2,6 @@
 //! clear purges every tier, budget 0 turns off every conversation disk writer (state store, echo
 //! files, legacy prefix store / session cache) and a clear(all) covers the legacy stores too.
 
-use crate::engine::Engine;
 use crate::state_store::hint_hash;
 use crate::tests_echo::synth_tokenizer;
 use crate::tests_state::{call, files, sys, tmp};

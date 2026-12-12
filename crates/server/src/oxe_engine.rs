@@ -729,6 +729,10 @@ fn dspark_defer_prefill() -> bool {
 /// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
 /// bounded in RAM while keeping the final prompt tail deferred past Token #1.
 const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
+/// Chunked-prefill pending flush cap for DSpark: flushes earlier prompt chunks onto the prefill
+/// team into DSpark's full `max_ctx` (default 2048) KV cache so decode step #1 never stalls on
+/// >512 queued tokens while single-chunk prompts up to `max_ctx` stay 100% lazily deferred.
+const DSPARK_CHUNK_DEFER_CAP: usize = 512;
 
 /// Run batched target prefill (either `prefill_state_only` for intermediate chunks or full
 /// `prefill` for the final chunk) while capturing hidden taps for DSpark and deferring the
@@ -759,10 +763,9 @@ fn dspark_prefill_batched(
     } else {
         tapped.len() / tokens.len()
     };
-    // Cap deferred pending taps by `max_ctx` (default 512) so chunked long prompts flush older
-    // chunks on the prefill team and never block decode step #1 with >512 pending tokens, while
-    // short prompts (`<= max_ctx`) stay 100% lazily deferred (0.0 ms TTFT overhead).
-    let defer_cap = DSPARK_DEFER_MAX_TOKENS.min(max_ctx);
+    // Keep full `max_ctx` (default 2048) tokens in DSpark KV, while flushing older chunks on the
+    // prefill team once pending taps exceed `min(512, max_ctx)` so decode step #1 stays fast.
+    let defer_cap = DSPARK_CHUNK_DEFER_CAP.min(max_ctx);
     if tokens.len() > max_ctx {
         let skip = tokens.len() - max_ctx;
         d.model
@@ -944,10 +947,11 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
+            let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
             if !try_workspace_sam_bypass(
                 &d.sam,
                 p,
-                5,
+                live_min_match,
                 4,
                 self.sam_scope.as_ref(),
                 token,
@@ -1040,10 +1044,11 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
+            let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
             if !try_workspace_sam_bypass(
                 &d.sam,
                 p,
-                5,
+                live_min_match,
                 4,
                 self.sam_scope.as_ref(),
                 token,
@@ -1188,23 +1193,30 @@ impl OxeEngine {
         false
     }
 
-    /// Configure per-request v0.5.10 near-lossless fast-mode levers on the inner `model::Engine`.
-    /// Strict mode is `(0.0, 0.0, 0, false)`.
-    pub(crate) fn configure_fast_mode(
-        &mut self,
-        relax_delta: f32,
-        moe_prune_tau: f32,
-        moe_min_k: usize,
-        npu_verify: bool,
-    ) {
-        self.eng
-            .set_fast_config(relax_delta, moe_prune_tau, moe_min_k, npu_verify);
+    /// Configure v0.5.11 `:strict` / `:fast` / `:turbo` knobs on the inner `model::Engine`
+    /// (zero reload, 0 B extra model RAM) and sync zero-RAM draft hot-vocab prefix caps.
+    pub(crate) fn configure_fast_mode_v2(&mut self, cfg: model::engine::FastModeV2Config) {
+        self.eng.set_fast_config_v2(cfg);
+        let fast = self.eng.is_fast_mode();
+        let cap = if fast { cfg.fast_vocab_cap } else { 0 };
+        if let Some(d) = &mut self.dspark {
+            d.model.set_fast_vocab_cap(cap);
+        }
+        if let Some(d) = &mut self.dflash2 {
+            d.model.set_fast_vocab_cap(cap);
+        }
     }
 
     /// Configure the sorted special-token lock list (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`,
     /// `<tool_call>`, `</tool_call>`) that always forces `relax_delta = 0.0`.
     pub(crate) fn configure_strict_tokens(&mut self, tokens: &[u32]) {
         self.eng.set_strict_tokens(tokens);
+    }
+
+    /// Install the packed 2-bit per-token lock table (4 tokens/byte = 64 KiB for 256K vocab):
+    /// `0=open`, `1=soft (0.5x)`, `2=tight (0.25x)`, `3=hard (0.0)`.
+    pub(crate) fn configure_token_lock_tiers(&mut self, tiers: &[u8]) {
+        self.eng.set_token_lock_tiers(tiers);
     }
 
     /// The MTP head identity used in the session identity ("true" for the model's own head,
@@ -1248,8 +1260,8 @@ impl Engine for OxeEngine {
     fn n_past(&self) -> usize {
         self.eng.pos()
     }
-    #[cfg(feature = "npu-prefill")]
     fn release_accelerators(&mut self) {
+        #[cfg(feature = "npu-prefill")]
         if let Some(s) = self.eng.npu_prefill_stats() {
             self.eng.release_npu_prefill();
             eprintln!(
@@ -1264,17 +1276,54 @@ impl Engine for OxeEngine {
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
         match mode {
-            FastMode::Strict => self.configure_fast_mode(0.0, 0.0, 0, false),
-            FastMode::NearLossless(cfg) => self.configure_fast_mode(
-                cfg.relax_delta,
-                cfg.moe_prune_tau,
-                cfg.moe_min_k,
-                cfg.npu_verify,
-            ),
+            FastMode::Strict => {
+                self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
+            }
+            FastMode::NearLossless(cfg) => {
+                let mut v2 = if cfg.turbo {
+                    model::engine::FastModeV2Config::turbo()
+                } else {
+                    model::engine::FastModeV2Config::fast()
+                };
+                v2.relax_delta = cfg.relax_delta;
+                v2.gap_lock = cfg.gap_lock;
+                v2.moe_prune_tau = cfg.moe_prune_tau;
+                v2.moe_tau_solo = cfg.moe_prune_tau_solo;
+                if cfg.moe_min_k > 0 {
+                    v2.moe_min_k = cfg.moe_min_k;
+                    v2.moe_k_mid = cfg.moe_min_k;
+                }
+                v2.moe_edge_first = cfg.moe_edge_first;
+                v2.moe_edge_last = cfg.moe_edge_last;
+                v2.npu_verify = cfg.npu_verify;
+                v2.fast_loop1_cascade = cfg.loop1_cascade;
+                v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
+                v2.fast_vocab_cap = cfg.fast_vocab_cap;
+                self.configure_fast_mode_v2(v2);
+            }
         }
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.configure_strict_tokens(ids);
+    }
+    fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
+        // Remap server packed 2-bit encoding (`0=HARD, 1=TIGHT, 2=NORMAL`) to
+        // `model::Engine` packed 2-bit encoding (`3=hard, 2=tight, 0=open`).
+        let mut remapped = Vec::with_capacity(tiers.len());
+        for &byte in tiers {
+            let mut out = 0u8;
+            for lane in 0..4 {
+                let shift = lane * 2;
+                let mapped = match (byte >> shift) & 0x03 {
+                    crate::engine::TOKEN_LOCK_HARD => 3u8,
+                    crate::engine::TOKEN_LOCK_TIGHT => 2u8,
+                    _ => 0u8,
+                };
+                out |= mapped << shift;
+            }
+            remapped.push(out);
+        }
+        self.configure_token_lock_tiers(&remapped);
     }
     fn reset(&mut self) {
         self.ws_last_step = None;
@@ -2164,6 +2213,68 @@ HugePages_Total:       0
             None,
             prev_turn[17],
             15,
+            &mut out,
+        ));
+    }
+
+    #[test]
+    fn v0511_fast_mode_v2_bridge_and_sam_min_match_3() {
+        // Verify bridge API signatures exist cleanly for coordinator wiring.
+        let _f_cfg: fn(&mut OxeEngine, model::engine::FastModeV2Config) =
+            OxeEngine::configure_fast_mode_v2;
+        let _f_tiers: fn(&mut OxeEngine, &[u8]) = OxeEngine::configure_token_lock_tiers;
+
+        // Verify preset invariants (`strict`, `fast`, `turbo`).
+        let s = model::engine::FastModeV2Config::strict();
+        assert_eq!(s.relax_delta, 0.0);
+        assert_eq!(s.fast_max_mid_chunks, 0);
+        assert!(!s.fast_loop1_cascade);
+
+        let f = model::engine::FastModeV2Config::fast();
+        assert!(f.relax_delta > 0.0 && f.gap_lock > 0.0);
+        assert_eq!(
+            (
+                f.moe_edge_first,
+                f.moe_edge_last,
+                f.moe_k_mid,
+                f.moe_k_floor
+            ),
+            (3, 2, 8, 6)
+        );
+        assert_eq!(f.fast_max_mid_chunks, 2);
+        assert!(!f.fast_loop1_cascade);
+
+        let t = model::engine::FastModeV2Config::turbo();
+        assert!(t.relax_delta > f.relax_delta);
+        assert_eq!(
+            (
+                t.moe_edge_first,
+                t.moe_edge_last,
+                t.moe_k_mid,
+                t.moe_k_floor
+            ),
+            (3, 2, 6, 6)
+        );
+        assert_eq!(t.fast_max_mid_chunks, 1);
+        assert!(!t.fast_loop1_cascade);
+
+        // Verify `:fast` live SAM min_match = 3 triggers a 3-token suffix match while strict (5) skips!
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(99, "v0511-fast"), store);
+        scope.observe_tokens(&[100, 101, 102, 300, 301, 302, 303, 304, 305]);
+        let mut live = model::dflash::SuffixAutomaton::new();
+        live.extend_slice(&[100, 101, 102, 200, 201, 202, 203, 999, 100, 101]);
+        let mut out = Vec::new();
+        // With live_min_match = 3 (`:fast`), live SAM hits on `[100, 101, 102]` so WorkspaceSam yields!
+        assert!(!try_workspace_sam_bypass(
+            &live,
+            live.len(),
+            3,
+            4,
+            Some(&scope),
+            102,
+            8,
             &mut out,
         ));
     }

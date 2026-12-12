@@ -30,6 +30,8 @@ pub struct LocalModel {
     pub alias: String,
     /// Optional `:fast` alias routed onto this same resident child (zero reload).
     pub fast_alias: Option<String>,
+    /// Optional `:turbo` alias routed onto this same resident child (zero reload).
+    pub turbo_alias: Option<String>,
     pub context_window: u32,
     pub max_output: u32,
     pub thinking: Option<bool>,
@@ -184,15 +186,21 @@ impl LocalEngine {
             {
                 return Err(invalid());
             }
-            if let Some(ref fa) = model.fast_alias {
-                if fa.is_empty()
-                    || fa.len() > 128
-                    || fa.chars().any(char::is_control)
-                    || fa == &model.alias
+            for extra in [&model.fast_alias, &model.turbo_alias]
+                .into_iter()
+                .flatten()
+            {
+                if extra.is_empty()
+                    || extra.len() > 128
+                    || extra.chars().any(char::is_control)
+                    || extra == &model.alias
                 {
                     return Err(invalid());
                 }
-                if route_base.insert(fa.clone(), model.alias.clone()).is_some() {
+                if route_base
+                    .insert(extra.clone(), model.alias.clone())
+                    .is_some()
+                {
                     return Err(invalid());
                 }
             }
@@ -243,6 +251,9 @@ impl LocalEngine {
             ids.push(alias.clone());
             if let Some(fa) = &model.fast_alias {
                 ids.push(fa.clone());
+            }
+            if let Some(ta) = &model.turbo_alias {
+                ids.push(ta.clone());
             }
         }
         ids
@@ -772,6 +783,7 @@ mod tests {
                 LocalModel {
                     alias: alias.into(),
                     fast_alias: None,
+                    turbo_alias: None,
                     context_window: 1048576,
                     max_output: 1024,
                     thinking: None,
@@ -1337,5 +1349,49 @@ mod tests {
             engine.local_memory_status("fake-model")
         );
         assert_eq!(engine.info(None).unwrap().model, "fake-model");
+    }
+
+    #[test]
+    fn turbo_alias_reuses_resident_child_with_zero_restart() {
+        let env = TestEnv::new();
+        let mut engine = engine_for_case(&env, "continuation");
+        engine.models.get_mut("fake-model").unwrap().turbo_alias = Some("fake-model:turbo".into());
+        engine
+            .route_base
+            .insert("fake-model:turbo".into(), "fake-model".into());
+
+        let info = engine.info(Some("fake-model:turbo")).unwrap();
+        assert!(info.models.contains(&"fake-model".to_string()));
+        assert!(info.models.contains(&"fake-model:turbo".to_string()));
+        assert_eq!(info.limits_for, "fake-model:turbo");
+
+        let prefix = prefix();
+        let r1 = engine
+            .chat(
+                &ChatRequest::new(&prefix, &[WireMsg::user("strict turn")], "fake-model"),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(r1.msg.content.as_deref(), Some("First synthetic answer"));
+        let pid_strict = engine.status().pid.unwrap();
+
+        let r2 = engine
+            .chat(
+                &ChatRequest::new(&prefix, &[WireMsg::user("turbo turn")], "fake-model:turbo"),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(r2.msg.content.as_deref(), Some("Second synthetic answer"));
+        assert_eq!(
+            engine.status().pid,
+            Some(pid_strict),
+            "switching to :turbo alias must reuse the resident child with zero restart"
+        );
+        assert_eq!(
+            engine.local_memory_status("fake-model:turbo"),
+            engine.local_memory_status("fake-model")
+        );
     }
 }

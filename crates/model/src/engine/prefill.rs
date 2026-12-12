@@ -7039,14 +7039,12 @@ impl<'a> Engine<'a> {
             self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
 
             // Step B1: async-launch Adreno uB (slot 1, fused attn_gate) right behind uA!
-            // When `!ua_hybrid` (slot 0 staged all `0..nkv` heads) and `(p0 + n_a) % 64 == 0`,
-            // slot 1 shares slot 0's KV bank and only stages `[p0+n_a..p0+n)`. When `ua_hybrid`,
-            // slot 0 staged only `0..gpu_kvh_a` while slot 1 runs full `0..nkv` (overlapped with
-            // `uA FFN`), so slot 1 uses its own KV bank (`share_kv = false`).
-            let share_kv = !force_vk_dual_cpu
-                && !ua_hybrid
-                && crate::vk_attn::mt_slot_ok(0)
-                && (p0 + n_a) % 64 == 0;
+            // Whenever `(p0 + n_a) % 64 == 0`, slot 1 shares slot 0's KV bank (even when `ua_hybrid`
+            // is true: slot 0 sized its KV bank for all `nkv` heads and already staged `0..gpu_kvh_a`
+            // for `[0..p0+n_a)`, so slot 1 only stages `[p0+n_a..p0+n)` for `0..gpu_kvh_a` and
+            // `[0..p0+n)` for `gpu_kvh_a..nkv` with zero redundant staging!).
+            let share_kv =
+                !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0) && (p0 + n_a) % 64 == 0;
             let kv_begin_b = if share_kv { p0 + n_a } else { 0 };
             if !force_vk_dual_cpu && tid == 0 {
                 let zc_hints_b = Some(crate::vk_attn::VkMtZeroCopyHints {

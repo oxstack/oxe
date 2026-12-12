@@ -50,18 +50,21 @@ struct FuseBarrier {
     int tap_slot = -1;                            // 0..n_taps-1 into fg_ctx::dflash_taps
     int64_t tap_tok_off = 0;                      // token offset within ubatch for microbatch tapping
 
+    int layer_idx = -1;                           // transformer layer index (for layer-adaptive MoE pruning)
+
     static inline void spin_pause(uint32_t & spins) {
 #if defined(__aarch64__)
-        __asm__ __volatile__("yield");
+        __asm__ __volatile__("isb" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
         __asm__ __volatile__("pause");
 #endif
-        ++spins;
+        if ((++spins & 65535u) == 0u) {
 #if defined(__linux__)
-        if ((spins & 0xFFFFu) == 0u) {
             sched_yield();
-        }
+#else
+            std::this_thread::yield();
 #endif
+        }
     }
 
     void wait(int ith, int nth) {

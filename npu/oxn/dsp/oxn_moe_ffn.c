@@ -138,7 +138,7 @@ static __attribute__((noinline)) void moe_deq_q6k_loop(struct moe_deq_job *j) {
     }
 }
 
-static void moe_deq_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
+static __attribute__((noinline)) void moe_deq_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
     (void)tid;
     (void)nw_pool;
     struct moe_deq_job *j = (struct moe_deq_job *)arg;
@@ -157,7 +157,7 @@ struct moe_swiglu_job {
     uint32_t total_nw;
 };
 
-static void moe_swiglu_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
+static __attribute__((noinline)) void moe_swiglu_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
     const struct moe_swiglu_job *j = (const struct moe_swiglu_job *)arg;
     const uint32_t nw    = j->total_nw ? j->total_nw : nw_pool;
     const uint32_t start = (j->n_vecs * tid) / nw;
@@ -593,10 +593,10 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     st->vtcm_used = (uint32_t)(p - vtcm);
     if (st->vtcm_used > vtcm_bytes) return OXN_GEMM_EVTCM;
 
-    /* Populate HMX scales and LUT4 tables in VTCM once per batch */
+    /* Populate HMX scales (1/64 matching 64x HVX dequant boost) and LUT4 tables in VTCM once per batch */
     {
         volatile uint32_t *s32 = (volatile uint32_t *)scales;
-        for (int i = 0; i < 32; i++) s32[i] = 0x00003c00u;
+        for (int i = 0; i < 32; i++) s32[i] = OXN_HMX_W_INV_SCALE;
         for (int i = 32; i < 64; i++) s32[i] = 0;
         oxn_moe_init_lut_vtcm(vtcm_luts + 0u,   OXN_MOE_LUT4_IQ4_XS);
         oxn_moe_init_lut_vtcm(vtcm_luts + 128u, OXN_MOE_LUT4_IQ3_S);
@@ -609,6 +609,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         if (oxn_hvx_pool_enter(pool) > 0) use_pool = 1;
     }
     int t0_hvx = oxn_hvx_t0_lock(pool);
+    if (!use_pool && !t0_hvx) return OXN_GEMM_EVTCM;
     const uint32_t pool_nw  = use_pool ? pool->active_workers : 0u;
     const uint32_t total_nw = pool_nw + (t0_hvx ? 1u : 0u);
 

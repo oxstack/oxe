@@ -4843,13 +4843,23 @@ impl Qwen4Experts {
                     let pool = &(&*self.pools.get())[l];
                     let xq_base = (*self.dec_verify_xq.get()).as_ptr() as *const u8;
                     let nd = (*self.sh.get()).b_experts.len();
+                    const GU_STRIP: usize = 64;
+                    const DN_STRIP: usize = 256;
                     let mut g_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 8]>::uninit();
                     let mut u_buf = std::mem::MaybeUninit::<[[f32; FF_EXP]; 8]>::uninit();
-                    let mut act_buf = std::mem::MaybeUninit::<[f32; FF_EXP]>::uninit();
-                    let mut aq_buf = std::mem::MaybeUninit::<[[u8; 2 * 292]; 8]>::uninit();
+                    let mut g_strip_buf =
+                        std::mem::MaybeUninit::<[[f32; GU_STRIP]; MAX_DECODE_TOKENS]>::uninit();
+                    let mut u_strip_buf =
+                        std::mem::MaybeUninit::<[[f32; GU_STRIP]; MAX_DECODE_TOKENS]>::uninit();
+                    let mut act_buf =
+                        std::mem::MaybeUninit::<[[f32; FF_EXP]; MAX_DECODE_TOKENS]>::uninit();
+                    let mut aq_buf =
+                        std::mem::MaybeUninit::<[[u8; 2 * 292]; MAX_DECODE_TOKENS]>::uninit();
                     let g_base = g_buf.as_mut_ptr() as *mut f32;
                     let u_base = u_buf.as_mut_ptr() as *mut f32;
-                    let act_ptr = act_buf.as_mut_ptr() as *mut f32;
+                    let g_strip_base = g_strip_buf.as_mut_ptr() as *mut f32;
+                    let u_strip_base = u_strip_buf.as_mut_ptr() as *mut f32;
+                    let act_base = act_buf.as_mut_ptr() as *mut f32;
                     let aq_base = aq_buf.as_mut_ptr() as *mut u8;
                     debug_assert_eq!(aq_rb, 2 * 292);
                     let mut e_idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
@@ -4858,109 +4868,270 @@ impl Qwen4Experts {
                         let s = pool.map[e] as usize;
                         let ent_ptr = pool.slot_ptr(s);
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        let n_chunks = pairs.len().div_ceil(8);
+                        let n_chunks = pairs.len().div_ceil(MAX_DECODE_TOKENS);
                         let mut next_e_idx = usize::MAX;
-                        for (ci, grp) in pairs.chunks(8).enumerate() {
+                        for (ci, grp) in pairs.chunks(MAX_DECODE_TOKENS).enumerate() {
                             let np = grp.len();
-                            let mut acts = [std::ptr::null::<u8>(); 8];
-                            let mut g_outs = [std::ptr::null_mut::<f32>(); 8];
-                            let mut u_outs = [std::ptr::null_mut::<f32>(); 8];
-                            let mut d_acts = [std::ptr::null::<u8>(); 8];
-                            let mut d_outs = [std::ptr::null_mut::<f32>(); 8];
-                            for (i, &(tok, slot)) in grp.iter().enumerate() {
-                                acts[i] = xq_base.add(tok as usize * xq_rb);
-                                g_outs[i] = g_base.add(i * FF_EXP);
-                                u_outs[i] = u_base.add(i * FF_EXP);
-                                d_acts[i] = aq_base.add(i * aq_rb);
-                                d_outs[i] = (c.dst as *mut u8)
-                                    .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
-                                    as *mut f32;
-                            }
-                            if np == 1 {
-                                Self::matvec_r4_or_dot(
-                                    g.gate_w,
-                                    g.gate_layout,
-                                    N_EMBD,
-                                    ent_ptr,
-                                    0,
-                                    FF_EXP,
-                                    acts[0],
-                                    g_outs[0],
-                                );
-                                Self::matvec_r4_or_dot(
-                                    g.gate_w,
-                                    g.gate_layout,
-                                    N_EMBD,
-                                    ent_ptr.add(g.gate_bytes),
-                                    0,
-                                    FF_EXP,
-                                    acts[0],
-                                    u_outs[0],
-                                );
-                            } else {
-                                Self::matvec_chunk_lanes(
-                                    g.gate_w,
-                                    g.gate_layout,
-                                    N_EMBD,
-                                    ent_ptr,
-                                    0,
-                                    FF_EXP,
-                                    &acts[..np],
-                                    &g_outs[..np],
-                                );
-                                Self::matvec_chunk_lanes(
-                                    g.gate_w,
-                                    g.gate_layout,
-                                    N_EMBD,
-                                    ent_ptr.add(g.gate_bytes),
-                                    0,
-                                    FF_EXP,
-                                    &acts[..np],
-                                    &u_outs[..np],
-                                );
-                            }
-                            for i in 0..np {
-                                fg_vec_swiglu(FF_EXP as c_int, act_ptr, g_outs[i], u_outs[i]);
-                                kernels_sys::quantize_row_raw(
-                                    kernels_sys::ActType::Q8K,
-                                    act_ptr,
-                                    aq_base.add(i * aq_rb),
-                                    FF_EXP,
-                                );
-                            }
-                            // Steal-1-ahead prefetch right before `down` on the last chunk so the
-                            // next expert's first 2 KiB of gate weights streams into L1/L2 while
-                            // this expert's down projection runs.
-                            if ci + 1 == n_chunks {
-                                next_e_idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
-                                if next_e_idx < nd {
-                                    let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
-                                    let ns = pool.map[ne] as usize;
-                                    prefetch_expert_head(pool.slot_ptr(ns), g.gate_bytes);
+                            if np <= 8 {
+                                let mut acts = [std::ptr::null::<u8>(); 8];
+                                let mut g_outs = [std::ptr::null_mut::<f32>(); 8];
+                                let mut u_outs = [std::ptr::null_mut::<f32>(); 8];
+                                let mut d_acts = [std::ptr::null::<u8>(); 8];
+                                let mut d_outs = [std::ptr::null_mut::<f32>(); 8];
+                                for (i, &(tok, slot)) in grp.iter().enumerate() {
+                                    acts[i] = xq_base.add(tok as usize * xq_rb);
+                                    g_outs[i] = g_base.add(i * FF_EXP);
+                                    u_outs[i] = u_base.add(i * FF_EXP);
+                                    d_acts[i] = aq_base.add(i * aq_rb);
+                                    d_outs[i] = (c.dst as *mut u8)
+                                        .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
+                                        as *mut f32;
                                 }
-                            }
-                            if np == 1 {
-                                Self::matvec_r4_or_dot(
-                                    g.down_w,
-                                    g.down_layout,
-                                    FF_EXP,
-                                    ent_ptr.add(2 * g.gate_bytes),
-                                    0,
-                                    N_EMBD,
-                                    d_acts[0],
-                                    d_outs[0],
-                                );
+                                if np == 1 {
+                                    Self::matvec_r4_or_dot(
+                                        g.gate_w,
+                                        g.gate_layout,
+                                        N_EMBD,
+                                        ent_ptr,
+                                        0,
+                                        FF_EXP,
+                                        acts[0],
+                                        g_outs[0],
+                                    );
+                                    Self::matvec_r4_or_dot(
+                                        g.gate_w,
+                                        g.gate_layout,
+                                        N_EMBD,
+                                        ent_ptr.add(g.gate_bytes),
+                                        0,
+                                        FF_EXP,
+                                        acts[0],
+                                        u_outs[0],
+                                    );
+                                } else {
+                                    Self::matvec_chunk_lanes(
+                                        g.gate_w,
+                                        g.gate_layout,
+                                        N_EMBD,
+                                        ent_ptr,
+                                        0,
+                                        FF_EXP,
+                                        &acts[..np],
+                                        &g_outs[..np],
+                                    );
+                                    Self::matvec_chunk_lanes(
+                                        g.gate_w,
+                                        g.gate_layout,
+                                        N_EMBD,
+                                        ent_ptr.add(g.gate_bytes),
+                                        0,
+                                        FF_EXP,
+                                        &acts[..np],
+                                        &u_outs[..np],
+                                    );
+                                }
+                                for i in 0..np {
+                                    fg_vec_swiglu(FF_EXP as c_int, act_base, g_outs[i], u_outs[i]);
+                                    kernels_sys::quantize_row_raw(
+                                        kernels_sys::ActType::Q8K,
+                                        act_base,
+                                        aq_base.add(i * aq_rb),
+                                        FF_EXP,
+                                    );
+                                }
+                                // Steal-1-ahead prefetch right before `down` on the last chunk so the
+                                // next expert's first 2 KiB of gate weights streams into L1/L2 while
+                                // this expert's down projection runs.
+                                if ci + 1 == n_chunks {
+                                    next_e_idx =
+                                        (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                                    if next_e_idx < nd {
+                                        let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
+                                        let ns = pool.map[ne] as usize;
+                                        prefetch_expert_head(pool.slot_ptr(ns), g.gate_bytes);
+                                    }
+                                }
+                                if np == 1 {
+                                    Self::matvec_r4_or_dot(
+                                        g.down_w,
+                                        g.down_layout,
+                                        FF_EXP,
+                                        ent_ptr.add(2 * g.gate_bytes),
+                                        0,
+                                        N_EMBD,
+                                        d_acts[0],
+                                        d_outs[0],
+                                    );
+                                } else {
+                                    Self::matvec_chunk_lanes(
+                                        g.down_w,
+                                        g.down_layout,
+                                        FF_EXP,
+                                        ent_ptr.add(2 * g.gate_bytes),
+                                        0,
+                                        N_EMBD,
+                                        &d_acts[..np],
+                                        &d_outs[..np],
+                                    );
+                                }
                             } else {
-                                Self::matvec_chunk_lanes(
-                                    g.down_w,
-                                    g.down_layout,
-                                    FF_EXP,
-                                    ent_ptr.add(2 * g.gate_bytes),
-                                    0,
-                                    N_EMBD,
-                                    &d_acts[..np],
-                                    &d_outs[..np],
-                                );
+                                // Single-pass L2-tiled 9..=16 lane pass: strip-mines `gate+up` (64 rows,
+                                // ~68 KiB) with fused L1-hot SwiGLU and `down` (256 rows, ~68 KiB) so
+                                // all 1.57 MiB of expert weights stream from DRAM ONCE instead of twice!
+                                let mut acts = [std::ptr::null::<u8>(); MAX_DECODE_TOKENS];
+                                let mut g_souts = [std::ptr::null_mut::<f32>(); MAX_DECODE_TOKENS];
+                                let mut u_souts = [std::ptr::null_mut::<f32>(); MAX_DECODE_TOKENS];
+                                let mut d_acts = [std::ptr::null::<u8>(); MAX_DECODE_TOKENS];
+                                let mut d_outs = [std::ptr::null_mut::<f32>(); MAX_DECODE_TOKENS];
+                                for (i, &(tok, slot)) in grp.iter().enumerate() {
+                                    acts[i] = xq_base.add(tok as usize * xq_rb);
+                                    g_souts[i] = g_strip_base.add(i * GU_STRIP);
+                                    u_souts[i] = u_strip_base.add(i * GU_STRIP);
+                                    d_acts[i] = aq_base.add(i * aq_rb);
+                                    d_outs[i] = (c.dst as *mut u8)
+                                        .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
+                                        as *mut f32;
+                                }
+                                let up_ptr = ent_ptr.add(g.gate_bytes);
+                                let dn_ptr = ent_ptr.add(2 * g.gate_bytes);
+                                let mut r0 = 0usize;
+                                while r0 < FF_EXP {
+                                    let nr = (FF_EXP - r0).min(GU_STRIP);
+                                    Self::matvec_chunk_lanes(
+                                        g.gate_w,
+                                        g.gate_layout,
+                                        N_EMBD,
+                                        ent_ptr,
+                                        r0,
+                                        nr,
+                                        &acts[..8],
+                                        &g_souts[..8],
+                                    );
+                                    if np == 9 {
+                                        Self::matvec_r4_or_dot(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            ent_ptr,
+                                            r0,
+                                            nr,
+                                            acts[8],
+                                            g_souts[8],
+                                        );
+                                    } else {
+                                        Self::matvec_chunk_lanes(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            ent_ptr,
+                                            r0,
+                                            nr,
+                                            &acts[8..np],
+                                            &g_souts[8..np],
+                                        );
+                                    }
+                                    Self::matvec_chunk_lanes(
+                                        g.gate_w,
+                                        g.gate_layout,
+                                        N_EMBD,
+                                        up_ptr,
+                                        r0,
+                                        nr,
+                                        &acts[..8],
+                                        &u_souts[..8],
+                                    );
+                                    if np == 9 {
+                                        Self::matvec_r4_or_dot(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            up_ptr,
+                                            r0,
+                                            nr,
+                                            acts[8],
+                                            u_souts[8],
+                                        );
+                                    } else {
+                                        Self::matvec_chunk_lanes(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            up_ptr,
+                                            r0,
+                                            nr,
+                                            &acts[8..np],
+                                            &u_souts[8..np],
+                                        );
+                                    }
+                                    for i in 0..np {
+                                        fg_vec_swiglu(
+                                            nr as c_int,
+                                            act_base.add(i * FF_EXP + r0),
+                                            g_souts[i],
+                                            u_souts[i],
+                                        );
+                                    }
+                                    r0 += nr;
+                                }
+                                for i in 0..np {
+                                    kernels_sys::quantize_row_raw(
+                                        kernels_sys::ActType::Q8K,
+                                        act_base.add(i * FF_EXP),
+                                        aq_base.add(i * aq_rb),
+                                        FF_EXP,
+                                    );
+                                }
+                                if ci + 1 == n_chunks {
+                                    next_e_idx =
+                                        (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                                    if next_e_idx < nd {
+                                        let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
+                                        let ns = pool.map[ne] as usize;
+                                        prefetch_expert_head(pool.slot_ptr(ns), g.gate_bytes);
+                                    }
+                                }
+                                let mut d_souts = [std::ptr::null_mut::<f32>(); MAX_DECODE_TOKENS];
+                                let mut dr0 = 0usize;
+                                while dr0 < N_EMBD {
+                                    let nr = (N_EMBD - dr0).min(DN_STRIP);
+                                    for i in 0..np {
+                                        d_souts[i] = d_outs[i].add(dr0);
+                                    }
+                                    Self::matvec_chunk_lanes(
+                                        g.down_w,
+                                        g.down_layout,
+                                        FF_EXP,
+                                        dn_ptr,
+                                        dr0,
+                                        nr,
+                                        &d_acts[..8],
+                                        &d_souts[..8],
+                                    );
+                                    if np == 9 {
+                                        Self::matvec_r4_or_dot(
+                                            g.down_w,
+                                            g.down_layout,
+                                            FF_EXP,
+                                            dn_ptr,
+                                            dr0,
+                                            nr,
+                                            d_acts[8],
+                                            d_souts[8],
+                                        );
+                                    } else {
+                                        Self::matvec_chunk_lanes(
+                                            g.down_w,
+                                            g.down_layout,
+                                            FF_EXP,
+                                            dn_ptr,
+                                            dr0,
+                                            nr,
+                                            &d_acts[8..np],
+                                            &d_souts[8..np],
+                                        );
+                                    }
+                                    dr0 += nr;
+                                }
                             }
                         }
                         e_idx = if next_e_idx != usize::MAX {
@@ -6193,9 +6364,31 @@ kernel_decls! {
         strict_toks: *const u32,
         n_strict_toks: c_int,
     );
+    fn fg_ctx_set_verify_relax_v2(
+        c: *mut crate::graph::FgCtx,
+        delta: f32,
+        gap_lock: f32,
+        strict_toks: *const u32,
+        n_strict_toks: c_int,
+    );
+    fn fg_ctx_set_token_lock_tiers(
+        c: *mut crate::graph::FgCtx,
+        tiers: *const u8,
+        n_bytes: usize,
+    );
     fn fg_ctx_verify_max_val(c: *const crate::graph::FgCtx, lane: c_int) -> f32;
+    fn fg_ctx_verify_second_val(c: *const crate::graph::FgCtx, lane: c_int) -> f32;
     fn fg_ctx_verify_cand_val(c: *const crate::graph::FgCtx, lane: c_int) -> f32;
     fn fg_ctx_set_moe_prune(c: *mut crate::graph::FgCtx, tau: f32, min_k: c_int);
+    fn fg_ctx_set_moe_prune_v2(
+        c: *mut crate::graph::FgCtx,
+        tau: f32,
+        tau_solo: f32,
+        min_k: c_int,
+        edge_first: c_int,
+        edge_last: c_int,
+    );
+    fn fg_ctx_set_qsa_topk(c: *mut crate::graph::FgCtx, top_k: c_int);
 }
 
 impl crate::graph::GraphCtx {
@@ -6211,10 +6404,42 @@ impl crate::graph::GraphCtx {
         unsafe { fg_ctx_set_verify_relax(self.c, delta, ptr, strict_toks.len() as c_int) };
     }
 
+    /// Configure v2 Gap12-adaptive relaxed speculative acceptance (`delta = 0.0` disables;
+    /// `gap_lock = 0.0` uses legacy constant margin; `gap_lock > 0.0` locks when `gap12 >= gap_lock`).
+    pub fn set_verify_relax_v2(&mut self, delta: f32, gap_lock: f32, strict_toks: &[u32]) {
+        let ptr = if strict_toks.is_empty() {
+            std::ptr::null()
+        } else {
+            strict_toks.as_ptr()
+        };
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe {
+            fg_ctx_set_verify_relax_v2(self.c, delta, gap_lock, ptr, strict_toks.len() as c_int)
+        };
+    }
+
+    /// Install the packed 2-bit token-lock tier table (`0 = HARD_LOCK (0.0)`, `1 = TIGHT (0.35)`,
+    /// `2 = NORMAL (1.0)`). Pass an empty slice to clear.
+    pub fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
+        let ptr = if tiers.is_empty() {
+            std::ptr::null()
+        } else {
+            tiers.as_ptr()
+        };
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe { fg_ctx_set_token_lock_tiers(self.c, ptr, tiers.len()) };
+    }
+
     /// Reduced per-lane maximum logit from the most recent greedy verify call (`-inf` if unavailable).
     pub fn verify_max_val(&self, lane: usize) -> f32 {
         // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
         unsafe { fg_ctx_verify_max_val(self.c, lane as c_int) }
+    }
+
+    /// Reduced per-lane runner-up (second-highest) logit from the most recent greedy verify call.
+    pub fn verify_second_val(&self, lane: usize) -> f32 {
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe { fg_ctx_verify_second_val(self.c, lane as c_int) }
     }
 
     /// L1-captured target logit of child lane `lane`'s proposed token in its parent row (`-inf` if unavailable).
@@ -6228,6 +6453,36 @@ impl crate::graph::GraphCtx {
     pub fn set_moe_prune(&mut self, tau: f32, min_k: usize) {
         // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
         unsafe { fg_ctx_set_moe_prune(self.c, tau, min_k as c_int) };
+    }
+
+    /// Configure layer-adaptive + batch-aware singleton tail MoE pruning (decode/verify `nt <= 16` ONLY).
+    /// Edge layers `0..edge_first` and `n_layers - edge_last..` remain at full `k = 8`.
+    pub fn set_moe_prune_v2(
+        &mut self,
+        tau: f32,
+        tau_solo: f32,
+        min_k: usize,
+        edge_first: usize,
+        edge_last: usize,
+    ) {
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe {
+            fg_ctx_set_moe_prune_v2(
+                self.c,
+                tau,
+                tau_solo,
+                min_k as c_int,
+                edge_first as c_int,
+                edge_last as c_int,
+            )
+        };
+    }
+
+    /// Configure fast-mode QSA top-K token cap for decode/verify (`nt <= 16` ONLY; NEVER prefill!):
+    /// `0` = strict `2048`, `512` = `:fast`, `256` = `:turbo`.
+    pub fn set_qsa_topk(&mut self, top_k: usize) {
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe { fg_ctx_set_qsa_topk(self.c, top_k as c_int) };
     }
 }
 
@@ -8565,6 +8820,58 @@ mod tests {
             unsafe { fg_selftest_moe_prune(8) },
             0,
             "Lever B MoE prune C++ selftest failed at nth=8"
+        );
+    }
+
+    #[test]
+    fn gdn_verify_slab_selftest() {
+        extern "C" {
+            fn fg_selftest_gdn_verify_slab(nth: c_int) -> c_int;
+        }
+        assert_eq!(
+            unsafe { fg_selftest_gdn_verify_slab(1) },
+            0,
+            "GDN verify slab C++ selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { fg_selftest_gdn_verify_slab(8) },
+            0,
+            "GDN verify slab C++ selftest failed at nth=8"
+        );
+    }
+
+    #[test]
+    fn qsa_fast_topk_selftest() {
+        extern "C" {
+            fn fg_selftest_qsa_fast_topk(nth: c_int) -> c_int;
+        }
+        assert_eq!(
+            unsafe { fg_selftest_qsa_fast_topk(1) },
+            0,
+            "QSA fast top-k C++ selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { fg_selftest_qsa_fast_topk(8) },
+            0,
+            "QSA fast top-k C++ selftest failed at nth=8"
+        );
+    }
+
+    #[test]
+    fn verify_relax_v2_and_skip_y_selftest() {
+        crate::graph::ensure_repack_ops();
+        extern "C" {
+            fn fg_selftest_verify_relax(nth: c_int) -> c_int;
+        }
+        assert_eq!(
+            unsafe { fg_selftest_verify_relax(1) },
+            0,
+            "Verify relax v2 / skip-Y C++ selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { fg_selftest_verify_relax(8) },
+            0,
+            "Verify relax v2 / skip-Y C++ selftest failed at nth=8"
         );
     }
 

@@ -57,12 +57,27 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Default static core size for the adaptive 2-slice `Q4_K_8x8` `DraftVocabHead`
-/// (`48,128` static core covering GPT-2/BPE English + code tokens + `2,048` dynamic ring =
-/// `50,176` rows ≈ `58.9 MB`, saving `160.4 MB`/step vs `130,560`-row `Q6_K` `output.weight`).
-pub const DEFAULT_STATIC_DRAFT_VOCAB: usize = 48_128;
+/// Default static core size for the adaptive 2-slice `Q4_K_8x8` (or `Q2_K`) `DraftVocabHead`
+/// (`24,576` ASCII-first static core + `2,048` dynamic ring = `26,624` rows ≈ `36.6 MB` Q4_K or
+/// `21.4 MB` Q2_K, saving `180+ MB`/step vs `122,753`-row target `output.weight`).
+pub const DEFAULT_STATIC_DRAFT_VOCAB: usize = 24_576;
 /// Default dynamic session slice capacity for out-of-core prompt/turn tokens.
 pub const DEFAULT_DYNAMIC_DRAFT_VOCAB: usize = 2_048;
+/// Default `:fast` prefix slice cap for DSpark `DraftVocabHead` (zero extra RAM).
+pub const FAST_DSPARK_VOCAB_CAP: usize = 16_384;
+/// Default `:fast` prefix slice cap for DFlash2 `DFlash2VocabHead` (zero extra RAM).
+pub const FAST_DFLASH2_VOCAB_CAP: usize = 12_288;
+/// Quantization format for 2-slice hot-vocabulary draft LM heads (`DraftVocabHead` / `DFlash2VocabHead`).
+/// Both `Q4K` and `Q2K` are 100% strictly lossless because target `Engine::verify` always uses
+/// the untouched target `output.weight`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftHeadQuant {
+    Q4K,
+    Q2K,
+}
+
+/// Bytes per 256-weight `Q2_K` superblock (`16` 4-bit scale/min bytes + `64` 2-bit quant bytes + `4` f16 `d`/`dmin`).
+pub const Q2K_BLK_BYTES: usize = 84;
 /// High-ID token miss EWMA threshold (`10%`) above which adaptive `DraftVocabHead` auto-widens
 /// to the full target `output.weight` (e.g., CJK / multilingual sessions).
 pub const DSPARK_HOT_VOCAB_WIDEN_THRESH: f32 = 0.10;
@@ -81,9 +96,8 @@ pub const DEFAULT_SAM_TREE_MIN_MATCH: usize = 2;
 const SAM_QUERY_WINDOW: usize = 64;
 
 /// Quantization format for DSpark dense backbone matrices (`fc` + 5 layers).
-/// Selected via `OXE_DSPARK_QUANT=q8_0|q4_k|bf16` (default `q8_0`: highest lossless draft
-/// acceptance on Snapdragon; `q4_k` uses mixed-precision MSE-`Q4_K` for big dense projections
-/// with `fc` and `K/V` kept in `Q8_0` to save RAM on 16 GiB hosts).
+/// Selected via `OXE_DSPARK_QUANT=q8_0|q4_k|bf16` (default `q8_0`: full precision DSpark
+/// backbone for maximum strict & warm-edit acceptance; `q4_k` opts into half-DRAM mixed MSE-`Q4_K`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DsparkQuant {
     Q8_0,
@@ -100,7 +114,7 @@ impl DsparkQuant {
             .as_str()
         {
             "bf16" | "f32" => DsparkQuant::Bf16,
-            "q4_k" | "q4k" | "q4" => DsparkQuant::Q4K,
+            "q4_k" | "q4k" => DsparkQuant::Q4K,
             _ => DsparkQuant::Q8_0,
         }
     }
@@ -234,9 +248,8 @@ pub fn sam_tree_min_match_from_env() -> usize {
 }
 
 /// Default maximum prompt tokens injected into MiniCPM5 DSpark KV on a single prefill
-/// (`OXE_DSPARK_MAX_CTX`, default `512`; set `0` for unlimited). Prevents 2K-5K+ prompts with
-/// short outputs from paying multi-hundred-ms DSpark KV injection latency during decode.
-pub const DEFAULT_DSPARK_MAX_CTX: usize = 512;
+/// (`OXE_DSPARK_MAX_CTX`, default `2048`; set `0` for unlimited) so DSpark sees full 2K prompts.
+pub const DEFAULT_DSPARK_MAX_CTX: usize = 2048;
 
 /// Read `OXE_DSPARK_MAX_CTX` (default `512`; `"0"` or `"unlimited"` disables the cap).
 pub fn dspark_max_ctx_from_env() -> usize {
@@ -938,6 +951,20 @@ impl OutputWeightSource {
     }
 
     #[inline]
+    fn quantize_row_to_q2k(&mut self, row_idx: usize, dst_q2k: &mut [u8]) {
+        let src = self.gguf.tensor_data(&self.ti);
+        quantize_output_row_q2k_raw(
+            src,
+            self.ty,
+            row_idx,
+            self.k,
+            self.src_row_bytes,
+            &mut self.tmp_f32,
+            dst_q2k,
+        );
+    }
+
+    #[inline]
     fn quantize_row_to_qtype(&mut self, dst_qtype: QType, row_idx: usize, dst: &mut [u8]) {
         let src = self.gguf.tensor_data(&self.ti);
         match dst_qtype {
@@ -1073,6 +1100,48 @@ fn quantize_output_row_q80_raw(
     }
 }
 
+fn quantize_output_row_q2k_raw(
+    src: &[u8],
+    ty: GgmlType,
+    row_idx: usize,
+    k: usize,
+    src_row_bytes: usize,
+    f32_buf: &mut [f32],
+    dst_q2k: &mut [u8],
+) {
+    let row_bytes = &src[row_idx * src_row_bytes..(row_idx + 1) * src_row_bytes];
+    if let Some(q) = qtype(ty) {
+        kernels_sys::dequantize_row(q, row_bytes, f32_buf);
+        quantize_row_q2_k(&f32_buf[..k], dst_q2k);
+        return;
+    }
+    match ty {
+        GgmlType::F32 => {
+            for c in 0..k {
+                f32_buf[c] = f32::from_le_bytes(row_bytes[4 * c..4 * c + 4].try_into().unwrap());
+            }
+            quantize_row_q2_k(&f32_buf[..k], dst_q2k);
+        }
+        GgmlType::F16 => {
+            for c in 0..k {
+                f32_buf[c] =
+                    f16_bits_to_f32(u16::from_le_bytes([row_bytes[2 * c], row_bytes[2 * c + 1]]));
+            }
+            quantize_row_q2_k(&f32_buf[..k], dst_q2k);
+        }
+        GgmlType(30) => {
+            for c in 0..k {
+                f32_buf[c] = bf16_to_f32_scalar(u16::from_le_bytes([
+                    row_bytes[2 * c],
+                    row_bytes[2 * c + 1],
+                ]));
+            }
+            quantize_row_q2_k(&f32_buf[..k], dst_q2k);
+        }
+        other => panic!("unsupported output.weight type {}", other.name()),
+    }
+}
+
 /// Classify whether a GGUF tokenizer piece belongs to the ASCII/code core:
 /// non-empty and composed exclusively of printable ASCII (`0x20..=0x7E`), common whitespace
 /// (`\t`, `\n`, `\r`), GPT-2/Qwen/MiniCPM byte-level BPE markers (`ĉ`, `Ċ`, `č`, `Ġ`), or
@@ -1166,14 +1235,17 @@ pub fn select_ascii_first_vocab_ids(gguf: &Gguf, n_vocab: usize, target_count: u
 ///   back to fast hot-vocab on the next session reset.
 /// - Matching `markov_w2` rows are stored contiguously per slice for 100% cache locality.
 struct DraftVocabHead {
+    head_quant: DraftHeadQuant,
     k: usize,
     rank: usize,
-    q4k_rb: usize,
+    row_bytes: usize,
     // --- Slice 0: static core ---
     static_ids: Vec<u32>,
     /// Fast path when `static_ids` is exact contiguous `0..static_prefix_len`.
     static_prefix_len: usize,
     static_set: HashSet<u32>,
+    /// Zero-RAM `:fast` prefix slice cap (`0` = full `static_ids.len()`).
+    fast_vocab_cap: usize,
     static_w: ThpBytes,
     static_w2: Box<[u16]>,
     static_w2_norms: Box<[f32]>,
@@ -1198,7 +1270,8 @@ struct DraftVocabHead {
 }
 
 impl DraftVocabHead {
-    fn build(
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_quant(
         target_gguf: &Path,
         markov_w2: &[u16],
         markov_w2_norms: &[f32],
@@ -1206,18 +1279,22 @@ impl DraftVocabHead {
         static_ids_in: &[u32],
         max_dyn_in: usize,
         load_threads: usize,
+        head_quant: DraftHeadQuant,
     ) -> Result<Self, String> {
         let src = OutputWeightSource::open(target_gguf)?;
         let k = src.k;
         let n_vocab = src.n_vocab;
         if k % QType::Q4K.qk() != 0 {
             return Err(format!(
-                "output.weight k={k} not divisible by Q4_K block size {}",
+                "output.weight k={k} not divisible by Q4_K/Q2_K block size {}",
                 QType::Q4K.qk()
             ));
         }
         let nr = QType::Q4K.nr(); // 8
-        let q4k_rb = QType::Q4K.row_bytes(k);
+        let row_bytes = match head_quant {
+            DraftHeadQuant::Q4K => QType::Q4K.row_bytes(k),
+            DraftHeadQuant::Q2K => (k / 256) * Q2K_BLK_BYTES,
+        };
 
         let mut static_ids: Vec<u32> = static_ids_in
             .iter()
@@ -1250,11 +1327,11 @@ impl DraftVocabHead {
         let n_static = static_ids.len();
         let n_groups = n_static / nr;
 
-        let mut static_w = ThpBytes::zeroed(n_static * q4k_rb);
+        let mut static_w = ThpBytes::zeroed(n_static * row_bytes);
         let mut static_w2 = vec![0u16; n_static * rank].into_boxed_slice();
         let mut static_w2_norms = vec![0.0f32; n_static].into_boxed_slice();
 
-        // Quantize & repack static core into Q4_K_8x8 in parallel across `load_threads`.
+        // Quantize (& repack for Q4_K_8x8) static core in parallel across `load_threads`.
         let raw_src = src.gguf.tensor_data(&src.ti);
         let src_ty = src.ty;
         let src_rb = src.src_row_bytes;
@@ -1272,20 +1349,32 @@ impl DraftVocabHead {
                 }
                 s.spawn(move || {
                     let mut f32_buf = vec![0.0f32; k];
-                    let mut grp_raw = vec![0u8; nr * q4k_rb];
+                    let mut grp_raw = vec![0u8; nr * row_bytes];
                     for g in g0..g1 {
                         let r_base = g * nr;
                         for j in 0..nr {
                             let uid = ids_ref[r_base + j] as usize;
-                            quantize_output_row_q4k_raw(
-                                raw_src,
-                                src_ty,
-                                uid,
-                                k,
-                                src_rb,
-                                &mut f32_buf,
-                                &mut grp_raw[j * q4k_rb..(j + 1) * q4k_rb],
-                            );
+                            let dst_row = &mut grp_raw[j * row_bytes..(j + 1) * row_bytes];
+                            match head_quant {
+                                DraftHeadQuant::Q4K => quantize_output_row_q4k_raw(
+                                    raw_src,
+                                    src_ty,
+                                    uid,
+                                    k,
+                                    src_rb,
+                                    &mut f32_buf,
+                                    dst_row,
+                                ),
+                                DraftHeadQuant::Q2K => quantize_output_row_q2k_raw(
+                                    raw_src,
+                                    src_ty,
+                                    uid,
+                                    k,
+                                    src_rb,
+                                    &mut f32_buf,
+                                    dst_row,
+                                ),
+                            }
                             // SAFETY: each thread owns disjoint row range `[g0*nr..g1*nr)`.
                             unsafe {
                                 std::ptr::copy_nonoverlapping(
@@ -1296,34 +1385,43 @@ impl DraftVocabHead {
                                 *(swn_ptr as *mut f32).add(r_base + j) = markov_w2_norms[uid];
                             }
                         }
-                        // SAFETY: each thread owns disjoint group bytes `[g*nr*q4k_rb..(g+1)*nr*q4k_rb)`.
+                        // SAFETY: each thread owns disjoint group bytes `[g*nr*row_bytes..(g+1)*nr*row_bytes)`.
                         let dst_grp = unsafe {
                             std::slice::from_raw_parts_mut(
-                                (sw_ptr as *mut u8).add(r_base * q4k_rb),
-                                nr * q4k_rb,
+                                (sw_ptr as *mut u8).add(r_base * row_bytes),
+                                nr * row_bytes,
                             )
                         };
-                        kernels_sys::repack(QType::Q4K, &grp_raw, dst_grp, nr, k);
+                        match head_quant {
+                            DraftHeadQuant::Q4K => {
+                                kernels_sys::repack(QType::Q4K, &grp_raw, dst_grp, nr, k);
+                            }
+                            DraftHeadQuant::Q2K => {
+                                dst_grp.copy_from_slice(&grp_raw);
+                            }
+                        }
                     }
                 });
             }
         });
 
         let remaining_vocab = n_vocab.saturating_sub(unique_static);
-        let max_dyn = ((max_dyn_in.min(remaining_vocab) + nr - 1) / nr) * nr;
+        let max_dyn = ((max_dyn_in.min(remaining_vocab.max(max_dyn_in)) + nr - 1) / nr) * nr;
         let dyn_ids = vec![0u32; max_dyn];
-        let dyn_raw_q4k = vec![0u8; max_dyn * q4k_rb];
-        let dyn_w = ThpBytes::zeroed(max_dyn * q4k_rb);
+        let dyn_raw_q4k = vec![0u8; max_dyn * row_bytes];
+        let dyn_w = ThpBytes::zeroed(max_dyn * row_bytes);
         let dyn_w2 = vec![0u16; max_dyn * rank].into_boxed_slice();
         let dyn_w2_norms = vec![0.0f32; max_dyn].into_boxed_slice();
 
         Ok(Self {
+            head_quant,
             k,
             rank,
-            q4k_rb,
+            row_bytes,
             static_ids,
             static_prefix_len,
             static_set,
+            fast_vocab_cap: 0,
             static_w,
             static_w2,
             static_w2_norms,
@@ -1347,7 +1445,18 @@ impl DraftVocabHead {
 
     #[inline]
     fn static_rows(&self) -> usize {
-        self.static_ids.len()
+        self.eff_static_rows()
+    }
+
+    #[inline]
+    fn eff_static_rows(&self) -> usize {
+        let full = self.static_ids.len();
+        if self.fast_vocab_cap == 0 || self.fast_vocab_cap >= full {
+            full
+        } else {
+            let nr = QType::Q4K.nr();
+            ((self.fast_vocab_cap / nr) * nr).max(nr).min(full)
+        }
     }
 
     #[inline]
@@ -1357,7 +1466,7 @@ impl DraftVocabHead {
 
     #[inline]
     fn active_rows(&self) -> usize {
-        self.static_ids.len() + self.dyn_rows_padded
+        self.eff_static_rows() + self.dyn_rows_padded
     }
 
     #[inline]
@@ -1375,8 +1484,20 @@ impl DraftVocabHead {
     }
 
     #[inline]
+    fn in_active_static(&self, id: u32) -> bool {
+        let eff = self.eff_static_rows();
+        if eff >= self.static_ids.len() {
+            self.in_static(id)
+        } else if self.static_prefix_len > 0 {
+            (id as usize) < eff
+        } else {
+            self.static_ids[..eff].binary_search(&id).is_ok()
+        }
+    }
+
+    #[inline]
     fn row_to_token(&self, row: usize) -> u32 {
-        let n_static = self.static_ids.len();
+        let n_static = self.eff_static_rows();
         if row < n_static {
             self.static_ids[row]
         } else {
@@ -1386,7 +1507,7 @@ impl DraftVocabHead {
 
     #[inline]
     fn row_w2(&self, row: usize) -> &[u16] {
-        let n_static = self.static_ids.len();
+        let n_static = self.eff_static_rows();
         if row < n_static {
             &self.static_w2[row * self.rank..(row + 1) * self.rank]
         } else {
@@ -1397,7 +1518,7 @@ impl DraftVocabHead {
 
     #[inline]
     fn row_norm(&self, row: usize) -> f32 {
-        let n_static = self.static_ids.len();
+        let n_static = self.eff_static_rows();
         if row < n_static {
             self.static_w2_norms[row]
         } else {
@@ -1439,7 +1560,7 @@ impl DraftVocabHead {
             return 0;
         }
         let nr = QType::Q4K.nr(); // 8
-        let rb = self.q4k_rb;
+        let rb = self.row_bytes;
         let rank = self.rank;
         let n_vocab = self.src.n_vocab;
         // Support up to 4096 dynamic groups (32,768 rows) without heap allocation for typical <=2048.
@@ -1457,6 +1578,7 @@ impl DraftVocabHead {
                 continue;
             }
             let is_high = !self.in_static(tok);
+            let is_miss = !self.in_active_static(tok);
             self.observed_tokens = self.observed_tokens.saturating_add(1);
             // Zero-bias exact running mean over first 20 tokens, then EWMA alpha = 0.05.
             let alpha = 1.0f32 / (self.observed_tokens.min(20) as f32);
@@ -1469,7 +1591,7 @@ impl DraftVocabHead {
             {
                 self.widened_to_full = true;
             }
-            if self.widened_to_full || self.max_dyn == 0 || !is_high || self.dyn_seen.contains(&tok)
+            if self.widened_to_full || self.max_dyn == 0 || !is_miss || self.dyn_seen.contains(&tok)
             {
                 continue;
             }
@@ -1487,8 +1609,14 @@ impl DraftVocabHead {
             self.dyn_ids[slot] = tok;
             self.dyn_seen.insert(tok);
             let uid = tok as usize;
-            self.src
-                .quantize_row_to_q4k(uid, &mut self.dyn_raw_q4k[slot * rb..(slot + 1) * rb]);
+            match self.head_quant {
+                DraftHeadQuant::Q4K => self
+                    .src
+                    .quantize_row_to_q4k(uid, &mut self.dyn_raw_q4k[slot * rb..(slot + 1) * rb]),
+                DraftHeadQuant::Q2K => self
+                    .src
+                    .quantize_row_to_q2k(uid, &mut self.dyn_raw_q4k[slot * rb..(slot + 1) * rb]),
+            }
             self.dyn_w2[slot * rank..(slot + 1) * rank]
                 .copy_from_slice(&markov_w2[uid * rank..(uid + 1) * rank]);
             self.dyn_w2_norms[slot] = markov_w2_norms[uid];
@@ -1536,13 +1664,21 @@ impl DraftVocabHead {
             };
             if is_dirty {
                 let off = g * nr * rb;
-                kernels_sys::repack(
-                    QType::Q4K,
-                    &self.dyn_raw_q4k[off..off + nr * rb],
-                    &mut dyn_w_slice[off..off + nr * rb],
-                    nr,
-                    self.k,
-                );
+                match self.head_quant {
+                    DraftHeadQuant::Q4K => {
+                        kernels_sys::repack(
+                            QType::Q4K,
+                            &self.dyn_raw_q4k[off..off + nr * rb],
+                            &mut dyn_w_slice[off..off + nr * rb],
+                            nr,
+                            self.k,
+                        );
+                    }
+                    DraftHeadQuant::Q2K => {
+                        dyn_w_slice[off..off + nr * rb]
+                            .copy_from_slice(&self.dyn_raw_q4k[off..off + nr * rb]);
+                    }
+                }
             }
         }
         added
@@ -2189,15 +2325,16 @@ impl DsparkModel {
         Ok(model)
     }
 
-    /// Build a 2-slice `Q4_K_8x8` hot-vocabulary draft head from target GGUF `output.weight`
+    /// Build a 2-slice `Q4_K_8x8` (or `Q2_K`) hot-vocabulary draft head from target GGUF `output.weight`
     /// (`static_ids` static core + up to `max_dyn` session-adaptive dynamic rows).
-    pub fn set_draft_vocab_2slice(
+    pub fn set_draft_vocab_2slice_quant(
         &mut self,
         target_gguf: &Path,
         static_ids: &[u32],
         max_dyn: usize,
+        head_quant: DraftHeadQuant,
     ) -> Result<usize, String> {
-        let head = DraftVocabHead::build(
+        let head = DraftVocabHead::build_with_quant(
             target_gguf,
             &self.markov_w2,
             &self.markov_w2_norms,
@@ -2205,6 +2342,7 @@ impl DsparkModel {
             static_ids,
             max_dyn,
             self.load_threads,
+            head_quant,
         )?;
         let n_static = head.static_rows();
         let max_rows = head.max_total_rows();
@@ -2215,33 +2353,76 @@ impl DsparkModel {
         Ok(n_static)
     }
 
+    /// Build a 2-slice `Q4_K_8x8` hot-vocabulary draft head from target GGUF `output.weight`
+    /// (`static_ids` static core + up to `max_dyn` session-adaptive dynamic rows).
+    pub fn set_draft_vocab_2slice(
+        &mut self,
+        target_gguf: &Path,
+        static_ids: &[u32],
+        max_dyn: usize,
+    ) -> Result<usize, String> {
+        self.set_draft_vocab_2slice_quant(target_gguf, static_ids, max_dyn, DraftHeadQuant::Q4K)
+    }
+
     /// Build a hot-vocabulary draft head from `target_gguf` (static `ids` + dynamic session slice).
     pub fn set_draft_vocab(&mut self, target_gguf: &Path, ids: &[u32]) -> Result<usize, String> {
         self.set_draft_vocab_2slice(target_gguf, ids, DEFAULT_DYNAMIC_DRAFT_VOCAB)
     }
 
+    /// Set zero-RAM `:fast` prefix slice cap on the active `DraftVocabHead` (`0` = full static slice).
+    #[inline]
+    pub fn set_fast_vocab_cap(&mut self, cap: usize) {
+        if let Some(dh) = &mut self.draft_head {
+            dh.fast_vocab_cap = cap;
+        }
+    }
+
+    /// Active draft LM head quantization (`Q4K` or `Q2K`), if a hot-vocab head is installed.
+    #[inline]
+    pub fn draft_head_quant(&self) -> Option<DraftHeadQuant> {
+        self.draft_head.as_ref().map(|dh| dh.head_quant)
+    }
+
     /// Apply `OXE_DSPARK_DRAFT_VOCAB`:
-    /// - Unset / empty / `full` / `0` (default): use full target `output.weight` (zero extra RAM,
-    ///   highest lossless acceptance on live Snapdragon silicon).
-    /// - `2slice` or `auto`: adaptive 2-slice MSE-`Q4_K_8x8` hot vocab (`48,128` static core +
-    ///   `2,048` dynamic ring ≈ `58.9 MB`) with automatic fallback to full vocab if high-ID miss
-    ///   EWMA exceeds `10%`.
-    /// - Integer `N`: pinned `0..N` static core + `2,048` dynamic session slice.
+    /// - Unset / empty / `2slice` / `auto` (default): auto-enable adaptive 2-slice `Q4_K_8x8`
+    ///   ASCII-first hot vocab (`24,576` static core + `2,048` dynamic ring) with automatic
+    ///   fallback to full vocab if high-ID miss EWMA exceeds `10%`.
+    /// - `q2k` / `q2_k` (or `<N>:q2k`): adaptive 2-slice `Q2_K` hot vocab (`2.625 bpw`, 100% lossless).
+    /// - `full` / `0`: use full target `output.weight` (zero extra RAM).
+    /// - Integer `N`: pinned `N` ASCII-first static core + `2,048` dynamic session slice.
     /// - Path to token-ID ranking file: pinned static IDs from file + `2,048` dynamic session slice.
     pub fn apply_draft_vocab_from_env(
         &mut self,
         target_gguf: &Path,
     ) -> Result<Option<usize>, String> {
         let env_val = std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok();
-        let (ids, auto_widen): (Vec<u32>, bool) = match env_val.as_deref().map(str::trim) {
-            None | Some("") => {
+        let raw_trimmed = env_val.as_deref().map(str::trim);
+        let (spec, head_quant) = match raw_trimmed {
+            Some(s) if s.eq_ignore_ascii_case("q2k") || s.eq_ignore_ascii_case("q2_k") => {
+                (Some("auto"), DraftHeadQuant::Q2K)
+            }
+            Some(s) => {
+                if let Some((lhs, rhs)) = s.split_once(':') {
+                    if rhs.eq_ignore_ascii_case("q2k") || rhs.eq_ignore_ascii_case("q2_k") {
+                        (Some(lhs.trim()), DraftHeadQuant::Q2K)
+                    } else {
+                        (Some(s), DraftHeadQuant::Q4K)
+                    }
+                } else {
+                    (Some(s), DraftHeadQuant::Q4K)
+                }
+            }
+            None => (None, DraftHeadQuant::Q4K),
+        };
+        let (ids, auto_widen): (Vec<u32>, bool) = match spec {
+            Some(s) if s == "0" || s.eq_ignore_ascii_case("full") => {
                 self.draft_head = None;
                 self.scratch
                     .logits
                     .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
                 return Ok(None);
             }
-            Some(s) if s == "0" || s.eq_ignore_ascii_case("full") => {
+            None | Some("") => {
                 self.draft_head = None;
                 self.scratch
                     .logits
@@ -2282,7 +2463,12 @@ impl DsparkModel {
         if ids.is_empty() || ids.len() >= self.cfg.n_vocab {
             return Ok(None);
         }
-        let rows = self.set_draft_vocab_2slice(target_gguf, &ids, DEFAULT_DYNAMIC_DRAFT_VOCAB)?;
+        let rows = self.set_draft_vocab_2slice_quant(
+            target_gguf,
+            &ids,
+            DEFAULT_DYNAMIC_DRAFT_VOCAB,
+            head_quant,
+        )?;
         if let Some(dh) = &mut self.draft_head {
             dh.auto_widen_enabled = auto_widen;
         }
@@ -3454,6 +3640,8 @@ impl DsparkModel {
                         Layout::Raw(_) => panic!("unexpected Raw layout for lm_head"),
                     }
                 };
+                let is_q2k_head = draft_head.is_some_and(|dh| dh.head_quant == DraftHeadQuant::Q2K);
+                let (lm_m4, lm_rem) = if is_q2k_head { (0, n_blk) } else { (m4, rem) };
                 unsafe {
                     rms_norm_and_quantize_in_job(
                         tid,
@@ -3466,8 +3654,8 @@ impl DsparkModel {
                         de,
                         n_blk,
                         lm_act,
-                        m4,
-                        rem,
+                        lm_m4,
+                        lm_rem,
                         act4_ptr as *mut u8,
                         act1_ptr as *mut u8,
                     );
@@ -3475,42 +3663,74 @@ impl DsparkModel {
                 ctx.barrier();
 
                 let (s0, s1, d0, d1) = if let Some(dh) = draft_head {
-                    // Slice 0: static core (Q4_K_8x8, 2 MiB THP)
-                    let (sr0, sr1) = unsafe {
-                        matmul_packed_in_job(
-                            tid,
-                            nth,
-                            QType::Q4K,
-                            dh.static_w.as_ptr(),
-                            de,
-                            n_static,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            logits_ptr as *mut f32,
-                            n_rows,
-                            0,
-                            m4,
-                            rem,
-                        )
-                    };
-                    // Slice 1: dynamic session slice (Q4_K_8x8, 2 MiB THP)
-                    let (dr0, dr1) = if n_dyn > 0 {
+                    let (sr0, sr1) = if dh.head_quant == DraftHeadQuant::Q2K {
+                        unsafe {
+                            matmul_q2k_q8k_in_job(
+                                tid,
+                                nth,
+                                dh.static_w.as_ptr(),
+                                de,
+                                n_static,
+                                act1_ptr as *const u8,
+                                logits_ptr as *mut f32,
+                                n_rows,
+                                0,
+                                n_blk,
+                            )
+                        }
+                    } else {
                         unsafe {
                             matmul_packed_in_job(
                                 tid,
                                 nth,
                                 QType::Q4K,
-                                dh.dyn_w.as_ptr(),
+                                dh.static_w.as_ptr(),
                                 de,
-                                n_dyn,
+                                n_static,
                                 act4_ptr as *const u8,
                                 act1_ptr as *const u8,
                                 logits_ptr as *mut f32,
                                 n_rows,
-                                n_static,
+                                0,
                                 m4,
                                 rem,
                             )
+                        }
+                    };
+                    let (dr0, dr1) = if n_dyn > 0 {
+                        if dh.head_quant == DraftHeadQuant::Q2K {
+                            unsafe {
+                                matmul_q2k_q8k_in_job(
+                                    tid,
+                                    nth,
+                                    dh.dyn_w.as_ptr(),
+                                    de,
+                                    n_dyn,
+                                    act1_ptr as *const u8,
+                                    logits_ptr as *mut f32,
+                                    n_rows,
+                                    n_static,
+                                    n_blk,
+                                )
+                            }
+                        } else {
+                            unsafe {
+                                matmul_packed_in_job(
+                                    tid,
+                                    nth,
+                                    QType::Q4K,
+                                    dh.dyn_w.as_ptr(),
+                                    de,
+                                    n_dyn,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    logits_ptr as *mut f32,
+                                    n_rows,
+                                    n_static,
+                                    m4,
+                                    rem,
+                                )
+                            }
                         }
                     } else {
                         (0, 0)
@@ -4952,9 +5172,8 @@ impl SpecCostModel {
     }
 
     /// Economic gate for Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK`):
-    /// - Enforces [`should_chain_second_block`] (`enabled && !sam_bypassed && max_verify >= 12 && S_7 >= 0.55`).
-    /// - On MoE models where `OXE_SPEC_2BLOCK` was NOT explicitly forced ON and measured
-    ///   `draft_ms > 4.5 ms`, defaults OFF to avoid burning extra draft latency on slow drafters.
+    /// - Strict (`is_fast == false`): requires `S_7 >= 0.55` and MoE `draft_ms <= 4.5 ms` (unless explicitly enabled).
+    /// - Fast (`is_fast == true`): unlocks `T = 15` 2-block chaining at `S_7 >= 0.35` and `draft_ms <= 8.0 ms`.
     /// - Verifies that projected Block-2 marginal throughput `E_gain_b2 / (draft_ms + V(target_m) - V(b1_m))`
     ///   beats Block 1's current expected throughput `cur_tps = b1_exp_toks / (draft_ms + V(b1_m))`.
     #[allow(clippy::too_many_arguments)]
@@ -4967,11 +5186,18 @@ impl SpecCostModel {
         s7: f32,
         b1_exp_toks: f64,
         b1_nodes: usize,
+        is_fast: bool,
     ) -> bool {
-        if !should_chain_second_block(enabled, sam_bypassed, max_verify, s7) {
+        let s7_min = if is_fast {
+            0.35
+        } else {
+            DEFAULT_SPEC_2BLOCK_MIN_S7
+        };
+        if !enabled || sam_bypassed || max_verify < SPEC_2BLOCK_MIN_VERIFY || s7 < s7_min {
             return false;
         }
-        if !explicitly_enabled && self.is_moe() && self.draft_ms > 4.5 {
+        let moe_draft_cap = if is_fast { 8.0 } else { 4.5 };
+        if !explicitly_enabled && self.is_moe() && self.draft_ms > moe_draft_cap {
             return false;
         }
         let b1_m = b1_nodes.clamp(1, SPEC_TREE_MAX_VERIFY);
@@ -5197,9 +5423,23 @@ impl SpecCostModel {
                 + self.prior_c_exp * self.expected_expert_union(m as f64)
                 + self.prior_c_tok * (m - 1) as f64;
             let ratio = (y / prior_y.max(0.5)).clamp(0.1, 20.0);
-            self.v_fixed = (self.prior_v_fixed * ratio).max(0.5);
-            self.c_exp = self.prior_c_exp * ratio;
-            self.c_tok = (self.prior_c_tok * ratio).max(0.05);
+            if m > 1 && ratio > 1.0 {
+                // Never scale V(1) upward from a single slow V(m>1) measurement (e.g. cold V(8)
+                // on 160E MoE): anchor V(1) at its prior and attribute excess latency to marginal
+                // multi-lane cost so V(m) matches `y` without distorting plain-decode TPS!
+                let u1 = self.expected_expert_union(1.0);
+                let um = self.expected_expert_union(m as f64);
+                let prior_v1 = self.prior_v_fixed + self.prior_c_exp * u1;
+                self.v_fixed = self.prior_v_fixed.max(0.5);
+                self.c_exp = self.prior_c_exp;
+                self.c_tok = ((y - prior_v1 - self.prior_c_exp * (um - u1)).max(0.05)
+                    / (m - 1) as f64)
+                    .clamp(0.05, 500.0);
+            } else {
+                self.v_fixed = (self.prior_v_fixed * ratio).max(0.5);
+                self.c_exp = self.prior_c_exp * ratio;
+                self.c_tok = (self.prior_c_tok * ratio).max(0.05);
+            }
             return;
         }
 
@@ -5715,7 +5955,20 @@ impl SpecCostModel {
         const NEG_INF: f32 = f32::NEG_INFINITY;
 
         let n = n.min(cand.len).min(TREE_DP_MAX_CAND);
-        let budget = max_verify.clamp(1, MAX_B).min(n.max(1));
+        let mut budget = max_verify.clamp(1, MAX_B).min(n.max(1));
+        // Constrain concave 160E/top-16 MoE tree verify budget to T = 4..6 unless total depth-4
+        // calibrated survival S_4 >= 0.60 (prevents wasteful expert-union blow-up on prose/hard code).
+        if self.n_expert >= 128 && self.n_expert_used >= 12 && budget > 6 {
+            let mut s4_sum = 0.0f64;
+            for u in 1..n {
+                if cand.depth[u] == 4 {
+                    s4_sum += (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0);
+                }
+            }
+            if s4_sum < 0.60 {
+                budget = budget.min(6);
+            }
+        }
         let mut out = SelectedTree::default();
         if n == 0 {
             return out;
@@ -7508,6 +7761,8 @@ pub struct DsparkGuard {
     low_streak: u32,
     cooldown_remaining: u32,
     cooldown_tier: usize,
+    cooldown_tiers: [u32; 3],
+    low_streak_trigger: u32,
     probing: bool,
     cal_plain_pending: bool,
     cal_plain_steps: u64,
@@ -7526,15 +7781,33 @@ impl DsparkGuard {
     pub const CAL_PLAIN_AFTER_OBS: u32 = 2;
     pub const LOW_STREAK_TRIGGER: u32 = 3;
     pub const COOLDOWN_TIERS: [u32; 3] = [6, 12, 24];
+    /// Dense-model (e.g. Nanbeige) skip-draft guard parameters: tighter cooldown cap (`[3, 5, 8]`)
+    /// and higher streak trigger (`4`) so brief prose fluctuations never cause 24-step plain dips.
+    pub const DENSE_LOW_STREAK_TRIGGER: u32 = 4;
+    pub const DENSE_COOLDOWN_TIERS: [u32; 3] = [3, 5, 8];
     const EWMA_ALPHA: f64 = 0.25;
 
     pub fn new() -> Self {
+        Self::new_for_model(true)
+    }
+
+    pub fn new_for_model(is_moe: bool) -> Self {
         Self {
             spec_tps_ewma: 0.0,
             obs: 0,
             low_streak: 0,
             cooldown_remaining: 0,
             cooldown_tier: 0,
+            cooldown_tiers: if is_moe {
+                Self::COOLDOWN_TIERS
+            } else {
+                Self::DENSE_COOLDOWN_TIERS
+            },
+            low_streak_trigger: if is_moe {
+                Self::LOW_STREAK_TRIGGER
+            } else {
+                Self::DENSE_LOW_STREAK_TRIGGER
+            },
             probing: false,
             cal_plain_pending: false,
             cal_plain_steps: 0,
@@ -7606,11 +7879,11 @@ impl DsparkGuard {
                 self.low_streak = 0;
                 self.cooldown_tier = 0;
             } else {
-                // Still hard prose / low-yield -> escalate cooldown `6 -> 12 -> 24`.
+                // Still hard prose / low-yield -> escalate cooldown tier.
                 self.spec_tps_ewma =
                     (1.0 - Self::EWMA_ALPHA) * self.spec_tps_ewma + Self::EWMA_ALPHA * step_tps;
-                self.cooldown_tier = (self.cooldown_tier + 1).min(Self::COOLDOWN_TIERS.len() - 1);
-                self.cooldown_remaining = Self::COOLDOWN_TIERS[self.cooldown_tier];
+                self.cooldown_tier = (self.cooldown_tier + 1).min(self.cooldown_tiers.len() - 1);
+                self.cooldown_remaining = self.cooldown_tiers[self.cooldown_tier];
             }
             return;
         }
@@ -7625,9 +7898,9 @@ impl DsparkGuard {
 
         if self.spec_tps_ewma < thresh {
             self.low_streak = self.low_streak.saturating_add(1);
-            if self.low_streak >= Self::LOW_STREAK_TRIGGER {
+            if self.low_streak >= self.low_streak_trigger {
                 self.cooldown_tier = 0;
-                self.cooldown_remaining = Self::COOLDOWN_TIERS[0];
+                self.cooldown_remaining = self.cooldown_tiers[0];
                 self.low_streak = 0;
             }
         } else {
@@ -7750,7 +8023,7 @@ impl DsparkDriver {
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
-            guard: DsparkGuard::new(),
+            guard: DsparkGuard::new_for_model(eng.plan.desc.n_expert > 0),
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
@@ -8055,15 +8328,21 @@ impl DsparkDriver {
             return;
         }
 
+        // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
+        // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
+        let fast_mode = eng.is_fast_mode();
+        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
+        self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
         // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
+        let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
         if self.sam_enabled
             && sam_k_max >= SAM_MIN_AVAIL
             && self.sam.len() == p
             && self.sam.try_draft(
                 x,
-                SAM_MIN_MATCH,
+                sam_min_match,
                 SAM_MIN_AVAIL,
                 sam_k_max,
                 &mut self.sam_draft_buf,
@@ -8228,6 +8507,7 @@ impl DsparkDriver {
                 s7,
                 b1_exp_toks,
                 b1_depth as usize + 1,
+                fast,
             ) && p + (b1_depth as usize) + 1 < eng.n_ctx
             {
                 let rem_drafts = (budget - 1)
@@ -10060,6 +10340,420 @@ pub fn quantize_row_q4_k(src: &[f32], dst: &mut [u8]) {
     }
 }
 
+/// MSE-optimal `(scale, min)` fit for one 16-weight `Q2_K` sub-block (`q in 0..=3`, `x ≈ s * q - m`).
+#[inline]
+fn fit_q2k_subblock_mse(sub: &[f32; 16]) -> (f32, f32) {
+    let mut mn = sub[0];
+    let mut mx = sub[0];
+    for &v in &sub[1..] {
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
+    }
+    if mn > 0.0 {
+        mn = 0.0;
+    }
+    if mx <= mn {
+        return (0.0, (-mn).max(0.0));
+    }
+    let range = mx - mn;
+    let s0 = range / 3.0;
+    let m0 = -mn;
+
+    let eval_ls = |s_in: f32, m_in: f32| -> (f32, f32, f32) {
+        let inv_s = 1.0 / s_in;
+        let mut sum_q = 0.0f32;
+        let mut sum_qq = 0.0f32;
+        let mut sum_x = 0.0f32;
+        let mut sum_xq = 0.0f32;
+        let mut qs = [0.0f32; 16];
+        for i in 0..16 {
+            let v = sub[i];
+            let q = ((v + m_in) * inv_s).round().clamp(0.0, 3.0);
+            qs[i] = q;
+            sum_q += q;
+            sum_qq += q * q;
+            sum_x += v;
+            sum_xq += v * q;
+        }
+        let det = 16.0 * sum_qq - sum_q * sum_q;
+        let (s_new, m_new) = if det > 1e-9 {
+            let s_ls = (16.0 * sum_xq - sum_q * sum_x) / det;
+            let m_ls = (s_ls * sum_q - sum_x) * (1.0 / 16.0);
+            if s_ls > 0.0 && m_ls >= 0.0 {
+                (s_ls, m_ls)
+            } else if s_ls > 0.0 {
+                let s_nm = if sum_qq > 0.0 {
+                    (sum_xq / sum_qq).max(0.0)
+                } else {
+                    0.0
+                };
+                (s_nm, 0.0)
+            } else {
+                (s_in, m_in)
+            }
+        } else {
+            (s_in, m_in)
+        };
+        let mut err = 0.0f32;
+        for i in 0..16 {
+            let diff = (s_new * qs[i] - m_new) - sub[i];
+            err += diff * diff;
+        }
+        (s_new, m_new, err)
+    };
+
+    let (mut best_s, mut best_m, mut best_err) = eval_ls(s0, m0);
+    for &frac in &[0.90f32, 0.80, 0.70] {
+        let s_init = s0 * frac;
+        let m_init = m0 * frac;
+        if s_init <= 0.0 {
+            continue;
+        }
+        let (sc, mc, err) = eval_ls(s_init, m_init);
+        if err < best_err {
+            best_err = err;
+            best_s = sc;
+            best_m = mc;
+        }
+    }
+    for _ in 0..2 {
+        if best_s <= 0.0 {
+            break;
+        }
+        let (sc, mc, err) = eval_ls(best_s, best_m);
+        if err + 1e-12 < best_err {
+            best_err = err;
+            best_s = sc;
+            best_m = mc;
+        } else {
+            break;
+        }
+    }
+    (best_s, best_m)
+}
+
+/// Quantize one F32 row of length `k` (multiple of 256) into lane-striped `Q2_K`
+/// (`Q2K_BLK_BYTES = 84` bytes / 256 weights = 2.625 bpw) for ultra-compact draft LM heads:
+/// - `blk[0..16]`: 16 sub-block scale/min bytes (`low nibble = sc 0..15`, `high nibble = m 0..15`).
+/// - `blk[16..80]`: 64 bytes of 2-bit codes striped 4 sub-blocks per 16-byte NEON chunk.
+/// - `blk[80..82]`: f16 superblock scale `d`.
+/// - `blk[82..84]`: f16 superblock min `dmin`.
+pub fn quantize_row_q2_k(src: &[f32], dst: &mut [u8]) {
+    const QK: usize = 256;
+    assert!(src.len() % QK == 0);
+    let nb = src.len() / QK;
+    assert_eq!(dst.len(), nb * Q2K_BLK_BYTES);
+
+    for b in 0..nb {
+        let x = &src[b * QK..(b + 1) * QK];
+        let blk = &mut dst[b * Q2K_BLK_BYTES..(b + 1) * Q2K_BLK_BYTES];
+        let mut scales = [0.0f32; 16];
+        let mut mins = [0.0f32; 16];
+        let mut max_scale = 0.0f32;
+        let mut max_min = 0.0f32;
+
+        for j in 0..16 {
+            let sub: &[f32; 16] = x[j * 16..(j + 1) * 16].try_into().unwrap();
+            let (sc, m) = fit_q2k_subblock_mse(sub);
+            scales[j] = sc;
+            mins[j] = m;
+            if sc > max_scale {
+                max_scale = sc;
+            }
+            if m > max_min {
+                max_min = m;
+            }
+        }
+
+        let inv_scale = if max_scale > 0.0 {
+            15.0 / max_scale
+        } else {
+            0.0
+        };
+        let inv_min = if max_min > 0.0 { 15.0 / max_min } else { 0.0 };
+        let d_h = f32_to_f16_bits(max_scale / 15.0);
+        let dmin_h = f32_to_f16_bits(max_min / 15.0);
+        blk[80..82].copy_from_slice(&d_h.to_le_bytes());
+        blk[82..84].copy_from_slice(&dmin_h.to_le_bytes());
+
+        let d_eff = f16_bits_to_f32(d_h);
+        let dmin_eff = f16_bits_to_f32(dmin_h);
+        let mut ls = [0u8; 16];
+        let mut lm = [0u8; 16];
+        for j in 0..16 {
+            ls[j] = (scales[j] * inv_scale).round().clamp(0.0, 15.0) as u8;
+            lm[j] = (mins[j] * inv_min).round().clamp(0.0, 15.0) as u8;
+            blk[j] = (ls[j] & 0x0f) | ((lm[j] & 0x0f) << 4);
+        }
+
+        let qs = &mut blk[16..80];
+        for g in 0..4 {
+            let j0 = g * 4;
+            let mut inv_d = [0.0f32; 4];
+            let mut off_m = [0.0f32; 4];
+            for s in 0..4 {
+                let d_s = d_eff * ls[j0 + s] as f32;
+                inv_d[s] = if d_s > 0.0 { 1.0 / d_s } else { 0.0 };
+                off_m[s] = dmin_eff * lm[j0 + s] as f32;
+            }
+            let base = g * 64;
+            for l in 0..16 {
+                let q0 = ((x[base + l] + off_m[0]) * inv_d[0])
+                    .round()
+                    .clamp(0.0, 3.0) as u8;
+                let q1 = ((x[base + 16 + l] + off_m[1]) * inv_d[1])
+                    .round()
+                    .clamp(0.0, 3.0) as u8;
+                let q2 = ((x[base + 32 + l] + off_m[2]) * inv_d[2])
+                    .round()
+                    .clamp(0.0, 3.0) as u8;
+                let q3 = ((x[base + 48 + l] + off_m[3]) * inv_d[3])
+                    .round()
+                    .clamp(0.0, 3.0) as u8;
+                qs[g * 16 + l] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
+            }
+        }
+    }
+}
+
+/// Dequantize one `Q2_K` row back to F32 (used for accuracy & unit-test verification).
+pub fn dequantize_row_q2_k(src: &[u8], dst: &mut [f32]) {
+    const QK: usize = 256;
+    assert!(dst.len() % QK == 0);
+    let nb = dst.len() / QK;
+    assert_eq!(src.len(), nb * Q2K_BLK_BYTES);
+    for b in 0..nb {
+        let blk = &src[b * Q2K_BLK_BYTES..(b + 1) * Q2K_BLK_BYTES];
+        let out = &mut dst[b * QK..(b + 1) * QK];
+        let d = f16_bits_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+        let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+        let qs = &blk[16..80];
+        for g in 0..4 {
+            let j0 = g * 4;
+            let mut ds = [0.0f32; 4];
+            let mut ms = [0.0f32; 4];
+            for s in 0..4 {
+                let sb = blk[j0 + s];
+                ds[s] = d * (sb & 0x0f) as f32;
+                ms[s] = dmin * (sb >> 4) as f32;
+            }
+            let base = g * 64;
+            for l in 0..16 {
+                let byte = qs[g * 16 + l];
+                out[base + l] = ds[0] * (byte & 3) as f32 - ms[0];
+                out[base + 16 + l] = ds[1] * ((byte >> 2) & 3) as f32 - ms[1];
+                out[base + 32 + l] = ds[2] * ((byte >> 4) & 3) as f32 - ms[2];
+                out[base + 48 + l] = ds[3] * ((byte >> 6) & 3) as f32 - ms[3];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn q2k_q8k_rows_neon_sdot(
+    w_base: *const u8,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    q8_ptrs: &[*const kernels_sys::BlockQ8K],
+    n_slots: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    col_off: usize,
+) {
+    use std::arch::aarch64::*;
+    let row_bytes = nb * Q2K_BLK_BYTES;
+    let mask3 = vdupq_n_u8(0x03);
+    let vz = vdupq_n_s32(0);
+
+    for r in r0..r1 {
+        let wp = w_base.add(r * row_bytes);
+        let mut sumf = [0.0f32; MAX_LANES];
+        for b in 0..nb {
+            let blk = wp.add(b * Q2K_BLK_BYTES);
+            let d = f16_bits_to_f32(u16::from_le_bytes([*blk.add(80), *blk.add(81)]));
+            let dmin = f16_bits_to_f32(u16::from_le_bytes([*blk.add(82), *blk.add(83)]));
+            let qs_ptr = blk.add(16);
+
+            let mut acc_v = [vz; MAX_LANES];
+            let mut msum = [0i32; MAX_LANES];
+
+            // Min term: dot(m[0..16], bsums[0..16]) per slot.
+            let mut m16 = [0i16; 16];
+            for j in 0..16 {
+                m16[j] = (*blk.add(j) >> 4) as i16;
+            }
+            let vm0 = vld1q_s16(m16.as_ptr());
+            let vm1 = vld1q_s16(m16.as_ptr().add(8));
+            for s in 0..n_slots {
+                let q8 = &*q8_ptrs[s].add(b);
+                let vb0 = vld1q_s16(q8.bsums.as_ptr());
+                let vb1 = vld1q_s16(q8.bsums.as_ptr().add(8));
+                let p0 = vmull_s16(vget_low_s16(vm0), vget_low_s16(vb0));
+                let p0 = vmlal_s16(p0, vget_high_s16(vm0), vget_high_s16(vb0));
+                let p0 = vmlal_s16(p0, vget_low_s16(vm1), vget_low_s16(vb1));
+                let p0 = vmlal_s16(p0, vget_high_s16(vm1), vget_high_s16(vb1));
+                msum[s] = vaddvq_s32(p0);
+            }
+
+            // Main 2-bit weight dot product: unpack 64 weights (4 sub-blocks) ONCE across all slots!
+            for g in 0..4 {
+                let raw = vld1q_u8(qs_ptr.add(g * 16));
+                let w0 = vreinterpretq_s8_u8(vandq_u8(raw, mask3));
+                let w1 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(raw), mask3));
+                let w2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(raw), mask3));
+                let w3 = vreinterpretq_s8_u8(vshrq_n_u8::<6>(raw));
+                let j0 = g * 4;
+                let sc0 = vdupq_n_s32((*blk.add(j0) & 0x0f) as i32);
+                let sc1 = vdupq_n_s32((*blk.add(j0 + 1) & 0x0f) as i32);
+                let sc2 = vdupq_n_s32((*blk.add(j0 + 2) & 0x0f) as i32);
+                let sc3 = vdupq_n_s32((*blk.add(j0 + 3) & 0x0f) as i32);
+                let x_off = g * 64;
+                for s in 0..n_slots {
+                    let xp = (*q8_ptrs[s].add(b)).qs.as_ptr().add(x_off);
+                    let d0 = vdotq_s32(vz, w0, vld1q_s8(xp));
+                    let d1 = vdotq_s32(vz, w1, vld1q_s8(xp.add(16)));
+                    let d2 = vdotq_s32(vz, w2, vld1q_s8(xp.add(32)));
+                    let d3 = vdotq_s32(vz, w3, vld1q_s8(xp.add(48)));
+                    let mut a = acc_v[s];
+                    a = vmlaq_s32(a, sc0, d0);
+                    a = vmlaq_s32(a, sc1, d1);
+                    a = vmlaq_s32(a, sc2, d2);
+                    a = vmlaq_s32(a, sc3, d3);
+                    acc_v[s] = a;
+                }
+            }
+            for s in 0..n_slots {
+                let dx = (*q8_ptrs[s].add(b)).d;
+                let isum = vaddvq_s32(acc_v[s]);
+                sumf[s] += dx * (d * isum as f32 - dmin * msum[s] as f32);
+            }
+        }
+        for s in 0..n_slots {
+            *out_ptr.add(s * out_stride + col_off + r) = sumf[s];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn q2k_q8k_rows_scalar(
+    w_base: *const u8,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    q8_ptrs: &[*const kernels_sys::BlockQ8K],
+    n_slots: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    col_off: usize,
+) {
+    let row_bytes = nb * Q2K_BLK_BYTES;
+    for r in r0..r1 {
+        let wp = w_base.add(r * row_bytes);
+        let mut sumf = [0.0f32; MAX_LANES];
+        for b in 0..nb {
+            let blk = std::slice::from_raw_parts(wp.add(b * Q2K_BLK_BYTES), Q2K_BLK_BYTES);
+            let d = f16_bits_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+            let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+            let qs = &blk[16..80];
+            for s in 0..n_slots {
+                let q8 = &*q8_ptrs[s].add(b);
+                let mut isum = 0i32;
+                let mut msum = 0i32;
+                for j in 0..16 {
+                    msum += ((blk[j] >> 4) as i32) * (q8.bsums[j] as i32);
+                }
+                for g in 0..4 {
+                    let j0 = g * 4;
+                    let sc0 = (blk[j0] & 0x0f) as i32;
+                    let sc1 = (blk[j0 + 1] & 0x0f) as i32;
+                    let sc2 = (blk[j0 + 2] & 0x0f) as i32;
+                    let sc3 = (blk[j0 + 3] & 0x0f) as i32;
+                    let base = g * 64;
+                    let (mut d0, mut d1, mut d2, mut d3) = (0i32, 0i32, 0i32, 0i32);
+                    for l in 0..16 {
+                        let byte = qs[g * 16 + l];
+                        d0 += (byte & 3) as i32 * q8.qs[base + l] as i32;
+                        d1 += ((byte >> 2) & 3) as i32 * q8.qs[base + 16 + l] as i32;
+                        d2 += ((byte >> 4) & 3) as i32 * q8.qs[base + 32 + l] as i32;
+                        d3 += ((byte >> 6) & 3) as i32 * q8.qs[base + 48 + l] as i32;
+                    }
+                    isum += sc0 * d0 + sc1 * d1 + sc2 * d2 + sc3 * d3;
+                }
+                sumf[s] += q8.d * (d * isum as f32 - dmin * msum as f32);
+            }
+        }
+        for s in 0..n_slots {
+            *out_ptr.add(s * out_stride + col_off + r) = sumf[s];
+        }
+    }
+}
+
+/// Parallel `Q2_K × Q8_K` multi-slot matvec inside an active `pool.run_job`.
+/// Unpacks each 2-bit weight row ONCE across all `n_slots` (`1..=MAX_LANES`) draft slots!
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn matmul_q2k_q8k_in_job(
+    tid: usize,
+    nth: usize,
+    w_base: *const u8,
+    k: usize,
+    rows: usize,
+    act1_ptr: *const u8,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    col_off: usize,
+    n_slots: usize,
+) -> (usize, usize) {
+    let r0 = tid * rows / nth;
+    let r1 = (tid + 1) * rows / nth;
+    if r0 >= r1 || n_slots == 0 {
+        return (r0, r0);
+    }
+    let nb = k / 256;
+    let act_rb = ActType::Q8K.bytes(k);
+    let mut q8_ptrs = [std::ptr::null::<kernels_sys::BlockQ8K>(); MAX_LANES];
+    let ns = n_slots.min(MAX_LANES);
+    for (s, ptr) in q8_ptrs.iter_mut().enumerate().take(ns) {
+        *ptr = act1_ptr.add(s * act_rb) as *const kernels_sys::BlockQ8K;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            q2k_q8k_rows_neon_sdot(
+                w_base,
+                nb,
+                r0,
+                r1,
+                &q8_ptrs[..ns],
+                ns,
+                out_ptr,
+                out_stride,
+                col_off,
+            );
+            return (r0, r1);
+        }
+    }
+    q2k_q8k_rows_scalar(
+        w_base,
+        nb,
+        r0,
+        r1,
+        &q8_ptrs[..ns],
+        ns,
+        out_ptr,
+        out_stride,
+        col_off,
+    );
+    (r0, r1)
+}
+
 #[inline]
 fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
@@ -10488,10 +11182,10 @@ pub const DFLASH2_MAX_BLOCK: usize = 8;
 pub const DFLASH2_MAX_TREE: usize = DFLASH2_MAX_BLOCK;
 /// Maximum selector top-K candidates per draft slot.
 const DFLASH2_MAX_TOPK: usize = 32;
-/// Default static core size for `DFlash2VocabHead` (`36,864` ASCII-first + `2,048` dynamic):
-/// fits 100.0% of Nanbeige4.3-3B ASCII tokens (`34,444`) and lowest-ID `36K` Qwen4 ASCII/code
-/// tokens in `Q4_K_8x8` (`~42.7 MiB` Qwen4 / `~64.1 MiB` Nanbeige), with automatic fallback to
-/// full vocab on CJK/multilingual sessions (`> 10%` miss EWMA).
+/// Default static core size for `DFlash2VocabHead` (`16,384` ASCII-first + `2,048` dynamic):
+/// compact `Q4_K_8x8` (or `Q2_K`) hot vocab for large vocabularies (`n_vocab >= 100K`, e.g.
+/// Qwen4 `248,320` -> `21.2 MiB` `Q4_K` or `12.4 MiB` `Q2_K`), with automatic fallback to full
+/// vocab on CJK/multilingual sessions (`> 10%` miss EWMA).
 pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 36_864;
 
 /// Quantization format for unquantized BF16/F16 DFlash2 dense backbone weights
@@ -10555,9 +11249,13 @@ impl DFlash2Vocab {
             .as_str()
         {
             "" | "full" | "0" => DFlash2Vocab::Full,
-            "auto" => DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB),
+            "auto" | "q2k" | "q2_k" => DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB),
             s => {
-                if let Ok(n) = s.parse::<usize>() {
+                let base = s
+                    .strip_suffix(":q2k")
+                    .or_else(|| s.strip_suffix(":q2_k"))
+                    .unwrap_or(s);
+                if let Ok(n) = base.parse::<usize>() {
                     if n == 0 {
                         DFlash2Vocab::Full
                     } else {
@@ -10584,14 +11282,29 @@ impl DFlash2Vocab {
                     } else {
                         DFlash2Vocab::Full
                     }
+                } else if s == "q2k" || s == "q2_k" {
+                    DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
                 } else if s == "full" || s == "0" {
                     if has_external_lm_head {
                         DFlash2Vocab::Full
                     } else {
                         DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
                     }
-                } else if let Ok(n) = s.parse::<usize>() {
-                    DFlash2Vocab::Static(n)
+                } else if let Ok(n) = s
+                    .strip_suffix(":q2k")
+                    .or_else(|| s.strip_suffix(":q2_k"))
+                    .unwrap_or(&s)
+                    .parse::<usize>()
+                {
+                    if n == 0 && has_external_lm_head {
+                        DFlash2Vocab::Full
+                    } else {
+                        DFlash2Vocab::Static(if n == 0 {
+                            DEFAULT_DFLASH2_STATIC_VOCAB
+                        } else {
+                            n
+                        })
+                    }
                 } else if has_external_lm_head {
                     DFlash2Vocab::Full
                 } else {
@@ -10745,11 +11458,13 @@ impl DFlash2TreeDraft {
 /// `selector_successor` rows (DFlash2 only probes `top_k=16` rows directly from the mmap GGUF).
 struct DFlash2VocabHead {
     qtype: QType,
+    is_q2k: bool,
     k: usize,
     row_bytes: usize,
     static_ids: Vec<u32>,
     static_prefix_len: usize,
     static_set: HashSet<u32>,
+    fast_vocab_cap: usize,
     static_w: ThpBytes,
     max_dyn: usize,
     dyn_len: usize,
@@ -10774,6 +11489,40 @@ impl DFlash2VocabHead {
         max_dyn_in: usize,
         load_threads: usize,
     ) -> Result<Self, String> {
+        Self::build_inner(
+            target_gguf,
+            qtype,
+            false,
+            static_count,
+            max_dyn_in,
+            load_threads,
+        )
+    }
+
+    fn build_q2k(
+        target_gguf: &Path,
+        static_count: usize,
+        max_dyn_in: usize,
+        load_threads: usize,
+    ) -> Result<Self, String> {
+        Self::build_inner(
+            target_gguf,
+            QType::Q4K,
+            true,
+            static_count,
+            max_dyn_in,
+            load_threads,
+        )
+    }
+
+    fn build_inner(
+        target_gguf: &Path,
+        qtype: QType,
+        is_q2k: bool,
+        static_count: usize,
+        max_dyn_in: usize,
+        load_threads: usize,
+    ) -> Result<Self, String> {
         let src = OutputWeightSource::open(target_gguf)?;
         let k = src.k;
         let n_vocab = src.n_vocab;
@@ -10785,7 +11534,11 @@ impl DFlash2VocabHead {
             ));
         }
         let nr = qtype.nr();
-        let row_bytes = qtype.row_bytes(k);
+        let row_bytes = if is_q2k {
+            (k / 256) * Q2K_BLK_BYTES
+        } else {
+            qtype.row_bytes(k)
+        };
         let target_static = static_count.min(n_vocab).max(nr.min(n_vocab));
         let mut static_ids = select_ascii_first_vocab_ids(&src.gguf, n_vocab, target_static);
         let unique_static = static_ids.len();
@@ -10831,8 +11584,8 @@ impl DFlash2VocabHead {
                         for j in 0..nr {
                             let uid = ids_ref[r_base + j] as usize;
                             let dst_row = &mut grp_raw[j * row_bytes..(j + 1) * row_bytes];
-                            match qtype {
-                                QType::Q8_0 => quantize_output_row_q80_raw(
+                            if is_q2k {
+                                quantize_output_row_q2k_raw(
                                     raw_src,
                                     src_ty,
                                     uid,
@@ -10840,17 +11593,29 @@ impl DFlash2VocabHead {
                                     src_rb,
                                     &mut f32_buf,
                                     dst_row,
-                                ),
-                                QType::Q4K => quantize_output_row_q4k_raw(
-                                    raw_src,
-                                    src_ty,
-                                    uid,
-                                    k,
-                                    src_rb,
-                                    &mut f32_buf,
-                                    dst_row,
-                                ),
-                                other => panic!("unsupported hot-vocab qtype {other:?}"),
+                                );
+                            } else {
+                                match qtype {
+                                    QType::Q8_0 => quantize_output_row_q80_raw(
+                                        raw_src,
+                                        src_ty,
+                                        uid,
+                                        k,
+                                        src_rb,
+                                        &mut f32_buf,
+                                        dst_row,
+                                    ),
+                                    QType::Q4K => quantize_output_row_q4k_raw(
+                                        raw_src,
+                                        src_ty,
+                                        uid,
+                                        k,
+                                        src_rb,
+                                        &mut f32_buf,
+                                        dst_row,
+                                    ),
+                                    other => panic!("unsupported hot-vocab qtype {other:?}"),
+                                }
                             }
                         }
                         // SAFETY: disjoint group byte range per thread.
@@ -10860,21 +11625,27 @@ impl DFlash2VocabHead {
                                 nr * row_bytes,
                             )
                         };
-                        kernels_sys::repack(qtype, &grp_raw, dst_grp, nr, k);
+                        if is_q2k {
+                            dst_grp.copy_from_slice(&grp_raw);
+                        } else {
+                            kernels_sys::repack(qtype, &grp_raw, dst_grp, nr, k);
+                        }
                     }
                 });
             }
         });
 
         let remaining_vocab = n_vocab.saturating_sub(unique_static);
-        let max_dyn = ((max_dyn_in.min(remaining_vocab) + nr - 1) / nr) * nr;
+        let max_dyn = ((max_dyn_in.min(remaining_vocab.max(max_dyn_in)) + nr - 1) / nr) * nr;
         Ok(Self {
             qtype,
+            is_q2k,
             k,
             row_bytes,
             static_ids,
             static_prefix_len,
             static_set,
+            fast_vocab_cap: 0,
             static_w,
             max_dyn,
             dyn_len: 0,
@@ -10894,7 +11665,18 @@ impl DFlash2VocabHead {
 
     #[inline]
     fn static_rows(&self) -> usize {
-        self.static_ids.len()
+        self.eff_static_rows()
+    }
+
+    #[inline]
+    fn eff_static_rows(&self) -> usize {
+        let full = self.static_ids.len();
+        if self.fast_vocab_cap == 0 || self.fast_vocab_cap >= full {
+            full
+        } else {
+            let nr = self.qtype.nr();
+            ((self.fast_vocab_cap / nr) * nr).max(nr).min(full)
+        }
     }
 
     #[inline]
@@ -10904,7 +11686,7 @@ impl DFlash2VocabHead {
 
     #[inline]
     fn active_rows(&self) -> usize {
-        self.static_ids.len() + self.dyn_rows_padded
+        self.eff_static_rows() + self.dyn_rows_padded
     }
 
     #[inline]
@@ -10922,8 +11704,20 @@ impl DFlash2VocabHead {
     }
 
     #[inline]
+    fn in_active_static(&self, id: u32) -> bool {
+        let eff = self.eff_static_rows();
+        if eff >= self.static_ids.len() {
+            self.in_static(id)
+        } else if self.static_prefix_len > 0 {
+            (id as usize) < eff
+        } else {
+            self.static_ids[..eff].binary_search(&id).is_ok()
+        }
+    }
+
+    #[inline]
     fn row_to_token(&self, row: usize) -> u32 {
-        let n_static = self.static_ids.len();
+        let n_static = self.eff_static_rows();
         if row < n_static {
             self.static_ids[row]
         } else {
@@ -10972,6 +11766,7 @@ impl DFlash2VocabHead {
                 continue;
             }
             let is_high = !self.in_static(tok);
+            let is_miss = !self.in_active_static(tok);
             self.observed_tokens = self.observed_tokens.saturating_add(1);
             let alpha = 1.0f32 / (self.observed_tokens.min(20) as f32);
             let sample = if is_high { 1.0f32 } else { 0.0f32 };
@@ -10983,7 +11778,7 @@ impl DFlash2VocabHead {
             {
                 self.widened_to_full = true;
             }
-            if self.widened_to_full || self.max_dyn == 0 || !is_high || self.dyn_seen.contains(&tok)
+            if self.widened_to_full || self.max_dyn == 0 || !is_miss || self.dyn_seen.contains(&tok)
             {
                 continue;
             }
@@ -11000,11 +11795,18 @@ impl DFlash2VocabHead {
             };
             self.dyn_ids[slot] = tok;
             self.dyn_seen.insert(tok);
-            self.src.quantize_row_to_qtype(
-                self.qtype,
-                tok as usize,
-                &mut self.dyn_raw[slot * rb..(slot + 1) * rb],
-            );
+            if self.is_q2k {
+                self.src.quantize_row_to_q2k(
+                    tok as usize,
+                    &mut self.dyn_raw[slot * rb..(slot + 1) * rb],
+                );
+            } else {
+                self.src.quantize_row_to_qtype(
+                    self.qtype,
+                    tok as usize,
+                    &mut self.dyn_raw[slot * rb..(slot + 1) * rb],
+                );
+            }
             let g = slot / nr;
             if g < 512 {
                 dirty_inline[g / 64] |= 1u64 << (g % 64);
@@ -11042,13 +11844,18 @@ impl DFlash2VocabHead {
             };
             if is_dirty {
                 let off = g * nr * rb;
-                kernels_sys::repack(
-                    self.qtype,
-                    &self.dyn_raw[off..off + nr * rb],
-                    &mut dyn_w_slice[off..off + nr * rb],
-                    nr,
-                    self.k,
-                );
+                if self.is_q2k {
+                    dyn_w_slice[off..off + nr * rb]
+                        .copy_from_slice(&self.dyn_raw[off..off + nr * rb]);
+                } else {
+                    kernels_sys::repack(
+                        self.qtype,
+                        &self.dyn_raw[off..off + nr * rb],
+                        &mut dyn_w_slice[off..off + nr * rb],
+                        nr,
+                        self.k,
+                    );
+                }
             }
         }
         added
@@ -11695,11 +12502,15 @@ impl DFlash2Model {
         let mut mask_emb = vec![0.0f32; n_embd].into_boxed_slice();
         embed_token(mask_token_id, &mut mask_emb)?;
 
+        let vocab_q2k_req = std::env::var("OXE_DFLASH2_VOCAB").ok().is_some_and(|raw| {
+            let s = raw.trim().to_ascii_lowercase();
+            s == "q2k" || s == "q2_k" || s.ends_with(":q2k") || s.ends_with(":q2_k")
+        }) && n_embd % 256 == 0;
         let vocab_auto_widen = has_external_lm_head
             && match std::env::var("OXE_DFLASH2_VOCAB") {
                 Ok(raw) => {
                     let s = raw.trim().to_ascii_lowercase();
-                    s.is_empty() || s == "auto"
+                    s.is_empty() || s == "auto" || s == "q2k" || s == "q2_k"
                 }
                 Err(_) => true,
             };
@@ -11707,13 +12518,17 @@ impl DFlash2Model {
             DFlash2Vocab::Full => None,
             DFlash2Vocab::Static(n) if n >= target_n_vocab => None,
             DFlash2Vocab::Static(n) => {
-                let mut vh = DFlash2VocabHead::build(
-                    target_gguf,
-                    vocab_qtype,
-                    n,
-                    DEFAULT_DYNAMIC_DRAFT_VOCAB,
-                    nth,
-                )?;
+                let mut vh = if vocab_q2k_req {
+                    DFlash2VocabHead::build_q2k(target_gguf, n, DEFAULT_DYNAMIC_DRAFT_VOCAB, nth)?
+                } else {
+                    DFlash2VocabHead::build(
+                        target_gguf,
+                        vocab_qtype,
+                        n,
+                        DEFAULT_DYNAMIC_DRAFT_VOCAB,
+                        nth,
+                    )?
+                };
                 vh.auto_widen_enabled = vocab_auto_widen;
                 Some(vh)
             }
@@ -11806,6 +12621,45 @@ impl DFlash2Model {
         self.vocab_head
             .as_ref()
             .map_or(0.0, DFlash2VocabHead::high_id_rate)
+    }
+
+    /// Build or replace the 2-slice `Q2_K` prompt-union hot-vocab draft LM head on demand
+    /// (`static_count` static core rows + `2,048` dynamic prompt/output union rows).
+    pub fn apply_hot_vocab_q2k(
+        &mut self,
+        target_gguf: &Path,
+        static_count: usize,
+        load_threads: usize,
+    ) -> Result<usize, String> {
+        if static_count == 0 || static_count >= self.cfg.n_vocab {
+            self.vocab_head = None;
+            self.vocab_mode = DFlash2Vocab::Full;
+            return Ok(self.cfg.n_vocab);
+        }
+        let vh = DFlash2VocabHead::build_q2k(
+            target_gguf,
+            static_count,
+            DEFAULT_DYNAMIC_DRAFT_VOCAB,
+            load_threads.max(1),
+        )?;
+        let max_rows = vh.max_total_rows();
+        if self.scratch.logits.len() < DFLASH2_MAX_DRAFT * max_rows {
+            self.scratch
+                .logits
+                .resize(DFLASH2_MAX_DRAFT * max_rows, 0.0);
+        }
+        let active = vh.active_rows();
+        self.vocab_head = Some(vh);
+        self.vocab_mode = DFlash2Vocab::Static(static_count);
+        Ok(active)
+    }
+
+    /// Set zero-RAM `:fast` prefix slice cap on the active `DFlash2VocabHead` (`0` = full static slice).
+    #[inline]
+    pub fn set_fast_vocab_cap(&mut self, cap: usize) {
+        if let Some(vh) = &mut self.vocab_head {
+            vh.fast_vocab_cap = cap;
+        }
     }
 
     /// Build or replace the 2-slice `Q8_0_4x8` prompt-union hot-vocab draft LM head on demand
@@ -13376,40 +14230,74 @@ impl DFlash2Model {
                 }
 
                 let (s0, s1, d0, d1) = if let Some(vh) = vocab_head {
-                    let (sr0, sr1) = unsafe {
-                        matmul_packed_in_job(
-                            tid,
-                            nth,
-                            vh.qtype,
-                            vh.static_w.as_ptr(),
-                            de,
-                            n_static,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            logits_ptr as *mut f32,
-                            n_rows,
-                            0,
-                            0,
-                            n_draft,
-                        )
-                    };
-                    let (dr0, dr1) = if n_dyn > 0 {
+                    let (sr0, sr1) = if vh.is_q2k {
+                        unsafe {
+                            matmul_q2k_q8k_in_job(
+                                tid,
+                                nth,
+                                vh.static_w.as_ptr(),
+                                de,
+                                n_static,
+                                act1_ptr as *const u8,
+                                logits_ptr as *mut f32,
+                                n_rows,
+                                0,
+                                n_draft,
+                            )
+                        }
+                    } else {
                         unsafe {
                             matmul_packed_in_job(
                                 tid,
                                 nth,
                                 vh.qtype,
-                                vh.dyn_w.as_ptr(),
+                                vh.static_w.as_ptr(),
                                 de,
-                                n_dyn,
+                                n_static,
                                 act4_ptr as *const u8,
                                 act1_ptr as *const u8,
                                 logits_ptr as *mut f32,
                                 n_rows,
-                                n_static,
+                                0,
                                 0,
                                 n_draft,
                             )
+                        }
+                    };
+                    let (dr0, dr1) = if n_dyn > 0 {
+                        if vh.is_q2k {
+                            unsafe {
+                                matmul_q2k_q8k_in_job(
+                                    tid,
+                                    nth,
+                                    vh.dyn_w.as_ptr(),
+                                    de,
+                                    n_dyn,
+                                    act1_ptr as *const u8,
+                                    logits_ptr as *mut f32,
+                                    n_rows,
+                                    n_static,
+                                    n_draft,
+                                )
+                            }
+                        } else {
+                            unsafe {
+                                matmul_packed_in_job(
+                                    tid,
+                                    nth,
+                                    vh.qtype,
+                                    vh.dyn_w.as_ptr(),
+                                    de,
+                                    n_dyn,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    logits_ptr as *mut f32,
+                                    n_rows,
+                                    n_static,
+                                    0,
+                                    n_draft,
+                                )
+                            }
                         }
                     } else {
                         (0, 0)
@@ -14529,6 +15417,8 @@ pub struct DFlash2Driver {
     anchor_emb_buf: Vec<f32>,
     copyro_seed_buf: Vec<u32>,
     copyro_emb_buf: Vec<f32>,
+    x_loop1_buf: Vec<f32>,
+    surv_x_loop1_buf: Vec<f32>,
 }
 
 impl DFlash2Driver {
@@ -14554,7 +15444,7 @@ impl DFlash2Driver {
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
-            guard: DsparkGuard::new(),
+            guard: DsparkGuard::new_for_model(eng.plan.desc.n_expert > 0),
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
@@ -14568,6 +15458,8 @@ impl DFlash2Driver {
             anchor_emb_buf: vec![0.0f32; de],
             copyro_seed_buf: Vec::with_capacity(COPYRO_MAX_SEED_SLOTS),
             copyro_emb_buf: vec![0.0f32; COPYRO_MAX_SEED_SLOTS * de],
+            x_loop1_buf: Vec::new(),
+            surv_x_loop1_buf: Vec::new(),
         })
     }
 
@@ -14841,15 +15733,21 @@ impl DFlash2Driver {
             return;
         }
 
+        // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
+        // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
+        let fast_mode = eng.is_fast_mode();
+        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
+        self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
         // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
+        let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
         if self.sam_enabled
             && sam_k_max >= SAM_MIN_AVAIL
             && self.sam.len() == p
             && self.sam.try_draft(
                 x,
-                SAM_MIN_MATCH,
+                sam_min_match,
                 SAM_MIN_AVAIL,
                 sam_k_max,
                 &mut self.sam_draft_buf,
@@ -15048,6 +15946,7 @@ impl DFlash2Driver {
                 s7,
                 b1_exp_toks,
                 b1_depth as usize + 1,
+                fast,
             ) && p + (b1_depth as usize) + 1 < eng.n_ctx
             {
                 let rem_drafts = (budget - 1)
@@ -15101,82 +16000,260 @@ impl DFlash2Driver {
             return;
         }
 
-        // 3. Target verification (tree or linear) with mid-verify lane dropping!
+        // 3. Target verification (tree or linear) with optional v0.5.11 Nanbeige cascaded
+        // split-loop verify (`:fast` / `:turbo`) or mid-verify lane dropping!
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
-        let (g, active) = eng.verify_with_survivals(
-            pool,
-            &tree.tokens[..n],
-            is_tree.then_some(&tree.parents[..n]),
-            &tree.survivals[..n],
-        );
-        self.recycler
-            .observe_verify(&tree.tokens[..active], &g[..active]);
-        self.ouroboros.harvest_verify_tree(
-            &tree.tokens[..active],
-            &tree.parents[..active],
-            &g[..active],
-        );
+        let use_loop1_cascade = eng.plan.desc.num_loops >= 2
+            && eng.fast_loop1_cascade()
+            && n >= 2
+            && eng.plan.desc.n_recurrent() == 0;
 
         let mut path = [0usize; MAX_LANES];
+        let mut orig_path = [0usize; MAX_LANES];
         let mut commit_m = 1usize;
         path[0] = 0;
-        let mut cur = 0usize;
-        let relaxed = eng.relax_delta() > 0.0;
-        loop {
-            let (pred_id, pred_val) = if relaxed {
-                eng.gather_argmax_val(cur)
+        orig_path[0] = 0;
+        let (active, active_sibs) = if use_loop1_cascade {
+            // Stage 1: Loop 1 (`0..n_blocks`) + Loop-1 Head across all `n` lanes.
+            let l1 = eng.verify_loop1_cached(
+                pool,
+                &tree.tokens[..n],
+                is_tree.then_some(&tree.parents[..n]),
+                &mut self.x_loop1_buf,
+            );
+            // Prune dead suffix lanes (`cand_val_L1 < max_val_L1 - loop1_prune_delta`).
+            let prune_delta = eng.loop1_prune_delta();
+            let mut alive = [false; MAX_LANES];
+            alive[0] = true;
+            for ln in 1..n {
+                let par = tree.parents[ln] as usize;
+                if !alive[par] {
+                    continue;
+                }
+                let (l1_id, l1_max, _, _) = l1[par];
+                let l1_cand = l1[ln].3;
+                if tree.tokens[ln] == l1_id
+                    || (l1_cand.is_finite()
+                        && l1_max.is_finite()
+                        && l1_cand >= l1_max - prune_delta)
+                {
+                    alive[ln] = true;
+                }
+            }
+            let ne = eng.plan.desc.n_embd;
+            let mut surv_orig = [0usize; MAX_LANES];
+            let mut surv_toks = [0u32; MAX_LANES];
+            let mut surv_parents = [-1i32; MAX_LANES];
+            let mut orig_to_surv = [usize::MAX; MAX_LANES];
+            let mut n_surv = 0usize;
+            self.surv_x_loop1_buf.clear();
+            for ln in 0..n {
+                if !alive[ln] {
+                    continue;
+                }
+                let s = n_surv;
+                surv_orig[s] = ln;
+                surv_toks[s] = tree.tokens[ln];
+                surv_parents[s] = if ln == 0 {
+                    -1
+                } else {
+                    orig_to_surv[tree.parents[ln] as usize] as i32
+                };
+                orig_to_surv[ln] = s;
+                self.surv_x_loop1_buf
+                    .extend_from_slice(&self.x_loop1_buf[ln * ne..(ln + 1) * ne]);
+                n_surv += 1;
+            }
+            // Compact Loop-1 KV + Loop-1 hidden taps to `0..n_surv` and zero pruned V slots.
+            eng.compact_loop1_kv(n, &surv_orig[..n_surv]);
+
+            // Build selective `head_mask`: skip Loop-2 LM-head on high-confidence non-hard-locked
+            // lanes (`gap12_L1 >= loop1_skip_head_gap`), while running ALL Loop-2 layers on every
+            // surviving lane so Loop-2 KV + DFlash2 taps stay 100% populated with ZERO KV holes!
+            let skip_gap = eng.loop1_skip_head_gap();
+            let relaxed = eng.relax_delta() > 0.0;
+            let mut head_mask = 0u32;
+            if eng.cfg.logits || skip_gap <= 0.0 {
+                head_mask = (1u32 << n_surv) - 1;
             } else {
-                (g[cur], 0.0)
-            };
-            let mut next_lane = None;
-            let mut best_relaxed = f32::NEG_INFINITY;
-            for ln in (cur + 1)..active {
-                if tree.parents[ln] == cur as i32 {
-                    let tok = tree.tokens[ln];
-                    if tok == pred_id {
-                        next_lane = Some(ln);
-                        break;
+                for s in 0..n_surv {
+                    let orig = surv_orig[s];
+                    let (l1_id, l1_max, l1_sec, _) = l1[orig];
+                    let l1_gap = if l1_max.is_finite() && l1_sec.is_finite() {
+                        (l1_max - l1_sec).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let l1_hard = eng.is_strict_token(l1_id)
+                        || eng.token_lock_tier(l1_id) >= Engine::TOKEN_LOCK_HARD;
+                    let mut child_needs_head = false;
+                    for c in (s + 1)..n_surv {
+                        if surv_parents[c] == s as i32 {
+                            let ctok = surv_toks[c];
+                            if (relaxed && ctok != l1_id)
+                                || eng.is_strict_token(ctok)
+                                || eng.token_lock_tier(ctok) >= Engine::TOKEN_LOCK_HARD
+                            {
+                                child_needs_head = true;
+                                break;
+                            }
+                        }
                     }
-                    if relaxed {
-                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
-                            if val > best_relaxed {
-                                best_relaxed = val;
-                                next_lane = Some(ln);
+                    if l1_gap < skip_gap || l1_hard || child_needs_head {
+                        head_mask |= 1u32 << s;
+                    }
+                }
+            }
+
+            let surv_is_tree = (1..n_surv).any(|i| surv_parents[i] != (i as i32) - 1);
+            let mut g_surv = eng.verify_loop2_only(
+                pool,
+                &surv_toks[..n_surv],
+                &self.surv_x_loop1_buf,
+                surv_is_tree.then_some(&surv_parents[..n_surv]),
+                head_mask,
+            );
+            for s in 0..n_surv {
+                if head_mask & (1u32 << s) == 0 {
+                    g_surv[s] = l1[surv_orig[s]].0;
+                }
+            }
+            self.recycler
+                .observe_verify(&surv_toks[..n_surv], &g_surv[..n_surv]);
+            self.ouroboros.harvest_verify_tree(
+                &surv_toks[..n_surv],
+                &surv_parents[..n_surv],
+                &g_surv[..n_surv],
+            );
+
+            let mut cur = 0usize;
+            loop {
+                let ran_head = (head_mask & (1u32 << cur)) != 0;
+                let (pred_id, pred_val) = if relaxed && ran_head {
+                    eng.gather_argmax_val(cur)
+                } else {
+                    (g_surv[cur], 0.0)
+                };
+                let mut next_lane = None;
+                let mut best_relaxed = f32::NEG_INFINITY;
+                for ln in (cur + 1)..n_surv {
+                    if surv_parents[ln] == cur as i32 {
+                        let tok = surv_toks[ln];
+                        if tok == pred_id {
+                            next_lane = Some(ln);
+                            break;
+                        }
+                        if relaxed && ran_head {
+                            if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                                if val > best_relaxed {
+                                    best_relaxed = val;
+                                    next_lane = Some(ln);
+                                }
                             }
                         }
                     }
                 }
-            }
-            match next_lane {
-                Some(ln) => {
-                    out.push(tree.tokens[ln]);
-                    path[commit_m] = ln;
-                    commit_m += 1;
-                    cur = ln;
+                match next_lane {
+                    Some(ln) => {
+                        out.push(surv_toks[ln]);
+                        path[commit_m] = ln;
+                        orig_path[commit_m] = surv_orig[ln];
+                        commit_m += 1;
+                        cur = ln;
+                    }
+                    None => {
+                        out.push(pred_id);
+                        break;
+                    }
                 }
-                None => {
-                    out.push(pred_id);
-                    break;
+            }
+            if surv_is_tree {
+                eng.commit_tree(&path[..commit_m]);
+            } else {
+                eng.commit(commit_m);
+            }
+            let sibs = SpecCostModel::count_tree_siblings(&surv_parents[..n_surv]);
+            (n_surv, sibs)
+        } else {
+            let (g, active) = eng.verify_with_survivals(
+                pool,
+                &tree.tokens[..n],
+                is_tree.then_some(&tree.parents[..n]),
+                &tree.survivals[..n],
+            );
+            self.recycler
+                .observe_verify(&tree.tokens[..active], &g[..active]);
+            self.ouroboros.harvest_verify_tree(
+                &tree.tokens[..active],
+                &tree.parents[..active],
+                &g[..active],
+            );
+
+            let mut cur = 0usize;
+            let relaxed = eng.relax_delta() > 0.0;
+            loop {
+                let (pred_id, pred_val) = if relaxed {
+                    eng.gather_argmax_val(cur)
+                } else {
+                    (g[cur], 0.0)
+                };
+                let mut next_lane = None;
+                let mut best_relaxed = f32::NEG_INFINITY;
+                for ln in (cur + 1)..active {
+                    if tree.parents[ln] == cur as i32 {
+                        let tok = tree.tokens[ln];
+                        if tok == pred_id {
+                            next_lane = Some(ln);
+                            break;
+                        }
+                        if relaxed {
+                            if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                                if val > best_relaxed {
+                                    best_relaxed = val;
+                                    next_lane = Some(ln);
+                                }
+                            }
+                        }
+                    }
+                }
+                match next_lane {
+                    Some(ln) => {
+                        out.push(tree.tokens[ln]);
+                        path[commit_m] = ln;
+                        orig_path[commit_m] = ln;
+                        commit_m += 1;
+                        cur = ln;
+                    }
+                    None => {
+                        out.push(pred_id);
+                        break;
+                    }
                 }
             }
-        }
+            if is_tree {
+                eng.commit_tree(&path[..commit_m]);
+            } else {
+                eng.commit(commit_m);
+            }
+            let sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
+            (active, sibs)
+        };
         let a = commit_m - 1;
         if let Some(arm) = copyro_arm {
             self.copyro_bandit.observe(arm, a);
         }
-        if is_tree {
-            eng.commit_tree(&path[..commit_m]);
-        } else {
-            eng.commit(commit_m);
-        }
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-        let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
         self.cost_model
             .observe_verify_tree(active, active_sibs, verify_ms);
-        self.cost_model
-            .observe_tree_acceptance_for(&tree, &path[..commit_m], active, true, fast);
+        self.cost_model.observe_tree_acceptance_for(
+            &tree,
+            &orig_path[..commit_m],
+            if use_loop1_cascade { n } else { active },
+            true,
+            fast,
+        );
         if active >= 2 {
             let p1 = tree.raw_survivals[1];
             self.model.observe_tree_calibration_for(p1, a >= 1, fast);
@@ -18270,7 +19347,7 @@ mod tests {
         assert_eq!(legacy_decoded.kv_start, 0);
         assert_eq!(legacy_decoded.sam_tokens, vec![1, 2, 3, 4]);
 
-        // 6. Verify DFlash2 default static hot vocab is 36,864 (ASCII-first 100% Nanbeige + 36K Qwen4).
+        // 6. Verify DFlash2 default static hot vocab is 36,864 (36K + 2K dynamic for large vocabs).
         assert_eq!(DEFAULT_DFLASH2_STATIC_VOCAB, 36_864);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -18473,7 +19550,7 @@ mod tests {
 
     #[test]
     fn adaptive_dspark_hot_vocab_widens_on_high_id_and_resets() {
-        assert_eq!(DEFAULT_STATIC_DRAFT_VOCAB, 48_128);
+        assert_eq!(DEFAULT_STATIC_DRAFT_VOCAB, 24_576);
         assert_eq!(DEFAULT_DYNAMIC_DRAFT_VOCAB, 2_048);
 
         let dir =
@@ -18695,13 +19772,18 @@ mod tests {
                 >= dp_cm.draft_ms + 3.5 + dp_cm.predict_verify_ms(sel_strong_b2.len) - 1e-3
         );
 
-        // 5. MoE 2-block gate defaults OFF when draft_ms > 4.5 ms unless explicitly enabled.
+        // 5. MoE 2-block gate defaults OFF when draft_ms > 4.5 ms in strict (<= 8.0 ms in fast).
         let mut slow_moe = SpecCostModel::for_model(160, 16);
         slow_moe.observe_draft(8.0);
-        assert!(!slow_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8));
+        assert!(
+            !slow_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8, false)
+        );
+        assert!(slow_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8, true));
         let mut fast_moe = SpecCostModel::for_model(160, 16);
         fast_moe.observe_draft(3.5);
-        assert!(fast_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8));
+        assert!(
+            fast_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8, false)
+        );
     }
 
     #[test]
@@ -19218,5 +20300,287 @@ mod tests {
             "strict-mode observations must never distort fast calibration EMA"
         );
         assert!(cm.calibration_factor_for(true, false) < 0.95);
+    }
+
+    #[test]
+    fn v0511_q2k_draft_lm_head_accuracy_bytes_and_strict_parity() {
+        // Verify Q2_K draft LM head quantizer + NEON SDOT/scalar matvec accuracy & 1.71x byte reduction vs Q4_K.
+        let k = 512usize;
+        let rows = 64usize;
+        let n_slots = 4usize;
+        let q2_rb = (k / 256) * Q2K_BLK_BYTES;
+        let q4_rb = QType::Q4K.row_bytes(k);
+        assert_eq!(q2_rb, 168);
+        assert_eq!(q4_rb, 288);
+        assert!(
+            q2_rb * 10 < q4_rb * 6,
+            "Q2_K must be <60% of Q4_K DRAM bytes"
+        );
+
+        let mut seed = 0x2026_0511_cafe_babeu64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+
+        let mut w_f32 = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            for j in 0..k {
+                // Plant distinct dominant directions per row so argmax/top-5 is well-defined.
+                let base = next_f32() * 0.35;
+                let sig = if (j % rows) == r { 1.8 } else { 0.0 };
+                w_f32[r * k + j] = base + sig;
+            }
+        }
+        let mut w_q2 = vec![0u8; rows * q2_rb];
+        let mut w_deq = vec![0.0f32; k];
+        for r in 0..rows {
+            quantize_row_q2_k(
+                &w_f32[r * k..(r + 1) * k],
+                &mut w_q2[r * q2_rb..(r + 1) * q2_rb],
+            );
+            dequantize_row_q2_k(&w_q2[r * q2_rb..(r + 1) * q2_rb], &mut w_deq);
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for j in 0..k {
+                let a = w_f32[r * k + j] as f64;
+                let b = w_deq[j] as f64;
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            assert!(cos > 0.90, "row {r} Q2_K dequant cosine too low: {cos:.4}");
+        }
+
+        // Quantize 4 activation slots to Q8_K and compare `matmul_q2k_q8k_in_job` vs f32 reference!
+        let act_rb = ActType::Q8K.bytes(k);
+        let mut x_f32 = vec![0.0f32; n_slots * k];
+        let mut x_q8 = vec![0u8; n_slots * act_rb];
+        for s in 0..n_slots {
+            let target_row = (s * 13 + 5) % rows;
+            for j in 0..k {
+                x_f32[s * k + j] = w_f32[target_row * k + j] + next_f32() * 0.1;
+            }
+            kernels_sys::quantize_act(
+                ActType::Q8K,
+                &x_f32[s * k..(s + 1) * k],
+                &mut x_q8[s * act_rb..(s + 1) * act_rb],
+            );
+        }
+
+        let mut out_q2 = vec![0.0f32; n_slots * rows];
+        for tid in 0..4 {
+            unsafe {
+                matmul_q2k_q8k_in_job(
+                    tid,
+                    4,
+                    w_q2.as_ptr(),
+                    k,
+                    rows,
+                    x_q8.as_ptr(),
+                    out_q2.as_mut_ptr(),
+                    rows,
+                    0,
+                    n_slots,
+                );
+            }
+        }
+        for s in 0..n_slots {
+            let mut ref_logits = vec![0.0f32; rows];
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for j in 0..k {
+                    acc += w_f32[r * k + j] * x_f32[s * k + j];
+                }
+                ref_logits[r] = acc;
+            }
+            let ref_best = ref_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let q2_best = out_q2[s * rows..(s + 1) * rows]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert_eq!(
+                q2_best, ref_best,
+                "slot {s}: Q2_K draft head argmax ({q2_best}) != f32 ref ({ref_best})"
+            );
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for r in 0..rows {
+                let a = ref_logits[r] as f64;
+                let b = out_q2[s * rows + r] as f64;
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            assert!(cos > 0.94, "slot {s} Q2_K logit cosine too low: {cos:.4}");
+        }
+    }
+
+    #[test]
+    fn v0511_spec_cost_model_single_point_v1_anchor_and_moe_budget_cap() {
+        // 1. Single-point (`n == 1`) refit must NOT inflate V(1) upward from a slow V(8) sample.
+        let mut cm = SpecCostModel::for_model(160, 16);
+        let prior_v1 = cm.predict_verify_ms(1);
+        let slow_v8 = cm.predict_verify_ms(8) * 1.65;
+        cm.observe_verify_tree(8, 0, slow_v8);
+        assert!(
+            (cm.predict_verify_ms(1) - prior_v1).abs() < 1e-6,
+            "single slow V(8) must anchor V(1) at prior_v1 ({prior_v1:.2}), got {:.2}",
+            cm.predict_verify_ms(1)
+        );
+        assert!(
+            (cm.predict_verify_ms(8) - slow_v8).abs() < 0.25,
+            "V(8) should still track the observed slow_v8 ({slow_v8:.2}), got {:.2}",
+            cm.predict_verify_ms(8)
+        );
+
+        // 2. Concave 160E/top-16 MoE tree budget caps to `<= 6` when depth-4 survival sum `S_4 < 0.60`,
+        //    and allows `> 6` when `S_4 >= 0.60`!
+        let mut low_s4 = CandidateTree::root_only(1);
+        let mut par = 0usize;
+        for d in 1..=7 {
+            let s = 0.80f32.powi(d as i32); // S_4 = 0.80^4 = 0.4096 < 0.60
+            par = low_s4.push(par, 10 + d as u32, s).unwrap();
+        }
+        let sel_low = cm.select_optimal_subtree_2d(&low_s4, 12, 1.0, 0.0);
+        assert!(
+            sel_low.len <= 6,
+            "160E/top-16 MoE with S_4=0.41 < 0.60 must cap budget <= 6, got {}",
+            sel_low.len
+        );
+
+        let mut high_s4 = CandidateTree::root_only(1);
+        let mut par = 0usize;
+        for d in 1..=8 {
+            let s = 0.94f32.powi(d as i32); // S_4 = 0.94^4 = 0.7807 >= 0.60
+            par = high_s4.push(par, 20 + d as u32, s).unwrap();
+        }
+        let sel_high = cm.select_optimal_subtree_2d(&high_s4, 12, 1.0, 0.0);
+        assert!(
+            sel_high.len > 6,
+            "160E/top-16 MoE with S_4=0.78 >= 0.60 should allow > 6 lanes, got {}",
+            sel_high.len
+        );
+    }
+
+    #[test]
+    fn v0511_dspark_guard_dense_cooldown_and_2block_fast_unlock() {
+        // 1. Dense model guard uses shorter cooldown [3, 5, 8] and higher LOW_STREAK_TRIGGER = 4.
+        let mut dense_g = DsparkGuard::new_for_model(false);
+        let plain_tps = 100.0;
+        // 3 consecutive slow steps must NOT trip dense guard (trigger is 4).
+        for _ in 0..3 {
+            dense_g.observe_neural_step_with_plain_obs(1, 30.0, plain_tps, true);
+        }
+        assert_eq!(
+            dense_g.cooldown_remaining(),
+            0,
+            "dense guard needs 4 slow steps"
+        );
+        // 4th slow step trips tier 0 -> cooldown = 3 (vs 6 on MoE).
+        dense_g.observe_neural_step_with_plain_obs(1, 30.0, plain_tps, true);
+        assert_eq!(dense_g.cooldown_remaining(), 3);
+        // Drain cooldown (3 bypassed steps) and probe-fail again -> tier 1 -> cooldown = 5 (vs 12 on MoE).
+        for _ in 0..3 {
+            assert!(dense_g.should_bypass_neural());
+        }
+        assert!(!dense_g.should_bypass_neural());
+        dense_g.observe_neural_step_with_plain_obs(1, 30.0, plain_tps, true);
+        assert_eq!(dense_g.cooldown_remaining(), 5);
+
+        // MoE guard keeps [6, 12, 24] and trigger = 3.
+        let mut moe_g = DsparkGuard::new_for_model(true);
+        for _ in 0..3 {
+            moe_g.observe_neural_step_with_plain_obs(1, 30.0, plain_tps, true);
+        }
+        assert_eq!(moe_g.cooldown_remaining(), 6);
+
+        // 2. 2-Block chaining unlocks in `:fast` on BOTH gates:
+        //    (a) Dense model with S_7 = 0.38 (blocked in strict by S_7 < 0.55, unlocked in fast >= 0.35),
+        //    (b) MoE model with draft_ms = 6.5 (blocked in strict by draft_ms > 4.5, unlocked in fast <= 8.0).
+        let mut cm_dense = SpecCostModel::for_model(0, 0);
+        cm_dense.observe_draft(2.0);
+        cm_dense.observe_verify_tree(8, 0, 45.0);
+        cm_dense.observe_verify_tree(15, 0, 55.0);
+        assert!(
+            !cm_dense.should_chain_second_block_cost(true, false, false, 15, 0.38, 4.0, 8, false),
+            "strict mode must block 2-block chaining at S_7=0.38"
+        );
+        assert!(
+            cm_dense.should_chain_second_block_cost(true, false, false, 15, 0.38, 4.0, 8, true),
+            "fast mode must unlock 2-block chaining on dense at S_7=0.38"
+        );
+        let mut cm_moe = SpecCostModel::for_model(160, 16);
+        cm_moe.observe_draft(6.5);
+        assert!(
+            !cm_moe.should_chain_second_block_cost(true, false, false, 15, 0.65, 4.0, 8, false),
+            "strict mode must block MoE 2-block chaining when draft_ms=6.5 > 4.5"
+        );
+        assert!(
+            cm_moe.should_chain_second_block_cost(true, false, false, 15, 0.65, 4.0, 8, true),
+            "fast mode must unlock MoE 2-block chaining when draft_ms=6.5 <= 8.0"
+        );
+    }
+
+    #[test]
+    fn v0511_fast_vocab_cap_prefix_slicing_zero_ram() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0511-fast-vcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mini.gguf");
+        mini_minicpm5_model(&path);
+
+        let all_ids: Vec<u32> = (0..64u32).collect();
+        let rank = 4usize;
+        let w2 = vec![0u16; 64 * rank];
+        let w2n = vec![0.0f32; 64];
+        let mut dh = DraftVocabHead::build_with_quant(
+            &path,
+            &w2,
+            &w2n,
+            rank,
+            &all_ids,
+            16,
+            1,
+            DraftHeadQuant::Q2K,
+        )
+        .unwrap();
+        assert_eq!(dh.eff_static_rows(), 64);
+        assert_eq!(dh.dyn_len, 0);
+
+        // Apply zero-RAM fast prefix cap = 32: token 50 is now outside active static slice!
+        dh.fast_vocab_cap = 32;
+        assert_eq!(dh.eff_static_rows(), 32);
+        assert!(dh.in_active_static(10));
+        assert!(!dh.in_active_static(50));
+        dh.observe_tokens(&[10, 50, 51], &w2, &w2n);
+        assert!(
+            dh.dyn_ids[..dh.dyn_len].contains(&50) && dh.dyn_ids[..dh.dyn_len].contains(&51),
+            "tokens outside fast_vocab_cap prefix must be admitted into dyn_w"
+        );
+        assert!(
+            !dh.dyn_ids[..dh.dyn_len].contains(&10),
+            "tokens inside fast_vocab_cap prefix must NOT duplicate into dyn_w"
+        );
+
+        // Restoring cap = 0 returns to full static slice with zero reallocation!
+        dh.fast_vocab_cap = 0;
+        assert_eq!(dh.eff_static_rows(), 64);
+        assert!(dh.in_active_static(50));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

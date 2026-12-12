@@ -302,3 +302,401 @@ fn spm_llama_nanbeige_encode_decode() {
         assert_eq!(dec.trim_start(), text);
     }
 }
+
+/// Build a full byte-level BPE tokenizer with realistic + adversarial overlapping special tokens.
+fn build_synthetic_bpe_tokenizer(pre: &str, extra_specials: &[(&str, i64)]) -> Tokenizer {
+    use crate::gguf_meta::Meta;
+    let bmap = unicode::byte_to_cpt_table();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ttypes: Vec<i64> = Vec::new();
+    for &c in bmap.iter() {
+        tokens.push(c.to_string());
+        ttypes.push(1); // NORMAL
+    }
+    let bpe_words = [
+        "th", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "ti", "es", "or", "te", "of",
+        "ed", "is", "it", "al", "ar", "st", "to", "nt", "ng", "se", "ha", "as", "ou", "io", "le",
+        "the", "and", "ing", "ent", "ion", "for", "that", "with", "this", "from", "fn", "let",
+        "mut", "pub", "impl", "struct", "return", "Vec", "Option", "Result", "Ġthe", "Ġand",
+        "Ġfor", "Ġfn", "Ġlet", "Ġmut", "Ġreturn", "Ġworld", "Ġhello", "ĊĊ", "ĠĠ", "ĠĠĠĠ",
+    ];
+    let mut merges: Vec<String> = Vec::new();
+    // Add simple pairwise merges so bpe_word exercises multi-step heap merging.
+    let pairs = [
+        ("t", "h"),
+        ("h", "e"),
+        ("i", "n"),
+        ("e", "r"),
+        ("a", "n"),
+        ("r", "e"),
+        ("o", "n"),
+        ("a", "t"),
+        ("e", "n"),
+        ("n", "d"),
+        ("t", "i"),
+        ("e", "s"),
+        ("o", "r"),
+        ("t", "e"),
+        ("o", "f"),
+        ("e", "d"),
+        ("i", "s"),
+        ("i", "t"),
+        ("a", "l"),
+        ("a", "r"),
+        ("s", "t"),
+        ("t", "o"),
+        ("n", "t"),
+        ("n", "g"),
+        ("s", "e"),
+        ("h", "a"),
+        ("a", "s"),
+        ("o", "u"),
+        ("i", "o"),
+        ("l", "e"),
+        ("th", "e"),
+        ("an", "d"),
+        ("in", "g"),
+        ("en", "t"),
+        ("io", "n"),
+        ("f", "n"),
+        ("l", "e"),
+        ("le", "t"),
+        ("Ġ", "the"),
+        ("Ġ", "and"),
+        ("Ġ", "fn"),
+        ("Ġ", "let"),
+        ("Ċ", "Ċ"),
+        ("Ġ", "Ġ"),
+        ("ĠĠ", "ĠĠ"),
+    ];
+    for w in bpe_words {
+        tokens.push(w.to_string());
+        ttypes.push(1);
+    }
+    for (a, b) in pairs {
+        merges.push(format!("{a} {b}"));
+    }
+    let specials_base: &[(&str, i64)] = &[
+        ("<|im_start|>", 3),
+        ("<|im_end|>", 3),
+        ("<|endoftext|>", 3),
+        ("<think>", 4),
+        ("</think>", 4),
+        ("<tool_call>", 4),
+        ("</tool_call>", 4),
+        ("<tool_response>", 4),
+        ("</tool_response>", 4),
+        ("<｜end▁of▁sentence｜>", 3),
+    ];
+    for &(s, ty) in specials_base.iter().chain(extra_specials.iter()) {
+        tokens.push(s.to_string());
+        ttypes.push(ty);
+    }
+    for k in 0..80 {
+        tokens.push(format!("<|extra_{k}|>"));
+        ttypes.push(3);
+    }
+    let md = HashMap::from([
+        ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
+        ("tokenizer.ggml.pre".into(), Meta::Str(pre.into())),
+        (
+            "tokenizer.ggml.tokens".into(),
+            Meta::Array(tokens.into_iter().map(Meta::Str).collect()),
+        ),
+        (
+            "tokenizer.ggml.token_type".into(),
+            Meta::Array(ttypes.into_iter().map(Meta::Int).collect()),
+        ),
+        (
+            "tokenizer.ggml.merges".into(),
+            Meta::Array(merges.into_iter().map(Meta::Str).collect()),
+        ),
+    ]);
+    Tokenizer::from_metadata(&md).unwrap()
+}
+
+/// Reference encode using `partition_multipass` + uncached per-word BPE allocations
+/// (mirrors the pre-v0.5.11 implementation for bit-exact parity and micro-benchmarking).
+fn encode_reference(tok: &Tokenizer, text: &str, parse_special: bool) -> Vec<Token> {
+    let mut out = Vec::new();
+    if !text.is_empty() {
+        for (fi, frag) in tok
+            .partition_multipass(text, parse_special)
+            .into_iter()
+            .enumerate()
+        {
+            match frag {
+                Frag::Text(s) => {
+                    if tok.pre == PreType::Spm {
+                        tok.spm(s, fi == 0 && tok.add_space_prefix, &mut out);
+                    } else {
+                        bpe_reference(tok, s, &mut out);
+                    }
+                }
+                Frag::Tok(t, _) => out.push(t),
+            }
+        }
+    }
+    out
+}
+
+fn bpe_reference(tok: &Tokenizer, text: &str, out: &mut Vec<Token>) {
+    let cpts: Vec<u32> = text.chars().map(|c| c as u32).collect();
+    let lens = if tok.pre == PreType::MiniCpm5 {
+        unicode::split_minicpm5(&cpts)
+    } else {
+        unicode::split_qwen(&cpts, tok.pre != PreType::Qwen2)
+    };
+    let bmap = unicode::byte_to_cpt_table();
+    let mut start = 0usize;
+    let mut word = String::new();
+    for len in lens {
+        word.clear();
+        for &c in &cpts[start..start + len] {
+            let mut b = [0u8; 4];
+            for &x in char::from_u32(c).unwrap().encode_utf8(&mut b).as_bytes() {
+                word.push(bmap[x as usize]);
+            }
+        }
+        start += len;
+        if matches!(tok.pre, PreType::Qwen4 | PreType::MiniCpm5) {
+            if let Some(&id) = tok.token_to_id.get(&word) {
+                out.push(id);
+                continue;
+            }
+        }
+        #[derive(Clone, Copy)]
+        struct Sym {
+            prev: i32,
+            next: i32,
+            start: usize,
+            n: usize,
+        }
+        let mut syms: Vec<Sym> = Vec::with_capacity(word.len());
+        for (i, ch) in word.char_indices() {
+            syms.push(Sym {
+                prev: syms.len() as i32 - 1,
+                next: -1,
+                start: i,
+                n: ch.len_utf8(),
+            });
+        }
+        let ns = syms.len();
+        for (i, s) in syms.iter_mut().enumerate() {
+            s.next = if i + 1 == ns { -1 } else { i as i32 + 1 };
+        }
+        let mut heap: BinaryHeap<Reverse<(u32, i32, i32, usize)>> = BinaryHeap::new();
+        let rank = |a: &str, b: &str| match (tok.token_to_id.get(a), tok.token_to_id.get(b)) {
+            (Some(&x), Some(&y)) => tok.ranks.get(&(x, y)).copied(),
+            _ if !tok.ranks_str.is_empty() => {
+                tok.ranks_str.get(&(a.to_string(), b.to_string())).copied()
+            }
+            _ => None,
+        };
+        let push = |heap: &mut BinaryHeap<Reverse<(u32, i32, i32, usize)>>,
+                    syms: &[Sym],
+                    l: i32,
+                    r: i32| {
+            if l < 0 || r < 0 {
+                return;
+            }
+            let (a, b) = (syms[l as usize], syms[r as usize]);
+            if let Some(rk) = rank(&word[a.start..a.start + a.n], &word[b.start..b.start + b.n]) {
+                heap.push(Reverse((rk, l, r, a.n + b.n)));
+            }
+        };
+        for i in 1..ns {
+            push(&mut heap, &syms, i as i32 - 1, i as i32);
+        }
+        while let Some(Reverse((_, l, r, size))) = heap.pop() {
+            let (ls, rs) = (syms[l as usize], syms[r as usize]);
+            if ls.n == 0 || rs.n == 0 || ls.next != r || ls.n + rs.n != size {
+                continue;
+            }
+            syms[l as usize].n += rs.n;
+            syms[r as usize].n = 0;
+            syms[l as usize].next = rs.next;
+            if rs.next >= 0 {
+                syms[rs.next as usize].prev = l;
+            }
+            let lp = syms[l as usize].prev;
+            let ln = syms[l as usize].next;
+            push(&mut heap, &syms, lp, l);
+            push(&mut heap, &syms, l, ln);
+        }
+        let mut i: i32 = if ns > 0 { 0 } else { -1 };
+        while i >= 0 {
+            let s = syms[i as usize];
+            i = s.next;
+            if s.n == 0 {
+                continue;
+            }
+            let t = &word[s.start..s.start + s.n];
+            if let Some(&id) = tok.token_to_id.get(t) {
+                out.push(id);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_pass_partition_bit_exact_parity_with_overlaps_and_unicode() {
+    // Adversarial overlapping special tokens where shorter tokens start BEFORE longer ones,
+    // plus cascading chains (m3 beats m2 which would have beaten m1), duplicates, and prefixes.
+    let adversarial: &[(&str, i64)] = &[
+        ("<|", 4),
+        ("|>", 4),
+        ("im_start", 4),
+        ("start|><|", 4),
+        ("ab", 4),
+        ("bcdef", 4),
+        ("bcd", 4),
+        ("cde", 4),
+        ("bcde", 4),
+        ("defgh", 4),
+        ("<think>", 3), // duplicate text with different attr/id
+        ("[EOS]", 3),
+        ("[E", 4),
+    ];
+    let prompts = [
+        "<|im_start|>system\nYou are a coding assistant.<|im_end|>\n<|im_start|>user\nWrite Rust: `fn f<T: Ord>(v: &mut Vec<Option<T>>) -> bool { a < b && c <= d }` 🚀🦙🔥👨‍👩‍👧‍👦 日本語 한국어 العربية e\u{0301}<|im_end|>\n<|im_start|>assistant\n<think>\nConsidering `<|im_start|>` and `<tool_call>` inside thinking...\n</think>\n<tool_call>\n<function=read>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+        // Direct overlap tests:
+        "abcdef xyzabcdefqrs abcdefgh xyzabcdefghqrs",
+        "<|im_start|><|im_end|><|im_start|><|<|im_star<|im_start|>start|><|im_end|>",
+        "ab bcdef abcdef abcdefgh abcdexyz [EOS] [E [EO [EOS][E",
+        "<think></think><think><tool_call></tool_call><｜end▁of▁sentence｜><<||>>",
+        "no special tokens at all! just code: <div>a < b && x > y</div> 1234567890",
+        "",
+        "<|im_start|>",
+    ];
+
+    for pre in ["qwen2", "qwen35", "qwen4", "minicpm5"] {
+        let tok = build_synthetic_bpe_tokenizer(pre, adversarial);
+        for prompt in prompts {
+            for parse_special in [true, false] {
+                let fast_frags = tok.partition(prompt, parse_special);
+                let ref_frags = tok.partition_multipass(prompt, parse_special);
+                assert_eq!(
+                    fast_frags, ref_frags,
+                    "partition mismatch for pre={pre} parse_special={parse_special} prompt={prompt:?}"
+                );
+                let fast_ids = tok.encode(prompt, false, parse_special);
+                let ref_ids = encode_reference(&tok, prompt, parse_special);
+                assert_eq!(
+                    fast_ids, ref_ids,
+                    "encode mismatch for pre={pre} parse_special={parse_special}"
+                );
+                // Verify encode_cuts matches encode and records exact offsets
+                let mut cuts: Vec<usize> = prompt
+                    .match_indices("<|im_start|>")
+                    .map(|(i, _)| i)
+                    .chain(prompt.match_indices("<|im_end|>").map(|(i, _)| i))
+                    .collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                let (cut_ids, cut_at) = tok.encode_cuts(prompt, false, parse_special, &cuts);
+                assert_eq!(cut_ids, fast_ids);
+                if parse_special {
+                    let im_start = tok.token_id("<|im_start|>").unwrap();
+                    let im_end = tok.token_id("<|im_end|>").unwrap();
+                    for (&off, &idx) in cuts.iter().zip(cut_at.iter()) {
+                        if let Some(ti) = idx {
+                            let expected = if prompt[off..].starts_with("<|im_start|>") {
+                                im_start
+                            } else {
+                                im_end
+                            };
+                            assert_eq!(cut_ids[ti], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also test against the real Ornith GGUF if present on this machine.
+    if let Some(tok) = load() {
+        for prompt in prompts {
+            for parse_special in [true, false] {
+                assert_eq!(
+                    tok.partition(prompt, parse_special),
+                    tok.partition_multipass(prompt, parse_special)
+                );
+                assert_eq!(
+                    tok.encode(prompt, false, parse_special),
+                    encode_reference(&tok, prompt, parse_special)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn single_pass_partition_and_bpe_scratch_microbench() {
+    use std::time::Instant;
+    // Build a realistic 128 KB multi-turn Qwen prompt with code, Unicode, emojis, and special tokens.
+    let turn = "<|im_start|>user\nPlease analyze `fn process<T: Clone>(items: &[Option<T>]) -> Vec<T>` with a < b && c <= d, Unicode 日本語 🚀🦙, and tool output.<|im_end|>\n<|im_start|>assistant\n<think>\nChecking the algorithm complexity, edge cases, and boundary conditions for the loop.\n</think>\nHere is the implementation:\n```rust\npub fn process<T: Clone>(items: &[Option<T>]) -> Vec<T> {\n    items.iter().filter_map(|x| x.clone()).collect()\n}\n```\n<tool_call>\n<function=read>\n<parameter=path>\ncrates/tokenizer/src/lib.rs\n</parameter>\n</function>\n</tool_call><|im_end|>\n";
+    let mut prompt = String::with_capacity(131_072);
+    while prompt.len() < 128 * 1024 {
+        prompt.push_str(turn);
+    }
+
+    let tok = build_synthetic_bpe_tokenizer("qwen35", &[]);
+    // Bit-exact check on the full 128 KB prompt
+    let fast_frags = tok.partition(&prompt, true);
+    let ref_frags = tok.partition_multipass(&prompt, true);
+    assert_eq!(fast_frags, ref_frags);
+
+    let iters = 10;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let f = tok.partition_multipass(&prompt, true);
+        std::hint::black_box(f.len());
+    }
+    let old_part = t0.elapsed();
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let f = tok.partition(&prompt, true);
+        std::hint::black_box(f.len());
+    }
+    let new_part = t1.elapsed();
+
+    let speedup = old_part.as_secs_f64() / new_part.as_secs_f64().max(1e-9);
+    eprintln!(
+        "tokenizer partition 128KB x{iters}: multipass={old_part:?}, single_pass={new_part:?}, speedup={speedup:.2}x"
+    );
+    assert!(
+        speedup >= 2.0,
+        "expected >=2x partition speedup, got {speedup:.2}x (old={old_part:?}, new={new_part:?})"
+    );
+
+    // Full encode benchmark (partition + BPE scratch vs multipass + per-word allocs)
+    let ref_ids = encode_reference(&tok, &prompt, true);
+    let fast_ids = tok.encode(&prompt, false, true);
+    assert_eq!(fast_ids, ref_ids);
+
+    let enc_iters = 5;
+    let t2 = Instant::now();
+    for _ in 0..enc_iters {
+        let ids = encode_reference(&tok, &prompt, true);
+        std::hint::black_box(ids.len());
+    }
+    let old_enc = t2.elapsed();
+
+    let t3 = Instant::now();
+    for _ in 0..enc_iters {
+        let ids = tok.encode(&prompt, false, true);
+        std::hint::black_box(ids.len());
+    }
+    let new_enc = t3.elapsed();
+
+    let enc_speedup = old_enc.as_secs_f64() / new_enc.as_secs_f64().max(1e-9);
+    eprintln!(
+        "tokenizer full encode 128KB x{enc_iters}: old={old_enc:?}, new={new_enc:?}, speedup={enc_speedup:.2}x"
+    );
+    assert!(
+        enc_speedup >= 1.5,
+        "expected >=1.5x full encode speedup, got {enc_speedup:.2}x (old={old_enc:?}, new={new_enc:?})"
+    );
+}

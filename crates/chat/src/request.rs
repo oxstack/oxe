@@ -3,7 +3,8 @@
 //! `common_chat_msg` and its `to_json_oaicompat`, tools through `common_chat_tool`, then the
 //! llama.cpp workarounds are applied).
 
-use crate::template::{ChatTemplate, Format};
+use crate::template::{ChatTemplate, Format, GenPromptKey};
+use minijinja::Value;
 use serde_json::{json, Map, Value as Json};
 
 #[derive(Debug)]
@@ -471,6 +472,81 @@ pub fn chat_inputs(
     })
 }
 
+#[derive(Debug)]
+struct OrderedMap(Vec<(String, Value)>);
+
+impl minijinja::value::Object for OrderedMap {
+    fn repr(self: &std::sync::Arc<Self>) -> minijinja::value::ObjectRepr {
+        minijinja::value::ObjectRepr::Map
+    }
+
+    fn get_value(self: &std::sync::Arc<Self>, key: &Value) -> Option<Value> {
+        let k = key.as_str()?;
+        self.0
+            .iter()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn enumerate(self: &std::sync::Arc<Self>) -> minijinja::value::Enumerator {
+        minijinja::value::Enumerator::Values(
+            self.0
+                .iter()
+                .map(|(k, _)| Value::from(k.as_str()))
+                .collect(),
+        )
+    }
+}
+
+fn tools_to_value(tools: &[Tool]) -> Value {
+    let items: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            let func = Value::from_object(OrderedMap(vec![
+                ("name".into(), Value::from(t.name.as_str())),
+                ("description".into(), Value::from(t.description.as_str())),
+                (
+                    "parameters".into(),
+                    Value::from(minijinja::value::Serde(&t.parameters)),
+                ),
+            ]));
+            Value::from_object(OrderedMap(vec![
+                ("type".into(), Value::from("function")),
+                ("function".into(), func),
+            ]))
+        })
+        .collect();
+    Value::from(items)
+}
+
+/// Build the minijinja context directly from `&ChatInputs` without cloning `messages`,
+/// `tools` parameters, or `extra` JSON trees. Key precedence matches [`context`].
+fn inputs_value(inp: &ChatInputs, add_generation_prompt: bool) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(inp.extra.len() + 4);
+    if !inp.extra.contains_key("messages") {
+        pairs.push((
+            "messages".into(),
+            Value::from(minijinja::value::Serde(&inp.messages)),
+        ));
+    }
+    if !inp.extra.contains_key("enable_thinking") {
+        pairs.push(("enable_thinking".into(), Value::from(inp.enable_thinking)));
+    }
+    if !inp.tools.is_empty() && !inp.extra.contains_key("tools") {
+        pairs.push(("tools".into(), tools_to_value(&inp.tools)));
+    }
+    for (k, v) in &inp.extra {
+        if add_generation_prompt && k == "add_generation_prompt" {
+            continue;
+        }
+        pairs.push((k.clone(), Value::from(minijinja::value::Serde(v))));
+    }
+    if add_generation_prompt {
+        pairs.push(("add_generation_prompt".into(), Value::from(true)));
+    }
+    Value::from_object(OrderedMap(pairs))
+}
+
 fn context(inp: &ChatInputs, add_generation_prompt: bool) -> Json {
     let mut ctx = Map::new();
     ctx.insert("messages".into(), inp.messages.clone());
@@ -485,6 +561,281 @@ fn context(inp: &ChatInputs, add_generation_prompt: bool) -> Json {
         ctx.insert("add_generation_prompt".into(), Json::Bool(true));
     }
     Json::Object(ctx)
+}
+
+fn diff_generation_prompt(no_gen: &str, gen: &str) -> String {
+    let mut p = no_gen
+        .bytes()
+        .zip(gen.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !gen.is_char_boundary(p) {
+        p -= 1;
+    }
+    gen[p..].to_string()
+}
+
+/// Cache the template's `generation_prompt` suffix per `(enable_thinking, last_is_assistant, extra)`
+/// using a tiny 1- or 2-message dummy render. Returns `Some(suffix)` when the template appends a
+/// Statically prove that `source`'s `add_generation_prompt` branch is a top-level trailing block
+/// whose output depends ONLY on `(add_generation_prompt, enable_thinking, bos_token, eos_token)`
+/// and never on `messages`, `tools`, template namespace variables, or `extra` kwargs.
+fn is_proven_constant_gen_prompt(source: &str) -> bool {
+    let mut matches = source.match_indices("add_generation_prompt");
+    let Some((first_idx, _)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    let Some(tag_start) = source[..first_idx].rfind("{%") else {
+        return false;
+    };
+    if source[tag_start..first_idx].contains("%}") {
+        return false;
+    }
+
+    // Check that all `{% if ... %}` and `{% for ... %}` blocks before `tag_start` are balanced
+    // (so the `add_generation_prompt` block is strictly top-level, not nested under `if tools` etc.).
+    let prefix = &source[..tag_start];
+    let mut if_depth: isize = 0;
+    let mut for_depth: isize = 0;
+    let mut pos = 0usize;
+    while let Some(rel) = prefix[pos..].find("{%") {
+        let s = pos + rel + 2;
+        let Some(end_rel) = prefix[s..].find("%}") else {
+            return false;
+        };
+        let body = prefix[s..s + end_rel].trim_matches(|c: char| c.is_whitespace() || c == '-');
+        let kw = body.split_whitespace().next().unwrap_or("");
+        match kw {
+            "if" => if_depth += 1,
+            "endif" => {
+                if_depth -= 1;
+                if if_depth < 0 {
+                    return false;
+                }
+            }
+            "for" => for_depth += 1,
+            "endfor" => {
+                for_depth -= 1;
+                if for_depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        pos = s + end_rel + 2;
+    }
+    if if_depth != 0 || for_depth != 0 {
+        return false;
+    }
+
+    // Scan every Jinja `{% ... %}` and `{{ ... }}` tag in `source[tag_start..]`, skipping comments
+    // `{# ... #}` and string literals, and require every identifier to be in the static allowlist.
+    let tail = &source[tag_start..];
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    let mut tail_if_depth: isize = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && matches!(bytes[i + 1], b'%' | b'{' | b'#') {
+            let kind = bytes[i + 1];
+            let close = match kind {
+                b'%' => b"%} ",
+                b'{' => b"}} ",
+                _ => b"#} ",
+            };
+            i += 2;
+            if kind == b'#' {
+                while i + 1 < bytes.len() && !(bytes[i] == b'#' && bytes[i + 1] == b'}') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            let tag_body_start = i;
+            let mut in_quote: u8 = 0;
+            let mut tag_body_end = None;
+            while i + 1 < bytes.len() {
+                let b = bytes[i];
+                if in_quote != 0 {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == in_quote {
+                        in_quote = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    in_quote = b;
+                    i += 1;
+                    continue;
+                }
+                if b == close[0] && bytes[i + 1] == close[1] {
+                    tag_body_end = Some(i);
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            let Some(end) = tag_body_end else {
+                return false;
+            };
+            // Tokenize identifiers inside `tail[tag_body_start..end]` outside string literals.
+            let tb = &bytes[tag_body_start..end];
+            let mut j = 0usize;
+            let mut first_ident = true;
+            while j < tb.len() {
+                let b = tb[j];
+                if b == b'\'' || b == b'"' {
+                    let q = b;
+                    j += 1;
+                    while j < tb.len() {
+                        if tb[j] == b'\\' && j + 1 < tb.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if tb[j] == q {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let s = j;
+                    j += 1;
+                    while j < tb.len() && (tb[j].is_ascii_alphanumeric() || tb[j] == b'_') {
+                        j += 1;
+                    }
+                    let ident = &tail[tag_body_start + s..tag_body_start + j];
+                    if kind == b'%' && first_ident {
+                        match ident {
+                            "if" => tail_if_depth += 1,
+                            "endif" => {
+                                tail_if_depth -= 1;
+                                if tail_if_depth < 0 {
+                                    return false;
+                                }
+                            }
+                            "elif" | "else" => {}
+                            _ => return false,
+                        }
+                    }
+                    first_ident = false;
+                    let allowed = matches!(
+                        ident,
+                        "if" | "elif"
+                            | "else"
+                            | "endif"
+                            | "is"
+                            | "not"
+                            | "and"
+                            | "or"
+                            | "in"
+                            | "defined"
+                            | "undefined"
+                            | "true"
+                            | "false"
+                            | "none"
+                            | "True"
+                            | "False"
+                            | "None"
+                            | "add_generation_prompt"
+                            | "enable_thinking"
+                            | "bos_token"
+                            | "eos_token"
+                    );
+                    if !allowed {
+                        return false;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tail_if_depth == 0
+}
+
+/// Fast-path cached generation prompt lookup: returns `Some(suffix)` when `tmpl` is statically
+/// proven to emit a constant suffix for `add_generation_prompt = true` independent of `messages`,
+/// `tools`, and `extra`, or `None` when the caller should fall back to a full second render.
+fn cached_generation_prompt(tmpl: &ChatTemplate, inp: &ChatInputs) -> Option<String> {
+    if !tmpl.source.contains("add_generation_prompt") {
+        return Some(String::new());
+    }
+    if !is_proven_constant_gen_prompt(&tmpl.source) {
+        return None;
+    }
+    if inp.extra.contains_key("messages")
+        || inp.extra.contains_key("add_generation_prompt")
+        || inp.extra.contains_key("tools")
+    {
+        return None;
+    }
+    let last_is_assistant = inp
+        .messages
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|m| m.get("role"))
+        .and_then(Json::as_str)
+        == Some("assistant");
+    let extra_key = serde_json::to_string(&inp.extra).unwrap_or_default();
+    let key = GenPromptKey {
+        enable_thinking: inp.enable_thinking,
+        last_is_assistant,
+        extra_key,
+    };
+    if let Some(hit) = tmpl.gen_prompt_cache.lock().unwrap().get(&key).cloned() {
+        return hit;
+    }
+    let dummy_msgs = if last_is_assistant {
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"}
+        ])
+    } else {
+        json!([{"role": "user", "content": "hi"}])
+    };
+    let dummy_val = |add_gen: bool| -> Value {
+        let mut pairs: Vec<(String, Value)> = Vec::with_capacity(inp.extra.len() + 3);
+        pairs.push((
+            "messages".into(),
+            Value::from(minijinja::value::Serde(&dummy_msgs)),
+        ));
+        if !inp.extra.contains_key("enable_thinking") {
+            pairs.push(("enable_thinking".into(), Value::from(inp.enable_thinking)));
+        }
+        for (k, v) in &inp.extra {
+            pairs.push((k.clone(), Value::from(minijinja::value::Serde(v))));
+        }
+        if add_gen {
+            pairs.push(("add_generation_prompt".into(), Value::from(true)));
+        }
+        Value::from_object(OrderedMap(pairs))
+    };
+    let computed = match (
+        tmpl.render_value(dummy_val(false)),
+        tmpl.render_value(dummy_val(true)),
+    ) {
+        (Ok(no_gen), Ok(gen)) if gen.len() > no_gen.len() && gen.starts_with(&no_gen) => {
+            Some(gen[no_gen.len()..].to_string())
+        }
+        _ => None,
+    };
+    let mut cache = tmpl.gen_prompt_cache.lock().unwrap();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key, computed.clone());
+    computed
 }
 
 /// Placeholder user turn of [`prefix_only_render`] (never part of the returned prompt).
@@ -525,7 +876,7 @@ fn prefix_only_render(tmpl: &ChatTemplate, inp: &ChatInputs) -> Option<String> {
 
 /// `common_chat_templates_apply` for the supported formats.
 pub fn apply(tmpl: &ChatTemplate, inp: &ChatInputs) -> Result<Applied, minijinja::Error> {
-    let prompt = match tmpl.render_ctx(&context(inp, inp.add_generation_prompt)) {
+    let prompt = match tmpl.render_value(inputs_value(inp, inp.add_generation_prompt)) {
         Ok(p) => p,
         Err(e) => match prefix_only_render(tmpl, inp) {
             // nothing is generated, so there is no generation prompt to parse
@@ -542,22 +893,20 @@ pub fn apply(tmpl: &ChatTemplate, inp: &ChatInputs) -> Result<Applied, minijinja
             None => return Err(e),
         },
     };
-    let no_gen = tmpl.render_ctx(&context(inp, false))?;
-    let gen = if inp.add_generation_prompt {
-        prompt.clone()
+    let generation_prompt = if inp.add_generation_prompt {
+        match cached_generation_prompt(tmpl, inp) {
+            Some(cached) if prompt.ends_with(&cached) => cached,
+            _ => {
+                let no_gen = tmpl.render_value(inputs_value(inp, false))?;
+                diff_generation_prompt(&no_gen, &prompt)
+            }
+        }
+    } else if !tmpl.source.contains("add_generation_prompt") {
+        String::new()
     } else {
-        tmpl.render_ctx(&context(inp, true))?
+        let gen = tmpl.render_value(inputs_value(inp, true))?;
+        diff_generation_prompt(&prompt, &gen)
     };
-    let p = no_gen
-        .bytes()
-        .zip(gen.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut p = p;
-    while !gen.is_char_boundary(p) {
-        p -= 1;
-    }
-    let generation_prompt = gen[p..].to_string();
     let (thinking_start, thinking_end) = thinking_marks(tmpl);
     Ok(Applied {
         prompt,
@@ -604,15 +953,24 @@ pub fn template_marks(
     inp: &ChatInputs,
     prompt: &str,
 ) -> Result<Option<(Vec<usize>, Vec<usize>)>, minijinja::Error> {
+    fn dirty_str(s: &str) -> bool {
+        s.contains(IM_START) || s.contains(IM_END)
+    }
     fn dirty(v: &Json) -> bool {
         match v {
-            Json::String(s) => s.contains(IM_START) || s.contains(IM_END),
+            Json::String(s) => dirty_str(s),
             Json::Array(a) => a.iter().any(dirty),
-            Json::Object(m) => m
-                .iter()
-                .any(|(k, v)| k.contains(IM_START) || k.contains(IM_END) || dirty(v)),
+            Json::Object(m) => m.iter().any(|(k, v)| dirty_str(k) || dirty(v)),
             _ => false,
         }
+    }
+    fn dirty_inputs(inp: &ChatInputs) -> bool {
+        dirty(&inp.messages)
+            || inp
+                .tools
+                .iter()
+                .any(|t| dirty_str(&t.name) || dirty_str(&t.description) || dirty(&t.parameters))
+            || inp.extra.iter().any(|(k, v)| dirty_str(k) || dirty(v))
     }
     fn clean(v: &mut Json) {
         match v {
@@ -642,10 +1000,9 @@ pub fn template_marks(
             _ => {}
         }
     }
-    let ctx = context(inp, inp.add_generation_prompt);
     let owned;
-    let san: &str = if dirty(&ctx) {
-        let mut c = ctx;
+    let san: &str = if dirty_inputs(inp) {
+        let mut c = context(inp, inp.add_generation_prompt);
         clean(&mut c);
         owned = tmpl.render_ctx(&c)?;
         if owned.len() != prompt.len() {

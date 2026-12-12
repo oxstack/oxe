@@ -144,6 +144,10 @@ pub struct FaScratch {
     vt_lane: Vec<u16>,
     /// Tree verification scratch: per-lane (m, l) output before scattering into `ml`
     ml_tmp: Vec<f32>,
+    /// v0.5.11 zero-RAM sparse attention: per-KV-head cached selected chunk indices & probe scores.
+    sparse_kvh: usize,
+    sparse_chunks: Vec<usize>,
+    sparse_scores: Vec<f32>,
 }
 
 /// One attention layer's fused attention for a run of `nl` lanes at positions pos0..pos0+nl
@@ -179,6 +183,9 @@ pub struct Fa {
     /// output (lane ln, query head h, dim d) at `out + ln * out_ls + h * hd + d` (gated)
     pub out: *mut f32,
     pub out_ls: usize,
+    /// v0.5.11 zero-RAM Sink256 + Local768 + Top-Chunk landmark sparse attention cap:
+    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 >= 4096`.
+    pub fast_max_mid_chunks: usize,
 }
 // SAFETY: plain pointers into buffers whose ownership rules the callers uphold (see `chunks`).
 unsafe impl Send for Fa {}
@@ -214,6 +221,106 @@ impl Fa {
     #[inline]
     pub fn nch_tree(&self, tree: Option<&TreeSpec>) -> usize {
         ((self.last_tree(tree) + 1).div_ceil(32) * 32).div_ceil(self.ch)
+    }
+
+    /// True when zero-RAM Sink256 + Local768 + Top-Chunk sparse attention is active.
+    #[inline]
+    pub fn is_sparse(&self, nch_full: usize) -> bool {
+        self.pos0 >= 4096 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
+    }
+
+    /// Effective number of attended chunks per KV head (reduced when sparse is active).
+    #[inline]
+    pub fn eff_nch_tree(&self, tree: Option<&TreeSpec>) -> usize {
+        let full = self.nch_tree(tree);
+        if self.is_sparse(full) {
+            4 + self.fast_max_mid_chunks
+        } else {
+            full
+        }
+    }
+
+    /// Populate `scr.sparse_chunks` with the sorted `[0, top_mid..., nch-3, nch-2, nch-1]`
+    /// chunk indices for KV head `kvh` by probing 2 stride-128 landmark keys directly from `self.k`
+    /// (`0 B` extra model/KV RAM, deterministic across all threads).
+    unsafe fn select_sparse_chunks(
+        &self,
+        kvh: usize,
+        nch_full: usize,
+        kq_f32: bool,
+        scr: &mut FaScratch,
+    ) {
+        let mid_end = nch_full - 3; // middle chunks are 1..mid_end
+        let k_top = self.fast_max_mid_chunks;
+        let group = self.group;
+        let hd = self.hd;
+        let qc = self.q16.add(kvh * self.cpk * hd);
+        let dot_fn = if kq_f32 {
+            ffi::oxe_dot_f16_tile_f32
+        } else {
+            ffi::oxe_dot_f16_tile
+        };
+        if scr.sparse_scores.len() < 2 * group {
+            scr.sparse_scores.resize(2 * group, 0.0);
+        }
+        let mut best: [(f32, usize); 16] = [(f32::NEG_INFINITY, usize::MAX); 16];
+        let k_cap = k_top.min(best.len());
+        let stride_lm = (self.ch / 2).max(1);
+        for c in 1..mid_end {
+            let p0 = c * self.ch;
+            let p1 = (p0 + stride_lm).min(self.pos0.saturating_sub(1));
+            let mut score = f32::NEG_INFINITY;
+            for &p in &[p0, p1] {
+                if p < self.pos0 {
+                    dot_fn(
+                        hd as i32,
+                        self.k.add((kvh * self.n_ctx + p) * hd),
+                        hd as i64,
+                        1,
+                        qc,
+                        hd as i64,
+                        group as i32,
+                        scr.sparse_scores.as_mut_ptr(),
+                        1,
+                        1,
+                        std::ptr::null(),
+                    );
+                    for g in 0..group {
+                        let v = scr.sparse_scores[g];
+                        if v > score {
+                            score = v;
+                        }
+                    }
+                }
+            }
+            let mut pos = k_cap;
+            while pos > 0 {
+                let (bs, bc) = best[pos - 1];
+                if score > bs || (score == bs && c < bc) {
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            if pos < k_cap {
+                for j in (pos + 1..k_cap).rev() {
+                    best[j] = best[j - 1];
+                }
+                best[pos] = (score, c);
+            }
+        }
+        scr.sparse_chunks.clear();
+        scr.sparse_chunks.push(0);
+        for &(_, c) in best.iter().take(k_cap) {
+            if c != usize::MAX {
+                scr.sparse_chunks.push(c);
+            }
+        }
+        scr.sparse_chunks[1..].sort_unstable();
+        scr.sparse_chunks.push(nch_full - 3);
+        scr.sparse_chunks.push(nch_full - 2);
+        scr.sparse_chunks.push(nch_full - 1);
+        scr.sparse_kvh = kvh;
     }
 
     /// Step 1 (before the barrier): this thread's (KV head, chunk) items.
@@ -281,7 +388,13 @@ impl Fa {
         let ncol = self.ncol();
         let last = self.last_tree(tree);
         let n32 = (last + 1).div_ceil(32) * 32;
-        let nch = self.nch_tree(tree);
+        let nch_full = self.nch_tree(tree);
+        let sparse = self.is_sparse(nch_full);
+        let nch = if sparse {
+            4 + self.fast_max_mid_chunks
+        } else {
+            nch_full
+        };
         let items = self.nkv * nch;
         let ss = self.ch;
         if scr.s.len() < ncol * ss {
@@ -293,6 +406,9 @@ impl Fa {
         if scr.nv.len() < ncol {
             scr.nv.resize(ncol, 0);
         }
+        if sparse {
+            scr.sparse_kvh = usize::MAX;
+        }
         let dot_fn = if kq_f32 {
             ffi::oxe_dot_f16_tile_f32
         } else {
@@ -300,7 +416,15 @@ impl Fa {
         };
         let s = scr.s.as_mut_ptr();
         for it in items * tid / nth..items * (tid + 1) / nth {
-            let (kvh, ch) = (it / nch, it % nch);
+            let (kvh, slot) = (it / nch, it % nch);
+            let ch = if sparse {
+                if scr.sparse_kvh != kvh {
+                    self.select_sparse_chunks(kvh, nch_full, kq_f32, scr);
+                }
+                scr.sparse_chunks[slot]
+            } else {
+                slot
+            };
             let s0 = ch * self.ch;
             let e = (s0 + self.ch).min(n32);
             let len = e - s0;
@@ -322,7 +446,7 @@ impl Fa {
                     std::ptr::null(),
                 );
             }
-            let idx = kvh * nch + ch;
+            let idx = kvh * nch + slot;
             if let Some(tr) = tree.filter(|_| e > pos0) {
                 let len_full = (s0 + self.ch).min(self.n_ctx) - s0;
                 if scr.ml_tmp.len() < 2 * group {
@@ -498,7 +622,7 @@ impl Fa {
     ) {
         let (hd, group) = (self.hd, self.group);
         let ncol = self.ncol();
-        let nch = self.nch_tree(tree);
+        let nch = self.eff_nch_tree(tree);
         if scr.w.len() < nch.div_ceil(4) * 4 {
             scr.w.resize(nch.div_ceil(4) * 4, 0.0);
         }
@@ -543,7 +667,7 @@ impl Fa {
         debug_assert_eq!(self.nl, 1);
         let (hd, group) = (self.hd, self.group);
         let ncol = group;
-        let nch = self.nch();
+        let nch = self.eff_nch_tree(None);
         if scr.w.len() < nch.div_ceil(4) * 4 {
             scr.w.resize(nch.div_ceil(4) * 4, 0.0);
         }
@@ -600,6 +724,9 @@ pub struct FaQ8 {
     pub ml: *mut f32,
     pub out: *mut f32,
     pub out_ls: usize,
+    /// v0.5.11 zero-RAM Sink256 + Local768 + Top-Chunk landmark sparse attention cap:
+    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 >= 4096`.
+    pub fast_max_mid_chunks: usize,
 }
 // SAFETY: plain pointers into buffers whose ownership rules the callers uphold.
 unsafe impl Send for FaQ8 {}
@@ -632,6 +759,92 @@ impl FaQ8 {
     #[inline]
     pub fn nch_tree(&self, tree: Option<&TreeSpec>) -> usize {
         ((self.last_tree(tree) + 1).div_ceil(32) * 32).div_ceil(self.ch)
+    }
+
+    #[inline]
+    pub fn is_sparse(&self, nch_full: usize) -> bool {
+        self.pos0 >= 4096 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
+    }
+
+    #[inline]
+    pub fn eff_nch_tree(&self, tree: Option<&TreeSpec>) -> usize {
+        let full = self.nch_tree(tree);
+        if self.is_sparse(full) {
+            4 + self.fast_max_mid_chunks
+        } else {
+            full
+        }
+    }
+
+    /// Populate `scr.sparse_chunks` with `[0, top_mid..., nch-3, nch-2, nch-1]` for Q8_0 KV head
+    /// `kvh` by probing 2 stride-128 landmark keys directly from `self.k` (`0 B` extra RAM).
+    unsafe fn select_sparse_chunks(&self, kvh: usize, nch_full: usize, scr: &mut FaScratch) {
+        let mid_end = nch_full - 3;
+        let k_top = self.fast_max_mid_chunks;
+        let group = self.group;
+        let hd = self.hd;
+        let rb = super::kv8::row_bytes(hd);
+        let qc = self.q8.add(kvh * self.cpk * rb);
+        if scr.sparse_scores.len() < 2 * group {
+            scr.sparse_scores.resize(2 * group, 0.0);
+        }
+        let mut best: [(f32, usize); 16] = [(f32::NEG_INFINITY, usize::MAX); 16];
+        let k_cap = k_top.min(best.len());
+        let stride_lm = (self.ch / 2).max(1);
+        for c in 1..mid_end {
+            let p0 = c * self.ch;
+            let p1 = (p0 + stride_lm).min(self.pos0.saturating_sub(1));
+            let mut score = f32::NEG_INFINITY;
+            for &p in &[p0, p1] {
+                if p < self.pos0 {
+                    ffi::oxe_dot_q8_tile(
+                        hd as i32,
+                        self.k.add((kvh * self.n_ctx + p) * rb),
+                        rb as i64,
+                        1,
+                        qc,
+                        rb as i64,
+                        group as i32,
+                        scr.sparse_scores.as_mut_ptr(),
+                        1,
+                        1,
+                    );
+                    for g in 0..group {
+                        let v = scr.sparse_scores[g];
+                        if v > score {
+                            score = v;
+                        }
+                    }
+                }
+            }
+            let mut pos = k_cap;
+            while pos > 0 {
+                let (bs, bc) = best[pos - 1];
+                if score > bs || (score == bs && c < bc) {
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            if pos < k_cap {
+                for j in (pos + 1..k_cap).rev() {
+                    best[j] = best[j - 1];
+                }
+                best[pos] = (score, c);
+            }
+        }
+        scr.sparse_chunks.clear();
+        scr.sparse_chunks.push(0);
+        for &(_, c) in best.iter().take(k_cap) {
+            if c != usize::MAX {
+                scr.sparse_chunks.push(c);
+            }
+        }
+        scr.sparse_chunks[1..].sort_unstable();
+        scr.sparse_chunks.push(nch_full - 3);
+        scr.sparse_chunks.push(nch_full - 2);
+        scr.sparse_chunks.push(nch_full - 1);
+        scr.sparse_kvh = kvh;
     }
 
     /// Step 1 (before the single internal barrier): this thread's (KV head, chunk) items.
@@ -668,7 +881,13 @@ impl FaQ8 {
         let nc4 = ncol.div_ceil(4) * 4;
         let last = self.last_tree(tree);
         let n32 = (last + 1).div_ceil(32) * 32;
-        let nch = self.nch_tree(tree);
+        let nch_full = self.nch_tree(tree);
+        let sparse = self.is_sparse(nch_full);
+        let nch = if sparse {
+            4 + self.fast_max_mid_chunks
+        } else {
+            nch_full
+        };
         let items = self.nkv * nch;
         let ss = self.ch;
         if scr.s.len() < ncol * ss {
@@ -686,9 +905,20 @@ impl FaQ8 {
         if scr.v_local.len() < nl * rb {
             scr.v_local.resize(nl * rb, 0);
         }
+        if sparse {
+            scr.sparse_kvh = usize::MAX;
+        }
         let s = scr.s.as_mut_ptr();
         for it in items * tid / nth..items * (tid + 1) / nth {
-            let (kvh, ch) = (it / nch, it % nch);
+            let (kvh, slot) = (it / nch, it % nch);
+            let ch = if sparse {
+                if scr.sparse_kvh != kvh {
+                    self.select_sparse_chunks(kvh, nch_full, scr);
+                }
+                scr.sparse_chunks[slot]
+            } else {
+                slot
+            };
             let s0 = ch * self.ch;
             let e = (s0 + self.ch).min(n32);
             let len = e - s0;
@@ -710,7 +940,7 @@ impl FaQ8 {
                     ss as i64,
                 );
             }
-            let idx = kvh * nch + ch;
+            let idx = kvh * nch + slot;
             if let Some(tr) = tree.filter(|_| e > pos0) {
                 if scr.ml_tmp.len() < 2 * group {
                     scr.ml_tmp.resize(2 * group, 0.0);
@@ -878,7 +1108,7 @@ impl FaQ8 {
     ) {
         let (hd, group) = (self.hd, self.group);
         let ncol = self.ncol();
-        let nch = self.nch_tree(tree);
+        let nch = self.eff_nch_tree(tree);
         if scr.w.len() < nch.div_ceil(4) * 4 {
             scr.w.resize(nch.div_ceil(4) * 4, 0.0);
         }
@@ -923,7 +1153,7 @@ impl FaQ8 {
         debug_assert_eq!(self.nl, 1);
         let (hd, group) = (self.hd, self.group);
         let ncol = group;
-        let nch = self.nch();
+        let nch = self.eff_nch_tree(None);
         if scr.w.len() < nch.div_ceil(4) * 4 {
             scr.w.resize(nch.div_ceil(4) * 4, 0.0);
         }
@@ -1141,6 +1371,7 @@ mod tests {
                     ml: ml.as_mut_ptr(),
                     out: out.as_mut_ptr(),
                     out_ls: nhead * hd,
+                    fast_max_mid_chunks: 0,
                 };
                 let mut scrs = (0..nth).map(|_| FaScratch::default()).collect::<Vec<_>>();
                 for (tid, scr) in scrs.iter_mut().enumerate() {
@@ -1189,5 +1420,259 @@ mod tests {
         assert!(!spec.linear[15]);
         assert!(spec.linear[0]);
         assert!(spec.linear[1]);
+    }
+
+    #[test]
+    fn v0511_fattn_sparse_sink_local_top_landmarks_f16_and_q8() {
+        let hd = 128usize;
+        let rb = kv8::row_bytes(hd);
+        let nkv = 2usize;
+        let group = 4usize;
+        let nhead = nkv * group;
+        let ch = 256usize;
+        let pos0 = 4096usize; // 17 chunks of 256: chunk 0 (sink), chunks 1..=13 (mid), chunks 14..=16 (local+tail)
+        let nl = 2usize;
+        let n_ctx = 4352usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let mut seed = 0x511a_c0de_2026_0511u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+
+        let mut k_f32 = vec![0.0f32; nkv * n_ctx * hd];
+        let mut v_f32 = vec![0.0f32; nkv * n_ctx * hd];
+        for x in &mut k_f32 {
+            *x = next_f32() * 0.25;
+        }
+        for x in &mut v_f32 {
+            *x = next_f32() * 0.5;
+        }
+        let mut q_f32 = vec![0.0f32; nl * nhead * hd];
+        for (h, qh) in q_f32.chunks_exact_mut(hd).enumerate() {
+            for d in 0..hd {
+                qh[d] = if d == (h % 8) { 2.0 } else { next_f32() * 0.05 };
+            }
+        }
+        // Plant strong landmark keys in middle chunk 2 (pos 512..768, stride-128 probes at 512 & 640)
+        // and negative keys across all other mid chunks (1, 3..=13) so `fast_max_mid_chunks = 1`
+        // unambiguously selects chunk 2!
+        for kvh in 0..nkv {
+            for c in 1usize..=13usize {
+                let val = if c == 2 { 3.0 } else { -2.0 };
+                for &p in &[c * 256, c * 256 + 128] {
+                    let row = &mut k_f32[(kvh * n_ctx + p) * hd..(kvh * n_ctx + p + 1) * hd];
+                    for d in 0..8 {
+                        row[d] = val;
+                    }
+                }
+            }
+        }
+
+        // Prepare F16 K, V^T, Q16
+        let mut k16 = vec![0u16; nkv * n_ctx * hd];
+        unsafe { ffi::oxe_f32_to_f16(k_f32.as_ptr(), k16.as_mut_ptr(), k_f32.len() as i64) };
+        let mut vt16 = vec![0u16; nkv * hd * n_ctx];
+        let mut v16_tmp = vec![0u16; hd];
+        for kvh in 0..nkv {
+            for p in 0..pos0 + nl {
+                unsafe {
+                    ffi::oxe_f32_to_f16(
+                        v_f32[(kvh * n_ctx + p) * hd..].as_ptr(),
+                        v16_tmp.as_mut_ptr(),
+                        hd as i64,
+                    );
+                }
+                for d in 0..hd {
+                    vt16[(kvh * hd + d) * n_ctx + p] = v16_tmp[d];
+                }
+            }
+        }
+        let mut k_local16 = vec![vec![0u16; nkv * hd]; nl];
+        for ln in 0..nl {
+            for kvh in 0..nkv {
+                let src = (kvh * n_ctx + pos0 + ln) * hd;
+                k_local16[ln][kvh * hd..(kvh + 1) * hd].copy_from_slice(&k16[src..src + hd]);
+            }
+        }
+        let cpk = nl * group;
+        let mut q16_col = vec![0u16; nkv * cpk * hd];
+        let mut q8_col = vec![0u8; nkv * cpk * rb];
+        for kvh in 0..nkv {
+            for ln in 0..nl {
+                for g in 0..group {
+                    let h = kvh * group + g;
+                    let col = ln * group + g;
+                    let qh = &q_f32[(ln * nhead + h) * hd..(ln * nhead + h + 1) * hd];
+                    unsafe {
+                        ffi::oxe_f32_to_f16(
+                            qh.as_ptr(),
+                            q16_col[(kvh * cpk + col) * hd..].as_mut_ptr(),
+                            hd as i64,
+                        );
+                    }
+                    kv8::quant_row(
+                        qh,
+                        &mut q8_col[(kvh * cpk + col) * rb..(kvh * cpk + col + 1) * rb],
+                    );
+                }
+            }
+        }
+        let mut k8 = vec![0u8; nkv * n_ctx * rb];
+        let mut v8 = vec![0u8; nkv * n_ctx * rb];
+        for kvh in 0..nkv {
+            for p in 0..pos0 + nl {
+                kv8::quant_row(
+                    &k_f32[(kvh * n_ctx + p) * hd..(kvh * n_ctx + p + 1) * hd],
+                    &mut k8[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb],
+                );
+                kv8::quant_row(
+                    &v_f32[(kvh * n_ctx + p) * hd..(kvh * n_ctx + p + 1) * hd],
+                    &mut v8[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb],
+                );
+            }
+        }
+        let mut k_local8 = vec![vec![0u8; nkv * rb]; nl];
+        let mut vraw_local = vec![vec![0.0f32; nkv * hd]; nl];
+        for ln in 0..nl {
+            for kvh in 0..nkv {
+                let src_k = (kvh * n_ctx + pos0 + ln) * rb;
+                k_local8[ln][kvh * rb..(kvh + 1) * rb].copy_from_slice(&k8[src_k..src_k + rb]);
+                let src_v = (kvh * n_ctx + pos0 + ln) * hd;
+                vraw_local[ln][kvh * hd..(kvh + 1) * hd].copy_from_slice(&v_f32[src_v..src_v + hd]);
+            }
+        }
+        let gate = vec![1.0f32; nkv * cpk * hd];
+        let mut k_loc16_ptrs = [std::ptr::null::<u16>(); MAX_LANES];
+        let mut k_loc8_ptrs = [std::ptr::null::<u8>(); MAX_LANES];
+        let mut vraw_ptrs = [std::ptr::null::<f32>(); MAX_LANES];
+        for ln in 0..nl {
+            k_loc16_ptrs[ln] = k_local16[ln].as_ptr();
+            k_loc8_ptrs[ln] = k_local8[ln].as_ptr();
+            vraw_ptrs[ln] = vraw_local[ln].as_ptr();
+        }
+
+        // Verify exact chunk selection for both Fa (F16) and FaQ8 (KV8):
+        // With pos0=4096, ch=256 -> full_nch = 17 (chunks 0..=16; 0=sink, 1..=13=mid, 14..=16=local+tail)
+        // fast_max_mid_chunks=1 must select `[0, 2, 14, 15, 16]` (selecting planted landmark chunk 2)!
+        let mut part = vec![0.0f32; part_len(n_ctx, nkv, group, hd, nl)];
+        let mut ml = vec![0.0f32; ml_len(n_ctx, nkv, group, nl)];
+        let mut out = vec![0.0f32; nl * nhead * hd];
+        let fa_probe = Fa {
+            hd,
+            nkv,
+            group,
+            nl,
+            pos0,
+            ch,
+            scale,
+            k: k16.as_ptr(),
+            n_ctx,
+            k_local: k_loc16_ptrs,
+            vt: vt16.as_ptr(),
+            v_stride: n_ctx,
+            q16: q16_col.as_ptr(),
+            gate: gate.as_ptr(),
+            cpk,
+            part: part.as_mut_ptr(),
+            ml: ml.as_mut_ptr(),
+            out: out.as_mut_ptr(),
+            out_ls: nhead * hd,
+            fast_max_mid_chunks: 1,
+        };
+        let mut scr_p = FaScratch::default();
+        unsafe { fa_probe.select_sparse_chunks(0, 17, true, &mut scr_p) };
+        assert_eq!(&scr_p.sparse_chunks, &[0, 2, 14, 15, 16]);
+
+        let fa_q8_probe = FaQ8 {
+            hd,
+            nkv,
+            group,
+            nl,
+            pos0,
+            ch,
+            scale,
+            k: k8.as_ptr(),
+            n_ctx,
+            k_local: k_loc8_ptrs,
+            v: v8.as_ptr(),
+            vraw: vraw_ptrs,
+            q8: q8_col.as_ptr(),
+            gate: gate.as_ptr(),
+            cpk,
+            part: part.as_mut_ptr(),
+            ml: ml.as_mut_ptr(),
+            out: out.as_mut_ptr(),
+            out_ls: nhead * hd,
+            fast_max_mid_chunks: 1,
+        };
+        let mut scr_p8 = FaScratch::default();
+        unsafe { fa_q8_probe.select_sparse_chunks(0, 17, &mut scr_p8) };
+        assert_eq!(&scr_p8.sparse_chunks, &[0, 2, 14, 15, 16]);
+
+        // Verify thread-count invariance (nth = 1, 2, 4) for both F16 and KV8 sparse modes
+        // AND verify fast_max_mid_chunks = 0 vs 2 (since only 2 mid chunks exist, 2 == all chunks!).
+        for &mid_cap in &[0usize, 1, 2] {
+            let mut ref_f16: Option<Vec<u32>> = None;
+            let mut ref_q8: Option<Vec<u32>> = None;
+            for &nth in &[1usize, 2, 4] {
+                let mut part_f = vec![f32::NAN; part_len(n_ctx, nkv, group, hd, nl)];
+                let mut ml_f = vec![f32::NAN; ml_len(n_ctx, nkv, group, nl)];
+                let mut out_f = vec![f32::NAN; nl * nhead * hd];
+                let fa = Fa {
+                    fast_max_mid_chunks: mid_cap,
+                    part: part_f.as_mut_ptr(),
+                    ml: ml_f.as_mut_ptr(),
+                    out: out_f.as_mut_ptr(),
+                    ..fa_probe
+                };
+                let mut scrs: Vec<FaScratch> = (0..nth).map(|_| FaScratch::default()).collect();
+                for tid in 0..nth {
+                    unsafe {
+                        fa.chunks_stats_kq_f32_tree(tid, nth, &mut scrs[tid], None, true, None)
+                    };
+                }
+                for tid in 0..nth {
+                    unsafe { fa.merge_tree(tid, nth, &mut scrs[tid], None) };
+                }
+                assert!(out_f.iter().all(|v| v.is_finite()));
+                let bits_f: Vec<u32> = out_f.iter().map(|v| v.to_bits()).collect();
+                match &ref_f16 {
+                    None => ref_f16 = Some(bits_f),
+                    Some(prev) => {
+                        assert_eq!(&bits_f, prev, "Fa sparse mid_cap={mid_cap} nth={nth}")
+                    }
+                }
+
+                let mut part_q = vec![f32::NAN; part_len(n_ctx, nkv, group, hd, nl)];
+                let mut ml_q = vec![f32::NAN; ml_len(n_ctx, nkv, group, nl)];
+                let mut out_q = vec![f32::NAN; nl * nhead * hd];
+                let faq = FaQ8 {
+                    fast_max_mid_chunks: mid_cap,
+                    part: part_q.as_mut_ptr(),
+                    ml: ml_q.as_mut_ptr(),
+                    out: out_q.as_mut_ptr(),
+                    ..fa_q8_probe
+                };
+                let mut scrs_q: Vec<FaScratch> = (0..nth).map(|_| FaScratch::default()).collect();
+                for tid in 0..nth {
+                    unsafe { faq.chunks_stats_tree(tid, nth, &mut scrs_q[tid], None, None) };
+                }
+                for tid in 0..nth {
+                    unsafe { faq.merge_tree(tid, nth, &mut scrs_q[tid], None) };
+                }
+                assert!(out_q.iter().all(|v| v.is_finite()));
+                let bits_q: Vec<u32> = out_q.iter().map(|v| v.to_bits()).collect();
+                match &ref_q8 {
+                    None => ref_q8 = Some(bits_q),
+                    Some(prev) => {
+                        assert_eq!(&bits_q, prev, "FaQ8 sparse mid_cap={mid_cap} nth={nth}")
+                    }
+                }
+            }
+        }
     }
 }

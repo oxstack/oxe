@@ -339,12 +339,19 @@ impl Device {
             let text = err_text(&err.map(|c| c as u8));
             return Err(format!("oxn_host_open rc {rc}: {text}"));
         }
-        Ok(Device {
+        let mut dev = Device {
             h,
             imports: WeightImports::new(),
             import_failed: false,
             held_session: None,
-        })
+        };
+        // Best-effort explicit HMX high-corner clock vote (`OXN_OP_HMXCLK(1)`) on each opened
+        // session. `op_hmxclk` reports firmware support/rejection as data in `rsp.v[0]` and
+        // never fails the RPC, so older firmwares without a separate HMX clock rail stay safe.
+        for session in 0..n_sessions {
+            let _ = dev.set_hmxclk(session, true);
+        }
+        Ok(dev)
     }
 
     /// Unmap a buffer from this DSP session without freeing its CPU allocation.
@@ -594,6 +601,50 @@ impl Device {
             Ok(())
         }
     }
+    /// Vote explicit HMX clock corner on `session` via `OXN_OP_HMXCLK` (`a[0] = enable as u32`).
+    /// Returns the firmware `HAP_power_set` return code in `rsp.v[0]` as data (non-zero on
+    /// firmwares without a separate HMX clock rail is non-fatal).
+    pub fn set_hmxclk(&mut self, session: usize, enable: bool) -> Result<u32, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err(format!(
+                "set_hmxclk: session {session} out of range (have {})",
+                self.sessions()
+            ));
+        }
+        let arg = [u32::from(enable)];
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                crate::OP_HMXCLK,
+                arg.as_ptr(),
+                arg.len() as c_int,
+                &mut rsp,
+                std::ptr::null_mut(),
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "oxn HMXCLK(s={session}, enable={enable}): {}",
+                err_text(&err.map(|c| c as u8))
+            ));
+        }
+        Ok(rsp.v[0])
+    }
+
     fn query_info_caps(&mut self) -> u32 {
         if self.failed() {
             return 0;
@@ -1061,6 +1112,10 @@ impl Backend for Device {
             self.held_session = None;
         }
         Ok(())
+    }
+
+    fn set_hmxclk(&mut self, session: usize, enable: bool) -> Result<u32, String> {
+        Device::set_hmxclk(self, session, enable)
     }
 
     fn free_last(&mut self, buf: Buf) -> Result<(), String> {

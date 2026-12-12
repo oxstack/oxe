@@ -144,6 +144,7 @@ pub mod ffi {
         pub fn oxe_vl_q6k_1lane(n: c_int, s: *mut f32, vx: *const u8, vy: *const u8, nc: c_int);
         pub fn oxe_vl_q80_1lane(n: c_int, s: *mut f32, vx: *const u8, vy: *const u8, nc: c_int);
         pub fn oxe_vl_q5k_nlanes(n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
+        pub fn oxe_vl_q6k_nlanes(n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
         pub fn oxe_vl_q80_nlanes(n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
 
         // csrc/oxe_ops.cpp
@@ -937,6 +938,38 @@ pub unsafe fn gemm_generic_raw(
 
 /// Most lanes one [`gemv_lanes_raw`] call takes.
 pub const VL_MAX_LANES: usize = 8;
+
+/// Most lanes one single-unpack [`gemv_q6k_lanes_raw`] call takes (1..=16).
+pub const VL_Q6K_MAX_LANES: usize = 16;
+
+/// Single-unpack Q6_K verify-lane GEMV for `1..=16` lanes (`oxe_vl_q6k.inc`).
+/// For `9..=16` lanes, unpacks `ql`/`qh`/`scales` ONCE and runs SMMLA against both lane halves
+/// `[0..7]` and `[8..15]`. Bitwise equal to [`gemv_raw`] per lane.
+///
+/// # Safety
+/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
+#[inline]
+pub unsafe fn gemv_q6k_lanes_raw(
+    k: usize,
+    outs: &[*mut f32],
+    w: *const u8,
+    acts: &[*const u8],
+    nc: usize,
+) -> bool {
+    debug_assert!(outs.len() == acts.len() && nc % QType::Q6K.nr() == 0 && k % QK_K == 0);
+    let nl = outs.len();
+    if !(1..=VL_Q6K_MAX_LANES).contains(&nl) || nc == 0 {
+        return false;
+    }
+    ffi::oxe_vl_q6k_nlanes(
+        k as c_int,
+        outs.as_ptr(),
+        w,
+        acts.as_ptr(),
+        nl as c_int,
+        nc as c_int,
+    ) != 0
+}
 
 /// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for 2..=4 lanes over the
 /// same weight rows. The rows are read and unpacked once and dotted with the lanes in pairs (SMMLA).

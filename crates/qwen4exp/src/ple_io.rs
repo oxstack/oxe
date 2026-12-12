@@ -30,9 +30,9 @@ const PAGE_USIZE: usize = 4096;
 const DMA_QD: usize = 128;
 const RING_ENTRIES: u32 = 256;
 const EMPTY_SLOT: u32 = u32::MAX;
-/// Max rows eligible for the inline decode/verify cache-hit fast path (`T = 1..=6` × 16 PLE heads).
+/// Max rows eligible for the inline decode/verify cache-hit fast path (`T = 1..=16` × 16 PLE heads).
 /// Larger batches (prefill) always go to the background worker so `O_DIRECT` `io_uring` overlaps Layer 0.
-const INLINE_HIT_MAX_ROWS: usize = 96;
+const INLINE_HIT_MAX_ROWS: usize = 256;
 
 /// Default row-cache memory budget (64 MiB; override via `OXE_PLE_CACHE_MB`).
 pub const DEFAULT_CACHE_BYTES: usize = 64 << 20;
@@ -1151,18 +1151,19 @@ mod tests {
             }
         };
 
-        // 1. Warm rows 0..160 via a prefill-sized batch (> INLINE_HIT_MAX_ROWS).
-        let warm_batch: Vec<i32> = (0..160).collect();
+        // 1. Warm rows 0..320 via a prefill-sized batch (> INLINE_HIT_MAX_ROWS).
+        let warm_n = (INLINE_HIT_MAX_ROWS + 64) as i32;
+        let warm_batch: Vec<i32> = (0..warm_n).collect();
         check_parity(&ple, &warm_batch, "warm_prefill");
         let s0 = ple.stats();
         assert_eq!(s0.worker_wakeups, 1);
         assert_eq!(s0.inline_batches, 0);
 
-        // 2. Warm small decode/verify batches (T=1 -> 16 rows, T=3 -> 48 rows, T=6 -> 96 rows):
+        // 2. Warm small decode/verify batches (T=1 -> 16 rows, T=3 -> 48 rows, T=16 -> 256 rows):
         //    must hit 100% inline with ZERO worker wakeups and ZERO NVMe page reads!
         for &len in &[1usize, 16, 48, INLINE_HIT_MAX_ROWS] {
             let before = ple.stats();
-            let batch: Vec<i32> = (0..len as i32).map(|i| (i * 3) % 160).collect();
+            let batch: Vec<i32> = (0..len as i32).map(|i| (i * 3) % warm_n).collect();
             check_parity(&ple, &batch, &format!("warm_inline_{len}"));
             let after = ple.stats();
             assert_eq!(

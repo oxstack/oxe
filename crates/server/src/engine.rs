@@ -25,32 +25,96 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 /// call's start); see `Engine::set_cancel`.
 pub const CANCELLED_MARK: &str = "[cancelled]";
 
-/// Per-request near-lossless `:fast` decode/verify acceleration knobs.
+/// Per-request near-lossless `:fast` / `:turbo` decode/verify acceleration knobs.
 /// All levers stay disabled in `FastMode::Strict` (the default).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FastConfig {
     /// Logit margin delta for relaxed greedy speculative acceptance (0.0 = strict exact).
     pub relax_delta: f32,
-    /// Dynamic MoE router weight threshold for decode/verify pruning (0.0 = strict off).
+    /// Minimum top-1 vs top-2 logit gap required to lock out relaxation (0.0 = off).
+    pub gap_lock: f32,
+    /// Dynamic MoE router weight threshold for multi-token verify pruning (0.0 = strict off).
     pub moe_prune_tau: f32,
-    /// Minimum active experts retained when MoE pruning is enabled (0 = engine default).
+    /// Dynamic MoE router weight threshold for solo T=1 decode pruning (0.0 = strict off).
+    pub moe_prune_tau_solo: f32,
+    /// Minimum active experts retained when MoE pruning is enabled (0 = engine tier default).
     pub moe_min_k: usize,
+    /// Leading MoE layers exempt from dynamic pruning.
+    pub moe_edge_first: usize,
+    /// Trailing MoE layers exempt from dynamic pruning.
+    pub moe_edge_last: usize,
+    /// Query-sparse attention top-k limit (0 = off).
+    pub qsa_top_k: usize,
+    /// Flash-attention middle chunk cap (0 = off).
+    pub fattn_mid_chunks: usize,
+    /// Fast LM-head vocabulary shortlist cap (0 = full vocab).
+    pub fast_vocab_cap: usize,
+    /// Enable loop-1 cascade fast path for looped/self-speculative models.
+    pub loop1_cascade: bool,
+    /// Enable loop-1 deferred verification (`:turbo` aggressive mode).
+    pub loop1_deferred: bool,
     /// Enable per-request Hexagon HMX dense speculative verify (e.g. Nanbeige).
     pub npu_verify: bool,
+    /// Whether this configuration represents `:turbo` mode (vs `:fast`).
+    pub turbo: bool,
 }
 
 impl FastConfig {
-    /// Default near-lossless `:fast` configuration (Levers A + B; Lever C `npu_verify` stays off
-    /// by default because 8-core NEON `oxe_vl_q6k` verify beats per-layer multi-session FastRPC on
-    /// 44-layer dense models on Snapdragon X).
+    /// Default near-lossless `:fast` configuration.
     pub const fn default_near_lossless() -> Self {
         Self {
-            relax_delta: 0.20,
+            relax_delta: 0.80,
+            gap_lock: 3.0,
             moe_prune_tau: 0.035,
+            moe_prune_tau_solo: 0.055,
             moe_min_k: 0,
+            moe_edge_first: 3,
+            moe_edge_last: 2,
+            qsa_top_k: 512,
+            fattn_mid_chunks: 2,
+            fast_vocab_cap: 0,
+            loop1_cascade: false,
+            loop1_deferred: false,
             npu_verify: false,
+            turbo: false,
         }
     }
+
+    /// Default aggressive `:turbo` configuration.
+    pub const fn default_turbo() -> Self {
+        Self {
+            relax_delta: 1.40,
+            gap_lock: 4.5,
+            moe_prune_tau: 0.05,
+            moe_prune_tau_solo: 0.075,
+            moe_min_k: 0,
+            moe_edge_first: 2,
+            moe_edge_last: 1,
+            qsa_top_k: 256,
+            fattn_mid_chunks: 1,
+            fast_vocab_cap: 0,
+            loop1_cascade: false,
+            loop1_deferred: false,
+            npu_verify: false,
+            turbo: true,
+        }
+    }
+}
+
+/// 2-bit token lock tier constants for [`Engine::set_token_lock_tiers`].
+pub const TOKEN_LOCK_HARD: u8 = 0;
+pub const TOKEN_LOCK_TIGHT: u8 = 1;
+pub const TOKEN_LOCK_NORMAL: u8 = 2;
+
+/// Read the 2-bit lock tier (`0` = HARD_LOCK, `1` = TIGHT, `2` = NORMAL) for `id` from a packed
+/// table built by `generate::build_token_lock_tiers`.
+#[inline]
+pub fn token_lock_tier(tiers: &[u8], id: u32) -> u8 {
+    let idx = (id as usize) >> 2;
+    let shift = ((id as usize) & 3) * 2;
+    tiers
+        .get(idx)
+        .map_or(TOKEN_LOCK_NORMAL, |&b| (b >> shift) & 0x03)
 }
 
 /// Per-request inference precision mode. `Strict` is always the default and 100% lossless.
@@ -62,13 +126,34 @@ pub enum FastMode {
 }
 
 impl FastMode {
+    /// Construct a `:turbo` mode configuration (`is_fast() == true`, `as_str() == "turbo"`).
+    /// Encoded inside `NearLossless` with `cfg.turbo = true` so all existing engines matching
+    /// `Strict | NearLossless(cfg)` remain backwards-compatible and receive the turbo knobs.
+    #[allow(non_snake_case)]
+    pub const fn Turbo(mut cfg: FastConfig) -> Self {
+        cfg.turbo = true;
+        Self::NearLossless(cfg)
+    }
+
     pub const fn is_fast(&self) -> bool {
         matches!(self, Self::NearLossless(_))
+    }
+
+    pub const fn is_turbo(&self) -> bool {
+        matches!(self, Self::NearLossless(cfg) if cfg.turbo)
+    }
+
+    pub const fn config(&self) -> Option<FastConfig> {
+        match self {
+            Self::Strict => None,
+            Self::NearLossless(cfg) => Some(*cfg),
+        }
     }
 
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Strict => "strict",
+            Self::NearLossless(cfg) if cfg.turbo => "turbo",
             Self::NearLossless(_) => "fast",
         }
     }
@@ -110,9 +195,11 @@ pub trait Engine: Send + 'static {
     /// `FastMode::NearLossless` (EOG/EOS, `<|im_end|>`, `<|endoftext|>`, `<think>`, `</think>`,
     /// `<tool_call>`, `</tool_call>`). Passed once at worker startup.
     fn set_strict_tokens(&mut self, _ids: &[u32]) {}
+    /// v0.5.11: 2-bit packed token lock tier table (`ceil(n_vocab / 4)` bytes, <= 64 KiB for
+    /// 256K vocab): `0` = HARD_LOCK, `1` = TIGHT, `2` = NORMAL. Passed once at worker startup.
+    fn set_token_lock_tiers(&mut self, _tiers: &[u8]) {}
     /// W2 opt-in backend teardown while the worker owns its engine exclusively.
     /// Must complete before the process exits; ordinary engines own no devices.
-    #[cfg(feature = "npu-prefill")]
     fn release_accelerators(&mut self) {}
     /// Optional idle memory release hook called while the worker owns the engine exclusively
     /// after `--oxe-idle-release-secs` of inactivity. Engines with reloadable anonymous caches
@@ -149,6 +236,17 @@ pub trait Engine: Send + 'static {
     /// equal to the argmax of the row before it) and `rows[i]` the logits after the i-th
     /// appended token (`rows.len() == extra.len() + 1`).
     fn decode_spec(&mut self, _token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        Ok(None)
+    }
+    /// Exact Leviathan speculation for `temperature > 0`: append `token` and `k` drafted tokens
+    /// `extra`, returning `(extra, rows, draft_probs)` where `rows.len() == extra.len() + 1` are
+    /// target logit rows and `draft_probs[i]` is the normalized draft probability distribution
+    /// `q_i` (`len == n_vocab`) from which `extra[i]` was drawn. Returns `None` if the engine
+    /// does not expose draft distributions (caller falls back to `decode_spec`).
+    fn decode_spec_probs(
+        &mut self,
+        _token: u32,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<f32>>)>> {
         Ok(None)
     }
     /// [`Engine::decode`] for greedy requests that do not need the row: returns the argmax
@@ -306,6 +404,8 @@ pub struct StubEngine {
     pub prefill_fast_modes: Vec<FastMode>,
     pub decode_fast_modes: Vec<FastMode>,
     pub strict_tokens: Vec<u32>,
+    pub token_lock_tiers: Vec<u8>,
+    pub released_accelerators: usize,
 }
 
 /// Stub snapshot: the token prefix it was taken at (checked on restore).
@@ -339,6 +439,8 @@ impl StubEngine {
             prefill_fast_modes: Vec::new(),
             decode_fast_modes: Vec::new(),
             strict_tokens: Vec::new(),
+            token_lock_tiers: Vec::new(),
+            released_accelerators: 0,
         }
     }
 
@@ -574,5 +676,11 @@ impl Engine for StubEngine {
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.strict_tokens = ids.to_vec();
+    }
+    fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
+        self.token_lock_tiers = tiers.to_vec();
+    }
+    fn release_accelerators(&mut self) {
+        self.released_accelerators += 1;
     }
 }
