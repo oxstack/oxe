@@ -3267,7 +3267,33 @@ impl<'a> Engine<'a> {
         {
             let is_q8 = matches!(self.kv, KvType::KV8);
             let scale = 1.0 / (hd as f32).sqrt();
+            let gate_in = if d.has_attn_gate {
+                Some(if d.attn_gate_separate {
+                    crate::vk_attn::VkGateInput::contiguous(pf.qkv.p(pf.ub * att_w), nh)
+                } else {
+                    crate::vk_attn::VkGateInput::interleaved(pf.qkv.p(hd), nh)
+                })
+            } else {
+                None
+            };
             if tid == 0 {
+                let zc_hints = Some(crate::vk_attn::VkMtZeroCopyHints {
+                    q_f32: pf.qf.p(0),
+                    k_f16: if !is_q8 {
+                        self.kcache.ptr_at(ai * kv_len)
+                    } else {
+                        std::ptr::null()
+                    },
+                    k_head_stride: self.n_ctx * hd,
+                    vt_f16: if !is_q8 {
+                        self.vcache.ptr_at(self.vrow(ai, 0))
+                    } else {
+                        std::ptr::null()
+                    },
+                    v_stride: self.v_stride,
+                    gate: gate_in,
+                    out_f32: pf.o.p(0),
+                });
                 unsafe {
                     crate::vk_attn::mt_prepare(
                         0,
@@ -3281,20 +3307,12 @@ impl<'a> Engine<'a> {
                         scale,
                         d.has_attn_gate,
                         false,
+                        zc_hints,
                     );
                 }
             }
             self.bar(ctx, pf, PH_ATT_CORE_TILED);
             if crate::vk_attn::mt_slot_ok(0) {
-                let gate_in = if d.has_attn_gate {
-                    Some(if d.attn_gate_separate {
-                        crate::vk_attn::VkGateInput::contiguous(pf.qkv.p(pf.ub * att_w), nh)
-                    } else {
-                        crate::vk_attn::VkGateInput::interleaved(pf.qkv.p(hd), nh)
-                    })
-                } else {
-                    None
-                };
                 unsafe {
                     if !is_q8 {
                         crate::vk_attn::mt_stage_f16_vt(
@@ -6306,6 +6324,23 @@ impl<'a> Engine<'a> {
             // Step A1: uA att_prep -> async-launch Adreno uA (slot 0, fused attn_gate) while HMX runs uB attn_q+gate!
             self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
             if tid == 0 {
+                let zc_hints_a = Some(crate::vk_attn::VkMtZeroCopyHints {
+                    q_f32: pf.qf.p(0),
+                    k_f16: if !is_q8 {
+                        self.kcache.ptr_at(ai * kv_len)
+                    } else {
+                        std::ptr::null()
+                    },
+                    k_head_stride: n_ctx * hd,
+                    vt_f16: if !is_q8 {
+                        self.vcache.ptr_at(self.vrow(ai, 0))
+                    } else {
+                        std::ptr::null()
+                    },
+                    v_stride: self.v_stride,
+                    gate: gate_a,
+                    out_f32: pf.o.p(0),
+                });
                 unsafe {
                     crate::vk_attn::mt_prepare(
                         0,
@@ -6319,6 +6354,7 @@ impl<'a> Engine<'a> {
                         scale,
                         d.has_attn_gate,
                         false,
+                        zc_hints_a,
                     );
                 }
             }
@@ -6525,6 +6561,23 @@ impl<'a> Engine<'a> {
             let share_kv = crate::vk_attn::mt_slot_ok(0) && (p0 + n_a) % 64 == 0;
             let kv_begin_b = if share_kv { p0 + n_a } else { 0 };
             if tid == 0 {
+                let zc_hints_b = Some(crate::vk_attn::VkMtZeroCopyHints {
+                    q_f32: pf.qf.p(n_a * att_w),
+                    k_f16: if !is_q8 {
+                        self.kcache.ptr_at(ai * kv_len)
+                    } else {
+                        std::ptr::null()
+                    },
+                    k_head_stride: n_ctx * hd,
+                    vt_f16: if !is_q8 {
+                        self.vcache.ptr_at(self.vrow(ai, 0))
+                    } else {
+                        std::ptr::null()
+                    },
+                    v_stride: self.v_stride,
+                    gate: gate_b,
+                    out_f32: pf.o.p(n_a * att_w),
+                });
                 unsafe {
                     crate::vk_attn::mt_prepare(
                         1,
@@ -6538,6 +6591,7 @@ impl<'a> Engine<'a> {
                         scale,
                         d.has_attn_gate,
                         share_kv,
+                        zc_hints_b,
                     );
                 }
             }

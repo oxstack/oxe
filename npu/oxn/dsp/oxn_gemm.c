@@ -344,28 +344,56 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
      * descriptors; about two steps are in flight. Keep the total below 48. */
     if (2u * (C + 2u) + 2u > 48u) return OXN_GEMM_EDIM;
 
-    const uint32_t n_rb    = (nrt + R - 1u) / R;
+    uint32_t n_rb    = (nrt + R - 1u) / R;
     const uint32_t n_cb    = (not_ + C - 1u) / C;
-    const uint32_t n_steps = n_rb * n_cb;
+    uint32_t n_steps = n_rb * n_cb;
 
     /* Flip to cb-outer / rb-inner weight-stationary loop when n_rb > 1 and weight streaming
-     * (plus HVX dequant amortization) exceeds activation re-streaming. Each dequantized wbuf
-     * is then reused across all n_rb row blocks (2-4x+ less weight DDR & HVX dequant!). */
-    const uint64_t w_eff = is_quant ? ((uint64_t)sk + ((uint64_t)tk >> 2)) : (uint64_t)tk;
+     * (plus HVX dequant amortization) exceeds activation re-streaming. When R <= 6, HMX work
+     * per weight block is too short to hide HVX dequant, so quantized weights effectively cost
+     * ~2x tk (DDR + exposed HVX dequant). Each dequantized wbuf is then reused across all n_rb
+     * row blocks (2-11x less weight DDR & HVX dequant!). */
+    const uint64_t w_eff = is_quant
+        ? ((R <= 6u) ? (2ull * (uint64_t)tk)
+                     : ((uint64_t)sk + ((uint64_t)tk >> (is_native ? 1 : 2))))
+        : (uint64_t)tk;
     const int cb_outer = (n_rb > 1u && !nowf &&
                           (uint64_t)(n_rb - 1u) * (uint64_t)not_ * w_eff >
                           (uint64_t)(n_cb - 1u) * (uint64_t)nrt * (uint64_t)tk) ? 1 : 0;
 
     /* VTCM layout */
-    const uint32_t a_blk_sz = align_up_u32(R * tk, OXN_TB);
     const uint32_t s_blk_sz = align_up_u32(C * sk + s_pad, OXN_TB);
     const uint32_t w_blk_sz = align_up_u32(C * tk, OXN_TB);
-    const uint32_t o_blk_sz = R * C * OXN_TB;
-    const uint32_t base_vtcm = 2048u + a_blk_sz
-                             + (q_pipe ? (2u * s_blk_sz + 2u * w_blk_sz)
-                                       : is_quant ? (s_blk_sz + w_blk_sz) : (2u * w_blk_sz))
-                             + 2u * o_blk_sz;
+    const uint32_t fixed_vtcm = 2048u
+                              + (q_pipe ? (2u * s_blk_sz + 2u * w_blk_sz)
+                                        : is_quant ? (s_blk_sz + w_blk_sz) : (2u * w_blk_sz));
+    uint32_t a_blk_sz  = align_up_u32(R * tk, OXN_TB);
+    uint32_t o_blk_sz  = R * C * OXN_TB;
+    uint32_t base_vtcm = fixed_vtcm + a_blk_sz + 2u * o_blk_sz;
     if (base_vtcm > vtcm_bytes) return OXN_GEMM_EVTCM;
+    /* In cb-outer mode, prefer double-buffered abuf[2] so activation UDMA overlaps HMX:
+     * if greedy R filled VTCM for 1 abuf, trim R (keeping R >= 2) when VTCM permits 2 abufs. */
+    if (cb_outer && (base_vtcm + a_blk_sz > vtcm_bytes) && !opt->R && fixed_vtcm < vtcm_bytes) {
+        const uint64_t per_r_dbl = 2ull * (uint64_t)tk + 2ull * (uint64_t)C * OXN_TB;
+        uint32_t R_dbl = (uint32_t)(((uint64_t)vtcm_bytes - fixed_vtcm) / per_r_dbl);
+        if (R_dbl > nrt) R_dbl = nrt;
+        if (R_dbl >= 2u) {
+            if (balance) {
+                const uint32_t n_rb_dbl = (nrt + R_dbl - 1u) / R_dbl;
+                R_dbl = (nrt + n_rb_dbl - 1u) / n_rb_dbl;
+            }
+            const uint32_t a_dbl = align_up_u32(R_dbl * tk, OXN_TB);
+            const uint32_t o_dbl = R_dbl * C * OXN_TB;
+            if ((uint64_t)fixed_vtcm + 2ull * a_dbl + 2ull * o_dbl <= vtcm_bytes) {
+                R         = R_dbl;
+                n_rb      = (nrt + R - 1u) / R;
+                n_steps   = n_rb * n_cb;
+                a_blk_sz  = a_dbl;
+                o_blk_sz  = o_dbl;
+                base_vtcm = fixed_vtcm + a_blk_sz + 2u * o_blk_sz;
+            }
+        }
+    }
     const int dbl_abuf = (cb_outer && (base_vtcm + a_blk_sz <= vtcm_bytes)) ? 1 : 0;
 
     uint8_t * p = vtcm;

@@ -533,19 +533,37 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     }
 
     const uint32_t R_cap = max_r < OXN_MOE_MAX_R_SLICE ? max_r : OXN_MOE_MAX_R_SLICE;
-    const uint32_t C_gu = (nkt_ff < 4u) ? nkt_ff : 4u;
+    uint32_t C_gu = (nkt_ff < 4u) ? nkt_ff : 4u;
     const uint32_t C_dn = (K >= 512u && FF <= 512u && nkt_k >= 16u) ? 16u
                         : (nkt_k < 4u ? nkt_k : 4u);
 
-    const uint32_t gu_strip = oxn_moe_strip32_bytes(gate_kind, K);
-    const uint32_t dn_strip = oxn_moe_strip32_bytes(down_kind, FF);
+    const uint32_t gu_strip  = oxn_moe_strip32_bytes(gate_kind, K);
+    const uint32_t dn_strip  = oxn_moe_strip32_bytes(down_kind, FF);
+    const uint32_t a_blk_sz  = au2048(R_cap * nkt_k * OXN_TB);
+    const uint32_t gu_act_sz = au2048(R_cap * nkt_ff * OXN_TB);
+
+    /* Wave 7: Raise C_gu 4 -> 8 (halving Gate/Up step barriers, e.g. 4 -> 2 for K=2048, FF=512)
+     * whenever nkt_ff >= 16 (preserving n_steps >= 2 inter-stage HVX overlap) and the larger
+     * sbuf[2]/wbuf[2]/obuf[2] + double-buffered abuf[2] fit cleanly inside VTCM. */
+    if (nkt_ff >= 16u) {
+        const uint32_t c_try  = 8u;
+        const uint32_t s_try  = au2048(((c_try * gu_strip > C_dn * dn_strip) ? c_try * gu_strip : C_dn * dn_strip) + 128u);
+        const uint32_t wg_try = c_try * nkt_k * OXN_TB;
+        const uint32_t wd_try = C_dn * nkt_ff * OXN_TB;
+        const uint32_t w_try  = au2048(wg_try > wd_try ? wg_try : wd_try);
+        const uint32_t o_try  = au2048(R_cap * (C_dn > c_try ? C_dn : c_try) * OXN_TB);
+        const uint64_t vtcm_try = 8192ull + 2ull * a_blk_sz + 2ull * gu_act_sz
+                                + 2ull * s_try + 2ull * w_try + 2ull * o_try;
+        if (vtcm_try <= vtcm_bytes) {
+            C_gu = c_try;
+        }
+    }
+
     const uint32_t s_blk_sz = au2048(((C_gu * gu_strip > C_dn * dn_strip) ? C_gu * gu_strip : C_dn * dn_strip) + 128u);
     const uint32_t w_blk_gu = C_gu * nkt_k * OXN_TB;
     const uint32_t w_blk_dn = C_dn * nkt_ff * OXN_TB;
     const uint32_t w_blk_sz = au2048(w_blk_gu > w_blk_dn ? w_blk_gu : w_blk_dn);
     const uint32_t o_blk_sz = au2048(R_cap * (C_dn > C_gu ? C_dn : C_gu) * OXN_TB);
-    const uint32_t a_blk_sz = au2048(R_cap * nkt_k * OXN_TB);
-    const uint32_t gu_act_sz = au2048(R_cap * nkt_ff * OXN_TB);
 
     const uint32_t base_vtcm = 8192u + a_blk_sz + 2u * gu_act_sz
                              + 2u * s_blk_sz + 2u * w_blk_sz + 2u * o_blk_sz;
@@ -596,11 +614,12 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
 
     /* Inter-expert / inter-slice pipeline state */
     struct moe_prefetched cur_gate_pre = { 0u, { 0u, 0u }, { 0u, 0u }, 0u, 0u };
-    uint32_t cur_a         = 0u;
-    uint32_t cur_act_seq   = 0u;
-    int      has_cur_act   = 0;
-    uint32_t prev_obuf_seq = 0u;
-    int      has_prev_obuf = 0;
+    uint32_t cur_a             = 0u;
+    uint32_t cur_act_seq       = 0u;
+    int      has_cur_act       = 0;
+    int      cur_act_need_wait = 0;
+    uint32_t prev_obuf_seq     = 0u;
+    int      has_prev_obuf     = 0;
 
     int rc = 0;
     for (uint32_t e = 0; e < E && !rc; e++) {
@@ -653,13 +672,23 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_item_pref.next_x_bytes = nR * nkt_k * OXN_TB;
             }
 
-            /* Push current activations only if not already prefetched by previous Down stage */
+            /* Wave 7: Skip redundant abuf UDMA when the next item reuses the exact same input
+             * slice (e.g. Nanbeige 3-slice dense Q6_K where all 3 slices share x_off = 0). */
+            const int same_next_x = (has_next_item &&
+                                     next_item_pref.next_x == x_ptr &&
+                                     next_item_pref.next_x_bytes == x_bytes) ? 1 : 0;
+            if (same_next_x) {
+                next_item_pref.next_abuf = NULL;
+            }
+
+            /* Push current activations only if not already resident/prefetched */
             if (!has_cur_act) {
                 if (!dma_queue_push(dq, dma_make_data(abuf[cur_a], x_ptr), x_bytes, x_bytes, x_bytes, 1)) {
                     rc = OXN_GEMM_EDMA; break;
                 }
-                cur_act_seq = pushed++;
-                has_cur_act = 1;
+                cur_act_seq       = pushed++;
+                has_cur_act       = 1;
+                cur_act_need_wait = 1;
             }
 
             if (gate_only) {
@@ -670,7 +699,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                                   w_gate, K, FF, R, gate_kind, C_gu,
                                   vtcm_luts, sbuf, wbuf, NULL, obuf, y_ptr,
-                                  cur_act_seq, has_cur_act,
+                                  cur_act_seq, cur_act_need_wait,
                                   prev_obuf_seq, has_prev_obuf,
                                   &cur_gate_pre,
                                   has_next_item ? &next_item_pref : NULL,
@@ -679,9 +708,15 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 prev_obuf_seq = pushed - 1u;
                 has_prev_obuf = 1;
                 cur_gate_pre  = next_gate_pre;
-                cur_act_seq   = next_act_seq;
-                has_cur_act   = has_next_act;
-                if (dbl_abuf) cur_a ^= 1u;
+                if (same_next_x) {
+                    has_cur_act       = 1;
+                    cur_act_need_wait = 0;
+                } else {
+                    cur_act_seq       = next_act_seq;
+                    has_cur_act       = has_next_act;
+                    cur_act_need_wait = has_next_act;
+                    if (dbl_abuf) cur_a ^= 1u;
+                }
                 continue;
             }
 
@@ -691,7 +726,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                               w_gate, K, FF, R, gate_kind, C_gu,
                               vtcm_luts, sbuf, wbuf, gbuf, obuf, NULL,
-                              cur_act_seq, has_cur_act,
+                              cur_act_seq, cur_act_need_wait,
                               0u, 0,
                               &cur_gate_pre, &up_next, &up_pre, NULL, NULL, st);
             if (rc) break;
@@ -744,9 +779,15 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             prev_obuf_seq = pushed - 1u;
             has_prev_obuf = 1;
             cur_gate_pre  = next_gate_pre;
-            cur_act_seq   = next_act_seq;
-            has_cur_act   = has_next_act;
-            if (dbl_abuf) cur_a ^= 1u;
+            if (same_next_x) {
+                has_cur_act       = 1;
+                cur_act_need_wait = 0;
+            } else {
+                cur_act_seq       = next_act_seq;
+                has_cur_act       = has_next_act;
+                cur_act_need_wait = has_next_act;
+                if (dbl_abuf) cur_a ^= 1u;
+            }
         }
     }
 
