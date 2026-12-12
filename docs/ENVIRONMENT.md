@@ -143,6 +143,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_NPU_MOE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | target share of prefill MoE experts offloaded to Hexagon HMX | tuning |
 | `OXE_NPU_SHEXP_CHAIN` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-VTCM fused shared-expert SwiGLU chain (`OXN_HC_F_SWIGLU`) | experiment |
 | `OXE_NPU_STRICT` | server/src/oxe_engine.rs | `1`/`true`/`yes`/`on` fails fast; unset/`0`: fallback to CPU | aborts startup on Hexagon NPU init failure instead of falling back to CPU prefill | option |
+| `OXE_NPU_DENSE_Q6K_MOE` | model/src/npu_prefill.rs | `1`/`true`/`on` enables; unset/`0`: off when native Q6_K `OXN_OP_GEMM` is available | opt-in legacy `OXN_OP_MOE_FFN` (`dense_q6k_plan`) path for pure-dense Q6_K FFNs on single-session PDs | experiment |
 | `OXE_NPU_VERIFY` | model/src/npu_prefill.rs | `1`/`true`/`on` enables; unset/`0`: off | opt-in Hexagon HMX dense speculative verify (`T >= 6`) on pure-dense models (e.g. `Nanbeige4.3-3B`) | experiment |
 | `OXE_PREWARM` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | background expert pre-warming at startup for lower first-request TTFT | tuning |
 | `OXE_URING_SQPOLL` | qwen4exp/src/uring.rs | `0` disables; `1` or unset: on | enables Linux `io_uring` `IORING_SETUP_SQPOLL` + `READ_FIXED` for zero-syscall NVMe expert streaming | experiment |
