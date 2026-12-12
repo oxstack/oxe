@@ -1,13 +1,20 @@
 //! Ownership bookkeeping separate from the C/DSP table, with stale-handle checks.
-use crate::{shared_memory::SharedMemory, Buf};
+#[cfg(any(feature = "device", test))]
+use crate::shared_memory::SharedMemory;
+use crate::Buf;
+#[cfg(any(feature = "device", test))]
 use std::collections::{HashMap, HashSet};
+#[cfg(any(feature = "device", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(feature = "device", test))]
 static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 pub struct ImportedWeight {
     buf: Buf,
+    #[cfg(any(feature = "device", test))]
     device: u64,
+    #[cfg(any(feature = "device", test))]
     generation: u64,
 }
 impl ImportedWeight {
@@ -17,21 +24,24 @@ impl ImportedWeight {
         self.buf
     }
 }
+#[cfg(any(feature = "device", test))]
 struct Held {
     memory: SharedMemory,
     generation: u64,
 }
+#[cfg(any(feature = "device", test))]
 pub(crate) struct WeightImports {
     device: u64,
     next: u64,
     pending: Vec<SharedMemory>,
     held: HashMap<(u32, u32), Held>,
 }
+#[cfg(any(feature = "device", test))]
 impl WeightImports {
     pub fn new() -> Self {
         Self {
             device: NEXT_DEVICE
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
                 .expect("device identity exhausted"),
             next: 1,
             pending: Vec::new(),
@@ -109,6 +119,7 @@ impl WeightImports {
             .sum()
     }
 }
+#[cfg(any(feature = "device", test))]
 impl Drop for WeightImports {
     fn drop(&mut self) {
         if self.is_empty() {
@@ -140,6 +151,8 @@ mod tests {
         let h = d.commit(0, 3).unwrap();
         assert!(d.contains(0, cpu.id()));
         assert!(!d.contains(1, cpu.id()));
+        assert!(d.is_readonly(0, 3));
+        assert!(!d.is_readonly(0, 4));
         let stale = ImportedWeight {
             buf: h.buf,
             device: h.device,
@@ -149,6 +162,7 @@ mod tests {
         assert!(cpu.clone().try_into_mut().is_err());
         d.release_confirmed(&h).unwrap();
         assert!(!d.contains(0, cpu.id()));
+        assert!(!d.is_readonly(0, 3));
         d.begin(&cpu);
         let next = d.commit(0, 3).unwrap();
         assert!(d.validate(&stale).is_err());
