@@ -62,6 +62,11 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         with open(os.path.join(run, alias + ".log"), "ab") as f:
             f.write(self.path.encode() + b"\n" + body + b"\n")
+        with open(os.path.join(run, alias + ".headers"), "a") as f:
+            f.write(json.dumps({
+                "x-oxe-mode": self.headers.get("X-Oxe-Mode"),
+                "x-oxe-session": self.headers.get("X-Oxe-Session"),
+            }) + "\n")
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
             return self.reply(404, b'{}')
         self.send_response(200)
@@ -569,4 +574,72 @@ fn sigkilled_serve_takes_the_engine_child_with_it() {
         wait_exit_of(engine, Duration::from_secs(5)),
         "the engine child outlived a SIGKILLed oxe serve"
     );
+}
+
+#[test]
+fn turbo_alias_routes_to_same_child_with_zero_restart_and_forwards_oxe_headers() {
+    let fixture = Fixture::new(&[("tiny", "")]);
+    let mut text = std::fs::read_to_string(&fixture.config).unwrap();
+    text = text.replace(
+        "max_output = 64\n",
+        "max_output = 64\nfast_mode = true\nturbo_mode = true\n",
+    );
+    std::fs::write(&fixture.config, text).unwrap();
+    let _serve = fixture.start();
+
+    let mut models = agent()
+        .get(format!("http://127.0.0.1:{}/v1/models", fixture.listen))
+        .call()
+        .unwrap();
+    let list: Value = serde_json::from_str(&models.body_mut().read_to_string().unwrap()).unwrap();
+    let ids: Vec<_> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["tiny", "tiny:fast", "tiny:turbo"]);
+
+    // 1. Base model with X-Oxe-Session header.
+    let mut r1 = agent()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            fixture.listen
+        ))
+        .header("Content-Type", "application/json")
+        .header("X-Oxe-Session", "sess-1")
+        .send(json!({"model": "tiny", "messages": [], "stream": true}).to_string())
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 200);
+    let _ = r1.body_mut().read_to_string().unwrap();
+    let pid_base = fixture.pid("tiny").expect("base child pid");
+
+    // 2. `:turbo` alias must hit the same child PID with zero restart and inject X-Oxe-Mode: turbo.
+    let mut r2 = agent()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            fixture.listen
+        ))
+        .header("Content-Type", "application/json")
+        .header("X-Oxe-Session", "sess-2")
+        .send(json!({"model": "tiny:turbo", "messages": [], "stream": true}).to_string())
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 200);
+    let _ = r2.body_mut().read_to_string().unwrap();
+    assert_eq!(
+        fixture.pid("tiny"),
+        Some(pid_base),
+        ":turbo must reuse the resident base child without restarting"
+    );
+
+    let header_log = std::fs::read_to_string(fixture.marker("tiny", ".headers")).unwrap();
+    let lines: Vec<Value> = header_log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["x-oxe-session"], "sess-1");
+    assert_eq!(lines[0]["x-oxe-mode"], Value::Null);
+    assert_eq!(lines[1]["x-oxe-session"], "sess-2");
+    assert_eq!(lines[1]["x-oxe-mode"], "turbo");
 }

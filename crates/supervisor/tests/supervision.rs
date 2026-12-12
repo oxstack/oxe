@@ -248,6 +248,86 @@ fn drop_kills_and_reaps_owned_process() {
 }
 
 #[test]
+fn drop_sends_sigterm_grace_before_sigkill() {
+    let now = Instant::now();
+    let base = std::env::temp_dir().join(format!("oxc-local-drop-term-{}", std::process::id()));
+    let ready = base.with_extension("ready");
+    let done = base.with_extension("done");
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&done);
+    let mut cfg = config("");
+    cfg.executable = "/usr/bin/python3".into();
+    cfg.arguments = vec![
+        "-I".into(),
+        "-c".into(),
+        "import signal,sys; signal.signal(signal.SIGTERM, lambda *_: (open(sys.argv[2], 'x').close(), sys.exit(0))); open(sys.argv[1], 'x').close(); signal.pause()".into(),
+        ready.clone().into_os_string(),
+        done.clone().into_os_string(),
+    ];
+    let mut s = Supervisor::new(cfg).unwrap();
+    s.start(now).unwrap();
+    let pid = s.pid().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "child did not install TERM handler"
+        );
+        std::thread::yield_now();
+    }
+    drop(s);
+    assert!(
+        done.exists(),
+        "Drop must allow SIGTERM cleanup before SIGKILL escalation"
+    );
+    assert_eq!(
+        nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid as i32), None),
+        Err(nix::errno::Errno::ECHILD)
+    );
+    let _ = std::fs::remove_file(ready);
+    let _ = std::fs::remove_file(done);
+}
+
+#[test]
+fn drop_escalates_to_sigkill_when_child_ignores_sigterm() {
+    let now = Instant::now();
+    let ready = std::env::temp_dir().join(format!("oxc-local-drop-ign-{}", std::process::id()));
+    let _ = std::fs::remove_file(&ready);
+    let mut cfg = config("");
+    cfg.executable = "/usr/bin/python3".into();
+    cfg.arguments = vec![
+        "-I".into(),
+        "-c".into(),
+        "import signal,sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'x').close(); signal.pause()".into(),
+        ready.clone().into_os_string(),
+    ];
+    let mut s = Supervisor::new(cfg).unwrap();
+    s.start(now).unwrap();
+    let pid = s.pid().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "child did not install SIG_IGN handler"
+        );
+        std::thread::yield_now();
+    }
+    let started = Instant::now();
+    drop(s);
+    assert!(
+        started.elapsed() >= Duration::from_millis(300)
+            && started.elapsed() < Duration::from_secs(3),
+        "Drop grace window out of bounds: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid as i32), None),
+        Err(nix::errno::Errno::ECHILD)
+    );
+    let _ = std::fs::remove_file(ready);
+}
+
+#[test]
 fn term_grace_then_kill_for_an_uncooperative_child() {
     let now = Instant::now();
     let ready = std::env::temp_dir().join(format!("oxc-local-ignore-term-{}", std::process::id()));

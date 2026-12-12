@@ -40,6 +40,10 @@ pub struct ModelConfig {
     pub fast_alias: Option<String>,
     /// When `true` and `fast_alias` is `None`, auto-derives `"{id}:fast"`.
     pub fast_mode: bool,
+    /// Optional explicit `:turbo` alias routed to the same loaded child (zero reload).
+    pub turbo_alias: Option<String>,
+    /// When `true` and `turbo_alias` is `None`, auto-derives `"{id}:turbo"`.
+    pub turbo_mode: bool,
 }
 
 impl ModelConfig {
@@ -49,6 +53,17 @@ impl ModelConfig {
             Some(alias.to_string())
         } else if self.fast_mode {
             Some(format!("{id}:fast"))
+        } else {
+            None
+        }
+    }
+
+    /// Resolve the effective `:turbo` alias for model `id`, if enabled.
+    pub fn resolved_turbo_alias(&self, id: &str) -> Option<String> {
+        if let Some(alias) = self.turbo_alias.as_deref().filter(|s| !s.is_empty()) {
+            Some(alias.to_string())
+        } else if self.turbo_mode {
+            Some(format!("{id}:turbo"))
         } else {
             None
         }
@@ -214,6 +229,33 @@ impl Config {
                     )
                 })?,
             };
+            let turbo_alias = match table.get("turbo_alias") {
+                None => None,
+                Some(value) => {
+                    let s = value.as_str().ok_or_else(|| {
+                        format!(
+                            "{}: models.{id}.turbo_alias must be a string",
+                            path.display()
+                        )
+                    })?;
+                    if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
+                        return Err(format!(
+                            "{}: models.{id}.turbo_alias {s:?} is invalid",
+                            path.display()
+                        ));
+                    }
+                    Some(s.to_string())
+                }
+            };
+            let turbo_mode = match table.get("turbo_mode") {
+                None => false,
+                Some(value) => value.as_bool().ok_or_else(|| {
+                    format!(
+                        "{}: models.{id}.turbo_mode must be a boolean",
+                        path.display()
+                    )
+                })?,
+            };
             cfg.models.insert(
                 id.to_string(),
                 ModelConfig {
@@ -224,15 +266,25 @@ impl Config {
                     allocation_budget,
                     fast_alias,
                     fast_mode,
+                    turbo_alias,
+                    turbo_mode,
                 },
             );
         }
-        let mut seen_fast = std::collections::BTreeSet::new();
+        let mut seen_aliases = std::collections::BTreeSet::new();
         for (id, model) in &cfg.models {
             if let Some(fa) = model.resolved_fast_alias(id) {
-                if cfg.models.contains_key(&fa) || !seen_fast.insert(fa.clone()) {
+                if cfg.models.contains_key(&fa) || !seen_aliases.insert(fa.clone()) {
                     return Err(format!(
                         "{}: models.{id} fast alias {fa:?} collides with another model id",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(ta) = model.resolved_turbo_alias(id) {
+                if cfg.models.contains_key(&ta) || !seen_aliases.insert(ta.clone()) {
+                    return Err(format!(
+                        "{}: models.{id} turbo alias {ta:?} collides with another model id",
                         path.display()
                     ));
                 }
@@ -285,6 +337,12 @@ impl Config {
             }
             if model.fast_mode {
                 table["fast_mode"] = toml_edit::value(true);
+            }
+            if let Some(turbo_alias) = &model.turbo_alias {
+                table["turbo_alias"] = toml_edit::value(turbo_alias.as_str());
+            }
+            if model.turbo_mode {
+                table["turbo_mode"] = toml_edit::value(true);
             }
             models[id] = toml_edit::Item::Table(table);
         }
@@ -634,6 +692,8 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
         },
         fast_alias: None,
         fast_mode: false,
+        turbo_alias: None,
+        turbo_mode: false,
     })
 }
 
@@ -830,6 +890,28 @@ fn import_value(value: &Value) -> Result<Config, String> {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(format!("oxa.local.models.{id}.fast_mode must be a boolean")),
         };
+        let turbo_alias = match entry.get("turbo_alias") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s))
+                if !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control) =>
+            {
+                Some(s.clone())
+            }
+            Some(_) => {
+                return Err(format!(
+                    "oxa.local.models.{id}.turbo_alias must be a valid non-empty string"
+                ))
+            }
+        };
+        let turbo_mode = match entry.get("turbo_mode") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(format!(
+                    "oxa.local.models.{id}.turbo_mode must be a boolean"
+                ))
+            }
+        };
         cfg.models.insert(
             id.clone(),
             ModelConfig {
@@ -845,6 +927,8 @@ fn import_value(value: &Value) -> Result<Config, String> {
                 },
                 fast_alias,
                 fast_mode,
+                turbo_alias,
+                turbo_mode,
             },
         );
     }
@@ -924,6 +1008,62 @@ margin_bytes = 1048576
 
         // Collision between fast_alias and another model id is refused.
         let colliding = toml.replace("minicpm5-turbo", "qwen4");
+        assert!(Config::parse(Path::new("/tmp/models.toml"), &colliding).is_err());
+    }
+
+    #[test]
+    fn turbo_mode_auto_derives_alias_explicit_overrides_and_collisions_fail() {
+        let toml = r#"
+version = 1
+
+[models.qwen4]
+model = "/models/qwen4.gguf"
+arguments = ["--engine", "qwen4"]
+context_window = 16384
+max_output = 4096
+fast_mode = true
+turbo_mode = true
+
+[models.qwen4.allocation_budget]
+kv_bytes_per_position = 1024
+scratch_bytes = 1024
+mtp_state_bytes = 0
+margin_bytes = 1048576
+
+[models.minicpm5]
+model = "/models/minicpm5.gguf"
+arguments = ["--engine", "oxe"]
+context_window = 16384
+max_output = 4096
+turbo_alias = "minicpm5-max"
+
+[models.minicpm5.allocation_budget]
+kv_bytes_per_position = 1024
+scratch_bytes = 1024
+mtp_state_bytes = 0
+margin_bytes = 1048576
+"#;
+        let cfg = Config::parse(Path::new("/tmp/models.toml"), toml).unwrap();
+        assert_eq!(
+            cfg.models["qwen4"].resolved_turbo_alias("qwen4").as_deref(),
+            Some("qwen4:turbo")
+        );
+        assert_eq!(
+            cfg.models["minicpm5"]
+                .resolved_turbo_alias("minicpm5")
+                .as_deref(),
+            Some("minicpm5-max")
+        );
+        let reparsed = Config::parse(Path::new("/tmp/models.toml"), &cfg.to_toml()).unwrap();
+        assert!(reparsed.models["qwen4"].turbo_mode);
+        assert_eq!(reparsed.models["qwen4"].turbo_alias, None);
+        assert_eq!(
+            reparsed.models["minicpm5"].turbo_alias.as_deref(),
+            Some("minicpm5-max")
+        );
+
+        // Collision between turbo_alias and another model's fast_alias is refused.
+        let colliding = toml.replace("minicpm5-max", "qwen4:fast");
         assert!(Config::parse(Path::new("/tmp/models.toml"), &colliding).is_err());
     }
 }

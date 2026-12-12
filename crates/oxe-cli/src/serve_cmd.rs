@@ -12,26 +12,43 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use oxe_supervisor::admission;
 use oxe_supervisor::child_auth::ChildAuth;
-use oxe_supervisor::engine::{open_raw, StreamOpts, Url};
 use oxe_supervisor::lifecycle::{Lifecycle, MemorySample, Model, Policy, RequestLease};
 use oxe_supervisor::memory::MemorySource;
-use oxe_supervisor::proto::CancelToken;
 use oxe_supervisor::queue::AdmissionError;
 use oxe_supervisor::Config as LaunchConfig;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::ffi::OsString;
-use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::fmt::Write as _;
+use std::io::{self, ErrorKind, IoSlice};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type ServeBody = BoxBody<Bytes, Infallible>;
 
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UPSTREAM_HEAD: usize = 64 * 1024;
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(600);
+const POOL_IDLE_TTL: Duration = Duration::from_secs(55);
+const POOL_MAX_IDLE: usize = 4;
+const HEALTH_FRESHNESS: Duration = Duration::from_millis(1000);
+const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
+const TRANSITION_TICK_INTERVAL: Duration = Duration::from_millis(100);
+const FORWARD_HEADERS: &[(&str, &str)] = &[
+    ("x-oxe-mode", "X-Oxe-Mode"),
+    ("x-oxe-session", "X-Oxe-Session"),
+    ("x-session-id", "X-Session-Id"),
+    ("x-oxe-turn-kind", "X-Oxe-Turn-Kind"),
+    ("x-oxe-snapshot", "X-Oxe-Snapshot"),
+    ("x-oxe-state-policy", "X-Oxe-State-Policy"),
+    ("x-oxe-priority", "X-Oxe-Priority"),
+    ("idempotency-key", "Idempotency-Key"),
+];
 
 const USAGE: &str = "\
 usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote]
@@ -125,6 +142,7 @@ async fn serve(host: Arc<Host>, address: SocketAddr) -> io::Result<()> {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
         };
+        let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
         let host = host.clone();
         tokio::spawn(async move {
@@ -171,27 +189,35 @@ async fn handle(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBo
 }
 
 async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Response<ServeBody> {
-    let oxe_mode = request
-        .headers()
-        .get("x-oxe-mode")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let mut forwarded_headers: Vec<(&'static str, String)> = Vec::new();
+    let mut has_oxe_mode = false;
+    for &(lower, canonical) in FORWARD_HEADERS {
+        if let Some(value) = request
+            .headers()
+            .get(lower)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
+        {
+            if lower == "x-oxe-mode" {
+                has_oxe_mode = true;
+            }
+            forwarded_headers.push((canonical, value.to_owned()));
+        }
+    }
     let body = match read_body(request.into_body()).await {
         Ok(body) => body,
         Err(error) => return error_response(error),
     };
-    let model = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) => match value.get("model").and_then(Value::as_str) {
-            Some(model) => model.to_string(),
-            None => {
-                return openai_error(
-                    StatusCode::BAD_REQUEST,
-                    "the request has no model field".into(),
-                    "invalid_request_error",
-                    "missing_model",
-                )
-            }
-        },
+    let model = match extract_model(&body) {
+        Ok(Some(model)) => model,
+        Ok(None) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "the request has no model field".into(),
+                "invalid_request_error",
+                "missing_model",
+            )
+        }
         Err(error) => {
             return openai_error(
                 StatusCode::BAD_REQUEST,
@@ -209,6 +235,9 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             "model_not_found",
         );
     };
+    if !has_oxe_mode && host.is_turbo_alias(&model) {
+        forwarded_headers.push(("X-Oxe-Mode", "turbo".to_string()));
+    }
     let active = match host.acquire(&base_id).await {
         Ok(active) => active,
         Err(ServeError::Busy) => return busy_response(),
@@ -229,54 +258,126 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             )
         }
     };
-    let (send, mut receive) = tokio::sync::mpsc::channel::<Upstream>(16);
-    let cancel = CancelToken::new();
-    let worker_cancel = cancel.clone();
     let endpoint = host.endpoints[&base_id].clone();
-    tokio::task::spawn_blocking(move || {
-        upstream(active, endpoint, path, oxe_mode, body, send, worker_cancel);
-    });
-    let first = match receive.recv().await {
-        Some(first) => first,
-        None => {
+    let req_head = match build_upstream_head(
+        &path,
+        endpoint.port,
+        &endpoint.token,
+        &forwarded_headers,
+        body.len(),
+    ) {
+        Ok(head) => head,
+        Err(message) => {
             return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "the engine closed the response before its headers".into(),
-                "server_error",
-                "engine_stream_failed",
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                "invalid_request",
             )
         }
     };
-    let (status, content_type) = match first {
-        Upstream::Head {
-            status,
-            content_type,
-        } => (status, content_type),
-        Upstream::Failed(message) => {
+    let opened = match open_upstream(
+        &host.pool,
+        endpoint.port,
+        active.pid,
+        req_head.as_bytes(),
+        &body,
+    )
+    .await
+    {
+        Ok(opened) => opened,
+        Err(message) => {
+            host.clear_healthy();
             return openai_error(
                 StatusCode::BAD_GATEWAY,
                 message,
                 "server_error",
                 "engine_unavailable",
-            )
-        }
-        Upstream::Chunk(_) => {
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "the engine sent body bytes before its headers".into(),
-                "server_error",
-                "engine_stream_failed",
-            )
+            );
         }
     };
-    let stream = futures_util::stream::unfold(receive, |mut receive| async move {
+    host.record_healthy(active.pid, Instant::now());
+    let status = opened.status;
+    let content_type = opened.content_type;
+    let state = UpstreamStream {
+        stream: Some(opened.stream),
+        decoder: opened.decoder,
+        pending: opened.pending,
+        buf: vec![0u8; 16 * 1024],
+        keep_alive: opened.keep_alive,
+        port: endpoint.port,
+        pid: active.pid,
+        pool: host.pool.clone(),
+        host: host.clone(),
+        active: Some(active),
+        finished: false,
+    };
+    let stream = futures_util::stream::unfold(state, |mut state| async move {
+        if state.finished {
+            return None;
+        }
         loop {
-            match receive.recv().await {
-                Some(Upstream::Chunk(bytes)) => {
-                    return Some((Ok::<_, Infallible>(Frame::data(bytes)), receive))
+            if !state.pending.is_empty() {
+                let pending = std::mem::take(&mut state.pending);
+                let mut out = Vec::new();
+                if state.decoder.feed(&pending, &mut out).is_err() {
+                    state.finish_error();
+                    return None;
                 }
-                Some(Upstream::Head { .. }) | Some(Upstream::Failed(_)) => continue,
-                None => return None,
+                if state.decoder.done() {
+                    state.finish_clean();
+                }
+                if !out.is_empty() {
+                    return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
+                }
+                if state.finished {
+                    return None;
+                }
+            }
+            if state.decoder.done() {
+                state.finish_clean();
+                return None;
+            }
+            let read = {
+                let Some(stream) = state.stream.as_ref() else {
+                    state.finish_error();
+                    return None;
+                };
+                tokio::time::timeout(
+                    UPSTREAM_SILENCE_TIMEOUT,
+                    read_stream(stream, &mut state.buf),
+                )
+                .await
+            };
+            match read {
+                Ok(Ok(0)) => {
+                    if state.decoder.complete() {
+                        state.finish_clean();
+                    } else {
+                        state.finish_error();
+                    }
+                    return None;
+                }
+                Ok(Ok(n)) => {
+                    let mut out = Vec::new();
+                    if state.decoder.feed(&state.buf[..n], &mut out).is_err() {
+                        state.finish_error();
+                        return None;
+                    }
+                    if state.decoder.done() {
+                        state.finish_clean();
+                    }
+                    if !out.is_empty() {
+                        return Some((Ok::<_, Infallible>(Frame::data(Bytes::from(out))), state));
+                    }
+                    if state.finished {
+                        return None;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    state.finish_error();
+                    return None;
+                }
             }
         }
     });
@@ -291,82 +392,891 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         .unwrap_or_else(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "invalid response"))
 }
 
-enum Upstream {
-    Head {
-        status: u16,
-        content_type: Option<String>,
-    },
-    Chunk(Bytes),
-    Failed(String),
+// ---- Lightweight zero-DOM JSON `"model"` extractor ----
+
+/// Extract the top-level `"model"` string field from a JSON request body without building a
+/// `serde_json::Value` DOM for the entire payload. Validates full RFC 8259 syntax so malformed
+/// requests still return `400 invalid_json`, and matches `Value::get("model").and_then(as_str)`
+/// (last duplicate key wins; non-string or non-object returns `Ok(None)`).
+fn extract_model(body: &[u8]) -> Result<Option<String>, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    let mut scanner = JsonScanner {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    scanner.skip_ws();
+    let model = if scanner.peek() == Some(b'{') {
+        scanner.scan_root_object()?
+    } else {
+        scanner.skip_value(0)?;
+        None
+    };
+    scanner.skip_ws();
+    if scanner.pos != scanner.bytes.len() {
+        return Err("trailing characters".into());
+    }
+    Ok(model)
 }
 
-fn upstream(
-    active: Active,
-    endpoint: Endpoint,
-    path: String,
-    oxe_mode: Option<String>,
-    body: Vec<u8>,
-    send: tokio::sync::mpsc::Sender<Upstream>,
-    cancel: CancelToken,
-) {
-    let url = Url {
-        host: "127.0.0.1".into(),
-        port: endpoint.port,
-        base_path: String::new(),
-    };
-    let mut headers = vec![("Authorization", format!("Bearer {}", endpoint.token))];
-    if let Some(mode) = oxe_mode {
-        headers.push(("X-Oxe-Mode", mode));
+struct JsonScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
     }
-    let opts = StreamOpts {
-        connect_timeout_ms: 5_000,
-        silence_limit_ms: 600_000,
-    };
-    let mut response = match open_raw(&url, &path, &headers, &body, &opts, &cancel) {
-        Ok(response) => response,
-        Err(error) => {
-            let _ = send.blocking_send(Upstream::Failed(error.message));
-            return;
-        }
-    };
-    let content_type = response
-        .headers
-        .iter()
-        .find(|(name, _)| name == "content-type")
-        .map(|(_, value)| value.clone());
-    if send
-        .blocking_send(Upstream::Head {
-            status: response.status,
-            content_type,
-        })
-        .is_err()
-    {
-        cancel.cancel();
-        return;
-    }
-    loop {
-        match response.read_chunk() {
-            Ok(Some(bytes)) => {
-                if send
-                    .blocking_send(Upstream::Chunk(Bytes::from(bytes)))
-                    .is_err()
-                {
-                    // The client went away: close the upstream socket so the engine cancels
-                    // its generation instead of writing into a dead stream.
-                    cancel.cancel();
-                    return;
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                if !cancel.is_cancelled() {
-                    let _ = send.blocking_send(Upstream::Failed(error.message));
-                }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
                 break;
             }
         }
     }
-    drop(active);
+
+    fn scan_root_object(&mut self) -> Result<Option<String>, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut model: Option<String> = None;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(None);
+        }
+        loop {
+            self.skip_ws();
+            let (raw_key, key_esc) = self.scan_string_slice()?;
+            let is_model = if !key_esc {
+                raw_key == "\"model\""
+            } else {
+                decode_json_string(raw_key, true)? == "model"
+            };
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected `:` after object key".into());
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if is_model {
+                if self.peek() == Some(b'"') {
+                    let (raw_val, val_esc) = self.scan_string_slice()?;
+                    model = Some(decode_json_string(raw_val, val_esc)?);
+                } else {
+                    self.skip_value(1)?;
+                    model = None;
+                }
+            } else {
+                self.skip_value(1)?;
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(model);
+                }
+                _ => return Err("expected `,` or `}` in object".into()),
+            }
+        }
+    }
+
+    fn scan_string_slice(&mut self) -> Result<(&'a str, bool), String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected string".into());
+        }
+        let start = self.pos;
+        self.pos += 1;
+        let mut escaped = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok((&self.text[start..self.pos], escaped));
+                }
+                b'\\' => {
+                    escaped = true;
+                    self.pos += 1;
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| "EOF while parsing a string escape".to_string())?;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.pos += 1;
+                        }
+                        b'u' => {
+                            self.pos += 1;
+                            let code = self.read_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err("lone leading surrogate in hex escape".into());
+                                }
+                                self.pos += 2;
+                                let low = self.read_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid trailing surrogate in hex escape".into());
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err("lone trailing surrogate in hex escape".into());
+                            }
+                        }
+                        _ => return Err("invalid escape sequence".into()),
+                    }
+                }
+                0x00..=0x1F => return Err("control character found in string".into()),
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Err("EOF while parsing a string".into())
+    }
+
+    fn read_hex4(&mut self) -> Result<u16, String> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "EOF while parsing unicode escape".to_string())?;
+        let mut val = 0u16;
+        for &b in slice {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("invalid unicode escape".into()),
+            };
+            val = (val << 4) | digit;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > 128 {
+            return Err("recursion limit exceeded".into());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                self.scan_string_slice()?;
+                Ok(())
+            }
+            Some(b'{') => self.skip_object(depth + 1),
+            Some(b'[') => self.skip_array(depth + 1),
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            Some(_) => Err("expected value".into()),
+            None => Err("EOF while parsing a value".into()),
+        }
+    }
+
+    fn skip_object(&mut self, depth: usize) -> Result<(), String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            self.scan_string_slice()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected `:` after object key".into());
+            }
+            self.pos += 1;
+            self.skip_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err("expected `,` or `}` in object".into()),
+            }
+        }
+    }
+
+    fn skip_array(&mut self, depth: usize) -> Result<(), String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_value(depth)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err("expected `,` or `]` in array".into()),
+            }
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err("invalid literal".into())
+        }
+    }
+
+    fn skip_number(&mut self) -> Result<(), String> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err("leading zero in number".into());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid number".into()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err("expected digit after decimal point".into());
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err("expected digit in exponent".into());
+            }
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_json_string(raw: &str, escaped: bool) -> Result<String, String> {
+    if !escaped {
+        Ok(raw[1..raw.len() - 1].to_string())
+    } else {
+        serde_json::from_str::<String>(raw).map_err(|e| e.to_string())
+    }
+}
+
+// ---- Async HTTP/1.1 Keep-Alive Backend Proxy Pool ----
+
+struct PooledConn {
+    stream: tokio::net::TcpStream,
+    idle_since: Instant,
+}
+
+#[derive(Default)]
+struct UpstreamPool {
+    inner: Mutex<BTreeMap<(u16, u32), Vec<PooledConn>>>,
+}
+
+impl UpstreamPool {
+    fn take(&self, port: u16, pid: u32) -> Option<tokio::net::TcpStream> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.get_mut(&(port, pid))?;
+        while let Some(conn) = list.pop() {
+            if conn.idle_since.elapsed() >= POOL_IDLE_TTL {
+                continue;
+            }
+            if socket_is_idle_open(&conn.stream) {
+                return Some(conn.stream);
+            }
+        }
+        None
+    }
+
+    fn put(&self, port: u16, pid: u32, stream: tokio::net::TcpStream) {
+        if !socket_is_idle_open(&stream) {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop any entries belonging to an older child pid on the same port.
+        map.retain(|&(p, old_pid), _| p != port || old_pid == pid);
+        let list = map.entry((port, pid)).or_default();
+        if list.len() < POOL_MAX_IDLE {
+            list.push(PooledConn {
+                stream,
+                idle_since: Instant::now(),
+            });
+        }
+    }
+
+    fn clear(&self) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.clear();
+    }
+}
+
+/// Non-blocking check that an idle keep-alive socket has neither EOF nor stray unread bytes.
+fn socket_is_idle_open(stream: &tokio::net::TcpStream) -> bool {
+    let mut probe = [0u8; 1];
+    matches!(
+        stream.try_read(&mut probe),
+        Err(ref e) if e.kind() == ErrorKind::WouldBlock
+    )
+}
+
+fn build_upstream_head(
+    path: &str,
+    port: u16,
+    token: &str,
+    headers: &[(&str, String)],
+    body_len: usize,
+) -> Result<String, String> {
+    if !path.starts_with('/') || path.bytes().any(|b| b <= b' ') {
+        return Err("invalid upstream request path".into());
+    }
+    let mut head = String::with_capacity(256);
+    let _ = write!(
+        head,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nAuthorization: Bearer {token}\r\nContent-Length: {body_len}\r\n"
+    );
+    for (name, value) in headers {
+        if value.contains(['\r', '\n']) {
+            return Err("invalid request header value".into());
+        }
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    head.push_str("\r\n");
+    Ok(head)
+}
+
+struct UpstreamOpen {
+    stream: tokio::net::TcpStream,
+    status: u16,
+    content_type: Option<String>,
+    decoder: BodyDecoder,
+    pending: Vec<u8>,
+    keep_alive: bool,
+}
+
+struct UpstreamStream {
+    stream: Option<tokio::net::TcpStream>,
+    decoder: BodyDecoder,
+    pending: Vec<u8>,
+    buf: Vec<u8>,
+    keep_alive: bool,
+    port: u16,
+    pid: u32,
+    pool: Arc<UpstreamPool>,
+    host: Arc<Host>,
+    active: Option<Active>,
+    finished: bool,
+}
+
+impl UpstreamStream {
+    fn finish_clean(&mut self) {
+        self.finished = true;
+        if self.keep_alive && self.decoder.clean_eof() {
+            if let Some(stream) = self.stream.take() {
+                self.pool.put(self.port, self.pid, stream);
+            }
+        } else {
+            self.stream.take();
+        }
+        self.host.record_healthy(self.pid, Instant::now());
+        self.active.take();
+    }
+
+    fn finish_error(&mut self) {
+        self.finished = true;
+        self.stream.take();
+        self.active.take();
+    }
+}
+
+async fn connect_upstream(port: u16) -> Result<tokio::net::TcpStream, String> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let stream = tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| format!("connecting to the engine at 127.0.0.1:{port} timed out"))?
+    .map_err(|e| format!("cannot reach the engine at 127.0.0.1:{port}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+async fn open_upstream(
+    pool: &UpstreamPool,
+    port: u16,
+    pid: u32,
+    req_head: &[u8],
+    body: &[u8],
+) -> Result<UpstreamOpen, String> {
+    let pooled = pool.take(port, pid);
+    let (stream, reused) = match pooled {
+        Some(stream) => (stream, true),
+        None => (connect_upstream(port).await?, false),
+    };
+    match exchange_head(stream, req_head, body).await {
+        Ok(opened) => Ok(opened),
+        Err(ExchangeError::Stale) if reused => {
+            // Peer closed the idle keep-alive socket (e.g. Connection: close without header
+            // or idle timeout); transparently open one fresh socket and send once.
+            let fresh = connect_upstream(port).await?;
+            exchange_head(fresh, req_head, body)
+                .await
+                .map_err(|e| e.into_message())
+        }
+        Err(e) => Err(e.into_message()),
+    }
+}
+
+enum ExchangeError {
+    Stale,
+    Fatal(String),
+}
+
+impl ExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            ExchangeError::Stale => {
+                "the engine closed the connection before the response headers".into()
+            }
+            ExchangeError::Fatal(msg) => msg,
+        }
+    }
+}
+
+async fn exchange_head(
+    stream: tokio::net::TcpStream,
+    req_head: &[u8],
+    body: &[u8],
+) -> Result<UpstreamOpen, ExchangeError> {
+    match tokio::time::timeout(
+        UPSTREAM_SILENCE_TIMEOUT,
+        write_all_vectored(&stream, req_head, body),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::WriteZero
+            ) =>
+        {
+            return Err(ExchangeError::Stale);
+        }
+        Ok(Err(e)) => {
+            return Err(ExchangeError::Fatal(format!("request write failed: {e}")));
+        }
+        Err(_) => {
+            return Err(ExchangeError::Fatal(
+                "timed out writing request to the engine".into(),
+            ));
+        }
+    }
+
+    let mut acc = Vec::with_capacity(512);
+    loop {
+        let (head_bytes, rest) = read_response_head(&stream, &mut acc).await?;
+        let parsed = parse_response_head(&head_bytes).map_err(ExchangeError::Fatal)?;
+        if (100..200).contains(&parsed.status) && parsed.status != 101 {
+            // Skip interim 1xx informational responses (e.g. 100 Continue).
+            acc = rest;
+            continue;
+        }
+        let framing = framing_of(parsed.status, &parsed.headers).map_err(ExchangeError::Fatal)?;
+        let content_type = header(&parsed.headers, "content-type").map(str::to_owned);
+        let keep_alive = can_keep_alive(parsed.http11, framing, &parsed.headers);
+        return Ok(UpstreamOpen {
+            stream,
+            status: parsed.status,
+            content_type,
+            decoder: BodyDecoder::new(framing),
+            pending: rest,
+            keep_alive,
+        });
+    }
+}
+
+async fn write_all_vectored(
+    stream: &tokio::net::TcpStream,
+    head: &[u8],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut head_off = 0usize;
+    let mut body_off = 0usize;
+    while head_off < head.len() || body_off < body.len() {
+        stream.writable().await?;
+        let res = if head_off < head.len() && body_off < body.len() {
+            let slices = [
+                IoSlice::new(&head[head_off..]),
+                IoSlice::new(&body[body_off..]),
+            ];
+            stream.try_write_vectored(&slices)
+        } else if head_off < head.len() {
+            stream.try_write(&head[head_off..])
+        } else {
+            stream.try_write(&body[body_off..])
+        };
+        match res {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "the engine closed the connection",
+                ))
+            }
+            Ok(n) => {
+                let head_rem = head.len() - head_off;
+                if n <= head_rem {
+                    head_off += n;
+                } else {
+                    head_off = head.len();
+                    body_off += n - head_rem;
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn read_stream(stream: &tokio::net::TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        stream.readable().await?;
+        match stream.try_read(buf) {
+            Ok(n) => return Ok(n),
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn read_response_head(
+    stream: &tokio::net::TcpStream,
+    acc: &mut Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>), ExchangeError> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = find_bytes(acc, b"\r\n\r\n") {
+            let rest = acc.split_off(pos + 4);
+            acc.truncate(pos);
+            let head = std::mem::take(acc);
+            return Ok((head, rest));
+        }
+        if acc.len() > MAX_UPSTREAM_HEAD {
+            return Err(ExchangeError::Fatal(
+                "engine response head is too large".into(),
+            ));
+        }
+        let read =
+            tokio::time::timeout(UPSTREAM_SILENCE_TIMEOUT, read_stream(stream, &mut chunk)).await;
+        match read {
+            Ok(Ok(0)) => {
+                if acc.is_empty() {
+                    return Err(ExchangeError::Stale);
+                }
+                return Err(ExchangeError::Fatal(
+                    "the engine closed the connection before the response headers".into(),
+                ));
+            }
+            Ok(Ok(n)) => acc.extend_from_slice(&chunk[..n]),
+            Ok(Err(e))
+                if acc.is_empty()
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) =>
+            {
+                return Err(ExchangeError::Stale);
+            }
+            Ok(Err(e)) => return Err(ExchangeError::Fatal(format!("connection read failed: {e}"))),
+            Err(_) => {
+                return Err(ExchangeError::Fatal(format!(
+                    "no bytes from the engine for {} ms",
+                    UPSTREAM_SILENCE_TIMEOUT.as_millis()
+                )))
+            }
+        }
+    }
+}
+
+struct ParsedHead {
+    http11: bool,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+fn parse_response_head(head: &[u8]) -> Result<ParsedHead, String> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let status = parts.next().and_then(|s| s.parse::<u16>().ok());
+    if !version.starts_with("HTTP/") {
+        return Err(format!("malformed status line: {status_line:?}"));
+    }
+    let http11 = version == "HTTP/1.1";
+    let status = status.ok_or_else(|| format!("malformed status line: {status_line:?}"))?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        match line.split_once(':') {
+            Some((name, value)) => {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            }
+            None => return Err(format!("malformed header line: {line:?}")),
+        }
+    }
+    Ok(ParsedHead {
+        http11,
+        status,
+        headers,
+    })
+}
+
+fn header<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
+    headers
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Eof,
+    Length(usize),
+    Chunked,
+}
+
+fn framing_of(status: u16, headers: &[(String, String)]) -> Result<Framing, String> {
+    if matches!(status, 204 | 304) || (100..200).contains(&status) {
+        return Ok(Framing::Length(0));
+    }
+    if let Some(te) = header(headers, "transfer-encoding") {
+        if te.to_ascii_lowercase().contains("chunked") {
+            return Ok(Framing::Chunked);
+        }
+    }
+    match header(headers, "content-length") {
+        Some(cl) => cl
+            .parse::<usize>()
+            .map(Framing::Length)
+            .map_err(|_| format!("bad content-length: {cl:?}")),
+        None => Ok(Framing::Eof),
+    }
+}
+
+fn can_keep_alive(http11: bool, framing: Framing, headers: &[(String, String)]) -> bool {
+    if framing == Framing::Eof {
+        return false;
+    }
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for (name, value) in headers {
+        if name == "connection" {
+            for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+                if token == "close" {
+                    has_close = true;
+                } else if token == "keep-alive" {
+                    has_keep_alive = true;
+                }
+            }
+        }
+    }
+    if has_close {
+        false
+    } else {
+        http11 || has_keep_alive
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    Size,
+    Data(usize),
+    DataEnd,
+    Trailer,
+}
+
+struct BodyDecoder {
+    framing: Framing,
+    chunk: ChunkState,
+    buf: Vec<u8>,
+    remaining: usize,
+    done: bool,
+    extra_trailing: bool,
+}
+
+impl BodyDecoder {
+    fn new(framing: Framing) -> Self {
+        BodyDecoder {
+            framing,
+            chunk: ChunkState::Size,
+            buf: Vec::new(),
+            remaining: match framing {
+                Framing::Length(n) => n,
+                _ => 0,
+            },
+            done: framing == Framing::Length(0),
+            extra_trailing: false,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.done
+    }
+
+    fn complete(&self) -> bool {
+        self.done || self.framing == Framing::Eof
+    }
+
+    fn clean_eof(&self) -> bool {
+        self.done && !self.extra_trailing && self.buf.is_empty() && self.framing != Framing::Eof
+    }
+
+    fn feed(&mut self, raw: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        if self.done {
+            if !raw.is_empty() {
+                self.extra_trailing = true;
+            }
+            return Ok(());
+        }
+        match self.framing {
+            Framing::Eof => out.extend_from_slice(raw),
+            Framing::Length(_) => {
+                let n = raw.len().min(self.remaining);
+                out.extend_from_slice(&raw[..n]);
+                self.remaining -= n;
+                if raw.len() > n {
+                    self.extra_trailing = true;
+                }
+                self.done = self.remaining == 0;
+            }
+            Framing::Chunked => {
+                self.buf.extend_from_slice(raw);
+                self.decode_chunked(out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_chunked(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        loop {
+            match self.chunk {
+                ChunkState::Size => {
+                    let pos = match find_bytes(&self.buf, b"\r\n") {
+                        Some(p) => p,
+                        None if self.buf.len() > MAX_UPSTREAM_HEAD => {
+                            return Err("chunk size line too long".into())
+                        }
+                        None => return Ok(()),
+                    };
+                    let line = String::from_utf8_lossy(&self.buf[..pos]).into_owned();
+                    let size_text = line.split(';').next().unwrap_or("").trim();
+                    let size = usize::from_str_radix(size_text, 16)
+                        .map_err(|_| format!("bad chunk size {size_text:?}"))?;
+                    self.buf.drain(..pos + 2);
+                    self.chunk = if size == 0 {
+                        ChunkState::Trailer
+                    } else {
+                        ChunkState::Data(size)
+                    };
+                }
+                ChunkState::Data(rem) => {
+                    if self.buf.is_empty() {
+                        return Ok(());
+                    }
+                    let n = rem.min(self.buf.len());
+                    out.extend_from_slice(&self.buf[..n]);
+                    self.buf.drain(..n);
+                    self.chunk = if n == rem {
+                        ChunkState::DataEnd
+                    } else {
+                        ChunkState::Data(rem - n)
+                    };
+                }
+                ChunkState::DataEnd => {
+                    if self.buf.len() < 2 {
+                        return Ok(());
+                    }
+                    if &self.buf[..2] != b"\r\n" {
+                        return Err("missing CRLF after chunk data".into());
+                    }
+                    self.buf.drain(..2);
+                    self.chunk = ChunkState::Size;
+                }
+                ChunkState::Trailer => {
+                    if self.buf.len() < 2 {
+                        return Ok(());
+                    }
+                    if self.buf.starts_with(b"\r\n") {
+                        self.buf.drain(..2);
+                        self.done = true;
+                        if !self.buf.is_empty() {
+                            self.extra_trailing = true;
+                        }
+                        return Ok(());
+                    }
+                    match find_bytes(&self.buf, b"\r\n\r\n") {
+                        Some(p) => {
+                            self.buf.drain(..p + 4);
+                            self.done = true;
+                            if !self.buf.is_empty() {
+                                self.extra_trailing = true;
+                            }
+                            return Ok(());
+                        }
+                        None if self.buf.len() > MAX_UPSTREAM_HEAD => {
+                            return Err("chunk trailer too long".into())
+                        }
+                        None => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 async fn read_body(mut body: Incoming) -> Result<Vec<u8>, ServeError> {
@@ -400,6 +1310,31 @@ struct Endpoint {
 
 struct Active {
     _lease: RequestLease,
+    pid: u32,
+    host: Arc<Host>,
+}
+
+impl Active {
+    fn new(lease: RequestLease, pid: u32, host: Arc<Host>) -> Self {
+        host.active_requests.fetch_add(1, Ordering::AcqRel);
+        Self {
+            _lease: lease,
+            pid,
+            host,
+        }
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.host.active_requests.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum TickOutcome {
+    Stop,
+    Ready,
+    Transitioning,
 }
 
 trait Probe: Send + Sync {
@@ -455,14 +1390,19 @@ struct Host {
     cfg: Config,
     binary: PathBuf,
     models: BTreeMap<String, Model>,
-    /// Maps each configured `:fast` alias to its base model id (zero-reload routing).
+    /// Maps each configured `:fast` or `:turbo` alias to its base model id (zero-reload routing).
     route_base: BTreeMap<String, String>,
+    /// Configured `:turbo` aliases that auto-inject `X-Oxe-Mode: turbo` when not set by client.
+    turbo_aliases: BTreeSet<String>,
     endpoints: BTreeMap<String, Endpoint>,
     _auths: Vec<ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
     gate: oxe_supervisor::lifecycle::RequestGate,
     probe: Box<dyn Probe>,
     agent: ureq::Agent,
+    pool: Arc<UpstreamPool>,
+    last_healthy: Mutex<Option<(u32, Instant)>>,
+    active_requests: AtomicUsize,
     ticker: AtomicBool,
 }
 
@@ -512,6 +1452,7 @@ impl Host {
             .new_agent();
         let mut models = BTreeMap::new();
         let mut route_base = BTreeMap::new();
+        let mut turbo_aliases = BTreeSet::new();
         let mut endpoints = BTreeMap::new();
         let mut auths = Vec::new();
         // The child runs with a cleared environment. Forward only the harmless base it needs
@@ -545,6 +1486,16 @@ impl Host {
                 }
                 route_base.insert(fa.clone(), id.clone());
             }
+            let turbo_alias = model.resolved_turbo_alias(id);
+            if let Some(ref ta) = turbo_alias {
+                if cfg.models.contains_key(ta) || route_base.contains_key(ta) {
+                    return Err(format!(
+                        "models.{id}: turbo alias {ta:?} collides with another model id"
+                    ));
+                }
+                route_base.insert(ta.clone(), id.clone());
+                turbo_aliases.insert(ta.clone());
+            }
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
@@ -563,12 +1514,16 @@ impl Host {
             binary,
             models,
             route_base,
+            turbo_aliases,
             endpoints,
             _auths: auths,
             lifecycle: Mutex::new(lifecycle),
             gate,
             probe,
             agent,
+            pool: Arc::new(UpstreamPool::default()),
+            last_healthy: Mutex::new(None),
+            active_requests: AtomicUsize::new(0),
             ticker: AtomicBool::new(false),
         })
     }
@@ -579,6 +1534,28 @@ impl Host {
         } else {
             self.route_base.get(requested).map(String::as_str)
         }
+    }
+
+    fn is_turbo_alias(&self, requested: &str) -> bool {
+        self.turbo_aliases.contains(requested)
+    }
+
+    fn record_healthy(&self, pid: u32, now: Instant) {
+        if pid == 0 {
+            return;
+        }
+        *self.last_healthy.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, now));
+    }
+
+    fn clear_healthy(&self) {
+        *self.last_healthy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn is_freshly_healthy(&self, pid: u32, now: Instant) -> bool {
+        let guard = self.last_healthy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_some_and(|(last_pid, at)| {
+            last_pid == pid && now.saturating_duration_since(at) < HEALTH_FRESHNESS
+        })
     }
 
     fn health_body(&self) -> Value {
@@ -612,6 +1589,9 @@ impl Host {
             if let Some(fa) = model.resolved_fast_alias(id) {
                 data.push(row(&fa, model));
             }
+            if let Some(ta) = model.resolved_turbo_alias(id) {
+                data.push(row(&ta, model));
+            }
         }
         json!({"object": "list", "data": data})
     }
@@ -628,6 +1608,19 @@ impl Host {
                 AdmissionError::Full => ServeError::Busy,
                 AdmissionError::Closed => ServeError::Engine("engine queue is closed".into()),
             })?;
+        // Hot path: when the requested base model is already resident and was confirmed healthy
+        // within HEALTH_FRESHNESS (1000 ms), skip spawn_blocking, /proc reads, and GET /health.
+        {
+            let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let status = lifecycle.status();
+            if status.state == oxe_supervisor::State::Ready && status.model == Some(id) {
+                if let Some(pid) = status.pid {
+                    if self.is_freshly_healthy(pid, Instant::now()) {
+                        return Ok(Active::new(lease, pid, self.clone()));
+                    }
+                }
+            }
+        }
         let host = self.clone();
         let id = id.to_string();
         tokio::task::spawn_blocking(move || host.install(&id, lease))
@@ -638,10 +1631,23 @@ impl Host {
     fn install(self: &Arc<Self>, id: &str, lease: RequestLease) -> Result<Active, ServeError> {
         let model = self.models.get(id).cloned().ok_or(ServeError::Unknown)?;
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let already_ready = {
+            let status = lifecycle.status();
+            status.state == oxe_supervisor::State::Ready && status.model == Some(id)
+        };
+        let host_sample = if already_ready {
+            // `load_reserved` returns Ok(()) without inspecting the memory sample when already
+            // Ready on the same model; skip the redundant host /proc read.
+            Err(io::Error::other("resident model re-check"))
+        } else {
+            self.pool.clear();
+            self.clear_healthy();
+            self.probe.host()
+        };
         lifecycle
-            .load_reserved(lease, model, Instant::now(), self.probe.host())
+            .load_reserved(lease, model, Instant::now(), host_sample)
             .map_err(|error| ServeError::Engine(error.to_string()))?;
-        loop {
+        let pid = loop {
             let pid = lifecycle.status().pid;
             let current = lifecycle.status().model.map(str::to_owned);
             let healthy = || self.health(current.as_deref());
@@ -654,21 +1660,24 @@ impl Host {
             let _ = lifecycle.poll(Instant::now(), sample, healthy);
             let status = lifecycle.status();
             if status.state == oxe_supervisor::State::Ready && status.model == Some(id) {
-                break;
+                break status.pid.unwrap_or(0);
             }
             if matches!(
                 status.state,
                 oxe_supervisor::State::Stopped | oxe_supervisor::State::Failed
             ) {
+                self.pool.clear();
+                self.clear_healthy();
                 return Err(ServeError::Engine(describe(&status)));
             }
             std::thread::sleep(Duration::from_millis(20));
-        }
+        };
+        self.record_healthy(pid, Instant::now());
         let lease = lifecycle
             .take_ready_request()
             .ok_or_else(|| ServeError::Engine("engine ready without its load lease".into()))?;
         self.start_ticker();
-        Ok(Active { _lease: lease })
+        Ok(Active::new(lease, pid, self.clone()))
     }
 
     fn start_ticker(self: &Arc<Self>) {
@@ -677,19 +1686,33 @@ impl Host {
         }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut interval = IDLE_TICK_INTERVAL;
             loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(interval).await;
                 let Some(host) = weak.upgrade() else { break };
-                if !host.tick() {
-                    host.ticker.store(false, Ordering::SeqCst);
-                    break;
+                // Skip blocking procfs/HTTP probes while a request is actively streaming so we
+                // never perturb decode or occupy Tokio worker threads.
+                if host.active_requests.load(Ordering::Acquire) > 0 {
+                    interval = IDLE_TICK_INTERVAL;
+                    continue;
+                }
+                let tick_host = host.clone();
+                match tokio::task::spawn_blocking(move || tick_host.tick()).await {
+                    Ok(TickOutcome::Stop) => break,
+                    Ok(TickOutcome::Ready) => interval = IDLE_TICK_INTERVAL,
+                    Ok(TickOutcome::Transitioning) => interval = TRANSITION_TICK_INTERVAL,
+                    Err(_) => {
+                        host.ticker.store(false, Ordering::SeqCst);
+                        break;
+                    }
                 }
             }
         });
     }
 
-    /// One memory/health poll while a child exists. Returns false once nothing is owned.
-    fn tick(&self) -> bool {
+    /// One memory/health poll while a child exists. Runs on `spawn_blocking`, never on a Tokio
+    /// worker thread. Clears `ticker` under the lifecycle lock before returning `Stop`.
+    fn tick(&self) -> TickOutcome {
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let status = lifecycle.status();
         if status.pid.is_none()
@@ -698,17 +1721,50 @@ impl Host {
                 oxe_supervisor::State::Stopped | oxe_supervisor::State::Failed
             )
         {
-            return false;
+            self.pool.clear();
+            self.clear_healthy();
+            self.ticker.store(false, Ordering::SeqCst);
+            return TickOutcome::Stop;
         }
         let current = status.model.map(str::to_owned);
         let pid = status.pid;
-        let healthy = || self.health(current.as_deref());
+        let mut probed_ok = false;
+        let healthy = || {
+            let res = self.health(current.as_deref());
+            if matches!(res, Ok(true)) {
+                probed_ok = true;
+            }
+            res
+        };
         let sample = match pid {
             Some(pid) => self.probe.child(pid),
             None => self.probe.host(),
         };
-        let _ = lifecycle.poll(Instant::now(), sample, healthy);
-        true
+        let now = Instant::now();
+        let _ = lifecycle.poll(now, sample, healthy);
+        let after = lifecycle.status();
+        if after.state == oxe_supervisor::State::Ready {
+            if probed_ok {
+                if let Some(pid) = after.pid {
+                    self.record_healthy(pid, now);
+                }
+            }
+            TickOutcome::Ready
+        } else if after.pid.is_none()
+            && matches!(
+                after.state,
+                oxe_supervisor::State::Stopped | oxe_supervisor::State::Failed
+            )
+        {
+            self.pool.clear();
+            self.clear_healthy();
+            self.ticker.store(false, Ordering::SeqCst);
+            TickOutcome::Stop
+        } else {
+            self.pool.clear();
+            self.clear_healthy();
+            TickOutcome::Transitioning
+        }
     }
 
     fn health(&self, id: Option<&str>) -> io::Result<bool> {
@@ -737,6 +1793,8 @@ impl Host {
     /// stop path (TERM, grace, KILL, wait) to completion. The deadline bounds a child that
     /// refuses to die, so the parent-death signal is the last resort, never the first.
     fn shutdown(&self) -> io::Result<()> {
+        self.pool.clear();
+        self.clear_healthy();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         lifecycle.shutdown(Instant::now())?;
@@ -1127,6 +2185,8 @@ mod tests {
                 },
                 fast_alias: None,
                 fast_mode: true,
+                turbo_alias: None,
+                turbo_mode: false,
             },
         );
 
@@ -1157,6 +2217,367 @@ mod tests {
             "missing --fast-alias demo:fast in {args:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turbo_alias_maps_to_base_id_and_advertises_in_models() {
+        use super::Host;
+        use crate::models_cmd::{Budget, Config, ModelConfig};
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0511-serve-turbo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let weights = dir.join("demo.gguf");
+        std::fs::write(&weights, b"synthetic weights").unwrap();
+        let bin = dir.join("oxe-server");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        let mut cfg = Config::empty(dir.join("models.toml"));
+        cfg.binary = Some(bin);
+        cfg.models.insert(
+            "demo".into(),
+            ModelConfig {
+                model: weights,
+                arguments: vec!["--engine".into(), "stub".into()],
+                context_window: 4096,
+                max_output: 1024,
+                allocation_budget: Budget {
+                    kv_bytes_per_position: 1024,
+                    scratch_bytes: 0,
+                    mtp_state_bytes: 0,
+                    margin_bytes: 1048576,
+                },
+                fast_alias: None,
+                fast_mode: true,
+                turbo_alias: None,
+                turbo_mode: true,
+            },
+        );
+
+        let host = Host::new(cfg).unwrap();
+        assert_eq!(host.resolve_base("demo"), Some("demo"));
+        assert_eq!(host.resolve_base("demo:fast"), Some("demo"));
+        assert_eq!(host.resolve_base("demo:turbo"), Some("demo"));
+        assert!(host.is_turbo_alias("demo:turbo"));
+        assert!(!host.is_turbo_alias("demo:fast"));
+        assert!(!host.is_turbo_alias("demo"));
+
+        let list = host.models_body();
+        let ids: Vec<&str> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["demo", "demo:fast", "demo:turbo"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_model_matches_dom_on_complex_nested_escaped_and_invalid_json() {
+        use super::extract_model;
+        use serde_json::Value;
+
+        let dom_extract = |raw: &[u8]| -> Result<Option<String>, ()> {
+            let v: Value = serde_json::from_slice(raw).map_err(|_| ())?;
+            Ok(v.get("model").and_then(Value::as_str).map(str::to_owned))
+        };
+
+        let big_msg = "x".repeat(200_000);
+        let huge = format!(
+            r#"{{"messages":[{{"role":"system","content":"{big_msg}"}},{{"role":"user","model":"nested-wrong","content":"\"model\":\"fake\""}}],"tools":[{{"type":"function","function":{{"name":"f","parameters":{{"properties":{{"model":{{"type":"string"}}}}}}}}}}],"temperature":0.7e-1,"flag":true,"empty":null,"model":"qwen4-35b-a3b:turbo"}}"#
+        );
+
+        let valid_cases: Vec<&[u8]> = vec![
+            br#"{"model":"tiny","messages":[]}"#,
+            br#"  { "messages" : [ { "model" : "nested" } ] , "model" : "outer" }  "#,
+            br#"{"mod\u0065l": "escaped-key"}"#,
+            br#"{"model": "qwen4\u003afast\\\"\n\uD83D\uDE80"}"#,
+            br#"{"model": "first", "model": "second"}"#,
+            br#"{"model": "first", "model": null}"#,
+            br#"{"model": 123}"#,
+            br#"{"messages": []}"#,
+            br#"{}"#,
+            br#"[1, 2, 3]"#,
+            br#""just a string""#,
+            br#"true"#,
+            br#"null"#,
+            br#"{"a": -0.0, "b": 1e+10, "c": -42, "model": "num-test"}"#,
+            huge.as_bytes(),
+        ];
+
+        for case in valid_cases {
+            let expected = dom_extract(case).expect("valid JSON");
+            let actual = extract_model(case).expect("scanner must accept valid JSON");
+            assert_eq!(
+                actual,
+                expected,
+                "mismatch on {:?}",
+                &case[..case.len().min(120)]
+            );
+        }
+
+        let invalid_cases: &[&[u8]] = &[
+            b"",
+            b"   ",
+            b"{",
+            br#"{"model":"tiny",}"#,
+            br#"{"model":"tiny"} trailing"#,
+            br#"{"model":"unterminated"#,
+            br#"{"model":"bad\xescape"}"#,
+            br#"{"model":"\uD800"}"#,
+            br#"{"model":"\uDC00"}"#,
+            b"{\"model\":\"raw\nnewline\"}",
+            b"{\"model\":\"ctrl\x01char\"}",
+            br#"{"model":"tiny","n":01}"#,
+            br#"{"model":"tiny","n":1.}"#,
+            br#"{"model":"tiny","n":1e}"#,
+            br#"{"model":tru}"#,
+            &[b'{', b'"', b'm', b'"', b':', 0xFF, b'}'],
+        ];
+
+        for case in invalid_cases {
+            assert!(
+                dom_extract(case).is_err(),
+                "test case should be invalid JSON: {case:?}"
+            );
+            assert!(
+                extract_model(case).is_err(),
+                "scanner must reject invalid JSON: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_pool_reuses_keep_alive_and_recovers_from_stale_close() {
+        use super::{build_upstream_head, open_upstream, read_stream, UpstreamPool};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Keep-alive server: two sequential requests share 1 TCP connection.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = accepts.clone();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                for i in 0..2 {
+                    let mut req = Vec::new();
+                    loop {
+                        let n = read_stream(&stream, &mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req);
+                    assert!(req_str.contains("Connection: keep-alive"));
+                    assert!(req_str.contains("X-Oxe-Session: sess-42"));
+                    assert!(req_str.contains("X-Oxe-Mode: turbo"));
+                    let payload = format!("data: turn-{i}\n\n");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        payload.len(),
+                        payload
+                    );
+                    super::write_all_vectored(&stream, resp.as_bytes(), &[])
+                        .await
+                        .unwrap();
+                }
+            });
+
+            let pool = UpstreamPool::default();
+            let headers = vec![
+                ("X-Oxe-Session", "sess-42".to_string()),
+                ("X-Oxe-Mode", "turbo".to_string()),
+            ];
+            let body = br#"{"model":"demo:turbo"}"#;
+            for i in 0..2 {
+                let head =
+                    build_upstream_head("/v1/chat/completions", port, "tok", &headers, body.len())
+                        .unwrap();
+                let mut opened = open_upstream(&pool, port, 999, head.as_bytes(), body)
+                    .await
+                    .unwrap();
+                assert_eq!(opened.status, 200);
+                assert!(opened.keep_alive);
+                let mut out = Vec::new();
+                if !opened.pending.is_empty() {
+                    opened.decoder.feed(&opened.pending, &mut out).unwrap();
+                }
+                let mut tmp = [0u8; 4096];
+                while !opened.decoder.done() {
+                    let n = read_stream(&opened.stream, &mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    opened.decoder.feed(&tmp[..n], &mut out).unwrap();
+                }
+                assert_eq!(String::from_utf8(out).unwrap(), format!("data: turn-{i}\n\n"));
+                assert!(opened.decoder.clean_eof());
+                pool.put(port, 999, opened.stream);
+            }
+            server.await.unwrap();
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                1,
+                "both requests must reuse one HTTP/1.1 keep-alive connection"
+            );
+
+            // 2. Stale-close server: closes socket immediately after response without sending
+            // `Connection: close` (just like the Python fake). Second request must reconnect.
+            let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port2 = listener2.local_addr().unwrap().port();
+            let server2 = tokio::spawn(async move {
+                for i in 0..2 {
+                    let (stream, _) = listener2.accept().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = read_stream(&stream, &mut buf).await.unwrap();
+                    let payload = format!("ok-{i}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    super::write_all_vectored(&stream, resp.as_bytes(), &[])
+                        .await
+                        .unwrap();
+                    // Drop immediately without `Connection: close` header.
+                }
+            });
+
+            let pool2 = UpstreamPool::default();
+            for i in 0..2 {
+                let head = build_upstream_head("/v1/chat/completions", port2, "tok", &[], body.len())
+                    .unwrap();
+                let mut opened = open_upstream(&pool2, port2, 1001, head.as_bytes(), body)
+                    .await
+                    .unwrap();
+                let mut out = Vec::new();
+                if !opened.pending.is_empty() {
+                    opened.decoder.feed(&opened.pending, &mut out).unwrap();
+                }
+                let mut tmp = [0u8; 1024];
+                while !opened.decoder.done() {
+                    let n = read_stream(&opened.stream, &mut tmp).await.unwrap();
+                    opened.decoder.feed(&tmp[..n], &mut out).unwrap();
+                }
+                assert_eq!(String::from_utf8(out).unwrap(), format!("ok-{i}"));
+                pool2.put(port2, 1001, opened.stream);
+            }
+            server2.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn acquire_fast_path_skips_proc_probes_when_resident_and_freshly_healthy() {
+        use super::{sample, Host, Probe};
+        use crate::models_cmd::{Budget, Config, ModelConfig};
+        use oxe_supervisor::lifecycle::MemorySample;
+        use std::io;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        struct CountingProbe {
+            host_calls: Arc<AtomicUsize>,
+            child_calls: Arc<AtomicUsize>,
+        }
+        impl Probe for CountingProbe {
+            fn host(&self) -> io::Result<MemorySample> {
+                self.host_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(sample())
+            }
+            fn child(&self, _pid: u32) -> io::Result<MemorySample> {
+                self.child_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(sample())
+            }
+            fn host_memory_mode(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("oxe-v0511-fast-acq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let weights = dir.join("demo.gguf");
+        std::fs::write(&weights, b"synthetic weights").unwrap();
+
+        let mut cfg = Config::empty(dir.join("models.toml"));
+        cfg.binary = Some(PathBuf::from("/bin/sleep"));
+        cfg.models.insert(
+            "demo".into(),
+            ModelConfig {
+                model: weights,
+                arguments: vec!["60".into()],
+                context_window: 4096,
+                max_output: 1024,
+                allocation_budget: Budget {
+                    kv_bytes_per_position: 1024,
+                    scratch_bytes: 0,
+                    mtp_state_bytes: 0,
+                    margin_bytes: 1048576,
+                },
+                fast_alias: None,
+                fast_mode: false,
+                turbo_alias: None,
+                turbo_mode: false,
+            },
+        );
+
+        let mut host = Host::new(cfg).unwrap();
+        // Use synthetic memory mode (no host cgroup scope launcher) and clean /bin/sleep args.
+        let synthetic_lc = oxe_supervisor::lifecycle::Lifecycle::new(
+            host.cfg.max_waiters,
+            oxe_supervisor::lifecycle::Policy { idle_timeout: None },
+        );
+        host.gate = synthetic_lc.requests();
+        host.lifecycle = std::sync::Mutex::new(synthetic_lc);
+        host.models.get_mut("demo").unwrap().config.arguments = vec!["60".into()];
+        let host_calls = Arc::new(AtomicUsize::new(0));
+        let child_calls = Arc::new(AtomicUsize::new(0));
+        host.probe = Box::new(CountingProbe {
+            host_calls: host_calls.clone(),
+            child_calls: child_calls.clone(),
+        });
+
+        // Transition lifecycle to Ready directly via synthetic health.
+        {
+            let mut lc = host.lifecycle.lock().unwrap();
+            let m = host.models["demo"].clone();
+            lc.load(m, Instant::now(), Ok(sample())).unwrap();
+            lc.poll(Instant::now(), Ok(sample()), || Ok(true)).unwrap();
+            let pid = lc.status().pid.unwrap();
+            assert_eq!(lc.status().state, oxe_supervisor::State::Ready);
+            host.record_healthy(pid, Instant::now());
+        }
+
+        let host = Arc::new(host);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let active = host.acquire("demo").await.unwrap();
+            assert_eq!(host_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(child_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(host.active_requests.load(Ordering::SeqCst), 1);
+            drop(active);
+            assert_eq!(host.active_requests.load(Ordering::SeqCst), 0);
+        });
+
+        let _ = host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
