@@ -3,7 +3,7 @@
 //! UTF-8 hold-back, n_probs, timings.
 
 use crate::cache::PrefixCache;
-use crate::engine::{Engine, EngineError};
+use crate::engine::{Engine, EngineError, FastMode};
 use crate::sampling::{token_prob, top_probs, Sampler, SamplingParams};
 use std::time::Instant;
 use tokenizer::{StreamDecoder, Token, Tokenizer};
@@ -80,6 +80,8 @@ pub struct GenParams {
     pub tokenize_ms: f64,
     /// v0.5.4: scoped cross-turn Suffix Automaton handle (`None` for ephemeral requests or when off).
     pub sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
+    /// v0.5.10: per-request precision mode (`FastMode::Strict` by default).
+    pub fast_mode: FastMode,
 }
 
 /// LONG-APPEND (v0.1.3 #7): how far a request's prompt is in the engine state. `total` is 0 until
@@ -163,8 +165,38 @@ impl Default for GenParams {
             render_ms: 0.0,
             tokenize_ms: 0.0,
             sam_scope: None,
+            fast_mode: FastMode::Strict,
         }
     }
+}
+
+/// Collect token IDs that must remain strictly locked (`delta = 0.0`) under `FastMode::NearLossless`:
+/// `eos` / `eot` / EOG tokens plus `<|im_end|>`, `<|endoftext|>`, `<think>`, `</think>`,
+/// `<tool_call>`, and `</tool_call>` when present in the tokenizer vocabulary.
+pub fn collect_strict_tokens(tok: &Tokenizer) -> Vec<u32> {
+    let mut ids = Vec::new();
+    if let Some(eos) = tok.eos {
+        ids.push(eos);
+    }
+    if let Some(eot) = tok.eot {
+        ids.push(eot);
+    }
+    ids.extend_from_slice(tok.eog_tokens());
+    for name in [
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ] {
+        if let Some(id) = tok.token_id(name) {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +285,8 @@ pub struct Timings {
     /// the summed wall time of the checkpoints this request took on the request path, and of the
     /// state-store write of the session it cut back (`park_to_states`)
     pub ckpt_ms: f64,
+    /// v0.5.10: precision mode that ran this request (`"strict"` or `"fast"`).
+    pub mode: &'static str,
 }
 
 #[derive(Debug)]
@@ -1278,8 +1312,29 @@ impl<E: Engine> Worker<E> {
         let Some(st) = self.states.as_mut() else {
             return rep;
         };
-        let n = self.cache.tokens.len();
-        if rb == 0 || st.budget == 0 || n < st.min_tokens || self.engine.n_past() != n {
+        let full_n = self.cache.tokens.len();
+        if rb == 0 || st.budget == 0 || self.engine.n_past() != full_n {
+            rep.note = Some("nothing to write".into());
+            return rep;
+        }
+        // Never persist fast-tainted KV to disk: clamp to the deepest strict checkpoint <= taint_pos.
+        let (n, clamped_to_snap) = match self.cache.fast_taint_pos {
+            None => (full_n, false),
+            Some(taint) => match self
+                .cache
+                .snapshot_positions()
+                .into_iter()
+                .filter(|&p| p <= taint)
+                .max()
+            {
+                Some(p) if p >= st.min_tokens => (p, true),
+                _ => {
+                    rep.note = Some("skipped fast-tainted state".into());
+                    return rep;
+                }
+            },
+        };
+        if n < st.min_tokens {
             rep.note = Some("nothing to write".into());
             return rep;
         }
@@ -1294,7 +1349,7 @@ impl<E: Engine> Worker<E> {
         // audit v0.1.2 N2: a snapshot file started before the shutdown deadline may finish past it,
         // but never past this hard bound (inside the controller's 10 s unload grace)
         let file_deadline = deadline.map(|d| d + self.shutdown_file_grace);
-        let tokens = self.cache.tokens.clone();
+        let tokens = self.cache.tokens[..n].to_vec();
         let hs = chain(&st.ident.hash, &tokens);
         let head_key = snap_key(&st.ident.hash, &hs, &tokens, n);
         // nothing changed since the last complete write and its head is still listed: done (the
@@ -1407,6 +1462,16 @@ impl<E: Engine> Worker<E> {
             rep.note = Some("stopped before the head snapshot".into());
             return rep;
         }
+        let head_snap = if clamped_to_snap {
+            cps.iter().find(|c| c.0 == n).map(|c| c.3)
+        } else {
+            None
+        };
+        let head_clean = if clamped_to_snap {
+            cps.iter().find(|c| c.0 == n).is_some_and(|c| c.2)
+        } else {
+            self.cache.clean
+        };
         // the head is on disk already (an off-lock write committed it): reuse it (v0.1.3)
         let existing = prev
             .as_ref()
@@ -1416,14 +1481,14 @@ impl<E: Engine> Worker<E> {
         match existing {
             Some(h) => snaps.push(SnapRef {
                 class: "head".into(),
-                clean: self.cache.clean,
+                clean: head_clean,
                 ..h
             }),
             None => match st.write_snap_until(
                 &mut self.engine,
                 &head_key,
                 n,
-                None,
+                head_snap,
                 cancel,
                 file_deadline,
             ) {
@@ -1433,7 +1498,7 @@ impl<E: Engine> Worker<E> {
                         class: "head".into(),
                         key: head_key.clone(),
                         c,
-                        clean: self.cache.clean,
+                        clean: head_clean,
                         bytes,
                     });
                     rep.bytes += bytes;
@@ -1564,7 +1629,7 @@ impl<E: Engine> Worker<E> {
         use crate::state_store::{
             chain, snap_key, thin_max, Manifest, SnapRef, Staged, BLOCK, STAGE_MAX_BLOCKS,
         };
-        if !self.offlock {
+        if !self.offlock || self.cache.fast_taint_pos.is_some() {
             return None;
         }
         let rb = self.engine.kv_row_bytes();
@@ -1941,11 +2006,16 @@ impl<E: Engine> Worker<E> {
     /// message resumes there). The next `prepare` then does not park; a later request finds the
     /// session through the session-cache lookup. Off unless `--park-disk-min-bytes` and
     /// `--session-cache` are set. Returns the number of entries written.
+    #[allow(dead_code)]
     pub(crate) fn park_large(&mut self, prompt: &[Token]) -> usize {
+        self.park_large_for(prompt, false)
+    }
+
+    pub(crate) fn park_large_for(&mut self, prompt: &[Token], allow_fast_taint: bool) -> usize {
         if self.cache.park_disk_min == 0 || self.sessions.is_none() || !self.legacy_writes {
             return 0;
         }
-        let Some(keep) = self.cache.park_keep(prompt) else {
+        let Some(keep) = self.cache.park_keep_for(prompt, allow_fast_taint) else {
             return 0;
         };
         if self.engine.state_size_hint() < self.cache.park_disk_min {
@@ -1953,19 +2023,26 @@ impl<E: Engine> Worker<E> {
         }
         let t0 = std::time::Instant::now();
         let tokens = self.cache.tokens.clone();
+        let taint = self.cache.fast_taint_pos;
         let mut n = 0;
-        if self.stream_session(&tokens) {
+        if taint.is_none() && self.stream_session(&tokens) {
             n += 1;
         }
         // checkpoints of the dropped part: restore each (KV below it is unchanged) and stream it,
         // deepest first; the cache follows the engine down (consistent for the prepare below)
         for (pos, snap) in self.cache.take_points_above(keep, 2) {
+            if taint.is_some_and(|t| pos > t) {
+                continue;
+            }
             if self.engine.restore(&snap).is_ok() {
                 self.cache.tokens.truncate(pos);
                 self.cache.epoch += 1;
                 self.cache.low_water = self.cache.low_water.min(pos);
                 self.cache.prompt_len = self.cache.prompt_len.min(pos);
                 self.cache.clean = false;
+                if self.cache.fast_taint_pos.is_some_and(|t| pos <= t) {
+                    self.cache.fast_taint_pos = None;
+                }
                 if self.stream_session(&tokens[..pos]) {
                     n += 1;
                 }
@@ -2029,12 +2106,13 @@ impl<E: Engine> Worker<E> {
         // (LONG-CTX: streamed into the files, no full-state buffer in RAM)
         if self.cache.prompt_len >= self.cache.park_min.max(1) {
             let tokens = self.cache.tokens.clone();
+            let taint = self.cache.fast_taint_pos;
             let points = self.cache.take_live_points();
-            if self.stream_session(&tokens) {
+            if taint.is_none() && self.stream_session(&tokens) {
                 streamed += 1;
             }
             for (pos, s) in points {
-                if pos < min {
+                if pos < min || taint.is_some_and(|t| pos > t) {
                     continue;
                 }
                 match self.engine.restore(&s) {
@@ -2238,10 +2316,11 @@ impl<E: Engine> Worker<E> {
         // without re-evaluating the last token when the live state or a live checkpoint sits at `n`.
         if fold_tail && p.cache_prompt && !p.ephemeral {
             let t_resume = Instant::now();
-            if let Some(logits) = self
-                .cache
-                .try_exact_prompt_repeat(&mut self.engine, prompt)?
-            {
+            if let Some(logits) = self.cache.try_exact_prompt_repeat_for(
+                &mut self.engine,
+                prompt,
+                p.fast_mode.is_fast(),
+            )? {
                 let n = prompt.len();
                 self.live_hint = p.session.clone();
                 self.state_dirty = true;
@@ -2294,11 +2373,14 @@ impl<E: Engine> Worker<E> {
             }
         }
         if p.cache_prompt {
-            self.park_large(prompt);
+            self.park_large_for(prompt, p.fast_mode.is_fast());
         }
-        let mut n_cached = self
-            .cache
-            .prepare(&mut self.engine, prompt, p.cache_prompt)?;
+        let mut n_cached = self.cache.prepare_for(
+            &mut self.engine,
+            prompt,
+            p.cache_prompt,
+            p.fast_mode.is_fast(),
+        )?;
         self.last_first_user = p.first_user;
         if pre.is_some() && n_cached > 0 {
             self.cache.last_src = "preload";
@@ -2444,7 +2526,11 @@ impl<E: Engine> Worker<E> {
             }
             let Some(prio) = prio else { continue };
             self.timed_checkpoint(prio, clean)?;
-            if prio == crate::cache::PRIO_ANCHOR && clean && !p.ephemeral {
+            if prio == crate::cache::PRIO_ANCHOR
+                && clean
+                && !p.ephemeral
+                && self.cache.fast_taint_pos.is_none_or(|t| pos <= t)
+            {
                 if let Some(st) = &mut self.store {
                     if pos >= st.min_tokens && !st.contains(&prompt[..pos]) {
                         // FLASH-PREFIX-2: no state buffer while memory is short (checked BEFORE it is built)
@@ -2487,7 +2573,9 @@ impl<E: Engine> Worker<E> {
             let clean = aligned && !off_grid && last_len >= 2;
             self.cache.clean = clean;
             self.cache.prompt_len = n;
-            self.cache.record_last_prompt(prompt, &logits);
+            if self.cache.fast_taint_pos.is_none() {
+                self.cache.record_last_prompt(prompt, &logits);
+            }
             let prio = if self.snap_chosen == Some(n) {
                 crate::cache::PRIO_SNAP
             } else {
@@ -2591,13 +2679,16 @@ impl<E: Engine> Worker<E> {
         let min_gain = u.min(IDLE_MIN_UNCACHED);
         if self.msg_split {
             // Already resident in the live engine up to `hist.len()`: nothing to re-prefill.
-            if self.cache.tokens.len() >= hist.len() && self.cache.tokens[..hist.len()] == hist[..]
+            if self.cache.tokens.len() >= hist.len()
+                && self.cache.tokens[..hist.len()] == hist[..]
+                && self.cache.fast_taint_pos.is_none_or(|t| hist.len() <= t)
             {
                 return Ok(0);
             }
             if self.cache.tokens.len() <= hist.len()
                 && hist.starts_with(&self.cache.tokens)
                 && hist.len() - self.cache.tokens.len() < min_gain
+                && self.cache.fast_taint_pos.is_none()
             {
                 return Ok(0);
             }
@@ -2702,6 +2793,8 @@ impl<E: Engine> Worker<E> {
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
+        // v0.5.10: prompt prefill ALWAYS runs under FastMode::Strict so strict and fast share 100% of prompt KV.
+        self.engine.set_fast_mode(FastMode::Strict);
         if p.ephemeral {
             self.engine.set_sam_scope(None);
             let local = self.enter_ephemeral();
@@ -2716,6 +2809,7 @@ impl<E: Engine> Worker<E> {
                 ..p.clone()
             };
             let r = self.generate_inner(tok, prompt, &q, on_partial);
+            self.engine.set_fast_mode(FastMode::Strict);
             self.engine.set_sam_scope(None);
             self.engine.set_cancel(None);
             // whatever happened (an engine error too), its state is dropped here
@@ -2724,6 +2818,7 @@ impl<E: Engine> Worker<E> {
         }
         self.engine.set_sam_scope(p.sam_scope.clone());
         let r = self.generate_inner(tok, prompt, p, on_partial);
+        self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(None);
         self.engine.set_cancel(None);
         if let Err(GenError::Engine(e)) = &r {
@@ -2762,6 +2857,7 @@ impl<E: Engine> Worker<E> {
         }
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
+        self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(p.sam_scope.clone());
         match self.gen_begin(prompt, p) {
             Ok(run) => Ok(SlicedRun {
@@ -2807,6 +2903,7 @@ impl<E: Engine> Worker<E> {
                 };
             if done {
                 let r = self.gen_end(prompt, p, run);
+                self.engine.set_fast_mode(FastMode::Strict);
                 self.engine.set_sam_scope(None);
                 self.engine.set_cancel(None);
                 return r.map(Some).map_err(|e| self.gen_failed(e));
@@ -2845,6 +2942,7 @@ impl<E: Engine> Worker<E> {
     /// generate()'s exit rule for an error: the cancel flag cleared; an engine error drops the
     /// sequence state (engine and cache reset), a cancel keeps its consistent prefix.
     fn gen_failed(&mut self, e: GenError) -> GenError {
+        self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(None);
         self.engine.set_cancel(None);
         if let GenError::Engine(x) = &e {
@@ -2896,6 +2994,7 @@ impl<E: Engine> Worker<E> {
         self.state_dirty = false;
         self.snaps_pending = false;
         self.last_first_user = None;
+        self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(None);
         self.engine.set_cancel(None);
         let c = self.engine.spec_counters();
@@ -3070,7 +3169,9 @@ impl<E: Engine> Worker<E> {
             self.cache.prompt_len = n;
             // a single token goes through the decode step, not the batched prefill
             self.cache.clean = false;
-            self.cache.record_last_prompt(prompt, &logits);
+            if self.cache.fast_taint_pos.is_none() {
+                self.cache.record_last_prompt(prompt, &logits);
+            }
             // H4 at the prompt end (an H6 prefill, a prompt without a generation opener, /completion):
             // the state now, before anything is decoded
             if self.snap_chosen == Some(n) {
@@ -3182,6 +3283,22 @@ impl<E: Engine> Worker<E> {
     /// in the engine beyond that list (`spec_q` empty), so the engine state is then exactly that of
     /// `cache.tokens` and the loop's own state is all in `run`.
     fn gen_steps(
+        &mut self,
+        tok: &Tokenizer,
+        p: &GenParams,
+        run: &mut GenRun,
+        on_partial: &mut dyn FnMut(Partial) -> bool,
+        want_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, GenError> {
+        if !run.prefill_only {
+            self.engine.set_fast_mode(p.fast_mode);
+        }
+        let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
+        self.engine.set_fast_mode(FastMode::Strict);
+        res
+    }
+
+    fn gen_steps_inner(
         &mut self,
         tok: &Tokenizer,
         p: &GenParams,
@@ -3397,6 +3514,9 @@ impl<E: Engine> Worker<E> {
                     }
                 }
             }
+            if p.fast_mode.is_fast() {
+                self.cache.mark_fast_taint(self.cache.tokens.len());
+            }
             self.cache.appended(&[t]);
             if diag {
                 run.dg.text_ms += lap(&mut run.tk);
@@ -3469,7 +3589,7 @@ impl<E: Engine> Worker<E> {
                 "turn_kind": p.turn_kind, "pre_think": p.pre_think.is_some(),
                 "snap_pos": run.snap_chosen.filter(|&c| self.cache.holds_point(c)),
                 "queue_ms": p.queue_ms, "render_ms": p.render_ms, "tokenize_ms": p.tokenize_ms,
-                "restore_ms": run.restore_ms, "ckpt_ms": ckpt_ms,
+                "restore_ms": run.restore_ms, "ckpt_ms": ckpt_ms, "mode": p.fast_mode.as_str(),
             });
             if run.fair_yields > 0 {
                 line["fair_yields"] = serde_json::json!(run.fair_yields);
@@ -3539,6 +3659,7 @@ impl<E: Engine> Worker<E> {
                 tokenize_ms: p.tokenize_ms,
                 restore_ms: run.restore_ms,
                 ckpt_ms,
+                mode: p.fast_mode.as_str(),
             },
             probs: run.probs_all,
             reasoning_tokens: 0,
@@ -3797,6 +3918,163 @@ mod v055_ttft_tests {
             "PrefixStore::load on cold restart must seed WorkspaceSam"
         );
         assert_eq!(&draft[..15], &prompt[18..33]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_mode_prefills_strictly_resets_on_done_and_cancel_and_isolates_kv_and_state_store() {
+        use crate::engine::{FastConfig, FastMode};
+        use crate::state_store::{Identity, StateStore};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let tok = synth_tokenizer();
+        let strict_ids = collect_strict_tokens(&tok);
+        assert!(strict_ids.contains(&tok.eos.unwrap()));
+        for special in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+        ] {
+            if let Some(id) = tok.token_id(special) {
+                assert!(
+                    strict_ids.contains(&id),
+                    "strict_tokens must contain {special} ({id})"
+                );
+            }
+        }
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/tests-v0510-fast-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let reply_toks = vec![20, 21, 22, 23, 24, 25];
+        let mut eng = StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), reply_toks.clone());
+        eng.set_strict_tokens(&strict_ids);
+        let mut w = Worker::new(eng, 12);
+        w.ubatch = 64;
+        let ident = Identity::new(
+            "test-model",
+            &w.engine.state_id().unwrap(),
+            w.ubatch,
+            "",
+            "test-build",
+            false,
+        );
+        let mut st = StateStore::open(&dir, ident, 1 << 26, 3600, true).unwrap();
+        st.min_tokens = 64;
+        w.states = Some(st);
+
+        // 1. Run a Fast request over a 300-token prompt (> 256 state_store BLOCK).
+        let prompt1: Vec<u32> = (0..300).map(|i| 30 + (i % 180) as u32).collect();
+        let fast_cfg = FastConfig::default_near_lossless();
+        let mut gp_fast = greedy();
+        gp_fast.n_predict = 6;
+        gp_fast.fast_mode = FastMode::NearLossless(fast_cfg);
+
+        let r1 = w.generate(&tok, &prompt1, &gp_fast, &mut |_| true).unwrap();
+        assert_eq!(r1.timings.mode, "fast");
+        assert_eq!(r1.n_decoded, 6);
+        // Prefill MUST run strictly; decode MUST run under NearLossless; engine MUST reset to Strict.
+        assert!(!w.engine.prefill_fast_modes.is_empty());
+        assert!(
+            w.engine
+                .prefill_fast_modes
+                .iter()
+                .all(|m| *m == FastMode::Strict),
+            "all prefill calls must run under FastMode::Strict: {:?}",
+            w.engine.prefill_fast_modes
+        );
+        assert!(!w.engine.decode_fast_modes.is_empty());
+        assert!(
+            w.engine
+                .decode_fast_modes
+                .iter()
+                .all(|m| *m == FastMode::NearLossless(fast_cfg)),
+            "decode calls must run under FastMode::NearLossless: {:?}",
+            w.engine.decode_fast_modes
+        );
+        assert_eq!(
+            w.engine.fast_mode,
+            FastMode::Strict,
+            "fast_mode must reset to Strict after completion"
+        );
+        assert_eq!(
+            w.cache.fast_taint_pos,
+            Some(prompt1.len()),
+            "fast_taint_pos must mark start of fast-decoded suffix"
+        );
+
+        // 2. StateStore must NEVER persist fast-tainted suffix: stage_persist returns None, and
+        //    persist() clamps head & blocks strictly to <= prompt1.len() (300).
+        assert!(w.stage_persist(Some("s1")).is_none());
+        let rep = w.persist(Some("s1"), PersistMode::Reply, None);
+        assert!(
+            rep.head.is_some_and(|h| h <= prompt1.len()),
+            "disk state store must clamp head to <= strict prompt_len ({}), got {:?}",
+            prompt1.len(),
+            rep.head
+        );
+
+        // 3. Follow-up Fast turn gets 100% KV reuse across prompt1 + fast_reply!
+        let mut prompt2 = prompt1.clone();
+        prompt2.extend_from_slice(&r1.tokens[..5]); // tokens decoded into KV (last token hits n_predict before decode)
+        let fast_live_len = prompt2.len();
+        prompt2.extend_from_slice(&[40, 41, 42]);
+        let r2 = w.generate(&tok, &prompt2, &gp_fast, &mut |_| true).unwrap();
+        assert_eq!(r2.timings.mode, "fast");
+        assert_eq!(
+            r2.timings.cache_n, fast_live_len,
+            "fast -> fast must reuse 100% of fast-decoded KV"
+        );
+        assert_eq!(w.cache.fast_taint_pos, Some(prompt1.len()));
+
+        // 4. Follow-up Strict turn MUST clamp KV reuse to <= prompt1.len() (300), keeping 100%
+        //    of the strict prompt cached and clearing fast_taint_pos!
+        let mut gp_strict = greedy();
+        gp_strict.n_predict = 3;
+        gp_strict.fast_mode = FastMode::Strict;
+        let r3 = w
+            .generate(&tok, &prompt2, &gp_strict, &mut |_| true)
+            .unwrap();
+        assert_eq!(r3.timings.mode, "strict");
+        assert_eq!(
+            r3.timings.cache_n,
+            prompt1.len(),
+            "fast -> strict must rewind only the fast-decoded suffix while keeping strict prompt cached"
+        );
+        assert_eq!(w.cache.fast_taint_pos, None);
+
+        // 5. Cancellation mid-decode under FastMode::NearLossless MUST reset engine back to Strict!
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut gp_cancel = gp_fast.clone();
+        gp_cancel.cancel = Some(cancel.clone());
+        let err = w
+            .generate(&tok, &prompt1, &gp_cancel, &mut |p| {
+                if p.n_decoded >= 2 {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(err, GenError::Cancelled));
+        assert_eq!(
+            w.engine.fast_mode,
+            FastMode::Strict,
+            "fast_mode must reset to Strict on cancel"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -908,6 +908,190 @@ pub(crate) fn compute_dual_na(
     balanced
 }
 
+/// Minimum total KV length (`p0 + n`) for single-batch hybrid Adreno GPU + Oryon CPU KV-head
+/// split under `OXE_VK_ATTN=auto` (e.g. MiniCPM5 1K `n=983, H_kv=2` -> `1 GPU + 1 CPU`,
+/// Nanbeige Pass-1 tail `n=352..1024, H_kv=8` -> `5 GPU + 3 CPU`).
+const VK_HYBRID_AUTO_MIN_KV: usize = 512;
+/// Minimum query token count (`n`) for hybrid GPU + CPU KV-head split so GPU dispatch overhead
+/// is amortized across enough query tiles.
+const VK_HYBRID_MIN_N: usize = 256;
+
+/// Number of KV heads (`0..gpu_kvh`) assigned to Adreno GPU in strictly lossless hybrid GPU + CPU
+/// KV-head split prefill; the remaining `gpu_kvh..h_kv` KV heads execute concurrently on all `nth`
+/// Oryon CPU threads while Adreno computes `0..gpu_kvh`.
+///
+/// - `h_kv < 2`: returns `None` (cannot split a single KV head).
+/// - `h_kv == 2` (`MiniCPM5`): `Some(1)` (`1 GPU + 1 CPU`).
+/// - `h_kv == 8` (`Nanbeige`): `Some(5)` for `nth <= 8` (8c X Plus), `Some(4)` for `nth > 8`
+///   (12c X Elite).
+/// - General `h_kv >= 2`: `((h_kv * 5) / 8).clamp(1, h_kv - 1)` when `nth <= 8` else
+///   `(h_kv / 2).clamp(1, h_kv - 1)`.
+#[inline]
+pub(crate) fn hybrid_gpu_kvh_split(h_kv: usize, nth: usize) -> Option<usize> {
+    if h_kv < 2 {
+        return None;
+    }
+    let gpu = if nth <= 8 {
+        ((h_kv * 5) / 8).clamp(1, h_kv - 1)
+    } else {
+        (h_kv / 2).clamp(1, h_kv - 1)
+    };
+    Some(gpu)
+}
+
+/// Decide single-batch `pf_attention` Adreno Vulkan KV-head assignment:
+/// - `None`: skip Vulkan and run CPU attention.
+/// - `Some(k)` with `k == h_kv`: full GPU (`0..h_kv`).
+/// - `Some(k)` with `1 <= k < h_kv`: hybrid GPU (`0..k`) || CPU (`k..h_kv`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn single_batch_vk_gpu_kvh(
+    vk_mode: crate::vk_attn::VkAttnMode,
+    vk_allow_auto: bool,
+    can_cpu_tiled: bool,
+    hd: usize,
+    group: usize,
+    h_kv: usize,
+    n: usize,
+    n_kv: usize,
+    nth: usize,
+) -> Option<usize> {
+    if hd != crate::vk_attn::VK_ATTN_HD || !crate::vk_attn::is_supported_group(group) {
+        return None;
+    }
+    let eligible_hybrid = can_cpu_tiled
+        && n >= VK_HYBRID_MIN_N
+        && n_kv >= VK_HYBRID_AUTO_MIN_KV
+        && match vk_mode {
+            crate::vk_attn::VkAttnMode::Off => false,
+            crate::vk_attn::VkAttnMode::On => true,
+            crate::vk_attn::VkAttnMode::Auto => vk_allow_auto,
+        };
+    if eligible_hybrid {
+        if let Some(gpu_kvh) = hybrid_gpu_kvh_split(h_kv, nth) {
+            return Some(gpu_kvh);
+        }
+    }
+    if vk_mode.should_try(n_kv, hd, group, vk_allow_auto) {
+        Some(h_kv)
+    } else {
+        None
+    }
+}
+
+/// Decide DualPipe `uA` (`slot 0`) Adreno GPU KV-head split in `pf_layer_dual` (`vk_dual` path).
+///
+/// On dense FFN layers with `h_kv >= 4` (e.g. Nanbeige `H_kv = 8`), HMX computes `uB QKV` so
+/// Oryon finishes `uB` unpack + `att_prep` well ahead of Adreno `uA`; splitting `uA` across
+/// Adreno (`0..gpu_kvh`) and Oryon (`gpu_kvh..h_kv`) eliminates the exposed `mt_wait(0)` stall
+/// while keeping `uB` (`slot 1`) full-GPU `0..h_kv` overlapped with `uA FFN`. On MoE layers
+/// (`MiniCPM5`, `H_kv = 2`) Oryon is already busy with `uB K,V` and MoE packing, so `uA` and `uB`
+/// remain full-GPU (`None`).
+#[cfg(any(test, feature = "npu-prefill"))]
+#[inline]
+pub(crate) fn dual_ua_gpu_kvh_split(
+    h_kv: usize,
+    nth: usize,
+    is_dense_ffn: bool,
+    n_a: usize,
+    n_kv_a: usize,
+    force_vk_dual_cpu: bool,
+) -> Option<usize> {
+    if force_vk_dual_cpu
+        || !is_dense_ffn
+        || h_kv < 4
+        || n_a < VK_HYBRID_MIN_N
+        || n_kv_a < VK_HYBRID_AUTO_MIN_KV
+    {
+        return None;
+    }
+    hybrid_gpu_kvh_split(h_kv, nth)
+}
+
+#[cfg(test)]
+static TEST_VK_OVERRIDE_ADDRS: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+#[cfg(test)]
+static TEST_VK_OVERRIDE_VALS: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+/// Test-only per-`Engine` override for single-batch `pf_attention` Vulkan dispatch (avoids
+/// mutating process-wide `OXE_VK_ATTN` under parallel tests).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestVkAttnOverride {
+    Off,
+    GpuKvh(usize),
+}
+
+#[cfg(test)]
+struct TestVkAttnOverrideGuard(usize);
+
+#[cfg(test)]
+impl TestVkAttnOverrideGuard {
+    fn new(eng: &Engine<'_>, ov: TestVkAttnOverride) -> Self {
+        let addr = eng as *const Engine<'_> as usize;
+        let enc = match ov {
+            TestVkAttnOverride::Off => 1usize,
+            TestVkAttnOverride::GpuKvh(g) => 2usize + g,
+        };
+        for (i, slot) in TEST_VK_OVERRIDE_ADDRS.iter().enumerate() {
+            if slot
+                .compare_exchange(
+                    0,
+                    addr,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                TEST_VK_OVERRIDE_VALS[i].store(enc, std::sync::atomic::Ordering::Release);
+                return Self(i);
+            }
+        }
+        panic!("TEST_VK_OVERRIDE_ADDRS full");
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestVkAttnOverrideGuard {
+    fn drop(&mut self) {
+        TEST_VK_OVERRIDE_VALS[self.0].store(0, std::sync::atomic::Ordering::Release);
+        TEST_VK_OVERRIDE_ADDRS[self.0].store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+fn test_vk_attn_override(addr: usize) -> Option<TestVkAttnOverride> {
+    for (i, slot) in TEST_VK_OVERRIDE_ADDRS.iter().enumerate() {
+        if slot.load(std::sync::atomic::Ordering::Acquire) == addr {
+            let enc = TEST_VK_OVERRIDE_VALS[i].load(std::sync::atomic::Ordering::Acquire);
+            return match enc {
+                0 => None,
+                1 => Some(TestVkAttnOverride::Off),
+                v => Some(TestVkAttnOverride::GpuKvh(v - 2)),
+            };
+        }
+    }
+    None
+}
+
 #[cfg(all(test, feature = "npu-prefill"))]
 static TEST_FORCE_VK_DUAL_ENGINES: [AtomicUsize; 8] = [
     AtomicUsize::new(0),
@@ -3360,16 +3544,62 @@ impl<'a> Engine<'a> {
                 None,
             );
         }
+        // PREFILL-LONG: fa2 units exist only when a token of this pass reaches beyond the cutoff
+        // (`pf.cap` under fa2: PFA_MIN_KV or the auto cutoff; pf.fa2 implies f16 KV, no trace, no
+        // f32 reference); the rest stays on today's kernels
+        let fa2 = pf.fa2 && padded_n_kv(p0 + n - 1, self.n_ctx) > pf.cap;
+        let can_cpu_tiled = fa2 || (self.attn_tiled && !trace) || self.kv.any8();
         // Adreno Vulkan Dense GQA FlashAttention-2 (`OXE_VK_ATTN=1|auto|0`) with cooperative
-        // multi-threaded staging and fused `attn_gate * sigmoid` epilogue (auto-falling back to
-        // CPU `pfg_kq_f32` if unavailable or `n_kv < 1024`).
+        // multi-threaded staging, fused `attn_gate * sigmoid` epilogue, and strictly lossless
+        // hybrid Adreno GPU (`0..gpu_kvh`) + Oryon CPU (`gpu_kvh..nkv`) KV-head split when
+        // `nkv >= 2`, `n >= 256`, and `p0 + n >= 512` (auto-falling back to CPU if unavailable).
         let vk_mode = crate::vk_attn::VkAttnMode::from_env();
         let vk_allow_auto = !d.has_qk_norm && self.pf_attn == pfattn::PfAttn::Auto;
-        if !trace
-            && matches!(self.kv, KvType::F16 | KvType::KV8)
-            && vk_mode.should_try(p0 + n, hd, group, vk_allow_auto)
-        {
+        #[cfg(test)]
+        let test_vk_ov = test_vk_attn_override(self as *const Self as usize);
+        #[cfg(not(test))]
+        let test_vk_ov: Option<()> = None;
+        let vk_gpu_kvh = if !trace && matches!(self.kv, KvType::F16 | KvType::KV8) {
+            #[cfg(test)]
+            let resolved = match test_vk_ov {
+                Some(TestVkAttnOverride::Off) => None,
+                Some(TestVkAttnOverride::GpuKvh(g)) => {
+                    (g > 0 && g <= nkv && (g == nkv || can_cpu_tiled)).then_some(g)
+                }
+                None => single_batch_vk_gpu_kvh(
+                    vk_mode,
+                    vk_allow_auto,
+                    can_cpu_tiled,
+                    hd,
+                    group,
+                    nkv,
+                    n,
+                    p0 + n,
+                    pf.nth,
+                ),
+            };
+            #[cfg(not(test))]
+            let resolved = {
+                let _ = test_vk_ov;
+                single_batch_vk_gpu_kvh(
+                    vk_mode,
+                    vk_allow_auto,
+                    can_cpu_tiled,
+                    hd,
+                    group,
+                    nkv,
+                    n,
+                    p0 + n,
+                    pf.nth,
+                )
+            };
+            resolved
+        } else {
+            None
+        };
+        if let Some(gpu_kvh) = vk_gpu_kvh {
             let is_q8 = matches!(self.kv, KvType::KV8);
+            let is_hybrid = gpu_kvh < nkv;
             let scale = 1.0 / (hd as f32).sqrt();
             let gate_in = if d.has_attn_gate {
                 Some(if d.attn_gate_separate {
@@ -3399,12 +3629,14 @@ impl<'a> Engine<'a> {
                     out_f32: pf.o.p(0),
                 });
                 unsafe {
-                    crate::vk_attn::mt_prepare(
+                    crate::vk_attn::mt_prepare_head_range(
                         0,
                         is_q8,
                         n,
                         nh,
                         nkv,
+                        0,
+                        gpu_kvh,
                         p0 + n,
                         p0 + n,
                         p0,
@@ -3419,11 +3651,13 @@ impl<'a> Engine<'a> {
             if crate::vk_attn::mt_slot_ok(0) {
                 unsafe {
                     if !is_q8 {
-                        crate::vk_attn::mt_stage_f16_vt(
+                        crate::vk_attn::mt_stage_f16_vt_heads(
                             0,
                             n,
                             nh,
                             nkv,
+                            0,
+                            gpu_kvh,
                             0,
                             p0 + n,
                             pf.qf.p(0),
@@ -3437,11 +3671,13 @@ impl<'a> Engine<'a> {
                         );
                     } else {
                         let rb = kv8::row_bytes(hd);
-                        crate::vk_attn::mt_stage_q8(
+                        crate::vk_attn::mt_stage_q8_heads(
                             0,
                             n,
                             nh,
                             nkv,
+                            0,
+                            gpu_kvh,
                             0,
                             p0 + n,
                             pf.qf.p(0),
@@ -3456,17 +3692,84 @@ impl<'a> Engine<'a> {
                     }
                 }
                 ctx.barrier();
+                let submitted = if tid == 0 {
+                    unsafe { crate::vk_attn::mt_submit(0) }
+                } else {
+                    false
+                };
+                if is_hybrid {
+                    // Run CPU KV heads `gpu_kvh..nkv` on all `nth` Oryon threads concurrently
+                    // while Adreno computes GPU KV heads `0..gpu_kvh` (strictly head-disjoint
+                    // writes to `pf.o`, zero data race).
+                    let lub = pf.lub.load(Relaxed).max(1);
+                    let n_ctx = self.n_ctx;
+                    self.pf_attention_tiled_head_range(
+                        pf,
+                        ts,
+                        l,
+                        0,
+                        n,
+                        p0,
+                        tid,
+                        fa2,
+                        gpu_kvh..nkv,
+                        |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n) - 1, n_ctx),
+                    );
+                }
                 if tid == 0 {
                     unsafe {
-                        let ok = crate::vk_attn::mt_submit(0) && crate::vk_attn::mt_wait(0);
+                        let ok = submitted && crate::vk_attn::mt_wait(0);
                         crate::vk_attn::set_last_ok(ok);
                     }
                 }
                 self.bar(ctx, pf, PH_ATT_CORE_TILED);
                 if crate::vk_attn::mt_slot_ok(0) {
                     unsafe {
-                        crate::vk_attn::mt_copy_out(0, n, nh, nkv, pf.o.p(0), tid, pf.nth);
+                        crate::vk_attn::mt_copy_out_heads(
+                            0,
+                            n,
+                            nh,
+                            nkv,
+                            0,
+                            gpu_kvh,
+                            pf.o.p(0),
+                            tid,
+                            pf.nth,
+                        );
                     }
+                    self.bar(ctx, pf, PH_ATT_CORE_TILED);
+                    #[cfg(any(test, feature = "f32-reference"))]
+                    self.pf_attn_check(ctx, pf, ts, l, n, p0);
+                    return self.pf_mixer_out(
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        n,
+                        out,
+                        att_w,
+                        "attn_output",
+                        PH_ATT_OUT_QUANT,
+                        PH_ATT_OUT_DENSE,
+                        None,
+                    );
+                } else if is_hybrid {
+                    // GPU submit/wait failed mid-flight: CPU heads `gpu_kvh..nkv` are already in
+                    // `pf.o`, so compute only the missing `0..gpu_kvh` heads on CPU.
+                    let lub = pf.lub.load(Relaxed).max(1);
+                    let n_ctx = self.n_ctx;
+                    self.pf_attention_tiled_head_range(
+                        pf,
+                        ts,
+                        l,
+                        0,
+                        n,
+                        p0,
+                        tid,
+                        fa2,
+                        0..gpu_kvh,
+                        |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n) - 1, n_ctx),
+                    );
                     self.bar(ctx, pf, PH_ATT_CORE_TILED);
                     #[cfg(any(test, feature = "f32-reference"))]
                     self.pf_attn_check(ctx, pf, ts, l, n, p0);
@@ -3486,11 +3789,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        // PREFILL-LONG: fa2 units exist only when a token of this pass reaches beyond the cutoff
-        // (`pf.cap` under fa2: PFA_MIN_KV or the auto cutoff; pf.fa2 implies f16 KV, no trace, no
-        // f32 reference); the rest stays on today's kernels
-        let fa2 = pf.fa2 && padded_n_kv(p0 + n - 1, self.n_ctx) > pf.cap;
-        if fa2 || (self.attn_tiled && !trace) || self.kv.any8() {
+        if can_cpu_tiled {
             // n_kv of the llama.cpp ubatch (of `lub` tokens, from p0) that holds token t
             let lub = pf.lub.load(Relaxed).max(1);
             let n_ctx = self.n_ctx;
@@ -3636,10 +3935,47 @@ impl<'a> Engine<'a> {
         fa2: bool,
         n_kv_of: impl Fn(usize) -> usize,
     ) {
+        self.pf_attention_tiled_head_range(
+            pf,
+            ts,
+            l,
+            t_off,
+            n,
+            p0,
+            tid,
+            fa2,
+            0..self.plan.desc.n_head_kv,
+            n_kv_of,
+        );
+    }
+
+    /// Tiled prefill attention over a contiguous KV-head range `kvh_range` (`0..nkv` for full CPU
+    /// attention, or `gpu_kvh..nkv` when executing concurrently with Adreno GPU on `0..gpu_kvh`).
+    /// Writes strictly to `pf.o` query-head columns `[kvh_range.start * group .. kvh_range.end * group)`.
+    #[allow(clippy::too_many_arguments)]
+    fn pf_attention_tiled_head_range(
+        &self,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l: usize,
+        t_off: usize,
+        n: usize,
+        p0: usize,
+        tid: usize,
+        fa2: bool,
+        kvh_range: std::ops::Range<usize>,
+        n_kv_of: impl Fn(usize) -> usize,
+    ) {
         let d = &self.plan.desc;
         let hd = d.head_dim;
         let nh = d.n_head;
         let nkv = d.n_head_kv;
+        let kvh_start = kvh_range.start;
+        let kvh_count = kvh_range.len();
+        debug_assert!(kvh_range.end <= nkv);
+        if kvh_count == 0 {
+            return;
+        }
         let group = nh / nkv;
         let att_w = nh * hd;
         let n_ctx = self.n_ctx;
@@ -3649,7 +3985,7 @@ impl<'a> Engine<'a> {
         // PF_WAIT_DIET: a short ubatch gets smaller token blocks until every thread has a unit
         let mut tt = pf.att_tt;
         if pf.mask.load(Relaxed) & PF_WAIT_DIET != 0 {
-            while tt > 1 && n.div_ceil(tt) * nkv < pf.nth {
+            while tt > 1 && n.div_ceil(tt) * kvh_count < pf.nth {
                 tt /= 2;
             }
         }
@@ -3674,7 +4010,7 @@ impl<'a> Engine<'a> {
             }
             None => (nb, n, 1, 0),
         };
-        let ng = nkv * nbg;
+        let ng = kvh_count * nbg;
         let ctr = step_ctr(pf, ts);
         let mine = tid < pf.attn_nth.load(Relaxed);
         let mut nf = [0i32; 64];
@@ -3694,11 +4030,12 @@ impl<'a> Engine<'a> {
             } else {
                 usize::MAX
             };
-            if u >= ng + nkv * nbt {
+            if u >= ng + kvh_count * nbt {
                 break;
             }
             if u < ng {
-                let (kvh, b) = (u / nbg, u % nbg);
+                let (kvh_rel, b) = (u / nbg, u % nbg);
+                let kvh = kvh_start + kvh_rel;
                 let (t0, t1) = (tp + b * gt, (tp + (b + 1) * gt).min(n));
                 #[cfg(any(test, feature = "f32-reference"))]
                 self.pf_count_unit(PFU_PFG);
@@ -3707,7 +4044,8 @@ impl<'a> Engine<'a> {
                 continue;
             }
             let u = u - ng;
-            let (kvh, b) = (u / nbt, u % nbt);
+            let (kvh_rel, b) = (u / nbt, u % nbt);
+            let kvh = kvh_start + kvh_rel;
             let (t0, t1) = (b * tt, ((b + 1) * tt).min(n));
             let ncol = (t1 - t0) * group;
             if fa2 && n_kv_of(t1 - 1) > pf.cap {
@@ -6447,6 +6785,19 @@ impl<'a> Engine<'a> {
             };
 
             // Step A1: uA att_prep -> async-launch Adreno uA (slot 0, fused attn_gate) while HMX runs uB attn_q+gate!
+            // On dense FFN layers with `nkv >= 4` (e.g. Nanbeige `H_kv=8`), split `uA` across
+            // Adreno (`0..gpu_kvh_a`) and Oryon (`gpu_kvh_a..nkv`) so Oryon computes `gpu_kvh_a..nkv`
+            // right after launching `uB` instead of idling on `mt_wait(0)`.
+            let gpu_kvh_a = dual_ua_gpu_kvh_split(
+                nkv,
+                nth,
+                matches!(lt.ffn, Ffn::Dense(_)),
+                n_a,
+                p0 + n_a,
+                force_vk_dual_cpu,
+            )
+            .unwrap_or(nkv);
+            let ua_hybrid = gpu_kvh_a < nkv;
             self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
             if !force_vk_dual_cpu && tid == 0 {
                 let zc_hints_a = Some(crate::vk_attn::VkMtZeroCopyHints {
@@ -6467,12 +6818,14 @@ impl<'a> Engine<'a> {
                     out_f32: pf.o.p(0),
                 });
                 unsafe {
-                    crate::vk_attn::mt_prepare(
+                    crate::vk_attn::mt_prepare_head_range(
                         0,
                         is_q8,
                         n_a,
                         nh,
                         nkv,
+                        0,
+                        gpu_kvh_a,
                         p0 + n_a,
                         p0 + n,
                         p0,
@@ -6487,11 +6840,13 @@ impl<'a> Engine<'a> {
             if !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0) {
                 unsafe {
                     if !is_q8 {
-                        crate::vk_attn::mt_stage_f16_vt(
+                        crate::vk_attn::mt_stage_f16_vt_heads(
                             0,
                             n_a,
                             nh,
                             nkv,
+                            0,
+                            gpu_kvh_a,
                             0,
                             p0 + n_a,
                             pf.qf.p(0),
@@ -6504,11 +6859,13 @@ impl<'a> Engine<'a> {
                             nth,
                         );
                     } else {
-                        crate::vk_attn::mt_stage_q8(
+                        crate::vk_attn::mt_stage_q8_heads(
                             0,
                             n_a,
                             nh,
                             nkv,
+                            0,
+                            gpu_kvh_a,
                             0,
                             p0 + n_a,
                             pf.qf.p(0),
@@ -6682,9 +7039,14 @@ impl<'a> Engine<'a> {
             self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
 
             // Step B1: async-launch Adreno uB (slot 1, fused attn_gate) right behind uA!
-            // When `(p0 + n_a) % 64 == 0`, slot 1 shares slot 0's KV bank and only stages `[p0+n_a..p0+n)`.
-            let share_kv =
-                !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0) && (p0 + n_a) % 64 == 0;
+            // When `!ua_hybrid` (slot 0 staged all `0..nkv` heads) and `(p0 + n_a) % 64 == 0`,
+            // slot 1 shares slot 0's KV bank and only stages `[p0+n_a..p0+n)`. When `ua_hybrid`,
+            // slot 0 staged only `0..gpu_kvh_a` while slot 1 runs full `0..nkv` (overlapped with
+            // `uA FFN`), so slot 1 uses its own KV bank (`share_kv = false`).
+            let share_kv = !force_vk_dual_cpu
+                && !ua_hybrid
+                && crate::vk_attn::mt_slot_ok(0)
+                && (p0 + n_a) % 64 == 0;
             let kv_begin_b = if share_kv { p0 + n_a } else { 0 };
             if !force_vk_dual_cpu && tid == 0 {
                 let zc_hints_b = Some(crate::vk_attn::VkMtZeroCopyHints {
@@ -6768,23 +7130,75 @@ impl<'a> Engine<'a> {
                 }
             }
 
-            // Step A3: Wait Adreno uA (slot 0) -> copy pf.o[0..n_a] -> launch HMX uA attn_output (act[0]).
+            // Step A3: If `uA` is hybrid (`0..gpu_kvh_a` on Adreno), compute `uA` CPU heads
+            // `gpu_kvh_a..nkv` on Oryon NOW (concurrent with Adreno finishing `uA` / starting `uB`),
+            // then wait Adreno `uA` (slot 0) -> copy GPU heads -> launch HMX `uA attn_output` (act[0]).
             // DO NOT block on `mt_wait(1)` yet! Adreno runs `uB` attention (slot 1) CONCURRENTLY
             // while Hexagon HMX runs `uA attn_output -> uA FFN (Dense/MoE) -> pf.x[0..n_a]`!
-            if !force_vk_dual_cpu && tid == 0 && crate::vk_attn::mt_slot_ok(0) {
-                unsafe {
-                    crate::vk_attn::mt_wait(0);
+            let ua_vk_ok = !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0);
+            if ua_vk_ok && ua_hybrid {
+                self.pf_attention_tiled_head_range(
+                    pf,
+                    ts,
+                    l,
+                    0,
+                    n_a,
+                    p0,
+                    tid,
+                    fa2_a,
+                    gpu_kvh_a..nkv,
+                    |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx),
+                );
+                if tid == 0 {
+                    unsafe {
+                        crate::vk_attn::mt_wait(0);
+                    }
                 }
-            }
-            ctx.barrier();
-            if !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0) {
-                unsafe {
-                    crate::vk_attn::mt_copy_out(0, n_a, nh, nkv, pf.o.p(0), tid, nth);
+                ctx.barrier();
+                if crate::vk_attn::mt_slot_ok(0) {
+                    unsafe {
+                        crate::vk_attn::mt_copy_out_heads(
+                            0,
+                            n_a,
+                            nh,
+                            nkv,
+                            0,
+                            gpu_kvh_a,
+                            pf.o.p(0),
+                            tid,
+                            nth,
+                        );
+                    }
+                } else {
+                    self.pf_attention_tiled_head_range(
+                        pf,
+                        ts,
+                        l,
+                        0,
+                        n_a,
+                        p0,
+                        tid,
+                        fa2_a,
+                        0..gpu_kvh_a,
+                        |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx),
+                    );
                 }
             } else {
-                self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
-                    padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
-                });
+                if ua_vk_ok && tid == 0 {
+                    unsafe {
+                        crate::vk_attn::mt_wait(0);
+                    }
+                }
+                ctx.barrier();
+                if ua_vk_ok && crate::vk_attn::mt_slot_ok(0) {
+                    unsafe {
+                        crate::vk_attn::mt_copy_out(0, n_a, nh, nkv, pf.o.p(0), tid, nth);
+                    }
+                } else {
+                    self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
+                        padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                    });
+                }
             }
             if tid == 0 {
                 unsafe { npu.dense_begin_pack(wout.ptr, 0, n_a) };
@@ -8758,5 +9172,579 @@ impl<'a> Engine<'a> {
             a.1 += r2;
         }
         self.bar(ctx, pf, PH_ATT_CORE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::GgufWriter;
+    use crate::weights::{Backing, LoadOptions, Verify};
+    use gguf::{GgmlType, Gguf};
+    use sched::Pool;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn cos_sim_f32(a: &[f32], b: &[f32]) -> (f32, f64) {
+        assert_eq!(a.len(), b.len());
+        let (mut dot, mut na, mut nb, mut max_abs) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = (x - y).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        let cos = if na > 0.0 && nb > 0.0 {
+            dot / (na.sqrt() * nb.sqrt())
+        } else if na == 0.0 && nb == 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        (max_abs, cos)
+    }
+
+    fn write_minicpm5_gqa16_1l(path: &Path) {
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "minicpm5_moe";
+        let vocab = 64u64;
+        let e = 256u64;
+        let nh = 32u64;
+        let nkvh = 2u64;
+        let hd = 128u64;
+        let aw = nh * hd;
+        let kvw = nkvh * hd;
+        let ff = 256u64;
+
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", 1u32),
+            ("leading_dense_block_count", 1),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 1024),
+            ("expert_count", 8),
+            ("expert_used_count", 2),
+            ("expert_shared_count", 1),
+            ("expert_feed_forward_length", 256),
+            ("expert_gating_func", 2),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+        w.f32(&format!("{a}.rope.freq_base"), 5_000_000.0);
+        w.bool(&format!("{a}.expert_weights_norm"), true);
+        w.f32(&format!("{a}.expert_weights_scale"), 3.66);
+
+        let (q4, q6, f32_) = (GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::F32);
+        w.tensor("token_embd.weight", &[e, vocab], q4, 101);
+        w.tensor("output_norm.weight", &[e], f32_, 102);
+        w.tensor("output.weight", &[e, vocab], q6, 103);
+
+        w.tensor("blk.0.attn_norm.weight", &[e], f32_, 200);
+        w.tensor("blk.0.attn_q.weight", &[e, aw], q4, 201);
+        w.tensor("blk.0.attn_gate.weight", &[e, aw], q4, 202);
+        w.tensor("blk.0.attn_k.weight", &[e, kvw], q4, 203);
+        w.tensor("blk.0.attn_v.weight", &[e, kvw], q6, 204);
+        w.tensor("blk.0.attn_output.weight", &[aw, e], q4, 205);
+        w.tensor("blk.0.ffn_norm.weight", &[e], f32_, 206);
+        w.tensor("blk.0.ffn_gate.weight", &[e, ff], q4, 207);
+        w.tensor("blk.0.ffn_up.weight", &[e, ff], q4, 208);
+        w.tensor("blk.0.ffn_down.weight", &[ff, e], q6, 209);
+        w.write(path);
+    }
+
+    fn write_nanbeige_gqa6_1l(path: &Path) {
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let vocab = 64u64;
+        let e = 256u64;
+        let nh = 48u64;
+        let nkvh = 8u64;
+        let hd = 128u64;
+        let aw = nh * hd;
+        let kvw = nkvh * hd;
+        let ff = 256u64;
+
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", 1u32),
+            ("num_loops", 1),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 1024),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+
+        let (q6, q8, f32_) = (GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::F32);
+        w.tensor("token_embd.weight", &[e, vocab], q8, 301);
+        w.tensor("output_norm.weight", &[e], f32_, 302);
+        w.tensor("output.weight", &[e, vocab], q8, 303);
+
+        w.tensor("blk.0.attn_norm.weight", &[e], f32_, 400);
+        w.tensor("blk.0.attn_q.weight", &[e, aw], q8, 401);
+        w.tensor("blk.0.attn_k.weight", &[e, kvw], q8, 402);
+        w.tensor("blk.0.attn_v.weight", &[e, kvw], q8, 403);
+        w.tensor("blk.0.attn_output.weight", &[aw, e], q6, 404);
+        w.tensor("blk.0.ffn_norm.weight", &[e], f32_, 405);
+        w.tensor("blk.0.ffn_gate.weight", &[e, ff], q6, 406);
+        w.tensor("blk.0.ffn_up.weight", &[e, ff], q6, 407);
+        w.tensor("blk.0.ffn_down.weight", &[ff, e], q6, 408);
+        w.write(path);
+    }
+
+    fn load_prefill_test_parts(path: &Path, nth: usize) -> (Plan, WeightStore, Pool) {
+        let g = Gguf::open(path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, nth, 1024).unwrap();
+        plan.check_coverage().unwrap();
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            cancel: None,
+        };
+        let ws = WeightStore::load(g, &plan, &opt).unwrap();
+        let avail = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
+        let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
+        (plan, ws, pool)
+    }
+
+    fn snapshot_pf_o(eng: &Engine<'_>, n: usize) -> Vec<f32> {
+        let d = &eng.plan.desc;
+        let len = n * d.n_head * d.head_dim;
+        let guard = eng.pf[0].lock().unwrap();
+        let pf = guard.as_ref().expect("pf scratch allocated");
+        unsafe { pf.o.s(0..len).to_vec() }
+    }
+
+    #[test]
+    fn hybrid_gpu_kvh_split_policy_and_cutoffs() {
+        use crate::vk_attn::VkAttnMode;
+
+        // Core split table: (h_kv, nth) -> gpu_kvh
+        assert_eq!(hybrid_gpu_kvh_split(0, 8), None);
+        assert_eq!(hybrid_gpu_kvh_split(1, 8), None);
+        assert_eq!(hybrid_gpu_kvh_split(2, 8), Some(1));
+        assert_eq!(hybrid_gpu_kvh_split(2, 12), Some(1));
+        assert_eq!(hybrid_gpu_kvh_split(4, 8), Some(2));
+        assert_eq!(hybrid_gpu_kvh_split(4, 12), Some(2));
+        assert_eq!(hybrid_gpu_kvh_split(8, 8), Some(5));
+        assert_eq!(hybrid_gpu_kvh_split(8, 12), Some(4));
+
+        // Single-batch MiniCPM5 1K (n=983, p0=0 => n_kv=983, H_kv=2, GQA=16) -> 1 GPU + 1 CPU!
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 983, 983, 8),
+            Some(1)
+        );
+        // MiniCPM5 at exact 512 cutoff -> 1 GPU + 1 CPU.
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 512, 512, 8),
+            Some(1)
+        );
+        // Short prompt below 512 -> CPU only.
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 256, 256, 8),
+            None
+        );
+        // Short append n=128 at long context n_kv=2176 -> full GPU (0..2).
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 16, 2, 128, 2176, 8),
+            Some(2)
+        );
+        // Nanbeige Pass-1 tail (n=352, p0=2048 => n_kv=2400, H_kv=8, GQA=6) -> 5+3 (8c) / 4+4 (12c).
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 6, 8, 352, 2400, 8),
+            Some(5)
+        );
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, true, true, 128, 6, 8, 352, 2400, 12),
+            Some(4)
+        );
+        // Off / disallowed auto / unsupported shape.
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Off, true, true, 128, 6, 8, 512, 1024, 8),
+            None
+        );
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::Auto, false, true, 128, 6, 8, 512, 1024, 8),
+            None
+        );
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::On, false, true, 128, 6, 8, 64, 64, 8),
+            Some(8)
+        );
+        assert_eq!(
+            single_batch_vk_gpu_kvh(VkAttnMode::On, false, true, 128, 6, 8, 256, 512, 8),
+            Some(5)
+        );
+
+        // DualPipe uA split: Nanbeige Dense H_kv=8 -> 5 (8c) / 4 (12c); MiniCPM5 MoE -> None.
+        assert_eq!(
+            dual_ua_gpu_kvh_split(8, 8, true, 1280, 1280, false),
+            Some(5)
+        );
+        assert_eq!(
+            dual_ua_gpu_kvh_split(8, 12, true, 1280, 1280, false),
+            Some(4)
+        );
+        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 512, 512, false), Some(5));
+        assert_eq!(dual_ua_gpu_kvh_split(2, 8, false, 1024, 1024, false), None);
+        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 1280, 1280, true), None);
+        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 128, 1024, false), None);
+        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 256, 256, false), None);
+    }
+
+    #[test]
+    fn pf_attention_hybrid_gpu_cpu_kv_head_split_minicpm5_f16_and_nanbeige_q8_parity() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0510-hybrid-kv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mcpm_path = dir.join("minicpm5_gqa16_1l.gguf");
+        let nb_path = dir.join("nanbeige_gqa6_1l.gguf");
+        write_minicpm5_gqa16_1l(&mcpm_path);
+        write_nanbeige_gqa6_1l(&nb_path);
+
+        let cfg = EngineConfig {
+            n_ctx: 1024,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let n = 256usize;
+        let pass1: Vec<u32> = (0..n).map(|i| ((i * 13 + 5) % 64) as u32).collect();
+        let pass2: Vec<u32> = (0..n).map(|i| ((i * 29 + 11) % 64) as u32).collect();
+
+        for &(label, path, kv_type, expect_gate, gpu_kvh) in &[
+            (
+                "MiniCPM5_F16_GQA16_gated",
+                &mcpm_path,
+                KvType::F16,
+                true,
+                1usize,
+            ),
+            (
+                "Nanbeige_Q8_GQA6_ungated",
+                &nb_path,
+                KvType::KV8,
+                false,
+                5usize,
+            ),
+        ] {
+            let (plan, ws, pool) = load_prefill_test_parts(path, 4);
+            let d = &plan.desc;
+            assert_eq!(d.has_attn_gate, expect_gate);
+            let hd = d.head_dim;
+            let nh = d.n_head;
+            let nkv = d.n_head_kv;
+            let group = nh / nkv;
+            assert_eq!(hybrid_gpu_kvh_split(nkv, 8), Some(gpu_kvh));
+
+            let mk_eng = || {
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg.clone(),
+                    EngineOptions {
+                        verify_lanes: 1,
+                        mtp: None,
+                        kv_type: Some(kv_type),
+                    },
+                )
+                .unwrap()
+            };
+
+            let eng_cpu = mk_eng();
+            let eng_gpu = mk_eng();
+            let eng_hyb = mk_eng();
+
+            // Populate identical prefix KV [0..256) on all 3 engines using CPU.
+            {
+                let _g1 = TestVkAttnOverrideGuard::new(&eng_cpu, TestVkAttnOverride::Off);
+                let _g2 = TestVkAttnOverrideGuard::new(&eng_gpu, TestVkAttnOverride::Off);
+                let _g3 = TestVkAttnOverrideGuard::new(&eng_hyb, TestVkAttnOverride::Off);
+                eng_cpu.prefill(&pool, &pass1, n).unwrap();
+                eng_gpu.prefill(&pool, &pass1, n).unwrap();
+                eng_hyb.prefill(&pool, &pass1, n).unwrap();
+            }
+
+            // Pass 2: p0 = 256, n = 256 => n_kv = 512 (exact hybrid cutoff).
+            let tok_cpu = {
+                let _g = TestVkAttnOverrideGuard::new(&eng_cpu, TestVkAttnOverride::Off);
+                eng_cpu.prefill(&pool, &pass2, n).unwrap()
+            };
+            let o_cpu = snapshot_pf_o(&eng_cpu, n);
+            let logits_cpu = eng_cpu.logits().to_vec();
+
+            crate::vk_attn::set_last_ok(false);
+            let tok_gpu = {
+                let _g = TestVkAttnOverrideGuard::new(&eng_gpu, TestVkAttnOverride::GpuKvh(nkv));
+                eng_gpu.prefill(&pool, &pass2, n).unwrap()
+            };
+            let vk_ran_full = crate::vk_attn::last_ok();
+            let o_gpu = snapshot_pf_o(&eng_gpu, n);
+
+            crate::vk_attn::set_last_ok(false);
+            let tok_hyb = {
+                let _g =
+                    TestVkAttnOverrideGuard::new(&eng_hyb, TestVkAttnOverride::GpuKvh(gpu_kvh));
+                eng_hyb.prefill(&pool, &pass2, n).unwrap()
+            };
+            let vk_ran_hyb = crate::vk_attn::last_ok();
+            let o_hyb = snapshot_pf_o(&eng_hyb, n);
+            let logits_hyb = eng_hyb.logits().to_vec();
+
+            assert_eq!(
+                vk_ran_full, vk_ran_hyb,
+                "{label}: full GPU and hybrid GPU Vulkan availability must agree"
+            );
+
+            // 1. CPU-computed heads [gpu_kvh * group .. nh) MUST be 0-ULP bit-for-bit exact vs full CPU!
+            let gpu_q_heads = gpu_kvh * group;
+            let mut cpu_head_mismatches = 0usize;
+            let mut gpu_head_vs_full_mismatches = 0usize;
+            let mut hyb_gpu_vals = Vec::with_capacity(n * gpu_q_heads * hd);
+            let mut cpu_gpu_vals = Vec::with_capacity(n * gpu_q_heads * hd);
+            for t in 0..n {
+                for h in 0..nh {
+                    let off = (t * nh + h) * hd;
+                    let a = &o_hyb[off..off + hd];
+                    let b_cpu = &o_cpu[off..off + hd];
+                    let b_gpu = &o_gpu[off..off + hd];
+                    if h >= gpu_q_heads {
+                        for dd in 0..hd {
+                            if a[dd].to_bits() != b_cpu[dd].to_bits() {
+                                cpu_head_mismatches += 1;
+                            }
+                        }
+                    } else {
+                        hyb_gpu_vals.extend_from_slice(a);
+                        cpu_gpu_vals.extend_from_slice(b_cpu);
+                        for dd in 0..hd {
+                            if a[dd].to_bits() != b_gpu[dd].to_bits() {
+                                gpu_head_vs_full_mismatches += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (o_ma_cpu, o_cos_cpu) = cos_sim_f32(&o_hyb, &o_cpu);
+            let (o_ma_gpu, o_cos_gpu) = cos_sim_f32(&o_hyb, &o_gpu);
+            let (gh_ma, gh_cos) = cos_sim_f32(&hyb_gpu_vals, &cpu_gpu_vals);
+            let (lg_ma, lg_cos) = cos_sim_f32(&logits_hyb, &logits_cpu);
+            eprintln!(
+                "[hybrid pf_attention {label}] vk_ran={vk_ran_hyb} cpu_head_bit_mismatches={cpu_head_mismatches} gpu_head_vs_full_bit_mismatches={gpu_head_vs_full_mismatches} o_vs_cpu(cos={o_cos_cpu:.8}, max_abs={o_ma_cpu:.3e}) o_vs_gpu(cos={o_cos_gpu:.8}, max_abs={o_ma_gpu:.3e}) gpu_heads_vs_cpu(cos={gh_cos:.8}, max_abs={gh_ma:.3e}) logits(cos={lg_cos:.8}, max_abs={lg_ma:.3e})"
+            );
+
+            assert_eq!(
+                cpu_head_mismatches, 0,
+                "{label}: CPU heads {gpu_kvh}..{nkv} must be 0-ULP bit-exact vs full CPU"
+            );
+            assert_eq!(
+                gpu_head_vs_full_mismatches, 0,
+                "{label}: GPU heads 0..{gpu_kvh} must be bit-identical to full GPU output"
+            );
+            assert!(
+                o_cos_cpu >= 0.99999,
+                "{label}: hybrid pf.o vs full CPU cos_sim={o_cos_cpu} < 0.99999"
+            );
+            assert!(
+                o_cos_gpu >= 0.99999,
+                "{label}: hybrid pf.o vs full GPU cos_sim={o_cos_gpu} < 0.99999"
+            );
+            assert!(
+                gh_cos >= 0.99999,
+                "{label}: GPU heads vs CPU cos_sim={gh_cos} < 0.99999"
+            );
+            assert!(
+                lg_cos >= 0.999,
+                "{label}: hybrid logits vs CPU cos_sim={lg_cos} < 0.999"
+            );
+            assert_eq!(tok_hyb, tok_cpu, "{label}: greedy argmax mismatch vs CPU");
+            assert_eq!(tok_hyb, tok_gpu, "{label}: greedy argmax mismatch vs GPU");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pf_attention_tiled_head_range_cpu_split_and_dual_ua_bit_exact() {
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0510-head-range-cpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mcpm_path = dir.join("minicpm5_gqa16_1l.gguf");
+        let nb_path = dir.join("nanbeige_gqa6_1l.gguf");
+        write_minicpm5_gqa16_1l(&mcpm_path);
+        write_nanbeige_gqa6_1l(&nb_path);
+
+        let cfg = EngineConfig {
+            n_ctx: 1024,
+            logits: false,
+            trace: false,
+            profile: false,
+        };
+        let n = 256usize;
+        let pass1: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+        let pass2: Vec<u32> = (0..n).map(|i| ((i * 19 + 1) % 64) as u32).collect();
+
+        for &(label, path, kv_type, split_at) in &[
+            ("MiniCPM5_F16_split_1_1", &mcpm_path, KvType::F16, 1usize),
+            ("Nanbeige_Q8_split_5_3", &nb_path, KvType::KV8, 5usize),
+        ] {
+            let (plan, ws, pool) = load_prefill_test_parts(path, 4);
+            let eng = Engine::with_options(
+                &plan,
+                &ws,
+                cfg.clone(),
+                EngineOptions {
+                    verify_lanes: 1,
+                    mtp: None,
+                    kv_type: Some(kv_type),
+                },
+            )
+            .unwrap();
+            {
+                let _g = TestVkAttnOverrideGuard::new(&eng, TestVkAttnOverride::Off);
+                eng.prefill(&pool, &pass1, n).unwrap();
+                eng.prefill(&pool, &pass2, n).unwrap();
+            }
+            let ref_o = snapshot_pf_o(&eng, n);
+
+            // Re-run `pf_attention_tiled_head_range` split into `0..split_at` and `split_at..nkv`
+            // (covering both single-batch fallback and DualPipe uA/uB token ranges `t_off=0, n_a=128`
+            // and `t_off=128, n_b=128`) into poisoned `pf.o` and assert 0 bit mismatches!
+            let d = &eng.plan.desc;
+            let nkv = d.n_head_kv;
+            let att_w = d.n_head * d.head_dim;
+            let n_ctx = eng.n_ctx;
+            let p0 = n;
+            let sentinel = f32::from_bits(0x7fc0_4321);
+
+            let mut guard = eng.pf[0].lock().unwrap();
+            let pf = guard.as_mut().unwrap();
+            unsafe {
+                pf.o.s(0..n * att_w).fill(sentinel);
+            }
+            for c in &pf.ctrs {
+                c.0.store(0, Relaxed);
+            }
+            let fa2 = pf.fa2 && padded_n_kv(p0 + n - 1, n_ctx) > pf.cap;
+            let lub = pf.lub.load(Relaxed).max(1);
+            let pf_ref: &Pf = pf;
+            pool.run(|ctx| {
+                let tid = ctx.tid;
+                let ts = unsafe { &mut *pf_ref.th[tid].get() };
+                ts.step = 0;
+                // DualPipe uA [0..128): split 0..split_at + split_at..nkv
+                let n_a = 128usize;
+                let fa2_a = pf_ref.fa2 && padded_n_kv(p0 + n_a - 1, n_ctx) > pf_ref.cap;
+                eng.pf_attention_tiled_head_range(
+                    pf_ref,
+                    ts,
+                    0,
+                    0,
+                    n_a,
+                    p0,
+                    tid,
+                    fa2_a,
+                    0..split_at,
+                    |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n) - 1, n_ctx),
+                );
+                eng.pf_attention_tiled_head_range(
+                    pf_ref,
+                    ts,
+                    0,
+                    0,
+                    n_a,
+                    p0,
+                    tid,
+                    fa2_a,
+                    split_at..nkv,
+                    |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n) - 1, n_ctx),
+                );
+                // DualPipe uB [128..256): split 0..split_at + split_at..nkv
+                let n_b = n - n_a;
+                eng.pf_attention_tiled_head_range(
+                    pf_ref,
+                    ts,
+                    0,
+                    n_a,
+                    n_b,
+                    p0 + n_a,
+                    tid,
+                    fa2,
+                    0..split_at,
+                    |t| padded_n_kv(p0 + ((n_a + t) / lub + 1) * lub - 1, n_ctx),
+                );
+                eng.pf_attention_tiled_head_range(
+                    pf_ref,
+                    ts,
+                    0,
+                    n_a,
+                    n_b,
+                    p0 + n_a,
+                    tid,
+                    fa2,
+                    split_at..nkv,
+                    |t| padded_n_kv(p0 + ((n_a + t) / lub + 1) * lub - 1, n_ctx),
+                );
+                ctx.barrier();
+            });
+            let split_o = unsafe { pf_ref.o.s(0..n * att_w).to_vec() };
+            drop(guard);
+
+            let mismatches = ref_o
+                .iter()
+                .zip(split_o.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                mismatches, 0,
+                "{label}: head-range CPU split must be 0-ULP bit-exact vs full tiled attention"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

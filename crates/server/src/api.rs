@@ -319,6 +319,7 @@ pub fn timings_json(t: &Timings) -> Json {
     j["tokenize_ms"] = json!(t.tokenize_ms);
     j["restore_ms"] = json!(t.restore_ms);
     j["ckpt_ms"] = json!(t.ckpt_ms);
+    j["mode"] = json!(if t.mode.is_empty() { "strict" } else { t.mode });
     if t.draft_n > 0 {
         // llama-server's speculative counters
         j["draft_n"] = json!(t.draft_n);

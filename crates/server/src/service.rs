@@ -2,7 +2,7 @@
 //! either a complete JSON response or a stream of SSE strings.
 
 use crate::api::{self, ChatMeta};
-use crate::engine::Engine;
+use crate::engine::{Engine, FastConfig, FastMode};
 use crate::generate::{GenError, GenParams, GenResult, Partial, Progress, Worker};
 use chat::{ChatTemplate, ParserConfig, ServerChatOptions, Session};
 use serde_json::{json, Value as Json};
@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 
 pub struct Config {
     pub model_name: String,
+    /// Optional `:fast` alias advertised side-by-side in `/v1/models` on the same loaded engine.
+    pub fast_alias: Option<String>,
     pub model_path: String,
     pub chat_opts: ServerChatOptions,
     pub fingerprint: String,
@@ -109,7 +111,9 @@ fn bad(msg: impl AsRef<str>) -> Reply {
 }
 
 impl<E: Engine> State<E> {
-    pub fn new(cfg: Config, tok: Tokenizer, worker: Worker<E>) -> Result<State<E>, String> {
+    pub fn new(cfg: Config, tok: Tokenizer, mut worker: Worker<E>) -> Result<State<E>, String> {
+        let strict_tokens = crate::generate::collect_strict_tokens(&tok);
+        worker.engine.set_strict_tokens(&strict_tokens);
         let bos = tok
             .bos
             .and_then(|t| tok.token_text(t))
@@ -247,20 +251,68 @@ impl<E: Engine> State<E> {
         WorkGuard(self.work.clone())
     }
 
-    fn models(&self) -> Json {
+    fn model_catalog_entry(&self, id: &str) -> Json {
         json!({
-            "models": [{
-                "name": self.cfg.model_name, "model": self.cfg.model_name, "modified_at": "", "size": "", "digest": "",
-                "type": "model", "description": "", "tags": [""], "capabilities": ["completion"], "parameters": "",
-                "details": {"parent_model": "", "format": "gguf", "family": "", "families": [""], "parameter_size": "", "quantization_level": ""}
-            }],
+            "name": id, "model": id, "modified_at": "", "size": "", "digest": "",
+            "type": "model", "description": "", "tags": [""], "capabilities": ["completion"], "parameters": "",
+            "details": {"parent_model": "", "format": "gguf", "family": "", "families": [""], "parameter_size": "", "quantization_level": ""}
+        })
+    }
+
+    fn model_data_entry(&self, id: &str, created: u64) -> Json {
+        json!({
+            "id": id, "aliases": [id], "tags": [], "object": "model",
+            "created": created, "owned_by": "llamacpp",
+            "meta": {"vocab_type": 2, "n_vocab": self.n_vocab, "n_ctx": self.n_ctx, "n_ctx_train": self.n_ctx, "max_output_tokens": self.max_output_json()},
+            "context_length": self.n_ctx, "max_output_tokens": self.max_output_json()
+        })
+    }
+
+    fn active_fast_alias(&self) -> Option<&str> {
+        self.cfg
+            .fast_alias
+            .as_deref()
+            .filter(|fa| !fa.is_empty() && *fa != self.cfg.model_name)
+    }
+
+    /// Resolve per-request `(fast_mode, echoed_model)` from `body["model"]`, `body["oxe_fast"]`,
+    /// and the `X-Oxe-Mode: fast` HTTP header.
+    fn resolve_request_mode(&self, body: &Json, header_fast: bool) -> (FastMode, String) {
+        let req_model = body.get("model").and_then(Json::as_str);
+        let matched_fast_alias = self
+            .active_fast_alias()
+            .is_some_and(|fa| req_model == Some(fa));
+        let body_fast = body
+            .get("oxe_fast")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let fast_mode = if matched_fast_alias || body_fast || header_fast {
+            FastMode::NearLossless(FastConfig::default_near_lossless())
+        } else {
+            FastMode::Strict
+        };
+        let echoed = if matched_fast_alias {
+            self.active_fast_alias()
+                .unwrap_or(self.cfg.model_name.as_str())
+                .to_string()
+        } else {
+            self.cfg.model_name.clone()
+        };
+        (fast_mode, echoed)
+    }
+
+    fn models(&self) -> Json {
+        let created = api::now_secs();
+        let mut models = vec![self.model_catalog_entry(&self.cfg.model_name)];
+        let mut data = vec![self.model_data_entry(&self.cfg.model_name, created)];
+        if let Some(fa) = self.active_fast_alias() {
+            models.push(self.model_catalog_entry(fa));
+            data.push(self.model_data_entry(fa, created));
+        }
+        json!({
+            "models": models,
             "object": "list",
-            "data": [{
-                "id": self.cfg.model_name, "aliases": [self.cfg.model_name], "tags": [], "object": "model",
-                "created": api::now_secs(), "owned_by": "llamacpp",
-                "meta": {"vocab_type": 2, "n_vocab": self.n_vocab, "n_ctx": self.n_ctx, "n_ctx_train": self.n_ctx, "max_output_tokens": self.max_output_json()},
-                "context_length": self.n_ctx, "max_output_tokens": self.max_output_json()
-            }]
+            "data": data,
         })
     }
 
@@ -273,9 +325,10 @@ impl<E: Engine> State<E> {
         }
     }
 
-    /// `GET /v1/models/{id}`: the OpenAI model object of this server's alias, else 404 model_not_found.
+    /// `GET /v1/models/{id}`: the OpenAI model object of this server's strict or `:fast` alias, else 404 model_not_found.
     fn model(&self, id: &str) -> Reply {
-        if id != self.cfg.model_name {
+        let matches = id == self.cfg.model_name || self.active_fast_alias() == Some(id);
+        if !matches {
             return Reply::Json(
                 404,
                 api::error_json_with(
@@ -286,7 +339,7 @@ impl<E: Engine> State<E> {
                 ),
             );
         }
-        let mut row = self.models()["data"][0].clone();
+        let mut row = self.model_data_entry(id, api::now_secs());
         if let Some(o) = row.as_object_mut() {
             o.remove("aliases");
             o.remove("tags");
@@ -665,6 +718,8 @@ pub struct Hints {
     /// message (chat; the prompt end for `/completion`) and not before that message's start; the
     /// newest 2 per session. The reply reports `timings.snap_pos` (null + `snap_reason` when none).
     pub snapshot_keep: bool,
+    /// v0.5.10 `X-Oxe-Mode: fast` (case-insensitive): opt into near-lossless fast decode/verify.
+    pub fast_mode: bool,
 }
 
 /// [`handle_policy`] with the v0.2.0 hints.
@@ -726,9 +781,18 @@ pub async fn handle_hints_with_key<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                v1_completion(st, b, None, true, false, 0).await
+                v1_completion(st, b, None, true, false, 0, hints.fast_mode).await
             } else {
-                v1_completion(st, b, session, false, hints.snapshot_keep, api_key_hash).await
+                v1_completion(
+                    st,
+                    b,
+                    session,
+                    false,
+                    hints.snapshot_keep,
+                    api_key_hash,
+                    hints.fast_mode,
+                )
+                .await
             }
         }
         ("GET", "/props") => Reply::Json(200, st.props()),
@@ -1142,6 +1206,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                 ephemeral,
                 hints.snapshot_keep && !ephemeral,
                 if ephemeral { 0 } else { api_key_hash },
+                hints.fast_mode,
             )
             .await
         }
@@ -1151,7 +1216,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                chat_completion(st, b, None, None, true, false, 0).await
+                chat_completion(st, b, None, None, true, false, 0, hints.fast_mode).await
             } else {
                 chat_completion(
                     st,
@@ -1161,6 +1226,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                     false,
                     hints.snapshot_keep,
                     api_key_hash,
+                    hints.fast_mode,
                 )
                 .await
             }
@@ -1756,6 +1822,7 @@ fn unsupported_constraint(b: &Json) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn completion<E: Engine>(
     st: Arc<State<E>>,
     b: Json,
@@ -1763,6 +1830,7 @@ async fn completion<E: Engine>(
     ephemeral: bool,
     snapshot_keep: bool,
     api_key_hash: u64,
+    header_fast: bool,
 ) -> Reply {
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
@@ -1774,6 +1842,8 @@ async fn completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
+    let (fast_mode, model) = st.resolve_request_mode(&b, header_fast);
+    gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
     gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
@@ -1812,7 +1882,6 @@ async fn completion<E: Engine>(
         .get("return_tokens")
         .and_then(Json::as_bool)
         .unwrap_or(false);
-    let model = st.cfg.model_name.clone();
     if !stream {
         return match run_blocking(st.clone(), prompt, gp.clone(), |_| true).await {
             Ok(r) => {
@@ -1916,6 +1985,7 @@ struct LegacyTally {
 /// (tokenisation, default output limit, session and hint handling, state write after the reply,
 /// cancel on close, keepalive); only the body and the reply differ. One prompt; `suffix` (insert
 /// mode) is refused; `logprobs` is 0..=5; `echo` prefixes the prompt text to the reply.
+#[allow(clippy::too_many_arguments)]
 async fn v1_completion<E: Engine>(
     st: Arc<State<E>>,
     b: Json,
@@ -1923,6 +1993,7 @@ async fn v1_completion<E: Engine>(
     ephemeral: bool,
     snapshot_keep: bool,
     api_key_hash: u64,
+    header_fast: bool,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -1999,6 +2070,8 @@ async fn v1_completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
+    let (fast_mode, model) = st.resolve_request_mode(&b, header_fast);
+    gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
     gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
@@ -2034,7 +2107,7 @@ async fn v1_completion<E: Engine>(
         .unwrap_or(false);
     let meta = Arc::new(ChatMeta {
         id: format!("cmpl-{}", &api::random_hex()[..24]),
-        model: st.cfg.model_name.clone(),
+        model,
         created: api::now_secs(),
         fingerprint: st.cfg.fingerprint.clone(),
     });
@@ -2150,6 +2223,7 @@ async fn chat_completion<E: Engine>(
     ephemeral: bool,
     snapshot_keep: bool,
     api_key_hash: u64,
+    header_fast: bool,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -2164,6 +2238,8 @@ async fn chat_completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
+    let (fast_mode, model) = st.resolve_request_mode(&b, header_fast);
+    gp.fast_mode = fast_mode;
     // v0.2.0 H6 (`max_tokens: 0`): prefill only. The prompt is the conversation itself, without the
     // assistant opener a generating request renders, so the next request (this conversation + one
     // more message) continues it exactly (its cache_n = this prompt_tokens). An explicit
@@ -2303,7 +2379,7 @@ async fn chat_completion<E: Engine>(
     };
     let meta = Arc::new(ChatMeta {
         id: format!("chatcmpl-{}", chat::random_string()),
-        model: st.cfg.model_name.clone(),
+        model,
         created: api::now_secs(),
         fingerprint: st.cfg.fingerprint.clone(),
     });
@@ -2518,6 +2594,7 @@ mod v055_idle_tool_call_tests {
         eng.scripts.push_back(tok.encode(tool_reply, false, true));
         let cfg = Config {
             model_name: "synth".into(),
+            fast_alias: None,
             model_path: "/synth.gguf".into(),
             chat_opts: chat::ServerChatOptions {
                 enable_thinking: true,
@@ -2576,5 +2653,162 @@ mod v055_idle_tool_call_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn side_by_side_fast_alias_models_mode_resolution_and_timings() {
+        let tok = synth_tokenizer();
+        let eng = StubEngine::new(
+            16384,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            tok.encode("hello fast world", false, true),
+        );
+        let cfg = Config {
+            model_name: "qwen4-local".into(),
+            fast_alias: Some("qwen4-local:fast".into()),
+            model_path: "/synth.gguf".into(),
+            chat_opts: chat::ServerChatOptions {
+                enable_thinking: false,
+                ..Default::default()
+            },
+            fingerprint: "oxe-test".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let mut w = Worker::new(eng, 12);
+        w.ubatch = 16;
+        let st = Arc::new(State::new(cfg, tok, w).unwrap());
+
+        // 0. Worker startup passed strict_tokens to engine.
+        assert!(
+            !st.lock_worker().engine.strict_tokens.is_empty(),
+            "State::new must pass strict_tokens to engine at startup"
+        );
+
+        // 1. GET /v1/models publishes both strict and :fast aliases.
+        let Reply::Json(code, list) = handle(st.clone(), "GET", "/v1/models", "", b"").await else {
+            panic!("expected JSON list");
+        };
+        assert_eq!(code, 200);
+        let ids: Vec<&str> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["qwen4-local", "qwen4-local:fast"]);
+
+        // 2. GET /v1/models/{id} matches both strict and :fast aliases, 404 otherwise.
+        let Reply::Json(c1, m1) =
+            handle(st.clone(), "GET", "/v1/models/qwen4-local", "", b"").await
+        else {
+            panic!("expected JSON model");
+        };
+        assert_eq!(c1, 200);
+        assert_eq!(m1["id"], "qwen4-local");
+        let Reply::Json(c2, m2) =
+            handle(st.clone(), "GET", "/v1/models/qwen4-local:fast", "", b"").await
+        else {
+            panic!("expected JSON fast model");
+        };
+        assert_eq!(c2, 200);
+        assert_eq!(m2["id"], "qwen4-local:fast");
+        let Reply::Json(c3, _) = handle(st.clone(), "GET", "/v1/models/unknown", "", b"").await
+        else {
+            panic!("expected JSON 404");
+        };
+        assert_eq!(c3, 404);
+
+        // 3. Default chat completion -> strict mode, echoes strict model name.
+        let b_strict = serde_json::to_vec(&json!({
+            "model": "qwen4-local",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+            "max_tokens": 4
+        }))
+        .unwrap();
+        let Reply::Json(200, r_strict) =
+            handle(st.clone(), "POST", "/v1/chat/completions", "", &b_strict).await
+        else {
+            panic!("expected strict JSON reply");
+        };
+        assert_eq!(r_strict["model"], "qwen4-local");
+        assert_eq!(r_strict["timings"]["mode"], "strict");
+
+        // 4. model == fast_alias -> fast mode, echoes fast_alias!
+        let b_fast = serde_json::to_vec(&json!({
+            "model": "qwen4-local:fast",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+            "max_tokens": 4
+        }))
+        .unwrap();
+        let Reply::Json(200, r_fast) =
+            handle(st.clone(), "POST", "/v1/chat/completions", "", &b_fast).await
+        else {
+            panic!("expected fast JSON reply");
+        };
+        assert_eq!(r_fast["model"], "qwen4-local:fast");
+        assert_eq!(r_fast["timings"]["mode"], "fast");
+
+        // 5. body["oxe_fast"] == true on /v1/completions -> fast mode, echoes base model.
+        let b_flag = serde_json::to_vec(&json!({
+            "model": "qwen4-local",
+            "oxe_fast": true,
+            "prompt": "hello",
+            "temperature": 0,
+            "max_tokens": 4
+        }))
+        .unwrap();
+        let Reply::Json(200, r_flag) =
+            handle(st.clone(), "POST", "/v1/completions", "", &b_flag).await
+        else {
+            panic!("expected /v1/completions reply");
+        };
+        assert_eq!(r_flag["model"], "qwen4-local");
+        assert_eq!(r_flag["timings"]["mode"], "fast");
+
+        // 6. X-Oxe-Mode: FAST header (via Hints.fast_mode + http::fast_mode_header check).
+        let mut hdrs = hyper::header::HeaderMap::new();
+        hdrs.insert("x-oxe-mode", "FaSt".parse().unwrap());
+        assert!(crate::http::fast_mode_header(&hdrs));
+        let Reply::Json(200, r_hdr) = handle_hints(
+            st.clone(),
+            "POST",
+            "/v1/chat/completions",
+            "",
+            &b_strict,
+            None,
+            None,
+            false,
+            Hints {
+                snapshot_keep: false,
+                fast_mode: true,
+            },
+        )
+        .await
+        else {
+            panic!("expected header fast reply");
+        };
+        assert_eq!(r_hdr["model"], "qwen4-local");
+        assert_eq!(r_hdr["timings"]["mode"], "fast");
+
+        // 7. Native /completion with model == fast_alias echoes fast_alias & mode=fast.
+        let b_native = serde_json::to_vec(&json!({
+            "model": "qwen4-local:fast",
+            "prompt": "hello",
+            "temperature": 0,
+            "n_predict": 4
+        }))
+        .unwrap();
+        let Reply::Json(200, r_native) =
+            handle(st.clone(), "POST", "/completion", "", &b_native).await
+        else {
+            panic!("expected /completion reply");
+        };
+        assert_eq!(r_native["model"], "qwen4-local:fast");
+        assert_eq!(r_native["timings"]["mode"], "fast");
     }
 }

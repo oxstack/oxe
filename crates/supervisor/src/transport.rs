@@ -76,9 +76,23 @@ impl Transport {
         monitor: &mut Monitor<'_>,
         on: &mut dyn FnMut(StreamEvent),
     ) -> Result<AssistantTurn, OxaError> {
+        self.chat_for_loaded(owner, lease, request.model, request, monitor, on)
+    }
+
+    /// Variant of [`Transport::chat`] used when a `:fast` alias routes onto the already-loaded
+    /// `loaded_model` child without restarting it, while forwarding `request.model` verbatim.
+    pub(crate) fn chat_for_loaded(
+        &self,
+        owner: &mut Lifecycle,
+        lease: RequestLease,
+        loaded_model: &str,
+        request: &ChatRequest<'_>,
+        monitor: &mut Monitor<'_>,
+        on: &mut dyn FnMut(StreamEvent),
+    ) -> Result<AssistantTurn, OxaError> {
         if !owner.owns(&lease)
             || owner.status().state != State::Ready
-            || owner.status().model != Some(request.model)
+            || owner.status().model != Some(loaded_model)
         {
             return Err(OxaError::new(
                 codes::BUSY,

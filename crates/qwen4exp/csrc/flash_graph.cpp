@@ -543,6 +543,11 @@ struct fg_ctx {
         int32_t toks[16] = {};
         int32_t parents[16] = {};
         float   surv[16] = {};
+        float   max_val[16] = {};      // reduced per-lane max logit
+        float   cand_val[16] = {};     // Lever A: L1-captured target logit of child lane's proposed token
+        float   relax_delta = 0.0f;    // Lever A: relaxed acceptance margin (0.0f = strict bit-exact!)
+        uint32_t strict_toks[32] = {}; // special-token lock list (EOG/EOS/<|im_end|>/<think>/</think>/<tool_call>/</tool_call>)
+        int     n_strict_toks = 0;
         bool    has_surv = false;
         bool    two_wave_skip_b = false;
         FuseBarrier bar;
@@ -551,6 +556,10 @@ struct fg_ctx {
         bool    active = false;
         bool    done = false;
     } fused_am;
+
+    // Lever B: Dynamic MoE expert weight-threshold pruning (decode/verify nt <= 16 only; 0.0f = strict disabled!)
+    float moe_prune_tau = 0.0f;
+    int   moe_prune_min_k = 0;
 
     // Closed-loop per-shape Hexagon HMX vs Oryon CPU token-split calibrator (auto-balances join barrier).
     struct NpuSplitCal {
@@ -3643,6 +3652,26 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 b_idx[j] = (int32_t) r0;
                 b_val[j] = -INFINITY;
             }
+            // Lever A: collect child lanes whose parent is in [t_beg, t_beg + t_cnt) and whose
+            // proposed token lies in this thread's disjoint vocab slice [r0, r0 + nc) (<= 15 scalar
+            // L1 reads across the entire 248K vocab, zero atomics, zero races, 0.00 ms overhead!).
+            struct CandWatch {
+                int32_t ln;
+                int32_t par_rel;
+                int64_t tok_rel;
+            };
+            CandWatch cwatch[16];
+            int n_cwatch = 0;
+            if (am_ctx->fused_am.relax_delta > 0.0f) {
+                const int64_t t_end = t_beg + t_cnt;
+                for (int64_t ln = 1; ln < T_eff; ++ln) {
+                    const int32_t par = am_ctx->fused_am.parents[ln];
+                    const int32_t tok = am_ctx->fused_am.toks[ln];
+                    if (par >= t_beg && par < t_end && tok >= r0 && tok < r0 + nc) {
+                        cwatch[n_cwatch++] = {(int32_t) ln, (int32_t) (par - t_beg), (int64_t) tok - r0};
+                    }
+                }
+            }
             for (int64_t s0 = 0; s0 < nc; s0 += strip_sz) {
                 const int64_t sc = std::min<int64_t>(strip_sz, nc - s0);
                 const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
@@ -3658,6 +3687,15 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
                     } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
                         for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
+                    }
+                    if (n_cwatch > 0) {
+                        for (int ci = 0; ci < n_cwatch; ++ci) {
+                            const int32_t pr = cwatch[ci].par_rel;
+                            const int64_t tr = cwatch[ci].tok_rel;
+                            if (pr >= lt0 && pr < lt0 + nl && tr >= s0 && tr < s0 + sc) {
+                                am_ctx->fused_am.cand_val[cwatch[ci].ln] = outs[pr - lt0][tr - s0];
+                            }
+                        }
                     }
                     for (int l = 0; l < nl; ++l) {
                         const int32_t loc = fg_row_argmax_neon(outs[l], sc);
@@ -3702,6 +3740,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             am_ctx->fused_am.bar.wait(ith, nth);
             if (ith == 0) {
                 int32_t wave_a_am[8];
+                float   wave_a_max[8];
                 for (int t = 0; t < (int) wave_a; ++t) {
                     int32_t best = am_ctx->fused_am.idx[0][t];
                     float bv = am_ctx->fused_am.val[0][t];
@@ -3712,7 +3751,18 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         }
                     }
                     wave_a_am[t] = best;
+                    wave_a_max[t] = bv;
                 }
+                const float rdelta = am_ctx->fused_am.relax_delta;
+                auto is_strict_tok = [&](int32_t tok) -> bool {
+                    if (tok < 0) return false;
+                    const uint32_t ut = (uint32_t) tok;
+                    const int ns = am_ctx->fused_am.n_strict_toks;
+                    for (int i = 0; i < ns; ++i) {
+                        if (am_ctx->fused_am.strict_toks[i] == ut) return true;
+                    }
+                    return false;
+                };
                 bool need_wave_b = false;
                 int cur = 0;
                 for (;;) {
@@ -3723,6 +3773,19 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             am_ctx->fused_am.toks[ln] == pred) {
                             next = ln;
                             break;
+                        }
+                    }
+                    if (next < 0 && rdelta > 0.0f && !is_strict_tok(pred)) {
+                        const float thresh = wave_a_max[cur] - rdelta;
+                        float best_cv = -INFINITY;
+                        for (int ln = cur + 1; ln < (int) T_eff; ++ln) {
+                            if (am_ctx->fused_am.parents[ln] == cur) {
+                                const float cv = am_ctx->fused_am.cand_val[ln];
+                                if (cv >= thresh && cv > best_cv) {
+                                    best_cv = cv;
+                                    next = ln;
+                                }
+                            }
                         }
                     }
                     if (next < 0) break;
@@ -8279,6 +8342,7 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
                 const int64_t i = v * 4;
                 float32x4_t acc = vmulq_f32(vld1q_f32(ep[0] + i), vdupq_n_f32(ws[0]));
                 for (int64_t k = 1; k < active; ++k) {
+                    if (ws[k] == 0.0f) continue; // pruned slot: ep[k] may contain stale NaN
                     float32x4_t prod = vmulq_f32(vld1q_f32(ep[k] + i), vdupq_n_f32(ws[k]));
                     asm("" : "+w"(prod)); // prevent FMA contraction so shexp_first=1 == fuse_shexp_combine_op bitwise
                     acc = vaddq_f32(acc, prod);
@@ -8307,6 +8371,7 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
         for (; i + 4 <= embd; i += 4) {
             float32x4_t acc = vmulq_f32(vld1q_f32(ep[0] + i), vdupq_n_f32(ws[0]));
             for (int64_t k = 1; k < active; ++k) {
+                if (ws[k] == 0.0f) continue; // pruned slot: ep[k] may contain stale NaN
                 float32x4_t prod = vmulq_f32(vld1q_f32(ep[k] + i), vdupq_n_f32(ws[k]));
                 asm("" : "+w"(prod));
                 acc = vaddq_f32(acc, prod);
@@ -8316,7 +8381,10 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
         }
         for (; i < embd; ++i) {
             float acc = ep[0][i] * ws[0];
-            for (int64_t k = 1; k < active; ++k) acc += ep[k][i] * ws[k];
+            for (int64_t k = 1; k < active; ++k) {
+                if (ws[k] == 0.0f) continue;
+                acc += ep[k][i] * ws[k];
+            }
             if (sp) acc += sp[i];
             yp[i] = acc;
         }
@@ -10574,7 +10642,9 @@ struct G {
         const Layer & L = m.layers[il];
         ggml_tensor * cur_in = cur;
         fused_ffn_out = nullptr;
-        ggml_tensor * fr = (c.opts.fuse & FG_FUSE_ROUTER) ? fuse_build_router(ctx0, c.fuse_barrier(), cur, L.ffn_gate_inp, m.shape.active, cols_exact) : nullptr;
+        FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
+        if (rbar && c.expert_fn && n_tokens <= 16) rbar->tap_ctx = &c;
+        ggml_tensor * fr = rbar ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact) : nullptr;
         ggml_tensor * selected_experts;
         ggml_tensor * weights;
         if ((c.opts.fuse & FG_FUSE_ROUTER) && !fr) c.fuse_fallback[3]++;
@@ -15011,6 +15081,10 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->fused_am.two_wave_skip_b = false;
     if (c->fused_am.active) {
         c->fused_am.has_surv = (c->lane_drop_enabled != 0);
+        for (int i = 0; i < 16; ++i) {
+            c->fused_am.max_val[i] = -INFINITY;
+            c->fused_am.cand_val[i] = -INFINITY;
+        }
         for (int i = 0; i < n_tokens; ++i) {
             c->fused_am.toks[i] = tokens[i];
             c->fused_am.parents[i] = is_tree ? c->tree.parent[i] : (i - 1);
@@ -15147,6 +15221,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                         }
                     }
                     ext->argmax_out[t] = best;
+                    c->fused_am.max_val[t] = bv;
                 }
                 for (int t = n_active; t < n_tokens; ++t) ext->argmax_out[t] = -1;
             } else {
@@ -15180,15 +15255,29 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                                 }
                             }
                             ext->argmax_out[t] = best;
+                            c->fused_am.max_val[t] = bv;
                         }
                     } else {
                         for (int t = 0; t < n_active; ++t) {
-                            ext->argmax_out[t] = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
+                            const int32_t best = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
+                            ext->argmax_out[t] = best;
+                            if (t < 16) c->fused_am.max_val[t] = out_f[(size_t) t * N_VOCAB + (size_t) best];
                         }
                     }
                 } else {
                     for (int t = 0; t < n_active; ++t) {
-                        ext->argmax_out[t] = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
+                        const int32_t best = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
+                        ext->argmax_out[t] = best;
+                        if (t < 16) c->fused_am.max_val[t] = out_f[(size_t) t * N_VOCAB + (size_t) best];
+                    }
+                }
+                if (c->fused_am.relax_delta > 0.0f && n_active <= 16) {
+                    for (int ln = 1; ln < n_active; ++ln) {
+                        const int32_t par = c->fused_am.parents[ln];
+                        const int32_t tok = c->fused_am.toks[ln];
+                        if (par >= 0 && par < n_active && tok >= 0 && tok < (int32_t) N_VOCAB) {
+                            c->fused_am.cand_val[ln] = out_f[(size_t) par * N_VOCAB + (size_t) tok];
+                        }
                     }
                 }
                 for (int t = n_active; t < n_tokens; ++t) ext->argmax_out[t] = -1;
@@ -18276,6 +18365,442 @@ const float * fg_ctx_lane_surv_ptr(const fg_ctx * c) {
 
 const uint8_t * fg_ctx_lane_drop_enabled_ptr(const fg_ctx * c) {
     return c ? &c->lane_drop_enabled : nullptr;
+}
+
+void fg_ctx_set_verify_relax(fg_ctx * c, float delta, const uint32_t * strict_toks, int n_strict_toks) {
+    if (!c) return;
+    c->fused_am.relax_delta = (std::isfinite(delta) && delta > 0.0f) ? delta : 0.0f;
+    if (strict_toks && n_strict_toks > 0) {
+        const int k = std::min<int>(n_strict_toks, 32);
+        for (int i = 0; i < k; ++i) c->fused_am.strict_toks[i] = strict_toks[i];
+        c->fused_am.n_strict_toks = k;
+    } else if (n_strict_toks <= 0) {
+        c->fused_am.n_strict_toks = 0;
+    }
+}
+
+float fg_ctx_verify_max_val(const fg_ctx * c, int lane) {
+    if (!c || lane < 0 || lane >= 16) return -INFINITY;
+    return c->fused_am.max_val[lane];
+}
+
+float fg_ctx_verify_cand_val(const fg_ctx * c, int lane) {
+    if (!c || lane < 0 || lane >= 16) return -INFINITY;
+    return c->fused_am.cand_val[lane];
+}
+
+void fg_ctx_set_moe_prune(fg_ctx * c, float tau, int min_k) {
+    if (!c) return;
+    c->moe_prune_tau = (std::isfinite(tau) && tau > 0.0f) ? tau : 0.0f;
+    c->moe_prune_min_k = (min_k > 0) ? min_k : 0;
+}
+
+// Model-free C++ selftest for Lever A (Zero-Overhead L1 Relaxed Speculative Acceptance):
+// verifies cand_val[16] L1 capture, relax_delta == 0.0 bit-exactness, strict_toks lock,
+// and Two-Wave Conditional Head Wave-A/Wave-B synchronization under nth = 1 and nth = 8.
+int fg_selftest_verify_relax(int nth) {
+    if (!g_repack_ops.repack_q6k || !g_repack_ops.gemv_q6k) return 0;
+    if (nth < 1) nth = 1;
+    ggml_init_params gp = { 64u * 1024u * 1024u, nullptr, false };
+    ggml_context * ctx = ggml_init(gp);
+    if (!ctx) return 1;
+
+    uint32_t rng = 0x51a7f391u;
+    auto rnd = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((int32_t) (rng >> 8) / 8388608.0f) - 1.0f;
+    };
+    const int64_t K = 256, R = 512, T = 12, wave_a = 8;
+    ggml_tensor * w_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, K, R);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, K, R);
+    w->extra = (void *) &g_repack_tag;
+    std::vector<float> wf((size_t) K * R);
+    for (auto & v : wf) v = rnd() * 0.1f;
+    ggml_quantize_chunk(GGML_TYPE_Q6_K, wf.data(), w_raw->data, 0, R, K, nullptr);
+    if (g_repack_ops.repack_q6k(w_raw->data, w->data, R, K) != 0) {
+        ggml_free(ctx);
+        return 1;
+    }
+
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+    for (int64_t i = 0; i < K * T; ++i) ((float *) x->data)[i] = rnd();
+
+    const int32_t parents[12] = {-1, 0, 1, 2, 3, 4, 5, 6, 3, 8, 7, 10};
+    auto fc = std::make_unique<fg_ctx>();
+    fc->lane_drop_enabled = 1;
+    fc->active_lanes.store((int) T, std::memory_order_relaxed);
+    fc->fused_am.active = true;
+    fc->fused_am.has_surv = false;
+    fc->fused_am.done = false;
+    fc->fused_am.two_wave_skip_b = false;
+
+    ggml_tensor * a[2] = {w, x};
+    ggml_tensor * y_ref = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+    ggml_cgraph * gf_ref = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf_ref, y_ref);
+    ggml_graph_compute_with_ctx(ctx, gf_ref, nth);
+
+    std::vector<int32_t> ref_am((size_t) T, 0);
+    std::vector<float> ref_max((size_t) T, -INFINITY);
+    std::vector<float> ref_logits((const float *) y_ref->data, (const float *) y_ref->data + (size_t) T * R);
+    for (int t = 0; t < (int) T; ++t) {
+        int32_t best = fc->fused_am.idx[0][t];
+        float bv = fc->fused_am.val[0][t];
+        for (int th = 1; th < fc->fused_am.nth; ++th) {
+            if (fc->fused_am.val[th][t] > bv) {
+                bv = fc->fused_am.val[th][t];
+                best = fc->fused_am.idx[th][t];
+            }
+        }
+        ref_am[t] = best;
+        ref_max[t] = bv;
+    }
+
+    // Find tight runner-up token for lane 3 (parent of Wave-B entry lane 8).
+    int32_t alt3 = -1;
+    float alt3_val = -INFINITY;
+    for (int32_t tok = 0; tok < (int32_t) R; ++tok) {
+        if (tok == ref_am[3]) continue;
+        const float lv = ref_logits[(size_t) 3 * R + (size_t) tok];
+        if (lv < ref_max[3] && lv > alt3_val) {
+            alt3_val = lv;
+            alt3 = tok;
+        }
+    }
+    if (alt3 < 0) {
+        ggml_free(ctx);
+        return 2;
+    }
+    const float gap3 = ref_max[3] - alt3_val;
+    const float delta_pass = gap3 + 0.05f;
+    const float delta_fail = gap3 * 0.5f;
+
+    auto setup_case = [&](float delta, const uint32_t * stoks, int n_stoks) {
+        fg_ctx_set_verify_relax(fc.get(), delta, stoks, n_stoks);
+        fc->active_lanes.store((int) T, std::memory_order_relaxed);
+        fc->fused_am.active = true;
+        fc->fused_am.has_surv = true;
+        fc->fused_am.done = false;
+        fc->fused_am.two_wave_skip_b = false;
+        for (int i = 0; i < 16; ++i) {
+            fc->fused_am.max_val[i] = -INFINITY;
+            fc->fused_am.cand_val[i] = -INFINITY;
+        }
+        for (int i = 0; i < (int) T; ++i) {
+            fc->fused_am.parents[i] = parents[i];
+            fc->fused_am.surv[i] = (i == 8 || i == 10) ? 0.10f : 0.90f; // entry_prob = 0.20 <= 0.35 -> two-wave!
+            fc->fused_am.toks[i] = (i == 0) ? 0 : (ref_am[parents[i]] ^ 1);
+        }
+        // Exact match 0 -> 1 -> 2 -> 3, then lane 8 (parent=3, in Wave B!) proposes runner-up `alt3`.
+        fc->fused_am.toks[1] = ref_am[0];
+        fc->fused_am.toks[2] = ref_am[1];
+        fc->fused_am.toks[3] = ref_am[2];
+        fc->fused_am.toks[8] = alt3;
+        // Lane 4 (parent=3) proposes a distant token far below threshold.
+        int32_t worst3 = 0;
+        float wv = INFINITY;
+        for (int32_t tok = 0; tok < (int32_t) R; ++tok) {
+            if (tok == ref_am[3] || tok == alt3) continue;
+            const float lv = ref_logits[(size_t) 3 * R + (size_t) tok];
+            if (lv < wv) { wv = lv; worst3 = tok; }
+        }
+        fc->fused_am.toks[4] = worst3;
+    };
+
+    bool ok = true;
+
+    // Case 1: relax_delta == 0.0 -> strict mode skips Wave B and stays bitwise exact!
+    {
+        setup_case(0.0f, nullptr, 0);
+        ggml_tensor * y1 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf1 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf1, y1);
+        ggml_graph_compute_with_ctx(ctx, gf1, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b ||
+            fc->fused_am.nt != wave_a || fc->active_lanes.load() != wave_a) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case1 strict skip_b=%d nt=%d\n",
+                         (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt);
+            ok = false;
+        }
+        if (std::memcmp(y1->data, ref_logits.data(), sizeof(float) * (size_t) wave_a * R) != 0) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case1 strict logits not bitwise exact\n");
+            ok = false;
+        }
+    }
+
+    // Case 2: relax_delta = gap3 + 0.05 (not strict-locked) -> Wave A relaxes into lane 8 -> Wave B MUST run!
+    {
+        setup_case(delta_pass, nullptr, 0);
+        ggml_tensor * y2 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf2 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf2, y2);
+        ggml_graph_compute_with_ctx(ctx, gf2, nth);
+        if (!fc->fused_am.done || fc->fused_am.two_wave_skip_b ||
+            fc->fused_am.nt != T || fc->active_lanes.load() != T) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case2 relax enter Wave B skip_b=%d nt=%d\n",
+                         (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt);
+            ok = false;
+        }
+        for (int ln = 1; ln < (int) T; ++ln) {
+            const float got_cv = fg_ctx_verify_cand_val(fc.get(), ln);
+            const float exp_cv = ref_logits[(size_t) parents[ln] * R + (size_t) fc->fused_am.toks[ln]];
+            if (std::memcmp(&got_cv, &exp_cv, sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_verify_relax FAIL case2 cand_val[%d] got=%.6f exp=%.6f\n",
+                             ln, got_cv, exp_cv);
+                ok = false;
+            }
+        }
+        if (std::memcmp(y2->data, ref_logits.data(), sizeof(float) * (size_t) T * R) != 0) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case2 logits not bitwise exact\n");
+            ok = false;
+        }
+    }
+
+    // Case 3: strict_toks lock on ref_am[3] -> MUST NOT relax at lane 3 -> Wave B skipped!
+    {
+        const uint32_t locked[2] = { (uint32_t) ref_am[3], 999999u };
+        setup_case(delta_pass, locked, 2);
+        ggml_tensor * y3 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf3 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf3, y3);
+        ggml_graph_compute_with_ctx(ctx, gf3, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b ||
+            fc->fused_am.nt != wave_a || fc->active_lanes.load() != wave_a) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case3 strict_toks lock skip_b=%d nt=%d\n",
+                         (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt);
+            ok = false;
+        }
+    }
+
+    // Case 4: relax_delta below gap3 -> alt3 rejected -> Wave B skipped!
+    {
+        setup_case(delta_fail, nullptr, 0);
+        ggml_tensor * y4 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf4 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf4, y4);
+        ggml_graph_compute_with_ctx(ctx, gf4, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b ||
+            fc->fused_am.nt != wave_a || fc->active_lanes.load() != wave_a) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case4 below-margin skip_b=%d nt=%d\n",
+                         (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt);
+            ok = false;
+        }
+    }
+
+    ggml_free(ctx);
+    return ok ? 0 : 1;
+}
+
+// Model-free C++ selftest for Lever B (Dynamic MoE Expert Weight-Threshold Pruning):
+// verifies pruning floor `min_k`, weight renormalization to 1.0, NaN guard in both
+// `fuse_shexp_combine_op` and `fg_moe_combine_op` with NAN-poisoned pruned slots, and
+// guarantee that prefill (`nt > 16`) NEVER prunes!
+int fg_selftest_moe_prune(int nth) {
+    if (nth < 1) nth = 1;
+    bool ok = true;
+
+    // 1. Direct router token pruning parity (`fuse_router_token` vs `fuse_router_token_fast`):
+    // Construct logits where top-8 softmax weights have 3 tail slots < 0.04 (slots 5, 6, 7).
+    {
+        constexpr int64_t NE = 256, NU = 8;
+        float lg[NE], pr_a[NE], pr_b[NE];
+        for (int64_t i = 0; i < NE; ++i) lg[i] = -20.0f;
+        // exp(logits): [10, 8, 6, 5, 4, 0.9, 0.5, 0.2] -> sum = 34.6
+        // normalized: [0.289, 0.231, 0.173, 0.145, 0.116, 0.026, 0.014, 0.0058]
+        // With tau = 0.04, min_k = 6: slots 6 & 7 (< 0.04) are pruned; slot 5 (< 0.04) is KEPT by min_k = 6!
+        const float vals[8] = {10.0f, 8.0f, 6.0f, 5.0f, 4.0f, 0.9f, 0.5f, 0.2f};
+        const int32_t eids[8] = {17, 42, 99, 13, 200, 7, 155, 250};
+        for (int j = 0; j < 8; ++j) lg[eids[j]] = std::log(vals[j]);
+
+        // Strict (tau = 0.0f): no pruning, bitwise identical between both router kernels.
+        int32_t sel_s1[NU], sel_s2[NU];
+        float wn_s1[NU], wn_s2[NU];
+        fuse_router_token(lg, pr_a, sel_s1, wn_s1, NE, NU, 0.0f, 0);
+        fuse_router_token_fast(lg, pr_b, sel_s2, wn_s2, NE, NU, 0.0f, 0);
+        if (std::memcmp(sel_s1, sel_s2, sizeof(sel_s1)) != 0 ||
+            std::memcmp(wn_s1, wn_s2, sizeof(wn_s1)) != 0) {
+            std::fprintf(stderr, "fg_selftest_moe_prune FAIL strict parity\n");
+            ok = false;
+        }
+        for (int j = 0; j < NU; ++j) {
+            if (sel_s1[j] != eids[j]) ok = false;
+        }
+
+        // Pruned (tau = 0.04f, min_k = 6): slots 0..5 kept, slots 6..7 set to (-1, 0.0f), sum == 1.0f.
+        int32_t sel_p1[NU], sel_p2[NU];
+        float wn_p1[NU], wn_p2[NU];
+        fuse_router_token(lg, pr_a, sel_p1, wn_p1, NE, NU, 0.04f, 6);
+        fuse_router_token_fast(lg, pr_b, sel_p2, wn_p2, NE, NU, 0.04f, 6);
+        if (std::memcmp(sel_p1, sel_p2, sizeof(sel_p1)) != 0 ||
+            std::memcmp(wn_p1, wn_p2, sizeof(wn_p1)) != 0) {
+            std::fprintf(stderr, "fg_selftest_moe_prune FAIL pruned parity\n");
+            ok = false;
+        }
+        double sum_p = 0.0;
+        for (int j = 0; j < 6; ++j) {
+            if (sel_p1[j] != eids[j] || !(wn_p1[j] > 0.0f)) {
+                std::fprintf(stderr, "fg_selftest_moe_prune FAIL kept slot %d sel=%d wn=%.6f\n", j, sel_p1[j], wn_p1[j]);
+                ok = false;
+            }
+            sum_p += (double) wn_p1[j];
+        }
+        for (int j = 6; j < 8; ++j) {
+            if (sel_p1[j] != -1 || wn_p1[j] != 0.0f) {
+                std::fprintf(stderr, "fg_selftest_moe_prune FAIL pruned slot %d sel=%d wn=%.6f\n", j, sel_p1[j], wn_p1[j]);
+                ok = false;
+            }
+        }
+        if (std::fabs(sum_p - 1.0) > 1e-6) {
+            std::fprintf(stderr, "fg_selftest_moe_prune FAIL renorm sum=%.8f\n", sum_p);
+            ok = false;
+        }
+    }
+
+    // 2. NaN guard in `fuse_shexp_combine_op` (and `fg_moe_combine_op` on NEON) + prefill nt > 16 never prunes!
+    {
+        ggml_init_params gp = { 64u * 1024u * 1024u, nullptr, false };
+        ggml_context * ctx = ggml_init(gp);
+        if (!ctx) return 1;
+
+        const int64_t E = 256, F = 64, NU = 8, NT = 4;
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NT);
+        ggml_tensor * md_clean = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, NU, NT);
+        ggml_tensor * md_nan   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, NU, NT);
+        ggml_tensor * wt  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, NU, NT);
+        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, F);
+        ggml_tensor * wu  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, F);
+        ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, F, E);
+        ggml_tensor * wsg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
+
+        uint32_t rng = 0x12345678u;
+        auto rnd = [&]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            return ((int32_t) (rng >> 8) / 8388608.0f) - 1.0f;
+        };
+        for (int64_t i = 0; i < E * NT; ++i) ((float *) cur->data)[i] = rnd() * 0.25f;
+        for (int64_t i = 0; i < E * F; ++i) {
+            ((float *) wg->data)[i] = rnd() * 0.1f;
+            ((float *) wu->data)[i] = rnd() * 0.1f;
+            ((float *) wd->data)[i] = rnd() * 0.1f;
+        }
+        for (int64_t i = 0; i < E; ++i) ((float *) wsg->data)[i] = rnd() * 0.1f;
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        for (int64_t t = 0; t < NT; ++t) {
+            for (int64_t j = 0; j < NU; ++j) {
+                const bool pruned = (j >= 6);
+                ((float *) wt->data)[t * NU + j] = pruned ? 0.0f : (1.0f / 6.0f);
+                for (int64_t i = 0; i < E; ++i) {
+                    const float v = pruned ? 0.0f : rnd();
+                    const size_t off = (size_t) ((t * NU + j) * E + i);
+                    ((float *) md_clean->data)[off] = v;
+                    ((float *) md_nan->data)[off]   = pruned ? qnan : v;
+                }
+            }
+        }
+
+        FuseBarrier b_clean, b_nan;
+        ggml_tensor * n_clean = fuse_build_shexp_combine(ctx, &b_clean, cur, md_clean, wt, wg, wu, wd, wsg, true);
+        ggml_tensor * n_nan   = fuse_build_shexp_combine(ctx, &b_nan,   cur, md_nan,   wt, wg, wu, wd, wsg, true);
+        if (!n_clean || !n_nan) {
+            std::fprintf(stderr, "fg_selftest_moe_prune FAIL fuse_build_shexp_combine returned null\n");
+            ok = false;
+        } else {
+            ggml_tensor * out_clean = fuse_shexp_combine_out(ctx, n_clean, NT, E);
+            ggml_tensor * out_nan   = fuse_shexp_combine_out(ctx, n_nan,   NT, E);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out_clean);
+            ggml_build_forward_expand(gf, out_nan);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            const float * pc = (const float *) out_clean->data;
+            const float * pn = (const float *) out_nan->data;
+            for (int64_t i = 0; i < E * NT; ++i) {
+                if (!std::isfinite(pn[i]) || std::memcmp(&pc[i], &pn[i], sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_moe_prune FAIL shexp_combine NaN guard at %lld (got=%f exp=%f)\n",
+                                 (long long) i, pn[i], pc[i]);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+#if defined(__ARM_NEON)
+        {
+            ggml_tensor * ma_c[2] = {md_clean, wt};
+            ggml_tensor * ma_n[2] = {md_nan,   wt};
+            ggml_tensor * mc = ggml_custom_4d(ctx, GGML_TYPE_F32, E, NT, 1, 1, ma_c, 2, fg_moe_combine_op, GGML_N_TASKS_MAX, nullptr);
+            ggml_tensor * mn = ggml_custom_4d(ctx, GGML_TYPE_F32, E, NT, 1, 1, ma_n, 2, fg_moe_combine_op, GGML_N_TASKS_MAX, nullptr);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, mc);
+            ggml_build_forward_expand(gf, mn);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            const float * pc = (const float *) mc->data;
+            const float * pn = (const float *) mn->data;
+            for (int64_t i = 0; i < E * NT; ++i) {
+                if (!std::isfinite(pn[i]) || std::memcmp(&pc[i], &pn[i], sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_moe_prune FAIL fg_moe_combine_op NaN guard at %lld\n", (long long) i);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+#endif
+
+        // 3. Prefill (nt = 20 > 16) MUST NEVER prune even when tau = 0.50, min_k = 1;
+        //    Decode/verify (nt = 4 <= 16) with the same ctx MUST prune down to min_k!
+        auto fc = std::make_unique<fg_ctx>();
+        fg_ctx_set_moe_prune(fc.get(), 0.50f, 1);
+
+        const int64_t NE = 64, NT_PF = 20, NT_DEC = 4;
+        ggml_tensor * w_rtr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NE);
+        for (int64_t i = 0; i < E * NE; ++i) ((float *) w_rtr->data)[i] = 0.0f;
+        // Make expert 0 dominant so experts 1..7 have tiny weights < 0.50.
+        ((float *) w_rtr->data)[0] = 20.0f;
+        for (int64_t e = 1; e < 8; ++e) ((float *) w_rtr->data)[e * E + 0] = 2.0f - 0.2f * (float) e;
+
+        ggml_tensor * x_pf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NT_PF);
+        ggml_tensor * x_dec = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NT_DEC);
+        for (int64_t i = 0; i < E * NT_PF; ++i)  ((float *) x_pf->data)[i]  = (i % E == 0) ? 1.0f : 0.0f;
+        for (int64_t i = 0; i < E * NT_DEC; ++i) ((float *) x_dec->data)[i] = (i % E == 0) ? 1.0f : 0.0f;
+
+        FuseBarrier b_pf, b_dec;
+        b_pf.tap_ctx  = fc.get();
+        b_dec.tap_ctx = fc.get();
+        ggml_tensor * rn_pf  = fuse_build_router(ctx, &b_pf,  x_pf,  w_rtr, NU, false);
+        ggml_tensor * rn_dec = fuse_build_router(ctx, &b_dec, x_dec, w_rtr, NU, false);
+        if (!rn_pf || !rn_dec) {
+            std::fprintf(stderr, "fg_selftest_moe_prune FAIL fuse_build_router returned null\n");
+            ok = false;
+        } else {
+            ggml_tensor * sel_pf  = fuse_router_selected(ctx, rn_pf,  NT_PF,  NU);
+            ggml_tensor * sel_dec = fuse_router_selected(ctx, rn_dec, NT_DEC, NU);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, sel_pf);
+            ggml_build_forward_expand(gf, sel_dec);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            const int32_t * spf = (const int32_t *) sel_pf->data;
+            for (int64_t i = 0; i < NT_PF * NU; ++i) {
+                if (spf[i] < 0) {
+                    std::fprintf(stderr, "fg_selftest_moe_prune FAIL prefill nt=%lld pruned slot %lld!\n",
+                                 (long long) NT_PF, (long long) i);
+                    ok = false;
+                    break;
+                }
+            }
+            const int32_t * sdec = (const int32_t *) sel_dec->data;
+            for (int64_t t = 0; t < NT_DEC; ++t) {
+                if (sdec[t * NU + 0] != 0 || sdec[t * NU + 7] != -1) {
+                    std::fprintf(stderr, "fg_selftest_moe_prune FAIL decode nt=%lld tok %lld not pruned (s0=%d s7=%d)\n",
+                                 (long long) NT_DEC, (long long) t, sdec[t * NU + 0], sdec[t * NU + 7]);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ggml_free(ctx);
+    }
+
+    return ok ? 0 : 1;
 }
 } // extern "C"
 

@@ -34,7 +34,7 @@ use sched::{Ctx, Team};
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
 pub mod fattn;
@@ -442,6 +442,9 @@ struct ThreadState {
     ids: Vec<i32>,
     iscr: Vec<i32>,
     w: Vec<f32>,
+    /// Effective active expert count for this lane after optional Lever B weight-threshold pruning
+    /// (always equals `d.n_expert_used` in strict mode).
+    k_eff: usize,
     sh_gate: f32,
     dtmp: Vec<f32>,
     /// L1-fused expert-parallel MoE scratch: SwiGLU output + quantized act for routed & shared expert
@@ -821,6 +824,19 @@ pub struct Engine<'a> {
     pend: [AtomicUsize; 4],
     /// parent indices of the last `verify_tree` run (for `commit_tree` validation)
     pend_parents: [AtomicI32; MAX_LANES],
+    /// v0.5.10 per-request near-lossless fast-mode configuration (all zero/false in strict default).
+    relax_delta: f32,
+    /// Sorted list of strict token IDs (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`,
+    /// `</tool_call>`) for which Lever A relaxed acceptance always enforces `delta = 0.0`.
+    strict_tokens: Vec<u32>,
+    /// Lever B dynamic MoE pruning threshold (`0.0` = disabled / strict).
+    moe_prune_tau: f32,
+    /// Lever B hard floor on surviving experts per token (`0` = model default: 10 for k>=16, 3*k/4 else).
+    moe_min_k: usize,
+    /// Lever C per-request Hexagon HMX dense verify toggle (`false` = strict CPU unless `OXE_NPU_VERIFY=1`).
+    npu_verify_req: bool,
+    /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
+    cand_val: [AtomicU32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
     hidden_tap: HiddenTap,
     conv_len_all: usize,
@@ -1620,6 +1636,7 @@ impl<'a> Engine<'a> {
             ids: vec![0; k_used],
             iscr: vec![0; d.n_expert],
             w: vec![0.0; k_used],
+            k_eff: k_used,
             sh_gate: 0.0,
             dtmp: vec![0.0; (k_used + 1) * d.n_embd],
             moe_h: vec![0.0; d.ff_exp.max(d.ff_shexp)],
@@ -1794,6 +1811,12 @@ impl<'a> Engine<'a> {
             cur_slot: AtomicUsize::new(0),
             pend: Default::default(),
             pend_parents: std::array::from_fn(|_| AtomicI32::new(-1)),
+            relax_delta: 0.0,
+            strict_tokens: Vec::new(),
+            moe_prune_tau: 0.0,
+            moe_min_k: 0,
+            npu_verify_req: false,
+            cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             mtp,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
@@ -1807,6 +1830,121 @@ impl<'a> Engine<'a> {
             unsafe { e.agate.at(0..lanes * att_width).fill(1.0) };
         }
         Ok(e)
+    }
+
+    /// Configure per-request v0.5.10 near-lossless fast-mode levers.
+    /// Strict mode is `(0.0, 0.0, 0, false)` (default: 100% bit-exact vs v0.5.9).
+    pub fn set_fast_config(
+        &mut self,
+        relax_delta: f32,
+        moe_prune_tau: f32,
+        moe_min_k: usize,
+        npu_verify: bool,
+    ) {
+        self.relax_delta = if relax_delta.is_finite() && relax_delta > 0.0 {
+            relax_delta
+        } else {
+            0.0
+        };
+        self.moe_prune_tau = if moe_prune_tau.is_finite() && moe_prune_tau > 0.0 {
+            moe_prune_tau
+        } else {
+            0.0
+        };
+        self.moe_min_k = moe_min_k;
+        self.npu_verify_req = npu_verify;
+    }
+
+    /// Set the sorted special-token lock list (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`,
+    /// `<tool_call>`, `</tool_call>`) that always forces `relax_delta = 0.0`.
+    pub fn set_strict_tokens(&mut self, tokens: &[u32]) {
+        self.strict_tokens.clear();
+        self.strict_tokens.extend_from_slice(tokens);
+        self.strict_tokens.sort_unstable();
+        self.strict_tokens.dedup();
+    }
+
+    #[inline]
+    pub fn relax_delta(&self) -> f32 {
+        self.relax_delta
+    }
+
+    #[inline]
+    pub fn moe_prune_tau(&self) -> f32 {
+        self.moe_prune_tau
+    }
+
+    #[inline]
+    pub fn moe_min_k(&self) -> usize {
+        self.moe_min_k
+    }
+
+    #[inline]
+    pub fn npu_verify_req(&self) -> bool {
+        self.npu_verify_req
+    }
+
+    #[inline]
+    pub fn is_fast_mode(&self) -> bool {
+        self.relax_delta > 0.0 || self.moe_prune_tau > 0.0 || self.npu_verify_req
+    }
+
+    #[inline]
+    pub fn is_strict_token(&self, tok: u32) -> bool {
+        self.strict_tokens.binary_search(&tok).is_ok()
+    }
+
+    #[inline]
+    fn reset_cand_vals(&self) {
+        if self.relax_delta > 0.0 {
+            let neg_inf = f32::NEG_INFINITY.to_bits();
+            for slot in &self.cand_val {
+                slot.store(neg_inf, Relaxed);
+            }
+        }
+    }
+
+    /// Candidate logit `logits[parent(ln)][toks[ln]]` captured in L1 during the last `verify*`
+    /// when `relax_delta > 0.0` (`f32::NEG_INFINITY` if unavailable or in strict mode).
+    #[inline]
+    pub fn cand_logit(&self, ln: usize) -> f32 {
+        if ln < MAX_LANES {
+            f32::from_bits(self.cand_val[ln].load(Relaxed))
+        } else {
+            f32::NEG_INFINITY
+        }
+    }
+
+    /// Check whether proposed child `(child_ln, child_tok)` under `parent_ln` is accepted given
+    /// `parent_ln`'s target argmax `(pred_id, pred_val)`.
+    ///
+    /// Returns `Some(score)` when accepted (exact match OR `relax_delta > 0.0` with special-token
+    /// lock satisfied and `cand_val >= pred_val - relax_delta`), or `None` on rejection.
+    #[inline]
+    pub fn accepts_child(
+        &self,
+        _parent_ln: usize,
+        child_ln: usize,
+        child_tok: u32,
+        pred_id: u32,
+        pred_val: f32,
+    ) -> Option<f32> {
+        if child_tok == pred_id {
+            return Some(pred_val);
+        }
+        if self.relax_delta > 0.0
+            && !self.is_strict_token(pred_id)
+            && !self.is_strict_token(child_tok)
+        {
+            let cand_val = self.cand_logit(child_ln);
+            if cand_val.is_finite()
+                && pred_val.is_finite()
+                && cand_val >= pred_val - self.relax_delta
+            {
+                return Some(cand_val);
+            }
+        }
+        None
     }
 
     /// Use the per-head M1 attention path instead of the tiled one (A/B and tests; the results
@@ -3010,7 +3148,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn gather_argmax(&self, ln: usize) -> u32 {
+    pub fn gather_argmax_val(&self, ln: usize) -> (u32, f32) {
         // SAFETY: all writers finished (join barrier).
         let am = unsafe { self.argmax.at(ln, 0..self.plan.nthreads * 16) };
         // threads own ascending row ranges: the first strict maximum over threads in order is
@@ -3024,10 +3162,14 @@ impl<'a> Engine<'a> {
             }
         }
         if best.1 == u32::MAX {
-            0
+            (0, f32::NEG_INFINITY)
         } else {
-            best.1
+            (best.1, best.0)
         }
+    }
+
+    fn gather_argmax(&self, ln: usize) -> u32 {
+        self.gather_argmax_val(ln).0
     }
 
     /// Run only Loop 1 (`0..n_blocks`) for one token at `pos` on a looped transformer
@@ -3215,6 +3357,7 @@ impl<'a> Engine<'a> {
         self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
+        self.reset_cand_vals();
         let run = Run {
             phases: &self.plan.phases,
             toks: tokens,
@@ -3284,6 +3427,7 @@ impl<'a> Engine<'a> {
         for ln in 0..n {
             self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
         }
+        self.reset_cand_vals();
         let run = Run {
             phases: &self.plan.phases,
             toks: tokens,
@@ -3406,6 +3550,7 @@ impl<'a> Engine<'a> {
         self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
+        self.reset_cand_vals();
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases: &self.plan.phases,
@@ -3697,7 +3842,7 @@ impl<'a> Engine<'a> {
             && self
                 .npu_prefill
                 .as_ref()
-                .is_some_and(|p| p.verify_enabled());
+                .is_some_and(|p| p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws));
         #[cfg(not(feature = "npu-prefill"))]
         let npu_dense_verify = false;
         for (pi, phase) in run.phases.iter().enumerate() {
@@ -3920,6 +4065,7 @@ impl<'a> Engine<'a> {
                         && mask.count_ones() as usize >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
                         && self.head_npu_verify(
                             ctx,
+                            run,
                             tss,
                             tid,
                             rows.clone(),
@@ -6843,30 +6989,97 @@ impl<'a> Engine<'a> {
         } else {
             &ts.probs[..d.n_expert]
         };
-        ops::argsort_top_k(sel, d.n_expert_used, &mut ts.ids, &mut ts.iscr);
-        for j in 0..d.n_expert_used {
+        let k = d.n_expert_used;
+        ops::argsort_top_k(sel, k, &mut ts.ids, &mut ts.iscr);
+        for j in 0..k {
             ts.w[j] = ts.probs[ts.ids[j] as usize];
         }
         if d.expert_weights_norm {
             // ggml_sum_rows -> ggml_clamp(6.103515625e-5, INF) -> ggml_div
-            let s = ops::sum(&ts.w);
+            let s = ops::sum(&ts.w[..k]);
             let s = s.min(f32::INFINITY).max(6.103515625e-5);
-            for x in &mut ts.w[..d.n_expert_used] {
+            for x in &mut ts.w[..k] {
                 *x /= s;
             }
         }
+        let mut k_eff = k;
+        if self.moe_prune_tau > 0.0 && k >= 4 && k <= 64 {
+            let eff_min_k = if self.moe_min_k > 0 {
+                self.moe_min_k
+            } else if k >= 16 {
+                10
+            } else {
+                (k * 3) / 4
+            }
+            .clamp(1, k);
+            if eff_min_k < k {
+                let mut order = [0usize; 64];
+                for j in 0..k {
+                    order[j] = j;
+                }
+                for i in 1..k {
+                    let cur = order[i];
+                    let w_cur = ts.w[cur];
+                    let mut p = i;
+                    while p > 0 && ts.w[order[p - 1]] < w_cur {
+                        order[p] = order[p - 1];
+                        p -= 1;
+                    }
+                    order[p] = cur;
+                }
+                let mut keep = k;
+                while keep > eff_min_k && ts.w[order[keep - 1]] < self.moe_prune_tau {
+                    keep -= 1;
+                }
+                if keep < k {
+                    let orig_sum = if d.expert_weights_norm {
+                        1.0
+                    } else {
+                        ops::sum(&ts.w[..k])
+                    };
+                    let mut dropped = [false; 64];
+                    for &idx in &order[keep..k] {
+                        dropped[idx] = true;
+                    }
+                    let mut dst = 0usize;
+                    for j in 0..k {
+                        if !dropped[j] {
+                            ts.ids[dst] = ts.ids[j];
+                            ts.w[dst] = ts.w[j];
+                            dst += 1;
+                        }
+                    }
+                    debug_assert_eq!(dst, keep);
+                    k_eff = keep;
+                    let s = ops::sum(&ts.w[..k_eff])
+                        .min(f32::INFINITY)
+                        .max(6.103515625e-5);
+                    if d.expert_weights_norm {
+                        for x in &mut ts.w[..k_eff] {
+                            *x /= s;
+                        }
+                    } else {
+                        let scale = orig_sum / s;
+                        for x in &mut ts.w[..k_eff] {
+                            *x *= scale;
+                        }
+                    }
+                }
+            }
+        }
+        ts.k_eff = k_eff;
         if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
             let sc = d.expert_weights_scale;
-            for x in &mut ts.w[..d.n_expert_used] {
+            for x in &mut ts.w[..k_eff] {
                 *x *= sc;
             }
         }
     }
 
-    /// Slot of expert `e` in lane `ts`'s top-k, if routed there.
+    /// Slot of expert `e` in lane `ts`'s active top-k (`0..ts.k_eff`), if routed there.
     #[inline]
     fn slot_of(ts: &ThreadState, e: u32) -> Option<usize> {
-        ts.ids.iter().position(|&x| x as u32 == e)
+        ts.ids[..ts.k_eff].iter().position(|&x| x as u32 == e)
     }
 
     /// L1-fused expert-parallel MoE: execute one complete routed expert `e` across all lanes
@@ -6981,17 +7194,17 @@ impl<'a> Engine<'a> {
         let Some(surv) = run.survivals else {
             return cur;
         };
-        let k = self.plan.desc.n_expert_used;
         let mut active = cur;
         while active > 3 {
             let t = active - 1;
             if surv.get(t).copied().unwrap_or(1.0) >= 0.25 {
                 break;
             }
+            let kt = tss[t].k_eff;
             let mut added = 0usize;
-            for j in 0..k {
+            for j in 0..kt {
                 let e = tss[t].ids[j];
-                if !(0..t).any(|p| tss[p].ids[..k].contains(&e)) {
+                if !(0..t).any(|p| tss[p].ids[..tss[p].k_eff].contains(&e)) {
                     added += 1;
                 }
             }
@@ -7026,7 +7239,6 @@ impl<'a> Engine<'a> {
         run: &Run,
     ) -> usize {
         let d = &self.plan.desc;
-        let k = d.n_expert_used;
         let ne = d.n_embd;
         let nt = self.plan.nthreads;
         for (ln, ts) in tss.iter_mut().enumerate() {
@@ -7035,9 +7247,10 @@ impl<'a> Engine<'a> {
         let n = self.maybe_drop_lanes(run, tss, l, tid);
         let tss = &mut tss[..n];
         let mut sh_quantized = false;
-        if n == 1 && k % nt == 0 {
-            let j0 = k * tid / nt;
-            let j1 = k * (tid + 1) / nt;
+        let k0 = tss[0].k_eff;
+        if n == 1 && k0 % nt == 0 {
+            let j0 = k0 * tid / nt;
+            let j1 = k0 * (tid + 1) / nt;
             for j in j0..j1 {
                 let e = tss[0].ids[j] as usize;
                 self.moe_fused_one_expert(tss, l, e, &[(0, j)]);
@@ -7048,10 +7261,10 @@ impl<'a> Engine<'a> {
             self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
             return n;
         }
-        if n == 1 && k > nt && k % nt != 0 {
+        if n == 1 && k0 > nt && k0 % nt != 0 {
             // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
-            let rem = k % nt;
-            let full = k - rem;
+            let rem = k0 % nt;
+            let full = k0 - rem;
             let per = full / nt;
             let j0 = tid * per;
             for j in j0..j0 + per {
@@ -7143,8 +7356,9 @@ impl<'a> Engine<'a> {
         // (LPT scheduling: hot nu >= 5 experts split into 2 token-halves to eliminate straggler tail).
         if n == 1 {
             let t0 = &mut tss[0];
+            let k_eff = t0.k_eff;
             t0.moe_tasks.clear();
-            for j in 0..k {
+            for j in 0..k_eff {
                 t0.moe_tasks.push((t0.ids[j] as u32, 0));
             }
         } else if d.n_expert <= 512 {
@@ -7153,7 +7367,12 @@ impl<'a> Engine<'a> {
             let mut counts = [0u8; 512];
             t0.uni_e.clear();
             for ln in 0..n {
-                for j in 0..k {
+                let k_ln = if ln == 0 {
+                    t0.k_eff
+                } else {
+                    rest[ln - 1].k_eff
+                };
+                for j in 0..k_ln {
                     let e = if ln == 0 {
                         t0.ids[j]
                     } else {
@@ -7200,7 +7419,12 @@ impl<'a> Engine<'a> {
             let t0 = &mut t0[0];
             t0.moe_tasks.clear();
             for ln in 0..n {
-                for j in 0..k {
+                let k_ln = if ln == 0 {
+                    t0.k_eff
+                } else {
+                    rest[ln - 1].k_eff
+                };
+                for j in 0..k_ln {
                     let e = if ln == 0 {
                         t0.ids[j]
                     } else {
@@ -7279,9 +7503,10 @@ impl<'a> Engine<'a> {
             let ep = unsafe { self.epart.at(ln, 0..(k + 1) * ne) };
             let x1 = unsafe { self.x1.at(ln, 0..ne) };
             let sg = ts.sh_gate;
+            let k_eff = ts.k_eff;
             let w0 = ts.w[0];
             // Strip-mine in 64-float L1 tiles (256 B) so `ts.xin` is written ONCE instead of
-            // `k + 2` times while keeping exact sequential slot-order FP32 accumulation.
+            // `k_eff + 2` times while keeping exact sequential slot-order FP32 accumulation.
             const STRIP: usize = 64;
             let mut acc = [0.0f32; STRIP];
             let mut base = 0usize;
@@ -7291,7 +7516,7 @@ impl<'a> Engine<'a> {
                 for i in 0..len {
                     acc[i] = e0[i] * w0;
                 }
-                for j in 1..k {
+                for j in 1..k_eff {
                     let wj = ts.w[j];
                     let ej = &ep[j * ne + base..j * ne + base + len];
                     for i in 0..len {
@@ -7360,13 +7585,17 @@ impl<'a> Engine<'a> {
         // lanes: the union of the lanes' experts (lane-major first use), split evenly; each
         // unit runs for every lane that routed to that expert, while its rows are in cache.
         if n > 1 {
-            let k = d.n_expert_used;
             let (t0, rest) = tss.split_at_mut(1);
             let t0 = &mut t0[0];
             t0.uni_e.clear();
             t0.uni_u.clear();
             for ln in 0..n {
-                for j in 0..k {
+                let k_ln = if ln == 0 {
+                    t0.k_eff
+                } else {
+                    rest[ln - 1].k_eff
+                };
+                for j in 0..k_ln {
                     let e = if ln == 0 {
                         t0.ids[j]
                     } else {
@@ -7382,13 +7611,13 @@ impl<'a> Engine<'a> {
             }
         }
         let n_units = if n == 1 {
-            units.len()
+            tss[0].k_eff * bpe
         } else {
             tss[0].uni_u.len()
         };
         let nt = self.plan.nthreads;
         // same ranges as plan::split(n_units, nt)[tid], without the allocation
-        let my = if n == 1 {
+        let my = if n == 1 && tss[0].k_eff == d.n_expert_used {
             units.clone()
         } else {
             n_units * tid / nt..n_units * (tid + 1) / nt
@@ -7495,7 +7724,8 @@ impl<'a> Engine<'a> {
         let nulls = [std::ptr::null(); MAX_LANES];
         if n == 1 {
             let ts = &mut tss[0];
-            for j in 0..k {
+            let k_eff = ts.k_eff;
+            for j in 0..k_eff {
                 let e = ts.ids[j] as usize;
                 let act = self.hq.ptr_at(0, j * bpe * hq_blk) as *const u8;
                 let out = ts.dtmp[j * d.n_embd..].as_mut_ptr();
@@ -7548,10 +7778,11 @@ impl<'a> Engine<'a> {
             let x1 = unsafe { self.x1.at(ln, rows.clone()) };
             let x2 = unsafe { self.x2.at(ln, rows.clone()) };
             let sg = ts.sh_gate;
+            let k_eff = ts.k_eff;
             for i in 0..nr {
                 // ffn_moe_weighted (experts * weights) then the sequential ggml_add chain
                 let mut m = ts.dtmp[i] * ts.w[0];
-                for j in 1..k {
+                for j in 1..k_eff {
                     let p = ts.dtmp[j * d.n_embd + i] * ts.w[j];
                     m += p;
                 }
@@ -7573,7 +7804,7 @@ impl<'a> Engine<'a> {
                 let mut fo = vec![0f32; nr];
                 for i in 0..nr {
                     let mut m = ts.dtmp[i] * ts.w[0];
-                    for j in 1..k {
+                    for j in 1..k_eff {
                         m += ts.dtmp[j * d.n_embd + i] * ts.w[j];
                     }
                     moe[i] = m;
@@ -7747,6 +7978,7 @@ impl<'a> Engine<'a> {
             });
         if use_two_wave {
             self.head(
+                run,
                 tss,
                 tid,
                 rows.clone(),
@@ -7760,17 +7992,36 @@ impl<'a> Engine<'a> {
             if tid == 0 {
                 let mut need_wave_b = false;
                 let mut cur = 0usize;
+                let relaxed = self.relax_delta > 0.0;
                 loop {
-                    let pred = self.gather_argmax(cur);
+                    let (pred_id, pred_val) = if relaxed {
+                        self.gather_argmax_val(cur)
+                    } else {
+                        (self.gather_argmax(cur), 0.0)
+                    };
                     let mut next = None;
+                    let mut best_relaxed = f32::NEG_INFINITY;
                     for ln in (cur + 1)..active {
                         let parent = match &run.tree {
                             Some(s) => s.parents[ln],
                             None => (ln - 1) as i32,
                         };
-                        if parent == cur as i32 && run.toks[ln] == pred {
-                            next = Some(ln);
-                            break;
+                        if parent == cur as i32 {
+                            let tok = run.toks[ln];
+                            if tok == pred_id {
+                                next = Some(ln);
+                                break;
+                            }
+                            if relaxed {
+                                if let Some(val) =
+                                    self.accepts_child(cur, ln, tok, pred_id, pred_val)
+                                {
+                                    if val > best_relaxed {
+                                        best_relaxed = val;
+                                        next = Some(ln);
+                                    }
+                                }
+                            }
                         }
                     }
                     match next {
@@ -7789,6 +8040,7 @@ impl<'a> Engine<'a> {
             self.ibar(ctx);
             if run.active_lanes.load(Acquire) > wave_a_lanes {
                 self.head(
+                    run,
                     tss,
                     tid,
                     rows,
@@ -7801,6 +8053,7 @@ impl<'a> Engine<'a> {
             }
         } else {
             self.head(
+                run,
                 tss,
                 tid,
                 rows,
@@ -7813,6 +8066,36 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Build per-thread stack table of child lanes whose proposed token falls inside `rows` and
+    /// whose parent lane is active in `mask`. Returns `(hits, n_hits, parent_mask)`.
+    #[inline]
+    fn build_cand_hits(
+        run: &Run<'_>,
+        active: usize,
+        mask: u32,
+        rows: &Range<usize>,
+    ) -> ([(u8, u8, usize); MAX_LANES], usize, u32) {
+        let mut hits = [(0u8, 0u8, 0usize); MAX_LANES];
+        let mut n_hits = 0usize;
+        let mut parent_mask = 0u32;
+        for child_ln in 1..active {
+            let parent = match &run.tree {
+                Some(s) => s.parents[child_ln],
+                None => (child_ln - 1) as i32,
+            };
+            if parent >= 0 && (parent as usize) < active && (mask & (1u32 << parent as usize)) != 0
+            {
+                let tok = run.toks[child_ln] as usize;
+                if tok >= rows.start && tok < rows.end {
+                    hits[n_hits] = (parent as u8, child_ln as u8, tok);
+                    n_hits += 1;
+                    parent_mask |= 1u32 << (parent as usize);
+                }
+            }
+        }
+        (hits, n_hits, parent_mask)
+    }
+
     /// `mtp`: an MTP draft run; with a restricted draft head (WP-D3b) the rows are that head's
     /// and the argmax maps back through its id list (no logits row: drafts need only the argmax).
     /// `only_mask_lanes`: when true (Two-Wave Conditional Head), only normalize and write `hout`
@@ -7820,6 +8103,7 @@ impl<'a> Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn head(
         &self,
+        run: &Run<'_>,
         tss: &mut [ThreadState],
         tid: usize,
         rows: Range<usize>,
@@ -7858,6 +8142,12 @@ impl<'a> Engine<'a> {
             None => *self.w(self.plan.output),
         };
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
+        let (cand_hits, n_cand_hits, cand_parent_mask) =
+            if self.relax_delta > 0.0 && !mtp && draft.is_none() && tss.len() > 1 {
+                Self::build_cand_hits(run, tss.len(), mask, &rows)
+            } else {
+                ([(0, 0, 0); MAX_LANES], 0, 0)
+            };
         // T=1 unchunked LM-head fast path: eliminates head_chunk=256 fragmentation (36-120x
         // redundant q8_pre hoisting + prefetch stalls per thread) and streams directly into
         // `self.logits` when enabled (zero copy, 100% bit-identical).
@@ -7887,6 +8177,14 @@ impl<'a> Engine<'a> {
                         *b = (val, (rows.start + i) as u32);
                     }
                 }
+                if cand_parent_mask & (1u32 << ln) != 0 {
+                    for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
+                        if par as usize == ln {
+                            self.cand_val[child_ln as usize]
+                                .store(out_slice[tok - rows.start].to_bits(), Relaxed);
+                        }
+                    }
+                }
             } else {
                 let nr = if w.is_f32() { 1 } else { w.qtype().nr() };
                 let step = (ts.tmp.len() / nr * nr).max(self.plan.head_chunk);
@@ -7898,6 +8196,14 @@ impl<'a> Engine<'a> {
                     for i in 0..c {
                         if ts.tmp[i] > b.0 {
                             *b = (ts.tmp[i], (r + i) as u32);
+                        }
+                    }
+                    if cand_parent_mask & (1u32 << ln) != 0 {
+                        for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
+                            if par as usize == ln && tok >= r && tok < r + c {
+                                self.cand_val[child_ln as usize]
+                                    .store(ts.tmp[tok - r].to_bits(), Relaxed);
+                            }
                         }
                     }
                     if self.cfg.logits && draft.is_none() {
@@ -7975,6 +8281,14 @@ impl<'a> Engine<'a> {
                     for i in 0..c {
                         if ts.tmp[i] > b.0 {
                             *b = (ts.tmp[i], (r + i) as u32);
+                        }
+                    }
+                    if cand_parent_mask & (1u32 << ln) != 0 {
+                        for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
+                            if par as usize == ln && tok >= r && tok < r + c {
+                                self.cand_val[child_ln as usize]
+                                    .store(ts.tmp[tok - r].to_bits(), Relaxed);
+                            }
                         }
                     }
                     if self.cfg.logits && draft.is_none() {
@@ -8258,6 +8572,7 @@ impl<'a> Engine<'a> {
     fn head_npu_verify(
         &self,
         ctx: &mut Ctx,
+        run: &Run<'_>,
         tss: &mut [ThreadState],
         tid: usize,
         rows: Range<usize>,
@@ -8296,6 +8611,12 @@ impl<'a> Engine<'a> {
             return false;
         }
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
+        let (cand_hits, n_cand_hits, cand_parent_mask) = if self.relax_delta > 0.0 && tss.len() > 1
+        {
+            Self::build_cand_hits(run, tss.len(), mask, &rows)
+        } else {
+            ([(0, 0, 0); MAX_LANES], 0, 0)
+        };
         for ln in 0..tss.len() {
             if mask & (1 << ln) == 0 {
                 continue;
@@ -8311,6 +8632,14 @@ impl<'a> Engine<'a> {
             for (i, &val) in slice.iter().enumerate() {
                 if val > b.0 {
                     *b = (val, (rows.start + i) as u32);
+                }
+            }
+            if cand_parent_mask & (1u32 << ln) != 0 {
+                for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
+                    if par as usize == ln {
+                        self.cand_val[child_ln as usize]
+                            .store(slice[tok - rows.start].to_bits(), Relaxed);
+                    }
                 }
             }
         }
@@ -8464,9 +8793,18 @@ impl NanbeigeSpecDriver {
             self.batch.push(token0);
             self.batch.extend_from_slice(&self.sam_drafts);
             let verified = eng.verify(pool, &self.batch);
+            let relaxed = eng.relax_delta() > 0.0;
             let mut accepted = 0usize;
             for (i, &d) in self.sam_drafts.iter().enumerate() {
-                if verified[i] == d {
+                let ok = if verified[i] == d {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = eng.gather_argmax_val(i);
+                    eng.accepts_child(i, i + 1, d, pred_id, pred_val).is_some()
+                } else {
+                    false
+                };
+                if ok {
                     accepted += 1;
                 } else {
                     break;
@@ -8503,9 +8841,18 @@ impl NanbeigeSpecDriver {
         self.batch.push(token0);
         self.batch.extend_from_slice(&drafts);
         let verified = eng.verify_loop2_only(pool, &self.batch, &self.x_loop1);
+        let relaxed = eng.relax_delta() > 0.0;
         let mut accepted = 0usize;
         for (i, &d) in drafts.iter().enumerate() {
-            if verified[i] == d {
+            let ok = if verified[i] == d {
+                true
+            } else if relaxed {
+                let (pred_id, pred_val) = eng.gather_argmax_val(i);
+                eng.accepts_child(i, i + 1, d, pred_id, pred_val).is_some()
+            } else {
+                false
+            };
+            if ok {
                 accepted += 1;
             } else {
                 break;
@@ -8551,7 +8898,7 @@ mod w4c_oryon_tests {
     /// `n_head = 32` (`32 % 12 = 8 != 0` -> `Work::AttnQkvRowSplit`), `n_head_kv = 4`, `head_dim = 64`,
     /// `n_expert = 32`, `n_expert_used = 16` (`16 > 12 && 16 % 12 = 4 != 0` -> hybrid Wave-1/Wave-2
     /// `MoeFused`), `ff_exp = 256`, `n_embd = 256`, 1 dense + 2 MoE layers.
-    fn write_minicpm5_12c_model(path: &Path) {
+    pub(super) fn write_minicpm5_12c_model(path: &Path) {
         let mut w = GgufWriter {
             kv: vec![],
             n_kv: 0,
@@ -8661,7 +9008,7 @@ mod w4c_oryon_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("minicpm5_12c.gguf");
-        write_minicpm5_12c_model(&path);
+        super::w4c_oryon_tests::write_minicpm5_12c_model(&path);
         (dir, path)
     }
 
@@ -10837,6 +11184,369 @@ mod w5c_tests {
                     eng_lin5.logits_lane(ln),
                     eng_lin5_ref.logits_lane(ln)
                 ));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lever_a_relaxed_acceptance_strict_lock_and_two_wave_head() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0510-lever-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_lever_a.gguf");
+        write_nanbeige_mini_model(&path, false);
+
+        let prefix = [3u32, 17, 29, 41];
+        let parents = [-1i32, 0, 1, 0, 2, 4];
+        let low_surv = [1.0f32, 0.7, 0.4, 0.2, 0.18, 0.1]; // entry_prob = 0.18 <= 0.25 -> Two-Wave Head
+
+        for nth in [1usize, 4] {
+            let (plan, ws, pool) = load_test_parts(&path, nth);
+            let make_eng = |keep_logits: bool| {
+                let mut cfg = cfg512();
+                cfg.logits = keep_logits;
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg,
+                    EngineOptions {
+                        verify_lanes: MAX_LANES,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )
+                .unwrap()
+            };
+
+            // Compute exact baseline logits along 0 -> 1 -> 2 -> 4 -> 5
+            let ref_eng = make_eng(true);
+            for &t in &prefix {
+                ref_eng.step(&pool, t);
+            }
+            let g0 = ref_eng.step(&pool, 7);
+            let l0 = ref_eng.logits().to_vec();
+            let g1 = ref_eng.step(&pool, g0);
+            let g2 = ref_eng.step(&pool, g1);
+            let l2 = ref_eng.logits().to_vec();
+
+            // Find runner-up tokens at lane 0 and lane 2 (distinct from argmax).
+            let runner_of = |logits: &[f32], best: u32| -> (u32, f32, f32) {
+                let best_val = logits[best as usize];
+                let mut runner = (0u32, f32::NEG_INFINITY);
+                for (i, &v) in logits.iter().enumerate() {
+                    if i as u32 != best && v > runner.1 {
+                        runner = (i as u32, v);
+                    }
+                }
+                (runner.0, runner.1, best_val - runner.1)
+            };
+            let (r0, r0_val, gap0) = runner_of(&l0, g0);
+            let (r2, r2_val, gap2) = runner_of(&l2, g2);
+            assert!(gap0 >= 0.0 && gap2 >= 0.0);
+
+            // 1. Strict mode (`relax_delta == 0.0`): 100% bit-exact vs untouched baseline; cand_logit = -inf.
+            let mut strict_eng = make_eng(true);
+            strict_eng.set_fast_config(0.0, 0.0, 0, false);
+            for &t in &prefix {
+                strict_eng.step(&pool, t);
+            }
+            let base_eng = make_eng(true);
+            for &t in &prefix {
+                base_eng.step(&pool, t);
+            }
+            let lin_toks = [7u32, r0, g1, g2];
+            let g_strict = strict_eng.verify(&pool, &lin_toks);
+            let g_base = base_eng.verify(&pool, &lin_toks);
+            assert_eq!(g_strict, g_base);
+            for ln in 0..lin_toks.len() {
+                assert!(same_bits(
+                    strict_eng.logits_lane(ln),
+                    base_eng.logits_lane(ln)
+                ));
+            }
+            assert!(strict_eng.cand_logit(1).is_infinite() && strict_eng.cand_logit(1) < 0.0);
+            let (p0_id, p0_val) = strict_eng.gather_argmax_val(0);
+            assert_eq!(p0_id, g0);
+            assert_eq!(p0_val.to_bits(), l0[g0 as usize].to_bits());
+            assert!(strict_eng.accepts_child(0, 1, r0, p0_id, p0_val).is_none());
+            assert_eq!(
+                strict_eng.accepts_child(0, 1, g0, p0_id, p0_val),
+                Some(p0_val)
+            );
+
+            // 2. Relaxed mode with `cfg.logits == false`! L1 candidate capture matches exact logit bit-for-bit.
+            let mut fast_eng = make_eng(false);
+            let delta_pass = (gap0 + 0.01).max(0.20);
+            fast_eng.set_fast_config(delta_pass, 0.0, 0, false);
+            for &t in &prefix {
+                fast_eng.step(&pool, t);
+            }
+            let g_fast = fast_eng.verify(&pool, &[7u32, r0, (r0 + 1) % 64]);
+            assert_eq!(g_fast[0], g0);
+            let (fp0_id, fp0_val) = fast_eng.gather_argmax_val(0);
+            assert_eq!(fp0_id, g0);
+            assert_eq!(fp0_val.to_bits(), l0[g0 as usize].to_bits());
+            assert_eq!(
+                fast_eng.cand_logit(1).to_bits(),
+                r0_val.to_bits(),
+                "L1 cand_logit must match exact full logit even when cfg.logits == false (nth={nth})"
+            );
+            assert_eq!(
+                fast_eng.accepts_child(0, 1, r0, fp0_id, fp0_val),
+                Some(r0_val)
+            );
+
+            // Threshold rejection: `delta < gap0` must reject `r0` (when gap0 > 1e-5).
+            if gap0 > 1e-5 {
+                fast_eng.set_fast_config((gap0 * 0.5).max(1e-6), 0.0, 0, false);
+                assert!(fast_eng.accepts_child(0, 1, r0, fp0_id, fp0_val).is_none());
+            }
+
+            // 3. Special-token lock (`strict_tokens`): locking `pred_id` or `child_tok` forces exact match.
+            fast_eng.set_fast_config(delta_pass, 0.0, 0, false);
+            fast_eng.set_strict_tokens(&[g0]);
+            assert!(
+                fast_eng.accepts_child(0, 1, r0, fp0_id, fp0_val).is_none(),
+                "strict_tokens must reject relaxed substitution when pred_id is locked"
+            );
+            assert_eq!(
+                fast_eng.accepts_child(0, 1, g0, fp0_id, fp0_val),
+                Some(fp0_val),
+                "strict_tokens must still accept exact argmax match"
+            );
+            fast_eng.set_strict_tokens(&[r0]);
+            assert!(
+                fast_eng.accepts_child(0, 1, r0, fp0_id, fp0_val).is_none(),
+                "strict_tokens must reject relaxed substitution into a locked control token"
+            );
+            fast_eng.set_strict_tokens(&[]);
+            assert_eq!(
+                fast_eng.accepts_child(0, 1, r0, fp0_id, fp0_val),
+                Some(r0_val)
+            );
+
+            // 4. Two-Wave Conditional Head Wave-A sync:
+            // Tree: 0 -> 1(g0) -> 2(g1) -> 4(r2, in Wave B!) -> 5(11), sibling 3((g0+2)%64).
+            let tree_toks = [7u32, g0, g1, (g0 + 2) % 64, r2, 11];
+
+            // Strict mode: Wave-A sees lane 4 != g2 -> skips Wave B (active == 4).
+            let eng_2w_strict = make_eng(false);
+            for &t in &prefix {
+                eng_2w_strict.step(&pool, t);
+            }
+            let (_, act_strict) =
+                eng_2w_strict.verify_with_survivals(&pool, &tree_toks, Some(&parents), &low_surv);
+            assert_eq!(
+                act_strict, 4,
+                "strict Two-Wave Head must skip Wave B on non-argmax"
+            );
+
+            // Relaxed mode (`delta >= gap2`): Wave-A accepts relaxed child lane 4 -> MUST run Wave B!
+            let mut eng_2w_fast = make_eng(false);
+            eng_2w_fast.set_fast_config((gap2 + 0.01).max(0.20), 0.0, 0, false);
+            for &t in &prefix {
+                eng_2w_fast.step(&pool, t);
+            }
+            let (am_2w_fast, act_fast) =
+                eng_2w_fast.verify_with_survivals(&pool, &tree_toks, Some(&parents), &low_surv);
+            assert_eq!(
+                act_fast,
+                tree_toks.len(),
+                "relaxed Two-Wave Head must NOT skip Wave B when relaxed child enters Wave B (nth={nth})"
+            );
+            assert_eq!(eng_2w_fast.cand_logit(4).to_bits(), r2_val.to_bits());
+            // Compare Wave-B argmax + cand_logit(5) against full single-wave verify_tree!
+            let mut eng_2w_ref = make_eng(true);
+            eng_2w_ref.set_fast_config((gap2 + 0.01).max(0.20), 0.0, 0, false);
+            for &t in &prefix {
+                eng_2w_ref.step(&pool, t);
+            }
+            let am_2w_ref = eng_2w_ref.verify_tree(&pool, &tree_toks, &parents);
+            for ln in 0..tree_toks.len() {
+                assert_eq!(
+                    am_2w_fast[ln], am_2w_ref[ln],
+                    "two-wave relaxed argmax ln={ln}"
+                );
+            }
+            assert_eq!(
+                eng_2w_fast.cand_logit(5).to_bits(),
+                eng_2w_ref.logits_lane(4)[11].to_bits(),
+                "Wave-B child cand_logit(5) must match lane 4's exact logit"
+            );
+
+            // Strict-token lock at node 2 (`g2`): Wave-A must lock delta=0 and skip Wave B again!
+            let mut eng_2w_lock = make_eng(false);
+            eng_2w_lock.set_fast_config((gap2 + 0.01).max(0.20), 0.0, 0, false);
+            eng_2w_lock.set_strict_tokens(&[g2]);
+            for &t in &prefix {
+                eng_2w_lock.step(&pool, t);
+            }
+            let (_, act_lock) =
+                eng_2w_lock.verify_with_survivals(&pool, &tree_toks, Some(&parents), &low_surv);
+            assert_eq!(
+                act_lock, 4,
+                "strict_tokens lock at Wave-A node must keep Wave B skipped"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lever_b_moe_pruning_renorm_and_bit_exact_reference_parity() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0510-lever-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_lever_b.gguf");
+        super::w4c_oryon_tests::write_minicpm5_12c_model(&path);
+
+        // 1. Direct unit check of `Engine::route` pruning + hard floor `min_k = 10` + renormalization.
+        {
+            let (plan, ws, _pool) = load_test_parts(&path, 1);
+            let mut eng = Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: MAX_LANES,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap();
+            let moe_l = plan
+                .layers
+                .iter()
+                .position(|l| matches!(l.ffn, Ffn::Moe(_)))
+                .expect("minicpm5_12c has MoE layers");
+            let d = &plan.desc;
+            assert_eq!(d.n_expert_used, 16);
+            // Write synthetic router logits where top 10 experts are strong (+3.0) and the next
+            // 6 experts are very small (-5.0) -> normalized weights for bottom 6 are << 0.035!
+            // Also include 3 medium experts (-1.0) in a second check to test intermediate k_eff.
+            let write_logits = |e: &Engine, vals: &[f32]| unsafe {
+                e.router.at(0, 0..d.n_expert).copy_from_slice(vals);
+            };
+            // Case A: 8 strong (+4.0) + 24 tiny (-6.0) -> bottom 8 of top-16 are < 0.035,
+            // so pruning MUST stop at hard floor `min_k = 10`!
+            let mut lg_floor = vec![-6.0f32; d.n_expert];
+            for v in lg_floor.iter_mut().take(8) {
+                *v = 4.0;
+            }
+            write_logits(&eng, &lg_floor);
+            // Strict first: k_eff == 16
+            eng.set_fast_config(0.0, 0.0, 0, false);
+            {
+                let all = unsafe { &mut *eng.threads[0].get() };
+                eng.route(&mut all[0], moe_l, 0);
+                assert_eq!(all[0].k_eff, 16);
+            }
+            // Fast with tau=0.035, min_k=10 (and default min_k=0 -> 10 for 16-expert):
+            for min_k_arg in [10usize, 0usize] {
+                eng.set_fast_config(0.0, 0.035, min_k_arg, false);
+                let all = unsafe { &mut *eng.threads[0].get() };
+                eng.route(&mut all[0], moe_l, 0);
+                assert_eq!(
+                    all[0].k_eff, 10,
+                    "hard floor must clamp k_eff to 10 (min_k_arg={min_k_arg})"
+                );
+                let sc = if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
+                    d.expert_weights_scale
+                } else {
+                    1.0
+                };
+                let sum_norm: f32 = all[0].w[..10].iter().map(|&w| w / sc).sum();
+                assert!(
+                    (sum_norm - 1.0).abs() < 1e-5,
+                    "renormalized surviving weights must sum to 1.0, got {sum_norm}"
+                );
+            }
+
+            // Case B: 13 strong (+3.0) + 19 tiny (-6.0) -> exactly 3 experts < 0.035 dropped -> k_eff == 13!
+            let mut lg_mid = vec![-6.0f32; d.n_expert];
+            for v in lg_mid.iter_mut().take(13) {
+                *v = 3.0;
+            }
+            write_logits(&eng, &lg_mid);
+            eng.set_fast_config(0.0, 0.035, 10, false);
+            {
+                let all = unsafe { &mut *eng.threads[0].get() };
+                eng.route(&mut all[0], moe_l, 0);
+                assert_eq!(all[0].k_eff, 13);
+                let sc = if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
+                    d.expert_weights_scale
+                } else {
+                    1.0
+                };
+                let sum_norm: f32 = all[0].w[..13].iter().map(|&w| w / sc).sum();
+                assert!((sum_norm - 1.0).abs() < 1e-5, "sum_norm={sum_norm}");
+            }
+        }
+
+        // 2. End-to-end bit-exact parity across fused vs non-fused, T=1 vs T=4 verify,
+        //    including 12-thread (`nt = 12`, unlocking 0-barrier single-wave L1 path when k_eff <= 12!).
+        for nth in [1usize, 4, 12] {
+            let (plan, ws, pool) = load_test_parts(&path, nth);
+            let make_eng = |fused: bool, tau: f32, min_k: usize| {
+                let mut e = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: MAX_LANES,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )
+                .unwrap();
+                e.set_moe_fused(fused);
+                e.set_fast_config(0.0, tau, min_k, false);
+                e
+            };
+
+            // Use tau=0.075 (above uniform 1/16 = 0.0625) so synthetic weights actively prune down
+            // toward min_k = 10 (exercising 10 <= 12 zero-barrier path on nt = 12!).
+            for (tau, min_k) in [(0.0f32, 0usize), (0.035, 10), (0.075, 10)] {
+                let ef = make_eng(true, tau, min_k);
+                let er = make_eng(false, tau, min_k);
+                for &tok in &[1u32, 5, 19, 37] {
+                    let gf = ef.step(&pool, tok);
+                    let gr = er.step(&pool, tok);
+                    assert_eq!(gf, gr, "step argmax mismatch nth={nth} tau={tau}");
+                    assert!(
+                        same_bits(ef.logits(), er.logits()),
+                        "fused vs non-fused MoE pruning logits mismatch nth={nth} tau={tau}"
+                    );
+                }
+
+                // Multi-lane verify (T=4) must be bit-identical between fused and non-fused AND
+                // match sequential T=1 steps bit-for-bit!
+                let batch = [2u32, 11, 23, 47];
+                let gf_v = ef.verify(&pool, &batch);
+                let gr_v = er.verify(&pool, &batch);
+                for ln in 0..batch.len() {
+                    assert_eq!(
+                        gf_v[ln], gr_v[ln],
+                        "verify argmax mismatch ln={ln} nth={nth}"
+                    );
+                    assert!(
+                        same_bits(ef.logits_lane(ln), er.logits_lane(ln)),
+                        "verify fused vs non-fused mismatch ln={ln} nth={nth} tau={tau}"
+                    );
+                }
+
+                let eseq = make_eng(false, tau, min_k);
+                for &tok in &[1u32, 5, 19, 37] {
+                    eseq.step(&pool, tok);
+                }
+                for (ln, &tok) in batch.iter().enumerate() {
+                    let gs = eseq.step(&pool, tok);
+                    assert_eq!(gs, gf_v[ln], "verify vs seq step argmax ln={ln} nth={nth}");
+                    assert!(
+                        same_bits(eseq.logits(), ef.logits_lane(ln)),
+                        "verify vs seq step logits ln={ln} nth={nth} tau={tau}"
+                    );
+                }
             }
         }
         std::fs::remove_dir_all(&dir).ok();

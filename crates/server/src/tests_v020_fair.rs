@@ -501,6 +501,7 @@ fn fair_state(quantum_ms: u64, decode_us: u64, park_budget: usize) -> Arc<State<
     eng.decode_sleep = Duration::from_micros(decode_us);
     let cfg = Config {
         model_name: "synthetic".into(),
+        fast_alias: None,
         model_path: "/m.gguf".into(),
         chat_opts: Default::default(),
         fingerprint: "oxe-test".into(),
@@ -852,6 +853,7 @@ async fn cache_endpoints_refuse_while_a_generation_is_suspended() {
         ));
         let cfg = Config {
             model_name: "synthetic".into(),
+            fast_alias: None,
             model_path: "/m.gguf".into(),
             chat_opts: Default::default(),
             fingerprint: "oxe-test".into(),
@@ -969,6 +971,7 @@ async fn state_writes_keep_each_session_under_its_own_hint() {
         ));
         let cfg = Config {
             model_name: "synthetic".into(),
+            fast_alias: None,
             model_path: "/m.gguf".into(),
             chat_opts: Default::default(),
             fingerprint: "oxe-test".into(),
