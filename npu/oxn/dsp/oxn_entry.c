@@ -60,6 +60,8 @@ EXPORT const char oxn_skel_handle_invoke_uri[] = OXN_MODULE_URI;
 
 struct oxn_slot { uint32_t va, bytes; int32_t fd; };
 
+#define OXN_DMA_RING_CAP 512u
+
 static struct {
     int        started;
     struct oxn_res res;
@@ -71,6 +73,8 @@ static struct {
     int        power_voted;
     struct oxn_slot slot[OXN_MAX_SLOTS];
     struct oxn_cmd  batch_cmds[OXN_BATCH_MAX];
+    qurt_mutex_t cmd_mu;    /* W9-2: serializes concurrent 2-deep FastRPC threads on VTCM/HMX/UDMA */
+    int        mu_init;
     int        opened;
 } g;
 
@@ -172,10 +176,10 @@ static int op_start(const struct oxn_cmd * c, struct oxn_rsp * r) {
     uint32_t detail = 0;
     int e = oxn_res_acquire(&g.res, c->a[1], &detail);
     if (e) { session_stop(); return fail(r, e, detail); }
-    size_t dsz = dma_queue_sizeof(64);
+    size_t dsz = dma_queue_sizeof(OXN_DMA_RING_CAP);
     g.dma_mem = memalign(128, dsz);
     if (!g.dma_mem) { session_stop(); return fail(r, OXN_E_DMA_ALLOC, 0); }
-    g.dq = dma_queue_init(g.dma_mem, 64, NULL);
+    g.dq = dma_queue_init(g.dma_mem, OXN_DMA_RING_CAP, NULL);
     oxn_hvx_pool_init(&g.pool, OXN_POOL_MAX_WORKERS);
     g.power_mode = (int) c->a[0];
     g.perop = 0;
@@ -226,6 +230,7 @@ static int exec_gemm_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st
 static int exec_moe_ffn_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
     const uint32_t E = c->a[10];
     const uint8_t *d_ptr  = (const uint8_t *)(uintptr_t)(g.slot[c->a[6]].va + c->a[7]);
+    const uint32_t d_cap  = g.slot[c->a[6]].bytes - c->a[7];
     const uint8_t *x_base = (const uint8_t *)(uintptr_t)(g.slot[c->a[0]].va + c->a[1]);
     const uint32_t x_cap  = g.slot[c->a[0]].bytes - c->a[1];
     const uint8_t *w_base = (const uint8_t *)(uintptr_t)(g.slot[c->a[2]].va + c->a[3]);
@@ -240,7 +245,7 @@ static int exec_moe_ffn_locked(const struct oxn_cmd * c, struct oxn_gemm_stats *
     }
     return oxn_moe_ffn_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
                            x_base, x_cap, w_base, w_cap, mslots, OXN_MAX_SLOTS, y_base, y_cap,
-                           d_ptr, c->a[8], c->a[9], E, c->a[11], c->a[12], c->a[13], st);
+                           d_ptr, d_cap, c->a[8], c->a[9], E, c->a[11], c->a[12], c->a[13], st);
 }
 
 static int exec_hc_chain_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
@@ -499,6 +504,7 @@ static int op_moe_ffn(const struct oxn_cmd *c, struct oxn_rsp *r) {
 
     const uint32_t E = c->a[10];
     const uint8_t *d_ptr = (const uint8_t *)(uintptr_t)(g.slot[c->a[6]].va + c->a[7]);
+    const uint32_t d_cap = g.slot[c->a[6]].bytes - c->a[7];
 
     const uint8_t *x_base = (const uint8_t *)(uintptr_t)(g.slot[c->a[0]].va + c->a[1]);
     const uint32_t x_cap  = g.slot[c->a[0]].bytes - c->a[1];
@@ -525,7 +531,7 @@ static int op_moe_ffn(const struct oxn_cmd *c, struct oxn_rsp *r) {
     struct oxn_gemm_stats st;
     rc = oxn_moe_ffn_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
                          x_base, x_cap, w_base, w_cap, mslots, OXN_MAX_SLOTS, y_base, y_cap,
-                         d_ptr, c->a[8], c->a[9], E, c->a[11], c->a[12], c->a[13], &st);
+                         d_ptr, d_cap, c->a[8], c->a[9], E, c->a[11], c->a[12], c->a[13], &st);
     HAP_compute_res_hmx_unlock(g.res.rctx);
     if (g.perop) oxn_res_op_end(&g.res);
     if (rc) return fail(r, OXN_E_GEMM_KERNEL, (uint32_t)rc);
@@ -780,21 +786,23 @@ static int do_cmd(oxn_remote_arg * pra) {
     r->op = c->op;
     r->magic = OXN_MAGIC;
     if (c->ver != OXN_PROTO_VER) { r->status = fail(r, OXN_E_PROTO_VER, c->ver); return r->status; }
+    if (g.mu_init) qurt_mutex_lock(&g.cmd_mu);
     int rc;
+    int used_dma = 0;
     switch (c->op) {
         case OXN_OP_ECHO:   r->v[0] = c->a[0]; r->v[1] = OXN_MAGIC; rc = 0; break;
         case OXN_OP_START:  rc = op_start(c, r); break;
         case OXN_OP_STOP:   session_stop(); rc = 0; break;
         case OXN_OP_MMAP:   rc = op_mmap(c, r); break;
         case OXN_OP_MUNMAP: rc = op_munmap(c, r); break;
-        case OXN_OP_GEMM:   rc = op_gemm(c, r); break;
-        case OXN_OP_K1:     rc = op_k1(c, r); break;
-        case OXN_OP_NATIVE_BATCH: rc=op_native_batch(c,r);break;
-        case OXN_OP_MOE_FFN:      rc = op_moe_ffn(c, r); break;
-        case OXN_OP_HC_CHAIN:     rc = op_hc_chain(c, r); break;
-        case OXN_OP_BATCH:        rc = op_batch(c, r); break;
-        case OXN_OP_GEMM_W8A8:    rc = op_gemm_w8a8(c, r); break;
-        case OXN_OP_DMATEST: rc = op_dmatest(c, r); break;
+        case OXN_OP_GEMM:   rc = op_gemm(c, r); used_dma = 1; break;
+        case OXN_OP_K1:     rc = op_k1(c, r); used_dma = 1; break;
+        case OXN_OP_NATIVE_BATCH: rc = op_native_batch(c, r); used_dma = 1; break;
+        case OXN_OP_MOE_FFN:      rc = op_moe_ffn(c, r); used_dma = 1; break;
+        case OXN_OP_HC_CHAIN:     rc = op_hc_chain(c, r); used_dma = 1; break;
+        case OXN_OP_BATCH:        rc = op_batch(c, r); used_dma = 1; break;
+        case OXN_OP_GEMM_W8A8:    rc = op_gemm_w8a8(c, r); used_dma = 1; break;
+        case OXN_OP_DMATEST: rc = op_dmatest(c, r); used_dma = 1; break;
         case OXN_OP_POWER:  rc = op_power(c, r); break;
         case OXN_OP_RESMODE: rc = op_resmode(c, r); break;
         case OXN_OP_PWRINFO: rc = op_pwrinfo(r); break;
@@ -808,6 +816,13 @@ static int do_cmd(oxn_remote_arg * pra) {
         }
         default: rc = fail(r, OXN_E_BAD_OP, c->op); break;
     }
+    /* Ensure calling DSP thread's UDMA hardware engine is completely idle before
+     * releasing cmd_mu so another FastRPC thread can safely take over g.dq / VTCM. */
+    if (used_dma && g.started && g.dq) {
+        dma_queue_flush(g.dq);
+        dmwait();
+    }
+    if (g.mu_init) qurt_mutex_unlock(&g.cmd_mu);
     r->status = rc;
     return rc;
 }
@@ -817,14 +832,24 @@ EXPORT int oxn_skel_handle_invoke(uint64_t h, uint32_t sc, oxn_remote_arg * pra)
         case 0:
             if (SC_NOATTR(sc) != SC_OPEN || !pra) return AEE_EBADPARM;
             if (g.opened) return AEE_EITEMBUSY;  /* one handle per process */
+            if (!g.mu_init) {
+                qurt_mutex_init(&g.cmd_mu);
+                g.mu_init = 1;
+            }
             g.opened = 1;
             pra[2].h64 = OXN_HANDLE;
             return AEE_SUCCESS;
         case 1:
             if (SC_NOATTR(sc) != SC_CLOSE || !pra) return AEE_EBADPARM;
             if (pra[0].h64 != OXN_HANDLE) return AEE_EBADPARM;
+            if (g.mu_init) qurt_mutex_lock(&g.cmd_mu);
             session_stop();
             g.opened = 0;
+            if (g.mu_init) {
+                qurt_mutex_unlock(&g.cmd_mu);
+                qurt_mutex_destroy(&g.cmd_mu);
+                g.mu_init = 0;
+            }
             return AEE_SUCCESS;
         case OXN_METHOD_CMD:
             if (h != OXN_HANDLE || SC_NOATTR(sc) != OXN_SC_CMD || !pra) return AEE_EBADPARM;
