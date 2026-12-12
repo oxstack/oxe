@@ -693,32 +693,43 @@ impl<'a> DuoLayerMask<'a> {
     }
 
     /// Number of chunks a Streaming Head attends to (`0..sink_ch` sink chunks + trailing local
-    /// window chunks, deduplicated when they overlap).
+    /// window covering `[pos0.saturating_sub(local_tokens)..]` and at least the last 3 chunks,
+    /// deduplicated when they overlap).
     #[inline]
-    pub fn streaming_nch(&self, ch: usize, nch_full: usize) -> usize {
+    pub fn streaming_nch(&self, ch: usize, pos0: usize, nch_full: usize) -> usize {
         if nch_full == 0 {
             return 0;
         }
         let ch = ch.max(1);
         let sink_ch = self.sink_tokens.div_ceil(ch).max(1).min(nch_full);
-        let local_ch = self.local_tokens.div_ceil(ch).max(3).min(nch_full);
-        sink_ch.saturating_add(local_ch).min(nch_full)
+        let local_start =
+            (pos0.saturating_sub(self.local_tokens) / ch).min(nch_full.saturating_sub(3));
+        let start = local_start.max(sink_ch).min(nch_full);
+        sink_ch + (nch_full - start)
     }
 
-    /// Populate `out` with the sorted, deduplicated chunk indices for a Streaming Head:
-    /// `[0..sink_ch, max(sink_ch, nch_full - local_ch)..nch_full]` (zero middle-context chunks).
-    pub fn fill_streaming_chunks(&self, ch: usize, nch_full: usize, out: &mut Vec<usize>) {
+    /// Populate `out` with the sorted, deduplicated chunk indices for a Streaming Head covering
+    /// both `[0..sink_tokens)` and `[pos0.saturating_sub(local_tokens)..]` (accounting for any
+    /// partial tail chunk at `pos0`).
+    pub fn fill_streaming_chunks(
+        &self,
+        ch: usize,
+        pos0: usize,
+        nch_full: usize,
+        out: &mut Vec<usize>,
+    ) {
         out.clear();
         if nch_full == 0 {
             return;
         }
         let ch = ch.max(1);
         let sink_ch = self.sink_tokens.div_ceil(ch).max(1).min(nch_full);
-        let local_ch = self.local_tokens.div_ceil(ch).max(3).min(nch_full);
+        let local_start =
+            (pos0.saturating_sub(self.local_tokens) / ch).min(nch_full.saturating_sub(3));
         for c in 0..sink_ch {
             out.push(c);
         }
-        let start = nch_full.saturating_sub(local_ch).max(sink_ch);
+        let start = local_start.max(sink_ch).min(nch_full);
         for c in start..nch_full {
             out.push(c);
         }
@@ -1541,7 +1552,7 @@ mod tests {
         let s4 = unsafe { idx.sync_all_q8(4096, 0, n_ctx, ptr) };
         assert_eq!(s4, 4096);
 
-        // 6. DuoLayerMask honors multi-chunk sink windows and deduplicates overlap cleanly.
+        // 6. DuoLayerMask honors multi-chunk sink windows, partial tail chunks, and deduplicates overlap.
         let ret = [false];
         let lm = DuoLayerMask {
             retrieval: &ret,
@@ -1549,11 +1560,12 @@ mod tests {
             local_tokens: 1024,
         };
         let mut chunks = Vec::new();
-        lm.fill_streaming_chunks(256, 65, &mut chunks);
-        assert_eq!(chunks, vec![0, 1, 2, 3, 61, 62, 63, 64]);
-        assert_eq!(chunks.len(), lm.streaming_nch(256, 65));
-        lm.fill_streaming_chunks(256, 6, &mut chunks);
+        // pos0 = 16384 (1-token partial tail in chunk 64): local window [15360..=16384] starts at chunk 60!
+        lm.fill_streaming_chunks(256, 16384, 65, &mut chunks);
+        assert_eq!(chunks, vec![0, 1, 2, 3, 60, 61, 62, 63, 64]);
+        assert_eq!(chunks.len(), lm.streaming_nch(256, 16384, 65));
+        lm.fill_streaming_chunks(256, 1500, 6, &mut chunks);
         assert_eq!(chunks, vec![0, 1, 2, 3, 4, 5]);
-        assert_eq!(chunks.len(), lm.streaming_nch(256, 6));
+        assert_eq!(chunks.len(), lm.streaming_nch(256, 1500, 6));
     }
 }

@@ -814,7 +814,7 @@ impl FaQ8 {
         }
         if let Some(d) = duo {
             if d.is_streaming(kvh) {
-                return d.streaming_nch(self.ch, nch_full);
+                return d.streaming_nch(self.ch, self.pos0, nch_full);
             }
         }
         (4 + self.fast_max_mid_chunks).min(nch_full)
@@ -1101,7 +1101,12 @@ impl FaQ8 {
             let ch = if sparse {
                 if scr.sparse_kvh != kvh {
                     if let Some(d) = duo.filter(|d| d.is_streaming(kvh)) {
-                        d.fill_streaming_chunks(self.ch, nch_full, &mut scr.sparse_chunks);
+                        d.fill_streaming_chunks(
+                            self.ch,
+                            self.pos0,
+                            nch_full,
+                            &mut scr.sparse_chunks,
+                        );
                         scr.sparse_kvh = kvh;
                     } else if let Some(q_idx) = quest {
                         self.select_sparse_chunks_quest(kvh, nch_full, q_idx, scr);
