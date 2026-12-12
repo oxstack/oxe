@@ -40,13 +40,15 @@ pub struct FastConfig {
 }
 
 impl FastConfig {
-    /// Default near-lossless `:fast` configuration (Levers A + B + C).
+    /// Default near-lossless `:fast` configuration (Levers A + B; Lever C `npu_verify` stays off
+    /// by default because 8-core NEON `oxe_vl_q6k` verify beats per-layer multi-session FastRPC on
+    /// 44-layer dense models on Snapdragon X).
     pub const fn default_near_lossless() -> Self {
         Self {
             relax_delta: 0.20,
             moe_prune_tau: 0.035,
             moe_min_k: 0,
-            npu_verify: true,
+            npu_verify: false,
         }
     }
 }

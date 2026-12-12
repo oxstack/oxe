@@ -1,6 +1,6 @@
 //! Qwen4-35B-A3B text inference on OXE's native CPU graph, with repacked i8mm dense weights,
 //! R4/SMMLA LFU expert streaming, and optional built-in blk.40 MTP speculative decoding.
-use crate::engine::{Engine, EngineError, Result};
+use crate::engine::{Engine, EngineError, FastMode, Result};
 use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -2389,7 +2389,6 @@ impl Qwen4Engine {
     /// - `relax_delta`: Lever A L1 relaxed speculative acceptance logit margin (`0.0` = strict bit-exact).
     /// - `moe_prune_tau`: Lever B dynamic MoE router weight threshold for decode/verify (`0.0` = strict).
     /// - `moe_min_k`: hard floor on surviving routed experts per token when pruning (`0` -> default `6`).
-    #[allow(dead_code)]
     pub(crate) fn configure_fast_mode(
         &mut self,
         relax_delta: f32,
@@ -2417,7 +2416,6 @@ impl Qwen4Engine {
 
     /// Register special tokens (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`,
     /// `</tool_call>`) that always force `relax_delta = 0.0` (never relaxed).
-    #[allow(dead_code)]
     pub(crate) fn configure_strict_tokens(&mut self, ids: &[u32]) {
         self.strict_tokens.clear();
         for &id in ids {
@@ -3938,6 +3936,17 @@ impl Engine for Qwen4Engine {
     }
     fn n_past(&self) -> usize {
         self.ctx.pos()
+    }
+    fn set_fast_mode(&mut self, mode: FastMode) {
+        match mode {
+            FastMode::Strict => self.configure_fast_mode(0.0, 0.0, 0),
+            FastMode::NearLossless(cfg) => {
+                self.configure_fast_mode(cfg.relax_delta, cfg.moe_prune_tau, cfg.moe_min_k)
+            }
+        }
+    }
+    fn set_strict_tokens(&mut self, ids: &[u32]) {
+        self.configure_strict_tokens(ids);
     }
     fn reset(&mut self) {
         self.ctx.clear();

@@ -16,7 +16,7 @@
 //!   [`default_mtp_depth`]): greedy requests (and sampled ones with `--mtp-sampled`) go through
 //!   [`Engine::decode_spec`]; output is bit-identical to MTP off.
 
-use crate::engine::{Engine, EngineError, Result};
+use crate::engine::{Engine, EngineError, FastMode, Result};
 use model::dflash::{
     embed_token_from_weights, is_dflash2_gguf, is_dflash_gguf, DFlash2Driver, DFlash2Model,
     DsparkDriver, DsparkModel, DsparkSnapshot,
@@ -1190,7 +1190,6 @@ impl OxeEngine {
 
     /// Configure per-request v0.5.10 near-lossless fast-mode levers on the inner `model::Engine`.
     /// Strict mode is `(0.0, 0.0, 0, false)`.
-    #[allow(dead_code)]
     pub(crate) fn configure_fast_mode(
         &mut self,
         relax_delta: f32,
@@ -1204,7 +1203,6 @@ impl OxeEngine {
 
     /// Configure the sorted special-token lock list (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`,
     /// `<tool_call>`, `</tool_call>`) that always forces `relax_delta = 0.0`.
-    #[allow(dead_code)]
     pub(crate) fn configure_strict_tokens(&mut self, tokens: &[u32]) {
         self.eng.set_strict_tokens(tokens);
     }
@@ -1263,6 +1261,20 @@ impl Engine for OxeEngine {
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
+    }
+    fn set_fast_mode(&mut self, mode: FastMode) {
+        match mode {
+            FastMode::Strict => self.configure_fast_mode(0.0, 0.0, 0, false),
+            FastMode::NearLossless(cfg) => self.configure_fast_mode(
+                cfg.relax_delta,
+                cfg.moe_prune_tau,
+                cfg.moe_min_k,
+                cfg.npu_verify,
+            ),
+        }
+    }
+    fn set_strict_tokens(&mut self, ids: &[u32]) {
+        self.configure_strict_tokens(ids);
     }
     fn reset(&mut self) {
         self.ws_last_step = None;
