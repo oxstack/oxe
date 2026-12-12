@@ -72,9 +72,7 @@ pub const QWEN4_NPU_MULTI_MOE_D_OFF: u32 = 15 << 20;
 /// Descriptor region capacity (`64 KiB` = `4096` `MoeDesc` entries, `2048`/bank) inside `MoeStaging`.
 pub const QWEN4_NPU_MOE_D_BYTES: usize = 64 << 10;
 
-/// Per-half size of the `OXN_HC_F_OUT_ACT` activation cache buffer on single-session (`8 MiB` per
-/// half: Half 0 holds `hc_attn_chain` output `attn_in [T, 2048]` FP16, Half 1 holds `hc_ffn_chain`
-/// output `ffn_in [T, 2048]` FP16 up to `T = 2048`).
+#[cfg(test)]
 const QWEN4_NPU_HC_OUT_HALF_BYTES: usize = QWEN4_NPU_ACT_BYTES / 4;
 
 /// Per-session activation staging size (`32 MiB` for `ns == 1`, `16 MiB` for `ns > 1`).
@@ -1927,13 +1925,21 @@ impl Qwen4NpuPrefill {
         alloc_res
     }
 
-    /// Multi-session (`ns > 1`) consolidated MoE staging: allocates ONLY 2 strict Po2 `16 MiB`
-    /// FastRPC slots (`w: 16 MiB` + fused `xyd: 16 MiB` packing `x [0..7.5 MiB)`,
-    /// `y [7.5..15 MiB)`, `d [15 MiB..15 MiB + 64 KiB)`). Rolls back `w` LIFO on failure.
+    /// Multi-session (`ns > 1`) consolidated MoE staging: allocates ONLY 2 strict Po2 FastRPC
+    /// slots (`w: 32 MiB` on `ns >= 4` for 9 cold experts/wave, else `16 MiB`, plus fused
+    /// `xyd: 16 MiB` packing `x [0..7.5 MiB)`, `y [7.5..15 MiB)`, `d [15 MiB..15 MiB + 64 KiB)`).
+    /// Rolls back `w` LIFO on failure.
     fn try_alloc_moe_staging_on_fused(ctx: &NpuCtx, moe_sess: usize) -> Result<MoeStaging, String> {
         let mut allocated = Vec::<oxn::Buf>::with_capacity(2);
         let alloc_res = (|| -> Result<MoeStaging, String> {
-            let w = ctx.alloc_aux_buf(moe_sess, QWEN4_NPU_MULTI_MOE_W_BYTES)?;
+            let w_target = if ctx.sessions() >= 4 {
+                32 << 20
+            } else {
+                QWEN4_NPU_MULTI_MOE_W_BYTES
+            };
+            let w = ctx
+                .alloc_aux_buf(moe_sess, w_target)
+                .or_else(|_| ctx.alloc_aux_buf(moe_sess, QWEN4_NPU_MULTI_MOE_W_BYTES))?;
             allocated.push(w);
             let xyd = ctx.alloc_aux_buf(moe_sess, QWEN4_NPU_MULTI_MOE_XYD_BYTES)?;
             allocated.push(xyd);

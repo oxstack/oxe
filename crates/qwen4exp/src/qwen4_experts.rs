@@ -1740,18 +1740,20 @@ impl Qwen4Experts {
         let (self_rss, self_anon) = self_rss_and_anon_bytes();
         let avail = mi.avail;
         let has_swap = mi.swap_free >= (2u64 << 30);
+        // Reserve headroom for `ub=2048` prefill scratch, DFlash2 KV/scratch, and kernel DMA-BUF
+        // allocations that happen after expert arena sizing under `MemorySwapMax=0`.
         let os_floor = if has_swap {
-            1024u64 << 20
+            2048u64 << 20
         } else if mi.avail >= (16u64 << 30) {
-            1664u64 << 20
+            2304u64 << 20
         } else {
-            2560u64 << 20
+            2816u64 << 20
         };
         // Only anonymous pages held by *other* processes can actually be paged out to swap;
         // unswappable kernel/DMA/slab memory cannot be reclaimed even when SwapFree is large.
         let swappable_other = mi.anon_total.saturating_sub(self_anon);
         let reclaimable_desktop = if has_swap {
-            (mi.swap_free / 2).min(swappable_other / 2).min(4u64 << 30)
+            (mi.swap_free / 2).min(swappable_other / 3).min(2u64 << 30)
         } else {
             0
         };
