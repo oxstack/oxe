@@ -1812,6 +1812,92 @@ unsafe fn add_f32_slice(src: *const f32, add: *const f32, dst: *mut f32, len: us
     }
 }
 
+/// Largest multiple of 32 dividing `k` and `<= kc_max` (mirrors `oxn::linear::NpuCtx::kc_for`).
+fn kc_for_limit(k: usize, kc_max: usize) -> usize {
+    if kc_max == 0 {
+        return k;
+    }
+    let mut kc = (kc_max.min(k) / 32) * 32;
+    while kc > 32 && k % kc != 0 {
+        kc -= 32;
+    }
+    kc
+}
+
+/// Choose load-time `NpuConfig::kc_max` for dense `OXN_OP_GEMM` linears.
+///
+/// When a non-W8A8 model has large-K dense projections (`K > 4096`, e.g. Nanbeige4.3-3B
+/// `ffn_down` `K = 10752 = 3 * 3584` and `attn_output` `K = 6144 = 2 * 3072`), leaving
+/// `kc_max = 0` collapses VTCM `R` to 3 and re-streams weights 6x–11x per prefill chunk.
+/// Choosing `kc_max = 4096` splits only `K > 4096` into 2–4 clean 256-aligned K-chunks
+/// (`3584` for `10752`, `3072` for `6144`) so `oxn_gemm.c` runs at `C = 4, R = 16, n_rb = 1`
+/// (1x weight stream) inside a single `OXN_OP_BATCH` ioctl, while leaving all `K <= 4096`
+/// linears unsplit (`kc == K`). Returns `0` when `w8a8_active` (W8A8 already K-tiles
+/// internally in FP32 by `k_blk = 512`) or when no dense linear has `K > 4096`.
+fn pick_dense_kc_max(plan: &Plan, ws: &WeightStore, w8a8_active: bool) -> usize {
+    if w8a8_active {
+        return 0;
+    }
+    const KC_LIMIT: usize = 4096;
+    const MAX_CHUNKS: usize = 4;
+
+    let mut dense_shapes: Vec<(usize, bool)> = Vec::new();
+    let mut push_tid = |id: Tid| {
+        let w = ws.get(id);
+        if w.n_expert == 1 && !w.is_f32() && w.k > 0 {
+            dense_shapes.push((w.k, native_dense_fmt(w.layout).is_some()));
+        }
+    };
+    for l in &plan.layers {
+        match l.mixer {
+            Mixer::Recurrent { qkv, z, out, .. } => {
+                push_tid(qkv);
+                push_tid(z);
+                push_tid(out);
+            }
+            Mixer::Attention {
+                q, k, v, gate, out, ..
+            } => {
+                push_tid(q);
+                push_tid(k);
+                push_tid(v);
+                if let Some(g_id) = gate {
+                    push_tid(g_id);
+                }
+                push_tid(out);
+            }
+        }
+        match &l.ffn {
+            Ffn::Moe(m) => {
+                push_tid(m.gate_shexp);
+                push_tid(m.up_shexp);
+                push_tid(m.down_shexp);
+            }
+            Ffn::Dense(f) => {
+                push_tid(f.gate);
+                push_tid(f.up);
+                push_tid(f.down);
+            }
+        }
+    }
+
+    if !dense_shapes.iter().any(|&(k, _)| k > KC_LIMIT) {
+        return 0;
+    }
+    let ok = dense_shapes.iter().all(|&(k, is_native)| {
+        let kc = kc_for_limit(k, KC_LIMIT);
+        kc > 0
+            && k % kc == 0
+            && (k / kc) <= MAX_CHUNKS
+            && (!is_native || k % 256 != 0 || kc % 256 == 0)
+    });
+    if ok {
+        KC_LIMIT
+    } else {
+        0
+    }
+}
+
 /// Map a repacked CPU `Layout` to a native dense quantized `DenseWFmt` (`Q4_K`/`Q5_K`/`Q6_K`)
 /// for Wave 5 `OXN_OP_GEMM` (`CAP_GEMM_NATIVE_QUANT`).
 #[inline]
@@ -2460,7 +2546,7 @@ impl Prefill {
             return Err("npu prefill: backend session count must be 1..=8".into());
         }
         let pd_usage = Arc::new(PdUsage::new(ns));
-        let backend = Box::new(BoundedBackend {
+        let mut backend = Box::new(BoundedBackend {
             inner: backend,
             usage: Arc::clone(&pd_usage),
         });
@@ -2490,11 +2576,19 @@ impl Prefill {
         };
         cfg.act_bytes = act_bytes;
         cfg.out_bytes = out_bytes;
+        // Wave 5/7 DSP capabilities: query W8A8 upfront so `kc_max` only K-tiles non-W8A8
+        // large-K dense linears (e.g. Nanbeige `ffn_down` `K=10752 -> 3*3584` and `attn_output`
+        // `K=6144 -> 2*3072`) while W8A8 continues using its native internal `k_blk=512` tiling.
+        let w8a8_cfg = w8a8_prepare_config();
+        let w8a8_active = cfg.weights == WFmt::W8
+            && w8a8_cfg.mode != oxn::wfmt::W8a8Mode::Off
+            && backend.supports_w8a8();
+        let kc_max = pick_dense_kc_max(plan, ws, w8a8_active);
         let mut ctx = NpuCtx::new(
             backend,
             NpuConfig {
                 budget_bytes: cfg.weight_budget,
-                kc_max: 0,
+                kc_max,
                 ycol: true,
                 pack_threads: cfg.pack_threads,
                 cpu_rows_pct: 0,
@@ -2507,11 +2601,6 @@ impl Prefill {
         )?
         .with_pack_cpus(pack_cpus);
 
-        // Wave 5 DSP capabilities (native Q4_K/Q5_K/Q6_K dense GEMM + OXN_OP_BATCH + W8A8).
-        let w8a8_cfg = w8a8_prepare_config();
-        let w8a8_active = cfg.weights == WFmt::W8
-            && w8a8_cfg.mode != oxn::wfmt::W8a8Mode::Off
-            && ctx.supports_w8a8();
         let native_quant_ok =
             cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
         let batch_supported = ctx.supports_batch();
@@ -2527,8 +2616,11 @@ impl Prefill {
         let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
         // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) shines on single-session
         // PDs (`ns == 1`, zero host SwiGLU traffic, all 22 blocks in 1 PD). On multi-session Purwa
-        // PDs (`ns > 1`) or when `OXN_W8A8` is active, dense `OXN_OP_GEMM`/`OXN_OP_GEMM_W8A8`
-        // places all 132 linears (including `attn_k`/`attn_v`) cleanly without CPU fallback.
+        // PDs (`ns > 1`, ~850 MiB/PD Po2 IOVA ceiling), `dense_q6k_plan` adds 20 MiB staging + 24%
+        // Po2 slab waste (`51.68 -> 64 MiB` per 2-slice slab = 980–1,012 MiB/PD even at `ns = 4`),
+        // disables `dense_dual_fits` DualPipe, and drops `attn_k`/`attn_v`. With `kc_max = 4096`
+        // K-tiling (`ffn_down` `3 x 3584`), native Q6_K `OXN_OP_GEMM` fits cleanly in 3 sessions
+        // with 1x weight streaming, batched QKV, and full Dense DualPipe.
         let dense_q6k_plan = if !plan.desc.has_moe_ffn()
             && !w8a8_active
             && moe_hw_ok
@@ -3554,8 +3646,13 @@ impl Prefill {
     fn fits_staging(&self, lin: &NpuLinear, n: usize) -> bool {
         let (act_bytes, out_bytes) = self.staging_limits();
         let n_pad = (n + 31) & !31;
+        let nchunks = lin.k.checked_div(lin.kc).unwrap_or(1).max(1);
         n_pad.saturating_mul(lin.k).saturating_mul(2) <= act_bytes
-            && n_pad.saturating_mul(lin.o).saturating_mul(2) <= out_bytes
+            && n_pad
+                .saturating_mul(lin.o)
+                .saturating_mul(2)
+                .saturating_mul(nchunks)
+                <= out_bytes
     }
 
     /// Maximum tile-aligned chunk height (`multiple of 32`, `<= max_rows`) that fits per-session
@@ -3566,8 +3663,9 @@ impl Prefill {
             return 0;
         }
         let (act_bytes, out_bytes) = self.staging_limits();
+        let nchunks = lin.k.checked_div(lin.kc).unwrap_or(1).max(1);
         let by_act = act_bytes / (lin.k * 2);
-        let by_out = out_bytes / (lin.o * 2);
+        let by_out = out_bytes / (lin.o * 2 * nchunks);
         (by_act.min(by_out) & !31).min(self.cfg.max_rows)
     }
 
@@ -3822,9 +3920,10 @@ impl Prefill {
         if lq.k == 0 || o_tot == 0 {
             return 0;
         }
+        let nchunks = lq.k.checked_div(lq.kc).unwrap_or(1).max(1);
         let by_act = act_bytes / (lq.k * 2);
         // Reserve 512 bytes alignment slack between Q/K/V output regions.
-        let by_out = out_bytes.saturating_sub(512) / (o_tot * 2);
+        let by_out = out_bytes.saturating_sub(512) / (o_tot * 2 * nchunks);
         let cap = (by_act.min(by_out) & !31).min(self.cfg.max_rows);
         if cap < self.cfg.min_rows {
             return 0;
@@ -3980,10 +4079,12 @@ impl Prefill {
         }
         let (act_bytes, out_bytes) = self.staging_limits();
         let n_pad = (n + 31) & !31;
+        let nchunks = lq.k.checked_div(lq.kc).unwrap_or(1).max(1);
         if n_pad.saturating_mul(lq.k).saturating_mul(2) > act_bytes
             || n_pad
                 .saturating_mul(lq.o + lk.o + lv.o)
                 .saturating_mul(2)
+                .saturating_mul(nchunks)
                 .saturating_add(512)
                 > out_bytes
         {
@@ -7820,6 +7921,221 @@ mod tests {
         assert!(
             cos_exact >= 0.99999,
             "Nanbeige Dense DualPipe vs 100%-HMX single cosine {cos_exact:.7} < 0.99999"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nanbeige_large_k_q6k_kc_tiling_3sess_and_4sess_parity() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 1. Verify `kc_for_limit` math on real large-K dense shapes.
+        assert_eq!(kc_for_limit(10752, 4096), 3584);
+        assert_eq!(10752 / 3584, 3);
+        assert_eq!(3584 % 256, 0);
+        assert_eq!(kc_for_limit(6144, 4096), 3072);
+        assert_eq!(kc_for_limit(3072, 4096), 3072);
+        assert_eq!(kc_for_limit(4096, 4096), 4096);
+        assert_eq!(kc_for_limit(8192, 4096), 4096);
+        assert_eq!(kc_for_limit(11008, 4096), 2752); // 2752 % 256 != 0 -> rejected by pick_dense_kc_max for native quant
+        assert_ne!(2752 % 256, 0);
+
+        // 2. Build a 4-block 2-loop Nanbeige model with exact `FF = 10752` (`3 * 3584`) Q6_K weights.
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-nanbeige-largek-q6k-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_ff10752_4blk.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 4u64, 2u64, 64u64, 10752u64, 4u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 256),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 701);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 702);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 703);
+        for blk in 0..n_blocks {
+            let p = |s: &str| format!("blk.{blk}.{s}");
+            let s = 1700 * (blk + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q6_K, s + 8);
+        }
+        let small_d_q6 = [0x18u8, 0x10]; // f16 ~0.0005 (normal fp16 range across 8 looped layers)
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d_q6);
+                }
+            }
+        }
+        w.write(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        assert_eq!(pick_dense_kc_max(plan, ws, false), 4096);
+        assert_eq!(pick_dense_kc_max(plan, ws, true), 0);
+
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..64).map(|i| ((i * 11 + 5) % 64) as u32).collect();
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 64).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        let off_w8a8 = oxn::wfmt::W8a8Config {
+            mode: oxn::wfmt::W8a8Mode::Off,
+            k_blk: 512,
+            fwht64: true,
+            two_pass: false,
+        };
+
+        let run_ns = |ns: usize| -> (u32, Vec<f32>, Stats) {
+            let mut eng = Engine::new(plan, ws, ecfg.clone()).unwrap();
+            let be: Box<dyn oxn::Backend> =
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL));
+            TEST_W8A8_CFG.with(|c| c.set(Some(off_w8a8)));
+            let res = eng.enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be,
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    dense_verify: false,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            );
+            TEST_W8A8_CFG.with(|c| c.set(None));
+            res.unwrap();
+            let tok = eng.prefill(&pool, &toks, 64).unwrap();
+            let st = eng.npu_prefill_stats().unwrap();
+            (tok, eng.logits().to_vec(), st)
+        };
+
+        let (tok1, logits1, st1) = run_ns(1);
+        let (tok3, logits3, st3) = run_ns(3);
+        let (tok4, logits4, st4) = run_ns(4);
+        assert!(st1.first_error.is_none(), "ns=1: {:?}", st1.first_error);
+        assert!(
+            st1.moe_enabled,
+            "ns=1: single-session Nanbeige must use dense_q6k_plan (OXN_OP_MOE_FFN)"
+        );
+
+        for (ns, st) in [(3usize, &st3), (4usize, &st4)] {
+            assert!(st.first_error.is_none(), "ns={ns}: {:?}", st.first_error);
+            assert!(
+                !st.moe_enabled,
+                "ns={ns}: multi-session Nanbeige must stay on native Q6_K OXN_OP_GEMM"
+            );
+            assert_eq!(
+                st.prepared,
+                n_blocks as usize * 6 + 1,
+                "ns={ns}: expected all 24 block linears + lm_head (25) placed, got {}",
+                st.prepared
+            );
+            assert_eq!(st.skipped, 0, "ns={ns}: expected 0 skipped linears");
+            let acc = st.accelerator.expect("accelerator stats");
+            assert_eq!(acc.kc_max, 4096, "ns={ns}: expected kc_max=4096");
+            // 4 blocks * (q, k, v, out, gate+up = 1 blob each, down = 3 K-chunks = 3 blobs) + 1 lm_head = 33 blobs!
+            assert_eq!(
+                acc.blobs,
+                n_blocks as usize * 8 + 1,
+                "ns={ns}: ffn_down K=10752 must split into 3 x 3584 blobs (total {} blobs), got {}",
+                n_blocks as usize * 8 + 1,
+                acc.blobs
+            );
+            assert!(
+                st.batch_calls >= 8,
+                "ns={ns}: expected batched multi-chunk ffn_down & QKV calls, got {}",
+                st.batch_calls
+            );
+        }
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+        let cos1 = cos_sim(&logits1, &cpu_logits);
+        let cos3 = cos_sim(&logits3, &cpu_logits);
+        let cos4 = cos_sim(&logits4, &cpu_logits);
+        let cos31 = cos_sim(&logits3, &logits1);
+        let cos34 = cos_sim(&logits3, &logits4);
+        eprintln!(
+            "[nanbeige FF=10752 kc=3584] cos1={cos1:.7} cos3={cos3:.7} cos4={cos4:.7} cos31={cos31:.7} cos34={cos34:.7} tok={tok1}/{tok3}/{tok4}/{cpu_tok}"
+        );
+        assert_eq!(tok1, cpu_tok, "1-sess large-K Q6_K top-1 mismatch vs CPU");
+        assert_eq!(tok3, cpu_tok, "3-sess large-K Q6_K top-1 mismatch vs CPU");
+        assert_eq!(tok4, cpu_tok, "4-sess large-K Q6_K top-1 mismatch vs CPU");
+        assert!(cos3 >= 0.999, "3-sess large-K Q6_K cos {cos3:.6} < 0.999");
+        assert!(cos4 >= 0.999, "4-sess large-K Q6_K cos {cos4:.6} < 0.999");
+        assert!(
+            cos31 >= 0.999999,
+            "3-sess kc=3584 vs 1-sess dense_q6k cos {cos31:.7} < 0.999999"
+        );
+        assert!(
+            cos34 >= 0.999999,
+            "3-sess vs 4-sess large-K Q6_K cos {cos34:.7} < 0.999999"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
