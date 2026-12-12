@@ -68,7 +68,8 @@ enum oxn_op {
 #define OXN_CAP_MOE_GATHER_ROWS      (1u << 11) /* OXN_MOE_F_GATHER_ROWS DSP-side row gather */
 #define OXN_CAP_ATTN                 (1u << 12) /* OXN_OP_ATTN HMX FlashAttention-2 */
 #define OXN_CAP_ATTN_V2              (1u << 13) /* Wave 10B: ATTN_F_KV_Q8 + head_dim=256 + Bk=256 */
-#define OXN_CAPS_ALL                 0x3fffu
+#define OXN_CAP_W8A8_SWIGLU          (1u << 14) /* Wave 11B: OXN_W8A8_F_SWIGLU fused gate+up HVX SwiGLU */
+#define OXN_CAPS_ALL                 0x7fffu
 
 /* OXN_OP_BATCH arguments */
 enum {

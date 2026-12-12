@@ -87,15 +87,15 @@ static inline size_t oxn_moe_matrix_bytes(uint32_t kind, uint32_t O, uint32_t K)
 
 static inline uint32_t oxn_moe_au2048(uint32_t v) { return (v + 2047u) & ~2047u; }
 
-/* Exact VTCM bytes needed by oxn_moe_ffn_run for (K, FF, gate_kind, down_kind, R_cap, C_gu, flags).
- * Matches oxn_moe_ffn.c layout:
- *   8192 B hdr + (gather ? abuf+raw_buf : (dbl_abuf ? 2*abuf : abuf)) + 2*gu_act + 2*sbuf + 2*wbuf + 2*obuf. */
-static inline uint64_t oxn_moe_ffn_vtcm_need(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,
-                                             uint32_t R_cap, uint32_t C_gu, uint32_t flags, int dbl_abuf) {
+/* Exact VTCM bytes needed by oxn_moe_ffn_run for (K, FF, gate_kind, down_kind, R_cap, C_gu, C_dn, flags, dbl_abuf).
+ * Matches Wave 11A oxn_moe_ffn.c layout:
+ *   8192 B hdr + act_bytes + gbuf + max(ubuf, 2*obuf) + 2*sbuf + 2*wbuf,
+ * where ubuf and obuf[0..1] have disjoint lifetimes and share one overlaid region! */
+static inline uint64_t oxn_moe_ffn_vtcm_need_ex(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,
+                                                uint32_t R_cap, uint32_t C_gu, uint32_t C_dn,
+                                                uint32_t flags, int dbl_abuf) {
     const uint32_t nkt_k  = K / 32u;
     const uint32_t nkt_ff = FF / 32u;
-    const uint32_t C_dn = (K >= 512u && FF <= 512u && nkt_k >= 16u) ? 16u
-                        : (nkt_k < 4u ? nkt_k : 4u);
     const uint32_t gu_strip = oxn_moe_strip32_bytes(gate_kind, K);
     const uint32_t dn_strip = oxn_moe_strip32_bytes(down_kind, FF);
     const uint32_t a_blk_sz  = oxn_moe_au2048(R_cap * nkt_k * 2048u);
@@ -106,10 +106,19 @@ static inline uint64_t oxn_moe_ffn_vtcm_need(uint32_t K, uint32_t FF, uint32_t g
     const uint32_t w_dn      = C_dn * nkt_ff * 2048u;
     const uint32_t w_blk_sz  = oxn_moe_au2048(w_gu > w_dn ? w_gu : w_dn);
     const uint32_t o_blk_sz  = oxn_moe_au2048(R_cap * (C_dn > C_gu ? C_dn : C_gu) * 2048u);
+    const uint64_t uo_blk_sz = (2ull * o_blk_sz > (uint64_t)gu_act_sz) ? (2ull * o_blk_sz) : (uint64_t)gu_act_sz;
     const uint64_t act_bytes = (flags & OXN_MOE_F_GATHER_ROWS)
-        ? (2ull * a_blk_sz) /* abuf[0] + raw_buf */
+        ? ((dbl_abuf ? 3ull : 2ull) * a_blk_sz) /* abuf[0..1] + raw_buf, or abuf[0] + raw_buf */
         : ((dbl_abuf ? 2ull : 1ull) * a_blk_sz);
-    return 8192ull + act_bytes + 2ull * gu_act_sz + 2ull * s_blk_sz + 2ull * w_blk_sz + 2ull * o_blk_sz;
+    return 8192ull + act_bytes + (uint64_t)gu_act_sz + uo_blk_sz + 2ull * s_blk_sz + 2ull * w_blk_sz;
+}
+
+static inline uint64_t oxn_moe_ffn_vtcm_need(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,
+                                             uint32_t R_cap, uint32_t C_gu, uint32_t flags, int dbl_abuf) {
+    const uint32_t nkt_k = K / 32u;
+    const uint32_t C_dn  = (K >= 512u && FF <= 512u && nkt_k >= 16u) ? 16u
+                         : (nkt_k < 4u ? nkt_k : 4u);
+    return oxn_moe_ffn_vtcm_need_ex(K, FF, gate_kind, down_kind, R_cap, C_gu, C_dn, flags, dbl_abuf);
 }
 
 static inline uint64_t oxn_moe_ffn_vtcm_min(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,

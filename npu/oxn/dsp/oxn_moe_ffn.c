@@ -14,7 +14,7 @@
 #include "oxn_gemm.h"
 
 #define OXN_TB 2048u
-#define OXN_MOE_MAX_R_SLICE 8u
+#define OXN_MOE_MAX_R_SLICE 16u
 
 static inline uint64_t moe_cycles(void) {
     uint64_t c;
@@ -35,6 +35,26 @@ static inline uint64_t moe_wait(dma_queue *dq, uint32_t *popped, uint32_t seq) {
     return moe_cycles() - t0;
 }
 
+struct moe_swiglu_rect_job {
+    uint16_t       *gbuf;
+    const uint16_t *ubuf;
+    uint32_t        R;
+    uint32_t        nkt_ff;
+    uint32_t        c_start;
+    uint32_t        c_cnt;
+    atomic_uint     next_tile;
+};
+
+struct moe_repack_job {
+    uint16_t       *dst;       /* abuf[next_a]: [R][nkt][1024] fp16 HMX activation tiles */
+    const uint16_t *src;       /* raw_buf: [R*32][K] row-major fp16 */
+    const uint16_t *tok_idx;   /* R*32 u16 token indices (OXN_MOE_GATHER_PAD -> zero row) */
+    uint32_t        R;
+    uint32_t        K;
+    uint32_t        nkt;       /* K / 32 (multiple of 8, always even) */
+    atomic_uint     next_rp;
+};
+
 struct moe_deq_job {
     uint16_t *wbuf;
     const uint8_t *sbuf;
@@ -45,6 +65,9 @@ struct moe_deq_job {
     uint32_t strip_bytes;
     uint32_t kind;
     atomic_uint next;
+    /* Wave 11A optional fused epilogue work (0 extra pool barriers!) */
+    struct moe_swiglu_rect_job *swiglu;
+    struct moe_repack_job      *repack;
 };
 
 static inline uint32_t moe_deq_chunk(uint32_t total) {
@@ -138,6 +161,93 @@ static __attribute__((noinline)) void moe_deq_q6k_loop(struct moe_deq_job *j) {
     }
 }
 
+/* Wave 11A: 1-tile (16 HVX vecs = 8 lockstep pairs) Q15 SwiGLU kernel (noinline -> 0 HVX spills). */
+static __attribute__((noinline)) void moe_swiglu_tile_hvx(uint16_t *g, const uint16_t *u) {
+    oxn_moe_swiglu_vecs(g, g, u, 16u);
+}
+
+/* Wave 11A: work-stealing rectangular HVX Q15 SwiGLU over tiles [0..R) x [c_start..c_start+c_cnt).
+ * Marked noinline so T0 driver functions emit 0 HVX instructions. */
+static __attribute__((noinline)) void moe_swiglu_rect_work(struct moe_swiglu_rect_job *sj) {
+    const uint32_t c_cnt  = sj->c_cnt;
+    const uint32_t total  = sj->R * c_cnt;
+    const uint32_t nkt_ff = sj->nkt_ff;
+    const uint32_t c0     = sj->c_start;
+    for (;;) {
+        const uint32_t idx = atomic_fetch_add_explicit(&sj->next_tile, 2u, memory_order_relaxed);
+        if (idx >= total) break;
+        const uint32_t end = (idx + 2u < total) ? (idx + 2u) : total;
+        for (uint32_t t = idx; t < end; t++) {
+            const uint32_t r = t / c_cnt;
+            const uint32_t c = c0 + (t - r * c_cnt);
+            const size_t off = ((size_t)r * nkt_ff + c) * 1024u;
+            moe_swiglu_tile_hvx(sj->gbuf + off, sj->ubuf + off);
+        }
+    }
+}
+
+static __attribute__((noinline)) void moe_swiglu_rect_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
+    (void)tid;
+    (void)nw_pool;
+    moe_swiglu_rect_work((struct moe_swiglu_rect_job *)arg);
+}
+
+/* Pure-HVX work-stealing row-major fp16 [R*32, K] -> HMX 32x32 activation tile [R][K/32][1024] repack.
+ * Marked noinline so T0 driver functions emit 0 HVX instructions. */
+static __attribute__((noinline)) void moe_repack_work(struct moe_repack_job *j) {
+    const uint32_t total_pairs = j->R * 16u;
+    const uint32_t K           = j->K;
+    const uint32_t nkt         = j->nkt;
+    const uint32_t nb64        = nkt >> 1;
+    const HVX_Vector vzero     = Q6_V_vzero();
+
+    for (;;) {
+        const uint32_t start = atomic_fetch_add_explicit(&j->next_rp, 2u, memory_order_relaxed);
+        if (start >= total_pairs) break;
+        const uint32_t end = (start + 2u < total_pairs) ? (start + 2u) : total_pairs;
+        for (uint32_t rp = start; rp < end; rp++) {
+            const uint32_t rt  = rp >> 4;
+            const uint32_t p   = rp & 15u;
+            const uint32_t m0  = rt * 32u + 2u * p;
+            const uint32_t m1  = m0 + 1u;
+            const int pad0     = (j->tok_idx[m0] == OXN_MOE_GATHER_PAD);
+            const int pad1     = (j->tok_idx[m1] == OXN_MOE_GATHER_PAD);
+            const uint16_t *r0 = j->src + (size_t)m0 * K;
+            const uint16_t *r1 = j->src + (size_t)m1 * K;
+            uint16_t *tile_row = j->dst + (size_t)rt * nkt * 1024u + (size_t)p * 64u;
+
+            if (!pad0 && !pad1) {
+                for (uint32_t b = 0; b < nb64; b++) {
+                    const HVX_Vector v0 = hvx_vmem(r0 + (size_t)b * 64u);
+                    const HVX_Vector v1 = hvx_vmem(r1 + (size_t)b * 64u);
+                    const HVX_VectorPair sh = Q6_W_vshuff_VVR(v1, v0, -2);
+                    hvx_vmem(tile_row + (size_t)(2u * b)      * 1024u) = Q6_V_lo_W(sh);
+                    hvx_vmem(tile_row + (size_t)(2u * b + 1u) * 1024u) = Q6_V_hi_W(sh);
+                }
+            } else if (pad0 && pad1) {
+                for (uint32_t b = 0; b < nb64; b++) {
+                    hvx_vmem(tile_row + (size_t)(2u * b)      * 1024u) = vzero;
+                    hvx_vmem(tile_row + (size_t)(2u * b + 1u) * 1024u) = vzero;
+                }
+            } else {
+                for (uint32_t b = 0; b < nb64; b++) {
+                    const HVX_Vector v0 = pad0 ? vzero : hvx_vmem(r0 + (size_t)b * 64u);
+                    const HVX_Vector v1 = pad1 ? vzero : hvx_vmem(r1 + (size_t)b * 64u);
+                    const HVX_VectorPair sh = Q6_W_vshuff_VVR(v1, v0, -2);
+                    hvx_vmem(tile_row + (size_t)(2u * b)      * 1024u) = Q6_V_lo_W(sh);
+                    hvx_vmem(tile_row + (size_t)(2u * b + 1u) * 1024u) = Q6_V_hi_W(sh);
+                }
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void moe_repack_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
+    (void)tid;
+    (void)nw_pool;
+    moe_repack_work((struct moe_repack_job *)arg);
+}
+
 static __attribute__((noinline)) void moe_deq_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
     (void)tid;
     (void)nw_pool;
@@ -147,91 +257,11 @@ static __attribute__((noinline)) void moe_deq_worker(void *arg, uint32_t tid, ui
     else if (kind == OXN_MOE_Q4K_8X8)      moe_deq_q4k_loop(j);
     else if (kind == OXN_MOE_Q5K_8X8)      moe_deq_q5k_loop(j);
     else                                   moe_deq_q6k_loop(j);
+    if (j->swiglu) moe_swiglu_rect_work(j->swiglu);
+    if (j->repack) moe_repack_work(j->repack);
 }
 
-struct moe_swiglu_job {
-    uint16_t *dst;
-    const uint16_t *gate;
-    const uint16_t *up;
-    uint32_t n_vecs;
-    uint32_t total_nw;
-};
-
-static __attribute__((noinline)) void moe_swiglu_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
-    const struct moe_swiglu_job *j = (const struct moe_swiglu_job *)arg;
-    const uint32_t nw    = j->total_nw ? j->total_nw : nw_pool;
-    const uint32_t start = (j->n_vecs * tid) / nw;
-    const uint32_t end   = (j->n_vecs * (tid + 1u)) / nw;
-    if (end > start) {
-        oxn_moe_swiglu_vecs(j->dst + (size_t)start * 64u,
-                            j->gate + (size_t)start * 64u,
-                            j->up + (size_t)start * 64u,
-                            end - start);
-    }
-}
-
-struct moe_repack_job {
-    uint16_t       *dst;       /* abuf[0]: [R][nkt][1024] fp16 HMX activation tiles */
-    const uint16_t *src;       /* raw_buf: [R*32][K] row-major fp16 */
-    const uint16_t *tok_idx;   /* R*32 u16 token indices (OXN_MOE_GATHER_PAD -> zero row) */
-    uint32_t        R;
-    uint32_t        K;
-    uint32_t        nkt;       /* K / 32 (multiple of 8, always even) */
-    uint32_t        total_nw;
-};
-
-/* Pure-HVX row-major fp16 [R*32, K] -> HMX 32x32 activation tile [R][K/32][1024] repack.
- * Marked noinline so T0 driver functions emit 0 HVX instructions. */
-static __attribute__((noinline)) void moe_repack_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
-    const struct moe_repack_job *j = (const struct moe_repack_job *)arg;
-    const uint32_t nw          = j->total_nw ? j->total_nw : nw_pool;
-    const uint32_t total_pairs = j->R * 16u;
-    const uint32_t start       = (total_pairs * tid) / nw;
-    const uint32_t end         = (total_pairs * (tid + 1u)) / nw;
-    if (end <= start) return;
-
-    const uint32_t K    = j->K;
-    const uint32_t nkt  = j->nkt;
-    const uint32_t nb64 = nkt >> 1;
-    const HVX_Vector vzero = Q6_V_vzero();
-
-    for (uint32_t rp = start; rp < end; rp++) {
-        const uint32_t rt  = rp >> 4;
-        const uint32_t p   = rp & 15u;
-        const uint32_t m0  = rt * 32u + 2u * p;
-        const uint32_t m1  = m0 + 1u;
-        const int pad0     = (j->tok_idx[m0] == OXN_MOE_GATHER_PAD);
-        const int pad1     = (j->tok_idx[m1] == OXN_MOE_GATHER_PAD);
-        const uint16_t *r0 = j->src + (size_t)m0 * K;
-        const uint16_t *r1 = j->src + (size_t)m1 * K;
-        uint16_t *tile_row = j->dst + (size_t)rt * nkt * 1024u + (size_t)p * 64u;
-
-        if (!pad0 && !pad1) {
-            for (uint32_t b = 0; b < nb64; b++) {
-                const HVX_Vector v0 = hvx_vmem(r0 + (size_t)b * 64u);
-                const HVX_Vector v1 = hvx_vmem(r1 + (size_t)b * 64u);
-                const HVX_VectorPair sh = Q6_W_vshuff_VVR(v1, v0, -2);
-                hvx_vmem(tile_row + (size_t)(2u * b)      * 1024u) = Q6_V_lo_W(sh);
-                hvx_vmem(tile_row + (size_t)(2u * b + 1u) * 1024u) = Q6_V_hi_W(sh);
-            }
-        } else if (pad0 && pad1) {
-            for (uint32_t b = 0; b < nb64; b++) {
-                hvx_vmem(tile_row + (size_t)(2u * b)      * 1024u) = vzero;
-                hvx_vmem(tile_row + (size_t)(2u * b + 1u) * 1024u) = vzero;
-            }
-        } else {
-            for (uint32_t b = 0; b < nb64; b++) {
-                const HVX_Vector v0 = pad0 ? vzero : hvx_vmem(r0 + (size_t)b * 64u);
-                const HVX_Vector v1 = pad1 ? vzero : hvx_vmem(r1 + (size_t)b * 64u);
-                const HVX_VectorPair sh = Q6_W_vshuff_VVR(v1, v0, -2);
-                hvx_vmem(tile_row + (size_t)(2u * b)      * 1024u) = Q6_V_lo_W(sh);
-                hvx_vmem(tile_row + (size_t)(2u * b + 1u) * 1024u) = Q6_V_hi_W(sh);
-            }
-        }
-    }
-}
-
-/* Validate token indices and push coalesced 1D UDMA row gathers from DDR x_base -> VTCM raw_buf.
+/* Single-pass fused bounds validation + coalesced 1D UDMA row gathers from DDR x_base -> VTCM raw_buf.
  * Pure scalar T0 helper (0 HVX instructions). */
 static int moe_push_gather_rows(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                                 uint16_t *raw_buf, const uint8_t *x_base, uint32_t x_cap,
@@ -240,14 +270,7 @@ static int moe_push_gather_rows(dma_queue *dq, uint32_t *pushed, uint32_t *poppe
                                 struct oxn_gemm_stats *st) {
     *out_last_seq   = 0u;
     *out_pushed_any = 0;
-    const uint32_t max_tok = row_bytes ? (x_cap / row_bytes) : 0u;
-    for (uint32_t i = 0; i < n_rows; i++) {
-        const uint16_t idx = tok_idx[i];
-        if (idx != OXN_MOE_GATHER_PAD && (uint32_t)idx >= max_tok) {
-            return OXN_GEMM_EDIM;
-        }
-    }
-
+    const uint32_t max_tok  = row_bytes ? (x_cap / row_bytes) : 0u;
     const uint32_t ring_cap = dma_queue_capacity(dq);
     uint32_t i = 0u;
     while (i < n_rows) {
@@ -256,11 +279,18 @@ static int moe_push_gather_rows(dma_queue *dq, uint32_t *pushed, uint32_t *poppe
             i++;
             continue;
         }
+        if ((uint32_t)t0 >= max_tok) {
+            return OXN_GEMM_EDIM;
+        }
         uint32_t run = 1u;
-        while (i + run < n_rows &&
-               tok_idx[i + run] == (uint16_t)(t0 + run) &&
-               (uint32_t)(t0 + run) < max_tok &&
-               (size_t)(run + 1u) * row_bytes <= DMA_SAFE_CHUNK_SIZE) {
+        while (i + run < n_rows) {
+            const uint16_t tn = tok_idx[i + run];
+            if (tn == OXN_MOE_GATHER_PAD) break;
+            if ((uint32_t)tn >= max_tok) return OXN_GEMM_EDIM;
+            if (tn != (uint16_t)(t0 + run) ||
+                (size_t)(run + 1u) * row_bytes > DMA_SAFE_CHUNK_SIZE) {
+                break;
+            }
             run++;
         }
         if (ring_cap > 4u && (*pushed - *popped) >= ring_cap - 4u) {
@@ -278,6 +308,14 @@ static int moe_push_gather_rows(dma_queue *dq, uint32_t *pushed, uint32_t *poppe
     }
     return 0;
 }
+
+/* Optional overlapped repack descriptor piggybacked onto Down HVX workers once raw_buf lands. */
+struct moe_repack_opt {
+    struct moe_repack_job *job;
+    uint32_t               raw_seq;
+    int                    has_raw_seq;
+    int                   *out_done;
+};
 
 /* Pre-launched UDMA weight strips already targeting sbuf[slot[0..count-1]],
  * plus optional pre-dequantized step-0 fp16 tiles in wbuf[w_slot]. */
@@ -325,6 +363,8 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                         const struct moe_next_pref *next_p,
                         struct moe_prefetched *out_pre,
                         uint32_t *out_next_act_seq, int *out_has_next_act,
+                        struct moe_swiglu_rect_job *tail_swiglu, int *out_swiglu_done,
+                        const struct moe_repack_opt *repack_opt,
                         struct oxn_gemm_stats *st) {
     const uint32_t nkt = K / 32u;
     const uint32_t nb  = K / 256u;
@@ -348,12 +388,16 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         out_pre->w_slot    = 0u;
     }
     if (out_has_next_act) *out_has_next_act = 0;
+    if (out_swiglu_done)  *out_swiglu_done  = 0;
+    if (repack_opt && repack_opt->out_done) *repack_opt->out_done = 0;
 
     struct moe_deq_job job;
     job.vtcm_luts   = vtcm_luts;
     job.nb          = nb;
     job.strip_bytes = strip;
     job.kind        = kind;
+    job.swiglu      = NULL;
+    job.repack      = NULL;
 
     int pool_busy = 0;
 
@@ -396,10 +440,12 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         st->wait_pcycles += moe_wait(dq, popped, s_seq[s_base]);
         const uint32_t Cb0 = no < C ? no : C;
         const uint64_t d0 = moe_cycles();
-        job.wbuf  = wbuf[w_base];
-        job.sbuf  = sbuf[s_base];
-        job.total = Cb0 * nb;
-        job.chunk = moe_deq_chunk(job.total);
+        job.wbuf   = wbuf[w_base];
+        job.sbuf   = sbuf[s_base];
+        job.total  = Cb0 * nb;
+        job.chunk  = moe_deq_chunk(job.total);
+        job.swiglu = NULL;
+        job.repack = NULL;
         atomic_init(&job.next, 0u);
         if (use_pool) {
             oxn_hvx_pool_submit(pool, moe_deq_worker, &job);
@@ -419,6 +465,8 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
     const uint32_t next_n_steps = next_C ? ((next_p->no + next_C - 1u) / next_C) : 0u;
     int next_act_pushed  = 0;
     int next_deq_pending = 0;
+    int swiglu_launched  = 0;
+    int repack_launched  = 0;
     uint32_t next_deq_w_slot = 0u;
 
     for (uint32_t s = 0; s < n_steps; s++) {
@@ -439,74 +487,44 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             st->deq_pcycles += moe_cycles() - d0;
         }
 
-        /* sbuf[s_slot] is now 100% free: prefetch step s+2 OR next-stage/next-expert weights & act! */
+        /* sbuf[s_slot] is now 100% free: prefetch step s+2 OR next-stage/next-expert weights FIRST
+         * (before any gather/activation UDMAs to eliminate UDMA FIFO HoL blocking on weights!). */
         if (s + 2u < n_steps) {
             const uint32_t ncb = s + 2u;
             const uint32_t nCb = (no - ncb * C) < C ? (no - ncb * C) : C;
             const uint8_t *src = w_ddr + (size_t)ncb * C * strip;
             MPUSH(sbuf[s_slot], src, nCb * strip, nCb * strip, nCb * strip, 1);
             s_seq[s_slot] = *pushed - 1u;
-        } else if (next_p && out_pre) {
-            /* Push next stage's step-0 weights BEFORE next_abuf so step-0 HVX overlap on s=n_steps-1
-             * never waits behind a large activation DMA in the FIFO UDMA queue! */
-            if (next_n_steps > 0u) {
-                if (out_pre->count == 0u) {
-                    const uint32_t nCb0 = next_p->no < next_C ? next_p->no : next_C;
-                    MPUSH(sbuf[s_slot], next_p->w_ddr,
-                          nCb0 * next_p->strip, nCb0 * next_p->strip, nCb0 * next_p->strip, 1);
-                    out_pre->slot[0] = s_slot;
-                    out_pre->seq[0]  = *pushed - 1u;
-                    out_pre->count   = 1u;
-                    /* If this projection has only 1 step, the other sbuf slot was never used: prefetch step 1 too! */
-                    if (n_steps == 1u && next_n_steps > 1u) {
-                        const uint32_t other = s_slot ^ 1u;
-                        const uint32_t nCb1 = (next_p->no - next_C) < next_C ? (next_p->no - next_C) : next_C;
-                        MPUSH(sbuf[other], next_p->w_ddr + (size_t)next_C * next_p->strip,
-                              nCb1 * next_p->strip, nCb1 * next_p->strip, nCb1 * next_p->strip, 1);
-                        out_pre->slot[1] = other;
-                        out_pre->seq[1]  = *pushed - 1u;
-                        out_pre->count   = 2u;
-                    }
-                } else if (out_pre->count == 1u && next_n_steps > 1u) {
+        } else if (next_p && out_pre && next_n_steps > 0u) {
+            if (out_pre->count == 0u) {
+                const uint32_t nCb0 = next_p->no < next_C ? next_p->no : next_C;
+                MPUSH(sbuf[s_slot], next_p->w_ddr,
+                      nCb0 * next_p->strip, nCb0 * next_p->strip, nCb0 * next_p->strip, 1);
+                out_pre->slot[0] = s_slot;
+                out_pre->seq[0]  = *pushed - 1u;
+                out_pre->count   = 1u;
+                /* If this projection has only 1 step, the other sbuf slot was never used: prefetch step 1 too! */
+                if (n_steps == 1u && next_n_steps > 1u) {
+                    const uint32_t other = s_slot ^ 1u;
                     const uint32_t nCb1 = (next_p->no - next_C) < next_C ? (next_p->no - next_C) : next_C;
-                    MPUSH(sbuf[s_slot], next_p->w_ddr + (size_t)next_C * next_p->strip,
+                    MPUSH(sbuf[other], next_p->w_ddr + (size_t)next_C * next_p->strip,
                           nCb1 * next_p->strip, nCb1 * next_p->strip, nCb1 * next_p->strip, 1);
-                    out_pre->slot[1] = s_slot;
+                    out_pre->slot[1] = other;
                     out_pre->seq[1]  = *pushed - 1u;
                     out_pre->count   = 2u;
                 }
-            }
-            if (next_p->next_abuf && !next_act_pushed) {
-                MPUSH(next_p->next_abuf, next_p->next_x,
-                      next_p->next_x_bytes, next_p->next_x_bytes, next_p->next_x_bytes, 1);
-                if (out_next_act_seq) *out_next_act_seq = *pushed - 1u;
-                if (out_has_next_act) *out_has_next_act = 1;
-                next_act_pushed = 1;
-            } else if (next_p->next_raw_buf && !next_act_pushed) {
-                if (next_p->has_next_idx_seq) {
-                    st->wait_pcycles += moe_wait(dq, popped, next_p->next_idx_seq);
-                }
-                uint32_t gseq = 0u;
-                int gpushed   = 0;
-                int grc = moe_push_gather_rows(dq, pushed, popped,
-                                               next_p->next_raw_buf,
-                                               next_p->gather_x_base,
-                                               next_p->gather_x_cap,
-                                               next_p->next_idx_vtcm,
-                                               next_p->next_n_rows,
-                                               next_p->gather_row_bytes,
-                                               &gseq, &gpushed, st);
-                if (grc) {
-                    if (pool_busy) oxn_hvx_pool_wait(pool);
-                    return grc;
-                }
-                if (out_next_act_seq) *out_next_act_seq = gseq;
-                if (out_has_next_act) *out_has_next_act = gpushed;
-                next_act_pushed = 1;
+            } else if (out_pre->count == 1u && next_n_steps > 1u) {
+                const uint32_t nCb1 = (next_p->no - next_C) < next_C ? (next_p->no - next_C) : next_C;
+                MPUSH(sbuf[s_slot], next_p->w_ddr + (size_t)next_C * next_p->strip,
+                      nCb1 * next_p->strip, nCb1 * next_p->strip, nCb1 * next_p->strip, 1);
+                out_pre->slot[1] = s_slot;
+                out_pre->seq[1]  = *pushed - 1u;
+                out_pre->count   = 2u;
             }
         }
 
-        /* Kick 3 HVX pool workers for step s+1 (OR next-stage step-0 on s == n_steps - 1!) overlapped with step s HMX */
+        /* Kick HVX pool workers for step s+1 (OR next-stage step-0 on s == n_steps - 1!) overlapped with step s HMX.
+         * Piggyback optional tail SwiGLU (during Up tail) or next-expert repack (during Down once raw_buf lands!). */
         if (s + 1u < n_steps) {
             const uint32_t ncb     = s + 1u;
             const uint32_t nCb     = (no - ncb * C) < C ? (no - ncb * C) : C;
@@ -519,6 +537,13 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             job.nb          = nb;
             job.strip_bytes = strip;
             job.kind        = kind;
+            job.swiglu      = NULL;
+            job.repack      = NULL;
+            if (use_pool && repack_opt && !repack_launched &&
+                (!repack_opt->has_raw_seq || *popped > repack_opt->raw_seq)) {
+                job.repack      = repack_opt->job;
+                repack_launched = 1;
+            }
             atomic_store_explicit(&job.next, 0u, memory_order_relaxed);
             if (use_pool) {
                 oxn_hvx_pool_submit(pool, moe_deq_worker, &job);
@@ -543,6 +568,14 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             job.nb          = next_p->nb;
             job.strip_bytes = next_p->strip;
             job.kind        = next_p->kind;
+            job.swiglu      = tail_swiglu;
+            job.repack      = NULL;
+            if (tail_swiglu) swiglu_launched = 1;
+            if (repack_opt && !repack_launched &&
+                (!repack_opt->has_raw_seq || *popped > repack_opt->raw_seq)) {
+                job.repack      = repack_opt->job;
+                repack_launched = 1;
+            }
             atomic_store_explicit(&job.next, 0u, memory_order_relaxed);
             oxn_hvx_pool_submit(pool, moe_deq_worker, &job);
             pool_busy        = 1;
@@ -550,16 +583,49 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             next_deq_w_slot  = next_w;
         }
 
+        /* Wave 11A UDMA FIFO HoL fix: push next-expert activations / gather rows on s == n_steps - 1
+         * AFTER w_next[0..1] are queued AND AFTER HVX workers are already running! */
+        if (s + 1u == n_steps && next_p && !next_act_pushed) {
+            if (next_p->next_abuf) {
+                MPUSH(next_p->next_abuf, next_p->next_x,
+                      next_p->next_x_bytes, next_p->next_x_bytes, next_p->next_x_bytes, 1);
+                if (out_next_act_seq) *out_next_act_seq = *pushed - 1u;
+                if (out_has_next_act) *out_has_next_act = 1;
+                next_act_pushed = 1;
+            } else if (next_p->next_raw_buf) {
+                if (next_p->has_next_idx_seq) {
+                    st->wait_pcycles += moe_wait(dq, popped, next_p->next_idx_seq);
+                }
+                uint32_t gseq = 0u;
+                int gpushed   = 0;
+                int grc = moe_push_gather_rows(dq, pushed, popped,
+                                               next_p->next_raw_buf,
+                                               next_p->gather_x_base,
+                                               next_p->gather_x_cap,
+                                               next_p->next_idx_vtcm,
+                                               next_p->next_n_rows,
+                                               next_p->gather_row_bytes,
+                                               &gseq, &gpushed, st);
+                if (grc) {
+                    if (pool_busy) oxn_hvx_pool_wait(pool);
+                    return grc;
+                }
+                if (out_next_act_seq) *out_next_act_seq = gseq;
+                if (out_has_next_act) *out_has_next_act = gpushed;
+                next_act_pushed = 1;
+            }
+        }
+
         if (has_act_seq && s == 0u) {
             st->wait_pcycles += moe_wait(dq, popped, act_seq);
         }
-        if (ddr_out) {
-            if (s == 0u && has_prev_obuf) {
-                st->wait_pcycles += moe_wait(dq, popped, prev_obuf_seq);
-            }
-            if (s >= 2u) {
-                st->wait_pcycles += moe_wait(dq, popped, out_seq[s & 1u]);
-            }
+        /* Wait on prev_obuf_seq unconditionally on s == 0 when requested (guards BOTH ddr_out obuf[0..1]
+         * AND vtcm_out ubuf, since Wave 11A overlays obuf[0..1] onto ubuf!). */
+        if (s == 0u && has_prev_obuf) {
+            st->wait_pcycles += moe_wait(dq, popped, prev_obuf_seq);
+        }
+        if (ddr_out && s >= 2u) {
+            st->wait_pcycles += moe_wait(dq, popped, out_seq[s & 1u]);
         }
 
         {
@@ -576,9 +642,15 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         }
 
         if (ddr_out) {
-            /* Hexagon UDMA 2D dst_stride is 16-bit (max 65535 B). For O=2048 (no*2048=131072 B),
-             * emit R contiguous 1-D transfers (zero stride limit!). */
-            if (no * OXN_TB <= 65535u) {
+            /* Optimize writeback descriptors:
+             * 1) R == 1 or full-width contiguous single-step -> 1 single 1D DMA (zero stride limit).
+             * 2) no * 2048 <= 65535 -> 1 single 2D DMA across all R rows.
+             * 3) Otherwise (e.g. O=2048 -> 131072 B > 16-bit hardware stride) -> R contiguous 1D DMAs. */
+            if (R == 1u || (Cb == no && C == no && (uint64_t)R * Cb * OXN_TB <= DMA_SAFE_CHUNK_SIZE)) {
+                uint8_t *dst = ddr_out + (size_t)(cb * C) * OXN_TB;
+                const uint32_t nb_out = R * Cb * OXN_TB;
+                MPUSH(dst, obuf[s & 1u], nb_out, nb_out, nb_out, 1);
+            } else if (no * OXN_TB <= 65535u) {
                 uint8_t *dst = ddr_out + (size_t)(cb * C) * OXN_TB;
                 MPUSH(dst, obuf[s & 1u], no * OXN_TB, C * OXN_TB, Cb * OXN_TB, R);
             } else {
@@ -605,6 +677,8 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         out_pre->deq_ready = 1u;
         out_pre->w_slot    = next_deq_w_slot;
     }
+    if (out_swiglu_done) *out_swiglu_done = swiglu_launched;
+    if (repack_opt && repack_opt->out_done) *repack_opt->out_done = repack_launched;
 #undef MPUSH
     return 0;
 }
@@ -634,13 +708,17 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         ? gate_mat_bytes
         : (2u * gate_mat_bytes + down_mat_bytes);
 
-    /* Reserve fixed VTCM header: ALL buffers MUST remain 2048B aligned for HMX hardware!
-     * vtcm_luts uses bytes 0..383; bytes 512..1023 & 1024..1535 hold gather idx_buf[2] (2x512 B). */
+    /* Reserve fixed 8192 B VTCM header (all HMX buffers remain 2048B-aligned!):
+     *   [0..255]     scales (256 B, 2048B-aligned)
+     *   [256..639]   vtcm_luts (3 x 128 B, 128B-aligned)
+     *   [2048..3071] idx_buf[0] (up to R_cap=16 -> 1024 B, 128B-aligned)
+     *   [3072..4095] idx_buf[1] (up to R_cap=16 -> 1024 B, 128B-aligned)
+     *   [4096..8191] descs (256 x 16 B = 4096 B, 2048B-aligned) */
     uint8_t *p = vtcm;
-    uint16_t *scales       = (uint16_t *)p;          p += 2048u;
-    uint8_t  *vtcm_luts    = p;                      p += 2048u;
-    uint16_t *idx_buf[2]   = { (uint16_t *)(vtcm_luts + 512u), (uint16_t *)(vtcm_luts + 1024u) };
-    struct oxn_moe_desc *descs = (struct oxn_moe_desc *)p; p += 4096u;
+    uint16_t *scales       = (uint16_t *)p;
+    uint8_t  *vtcm_luts    = p + 256u;               p += 2048u;
+    uint16_t *idx_buf[2]   = { (uint16_t *)p, (uint16_t *)(p + 1024u) }; p += 2048u;
+    struct oxn_moe_desc *descs = (struct oxn_moe_desc *)p;               p += 4096u;
 
     /* UDMA descriptor array from DDR into VTCM (100% cache-coherent with ARM64 host!) */
     uint32_t pushed = 0, popped = 0;
@@ -693,46 +771,57 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         if (r_tiles > max_r) max_r = r_tiles;
     }
 
+    /* Wave 11A full 8.0 MiB VTCM planner:
+     * - Lifts OXN_MOE_MAX_R_SLICE 8 -> 16 (512 tok/slice: 2x less weight re-streaming on shexp & hot experts!).
+     * - Overlays obuf[0..1] onto ubuf (disjoint lifetimes -> saves 256-512 KB VTCM!).
+     * - Enables abuf[2] even in GATHER_ROWS mode whenever VTCM allows (R_cap <= 11 at C_dn=16, R_cap=12 at C_dn=8). */
+    const uint32_t C_gu_hi  = (nkt_ff >= 16u) ? 8u : (nkt_ff < 4u ? nkt_ff : 4u);
+    const uint32_t C_gu_lo  = (nkt_ff < 4u) ? nkt_ff : 4u;
+    const uint32_t C_dn_hi  = (K >= 512u && FF <= 512u && nkt_k >= 16u) ? 16u
+                            : (nkt_k < 4u ? nkt_k : 4u);
+    const uint32_t C_dn_lo  = (C_dn_hi > 8u) ? 8u : C_dn_hi;
+
     uint32_t R_cap = max_r < OXN_MOE_MAX_R_SLICE ? max_r : OXN_MOE_MAX_R_SLICE;
-    uint32_t C_gu = (nkt_ff < 4u) ? nkt_ff : 4u;
-    const uint32_t C_dn = (K >= 512u && FF <= 512u && nkt_k >= 16u) ? 16u
-                        : (nkt_k < 4u ? nkt_k : 4u);
+    uint32_t C_gu = C_gu_lo;
+    uint32_t C_dn = C_dn_hi;
+    int dbl_abuf  = 0;
+    int found_cfg = 0;
 
-    const uint32_t gu_strip = oxn_moe_strip32_bytes(gate_kind, K);
-    const uint32_t dn_strip = oxn_moe_strip32_bytes(down_kind, FF);
-
-    /* Ensure base layout fits VTCM (trimming R_cap down to 1 if K/FF is huge or VTCM is tight). */
-    while (R_cap > 1u &&
-           oxn_moe_ffn_vtcm_need(K, FF, gate_kind, down_kind, R_cap, C_gu, flags, 0) > vtcm_bytes) {
-        R_cap--;
+    for (; R_cap >= 1u && !found_cfg; R_cap--) {
+        const int want_dbl = (E > 1u || max_r > R_cap) ? 1 : 0;
+        const uint32_t cg_list[2] = { C_gu_hi, C_gu_lo };
+        const uint32_t cd_list[2] = { C_dn_hi, C_dn_lo };
+        for (int gi = 0; gi < 2 && !found_cfg; gi++) {
+            if (gi == 1 && cg_list[1] == cg_list[0]) continue;
+            for (int di = 0; di < 2 && !found_cfg; di++) {
+                const int dbl_try = (di == 0) ? want_dbl : 0;
+                if (di == 1 && want_dbl == 0) continue;
+                for (int ci = 0; ci < 2 && !found_cfg; ci++) {
+                    if (ci == 1 && cd_list[1] == cd_list[0]) continue;
+                    if (oxn_moe_ffn_vtcm_need_ex(K, FF, gate_kind, down_kind, R_cap,
+                                                 cg_list[gi], cd_list[ci], flags, dbl_try) <= vtcm_bytes) {
+                        C_gu      = cg_list[gi];
+                        C_dn      = cd_list[ci];
+                        dbl_abuf  = dbl_try;
+                        found_cfg = 1;
+                    }
+                }
+            }
+        }
+        if (found_cfg) break;
     }
+    if (!found_cfg) return OXN_GEMM_EVTCM;
 
+    const uint32_t gu_strip  = oxn_moe_strip32_bytes(gate_kind, K);
+    const uint32_t dn_strip  = oxn_moe_strip32_bytes(down_kind, FF);
     const uint32_t a_blk_sz  = au2048(R_cap * nkt_k * OXN_TB);
     const uint32_t gu_act_sz = au2048(R_cap * nkt_ff * OXN_TB);
-
-    /* Wave 7/9: Raise C_gu 4 -> 8 (halving Gate/Up step barriers, e.g. 4 -> 2 for K=2048, FF=512)
-     * whenever nkt_ff >= 16 (preserving n_steps >= 2 inter-stage HVX overlap) and the larger
-     * sbuf[2]/wbuf[2]/obuf[2] + (abuf[2] or abuf[0]+raw_buf) fit cleanly inside VTCM. */
-    if (nkt_ff >= 16u) {
-        const uint32_t c_try = 8u;
-        const uint64_t vtcm_try = oxn_moe_ffn_vtcm_need(K, FF, gate_kind, down_kind, R_cap, c_try, flags, 1);
-        if (vtcm_try <= vtcm_bytes) {
-            C_gu = c_try;
-        }
-    }
-
-    const uint32_t s_blk_sz = au2048(((C_gu * gu_strip > C_dn * dn_strip) ? C_gu * gu_strip : C_dn * dn_strip) + 128u);
-    const uint32_t w_blk_gu = C_gu * nkt_k * OXN_TB;
-    const uint32_t w_blk_dn = C_dn * nkt_ff * OXN_TB;
-    const uint32_t w_blk_sz = au2048(w_blk_gu > w_blk_dn ? w_blk_gu : w_blk_dn);
-    const uint32_t o_blk_sz = au2048(R_cap * (C_dn > C_gu ? C_dn : C_gu) * OXN_TB);
-
-    const uint64_t base_vtcm = oxn_moe_ffn_vtcm_need(K, FF, gate_kind, down_kind, R_cap, C_gu, flags, 0);
-    if (base_vtcm > vtcm_bytes) return OXN_GEMM_EVTCM;
-    /* In normal mode, double-buffer abuf[2] whenever VTCM permits.
-     * In GATHER_ROWS mode, raw_buf IS the DDR->VTCM double buffer so abuf[0] + raw_buf suffices
-     * (total 5.57 MiB <= 6.1 MiB for K=2048, FF=512, Q4_K, R_cap=8, C_gu=8!). */
-    const int dbl_abuf = (!gather_rows && (base_vtcm + a_blk_sz <= vtcm_bytes)) ? 1 : 0;
+    const uint32_t s_blk_sz  = au2048(((C_gu * gu_strip > C_dn * dn_strip) ? C_gu * gu_strip : C_dn * dn_strip) + 128u);
+    const uint32_t w_blk_gu  = C_gu * nkt_k * OXN_TB;
+    const uint32_t w_blk_dn  = C_dn * nkt_ff * OXN_TB;
+    const uint32_t w_blk_sz  = au2048(w_blk_gu > w_blk_dn ? w_blk_gu : w_blk_dn);
+    const uint32_t o_blk_sz  = au2048(R_cap * (C_dn > C_gu ? C_dn : C_gu) * OXN_TB);
+    const uint32_t uo_blk_sz = (2u * o_blk_sz > gu_act_sz) ? (2u * o_blk_sz) : gu_act_sz;
 
     uint16_t *abuf[2];
     abuf[0] = (uint16_t *)p;                         p += a_blk_sz;
@@ -745,17 +834,18 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     if (gather_rows) {
         raw_buf = (uint16_t *)p;                     p += a_blk_sz;
     }
-    uint16_t *gbuf   = (uint16_t *)p;                p += gu_act_sz;
-    uint16_t *ubuf   = (uint16_t *)p;                p += gu_act_sz;
+    uint16_t *gbuf    = (uint16_t *)p;               p += gu_act_sz;
+    /* Wave 11A overlay: ubuf and obuf[0..1] have 100% disjoint lifetimes (Up writes ubuf after
+     * waiting on prev_obuf_seq; SwiGLU consumes ubuf; Down writes obuf[0..1]!). */
+    uint8_t  *uo_base = p;                           p += uo_blk_sz;
+    uint16_t *ubuf    = (uint16_t *)uo_base;
+    uint16_t *obuf[2] = { (uint16_t *)uo_base, (uint16_t *)(uo_base + o_blk_sz) };
     uint8_t  *sbuf[2];
     sbuf[0] = p;                                     p += s_blk_sz;
     sbuf[1] = p;                                     p += s_blk_sz;
     uint16_t *wbuf[2];
     wbuf[0] = (uint16_t *)p;                         p += w_blk_sz;
     wbuf[1] = (uint16_t *)p;                         p += w_blk_sz;
-    uint16_t *obuf[2];
-    obuf[0] = (uint16_t *)p;                         p += o_blk_sz;
-    obuf[1] = (uint16_t *)p;                         p += o_blk_sz;
 
     st->vtcm_used = (uint32_t)(p - vtcm);
     if (st->vtcm_used > vtcm_bytes) return OXN_GEMM_EVTCM;
@@ -777,8 +867,6 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     }
     int t0_hvx = oxn_hvx_t0_lock(pool);
     if (!use_pool && !t0_hvx) return OXN_GEMM_EVTCM;
-    const uint32_t pool_nw  = use_pool ? pool->active_workers : 0u;
-    const uint32_t total_nw = pool_nw + (t0_hvx ? 1u : 0u);
 
     /* Inter-expert / inter-slice pipeline state */
     struct moe_prefetched cur_gate_pre = { 0u, { 0u, 0u }, { 0u, 0u }, 0u, 0u };
@@ -865,6 +953,10 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_item_pref.next_abuf = NULL;
             }
 
+            uint32_t next_idx_slot = cur_idx_slot ^ 1u;
+            uint32_t next_idx_seq  = 0u;
+            int      has_next_idx  = 0;
+
             if (gather_rows) {
                 if (!has_cur_act) {
                     if (!cur_raw_ready) {
@@ -890,19 +982,23 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     }
                     {
                         const uint64_t r0c = moe_cycles();
-                        struct moe_repack_job rj = {
-                            abuf[0], raw_buf, idx_buf[cur_idx_slot], R, K, nkt_k,
-                            total_nw ? total_nw : 1u
-                        };
+                        struct moe_repack_job rj;
+                        rj.dst     = abuf[cur_a];
+                        rj.src     = raw_buf;
+                        rj.tok_idx = idx_buf[cur_idx_slot];
+                        rj.R       = R;
+                        rj.K       = K;
+                        rj.nkt     = nkt_k;
+                        atomic_init(&rj.next_rp, 0u);
                         if (use_pool) {
                             oxn_hvx_pool_submit(pool, moe_repack_worker, &rj);
                             if (t0_hvx) {
-                                moe_repack_worker(&rj, pool_nw, rj.total_nw);
+                                moe_repack_work(&rj);
                                 asm volatile("syncht" ::: "memory");
                             }
                             oxn_hvx_pool_wait(pool);
                         } else {
-                            moe_repack_worker(&rj, 0, 1);
+                            moe_repack_work(&rj);
                             asm volatile("syncht" ::: "memory");
                         }
                         st->deq_pcycles += moe_cycles() - r0c;
@@ -912,9 +1008,8 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     cur_raw_ready     = 0;
                 }
                 /* Pre-fetch next slice's tiny u16 token index array NOW so it is already resident in
-                 * idx_buf[next] before Down/Gate pushes the overlapped gather UDMAs into raw_buf! */
+                 * idx_buf[next] before Up (or Gate in gate_only) pushes gather UDMAs into raw_buf! */
                 if (has_next_item && !same_next_x) {
-                    const uint32_t next_idx_slot = cur_idx_slot ^ 1u;
                     const uint32_t nibytes = next_nR * 64u;
                     const uint32_t rcap = dma_queue_capacity(dq);
                     if (rcap > 4u && (pushed - popped) >= rcap - 2u) {
@@ -924,14 +1019,18 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                                         nibytes, nibytes, nibytes, 1)) {
                         rc = OXN_GEMM_EDMA; break;
                     }
-                    next_item_pref.next_raw_buf     = raw_buf;
-                    next_item_pref.gather_x_base    = x_base;
-                    next_item_pref.gather_x_cap     = x_cap;
-                    next_item_pref.gather_row_bytes = row_bytes;
-                    next_item_pref.next_idx_vtcm    = idx_buf[next_idx_slot];
-                    next_item_pref.next_idx_seq     = pushed++;
-                    next_item_pref.has_next_idx_seq = 1;
-                    next_item_pref.next_n_rows      = next_nR * 32u;
+                    next_idx_seq = pushed++;
+                    has_next_idx = 1;
+                    if (gate_only) {
+                        next_item_pref.next_raw_buf     = raw_buf;
+                        next_item_pref.gather_x_base    = x_base;
+                        next_item_pref.gather_x_cap     = x_cap;
+                        next_item_pref.gather_row_bytes = row_bytes;
+                        next_item_pref.next_idx_vtcm    = idx_buf[next_idx_slot];
+                        next_item_pref.next_idx_seq     = next_idx_seq;
+                        next_item_pref.has_next_idx_seq = 1;
+                        next_item_pref.next_n_rows      = next_nR * 32u;
+                    }
                 }
             } else if (!has_cur_act) {
                 /* Push current activations only if not already resident/prefetched */
@@ -955,7 +1054,8 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                                   prev_obuf_seq, has_prev_obuf,
                                   &cur_gate_pre,
                                   has_next_item ? &next_item_pref : NULL,
-                                  &next_gate_pre, &next_act_seq, &has_next_act, st);
+                                  &next_gate_pre, &next_act_seq, &has_next_act,
+                                  NULL, NULL, NULL, st);
                 if (rc) break;
                 prev_obuf_seq = pushed - 1u;
                 has_prev_obuf = 1;
@@ -970,6 +1070,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     cur_raw_seq       = next_act_seq;
                     has_cur_raw_seq   = has_next_act;
                     cur_idx_slot     ^= 1u;
+                    if (dbl_abuf) cur_a ^= 1u;
                 } else {
                     cur_act_seq       = next_act_seq;
                     has_cur_act       = has_next_act;
@@ -979,7 +1080,8 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 continue;
             }
 
-            /* 1. Gate: abuf[cur_a] -> gbuf (in VTCM), prefetching w_up[0..1] + overlapping w_up[0] HVX dequant! */
+            /* 1. Gate: abuf[cur_a] -> gbuf (in VTCM), prefetching w_up[0..1] + overlapping w_up[0] HVX dequant!
+             *    Previous slice's Down writebacks from obuf[0..1] overlap 100% with Gate (ubuf not touched)! */
             struct moe_next_pref up_next;
             memset(&up_next, 0, sizeof(up_next));
             up_next.w_ddr = w_up;
@@ -994,10 +1096,13 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                               vtcm_luts, sbuf, wbuf, gbuf, obuf, NULL,
                               cur_act_seq, cur_act_need_wait,
                               0u, 0,
-                              &cur_gate_pre, &up_next, &up_pre, NULL, NULL, st);
+                              &cur_gate_pre, &up_next, &up_pre, NULL, NULL,
+                              NULL, NULL, NULL, st);
             if (rc) break;
 
-            /* 2. Up: abuf[cur_a] -> ubuf (in VTCM), prefetching w_down[0..1] + overlapping w_down[0] HVX dequant! */
+            /* 2. Up: abuf[cur_a] -> ubuf (overlaid on obuf[0..1], safely waits on prev_obuf_seq at s=0!),
+             *    prefetching w_down[0..1] + overlapping w_down[0] dequant & SwiGLU cols [0..pre_cols),
+             *    AND pushing next-expert raw_buf gather rows AFTER w_down[0..1] & HVX launch! */
             struct moe_next_pref dn_next;
             memset(&dn_next, 0, sizeof(dn_next));
             dn_next.w_ddr = w_down;
@@ -1006,47 +1111,108 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             dn_next.strip = dn_strip;
             dn_next.kind  = down_kind;
             dn_next.nb    = FF / 256u;
+            if (gather_rows && has_next_idx) {
+                dn_next.next_raw_buf     = raw_buf;
+                dn_next.gather_x_base    = x_base;
+                dn_next.gather_x_cap     = x_cap;
+                dn_next.gather_row_bytes = row_bytes;
+                dn_next.next_idx_vtcm    = idx_buf[next_idx_slot];
+                dn_next.next_idx_seq     = next_idx_seq;
+                dn_next.has_next_idx_seq = 1;
+                dn_next.next_n_rows      = next_nR * 32u;
+            }
+
+            const uint32_t up_C       = nkt_ff < C_gu ? nkt_ff : C_gu;
+            const uint32_t up_n_steps = (nkt_ff + up_C - 1u) / up_C;
+            const uint32_t pre_cols   = (up_n_steps >= 2u) ? ((up_n_steps - 1u) * up_C) : 0u;
+            struct moe_swiglu_rect_job pre_sj;
+            if (pre_cols > 0u) {
+                pre_sj.gbuf    = gbuf;
+                pre_sj.ubuf    = ubuf;
+                pre_sj.R       = R;
+                pre_sj.nkt_ff  = nkt_ff;
+                pre_sj.c_start = 0u;
+                pre_sj.c_cnt   = pre_cols;
+                atomic_init(&pre_sj.next_tile, 0u);
+            }
+            int pre_swiglu_done = 0;
+            uint32_t up_gather_seq = 0u;
+            int      up_has_gather = 0;
             struct moe_prefetched dn_pre;
             rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                               w_up, K, FF, R, gate_kind, C_gu,
                               vtcm_luts, sbuf, wbuf, ubuf, obuf, NULL,
                               0u, 0,
-                              0u, 0,
-                              &up_pre, &dn_next, &dn_pre, NULL, NULL, st);
+                              prev_obuf_seq, has_prev_obuf,
+                              &up_pre, &dn_next, &dn_pre,
+                              &up_gather_seq, &up_has_gather,
+                              (pre_cols > 0u && use_pool) ? &pre_sj : NULL, &pre_swiglu_done,
+                              NULL, st);
             if (rc) break;
+            has_prev_obuf = 0; /* Up waited on prev_obuf_seq before writing ubuf */
 
-            /* 3. In-VTCM 4-thread HVX SwiGLU: gbuf = silu(gbuf) * ubuf (while w_down[0..1] UDMA arrives!) */
+            /* 3. In-VTCM 4-thread HVX Q15 SwiGLU tail: only remaining cols [done_cols..nkt_ff)! */
             {
-                const uint64_t s0 = moe_cycles();
-                struct moe_swiglu_job sj = { gbuf, gbuf, ubuf, R * nkt_ff * 16u, total_nw ? total_nw : 1u };
-                if (use_pool) {
-                    oxn_hvx_pool_submit(pool, moe_swiglu_worker, &sj);
-                    if (t0_hvx) {
-                        moe_swiglu_worker(&sj, pool_nw, sj.total_nw);
+                const uint32_t done_cols = pre_swiglu_done ? pre_cols : 0u;
+                const uint32_t rem_cols  = nkt_ff - done_cols;
+                if (rem_cols > 0u) {
+                    const uint64_t s0 = moe_cycles();
+                    struct moe_swiglu_rect_job sj;
+                    sj.gbuf    = gbuf;
+                    sj.ubuf    = ubuf;
+                    sj.R       = R;
+                    sj.nkt_ff  = nkt_ff;
+                    sj.c_start = done_cols;
+                    sj.c_cnt   = rem_cols;
+                    atomic_init(&sj.next_tile, 0u);
+                    if (use_pool) {
+                        oxn_hvx_pool_submit(pool, moe_swiglu_rect_worker, &sj);
+                        if (t0_hvx) {
+                            moe_swiglu_rect_work(&sj);
+                            asm volatile("syncht" ::: "memory");
+                        }
+                        oxn_hvx_pool_wait(pool);
+                    } else {
+                        moe_swiglu_rect_work(&sj);
                         asm volatile("syncht" ::: "memory");
                     }
-                    oxn_hvx_pool_wait(pool);
-                } else {
-                    moe_swiglu_worker(&sj, 0, 1);
-                    asm volatile("syncht" ::: "memory");
+                    st->deq_pcycles += moe_cycles() - s0;
                 }
-                st->deq_pcycles += moe_cycles() - s0;
             }
 
-            /* 4. Down: gbuf -> Y_e in DDR, prefetching next expert/slice abuf (or raw_buf gather) + w_gate[0..1] during Down tail HMX!
-             *    NO hard drain at end of expert e: Down writebacks overlap with expert e+1 Gate! */
+            /* 4. Down: gbuf -> Y_e in DDR, prefetching w_gate(e+1)[0..1] (and abuf in non-gather mode)
+             *    AND overlapping moe_repack_work(e+1) into abuf[next_a] as soon as raw_buf lands -> 0 ms repack stall! */
             uint8_t *y_ptr = y_base + d.y_off + (size_t)r0 * nkt_k * OXN_TB;
             struct moe_prefetched next_gate_pre;
             uint32_t next_act_seq = 0u;
             int has_next_act = 0;
+            struct moe_repack_job next_rj;
+            struct moe_repack_opt ropt;
+            int repack_done = 0;
+            const int want_repack = (gather_rows && has_next_idx && use_pool) ? 1 : 0;
+            if (want_repack) {
+                next_rj.dst     = abuf[next_a];
+                next_rj.src     = raw_buf;
+                next_rj.tok_idx = idx_buf[next_idx_slot];
+                next_rj.R       = next_nR;
+                next_rj.K       = K;
+                next_rj.nkt     = nkt_k;
+                atomic_init(&next_rj.next_rp, 0u);
+                ropt.job         = &next_rj;
+                ropt.raw_seq     = up_gather_seq;
+                ropt.has_raw_seq = up_has_gather;
+                ropt.out_done    = &repack_done;
+            }
             rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, gbuf,
                               w_down, FF, K, R, down_kind, C_dn,
                               vtcm_luts, sbuf, wbuf, NULL, obuf, y_ptr,
                               0u, 0,
-                              prev_obuf_seq, has_prev_obuf,
+                              0u, 0,
                               &dn_pre,
                               has_next_item ? &next_item_pref : NULL,
-                              &next_gate_pre, &next_act_seq, &has_next_act, st);
+                              &next_gate_pre, &next_act_seq, &has_next_act,
+                              NULL, NULL,
+                              want_repack ? &ropt : NULL, st);
             if (rc) break;
 
             prev_obuf_seq = pushed - 1u;
@@ -1056,12 +1222,20 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 has_cur_act       = 1;
                 cur_act_need_wait = 0;
             } else if (gather_rows) {
-                has_cur_act       = 0;
-                cur_act_need_wait = 0;
-                cur_raw_ready     = has_next_item ? 1 : 0;
-                cur_raw_seq       = next_act_seq;
-                has_cur_raw_seq   = has_next_act;
-                cur_idx_slot     ^= 1u;
+                if (repack_done) {
+                    has_cur_act       = 1;
+                    cur_act_need_wait = 0;
+                    cur_raw_ready     = 0;
+                    has_cur_raw_seq   = 0;
+                } else {
+                    has_cur_act       = 0;
+                    cur_act_need_wait = 0;
+                    cur_raw_ready     = has_next_idx ? 1 : 0;
+                    cur_raw_seq       = up_gather_seq;
+                    has_cur_raw_seq   = up_has_gather;
+                }
+                cur_idx_slot ^= 1u;
+                if (dbl_abuf) cur_a ^= 1u;
             } else {
                 cur_act_seq       = next_act_seq;
                 has_cur_act       = has_next_act;
