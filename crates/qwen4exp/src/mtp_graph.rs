@@ -20,8 +20,8 @@ use std::ffi::{c_int, c_void};
 
 /// Width of the pre-head residual (N_EMBD x hyper-connection streams).
 pub const H_DIM: usize = crate::model::N_EMBD * crate::model::N_HC;
-/// Largest verify width (the 4-node expert op's row cap).
-pub const MAX_VERIFY: usize = 16;
+/// Largest verify width (Burst-24 `k = 24` draft tokens + anchor = 25, matching `FG_GRAPH_SLOTS`).
+pub const MAX_VERIFY: usize = 25;
 
 kernel_decls! {
     fn fg_verify(

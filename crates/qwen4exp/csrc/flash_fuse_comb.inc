@@ -30,7 +30,7 @@
 
 namespace {
 
-constexpr int64_t COMB_MAX_TOK = 16;
+constexpr int64_t COMB_MAX_TOK = FG_GRAPH_SLOTS;
 alignas(64) float g_comb_w[COMB_MAX_TOK * HC]; // scaled sigmoid(inject) per (token, hc): index t * HC + hc
 
 // Forces v to be a rounded float value before the next operation: the empty asm consumes and produces v in an FP

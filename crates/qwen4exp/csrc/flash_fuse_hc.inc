@@ -29,7 +29,7 @@
 
 namespace {
 
-constexpr int64_t FUSE_MAX_TOK = 16;
+constexpr int64_t FUSE_MAX_TOK = FG_GRAPH_SLOTS;
 constexpr int64_t FUSE_D = HC * N_EMBD;                    // 10240: xn / gate width = w_down in-dim = w_up out-dim
 constexpr int64_t FUSE_QROW_MAX = FUSE_D * (int64_t) sizeof(float); // largest vec_dot_type row used here (F32 worst case)
 

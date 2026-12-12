@@ -196,10 +196,10 @@ struct fg_model {
     int32_t ple_eos = 0;
 };
 
-// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP / prompt-lookup / DFlash2 verify = 2..16).
-// Plain T=1 keeps its own gallocr; all verify widths T=1..16 share ONE `verify_galloc` and single-owner DecCache::meta
+// cached graphs: one slot per ubatch width 1..FG_GRAPH_SLOTS (decode = 1, MTP / prompt-lookup / DFlash2 / Burst-24 verify = 2..25).
+// Plain T=1 keeps its own gallocr; all verify widths T=1..25 share ONE `verify_galloc` and single-owner DecCache::meta
 // (switching verify_galloc_owner resets old_owner so at most one verify slot holds ~11.5 MiB meta at any time).
-constexpr int FG_GRAPH_SLOTS = 16;
+constexpr int FG_GRAPH_SLOTS = 25;
 
 struct fg_ctx;
 
@@ -213,9 +213,9 @@ struct Qwen4AttnShared {
     std::vector<float> part_O;
     std::vector<float> qsa_scores;
     // Exact Union-Pool Verify QSA scratch (`2 <= n_rows <= FG_GRAPH_SLOTS`, GQA=8, Q8_0 K).
-    std::vector<uint16_t> u_seen;
+    std::vector<uint32_t> u_seen;
     std::vector<int32_t> u_pos;
-    std::vector<uint16_t> u_mask;
+    std::vector<uint32_t> u_mask;
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     alignas(64) float16_t u_qh[FG_GRAPH_SLOTS][16][HEAD_D];
     alignas(64) float u_qd[FG_GRAPH_SLOTS][16][HEAD_D / 32];
@@ -369,9 +369,10 @@ struct fg_ctx {
     } tree;
     // 2-bank zero-copy GDN state: bank 0 = s_l[il] (in sbuf), bank 1 = s_alt_ptr[il] (separate THP buffer).
     // Eliminates the 600 MiB dcs[4..7] verify snapshot buffers and 2x DRAM copy on T=1 decode & full-accept verify.
-    static constexpr int MAX_VERIFY_T = 16;
+    static constexpr int MAX_VERIFY_T = FG_GRAPH_SLOTS;
     // Progressive Mid-Verify Lane Dropping (100% lossless linear verify early-drop).
     std::atomic<int> active_lanes{0};
+    std::atomic<int> drop_layer{N_LAYER};
     float lane_surv[FG_GRAPH_SLOTS] = {};
     uint8_t lane_drop_armed = 0;
     uint8_t lane_drop_enabled = 0;
@@ -538,15 +539,15 @@ struct fg_ctx {
     // (Wave A = `0..4`), evaluates Wave A first and skips Wave B completely when the greedy verified path
     // rejects inside Wave A (100% bit-exact).
     struct FusedArgmax {
-        int32_t idx[64][16];
-        float   val[64][16];
-        float   val2[64][16];          // per-thread runner-up logit (distinct vocab idx from idx[th][t])
-        int32_t toks[16] = {};
-        int32_t parents[16] = {};
-        float   surv[16] = {};
-        float   max_val[16] = {};      // reduced per-lane max logit
-        float   second_val[16] = {};   // reduced per-lane global runner-up logit
-        float   cand_val[16] = {};     // Lever A: L1-captured target logit of child lane's proposed token
+        int32_t idx[64][FG_GRAPH_SLOTS];
+        float   val[64][FG_GRAPH_SLOTS];
+        float   val2[64][FG_GRAPH_SLOTS];          // per-thread runner-up logit (distinct vocab idx from idx[th][t])
+        int32_t toks[FG_GRAPH_SLOTS] = {};
+        int32_t parents[FG_GRAPH_SLOTS] = {};
+        float   surv[FG_GRAPH_SLOTS] = {};
+        float   max_val[FG_GRAPH_SLOTS] = {};      // reduced per-lane max logit
+        float   second_val[FG_GRAPH_SLOTS] = {};   // reduced per-lane global runner-up logit
+        float   cand_val[FG_GRAPH_SLOTS] = {};     // Lever A: L1-captured target logit of child lane's proposed token
         float   relax_delta = 0.0f;    // Lever A: relaxed acceptance margin (0.0f = strict bit-exact!)
         float   gap_lock = 0.0f;       // Gap12-adaptive lock threshold (0.0f = legacy constant delta)
         uint32_t strict_toks[32] = {}; // special-token lock list (EOG/EOS/<|im_end|>/<think>/</think>/<tool_call>/</tool_call>)
@@ -872,7 +873,19 @@ void expert_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
     e.dst_nb1 = dst->nb[1];
     e.dst_nb2 = dst->nb[2];
     GGML_ASSERT(src->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t));
+    const int lanes_before = (ith == 0 && call->c->lane_drop_enabled != 0)
+        ? call->c->active_lanes.load(std::memory_order_relaxed)
+        : 0;
     call->c->expert_fn(&e, call->c->expert_ud);
+    if (ith == 0 && call->c->lane_drop_enabled != 0) {
+        const int lanes_after = call->c->active_lanes.load(std::memory_order_acquire);
+        if (lanes_after < lanes_before) {
+            int cur_dl = call->c->drop_layer.load(std::memory_order_relaxed);
+            while (call->il < cur_dl &&
+                   !call->c->drop_layer.compare_exchange_weak(
+                       cur_dl, call->il, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
+    }
 }
 
 // Schedule-inverted expert phase trampoline where `dst` is a 1-float ordering token and `dst->src[3]`
@@ -2735,7 +2748,7 @@ static void qwen4_attention_verify_union(
             const int32_t * row = (const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]);
             const int64_t na = (int64_t) row[0];
             const int32_t * pos = row + 1;
-            const uint16_t bit = (uint16_t) (1u << t);
+            const uint32_t bit = 1u << t;
             for (int64_t j = 0; j < na; ++j) {
                 const int32_t p = pos[j];
                 if ((uint32_t) p < (uint32_t) n_kv) {
@@ -2774,7 +2787,7 @@ static void qwen4_attention_verify_union(
     const int64_t nb = (n_u + VBLK - 1) / VBLK;
     const int64_t total_units = n_kvh * nb;
     const int32_t * u_pos = sh->u_pos.data();
-    const uint16_t * u_mask = sh->u_mask.data();
+    const uint32_t * u_mask = sh->u_mask.data();
     const uint8x16_t mask4 = vdupq_n_u8(0x0Fu);
     const int8x16_t sub8   = vdupq_n_s8(8);
 
@@ -2810,69 +2823,84 @@ static void qwen4_attention_verify_union(
                 fg_prfm_kv_row(kbase + (size_t) u_pos[j0 + j + 2] * knb1, 272);
             }
             const uint8_t * kb = reinterpret_cast<const uint8_t *>(kbase + (size_t) u_pos[j0 + j] * knb1);
-            const uint16_t m_all = u_mask[j0 + j];
-            float32x4_t acc03[FG_GRAPH_SLOTS];
-            float32x4_t acc47[FG_GRAPH_SLOTS];
+            const uint32_t m_all = u_mask[j0 + j];
             {
-                uint16_t mm = m_all;
+                uint32_t mm = m_all;
                 while (mm) {
                     const int t = __builtin_ctz(mm);
-                    mm &= (uint16_t) (mm - 1u);
-                    acc03[t] = vdupq_n_f32(0.0f);
-                    acc47[t] = vdupq_n_f32(0.0f);
+                    mm &= (mm - 1u);
                     act_j[t][act_cnt[t]++] = (uint8_t) j;
                 }
             }
-            for (int64_t blk_i = 0; blk_i < HEAD_D / 32; ++blk_i) {
-                const uint8_t * blk = kb + (size_t) blk_i * 34;
-                float16_t dh;
-                std::memcpy(&dh, blk, sizeof(dh));
-                const float dk = (float) dh;
-                const int8_t * qs8 = reinterpret_cast<const int8_t *>(blk + 2);
-                const int64_t i0 = blk_i * 32;
-                const int8x16_t k0 = vld1q_s8(qs8 + 0);
-                const int8x16_t k1 = vld1q_s8(qs8 + 16);
-                const float16x8_t kv0 = vcvtq_f16_s16(vmovl_s8(vget_low_s8(k0)));
-                const float16x8_t kv1 = vcvtq_f16_s16(vmovl_s8(vget_high_s8(k0)));
-                const float16x8_t kv2 = vcvtq_f16_s16(vmovl_s8(vget_low_s8(k1)));
-                const float16x8_t kv3 = vcvtq_f16_s16(vmovl_s8(vget_high_s8(k1)));
-                auto dot_h = [&](const float16_t * qp) -> float32x4_t {
-                    float16x8_t bb = vmulq_f16(kv0, vld1q_f16(qp + 0));
-                    bb = vfmaq_f16(bb, kv1, vld1q_f16(qp + 8));
-                    bb = vfmaq_f16(bb, kv2, vld1q_f16(qp + 16));
-                    bb = vfmaq_f16(bb, kv3, vld1q_f16(qp + 24));
-                    return vaddq_f32(vcvt_f32_f16(vget_low_f16(bb)), vcvt_f32_f16(vget_high_f16(bb)));
-                };
-                uint16_t mm = m_all;
-                while (mm) {
-                    const int t = __builtin_ctz(mm);
-                    mm &= (uint16_t) (mm - 1u);
-                    const float16_t (*qh_t)[HEAD_D] = sh->u_qh[t] + g * 8;
-                    const float32x4_t r0 = dot_h(qh_t[0] + i0);
-                    const float32x4_t r1 = dot_h(qh_t[1] + i0);
-                    const float32x4_t r2 = dot_h(qh_t[2] + i0);
-                    const float32x4_t r3 = dot_h(qh_t[3] + i0);
-                    const float32x4_t r4 = dot_h(qh_t[4] + i0);
-                    const float32x4_t r5 = dot_h(qh_t[5] + i0);
-                    const float32x4_t r6 = dot_h(qh_t[6] + i0);
-                    const float32x4_t r7 = dot_h(qh_t[7] + i0);
-                    const float32x4_t sum03 = vpaddq_f32(vpaddq_f32(r0, r1), vpaddq_f32(r2, r3));
-                    const float32x4_t sum47 = vpaddq_f32(vpaddq_f32(r4, r5), vpaddq_f32(r6, r7));
-                    acc03[t] = vfmaq_f32(acc03[t], sum03, vmulq_n_f32(vld1q_f32(&qd_loc[t][blk_i][0]), dk));
-                    acc47[t] = vfmaq_f32(acc47[t], sum47, vmulq_n_f32(vld1q_f32(&qd_loc[t][blk_i][4]), dk));
+            // Tile acc03/acc47 in 16-lane sub-tiles so T <= 16 keeps zero register spills while
+            // supporting Burst-24 (`FG_GRAPH_SLOTS = 25`) with a 32-bit lane mask.
+            for (int t_base = 0; t_base < (int) n_eff; t_base += 16) {
+                const uint32_t m_sub = (m_all >> t_base) & 0xFFFFu;
+                if (!m_sub) continue;
+                float32x4_t acc03[16];
+                float32x4_t acc47[16];
+                {
+                    uint32_t mm = m_sub;
+                    while (mm) {
+                        const int tl = __builtin_ctz(mm);
+                        mm &= (mm - 1u);
+                        acc03[tl] = vdupq_n_f32(0.0f);
+                        acc47[tl] = vdupq_n_f32(0.0f);
+                    }
                 }
-            }
-            {
-                uint16_t mm = m_all;
-                while (mm) {
-                    const int t = __builtin_ctz(mm);
-                    mm &= (uint16_t) (mm - 1u);
-                    float s[8];
-                    vst1q_f32(s + 0, vmulq_n_f32(acc03[t], scale));
-                    vst1q_f32(s + 4, vmulq_n_f32(acc47[t], scale));
-                    for (int q_i = 0; q_i < 8; ++q_i) {
-                        sco[t][q_i][j] = s[q_i];
-                        if (s[q_i] > M[t][q_i]) M[t][q_i] = s[q_i];
+                for (int64_t blk_i = 0; blk_i < HEAD_D / 32; ++blk_i) {
+                    const uint8_t * blk = kb + (size_t) blk_i * 34;
+                    float16_t dh;
+                    std::memcpy(&dh, blk, sizeof(dh));
+                    const float dk = (float) dh;
+                    const int8_t * qs8 = reinterpret_cast<const int8_t *>(blk + 2);
+                    const int64_t i0 = blk_i * 32;
+                    const int8x16_t k0 = vld1q_s8(qs8 + 0);
+                    const int8x16_t k1 = vld1q_s8(qs8 + 16);
+                    const float16x8_t kv0 = vcvtq_f16_s16(vmovl_s8(vget_low_s8(k0)));
+                    const float16x8_t kv1 = vcvtq_f16_s16(vmovl_s8(vget_high_s8(k0)));
+                    const float16x8_t kv2 = vcvtq_f16_s16(vmovl_s8(vget_low_s8(k1)));
+                    const float16x8_t kv3 = vcvtq_f16_s16(vmovl_s8(vget_high_s8(k1)));
+                    auto dot_h = [&](const float16_t * qp) -> float32x4_t {
+                        float16x8_t bb = vmulq_f16(kv0, vld1q_f16(qp + 0));
+                        bb = vfmaq_f16(bb, kv1, vld1q_f16(qp + 8));
+                        bb = vfmaq_f16(bb, kv2, vld1q_f16(qp + 16));
+                        bb = vfmaq_f16(bb, kv3, vld1q_f16(qp + 24));
+                        return vaddq_f32(vcvt_f32_f16(vget_low_f16(bb)), vcvt_f32_f16(vget_high_f16(bb)));
+                    };
+                    uint32_t mm = m_sub;
+                    while (mm) {
+                        const int tl = __builtin_ctz(mm);
+                        mm &= (mm - 1u);
+                        const int t = t_base + tl;
+                        const float16_t (*qh_t)[HEAD_D] = sh->u_qh[t] + g * 8;
+                        const float32x4_t r0 = dot_h(qh_t[0] + i0);
+                        const float32x4_t r1 = dot_h(qh_t[1] + i0);
+                        const float32x4_t r2 = dot_h(qh_t[2] + i0);
+                        const float32x4_t r3 = dot_h(qh_t[3] + i0);
+                        const float32x4_t r4 = dot_h(qh_t[4] + i0);
+                        const float32x4_t r5 = dot_h(qh_t[5] + i0);
+                        const float32x4_t r6 = dot_h(qh_t[6] + i0);
+                        const float32x4_t r7 = dot_h(qh_t[7] + i0);
+                        const float32x4_t sum03 = vpaddq_f32(vpaddq_f32(r0, r1), vpaddq_f32(r2, r3));
+                        const float32x4_t sum47 = vpaddq_f32(vpaddq_f32(r4, r5), vpaddq_f32(r6, r7));
+                        acc03[tl] = vfmaq_f32(acc03[tl], sum03, vmulq_n_f32(vld1q_f32(&qd_loc[t][blk_i][0]), dk));
+                        acc47[tl] = vfmaq_f32(acc47[tl], sum47, vmulq_n_f32(vld1q_f32(&qd_loc[t][blk_i][4]), dk));
+                    }
+                }
+                {
+                    uint32_t mm = m_sub;
+                    while (mm) {
+                        const int tl = __builtin_ctz(mm);
+                        mm &= (mm - 1u);
+                        const int t = t_base + tl;
+                        float s[8];
+                        vst1q_f32(s + 0, vmulq_n_f32(acc03[tl], scale));
+                        vst1q_f32(s + 4, vmulq_n_f32(acc47[tl], scale));
+                        for (int q_i = 0; q_i < 8; ++q_i) {
+                            sco[t][q_i][j] = s[q_i];
+                            if (s[q_i] > M[t][q_i]) M[t][q_i] = s[q_i];
+                        }
                     }
                 }
             }
@@ -2923,7 +2951,7 @@ static void qwen4_attention_verify_union(
         bool t_written[FG_GRAPH_SLOTS] = {};
         for (int64_t j1 = 0; j1 < nc; j1 += 16) {
             const int64_t nj = std::min<int64_t>(16, nc - j1);
-            uint16_t stripe_mask = 0u;
+            uint32_t stripe_mask = 0u;
             for (int64_t jj = 0; jj < nj; ++jj) {
                 stripe_mask |= u_mask[j0 + j1 + jj];
                 if (j1 + jj + 2 < nc) {
@@ -2979,11 +3007,11 @@ static void qwen4_attention_verify_union(
                     }
                 }
             }
-            uint16_t sm = stripe_mask;
+            uint32_t sm = stripe_mask;
             while (sm) {
                 const int t = __builtin_ctz(sm);
-                sm &= (uint16_t) (sm - 1u);
-                const uint16_t bit = (uint16_t) (1u << t);
+                sm &= (sm - 1u);
+                const uint32_t bit = 1u << t;
                 const size_t base = ((size_t) t * (size_t) heads + (size_t) (g * 8)) * (size_t) nb + (size_t) b;
                 float * out_O = sh->part_O.data() + base * HEAD_D;
                 const size_t out_O_stride = (size_t) nb * HEAD_D;
@@ -3836,7 +3864,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         ? std::min<int64_t>(T, std::max<int64_t>(1, am_ctx->active_lanes.load(std::memory_order_acquire)))
         : T;
     const bool do_am = am_ctx && am_ctx->fused_am.active && src1->type == GGML_TYPE_F32 &&
-                       T_eff >= 1 && T_eff <= 16 && nth <= 64 && ith < nth;
+                       T_eff >= 1 && T_eff <= FG_GRAPH_SLOTS && nth <= 64 && ith < nth;
     const int64_t g0 = ng_r * ith / nth;
     const int64_t g1 = ng_r * (ith + 1) / nth;
     if (!do_am && g0 >= g1) {
@@ -3888,23 +3916,23 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             for (int64_t j = 0; j < t_cnt; ++j) {
                 repack_quant_row(wty, xp + (size_t) (t_beg + j) * K, qbuf.data() + (size_t) j * act_rb, K);
             }
-            int32_t b_idx[16];
-            float   b_val[16];
-            float   b_val2[16];
+            int32_t b_idx[FG_GRAPH_SLOTS];
+            float   b_val[FG_GRAPH_SLOTS];
+            float   b_val2[FG_GRAPH_SLOTS];
             for (int64_t j = 0; j < t_cnt; ++j) {
                 b_idx[j] = (int32_t) r0;
                 b_val[j] = -INFINITY;
                 b_val2[j] = -INFINITY;
             }
             // Lever A: collect child lanes whose parent is in [t_beg, t_beg + t_cnt) and whose
-            // proposed token lies in this thread's disjoint vocab slice [r0, r0 + nc) (<= 15 scalar
+            // proposed token lies in this thread's disjoint vocab slice [r0, r0 + nc) (<= 24 scalar
             // L1 reads across the entire 248K vocab, zero atomics, zero races, 0.00 ms overhead!).
             struct CandWatch {
                 int32_t ln;
                 int32_t par_rel;
                 int64_t tok_rel;
             };
-            CandWatch cwatch[16];
+            CandWatch cwatch[FG_GRAPH_SLOTS];
             int n_cwatch = 0;
             if (am_ctx->fused_am.relax_delta > 0.0f) {
                 const int64_t t_end = t_beg + t_cnt;
@@ -7034,7 +7062,7 @@ static inline void fg_gdn_steps_x4_linear(
     const float scale = 1.0f / sqrtf((float) S_v);
     const int n = (int) S_v;
     const bool use_stnp = (((uintptr_t) s_out & 15u) == 0) && ((n & 7) == 0);
-    float32x4_t vgs[16];
+    float32x4_t vgs[FG_GRAPH_SLOTS];
     for (int t = 0; t < m; ++t) {
         vgs[t] = vdupq_n_f32(expf(g_vals[t]));
     }
@@ -7151,7 +7179,7 @@ static inline void fg_gdn_steps_x4_snaps(
     int m, int64_t S_v) {
     const float scale = 1.0f / sqrtf((float) S_v);
     const int n = (int) S_v;
-    float32x4_t vgs[16];
+    float32x4_t vgs[FG_GRAPH_SLOTS];
     for (int t = 0; t < m; ++t) {
         vgs[t] = vdupq_n_f32(expf(g_vals[t]));
     }
@@ -8252,13 +8280,13 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
             if (is_verify) {
                 const bool is_tree = is_tree_gdn;
-                if (T_eff <= 16 && S_v <= 128 && (!is_tree || (T_eff <= FG_GRAPH_SLOTS && c->tree.n_branch_slots <= FG_GRAPH_SLOTS))) {
-                    const float * q_ptrs[16];
-                    const float * k_ptrs[16];
-                    const float * v_ptrs[16];
-                    float g_vals[16];
-                    float b_vals[16];
-                    float * aout_ptrs[16];
+                if (T_eff <= FG_GRAPH_SLOTS && S_v <= 128 && (!is_tree || (T_eff <= FG_GRAPH_SLOTS && c->tree.n_branch_slots <= FG_GRAPH_SLOTS))) {
+                    const float * q_ptrs[FG_GRAPH_SLOTS];
+                    const float * k_ptrs[FG_GRAPH_SLOTS];
+                    const float * v_ptrs[FG_GRAPH_SLOTS];
+                    float g_vals[FG_GRAPH_SLOTS];
+                    float b_vals[FG_GRAPH_SLOTS];
+                    float * aout_ptrs[FG_GRAPH_SLOTS];
                     for (int64_t t = 0; t < T_eff; ++t) {
                         const float * qp = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
                         const float * kp = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
@@ -8415,14 +8443,14 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         } else {
             // MTP verify (K_snaps == T): slot s = (T - 1) - t holds the state after token t.
-            if (S_v <= 128 && T >= 2 && T <= 16) {
-                float * snap_outs[16];
-                const float * q_ptrs[16];
-                const float * k_ptrs[16];
-                const float * v_ptrs[16];
-                float g_vals[16];
-                float b_vals[16];
-                float * aout_ptrs[16];
+            if (S_v <= 128 && T >= 2 && T <= FG_GRAPH_SLOTS) {
+                float * snap_outs[FG_GRAPH_SLOTS];
+                const float * q_ptrs[FG_GRAPH_SLOTS];
+                const float * k_ptrs[FG_GRAPH_SLOTS];
+                const float * v_ptrs[FG_GRAPH_SLOTS];
+                float g_vals[FG_GRAPH_SLOTS];
+                float b_vals[FG_GRAPH_SLOTS];
+                float * aout_ptrs[FG_GRAPH_SLOTS];
                 for (int64_t t = 0; t < T; ++t) {
                     const int64_t slot = (T - 1) - t;
                     snap_outs[t] = snaps_base + ((size_t) slot * (size_t) (B * H_v) + (size_t) (b * H_v + h)) * state_elems;
@@ -11131,7 +11159,7 @@ struct G {
         FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
         if (rbar) {
             rbar->layer_idx = il;
-            if (c.expert_fn && n_tokens <= 16) rbar->tap_ctx = &c;
+            if (c.expert_fn && n_tokens <= FG_GRAPH_SLOTS) rbar->tap_ctx = &c;
         }
         ggml_tensor * fr = rbar ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact) : nullptr;
         ggml_tensor * selected_experts;
@@ -11770,7 +11798,13 @@ struct G {
             (vv->type != GGML_TYPE_Q8_0 && vv->type != GGML_TYPE_Q4_0)) {
             return false;
         }
-        return m.shape.heads >= N_HEAD_KV && (m.shape.heads % N_HEAD_KV) == 0;
+        if (m.shape.heads < N_HEAD_KV || (m.shape.heads % N_HEAD_KV) != 0) {
+            return false;
+        }
+        // Only pull MoE ahead of wait_vk_qsa_slice in full-GPU mode (`t_gpu == s.nt`).
+        // In hybrid mode (`0 < t_gpu < s.nt`), flow into `build_attn_qsa_slice` -> `qwen4_attention`
+        // so Adreno `[0..t_gpu)` || Oryon `[t_gpu..s.nt)` || Hexagon HMX `shexp+MoE` overlap 3-way!
+        return fg_vk_qsa_gpu_rows(s.nt, m.shape.heads, N_HEAD_KV, n_kv) == s.nt;
     }
 
     VkQsaAsyncOp launch_vk_qsa_slice(ggml_tensor * q_cur, ggml_tensor * sel, const MicroSlice & s, int il) {
@@ -13057,9 +13091,9 @@ struct G {
             ggml_build_forward_expand(gf, cur);
             cur = is_recr(il) ? build_layer_attn_linear(cur, il) : build_layer_attn(cur, il);
             if (il == m.shape.layers - 1 && vmode == 2) {
-                // Only force per-column kernels on small batches (<= 16) for bitwise MTP selftests;
+                // Only force per-column kernels on small batches (<= FG_GRAPH_SLOTS) for bitwise MTP selftests;
                 // large prefill chunks (e.g. 256-512) keep full Hexagon HMX + repack_gemm on layer 39!
-                if (n_tokens <= 16) cols_exact = true;
+                if (n_tokens <= FG_GRAPH_SLOTS) cols_exact = true;
             } else if (il == m.shape.layers - 1 && n_tokens != n_outputs) {
                 cur = ggml_get_rows(ctx0, cur, inp_out_ids);
                 attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
@@ -13499,6 +13533,7 @@ fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4) {
     auto * c = new fg_ctx();
     c->m = m;
     c->n_ctx = n_ctx;
+    c->drop_layer.store((int) m->shape.layers, std::memory_order_relaxed);
     c->kv_v_q4 = (kv_v_q4 != 0) && (m->shape.layers == qwen4_35b_shape.layers);
     const bool compact_idx = fg_compact_idx(*m);
     ggml_init_params ip = {(size_t) 5 * m->shape.layers * ggml_tensor_overhead() + 64 * ggml_tensor_overhead(), nullptr, true};
@@ -15126,7 +15161,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->pend.committed = 0;
     const int vmode = ext ? ext->vmode : 0;
     const bool is_tree = (vmode == 1 && ext && ext->tree_parent != nullptr);
-    if (vmode == 1 && (c->fresh || n_tokens > 16)) return -5;
+    if (vmode == 1 && (c->fresh || n_tokens > FG_GRAPH_SLOTS)) return -5;
     if (is_tree) {
         if (n_tokens > FG_GRAPH_SLOTS || ext->tree_parent[0] != -1) return -5;
         for (int i = 1; i < n_tokens; ++i) {
@@ -15641,17 +15676,18 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
 
     lap(2, tt);
     c->active_lanes.store(n_tokens, std::memory_order_relaxed);
+    c->drop_layer.store((int) m.shape.layers, std::memory_order_relaxed);
     c->lane_drop_enabled = (vmode == 1 && c->lane_drop_armed != 0 && n_tokens >= 2 && n_tokens <= FG_GRAPH_SLOTS) ? 1u : 0u;
     c->lane_drop_armed = 0; // armed per-verify-call via fg_ctx_set_verify_survival
     for (int il = 0; il < N_LAYER; ++il) c->pend.layer_n[il] = n_tokens;
-    c->fused_am.active = (vmode == 1 && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= 16);
+    c->fused_am.active = (vmode == 1 && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= FG_GRAPH_SLOTS);
     c->fused_am.done = false;
     c->fused_am.two_wave_skip_b = false;
     c->fused_am.need_all_logits = (ext && ext->logits_all != nullptr);
     c->fused_am.logits_skipped = false;
     if (c->fused_am.active) {
         c->fused_am.has_surv = (c->lane_drop_enabled != 0);
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < FG_GRAPH_SLOTS; ++i) {
             c->fused_am.max_val[i] = -INFINITY;
             c->fused_am.second_val[i] = -INFINITY;
             c->fused_am.cand_val[i] = -INFINITY;
@@ -15806,10 +15842,10 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                 // Parallel NEON argmax fallback when output.weight did not run through repack_mm_op.
                 const int nth_am = n_threads > 1 ? n_threads : 1;
                 if (nth_am > 1) {
-                    float pval[64][16];
-                    int32_t pidx[64][16];
+                    float pval[64][FG_GRAPH_SLOTS];
+                    int32_t pidx[64][FG_GRAPH_SLOTS];
                     const int nth_cap = nth_am < 64 ? nth_am : 64;
-                    const int ntok_cap = n_active < 16 ? n_active : 16;
+                    const int ntok_cap = n_active < FG_GRAPH_SLOTS ? n_active : FG_GRAPH_SLOTS;
                     if (n_active <= ntok_cap) {
 #pragma omp parallel num_threads(nth_cap)
                         {
@@ -15839,17 +15875,17 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                         for (int t = 0; t < n_active; ++t) {
                             const int32_t best = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
                             ext->argmax_out[t] = best;
-                            if (t < 16) c->fused_am.max_val[t] = out_f[(size_t) t * N_VOCAB + (size_t) best];
+                            if (t < FG_GRAPH_SLOTS) c->fused_am.max_val[t] = out_f[(size_t) t * N_VOCAB + (size_t) best];
                         }
                     }
                 } else {
                     for (int t = 0; t < n_active; ++t) {
                         const int32_t best = fg_row_argmax_neon(out_f + (size_t) t * N_VOCAB, N_VOCAB);
                         ext->argmax_out[t] = best;
-                        if (t < 16) c->fused_am.max_val[t] = out_f[(size_t) t * N_VOCAB + (size_t) best];
+                        if (t < FG_GRAPH_SLOTS) c->fused_am.max_val[t] = out_f[(size_t) t * N_VOCAB + (size_t) best];
                     }
                 }
-                if (c->fused_am.relax_delta > 0.0f && n_active <= 16) {
+                if (c->fused_am.relax_delta > 0.0f && n_active <= FG_GRAPH_SLOTS) {
                     for (int t = 0; t < n_active; ++t) {
                         const float * row = out_f + (size_t) t * N_VOCAB;
                         const int32_t best = ext->argmax_out[t];
@@ -18947,6 +18983,18 @@ int32_t * fg_ctx_active_lanes_ptr(fg_ctx * c) {
     return c ? (int32_t *) &c->active_lanes : nullptr;
 }
 
+int fg_ctx_drop_layer(const fg_ctx * c) {
+    if (!c) return 0;
+    const int n_layers = (c->m && c->m->shape.layers > 0) ? (int) c->m->shape.layers : (int) N_LAYER;
+    const int dl = c->drop_layer.load(std::memory_order_acquire);
+    return (dl >= 0 && dl <= n_layers) ? dl : n_layers;
+}
+
+int32_t * fg_ctx_drop_layer_ptr(fg_ctx * c) {
+    static_assert(sizeof(std::atomic<int>) == sizeof(int32_t), "atomic<int> must be 32-bit");
+    return c ? (int32_t *) &c->drop_layer : nullptr;
+}
+
 const float * fg_ctx_lane_surv_ptr(const fg_ctx * c) {
     return c ? c->lane_surv : nullptr;
 }
@@ -18982,17 +19030,17 @@ void fg_ctx_set_token_lock_tiers(fg_ctx * c, const uint8_t * tiers, size_t n_byt
 }
 
 float fg_ctx_verify_max_val(const fg_ctx * c, int lane) {
-    if (!c || lane < 0 || lane >= 16) return -INFINITY;
+    if (!c || lane < 0 || lane >= FG_GRAPH_SLOTS) return -INFINITY;
     return c->fused_am.max_val[lane];
 }
 
 float fg_ctx_verify_second_val(const fg_ctx * c, int lane) {
-    if (!c || lane < 0 || lane >= 16) return -INFINITY;
+    if (!c || lane < 0 || lane >= FG_GRAPH_SLOTS) return -INFINITY;
     return c->fused_am.second_val[lane];
 }
 
 float fg_ctx_verify_cand_val(const fg_ctx * c, int lane) {
-    if (!c || lane < 0 || lane >= 16) return -INFINITY;
+    if (!c || lane < 0 || lane >= FG_GRAPH_SLOTS) return -INFINITY;
     return c->fused_am.cand_val[lane];
 }
 
@@ -19500,12 +19548,12 @@ int fg_selftest_moe_prune(int nth) {
         }
 #endif
 
-        // 3. Prefill (nt = 20 > 16) MUST NEVER prune even when tau = 0.50, min_k = 1;
-        //    Decode/verify (nt = 4 <= 16) with the same ctx MUST prune down to min_k!
+        // 3. Prefill (nt > FG_GRAPH_SLOTS) MUST NEVER prune even when tau = 0.50, min_k = 1;
+        //    Decode/verify (nt = 4 <= FG_GRAPH_SLOTS) with the same ctx MUST prune down to min_k!
         auto fc = std::make_unique<fg_ctx>();
         fg_ctx_set_moe_prune(fc.get(), 0.50f, 1);
 
-        const int64_t NE = 64, NT_PF = 20, NT_DEC = 4;
+        const int64_t NE = 64, NT_PF = FG_GRAPH_SLOTS + 4, NT_DEC = 4;
         ggml_tensor * w_rtr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NE);
         for (int64_t i = 0; i < E * NE; ++i) ((float *) w_rtr->data)[i] = 0.0f;
         // Make expert 0 dominant so experts 1..7 have tiny weights < 0.50.
@@ -19860,8 +19908,8 @@ int fg_selftest_qsa_fast_topk(int nth) {
     int64_t cnt = 0;
     bool hs = false, hl = false, hsem = false;
 
-    // 1. Prefill (nt = 20 > 16) with top_k = 256 MUST stay untouched at 512 * 4 = 2048!
-    run_case(20, 256, cnt, hs, hl, hsem);
+    // 1. Prefill (nt > FG_GRAPH_SLOTS) with top_k = 256 MUST stay untouched at 512 * 4 = 2048!
+    run_case(FG_GRAPH_SLOTS + 4, 256, cnt, hs, hl, hsem);
     if (cnt != TOP_BASE * KPOOL) {
         std::fprintf(stderr, "fg_selftest_qsa_fast_topk FAIL prefill cnt=%lld exp=%lld\n",
                      (long long) cnt, (long long) (TOP_BASE * KPOOL));
