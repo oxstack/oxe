@@ -682,6 +682,12 @@ impl Device {
         (self.query_info_caps() & crate::CAP_ATTN) != 0
     }
 
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_ATTN_V2` (Wave 10B: `ATTN_F_KV_Q8` + `D=256`).
+    pub fn has_attn_v2(&mut self) -> bool {
+        (self.query_info_caps() & (crate::CAP_ATTN | crate::CAP_ATTN_V2))
+            == (crate::CAP_ATTN | crate::CAP_ATTN_V2)
+    }
+
     /// Execute Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`).
     pub fn attn(&mut self, session: usize, p: &AttnParams) -> Result<GemmStats, String> {
         if self.failed() {
@@ -1039,6 +1045,10 @@ impl Backend for Device {
         Device::has_attn(self)
     }
 
+    fn supports_attn_v2(&mut self) -> bool {
+        Device::has_attn_v2(self)
+    }
+
     fn batch(&mut self, session: usize, b: &BatchArgs) -> Result<GemmStats, String> {
         if self.failed() {
             return Err("device failed or closed".into());
@@ -1327,7 +1337,7 @@ mod attn_device_tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ref_attn_token(
+    fn ref_attn_token_d(
         q: &[u16],
         gate: Option<&[u16]>,
         k: &[u16],
@@ -1338,11 +1348,11 @@ mod attn_device_tests {
         hkv: usize,
         q_pos0: usize,
         kv_stride: usize,
+        d: usize,
         scale: f32,
         causal: bool,
         t: usize,
     ) -> Vec<f32> {
-        let d = 128usize;
         let gqa = hq / hkv;
         let valid_end = if causal {
             (q_pos0 + t + 1).min(nkv)
@@ -1351,11 +1361,12 @@ mod attn_device_tests {
         };
         let mut out = vec![0.0f32; hq * d];
         let mut scores = vec![0.0f32; valid_end];
+        let mut qf = vec![0.0f32; d];
+        let mut acc = vec![0.0f32; d];
         for hkv_i in 0..hkv {
             for g in 0..gqa {
                 let h = hkv_i * gqa + g;
                 let q_row = ((hkv_i * nq + t) * gqa + g) * d;
-                let mut qf = [0.0f32; 128];
                 for dim in 0..d {
                     qf[dim] = f16_to_f32(q[q_row + dim]);
                 }
@@ -1372,7 +1383,7 @@ mod attn_device_tests {
                         m = s;
                     }
                 }
-                let mut acc = [0.0f32; 128];
+                acc.fill(0.0);
                 let mut l = 0.0f32;
                 for (j, &s) in scores.iter().enumerate() {
                     let p = (s - m).exp();
@@ -1394,6 +1405,57 @@ mod attn_device_tests {
             }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_attn_token(
+        q: &[u16],
+        gate: Option<&[u16]>,
+        k: &[u16],
+        v: &[u16],
+        nq: usize,
+        nkv: usize,
+        hq: usize,
+        hkv: usize,
+        q_pos0: usize,
+        kv_stride: usize,
+        scale: f32,
+        causal: bool,
+        t: usize,
+    ) -> Vec<f32> {
+        ref_attn_token_d(
+            q, gate, k, v, nq, nkv, hq, hkv, q_pos0, kv_stride, 128, scale, causal, t,
+        )
+    }
+
+    fn quantize_q8_0_rows(src_f16: &[u16], d: usize) -> (Vec<u8>, Vec<u16>) {
+        let nrows = src_f16.len() / d;
+        let nb = d / 32;
+        let row_b = nb * 34;
+        let mut q8 = vec![0u8; nrows * row_b];
+        let mut deq_f16 = vec![0u16; src_f16.len()];
+        for r in 0..nrows {
+            for bi in 0..nb {
+                let mut amax = 0.0f32;
+                let mut vals = [0.0f32; 32];
+                for j in 0..32 {
+                    let v = f16_to_f32(src_f16[r * d + bi * 32 + j]);
+                    vals[j] = v;
+                    amax = amax.max(v.abs());
+                }
+                let dh = f32_to_f16(amax / 127.0);
+                let df = f16_to_f32(dh);
+                let inv = if df > 0.0 { 1.0 / df } else { 0.0 };
+                let off = r * row_b + bi * 34;
+                q8[off..off + 2].copy_from_slice(&dh.to_le_bytes());
+                for j in 0..32 {
+                    let q = (vals[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                    q8[off + 2 + j] = q as u8;
+                    deq_f16[r * d + bi * 32 + j] = f32_to_f16((q as f32) * df);
+                }
+            }
+        }
+        (q8, deq_f16)
     }
 
     fn compare_metrics(got: &[f32], exp: &[f32]) -> (f64, f32, f64) {
@@ -1908,6 +1970,444 @@ mod attn_device_tests {
             dev.free_last(yb_solo).unwrap();
             dev.free_last(yb_batch).unwrap();
             dev.free_last(wb).unwrap();
+            dev.free_last(ob).unwrap();
+            dev.free_last(kvb).unwrap();
+            dev.free_last(qb).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn wave10b_live_hexagon_v73_accuracy_and_bench() {
+        let mut dev = Device::open(1).expect("Device::open(1) failed");
+        assert!(
+            dev.has_attn_v2(),
+            "loaded DSP skeleton does not advertise OXN_CAP_ATTN_V2"
+        );
+        eprintln!(
+            "[Wave10B] Opened Hexagon v73 CDSP: vtcm={} KiB, has_attn={}, has_attn_v2={}",
+            dev.vtcm_bytes() >> 10,
+            dev.has_attn(),
+            dev.has_attn_v2()
+        );
+
+        struct Case {
+            name: &'static str,
+            d: usize,
+            nq: usize,
+            nkv: usize,
+            hq: usize,
+            hkv: usize,
+            q_pos0: usize,
+            kv_stride_tok: usize,
+            flags: AttnFlags,
+            min_cos: f64,
+        }
+        let cases = [
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_F16",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_GATED",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_GATED_TILES",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::OUT_HMX_TILES,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_KV_Q8",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_GATED_Q8",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Nanbeige_GQA6_2048_causal_F16",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 24,
+                hkv: 4,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Nanbeige_GQA6_2048_causal_KV_Q8",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 24,
+                hkv: 4,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_2048_causal_F16",
+                d: 256,
+                nq: 2048,
+                nkv: 2048,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_2048_causal_KV_Q8",
+                d: 256,
+                nq: 2048,
+                nkv: 2048,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_tail_37x513_Q8_TL",
+                d: 256,
+                nq: 37,
+                nkv: 513,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 476,
+                kv_stride_tok: 576,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8 | AttnFlags::OUT_HMX_TILES,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_stream_32x8320",
+                d: 256,
+                nq: 32,
+                nkv: 8320,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 8288,
+                kv_stride_tok: 8320,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_stream_16x8320",
+                d: 128,
+                nq: 16,
+                nkv: 8320,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 8304,
+                kv_stride_tok: 8320,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_stream3_32x16384_F16",
+                d: 128,
+                nq: 32,
+                nkv: 16384,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 16352,
+                kv_stride_tok: 16384,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99998,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_stream3_32x16384_Q8",
+                d: 128,
+                nq: 32,
+                nkv: 16384,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 16352,
+                kv_stride_tok: 16384,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99998,
+            },
+        ];
+
+        for (ci, c) in cases.iter().enumerate() {
+            let d = c.d;
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let mut seed = 0x2026_10b0u32 + ci as u32 * 7919;
+            let gated = c.flags.contains(AttnFlags::GATED);
+            let kv_q8 = c.flags.contains(AttnFlags::KV_Q8);
+            let out_tiles = c.flags.contains(AttnFlags::OUT_HMX_TILES);
+            let causal = c.flags.contains(AttnFlags::CAUSAL);
+
+            let q_len = c.nq * c.hq * d;
+            let q_vals: Vec<u16> = (0..q_len)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+            let g_vals: Vec<u16> = if gated {
+                (0..q_len)
+                    .map(|_| f32_to_f16(rand_f(&mut seed, 2.0)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let q_bytes = q_len * 2;
+            let gate_off = ((q_bytes + 127) & !127) as u32;
+            let qb = dev
+                .alloc(
+                    0,
+                    round_4k(if gated {
+                        gate_off as usize + q_bytes
+                    } else {
+                        q_bytes
+                    }),
+                )
+                .unwrap();
+            write_u16_buf(&qb, 0, &q_vals);
+            if gated {
+                write_u16_buf(&qb, gate_off as usize, &g_vals);
+            }
+
+            let kv_ref_stride = c.nkv * d;
+            let k_f16_all: Vec<u16> = (0..c.hkv * kv_ref_stride)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+            let v_f16_all: Vec<u16> = (0..c.hkv * kv_ref_stride)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+
+            let (kv_head_stride, kvb, v_off, k_ref, v_ref) = if kv_q8 {
+                let row_b = crate::attn_kv_q8_row_bytes(d as u32) as usize;
+                let stride_b =
+                    crate::attn_kv_q8_head_stride_bytes(c.kv_stride_tok as u32, d as u32) as usize;
+                let kv_bytes = (c.hkv - 1) * stride_b + c.nkv * row_b;
+                let v_off = ((kv_bytes + 127) & !127) as u32;
+                let kvb = dev.alloc(0, round_4k(v_off as usize + kv_bytes)).unwrap();
+                let mut k_deq = vec![0u16; c.hkv * kv_ref_stride];
+                let mut v_deq = vec![0u16; c.hkv * kv_ref_stride];
+                for hi in 0..c.hkv {
+                    let (kq, kd) = quantize_q8_0_rows(
+                        &k_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                        d,
+                    );
+                    let (vq, vd) = quantize_q8_0_rows(
+                        &v_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                        d,
+                    );
+                    k_deq[hi * kv_ref_stride..(hi + 1) * kv_ref_stride].copy_from_slice(&kd);
+                    v_deq[hi * kv_ref_stride..(hi + 1) * kv_ref_stride].copy_from_slice(&vd);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            kq.as_ptr(),
+                            kvb.ptr.add(hi * stride_b),
+                            kq.len(),
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            vq.as_ptr(),
+                            kvb.ptr.add(v_off as usize + hi * stride_b),
+                            vq.len(),
+                        );
+                    }
+                }
+                (stride_b as u32, kvb, v_off, k_deq, v_deq)
+            } else {
+                let stride_e = c.kv_stride_tok * d;
+                let kv_bytes = ((c.hkv - 1) * stride_e + c.nkv * d) * 2;
+                let v_off = ((kv_bytes + 127) & !127) as u32;
+                let kvb = dev.alloc(0, round_4k(v_off as usize + kv_bytes)).unwrap();
+                for hi in 0..c.hkv {
+                    write_u16_buf(
+                        &kvb,
+                        hi * stride_e * 2,
+                        &k_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                    );
+                    write_u16_buf(
+                        &kvb,
+                        v_off as usize + hi * stride_e * 2,
+                        &v_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                    );
+                }
+                (stride_e as u32, kvb, v_off, k_f16_all, v_f16_all)
+            };
+
+            let t_out = if out_tiles { (c.nq + 31) & !31 } else { c.nq };
+            let ob = dev.alloc(0, round_4k(t_out * c.hq * d * 2)).unwrap();
+            unsafe { std::ptr::write_bytes(ob.ptr, 0xaa, ob.len) };
+
+            let params = AttnParams {
+                q_slot: qb.slot,
+                q_off: 0,
+                kv_slot: kvb.slot,
+                k_off: 0,
+                v_off,
+                o_slot: ob.slot,
+                o_off: 0,
+                gate_off: if gated { gate_off } else { ATTN_GATE_NONE },
+                nq: c.nq as u32,
+                nkv: c.nkv as u32,
+                hq: c.hq as u32,
+                hkv: c.hkv as u32,
+                q_pos0: c.q_pos0 as u32,
+                kv_head_stride_elems: kv_head_stride,
+                scale_f32_bits: scale.to_bits(),
+                flags: c.flags,
+                head_dim: d as u32,
+            };
+
+            // Warmup + 5 timed runs
+            let _ = dev.attn(0, &params).unwrap();
+            let mut dsp_us_runs = Vec::new();
+            let mut wall_ms_runs = Vec::new();
+            let mut last_st = GemmStats::default();
+            for _ in 0..5 {
+                let st = dev.attn(0, &params).unwrap();
+                dsp_us_runs.push(st.dsp_us);
+                wall_ms_runs.push(st.wall_s * 1e3);
+                last_st = st;
+            }
+            dsp_us_runs.sort_unstable();
+            wall_ms_runs.sort_by(|a, b| a.total_cmp(b));
+            let med_dsp_ms = dsp_us_runs[2] as f64 / 1e3;
+            let min_dsp_ms = dsp_us_runs[0] as f64 / 1e3;
+            let med_wall_ms = wall_ms_runs[2];
+
+            let total_pairs: u64 = (0..c.nq)
+                .map(|t| if causal { (c.q_pos0 + t + 1).min(c.nkv) } else { c.nkv } as u64)
+                .sum();
+            let flops = 4.0 * (c.hq as f64) * (d as f64) * (total_pairs as f64);
+            let tflops = flops / (med_dsp_ms * 1e9);
+
+            let raw_o = read_u16_buf(&ob, 0, t_out * c.hq * d);
+            let nkt = c.hq * (d / 32);
+            if out_tiles {
+                for t in c.nq..t_out {
+                    for h in 0..c.hq {
+                        for dim in 0..d {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            let v = raw_o[(rt * nkt + kt) * 1024 + tile_idx(t % 32, dim % 32)];
+                            assert_eq!(v, 0, "non-zero pad row at t={t} h={h} dim={dim}");
+                        }
+                    }
+                }
+            }
+            let mut check_tokens: Vec<usize> = if c.nq <= 32 {
+                (0..c.nq).collect()
+            } else {
+                let step = c.nq / 16;
+                let mut v: Vec<usize> = (0..c.nq).step_by(step).collect();
+                if *v.last().unwrap() != c.nq - 1 {
+                    v.push(c.nq - 1);
+                }
+                v
+            };
+            check_tokens.sort_unstable();
+            check_tokens.dedup();
+            let mut got_f32 = Vec::with_capacity(check_tokens.len() * c.hq * d);
+            let mut exp_f32 = Vec::with_capacity(check_tokens.len() * c.hq * d);
+            for &t in &check_tokens {
+                let ref_t = ref_attn_token_d(
+                    &q_vals,
+                    if gated { Some(&g_vals) } else { None },
+                    &k_ref,
+                    &v_ref,
+                    c.nq,
+                    c.nkv,
+                    c.hq,
+                    c.hkv,
+                    c.q_pos0,
+                    kv_ref_stride,
+                    d,
+                    scale,
+                    causal,
+                    t,
+                );
+                exp_f32.extend_from_slice(&ref_t);
+                for h in 0..c.hq {
+                    for dim in 0..d {
+                        let bits = if out_tiles {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            raw_o[(rt * nkt + kt) * 1024 + tile_idx(t % 32, dim % 32)]
+                        } else {
+                            raw_o[(t * c.hq + h) * d + dim]
+                        };
+                        got_f32.push(f16_to_f32(bits));
+                    }
+                }
+            }
+            let (cos, max_abs, mean_abs) = compare_metrics(&got_f32, &exp_f32);
+            let hmx_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.hmx_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let s1_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.deq_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let mhz = if last_st.dsp_us > 0 {
+                last_st.pcycles as f64 / last_st.dsp_us as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[Wave10B] {:38} | cos={:.7} max_abs={:.5} mean_abs={:.6} | dsp={:.3}ms (min {:.3}ms) wall={:.3}ms | {:.2} TFLOPS | R={} Ck={} HMX={:.1}% S1={:.1}% {:.0}MHz steps={}",
+                c.name, cos, max_abs, mean_abs, med_dsp_ms, min_dsp_ms, med_wall_ms, tflops, last_st.r, last_st.c, hmx_pct, s1_pct, mhz, last_st.steps
+            );
+            assert!(
+                cos >= c.min_cos,
+                "{}: cos {:.7} < {:.5}",
+                c.name,
+                cos,
+                c.min_cos
+            );
+
             dev.free_last(ob).unwrap();
             dev.free_last(kvb).unwrap();
             dev.free_last(qb).unwrap();

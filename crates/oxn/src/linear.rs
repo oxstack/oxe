@@ -598,6 +598,14 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// True if the underlying backend advertises `OXN_CAP_ATTN_V2` (Wave 10B: `ATTN_F_KV_Q8` + `D=256`).
+    pub fn supports_attn_v2(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.be.supports_attn_v2())
+            .unwrap_or(false)
+    }
+
     /// Fused in-VTCM HyperConnections chain: `Y = SiLU(scale * (X * W_down^T)) * W_up^T`.
     /// Returns an `NpuOut` with the exact `ycol=1` layout produced by [`NpuCtx::run`].
     pub fn run_hc_chain(

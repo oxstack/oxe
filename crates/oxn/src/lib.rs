@@ -84,7 +84,9 @@ pub const HC_CAP_OUT_ACT: u32 = 1 << 9;
 pub const CAP_GEMM_SWIGLU: u32 = 1 << 10;
 pub const MOE_CAP_GATHER_ROWS: u32 = 1 << 11;
 pub const CAP_ATTN: u32 = 1 << 12;
-pub const CAPS_ALL: u32 = 0x1fff;
+/// Wave 10B: `ATTN_F_KV_Q8` Q8_0 KV cache dequantization, `head_dim = 256`, and `Bk = 256` HMX tiling.
+pub const CAP_ATTN_V2: u32 = 1 << 13;
+pub const CAPS_ALL: u32 = 0x3fff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -98,20 +100,44 @@ pub const HC_MAX_M: u32 = 512;
 pub const BATCH_MAX: u32 = 64;
 pub const BATCH_F_KNOWN: u32 = 0;
 
-/// `OXN_OP_ATTN` (Wave 10 Hexagon v73 HMX FlashAttention-2) flags & constants
+/// `OXN_OP_ATTN` (Wave 10/10B Hexagon v73 HMX FlashAttention-2) flags & constants
 /// (`npu/oxn/common/oxn_proto.h`, `npu/oxn/common/oxn_attn_check.h`).
 pub const ATTN_F_CAUSAL: u32 = 0x01;
 pub const ATTN_F_GATED: u32 = 0x02;
-/// Reserved for future Q8 KV cache support; currently rejected by validation.
+/// Wave 10B: K and V are stored as contiguous ggml `block_q8_0` rows (`34 B` per 32 elements:
+/// `136 B/row` for `D = 128`, `272 B/row` for `D = 256`), dequantized into FP16 HMX tiles in VTCM.
+/// When set, `AttnParams::kv_head_stride_elems` specifies the KV-head stride in **bytes**
+/// (`>= nkv * attn_kv_q8_row_bytes(head_dim)`, multiple of `128`). Requires [`CAP_ATTN_V2`].
 pub const ATTN_F_KV_Q8: u32 = 0x04;
 /// Write FP16 output directly in HMX activation tile layout `[align_up(Nq,32)/32][Hq*(D/32)]`
 /// with exact `0.0` row padding in `[Nq, T_pad)` for zero-copy `OXN_OP_BATCH` chaining into `out_proj`.
 pub const ATTN_F_OUT_HMX_TILES: u32 = 0x08;
-/// Use degree-3 minimax polynomial for `exp(x)` on HVX (slightly faster, ~10-bit mantissa).
+/// Use degree-3 minimax polynomial for `exp(x)` on HVX (Wave 10B uses lossless 0.22-ULP deg-3 by default).
 pub const ATTN_F_FAST_EXP: u32 = 0x10;
-pub const ATTN_F_KNOWN: u32 = ATTN_F_CAUSAL | ATTN_F_GATED | ATTN_F_OUT_HMX_TILES | ATTN_F_FAST_EXP;
+pub const ATTN_F_KNOWN: u32 =
+    ATTN_F_CAUSAL | ATTN_F_GATED | ATTN_F_KV_Q8 | ATTN_F_OUT_HMX_TILES | ATTN_F_FAST_EXP;
 pub const ATTN_GATE_NONE: u32 = 0xffff_ffff;
 pub const ATTN_HEAD_DIM_SUPPORTED: u32 = 128;
+pub const ATTN_HEAD_DIM_256: u32 = 256;
+pub const ATTN_Q8_BLK_BYTES: u32 = 34;
+
+/// True when `head_dim` is supported by Wave 10B `OXN_OP_ATTN` (`128` or `256`).
+#[inline]
+pub const fn attn_head_dim_supported(head_dim: u32) -> bool {
+    head_dim == ATTN_HEAD_DIM_SUPPORTED || head_dim == ATTN_HEAD_DIM_256
+}
+
+/// Bytes per `Q8_0` K/V row for `head_dim` (`136` for `D = 128`, `272` for `D = 256`).
+#[inline]
+pub const fn attn_kv_q8_row_bytes(head_dim: u32) -> u32 {
+    (head_dim / 32) * ATTN_Q8_BLK_BYTES
+}
+
+/// 128-byte-aligned head stride in bytes for `ATTN_F_KV_Q8` given `nkv_stride_tok` rows per KV head.
+#[inline]
+pub const fn attn_kv_q8_head_stride_bytes(nkv_stride_tok: u32, head_dim: u32) -> u32 {
+    (nkv_stride_tok * attn_kv_q8_row_bytes(head_dim) + 127) & !127
+}
 
 /// Strongly-typed bitflags for [`AttnParams::flags`].
 #[repr(transparent)]
@@ -172,18 +198,23 @@ impl std::ops::BitAnd for AttnFlags {
 
 /// Parameters for `OXN_OP_ATTN = 19` (Hexagon v73 HMX FlashAttention-2).
 ///
-/// ## Tensor Layouts (all IEEE binary16 FP16, all DDR byte offsets 128-byte aligned)
-/// Let `gqa = hq / hkv` and `d = head_dim` (currently `128`):
+/// ## Tensor Layouts (all DDR byte offsets 128-byte aligned)
+/// Let `gqa = hq / hkv` and `d = head_dim` (`128` for Wave 10A/10B, `256` with [`CAP_ATTN_V2`]):
 /// - **Q** (`q_slot`, `q_off`): `[hkv, nq, gqa, d]` row-major FP16.
 ///   Element `(hkv_i, t, g, dim)` (query head `h = hkv_i * gqa + g`, token `t`) is at
 ///   FP16 index `((hkv_i * nq + t) * gqa + g) * d + dim`.
 /// - **Gate** (`q_slot`, `gate_off`, when [`AttnFlags::GATED`] is set; else [`ATTN_GATE_NONE`]):
 ///   Same `[hkv, nq, gqa, d]` row-major FP16 layout as Q. Fused epilogue computes
-///   `O *= sigmoid(gate)` in FP32 before FP16 conversion.
-/// - **K, V** (`kv_slot`, `k_off` / `v_off`): `[hkv, kv_stride_tok, d]` row-major FP16, where
-///   consecutive KV heads are `kv_head_stride_elems` FP16 elements apart
-///   (`>= nkv * d`, multiple of 64 so every KV head is 128-byte aligned).
-///   Element `(hkv_i, j, dim)` is at FP16 index `hkv_i * kv_head_stride_elems + j * d + dim`.
+///   `O *= sigmoid(gate)` before storing FP16 output.
+/// - **K, V** (`kv_slot`, `k_off` / `v_off`):
+///   - When [`AttnFlags::KV_Q8`] is **not** set: `[hkv, kv_stride_tok, d]` row-major FP16, where
+///     consecutive KV heads are `kv_head_stride_elems` FP16 elements apart
+///     (`>= nkv * d`, multiple of 64 so every KV head is 128-byte aligned).
+///     Element `(hkv_i, j, dim)` is at FP16 index `hkv_i * kv_head_stride_elems + j * d + dim`.
+///   - When [`AttnFlags::KV_Q8`] **is** set (requires [`CAP_ATTN_V2`]): `[hkv, nkv]` rows of ggml
+///     `block_q8_0` (`34 B` per 32 elements: `136 B/row` for `d = 128`, `272 B/row` for `d = 256`).
+///     `kv_head_stride_elems` carries the KV-head stride in **bytes**
+///     (`>= nkv * attn_kv_q8_row_bytes(d)`, multiple of 128).
 /// - **O** (`o_slot`, `o_off`):
 ///   - When [`AttnFlags::OUT_HMX_TILES`] is **not** set: row-major FP16 `[nq, hq, d]`
 ///     (`((t * hq + h) * d + dim)`).
@@ -848,6 +879,11 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_ATTN` (`OXN_OP_ATTN = 19`, bit 12).
     fn supports_attn(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_ATTN_V2` (Wave 10B:
+    /// `ATTN_F_KV_Q8` + `head_dim = 256` + `Bk = 256`, bit 13).
+    fn supports_attn_v2(&mut self) -> bool {
         false
     }
     /// Switch VTCM+HMX resource mode on `session` (`hold == true` => `OXN_RES_HOLD`,

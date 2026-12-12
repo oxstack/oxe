@@ -67,7 +67,8 @@ enum oxn_op {
 #define OXN_CAP_GEMM_SWIGLU          (1u << 10) /* OXN_GF_SWIGLU fused gate+up HVX SwiGLU epilogue */
 #define OXN_CAP_MOE_GATHER_ROWS      (1u << 11) /* OXN_MOE_F_GATHER_ROWS DSP-side row gather */
 #define OXN_CAP_ATTN                 (1u << 12) /* OXN_OP_ATTN HMX FlashAttention-2 */
-#define OXN_CAPS_ALL                 0x1fffu
+#define OXN_CAP_ATTN_V2              (1u << 13) /* Wave 10B: ATTN_F_KV_Q8 + head_dim=256 + Bk=256 */
+#define OXN_CAPS_ALL                 0x3fffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -188,13 +189,17 @@ enum oxn_err {
 };
 
 /* OXN_OP_ATTN (op 19) FlashAttention-2 tensor layouts & arguments:
- *   GQA = Hq / Hkv. All tensors are IEEE binary16 (fp16), all DDR offsets 128-byte aligned.
+ *   GQA = Hq / Hkv, D in {128, 256}. All DDR offsets 128-byte aligned.
  *   - Q    (q_slot, q_off):     [Hkv, Nq, GQA, D] row-major fp16 (contiguous per KV-head & token block).
  *                               Element (hkv, t, g, d) -> ((hkv*Nq + t)*GQA + g)*D + d.
  *   - Gate (q_slot, gate_off):  [Hkv, Nq, GQA, D] row-major fp16 when ATTN_F_GATED is set (else 0xFFFFFFFF).
- *                               Fused epilogue: O[t, h, d] *= sigmoid(gate[hkv, t, g, d]) in fp32.
- *   - K, V (kv_slot, k_off/v_off): [Hkv, kv_head_stride_elems/D, D] row-major fp16; consecutive KV heads
- *                               are kv_head_stride_elems fp16 elements apart (>= Nkv*D, multiple of 64).
+ *                               Fused epilogue: O[t, h, d] *= sigmoid(gate[hkv, t, g, d]).
+ *   - K, V (kv_slot, k_off/v_off):
+ *                               When ATTN_F_KV_Q8 == 0: [Hkv, kv_stride_tok, D] row-major fp16; consecutive
+ *                               KV heads are kv_head_stride_elems fp16 elements apart (>= Nkv*D, multiple of 64).
+ *                               When ATTN_F_KV_Q8 != 0: [Hkv, Nkv] rows of ggml block_q8_0 ((D/32)*34 bytes/row:
+ *                               136 B for D=128, 272 B for D=256); OXN_ATTN_KV_STRIDE is the head stride in
+ *                               BYTES (>= Nkv * row_bytes, multiple of 128).
  *   - O    (o_slot, o_off):     When ATTN_F_OUT_HMX_TILES == 0: row-major fp16 [Nq, Hq, D].
  *                               When ATTN_F_OUT_HMX_TILES != 0: HMX fp16 activation tiles
  *                               [align_up(Nq, 32)/32][Hq*(D/32)] (zero-padded rows [Nq, T_pad)),
@@ -211,18 +216,18 @@ enum {
     OXN_ATTN_GATE_OFF,
     OXN_ATTN_NQ_NKV,      /* (Nq & 0xffff) | ((Nkv & 0xffff) << 16) */
     OXN_ATTN_HEADS_POS0,  /* (Hq & 0xff) | ((Hkv & 0xff) << 8) | ((q_pos0 & 0xffff) << 16) */
-    OXN_ATTN_KV_STRIDE,   /* kv_head_stride_elems */
+    OXN_ATTN_KV_STRIDE,   /* fp16: kv_head_stride_elems; ATTN_F_KV_Q8: kv_head_stride_bytes */
     OXN_ATTN_SCALE_BITS,  /* f32 bits of attention scale (1.0f / sqrtf(D)) */
     OXN_ATTN_FLAGS,       /* OXN_ATTN_F_* */
-    OXN_ATTN_HEAD_DIM,    /* D (currently 128) */
+    OXN_ATTN_HEAD_DIM,    /* D in {128, 256} */
     OXN_ATTN_NARGS
 };
 #define OXN_ATTN_F_CAUSAL        0x01u
 #define OXN_ATTN_F_GATED         0x02u
-#define OXN_ATTN_F_KV_Q8         0x04u /* reserved for future Q8 KV cache; currently rejected */
+#define OXN_ATTN_F_KV_Q8         0x04u /* Q8_0 K/V rows (34 B per 32 elms); KV_STRIDE in bytes (%128 == 0) */
 #define OXN_ATTN_F_OUT_HMX_TILES 0x08u
 #define OXN_ATTN_F_FAST_EXP      0x10u
-#define OXN_ATTN_F_KNOWN         (OXN_ATTN_F_CAUSAL | OXN_ATTN_F_GATED | OXN_ATTN_F_OUT_HMX_TILES | OXN_ATTN_F_FAST_EXP)
+#define OXN_ATTN_F_KNOWN         (OXN_ATTN_F_CAUSAL | OXN_ATTN_F_GATED | OXN_ATTN_F_KV_Q8 | OXN_ATTN_F_OUT_HMX_TILES | OXN_ATTN_F_FAST_EXP)
 #define OXN_ATTN_GATE_NONE       0xffffffffu
 
 struct oxn_cmd {
