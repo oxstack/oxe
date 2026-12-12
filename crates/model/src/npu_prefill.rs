@@ -11723,6 +11723,9 @@ mod tests {
         // forcing `dual_microbatch = Some(true)`!
         let toks: Vec<u32> = (0..512).map(|i| ((i * 37 + 13) % 64) as u32).collect();
 
+        // Wave 9 0-ULP bit-identity compares CPU attention in DualPipe vs Cross-Layer DualPipe;
+        // pin Wave 10 HMX attention off so both arms execute the same CPU attention path.
+        let _attn_off = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
         let mk_npu = |dual_override: Option<bool>| -> Engine<'_> {
             let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt.clone()).unwrap();
             eng.set_dual_microbatch(dual_override);
@@ -12314,6 +12317,7 @@ mod tests {
         );
 
         // 2b. Multi-wave DualPipe (`n = 512`, non-vk DualPipe + vk_dual Cross-Layer DualPipe + LayerWindowCache!)
+        let _attn_off = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
         let toks512: Vec<u32> = (0..512).map(|i| ((i * 41 + 9) % 64) as u32).collect();
         let eng_g_d = mk_eng(oxn::CAPS_ALL, Some(true));
         let eng_g_vk = mk_eng(oxn::CAPS_ALL, None);
