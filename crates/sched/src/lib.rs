@@ -584,7 +584,7 @@ impl DetachedPool {
                                 dd.sleepers.fetch_add(1, SeqCst);
                                 s = dd.state.load(SeqCst);
                                 while s != 1 && s != 3 {
-                                    g = dd.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
+                                    g = dd.cv.wait(g).unwrap();
                                     s = dd.state.load(SeqCst);
                                 }
                                 dd.sleepers.fetch_sub(1, SeqCst);
@@ -659,7 +659,7 @@ impl Team for DetachedPool {
                     let mut g = d.lock.lock().unwrap();
                     d.sleepers.fetch_add(1, SeqCst);
                     while d.state.load(SeqCst) != 2 {
-                        g = d.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
+                        g = d.cv.wait(g).unwrap();
                     }
                     d.sleepers.fetch_sub(1, SeqCst);
                     drop(g);

@@ -324,6 +324,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TEST_THREADS", Kind::Any),
     ("OXE_URING_SQPOLL", Kind::Any),
     ("OXE_VK_ATTN", Kind::Any),
+    ("OXE_VK_VERIFY", Kind::Any),
     ("OXE_VK_DUAL_UA_PERMILLE", Kind::Any),
     ("OXE_VK_DUAL_UB_PERMILLE", Kind::Any),
     ("OXE_VK_QSA", Kind::Any),

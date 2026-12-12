@@ -116,8 +116,9 @@ Hexagon v73 NPU kernel once via `tools/setup-hexagon-npu.sh --download` (optiona
 clock tuning via `sudo tools/snapdragon-perf-tune.sh --apply`) and pass
 `--oxe-npu-prefill device --ubatch-size 2048` (`309–424 tok/s` prefill across Snapdragon X Plus /
 X Elite). For `MiniCPM5-15B-A2.5B` and `Nanbeige4.3-3B`, place `MiniCPM5-15B-A2.5B-DSpark.gguf` or
-`Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` alongside the base GGUF and set `OXE_VK_ATTN=1` alongside
-`--oxe-npu-prefill device --ubatch-size 2048`.
+`Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` alongside the base GGUF and pass
+`--oxe-npu-prefill device --ubatch-size 2048` (`OXE_NPU_ATTN=auto` and `OXE_VK_ATTN=auto` are
+enabled automatically out of the box while keeping `:strict` speculative verify 100% on CPU).
 
 Verified across both the Lenovo IdeaCentre Mini 01Q8X10 (8-core Snapdragon X Plus X1P42100,
 32 GiB) and Lenovo Yoga Slim 7x (12-core Snapdragon X Elite X1E80100, 32 GiB) on Omarchy Linux

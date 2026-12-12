@@ -559,7 +559,7 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     if let Some(ub) = p.ubatch {
         arguments.extend(["--ubatch-size".into(), ub.to_string()]);
     } else if resolved_npu.is_some() {
-        arguments.extend(["--ubatch-size".into(), "1024".into()]);
+        arguments.extend(["--ubatch-size".into(), "2048".into()]);
     }
     if kv != KvType::F16 {
         arguments.extend([

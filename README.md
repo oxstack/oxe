@@ -320,19 +320,24 @@ Linux aarch64:
    cargo build --release --locked -p server --bin oxe-server --features flash,flash-npu-device
    ```
 
-   Add `--oxe-npu-prefill device` and the companion lossless drafter (`--draft-model`) to your
-   models in `~/.config/oxe/models.toml`, along with an `[environment]` table (since `oxe serve`
-   clears ambient environment variables when spawning `oxe-server`):
+   `oxe models add` automatically wires `--oxe-npu-prefill auto`, `--ubatch-size 2048`, and any
+   companion lossless drafter (`--draft-model`), and `oxe serve` automatically injects
+   `OXN_ATTENDED=1`, `FASTRPC_LIB`, and `DSP_LIBRARY_PATH` plus enables Wave 10 HMX
+   FlashAttention-2 (`OXE_NPU_ATTN=auto`) and Adreno Vulkan prefill (`OXE_VK_ATTN=auto`) out of
+   the box while keeping `:strict` speculative verify 100% on CPU for bit-exact parity. To pin
+   the full configuration explicitly in `~/.config/oxe/models.toml` (including side-by-side
+   `:fast` and `:turbo` aliases):
 
    ```toml
    [environment]
    OXN_ATTENDED = "1"
    FASTRPC_LIB = "/usr/lib/libcdsprpc.so"
    DSP_LIBRARY_PATH = "/home/YOUR_USER/.local/lib/oxe/dsp;/usr/share/qcom/hexagon/v73"
-   OXE_VK_ATTN = "1"
 
    [models.qwen4-35b-a3b-local]
    model = "/path/to/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+   fast_mode = true
+   turbo_mode = true
    arguments = [
      "--engine", "qwen4",
      "--draft-model", "/path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf",
@@ -347,6 +352,8 @@ Linux aarch64:
 
    [models.minicpm5-15b-local]
    model = "/path/to/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
+   fast_mode = true
+   turbo_mode = true
    arguments = [
      "--draft-model", "/path/to/MiniCPM5-15B-A2.5B-DSpark.gguf",
      "--ctx-size", "65536",
