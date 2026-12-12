@@ -351,6 +351,7 @@ impl FusedRun {
             ml: self.ml.ptr(),
             out: self.out.ptr(),
             out_ls: NHEAD * HD,
+            fast_max_mid_chunks: 0,
         }
     }
 

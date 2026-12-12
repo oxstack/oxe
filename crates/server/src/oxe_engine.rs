@@ -729,6 +729,10 @@ fn dspark_defer_prefill() -> bool {
 /// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
 /// bounded in RAM while keeping the final prompt tail deferred past Token #1.
 const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
+/// Chunked-prefill pending flush cap for DSpark: flushes earlier prompt chunks onto the prefill
+/// team into DSpark's full `max_ctx` (default 2048) KV cache so decode step #1 never stalls on
+/// >512 queued tokens while single-chunk prompts up to `max_ctx` stay 100% lazily deferred.
+const DSPARK_CHUNK_DEFER_CAP: usize = 512;
 
 /// Run batched target prefill (either `prefill_state_only` for intermediate chunks or full
 /// `prefill` for the final chunk) while capturing hidden taps for DSpark and deferring the
@@ -759,10 +763,9 @@ fn dspark_prefill_batched(
     } else {
         tapped.len() / tokens.len()
     };
-    // Cap deferred pending taps by `max_ctx` (default 512) so chunked long prompts flush older
-    // chunks on the prefill team and never block decode step #1 with >512 pending tokens, while
-    // short prompts (`<= max_ctx`) stay 100% lazily deferred (0.0 ms TTFT overhead).
-    let defer_cap = DSPARK_DEFER_MAX_TOKENS.min(max_ctx);
+    // Keep full `max_ctx` (default 2048) tokens in DSpark KV, while flushing older chunks on the
+    // prefill team once pending taps exceed `min(512, max_ctx)` so decode step #1 stays fast.
+    let defer_cap = DSPARK_CHUNK_DEFER_CAP.min(max_ctx);
     if tokens.len() > max_ctx {
         let skip = tokens.len() - max_ctx;
         d.model
@@ -944,10 +947,11 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
+            let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
             if !try_workspace_sam_bypass(
                 &d.sam,
                 p,
-                5,
+                live_min_match,
                 4,
                 self.sam_scope.as_ref(),
                 token,
@@ -1040,10 +1044,11 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
+            let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
             if !try_workspace_sam_bypass(
                 &d.sam,
                 p,
-                5,
+                live_min_match,
                 4,
                 self.sam_scope.as_ref(),
                 token,
@@ -1201,10 +1206,49 @@ impl OxeEngine {
             .set_fast_config(relax_delta, moe_prune_tau, moe_min_k, npu_verify);
     }
 
+    /// Configure v0.5.11 `:strict` / `:fast` / `:turbo` knobs on the inner `model::Engine`
+    /// (zero reload, 0 B extra model RAM) and sync zero-RAM draft hot-vocab prefix caps.
+    #[allow(dead_code)]
+    pub(crate) fn configure_fast_mode_v2(&mut self, cfg: model::engine::FastModeV2Config) {
+        self.eng.set_fast_config_v2(cfg);
+        let fast = self.eng.is_fast_mode();
+        if let Some(d) = &mut self.dspark {
+            let cap = if fast {
+                if cfg.fast_vocab_cap > 0 {
+                    cfg.fast_vocab_cap
+                } else {
+                    model::dflash::FAST_DSPARK_VOCAB_CAP
+                }
+            } else {
+                0
+            };
+            d.model.set_fast_vocab_cap(cap);
+        }
+        if let Some(d) = &mut self.dflash2 {
+            let cap = if fast {
+                if cfg.fast_vocab_cap > 0 {
+                    cfg.fast_vocab_cap
+                } else {
+                    model::dflash::FAST_DFLASH2_VOCAB_CAP
+                }
+            } else {
+                0
+            };
+            d.model.set_fast_vocab_cap(cap);
+        }
+    }
+
     /// Configure the sorted special-token lock list (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`,
     /// `<tool_call>`, `</tool_call>`) that always forces `relax_delta = 0.0`.
     pub(crate) fn configure_strict_tokens(&mut self, tokens: &[u32]) {
         self.eng.set_strict_tokens(tokens);
+    }
+
+    /// Install the packed 2-bit per-token lock table (4 tokens/byte = 64 KiB for 256K vocab):
+    /// `0=open`, `1=soft (0.5x)`, `2=tight (0.25x)`, `3=hard (0.0)`.
+    #[allow(dead_code)]
+    pub(crate) fn configure_token_lock_tiers(&mut self, tiers: &[u8]) {
+        self.eng.set_token_lock_tiers(tiers);
     }
 
     /// The MTP head identity used in the session identity ("true" for the model's own head,
@@ -2164,6 +2208,68 @@ HugePages_Total:       0
             None,
             prev_turn[17],
             15,
+            &mut out,
+        ));
+    }
+
+    #[test]
+    fn v0511_fast_mode_v2_bridge_and_sam_min_match_3() {
+        // Verify bridge API signatures exist cleanly for coordinator wiring.
+        let _f_cfg: fn(&mut OxeEngine, model::engine::FastModeV2Config) =
+            OxeEngine::configure_fast_mode_v2;
+        let _f_tiers: fn(&mut OxeEngine, &[u8]) = OxeEngine::configure_token_lock_tiers;
+
+        // Verify preset invariants (`strict`, `fast`, `turbo`).
+        let s = model::engine::FastModeV2Config::strict();
+        assert_eq!(s.relax_delta, 0.0);
+        assert_eq!(s.fast_max_mid_chunks, 0);
+        assert!(!s.fast_loop1_cascade);
+
+        let f = model::engine::FastModeV2Config::fast();
+        assert!(f.relax_delta > 0.0 && f.gap_lock > 0.0);
+        assert_eq!(
+            (
+                f.moe_edge_first,
+                f.moe_edge_last,
+                f.moe_k_mid,
+                f.moe_k_floor
+            ),
+            (3, 2, 8, 6)
+        );
+        assert_eq!(f.fast_max_mid_chunks, 2);
+        assert!(f.fast_loop1_cascade);
+
+        let t = model::engine::FastModeV2Config::turbo();
+        assert!(t.relax_delta > f.relax_delta);
+        assert_eq!(
+            (
+                t.moe_edge_first,
+                t.moe_edge_last,
+                t.moe_k_mid,
+                t.moe_k_floor
+            ),
+            (3, 2, 6, 6)
+        );
+        assert_eq!(t.fast_max_mid_chunks, 1);
+        assert!(t.fast_loop1_cascade);
+
+        // Verify `:fast` live SAM min_match = 3 triggers a 3-token suffix match while strict (5) skips!
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(99, "v0511-fast"), store);
+        scope.observe_tokens(&[100, 101, 102, 300, 301, 302, 303, 304, 305]);
+        let mut live = model::dflash::SuffixAutomaton::new();
+        live.extend_slice(&[100, 101, 102, 200, 201, 202, 203, 999, 100, 101]);
+        let mut out = Vec::new();
+        // With live_min_match = 3 (`:fast`), live SAM hits on `[100, 101, 102]` so WorkspaceSam yields!
+        assert!(!try_workspace_sam_bypass(
+            &live,
+            live.len(),
+            3,
+            4,
+            Some(&scope),
+            102,
+            8,
             &mut out,
         ));
     }

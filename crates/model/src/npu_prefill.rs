@@ -2803,12 +2803,14 @@ impl Prefill {
                         single_ids.entry(q).or_insert(blk);
                         single_ids.entry(out).or_insert(blk);
                         // On pure-dense models (e.g. Nanbeige4.3-3B) with Wave 5 native quant or
-                        // W8A8 (`OXN_W8A8=auto`), place `attn_k`/`attn_v` on NPU for batched
-                        // QKV (`OXN_OP_BATCH`) whenever native Q6_K dense FFN slabs aren't
-                        // reserving 19+ of the 32 per-PD FastRPC mapping slots.
+                        // W8A8 (`OXN_W8A8=auto`), place `attn_k`/`attn_v` alongside `attn_q` on the
+                        // same session so `OXN_OP_BATCH` batches Q+K+V cleanly in both prefill and
+                        // verify whenever per-session FastRPC slot pressure permits (`<= 8` blocks/PD).
                         if !plan.desc.has_moe_ffn()
                             && (native_quant_ok || w8a8_active)
-                            && (dense_q6k_plan.is_none() || cfg.dense_verify || n_phys_blocks <= 4)
+                            && (dense_q6k_plan.is_none()
+                                || cfg.dense_verify
+                                || n_phys_blocks.div_ceil(ns) <= 8)
                         {
                             single_ids.entry(k).or_insert(blk);
                             single_ids.entry(v).or_insert(blk);

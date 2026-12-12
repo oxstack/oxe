@@ -25,6 +25,10 @@ pub const VK_ATTN_VERIFY_MIN_KV: usize = 4096;
 pub const VK_ATTN_VERIFY_MIN_KV_ZEROCOPY: usize = 2048;
 /// Minimum speculative verify batch length (`T`) for `OXE_VK_ATTN=auto`.
 pub const VK_ATTN_VERIFY_MIN_T: usize = 8;
+/// Minimum speculative verify batch length (`T`) for Wave 3 `VK_ATTN_Q8_DP4A` (`KV8`) auto verify.
+pub const VK_ATTN_VERIFY_Q8_MIN_T: usize = 4;
+/// Minimum prefix KV length for Wave 3 `VK_ATTN_Q8_DP4A` (`KV8`) auto verify (`pos >= 2048`).
+pub const VK_ATTN_VERIFY_Q8_MIN_KV: usize = 2048;
 /// Supported head dimension (`D = 128`).
 pub const VK_ATTN_HD: usize = 128;
 /// Supported GQA group tile size (`H / H_kv` may be `6` for Nanbeige4.3-3B or any positive
@@ -5944,6 +5948,8 @@ mod imp {
         mt_is_gqa6: bool,
         mt_kvh_start: usize,
         mt_kvh_count: usize,
+        mt_kvh_cap: usize,
+        mt_shared_kvh_staged: usize,
         mt_shared_kv: bool,
         mt_use_zc_dset: bool,
         mt_zc_q: bool,
@@ -6066,6 +6072,8 @@ mod imp {
                 mt_is_gqa6: false,
                 mt_kvh_start: 0,
                 mt_kvh_count: 0,
+                mt_kvh_cap: 0,
+                mt_shared_kvh_staged: 0,
                 mt_shared_kv: false,
                 mt_use_zc_dset: false,
                 mt_zc_q: false,
@@ -8449,15 +8457,15 @@ mod imp {
 
             let both_kv_zc = zc_k_info.is_some() && zc_v_info.is_some();
             let use_shared = slot == 1 && share_kv_from_slot0 && !both_kv_zc;
+            let mut shared_kvh_staged = 0usize;
             let n_kv_stride = if use_shared {
-                if self.slots[0].mt_kvh_start != kvh_start
-                    || self.slots[0].mt_kvh_count != kvh_count
-                {
+                if self.slots[0].mt_kvh_start != kvh_start || self.slots[0].mt_kvh_cap < kvh_count {
                     for hb in transient_bufs {
                         hb.destroy(&self.f, self.dev);
                     }
                     return Err("vk-attn: slot0 shared KV head range mismatch".into());
                 }
+                shared_kvh_staged = self.slots[0].mt_kvh_count.min(kvh_count);
                 let s0_stride = self.slots[0].last_kv_stride;
                 let need = if !is_q8 || self.use_q8_dp4a {
                     (n_kv + 63) & !63
@@ -8481,12 +8489,20 @@ mod imp {
             };
 
             let need_kv_staging = !use_shared && !both_kv_zc;
+            // When slot 0 starts at head 0 (including hybrid GPU+CPU uA splits), size slot 0's KV
+            // staging bank to full `h_kv` so slot 1 (`uB`) can share the GPU-staged `0..gpu_kvh_a`
+            // heads and only stage `gpu_kvh_a..h_kv` + `[p0+n_a..p0+n)`.
+            let kv_alloc_heads = if slot == 0 && kvh_start == 0 {
+                h_kv
+            } else {
+                kvh_count
+            };
             let need_q14 = is_q8 && self.use_q8_dp4a;
             if let Err(e) = self.ensure_slot_capacity(
                 slot,
                 t,
                 h_sub_pad,
-                kvh_count,
+                kv_alloc_heads,
                 n_kv_stride,
                 need_kv_staging,
                 need_q14,
@@ -8600,6 +8616,8 @@ mod imp {
             s.mt_is_gqa6 = is_gqa6;
             s.mt_kvh_start = kvh_start;
             s.mt_kvh_count = kvh_count;
+            s.mt_kvh_cap = kv_alloc_heads;
+            s.mt_shared_kvh_staged = shared_kvh_staged;
             s.mt_shared_kv = use_shared;
             s.mt_use_zc_dset = any_zc;
             s.mt_zc_q = zc_q_info.is_some();
@@ -8715,33 +8733,94 @@ mod imp {
                     );
                 }
             }
+            let split_shared = s.mt_shared_kv && kv_begin > 0 && s.mt_shared_kvh_staged < kvh_count;
             if !s.mt_zc_k {
-                Self::stage_k_f16_range(
-                    k_base.add(kvh_start * k_head_stride),
-                    k_head_stride,
-                    kv_slot.buf_k.ptr as *mut u16,
-                    kvh_count,
-                    kv_begin,
-                    n_kv,
-                    n_kv_stride,
-                    n_kv_pad,
-                    ith,
-                    nth,
-                );
+                if split_shared {
+                    let sh = s.mt_shared_kvh_staged;
+                    if sh > 0 {
+                        Self::stage_k_f16_range(
+                            k_base.add(kvh_start * k_head_stride),
+                            k_head_stride,
+                            kv_slot.buf_k.ptr as *mut u16,
+                            sh,
+                            kv_begin,
+                            n_kv,
+                            n_kv_stride,
+                            n_kv_pad,
+                            ith,
+                            nth,
+                        );
+                    }
+                    Self::stage_k_f16_range(
+                        k_base.add((kvh_start + sh) * k_head_stride),
+                        k_head_stride,
+                        (kv_slot.buf_k.ptr as *mut u16).add(sh * n_kv_stride * VK_ATTN_HD),
+                        kvh_count - sh,
+                        0,
+                        n_kv,
+                        n_kv_stride,
+                        n_kv_pad,
+                        ith,
+                        nth,
+                    );
+                } else {
+                    Self::stage_k_f16_range(
+                        k_base.add(kvh_start * k_head_stride),
+                        k_head_stride,
+                        kv_slot.buf_k.ptr as *mut u16,
+                        kvh_count,
+                        kv_begin,
+                        n_kv,
+                        n_kv_stride,
+                        n_kv_pad,
+                        ith,
+                        nth,
+                    );
+                }
             }
             if !s.mt_zc_v {
-                Self::stage_v_f16_range(
-                    vt_base.add(kvh_start * VK_ATTN_HD * v_stride),
-                    v_stride,
-                    kv_slot.buf_v.ptr as *mut u16,
-                    kvh_count,
-                    kv_begin,
-                    n_kv,
-                    n_kv_stride,
-                    n_kv_pad,
-                    ith,
-                    nth,
-                );
+                if split_shared {
+                    let sh = s.mt_shared_kvh_staged;
+                    if sh > 0 {
+                        Self::stage_v_f16_range(
+                            vt_base.add(kvh_start * VK_ATTN_HD * v_stride),
+                            v_stride,
+                            kv_slot.buf_v.ptr as *mut u16,
+                            sh,
+                            kv_begin,
+                            n_kv,
+                            n_kv_stride,
+                            n_kv_pad,
+                            ith,
+                            nth,
+                        );
+                    }
+                    Self::stage_v_f16_range(
+                        vt_base.add((kvh_start + sh) * VK_ATTN_HD * v_stride),
+                        v_stride,
+                        (kv_slot.buf_v.ptr as *mut u16).add(sh * VK_ATTN_HD * n_kv_stride),
+                        kvh_count - sh,
+                        0,
+                        n_kv,
+                        n_kv_stride,
+                        n_kv_pad,
+                        ith,
+                        nth,
+                    );
+                } else {
+                    Self::stage_v_f16_range(
+                        vt_base.add(kvh_start * VK_ATTN_HD * v_stride),
+                        v_stride,
+                        kv_slot.buf_v.ptr as *mut u16,
+                        kvh_count,
+                        kv_begin,
+                        n_kv,
+                        n_kv_stride,
+                        n_kv_pad,
+                        ith,
+                        nth,
+                    );
+                }
             }
         }
 
@@ -8849,23 +8928,64 @@ mod imp {
                     );
                 }
             }
-            Self::stage_kv_q8_range(
-                k8_base.add(kvh_start * k8_head_stride),
-                k8_head_stride,
-                v8_base.add(kvh_start * v8_head_stride),
-                v8_head_stride,
-                kv_slot.buf_k.ptr as *mut u8,
-                kv_slot.buf_ks.ptr as *mut u16,
-                kv_slot.buf_v.ptr as *mut u8,
-                kv_slot.buf_vs.ptr as *mut u16,
-                kvh_count,
-                kv_begin,
-                n_kv,
-                kv_stride,
-                kv_pad,
-                ith,
-                nth,
-            );
+            let split_shared = s.mt_shared_kv && kv_begin > 0 && s.mt_shared_kvh_staged < kvh_count;
+            if split_shared {
+                let sh = s.mt_shared_kvh_staged;
+                if sh > 0 {
+                    Self::stage_kv_q8_range(
+                        k8_base.add(kvh_start * k8_head_stride),
+                        k8_head_stride,
+                        v8_base.add(kvh_start * v8_head_stride),
+                        v8_head_stride,
+                        kv_slot.buf_k.ptr as *mut u8,
+                        kv_slot.buf_ks.ptr as *mut u16,
+                        kv_slot.buf_v.ptr as *mut u8,
+                        kv_slot.buf_vs.ptr as *mut u16,
+                        sh,
+                        kv_begin,
+                        n_kv,
+                        kv_stride,
+                        kv_pad,
+                        ith,
+                        nth,
+                    );
+                }
+                Self::stage_kv_q8_range(
+                    k8_base.add((kvh_start + sh) * k8_head_stride),
+                    k8_head_stride,
+                    v8_base.add((kvh_start + sh) * v8_head_stride),
+                    v8_head_stride,
+                    (kv_slot.buf_k.ptr as *mut u8).add(sh * kv_stride * VK_ATTN_HD),
+                    (kv_slot.buf_ks.ptr as *mut u16).add(sh * kv_stride * Q8_0_NBLK),
+                    (kv_slot.buf_v.ptr as *mut u8).add(sh * kv_stride * VK_ATTN_HD),
+                    (kv_slot.buf_vs.ptr as *mut u16).add(sh * kv_stride * Q8_0_NBLK),
+                    kvh_count - sh,
+                    0,
+                    n_kv,
+                    kv_stride,
+                    kv_pad,
+                    ith,
+                    nth,
+                );
+            } else {
+                Self::stage_kv_q8_range(
+                    k8_base.add(kvh_start * k8_head_stride),
+                    k8_head_stride,
+                    v8_base.add(kvh_start * v8_head_stride),
+                    v8_head_stride,
+                    kv_slot.buf_k.ptr as *mut u8,
+                    kv_slot.buf_ks.ptr as *mut u16,
+                    kv_slot.buf_v.ptr as *mut u8,
+                    kv_slot.buf_vs.ptr as *mut u16,
+                    kvh_count,
+                    kv_begin,
+                    n_kv,
+                    kv_stride,
+                    kv_pad,
+                    ith,
+                    nth,
+                );
+            }
         }
 
         /// Non-blocking submit for a prepared + staged slot, called ONLY by `ith == 0` after
@@ -12510,6 +12630,7 @@ mod imp {
                     ml: fml.as_mut_ptr(),
                     out: cpu_f16.as_mut_ptr(),
                     out_ls: h * hd,
+                    fast_max_mid_chunks: 0,
                 };
                 unsafe {
                     fa.chunks_stats_kq_f32_tree(0, 1, &mut scr, None, true, Some(&tr));
@@ -12535,6 +12656,7 @@ mod imp {
                     ml: fml.as_mut_ptr(),
                     out: cpu_q8.as_mut_ptr(),
                     out_ls: h * hd,
+                    fast_max_mid_chunks: 0,
                 };
                 unsafe {
                     fa_q8.chunks_stats_tree(0, 1, &mut scr, None, Some(&tr));

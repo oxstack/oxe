@@ -2841,3 +2841,101 @@ fn v059_vl_large_k_noinline_hoist_bitwise() {
         }
     }
 }
+
+/// v0.5.11: Q6_K `(b, half, sb)` outer / `q=0..4` inner (`nl=2..8`) and single-unpack wide
+/// fused kernel (`nl=9..16`) must match scalar `ggml_gemv_q6_K_8x8_q8_K_generic` bit-for-bit
+/// (0 ULP) across `nl = 1..=16`, covering both hoisted `use_pre` (`nb <= 48`, Nanbeige shapes
+/// `K = 256, 2048, 6144, 10752`) and fallback `!use_pre` (`nb > 48`, `K = 13312`).
+#[test]
+fn v0511_q6k_vl_nlanes_1_to_16_bit_exact_vs_scalar() {
+    let ty = QType::Q6K;
+    let at = ty.act();
+    let mut seed = 0x5110_6666u64;
+    for &(ncols, k) in &[
+        (8usize, 256usize),
+        (24, 512),
+        (32, 2048),
+        (16, 10_752), // Nanbeige ffn_down nb = 42 (<= MAX_PRE_NB)
+        (16, 13_312), // nb = 52 (> MAX_PRE_NB -> exercises !use_pre fallback)
+    ] {
+        seed += 1;
+        let mut rng = Rng::new(seed);
+        let mut rows = random_rows(ty, ncols, k, &mut rng);
+        let rbw = ty.row_bytes(k);
+        // Extreme codes in rows 0 and 1 (keep f16 d field at bytes 208..210).
+        rows[0..208].fill(0xff);
+        rows[rbw..rbw + 208].fill(0x00);
+        let mut packed = vec![0u8; rows.len()];
+        repack(ty, &rows, &mut packed, ncols, k);
+
+        let rb = at.bytes(k);
+        let max_n = VL_Q6K_MAX_LANES;
+        let mut x = tile_x(max_n, k, &mut rng);
+        for (i, v) in x[..k].iter_mut().enumerate() {
+            *v = if i % 2 == 0 { 3.0 } else { -3.0 };
+        }
+        let mut acts = vec![0u8; max_n * rb];
+        let mut scalar_ref = vec![0f32; max_n * ncols];
+        let mut gemv_ref = vec![0f32; max_n * ncols];
+        for r in 0..max_n {
+            quantize_act(at, &x[r * k..(r + 1) * k], &mut acts[r * rb..(r + 1) * rb]);
+            gemv_generic(
+                ty,
+                k,
+                &mut scalar_ref[r * ncols..(r + 1) * ncols],
+                &packed,
+                &acts[r * rb..(r + 1) * rb],
+            );
+            gemv(
+                ty,
+                k,
+                &mut gemv_ref[r * ncols..(r + 1) * ncols],
+                &packed,
+                &acts[r * rb..(r + 1) * rb],
+            );
+        }
+
+        let scale = scalar_ref.iter().fold(0f32, |m, v| m.max(v.abs()));
+        for nl in 1..=max_n {
+            let mut out = vec![f32::NAN; nl * (ncols + 1)];
+            let outs: Vec<*mut f32> = (0..nl)
+                .map(|j| out[j * (ncols + 1)..].as_mut_ptr())
+                .collect();
+            let act_ptrs: Vec<*const u8> = (0..nl).map(|j| acts[j * rb..].as_ptr()).collect();
+            assert!(
+                unsafe { gemv_q6k_lanes_raw(k, &outs, packed.as_ptr(), &act_ptrs, ncols) },
+                "gemv_q6k_lanes_raw returned false for nl={nl}"
+            );
+            for j in 0..nl {
+                for c in 0..ncols {
+                    let got = out[j * (ncols + 1) + c];
+                    let ref_g = gemv_ref[j * ncols + c];
+                    let ref_s = scalar_ref[j * ncols + c];
+                    assert!(ref_g.is_finite());
+                    assert_eq!(
+                        got.to_bits(),
+                        ref_g.to_bits(),
+                        "Q6K nl={nl} (ncols={ncols}, k={k}) lane={j} row={c}: got={got} gemv={ref_g}"
+                    );
+                    assert!(
+                        close(got, ref_s, scale, 1e-5),
+                        "Q6K nl={nl} (ncols={ncols}, k={k}) lane={j} row={c}: got={got} scalar={ref_s}"
+                    );
+                }
+                assert!(
+                    out[j * (ncols + 1) + ncols].is_nan(),
+                    "Q6K nl={nl} overwrote canary at lane={j}"
+                );
+            }
+        }
+        // Out of range nl = 17 returns false without writing.
+        let oob = max_n + 1;
+        let mut o = vec![f32::NAN; oob * ncols];
+        let outs: Vec<*mut f32> = (0..oob).map(|j| o[j * ncols..].as_mut_ptr()).collect();
+        let act_ptrs: Vec<*const u8> = (0..oob)
+            .map(|j| acts[(j % max_n) * rb..].as_ptr())
+            .collect();
+        assert!(!unsafe { gemv_q6k_lanes_raw(k, &outs, packed.as_ptr(), &act_ptrs, ncols) });
+        assert!(o.iter().all(|v| v.is_nan()));
+    }
+}

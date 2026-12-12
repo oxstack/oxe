@@ -8,9 +8,11 @@
 // Specializations:
 // - nl == 1: dedicated 8-row SDOT kernel (half the MACs of self-paired SMMLA, 2 Q-regs for accf,
 //   2 Q-regs for I, zero spills, bitwise equal to ggml_gemv_q6_K_8x8_q8_K).
-// - nl == 2..8: unpack one row-pair q at a time, stage activation pairs in L1, extract sc_lo/sc_hi
-//   per q from 2 int16x8_t regs, and for NP == 4 keep accf_mem in L1 stack (loaded/stored once per
-//   256-weight block b) so inner loops stay <= 30 live Q-regs with zero stack spills.
+// - nl == 2..8: (b, half, sb) outer, q = 0..4 inner so x_pre[b][half][sb][p] is loaded ONCE
+//   instead of 4x per block, with zero artificial asm scheduler barriers.
+// - nl == 9..16: single-unpack wide kernel (NP = 5..8) that unpacks ql/qh/scales ONCE per
+//   (b, half, sb, q) and executes SMMLA against both lane halves [0..7] and [8..15], keeping
+//   I_q[NP] in registers and accf_mem in L1 stack with zero spills.
 
 namespace {
 
@@ -156,8 +158,125 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
     }
 }
 
+// Helper for (b, half, sb) outer, q = 0..4 inner on NP = 1..4 (2..8 lanes):
+// loads x_pre[b][half][sb][p] ONCE across all 4 row-pairs q = 0..4 with zero asm barriers.
+template <int NP, int SB>
+OXE_VL_INLINE void oxe_vl_q6k_do_sb(
+    const uint8_t * ql_half,
+    const uint8_t * qh_half,
+    const int8_t *  sc_half,
+    const int8_t    xp_sb[NP][64],
+    uint8x16_t      m4b,
+    uint8x16_t      mask_lo,
+    uint8x16_t      mask_hi,
+    int8x16_t       m32s,
+    int32x4_t       I[NP][4]
+) {
+    constexpr int qh_off   = (SB & 1) * 128;
+    constexpr bool shift2  = (SB >= 2);
+    const uint8_t * ql_sb  = ql_half + SB * (QK_K / 2);
+    const uint8_t * qh_sb  = qh_half + qh_off;
+    const int8_t *  sc_sb  = sc_half + SB * 8;
+
+    if constexpr (NP <= 2) {
+        // NP = 1..2: all 4 activation vectors per pair fit in 4..8 Q-regs alongside I[NP][4] (4..8 Q-regs).
+        // Both lo and hi run in one q=0..4 pass so ql/qh are ALSO loaded once!
+        int8x16_t x0[NP], x1[NP], x2[NP], x3[NP];
+        for (int p = 0; p < NP; p++) {
+            x0[p] = vld1q_s8(xp_sb[p] +  0);
+            x1[p] = vld1q_s8(xp_sb[p] + 16);
+            x2[p] = vld1q_s8(xp_sb[p] + 32);
+            x3[p] = vld1q_s8(xp_sb[p] + 48);
+        }
+        for (int q = 0; q < 4; q++) {
+            const uint8x16_t l0 = vld1q_u8(ql_sb + 16 * q);
+            const uint8x16_t l1 = vld1q_u8(ql_sb + 64 + 16 * q);
+            uint8x16_t hq0 = vld1q_u8(qh_sb + 16 * q);
+            uint8x16_t hq1 = vld1q_u8(qh_sb + 64 + 16 * q);
+            if constexpr (shift2) {
+                hq0 = vshrq_n_u8(hq0, 2);
+                hq1 = vshrq_n_u8(hq1, 2);
+            }
+            const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l0, m4b), vandq_u8(hq0, mask_lo), 4)), m32s);
+            const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l1, m4b), vandq_u8(hq1, mask_lo), 4)), m32s);
+            const int8_t * sp = sc_sb + 2 * q;
+            const int32x4_t sc_lo = vcombine_s32(vdup_n_s32((int32_t) sp[0]), vdup_n_s32((int32_t) sp[1]));
+            for (int p = 0; p < NP; p++) {
+                int32x4_t d0 = vmmlaq_s32(vdupq_n_s32(0), w0, x0[p]);
+                d0           = vmmlaq_s32(d0, w1, x1[p]);
+                I[p][q]      = vmlaq_s32(I[p][q], sc_lo, d0);
+            }
+            const int8x16_t w2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(hq0, mask_hi))), m32s);
+            const int8x16_t w3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vandq_u8(hq1, mask_hi))), m32s);
+            const int32x4_t sc_hi = vcombine_s32(vdup_n_s32((int32_t) sp[32]), vdup_n_s32((int32_t) sp[33]));
+            for (int p = 0; p < NP; p++) {
+                int32x4_t d1 = vmmlaq_s32(vdupq_n_s32(0), w2, x2[p]);
+                d1           = vmmlaq_s32(d1, w3, x3[p]);
+                I[p][q]      = vmlaq_s32(I[p][q], sc_hi, d1);
+            }
+        }
+    } else {
+        // NP = 3..4: split lo and hi so only 2*NP activation regs (6..8) live alongside I[NP][4]
+        // (12..16 regs) -> peak <= 31 Q-regs with zero spills while loading each x_pre line ONCE!
+        {
+            int8x16_t x0[NP], x1[NP];
+            for (int p = 0; p < NP; p++) {
+                x0[p] = vld1q_s8(xp_sb[p] +  0);
+                x1[p] = vld1q_s8(xp_sb[p] + 16);
+            }
+            for (int q = 0; q < 4; q++) {
+                const uint8x16_t l0 = vld1q_u8(ql_sb + 16 * q);
+                const uint8x16_t l1 = vld1q_u8(ql_sb + 64 + 16 * q);
+                uint8x16_t hq0 = vld1q_u8(qh_sb + 16 * q);
+                uint8x16_t hq1 = vld1q_u8(qh_sb + 64 + 16 * q);
+                if constexpr (shift2) {
+                    hq0 = vshrq_n_u8(hq0, 2);
+                    hq1 = vshrq_n_u8(hq1, 2);
+                }
+                const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l0, m4b), vandq_u8(hq0, mask_lo), 4)), m32s);
+                const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l1, m4b), vandq_u8(hq1, mask_lo), 4)), m32s);
+                const int8_t * sp = sc_sb + 2 * q;
+                const int32x4_t sc_lo = vcombine_s32(vdup_n_s32((int32_t) sp[0]), vdup_n_s32((int32_t) sp[1]));
+                for (int p = 0; p < NP; p++) {
+                    int32x4_t d0 = vmmlaq_s32(vdupq_n_s32(0), w0, x0[p]);
+                    d0           = vmmlaq_s32(d0, w1, x1[p]);
+                    I[p][q]      = vmlaq_s32(I[p][q], sc_lo, d0);
+                }
+            }
+        }
+        {
+            int8x16_t x2[NP], x3[NP];
+            for (int p = 0; p < NP; p++) {
+                x2[p] = vld1q_s8(xp_sb[p] + 32);
+                x3[p] = vld1q_s8(xp_sb[p] + 48);
+            }
+            for (int q = 0; q < 4; q++) {
+                const uint8x16_t l0 = vld1q_u8(ql_sb + 16 * q);
+                const uint8x16_t l1 = vld1q_u8(ql_sb + 64 + 16 * q);
+                uint8x16_t hq0 = vld1q_u8(qh_sb + 16 * q);
+                uint8x16_t hq1 = vld1q_u8(qh_sb + 64 + 16 * q);
+                if constexpr (shift2) {
+                    hq0 = vshrq_n_u8(hq0, 2);
+                    hq1 = vshrq_n_u8(hq1, 2);
+                }
+                const int8x16_t w2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(hq0, mask_hi))), m32s);
+                const int8x16_t w3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vandq_u8(hq1, mask_hi))), m32s);
+                const int8_t * sp = sc_sb + 2 * q;
+                const int32x4_t sc_hi = vcombine_s32(vdup_n_s32((int32_t) sp[32]), vdup_n_s32((int32_t) sp[33]));
+                for (int p = 0; p < NP; p++) {
+                    int32x4_t d1 = vmmlaq_s32(vdupq_n_s32(0), w2, x2[p]);
+                    d1           = vmmlaq_s32(d1, w3, x3[p]);
+                    I[p][q]      = vmlaq_s32(I[p][q], sc_hi, d1);
+                }
+            }
+        }
+    }
+}
+
 template <int NP>
-static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+static __attribute__((noinline)) void oxe_vl_q6k_run(
+    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
+) {
     const int        nb      = n / QK_K;
     const uint8x16_t m4b     = vdupq_n_u8(0x0f);
     const uint8x16_t mask_lo = vdupq_n_u8(0x03);
@@ -211,11 +330,12 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
     if (nb <= 2 && total_blocks > 2) {
         oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 2);
     }
+    constexpr bool ACCF_IN_MEM = (NP >= 2);
     for (int x = 0; x < ng; x++) {
         const block_q6_Kx8 * w = w_base + (size_t) x * nb;
-        float32x4_t accf[NP < 4 ? NP : 1][4];
-        alignas(64) float accf_mem[NP == 4 ? NP : 1][4][4];
-        if constexpr (NP == 4) {
+        float32x4_t accf[!ACCF_IN_MEM ? NP : 1][4];
+        alignas(64) float accf_mem[ACCF_IN_MEM ? NP : 1][4][4];
+        if constexpr (ACCF_IN_MEM) {
             for (int p = 0; p < NP; p++) {
                 for (int q = 0; q < 4; q++) {
                     vst1q_f32(accf_mem[p][q], vdupq_n_f32(0));
@@ -236,10 +356,154 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
             if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
                 oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
-            if constexpr (NP == 4) {
-                // Keep accf_mem in L1 stack across the inner half/sb/q loop (frees 16 Q-regs).
+            if constexpr (ACCF_IN_MEM) {
+                // Keep accf_mem in L1 stack across the inner (half, sb, q) loop (frees 4*NP Q-regs).
                 asm volatile("" : "+m"(accf_mem));
             }
+
+            alignas(16) int8_t X_mem[2][4][NP][64];
+            if (!use_pre) {
+                for (int half = 0; half < 2; half++) {
+                    for (int sb = 0; sb < QK_K / 64; sb++) {
+                        const int st0 = half * 16 + sb * 2;
+                        for (int p = 0; p < NP; p++) {
+                            const int8_t * qa = ya[p][b].qs;
+                            const int8_t * qb = yb[p][b].qs;
+                            int8_t * dst = X_mem[half][sb][p];
+                            vst1q_s8(dst +  0, oxe_vl_x(qa + 8 * st0,       qb + 8 * st0));
+                            vst1q_s8(dst + 16, oxe_vl_x(qa + 8 * (st0 + 1), qb + 8 * (st0 + 1)));
+                            vst1q_s8(dst + 32, oxe_vl_x(qa + 8 * (st0 + 8), qb + 8 * (st0 + 8)));
+                            vst1q_s8(dst + 48, oxe_vl_x(qa + 8 * (st0 + 9), qb + 8 * (st0 + 9)));
+                        }
+                    }
+                }
+            }
+            const int8_t (*xp_blk)[4][NP][64] = use_pre ? x_pre[b] : X_mem;
+
+            int32x4_t I[NP][4];
+            for (int p = 0; p < NP; p++) {
+                for (int q = 0; q < 4; q++) {
+                    I[p][q] = vdupq_n_s32(0);
+                }
+            }
+            // (b, half, sb) outer, q = 0..4 inner: each x_pre[b][half][sb][p] loads ONCE instead of 4x!
+            for (int half = 0; half < 2; half++) {
+                const uint8_t * ql_half = w[b].ql + half * 512;
+                const uint8_t * qh_half = w[b].qh + half * 256;
+                const int8_t *  sc_half = w[b].scales + half * 64;
+                oxe_vl_q6k_do_sb<NP, 0>(ql_half, qh_half, sc_half, xp_blk[half][0], m4b, mask_lo, mask_hi, m32s, I);
+                oxe_vl_q6k_do_sb<NP, 1>(ql_half, qh_half, sc_half, xp_blk[half][1], m4b, mask_lo, mask_hi, m32s, I);
+                oxe_vl_q6k_do_sb<NP, 2>(ql_half, qh_half, sc_half, xp_blk[half][2], m4b, mask_lo, mask_hi, m32s, I);
+                oxe_vl_q6k_do_sb<NP, 3>(ql_half, qh_half, sc_half, xp_blk[half][3], m4b, mask_lo, mask_hi, m32s, I);
+            }
+
+            const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
+            const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));
+            const float32x4_t wdq[4] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0), oxe_vl_rr_lo(wd1), oxe_vl_rr_hi(wd1) };
+
+            for (int p = 0; p < NP; p++) {
+                float32x4_t xd;
+                if (use_pre) {
+                    xd = xd_pre[b][p];
+                } else {
+                    const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
+                    xd                    = vcombine_f32(dab, dab);
+                }
+                for (int q = 0; q < 4; q++) {
+                    // Unfused multiply-then-add matching reference ggml_gemv_q6_K_8x8_q8_K.
+                    const float32x4_t sc = vmulq_f32(wdq[q], xd);
+                    if constexpr (ACCF_IN_MEM) {
+                        float32x4_t a = vld1q_f32(accf_mem[p][q]);
+                        a             = vmlaq_f32(a, vcvtq_f32_s32(I[p][q]), sc);
+                        vst1q_f32(accf_mem[p][q], a);
+                    } else {
+                        accf[p][q] = vmlaq_f32(accf[p][q], vcvtq_f32_s32(I[p][q]), sc);
+                    }
+                }
+            }
+        }
+        for (int p = 0; p < NP; p++) {
+            if constexpr (ACCF_IN_MEM) {
+                float32x4_t af[4] = { vld1q_f32(accf_mem[p][0]), vld1q_f32(accf_mem[p][1]),
+                                      vld1q_f32(accf_mem[p][2]), vld1q_f32(accf_mem[p][3]) };
+                oxe_vl_store8(af, oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
+            } else {
+                oxe_vl_store8(accf[p], oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
+            }
+        }
+    }
+}
+
+// Single-unpack wide fused kernel for nl = 9..16 (NP = 5..8):
+// Unpacks ql/qh/scales ONCE per (b, half, sb, q) and executes SMMLA against BOTH lane halves
+// [0..7] (p = 0..4) and [8..15] (p = 4..NP). Eliminates double Q6_K weight unpack at T = 9..16!
+template <int NP>
+static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
+    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
+) {
+    static_assert(NP >= 5 && NP <= 8, "wide kernel is for 9..16 lanes");
+    const int        nb      = n / QK_K;
+    const uint8x16_t m4b     = vdupq_n_u8(0x0f);
+    const uint8x16_t mask_lo = vdupq_n_u8(0x03);
+    const uint8x16_t mask_hi = vdupq_n_u8(0x30);
+    const int8x16_t  m32s    = vdupq_n_s8(32);
+    const block_q8_K * ya[NP];
+    const block_q8_K * yb[NP];
+    float *            oa[NP];
+    float *            ob[NP];
+    for (int p = 0; p < NP; p++) {
+        const int la = 2 * p, lb = 2 * p + 1;
+        ya[p] = (const block_q8_K *) vy[la];
+        yb[p] = (const block_q8_K *) vy[lb < nl ? lb : la];
+        oa[p] = s[la];
+        ob[p] = lb < nl ? s[lb] : nullptr;
+    }
+    constexpr int MAX_PRE_NB = 48;
+    alignas(64) int8_t      x_pre[MAX_PRE_NB][2][4][NP][64];
+    alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
+    const bool use_pre = (nb <= MAX_PRE_NB);
+    if (use_pre) {
+        for (int b = 0; b < nb; b++) {
+            for (int p = 0; p < NP; p++) {
+                const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
+                xd_pre[b][p]          = vcombine_f32(dab, dab);
+            }
+            for (int half = 0; half < 2; half++) {
+                for (int sb = 0; sb < QK_K / 64; sb++) {
+                    const int st0 = half * 16 + sb * 2;
+                    for (int p = 0; p < NP; p++) {
+                        const int8_t * qa = ya[p][b].qs;
+                        const int8_t * qb = yb[p][b].qs;
+                        int8_t * dst = x_pre[b][half][sb][p];
+                        vst1q_s8(dst +  0, oxe_vl_x(qa + 8 * st0,       qb + 8 * st0));
+                        vst1q_s8(dst + 16, oxe_vl_x(qa + 8 * (st0 + 1), qb + 8 * (st0 + 1)));
+                        vst1q_s8(dst + 32, oxe_vl_x(qa + 8 * (st0 + 8), qb + 8 * (st0 + 8)));
+                        vst1q_s8(dst + 48, oxe_vl_x(qa + 8 * (st0 + 9), qb + 8 * (st0 + 9)));
+                    }
+                }
+            }
+        }
+    }
+    const int ng = nc / 8;
+    const block_q6_Kx8 * w_base = (const block_q6_Kx8 *) vx;
+    const size_t total_blocks = (size_t) ng * nb;
+    if (total_blocks > 1) {
+        oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 1);
+    }
+    for (int x = 0; x < ng; x++) {
+        const block_q6_Kx8 * w = w_base + (size_t) x * nb;
+        alignas(64) float accf_mem[NP][4][4];
+        for (int p = 0; p < NP; p++) {
+            for (int q = 0; q < 4; q++) {
+                vst1q_f32(accf_mem[p][q], vdupq_n_f32(0));
+            }
+        }
+        for (int b = 0; b < nb; b++) {
+            const size_t idx = (size_t) x * nb + b;
+            if (idx + 2 < total_blocks) {
+                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
+            }
+            asm volatile("" : "+m"(accf_mem));
 
             alignas(16) int8_t X_mem[2][4][NP][64];
             if (!use_pre) {
@@ -264,28 +528,32 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));
             const float32x4_t wdq[4] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0), oxe_vl_rr_lo(wd1), oxe_vl_rr_hi(wd1) };
 
-            // Row-pair q outer, (half, sb) inner: only NP int32 accumulators I_q[NP] live (4 Q-regs
-            // at NP=4 instead of 16!), direct 2-byte scale loads -> peak live Q-regs <= 18, zero spills.
             for (int q = 0; q < 4; q++) {
                 int32x4_t I_q[NP];
                 for (int p = 0; p < NP; p++) {
                     I_q[p] = vdupq_n_s32(0);
                 }
-#pragma GCC unroll 0
                 for (int half = 0; half < 2; half++) {
                     const uint8_t * ql_base = w[b].ql + half * 512 + 16 * q;
                     const uint8_t * qh_base = w[b].qh + half * 256 + 16 * q;
                     const int8_t *  sc_base = w[b].scales + half * 64 + 2 * q;
-                    // Pair (sb=0, sb=2) and (sb=1, sb=3) so each qh slice is loaded ONCE per half
-                    // instead of twice (exact int32 associativity -> bit-identical I_q[p]).
+
                     const auto do_sb_with_qh = [&](int sb, uint8x16_t hq0, uint8x16_t hq1) {
-                        const uint8x16_t l0 = vld1q_u8(ql_base + sb * QK_K / 2);
-                        const uint8x16_t l1 = vld1q_u8(ql_base + sb * QK_K / 2 + 64);
+                        const uint8x16_t l0 = vld1q_u8(ql_base + sb * (QK_K / 2));
+                        const uint8x16_t l1 = vld1q_u8(ql_base + sb * (QK_K / 2) + 64);
                         const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l0, m4b), vandq_u8(hq0, mask_lo), 4)), m32s);
                         const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l1, m4b), vandq_u8(hq1, mask_lo), 4)), m32s);
                         const int8_t *  sp = sc_base + sb * 8;
                         const int32x4_t sc_lo_q = vcombine_s32(vdup_n_s32((int32_t) sp[0]), vdup_n_s32((int32_t) sp[1]));
-                        for (int p = 0; p < NP; p++) {
+                        // Lane half 0: lanes [0..7] (p = 0..4)
+                        for (int p = 0; p < 4; p++) {
+                            const int8_t * xp = xp_blk[half][sb][p];
+                            int32x4_t d0 = vmmlaq_s32(vdupq_n_s32(0), w0, vld1q_s8(xp +  0));
+                            d0           = vmmlaq_s32(d0, w1, vld1q_s8(xp + 16));
+                            I_q[p]       = vmlaq_s32(I_q[p], sc_lo_q, d0);
+                        }
+                        // Lane half 1: lanes [8..15] (p = 4..NP) — reuses unpacked w0/w1/sc_lo_q!
+                        for (int p = 4; p < NP; p++) {
                             const int8_t * xp = xp_blk[half][sb][p];
                             int32x4_t d0 = vmmlaq_s32(vdupq_n_s32(0), w0, vld1q_s8(xp +  0));
                             d0           = vmmlaq_s32(d0, w1, vld1q_s8(xp + 16));
@@ -294,14 +562,20 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
                         const int8x16_t w2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(hq0, mask_hi))), m32s);
                         const int8x16_t w3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(l1, 4), vandq_u8(hq1, mask_hi))), m32s);
                         const int32x4_t sc_hi_q = vcombine_s32(vdup_n_s32((int32_t) sp[32]), vdup_n_s32((int32_t) sp[33]));
-                        for (int p = 0; p < NP; p++) {
+                        // Lane half 0: lanes [0..7]
+                        for (int p = 0; p < 4; p++) {
                             const int8_t * xp = xp_blk[half][sb][p];
                             int32x4_t d1 = vmmlaq_s32(vdupq_n_s32(0), w2, vld1q_s8(xp + 32));
                             d1           = vmmlaq_s32(d1, w3, vld1q_s8(xp + 48));
                             I_q[p]       = vmlaq_s32(I_q[p], sc_hi_q, d1);
                         }
-                        // Prevent pre-RA scheduler from overlapping consecutive sb unpacks past 32 Q-regs.
-                        asm volatile("" : "+w"(I_q[0]));
+                        // Lane half 1: lanes [8..15] — reuses unpacked w2/w3/sc_hi_q!
+                        for (int p = 4; p < NP; p++) {
+                            const int8_t * xp = xp_blk[half][sb][p];
+                            int32x4_t d1 = vmmlaq_s32(vdupq_n_s32(0), w2, vld1q_s8(xp + 32));
+                            d1           = vmmlaq_s32(d1, w3, vld1q_s8(xp + 48));
+                            I_q[p]       = vmlaq_s32(I_q[p], sc_hi_q, d1);
+                        }
                     };
                     const auto do_pair = [&](int sb_a, int qh_off) {
                         uint8x16_t hq0 = vld1q_u8(qh_base + qh_off);
@@ -322,26 +596,17 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
                         const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
                         xd                    = vcombine_f32(dab, dab);
                     }
-                    // Unfused multiply-then-add matching reference ggml_gemv_q6_K_8x8_q8_K.
                     const float32x4_t sc = vmulq_f32(wdq[q], xd);
-                    if constexpr (NP == 4) {
-                        float32x4_t a = vld1q_f32(accf_mem[p][q]);
-                        a             = vmlaq_f32(a, vcvtq_f32_s32(I_q[p]), sc);
-                        vst1q_f32(accf_mem[p][q], a);
-                    } else {
-                        accf[p][q] = vmlaq_f32(accf[p][q], vcvtq_f32_s32(I_q[p]), sc);
-                    }
+                    float32x4_t a = vld1q_f32(accf_mem[p][q]);
+                    a             = vmlaq_f32(a, vcvtq_f32_s32(I_q[p]), sc);
+                    vst1q_f32(accf_mem[p][q], a);
                 }
             }
         }
         for (int p = 0; p < NP; p++) {
-            if constexpr (NP == 4) {
-                float32x4_t af[4] = { vld1q_f32(accf_mem[p][0]), vld1q_f32(accf_mem[p][1]),
-                                      vld1q_f32(accf_mem[p][2]), vld1q_f32(accf_mem[p][3]) };
-                oxe_vl_store8(af, oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
-            } else {
-                oxe_vl_store8(accf[p], oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
-            }
+            float32x4_t af[4] = { vld1q_f32(accf_mem[p][0]), vld1q_f32(accf_mem[p][1]),
+                                  vld1q_f32(accf_mem[p][2]), vld1q_f32(accf_mem[p][3]) };
+            oxe_vl_store8(af, oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
         }
     }
 }
@@ -357,7 +622,15 @@ static void oxe_vl_gemv_q6_K(int n, float * const * s, const void * vx, const vo
         oxe_vl_q6k_run<2>(n, s, vx, vy, nl, nc);
     } else if (nl <= 6) {
         oxe_vl_q6k_run<3>(n, s, vx, vy, nl, nc);
-    } else {
+    } else if (nl <= 8) {
         oxe_vl_q6k_run<4>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 10) {
+        oxe_vl_q6k_run_wide<5>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 12) {
+        oxe_vl_q6k_run_wide<6>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 14) {
+        oxe_vl_q6k_run_wide<7>(n, s, vx, vy, nl, nc);
+    } else {
+        oxe_vl_q6k_run_wide<8>(n, s, vx, vy, nl, nc);
     }
 }
