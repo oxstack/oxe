@@ -106,12 +106,313 @@ pub fn token_prob(logits: &[f32], tok: u32) -> f32 {
     (((logits[tok as usize] - max) as f64).exp() / sum) as f32
 }
 
+/// Compare two `(token_id, logit)` pairs in canonical descending logit order with lowest-id tie break.
+#[inline]
+fn cand_is_better(a: (u32, f32), b: (u32, f32)) -> bool {
+    match a.1.total_cmp(&b.1) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => a.0 < b.0,
+    }
+}
+
+/// Min-heap sift-down where `heap[0]` is the WORST element of the current top-k set.
+#[inline]
+fn sift_down_worst(heap: &mut [(u32, f32)], mut i: usize) {
+    let n = heap.len();
+    loop {
+        let l = 2 * i + 1;
+        if l >= n {
+            break;
+        }
+        let r = l + 1;
+        let mut worst = i;
+        if cand_is_better(heap[worst], heap[l]) {
+            worst = l;
+        }
+        if r < n && cand_is_better(heap[worst], heap[r]) {
+            worst = r;
+        }
+        if worst == i {
+            break;
+        }
+        heap.swap(i, worst);
+        i = worst;
+    }
+}
+
+/// Select the top `k` `(token_id, logit)` pairs in descending logit order (lowest-id tie break)
+/// WITHOUT running `exp()` over the full vocabulary.
+///
+/// - For small `k <= 512` (covers default `top_k = 40`, Qwen `top_k = 20`, etc.): maintains a
+///   fixed-size `k`-element min-heap with a single-compare rejection fast path (`v < worst.1`),
+///   avoiding both full-vocab `exp()` and full-vocab index allocation.
+/// - For larger `512 < k < logits.len()`: uses partial selection (`select_nth_unstable_by`) over
+///   logits only, then sorts the `k` winners.
+fn select_top_k_logits(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
+    out.clear();
+    let n = logits.len();
+    let k = k.min(n);
+    if k == 0 {
+        return;
+    }
+    if k == n {
+        out.reserve(n.saturating_sub(out.capacity()));
+        out.extend(logits.iter().enumerate().map(|(i, &l)| (i as u32, l)));
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        return;
+    }
+    if k <= 512 {
+        out.reserve(k.saturating_sub(out.capacity()));
+        for (i, &l) in logits.iter().enumerate().take(k) {
+            out.push((i as u32, l));
+        }
+        for i in (0..k / 2).rev() {
+            sift_down_worst(out, i);
+        }
+        let mut worst = out[0];
+        for (i, &v) in logits.iter().enumerate().skip(k) {
+            // Fast reject: finite `v < worst.1` cannot enter top-k (NaNs fail `<` and fall through).
+            if v < worst.1 {
+                continue;
+            }
+            let cand = (i as u32, v);
+            if cand_is_better(cand, worst) {
+                out[0] = cand;
+                sift_down_worst(out, 0);
+                worst = out[0];
+            }
+        }
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        return;
+    }
+    out.reserve(n.saturating_sub(out.capacity()));
+    out.extend(logits.iter().enumerate().map(|(i, &l)| (i as u32, l)));
+    out.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    out.truncate(k);
+    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
+/// Apply `top_k -> top_p -> min_p` filtering into `cand` (output: `(token_id, _)` in descending
+/// logit order) while skipping full-vocabulary `exp()` whenever possible:
+/// - `top_k > 0 && top_k < V`: selects top-k logits FIRST and computes `exp()` ONLY over those `k`
+///   tokens (renormalizing over `k` cancels the full-vocab partition function `Z` identically!).
+/// - `top_k <= 0 && top_p >= 1.0 && min_p > 0.0`: filters in logit space (`l >= max + ln(min_p)`)
+///   and skips full-vocab `exp()`.
+/// - `top_k <= 0 && top_p >= 1.0 && min_p <= 0.0`: skips the `T = 1` softmax pass completely and
+///   prunes only dead tail tokens (`(l - max) / T < -60`) that contribute `0.0` in `f64`.
+/// - `top_k <= 0 && top_p < 1.0`: skips `exp()` on dead logits (`l < max - 45`) and collects only
+///   the nucleus tail (`l >= max - 16`) unless the distribution is unusually flat.
+fn build_filtered_candidates(logits: &[f32], p: &SamplingParams, cand: &mut Vec<(u32, f32)>) {
+    cand.clear();
+    if logits.is_empty() {
+        return;
+    }
+    let n = logits.len();
+    let k = if p.top_k <= 0 {
+        n
+    } else {
+        (p.top_k as usize).min(n)
+    };
+
+    // Fast path 1: `top_k > 0 && top_k < V` — select top-k logits BEFORE any `exp()`!
+    if k < n {
+        select_top_k_logits(logits, k, cand);
+        if cand.is_empty() {
+            return;
+        }
+        if p.top_p < 1.0 || p.min_p > 0.0 {
+            let max_k = cand
+                .iter()
+                .map(|&(_, l)| l)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_k = 0.0f64;
+            for c in cand.iter_mut() {
+                let w = ((c.1 - max_k) as f64).exp();
+                sum_k += w;
+                c.1 = w as f32;
+            }
+            let sum_k_f32 = sum_k as f32;
+            for c in cand.iter_mut() {
+                c.1 /= sum_k_f32;
+            }
+            if p.top_p < 1.0 {
+                let mut acc = 0.0f32;
+                let mut keep = cand.len();
+                for (i, c) in cand.iter().enumerate() {
+                    acc += c.1;
+                    if acc >= p.top_p {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+                cand.truncate(keep.max(1));
+            }
+            if p.min_p > 0.0 {
+                let thr = cand[0].1 * p.min_p;
+                cand.retain(|c| c.1 >= thr);
+            }
+        }
+        return;
+    }
+
+    // Fast path 2: no `top_k`, no `top_p`, `min_p > 0.0` — filter directly in logit space!
+    if p.top_p >= 1.0 && p.min_p > 0.0 {
+        if !(p.min_p <= 1.0) {
+            // `min_p > 1.0` or NaN removes every candidate (total fallback to argmax).
+            return;
+        }
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if max_l.is_finite() {
+            let log_min_p = (p.min_p as f64).ln() as f32;
+            // Small safety margin below `max_l + ln(min_p)` so boundary rounding is exact.
+            let pre_floor = max_l + log_min_p - 1e-4;
+            for (i, &l) in logits.iter().enumerate() {
+                if !(l < pre_floor) {
+                    cand.push((i as u32, l));
+                }
+            }
+            cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let p0 = ((cand[0].1 - max_l) as f64).exp() as f32;
+            let thr = p0 * p.min_p;
+            cand.retain(|&(_, l)| (((l - max_l) as f64).exp() as f32) >= thr);
+            return;
+        }
+    }
+
+    // Fast path 3: no `top_k`, no `top_p`, no `min_p` — pure temperature sampling!
+    if p.top_p >= 1.0 && p.min_p <= 0.0 {
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if max_l.is_finite() && p.temperature.is_finite() && p.temperature > 0.0 {
+            // Tokens with `(l - max_l) / T < -60` have weight < 9e-27 (zero impact in f64 vs 1.0).
+            let span = (60.0f64 * p.temperature as f64).min(1e30) as f32;
+            let floor = max_l - span;
+            for (i, &l) in logits.iter().enumerate() {
+                if !(l < floor) {
+                    cand.push((i as u32, l));
+                }
+            }
+            cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            return;
+        }
+    }
+
+    // Fast path 4: `top_k` off, `top_p < 1.0` — skip `exp()` on dead logits (`l < max - 45`) and
+    // avoid sorting the full 256K vocabulary when the top nucleus (`l >= max - 16`) reaches `top_p`.
+    if p.top_p < 1.0 {
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if max_l.is_finite() {
+            let exp_floor = max_l - 45.0;
+            let nuc_floor = max_l - 16.0;
+            let mut sum_all = 0.0f64;
+            for (i, &l) in logits.iter().enumerate() {
+                if !(l < exp_floor) {
+                    sum_all += ((l - max_l) as f64).exp();
+                }
+                if !(l < nuc_floor) {
+                    cand.push((i as u32, l));
+                }
+            }
+            if sum_all.is_finite() && sum_all > 0.0 && !cand.is_empty() {
+                cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                let mut acc = 0.0f32;
+                let mut keep = None;
+                for (i, c) in cand.iter_mut().enumerate() {
+                    let prob = (((c.1 - max_l) as f64).exp() / sum_all) as f32;
+                    c.1 = prob;
+                    acc += prob;
+                    if keep.is_none() && acc >= p.top_p {
+                        keep = Some(i + 1);
+                    }
+                }
+                if let Some(k_keep) = keep {
+                    cand.truncate(k_keep.max(1));
+                    if p.min_p > 0.0 {
+                        let thr = cand[0].1 * p.min_p;
+                        cand.retain(|c| c.1 >= thr);
+                    }
+                    return;
+                }
+            }
+            cand.clear();
+        }
+    }
+
+    // Full fallback (degenerate NaN/inf rows or ultra-flat distributions across the full vocab).
+    *cand = top_probs(logits, n);
+    if cand.is_empty() {
+        return;
+    }
+    let s: f32 = cand.iter().map(|c| c.1).sum();
+    for c in cand.iter_mut() {
+        c.1 /= s;
+    }
+    if p.top_p < 1.0 {
+        let mut acc = 0.0;
+        let mut keep = cand.len();
+        for (i, c) in cand.iter().enumerate() {
+            acc += c.1;
+            if acc >= p.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        cand.truncate(keep.max(1));
+    }
+    if p.min_p > 0.0 {
+        let thr = cand[0].1 * p.min_p;
+        cand.retain(|c| c.1 >= thr);
+    }
+}
+
+/// Compute the exact post-filter target probability distribution `(token_id, prob)` for
+/// `top_k -> top_p -> min_p -> temperature`, avoiding full-vocab `exp()` on `top_k > 0` and
+/// `min_p` fast paths.
+pub fn sample_distribution(logits: &[f32], p: &SamplingParams) -> Vec<(u32, f64)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    if p.temperature <= 0.0 {
+        return vec![(argmax(logits), 1.0)];
+    }
+    let mut cand = Vec::new();
+    build_filtered_candidates(logits, p, &mut cand);
+    if cand.is_empty() {
+        return vec![(argmax(logits), 1.0)];
+    }
+    let mut m = f64::NEG_INFINITY;
+    for &(id, _) in &cand {
+        let v = (logits[id as usize] / p.temperature) as f64;
+        if v > m {
+            m = v;
+        }
+    }
+    let mut w = Vec::with_capacity(cand.len());
+    let mut tot = 0.0f64;
+    for &(id, _) in &cand {
+        let v = (((logits[id as usize] / p.temperature) as f64) - m).exp();
+        tot += v;
+        w.push(v);
+    }
+    if !(tot.is_finite() && tot > 0.0) {
+        return vec![(cand[0].0, 1.0)];
+    }
+    cand.iter()
+        .zip(w.iter())
+        .map(|(&(id, _), &wi)| (id, wi / tot))
+        .collect()
+}
+
 pub struct Sampler {
     pub p: SamplingParams,
     rng: u64,
     /// occurrences of each generated token (penalties only)
     counts: std::collections::HashMap<u32, u32>,
     adjusted: Vec<f32>,
+    /// Reusable candidate scratch buffer to avoid per-token heap allocations in `sample_row`.
+    cand_buf: Vec<(u32, f32)>,
+    /// Reusable temperature-scaled weights buffer.
+    weight_buf: Vec<f64>,
 }
 
 impl Sampler {
@@ -129,6 +430,8 @@ impl Sampler {
             rng: seed ^ 0x9E37_79B9_7F4A_7C15,
             counts: Default::default(),
             adjusted: Vec::new(),
+            cand_buf: Vec::new(),
+            weight_buf: Vec::new(),
         }
     }
 
@@ -186,59 +489,48 @@ impl Sampler {
         if self.p.temperature <= 0.0 {
             return argmax(logits);
         }
-        let k = if self.p.top_k <= 0 {
-            logits.len()
-        } else {
-            (self.p.top_k as usize).min(logits.len())
-        };
-        let mut cand = top_probs(logits, k); // sorted, softmax over all (renormalized below)
-        if cand.is_empty() {
-            return argmax(logits);
-        }
-        let s: f32 = cand.iter().map(|c| c.1).sum();
-        for c in cand.iter_mut() {
-            c.1 /= s;
-        }
-        if self.p.top_p < 1.0 {
-            let mut acc = 0.0;
-            let mut keep = cand.len();
-            for (i, c) in cand.iter().enumerate() {
-                acc += c.1;
-                if acc >= self.p.top_p {
-                    keep = i + 1;
-                    break;
-                }
-            }
-            cand.truncate(keep.max(1));
-        }
-        if self.p.min_p > 0.0 {
-            let thr = cand[0].1 * self.p.min_p;
-            cand.retain(|c| c.1 >= thr);
-        }
+        let mut cand = std::mem::take(&mut self.cand_buf);
+        build_filtered_candidates(logits, &self.p, &mut cand);
         // total: the request checks keep min_p <= 1, but NaN probabilities or a direct caller can
         // still empty the list (REVIEW-v0.1.1 B2: this was an unwrap panic = abort in release)
         if cand.is_empty() {
+            self.cand_buf = cand;
             return argmax(logits);
         }
         // temperature on the remaining logits
-        let lg: Vec<f64> = cand
-            .iter()
-            .map(|c| (logits[c.0 as usize] / self.p.temperature) as f64)
-            .collect();
-        let m = lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let w: Vec<f64> = lg.iter().map(|l| (l - m).exp()).collect();
-        let tot: f64 = w.iter().sum();
-        if !(tot.is_finite() && tot > 0.0) {
-            return cand[0].0; // degenerate weights (temperature ~1e-38 gives NaN): most probable
-        }
-        let mut r = self.next_f64() * tot;
-        for (i, x) in w.iter().enumerate() {
-            r -= x;
-            if r <= 0.0 {
-                return cand[i].0;
+        let mut m = f64::NEG_INFINITY;
+        for &(id, _) in &cand {
+            let v = (logits[id as usize] / self.p.temperature) as f64;
+            if v > m {
+                m = v;
             }
         }
-        cand[cand.len() - 1].0
+        let mut w = std::mem::take(&mut self.weight_buf);
+        w.clear();
+        w.reserve(cand.len().saturating_sub(w.capacity()));
+        let mut tot = 0.0f64;
+        for &(id, _) in &cand {
+            let wi = (((logits[id as usize] / self.p.temperature) as f64) - m).exp();
+            tot += wi;
+            w.push(wi);
+        }
+        let chosen = if !(tot.is_finite() && tot > 0.0) {
+            cand[0].0 // degenerate weights (temperature ~1e-38 gives NaN): most probable
+        } else {
+            let mut r = self.next_f64() * tot;
+            let mut pick = cand[cand.len() - 1].0;
+            for (i, &x) in w.iter().enumerate() {
+                r -= x;
+                if r <= 0.0 {
+                    pick = cand[i].0;
+                    break;
+                }
+            }
+            pick
+        };
+        self.cand_buf = cand;
+        self.weight_buf = w;
+        chosen
     }
 }
 
@@ -391,5 +683,250 @@ mod tests {
             std::ptr::eq(s.effective_row(&l).as_ptr(), l.as_ptr()),
             "no adjustment: the engine row itself"
         );
+    }
+
+    /// Reference implementation matching the original full-vocab `top_probs` + renormalize +
+    /// `top_p` -> `min_p` -> `temperature` sampler for exact numerical / seeded equivalence tests.
+    fn ref_sample_row(logits: &[f32], p: &SamplingParams, rng: &mut u64) -> u32 {
+        if p.temperature <= 0.0 {
+            return argmax(logits);
+        }
+        let k = if p.top_k <= 0 {
+            logits.len()
+        } else {
+            (p.top_k as usize).min(logits.len())
+        };
+        let mut cand = top_probs(logits, k);
+        if cand.is_empty() {
+            return argmax(logits);
+        }
+        let s: f32 = cand.iter().map(|c| c.1).sum();
+        for c in cand.iter_mut() {
+            c.1 /= s;
+        }
+        if p.top_p < 1.0 {
+            let mut acc = 0.0;
+            let mut keep = cand.len();
+            for (i, c) in cand.iter().enumerate() {
+                acc += c.1;
+                if acc >= p.top_p {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            cand.truncate(keep.max(1));
+        }
+        if p.min_p > 0.0 {
+            let thr = cand[0].1 * p.min_p;
+            cand.retain(|c| c.1 >= thr);
+        }
+        if cand.is_empty() {
+            return argmax(logits);
+        }
+        let lg: Vec<f64> = cand
+            .iter()
+            .map(|c| (logits[c.0 as usize] / p.temperature) as f64)
+            .collect();
+        let m = lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let w: Vec<f64> = lg.iter().map(|l| (l - m).exp()).collect();
+        let tot: f64 = w.iter().sum();
+        if !(tot.is_finite() && tot > 0.0) {
+            return cand[0].0;
+        }
+        *rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let u = (z >> 11) as f64 / (1u64 << 53) as f64;
+        let mut r = u * tot;
+        for (i, x) in w.iter().enumerate() {
+            r -= x;
+            if r <= 0.0 {
+                return cand[i].0;
+            }
+        }
+        cand[cand.len() - 1].0
+    }
+
+    fn synth_logits(vocab: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed ^ 0xA5A5_5A5A_1234_5678;
+        let mut out = Vec::with_capacity(vocab);
+        for i in 0..vocab {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+            // Realistic LLM logit spectrum: bulk around [-8, 0] with ~32 sharp spikes in [4, 15].
+            let mut l = -8.0 + u * 8.0;
+            if i % 131 == 7 {
+                l = 4.0 + u * 11.0;
+            }
+            if i == 17 || i == 999 {
+                l = 12.25; // explicit exact tie to verify lowest-id tie break
+            }
+            out.push(l);
+        }
+        out
+    }
+
+    #[test]
+    fn fast_paths_match_reference_exact_across_all_modes() {
+        let logits = synth_logits(4096, 42);
+        let configs = [
+            // Greedy
+            SamplingParams {
+                temperature: 0.0,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.05,
+                seed: 101,
+                ..Default::default()
+            },
+            // Default llama.cpp chain (top_k=40 -> top_p=0.95 -> min_p=0.05 -> T=0.8)
+            SamplingParams {
+                temperature: 0.8,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.05,
+                seed: 102,
+                ..Default::default()
+            },
+            // top_k = 1
+            SamplingParams {
+                temperature: 0.9,
+                top_k: 1,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 103,
+                ..Default::default()
+            },
+            // top_k = 20 only (skips T=1 exp completely)
+            SamplingParams {
+                temperature: 1.2,
+                top_k: 20,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 104,
+                ..Default::default()
+            },
+            // Large top_k = 600 (> 512 partial-select path)
+            SamplingParams {
+                temperature: 0.7,
+                top_k: 600,
+                top_p: 0.9,
+                min_p: 0.02,
+                seed: 105,
+                ..Default::default()
+            },
+            // min_p only (top_k=0, top_p=1.0)
+            SamplingParams {
+                temperature: 0.85,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.05,
+                seed: 106,
+                ..Default::default()
+            },
+            // top_p only (top_k=0, min_p=0.0)
+            SamplingParams {
+                temperature: 0.75,
+                top_k: 0,
+                top_p: 0.92,
+                min_p: 0.0,
+                seed: 107,
+                ..Default::default()
+            },
+            // top_p + min_p without top_k
+            SamplingParams {
+                temperature: 0.9,
+                top_k: 0,
+                top_p: 0.95,
+                min_p: 0.03,
+                seed: 108,
+                ..Default::default()
+            },
+            // Pure temperature (top_k=0, top_p=1.0, min_p=0.0)
+            SamplingParams {
+                temperature: 0.6,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 109,
+                ..Default::default()
+            },
+        ];
+
+        for (ci, cfg) in configs.iter().enumerate() {
+            let mut fast_sampler = Sampler::new(cfg.clone());
+            let mut ref_rng = cfg.seed ^ 0x9E37_79B9_7F4A_7C15;
+            for step in 0..32 {
+                let got = fast_sampler.sample(&logits);
+                let exp = ref_sample_row(&logits, cfg, &mut ref_rng);
+                assert_eq!(
+                    got, exp,
+                    "seeded sample mismatch for config #{ci} ({cfg:?}) at step {step}"
+                );
+            }
+
+            // Distribution parity against `generate::target_distribution` (Leviathan T>0 path).
+            let fast_dist = sample_distribution(&logits, cfg);
+            let ref_dist = crate::generate::target_distribution(&logits, cfg);
+            assert_eq!(
+                fast_dist.len(),
+                ref_dist.len(),
+                "distribution support len mismatch for config #{ci}"
+            );
+            for (i, (&(fi, fp), &(ri, rp))) in fast_dist.iter().zip(ref_dist.iter()).enumerate() {
+                assert_eq!(fi, ri, "token id mismatch at rank {i} for config #{ci}");
+                assert!(
+                    (fp - rp).abs() < 1e-6,
+                    "prob mismatch at rank {i} for config #{ci}: fast={fp} ref={rp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leviathan_sampled_spec_equivalence_with_fast_distribution() {
+        let logits = synth_logits(2048, 777);
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.05,
+            seed: 99,
+            ..Default::default()
+        };
+        let fast_p = sample_distribution(&logits, &params);
+        let ref_p = crate::generate::target_distribution(&logits, &params);
+
+        // Synthetic draft distribution over the same vocab.
+        let mut q = vec![0.0f32; logits.len()];
+        let mut q_sum = 0.0f32;
+        for &(id, p) in &fast_p {
+            let v = (p as f32 * 0.85) + 0.002;
+            q[id as usize] = v;
+            q_sum += v;
+        }
+        for v in &mut q {
+            *v /= q_sum;
+        }
+
+        // Exact seeded parity for Leviathan acceptance / residual resampling.
+        let mut rng_fast = 0x1234_5678_9ABC_DEF0u64;
+        let mut rng_ref = rng_fast;
+        for &(draft_tok, _) in fast_p.iter().take(16) {
+            let a = crate::generate::leviathan_accept_or_resample(
+                &fast_p,
+                draft_tok,
+                &q,
+                &mut rng_fast,
+            );
+            let b =
+                crate::generate::leviathan_accept_or_resample(&ref_p, draft_tok, &q, &mut rng_ref);
+            assert_eq!(a, b, "Leviathan decision diverged on draft_tok={draft_tok}");
+            assert_eq!(rng_fast, rng_ref);
+        }
     }
 }

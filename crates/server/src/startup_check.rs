@@ -291,6 +291,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_PF_FA2X_CH", Kind::Any),
     ("OXE_PF_FA2X_FOLD", Kind::Any),
     ("OXE_PF_GROUP_T", Kind::Any),
+    ("OXE_PF_TRACE", Kind::Any),
     ("OXE_PLE_CACHE_MB", Kind::Any),
     ("OXE_PLE_IO", Kind::Any),
     ("OXE_PREFILL_EX_RUN", Kind::Any),

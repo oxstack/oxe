@@ -20,7 +20,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     const uint8_t *w_base, uint32_t w_cap,
                     const struct oxn_moe_slot *slots, uint32_t n_slots,
                     uint8_t *y_base, uint32_t y_cap,
-                    const uint8_t *desc_ddr,
+                    const uint8_t *desc_ddr, uint32_t d_cap,
                     uint32_t K, uint32_t FF, uint32_t E,
                     uint32_t gate_kind, uint32_t down_kind, uint32_t flags,
                     struct oxn_gemm_stats *st);

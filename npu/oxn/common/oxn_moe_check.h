@@ -28,14 +28,22 @@ enum oxn_moe_kind {
 #define OXN_MOE_F_FULL             0u  /* gate + up + SwiGLU + down -> Y[R_e*32, K] */
 #define OXN_MOE_F_GATE_ONLY        1u  /* probe/test: gate only -> Y[R_e*32, FF] */
 #define OXN_MOE_F_PER_EXPERT_WSLOT 2u  /* high 16 bits of desc.r_tiles carry per-expert w_slot */
-#define OXN_MOE_F_KNOWN            (OXN_MOE_F_GATE_ONLY | OXN_MOE_F_PER_EXPERT_WSLOT)
+#define OXN_MOE_F_GATHER_ROWS      4u  /* W9-1: X is row-major fp16 [T, K]; desc.x_off -> u16 tok_idx[R_e*32] in d_slot */
+#define OXN_MOE_F_KNOWN            (OXN_MOE_F_GATE_ONLY | OXN_MOE_F_PER_EXPERT_WSLOT | OXN_MOE_F_GATHER_ROWS)
+
+/* Sentinel token index in u16 tok_idx[R_e*32] for OXN_MOE_F_GATHER_ROWS: emits exact 0.0 row without DDR read. */
+#define OXN_MOE_GATHER_PAD         0xffffu
 
 /* Per-expert descriptor (16 bytes, array of E entries in desc_slot + desc_off).
  * When OXN_MOE_F_PER_EXPERT_WSLOT is clear: r_tiles is R_e (1..16) and w_off is relative to a[2]/a[3].
  * When OXN_MOE_F_PER_EXPERT_WSLOT is set:   low 16 bits = R_e (1..16), high 16 bits = w_slot (0..31),
- *                                           and w_off is relative to slot[w_slot].va (a[3] ignored). */
+ *                                           and w_off is relative to slot[w_slot].va (a[3] ignored).
+ * When OXN_MOE_F_GATHER_ROWS is clear:      x_off is byte offset from x_base to pre-tiled X [R_e][K/32], 128B aligned.
+ * When OXN_MOE_F_GATHER_ROWS is set:        x_base is shared row-major fp16 [T, K]; x_off is 64B-aligned byte offset
+ *                                           from desc_ddr (d_slot + d_off) to uint16_t tok_idx[R_e * 32] (R_e * 64 B);
+ *                                           optional host-side fp32 routing weights may live elsewhere in d_slot. */
 struct oxn_moe_desc {
-    uint32_t x_off;    /* byte offset from x_base to expert X tiles [R_e][K/32], 128B aligned */
+    uint32_t x_off;    /* pre-tiled X byte offset (128B aligned), or tok_idx byte offset in d_slot (64B aligned) */
     uint32_t w_off;    /* byte offset from w_base (or slot[w_slot].va) to [gate|up|down], 128B aligned */
     uint32_t y_off;    /* byte offset from y_base to expert Y tiles [R_e][O/32], 128B aligned */
     uint32_t r_tiles;  /* padded row tiles R_e = ceil(T_e / 32), 1..16 (plus optional w_slot << 16) */
@@ -75,6 +83,40 @@ static inline uint32_t oxn_moe_strip32_bytes(uint32_t kind, uint32_t K) {
 
 static inline size_t oxn_moe_matrix_bytes(uint32_t kind, uint32_t O, uint32_t K) {
     return (size_t)(O / 32u) * oxn_moe_strip32_bytes(kind, K);
+}
+
+static inline uint32_t oxn_moe_au2048(uint32_t v) { return (v + 2047u) & ~2047u; }
+
+/* Exact VTCM bytes needed by oxn_moe_ffn_run for (K, FF, gate_kind, down_kind, R_cap, C_gu, flags).
+ * Matches oxn_moe_ffn.c layout:
+ *   8192 B hdr + (gather ? abuf+raw_buf : (dbl_abuf ? 2*abuf : abuf)) + 2*gu_act + 2*sbuf + 2*wbuf + 2*obuf. */
+static inline uint64_t oxn_moe_ffn_vtcm_need(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,
+                                             uint32_t R_cap, uint32_t C_gu, uint32_t flags, int dbl_abuf) {
+    const uint32_t nkt_k  = K / 32u;
+    const uint32_t nkt_ff = FF / 32u;
+    const uint32_t C_dn = (K >= 512u && FF <= 512u && nkt_k >= 16u) ? 16u
+                        : (nkt_k < 4u ? nkt_k : 4u);
+    const uint32_t gu_strip = oxn_moe_strip32_bytes(gate_kind, K);
+    const uint32_t dn_strip = oxn_moe_strip32_bytes(down_kind, FF);
+    const uint32_t a_blk_sz  = oxn_moe_au2048(R_cap * nkt_k * 2048u);
+    const uint32_t gu_act_sz = oxn_moe_au2048(R_cap * nkt_ff * 2048u);
+    const uint32_t s_max     = (C_gu * gu_strip > C_dn * dn_strip) ? (C_gu * gu_strip) : (C_dn * dn_strip);
+    const uint32_t s_blk_sz  = oxn_moe_au2048(s_max + 128u);
+    const uint32_t w_gu      = C_gu * nkt_k * 2048u;
+    const uint32_t w_dn      = C_dn * nkt_ff * 2048u;
+    const uint32_t w_blk_sz  = oxn_moe_au2048(w_gu > w_dn ? w_gu : w_dn);
+    const uint32_t o_blk_sz  = oxn_moe_au2048(R_cap * (C_dn > C_gu ? C_dn : C_gu) * 2048u);
+    const uint64_t act_bytes = (flags & OXN_MOE_F_GATHER_ROWS)
+        ? (2ull * a_blk_sz) /* abuf[0] + raw_buf */
+        : ((dbl_abuf ? 2ull : 1ull) * a_blk_sz);
+    return 8192ull + act_bytes + 2ull * gu_act_sz + 2ull * s_blk_sz + 2ull * w_blk_sz + 2ull * o_blk_sz;
+}
+
+static inline uint64_t oxn_moe_ffn_vtcm_min(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,
+                                            uint32_t flags) {
+    const uint32_t nkt_ff = FF / 32u;
+    const uint32_t c_min  = nkt_ff < 4u ? nkt_ff : 4u;
+    return oxn_moe_ffn_vtcm_need(K, FF, gate_kind, down_kind, 1u, c_min, flags, 0);
 }
 
 /* a[]:
@@ -121,8 +163,9 @@ static inline int oxn_moe_ffn_check(const uint32_t *a, const struct oxn_slot_vie
         *detail = (uint32_t)desc_bytes;
         return OXN_E_GEMM_BOUNDS_X;
     }
-    if (vtcm < (4u << 20)) {
-        *detail = vtcm;
+    const uint64_t vtcm_min = oxn_moe_ffn_vtcm_min(K, FF, gk, dk, flags);
+    if (vtcm < (4u << 20) || (uint64_t)vtcm < vtcm_min) {
+        *detail = (vtcm_min > 0xffffffffull) ? 0xffffffffu : (uint32_t)vtcm_min;
         return OXN_E_GEMM_VTCM_CAP;
     }
     return 0;

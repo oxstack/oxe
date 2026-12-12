@@ -2148,20 +2148,30 @@ static inline void fg_qsa_emit_all_valid(
     if (na > 0) std::memcpy(out_row + 1, pos.data(), (size_t) na * sizeof(int32_t));
 }
 
+static std::atomic<int> g_qsa_skip_iq_override{-1}; // -1 = default on, 0 = force off (selftest parity)
+static std::atomic<uint64_t> g_qsa_iq_built_count{0};
+static std::atomic<uint64_t> g_qsa_iq_skipped_count{0};
+
+static inline bool fg_qsa_skip_iq_enabled() {
+    return g_qsa_skip_iq_override.load(std::memory_order_relaxed) != 0;
+}
+
 static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * pooled_st  = dst->src[0]; // F16 [IDX_D, n_cells] or contiguous pk_l [IDX_D, n_ctx/KPOOL+1]
-    const ggml_tensor * q          = dst->src[1]; // F32 [IDX_D, IDX_H, n_tokens]
+    const ggml_tensor * q          = dst->src[1]; // F32 [IDX_D, IDX_H, n_tokens] (or dummy when skip_q != 0)
     const ggml_tensor * pool_cells = dst->src[2]; // I32 [n_pool]
     const ggml_tensor * pool_mask  = dst->src[3]; // F16 [n_pool, n_tokens]
     const ggml_tensor * pool_idxs  = dst->src[4]; // I32 [KPOOL, n_pool]
     const ggml_tensor * tail_idxs  = dst->src[5]; // I32 [KPOOL - 1, n_tokens]
     const int64_t n_kv            = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
     const int64_t n_top_pool_base = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2];
-    const int32_t is_pk_contig    = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3];
+    const int32_t op_flags        = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3];
+    const int32_t is_pk_contig    = (op_flags & 1) != 0;
+    const bool    skip_q          = (op_flags & 2) != 0;
     const int32_t layer_il        = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 4];
     const int64_t n_pool          = pool_cells->ne[0];
     auto * sh = static_cast<Qwen4AttnShared *>(ud);
-    const int64_t nt_full    = q->ne[2];
+    const int64_t nt_full    = dst->ne[1];
     const int64_t fast_pools = (sh && sh->ctx && nt_full <= FG_GRAPH_SLOTS && sh->ctx->qsa_fast_top_pools > 0)
         ? (int64_t) sh->ctx->qsa_fast_top_pools
         : 0;
@@ -2192,8 +2202,8 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     };
 
     constexpr int MAX_TREE_VPOOLS = (int) ((KPOOL - 1 + FG_GRAPH_SLOTS) / KPOOL) + 1;
-    // Fast skip when every token has <= n_top_pool valid pools (context <= 2048): zero key reads/dots!
-    if (n_pool + (tree_vp_mode ? MAX_TREE_VPOOLS : 0) <= n_top_pool) {
+    // Fast skip when graph skipped index_q (all legal pools fit <= n_top_pool) or n_pool fits: zero key reads/dots!
+    if (skip_q || n_pool + (tree_vp_mode ? MAX_TREE_VPOOLS : 0) <= n_top_pool) {
         for (int64_t t = ith; t < nt; t += nth) {
             const uint16_t * pm = (const uint16_t *) ((const char *) pool_mask->data + (size_t) t * pool_mask->nb[1]);
             int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) t * dst->nb[1]);
@@ -2359,6 +2369,17 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             if (nv_b[j] > n_top_pool) need_score = true;
             pm_f16[j] = (const ggml_fp16_t *) ((const char *) pool_mask->data + (size_t) t * pool_mask->nb[1]);
             pm_raw[j] = reinterpret_cast<const uint16_t *>(pm_f16[j]);
+        }
+        if (!need_score) {
+            for (int64_t j = 0; j < bn; ++j) {
+                int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) (tb + j) * dst->nb[1]);
+                fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh);
+            }
+            continue;
+        }
+        for (int64_t j = 0; j < bn; ++j) {
+            if (nv_b[j] <= n_top_pool) continue;
+            const int64_t t = tb + j;
             for (int h = 0; h < IDX_H; ++h) {
                 qs[j][h] = (const float *) ((const char *) q->data + (size_t) t * q->nb[2] + (size_t) h * q->nb[1]);
 #if defined(__ARM_FEATURE_FP16_FML)
@@ -2369,13 +2390,6 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
 #endif
             }
-        }
-        if (!need_score) {
-            for (int64_t j = 0; j < bn; ++j) {
-                int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) (tb + j) * dst->nb[1]);
-                fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh);
-            }
-            continue;
         }
         tscores.resize((size_t) bn * (size_t) n_pool);
         for (int64_t ip = 0; ip < n_pool; ++ip) {
@@ -2466,11 +2480,105 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 static std::atomic<fg_vk_qsa_submit_fn> g_vk_qsa_submit_fn{nullptr};
 static std::atomic<fg_vk_qsa_wait_fn> g_vk_qsa_wait_fn{nullptr};
 static std::atomic<void *> g_vk_qsa_async_ud{nullptr};
+// Hybrid Adreno GPU + Oryon CPU deterministic token-range split QSA config (`fg_set_vk_qsa_hybrid`):
+//   0         = full GPU offload (all `n_rows` on Vulkan GPU)
+//   1..99     = auto-hybrid: GPU runs `[0..t_gpu)` (`t_gpu = round16(n_rows * pct / 100)`) with zero-copy Q/Out
+//               concurrently while Oryon CPU runs `[t_gpu..n_rows)` when `n_rows >= 256 && n_kv >= 1024`;
+//               CPU-only below threshold. (e.g. `25` on 2-SP Adreno X1-45, `44` on 6-SP X1-85)
+//   101..199  = forced-hybrid at `pct = mode - 100` for any `n_rows >= 32` (`OXE_VK_QSA=hybrid` / selftests)
+static std::atomic<int> g_vk_qsa_hybrid_mode{0};
 
 extern "C" void fg_set_vk_qsa_async_fns(fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * userdata) {
     g_vk_qsa_async_ud.store(userdata, std::memory_order_release);
     g_vk_qsa_wait_fn.store(wait_fn, std::memory_order_release);
     g_vk_qsa_submit_fn.store(submit_fn, std::memory_order_release);
+}
+
+extern "C" void fg_set_vk_qsa_hybrid(int mode) {
+    g_vk_qsa_hybrid_mode.store(mode, std::memory_order_release);
+}
+
+// Compute deterministic token count `t_gpu` for Adreno GPU:
+//   - returns `0`        -> CPU-only (below auto-hybrid threshold)
+//   - returns `n_rows`   -> full GPU (`0..n_rows` on GPU)
+//   - returns `1..n_rows-1` -> concurrent hybrid (`[0..t_gpu)` on GPU || `[t_gpu..n_rows)` on CPU)
+static inline int64_t fg_vk_qsa_gpu_rows(int64_t n_rows, int64_t heads, int64_t n_kvh, int64_t n_kv) {
+    const int mode = g_vk_qsa_hybrid_mode.load(std::memory_order_acquire);
+    if (mode <= 0) return n_rows; // full GPU mode
+    const bool forced = (mode > 100);
+    const int pct = forced ? std::min(90, std::max(10, mode - 100)) : std::min(90, std::max(10, mode));
+    if (heads != n_kvh * 8) return forced ? n_rows : 0;
+    if (!forced && (n_rows < 256 || n_kv < 1024)) return 0; // CPU Union-Pool QSA wins for tiny batches
+    if (n_rows < 32) return forced ? n_rows : 0;
+    // Round down to a multiple of 16 tokens so CPU `[t_gpu..n_rows)` aligns cleanly to 16-token union tiles
+    // and GPU `[0..t_gpu)` stays a contiguous prefix eligible for VK_EXT_external_memory_host zero-copy!
+    int64_t t_gpu = ((n_rows * (int64_t) pct) / 100) & ~15LL;
+    if (t_gpu < 16) t_gpu = 16;
+    if (t_gpu >= n_rows - 15) t_gpu = (n_rows - 16) & ~15LL;
+    return (t_gpu >= 16 && t_gpu < n_rows) ? t_gpu : 0;
+}
+
+// Compute QSA on CPU strictly for query token rows `[row_begin, row_end)` (used by hybrid GPU+CPU
+// token-range split so Oryon CPU runs `[t_gpu, n_rows)` concurrently while Adreno runs `[0, t_gpu)`).
+static void qwen4_attention_row_range(
+    ggml_tensor * dst,
+    const ggml_tensor * q,
+    const ggml_tensor * k,
+    const ggml_tensor * v,
+    const ggml_tensor * mask,
+    int ith, int nth,
+    float scale,
+    bool v_q40,
+    int64_t row_begin,
+    int64_t row_end
+) {
+    const int64_t n_rows = q->ne[1];
+    const int64_t heads  = q->ne[2];
+    const int64_t n_kvh  = k->ne[2];
+    const int64_t groups = heads / n_kvh;
+    const int64_t r0     = std::max<int64_t>(0, row_begin);
+    const int64_t r1     = std::min<int64_t>(n_rows, row_end);
+    if (r0 >= r1) return;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    if ((r1 - r0) >= 8 && groups == 8 && k->type == GGML_TYPE_Q8_0 && mask->type == GGML_TYPE_I32 && qsa_union_enabled()) {
+        qwen4_attention_qsa_union(dst, q, k, v, mask, ith, nth, scale, v_q40, r0, r1);
+        return;
+    }
+#endif
+    const int64_t n_rows_slice = r1 - r0;
+    const int64_t units = n_rows_slice * n_kvh;
+    const bool is_q80 = (k->type == GGML_TYPE_Q8_0);
+    std::vector<float> out_blk((size_t) groups * HEAD_D);
+    for (int64_t u = ith; u < units; u += nth) {
+        const int64_t g = u % n_kvh;
+        const int64_t t = r0 + (u / n_kvh);
+        const int32_t * srow = (const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]);
+        const int64_t na = srow[0];
+        const int32_t * pos = srow + 1;
+        if (na <= 0) {
+            for (int64_t qi = 0; qi < groups; ++qi) {
+                auto * out = (float *) ((char *) dst->data + (size_t) (g * groups + qi) * dst->nb[1] + (size_t) t * dst->nb[2]);
+                std::fill(out, out + HEAD_D, 0.0f);
+            }
+            continue;
+        }
+        const float * qs[16];
+        for (int64_t qi = 0; qi < groups; ++qi) {
+            qs[qi] = (const float *) ((const char *) q->data + (size_t) t * q->nb[1] + (size_t) (g * groups + qi) * q->nb[2]);
+        }
+        float bM[16], bS[16];
+        qwen4_attn_block_gqa(
+            qs, groups,
+            (const char *) k->data + (size_t) g * k->nb[2], k->nb[1],
+            (const char *) v->data + (size_t) g * v->nb[2], v->nb[1],
+            pos, nullptr, na,
+            scale, is_q80, bM, bS, out_blk.data(), HEAD_D, v_q40);
+        for (int64_t qi = 0; qi < groups; ++qi) {
+            auto * out = (float *) ((char *) dst->data + (size_t) (g * groups + qi) * dst->nb[1] + (size_t) t * dst->nb[2]);
+            const float inv = (bS[qi] > 0.0f) ? (1.0f / bS[qi]) : 0.0f;
+            for (int64_t d = 0; d < HEAD_D; ++d) out[d] = out_blk[(size_t) qi * HEAD_D + (size_t) d] * inv;
+        }
+    }
 }
 
 static inline bool fg_vk_qsa_async_enabled() {
@@ -2483,7 +2591,10 @@ static inline bool fg_vk_qsa_async_enabled() {
     return true;
 }
 
-// FG_VK_QSA_LAUNCH: srcs = {q, k, v, sel}, dst = 1-element F32 token (0.0f = launched, -1.0f = fallback).
+// FG_VK_QSA_LAUNCH: srcs = {q, k, v, sel}, dst = 1-element F32 token:
+//   > 0.0f = hybrid split launched for `[0..t_gpu)` on GPU (CPU computes `[t_gpu..n_rows)` in FG_VK_QSA_WAIT)
+//     0.0f = full GPU launched for all `n_rows`
+//    -1.0f = fallback to CPU Union-Pool QSA
 static void fg_vk_qsa_launch_op(ggml_tensor * dst, int ith, int nth, void *) {
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
@@ -2492,11 +2603,13 @@ static void fg_vk_qsa_launch_op(ggml_tensor * dst, int ith, int nth, void *) {
     const bool v_q40 = (v->type == GGML_TYPE_Q4_0);
     const float scale = 1.0f / sqrtf((float) HEAD_D);
     fg_vk_qsa_submit_fn submit = g_vk_qsa_submit_fn.load(std::memory_order_acquire);
+    const int64_t n_rows = q->ne[1];
+    const int64_t t_gpu = fg_vk_qsa_gpu_rows(n_rows, q->ne[2], k->ne[2], k->ne[1]);
     int rc = -1;
-    if (submit) {
+    if (submit && t_gpu > 0) {
         void * async_ud = g_vk_qsa_async_ud.load(std::memory_order_acquire);
         rc = submit(
-            q->ne[1], q->ne[2], k->ne[2], k->ne[1],
+            t_gpu, q->ne[2], k->ne[2], k->ne[1],
             (const float *) q->data, q->nb[1], q->nb[2],
             (const uint8_t *) k->data, k->nb[1], k->nb[2],
             (const uint8_t *) v->data, v->nb[1], v->nb[2],
@@ -2505,16 +2618,41 @@ static void fg_vk_qsa_launch_op(ggml_tensor * dst, int ith, int nth, void *) {
             ith, nth, async_ud);
     }
     if (ith == 0) {
-        ((float *) dst->data)[0] = (rc == 0) ? 0.0f : -1.0f;
+        if (rc != 0) ((float *) dst->data)[0] = -1.0f;
+        else if (t_gpu < n_rows) ((float *) dst->data)[0] = (float) t_gpu;
+        else ((float *) dst->data)[0] = 0.0f;
     }
 }
 
 // FG_VK_QSA_WAIT: srcs = {q, k, v, sel, tok}, dst = [HEAD_D, heads, n_rows, 1] F32.
-// Awaits Adreno GPU QSA fence + output copy; falls back seamlessly to CPU Union-Pool QSA if launch/wait failed.
+// In hybrid mode (`tok > 0.0f`), computes `[t_gpu..n_rows)` on Oryon CPU concurrently while
+// Adreno finishes `[0..t_gpu)`, then awaits Adreno fence + scatters `[0..t_gpu)`.
 static void fg_vk_qsa_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const auto * q = dst->src[0];
     const auto * tok = dst->src[4];
-    const bool launched = (((const float *) tok->data)[0] == 0.0f);
+    const float tok_v = ((const float *) tok->data)[0];
+    if (tok_v > 0.0f) {
+        const auto * k = dst->src[1];
+        const auto * v = dst->src[2];
+        const auto * mask = dst->src[3];
+        const bool v_q40 = (v->type == GGML_TYPE_Q4_0);
+        const float scale = 1.0f / sqrtf((float) HEAD_D);
+        const int64_t t_gpu = (int64_t) tok_v;
+        // Compute `[t_gpu..n_rows)` on CPU concurrently with in-flight Adreno GPU `[0..t_gpu)`!
+        qwen4_attention_row_range(dst, q, k, v, mask, ith, nth, scale, v_q40, t_gpu, q->ne[1]);
+        int rc = -1;
+        fg_vk_qsa_wait_fn wait_fn = g_vk_qsa_wait_fn.load(std::memory_order_acquire);
+        if (wait_fn) {
+            void * async_ud = g_vk_qsa_async_ud.load(std::memory_order_acquire);
+            rc = wait_fn(t_gpu, q->ne[2], (float *) dst->data, dst->nb[1], dst->nb[2], ith, nth, async_ud);
+        }
+        if (rc != 0) {
+            // Seamless fallback for `[0..t_gpu)` only.
+            qwen4_attention_row_range(dst, q, k, v, mask, ith, nth, scale, v_q40, 0, t_gpu);
+        }
+        return;
+    }
+    const bool launched = (tok_v == 0.0f);
     int rc = -1;
     if (launched) {
         fg_vk_qsa_wait_fn wait_fn = g_vk_qsa_wait_fn.load(std::memory_order_acquire);
@@ -3046,11 +3184,39 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     thread_local std::vector<float> all_M;
     thread_local std::vector<float> all_S;
     thread_local std::vector<float> all_O;
-    // Optional Adreno Vulkan QSA offload (prefill only: n_rows > FG_GRAPH_SLOTS so T=1..8
-    // speculative verify stays bitwise identical to T=1 FP32 decode).
-    if (n_rows > FG_GRAPH_SLOTS && groups == 8 && is_q80 && is_compact_sel) {
-        if (qsa_vk_try_dispatch(dst, q, k, v, mask, ith, nth, scale, v_q40) == 0) {
-            return;
+    // Optional Adreno Vulkan QSA offload (prefill only: n_rows > FG_GRAPH_SLOTS so T=1..16
+    // speculative verify stays bitwise identical to T=1 FP32 decode; bypassed when CPU selftest
+    // explicitly overrides `g_qsa_union_override`).
+    if (n_rows > FG_GRAPH_SLOTS && groups == 8 && is_q80 && is_compact_sel &&
+        g_qsa_union_override.load(std::memory_order_relaxed) < 0) {
+        const int64_t t_gpu = fg_vk_qsa_gpu_rows(n_rows, heads, n_kvh, n_kv);
+        if (t_gpu > 0 && t_gpu < n_rows) {
+            fg_vk_qsa_submit_fn submit = g_vk_qsa_submit_fn.load(std::memory_order_acquire);
+            fg_vk_qsa_wait_fn wait_fn  = g_vk_qsa_wait_fn.load(std::memory_order_acquire);
+            if (submit && wait_fn) {
+                void * async_ud = g_vk_qsa_async_ud.load(std::memory_order_acquire);
+                const int rc_sub = submit(
+                    t_gpu, heads, n_kvh, n_kv,
+                    (const float *) q->data, q->nb[1], q->nb[2],
+                    (const uint8_t *) k->data, k->nb[1], k->nb[2],
+                    (const uint8_t *) v->data, v->nb[1], v->nb[2],
+                    (const int32_t *) mask->data, mask->nb[1],
+                    scale, v_q40 ? 1 : 0,
+                    ith, nth, async_ud);
+                if (rc_sub == 0) {
+                    // Concurrent Oryon CPU `[t_gpu..n_rows)` while Adreno computes `[0..t_gpu)`!
+                    qwen4_attention_row_range(dst, q, k, v, mask, ith, nth, scale, v_q40, t_gpu, n_rows);
+                    const int rc_wait = wait_fn(t_gpu, heads, (float *) dst->data, dst->nb[1], dst->nb[2], ith, nth, async_ud);
+                    if (rc_wait != 0) {
+                        qwen4_attention_row_range(dst, q, k, v, mask, ith, nth, scale, v_q40, 0, t_gpu);
+                    }
+                    return;
+                }
+            }
+        } else if (t_gpu == n_rows) {
+            if (qsa_vk_try_dispatch(dst, q, k, v, mask, ith, nth, scale, v_q40) == 0) {
+                return;
+            }
         }
     }
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
@@ -9390,6 +9556,8 @@ struct G {
     int vmode = 0;
     bool cols_exact = false;
     bool skip_output = false;
+    bool skip_index_q = false;
+    bool skip_index_q_a = false, skip_index_q_b = false;
     int cols_fallback = 0;
     ggml_tensor * h_src = nullptr; // [m.shape.embedding, HC, rows] pre-head residual (output-flagged)
     std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pend_gdn; // (state tensor, GDN result)
@@ -10173,25 +10341,33 @@ struct G {
         const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
         GGML_ASSERT(KPOOL * n_top_pool + tail_idxs->ne[0] <= n_sel);
 
-        ggml_tensor * q = iq_3d_pre;
-        if (!q) {
-            q = mm(L.index_q_proj, cur);
-            cb(q, "indexer_q_mm", il);
-            q = ggml_reshape_3d(ctx0, q, IDX_D, IDX_H, n_tokens);
+        const bool use_fast_sel = fg_is_qwen4_fast(m) && (!c.trace || !c.ik_l[il]) && pooled_st->type == GGML_TYPE_F16;
+        const bool skip_iq = skip_index_q && use_fast_sel && fg_qsa_skip_iq_enabled();
+        ggml_tensor * q = nullptr;
+        if (!skip_iq) {
+            q = iq_3d_pre;
+            if (!q) {
+                q = mm(L.index_q_proj, cur);
+                cb(q, "indexer_q_mm", il);
+                q = ggml_reshape_3d(ctx0, q, IDX_D, IDX_H, n_tokens);
+            }
+            q = build_norm(q, L.index_q_norm, il);
+            q = ggml_rope_multi(ctx0, q, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+            cb(q, "indexer_q", il);
+            g_qsa_iq_built_count.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_qsa_iq_skipped_count.fetch_add(1, std::memory_order_relaxed);
         }
-        q = build_norm(q, L.index_q_norm, il);
-        q = ggml_rope_multi(ctx0, q, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
-                            ATTN_FACTOR, BETA_FAST, BETA_SLOW);
-        cb(q, "indexer_q", il);
 
-        if (fg_is_qwen4_fast(m) && (!c.trace || !c.ik_l[il]) && pooled_st->type == GGML_TYPE_F16) {
-            ggml_tensor * qa[7] = {pooled_st, q, pool_cells, pool_mask, pool_idxs, tail_idxs, use_pk ? kv_upd : nullptr};
+        if (use_fast_sel) {
+            ggml_tensor * qa[7] = {pooled_st, skip_iq ? pool_mask : q, pool_cells, pool_mask, pool_idxs, tail_idxs, use_pk ? kv_upd : nullptr};
             ggml_tensor * sel = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1 + n_sel, n_tokens, 1, 1,
                                                qa, use_pk ? 7 : 6, fg_qsa_select_op, GGML_N_TASKS_MAX, c.qwen4_attn);
             cb(sel, "qsa_select", il);
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) n_kv;
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) n_top_pool;
-            ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = use_pk ? 1 : 0;
+            ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = (use_pk ? 1 : 0) | (skip_iq ? 2 : 0);
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 4] = (int32_t) il;
             return sel;
         }
@@ -10320,19 +10496,27 @@ struct G {
         ggml_tensor * cur1 = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], (size_t) (n_tokens - 1) * cur->nb[1]);
         ggml_tensor * pos1 = inp_pos_last;
         const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
-        ggml_tensor * iq = mm(L.index_q_proj, cur1);
-        iq = ggml_reshape_3d(ctx0, iq, IDX_D, IDX_H, 1);
-        iq = build_norm(iq, L.index_q_norm, il);
-        iq = ggml_rope_multi(ctx0, iq, pos1, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
-                             ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+        const bool use_fast_sel = fg_is_qwen4_fast(m) && (!c.trace || !c.ik_l[il]) && pooled_st->type == GGML_TYPE_F16;
+        const bool skip_iq = skip_index_q && use_fast_sel && fg_qsa_skip_iq_enabled();
+        ggml_tensor * iq = nullptr;
+        if (!skip_iq) {
+            iq = mm(L.index_q_proj, cur1);
+            iq = ggml_reshape_3d(ctx0, iq, IDX_D, IDX_H, 1);
+            iq = build_norm(iq, L.index_q_norm, il);
+            iq = ggml_rope_multi(ctx0, iq, pos1, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                 ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+            g_qsa_iq_built_count.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_qsa_iq_skipped_count.fetch_add(1, std::memory_order_relaxed);
+        }
         ggml_tensor * sel = nullptr;
-        if (fg_is_qwen4_fast(m) && (!c.trace || !c.ik_l[il]) && pooled_st->type == GGML_TYPE_F16) {
-            ggml_tensor * qa[7] = {pooled_st, iq, pool_cells, pool_mask, pool_idxs, tail_idxs, use_pk ? kv_upd : nullptr};
+        if (use_fast_sel) {
+            ggml_tensor * qa[7] = {pooled_st, skip_iq ? pool_mask : iq, pool_cells, pool_mask, pool_idxs, tail_idxs, use_pk ? kv_upd : nullptr};
             sel = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1 + n_sel, 1, 1, 1, qa, use_pk ? 7 : 6, fg_qsa_select_op,
                                  GGML_N_TASKS_MAX, c.qwen4_attn);
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) n_kv;
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) n_top_pool;
-            ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = use_pk ? 1 : 0;
+            ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = (use_pk ? 1 : 0) | (skip_iq ? 2 : 0);
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 4] = (int32_t) il;
         } else {
             ggml_tensor * pooled = ggml_get_rows(ctx0, pooled_st, pool_cells);
@@ -11235,6 +11419,7 @@ struct G {
         ggml_tensor * new_pool_rep;
         ggml_tensor * new_pool_pos;
         uint32_t n_new_g;
+        bool skip_index_q;
     };
 
     struct NpuAsyncOp {
@@ -11873,25 +12058,33 @@ struct G {
         const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
         GGML_ASSERT(KPOOL * n_top_pool + s.tail_idxs->ne[0] <= n_sel);
 
-        ggml_tensor * q = iq_3d_pre;
-        if (!q) {
-            q = mm(L.index_q_proj, cur);
-            cb(q, "indexer_q_mm", il);
-            q = ggml_reshape_3d(ctx0, q, IDX_D, IDX_H, s.nt);
+        const bool use_fast_sel = fg_is_qwen4_fast(m) && (!c.trace || !c.ik_l[il]) && pooled_st->type == GGML_TYPE_F16;
+        const bool skip_iq = s.skip_index_q && use_fast_sel && fg_qsa_skip_iq_enabled();
+        ggml_tensor * q = nullptr;
+        if (!skip_iq) {
+            q = iq_3d_pre;
+            if (!q) {
+                q = mm(L.index_q_proj, cur);
+                cb(q, "indexer_q_mm", il);
+                q = ggml_reshape_3d(ctx0, q, IDX_D, IDX_H, s.nt);
+            }
+            q = build_norm(q, L.index_q_norm, il);
+            q = ggml_rope_multi(ctx0, q, s.inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
+                                ATTN_FACTOR, BETA_FAST, BETA_SLOW);
+            cb(q, "indexer_q", il);
+            g_qsa_iq_built_count.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_qsa_iq_skipped_count.fetch_add(1, std::memory_order_relaxed);
         }
-        q = build_norm(q, L.index_q_norm, il);
-        q = ggml_rope_multi(ctx0, q, s.inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
-                            ATTN_FACTOR, BETA_FAST, BETA_SLOW);
-        cb(q, "indexer_q", il);
 
-        if (fg_is_qwen4_fast(m) && (!c.trace || !c.ik_l[il]) && pooled_st->type == GGML_TYPE_F16) {
-            ggml_tensor * qa[7] = {pooled_st, q, pool_cells, s.pool_mask, pool_idxs, s.tail_idxs, use_pk ? kv_upd : nullptr};
+        if (use_fast_sel) {
+            ggml_tensor * qa[7] = {pooled_st, skip_iq ? s.pool_mask : q, pool_cells, s.pool_mask, pool_idxs, s.tail_idxs, use_pk ? kv_upd : nullptr};
             ggml_tensor * sel = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1 + n_sel, s.nt, 1, 1,
                                                qa, use_pk ? 7 : 6, fg_qsa_select_op, GGML_N_TASKS_MAX, c.qwen4_attn);
             cb(sel, "qsa_select", il);
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) n_kv;
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) n_top_pool;
-            ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = use_pk ? 1 : 0;
+            ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = (use_pk ? 1 : 0) | (skip_iq ? 2 : 0);
             ((int32_t *) sel->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 4] = (int32_t) il;
             return sel;
         }
@@ -12903,6 +13096,7 @@ struct G {
                 ggml_view_2d(ctx0, pool_mask, n_pool, n_a, pool_mask->nb[1], 0),
                 ggml_view_2d(ctx0, tail_idxs, KPOOL - 1, n_a, tail_idxs->nb[1], 0),
                 new_pool_idxs_a, new_pool_flat_a, new_pool_rep_a, new_pool_pos_a, n_new_g_a,
+                skip_index_q_a,
             };
             MicroSlice sB{
                 n_b, true, n_a, inp_pos_b,
@@ -12912,6 +13106,7 @@ struct G {
                 ggml_view_2d(ctx0, pool_mask, n_pool, n_b, pool_mask->nb[1], (size_t) n_a * pool_mask->nb[1]),
                 ggml_view_2d(ctx0, tail_idxs, KPOOL - 1, n_b, tail_idxs->nb[1], (size_t) n_a * tail_idxs->nb[1]),
                 new_pool_idxs_b, new_pool_flat_b, new_pool_rep_b, new_pool_pos_b, n_new_g_b,
+                skip_index_q_b,
             };
             ggml_tensor * res_A = ggml_view_3d(ctx0, res_hc, m.shape.embedding, HC, n_a, res_hc->nb[1], res_hc->nb[2], 0);
             ggml_tensor * res_B = ggml_view_3d(ctx0, res_hc, m.shape.embedding, HC, n_b, res_hc->nb[1], res_hc->nb[2], (size_t) n_a * res_hc->nb[2]);
@@ -15097,7 +15292,18 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         if (capf >= 1.0f) c->per_tok_cap = (int) capf;
     }
     const bool skip_output = (vmode != 1) && (logits == nullptr) && !(dump && dump->dir);
-    const uint64_t key[6] = {n_kv, n_pool, n_new_g, (uint64_t) n_sel | (uint64_t) std::min(c->per_tok_cap, 0xffff) << 32,
+    // Every token (including tree-verify virtual pools: p0/KPOOL + ((p0%KPOOL)+depth+1)/KPOOL <= n_cells/KPOOL)
+    // has at most `n_cells / KPOOL` legal pools. When that fits in `eff_top_pool`, QSA selects ALL legal pools
+    // without scoring, so skip building `index_q_proj` + `index_q_norm` + `index_q` RoPE while still populating
+    // `index_k` and pooled keys for later context growth past 2048.
+    const int64_t eff_top_pool = (n_tokens <= FG_GRAPH_SLOTS && c->qsa_fast_top_pools > 0 && c->qsa_fast_top_pools < n_top_pool)
+        ? (int64_t) c->qsa_fast_top_pools
+        : n_top_pool;
+    const bool skip_index_q = fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() &&
+                              !(dump && dump->dir) && !c->trace &&
+                              ((int64_t) (n_cells / KPOOL) <= eff_top_pool);
+    const uint64_t key[6] = {n_kv, n_pool, n_new_g,
+                             (uint64_t) n_sel | ((uint64_t) std::min(c->per_tok_cap, 0xffff) << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 48),
                              (uint64_t) (uintptr_t) c->expert_fn ^ ((uint64_t) (uintptr_t) m.ple_fn << 1),
                              (uint64_t) c->opts.fixed_attn | (uint64_t) c->opts.shexp_first << 8 | (uint64_t) c->opts.batch_min_tokens << 16 |
                              (uint64_t) (c->dflash_taps.active ? (1 + c->dflash_taps.tap_mode) : 0) << 37 |
@@ -15158,6 +15364,11 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         gp->vmode = vmode;
         gp->cols_exact = vmode == 1;
         gp->skip_output = skip_output;
+        gp->skip_index_q = skip_index_q;
+        gp->skip_index_q_a = use_dual_mb && fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() &&
+                             !(dump && dump->dir) && !c->trace &&
+                             ((int64_t) ((p0 + (uint32_t) n_a_cand) / KPOOL) <= n_top_pool);
+        gp->skip_index_q_b = skip_index_q;
         gp->dual_mb = use_dual_mb;
         gp->n_a = n_a_cand;
         gp->n_b = n_b_cand;
@@ -19683,6 +19894,516 @@ int fg_selftest_qsa_fast_topk(int nth) {
 
     ggml_free(ctx);
     return ok ? 0 : 1;
+}
+
+// Model-free bit-exact parity selftest for Short-Context QSA Index-Q Graph Skip (`pos <= 2048`):
+// Verifies:
+//   1. At `pos <= 2048` (prefill + single-token decode), `index_q_proj`/`index_q_norm`/`index_q` RoPE are
+//      completely skipped from graph build (`skipped > 0, built == 0`) while `index_k` and `pk_l` stay populated.
+//   2. Bit-exact parity (`memcmp == 0`) across the `2047 -> 2048 -> 2049 -> 2051 -> 2052 -> 2056` boundary
+//      where QSA transitions from skip-index-Q (`<= 512` pools) to active top-k scoring (`> 512` pools).
+//   3. Virtual tree pools (`fg_verify_tree` + `fg_commit_tree`) both below 2048 (skipped) and straddling past
+//      2052 (scored) match bit-exactly.
+//   4. Rewind (`fg_ctx_save_recurrent` + `fg_ctx_restore_recurrent`) from `> 2052` back to `<= 2048`, plus
+//      `:fast` `fg_ctx_set_qsa_topk` transition on a cached decode slot, match bit-exactly.
+int fg_selftest_qsa_skip_iq(int nth) {
+    if (nth < 1) nth = 1;
+    // 4-layer synthetic Qwen4 model: L0 GDN, L1 GDN+PLE, L2 GDN, L3 QSA.
+    constexpr ModelShape S{64, 4, 4, 16, 4, 64, 16, 16, 262144};
+    constexpr int64_t HC_DIM = HC * S.embedding;
+    constexpr int64_t HC_LR_T = 32;
+    constexpr int64_t VOC_TOK = 256;
+    constexpr int64_t PLE_ROWS_TOT = 512;
+    constexpr uint32_t N_CTX = 2560;
+
+    auto * m = new fg_model();
+    m->shape = S;
+    m->test_fast_ops = true;
+    m->ple_mult[0] = 1000003ULL; m->ple_mult[1] = 2000003ULL; m->ple_mult[2] = 3000017ULL;
+    for (int i = 0; i < PLE_HEADS; ++i) {
+        m->ple_off[i] = (uint32_t) (i * 32);
+        m->ple_voc[i] = 32u;
+    }
+    m->ple_eos = 0;
+
+    std::vector<std::vector<float>> f32_bufs;
+    std::vector<ggml_fp16_t> out_w_f16;
+    f32_bufs.reserve(160);
+    ggml_init_params ip = {(size_t) 256 * ggml_tensor_overhead(), nullptr, true};
+    m->ctx = ggml_init(ip);
+
+    uint64_t rng = 0x517cc1b727220a95ULL;
+    auto next_f32 = [&](float scale) -> float {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        const int32_t v = (int32_t) ((rng >> 40) & 0xFFFF) - 32768;
+        return ((float) v / 32768.0f) * scale;
+    };
+    auto make_f32 = [&](const std::string & name, int64_t n0, int64_t n1 = 1, int64_t n2 = 1,
+                        float scale = 0.06f, float bias = 0.0f) -> ggml_tensor * {
+        int nd = 1;
+        int64_t ne[4] = {n0, n1, n2, 1};
+        if (n2 > 1) nd = 3;
+        else if (n1 > 1) nd = 2;
+        ggml_tensor * t = ggml_new_tensor(m->ctx, GGML_TYPE_F32, nd, ne);
+        ggml_set_name(t, name.c_str());
+        f32_bufs.emplace_back((size_t) (n0 * n1 * n2));
+        auto & buf = f32_bufs.back();
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = bias + next_f32(scale);
+        t->data = buf.data();
+        m->by_name[name] = t;
+        return t;
+    };
+
+    m->tok_embd = make_f32("token_embd.weight", S.embedding, VOC_TOK, 1, 0.25f, 0.0f);
+    {
+        out_w_f16.resize((size_t) S.embedding * (size_t) N_VOCAB);
+        for (size_t i = 0; i < out_w_f16.size(); ++i) out_w_f16[i] = ggml_fp32_to_fp16(next_f32(0.08f));
+        ggml_tensor * ow = ggml_new_tensor_2d(m->ctx, GGML_TYPE_F16, S.embedding, N_VOCAB);
+        ggml_set_name(ow, "output.weight");
+        ow->data = out_w_f16.data();
+        m->by_name["output.weight"] = ow;
+        m->output = ow;
+    }
+    m->hc_head_norm = make_f32("output_hc_norm.weight", S.embedding, HC, 1, 0.1f, 1.0f);
+    m->hc_head_down = make_f32("output_hc_down.weight", HC_DIM, HC_LR_T, 1, 0.06f);
+    m->hc_head_up   = make_f32("output_hc_up.weight", HC_LR_T, HC_DIM, 1, 0.06f);
+    m->per_layer_tok_embd = make_f32("per_layer_token_embd.weight", S.ple_width, PLE_ROWS_TOT, 1, 0.15f);
+
+    for (int il = 0; il < S.layers; ++il) {
+        Layer & L = m->layers[il];
+        auto n = [&](const char * s) { return "blk." + std::to_string(il) + "." + s; };
+        L.hc_attn_norm   = make_f32(n("hc_attn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+        L.hc_attn_down   = make_f32(n("hc_attn_down.weight"), HC_DIM, HC_LR_T, 1, 0.06f);
+        L.hc_attn_up     = make_f32(n("hc_attn_up.weight"), HC_LR_T, HC_DIM, 1, 0.06f);
+        L.hc_attn_inject = make_f32(n("hc_attn_inject.weight"), HC_DIM, HC, 1, 0.06f);
+        L.hc_ffn_norm    = make_f32(n("hc_ffn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+        L.hc_ffn_down    = make_f32(n("hc_ffn_down.weight"), HC_DIM, HC_LR_T, 1, 0.06f);
+        L.hc_ffn_up      = make_f32(n("hc_ffn_up.weight"), HC_LR_T, HC_DIM, 1, 0.06f);
+        L.hc_ffn_inject  = make_f32(n("hc_ffn_inject.weight"), HC_DIM, HC, 1, 0.06f);
+        if (is_recr(il)) {
+            const int64_t cch = S.conv_channels();
+            const int64_t vh_dim = SSM_D * S.value_heads;
+            L.wqkv       = make_f32(n("attn_qkv.weight"), S.embedding, cch, 1, 0.04f);
+            L.wqkv_gate  = make_f32(n("attn_gate.weight"), S.embedding, vh_dim, 1, 0.04f);
+            L.ssm_conv1d = make_f32(n("ssm_conv1d.weight"), SSM_CONV, cch, 1, 0.15f);
+            L.ssm_dt     = make_f32(n("ssm_dt.bias"), S.value_heads, 1, 1, 0.1f, -0.5f);
+            L.ssm_a      = make_f32(n("ssm_a"), S.value_heads, 1, 1, 0.1f, -0.5f);
+            L.ssm_beta   = make_f32(n("ssm_beta.weight"), S.embedding, S.value_heads, 1, 0.06f);
+            L.ssm_alpha  = make_f32(n("ssm_alpha.weight"), S.embedding, S.value_heads, 1, 0.06f);
+            L.ssm_norm   = make_f32(n("ssm_norm.weight"), SSM_D, 1, 1, 0.1f, 1.0f);
+            L.ssm_out    = make_f32(n("ssm_out.weight"), vh_dim, S.embedding, 1, 0.03f);
+        } else {
+            L.wq           = make_f32(n("attn_q.weight"), S.embedding, HEAD_D * S.heads * 2, 1, 0.04f);
+            L.wk           = make_f32(n("attn_k.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+            L.wv           = make_f32(n("attn_v.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+            L.wo           = make_f32(n("attn_output.weight"), HEAD_D * S.heads, S.embedding, 1, 0.03f);
+            L.attn_q_norm  = make_f32(n("attn_q_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+            L.attn_k_norm  = make_f32(n("attn_k_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+            L.index_q_proj = make_f32(n("indexer.q_proj.weight"), S.embedding, IDX_D * IDX_H, 1, 0.05f);
+            L.index_k_proj = make_f32(n("indexer.k_proj.weight"), S.embedding, IDX_D, 1, 0.05f);
+            L.index_q_norm = make_f32(n("indexer.q_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+            L.index_k_norm = make_f32(n("indexer.k_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+        }
+        if (il == PLE_LAYER) {
+            L.ple_key        = make_f32(n("ple_key.weight"), S.ple_width * PLE_HEADS, HC_DIM, 1, 0.05f);
+            L.ple_value      = make_f32(n("ple_value.weight"), S.ple_width * PLE_HEADS, S.embedding, 1, 0.05f);
+            L.ple_norm_key   = make_f32(n("ple_norm_key.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_norm_query = make_f32(n("ple_norm_query.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_norm_conv  = make_f32(n("ple_norm_conv.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_conv1d     = make_f32(n("ple_conv1d.weight"), PLE_KERN, HC_DIM, 1, 0.15f);
+        }
+        L.ffn_gate_inp       = make_f32(n("ffn_gate_inp.weight"), S.embedding, S.experts, 1, 0.08f);
+        L.ffn_gate_exps      = make_f32(n("ffn_gate_exps.weight"), S.embedding, S.expert_width, S.experts, 0.05f);
+        L.ffn_up_exps        = make_f32(n("ffn_up_exps.weight"), S.embedding, S.expert_width, S.experts, 0.05f);
+        L.ffn_down_exps      = make_f32(n("ffn_down_exps.weight"), S.expert_width, S.embedding, S.experts, 0.05f);
+        L.ffn_gate_inp_shexp = make_f32(n("ffn_gate_inp_shexp.weight"), S.embedding, 1, 1, 0.06f);
+        L.ffn_gate_shexp     = make_f32(n("ffn_gate_shexp.weight"), S.embedding, S.expert_width, 1, 0.05f);
+        L.ffn_up_shexp       = make_f32(n("ffn_up_shexp.weight"), S.embedding, S.expert_width, 1, 0.05f);
+        L.ffn_down_shexp     = make_f32(n("ffn_down_shexp.weight"), S.expert_width, S.embedding, 1, 0.05f);
+    }
+
+    fg_ctx * ctx_ref = fg_ctx_new(m, N_CTX);
+    fg_ctx * ctx_opt = fg_ctx_new(m, N_CTX);
+    fg_options opts{};
+    opts.rs_view = 1;
+    opts.executor = 1;
+    fg_ctx_set_options(ctx_ref, &opts);
+    fg_ctx_set_options(ctx_opt, &opts);
+
+    bool ok = true;
+    std::vector<float> lg_ref((size_t) N_VOCAB), lg_opt((size_t) N_VOCAB);
+    auto check_exact = [&](const char * tag, const float * a, const float * b, size_t n) {
+        if (std::memcmp(a, b, n * sizeof(float)) != 0) {
+            double md = 0.0;
+            for (size_t i = 0; i < n; ++i) md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+            std::fprintf(stderr, "fg_selftest_qsa_skip_iq FAIL %s (nth=%d) max_diff=%.3e\n", tag, nth, md);
+            ok = false;
+        }
+    };
+
+    // 1. Prefill 2045 tokens in 2 chunks (1024 + 1021) — both <= 2048 so skip_iq MUST skip index_q!
+    std::vector<int32_t> p1(1024), p2(1021);
+    for (int i = 0; i < 1024; ++i) p1[i] = (i * 19 + 3) % VOC_TOK;
+    for (int i = 0; i < 1021; ++i) p2[i] = (i * 31 + 7) % VOC_TOK;
+
+    g_qsa_skip_iq_override.store(0, std::memory_order_relaxed);
+    if (fg_decode(ctx_ref, p1.data(), (int) p1.size(), nth, nullptr, nullptr) != 0 ||
+        fg_decode(ctx_ref, p2.data(), (int) p2.size(), nth, lg_ref.data(), nullptr) != 0) ok = false;
+
+    g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
+    g_qsa_iq_built_count.store(0, std::memory_order_relaxed);
+    g_qsa_iq_skipped_count.store(0, std::memory_order_relaxed);
+    if (fg_decode(ctx_opt, p1.data(), (int) p1.size(), nth, nullptr, nullptr) != 0 ||
+        fg_decode(ctx_opt, p2.data(), (int) p2.size(), nth, lg_opt.data(), nullptr) != 0) ok = false;
+    if (g_qsa_iq_skipped_count.load() < 2 || g_qsa_iq_built_count.load() != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_skip_iq FAIL prefill counts skipped=%llu built=%llu\n",
+                     (unsigned long long) g_qsa_iq_skipped_count.load(),
+                     (unsigned long long) g_qsa_iq_built_count.load());
+        ok = false;
+    }
+    check_exact("prefill_2045", lg_ref.data(), lg_opt.data(), (size_t) N_VOCAB);
+
+    // Save recurrent snapshot at pos = 2045 for rewind test later.
+    std::vector<uint8_t> snap_ref(fg_ctx_recurrent_bytes(ctx_ref));
+    std::vector<uint8_t> snap_opt(fg_ctx_recurrent_bytes(ctx_opt));
+    fg_ctx_save_recurrent(ctx_ref, snap_ref.data());
+    fg_ctx_save_recurrent(ctx_opt, snap_opt.data());
+
+    // 2. Virtual tree verify at pos = 2045 (6-node tree -> max cell 2050, <= 512 pools -> skipped!), commit 2 tokens -> pos = 2047.
+    const int32_t tree_toks1[6] = {11, 22, 33, 44, 55, 66};
+    const int32_t tree_pars1[6] = {-1, 0, 1, 0, 3, 2};
+    const int32_t commit1[2] = {0, 1};
+    std::vector<float> tlg_ref((size_t) 6 * N_VOCAB), tlg_opt((size_t) 6 * N_VOCAB);
+
+    g_qsa_skip_iq_override.store(0, std::memory_order_relaxed);
+    if (fg_verify_tree(ctx_ref, tree_toks1, tree_pars1, 6, nth, tlg_ref.data(), nullptr) != 0 ||
+        fg_commit_tree(ctx_ref, commit1, 2) != 0) ok = false;
+
+    g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
+    g_qsa_iq_built_count.store(0, std::memory_order_relaxed);
+    g_qsa_iq_skipped_count.store(0, std::memory_order_relaxed);
+    if (fg_verify_tree(ctx_opt, tree_toks1, tree_pars1, 6, nth, tlg_opt.data(), nullptr) != 0 ||
+        fg_commit_tree(ctx_opt, commit1, 2) != 0) ok = false;
+    if (g_qsa_iq_skipped_count.load() == 0 || g_qsa_iq_built_count.load() != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_skip_iq FAIL tree_2045 skipped=%llu built=%llu\n",
+                     (unsigned long long) g_qsa_iq_skipped_count.load(),
+                     (unsigned long long) g_qsa_iq_built_count.load());
+        ok = false;
+    }
+    check_exact("tree_2045", tlg_ref.data(), tlg_opt.data(), (size_t) 6 * N_VOCAB);
+
+    // 3. Step token-by-token across 2047 -> 2048 -> 2049 -> 2050 -> 2051 -> 2052 -> 2055 (crossing 512 -> 513 pools!).
+    //    Verifies cached decode graph rebuilds automatically when n_cells reaches 2052 AND pk_l was populated accurately!
+    for (int step = 0; step < 9; ++step) {
+        const int32_t tok = (int32_t) ((step * 29 + 17) % VOC_TOK);
+        const uint32_t cur_pos = fg_ctx_pos(ctx_opt);
+        g_qsa_skip_iq_override.store(0, std::memory_order_relaxed);
+        if (fg_decode(ctx_ref, &tok, 1, nth, lg_ref.data(), nullptr) != 0) ok = false;
+
+        g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
+        g_qsa_iq_built_count.store(0, std::memory_order_relaxed);
+        if (fg_decode(ctx_opt, &tok, 1, nth, lg_opt.data(), nullptr) != 0) ok = false;
+        if (cur_pos + 1 == 2052 && g_qsa_iq_built_count.load() == 0) {
+            std::fprintf(stderr, "fg_selftest_qsa_skip_iq FAIL boundary 2052 did not rebuild index_q\n");
+            ok = false;
+        }
+        char tag[64];
+        std::snprintf(tag, sizeof tag, "decode_pos_%u", cur_pos);
+        check_exact(tag, lg_ref.data(), lg_opt.data(), (size_t) N_VOCAB);
+    }
+
+    // 4. Virtual tree verify past boundary (pos = 2056 -> 514+ pools -> scored!)
+    const int32_t tree_toks2[6] = {71, 72, 73, 74, 75, 76};
+    const int32_t tree_pars2[6] = {-1, 0, 1, 0, 3, 2};
+    g_qsa_skip_iq_override.store(0, std::memory_order_relaxed);
+    if (fg_verify_tree(ctx_ref, tree_toks2, tree_pars2, 6, nth, tlg_ref.data(), nullptr) != 0 ||
+        fg_commit_tree(ctx_ref, commit1, 2) != 0) ok = false;
+    g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
+    if (fg_verify_tree(ctx_opt, tree_toks2, tree_pars2, 6, nth, tlg_opt.data(), nullptr) != 0 ||
+        fg_commit_tree(ctx_opt, commit1, 2) != 0) ok = false;
+    check_exact("tree_2056", tlg_ref.data(), tlg_opt.data(), (size_t) 6 * N_VOCAB);
+
+    // 5. Rewind from pos = 2058 back to pos = 2045, test `:fast` qsa_topk (256 -> 64 pools < 511 -> MUST score!),
+    //    then restore strict (0 -> skip!) and step past 2052 again!
+    if (fg_ctx_restore_recurrent(ctx_ref, snap_ref.data(), 2045) != 0 ||
+        fg_ctx_restore_recurrent(ctx_opt, snap_opt.data(), 2045) != 0) ok = false;
+
+    fg_ctx_set_qsa_topk(ctx_ref, 256);
+    fg_ctx_set_qsa_topk(ctx_opt, 256);
+    {
+        const int32_t tok = 91;
+        g_qsa_skip_iq_override.store(0, std::memory_order_relaxed);
+        if (fg_decode(ctx_ref, &tok, 1, nth, lg_ref.data(), nullptr) != 0) ok = false;
+        g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
+        g_qsa_iq_built_count.store(0, std::memory_order_relaxed);
+        if (fg_decode(ctx_opt, &tok, 1, nth, lg_opt.data(), nullptr) != 0) ok = false;
+        if (g_qsa_iq_built_count.load() == 0) {
+            std::fprintf(stderr, "fg_selftest_qsa_skip_iq FAIL fast_topk_256 did not build index_q\n");
+            ok = false;
+        }
+        check_exact("rewind_fast_topk_256", lg_ref.data(), lg_opt.data(), (size_t) N_VOCAB);
+    }
+
+    fg_ctx_set_qsa_topk(ctx_ref, 0);
+    fg_ctx_set_qsa_topk(ctx_opt, 0);
+    for (int step = 0; step < 8; ++step) {
+        const int32_t tok = (int32_t) ((step * 13 + 5) % VOC_TOK);
+        g_qsa_skip_iq_override.store(0, std::memory_order_relaxed);
+        if (fg_decode(ctx_ref, &tok, 1, nth, lg_ref.data(), nullptr) != 0) ok = false;
+        g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
+        if (fg_decode(ctx_opt, &tok, 1, nth, lg_opt.data(), nullptr) != 0) ok = false;
+        char tag[64];
+        std::snprintf(tag, sizeof tag, "post_rewind_step_%d", step);
+        check_exact(tag, lg_ref.data(), lg_opt.data(), (size_t) N_VOCAB);
+    }
+
+    g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
+    fg_ctx_free(ctx_ref);
+    fg_ctx_free(ctx_opt);
+    fg_model_free(m);
+    return ok ? 0 : 1;
+}
+
+// Model-free parity & speed selftest for Concurrent Hybrid Adreno GPU (KV head 0) + Oryon CPU (KV head 1)
+// QSA Prefill (`FG_VK_QSA_LAUNCH/WAIT` + sync `qwen4_attention`) vs exact CPU reference and CPU `qsa_union`.
+// out5 = [cos_vs_ref, max_abs_vs_ref, cpu_union_ms, hybrid_ms, argmax_mismatches].
+int fg_selftest_qsa_hybrid(
+    int n_kv, int n_rows, int nth,
+    fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * ud,
+    double * out5
+) {
+    if (n_kv < 64 || n_rows < 16 || !submit_fn || !wait_fn) return 1;
+    if (nth < 1) nth = 1;
+    constexpr int64_t DK = HEAD_D;
+    constexpr int64_t NH = 16;
+    constexpr int64_t NKV_H = 2;
+    const int64_t max_sel = std::min<int64_t>(n_kv, IDX_TOP_K + KPOOL);
+    const float scale = 1.0f / sqrtf((float) DK);
+
+    const size_t q_bytes = (size_t) n_rows * NH * DK * sizeof(float);
+    const size_t kv_f32_bytes = (size_t) n_kv * NKV_H * DK * sizeof(float);
+    const size_t kv_q8_bytes = (size_t) n_kv * NKV_H * ggml_row_size(GGML_TYPE_Q8_0, DK);
+    const size_t sel_bytes = (size_t) n_rows * (size_t) (1 + max_sel) * sizeof(int32_t);
+    const size_t out_bytes = q_bytes * 4;
+    const size_t mem = q_bytes * 2 + kv_f32_bytes * 2 + kv_q8_bytes * 2 + sel_bytes + out_bytes + (64ULL << 20);
+    ggml_init_params ip = {mem, nullptr, false};
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return 2;
+
+    ggml_tensor * q_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DK, NH, n_rows, 1);
+    ggml_tensor * q = ggml_permute(ctx, q_raw, 0, 2, 1, 3); // [DK, n_rows, NH, 1]
+    ggml_tensor * k_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, DK * NKV_H, n_kv);
+    ggml_tensor * v_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, DK * NKV_H, n_kv);
+    ggml_tensor * k_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, DK * NKV_H, n_kv);
+    ggml_tensor * v_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, DK * NKV_H, n_kv);
+    ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_kv);
+    ggml_tensor * csel   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1 + max_sel, n_rows);
+
+    uint64_t rng = 0x243f6a8885a308d3ULL;
+    auto next_f32 = [&]() -> float {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        const uint32_t u = (uint32_t) ((rng * 0x2545F4914F6CDD1DULL) >> 40);
+        return ((float) u * (1.0f / 8388608.0f) - 1.0f) * 0.75f;
+    };
+    for (int64_t i = 0; i < ggml_nelements(q_raw); ++i) ((float *) q_raw->data)[i] = next_f32();
+    for (int64_t i = 0; i < ggml_nelements(k_f32); ++i) ((float *) k_f32->data)[i] = next_f32();
+    for (int64_t i = 0; i < ggml_nelements(v_f32); ++i) ((float *) v_f32->data)[i] = next_f32();
+    for (int64_t i = 0; i < n_kv; ++i) ((int64_t *) k_idxs->data)[i] = i;
+
+    {
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_st, k_f32, k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_st, v_f32, k_idxs));
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+    }
+
+    const int64_t gqa_w = DK * NKV_H;
+    ggml_tensor * k_q8 = ggml_permute(ctx, ggml_view_4d(ctx, k_st, DK, NKV_H, n_kv, 1,
+                                      ggml_row_size(GGML_TYPE_Q8_0, DK), ggml_row_size(GGML_TYPE_Q8_0, gqa_w),
+                                      ggml_row_size(GGML_TYPE_Q8_0, gqa_w * n_kv), 0), 0, 2, 1, 3);
+    ggml_tensor * v_q8 = ggml_permute(ctx, ggml_view_4d(ctx, v_st, DK, NKV_H, n_kv, 1,
+                                      ggml_row_size(GGML_TYPE_Q8_0, DK), ggml_row_size(GGML_TYPE_Q8_0, gqa_w),
+                                      ggml_row_size(GGML_TYPE_Q8_0, gqa_w * n_kv), 0), 0, 2, 1, 3);
+
+    // Realistic sparse QSA selector (sinks + local window + shared semantic pools).
+    const int64_t pos_base = std::max<int64_t>(0, n_kv - n_rows);
+    std::vector<uint8_t> used_pool((size_t) (n_kv / KPOOL + 1), 0);
+    std::vector<int32_t> pool_ids;
+    pool_ids.reserve(520);
+    for (int64_t t = 0; t < n_rows; ++t) {
+        int32_t * row = (int32_t *) ((char *) csel->data + (size_t) t * csel->nb[1]);
+        const int64_t qpos = std::min<int64_t>(n_kv - 1, pos_base + t);
+        int64_t na = 0;
+        if (qpos < IDX_TOP_K) {
+            for (int64_t p = 0; p <= qpos && na < max_sel; ++p) row[1 + na++] = (int32_t) p;
+        } else {
+            const int64_t n_full_pools = (qpos + 1) / KPOOL;
+            const int64_t n_top = std::min<int64_t>(n_full_pools, IDX_TOP_K / KPOOL);
+            pool_ids.clear();
+            auto add_pool = [&](int32_t ip) {
+                if (ip >= 0 && ip < n_full_pools && !used_pool[(size_t) ip]) {
+                    used_pool[(size_t) ip] = 1;
+                    pool_ids.push_back(ip);
+                }
+            };
+            for (int32_t ip = 0; ip < 16 && (int64_t) pool_ids.size() < n_top; ++ip) add_pool(ip);
+            for (int32_t ip = (int32_t) std::max<int64_t>(0, n_full_pools - 128);
+                 ip < n_full_pools && (int64_t) pool_ids.size() < n_top; ++ip) add_pool(ip);
+            const int64_t mid_lo = 16, mid_hi = std::max<int64_t>(17, n_full_pools - 128);
+            const int64_t span = std::max<int64_t>(1, mid_hi - mid_lo);
+            const int64_t grp = t / 16;
+            for (int64_t s = 0; (int64_t) pool_ids.size() < n_top && s < n_top * 4; ++s) {
+                const uint64_t h = (uint64_t) (grp * 1315423911ULL + s * 2654435761ULL + ((s % 5 == 0) ? (uint64_t) t * 97ULL : 0ULL));
+                add_pool((int32_t) (mid_lo + (int64_t) (h % (uint64_t) span)));
+            }
+            for (int32_t ip : pool_ids) used_pool[(size_t) ip] = 0;
+            std::sort(pool_ids.begin(), pool_ids.end());
+            for (int32_t ip : pool_ids) {
+                for (int k = 0; k < KPOOL && na < max_sel; ++k) {
+                    const int32_t p = ip * KPOOL + k;
+                    if (p <= qpos) row[1 + na++] = p;
+                }
+            }
+            for (int64_t p = n_full_pools * KPOOL; p <= qpos && na < max_sel; ++p) row[1 + na++] = (int32_t) p;
+        }
+        row[0] = (int32_t) na;
+    }
+
+    // 1. Exact CPU reference (`qwen4_attention` with `g_qsa_union_override = 0`) and CPU union (`= 1`).
+    std::vector<float> ref_vec, cpu_uni_vec, hyb_async_vec, hyb_sync_vec;
+    double cpu_uni_ms = 0.0;
+    {
+        g_qsa_union_override.store(0, std::memory_order_relaxed);
+        ggml_tensor * inputs[] = {q, k_q8, v_q8, csel};
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, DK, NH, n_rows, 1, inputs, 4, qwen4_attention, GGML_N_TASKS_MAX, nullptr);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        ref_vec.assign((const float *) out->data, (const float *) out->data + ggml_nelements(out));
+    }
+    {
+        g_qsa_union_override.store(1, std::memory_order_relaxed);
+        ggml_tensor * inputs[] = {q, k_q8, v_q8, csel};
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, DK, NH, n_rows, 1, inputs, 4, qwen4_attention, GGML_N_TASKS_MAX, nullptr);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        // Warmup + measure CPU union
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        const auto t0 = std::chrono::steady_clock::now();
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        const auto t1 = std::chrono::steady_clock::now();
+        cpu_uni_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        cpu_uni_vec.assign((const float *) out->data, (const float *) out->data + ggml_nelements(out));
+    }
+    g_qsa_union_override.store(-1, std::memory_order_relaxed);
+
+    // Save & restore global Vulkan QSA hooks around hybrid test.
+    const auto prev_sub = g_vk_qsa_submit_fn.load(std::memory_order_acquire);
+    const auto prev_wait = g_vk_qsa_wait_fn.load(std::memory_order_acquire);
+    const auto prev_ud = g_vk_qsa_async_ud.load(std::memory_order_acquire);
+    const int prev_hyb = g_vk_qsa_hybrid_mode.load(std::memory_order_acquire);
+
+    fg_set_vk_qsa_async_fns(submit_fn, wait_fn, ud);
+    fg_set_vk_qsa_hybrid(125); // force hybrid token-range split (25% GPU `[0..t_gpu)` || 75% CPU `[t_gpu..n_rows)`)
+    const int64_t expected_t_gpu = fg_vk_qsa_gpu_rows(n_rows, NH, NKV_H, n_kv);
+
+    // 2. Test async `FG_VK_QSA_LAUNCH` + `FG_VK_QSA_WAIT` hybrid path (DualPipe path)
+    double hybrid_ms = 0.0;
+    {
+        ggml_tensor * la[4] = {q, k_q8, v_q8, csel};
+        ggml_tensor * tok = ggml_custom_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1, la, 4, fg_vk_qsa_launch_op, GGML_N_TASKS_MAX, nullptr);
+        ggml_tensor * wa[5] = {q, k_q8, v_q8, csel, tok};
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, DK, NH, n_rows, 1, wa, 5, fg_vk_qsa_wait_op, GGML_N_TASKS_MAX, nullptr);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        // Warmup (populates KvSyncCache slot + ramps GPU clock) + measure best of 3
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        const float tok_val = ((const float *) tok->data)[0];
+        if ((int64_t) tok_val != expected_t_gpu || expected_t_gpu <= 0 || expected_t_gpu >= n_rows) {
+            std::fprintf(stderr, "fg_selftest_qsa_hybrid FAIL: expected hybrid tok=%lld, got %.1f\n",
+                         (long long) expected_t_gpu, tok_val);
+            fg_set_vk_qsa_hybrid(prev_hyb);
+            fg_set_vk_qsa_async_fns(prev_sub, prev_wait, prev_ud);
+            ggml_free(ctx);
+            return 3;
+        }
+        hybrid_ms = 1e18;
+        for (int rep = 0; rep < 3; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (ms < hybrid_ms) hybrid_ms = ms;
+        }
+        hyb_async_vec.assign((const float *) out->data, (const float *) out->data + ggml_nelements(out));
+    }
+
+    // 3. Test sync `qwen4_attention` hybrid path (single-batch prefill path)
+    {
+        ggml_tensor * inputs[] = {q, k_q8, v_q8, csel};
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, DK, NH, n_rows, 1, inputs, 4, qwen4_attention, GGML_N_TASKS_MAX, nullptr);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        hyb_sync_vec.assign((const float *) out->data, (const float *) out->data + ggml_nelements(out));
+    }
+
+    fg_set_vk_qsa_hybrid(prev_hyb);
+    fg_set_vk_qsa_async_fns(prev_sub, prev_wait, prev_ud);
+    ggml_free(ctx);
+
+    // Compare async vs sync hybrid (must be bit-exact!), and CPU slice `[t_gpu..n_rows)` bit-exact vs CPU union!
+    if (hyb_async_vec != hyb_sync_vec) {
+        std::fprintf(stderr, "fg_selftest_qsa_hybrid FAIL: async vs sync hybrid mismatch\n");
+        return 4;
+    }
+    const size_t cpu_start_el = (size_t) expected_t_gpu * (size_t) NH * (size_t) DK;
+    if (std::memcmp(hyb_async_vec.data() + cpu_start_el, cpu_uni_vec.data() + cpu_start_el,
+                    (hyb_async_vec.size() - cpu_start_el) * sizeof(float)) != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_hybrid FAIL: CPU slice [%lld..%d) not bit-exact vs CPU union\n",
+                     (long long) expected_t_gpu, n_rows);
+        return 5;
+    }
+
+    // Cosine similarity + max_abs of GPU slice `[0..t_gpu)` vs exact FP32 CPU reference, plus
+    // argmax parity on all non-degenerate rows (top-1 vs top-2 margin > 1e-4).
+    double dot = 0.0, na2 = 0.0, nb2 = 0.0, max_abs = 0.0;
+    int64_t am_mismatch = 0;
+    for (int64_t t = 0; t < expected_t_gpu; ++t) {
+        for (int64_t h = 0; h < NH; ++h) {
+            const size_t off = ((size_t) t * NH + (size_t) h) * DK;
+            int best_a = 0, best_b = 0;
+            float ma1 = -INFINITY, ma2 = -INFINITY, mb = -INFINITY;
+            for (int64_t d = 0; d < DK; ++d) {
+                const float va = ref_vec[off + (size_t) d];
+                const float vb = hyb_async_vec[off + (size_t) d];
+                if (va > ma1) { ma2 = ma1; ma1 = va; best_a = (int) d; }
+                else if (va > ma2) { ma2 = va; }
+                if (vb > mb) { mb = vb; best_b = (int) d; }
+                const double diff = std::fabs((double) va - (double) vb);
+                if (diff > max_abs) max_abs = diff;
+                dot += (double) va * (double) vb;
+                na2 += (double) va * (double) va;
+                nb2 += (double) vb * (double) vb;
+            }
+            if ((ma1 - ma2) > 1e-4f && best_a != best_b) am_mismatch++;
+        }
+    }
+    const double cos_gpu = (na2 > 0.0 && nb2 > 0.0) ? (dot / (std::sqrt(na2) * std::sqrt(nb2))) : 1.0;
+
+    if (out5) {
+        out5[0] = cos_gpu;
+        out5[1] = max_abs;
+        out5[2] = cpu_uni_ms;
+        out5[3] = hybrid_ms;
+        out5[4] = (double) am_mismatch;
+    }
+    if (cos_gpu < 0.9999999 || max_abs > 1e-3 || am_mismatch != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_hybrid FAIL cos=%.9f max_abs=%.3e am_mismatch=%lld\n",
+                     cos_gpu, max_abs, (long long) am_mismatch);
+        return 6;
+    }
+    return 0;
 }
 } // extern "C"
 

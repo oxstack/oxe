@@ -64,6 +64,8 @@ pub struct OxeEngine {
     ws_sam_draft_buf: Vec<u32>,
     /// Reusable scratch buffer for gathering committed hidden taps on `WorkspaceSam` bypass steps.
     ws_commit_taps: Vec<f32>,
+    /// Lightweight tokenizer-derived indentation mapper for warm code-edit copy re-anchoring.
+    indent_table: model::dflash::IndentReanchorTable,
     /// `(pos0, committed_count)` when the last speculative step ran via `OxeEngine`'s cross-turn
     /// `WorkspaceSam` bypass (so `spec_rewind` rewinds target + draft state cleanly).
     ws_last_step: Option<(usize, usize)>,
@@ -326,7 +328,18 @@ impl OxeEngine {
             None
         };
 
-        let (eng, mtp, dspark, dflash2, nanbeige_spec) = if let Some(src) = dflash_src {
+        let indent_table = match tokenizer::Tokenizer::from_gguf(model) {
+            Ok(tok) => model::dflash::IndentReanchorTable::from_encoder(|s| {
+                let ids = tok.encode(s, false, false);
+                if ids.len() == 1 {
+                    Some(ids[0])
+                } else {
+                    None
+                }
+            }),
+            Err(_) => model::dflash::IndentReanchorTable::default(),
+        };
+        let (eng, mtp, mut dspark, mut dflash2, nanbeige_spec) = if let Some(src) = dflash_src {
             if is_dflash2_gguf(&src) {
                 let has_ext_lm = matches!(
                     ws.get(plan.output).layout,
@@ -524,6 +537,12 @@ impl OxeEngine {
                 (Core::new(plan, ws, cfg)?, None, None, None, None)
             }
         };
+        if let Some(d) = &mut dspark {
+            d.set_indent_table(indent_table.clone());
+        }
+        if let Some(d) = &mut dflash2 {
+            d.set_indent_table(indent_table.clone());
+        }
         Ok(OxeEngine {
             n_vocab: plan.desc.n_vocab,
             eng,
@@ -543,6 +562,7 @@ impl OxeEngine {
             sam_scope_new_turn: false,
             ws_sam_draft_buf: Vec::with_capacity(model::engine::MAX_LANES),
             ws_commit_taps: Vec::new(),
+            indent_table,
             ws_last_step: None,
         })
     }
@@ -875,8 +895,71 @@ fn build_workspace_sam_tail(
     hist.len() + 1
 }
 
+/// Try a cross-turn `WorkspaceSam` verbatim or indentation-reanchored continuation (`SAM-15`,
+/// `min_match >= 6`, `min_avail >= 4`) ONLY when live session `SuffixAutomaton` does NOT match.
+/// Returns `Some((source, match_len))` on hit so callers can compute empirical survivals.
+#[allow(clippy::too_many_arguments)]
+fn try_workspace_sam_bypass_reanchored(
+    live_sam: &model::dflash::SuffixAutomaton,
+    live_pos: usize,
+    live_min_match: usize,
+    live_min_avail: usize,
+    scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    indent_table: &model::dflash::IndentReanchorTable,
+    anchor: u32,
+    max_draft: usize,
+    out: &mut Vec<u32>,
+) -> Option<(model::dflash::LinearCopySource, usize)> {
+    out.clear();
+    let scope = scope?;
+    if max_draft < 4 {
+        return None;
+    }
+    // Live session SAM always takes precedence when it has an active match.
+    if live_sam.len() == live_pos
+        && live_sam.try_draft(anchor, live_min_match, live_min_avail, max_draft, out)
+    {
+        out.clear();
+        return None;
+    }
+    let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+    let tail_len = build_workspace_sam_tail(live_sam.tokens(), anchor, &mut tail_buf);
+    let tail_slice = &tail_buf[..tail_len];
+    let branches = scope.query_tree_branches(tail_slice, 6, 2, max_draft);
+    if let Some((ml, branch)) = branches.into_iter().find(|(_, b)| b.len() >= 4) {
+        out.extend_from_slice(&branch);
+        return Some((model::dflash::LinearCopySource::WorkspaceSam, ml));
+    }
+    if scope.try_draft_min_avail(tail_slice, 6, 4, max_draft, out) {
+        return Some((model::dflash::LinearCopySource::WorkspaceSam, 6));
+    }
+    // Indentation-normalized cross-turn re-anchoring (warm multi-turn code refactors).
+    if !indent_table.is_empty() {
+        if let Some((ml, _, _)) = indent_table.try_reanchor_tail(
+            tail_slice,
+            |alt_tail, draft_out| {
+                let br = scope.query_tree_branches(alt_tail, 5, 2, max_draft);
+                if let Some((m, b)) = br.into_iter().find(|(_, b)| b.len() >= 4) {
+                    draft_out.clear();
+                    draft_out.extend_from_slice(&b);
+                    return Some(m);
+                }
+                if scope.try_draft_min_avail(alt_tail, 5, 4, max_draft, draft_out) {
+                    return Some(5);
+                }
+                None
+            },
+            out,
+        ) {
+            return Some((model::dflash::LinearCopySource::ReanchoredSam, ml));
+        }
+    }
+    None
+}
+
 /// Try a cross-turn `WorkspaceSam` verbatim continuation (`SAM-15`, `min_match >= 6`,
 /// `min_avail >= 4`) ONLY when the live session's own `SuffixAutomaton` does NOT match.
+#[cfg_attr(not(test), allow(dead_code))]
 fn try_workspace_sam_bypass(
     live_sam: &model::dflash::SuffixAutomaton,
     live_pos: usize,
@@ -948,27 +1031,37 @@ impl OxeEngine {
                 d.depth.min(max_verify.saturating_sub(1))
             };
             let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
-            if !try_workspace_sam_bypass(
+            let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
                 &d.sam,
                 p,
                 live_min_match,
                 4,
                 self.sam_scope.as_ref(),
+                &self.indent_table,
                 token,
                 sam_k_max,
                 &mut self.ws_sam_draft_buf,
-            ) {
+            ) else {
                 return false;
-            }
+            };
             let k = self.ws_sam_draft_buf.len();
+            let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
+            let mut surv = [1.0f32; model::engine::MAX_LANES];
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
+            d.copy_survivals
+                .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let (g, active) =
+                self.eng
+                    .verify_with_survivals(&self.pool, &vt[..n], None, &surv[..n]);
+            d.recycler.observe_verify(&vt[..active], &g[..active]);
+            d.ouroboros
+                .harvest_verify_linear(&vt[..active], &g[..active]);
             let relaxed = self.eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k {
+            while a < k && a + 1 < active {
                 let tok = self.ws_sam_draft_buf[a];
                 let ok = if tok == g[a] {
                     true
@@ -989,7 +1082,24 @@ impl OxeEngine {
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-            d.cost_model.observe_verify(k + 1, verify_ms);
+            d.copy_survivals.observe(copy_src, k, a);
+            let surv_at_active = if active < n { surv[active] } else { 1.0 };
+            let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
+                n,
+                active,
+                surv_at_active,
+                d.cost_model.is_moe(),
+                self.eng.plan.desc.n_layer,
+            );
+            d.cost_model.observe_verify_tree_with_drop(
+                n,
+                active,
+                0,
+                0,
+                drop_layer,
+                self.eng.plan.desc.n_layer,
+                verify_ms,
+            );
             let pending = d
                 .model
                 .kv_len()
@@ -1024,6 +1134,9 @@ impl OxeEngine {
             s.sam_steps += 1;
             s.sam_drafted += k as u64;
             s.sam_accepted += a as u64;
+            if copy_src == model::dflash::LinearCopySource::ReanchoredSam {
+                s.reanchor_steps += 1;
+            }
             for i in 0..a.min(s.accepted_at.len()) {
                 s.accepted_at[i] += 1;
             }
@@ -1045,27 +1158,37 @@ impl OxeEngine {
                 d.depth.min(max_verify.saturating_sub(1))
             };
             let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
-            if !try_workspace_sam_bypass(
+            let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
                 &d.sam,
                 p,
                 live_min_match,
                 4,
                 self.sam_scope.as_ref(),
+                &self.indent_table,
                 token,
                 sam_k_max,
                 &mut self.ws_sam_draft_buf,
-            ) {
+            ) else {
                 return false;
-            }
+            };
             let k = self.ws_sam_draft_buf.len();
+            let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
+            let mut surv = [1.0f32; model::engine::MAX_LANES];
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
+            d.copy_survivals
+                .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let g = self.eng.verify(&self.pool, &vt[..=k]);
+            let (g, active) =
+                self.eng
+                    .verify_with_survivals(&self.pool, &vt[..n], None, &surv[..n]);
+            d.recycler.observe_verify(&vt[..active], &g[..active]);
+            d.ouroboros
+                .harvest_verify_linear(&vt[..active], &g[..active]);
             let relaxed = self.eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k {
+            while a < k && a + 1 < active {
                 let tok = self.ws_sam_draft_buf[a];
                 let ok = if tok == g[a] {
                     true
@@ -1086,7 +1209,24 @@ impl OxeEngine {
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-            d.cost_model.observe_verify_tree(k + 1, 0, verify_ms);
+            d.copy_survivals.observe(copy_src, k, a);
+            let surv_at_active = if active < n { surv[active] } else { 1.0 };
+            let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
+                n,
+                active,
+                surv_at_active,
+                d.cost_model.is_moe(),
+                self.eng.plan.desc.n_layer,
+            );
+            d.cost_model.observe_verify_tree_with_drop(
+                n,
+                active,
+                0,
+                0,
+                drop_layer,
+                self.eng.plan.desc.n_layer,
+                verify_ms,
+            );
             let pending = d
                 .model
                 .kv_len()
@@ -1121,6 +1261,9 @@ impl OxeEngine {
             s.sam_steps += 1;
             s.sam_drafted += k as u64;
             s.sam_accepted += a as u64;
+            if copy_src == model::dflash::LinearCopySource::ReanchoredSam {
+                s.reanchor_steps += 1;
+            }
             for i in 0..a.min(s.accepted_at.len()) {
                 s.accepted_at[i] += 1;
             }
@@ -1137,26 +1280,37 @@ impl OxeEngine {
             }
             d.sync(p);
             let sam_k_max = d.max_sam_depth.min(max_verify.saturating_sub(1));
-            if !try_workspace_sam_bypass(
+            let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
                 &d.sam,
                 p,
                 3,
                 1,
                 self.sam_scope.as_ref(),
+                &self.indent_table,
                 token,
                 sam_k_max,
                 &mut self.ws_sam_draft_buf,
-            ) {
+            ) else {
                 return false;
-            }
+            };
             let k = self.ws_sam_draft_buf.len();
+            let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
+            let mut surv = [1.0f32; model::engine::MAX_LANES];
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
-            let g = self.eng.verify(&self.pool, &vt[..=k]);
+            model::dflash::CopySurvivalEstimator::new().fill_survivals(
+                copy_src,
+                match_len,
+                k,
+                &mut surv[..n],
+            );
+            let (g, active) =
+                self.eng
+                    .verify_with_survivals(&self.pool, &vt[..n], None, &surv[..n]);
             let relaxed = self.eng.relax_delta() > 0.0;
             let mut a = 0usize;
-            while a < k {
+            while a < k && a + 1 < active {
                 let tok = self.ws_sam_draft_buf[a];
                 let ok = if tok == g[a] {
                     true
@@ -1809,7 +1963,28 @@ impl Engine for OxeEngine {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
-            d.step(&self.eng, &self.pool, token, &mut out);
+            let ws_branches = if d.sam_enabled {
+                self.sam_scope
+                    .as_ref()
+                    .map(|scope| {
+                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
+                        scope.query_tree_branches(
+                            &tail_buf[..tlen],
+                            4,
+                            2,
+                            self.eng.verify_lanes().saturating_sub(1),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let hint_refs: Vec<(usize, &[u32])> = ws_branches
+                .iter()
+                .map(|(ml, v)| (*ml, v.as_slice()))
+                .collect();
+            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
@@ -1824,7 +1999,28 @@ impl Engine for OxeEngine {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
-            d.step(&self.eng, &self.pool, token, &mut out);
+            let ws_branches = if d.sam_enabled {
+                self.sam_scope
+                    .as_ref()
+                    .map(|scope| {
+                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
+                        scope.query_tree_branches(
+                            &tail_buf[..tlen],
+                            4,
+                            2,
+                            self.eng.verify_lanes().saturating_sub(1),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let hint_refs: Vec<(usize, &[u32])> = ws_branches
+                .iter()
+                .map(|(ml, v)| (*ml, v.as_slice()))
+                .collect();
+            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
@@ -1911,7 +2107,28 @@ impl Engine for OxeEngine {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
-            d.step(&self.eng, &self.pool, token, &mut out);
+            let ws_branches = if d.sam_enabled {
+                self.sam_scope
+                    .as_ref()
+                    .map(|scope| {
+                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
+                        scope.query_tree_branches(
+                            &tail_buf[..tlen],
+                            4,
+                            2,
+                            self.eng.verify_lanes().saturating_sub(1),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let hint_refs: Vec<(usize, &[u32])> = ws_branches
+                .iter()
+                .map(|(ml, v)| (*ml, v.as_slice()))
+                .collect();
+            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
         } else if let Some(d) = &mut self.dflash2 {
             let pending = d
                 .model
@@ -1921,7 +2138,28 @@ impl Engine for OxeEngine {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
-            d.step(&self.eng, &self.pool, token, &mut out);
+            let ws_branches = if d.sam_enabled {
+                self.sam_scope
+                    .as_ref()
+                    .map(|scope| {
+                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
+                        scope.query_tree_branches(
+                            &tail_buf[..tlen],
+                            4,
+                            2,
+                            self.eng.verify_lanes().saturating_sub(1),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let hint_refs: Vec<(usize, &[u32])> = ws_branches
+                .iter()
+                .map(|(ml, v)| (*ml, v.as_slice()))
+                .collect();
+            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
         } else if let Some(d) = &mut self.nanbeige_spec {
             d.step(&self.eng, &self.pool, token, &mut out);
         } else if let Some(d) = &mut self.mtp {
@@ -2277,6 +2515,48 @@ HugePages_Total:       0
             8,
             &mut out,
         ));
+    }
+
+    #[test]
+    fn v0512_workspace_sam_indent_reanchor_recovers_reindented_turn() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(7, "v0512-reanchor"), store);
+        // Prior turn had 4-space indent token `20` before a 10-token code span + second line.
+        scope.observe_tokens(&[
+            20, 500, 501, 502, 503, 504, 505, 20, 600, 601, 602, 603, 604,
+        ]);
+
+        let indent_tbl = model::dflash::IndentReanchorTable::from_encoder(|s| match s {
+            "\n    " => Some(20),
+            "\n        " => Some(24),
+            _ => None,
+        });
+        // New turn re-indented the block to 8 spaces (`24`): live SAM only has `[24, 500, 501, 502]`.
+        let mut live = model::dflash::SuffixAutomaton::new();
+        live.extend_slice(&[999, 24, 500, 501, 502]);
+        let mut out = Vec::new();
+        let hit = try_workspace_sam_bypass_reanchored(
+            &live,
+            live.len(),
+            5,
+            4,
+            Some(&scope),
+            &indent_tbl,
+            503,
+            12,
+            &mut out,
+        );
+        assert!(
+            matches!(hit, Some((model::dflash::LinearCopySource::ReanchoredSam, ml)) if ml >= 5),
+            "WorkspaceSam indent re-anchor must hit: {hit:?}"
+        );
+        assert_eq!(
+            out,
+            vec![504, 505, 24, 600, 601, 602, 603, 604],
+            "continuation indent token 20 must remap to 24"
+        );
     }
 }
 

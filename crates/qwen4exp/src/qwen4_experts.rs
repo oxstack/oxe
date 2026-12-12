@@ -1084,6 +1084,10 @@ struct Shared {
     moe_waves: Vec<MoeWave>,
     #[cfg(feature = "npu-prefill")]
     npu_moe_staging: Option<crate::npu_prefill::MoeStaging>,
+    /// Per-session cold-expert tag cache for `MoeStaging.w` (reuses staged cold experts across
+    /// DualPipe `uA` -> `uB` microbatches on the same layer with zero redundant `rpcmem` copies).
+    #[cfg(feature = "npu-prefill")]
+    moe_w_caches: Vec<MoeWBankCache>,
 }
 
 #[derive(Default)]
@@ -2014,6 +2018,8 @@ impl Qwen4Experts {
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
+                #[cfg(feature = "npu-prefill")]
+                moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch,
@@ -4124,8 +4130,8 @@ impl Qwen4Experts {
         let st = sh.npu_moe_staging.unwrap();
         let (ith, nth) = (c.ith as usize, c.nth as usize);
         if !sh.b_w0_all_ready {
-            for local in (w.first + ith..w.first + w.x_offs.len()).step_by(nth) {
-                self.wait_ready(sh.b_wave_entries[0][local]);
+            for wi in (ith..w.locals.len()).step_by(nth) {
+                self.wait_ready(sh.b_wave_entries[0][w.locals[wi]]);
             }
             self.barrier.wait(nth);
         }
@@ -4154,29 +4160,44 @@ impl Qwen4Experts {
             if ti >= total_tiles {
                 break;
             }
-            let (local, rt) = w.tiles[ti];
+            let (wi, rt) = w.tiles[ti];
+            let local = w.locals[wi];
             let pairs = &sh.b_pairs[start + local];
             if !Self::pack_expert_x_tile(
                 c.src,
                 c.src_nb2,
                 pairs,
                 rt,
-                st.x.ptr.add(w.x_offs[local - w.first]).cast(),
+                st.x.ptr.add(w.x_offs[wi]).cast(),
             ) {
                 w.failed.store(true, Release);
             }
         }
         self.barrier.wait(nth);
-        if ith == 0 && !w.failed.load(Acquire) {
-            let d_rel = (w.args.d_off - st.d_off) as usize;
-            std::ptr::copy_nonoverlapping(
-                w.descs.as_ptr(),
-                st.d.ptr.add(d_rel).cast(),
-                w.descs.len(),
-            );
-            if let Err(e) = (&*self.npu.unwrap()).launch_moe_ffn_on(st.x.session as usize, w.args) {
-                eprintln!("qwen4-npu: MoE wave {idx} launch fallback: {e}");
-                w.failed.store(true, Release);
+        if ith == 0 {
+            // All threads finished `w.copies` into `st.w` -> commit staged cold-expert tags.
+            let sess = st.w.session as usize;
+            let sh_mut = &mut *self.sh.get();
+            if let Some(cache) = sh_mut.moe_w_caches.get_mut(sess) {
+                cache.commit_tags(&sh_mut.moe_waves[idx].staged_tags);
+            }
+            let w = &sh_mut.moe_waves[idx];
+            if !w.failed.load(Acquire) {
+                let d_rel = (w.args.d_off - st.d_off) as usize;
+                std::ptr::copy_nonoverlapping(
+                    w.descs.as_ptr(),
+                    st.d.ptr.add(d_rel).cast(),
+                    w.descs.len(),
+                );
+                if let Err(e) =
+                    (&*self.npu.unwrap()).launch_moe_ffn_on(st.x.session as usize, w.args)
+                {
+                    eprintln!("qwen4-npu: MoE wave {idx} launch fallback: {e}");
+                    w.failed.store(true, Release);
+                    if let Some(cache) = sh_mut.moe_w_caches.get_mut(sess) {
+                        cache.invalidate();
+                    }
+                }
             }
         }
         self.barrier.wait(nth);
@@ -4204,6 +4225,10 @@ impl Qwen4Experts {
                 Err(e) => {
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
                     w.failed.store(true, Release);
+                    let sess = st.w.session as usize;
+                    if let Some(cache) = (&mut *self.sh.get()).moe_w_caches.get_mut(sess) {
+                        cache.invalidate();
+                    }
                 }
             }
         }
@@ -4216,9 +4241,10 @@ impl Qwen4Experts {
                 if ti >= total_tiles {
                     break;
                 }
-                let (local, rt) = w.tiles[ti];
+                let (wi, rt) = w.tiles[ti];
+                let local = w.locals[wi];
                 if !Self::unpack_expert_y_tile(
-                    st.y.ptr.add(w.x_offs[local - w.first]).cast(),
+                    st.y.ptr.add(w.x_offs[wi]).cast(),
                     &sh.b_pairs[w0_start + local],
                     rt,
                     c.dst.cast(),
@@ -4238,7 +4264,8 @@ impl Qwen4Experts {
             let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
             let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
             let xq_base = sh.b_xq.as_ptr();
-            for local in (w.first + ith..w.first + w.x_offs.len()).step_by(nth) {
+            for wi in (ith..w.locals.len()).step_by(nth) {
+                let local = w.locals[wi];
                 let ent = entries[local];
                 let pairs = &sh.b_pairs[w0_start + local];
                 Self::run_cpu_moe_slice(c, g, ent, pairs, xq_base, xq_rb, aq_rb, ts);
@@ -5441,17 +5468,30 @@ impl Qwen4Experts {
                                     let npu = &*npu_ptr;
                                     if let Some(staging) = npu.moe_staging_for_layer(l) {
                                         let (w0_start, w0_end) = sh.b_wave_bounds[0];
-                                        sh.moe_waves = plan_moe_waves(
+                                        let exp_bytes = 2 * g.gate_bytes + g.down_bytes;
+                                        let multiwave = moe_multiwave_enabled();
+                                        let banks = if multiwave { 2 } else { 1 };
+                                        let stride = exp_bytes.div_ceil(128) * 128;
+                                        let sess = staging.w.session as usize;
+                                        if sh.moe_w_caches.len() <= sess {
+                                            sh.moe_w_caches
+                                                .resize_with(sess + 1, MoeWBankCache::default);
+                                        }
+                                        sh.moe_w_caches[sess].prepare(staging, stride, banks);
+                                        sh.moe_waves = plan_moe_waves_cached(
                                             &sh.b_pairs[w0_start..w0_end],
                                             &sh.b_wave_entries[0],
                                             staging,
                                             npu.supports_moe_ffn_slab(),
-                                            2 * g.gate_bytes + g.down_bytes,
+                                            exp_bytes,
                                             gk,
                                             dk,
                                             nth,
                                             is_launch_only || is_prep_steal,
-                                            moe_multiwave_enabled(),
+                                            multiwave,
+                                            Some(&sh.moe_w_caches[sess]),
+                                            l,
+                                            &sh.b_experts[w0_start..w0_end],
                                         );
                                         npu_moe_e =
                                             sh.moe_waves.iter().map(|w| w.x_offs.len()).sum();
@@ -6041,13 +6081,69 @@ impl Qwen4Experts {
     }
 }
 
+/// Per-session cold-expert tag cache for `MoeStaging.w` (`w.slot`, `w.ptr`, `w.len`).
+/// Tracks which `(layer, expert_id, bytes)` currently resides at each `stride`-aligned slot in
+/// `st.w` so consecutive waves / DualPipe microbatches (`uA` -> `uB` on the same layer) reuse
+/// already-staged cold experts in `rpcmem` with zero redundant `memcpy`.
+#[cfg(feature = "npu-prefill")]
+#[derive(Default, Clone)]
+struct MoeWBankCache {
+    key: (u32, u32, usize, usize, usize, usize),
+    tags: Vec<Option<(u16, u16, u32)>>,
+    slots_per_bank: usize,
+    w_half: usize,
+    stride: usize,
+    banks: usize,
+}
+
+#[cfg(feature = "npu-prefill")]
+impl MoeWBankCache {
+    fn prepare(&mut self, st: crate::npu_prefill::MoeStaging, stride: usize, banks: usize) {
+        let key = (
+            st.w.session,
+            st.w.slot,
+            st.w.ptr as usize,
+            st.w.len,
+            stride,
+            banks,
+        );
+        if self.key != key {
+            self.key = key;
+            self.banks = banks;
+            self.stride = stride;
+            self.w_half = st.w.len / banks / 128 * 128;
+            self.slots_per_bank = if stride > 0 { self.w_half / stride } else { 0 };
+            self.tags.clear();
+            self.tags.resize(self.banks * self.slots_per_bank, None);
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.tags.fill(None);
+    }
+
+    #[inline]
+    fn commit_tags(&mut self, staged: &[(usize, (u16, u16, u32))]) {
+        for &(slot_idx, tag) in staged {
+            if let Some(cell) = self.tags.get_mut(slot_idx) {
+                *cell = Some(tag);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "npu-prefill")]
 struct MoeWave {
-    first: usize,
+    /// Wave-0 `local` index for each expert packed into this wave (`locals.len() == x_offs.len()`).
+    locals: Vec<usize>,
     args: oxn::MoeFfnArgs,
     descs: Vec<oxn::MoeDesc>,
     x_offs: Vec<usize>,
+    /// `(local, byte_off_in_st_w)` cold experts that must be copied into `st.w` for this wave.
     copies: Vec<(usize, usize)>,
+    /// `(global_slot_idx_in_cache, (layer, expert_id, bytes))` tags committed after `copies` finish.
+    staged_tags: Vec<(usize, (u16, u16, u32))>,
+    /// `(wave_expert_idx, row_tile_idx)` where `wave_expert_idx` indexes `locals` and `x_offs`.
     tiles: Vec<(usize, usize)>,
     next_copy: AtomicUsize,
     next_tile: AtomicUsize,
@@ -6060,10 +6156,10 @@ struct MoeWave {
 /// Determinism guarantees:
 /// 1. `d_half = st.d.len / banks / 128 * 128` (never halves descriptor capacity when `banks == 1`).
 /// 2. HMX vs CPU membership (`0..hmx_limit`) is computed strictly from `(pairs, target_pairs,
-///    staging geometry)` — NEVER branching on `w0_ready_prefix` or runtime-mutated
-///    `is_npu_zero_copy()` state. Zero-copy slot lookup ONLY decides whether an expert skips
-///    weight staging memcpy into `staging.w`.
-#[cfg(feature = "npu-prefill")]
+///    staging geometry)` — NEVER branching on `w0_ready_prefix`, runtime-mutated
+///    `is_npu_zero_copy()` state, or `MoeWBankCache` tags. Both zero-copy hot-tier slots and
+///    layer-shared `MoeStaging.w` cache hits ONLY skip redundant weight `memcpy`s into `staging.w`.
+#[cfg(all(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
 fn plan_moe_waves(
     pairs: &[Vec<(u32, u32)>],
@@ -6077,15 +6173,51 @@ fn plan_moe_waves(
     overlap: bool,
     multiwave: bool,
 ) -> Vec<MoeWave> {
+    plan_moe_waves_cached(
+        pairs,
+        ready,
+        st,
+        slab,
+        bytes,
+        gate_kind,
+        down_kind,
+        nth,
+        overlap,
+        multiwave,
+        None,
+        0,
+        &[],
+    )
+}
+
+#[cfg(feature = "npu-prefill")]
+#[allow(clippy::too_many_arguments)]
+fn plan_moe_waves_cached(
+    pairs: &[Vec<(u32, u32)>],
+    ready: &[Entry],
+    st: crate::npu_prefill::MoeStaging,
+    slab: bool,
+    bytes: usize,
+    gate_kind: u32,
+    down_kind: u32,
+    nth: usize,
+    overlap: bool,
+    multiwave: bool,
+    cache: Option<&MoeWBankCache>,
+    layer: usize,
+    experts: &[u32],
+) -> Vec<MoeWave> {
+    // Give Hexagon HMX 96-100% of eligible (`np >= 4`) experts, leaving only tiny 1-3 token tail
+    // experts for CPU overlap (eliminating the CPU MoE bottleneck on both 1-sess and 4-sess Purwa).
     let pct = match (overlap, nth <= 8) {
-        (true, true) => 92,
-        (true, false) => 82,
-        (false, true) => 68,
-        (false, false) => 55,
+        (true, true) => 100,
+        (true, false) => 96,
+        (false, true) => 96,
+        (false, false) => 92,
     };
     let target = pairs.iter().map(Vec::len).sum::<usize>() * pct / 100;
     let mut waves = Vec::new();
-    let limit = ready.len().min(pairs.len().saturating_sub(1));
+    let limit = ready.len().min(pairs.len());
     let limit = if multiwave { limit } else { limit.min(160) };
     let banks = if multiwave { 2 } else { 1 };
     let tile_bytes = N_EMBD * 32 * 2;
@@ -6094,12 +6226,14 @@ fn plan_moe_waves(
     let d_half = st.d.len / banks / 128 * 128;
     let max_descs = (d_half / std::mem::size_of::<oxn::MoeDesc>()).min(256);
     let stride = bytes.div_ceil(128) * 128;
-    if limit < 4 || bytes == 0 || xy_half < tile_bytes || w_half < bytes || max_descs == 0 {
+    let slots_per_bank = if stride > 0 { w_half / stride } else { 0 };
+    if limit < 4 || bytes == 0 || xy_half < tile_bytes || slots_per_bank == 0 || max_descs == 0 {
         return waves;
     }
 
     // Phase 1: Determine HMX membership `0..hmx_limit` strictly from deterministic `(pairs, geometry)`,
-    // completely independent of `is_npu_zero_copy()` so hot-tier promotion never alters HMX vs CPU bits!
+    // completely independent of `is_npu_zero_copy()` and `MoeWBankCache` so hot-tier promotion and
+    // cold-staging cache hits never alter HMX vs CPU bits!
     let mut hmx_limit = 0usize;
     let mut sel_pairs = 0usize;
     if multiwave {
@@ -6140,12 +6274,44 @@ fn plan_moe_waves(
         return waves;
     }
 
+    // Shadow tag state for `st.w` across the waves planned in this call (committed to the live
+    // `MoeWBankCache` only AFTER `launch_moe_wave` finishes copying each wave's `w.copies`).
+    let can_cache = cache.is_some()
+        && experts.len() >= hmx_limit
+        && layer <= u16::MAX as usize
+        && bytes <= u32::MAX as usize;
+    let mut sim_tags: Vec<Option<(u16, u16, u32)>> = if let Some(c) = cache {
+        let key = (
+            st.w.session,
+            st.w.slot,
+            st.w.ptr as usize,
+            st.w.len,
+            stride,
+            banks,
+        );
+        if can_cache && c.key == key && c.tags.len() == banks * slots_per_bank {
+            c.tags.clone()
+        } else {
+            vec![None; banks * slots_per_bank]
+        }
+    } else {
+        vec![None; banks * slots_per_bank]
+    };
+
     // Phase 2: Pack the exact deterministic prefix `0..hmx_limit` into 2-bank ping-pong waves
-    // (or 1-bank A/B split when `!multiwave`). Zero-copy slots skip staging memcpy without
-    // changing which experts run on HMX.
-    let mut local = 0usize;
-    while local < hmx_limit {
+    // (or 1-bank A/B split when `!multiwave`). On each wave, harvest already-staged cold experts
+    // in `bank` first (zero memcpy!) before allocating unpinned slots for misses.
+    let mut assigned = vec![false; hmx_limit];
+    let mut remaining = hmx_limit;
+    let mut bank_pinned = vec![false; slots_per_bank];
+    let mut copy_wi = Vec::new();
+
+    while remaining > 0 {
         let bank = waves.len() % banks;
+        let bank_base = bank * slots_per_bank;
+        bank_pinned.fill(false);
+        copy_wi.clear();
+        let mut used_bank_slots = 0usize;
         let args = oxn::MoeFfnArgs {
             x_slot: st.x.slot,
             x_off: st.x_off,
@@ -6166,36 +6332,25 @@ fn plan_moe_waves(
             ..Default::default()
         };
         let mut w = MoeWave {
-            first: local,
+            locals: Vec::new(),
             args,
             descs: Vec::new(),
             x_offs: Vec::new(),
             copies: Vec::new(),
+            staged_tags: Vec::new(),
             tiles: Vec::new(),
             next_copy: AtomicUsize::new(0),
             next_tile: AtomicUsize::new(0),
             next_unpack: AtomicUsize::new(0),
             failed: std::sync::atomic::AtomicBool::new(false),
         };
-        while local < hmx_limit {
+
+        let push_expert = |w: &mut MoeWave, local: usize, slot: u32, woff: u32| {
             let np = pairs[local].len();
             let rows = np.div_ceil(32);
-            let entry = ready[local];
-            let zc = slab && entry.is_npu_zero_copy();
-            if (w.tiles.len() + rows) * tile_bytes > xy_half
-                || (!zc && w.copies.len() * stride + bytes > w_half)
-                || w.descs.len() + rows.div_ceil(16) > max_descs
-            {
-                break;
-            }
-            let (slot, woff) = if zc {
-                (entry.npu_slot, entry.npu_off)
-            } else {
-                let off = bank * w_half + w.copies.len() * stride;
-                w.copies.push((local, off));
-                (st.w.slot, off as u32)
-            };
+            let wi = w.locals.len();
             let base = bank * xy_half + w.tiles.len() * tile_bytes;
+            w.locals.push(local);
             w.x_offs.push(base);
             for rt in (0..rows).step_by(16) {
                 let off = (base + rt * tile_bytes) as u32;
@@ -6206,9 +6361,96 @@ fn plan_moe_waves(
                     oxn::MoeDesc::new(off, woff, off, n)
                 });
             }
-            w.tiles.extend((0..rows).map(|rt| (local, rt)));
-            local += 1;
+            w.tiles.extend((0..rows).map(|rt| (wi, rt)));
+        };
+
+        // Pass 2a: Prioritize cold experts already staged in `bank` (0 memcpy, pinned in-place).
+        if can_cache {
+            for local in 0..hmx_limit {
+                if assigned[local] {
+                    continue;
+                }
+                let entry = ready[local];
+                if slab && entry.is_npu_zero_copy() {
+                    continue;
+                }
+                if used_bank_slots >= slots_per_bank {
+                    break;
+                }
+                let tag = (layer as u16, experts[local] as u16, bytes as u32);
+                let hit_slot = (0..slots_per_bank)
+                    .find(|&s| !bank_pinned[s] && sim_tags[bank_base + s] == Some(tag));
+                let Some(s) = hit_slot else {
+                    continue;
+                };
+                let rows = pairs[local].len().div_ceil(32);
+                if (w.tiles.len() + rows) * tile_bytes > xy_half
+                    || w.descs.len() + rows.div_ceil(16) > max_descs
+                {
+                    continue;
+                }
+                let off = bank * w_half + s * stride;
+                bank_pinned[s] = true;
+                used_bank_slots += 1;
+                assigned[local] = true;
+                remaining -= 1;
+                push_expert(&mut w, local, st.w.slot, off as u32);
+            }
         }
+
+        // Pass 2b: Fill remaining capacity with zero-copy hot experts and uncached cold experts.
+        for local in 0..hmx_limit {
+            if assigned[local] {
+                continue;
+            }
+            let np = pairs[local].len();
+            let rows = np.div_ceil(32);
+            let entry = ready[local];
+            let zc = slab && entry.is_npu_zero_copy();
+            if (w.tiles.len() + rows) * tile_bytes > xy_half
+                || w.descs.len() + rows.div_ceil(16) > max_descs
+            {
+                if w.locals.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if !zc && used_bank_slots >= slots_per_bank {
+                continue;
+            }
+            let wi = w.locals.len();
+            let (slot, woff) = if zc {
+                (entry.npu_slot, entry.npu_off)
+            } else {
+                // Pick an unpinned slot in `bank`, preferring empty or other-layer slots so any
+                // same-layer cold experts needed by later waves stay intact as long as possible.
+                let cur_l = layer as u16;
+                let s = (0..slots_per_bank)
+                    .find(|&s| !bank_pinned[s] && sim_tags[bank_base + s].is_none())
+                    .or_else(|| {
+                        (0..slots_per_bank).find(|&s| {
+                            !bank_pinned[s] && sim_tags[bank_base + s].is_some_and(|t| t.0 != cur_l)
+                        })
+                    })
+                    .or_else(|| (0..slots_per_bank).find(|&s| !bank_pinned[s]))
+                    .unwrap();
+                let off = bank * w_half + s * stride;
+                bank_pinned[s] = true;
+                used_bank_slots += 1;
+                w.copies.push((local, off));
+                copy_wi.push(wi);
+                if can_cache {
+                    let tag = (cur_l, experts[local] as u16, bytes as u32);
+                    sim_tags[bank_base + s] = Some(tag);
+                    w.staged_tags.push((bank_base + s, tag));
+                }
+                (st.w.slot, off as u32)
+            };
+            assigned[local] = true;
+            remaining -= 1;
+            push_expert(&mut w, local, slot, woff);
+        }
+
         if w.x_offs.is_empty() {
             break;
         }
@@ -6221,18 +6463,28 @@ fn plan_moe_waves(
                 let da = w
                     .descs
                     .partition_point(|d| (d.x_off as usize) < w.x_offs[ea]);
-                let ta = w.tiles.partition_point(|&(e, _)| e < ea);
-                let ca = w.copies.partition_point(|&(e, _)| e < ea);
+                let ta = w.tiles.partition_point(|&(wi, _)| wi < ea);
+                let ca = copy_wi.partition_point(|&wi| wi < ea);
                 let mut args_b = w.args;
                 args_b.d_off = st.d_off + 4096;
                 args_b.experts = (w.descs.len() - da) as u32;
+                let mut b_tiles = w.tiles.split_off(ta);
+                for (wi, _) in &mut b_tiles {
+                    *wi -= ea;
+                }
+                let b_staged = if w.staged_tags.len() >= ca {
+                    w.staged_tags.split_off(ca)
+                } else {
+                    Vec::new()
+                };
                 let b = MoeWave {
-                    first: ea,
+                    locals: w.locals.split_off(ea),
                     args: args_b,
                     descs: w.descs.split_off(da),
                     x_offs: w.x_offs.split_off(ea),
                     copies: w.copies.split_off(ca),
-                    tiles: w.tiles.split_off(ta),
+                    staged_tags: b_staged,
+                    tiles: b_tiles,
                     next_copy: AtomicUsize::new(0),
                     next_tile: AtomicUsize::new(0),
                     next_unpack: AtomicUsize::new(0),
@@ -6829,6 +7081,8 @@ mod mid_verify_tests {
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
+                #[cfg(feature = "npu-prefill")]
+                moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -7726,20 +7980,20 @@ mod tests {
         );
         let total_mixed: usize = waves_mixed.iter().map(|w| w.x_offs.len()).sum();
         let total_no_zc: usize = waves_no_zc.iter().map(|w| w.x_offs.len()).sum();
-        assert_eq!(total_mixed, 13);
+        assert_eq!(total_mixed, 18);
         assert_eq!(
             total_mixed, total_no_zc,
             "HMX expert membership must not depend on is_npu_zero_copy()"
         );
         assert_eq!(
             waves_mixed.iter().map(|w| w.copies.len()).sum::<usize>(),
-            7,
+            12,
             "6 zero-copy experts must skip staging memcpy"
         );
         assert_eq!(
             waves_no_zc.iter().map(|w| w.copies.len()).sum::<usize>(),
-            13,
-            "all 13 experts must stage when none are zero-copy"
+            18,
+            "all 18 experts must stage when none are zero-copy"
         );
 
         let legacy =
@@ -7765,8 +8019,8 @@ mod tests {
             let total_e: usize = waves.iter().map(|w| w.x_offs.len()).sum();
             let total_copies: usize = waves.iter().map(|w| w.copies.len()).sum();
             if multiwave {
-                assert_eq!(total_e, 13);
-                assert_eq!(total_copies, if slab { 7 } else { 13 });
+                assert_eq!(total_e, 18);
+                assert_eq!(total_copies, if slab { 12 } else { 18 });
             } else {
                 // Single-bank deterministic mode caps membership by staging.w (9 experts in 16 MiB)
                 // independent of zero-copy status, while still skipping memcpy for the 6 ZC experts.
@@ -7806,7 +8060,7 @@ mod tests {
                     backend.launch_moe_ffn(w.args).unwrap();
                     backend.wait_moe_ffn().unwrap();
                     for (i, &off) in w.x_offs.iter().enumerate() {
-                        let src = entries[w.first + i].ptr;
+                        let src = entries[w.locals[i]].ptr;
                         let tag = ((*src as u32) * 3
                             ^ (*src.add(gate_bytes) as u32) * 5
                             ^ (*src.add(2 * gate_bytes) as u32) * 7)
@@ -7815,7 +8069,7 @@ mod tests {
                             *st.y.ptr.add(off).cast::<u16>(),
                             oxn::tiles::f32_to_half(tag as f32 * 0.0625),
                             "expert {} read wrong weight buffer",
-                            w.first + i
+                            w.locals[i]
                         );
                     }
                 }
@@ -8135,6 +8389,8 @@ mod tests {
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
+                #[cfg(feature = "npu-prefill")]
+                moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -8353,7 +8609,7 @@ mod tests {
                             off + 2 * tile_bytes <= st.x.len,
                             "expert x/y range must stay strictly inside its 7.5 MiB region"
                         );
-                        let src = entries[w.first + i].ptr;
+                        let src = entries[w.locals[i]].ptr;
                         let tag = ((*src as u32) * 3
                             ^ (*src.add(gate_bytes) as u32) * 5
                             ^ (*src.add(2 * gate_bytes) as u32) * 7)
@@ -8362,7 +8618,7 @@ mod tests {
                             *st.y.ptr.add(off).cast::<u16>(),
                             oxn::tiles::f32_to_half(tag as f32 * 0.0625),
                             "fused x+y+d mismatch on multiwave={multiwave} expert {}",
-                            w.first + i
+                            w.locals[i]
                         );
                     }
                 }
@@ -8506,6 +8762,8 @@ mod tests {
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
+                #[cfg(feature = "npu-prefill")]
+                moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..16)
@@ -8749,8 +9007,8 @@ mod tests {
 
         // 20 experts x 20 tokens (= 400 pairs) + 5 tiny experts x 2 tokens (= 10 pairs, np < 4).
         // Total pairs = 410.
-        // overlap=true, nth=8 (92% -> target 377): ceil(377/20) = 19 experts (never touches np < 4!).
-        // overlap=true, nth=12 (82% -> target 336): ceil(336/20) = 17 experts.
+        // overlap=true, nth=8 (100% -> target 410): takes all 20 eligible experts (never touches np < 4!).
+        // overlap=true, nth=12 (96% -> target 393): ceil(393/20) = 20 eligible experts (never touches np < 4!).
         let mut pairs: Vec<Vec<(u32, u32)>> = (0..20)
             .map(|e| (0..20u32).map(|t| (t, (e % TOP_K) as u32)).collect())
             .collect();
@@ -8758,7 +9016,7 @@ mod tests {
             pairs.push((0..2u32).map(|t| (t, (e % TOP_K) as u32)).collect());
         }
 
-        for (nth, want_n) in [(8usize, 19usize), (12usize, 17usize)] {
+        for (nth, want_n) in [(8usize, 20usize), (12usize, 20usize)] {
             let w_zc = plan_moe_waves(
                 &pairs,
                 &entries_zc,
@@ -9037,6 +9295,8 @@ mod tests {
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
+                #[cfg(feature = "npu-prefill")]
+                moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -9175,5 +9435,194 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn plan_moe_waves_layer_shared_cold_staging_reuse_and_invalidation() {
+        let gk = oxn::MOE_KIND_LUT4_IQ4_XS;
+        let dk = oxn::MOE_KIND_LUT4_IQ4_XS;
+        let gate_bytes = oxn::moe_matrix_bytes(gk, FF_EXP as u32, N_EMBD as u32);
+        let down_bytes = oxn::moe_matrix_bytes(dk, N_EMBD as u32, FF_EXP as u32);
+        let exp_w_bytes = 2 * gate_bytes + down_bytes;
+        let stride = exp_w_bytes.div_ceil(128) * 128;
+        let slot_sz = exp_w_bytes.div_ceil(4096) * 4096;
+
+        // 32 MiB st.w -> 2 banks x 16 MiB -> 9 cold slots/bank = 18 cold slots across Bank 0 + Bank 1!
+        let npu = crate::npu_prefill::Qwen4NpuPrefill::open_for_moe_test(
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT,
+            32 << 20,
+        );
+        let st = npu.moe_staging().unwrap();
+        let ready_state = AtomicU8::new(READY);
+        let n_exp = 20usize;
+        let mut cpu_buf = vec![0u8; n_exp * slot_sz];
+        let mut entries = Vec::with_capacity(n_exp);
+        for j in 0..n_exp {
+            let ptr = unsafe { cpu_buf.as_mut_ptr().add(j * slot_sz) };
+            unsafe {
+                *ptr = (11 + j * 3) as u8;
+                *ptr.add(gate_bytes) = (37 + j * 5) as u8;
+                *ptr.add(2 * gate_bytes) = (73 + j * 7) as u8;
+            }
+            entries.push(Entry {
+                ptr,
+                state: &ready_state as *const AtomicU8,
+                npu_slot: NO_NPU_SLOT,
+                npu_off: 0,
+            });
+        }
+        let pairs: Vec<Vec<(u32, u32)>> = (0..n_exp)
+            .map(|e| (0..24u32).map(|t| (t, (e % TOP_K) as u32)).collect())
+            .collect();
+        let exp_ids_a: Vec<u32> = (0..n_exp as u32).map(|i| 10 + i).collect();
+
+        let mut cache = MoeWBankCache::default();
+        cache.prepare(st, stride, 2);
+        let slots_per_bank = cache.slots_per_bank;
+        assert_eq!(slots_per_bank, 9);
+
+        let run_waves = |waves: &[MoeWave],
+                         ents: &[Entry],
+                         cache: &mut MoeWBankCache,
+                         poison_before: bool| {
+            unsafe {
+                if poison_before {
+                    std::ptr::write_bytes(st.w.ptr, 0xaa, st.w.len);
+                }
+                for w in waves {
+                    for &(local, off) in &w.copies {
+                        std::ptr::copy_nonoverlapping(
+                            ents[local].ptr,
+                            st.w.ptr.add(off),
+                            exp_w_bytes,
+                        );
+                    }
+                    cache.commit_tags(&w.staged_tags);
+                    std::ptr::copy_nonoverlapping(
+                        w.descs.as_ptr(),
+                        st.d.ptr.add((w.args.d_off - st.d_off) as usize).cast(),
+                        w.descs.len(),
+                    );
+                    npu.launch_moe_ffn(w.args).unwrap();
+                    npu.wait_moe_ffn().unwrap();
+                    for (i, &off) in w.x_offs.iter().enumerate() {
+                        let src = ents[w.locals[i]].ptr;
+                        let tag = ((*src as u32) * 3
+                            ^ (*src.add(gate_bytes) as u32) * 5
+                            ^ (*src.add(2 * gate_bytes) as u32) * 7)
+                            & 0xff;
+                        assert_eq!(
+                            *st.y.ptr.add(off).cast::<u16>(),
+                            oxn::tiles::f32_to_half(tag as f32 * 0.0625),
+                            "expert {} read stale/wrong weight bytes from st.w",
+                            w.locals[i]
+                        );
+                    }
+                }
+            }
+        };
+
+        // 1. DualPipe uA(layer=7): 20 cold experts across 3 waves (Bank 0: 9, Bank 1: 9, Bank 0: 2).
+        //    After uA(7): Bank 0 retains slots 2..9 (7 experts from Wave 0) + slots 0..2 (2 from Wave 2) = 9!
+        //                 Bank 1 retains slots 0..9 (9 experts from Wave 1) = 9!
+        //    Total live cached experts in st.w = 18 / 20!
+        let waves_a = plan_moe_waves_cached(
+            &pairs,
+            &entries,
+            st,
+            true,
+            exp_w_bytes,
+            gk,
+            dk,
+            8,
+            true,
+            true,
+            Some(&cache),
+            7,
+            &exp_ids_a,
+        );
+        let copies_a: usize = waves_a.iter().map(|w| w.copies.len()).sum();
+        assert_eq!(copies_a, 20, "cold uA(7) must stage all 20 experts");
+        run_waves(&waves_a, &entries, &mut cache, true);
+
+        // 2. DualPipe uB(layer=7) with REORDERED expert popularity (reversed order!):
+        //    Must harvest ALL 18 cached cold experts across Bank 0 + Bank 1 with ZERO redundant memcpy,
+        //    copying ONLY the 2 experts evicted by Wave 2!
+        let entries_b: Vec<Entry> = entries.iter().rev().copied().collect();
+        let exp_ids_b: Vec<u32> = exp_ids_a.iter().rev().copied().collect();
+        let waves_b = plan_moe_waves_cached(
+            &pairs,
+            &entries_b,
+            st,
+            true,
+            exp_w_bytes,
+            gk,
+            dk,
+            8,
+            true,
+            true,
+            Some(&cache),
+            7,
+            &exp_ids_b,
+        );
+        let total_b: usize = waves_b.iter().map(|w| w.x_offs.len()).sum();
+        let copies_b: usize = waves_b.iter().map(|w| w.copies.len()).sum();
+        assert_eq!(total_b, 20, "HMX membership must remain identical");
+        assert_eq!(
+            copies_b, 2,
+            "uB(7) must reuse all 18 cached cold experts across Bank 0+1 and copy only 2 misses"
+        );
+        // Do NOT poison st.w: verify HMX reads the exact previously staged bytes for all 18 hits!
+        run_waves(&waves_b, &entries_b, &mut cache, false);
+
+        // 3. Layer transition uA(layer=8) with the SAME expert IDs MUST NOT falsely hit layer 7 tags!
+        let waves_next_layer = plan_moe_waves_cached(
+            &pairs,
+            &entries,
+            st,
+            true,
+            exp_w_bytes,
+            gk,
+            dk,
+            8,
+            true,
+            true,
+            Some(&cache),
+            8,
+            &exp_ids_a,
+        );
+        let copies_l8: usize = waves_next_layer.iter().map(|w| w.copies.len()).sum();
+        assert_eq!(
+            copies_l8, 20,
+            "different layer must never reuse previous layer's cold-expert tags"
+        );
+        run_waves(&waves_next_layer, &entries, &mut cache, false);
+
+        // 4. Explicit invalidation (e.g. wave failure) clears all tags cleanly.
+        cache.invalidate();
+        let waves_after_inv = plan_moe_waves_cached(
+            &pairs,
+            &entries,
+            st,
+            true,
+            exp_w_bytes,
+            gk,
+            dk,
+            8,
+            true,
+            true,
+            Some(&cache),
+            8,
+            &exp_ids_a,
+        );
+        assert_eq!(
+            waves_after_inv
+                .iter()
+                .map(|w| w.copies.len())
+                .sum::<usize>(),
+            20,
+            "invalidated cache must re-copy all 20 cold experts"
+        );
     }
 }

@@ -970,11 +970,16 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
     const uint32_t n_new_g = std::max({n_new, 1u, std::min({bound, n_pool - 1, n_pool_max})});
     const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
     const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1);
+    const int64_t eff_top_pool = (n <= FG_GRAPH_SLOTS && c->qsa_fast_top_pools > 0 && c->qsa_fast_top_pools < n_top_pool)
+        ? (int64_t) c->qsa_fast_top_pools
+        : n_top_pool;
+    const bool skip_index_q = fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() && !c->trace &&
+                              ((int64_t) (n_cells / KPOOL) <= eff_top_pool);
 
     const size_t graph_size = 2048;
     const int slot_idx = (c->reuse_graph && n >= 1 && n <= 6) ? (want ? (n - 1) : (5 + n)) : -1;
     const uint64_t key[6] = {
-        (uint64_t) n | ((uint64_t) (want != 0) << 32),
+        (uint64_t) n | ((uint64_t) (want != 0) << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 33),
         (uint64_t) n_kv | ((uint64_t) n_pool << 32),
         (uint64_t) n_new_g | ((uint64_t) n_sel << 32),
         (uint64_t) (uintptr_t) (H.out_sub ? H.out_sub : m.output),
@@ -993,6 +998,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         gp = new G{m, *c, ctx0, gf, n, 1, n_kv, n_pool, n_new_g, n_sel};
         G & g = *gp;
         g.rs_z = -1;
+        g.skip_index_q = skip_index_q;
         // the head's experts are resident tensors (repack_moe_op or production mul_mat_id): no streaming callback here
         const fg_expert_fn saved_fn = c->expert_fn;
         c->expert_fn = nullptr;
@@ -1230,11 +1236,18 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
     const uint32_t n_new_g = 1;
     const int64_t n_top_pool = std::min<int64_t>(n_pool, IDX_TOP_K / KPOOL);
     const uint32_t n_sel = (uint32_t) (KPOOL * n_top_pool + KPOOL - 1 + FG_GRAPH_SLOTS);
+    const int64_t eff_top_pool = (n <= FG_GRAPH_SLOTS && c->qsa_fast_top_pools > 0 && c->qsa_fast_top_pools < n_top_pool)
+        ? (int64_t) c->qsa_fast_top_pools
+        : n_top_pool;
+    const int64_t max_tree_pools = (int64_t) n_pool_real +
+        (int64_t) ((n_hist - n_pool_real * KPOOL) + (uint32_t) std::max(0, max_anc) + 1u) / KPOOL;
+    const bool skip_index_q = fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() && !c->trace &&
+                              std::max<int64_t>((int64_t) (n_cells / KPOOL), max_tree_pools) <= eff_top_pool;
 
     const size_t graph_size = 2048;
     const int slot_idx = (c->reuse_graph && n >= 1 && n <= 3) ? (11 + n) : -1;
     const uint64_t key[6] = {
-        (uint64_t) n | (2ull << 32),
+        (uint64_t) n | (2ull << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 34),
         (uint64_t) n_kv | ((uint64_t) n_pool << 32),
         (uint64_t) n_new_g | ((uint64_t) n_sel << 32),
         (uint64_t) (uintptr_t) (H.out_sub ? H.out_sub : m.output),
@@ -1253,6 +1266,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         gp = new G{m, *c, ctx0, gf, n, n, n_kv, n_pool, n_new_g, n_sel};
         G & g = *gp;
         g.rs_z = -1;
+        g.skip_index_q = skip_index_q;
         const fg_expert_fn saved_fn = c->expert_fn;
         c->expert_fn = nullptr;
         const fg_npu_mm_fn saved_npu_fn = c->npu_mm_fn;
