@@ -824,9 +824,23 @@ impl MtpDriver {
         vt[0] = x;
         vt[1..=k].copy_from_slice(&drafts[..k]);
         let g = eng.verify(pool, &vt[..=k]);
+        let relaxed = eng.relax_delta() > 0.0;
         let mut a = 0;
-        while a < k && drafts[a] == g[a] {
-            a += 1;
+        while a < k {
+            let d = drafts[a];
+            let ok = if d == g[a] {
+                true
+            } else if relaxed {
+                let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+            } else {
+                false
+            };
+            if ok {
+                a += 1;
+            } else {
+                break;
+            }
         }
         eng.commit(a + 1);
         let t2 = Instant::now();
@@ -854,7 +868,8 @@ impl MtpDriver {
         s.tokens_out += a as u64 + 1;
         s.draft_s += (t1 - t0).as_secs_f64();
         s.verify_s += (t2 - t1).as_secs_f64();
-        out.extend_from_slice(&g[..=a]);
+        out.extend_from_slice(&drafts[..a]);
+        out.push(g[a]);
     }
 
     /// Keep only the first `m` (>= 1) tokens the last `step` committed (the caller stopped
