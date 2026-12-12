@@ -1016,6 +1016,7 @@ pub(crate) fn plan_moe_waves(
             pair_budget,
             min_np,
             w == 0,
+            w == 0 && !dual_overlap,
         ) else {
             break;
         };
@@ -1064,6 +1065,7 @@ fn plan_moe_single_wave(
     target_pairs: usize,
     min_np: usize,
     include_shexp: bool,
+    allow_split_ab: bool,
 ) -> Option<(MoeBatchPlan, usize)> {
     const MAX_DESCS: usize = 256;
     const MAX_R_PER_DESC: usize = 16;
@@ -1193,37 +1195,48 @@ fn plan_moe_single_wave(
         plan.descs.push(desc);
     }
 
-    // Split into pipelined Batch A (4..=12 hottest + shexp, launch immediately!) and Batch B.
+    // Split into pipelined Batch A (4..=12 hottest + shexp, launch immediately!) and Batch B
+    // ONLY when `allow_split_ab` is true (Wave 0 of single-batch MoE where HMX is cold);
+    // multi-wave `w > 0` and DualPipe waves keep a single unified RPC (`args_b = None`).
     let n_entries = plan.entries.len();
-    let ea = if n_entries >= 10 {
+    let ea = if allow_split_ab && n_entries >= 10 {
         (n_entries / 4).clamp(4, 12)
     } else {
         n_entries
     };
     let da = entry_desc_end[ea - 1];
     let db = plan.descs.len() - da;
-    let ta: usize = plan.descs[..da]
-        .iter()
-        .map(|d| d.r_tiles_val(flags) as usize)
-        .sum();
-    // Partition `stage_list` by whether the routed expert belongs to Batch A entries `[0..ea)`.
-    let a_set: HashSet<u32> = plan.entries[..ea]
-        .iter()
-        .filter(|&&(is_sh, ..)| !is_sh)
-        .map(|&(_, e, ..)| e)
-        .collect();
-    let mut stage_a_vec = Vec::new();
-    let mut stage_b_vec = Vec::new();
-    for item in plan.stage_list.drain(..) {
-        if a_set.contains(&item.0) {
-            stage_a_vec.push(item);
-        } else {
-            stage_b_vec.push(item);
+    let ta: usize = if db == 0 {
+        plan.tiles.len()
+    } else {
+        plan.descs[..da]
+            .iter()
+            .map(|d| d.r_tiles_val(flags) as usize)
+            .sum()
+    };
+    let stage_a = if db == 0 {
+        plan.stage_list.len()
+    } else {
+        // Partition `stage_list` by whether the routed expert belongs to Batch A entries `[0..ea)`.
+        let a_set: HashSet<u32> = plan.entries[..ea]
+            .iter()
+            .filter(|&&(is_sh, ..)| !is_sh)
+            .map(|&(_, e, ..)| e)
+            .collect();
+        let mut stage_a_vec = Vec::new();
+        let mut stage_b_vec = Vec::new();
+        for item in plan.stage_list.drain(..) {
+            if a_set.contains(&item.0) {
+                stage_a_vec.push(item);
+            } else {
+                stage_b_vec.push(item);
+            }
         }
-    }
-    let stage_a = stage_a_vec.len();
-    plan.stage_list = stage_a_vec;
-    plan.stage_list.extend(stage_b_vec);
+        let n_sa = stage_a_vec.len();
+        plan.stage_list = stage_a_vec;
+        plan.stage_list.extend(stage_b_vec);
+        n_sa
+    };
 
     plan.ea = ea;
     plan.da = da;
@@ -2207,6 +2220,9 @@ pub(crate) struct Prefill {
     linears: HashMap<usize, NpuLinear>,
     // Keys are `(w_a.ptr, w_b.ptr)` for fused dense pairs (`attn_q+gate`, `ffn_gate+up`).
     fused_linears: HashMap<(usize, usize), FusedLinear>,
+    /// Weight pointer of placed `lm_head` (`plan.output`), excluded from per-layer DualPipe
+    /// staging checks (`lm_head` never runs inside `pf_layer_dual`).
+    lm_head_ptr: Option<usize>,
     cpu_f32: Option<crate::cpu_recurrent::Rows>,
     moe: Option<MoeStaging>,
     moe_slab_supported: bool,
@@ -2295,6 +2311,20 @@ fn npu_moe_env_enabled() -> bool {
 std::thread_local! {
     static TEST_W8A8_CFG: std::cell::Cell<Option<oxn::wfmt::W8a8Config>> =
         const { std::cell::Cell::new(None) };
+    static TEST_DENSE_Q6K_MOE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Read opt-in `OXE_NPU_DENSE_Q6K_MOE` env switch (`"1"`/`"true"`/`"on"` enables; default off
+/// when native Q6_K `OXN_OP_GEMM` is available).
+fn dense_q6k_moe_env_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_DENSE_Q6K_MOE.with(|c| c.get()) {
+        return v;
+    }
+    std::env::var("OXE_NPU_DENSE_Q6K_MOE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        .unwrap_or(false)
 }
 
 fn w8a8_prepare_config() -> oxn::wfmt::W8a8Config {
@@ -2455,9 +2485,17 @@ impl Prefill {
         {
             return false;
         }
-        self.linears
-            .values()
-            .all(|lin| self.fits_staging(lin, n_a) && self.fits_staging(lin, n_b))
+        let mut has_layer_linear = false;
+        for (&ptr, lin) in &self.linears {
+            if self.lm_head_ptr == Some(ptr) {
+                continue;
+            }
+            has_layer_linear = true;
+            if !self.fits_staging(lin, n_a) || !self.fits_staging(lin, n_b) {
+                return false;
+            }
+        }
+        has_layer_linear
             && self
                 .fused_linears
                 .values()
@@ -2614,18 +2652,17 @@ impl Prefill {
         let moe_supported = moe_want && moe_hw_ok;
         let moe_slab_supported = moe_supported && ctx.supports_moe_ffn_slab();
         let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
-        // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) shines on single-session
-        // PDs (`ns == 1`, zero host SwiGLU traffic, all 22 blocks in 1 PD). On multi-session Purwa
-        // PDs (`ns > 1`, ~850 MiB/PD Po2 IOVA ceiling), `dense_q6k_plan` adds 20 MiB staging + 24%
-        // Po2 slab waste (`51.68 -> 64 MiB` per 2-slice slab = 980–1,012 MiB/PD even at `ns = 4`),
-        // disables `dense_dual_fits` DualPipe, and drops `attn_k`/`attn_v`. With `kc_max = 4096`
-        // K-tiling (`ffn_down` `3 x 3584`), native Q6_K `OXN_OP_GEMM` fits cleanly in 3 sessions
-        // with 1x weight streaming, batched QKV, and full Dense DualPipe.
+        // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) is capped at `R_cap=8`
+        // (`6x` weight re-streaming on long prompts) and disables Dense DualPipe, so when Wave 5
+        // native Q6_K `OXN_OP_GEMM` (`kc_max=4096` K-tiling + DualPipe) is available we keep
+        // `dense_q6k_plan` behind opt-in `OXE_NPU_DENSE_Q6K_MOE=1` (and retain it as automatic
+        // fallback when `!native_quant_ok`).
         let dense_q6k_plan = if !plan.desc.has_moe_ffn()
             && !w8a8_active
             && moe_hw_ok
             && ctx.supports_moe_ffn_slab()
             && ctx.supports_moe_ffn_q6k()
+            && (!native_quant_ok || dense_q6k_moe_env_enabled())
         {
             dense_q6k_slice_plan(plan.desc.n_embd, plan.desc.ff_dense)
         } else {
@@ -3476,6 +3513,7 @@ impl Prefill {
         // Optional pure-dense `lm_head` (`plan.output`) placement on the final block's session
         // (`ns - 1`) when Wave 5 native quant freed enough headroom (so `T=6..16` speculative
         // verify runs `lm_head` on HMX without a cross-session `HOLD` handoff!).
+        let mut lm_head_ptr: Option<usize> = None;
         if !plan.desc.has_moe_ffn() && native_quant_ok {
             let out_w = ws.get(plan.output);
             if let Some(t) = g.header.tensors.get(plan.output) {
@@ -3514,6 +3552,7 @@ impl Prefill {
                             ) {
                                 native_quant_linears += 1;
                                 linears.insert(out_w.ptr, lin);
+                                lm_head_ptr = Some(out_w.ptr);
                             }
                         }
                     }
@@ -3560,6 +3599,7 @@ impl Prefill {
             cmd_bufs,
             linears,
             fused_linears,
+            lm_head_ptr,
             cpu_f32,
             moe,
             moe_slab_supported,
@@ -5457,6 +5497,7 @@ mod tests {
             cmd_bufs,
             linears: HashMap::from([(1, linear)]),
             fused_linears: HashMap::new(),
+            lm_head_ptr: None,
             cpu_f32: None,
             moe: None,
             moe_slab_supported: false,
@@ -7195,25 +7236,26 @@ mod tests {
             "4-session dense_q6k prefill hidden cos {hid_cos:.6} < 0.9995"
         );
 
-        // Compare 4-session `dense_q6k` against 1-session `dense_q6k` on the exact same model:
+        // Compare 4-session native Q6_K against opt-in 1-session `dense_q6k` on the exact same model:
         // must be strictly lossless (`cos >= 0.999999`, bit-identical logits & top-1)!
         let mut eng_1s = Engine::with_options(&plan, &ws, ecfg.clone(), eopt.clone()).unwrap();
         let be_1s: Box<dyn Backend> =
             Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL));
-        eng_1s
-            .enable_npu_prefill(
-                &g,
-                &ws.info.model_sha256,
-                be_1s,
-                Config {
-                    pack_threads: 2,
-                    weights: WFmt::W8,
-                    dense_verify: true,
-                    ..Default::default()
-                },
-                pool.cpus(),
-            )
-            .unwrap();
+        TEST_DENSE_Q6K_MOE.with(|c| c.set(Some(true)));
+        let res_1s = eng_1s.enable_npu_prefill(
+            &g,
+            &ws.info.model_sha256,
+            be_1s,
+            Config {
+                pack_threads: 2,
+                weights: WFmt::W8,
+                dense_verify: true,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_DENSE_Q6K_MOE.with(|c| c.set(None));
+        res_1s.unwrap();
         let mut hid_1s = Vec::new();
         let tok_1s = eng_1s
             .prefill_ext(&pool, &toks, 128, Some(&mut hid_1s))
@@ -8047,11 +8089,12 @@ mod tests {
             two_pass: false,
         };
 
-        let run_ns = |ns: usize| -> (u32, Vec<f32>, Stats) {
+        let run_ns = |ns: usize, opt_in_dense_q6k_moe: bool| -> (u32, Vec<f32>, Stats) {
             let mut eng = Engine::new(plan, ws, ecfg.clone()).unwrap();
             let be: Box<dyn oxn::Backend> =
                 Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL));
             TEST_W8A8_CFG.with(|c| c.set(Some(off_w8a8)));
+            TEST_DENSE_Q6K_MOE.with(|c| c.set(Some(opt_in_dense_q6k_moe)));
             let res = eng.enable_npu_prefill(
                 &gguf::Gguf::open(&path).unwrap(),
                 &ws.info.model_sha256,
@@ -8064,6 +8107,7 @@ mod tests {
                 },
                 pool.cpus(),
             );
+            TEST_DENSE_Q6K_MOE.with(|c| c.set(None));
             TEST_W8A8_CFG.with(|c| c.set(None));
             res.unwrap();
             let tok = eng.prefill(&pool, &toks, 64).unwrap();
@@ -8071,20 +8115,25 @@ mod tests {
             (tok, eng.logits().to_vec(), st)
         };
 
-        let (tok1, logits1, st1) = run_ns(1);
-        let (tok3, logits3, st3) = run_ns(3);
-        let (tok4, logits4, st4) = run_ns(4);
-        assert!(st1.first_error.is_none(), "ns=1: {:?}", st1.first_error);
+        let (tok1_moe, logits1_moe, st1_moe) = run_ns(1, true);
+        let (tok1, logits1, st1) = run_ns(1, false);
+        let (tok3, logits3, st3) = run_ns(3, false);
+        let (tok4, logits4, st4) = run_ns(4, false);
         assert!(
-            st1.moe_enabled,
-            "ns=1: single-session Nanbeige must use dense_q6k_plan (OXN_OP_MOE_FFN)"
+            st1_moe.first_error.is_none(),
+            "ns=1 opt-in dense_q6k: {:?}",
+            st1_moe.first_error
+        );
+        assert!(
+            st1_moe.moe_enabled,
+            "ns=1: opt-in OXE_NPU_DENSE_Q6K_MOE=1 must use dense_q6k_plan (OXN_OP_MOE_FFN)"
         );
 
-        for (ns, st) in [(3usize, &st3), (4usize, &st4)] {
+        for (ns, st) in [(1usize, &st1), (3usize, &st3), (4usize, &st4)] {
             assert!(st.first_error.is_none(), "ns={ns}: {:?}", st.first_error);
             assert!(
                 !st.moe_enabled,
-                "ns={ns}: multi-session Nanbeige must stay on native Q6_K OXN_OP_GEMM"
+                "ns={ns}: default Nanbeige must stay on native Q6_K OXN_OP_GEMM (kc_max=4096 + DualPipe)"
             );
             assert_eq!(
                 st.prepared,
@@ -8117,25 +8166,538 @@ mod tests {
             dot / (na * nb)
         };
         let cos1 = cos_sim(&logits1, &cpu_logits);
+        let cos1_moe = cos_sim(&logits1_moe, &cpu_logits);
         let cos3 = cos_sim(&logits3, &cpu_logits);
         let cos4 = cos_sim(&logits4, &cpu_logits);
+        let cos31_moe = cos_sim(&logits3, &logits1_moe);
         let cos31 = cos_sim(&logits3, &logits1);
         let cos34 = cos_sim(&logits3, &logits4);
         eprintln!(
-            "[nanbeige FF=10752 kc=3584] cos1={cos1:.7} cos3={cos3:.7} cos4={cos4:.7} cos31={cos31:.7} cos34={cos34:.7} tok={tok1}/{tok3}/{tok4}/{cpu_tok}"
+            "[nanbeige FF=10752 kc=3584] cos1={cos1:.7} cos1_moe={cos1_moe:.7} cos3={cos3:.7} cos4={cos4:.7} cos31={cos31:.7} cos31_moe={cos31_moe:.7} cos34={cos34:.7} tok={tok1}/{tok1_moe}/{tok3}/{tok4}/{cpu_tok}"
         );
-        assert_eq!(tok1, cpu_tok, "1-sess large-K Q6_K top-1 mismatch vs CPU");
+        assert_eq!(
+            tok1, cpu_tok,
+            "1-sess default large-K Q6_K top-1 mismatch vs CPU"
+        );
+        assert_eq!(
+            tok1_moe, cpu_tok,
+            "1-sess opt-in dense_q6k top-1 mismatch vs CPU"
+        );
         assert_eq!(tok3, cpu_tok, "3-sess large-K Q6_K top-1 mismatch vs CPU");
         assert_eq!(tok4, cpu_tok, "4-sess large-K Q6_K top-1 mismatch vs CPU");
+        assert!(
+            cos1 >= 0.999,
+            "1-sess default large-K Q6_K cos {cos1:.6} < 0.999"
+        );
         assert!(cos3 >= 0.999, "3-sess large-K Q6_K cos {cos3:.6} < 0.999");
         assert!(cos4 >= 0.999, "4-sess large-K Q6_K cos {cos4:.6} < 0.999");
         assert!(
             cos31 >= 0.999999,
-            "3-sess kc=3584 vs 1-sess dense_q6k cos {cos31:.7} < 0.999999"
+            "3-sess vs 1-sess default kc=3584 cos {cos31:.7} < 0.999999"
+        );
+        assert!(
+            cos31_moe >= 0.999999,
+            "3-sess kc=3584 vs 1-sess opt-in dense_q6k cos {cos31_moe:.7} < 0.999999"
         );
         assert!(
             cos34 >= 0.999999,
             "3-sess vs 4-sess large-K Q6_K cos {cos34:.7} < 0.999999"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nanbeige_ns1_default_kc4096_and_dense_dual_fits_excludes_lm_head() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-nanbeige-ns1-dual-lmhead-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_lmhead.gguf");
+
+        // Wide `lm_head` (`vocab = 4096`) + `ff = 768` so `lm_head` (`O=4096`) exceeds a 256 KiB
+        // output staging cap at `n_a = 64` (512 KiB > 256 KiB), while every layer linear
+        // (max fused `gate+up` `O = 1536` -> 192 KiB <= 256 KiB) fits cleanly!
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (4096u64, 256u64, 8u64, 2u64, 64u64, 768u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        let a = "nanbeige";
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 512),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 120_000_000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 701);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 702);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 703);
+        for il in 0..n_blocks {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let s = 2100 * (il + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q6_K, s + 8);
+        }
+        let small_d = [0x18u8, 0x10];
+        for (_, _, ty, data) in &mut w.tensors {
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d);
+                }
+            }
+        }
+        w.write(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 512, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+
+        let off_w8a8 = oxn::wfmt::W8a8Config {
+            mode: oxn::wfmt::W8a8Mode::Off,
+            k_blk: 512,
+            fwht64: true,
+            two_pass: false,
+        };
+        TEST_W8A8_CFG.with(|c| c.set(Some(off_w8a8)));
+        TEST_DENSE_Q6K_MOE.with(|c| c.set(Some(false)));
+        let pref = Prefill::prepare(
+            plan,
+            ws,
+            &gguf::Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                weights: WFmt::W8,
+                act_bytes: 256 << 10,
+                out_bytes: 256 << 10,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_DENSE_Q6K_MOE.with(|c| c.set(None));
+        TEST_W8A8_CFG.with(|c| c.set(None));
+        let pref = pref.unwrap();
+        let st = pref.stats();
+        assert!(
+            !st.moe_enabled,
+            "ns=1 default Nanbeige must use native Q6_K OXN_OP_GEMM, not dense_q6k_plan"
+        );
+        // `ff = 768 <= 4096` needs no K-tiling (`kc_max == 0`); large `ff = 10752` on `ns=1` is
+        // verified to pick `kc_max == 4096` in `nanbeige_large_k_q6k_kc_tiling_3sess_and_4sess_parity`.
+        assert_eq!(st.accelerator.unwrap().kc_max, 0);
+        let lm_ptr = ws.get(plan.output).ptr;
+        assert!(pref.has_linear(lm_ptr), "lm_head must be placed on ns=1");
+        assert_eq!(pref.lm_head_ptr, Some(lm_ptr));
+        // `lm_head` itself does NOT fit `out_bytes = 256 KiB` at `n_a = 64` (`64*4096*2 = 512 KiB`),
+        // yet `dense_dual_fits(64, 64)` MUST return true because `lm_head` never runs in `pf_layer_dual`!
+        assert!(
+            !pref.fits_staging(&pref.linears[&lm_ptr], 64),
+            "sanity: lm_head must exceed 256 KiB out_bytes at n_a=64"
+        );
+        assert!(
+            pref.dense_dual_fits(64, 64),
+            "dense_dual_fits must exclude lm_head and return true"
+        );
+        // Causal-balanced `compute_dual_na` checks:
+        // With `out_bytes = 256 KiB`, `n = 2048` (`n_a = 1280`) does not fit so it falls back to 1024;
+        // verify with normal default staging (`32/64 MiB`) that `n=2048, p0=0` selects `1280`!
+        assert_eq!(
+            Engine::compute_dual_na_for_test("nanbeige", 2048, 0, true, Some(&pref)),
+            1024
+        );
+
+        TEST_W8A8_CFG.with(|c| c.set(Some(off_w8a8)));
+        TEST_DENSE_Q6K_MOE.with(|c| c.set(Some(false)));
+        let pref_full = Prefill::prepare(
+            plan,
+            ws,
+            &gguf::Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                weights: WFmt::W8,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_DENSE_Q6K_MOE.with(|c| c.set(None));
+        TEST_W8A8_CFG.with(|c| c.set(None));
+        let pref_full = pref_full.unwrap();
+        assert!(pref_full.dense_dual_fits(1280, 768));
+        assert_eq!(
+            Engine::compute_dual_na_for_test("nanbeige", 2048, 0, true, Some(&pref_full)),
+            1280
+        );
+        assert_eq!(
+            Engine::compute_dual_na_for_test("nanbeige", 2048, 512, true, Some(&pref_full)),
+            1024
+        );
+        assert_eq!(
+            Engine::compute_dual_na_for_test("nanbeige", 1536, 0, true, Some(&pref_full)),
+            960
+        );
+        assert_eq!(
+            Engine::compute_dual_na_for_test("nanbeige", 1024, 0, true, Some(&pref_full)),
+            512
+        );
+        assert_eq!(
+            Engine::compute_dual_na_for_test("minicpm5_moe", 2048, 0, true, Some(&pref_full)),
+            1152
+        );
+        assert_eq!(
+            Engine::compute_dual_na_for_test("minicpm5_moe", 2048, 256, true, Some(&pref_full)),
+            1024
+        );
+        assert_eq!(
+            Engine::compute_dual_na_for_test("minicpm5_moe", 1536, 0, true, Some(&pref_full)),
+            832
+        );
+        assert_eq!(
+            Engine::compute_dual_na_for_test("minicpm5_moe", 1536, 0, false, Some(&pref_full)),
+            864
+        );
+
+        // End-to-end `pf_layer_dual` `uB-Attn || uA-FFN` reorder parity on Nanbeige (`Ffn::Dense`)!
+        // Compare `vk_dual` reordered DualPipe vs non-`vk_dual` DualPipe (MUST be bit-exact!) AND
+        // vs single-batch 100%-HMX NPU AND CPU across both `p0 == 0` and `p0 > 0`!
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks_a: Vec<u32> = (0..256).map(|i| ((i * 31 + 7) % 4096) as u32).collect();
+        let toks_b: Vec<u32> = (0..256).map(|i| ((i * 53 + 11) % 4096) as u32).collect();
+        let make_eng = |dual: bool| -> Engine<'_> {
+            let mut eng = Engine::new(plan, ws, ecfg.clone()).unwrap();
+            eng.set_dual_microbatch(Some(dual));
+            TEST_W8A8_CFG.with(|c| c.set(Some(off_w8a8)));
+            TEST_DENSE_Q6K_MOE.with(|c| c.set(Some(false)));
+            let res = eng.enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            );
+            TEST_DENSE_Q6K_MOE.with(|c| c.set(None));
+            TEST_W8A8_CFG.with(|c| c.set(None));
+            res.unwrap();
+            eng
+        };
+
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok1 = cpu.prefill(&pool, &toks_a, 256).unwrap();
+        let cpu_tok2 = cpu.prefill(&pool, &toks_b, 256).unwrap();
+
+        let pool1 = sched::Pool::new(&[0], std::time::Duration::from_micros(50)).unwrap();
+        let single_100 = make_eng(false);
+        let mut s_hid1 = Vec::new();
+        let s_tok1 = single_100
+            .prefill_ext(&pool1, &toks_a, 256, Some(&mut s_hid1))
+            .unwrap();
+        let s_tok2 = single_100.prefill(&pool1, &toks_b, 256).unwrap();
+
+        let dual_non_vk = make_eng(true);
+        let mut d_hid1 = Vec::new();
+        let d_tok1 = dual_non_vk
+            .prefill_ext(&pool, &toks_a, 256, Some(&mut d_hid1))
+            .unwrap();
+        let d_tok2 = dual_non_vk.prefill(&pool, &toks_b, 256).unwrap();
+
+        let dual_vk = make_eng(true);
+        let _vk_guard = dual_vk.test_force_vk_dual();
+        let mut vk_hid1 = Vec::new();
+        let vk_tok1 = dual_vk
+            .prefill_ext(&pool, &toks_a, 256, Some(&mut vk_hid1))
+            .unwrap();
+        let vk_tok2 = dual_vk.prefill(&pool, &toks_b, 256).unwrap();
+        drop(_vk_guard);
+
+        assert_eq!(vk_tok1, d_tok1, "Nanbeige vk_dual reorder tok1 mismatch");
+        assert_eq!(vk_tok2, d_tok2, "Nanbeige vk_dual reorder tok2 mismatch");
+        assert_eq!(vk_tok1, s_tok1, "Nanbeige vk_dual vs single tok1 mismatch");
+        assert_eq!(vk_tok1, cpu_tok1, "Nanbeige vk_dual vs CPU tok1 mismatch");
+        assert_eq!(vk_tok2, s_tok2, "Nanbeige vk_dual vs single tok2 mismatch");
+        assert_eq!(vk_tok2, cpu_tok2, "Nanbeige vk_dual vs CPU tok2 mismatch");
+        assert_eq!(
+            vk_hid1, d_hid1,
+            "Nanbeige vk_dual reordered hidden must be bit-identical to non-vk DualPipe"
+        );
+        assert_eq!(
+            dual_vk.logits(),
+            dual_non_vk.logits(),
+            "Nanbeige vk_dual reordered logits must be bit-identical to non-vk DualPipe"
+        );
+        let cos_vs_single = {
+            let (a, b) = (dual_vk.logits(), single_100.logits());
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+        assert!(
+            cos_vs_single >= 0.999999,
+            "Nanbeige vk_dual vs 100%-HMX single cos {cos_vs_single:.7} < 0.999999"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moe_wave24_allow_split_ab_and_minicpm5_vk_dual_reorder_parity() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::mini_minicpm5_mixed_model;
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        // 1. Verify `plan_moe_waves`:
+        //    - `dual_overlap = true` sets `args_b = None` on ALL waves (including Wave 0).
+        //    - `dual_overlap = false` splits Wave 0 (`args_b.is_some()` when `n_entries >= 10`)
+        //      and keeps `args_b = None` on Waves `1..`.
+        //    - `max_waves = 24` eliminates Q6_K-down 16-wave truncation (7 cold experts/wave).
+        let (k, ff) = (2560usize, 1024usize);
+        let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
+        let meta = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q6K_8X8,
+            exp_w_bytes,
+            shexp_in_slot0: false,
+        };
+        let make_half = |idx: usize| MoeStagingView {
+            x_slot: 1,
+            x_base: idx * (16 << 20),
+            x_len: 16 << 20,
+            x_ptr: std::ptr::null_mut(),
+            y_slot: 2,
+            y_base: idx * (16 << 20),
+            y_len: 16 << 20,
+            y_ptr: std::ptr::null_mut(),
+            w_slot: 3,
+            w_base: idx * (36 << 20),
+            w_len: 36 << 20, // 7 cold Q6_K-down experts (~5.1 MiB each) per half-bank!
+            w_ptr: std::ptr::null_mut(),
+            d_slot: 4,
+            d_base: idx * 8192,
+            d_ptr: std::ptr::null_mut(),
+        };
+        let banks = [make_half(0), make_half(1)];
+        let active_ex: Vec<(u32, u32)> = (0..160u32).map(|e| (32, e)).collect();
+
+        // DualPipe with 16 vs 24 waves (all cold -> 7 experts/wave):
+        let plan16 = plan_moe_waves(
+            1152, k, ff, &active_ex, meta, &banks, None, true, 8, 2048, true, 16,
+        )
+        .expect("16-wave plan");
+        let plan24 = plan_moe_waves(
+            1152, k, ff, &active_ex, meta, &banks, None, true, 8, 2048, true, 24,
+        )
+        .expect("24-wave plan");
+        assert!(
+            plan24.waves.len() > 16 && plan24.waves.len() <= 24,
+            "24-wave scheduler must exceed 16 waves on 160 cold Q6_K-down experts (got {})",
+            plan24.waves.len()
+        );
+        let n_routed_16: usize = plan16.waves.iter().map(|w| w.routed_experts.len()).sum();
+        let n_routed_24: usize = plan24.waves.iter().map(|w| w.routed_experts.len()).sum();
+        assert!(
+            n_routed_24 > n_routed_16 + 20,
+            "24-wave routed experts ({n_routed_24}) must beat 16-wave ({n_routed_16}) by >20"
+        );
+        // Every wave in `dual_overlap = true` MUST have `args_b.is_none()`!
+        for (wi, w) in plan24.waves.iter().enumerate() {
+            assert!(
+                w.args_b.is_none(),
+                "dual_overlap wave {wi} must NOT split into 2 RPCs (args_b must be None)"
+            );
+        }
+
+        // Single-batch (`dual_overlap = false`) with >= 10 entries in Wave 0 (large w_len):
+        let big_bank = MoeStagingView {
+            w_len: 128 << 20,
+            ..make_half(0)
+        };
+        let single_plan = plan_moe_waves(
+            512,
+            k,
+            ff,
+            &active_ex,
+            meta,
+            &[big_bank, make_half(1)],
+            None,
+            true,
+            8,
+            2048,
+            false,
+            24,
+        )
+        .expect("single-batch plan");
+        assert!(
+            single_plan.waves[0].entries.len() >= 10 && single_plan.waves[0].args_b.is_some(),
+            "single-batch Wave 0 with >=10 entries should keep Batch A/B split"
+        );
+        for (wi, w) in single_plan.waves.iter().enumerate().skip(1) {
+            assert!(
+                w.args_b.is_none(),
+                "single-batch Wave {wi} (w > 0) must NOT split into 2 RPCs"
+            );
+        }
+
+        // 2. End-to-end MiniCPM5 (`Ffn::Moe`) `pf_layer_dual` `uB-Attn || uA-FFN` reorder +
+        //    interleaved CPU cold experts parity test!
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-minicpm5-vk-dual-reorder-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_vk_dual.gguf");
+        mini_minicpm5_mixed_model(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            cache_dir: None,
+            progress: false,
+            thp_collapse: false,
+            mlock: false,
+            sha_from_env: false,
+            fault_in: None,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 1024, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 1024,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..512).map(|i| ((i * 23 + 7) % 64) as u32).collect();
+
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 512).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        let make_moe_eng = |dual: bool| -> Engine<'_> {
+            let mut eng = Engine::new(plan, ws, ecfg.clone()).unwrap();
+            eng.set_dual_microbatch(Some(dual));
+            let be: Box<dyn oxn::Backend> = Box::new(oxn::emu::Emu::with_moe_caps(
+                8 << 20,
+                1,
+                oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT | oxn::MOE_CAP_Q6K_8X8,
+            ));
+            eng.enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+
+        let single_npu = make_moe_eng(false);
+        let single_tok = single_npu.prefill(&pool, &toks, 512).unwrap();
+
+        let dual_non_vk = make_moe_eng(true);
+        let mut d_hid = Vec::new();
+        let d_tok = dual_non_vk
+            .prefill_ext(&pool, &toks, 512, Some(&mut d_hid))
+            .unwrap();
+
+        let dual_vk = make_moe_eng(true);
+        let _vk_guard = dual_vk.test_force_vk_dual();
+        let mut vk_hid = Vec::new();
+        let vk_tok = dual_vk
+            .prefill_ext(&pool, &toks, 512, Some(&mut vk_hid))
+            .unwrap();
+        drop(_vk_guard);
+
+        let st_vk = dual_vk.npu_prefill_stats().unwrap();
+        assert!(st_vk.first_error.is_none(), "{:?}", st_vk.first_error);
+        assert!(st_vk.moe_calls >= 4, "expected HMX MoE calls >= 4");
+        assert_eq!(vk_tok, d_tok, "MiniCPM5 vk_dual reorder tok mismatch");
+        assert_eq!(
+            vk_tok, single_tok,
+            "MiniCPM5 vk_dual vs single NPU tok mismatch"
+        );
+        assert_eq!(vk_tok, cpu_tok, "MiniCPM5 vk_dual vs CPU tok mismatch");
+        assert_eq!(
+            vk_hid, d_hid,
+            "MiniCPM5 vk_dual reordered hidden must be bit-identical to non-vk DualPipe"
+        );
+        assert_eq!(
+            dual_vk.logits(),
+            dual_non_vk.logits(),
+            "MiniCPM5 vk_dual reordered logits must be bit-identical to non-vk DualPipe"
+        );
+        let cos_cpu = {
+            let (a, b) = (dual_vk.logits(), &cpu_logits[..]);
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb)
+        };
+        assert!(
+            cos_cpu > 0.997,
+            "MiniCPM5 vk_dual vs CPU cosine {cos_cpu:.6} <= 0.997"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

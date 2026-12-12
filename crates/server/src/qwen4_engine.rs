@@ -1490,6 +1490,7 @@ struct Qwen4DFlash2 {
     recycler: model::dflash::TokenRecycler,
     ouroboros: model::dflash::OuroborosPool,
     copyro_bandit: model::dflash::CoPyroBandit,
+    guard: model::dflash::DsparkGuard,
     hot_vocab: DFlash2HotVocab,
     sam_enabled: bool,
     tree_enabled: bool,
@@ -1537,6 +1538,8 @@ pub struct Qwen4DFlash2Stats {
     pub dropped_steps: u64,
     pub total_lanes_planned: u64,
     pub total_lanes_active: u64,
+    pub guard_bypass_steps: u64,
+    pub guard_cal_plain_steps: u64,
 }
 
 /// Walk the accepted root-to-node path through a topological verify tree (or linear chain)
@@ -2096,6 +2099,7 @@ impl Qwen4Engine {
                 recycler: model::dflash::TokenRecycler::new(),
                 ouroboros: model::dflash::OuroborosPool::new(),
                 copyro_bandit: model::dflash::CoPyroBandit::new(),
+                guard: model::dflash::DsparkGuard::new(),
                 hot_vocab,
                 sam_enabled,
                 tree_enabled,
@@ -2285,6 +2289,8 @@ impl Qwen4Engine {
             dropped_steps: df.dropped_steps,
             total_lanes_planned: df.total_lanes_planned,
             total_lanes_active: df.total_lanes_active,
+            guard_bypass_steps: df.guard.bypass_steps(),
+            guard_cal_plain_steps: df.guard.cal_plain_steps(),
         })
     }
 
@@ -2470,6 +2476,9 @@ impl Qwen4Engine {
             }
         }
         if let Some(df) = &mut self.dflash2 {
+            if cur_pos == 0 || tokens.len() > 1 {
+                df.guard.reset();
+            }
             let n_cap = self.ctx.dflash_taps_n();
             let taps = self.ctx.dflash_taps_slice();
             let tap_dim = df.model.tap_dim();
@@ -2572,11 +2581,13 @@ impl Qwen4Engine {
             n_draft,
             used_sam,
             used_ws_sam,
+            used_guard_bypass,
             used_hybrid,
             copyro_arm,
             surv_len,
             surv_arr,
             raw_surv_arr,
+            neural_draft_ms,
         ) = {
             let df = self.dflash2.as_mut().unwrap();
             df.model.observe_tokens(&[token]);
@@ -2636,10 +2647,28 @@ impl Qwen4Engine {
                     true,
                     ws_sam_hit,
                     false,
+                    false,
                     None,
                     0usize,
                     [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
                     [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                    0.0f64,
+                )
+            } else if df.guard.should_bypass_neural() {
+                // 1b. DsparkGuard skip-draft hysteresis (after O(1) SAM check): run a 1-token
+                // plain target verify (`n = 1`, zero neural draft latency) to anchor live `V(1)`
+                // or ride through high-entropy prose without dipping below plain decode throughput.
+                (
+                    0usize,
+                    false,
+                    false,
+                    true,
+                    false,
+                    None,
+                    1usize,
+                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                    0.0f64,
                 )
             } else {
                 self._model
@@ -2647,6 +2676,7 @@ impl Qwen4Engine {
                     .map_err(EngineError)?;
                 let mut copyro_arm: Option<model::dflash::CoPyroArm> = None;
                 let mut grafted_hybrid = false;
+                let b1_draft_ms;
                 let b1_cand_cap = if neural_max_draft < single_cap {
                     (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
                 } else if df.two_block_enabled && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY {
@@ -2719,7 +2749,8 @@ impl Qwen4Engine {
                     };
                     let dt_s = td.elapsed().as_secs_f64();
                     df.draft_s += dt_s;
-                    self.spec_cost.observe_draft(dt_s * 1e3);
+                    b1_draft_ms = dt_s * 1e3;
+                    self.spec_cost.observe_draft(b1_draft_ms);
 
                     // Hybrid `live SAM (min>=2) + WorkspaceSam (min>=4) + N-gram + Ouroboros +
                     // TokenRecycler` grafting directly into `CandidateTree` (<= 32 nodes) before
@@ -2825,7 +2856,8 @@ impl Qwen4Engine {
                     };
                     let dt_s = td.elapsed().as_secs_f64();
                     df.draft_s += dt_s;
-                    self.spec_cost.observe_draft(dt_s * 1e3);
+                    b1_draft_ms = dt_s * 1e3;
+                    self.spec_cost.observe_draft(b1_draft_ms);
 
                     let mut c = model::dflash::CandidateTree::root_only(token);
                     let mut par = 0usize;
@@ -2923,11 +2955,13 @@ impl Qwen4Engine {
                     k,
                     false,
                     false,
+                    false,
                     grafted_hybrid,
                     copyro_arm,
                     n_nodes,
                     vtree.survivals,
                     vtree.raw_survivals,
+                    b1_draft_ms + block2_ms,
                 )
             }
         };
@@ -3069,8 +3103,18 @@ impl Qwen4Engine {
         self.spec_drafted += n_draft as u64;
         self.spec_accepted += accepted as u64;
 
+        let plain_tps = 1000.0 / self.spec_cost.inner().plain_verify_ms();
+        let has_plain_obs = self.spec_cost.inner().has_plain_obs();
         {
             let df = self.dflash2.as_mut().unwrap();
+            if !used_sam && !used_guard_bypass {
+                df.guard.observe_neural_step_with_plain_obs(
+                    commit_m,
+                    neural_draft_ms + verify_s * 1e3,
+                    plain_tps,
+                    has_plain_obs,
+                );
+            }
             let tap_dim = df.model.tap_dim();
             let taps = self.ctx.dflash_taps_slice();
             let max_node_idx = path[..commit_m]
@@ -3760,6 +3804,7 @@ impl Engine for Qwen4Engine {
             df.recycler.reset();
             df.ouroboros.reset();
             df.copyro_bandit.reset();
+            df.guard.reset();
             df.hot_vocab.reset();
         }
     }
@@ -3927,6 +3972,7 @@ impl Engine for Qwen4Engine {
             df.recycler.reset();
             df.ouroboros.reset();
             df.copyro_bandit.reset();
+            df.guard.reset();
             df.model.observe_tokens(&s.toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&s.toks);
@@ -4036,6 +4082,7 @@ impl Engine for Qwen4Engine {
             df.recycler.reset();
             df.ouroboros.reset();
             df.copyro_bandit.reset();
+            df.guard.reset();
             df.model.observe_tokens(&toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&toks);
@@ -4149,6 +4196,7 @@ impl Engine for Qwen4Engine {
             df.recycler.reset();
             df.ouroboros.reset();
             df.copyro_bandit.reset();
+            df.guard.reset();
             df.model.observe_tokens(&u32_toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&u32_toks);
@@ -5275,7 +5323,9 @@ mod tests {
             let s1 = eng_df.dflash2_stats().unwrap();
             let steps = s1.steps - s0.steps;
             let sam_steps = s1.sam_steps - s0.sam_steps;
-            let neural_steps = steps.saturating_sub(sam_steps).max(1);
+            let bypass_steps = (s1.guard_bypass_steps - s0.guard_bypass_steps)
+                + (s1.guard_cal_plain_steps - s0.guard_cal_plain_steps);
+            let neural_steps = steps.saturating_sub(sam_steps + bypass_steps).max(1);
             let drafted = s1.drafted - s0.drafted;
             let accepted = s1.accepted - s0.accepted;
             let draft_ms = (s1.draft_s - s0.draft_s) * 1e3 / neural_steps as f64;
@@ -6052,5 +6102,72 @@ mod tests {
                 .should_chain_second_block_cost(true, true, false, 16, 0.92, 7.4, 8),
             "cost gate should permit strong S_7=0.92 Block 2 on Qwen4"
         );
+    }
+
+    #[test]
+    fn qwen4_dspark_guard_v2_protects_high_entropy_and_resets() {
+        let mut cost = Qwen4SpecCost::new();
+        let mut guard = model::dflash::DsparkGuard::new();
+
+        // 1. Before any V(1) measurement, borderline Qwen4 prose triggers a 1-step calibration
+        //    plain verify after CAL_PLAIN_AFTER_OBS (= 2) neural steps.
+        assert!(!cost.inner().has_plain_obs());
+        for _ in 0..model::dflash::DsparkGuard::CAL_PLAIN_AFTER_OBS {
+            let plain_tps = 1000.0 / cost.inner().plain_verify_ms();
+            guard.observe_neural_step_with_plain_obs(
+                1,
+                38.0,
+                plain_tps,
+                cost.inner().has_plain_obs(),
+            );
+        }
+        assert!(guard.cal_plain_pending());
+        assert!(guard.should_bypass_neural());
+        assert_eq!(guard.cal_plain_steps(), 1);
+        assert!(!guard.is_probing());
+
+        // 2. Calibration plain step runs width-1 verify (32.0 ms -> 31.25 tok/s) and anchors V(1).
+        cost.observe_verify_tree(1, 0, 32.0);
+        assert!(cost.inner().has_plain_obs());
+        assert!((cost.inner().plain_verify_ms() - 32.0).abs() < 1e-6);
+
+        // 3. Sustained low-yield prose (1 tok in 42 ms = 23.8 tok/s < 0.985 * 31.25) trips
+        //    DsparkGuard v2 after LOW_STREAK_TRIGGER (= 3) steps into [6, 12, 24] cooldown.
+        for _ in 0..model::dflash::DsparkGuard::LOW_STREAK_TRIGGER {
+            let plain_tps = 1000.0 / cost.inner().plain_verify_ms();
+            guard.observe_neural_step_with_plain_obs(
+                1,
+                42.0,
+                plain_tps,
+                cost.inner().has_plain_obs(),
+            );
+        }
+        assert_eq!(guard.cooldown_remaining(), 6);
+        for _ in 0..6 {
+            assert!(guard.should_bypass_neural());
+        }
+        assert!(guard.is_probing());
+        assert!(!guard.should_bypass_neural());
+
+        // 4. Successful 1-probe (e.g. code/edit 4 toks in 60 ms = 66.7 tok/s) re-engages!
+        let plain_tps = 1000.0 / cost.inner().plain_verify_ms();
+        guard.observe_neural_step_with_plain_obs(4, 60.0, plain_tps, cost.inner().has_plain_obs());
+        assert!(!guard.is_probing());
+        assert_eq!(guard.cooldown_remaining(), 0);
+        assert_eq!(guard.cooldown_tier(), 0);
+
+        // 5. Reset clears cooldown/streak cleanly on new prompt / checkpoint restore.
+        let mut steps = 0u32;
+        while guard.cooldown_remaining() == 0 && steps < 20 {
+            guard.observe_neural_step_with_plain_obs(1, 45.0, plain_tps, true);
+            steps += 1;
+        }
+        assert_eq!(guard.cooldown_remaining(), 6);
+        guard.reset();
+        assert_eq!(guard.cooldown_remaining(), 0);
+        assert_eq!(guard.cooldown_tier(), 0);
+        assert_eq!(guard.low_streak(), 0);
+        assert!(!guard.is_probing());
+        assert!(!guard.cal_plain_pending());
     }
 }

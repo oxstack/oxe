@@ -7407,9 +7407,9 @@ impl Default for DsparkGuard {
 impl DsparkGuard {
     pub const RATIO_THRESH: f64 = 0.985;
     pub const CAL_PLAIN_RATIO_THRESH: f64 = 1.08;
-    pub const CAL_PLAIN_AFTER_OBS: u32 = 3;
-    pub const LOW_STREAK_TRIGGER: u32 = 6;
-    pub const COOLDOWN_TIERS: [u32; 3] = [4, 8, 16];
+    pub const CAL_PLAIN_AFTER_OBS: u32 = 2;
+    pub const LOW_STREAK_TRIGGER: u32 = 3;
+    pub const COOLDOWN_TIERS: [u32; 3] = [6, 12, 24];
     const EWMA_ALPHA: f64 = 0.25;
 
     pub fn new() -> Self {
@@ -7490,7 +7490,7 @@ impl DsparkGuard {
                 self.low_streak = 0;
                 self.cooldown_tier = 0;
             } else {
-                // Still hard prose / low-yield -> escalate cooldown `4 -> 8 -> 16`.
+                // Still hard prose / low-yield -> escalate cooldown `6 -> 12 -> 24`.
                 self.spec_tps_ewma =
                     (1.0 - Self::EWMA_ALPHA) * self.spec_tps_ewma + Self::EWMA_ALPHA * step_tps;
                 self.cooldown_tier = (self.cooldown_tier + 1).min(Self::COOLDOWN_TIERS.len() - 1);
@@ -10312,10 +10312,11 @@ const DFLASH2_MAX_TOPK: usize = 32;
 /// full vocab on CJK/multilingual sessions (`> 10%` miss EWMA).
 pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 36_864;
 
-/// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q8_0|q4_k|bf16`).
-/// Default `q8_0` yields highest lossless acceptance on live Snapdragon silicon; `q4_k` uses
-/// mixed-precision MSE-`Q4_K` for big dense projections while keeping `fc`, `selector_hidden`, and
-/// `K/V` in `Q8_0`.
+/// Quantization format for unquantized BF16/F16 DFlash2 dense backbone weights
+/// (`OXE_DFLASH2_QUANT=q4_k|q8_0|bf16`). Default `q4_k` uses mixed-precision MSE-`Q4_K` for big
+/// dense projections while keeping `fc`, `selector_hidden`, and `K/V` in `Q8_0` (`-37%` draft
+/// traffic on BF16 GGUFs while leaving already-quantized disk GGUFs untouched); `q8_0` selects
+/// uniform `Q8_0` for live A/B confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DFlash2Quant {
     Q4K,
@@ -10324,17 +10325,16 @@ pub enum DFlash2Quant {
 }
 
 impl DFlash2Quant {
-    pub fn from_env() -> Self {
-        match std::env::var("OXE_DFLASH2_QUANT")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
             "bf16" | "f32" => DFlash2Quant::Bf16,
-            "q4_k" | "q4k" | "q4" => DFlash2Quant::Q4K,
-            _ => DFlash2Quant::Q8_0,
+            "q8_0" | "q80" | "q8" => DFlash2Quant::Q8_0,
+            _ => DFlash2Quant::Q4K,
         }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(&std::env::var("OXE_DFLASH2_QUANT").unwrap_or_default())
     }
 
     pub fn name(self) -> &'static str {
@@ -18430,66 +18430,74 @@ mod tests {
         assert_eq!(guard.cooldown_remaining(), 0);
         assert_eq!(guard.bypass_steps(), 0);
 
-        // 2. Sustained low-yield hard-prose steps (< 0.97 * plain_tps) trigger 4-step cooldown
-        //    after 6 consecutive low-EWMA steps.
+        // 2. Sustained low-yield hard-prose steps (< 0.985 * plain_tps) trigger 6-step cooldown
+        //    after 3 consecutive low-EWMA steps.
         let mut steps_until_cooldown = 0u32;
         while guard.cooldown_remaining() == 0 && steps_until_cooldown < 30 {
             assert!(!guard.should_bypass_neural());
-            // 1 token in 25 ms = 40 tok/s < 0.97 * 57.14
+            // 1 token in 25 ms = 40 tok/s < 0.985 * 57.14
             guard.observe_neural_step(1, 25.0, plain_tps);
             steps_until_cooldown += 1;
         }
-        assert_eq!(guard.cooldown_remaining(), 4);
+        assert_eq!(guard.cooldown_remaining(), 6);
         assert!(
             steps_until_cooldown >= DsparkGuard::LOW_STREAK_TRIGGER,
-            "must require at least 6 low-yield steps before triggering cooldown"
+            "must require at least {} low-yield steps before triggering cooldown",
+            DsparkGuard::LOW_STREAK_TRIGGER
         );
 
-        // 3. Consume 4-step cooldown -> enters probe mode on next step!
-        for _ in 0..4 {
+        // 3. Consume 6-step cooldown -> enters probe mode on next step!
+        for _ in 0..6 {
             assert!(guard.should_bypass_neural());
         }
-        assert_eq!(guard.bypass_steps(), 4);
+        assert_eq!(guard.bypass_steps(), 6);
         assert!(guard.is_probing());
         assert!(!guard.should_bypass_neural()); // allow 1 neural probe
 
-        // 4. Failed probe escalates cooldown 4 -> 8 -> 16 (bounded at 16).
-        guard.observe_neural_step(1, 24.0, plain_tps); // 41.7 < 55.4
-        assert_eq!(guard.cooldown_remaining(), 8);
+        // 4. Failed probe escalates cooldown 6 -> 12 -> 24 (bounded at 24).
+        guard.observe_neural_step(1, 24.0, plain_tps); // 41.7 < 56.3
+        assert_eq!(guard.cooldown_remaining(), 12);
         assert_eq!(guard.cooldown_tier(), 1);
-        for _ in 0..8 {
+        for _ in 0..12 {
             assert!(guard.should_bypass_neural());
         }
         assert!(guard.is_probing());
         assert!(!guard.should_bypass_neural());
 
         guard.observe_neural_step(1, 24.0, plain_tps); // still hard prose
-        assert_eq!(guard.cooldown_remaining(), 16);
+        assert_eq!(guard.cooldown_remaining(), 24);
         assert_eq!(guard.cooldown_tier(), 2);
-        for _ in 0..16 {
+        for _ in 0..24 {
             assert!(guard.should_bypass_neural());
         }
         assert!(guard.is_probing());
         assert!(!guard.should_bypass_neural());
 
-        // Another failed probe stays capped at 16 steps.
+        // Another failed probe stays capped at 24 steps.
         guard.observe_neural_step(1, 24.0, plain_tps);
-        assert_eq!(guard.cooldown_remaining(), 16);
+        assert_eq!(guard.cooldown_remaining(), 24);
         assert_eq!(guard.cooldown_tier(), 2);
-        for _ in 0..16 {
+        for _ in 0..24 {
             assert!(guard.should_bypass_neural());
         }
         assert!(guard.is_probing());
         assert!(!guard.should_bypass_neural());
 
         // 5. Successful probe (entropy drops -> code/edit) re-engages immediately!
-        guard.observe_neural_step(4, 38.0, plain_tps); // 105.3 tok/s >> 55.4
+        guard.observe_neural_step(4, 38.0, plain_tps); // 105.3 tok/s >> 56.3
         assert!(!guard.is_probing());
         assert_eq!(guard.cooldown_remaining(), 0);
         assert_eq!(guard.cooldown_tier(), 0);
         assert_eq!(guard.low_streak(), 0);
         assert!(!guard.should_bypass_neural());
-        assert_eq!(guard.bypass_steps(), 4 + 8 + 16 + 16);
+        assert_eq!(guard.bypass_steps(), 6 + 12 + 24 + 24);
+
+        // 6. DFlash2Quant defaults to mixed MSE-Q4_K while keeping q8_0/bf16 explicitly selectable.
+        assert_eq!(DFlash2Quant::parse(""), DFlash2Quant::Q4K);
+        assert_eq!(DFlash2Quant::parse("q4_k"), DFlash2Quant::Q4K);
+        assert_eq!(DFlash2Quant::parse("q8_0"), DFlash2Quant::Q8_0);
+        assert_eq!(DFlash2Quant::parse("q8"), DFlash2Quant::Q8_0);
+        assert_eq!(DFlash2Quant::parse("bf16"), DFlash2Quant::Bf16);
     }
 
     #[test]
