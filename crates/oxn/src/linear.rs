@@ -1722,7 +1722,12 @@ impl NpuCtx {
             let s = &self.sess[i];
             let not_pref = usize::from(preferred_session != Some(i));
             let is_full = usize::from(s.alloc_full);
-            (is_full, not_pref, i)
+            let tie = if preferred_session.is_some() {
+                i
+            } else {
+                s.weight_bytes
+            };
+            (is_full, not_pref, tie)
         });
         if cand_sessions.is_empty() {
             return self.stay_on_cpu();
@@ -4293,7 +4298,7 @@ mod tests {
         let mut got_sessions = Vec::new();
         for i in 0..6 {
             let lin = ctx
-                .add_linear(&format!("l{i}"), &q8, o, k, None)
+                .add_linear_on_session(&format!("l{i}"), &q8, o, k, None, Some(0))
                 .unwrap()
                 .unwrap();
             got_sessions.push(lin.session);
