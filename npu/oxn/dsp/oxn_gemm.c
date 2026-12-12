@@ -92,7 +92,7 @@ struct gemm_deq_job {
     const uint8_t *src;
     const uint8_t *vtcm_lut128; /* non-NULL for LUT4 formats */
     uint32_t total;             /* W8: ntiles; native: Cb * nb super-blocks (8 tiles each) */
-    uint32_t chunk;             /* W8: tiles per steal; native: 1 */
+    uint32_t chunk;             /* W8: tiles per steal; native: super-blocks per steal (1..4) */
     uint32_t nb;                /* native: K / 256 */
     uint32_t strip_bytes;       /* native: oxn_moe_strip32_bytes(native_kind, K) */
     int      native_kind;       /* -1 for W8, else enum oxn_moe_kind */
@@ -106,68 +106,94 @@ static inline uint32_t w8_deq_chunk(uint32_t ntiles) {
     return c;
 }
 
+static inline uint32_t native_deq_chunk(uint32_t total) {
+    if (total >= 48u) return 4u;
+    if (total >= 8u)  return 2u;
+    return 1u;
+}
+
 static inline uint32_t gemm_div_nb(uint32_t idx, uint32_t nb, uint32_t inv_nb) {
     return (nb == 1u) ? idx : (uint32_t)(((uint64_t)idx * inv_nb) >> 32);
 }
 
 static __attribute__((noinline)) void gemm_deq_lut4_loop(struct gemm_deq_job *j) {
     const uint32_t total       = j->total;
+    const uint32_t chunk       = j->chunk;
     const uint32_t nb          = j->nb;
     const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     const HVX_Vector v_lut     = hvx_vmem(j->vtcm_lut128);
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_lut4_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
-                              j->src + (size_t)c * strip_bytes, nb, kb, v_lut);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = gemm_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_lut4_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                                  j->src + (size_t)c * strip_bytes, nb, kb, v_lut);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
 static __attribute__((noinline)) void gemm_deq_q4k_loop(struct gemm_deq_job *j) {
     const uint32_t total       = j->total;
+    const uint32_t chunk       = j->chunk;
     const uint32_t nb          = j->nb;
     const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_q45k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
-                              j->src + (size_t)c * strip_bytes, nb, kb, 0);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = gemm_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_q45k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                                  j->src + (size_t)c * strip_bytes, nb, kb, 0);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
 static __attribute__((noinline)) void gemm_deq_q5k_loop(struct gemm_deq_job *j) {
     const uint32_t total       = j->total;
+    const uint32_t chunk       = j->chunk;
     const uint32_t nb          = j->nb;
     const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_q45k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
-                              j->src + (size_t)c * strip_bytes, nb, kb, 1);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = gemm_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_q45k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                                  j->src + (size_t)c * strip_bytes, nb, kb, 1);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
 static __attribute__((noinline)) void gemm_deq_q6k_loop(struct gemm_deq_job *j) {
     const uint32_t total       = j->total;
+    const uint32_t chunk       = j->chunk;
     const uint32_t nb          = j->nb;
     const uint32_t inv_nb      = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = gemm_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_q6k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
-                             j->src + (size_t)c * strip_bytes, nb, kb);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = gemm_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_q6k_k256_hvx(j->dst + (size_t)idx * 8u * OXN_TILE_ELMS,
+                                 j->src + (size_t)c * strip_bytes, nb, kb);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
@@ -206,7 +232,7 @@ static inline void gemm_deq_prepare(struct gemm_deq_job *j, uint16_t *dst, const
         j->chunk = w8_deq_chunk(j->total);
     } else {
         j->total = Cb * j->nb;
-        j->chunk = 1u;
+        j->chunk = native_deq_chunk(j->total);
     }
     atomic_store_explicit(&j->next, 0u, memory_order_relaxed);
 }
