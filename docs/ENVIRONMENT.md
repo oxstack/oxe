@@ -118,6 +118,8 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_STRICT_T1_TAIL` | server/src/generate.rs | `1` enables; unset: off | forces single-token verification on final decode tail steps | experiment |
 | `OXE_THP` | model/src/weights.rs | `0` disables; `1` or unset: on | `MADV_HUGEPAGE` transparent huge pages on model weight and KV buffers | tuning |
 | `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables; `1` or unset: on | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`) | experiment |
+| `OXE_VK_DUAL_UA_PERMILLE` | model/src/engine/prefill.rs | integer `0..=1000` (`0` = 100% CPU, `1000` = 100% GPU); unset: calibrated per arch/cores | DualPipe `uA` (`slot 0`) causal FLOP share (permille) assigned to Adreno GPU vs Oryon CPU | tuning |
+| `OXE_VK_DUAL_UB_PERMILLE` | model/src/engine/prefill.rs | integer `0..=1000` (`0` = 100% CPU, `1000` = 100% GPU); unset: calibrated per arch/cores | DualPipe `uB` (`slot 1`) causal FLOP share (permille) assigned to Adreno GPU vs Oryon CPU | tuning |
 | `OXE_VK_ZEROCOPY` | model/src/vk_attn.rs | `0` disables; `1`/`auto` or unset: on when ICD supports `VK_EXT_external_memory_host` | zero-copy host-pointer Vulkan buffer import in `vk_attn.rs` (falls back to unified staging) | experiment |
 | `OXN_POLL_MODE` | npu/oxn/host/oxn_host.c | `0` disables; `1` or unset: `10000` µs poll window; integer `1..=10000` | enables Linux FastRPC `RPC_POLL_QOS` / `FASTRPC_POLL_MODE` polling (eliminates GLINK IRQ jitter) | tuning |
 | `OXN_W8A8` | oxn/src/wfmt.rs | `off`/`0` (default); `auto`, `1`/`2pass`, `3pass`, `nofwht` | enables Wave 5 45 TOPS INT8 HMX (`OXN_OP_GEMM_W8A8`) with FWHT-64 & dynamic per-row INT8 quant | experiment |

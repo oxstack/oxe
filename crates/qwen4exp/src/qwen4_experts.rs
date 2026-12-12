@@ -42,7 +42,7 @@ pub const EXPERTS: usize = 256;
 pub const TOP_K: usize = 8;
 pub const N_EMBD: usize = 2048;
 pub const FF_EXP: usize = 512;
-const MAX_DECODE_TOKENS: usize = 16;
+const MAX_DECODE_TOKENS: usize = 25;
 const SIDECAR_VERSION: u64 = 4;
 const LFU_AGE: u64 = 1000;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1084,6 +1084,12 @@ struct Shared {
     moe_waves: Vec<MoeWave>,
     #[cfg(feature = "npu-prefill")]
     npu_moe_staging: Option<crate::npu_prefill::MoeStaging>,
+    /// True when active HMX MoE waves use Wave 9 `OXN_MOE_F_GATHER_ROWS` (shared row-major fp16 X).
+    #[cfg(feature = "npu-prefill")]
+    moe_gather_rows: bool,
+    /// Latched true if any token row overflows fp16 or is non-finite during `pack_moe_x_rowmajor_row`.
+    #[cfg(feature = "npu-prefill")]
+    moe_x_failed: AtomicBool,
     /// Per-session cold-expert tag cache for `MoeStaging.w` (reuses staged cold experts across
     /// DualPipe `uA` -> `uB` microbatches on the same layer with zero redundant `rpcmem` copies).
     #[cfg(feature = "npu-prefill")]
@@ -1196,6 +1202,7 @@ pub struct Qwen4Experts {
     #[cfg(feature = "npu-prefill")]
     npu: Option<*const crate::npu_prefill::Qwen4NpuPrefill>,
     verify_active_lanes: *mut std::sync::atomic::AtomicI32,
+    verify_drop_layer: *mut std::sync::atomic::AtomicI32,
     verify_lane_surv: *const f32,
     verify_drop_enabled: *const u8,
     pub quota_per_layer: usize,
@@ -2019,6 +2026,10 @@ impl Qwen4Experts {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
                 #[cfg(feature = "npu-prefill")]
+                moe_gather_rows: false,
+                #[cfg(feature = "npu-prefill")]
+                moe_x_failed: AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -2027,6 +2038,7 @@ impl Qwen4Experts {
             #[cfg(feature = "npu-prefill")]
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
+            verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             quota_per_layer: quota,
@@ -2404,6 +2416,15 @@ impl Qwen4Experts {
         self.verify_drop_enabled = drop_enabled;
     }
 
+    /// Attach `fg_ctx::drop_layer` atomic pointer so `publish_verify_lanes` directly records the
+    /// earliest layer that shrank `active_lanes` during mid-verify lane dropping.
+    ///
+    /// # Safety
+    /// Pointer must remain valid for the lifetime of the attached `GraphCtx` (or be cleared to null).
+    pub unsafe fn set_verify_drop_layer_handle(&mut self, drop_layer: *mut i32) {
+        self.verify_drop_layer = drop_layer as *mut std::sync::atomic::AtomicI32;
+    }
+
     #[inline]
     unsafe fn active_verify_survival(&self, nt_eff: usize, pool: &LayerPool) -> Option<&[f32]> {
         if !(2..=MAX_DECODE_TOKENS).contains(&nt_eff)
@@ -2463,9 +2484,12 @@ impl Qwen4Experts {
     }
 
     #[inline]
-    unsafe fn publish_verify_lanes(&self, nt_eff: usize, prev_nt: usize) {
+    unsafe fn publish_verify_lanes(&self, layer: usize, nt_eff: usize, prev_nt: usize) {
         if nt_eff < prev_nt && !self.verify_active_lanes.is_null() {
             (*self.verify_active_lanes).store(nt_eff as i32, Release);
+            if !self.verify_drop_layer.is_null() {
+                (*self.verify_drop_layer).fetch_min(layer as i32, AcqRel);
+            }
         }
     }
 
@@ -2477,7 +2501,7 @@ impl Qwen4Experts {
         pool: &LayerPool,
     ) -> usize {
         let nt_eff = self.plan_shrink_verify_lanes(c, nt, pool);
-        self.publish_verify_lanes(nt_eff, nt);
+        self.publish_verify_lanes(c.il as usize, nt_eff, nt);
         nt_eff
     }
 
@@ -2489,6 +2513,60 @@ impl Qwen4Experts {
     #[cfg(feature = "npu-prefill")]
     pub unsafe fn set_npu(&mut self, npu: *const crate::npu_prefill::Qwen4NpuPrefill) {
         self.npu = Some(npu);
+    }
+
+    /// Convert one token row (`k` f32s, `k % 8 == 0`) to row-major IEEE fp16 (`u16`) for Wave 9
+    /// `OXN_MOE_F_GATHER_ROWS`, returning `false` if any element is non-finite or overflows fp16.
+    ///
+    /// # Safety
+    /// `src` must be readable for `k` floats and `dst` must be writable for `k` `u16` elements.
+    #[cfg(feature = "npu-prefill")]
+    unsafe fn pack_moe_x_rowmajor_row(src: *const f32, k: usize, dst: *mut u16) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::{
+                uint16x8_t, vandq_u16, vceqq_u16, vdupq_n_u16, vld1q_f32, vmaxvq_u16, vorrq_u16,
+                vst1q_u16,
+            };
+            let exp_m = vdupq_n_u16(0x7c00);
+            let mut bad = vdupq_n_u16(0);
+            let mut i = 0usize;
+            while i + 8 <= k {
+                let a0 = vld1q_f32(src.add(i));
+                let a1 = vld1q_f32(src.add(i + 4));
+                let ha: uint16x8_t;
+                core::arch::asm!(
+                    "fcvtn  {0:v}.4h, {1:v}.4s",
+                    "fcvtn2 {0:v}.8h, {2:v}.4s",
+                    out(vreg) ha,
+                    in(vreg) a0,
+                    in(vreg) a1,
+                    options(pure, nomem, nostack),
+                );
+                bad = vorrq_u16(bad, vceqq_u16(vandq_u16(ha, exp_m), exp_m));
+                vst1q_u16(dst.add(i), ha);
+                i += 8;
+            }
+            if vmaxvq_u16(bad) != 0 {
+                return false;
+            }
+            if i < k {
+                let sr = std::slice::from_raw_parts(src.add(i), k - i);
+                let dr = std::slice::from_raw_parts_mut(dst.add(i), k - i);
+                oxn::tiles::f32s_to_halfs(sr, dr);
+                if dr.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                    return false;
+                }
+            }
+            true
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let sr = std::slice::from_raw_parts(src, k);
+            let dr = std::slice::from_raw_parts_mut(dst, k);
+            oxn::tiles::f32s_to_halfs(sr, dr);
+            !dr.iter().any(|&h| (h & 0x7c00) == 0x7c00)
+        }
     }
 
     /// Pack one 32-row tile `rt` of `pairs` from `c.src` directly into row-major fp16 HMX tile
@@ -4153,24 +4231,26 @@ impl Qwen4Experts {
                 hi - lo,
             );
         }
-        let start = sh.b_wave_bounds[0].0;
-        let total_tiles = w.tiles.len();
-        loop {
-            let ti = w.next_tile.fetch_add(1, Relaxed);
-            if ti >= total_tiles {
-                break;
-            }
-            let (wi, rt) = w.tiles[ti];
-            let local = w.locals[wi];
-            let pairs = &sh.b_pairs[start + local];
-            if !Self::pack_expert_x_tile(
-                c.src,
-                c.src_nb2,
-                pairs,
-                rt,
-                st.x.ptr.add(w.x_offs[wi]).cast(),
-            ) {
-                w.failed.store(true, Release);
+        if !w.gather_rows {
+            let start = sh.b_wave_bounds[0].0;
+            let total_tiles = w.tiles.len();
+            loop {
+                let ti = w.next_tile.fetch_add(1, Relaxed);
+                if ti >= total_tiles {
+                    break;
+                }
+                let (wi, rt) = w.tiles[ti];
+                let local = w.locals[wi];
+                let pairs = &sh.b_pairs[start + local];
+                if !Self::pack_expert_x_tile(
+                    c.src,
+                    c.src_nb2,
+                    pairs,
+                    rt,
+                    st.x.ptr.add(w.x_offs[wi]).cast(),
+                ) {
+                    w.failed.store(true, Release);
+                }
             }
         }
         self.barrier.wait(nth);
@@ -4181,7 +4261,11 @@ impl Qwen4Experts {
             if let Some(cache) = sh_mut.moe_w_caches.get_mut(sess) {
                 cache.commit_tags(&sh_mut.moe_waves[idx].staged_tags);
             }
+            let x_failed = sh_mut.moe_x_failed.load(Acquire);
             let w = &sh_mut.moe_waves[idx];
+            if w.gather_rows && x_failed {
+                w.failed.store(true, Release);
+            }
             if !w.failed.load(Acquire) {
                 let d_rel = (w.args.d_off - st.d_off) as usize;
                 std::ptr::copy_nonoverlapping(
@@ -4189,6 +4273,14 @@ impl Qwen4Experts {
                     st.d.ptr.add(d_rel).cast(),
                     w.descs.len(),
                 );
+                if w.gather_rows && !w.tok_idx.is_empty() {
+                    let idx_base = (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
+                    std::ptr::copy_nonoverlapping(
+                        w.tok_idx.as_ptr(),
+                        st.d.ptr.add(d_rel + idx_base).cast(),
+                        w.tok_idx.len(),
+                    );
+                }
                 if let Err(e) =
                     (&*self.npu.unwrap()).launch_moe_ffn_on(st.x.session as usize, w.args)
                 {
@@ -4219,8 +4311,8 @@ impl Qwen4Experts {
             let npu = &*self.npu.unwrap();
             match npu.wait_moe_ffn() {
                 Ok(_) => {
-                    npu.record_moe_experts(w.x_offs.len() as u64);
-                    npu.record_moe_zero_copy_experts((w.x_offs.len() - w.copies.len()) as u64);
+                    npu.record_moe_experts(w.locals.len() as u64);
+                    npu.record_moe_zero_copy_experts((w.locals.len() - w.copies.len()) as u64);
                 }
                 Err(e) => {
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
@@ -4244,7 +4336,7 @@ impl Qwen4Experts {
                 let (wi, rt) = w.tiles[ti];
                 let local = w.locals[wi];
                 if !Self::unpack_expert_y_tile(
-                    st.y.ptr.add(w.x_offs[wi]).cast(),
+                    st.y.ptr.add(w.y_offs[wi]).cast(),
                     &sh.b_pairs[w0_start + local],
                     rt,
                     c.dst.cast(),
@@ -4864,7 +4956,7 @@ impl Qwen4Experts {
                     }
                     self.barrier.wait(nth);
                     if ith == 0 {
-                        self.publish_verify_lanes((*self.sh.get()).b_prep_nt, nt);
+                        self.publish_verify_lanes(l, (*self.sh.get()).b_prep_nt, nt);
                     }
 
                     let pool = &(&*self.pools.get())[l];
@@ -5459,6 +5551,8 @@ impl Qwen4Experts {
                         {
                             sh.moe_waves.clear();
                             sh.npu_moe_staging = None;
+                            sh.moe_gather_rows = false;
+                            sh.moe_x_failed.store(false, Relaxed);
                             if nt >= 64 && n_waves > 0 && sh.b_wave_entries[0].len() >= 4 {
                                 if let (Some(npu_ptr), Some(gk), Some(dk)) = (
                                     self.npu,
@@ -5478,11 +5572,20 @@ impl Qwen4Experts {
                                                 .resize_with(sess + 1, MoeWBankCache::default);
                                         }
                                         sh.moe_w_caches[sess].prepare(staging, stride, banks);
+                                        let gather_rows = can_use_moe_gather_rows(
+                                            npu.supports_moe_ffn_gather_rows(),
+                                            nt,
+                                            staging.x.len,
+                                            npu.vtcm_bytes(),
+                                            gk,
+                                            dk,
+                                        );
                                         sh.moe_waves = plan_moe_waves_cached(
                                             &sh.b_pairs[w0_start..w0_end],
                                             &sh.b_wave_entries[0],
                                             staging,
                                             npu.supports_moe_ffn_slab(),
+                                            gather_rows,
                                             exp_bytes,
                                             gk,
                                             dk,
@@ -5494,9 +5597,10 @@ impl Qwen4Experts {
                                             &sh.b_experts[w0_start..w0_end],
                                         );
                                         npu_moe_e =
-                                            sh.moe_waves.iter().map(|w| w.x_offs.len()).sum();
+                                            sh.moe_waves.iter().map(|w| w.locals.len()).sum();
                                         if npu_moe_e > 0 {
                                             sh.npu_moe_staging = Some(staging);
+                                            sh.moe_gather_rows = gather_rows;
                                         }
                                     }
                                 }
@@ -5617,23 +5721,50 @@ impl Qwen4Experts {
                         (&mut *self.pools.get())[l].refresh_all_warm();
                     }
                     if ith == 0 && !is_launch_only && (2..=MAX_DECODE_TOKENS).contains(&nt) {
-                        self.publish_verify_lanes((*self.sh.get()).b_prep_nt, nt);
+                        self.publish_verify_lanes(l, (*self.sh.get()).b_prep_nt, nt);
                     }
 
-                    // Parallel activation quantization of input tokens for larger batches (nt > 16).
-                    // - In `PREP_STEAL`: quantize `b_xq` then cooperatively steal CPU tail experts
+                    // Parallel activation quantization of input tokens for larger batches (nt > MAX_DECODE_TOKENS).
+                    // - In `PREP_STEAL`: quantize `b_xq` (and pack `[nt, N_EMBD]` row-major fp16 into `st.x`
+                    //   ONCE per microbatch when `moe_gather_rows`) then cooperatively steal CPU tail experts
                     //   while `qkv_gate`/`wq` runs on DSP (polling `is_async_done()` between slices).
-                    // - In `LAUNCH` (legacy non-inverted) or `BATCH`: launch HMX wave 0 -> quantize
-                    //   `b_xq` (overlapped with wave 0!) -> barrier -> launch HMX wave 1.
+                    // - In `LAUNCH` (legacy non-inverted) or `BATCH`: pack `[nt, N_EMBD]` into `st.x` if
+                    //   `moe_gather_rows`, launch HMX wave 0 -> quantize `b_xq` (overlapped with wave 0!) ->
+                    //   barrier -> launch HMX wave 1.
                     let xq_base = (*self.sh.get()).b_xq.as_mut_ptr();
                     if nt > MAX_DECODE_TOKENS {
+                        let t0 = nt * ith / nth;
+                        let t1 = nt * (ith + 1) / nth;
+
+                        #[cfg(feature = "npu-prefill")]
+                        let gather_st_x: Option<*mut u16> = {
+                            let sh = &*self.sh.get();
+                            if sh.moe_gather_rows && !sh.moe_waves.is_empty() {
+                                sh.npu_moe_staging.map(|st| st.x.ptr.cast::<u16>())
+                            } else {
+                                None
+                            }
+                        };
+
                         #[cfg(feature = "npu-prefill")]
                         if !is_prep_steal && !(*self.sh.get()).moe_waves.is_empty() {
+                            if let Some(st_x) = gather_st_x {
+                                // Pack `[nt, N_EMBD]` row-major fp16 once across all threads before
+                                // wave 0 submits (`launch_moe_wave` provides the join barrier).
+                                for t in t0..t1 {
+                                    let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                                    if !Self::pack_moe_x_rowmajor_row(
+                                        x,
+                                        N_EMBD,
+                                        st_x.add(t * N_EMBD),
+                                    ) {
+                                        (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    }
+                                }
+                            }
                             self.launch_moe_wave(c, &g, 0);
                         }
 
-                        let t0 = nt * ith / nth;
-                        let t1 = nt * (ith + 1) / nth;
                         for t in t0..t1 {
                             let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                             kernels_sys::quantize_row_raw(
@@ -5642,6 +5773,18 @@ impl Qwen4Experts {
                                 xq_base.add(t * xq_rb),
                                 N_EMBD,
                             );
+                            #[cfg(feature = "npu-prefill")]
+                            if is_prep_steal {
+                                if let Some(st_x) = gather_st_x {
+                                    if !Self::pack_moe_x_rowmajor_row(
+                                        x,
+                                        N_EMBD,
+                                        st_x.add(t * N_EMBD),
+                                    ) {
+                                        (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    }
+                                }
+                            }
                         }
                         self.barrier.wait(nth);
 
@@ -6133,22 +6276,100 @@ impl MoeWBankCache {
 }
 
 #[cfg(feature = "npu-prefill")]
+#[inline]
+fn can_use_moe_gather_rows(
+    gather_supported: bool,
+    nt: usize,
+    x_len: usize,
+    vtcm_bytes: u32,
+    gk: u32,
+    dk: u32,
+) -> bool {
+    gather_supported
+        && nt > 0
+        && nt < oxn::MOE_GATHER_PAD as usize
+        && nt.checked_mul(N_EMBD * 2).is_some_and(|need| need <= x_len)
+        && vtcm_bytes >= (4 << 20)
+        && oxn::moe_ffn_vtcm_min(N_EMBD as u32, FF_EXP as u32, gk, dk, oxn::MOE_F_GATHER_ROWS)
+            <= vtcm_bytes as u64
+}
+
+#[cfg(feature = "npu-prefill")]
+#[inline]
+fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
+    // Balanced hybrid overlap defaults so 8-core Oryon `PREP_STEAL` & `TAIL` run concurrently
+    // with Hexagon HMX instead of sitting idle. `OXE_NPU_MOE_PCT` (`1..=100`) overrides cleanly.
+    let default_pct = match (overlap, nth <= 8) {
+        (true, true) => 86,
+        (true, false) => 80,
+        (false, true) => 72,
+        (false, false) => 60,
+    };
+    env_val
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|p| p.clamp(1, 100))
+        .unwrap_or(default_pct)
+}
+
+#[cfg(feature = "npu-prefill")]
 struct MoeWave {
-    /// Wave-0 `local` index for each expert packed into this wave (`locals.len() == x_offs.len()`).
+    /// Wave-0 `local` index for each expert packed into this wave (`locals.len() == y_offs.len()`).
     locals: Vec<usize>,
     args: oxn::MoeFfnArgs,
     descs: Vec<oxn::MoeDesc>,
+    /// Legacy host-gathered `st.x` byte offsets (populated when `!gather_rows`).
     x_offs: Vec<usize>,
+    /// Output `st.y` byte offsets (`y_offs.len() == locals.len()` in both gather and legacy modes).
+    y_offs: Vec<usize>,
+    /// True when this wave uses Wave 9 `OXN_MOE_F_GATHER_ROWS` (shared row-major fp16 X + `tok_idx`).
+    gather_rows: bool,
+    /// Packed `u16` token indices (`32 * total_row_tiles`, padded with `MOE_GATHER_PAD = 0xffffu16`),
+    /// copied to `st.d + d_rel + ((descs.len() * 16 + 63) & !63)` when `gather_rows`.
+    tok_idx: Vec<u16>,
     /// `(local, byte_off_in_st_w)` cold experts that must be copied into `st.w` for this wave.
     copies: Vec<(usize, usize)>,
     /// `(global_slot_idx_in_cache, (layer, expert_id, bytes))` tags committed after `copies` finish.
     staged_tags: Vec<(usize, (u16, u16, u32))>,
-    /// `(wave_expert_idx, row_tile_idx)` where `wave_expert_idx` indexes `locals` and `x_offs`.
+    /// `(wave_expert_idx, row_tile_idx)` where `wave_expert_idx` indexes `locals` and `y_offs`.
     tiles: Vec<(usize, usize)>,
     next_copy: AtomicUsize,
     next_tile: AtomicUsize,
     next_unpack: AtomicUsize,
     failed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "npu-prefill")]
+fn finalize_gather_wave(w: &mut MoeWave, pairs: &[Vec<(u32, u32)>]) -> usize {
+    let desc_sz = std::mem::size_of::<oxn::MoeDesc>();
+    let idx_base = (w.descs.len() * desc_sz + 63) & !63;
+    w.tok_idx.clear();
+    w.tok_idx.reserve(w.tiles.len() * 32);
+    let mut di = 0usize;
+    for &local in &w.locals {
+        let ep = &pairs[local];
+        let np = ep.len();
+        let rows = np.div_ceil(32);
+        for rt in (0..rows).step_by(16) {
+            let n = (rows - rt).min(16);
+            let off = idx_base + w.tok_idx.len() * 2;
+            debug_assert_eq!(off & 63, 0);
+            w.descs[di].x_off = off as u32;
+            let row_beg = rt * 32;
+            let row_end = (rt + n) * 32;
+            for m in row_beg..row_end {
+                let tok = if m < np {
+                    debug_assert!((ep[m].0 as usize) < oxn::MOE_GATHER_PAD as usize);
+                    ep[m].0 as u16
+                } else {
+                    oxn::MOE_GATHER_PAD
+                };
+                w.tok_idx.push(tok);
+            }
+            di += 1;
+        }
+    }
+    debug_assert_eq!(di, w.descs.len());
+    idx_base + w.tok_idx.len() * 2
 }
 
 /// Deterministic 2-bank ping-pong HMX MoE planner over Wave 0 (ordered `(pair_count DESC, expert_id ASC)`).
@@ -6178,6 +6399,7 @@ fn plan_moe_waves(
         ready,
         st,
         slab,
+        false,
         bytes,
         gate_kind,
         down_kind,
@@ -6197,6 +6419,7 @@ fn plan_moe_waves_cached(
     ready: &[Entry],
     st: crate::npu_prefill::MoeStaging,
     slab: bool,
+    gather_rows: bool,
     bytes: usize,
     gate_kind: u32,
     down_kind: u32,
@@ -6207,14 +6430,11 @@ fn plan_moe_waves_cached(
     layer: usize,
     experts: &[u32],
 ) -> Vec<MoeWave> {
-    // Give Hexagon HMX 96-100% of eligible (`np >= 4`) experts, leaving only tiny 1-3 token tail
-    // experts for CPU overlap (eliminating the CPU MoE bottleneck on both 1-sess and 4-sess Purwa).
-    let pct = match (overlap, nth <= 8) {
-        (true, true) => 100,
-        (true, false) => 96,
-        (false, true) => 96,
-        (false, false) => 92,
-    };
+    let pct = resolve_moe_pct(
+        std::env::var("OXE_NPU_MOE_PCT").ok().as_deref(),
+        overlap,
+        nth,
+    );
     let target = pairs.iter().map(Vec::len).sum::<usize>() * pct / 100;
     let mut waves = Vec::new();
     let limit = ready.len().min(pairs.len());
@@ -6224,12 +6444,21 @@ fn plan_moe_waves_cached(
     let xy_half = st.x.len.min(st.y.len) / banks / tile_bytes * tile_bytes;
     let w_half = st.w.len / banks / 128 * 128;
     let d_half = st.d.len / banks / 128 * 128;
-    let max_descs = (d_half / std::mem::size_of::<oxn::MoeDesc>()).min(256);
+    let desc_sz = std::mem::size_of::<oxn::MoeDesc>();
+    let max_descs = (d_half / desc_sz).min(256);
     let stride = bytes.div_ceil(128) * 128;
     let slots_per_bank = if stride > 0 { w_half / stride } else { 0 };
     if limit < 4 || bytes == 0 || xy_half < tile_bytes || slots_per_bank == 0 || max_descs == 0 {
         return waves;
     }
+
+    let d_fits = |nd: usize, n_tiles: usize| -> bool {
+        if !gather_rows {
+            return nd <= max_descs;
+        }
+        let slack = if multiwave { 0 } else { 256 };
+        nd <= max_descs && ((nd * desc_sz + 63) & !63) + n_tiles * 64 + slack <= d_half
+    };
 
     // Phase 1: Determine HMX membership `0..hmx_limit` strictly from deterministic `(pairs, geometry)`,
     // completely independent of `is_npu_zero_copy()` and `MoeWBankCache` so hot-tier promotion and
@@ -6240,11 +6469,8 @@ fn plan_moe_waves_cached(
         while hmx_limit < limit && (sel_pairs < target || hmx_limit < 4) {
             let np = pairs[hmx_limit].len();
             let rows = np.div_ceil(32);
-            if np < 4
-                || rows * tile_bytes > xy_half
-                || bytes > w_half
-                || rows.div_ceil(16) > max_descs
-            {
+            let nd = rows.div_ceil(16);
+            if np < 4 || rows * tile_bytes > xy_half || bytes > w_half || !d_fits(nd, rows) {
                 break;
             }
             sel_pairs += np;
@@ -6260,7 +6486,7 @@ fn plan_moe_waves_cached(
             if np < 4
                 || (tiles_sum + rows) * tile_bytes > xy_half
                 || hmx_limit * stride + bytes > w_half
-                || descs_sum + nd > max_descs
+                || !d_fits(descs_sum + nd, tiles_sum + rows)
             {
                 break;
             }
@@ -6298,6 +6524,15 @@ fn plan_moe_waves_cached(
         vec![None; banks * slots_per_bank]
     };
 
+    let mut base_flags = if slab {
+        oxn::MOE_F_PER_EXPERT_WSLOT
+    } else {
+        oxn::MOE_F_FULL
+    };
+    if gather_rows {
+        base_flags |= oxn::MOE_F_GATHER_ROWS;
+    }
+
     // Phase 2: Pack the exact deterministic prefix `0..hmx_limit` into 2-bank ping-pong waves
     // (or 1-bank A/B split when `!multiwave`). On each wave, harvest already-staged cold experts
     // in `bank` first (zero memcpy!) before allocating unpinned slots for misses.
@@ -6324,11 +6559,7 @@ fn plan_moe_waves_cached(
             ff: FF_EXP as u32,
             gate_kind,
             down_kind,
-            flags: if slab {
-                oxn::MOE_F_PER_EXPERT_WSLOT
-            } else {
-                oxn::MOE_F_FULL
-            },
+            flags: base_flags,
             ..Default::default()
         };
         let mut w = MoeWave {
@@ -6336,6 +6567,9 @@ fn plan_moe_waves_cached(
             args,
             descs: Vec::new(),
             x_offs: Vec::new(),
+            y_offs: Vec::new(),
+            gather_rows,
+            tok_idx: Vec::new(),
             copies: Vec::new(),
             staged_tags: Vec::new(),
             tiles: Vec::new(),
@@ -6351,7 +6585,10 @@ fn plan_moe_waves_cached(
             let wi = w.locals.len();
             let base = bank * xy_half + w.tiles.len() * tile_bytes;
             w.locals.push(local);
-            w.x_offs.push(base);
+            w.y_offs.push(base);
+            if !gather_rows {
+                w.x_offs.push(base);
+            }
             for rt in (0..rows).step_by(16) {
                 let off = (base + rt * tile_bytes) as u32;
                 let n = (rows - rt).min(16) as u32;
@@ -6384,8 +6621,9 @@ fn plan_moe_waves_cached(
                     continue;
                 };
                 let rows = pairs[local].len().div_ceil(32);
+                let nd = rows.div_ceil(16);
                 if (w.tiles.len() + rows) * tile_bytes > xy_half
-                    || w.descs.len() + rows.div_ceil(16) > max_descs
+                    || !d_fits(w.descs.len() + nd, w.tiles.len() + rows)
                 {
                     continue;
                 }
@@ -6405,10 +6643,11 @@ fn plan_moe_waves_cached(
             }
             let np = pairs[local].len();
             let rows = np.div_ceil(32);
+            let nd = rows.div_ceil(16);
             let entry = ready[local];
             let zc = slab && entry.is_npu_zero_copy();
             if (w.tiles.len() + rows) * tile_bytes > xy_half
-                || w.descs.len() + rows.div_ceil(16) > max_descs
+                || !d_fits(w.descs.len() + nd, w.tiles.len() + rows)
             {
                 if w.locals.is_empty() {
                     break;
@@ -6451,18 +6690,18 @@ fn plan_moe_waves_cached(
             push_expert(&mut w, local, slot, woff);
         }
 
-        if w.x_offs.is_empty() {
+        if w.locals.is_empty() {
             break;
         }
         w.args.experts = w.descs.len() as u32;
         if !multiwave {
             // Legacy single-bank mode: split into pipelined Batch A + Batch B without bank reuse.
-            let n = w.x_offs.len();
+            let n = w.locals.len();
             if n >= 12 {
                 let ea = (n / 4).clamp(4, 14);
                 let da = w
                     .descs
-                    .partition_point(|d| (d.x_off as usize) < w.x_offs[ea]);
+                    .partition_point(|d| (d.y_off as usize) < w.y_offs[ea]);
                 let ta = w.tiles.partition_point(|&(wi, _)| wi < ea);
                 let ca = copy_wi.partition_point(|&wi| wi < ea);
                 let mut args_b = w.args;
@@ -6477,11 +6716,19 @@ fn plan_moe_waves_cached(
                 } else {
                     Vec::new()
                 };
-                let b = MoeWave {
+                let b_x_offs = if !w.x_offs.is_empty() {
+                    w.x_offs.split_off(ea)
+                } else {
+                    Vec::new()
+                };
+                let mut b = MoeWave {
                     locals: w.locals.split_off(ea),
                     args: args_b,
                     descs: w.descs.split_off(da),
-                    x_offs: w.x_offs.split_off(ea),
+                    x_offs: b_x_offs,
+                    y_offs: w.y_offs.split_off(ea),
+                    gather_rows,
+                    tok_idx: Vec::new(),
                     copies: w.copies.split_off(ca),
                     staged_tags: b_staged,
                     tiles: b_tiles,
@@ -6491,12 +6738,30 @@ fn plan_moe_waves_cached(
                     failed: std::sync::atomic::AtomicBool::new(false),
                 };
                 w.args.experts = da as u32;
+                if gather_rows {
+                    let idx_off_a = finalize_gather_wave(&mut w, pairs);
+                    let d_off_b_rel = (idx_off_a + 127) & !127;
+                    b.args.d_off = st.d_off + d_off_b_rel as u32;
+                    let idx_off_b = finalize_gather_wave(&mut b, pairs);
+                    debug_assert!(
+                        d_off_b_rel + idx_off_b <= d_half,
+                        "gather_rows Batch B overflow: d_off_b_rel={d_off_b_rel}, idx_off_b={idx_off_b}, d_half={d_half}"
+                    );
+                }
                 waves.push(w);
                 waves.push(b);
             } else {
+                if gather_rows {
+                    let used = finalize_gather_wave(&mut w, pairs);
+                    debug_assert!(used <= d_half);
+                }
                 waves.push(w);
             }
             break;
+        }
+        if gather_rows {
+            let used = finalize_gather_wave(&mut w, pairs);
+            debug_assert!(used <= d_half);
         }
         waves.push(w);
     }
@@ -7082,6 +7347,10 @@ mod mid_verify_tests {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
                 #[cfg(feature = "npu-prefill")]
+                moe_gather_rows: false,
+                #[cfg(feature = "npu-prefill")]
+                moe_x_failed: AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -7090,6 +7359,7 @@ mod mid_verify_tests {
             #[cfg(feature = "npu-prefill")]
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
+            verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             quota_per_layer: EXPERTS,
@@ -7980,20 +8250,21 @@ mod tests {
         );
         let total_mixed: usize = waves_mixed.iter().map(|w| w.x_offs.len()).sum();
         let total_no_zc: usize = waves_no_zc.iter().map(|w| w.x_offs.len()).sum();
-        assert_eq!(total_mixed, 18);
+        // 724 total pairs * 72% (overlap=false, nth=8) = 521 -> ceil(521/40) = 14 experts on HMX.
+        assert_eq!(total_mixed, 14);
         assert_eq!(
             total_mixed, total_no_zc,
             "HMX expert membership must not depend on is_npu_zero_copy()"
         );
         assert_eq!(
             waves_mixed.iter().map(|w| w.copies.len()).sum::<usize>(),
-            12,
+            8,
             "6 zero-copy experts must skip staging memcpy"
         );
         assert_eq!(
             waves_no_zc.iter().map(|w| w.copies.len()).sum::<usize>(),
-            18,
-            "all 18 experts must stage when none are zero-copy"
+            14,
+            "all 14 experts must stage when none are zero-copy"
         );
 
         let legacy =
@@ -8019,8 +8290,8 @@ mod tests {
             let total_e: usize = waves.iter().map(|w| w.x_offs.len()).sum();
             let total_copies: usize = waves.iter().map(|w| w.copies.len()).sum();
             if multiwave {
-                assert_eq!(total_e, 18);
-                assert_eq!(total_copies, if slab { 12 } else { 18 });
+                assert_eq!(total_e, 14);
+                assert_eq!(total_copies, if slab { 8 } else { 14 });
             } else {
                 // Single-bank deterministic mode caps membership by staging.w (9 experts in 16 MiB)
                 // independent of zero-copy status, while still skipping memcpy for the 6 ZC experts.
@@ -8390,6 +8661,10 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
                 #[cfg(feature = "npu-prefill")]
+                moe_gather_rows: false,
+                #[cfg(feature = "npu-prefill")]
+                moe_x_failed: AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -8398,6 +8673,7 @@ mod tests {
             #[cfg(feature = "npu-prefill")]
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
+            verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             quota_per_layer: TOP_K,
@@ -8763,6 +9039,10 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
                 #[cfg(feature = "npu-prefill")]
+                moe_gather_rows: false,
+                #[cfg(feature = "npu-prefill")]
+                moe_x_failed: AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -8773,6 +9053,7 @@ mod tests {
             #[cfg(feature = "npu-prefill")]
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
+            verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             quota_per_layer: N_EXP,
@@ -9007,8 +9288,8 @@ mod tests {
 
         // 20 experts x 20 tokens (= 400 pairs) + 5 tiny experts x 2 tokens (= 10 pairs, np < 4).
         // Total pairs = 410.
-        // overlap=true, nth=8 (100% -> target 410): takes all 20 eligible experts (never touches np < 4!).
-        // overlap=true, nth=12 (96% -> target 393): ceil(393/20) = 20 eligible experts (never touches np < 4!).
+        // overlap=true, nth=8 (86% -> target 352): ceil(352/20) = 18 eligible experts (never touches np < 4!).
+        // overlap=true, nth=12 (80% -> target 328): ceil(328/20) = 17 eligible experts (never touches np < 4!).
         let mut pairs: Vec<Vec<(u32, u32)>> = (0..20)
             .map(|e| (0..20u32).map(|t| (t, (e % TOP_K) as u32)).collect())
             .collect();
@@ -9016,7 +9297,17 @@ mod tests {
             pairs.push((0..2u32).map(|t| (t, (e % TOP_K) as u32)).collect());
         }
 
-        for (nth, want_n) in [(8usize, 20usize), (12usize, 20usize)] {
+        // Verify balanced defaults (86, 80, 72, 60) and OXE_NPU_MOE_PCT override helper.
+        assert_eq!(resolve_moe_pct(None, true, 8), 86);
+        assert_eq!(resolve_moe_pct(None, true, 12), 80);
+        assert_eq!(resolve_moe_pct(None, false, 8), 72);
+        assert_eq!(resolve_moe_pct(None, false, 12), 60);
+        assert_eq!(resolve_moe_pct(Some("75"), true, 8), 75);
+        assert_eq!(resolve_moe_pct(Some("0"), true, 8), 1);
+        assert_eq!(resolve_moe_pct(Some("150"), false, 12), 100);
+        assert_eq!(resolve_moe_pct(Some("bad"), true, 8), 86);
+
+        for (nth, want_n) in [(8usize, 18usize), (12usize, 17usize)] {
             let w_zc = plan_moe_waves(
                 &pairs,
                 &entries_zc,
@@ -9296,6 +9587,10 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
                 #[cfg(feature = "npu-prefill")]
+                moe_gather_rows: false,
+                #[cfg(feature = "npu-prefill")]
+                moe_x_failed: AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -9304,6 +9599,7 @@ mod tests {
             #[cfg(feature = "npu-prefill")]
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
+            verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             quota_per_layer: 6,
@@ -9455,7 +9751,9 @@ mod tests {
         );
         let st = npu.moe_staging().unwrap();
         let ready_state = AtomicU8::new(READY);
-        let n_exp = 20usize;
+        // 23 experts x 24 pairs = 552 pairs -> at 86% (target 474), ceil(474/24) = 20 experts on HMX
+        // across 3 waves (Bank 0: 9, Bank 1: 9, Bank 0: 2), leaving 3 tail experts for CPU overlap!
+        let n_exp = 23usize;
         let mut cpu_buf = vec![0u8; n_exp * slot_sz];
         let mut entries = Vec::with_capacity(n_exp);
         for j in 0..n_exp {
@@ -9532,6 +9830,7 @@ mod tests {
             &entries,
             st,
             true,
+            false,
             exp_w_bytes,
             gk,
             dk,
@@ -9546,16 +9845,19 @@ mod tests {
         assert_eq!(copies_a, 20, "cold uA(7) must stage all 20 experts");
         run_waves(&waves_a, &entries, &mut cache, true);
 
-        // 2. DualPipe uB(layer=7) with REORDERED expert popularity (reversed order!):
+        // 2. DualPipe uB(layer=7) with REORDERED expert popularity (reversed top-20 order!):
         //    Must harvest ALL 18 cached cold experts across Bank 0 + Bank 1 with ZERO redundant memcpy,
         //    copying ONLY the 2 experts evicted by Wave 2!
-        let entries_b: Vec<Entry> = entries.iter().rev().copied().collect();
-        let exp_ids_b: Vec<u32> = exp_ids_a.iter().rev().copied().collect();
+        let mut entries_b: Vec<Entry> = entries[..20].iter().rev().copied().collect();
+        entries_b.extend_from_slice(&entries[20..]);
+        let mut exp_ids_b: Vec<u32> = exp_ids_a[..20].iter().rev().copied().collect();
+        exp_ids_b.extend_from_slice(&exp_ids_a[20..]);
         let waves_b = plan_moe_waves_cached(
             &pairs,
             &entries_b,
             st,
             true,
+            false,
             exp_w_bytes,
             gk,
             dk,
@@ -9582,6 +9884,7 @@ mod tests {
             &entries,
             st,
             true,
+            false,
             exp_w_bytes,
             gk,
             dk,
@@ -9606,6 +9909,7 @@ mod tests {
             &entries,
             st,
             true,
+            false,
             exp_w_bytes,
             gk,
             dk,
@@ -9623,6 +9927,731 @@ mod tests {
                 .sum::<usize>(),
             20,
             "invalidated cache must re-copy all 20 cold experts"
+        );
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn moe_ffn_gather_rows_emu_parity_sentinel_and_fused_xyd_bounds() {
+        let gk = oxn::MOE_KIND_Q4K_8X8;
+        let dk = oxn::MOE_KIND_Q4K_8X8;
+        let gate_bytes = oxn::moe_matrix_bytes(gk, FF_EXP as u32, N_EMBD as u32);
+        let down_bytes = oxn::moe_matrix_bytes(dk, N_EMBD as u32, FF_EXP as u32);
+        let exp_w_bytes = 2 * gate_bytes + down_bytes;
+        let slot_sz = exp_w_bytes.div_ceil(4096) * 4096;
+
+        // 1. Gate & sentinel bounds checks (`0xffffu16` MOE_GATHER_PAD rejection, x_len & VTCM caps).
+        let fused_xy = crate::npu_prefill::QWEN4_NPU_MULTI_MOE_XY_BYTES;
+        assert!(can_use_moe_gather_rows(
+            true,
+            512,
+            fused_xy,
+            8 << 20,
+            gk,
+            dk
+        ));
+        assert!(
+            !can_use_moe_gather_rows(false, 512, fused_xy, 8 << 20, gk, dk),
+            "must disable gather_rows when skeleton lacks MOE_CAP_GATHER_ROWS"
+        );
+        assert!(
+            !can_use_moe_gather_rows(true, 0, fused_xy, 8 << 20, gk, dk),
+            "nt == 0 must be rejected"
+        );
+        assert!(
+            !can_use_moe_gather_rows(
+                true,
+                oxn::MOE_GATHER_PAD as usize,
+                usize::MAX / 2,
+                8 << 20,
+                gk,
+                dk
+            ),
+            "nt == 0xffffu16 must be rejected so valid tokens never collide with MOE_GATHER_PAD"
+        );
+        assert!(
+            !can_use_moe_gather_rows(
+                true,
+                oxn::MOE_GATHER_PAD as usize + 1,
+                usize::MAX / 2,
+                8 << 20,
+                gk,
+                dk
+            ),
+            "nt > 0xffffu16 must be rejected"
+        );
+        assert!(
+            can_use_moe_gather_rows(
+                true,
+                oxn::MOE_GATHER_PAD as usize - 1,
+                usize::MAX / 2,
+                8 << 20,
+                gk,
+                dk
+            ),
+            "nt == 0xfffe should pass when staging X is large enough"
+        );
+        let max_fused_nt = fused_xy / (N_EMBD * 2);
+        assert!(can_use_moe_gather_rows(
+            true,
+            max_fused_nt,
+            fused_xy,
+            8 << 20,
+            gk,
+            dk
+        ));
+        assert!(
+            !can_use_moe_gather_rows(true, max_fused_nt + 1, fused_xy, 8 << 20, gk, dk),
+            "nt exceeding fused_xyd st.x.len must fall back cleanly"
+        );
+        assert!(
+            !can_use_moe_gather_rows(true, 512, fused_xy, 2 << 20, gk, dk),
+            "VTCM below 4 MiB / moe_ffn_vtcm_min must fall back cleanly"
+        );
+
+        // 2. `pack_moe_x_rowmajor_row` parity + NaN/Inf/fp16-overflow guard.
+        let mut row = vec![0.0f32; N_EMBD];
+        for (i, v) in row.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.013).sin() * 2.5;
+        }
+        let mut got_h = vec![0u16; N_EMBD];
+        let mut ref_h = vec![0u16; N_EMBD];
+        oxn::tiles::f32s_to_halfs(&row, &mut ref_h);
+        assert!(unsafe {
+            Qwen4Experts::pack_moe_x_rowmajor_row(row.as_ptr(), N_EMBD, got_h.as_mut_ptr())
+        });
+        assert_eq!(
+            got_h, ref_h,
+            "NEON row-major fp16 pack must match reference"
+        );
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 100_000.0f32] {
+            let mut bad_row = row.clone();
+            bad_row[137] = bad_val;
+            assert!(
+                !unsafe {
+                    Qwen4Experts::pack_moe_x_rowmajor_row(
+                        bad_row.as_ptr(),
+                        N_EMBD,
+                        got_h.as_mut_ptr(),
+                    )
+                },
+                "non-finite / fp16-overflow value {bad_val} must fail pack_moe_x_rowmajor_row"
+            );
+        }
+
+        // 3. Build deterministic exact K-quant (`MOE_KIND_Q4K_8X8`) expert weights & token inputs
+        //    with non-contiguous token indices, multi-tile experts (np=45 > 32), and partial tiles
+        //    (np=13 -> 19 MOE_GATHER_PAD rows!).
+        let mut seed = 0x51a7_beef_cafe_1234u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| ((next_u64(s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+
+        const NT: usize = 96;
+        const N_EXP: usize = 16;
+        let mut src_x = vec![0.0f32; NT * N_EMBD];
+        for v in &mut src_x {
+            *v = next_f32(&mut seed) * 1.25;
+        }
+        let make_q4k_8x8 = |rows: usize, k: usize, s: &mut u64| -> Vec<u8> {
+            let qt = kernels_sys::QType::Q4K;
+            let rb = qt.row_bytes(k);
+            let mut raw = vec![0u8; rows * rb];
+            for b in &mut raw {
+                *b = (next_u64(s) >> 56) as u8;
+            }
+            let nb = k / 256;
+            let bb = qt.block_bytes();
+            for r in 0..rows {
+                for b in 0..nb {
+                    let off = r * rb + b * bb;
+                    raw[off] = 0x00;
+                    raw[off + 1] = 0x10; // d = 2^-12 (~2.44e-4) -> well-conditioned SwiGLU in fp16
+                    raw[off + 2] = 0x00;
+                    raw[off + 3] = 0x0c; // dmin = 2^-13 (~1.22e-4)
+                }
+            }
+            let mut packed = vec![0u8; raw.len()];
+            kernels_sys::repack(qt, &raw, &mut packed, rows, k);
+            packed
+        };
+        let mut exp_buf = vec![0u8; N_EXP * slot_sz];
+        for e in 0..N_EXP {
+            let base = e * slot_sz;
+            let g_p = make_q4k_8x8(FF_EXP, N_EMBD, &mut seed);
+            let u_p = make_q4k_8x8(FF_EXP, N_EMBD, &mut seed);
+            let d_p = make_q4k_8x8(N_EMBD, FF_EXP, &mut seed);
+            assert_eq!(g_p.len(), gate_bytes);
+            assert_eq!(d_p.len(), down_bytes);
+            exp_buf[base..base + gate_bytes].copy_from_slice(&g_p);
+            exp_buf[base + gate_bytes..base + 2 * gate_bytes].copy_from_slice(&u_p);
+            exp_buf[base + 2 * gate_bytes..base + 2 * gate_bytes + down_bytes]
+                .copy_from_slice(&d_p);
+        }
+        // Build descending pair counts (including >32 multi-tile and <32 padded tiles).
+        let counts = [
+            45usize, 37, 32, 29, 25, 21, 19, 17, 15, 13, 11, 9, 8, 7, 5, 4,
+        ];
+        let pairs: Vec<Vec<(u32, u32)>> = counts
+            .iter()
+            .enumerate()
+            .map(|(e, &np)| {
+                (0..np)
+                    .map(|j| {
+                        // Strided non-contiguous token indices across [0..NT)
+                        let tok = ((j * 7 + e * 5) % NT) as u32;
+                        (tok, (e % TOP_K) as u32)
+                    })
+                    .collect()
+            })
+            .collect();
+        let exp_ids: Vec<u32> = (0..N_EXP as u32).collect();
+        let ready_state = AtomicU8::new(READY);
+
+        let mut verify_mode = |npu: &crate::npu_prefill::Qwen4NpuPrefill,
+                               multiwave: bool,
+                               label: &str| {
+            assert!(
+                npu.supports_moe_ffn_gather_rows(),
+                "{label}: gather_rows cap"
+            );
+            assert!(npu.supports_moe_ffn_slab(), "{label}: slab cap");
+            let st = npu.moe_staging().expect("moe staging");
+            assert!(can_use_moe_gather_rows(
+                npu.supports_moe_ffn_gather_rows(),
+                NT,
+                st.x.len,
+                npu.vtcm_bytes(),
+                gk,
+                dk
+            ));
+
+            // Place first 4 experts in a real zero-copy hot-tier slab on session 0 so BOTH
+            // `MOE_F_PER_EXPERT_WSLOT` AND `MOE_F_GATHER_ROWS` execute together!
+            let hot_n = 4usize;
+            let slices = npu
+                .alloc_moe_hot_tier(&[slot_sz], hot_n)
+                .expect("alloc_moe_hot_tier");
+            assert!(
+                !slices.is_empty() && slices[0].slots >= hot_n,
+                "{label}: hot tier alloc"
+            );
+            let mut entries = Vec::with_capacity(N_EXP);
+            for e in 0..N_EXP {
+                let cpu_ptr = unsafe { exp_buf.as_mut_ptr().add(e * slot_sz) };
+                if e < hot_n {
+                    let (slab_slot, slab_off, dst_ptr) = slices[0].slot_loc(e).unwrap();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(cpu_ptr, dst_ptr, exp_w_bytes);
+                    }
+                    entries.push(Entry {
+                        ptr: dst_ptr,
+                        state: &ready_state as *const AtomicU8,
+                        npu_slot: slab_slot,
+                        npu_off: slab_off,
+                    });
+                } else {
+                    entries.push(Entry {
+                        ptr: cpu_ptr,
+                        state: &ready_state as *const AtomicU8,
+                        npu_slot: NO_NPU_SLOT,
+                        npu_off: 0,
+                    });
+                }
+            }
+
+            let waves_host = plan_moe_waves_cached(
+                &pairs,
+                &entries,
+                st,
+                true,
+                false,
+                exp_w_bytes,
+                gk,
+                dk,
+                8,
+                true,
+                multiwave,
+                None,
+                0,
+                &exp_ids,
+            );
+            let waves_gather = plan_moe_waves_cached(
+                &pairs,
+                &entries,
+                st,
+                true,
+                true,
+                exp_w_bytes,
+                gk,
+                dk,
+                8,
+                true,
+                multiwave,
+                None,
+                0,
+                &exp_ids,
+            );
+            assert!(!waves_host.is_empty() && !waves_gather.is_empty());
+            // Deterministic HMX membership parity between host-gathered and gather_rows!
+            let mut loc_host: Vec<usize> = waves_host
+                .iter()
+                .flat_map(|w| w.locals.iter().copied())
+                .collect();
+            let mut loc_gather: Vec<usize> = waves_gather
+                .iter()
+                .flat_map(|w| w.locals.iter().copied())
+                .collect();
+            loc_host.sort_unstable();
+            loc_gather.sort_unstable();
+            assert_eq!(
+                loc_host, loc_gather,
+                "{label}: HMX membership must be identical between gather_rows and host-gathered"
+            );
+
+            if !multiwave && waves_gather.len() == 2 {
+                let idx_base_a =
+                    (waves_gather[0].descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
+                let idx_off_a = idx_base_a + waves_gather[0].tok_idx.len() * 2;
+                let want_d_off_b = st.d_off + ((idx_off_a + 127) & !127) as u32;
+                assert_eq!(
+                    waves_gather[1].args.d_off, want_d_off_b,
+                    "{label}: !multiwave Batch B d_off must be 128B-aligned after Batch A tok_idx"
+                );
+            }
+
+            // Execute host-gathered waves and capture unpacked f32 outputs per expert.
+            let mut out_host = vec![0.0f32; N_EXP * 64 * N_EMBD];
+            unsafe {
+                for w in &waves_host {
+                    assert!(!w.gather_rows);
+                    assert_eq!(w.args.flags & oxn::MOE_F_GATHER_ROWS, 0);
+                    for &(local, off) in &w.copies {
+                        std::ptr::copy_nonoverlapping(
+                            entries[local].ptr,
+                            st.w.ptr.add(off),
+                            exp_w_bytes,
+                        );
+                    }
+                    for &(wi, rt) in &w.tiles {
+                        let local = w.locals[wi];
+                        assert!(Qwen4Experts::pack_expert_x_tile(
+                            src_x.as_ptr(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                            &pairs[local],
+                            rt,
+                            st.x.ptr.add(w.x_offs[wi]).cast(),
+                        ));
+                    }
+                    let d_rel = (w.args.d_off - st.d_off) as usize;
+                    std::ptr::copy_nonoverlapping(
+                        w.descs.as_ptr(),
+                        st.d.ptr.add(d_rel).cast(),
+                        w.descs.len(),
+                    );
+                    npu.launch_moe_ffn(w.args).expect("host moe launch");
+                    npu.wait_moe_ffn().expect("host moe wait");
+                    for &(wi, rt) in &w.tiles {
+                        let local = w.locals[wi];
+                        let np = pairs[local].len();
+                        let dst_e = out_host.as_mut_ptr().add(local * 64 * N_EMBD);
+                        let pseudo_pairs: Vec<(u32, u32)> =
+                            (0..np).map(|m| (m as u32, 0u32)).collect();
+                        assert!(Qwen4Experts::unpack_expert_y_tile(
+                            st.y.ptr.add(w.y_offs[wi]).cast(),
+                            &pseudo_pairs,
+                            rt,
+                            dst_e.cast(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                        ));
+                    }
+                }
+            }
+
+            // Execute Wave 9 `OXN_MOE_F_GATHER_ROWS | MOE_F_PER_EXPERT_WSLOT` waves with ONE shared
+            // row-major fp16 pack of `src_x` into `st.x`!
+            let mut out_gather = vec![0.0f32; N_EXP * 64 * N_EMBD];
+            unsafe {
+                std::ptr::write_bytes(st.y.ptr, 0x55, st.y.len);
+                for t in 0..NT {
+                    assert!(Qwen4Experts::pack_moe_x_rowmajor_row(
+                        src_x.as_ptr().add(t * N_EMBD),
+                        N_EMBD,
+                        st.x.ptr.cast::<u16>().add(t * N_EMBD),
+                    ));
+                }
+                for w in &waves_gather {
+                    assert!(w.gather_rows);
+                    assert_ne!(
+                        w.args.flags & oxn::MOE_F_GATHER_ROWS,
+                        0,
+                        "{label}: MOE_F_GATHER_ROWS flag must be set"
+                    );
+                    assert_ne!(
+                        w.args.flags & oxn::MOE_F_PER_EXPERT_WSLOT,
+                        0,
+                        "{label}: MOE_F_PER_EXPERT_WSLOT must stay active alongside MOE_F_GATHER_ROWS"
+                    );
+                    assert!(
+                        w.tok_idx.contains(&oxn::MOE_GATHER_PAD),
+                        "{label}: padded partial tiles must emit MOE_GATHER_PAD (0xffffu16)"
+                    );
+                    for &(local, off) in &w.copies {
+                        std::ptr::copy_nonoverlapping(
+                            entries[local].ptr,
+                            st.w.ptr.add(off),
+                            exp_w_bytes,
+                        );
+                    }
+                    let d_rel = (w.args.d_off - st.d_off) as usize;
+                    std::ptr::copy_nonoverlapping(
+                        w.descs.as_ptr(),
+                        st.d.ptr.add(d_rel).cast(),
+                        w.descs.len(),
+                    );
+                    let idx_base = (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
+                    assert!(
+                        d_rel + idx_base + w.tok_idx.len() * 2 <= st.d.len,
+                        "{label}: tok_idx must stay within st.d.len"
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        w.tok_idx.as_ptr(),
+                        st.d.ptr.add(d_rel + idx_base).cast(),
+                        w.tok_idx.len(),
+                    );
+                    npu.launch_moe_ffn(w.args).expect("gather_rows moe launch");
+                    npu.wait_moe_ffn().expect("gather_rows moe wait");
+                    for &(wi, rt) in &w.tiles {
+                        let local = w.locals[wi];
+                        let np = pairs[local].len();
+                        let dst_e = out_gather.as_mut_ptr().add(local * 64 * N_EMBD);
+                        let pseudo_pairs: Vec<(u32, u32)> =
+                            (0..np).map(|m| (m as u32, 0u32)).collect();
+                        assert!(Qwen4Experts::unpack_expert_y_tile(
+                            st.y.ptr.add(w.y_offs[wi]).cast(),
+                            &pseudo_pairs,
+                            rt,
+                            dst_e.cast(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                        ));
+                    }
+                }
+            }
+
+            // Bitwise 0 diff vs host-gathered moe_ffn!
+            assert_eq!(
+                out_gather, out_host,
+                "{label}: OXN_MOE_F_GATHER_ROWS must have 0 diff vs host-gathered moe_ffn"
+            );
+        };
+
+        // Separate staging: multiwave=true (2-bank ping-pong) AND multiwave=false (Batch A/B split)
+        let npu_sep_mw =
+            crate::npu_prefill::Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+        verify_mode(&npu_sep_mw, true, "separate-multiwave");
+        let npu_sep_ab =
+            crate::npu_prefill::Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+        verify_mode(&npu_sep_ab, false, "separate-split-ab");
+
+        // Compact multi-session (4-sess) fused `16 MiB` xyd staging!
+        let npu_fused =
+            crate::npu_prefill::Qwen4NpuPrefill::open_for_fused_moe_test(oxn::CAPS_ALL, 32 << 20);
+        assert!(npu_fused.moe_staging().unwrap().is_fused_xyd());
+        verify_mode(&npu_fused, true, "fused-xyd-multiwave");
+    }
+
+    #[test]
+    fn verify_t25_burst24_and_exact_drop_layer_telemetry() {
+        assert_eq!(MAX_DECODE_TOKENS, 25);
+        assert_eq!(crate::mtp_graph::MAX_VERIFY, 25);
+
+        let gate_w = W::Q4K;
+        let down_w = W::Q4K;
+        let gate_qt = kernels_sys::QType::Q4K;
+        let down_qt = kernels_sys::QType::Q4K;
+        let gate_layout = ExpertLayout::for_weight(gate_w);
+        let down_layout = ExpertLayout::for_weight(down_w);
+        let gate_bytes = FF_EXP * gate_layout.row_bytes(gate_w, N_EMBD);
+        let down_bytes = N_EMBD * down_layout.row_bytes(down_w, FF_EXP);
+        let record = 2 * gate_bytes + down_bytes;
+        let slot_sz = record.div_ceil(4096) * 4096;
+
+        let mut seed = 0x2425_cafe_babe_9999u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| ((next_u64(s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+        let make_repacked =
+            |qt: kernels_sys::QType, rows: usize, k: usize, s: &mut u64| -> Vec<u8> {
+                let rb = qt.row_bytes(k);
+                let mut raw = vec![0u8; rows * rb];
+                for b in &mut raw {
+                    *b = (next_u64(s) >> 56) as u8;
+                }
+                let nb = k / 256;
+                let bb = qt.block_bytes();
+                for r in 0..rows {
+                    for b in 0..nb {
+                        let off = r * rb + b * bb;
+                        raw[off] = 0x00;
+                        raw[off + 1] = 0x34;
+                        raw[off + 2] = 0x00;
+                        raw[off + 3] = 0x30;
+                    }
+                }
+                let mut packed = vec![0u8; raw.len()];
+                kernels_sys::repack(qt, &raw, &mut packed, rows, k);
+                packed
+            };
+
+        const N_EXP: usize = 20;
+        let mut backing = vec![0u8; N_EXP * slot_sz];
+        for slot in 0..N_EXP {
+            let g_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let u_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let d_p = make_repacked(down_qt, N_EMBD, FF_EXP, &mut seed);
+            let base = slot * slot_sz;
+            backing[base..base + gate_bytes].copy_from_slice(&g_p);
+            backing[base + gate_bytes..base + 2 * gate_bytes].copy_from_slice(&u_p);
+            backing[base + 2 * gate_bytes..base + 2 * gate_bytes + down_bytes]
+                .copy_from_slice(&d_p);
+        }
+
+        let mut src = vec![0f32; MAX_DECODE_TOKENS * N_EMBD];
+        for v in &mut src {
+            *v = next_f32(&mut seed) * 1.5;
+        }
+        let g = LayerGeom {
+            gate_w,
+            down_w,
+            gate_layout,
+            down_layout,
+            gate_bytes,
+            down_bytes,
+            record,
+            slot: slot_sz,
+            base_off: 0,
+        };
+        let geom = vec![g; LAYERS];
+        let mut pools = Vec::with_capacity(LAYERS);
+        for _ in 0..LAYERS {
+            let mut pool = LayerPool::new(slot_sz, N_EXP, backing.as_mut_ptr());
+            for slot in 0..N_EXP {
+                pool.map[slot] = slot as i32;
+                pool.owner[slot] = slot as i32;
+                pool.state[slot].store(READY, Release);
+            }
+            pool.all_warm = true;
+            pools.push(pool);
+        }
+
+        let active_lanes = std::sync::atomic::AtomicI32::new(MAX_DECODE_TOKENS as i32);
+        let drop_layer = std::sync::atomic::AtomicI32::new(LAYERS as i32);
+        let lane_surv = UnsafeCell::new([1.0f32; MAX_DECODE_TOKENS]);
+        let drop_enabled = AtomicU8::new(0);
+
+        let mut exp = Box::new(Qwen4Experts {
+            geom,
+            pools: UnsafeCell::new(pools),
+            _arena: None,
+            sidecar_fd: -1,
+            io: Arc::new(IoQueue::new()),
+            io_thread: None,
+            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm_thread: None,
+            sh: UnsafeCell::new(Shared {
+                stamp: 1,
+                dec_entries: Vec::new(),
+                dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_active: 0,
+                dec_all_ready: false,
+                dec_ids: Vec::new(),
+                dec_xq: Vec::new(),
+                t1_gate: Vec::new(),
+                t1_up: Vec::new(),
+                t1_aq: Vec::new(),
+                b_xq: Vec::new(),
+                b_buckets: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_first_seen: Vec::new(),
+                b_resident: Vec::new(),
+                b_missing: Vec::new(),
+                b_experts: Vec::new(),
+                b_pairs: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_work: Vec::new(),
+                b_wave_entries: [Vec::new(), Vec::new()],
+                b_wave_bounds: Vec::new(),
+                b_n_waves: 0,
+                b_wave_stamp: [0, 0],
+                b_bypass: false,
+                b_w0_all_ready: false,
+                b_next_idx: AtomicUsize::new(0),
+                b_next_dn: AtomicUsize::new(0),
+                b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
+                b_io_reqs: Vec::new(),
+                fetched_layer: usize::MAX,
+                fetched_nt: 0,
+                fetched_stamp: 0,
+                promote_tmp: Vec::new(),
+                b_prep_layer: usize::MAX,
+                b_prep_nt: 0,
+                #[cfg(feature = "npu-prefill")]
+                moe_waves: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_staging: None,
+                #[cfg(feature = "npu-prefill")]
+                moe_gather_rows: false,
+                #[cfg(feature = "npu-prefill")]
+                moe_x_failed: AtomicBool::new(false),
+                #[cfg(feature = "npu-prefill")]
+                moe_w_caches: Vec::new(),
+            }),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
+            scratch: (0..8)
+                .map(|_| Line(UnsafeCell::new(ThreadScratch::default())))
+                .collect(),
+            barrier: SpinBarrier::default(),
+            #[cfg(feature = "npu-prefill")]
+            npu: None,
+            verify_active_lanes: std::ptr::null_mut(),
+            verify_drop_layer: std::ptr::null_mut(),
+            verify_lane_surv: std::ptr::null(),
+            verify_drop_enabled: std::ptr::null(),
+            quota_per_layer: N_EXP,
+            hot_slots_per_layer: 0,
+            hot_tier_bytes: 0,
+            total_sidecar_bytes: 0,
+            cache_bytes: backing.len(),
+        });
+        unsafe {
+            exp.set_verify_drop_handles(
+                (&active_lanes as *const std::sync::atomic::AtomicI32) as *mut i32,
+                lane_surv.get() as *const f32,
+                (&drop_enabled as *const AtomicU8) as *const u8,
+            );
+            exp.set_verify_drop_layer_handle(
+                (&drop_layer as *const std::sync::atomic::AtomicI32) as *mut i32,
+            );
+        }
+
+        // Lanes 0..17 share experts 0..8 (giving >=17 pairs/expert across 3x8+1 chunks!);
+        // lane 17 introduces 6 new experts [8..14] and lane 10 introduces [14..20] on layer 15.
+        let mut ids_l7 = vec![0i32; MAX_DECODE_TOKENS * TOP_K];
+        for t in 0..MAX_DECODE_TOKENS {
+            for s in 0..TOP_K {
+                ids_l7[t * TOP_K + s] = if t == 17 && s < 6 {
+                    (8 + s) as i32
+                } else {
+                    s as i32
+                };
+            }
+        }
+        let mut ids_l15 = vec![0i32; MAX_DECODE_TOKENS * TOP_K];
+        for t in 0..MAX_DECODE_TOKENS {
+            for s in 0..TOP_K {
+                ids_l15[t * TOP_K + s] = if t == 10 && s < 6 {
+                    (14 + s) as i32
+                } else {
+                    s as i32
+                };
+            }
+        }
+
+        let src_addr = src.as_ptr() as usize;
+        let run_batch = |il: usize, nt: usize, ids: &[i32], dst: &mut [f32]| {
+            let nth = 4usize;
+            let dst_addr = dst.as_mut_ptr() as usize;
+            let exp_addr = (&*exp as *const Qwen4Experts) as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    sc.spawn(move || {
+                        let call = FgExpertCall {
+                            kind: FG_EXP_BATCH,
+                            il: il as c_int,
+                            ith: ith as c_int,
+                            nth: nth as c_int,
+                            n_tokens: nt as c_int,
+                            ids: ids.as_ptr(),
+                            ids_nb1: TOP_K * std::mem::size_of::<i32>(),
+                            src: src_addr as *const f32,
+                            src_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                            src_nb2: N_EMBD * std::mem::size_of::<f32>(),
+                            dst: dst_addr as *mut f32,
+                            dst_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                            dst_nb2: TOP_K * N_EMBD * std::mem::size_of::<f32>(),
+                        };
+                        unsafe { (*(exp_addr as *const Qwen4Experts)).run(&call) };
+                    });
+                }
+            });
+        };
+
+        // 1. Full T = 25 Burst-24 verify without lane drop: bitwise identical to sequential T = 1
+        //    and `drop_layer` remains `LAYERS` (40)!
+        let mut out_t25 = vec![0f32; MAX_DECODE_TOKENS * TOP_K * N_EMBD];
+        run_batch(7, MAX_DECODE_TOKENS, &ids_l7, &mut out_t25);
+        assert_eq!(drop_layer.load(Acquire), LAYERS as i32);
+        for t in 0..MAX_DECODE_TOKENS {
+            let mut out_t1 = vec![0f32; TOP_K * N_EMBD];
+            let call = FgExpertCall {
+                kind: FG_EXP_BATCH,
+                il: 7,
+                ith: 0,
+                nth: 1,
+                n_tokens: 1,
+                ids: unsafe { ids_l7.as_ptr().add(t * TOP_K) },
+                ids_nb1: TOP_K * std::mem::size_of::<i32>(),
+                src: unsafe { src.as_ptr().add(t * N_EMBD) },
+                src_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                src_nb2: N_EMBD * std::mem::size_of::<f32>(),
+                dst: out_t1.as_mut_ptr(),
+                dst_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                dst_nb2: TOP_K * N_EMBD * std::mem::size_of::<f32>(),
+            };
+            unsafe { exp.run(&call) };
+            let got = &out_t25[t * TOP_K * N_EMBD..(t + 1) * TOP_K * N_EMBD];
+            assert_eq!(
+                got,
+                &out_t1[..],
+                "T=25 Burst-24 lane {t} must match T=1 bitwise"
+            );
+        }
+
+        // 2. Armed mid-verify lane drop: first shrink at layer 7 -> active_lanes = 17, drop_layer = 7;
+        //    subsequent shrink at layer 15 -> active_lanes = 10, drop_layer stays 7!
+        unsafe {
+            let s = &mut *lane_surv.get();
+            s.fill(0.95);
+            for v in &mut s[10..] {
+                *v = 0.10;
+            }
+        }
+        active_lanes.store(MAX_DECODE_TOKENS as i32, Release);
+        drop_layer.store(LAYERS as i32, Release);
+        drop_enabled.store(1, Release);
+        let mut out_drop = vec![0f32; MAX_DECODE_TOKENS * TOP_K * N_EMBD];
+        run_batch(7, MAX_DECODE_TOKENS, &ids_l7, &mut out_drop);
+        assert_eq!(active_lanes.load(Acquire), 17);
+        assert_eq!(drop_layer.load(Acquire), 7);
+        assert_eq!(
+            &out_drop[..17 * TOP_K * N_EMBD],
+            &out_t25[..17 * TOP_K * N_EMBD],
+            "surviving 17 lanes must remain bitwise exact"
+        );
+        run_batch(15, 17, &ids_l15, &mut out_drop);
+        assert_eq!(active_lanes.load(Acquire), 10);
+        assert_eq!(
+            drop_layer.load(Acquire),
+            7,
+            "second shrink at layer 15 must preserve earliest drop_layer == 7"
         );
     }
 }

@@ -136,8 +136,18 @@ pub const ATTN_FUSED_MIN_KV: usize = 4096;
 /// while 2-lane verify gains 30-33% at 6-8K; so below 16K one lane stays on the tiled kernel.
 pub const ATTN_FUSED_1LANE_MIN_KV: usize = 16_384;
 
-/// Most tokens one run can carry (verify width; MTP catch-up + draft lane; DFlash2 / SAM-15).
-pub const MAX_LANES: usize = 16;
+/// Most tokens one run can carry (verify width; MTP catch-up + draft lane; DFlash2 / SAM-15 / Burst-31).
+pub const MAX_LANES: usize = 32;
+
+/// Bitmask of the lowest `n` lanes (`0..=32`), avoiding shift overflow when `n >= 32`.
+#[inline]
+const fn lanes_mask(n: usize) -> u32 {
+    if n >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << n) - 1
+    }
+}
 
 /// DEC-PB: positions per block of the position-blocked V^T . p kernel (`--attn-out pb`).
 pub const ATTN_OUT_PB_DEFAULT: usize = 256;
@@ -650,6 +660,9 @@ struct Run<'r> {
     tree: Option<fattn::TreeSpec>,
     /// Live active lane count for Mid-Verify Lane Dropping (starts at `toks.len()`).
     active_lanes: AtomicUsize,
+    /// Exact first layer index where Mid-Verify Lane Drop shrank `active_lanes`
+    /// (`n_layer` if all trunk layers ran at full width, including Two-Wave `Head`-only skips).
+    drop_layer: AtomicUsize,
     /// Optional per-lane survival probabilities (`verify_with_survivals`).
     survivals: Option<&'r [f32]>,
     /// Optional start layer index (e.g., `Some(d.n_blocks)` for Loop-2-only verification).
@@ -930,6 +943,9 @@ pub struct Engine<'a> {
     pend: [AtomicUsize; 4],
     /// parent indices of the last `verify_tree` run (for `commit_tree` validation)
     pend_parents: [AtomicI32; MAX_LANES],
+    /// Exact first layer where Mid-Verify Lane Drop shrank `active_lanes` in the last `verify*`
+    /// (`plan.desc.n_layer` if no mid-verify drop occurred, including Two-Wave `Head`-only skips).
+    last_verify_drop_layer: AtomicUsize,
     /// v0.5.10 per-request near-lossless fast-mode configuration (all zero/false in strict default).
     relax_delta: f32,
     /// v0.5.11 Gap12 adaptive lock threshold (`0.0` = disabled / flat `relax_delta`).
@@ -1953,6 +1969,7 @@ impl<'a> Engine<'a> {
             cur_slot: AtomicUsize::new(0),
             pend: Default::default(),
             pend_parents: std::array::from_fn(|_| AtomicI32::new(-1)),
+            last_verify_drop_layer: AtomicUsize::new(plan.desc.n_layer),
             relax_delta: 0.0,
             gap_lock: 0.0,
             strict_tokens: Vec::new(),
@@ -2853,6 +2870,8 @@ impl<'a> Engine<'a> {
         self.kv_gen.fetch_add(1, Release);
         self.cur_slot.store(0, Relaxed);
         self.pend[2].store(0, Relaxed);
+        self.last_verify_drop_layer
+            .store(self.plan.desc.n_layer, Relaxed);
     }
 
     fn slot_ranges(&self) -> (Range<usize>, Range<usize>) {
@@ -3531,6 +3550,7 @@ impl<'a> Engine<'a> {
             seed: false,
             tree: None,
             active_lanes: AtomicUsize::new(1),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals: None,
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
@@ -3713,12 +3733,13 @@ impl<'a> Engine<'a> {
             phases: &self.plan.phases,
             toks: tokens,
             pos0: pos,
-            head_mask: (1u32 << n) - 1,
+            head_mask: lanes_mask(n),
             head_norm: self.plan.out_norm,
             mtp: false,
             seed: false,
             tree: run_tree,
             active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals: None,
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
@@ -3952,7 +3973,7 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
-        let eff_mask = head_mask & ((1u32 << n) - 1);
+        let eff_mask = head_mask & lanes_mask(n);
         let run_tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases: &self.plan.phases,
@@ -3964,6 +3985,7 @@ impl<'a> Engine<'a> {
             seed: false,
             tree: run_tree,
             active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals: None,
             start_at_layer: Some(d.n_blocks),
             stop_after_layer: None,
@@ -4030,17 +4052,20 @@ impl<'a> Engine<'a> {
             phases: &self.plan.phases,
             toks: tokens,
             pos0: pos,
-            head_mask: (1u32 << n) - 1,
+            head_mask: lanes_mask(n),
             head_norm: self.plan.out_norm,
             mtp: false,
             seed: false,
             tree: None,
             active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals: None,
             start_at_layer: None,
             stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.last_verify_drop_layer
+            .store(run.drop_layer.load(Relaxed), Relaxed);
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, o) in out.iter_mut().enumerate().take(n) {
             *o = self.gather_argmax(ln);
@@ -4086,6 +4111,14 @@ impl<'a> Engine<'a> {
             tokens.len()
         );
         self.verify_impl(pool, tokens, parents, Some(survivals))
+    }
+
+    /// Exact first layer index (`0..n_layer`) where Mid-Verify Lane Drop shrank `active_lanes`
+    /// during the most recent `verify*` call, or `n_layer` if all trunk layers ran at full width
+    /// (including when only Two-Wave Conditional `Head` skipped Wave B).
+    #[inline]
+    pub fn last_verify_drop_layer(&self) -> usize {
+        self.last_verify_drop_layer.load(Relaxed)
     }
 
     fn verify_impl<P: Team + ?Sized>(
@@ -4154,18 +4187,21 @@ impl<'a> Engine<'a> {
             phases: &self.plan.phases,
             toks: tokens,
             pos0: pos,
-            head_mask: (1u32 << n) - 1,
+            head_mask: lanes_mask(n),
             head_norm: self.plan.out_norm,
             mtp: false,
             seed: false,
             tree,
             active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals,
             start_at_layer: None,
             stop_after_layer: None,
         };
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         let active = run.active_lanes.load(Relaxed);
+        self.last_verify_drop_layer
+            .store(run.drop_layer.load(Relaxed), Relaxed);
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, o) in out.iter_mut().enumerate().take(active) {
             *o = self.gather_argmax(ln);
@@ -4331,6 +4367,7 @@ impl<'a> Engine<'a> {
             seed: false,
             tree: None,
             active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals: None,
             start_at_layer: None,
             stop_after_layer: None,
@@ -4369,6 +4406,7 @@ impl<'a> Engine<'a> {
             seed: true,
             tree: None,
             active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals: None,
             start_at_layer: None,
             stop_after_layer: None,
@@ -4657,7 +4695,7 @@ impl<'a> Engine<'a> {
                     } else {
                         false
                     };
-                    let mask = run.head_mask & ((1u32 << active) - 1);
+                    let mask = run.head_mask & lanes_mask(active);
                     #[cfg(feature = "npu-prefill")]
                     if npu_dense_verify
                         && !run.mtp
@@ -5769,6 +5807,9 @@ impl<'a> Engine<'a> {
             return false;
         }
         let nl = tss.len();
+        if nl == 0 || nl > 16 {
+            return false;
+        }
         let d = &self.plan.desc;
         let hd = d.head_dim;
         let nkv = d.n_head_kv;
@@ -5899,7 +5940,7 @@ impl<'a> Engine<'a> {
             return false;
         }
 
-        let mut tree_masks = [0u16; MAX_LANES];
+        let mut tree_masks = [0u16; 16];
         if let Some(tr) = tree {
             tree_masks[..nl].copy_from_slice(&tr.mask[..nl]);
         } else {
@@ -7996,6 +8037,7 @@ impl<'a> Engine<'a> {
         }
         if active < cur && tid == 0 {
             run.active_lanes.store(active, Relaxed);
+            run.drop_layer.fetch_min(l, Relaxed);
         }
         active
     }
@@ -8724,11 +8766,7 @@ impl<'a> Engine<'a> {
         } else {
             (active, -1.0f32)
         };
-        let wave_a_bits = if wave_a_lanes < 32 {
-            (1u32 << wave_a_lanes) - 1
-        } else {
-            u32::MAX
-        };
+        let wave_a_bits = lanes_mask(wave_a_lanes);
         let wave_a_mask = mask & wave_a_bits;
         let wave_b_mask = mask & !wave_a_bits;
         let use_two_wave = !run.mtp
@@ -9025,13 +9063,11 @@ impl<'a> Engine<'a> {
                 // (up to 16 lanes in a single Q6_K unpack, or lane groups of up to 8 for other types).
                 let mut done = 0u32;
                 if self.dec_vl & VL_HEAD != 0 && mask & (mask - 1) != 0 {
-                    if !w.is_f32()
-                        && w.qtype() == QType::Q6K
-                        && n_mask <= kernels_sys::VL_Q6K_MAX_LANES
-                    {
+                    if !w.is_f32() && w.qtype() == QType::Q6K {
                         let mut go = [std::ptr::null_mut(); kernels_sys::VL_Q6K_MAX_LANES];
                         let mut ga = [std::ptr::null(); kernels_sys::VL_Q6K_MAX_LANES];
                         let (mut g, mut gm) = (0usize, 0u32);
+                        let last = 31 - mask.leading_zeros() as usize;
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             if mask & (1 << ln) == 0 {
                                 continue;
@@ -9040,20 +9076,24 @@ impl<'a> Engine<'a> {
                             go[g] = ts.tmp.as_mut_ptr();
                             gm |= 1 << ln;
                             g += 1;
-                        }
-                        // SAFETY: as mv() for every lane of the mask; each lane writes its own ts.tmp.
-                        if g > 1
-                            && unsafe {
-                                kernels_sys::gemv_q6k_lanes_raw(
-                                    w.k,
-                                    &go[..g],
-                                    w.rows_ptr(0, r),
-                                    &ga[..g],
-                                    c,
-                                )
+                            if g == kernels_sys::VL_Q6K_MAX_LANES || ln == last {
+                                // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp.
+                                if g > 1
+                                    && unsafe {
+                                        kernels_sys::gemv_q6k_lanes_raw(
+                                            w.k,
+                                            &go[..g],
+                                            w.rows_ptr(0, r),
+                                            &ga[..g],
+                                            c,
+                                        )
+                                    }
+                                {
+                                    done |= gm;
+                                }
+                                g = 0;
+                                gm = 0;
                             }
-                        {
-                            done |= gm;
                         }
                     } else {
                         let mut go = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
@@ -9693,7 +9733,7 @@ impl NanbeigeSpecDriver {
             &self.batch,
             &self.x_loop1,
             None,
-            (1u32 << self.batch.len()) - 1,
+            lanes_mask(self.batch.len()),
         );
         let relaxed = eng.relax_delta() > 0.0;
         let mut accepted = 0usize;
@@ -12717,6 +12757,167 @@ mod w5c_tests {
                 assert!(
                     same_bits(eng_cas.logits(), eng_ref.logits()),
                     "kv={kv_ty:?} post-cascade logits mismatch"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0513_1d_last_verify_drop_layer_mid_vs_two_wave_head() {
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0513-1d-droplayer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcpm5_6l_droplayer.gguf");
+        write_minicpm5_6layer_model(&path);
+
+        let (plan, ws, pool) = load_test_parts(&path, 2);
+        let n_layer = plan.desc.n_layer;
+        assert!(n_layer >= 6);
+
+        let make_eng = || {
+            Engine::with_options(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: 12,
+                    mtp: None,
+                    kv_type: None,
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. High survival (no drop): `last_verify_drop_layer() == n_layer`.
+        let toks6 = [3u32, 11, 27, 45, 52, 61];
+        let hi_surv6 = [1.0f32, 0.95, 0.90, 0.85, 0.80, 0.75];
+        let eng_hi = make_eng();
+        let (_, act_hi) = eng_hi.verify_with_survivals(&pool, &toks6, None, &hi_surv6);
+        assert_eq!(act_hi, 6);
+        assert_eq!(eng_hi.last_verify_drop_layer(), n_layer);
+
+        // 2. Low trailing survival (< 0.25) triggers Mid-Verify MoE drop at `l >= 4`:
+        //    `last_verify_drop_layer()` MUST report the exact first shrink layer (`4 <= d < n_layer`)!
+        let lo_surv6 = [1.0f32, 0.90, 0.70, 0.10, 0.05, 0.02];
+        let eng_mid = make_eng();
+        let (_, act_mid) = eng_mid.verify_with_survivals(&pool, &toks6, None, &lo_surv6);
+        assert!(
+            (3..6).contains(&act_mid),
+            "expected mid-verify drop to shrink 6 -> 3..6, got {act_mid}"
+        );
+        let d_mid = eng_mid.last_verify_drop_layer();
+        assert!(
+            (4..n_layer).contains(&d_mid),
+            "mid-verify drop must report exact layer in 4..{n_layer}, got {d_mid}"
+        );
+
+        // 3. Two-Wave Conditional `Head` skip ONLY:
+        //    All survivals >= 0.26 so Mid-Verify Lane Drop (`< 0.25`) NEVER fires, while
+        //    `surv[8] = 0.28 <= 0.35` arms Two-Wave `Head` for `T = 12` (Wave A = 0..8).
+        //    Force root mismatch so Wave B is skipped (`active == 8`), and confirm
+        //    `last_verify_drop_layer() == n_layer` (NOT misclassified as a mid-layer drop!).
+        let ref_eng = make_eng();
+        let g0 = ref_eng.step(&pool, 7);
+        let toks12 = [7u32, (g0 + 1) % 64, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39];
+        let tw_surv12 = [
+            1.0f32, 0.90, 0.80, 0.70, 0.60, 0.50, 0.40, 0.35, 0.28, 0.27, 0.26, 0.26,
+        ];
+        let eng_tw = make_eng();
+        let (_, act_tw) = eng_tw.verify_with_survivals(&pool, &toks12, None, &tw_surv12);
+        assert_eq!(
+            act_tw,
+            kernels_sys::VL_MAX_LANES,
+            "Two-Wave Head should skip Wave B to active=8"
+        );
+        assert_eq!(
+            eng_tw.last_verify_drop_layer(),
+            n_layer,
+            "Two-Wave Head-only skip must report drop_layer == n_layer ({n_layer})"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0513_1e_verify_32_lanes_linear_copy_bit_exact_parity() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0513-1e-burst32-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcpm5_6l_burst32.gguf");
+        write_minicpm5_6layer_model(&path);
+
+        let prefix = [3u32, 17, 29, 41, 55, 7, 13, 21];
+        let lin32: [u32; MAX_LANES] = std::array::from_fn(|i| ((i * 5 + 4) % 64) as u32);
+        let surv32: [f32; MAX_LANES] = std::array::from_fn(|i| 0.985f32.powi(i as i32));
+        let follow_tok = 19u32;
+
+        for &(kv_type, attn_fused) in &[
+            (None, false),
+            (None, true),
+            (Some(KvType::KV8), false),
+            (Some(KvType::KV8), true),
+        ] {
+            for nth in [1usize, 4] {
+                let (plan, ws, pool) = load_test_parts(&path, nth);
+                let make_eng = || {
+                    let mut e = Engine::with_options(
+                        &plan,
+                        &ws,
+                        cfg512(),
+                        EngineOptions {
+                            verify_lanes: MAX_LANES,
+                            mtp: None,
+                            kv_type,
+                        },
+                    )
+                    .unwrap();
+                    e.set_attn_fused(attn_fused);
+                    e
+                };
+
+                // Ground-truth sequential T=1 step() over prefix + 32 linear tokens + follow_tok.
+                let ref_eng = make_eng();
+                for &t in &prefix {
+                    ref_eng.step(&pool, t);
+                }
+                let mut ref_am = [0u32; MAX_LANES];
+                let mut ref_logits = Vec::with_capacity(MAX_LANES);
+                for (i, &t) in lin32.iter().enumerate() {
+                    ref_am[i] = ref_eng.step(&pool, t);
+                    ref_logits.push(ref_eng.logits().to_vec());
+                }
+                let ref_follow = ref_eng.step(&pool, follow_tok);
+                let ref_follow_logits = ref_eng.logits().to_vec();
+
+                // 32-lane LinearCopy verify_with_survivals + commit(32) + follow-up step().
+                let eng = make_eng();
+                for &t in &prefix {
+                    eng.step(&pool, t);
+                }
+                let (got_am, active) = eng.verify_with_survivals(&pool, &lin32, None, &surv32);
+                assert_eq!(active, MAX_LANES);
+                assert_eq!(eng.last_verify_drop_layer(), plan.desc.n_layer);
+                for ln in 0..MAX_LANES {
+                    assert_eq!(
+                        got_am[ln], ref_am[ln],
+                        "32-lane argmax mismatch kv={kv_type:?} fused={attn_fused} nth={nth} ln={ln}"
+                    );
+                    assert!(
+                        same_bits(eng.logits_lane(ln), &ref_logits[ln]),
+                        "32-lane logits not bit-exact kv={kv_type:?} fused={attn_fused} nth={nth} ln={ln}"
+                    );
+                }
+                eng.commit(MAX_LANES);
+                let got_follow = eng.step(&pool, follow_tok);
+                assert_eq!(
+                    got_follow, ref_follow,
+                    "post-commit(32) follow argmax mismatch kv={kv_type:?} fused={attn_fused} nth={nth}"
+                );
+                assert!(
+                    same_bits(eng.logits(), &ref_follow_logits),
+                    "post-commit(32) follow logits not bit-exact kv={kv_type:?} fused={attn_fused} nth={nth}"
                 );
             }
         }

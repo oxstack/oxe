@@ -1173,7 +1173,7 @@ const VK_HYBRID_MIN_N: usize = 256;
 ///   (12c X Elite).
 /// - General `h_kv >= 2`: `((h_kv * 5) / 8).clamp(1, h_kv - 1)` when `nth <= 8` else
 ///   `(h_kv / 2).clamp(1, h_kv - 1)`.
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn hybrid_gpu_kvh_split(h_kv: usize, nth: usize) -> Option<usize> {
     if h_kv < 2 {
@@ -1244,7 +1244,7 @@ pub(crate) enum VkSplitPlan {
     TokenSplit { q_gpu: usize },
 }
 
-/// Auto-tune bit-exact causal token-range split `q_gpu` in `[16..=n_q - 16]` so Adreno GPU
+/// Auto-tune bit-exact causal token-range split `q_gpu` in `[align..=n_q - align]` so Adreno GPU
 /// (`[0..q_gpu)`) and Oryon CPU (`[q_gpu..n_q)`) finish at the same wall-clock instant.
 ///
 /// Causal attention FLOPs for query row `t` at position `pos0 + t` scale with `(pos0 + t + 1)`, so:
@@ -1259,12 +1259,28 @@ pub(crate) fn hybrid_gpu_token_split(
     nth: usize,
     gpu_permille_override: Option<usize>,
 ) -> Option<usize> {
-    if n_q < 64 {
-        return None;
-    }
     let permille = gpu_permille_override
         .unwrap_or(if nth <= 8 { 625 } else { 680 })
         .clamp(100, 950);
+    hybrid_gpu_token_split_aligned(n_q, pos0, permille, 16)
+}
+
+#[inline]
+fn hybrid_gpu_token_split_aligned(
+    n_q: usize,
+    pos0: usize,
+    permille: usize,
+    req_align: usize,
+) -> Option<usize> {
+    if n_q < 64 {
+        return None;
+    }
+    let align = if req_align >= 64 && n_q >= 128 {
+        64
+    } else {
+        16
+    };
+    let permille = permille.clamp(1, 999);
     let n_f = n_q as f64;
     let p_f = pos0 as f64;
     let w_total = n_f * p_f + 0.5 * n_f * (n_f + 1.0);
@@ -1273,8 +1289,10 @@ pub(crate) fn hybrid_gpu_token_split(
     let b = 2.0 * p_f + 1.0;
     let disc = (b * b + 8.0 * w_target).max(0.0);
     let q_exact = 0.5 * (-b + disc.sqrt());
-    // Align to 16 rows (clean GPU BQ=8/6 tile multiples + 4 KiB zero-copy alignment).
-    let q_aligned = (((q_exact + 8.0) as usize) & !15).clamp(16, n_q.saturating_sub(16));
+    let mask = !(align - 1);
+    let half_align = (align / 2) as f64;
+    let q_aligned =
+        (((q_exact + half_align) as usize) & mask).clamp(align, n_q.saturating_sub(align));
     if q_aligned == 0 || q_aligned >= n_q {
         None
     } else {
@@ -1325,56 +1343,185 @@ pub(crate) fn single_batch_vk_split(
     }
 }
 
+#[cfg(any(test, feature = "npu-prefill"))]
+#[inline]
+fn parse_dual_permille_env(key: &str) -> Option<usize> {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.min(1000))
+}
+
+#[cfg(any(test, feature = "npu-prefill"))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn dual_ub_gpu_token_split_with_override(
+    n_b: usize,
+    pos0_b: usize,
+    nth: usize,
+    is_dense_ffn: bool,
+    group: usize,
+    _is_q8: bool,
+    force_vk_dual_cpu: bool,
+    env_override: Option<usize>,
+) -> Option<usize> {
+    if force_vk_dual_cpu {
+        return None;
+    }
+    if let Some(p) = env_override {
+        if p == 0 {
+            return Some(0);
+        }
+        if p >= 1000 {
+            return None;
+        }
+        return hybrid_gpu_token_split_aligned(n_b, pos0_b, p, 16);
+    }
+    if n_b < VK_HYBRID_MIN_N || pos0_b + n_b < 1536 {
+        return None;
+    }
+    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 6-SP X1-85 (>8c):
+    // - MiniCPM5 (MoE / GQA=16): 850 (<=8c) / 900 (>8c) — Oryon is busy with uA MoE, so keeping
+    //   ~85% of uB attention on Adreno avoids adding serial CPU attention onto the critical path
+    //   (empirically 451.2 tok/s / 531.1 tok/s 2K chunk vs 412.1 at 550!).
+    // - Nanbeige (Dense GQA=6):  580 (<=8c) / 680 (>8c) — empirical global optimum (334 / 427 2K).
+    let permille = if !is_dense_ffn || group >= 16 {
+        if nth <= 8 {
+            850
+        } else {
+            900
+        }
+    } else if is_dense_ffn && group == 6 {
+        if nth <= 8 {
+            580
+        } else {
+            680
+        }
+    } else if nth <= 8 {
+        580
+    } else {
+        680
+    };
+    hybrid_gpu_token_split_aligned(n_b, pos0_b, permille, 16)
+}
+
 /// Decide DualPipe `uB` (`slot 1`) bit-exact token-range split (`0..q_gpu_b` on Adreno ||
 /// `q_gpu_b..n_b` on Oryon CPU right after `uA FFN` completes) for long 2K+ chunks where Adreno
-/// `uB` attention exceeds `uA FFN` time (e.g., MiniCPM5 2K: 49 ms GPU vs ~26 ms HMX; Nanbeige 2K:
-/// 66 ms GPU vs ~32 ms HMX). Returns `None` on shorter chunks (`p0 + n < 1536`) where `uB` already
-/// hides completely underneath `uA FFN`.
+/// `uB` attention exceeds `uA FFN` time. Supports `OXE_VK_DUAL_UB_PERMILLE` (`0..=1000`).
+/// Returns `None` for full-GPU (`q_gpu_b = n_b`), `Some(0)` for full-CPU override, or
+/// `Some(q_gpu_b)` with `0 < q_gpu_b < n_b`.
 #[cfg(any(test, feature = "npu-prefill"))]
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn dual_ub_gpu_token_split(
     n_b: usize,
     pos0_b: usize,
     nth: usize,
+    is_dense_ffn: bool,
+    group: usize,
+    is_q8: bool,
     force_vk_dual_cpu: bool,
 ) -> Option<usize> {
-    if force_vk_dual_cpu || n_b < VK_HYBRID_MIN_N || pos0_b + n_b < 1536 {
-        return None;
-    }
-    // Give Adreno ~76% (8c X1-45) or ~82% (12c X1-85) of `uB` causal FLOPs so Adreno runs during
-    // `uA FFN` and finishes concurrently with Oryon computing the remaining ~24% tail right after!
-    let permille = if nth <= 8 { 760 } else { 820 };
-    hybrid_gpu_token_split(n_b, pos0_b, nth, Some(permille))
+    dual_ub_gpu_token_split_with_override(
+        n_b,
+        pos0_b,
+        nth,
+        is_dense_ffn,
+        group,
+        is_q8,
+        force_vk_dual_cpu,
+        parse_dual_permille_env("OXE_VK_DUAL_UB_PERMILLE"),
+    )
 }
 
-/// Decide DualPipe `uA` (`slot 0`) Adreno GPU KV-head split in `pf_layer_dual` (`vk_dual` path).
-///
-/// On dense FFN layers with `h_kv >= 4` (e.g. Nanbeige `H_kv = 8`), HMX computes `uB QKV` so
-/// Oryon finishes `uB` unpack + `att_prep` well ahead of Adreno `uA`; splitting `uA` across
-/// Adreno (`0..gpu_kvh`) and Oryon (`gpu_kvh..h_kv`) eliminates the exposed `mt_wait(0)` stall
-/// while keeping `uB` (`slot 1`) full-GPU `0..h_kv` overlapped with `uA FFN`. On MoE layers
-/// (`MiniCPM5`, `H_kv = 2`) Oryon is already busy with `uB K,V` and MoE packing, so `uA` and `uB`
-/// remain full-GPU (`None`).
 #[cfg(any(test, feature = "npu-prefill"))]
+#[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn dual_ua_gpu_kvh_split(
-    h_kv: usize,
+pub(crate) fn dual_ua_gpu_token_split_with_override(
+    n_a: usize,
+    p0: usize,
     nth: usize,
     is_dense_ffn: bool,
-    n_a: usize,
-    n_kv_a: usize,
+    group: usize,
+    is_q8: bool,
     force_vk_dual_cpu: bool,
+    env_override: Option<usize>,
 ) -> Option<usize> {
-    if force_vk_dual_cpu
-        || !is_dense_ffn
-        || h_kv < 4
-        || n_a < VK_HYBRID_MIN_N
-        || n_kv_a < VK_HYBRID_AUTO_MIN_KV
-    {
+    if force_vk_dual_cpu {
         return None;
     }
-    hybrid_gpu_kvh_split(h_kv, nth)
+    // Align `q_gpu_a` to 64 whenever `p0 % 64 == 0 && n_a >= 128` so `(p0 + q_gpu_a) % 64 == 0`,
+    // preserving lock-free concurrent `slot 0 || slot 1` persistent Q8 KV append and F16 `share_kv`.
+    let align = if p0 % 64 == 0 && n_a >= 128 { 64 } else { 16 };
+    let _ = is_q8;
+    if let Some(p) = env_override {
+        if p == 0 {
+            return Some(0);
+        }
+        if p >= 1000 {
+            return None;
+        }
+        return hybrid_gpu_token_split_aligned(n_a, p0, p, align);
+    }
+    // On Dense FFN (Nanbeige), CPU is 100% idle during `ffn_swiglu_uB`, so 3-way HMX || GPU || CPU
+    // overlap starts at `p0 + n_a >= 512`. On MoE (MiniCPM5), `uA` already hides under `uB MoE`
+    // at 1K (`p0 + n_a < 1024`), so split `uA` once `p0 + n_a >= 1024`.
+    let min_kv_a = if is_dense_ffn {
+        VK_HYBRID_AUTO_MIN_KV
+    } else {
+        1024
+    };
+    if n_a < VK_HYBRID_MIN_N || p0 + n_a < min_kv_a {
+        return None;
+    }
+    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 6-SP X1-85 (>8c):
+    // - MiniCPM5 (MoE / GQA=16): 850 (<=8c) / 900 (>8c)
+    // - Nanbeige (Dense GQA=6):  600 (<=8c) / 720 (>8c)
+    let permille = if !is_dense_ffn || group >= 16 {
+        if nth <= 8 {
+            850
+        } else {
+            900
+        }
+    } else if is_dense_ffn && group == 6 {
+        if nth <= 8 {
+            600
+        } else {
+            720
+        }
+    } else if nth <= 8 {
+        640
+    } else {
+        760
+    };
+    hybrid_gpu_token_split_aligned(n_a, p0, permille, align)
+}
+
+/// Decide DualPipe `uA` (`slot 0`) bit-exact token-range split (`[0..q_gpu_a)` on Adreno GPU,
+/// all KV heads `0..nkv` preserving 100% zero-copy `Q`/`Out`/`Gate` and persistent Q8 KV, ||
+/// `[q_gpu_a..n_a)` on Oryon CPU). Supports `OXE_VK_DUAL_UA_PERMILLE` (`0..=1000`).
+/// Returns `None` for full-GPU (`q_gpu_a = n_a`), `Some(0)` for full-CPU override, or
+/// `Some(q_gpu_a)` with `0 < q_gpu_a < n_a`.
+#[cfg(any(test, feature = "npu-prefill"))]
+#[inline]
+pub(crate) fn dual_ua_gpu_token_split(
+    n_a: usize,
+    p0: usize,
+    nth: usize,
+    is_dense_ffn: bool,
+    group: usize,
+    is_q8: bool,
+    force_vk_dual_cpu: bool,
+) -> Option<usize> {
+    dual_ua_gpu_token_split_with_override(
+        n_a,
+        p0,
+        nth,
+        is_dense_ffn,
+        group,
+        is_q8,
+        force_vk_dual_cpu,
+        parse_dual_permille_env("OXE_VK_DUAL_UA_PERMILLE"),
+    )
 }
 
 #[cfg(test)]
@@ -1559,8 +1706,282 @@ struct CrossLayerDualState {
     /// True when layer `l`'s `uA` (`0..n_a`) already completed `attn_norm -> QKV -> att_prep`
     /// and (when Vulkan is active) already submitted Adreno `slot 0` during layer `l - 1`'s `uB FFN`.
     ua_prelaunched: bool,
-    /// True when pre-launched `uA` used Vulkan (`!force_vk_dual_cpu`) and may have `slot 0` in flight.
+    /// True when pre-launched `uA` used Vulkan (`!force_vk_dual_cpu && ua_q_gpu > 0`) and may
+    /// have `slot 0` in flight.
     ua_vk_submitted: bool,
+    /// Number of `uA` query rows `[0..ua_q_gpu)` assigned to Adreno `slot 0` (`<= n_a`).
+    ua_q_gpu: usize,
+    /// True when layer `l`'s `uA` CPU tail `[ua_q_gpu..n_a)` already executed during layer
+    /// `l - 1`'s `uB FFN` (3-way HMX || GPU || CPU overlap on dense FFN layers).
+    ua_cpu_tail_done: bool,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn f32x4x2_to_f16x8(
+    lo: core::arch::aarch64::float32x4_t,
+    hi: core::arch::aarch64::float32x4_t,
+) -> core::arch::aarch64::uint16x8_t {
+    let out: core::arch::aarch64::uint16x8_t;
+    core::arch::asm!(
+        "fcvtn  {0:v}.4h, {1:v}.4s",
+        "fcvtn2 {0:v}.8h, {2:v}.4s",
+        out(vreg) out,
+        in(vreg) lo,
+        in(vreg) hi,
+        options(pure, nomem, nostack),
+    );
+    out
+}
+
+/// Transpose & convert a block of `n_toks` tokens × `kvw` dims from row-major `f32`
+/// (`vr_base[tl * kvw + r]`) into `V^T` FP16 (`vcache_base[r * v_stride + p_start + tl]`).
+///
+/// On `aarch64`, processes 8 tokens × 8 dims (two 8×4 tiles) using NEON `vtrn` + hardware
+/// `fcvtn`/`fcvtn2` + contiguous 128-bit `vst1q_u16` stores (0-ULP bit-identical to scalar
+/// `ops::fp32_to_fp16`), with a clean batched tail for non-multiples of 8 tokens or 4 dims.
+#[inline]
+unsafe fn vt_fp32_to_fp16_block(
+    vr_base: *const f32,
+    kvw: usize,
+    vcache_base: *mut u16,
+    v_stride: usize,
+    p_start: usize,
+    n_toks: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vld1q_f32, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst1q_u16, vtrn1q_f32,
+            vtrn1q_f64, vtrn2q_f32, vtrn2q_f64,
+        };
+        #[inline(always)]
+        unsafe fn tile_8x4(vr: *const f32, kvw: usize, vc: *mut u16, v_stride: usize) {
+            let a0 = vld1q_f32(vr);
+            let a1 = vld1q_f32(vr.add(kvw));
+            let a2 = vld1q_f32(vr.add(2 * kvw));
+            let a3 = vld1q_f32(vr.add(3 * kvw));
+            let t0 = vtrn1q_f32(a0, a1);
+            let t1 = vtrn2q_f32(a0, a1);
+            let t2 = vtrn1q_f32(a2, a3);
+            let t3 = vtrn2q_f32(a2, a3);
+            let lo0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                vreinterpretq_f64_f32(t0),
+                vreinterpretq_f64_f32(t2),
+            ));
+            let lo1 = vreinterpretq_f32_f64(vtrn1q_f64(
+                vreinterpretq_f64_f32(t1),
+                vreinterpretq_f64_f32(t3),
+            ));
+            let lo2 = vreinterpretq_f32_f64(vtrn2q_f64(
+                vreinterpretq_f64_f32(t0),
+                vreinterpretq_f64_f32(t2),
+            ));
+            let lo3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                vreinterpretq_f64_f32(t1),
+                vreinterpretq_f64_f32(t3),
+            ));
+
+            let b0 = vld1q_f32(vr.add(4 * kvw));
+            let b1 = vld1q_f32(vr.add(5 * kvw));
+            let b2 = vld1q_f32(vr.add(6 * kvw));
+            let b3 = vld1q_f32(vr.add(7 * kvw));
+            let u0 = vtrn1q_f32(b0, b1);
+            let u1 = vtrn2q_f32(b0, b1);
+            let u2 = vtrn1q_f32(b2, b3);
+            let u3 = vtrn2q_f32(b2, b3);
+            let hi0 = vreinterpretq_f32_f64(vtrn1q_f64(
+                vreinterpretq_f64_f32(u0),
+                vreinterpretq_f64_f32(u2),
+            ));
+            let hi1 = vreinterpretq_f32_f64(vtrn1q_f64(
+                vreinterpretq_f64_f32(u1),
+                vreinterpretq_f64_f32(u3),
+            ));
+            let hi2 = vreinterpretq_f32_f64(vtrn2q_f64(
+                vreinterpretq_f64_f32(u0),
+                vreinterpretq_f64_f32(u2),
+            ));
+            let hi3 = vreinterpretq_f32_f64(vtrn2q_f64(
+                vreinterpretq_f64_f32(u1),
+                vreinterpretq_f64_f32(u3),
+            ));
+
+            vst1q_u16(vc, f32x4x2_to_f16x8(lo0, hi0));
+            vst1q_u16(vc.add(v_stride), f32x4x2_to_f16x8(lo1, hi1));
+            vst1q_u16(vc.add(2 * v_stride), f32x4x2_to_f16x8(lo2, hi2));
+            vst1q_u16(vc.add(3 * v_stride), f32x4x2_to_f16x8(lo3, hi3));
+        }
+
+        let n_full = n_toks & !7;
+        let kvw_8 = kvw & !7;
+        let kvw_4 = kvw & !3;
+        let mut r = 0usize;
+        while r < kvw_8 {
+            let mut tl = 0usize;
+            while tl < n_full {
+                let vr = vr_base.add(tl * kvw + r);
+                let vc = vcache_base.add(r * v_stride + p_start + tl);
+                tile_8x4(vr, kvw, vc, v_stride);
+                tile_8x4(vr.add(4), kvw, vc.add(4 * v_stride), v_stride);
+                tl += 8;
+            }
+            r += 8;
+        }
+        while r < kvw_4 {
+            let mut tl = 0usize;
+            while tl < n_full {
+                let vr = vr_base.add(tl * kvw + r);
+                let vc = vcache_base.add(r * v_stride + p_start + tl);
+                tile_8x4(vr, kvw, vc, v_stride);
+                tl += 8;
+            }
+            r += 4;
+        }
+        let rem_t = n_toks - n_full;
+        if rem_t > 0 {
+            let mut tmp = [0.0f32; 8];
+            for rr in 0..kvw_4 {
+                for (i, slot) in tmp.iter_mut().take(rem_t).enumerate() {
+                    *slot = *vr_base.add((n_full + i) * kvw + rr);
+                }
+                let dst = std::slice::from_raw_parts_mut(
+                    vcache_base.add(rr * v_stride + p_start + n_full),
+                    rem_t,
+                );
+                ops::fp32_to_fp16(&tmp[..rem_t], dst);
+            }
+        }
+        if kvw_4 < kvw {
+            let mut tmp = [0.0f32; 32];
+            for rr in kvw_4..kvw {
+                let mut tl = 0usize;
+                while tl < n_toks {
+                    let c = (n_toks - tl).min(32);
+                    for (i, slot) in tmp.iter_mut().take(c).enumerate() {
+                        *slot = *vr_base.add((tl + i) * kvw + rr);
+                    }
+                    let dst = std::slice::from_raw_parts_mut(
+                        vcache_base.add(rr * v_stride + p_start + tl),
+                        c,
+                    );
+                    ops::fp32_to_fp16(&tmp[..c], dst);
+                    tl += c;
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut tmp = [0.0f32; 32];
+        for r in 0..kvw {
+            let mut tl = 0usize;
+            while tl < n_toks {
+                let c = (n_toks - tl).min(32);
+                for (i, slot) in tmp.iter_mut().take(c).enumerate() {
+                    *slot = *vr_base.add((tl + i) * kvw + r);
+                }
+                let dst =
+                    std::slice::from_raw_parts_mut(vcache_base.add(r * v_stride + p_start + tl), c);
+                ops::fp32_to_fp16(&tmp[..c], dst);
+                tl += c;
+            }
+        }
+    }
+}
+
+/// Load interleaved `(cos, sin)` from `pf.rope[t * hd .. (t + 1) * hd]` into planar `cos[0..half]`
+/// and `sin[0..half]` via 4-wide NEON `vld2q_f32` (`half` must be a multiple of 4).
+#[cfg(all(target_arch = "aarch64", any(test, feature = "npu-prefill")))]
+#[inline(always)]
+unsafe fn rope_load_cs_neon(rope_ptr: *const f32, cos: *mut f32, sin: *mut f32, half: usize) {
+    use core::arch::aarch64::{vld2q_f32, vst1q_f32};
+    let mut ic = 0usize;
+    while ic < half {
+        let cs = vld2q_f32(rope_ptr.add(2 * ic));
+        vst1q_f32(cos.add(ic), cs.0);
+        vst1q_f32(sin.add(ic), cs.1);
+        ic += 4;
+    }
+}
+
+/// Fused 4-wide NEON NeoX split-half RoPE (`[ic, half + ic]`), writing directly to `dst_f32`
+/// and/or `dst_f16` (`half` must be a multiple of 8).
+#[cfg(all(target_arch = "aarch64", any(test, feature = "npu-prefill")))]
+#[inline(always)]
+unsafe fn rope_neox_neon_head<const WRITE_F32: bool, const WRITE_F16: bool>(
+    src: *const f32,
+    dst_f32: *mut f32,
+    dst_f16: *mut u16,
+    cos: *const f32,
+    sin: *const f32,
+    half: usize,
+) {
+    use core::arch::aarch64::{vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vst1q_f32, vst1q_u16};
+    let mut ic = 0usize;
+    while ic < half {
+        let x0a = vld1q_f32(src.add(ic));
+        let x1a = vld1q_f32(src.add(half + ic));
+        let ca = vld1q_f32(cos.add(ic));
+        let sa = vld1q_f32(sin.add(ic));
+        let y0a = vfmsq_f32(vmulq_f32(x0a, ca), sa, x1a);
+        let y1a = vfmaq_f32(vmulq_f32(x1a, ca), x0a, sa);
+
+        let x0b = vld1q_f32(src.add(ic + 4));
+        let x1b = vld1q_f32(src.add(half + ic + 4));
+        let cb = vld1q_f32(cos.add(ic + 4));
+        let sb = vld1q_f32(sin.add(ic + 4));
+        let y0b = vfmsq_f32(vmulq_f32(x0b, cb), sb, x1b);
+        let y1b = vfmaq_f32(vmulq_f32(x1b, cb), x0b, sb);
+
+        if WRITE_F32 {
+            vst1q_f32(dst_f32.add(ic), y0a);
+            vst1q_f32(dst_f32.add(ic + 4), y0b);
+            vst1q_f32(dst_f32.add(half + ic), y1a);
+            vst1q_f32(dst_f32.add(half + ic + 4), y1b);
+        }
+        if WRITE_F16 {
+            vst1q_u16(dst_f16.add(ic), f32x4x2_to_f16x8(y0a, y0b));
+            vst1q_u16(dst_f16.add(half + ic), f32x4x2_to_f16x8(y1a, y1b));
+        }
+        ic += 8;
+    }
+}
+
+/// Fused 4-wide NEON Llama interleaved-pair RoPE (`[2*ic, 2*ic + 1]`), writing directly to `dst_f32`
+/// and/or `dst_f16` (`half` must be a multiple of 4).
+#[cfg(all(target_arch = "aarch64", any(test, feature = "npu-prefill")))]
+#[inline(always)]
+unsafe fn rope_llama_neon_head<const WRITE_F32: bool, const WRITE_F16: bool>(
+    src: *const f32,
+    dst_f32: *mut f32,
+    dst_f16: *mut u16,
+    cos: *const f32,
+    sin: *const f32,
+    half: usize,
+) {
+    use core::arch::aarch64::{
+        float32x4x2_t, vaddq_f32, vld1q_f32, vld2q_f32, vmulq_f32, vst1q_u16, vst2q_f32, vsubq_f32,
+        vzip1q_f32, vzip2q_f32,
+    };
+    let mut ic = 0usize;
+    while ic < half {
+        let pair = vld2q_f32(src.add(2 * ic));
+        let c = vld1q_f32(cos.add(ic));
+        let s = vld1q_f32(sin.add(ic));
+        let y0 = vsubq_f32(vmulq_f32(pair.0, c), vmulq_f32(pair.1, s));
+        let y1 = vaddq_f32(vmulq_f32(pair.0, s), vmulq_f32(pair.1, c));
+        if WRITE_F32 {
+            vst2q_f32(dst_f32.add(2 * ic), float32x4x2_t(y0, y1));
+        }
+        if WRITE_F16 {
+            let lo = vzip1q_f32(y0, y1);
+            let hi = vzip2q_f32(y0, y1);
+            vst1q_u16(dst_f16.add(2 * ic), f32x4x2_to_f16x8(lo, hi));
+        }
+        ic += 4;
+    }
 }
 
 impl<'a> Engine<'a> {
@@ -3998,26 +4419,40 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        // V^T cache write, rows outer and this thread's tokens inner: a V^T row's positions of
-        // consecutive tokens share cache lines (32 positions each), so every line is written
-        // whole instead of 512 lines being touched once per token (aliasing sweep, hit 1). The
-        // same single-element conversion per (token, row) as before.
+        // V^T cache write in 32-position cache-line blocks (NEON 8×8 FP32->FP16 transpose on aarch64).
         if !self.kv.v8() {
-            // (blocks of 32 positions = one cache line of a V^T row)
+            #[cfg(feature = "f32-reference")]
+            let has_ref = self.f32_reference.is_some();
+            #[cfg(not(feature = "f32-reference"))]
+            let has_ref = false;
             for blk in share(pf, ts, n.div_ceil(32), 1, tid) {
                 let tr = blk * 32..((blk + 1) * 32).min(n);
-                let mut h16 = [0u16; 1];
-                for r in 0..kvw {
-                    // SAFETY: positions p0 + tr of every V^T row are owned by this thread; vr read-only.
+                if !has_ref {
+                    // SAFETY: positions `p0 + tr` of every V^T row are owned by this thread; vr read-only.
                     unsafe {
-                        let row = self.vcache.ptr_at(self.vrow(ai, r) + p0 + tr.start);
-                        for (i, t) in tr.clone().enumerate() {
-                            #[cfg(feature = "f32-reference")]
-                            if let Some(reference) = &self.f32_reference {
-                                reference.kv.put_v(ai, r, p0 + t, *pf.vr.p(t * kvw + r));
+                        vt_fp32_to_fp16_block(
+                            pf.vr.p(tr.start * kvw),
+                            kvw,
+                            self.vcache.ptr_at(self.vrow(ai, 0)),
+                            self.v_stride,
+                            p0 + tr.start,
+                            tr.len(),
+                        );
+                    }
+                } else {
+                    let mut h16 = [0u16; 1];
+                    for r in 0..kvw {
+                        // SAFETY: positions p0 + tr of every V^T row are owned by this thread; vr read-only.
+                        unsafe {
+                            let row = self.vcache.ptr_at(self.vrow(ai, r) + p0 + tr.start);
+                            for (i, t) in tr.clone().enumerate() {
+                                #[cfg(feature = "f32-reference")]
+                                if let Some(reference) = &self.f32_reference {
+                                    reference.kv.put_v(ai, r, p0 + t, *pf.vr.p(t * kvw + r));
+                                }
+                                ops::fp32_to_fp16(&[*pf.vr.p(t * kvw + r)], &mut h16);
+                                *row.add(i) = h16[0];
                             }
-                            ops::fp32_to_fp16(&[*pf.vr.p(t * kvw + r)], &mut h16);
-                            *row.add(i) = h16[0];
                         }
                     }
                 }
@@ -6205,7 +6640,43 @@ impl<'a> Engine<'a> {
 
     // ------------------------------------------------------------ Stage 2 & 3 NPU MoE + DualPipe
 
-    #[cfg(feature = "npu-prefill")]
+    /// Lazily populate head-major `pf.q16` (and `pf.q8` when `kv.k8()`) from `pf.qf` for token
+    /// range `[t_off .. t_off + n_sub)`. Invoked ONLY on the rare Adreno Vulkan GPU fault fallback
+    /// path when `pf_att_prep_range` skipped `q16`/`q8` writes for GPU-owned tokens `tl < cpu_q_start`.
+    #[cfg(any(test, feature = "npu-prefill"))]
+    fn pf_materialize_cpu_q_range(
+        &self,
+        pf: &Pf,
+        ts: &mut PfThread,
+        t_off: usize,
+        n_sub: usize,
+        tid: usize,
+    ) {
+        if n_sub == 0 {
+            return;
+        }
+        let d = &self.plan.desc;
+        let (hd, nh, nkv) = (d.head_dim, d.n_head, d.n_head_kv);
+        let (group, att_w) = (nh / nkv, nh * hd);
+        let k8 = self.kv.k8();
+        let rb = kv8::row_bytes(hd);
+        for tl in share(pf, ts, n_sub, 4, tid) {
+            let t = t_off + tl;
+            // SAFETY: `pf.qf` is read-only and token `t`'s `pf.q16`/`pf.q8` rows are owned by this thread.
+            unsafe {
+                for h in 0..nh {
+                    let qf = pf.qf.s(t * att_w + h * hd..t * att_w + (h + 1) * hd);
+                    let c = ((h / group) * pf.ub + t) * group + h % group;
+                    ops::fp32_to_fp16(qf, pf.q16.s(c * hd..(c + 1) * hd));
+                    if k8 {
+                        kv8::quant_row(qf, pf.q8.s(c * rb..(c + 1) * rb));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "npu-prefill"))]
     #[allow(clippy::too_many_arguments)]
     fn pf_att_prep_range(
         &self,
@@ -6216,6 +6687,7 @@ impl<'a> Engine<'a> {
         n_sub: usize,
         p0_sub: usize,
         tid: usize,
+        cpu_q_start: usize,
     ) {
         let d = &self.plan.desc;
         let lt = &self.plan.layers[l];
@@ -6232,80 +6704,243 @@ impl<'a> Engine<'a> {
         let (group, att_w, kvw, eps) = (nh / nkv, nh * hd, nkv * hd, d.rms_eps);
         let ai = self.att_index[l];
         let kv_len = nkv * self.n_ctx * hd;
+        let k8 = self.kv.k8();
+        let v8 = self.kv.v8();
+        let rb = kv8::row_bytes(hd);
         let wqn = q_norm.map(|id| self.ws.get(id).f32_slice());
         let wkn = k_norm.map(|id| self.ws.get(id).f32_slice());
-        for tl in share(pf, ts, n_sub, 2, tid) {
-            let t = t_off + tl;
-            let pos = p0_sub + tl;
-            // SAFETY: token `t` / position `pos` rows are owned by this thread.
-            unsafe {
-                let cache = pf.rope.s(t * hd..(t + 1) * hd);
-                for h in 0..nh {
-                    let src = if gate.is_some() || !d.has_attn_gate {
-                        pf.qkv.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
-                    } else {
-                        pf.qkv
-                            .s(t * 2 * att_w + h * 2 * hd..t * 2 * att_w + h * 2 * hd + hd)
-                    };
-                    let qn = &mut ts.tmpn[..hd];
-                    if let Some(wqn) = wqn {
-                        ops::rms_norm_mul(src, wqn, qn, eps);
-                    } else {
-                        qn.copy_from_slice(src);
-                    }
-                    super::apply_rope_inplace(qn, d.n_rot, cache, d.rope_neox);
-                    pf.qf
-                        .s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
-                        .copy_from_slice(qn);
-                    let c = ((h / group) * pf.ub + t) * group + h % group;
-                    ops::fp32_to_fp16(qn, pf.q16.s(c * hd..(c + 1) * hd));
-                    if self.kv.k8() {
-                        let rb = kv8::row_bytes(hd);
-                        kv8::quant_row(qn, pf.q8.s(c * rb..(c + 1) * rb));
-                    }
-                }
-                for kvh in 0..nkv {
-                    let src = pf.kr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
-                    let kn = &mut ts.tmpn[..hd];
-                    if let Some(wkn) = wkn {
-                        ops::rms_norm_mul(src, wkn, kn, eps);
-                    } else {
-                        kn.copy_from_slice(src);
-                    }
-                    super::apply_rope_inplace(kn, d.n_rot, cache, d.rope_neox);
-                    if self.kv.k8() {
-                        let at = self.k8row(ai, kvh, pos);
-                        kv8::quant_row(kn, self.kcache8.at(at..at + kv8::row_bytes(hd)));
-                    } else {
-                        let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
-                        ops::fp32_to_fp16(kn, self.kcache.at(at..at + hd));
-                    }
-                }
-                if self.kv.v8() {
-                    for kvh in 0..nkv {
-                        let at = self.v8row(ai, kvh, pos);
-                        kv8::quant_row(
-                            pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
-                            self.vcache8.at(at..at + kv8::row_bytes(hd)),
+
+        #[cfg(target_arch = "aarch64")]
+        let fast_neon_rope = wqn.is_none()
+            && wkn.is_none()
+            && d.n_rot == hd
+            && hd % 16 == 0
+            && hd <= 256
+            && d.rope_sections[3] == 0
+            && (gate.is_some() || !d.has_attn_gate);
+        #[cfg(not(target_arch = "aarch64"))]
+        let fast_neon_rope = false;
+
+        #[cfg(target_arch = "aarch64")]
+        if fast_neon_rope {
+            const ROPE_CHUNK: usize = 32;
+            let half = hd / 2;
+            let chunk = if n_sub >= pf.nth * ROPE_CHUNK {
+                ROPE_CHUNK
+            } else {
+                ROPE_CHUNK.min((n_sub / pf.nth.max(1)).max(8))
+            };
+            let n_chunks = n_sub.div_ceil(chunk);
+            for cidx in share(pf, ts, n_chunks, 1, tid) {
+                let tl_start = cidx * chunk;
+                let tl_end = (tl_start + chunk).min(n_sub);
+                let mut cos_v = [0.0f32; 128];
+                let mut sin_v = [0.0f32; 128];
+                // SAFETY: chunk tokens `[tl_start..tl_end)` are owned exclusively by this thread;
+                // `pf.rope` is read-only and holds `hd` interleaved `(cos, sin)` floats per token.
+                unsafe {
+                    for tl in tl_start..tl_end {
+                        let t = t_off + tl;
+                        let pos = p0_sub + tl;
+                        let need_cpu_q = tl >= cpu_q_start;
+                        rope_load_cs_neon(
+                            pf.rope.p(t * hd),
+                            cos_v.as_mut_ptr(),
+                            sin_v.as_mut_ptr(),
+                            half,
                         );
+                        let q_src_base = pf.qkv.p(t * att_w);
+                        let q_dst_base = pf.qf.p(t * att_w);
+                        for h in 0..nh {
+                            let src = q_src_base.add(h * hd);
+                            let dst = q_dst_base.add(h * hd);
+                            if need_cpu_q {
+                                let c = ((h / group) * pf.ub + t) * group + h % group;
+                                let q16_ptr = pf.q16.p(c * hd);
+                                if d.rope_neox {
+                                    rope_neox_neon_head::<true, true>(
+                                        src,
+                                        dst,
+                                        q16_ptr,
+                                        cos_v.as_ptr(),
+                                        sin_v.as_ptr(),
+                                        half,
+                                    );
+                                } else {
+                                    rope_llama_neon_head::<true, true>(
+                                        src,
+                                        dst,
+                                        q16_ptr,
+                                        cos_v.as_ptr(),
+                                        sin_v.as_ptr(),
+                                        half,
+                                    );
+                                }
+                                if k8 {
+                                    let qf_s = std::slice::from_raw_parts(dst, hd);
+                                    kv8::quant_row(qf_s, pf.q8.s(c * rb..(c + 1) * rb));
+                                }
+                            } else if d.rope_neox {
+                                rope_neox_neon_head::<true, false>(
+                                    src,
+                                    dst,
+                                    std::ptr::null_mut(),
+                                    cos_v.as_ptr(),
+                                    sin_v.as_ptr(),
+                                    half,
+                                );
+                            } else {
+                                rope_llama_neon_head::<true, false>(
+                                    src,
+                                    dst,
+                                    std::ptr::null_mut(),
+                                    cos_v.as_ptr(),
+                                    sin_v.as_ptr(),
+                                    half,
+                                );
+                            }
+                        }
+                        let k_src_base = pf.kr.p(t * kvw);
+                        for kvh in 0..nkv {
+                            let src = k_src_base.add(kvh * hd);
+                            if k8 {
+                                let kn_ptr = ts.tmpn.as_mut_ptr();
+                                if d.rope_neox {
+                                    rope_neox_neon_head::<true, false>(
+                                        src,
+                                        kn_ptr,
+                                        std::ptr::null_mut(),
+                                        cos_v.as_ptr(),
+                                        sin_v.as_ptr(),
+                                        half,
+                                    );
+                                } else {
+                                    rope_llama_neon_head::<true, false>(
+                                        src,
+                                        kn_ptr,
+                                        std::ptr::null_mut(),
+                                        cos_v.as_ptr(),
+                                        sin_v.as_ptr(),
+                                        half,
+                                    );
+                                }
+                                let at = self.k8row(ai, kvh, pos);
+                                kv8::quant_row(&ts.tmpn[..hd], self.kcache8.at(at..at + rb));
+                            } else {
+                                let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
+                                let k16_ptr = self.kcache.ptr_at(at);
+                                if d.rope_neox {
+                                    rope_neox_neon_head::<false, true>(
+                                        src,
+                                        std::ptr::null_mut(),
+                                        k16_ptr,
+                                        cos_v.as_ptr(),
+                                        sin_v.as_ptr(),
+                                        half,
+                                    );
+                                } else {
+                                    rope_llama_neon_head::<false, true>(
+                                        src,
+                                        std::ptr::null_mut(),
+                                        k16_ptr,
+                                        cos_v.as_ptr(),
+                                        sin_v.as_ptr(),
+                                        half,
+                                    );
+                                }
+                            }
+                        }
+                        if v8 {
+                            for kvh in 0..nkv {
+                                let at = self.v8row(ai, kvh, pos);
+                                kv8::quant_row(
+                                    pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
+                                    self.vcache8.at(at..at + rb),
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
-        // V^T cache write in 32-position cache-line blocks (FP16 V only).
-        if !self.kv.v8() {
-            for blk in share(pf, ts, n_sub.div_ceil(32), 1, tid) {
-                let tr = blk * 32..((blk + 1) * 32).min(n_sub);
-                let mut h16 = [0u16; 1];
-                for r in 0..kvw {
-                    // SAFETY: positions `p0_sub + tr` of every V^T row are owned by this thread.
-                    unsafe {
-                        let row = self.vcache.ptr_at(self.vrow(ai, r) + p0_sub + tr.start);
-                        for (i, tl) in tr.clone().enumerate() {
-                            ops::fp32_to_fp16(&[*pf.vr.p((t_off + tl) * kvw + r)], &mut h16);
-                            *row.add(i) = h16[0];
+
+        if !fast_neon_rope {
+            for tl in share(pf, ts, n_sub, 2, tid) {
+                let t = t_off + tl;
+                let pos = p0_sub + tl;
+                let need_cpu_q = tl >= cpu_q_start;
+                // SAFETY: token `t` / position `pos` rows are owned by this thread.
+                unsafe {
+                    let cache = pf.rope.s(t * hd..(t + 1) * hd);
+                    for h in 0..nh {
+                        let src = if gate.is_some() || !d.has_attn_gate {
+                            pf.qkv.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
+                        } else {
+                            pf.qkv
+                                .s(t * 2 * att_w + h * 2 * hd..t * 2 * att_w + h * 2 * hd + hd)
+                        };
+                        let qn = &mut ts.tmpn[..hd];
+                        if let Some(wqn) = wqn {
+                            ops::rms_norm_mul(src, wqn, qn, eps);
+                        } else {
+                            qn.copy_from_slice(src);
+                        }
+                        super::apply_rope_inplace(qn, d.n_rot, cache, d.rope_neox);
+                        pf.qf
+                            .s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
+                            .copy_from_slice(qn);
+                        if need_cpu_q {
+                            let c = ((h / group) * pf.ub + t) * group + h % group;
+                            ops::fp32_to_fp16(qn, pf.q16.s(c * hd..(c + 1) * hd));
+                            if k8 {
+                                kv8::quant_row(qn, pf.q8.s(c * rb..(c + 1) * rb));
+                            }
                         }
                     }
+                    for kvh in 0..nkv {
+                        let src = pf.kr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
+                        let kn = &mut ts.tmpn[..hd];
+                        if let Some(wkn) = wkn {
+                            ops::rms_norm_mul(src, wkn, kn, eps);
+                        } else {
+                            kn.copy_from_slice(src);
+                        }
+                        super::apply_rope_inplace(kn, d.n_rot, cache, d.rope_neox);
+                        if k8 {
+                            let at = self.k8row(ai, kvh, pos);
+                            kv8::quant_row(kn, self.kcache8.at(at..at + rb));
+                        } else {
+                            let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
+                            ops::fp32_to_fp16(kn, self.kcache.at(at..at + hd));
+                        }
+                    }
+                    if v8 {
+                        for kvh in 0..nkv {
+                            let at = self.v8row(ai, kvh, pos);
+                            kv8::quant_row(
+                                pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
+                                self.vcache8.at(at..at + rb),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // V^T cache write in 32-position cache-line blocks using NEON 8×8 FP32->FP16 transpose (FP16 V only).
+        if !v8 {
+            for blk in share(pf, ts, n_sub.div_ceil(32), 1, tid) {
+                let tr = blk * 32..((blk + 1) * 32).min(n_sub);
+                // SAFETY: positions `p0_sub + tr` of every V^T row are owned by this thread.
+                unsafe {
+                    vt_fp32_to_fp16_block(
+                        pf.vr.p((t_off + tr.start) * kvw),
+                        kvw,
+                        self.vcache.ptr_at(self.vrow(ai, 0)),
+                        self.v_stride,
+                        p0_sub + tr.start,
+                        tr.len(),
+                    );
                 }
             }
         }
@@ -7780,8 +8415,10 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Wave 9 (W9-2): Cross-layer helper — run `uA att_prep` for `l_target` and async-launch
-    /// Adreno `slot 0` (`0..nkv`, `[0..n_a)`) so `uA Attn(l_target)` overlaps `uB FFN(l_target - 1)`.
+    /// Wave 9 (W9-2) + v0.5.13 Track 1B: Run `uA att_prep` for `l_target` (skipping `q16`/`q8`
+    /// for GPU-owned `[0..q_gpu_a)`) and async-launch Adreno `slot 0` (`0..nkv`, `[0..q_gpu_a)`).
+    /// Used both for cross-layer prelaunch (`uA Attn(l+1) || uB FFN(l)`) and layer-0 `!ua_was_prelaunched`.
+    /// Returns `(q_gpu_a, ua_prepared)` — both identical across all worker threads.
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
     fn pf_dual_launch_ua_vk_slot0(
@@ -7794,7 +8431,7 @@ impl<'a> Engine<'a> {
         n_a: usize,
         p0: usize,
         force_vk_dual_cpu: bool,
-    ) {
+    ) -> (usize, bool) {
         let d = &self.plan.desc;
         let (tid, nth) = (ctx.tid, pf.nth);
         let (hd, nh, nkv) = (d.head_dim, d.n_head, d.n_head_kv);
@@ -7806,6 +8443,19 @@ impl<'a> Engine<'a> {
         let kv_len = nkv * n_ctx * hd;
         let rb = kv8::row_bytes(hd);
         let kv_gen = self.kv_gen.load(Acquire);
+        let is_dense_target = matches!(self.plan.layers[l_target].ffn, Ffn::Dense(_));
+        let q_gpu_a = dual_ua_gpu_token_split(
+            n_a,
+            p0,
+            nth,
+            is_dense_target,
+            nh / nkv,
+            is_q8,
+            force_vk_dual_cpu,
+        )
+        .unwrap_or(n_a);
+        let use_vk_a = !force_vk_dual_cpu && q_gpu_a > 0;
+        let cpu_q_start = if use_vk_a { q_gpu_a } else { 0 };
         let gate_a = if d.has_attn_gate {
             Some(crate::vk_attn::VkGateInput::contiguous(
                 pf.qkv.p(pf.ub * att_w),
@@ -7815,8 +8465,8 @@ impl<'a> Engine<'a> {
             None
         };
         let prep_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-        self.pf_att_prep_range(pf, ts, l_target, 0, n_a, p0, tid);
-        if !force_vk_dual_cpu && tid == 0 {
+        self.pf_att_prep_range(pf, ts, l_target, 0, n_a, p0, tid, cpu_q_start);
+        if use_vk_a && tid == 0 {
             let zc_hints_a = Some(crate::vk_attn::VkMtZeroCopyHints {
                 q_f32: pf.qf.p(0),
                 k_f16: if !is_q8 {
@@ -7846,15 +8496,13 @@ impl<'a> Engine<'a> {
                 kv_gen,
             });
             unsafe {
-                crate::vk_attn::mt_prepare_head_range(
+                crate::vk_attn::mt_prepare(
                     0,
                     is_q8,
-                    n_a,
+                    q_gpu_a,
                     nh,
                     nkv,
-                    0,
-                    nkv,
-                    p0 + n_a,
+                    p0 + q_gpu_a,
                     p0 + n,
                     p0,
                     scale,
@@ -7877,19 +8525,18 @@ impl<'a> Engine<'a> {
                 None,
             );
         }
-        if !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0) {
+        let ua_prepared = use_vk_a && crate::vk_attn::mt_slot_ok(0);
+        if ua_prepared {
             let st_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
             unsafe {
                 if !is_q8 {
-                    crate::vk_attn::mt_stage_f16_vt_heads(
+                    crate::vk_attn::mt_stage_f16_vt(
                         0,
-                        n_a,
+                        q_gpu_a,
                         nh,
                         nkv,
                         0,
-                        nkv,
-                        0,
-                        p0 + n_a,
+                        p0 + q_gpu_a,
                         pf.qf.p(0),
                         self.kcache.ptr_at(ai * kv_len),
                         n_ctx * hd,
@@ -7900,15 +8547,13 @@ impl<'a> Engine<'a> {
                         nth,
                     );
                 } else {
-                    crate::vk_attn::mt_stage_q8_heads(
+                    crate::vk_attn::mt_stage_q8(
                         0,
-                        n_a,
+                        q_gpu_a,
                         nh,
                         nkv,
                         0,
-                        nkv,
-                        0,
-                        p0 + n_a,
+                        p0 + q_gpu_a,
                         pf.qf.p(0),
                         self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
                         n_ctx * rb,
@@ -7930,7 +8575,7 @@ impl<'a> Engine<'a> {
                     l_target,
                     s0,
                     dur,
-                    None,
+                    Some(format!("\"q_gpu_a\":{q_gpu_a}")),
                 );
             }
             if tid == 0 {
@@ -7941,6 +8586,54 @@ impl<'a> Engine<'a> {
                     crate::vk_attn::mt_submit(0);
                 }
             }
+        }
+        (q_gpu_a, ua_prepared)
+    }
+
+    /// Run Oryon CPU attention tail `[q_gpu_a..n_a)` for DualPipe `uA` of `l_target` and record
+    /// the `cpu_attn_uA_tail` span in `OXE_PF_TRACE`.
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_dual_run_ua_cpu_tail(
+        &self,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l_target: usize,
+        q_gpu_a: usize,
+        n_a: usize,
+        p0: usize,
+        fa2_a: bool,
+        lub: usize,
+        tid: usize,
+    ) {
+        let n_cpu_a = n_a - q_gpu_a;
+        if n_cpu_a == 0 {
+            return;
+        }
+        let n_ctx = self.n_ctx;
+        let cpu_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+        self.pf_attention_tiled_range(
+            pf,
+            ts,
+            l_target,
+            q_gpu_a,
+            n_cpu_a,
+            p0 + q_gpu_a,
+            tid,
+            fa2_a,
+            |t| padded_n_kv(p0 + (((q_gpu_a + t) / lub + 1) * lub).min(n_a) - 1, n_ctx),
+        );
+        if let (Some(tr), Some(c0)) = (pf_tracer_mut(pf, tid), cpu_t0) {
+            let dur = tr.now_us() - c0;
+            tr.record_span(
+                "cpu_attn_uA_tail",
+                "cpu",
+                PF_TRACE_LANE_CPU,
+                l_target,
+                c0,
+                dur,
+                Some(format!("\"q_cpu_a\":{n_cpu_a}")),
+            );
         }
     }
 
@@ -8107,7 +8800,17 @@ impl<'a> Engine<'a> {
                 && vk_mode.should_try(p0 + n, hd, nh / nkv, vk_allow_auto));
 
         // Consume cross-layer pre-launched `uA` state (set by layer `l - 1`'s `uB FFN`).
+        if cross.ua_prelaunched && !vk_dual {
+            if tid == 0 && cross.ua_vk_submitted && crate::vk_attn::mt_slot_ok(0) {
+                unsafe {
+                    crate::vk_attn::mt_wait(0);
+                }
+            }
+            ctx.barrier();
+        }
         let ua_was_prelaunched = cross.ua_prelaunched && vk_dual;
+        let ua_prelaunched_q_gpu = cross.ua_q_gpu;
+        let ua_cpu_tail_done = ua_was_prelaunched && cross.ua_cpu_tail_done;
         *cross = CrossLayerDualState::default();
 
         let sub_b_qg = if ua_was_prelaunched {
@@ -8258,26 +8961,29 @@ impl<'a> Engine<'a> {
         };
 
         // ---- Overlap 2 & 3: Tri-Heterogeneous (Adreno GPU + Hexagon HMX + Oryon CPU) ----
+        let is_dense_ffn = matches!(lt.ffn, Ffn::Dense(_));
+        let is_q8_kv = matches!(self.kv, KvType::KV8);
         let q_gpu_b = if vk_dual {
-            dual_ub_gpu_token_split(n_b, p0 + n_a, nth, force_vk_dual_cpu).unwrap_or(n_b)
+            dual_ub_gpu_token_split(
+                n_b,
+                p0 + n_a,
+                nth,
+                is_dense_ffn,
+                nh / nkv,
+                is_q8_kv,
+                force_vk_dual_cpu,
+            )
+            .unwrap_or(n_b)
         } else {
             n_b
         };
         let sub_a_out = if vk_dual {
-            let is_q8 = matches!(self.kv, KvType::KV8);
+            let is_q8 = is_q8_kv;
             let scale = 1.0 / (hd as f32).sqrt();
             let ai = self.att_index[l];
             let kv_len = nkv * n_ctx * hd;
             let rb = kv8::row_bytes(hd);
             let kv_gen = self.kv_gen.load(Acquire);
-            let gate_a = if d.has_attn_gate {
-                Some(crate::vk_attn::VkGateInput::contiguous(
-                    pf.qkv.p(pf.ub * att_w),
-                    nh,
-                ))
-            } else {
-                None
-            };
             let gate_b = if d.has_attn_gate {
                 Some(crate::vk_attn::VkGateInput::contiguous(
                     pf.qkv.p((pf.ub + n_a) * att_w),
@@ -8288,135 +8994,13 @@ impl<'a> Engine<'a> {
             };
 
             // Step A1: If `uA` was NOT pre-launched by layer `l - 1`, run `uA att_prep` and
-            // async-launch Adreno `uA` (`slot 0`) now while HMX runs `uB QKV`!
-            let gpu_kvh_a = if ua_was_prelaunched {
-                nkv
+            // async-launch Adreno `uA` (`slot 0`, token-split `[0..q_gpu_a)`) while HMX runs `uB QKV`!
+            let q_gpu_a = if ua_was_prelaunched {
+                ua_prelaunched_q_gpu
             } else {
-                dual_ua_gpu_kvh_split(
-                    nkv,
-                    nth,
-                    matches!(lt.ffn, Ffn::Dense(_)),
-                    n_a,
-                    p0 + n_a,
-                    force_vk_dual_cpu,
-                )
-                .unwrap_or(nkv)
+                self.pf_dual_launch_ua_vk_slot0(ctx, pf, ts, l, n, n_a, p0, force_vk_dual_cpu)
+                    .0
             };
-            let ua_hybrid = gpu_kvh_a < nkv;
-            if !ua_was_prelaunched {
-                let prep_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-                self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
-                if !force_vk_dual_cpu && tid == 0 {
-                    let zc_hints_a = Some(crate::vk_attn::VkMtZeroCopyHints {
-                        q_f32: pf.qf.p(0),
-                        k_f16: if !is_q8 {
-                            self.kcache.ptr_at(ai * kv_len)
-                        } else {
-                            std::ptr::null()
-                        },
-                        k_head_stride: n_ctx * hd,
-                        vt_f16: if !is_q8 {
-                            self.vcache.ptr_at(self.vrow(ai, 0))
-                        } else {
-                            std::ptr::null()
-                        },
-                        v_stride: self.v_stride,
-                        gate: gate_a,
-                        out_f32: pf.o.p(0),
-                        k8_base: if is_q8 {
-                            self.kcache8.ptr_at(self.k8row(ai, 0, 0))
-                        } else {
-                            std::ptr::null()
-                        },
-                        v8_base: if is_q8 {
-                            self.vcache8.ptr_at(self.v8row(ai, 0, 0))
-                        } else {
-                            std::ptr::null()
-                        },
-                        kv_gen,
-                    });
-                    unsafe {
-                        crate::vk_attn::mt_prepare_head_range(
-                            0,
-                            is_q8,
-                            n_a,
-                            nh,
-                            nkv,
-                            0,
-                            gpu_kvh_a,
-                            p0 + n_a,
-                            p0 + n,
-                            p0,
-                            scale,
-                            d.has_attn_gate,
-                            false,
-                            zc_hints_a,
-                        );
-                    }
-                }
-                ctx.barrier(); // uA K/V cache writes + slot 0 prepare complete!
-                if let (Some(tr), Some(p_t0)) = (pf_tracer_mut(pf, tid), prep_t0) {
-                    let dur = tr.now_us() - p_t0;
-                    tr.record_span("att_prep_uA", "cpu", PF_TRACE_LANE_CPU, l, p_t0, dur, None);
-                }
-                if !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0) {
-                    let st_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-                    unsafe {
-                        if !is_q8 {
-                            crate::vk_attn::mt_stage_f16_vt_heads(
-                                0,
-                                n_a,
-                                nh,
-                                nkv,
-                                0,
-                                gpu_kvh_a,
-                                0,
-                                p0 + n_a,
-                                pf.qf.p(0),
-                                self.kcache.ptr_at(ai * kv_len),
-                                n_ctx * hd,
-                                self.vcache.ptr_at(self.vrow(ai, 0)),
-                                self.v_stride,
-                                gate_a,
-                                tid,
-                                nth,
-                            );
-                        } else {
-                            crate::vk_attn::mt_stage_q8_heads(
-                                0,
-                                n_a,
-                                nh,
-                                nkv,
-                                0,
-                                gpu_kvh_a,
-                                0,
-                                p0 + n_a,
-                                pf.qf.p(0),
-                                self.kcache8.ptr_at(self.k8row(ai, 0, 0)),
-                                n_ctx * rb,
-                                self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
-                                n_ctx * rb,
-                                gate_a,
-                                tid,
-                                nth,
-                            );
-                        }
-                    }
-                    ctx.barrier();
-                    if let (Some(tr), Some(s0)) = (pf_tracer_mut(pf, tid), st_t0) {
-                        let dur = tr.now_us() - s0;
-                        tr.record_span("vk_stage_uA", "cpu", PF_TRACE_LANE_CPU, l, s0, dur, None);
-                    }
-                    if tid == 0 {
-                        if let Some(tr) = pf_tracer_mut(pf, tid) {
-                            tr.mark_gpu_submit(0, l, "vk_attn_uA");
-                        }
-                        unsafe {
-                            crate::vk_attn::mt_submit(0);
-                        }
-                    }
-                }
-            }
 
             // Step A2 (CONCURRENT with Adreno uA attention AND HMX uB Q(+gate/+K+V)!):
             // Oryon CPU computes uB attn_k,v (if !batch_qkv), unpacks HMX uB, and runs uB att_prep!
@@ -8570,17 +9154,20 @@ impl<'a> Engine<'a> {
                 }
                 ctx.barrier();
             }
+            let use_vk_b = !force_vk_dual_cpu && q_gpu_b > 0;
+            let cpu_q_start_b = if use_vk_b { q_gpu_b } else { 0 };
             let prep_b_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-            self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
+            self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, cpu_q_start_b);
 
             // Step B1: async-launch Adreno uB (slot 1, fused attn_gate) right behind uA!
             // On 2K+ chunks where `q_gpu_b < n_b`, Adreno computes `[0..q_gpu_b)` of `uB`
             // concurrently with `uA FFN`, and Oryon finishes `[q_gpu_b..n_b)` right after `uA FFN`!
+            let n_kv_a_gpu = p0 + q_gpu_a;
             let n_kv_b_gpu = p0 + n_a + q_gpu_b;
             let share_kv =
-                !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0) && (p0 + n_a) % 64 == 0;
-            let kv_begin_b = if share_kv { p0 + n_a } else { 0 };
-            if !force_vk_dual_cpu && tid == 0 {
+                use_vk_b && q_gpu_a > 0 && crate::vk_attn::mt_slot_ok(0) && n_kv_a_gpu % 64 == 0;
+            let kv_begin_b = if share_kv { n_kv_a_gpu } else { 0 };
+            if use_vk_b && tid == 0 {
                 let zc_hints_b = Some(crate::vk_attn::VkMtZeroCopyHints {
                     q_f32: pf.qf.p(n_a * att_w),
                     k_f16: if !is_q8 {
@@ -8631,7 +9218,7 @@ impl<'a> Engine<'a> {
                 let dur = tr.now_us() - pb0;
                 tr.record_span("att_prep_uB", "cpu", PF_TRACE_LANE_CPU, l, pb0, dur, None);
             }
-            if !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(1) {
+            if use_vk_b && crate::vk_attn::mt_slot_ok(1) {
                 let st_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
                 unsafe {
                     if !is_q8 {
@@ -8693,79 +9280,46 @@ impl<'a> Engine<'a> {
                 }
             }
 
-            // Step A3: Wait Adreno `uA` (slot 0 — already finished if pre-launched!) -> copy `pf.o[0..n_a]`
-            // -> launch HMX `uA attn_output` (`act[0]`).
-            let ua_vk_ok = !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(0);
-            if ua_vk_ok && ua_hybrid {
-                self.pf_attention_tiled_head_range(
-                    pf,
-                    ts,
-                    l,
-                    0,
-                    n_a,
-                    p0,
-                    tid,
-                    fa2_a,
-                    gpu_kvh_a..nkv,
-                    |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx),
-                );
-                if tid == 0 {
-                    unsafe {
-                        crate::vk_attn::mt_wait(0);
-                    }
-                    if let Some(tr) = pf_tracer_mut(pf, tid) {
-                        tr.mark_gpu_wait(0, Some(format!("\"gpu_kvh_a\":{gpu_kvh_a}")));
-                    }
+            // Step A3: If `cpu_attn_uA_tail[q_gpu_a..n_a)` has not run yet (MoE FFN or layer 0),
+            // run it now right after `mt_submit(1)` while Adreno finishes `slot 0` (`[0..q_gpu_a)`),
+            // then wait Adreno `uA` (slot 0) -> copy `pf.o[0..q_gpu_a)` -> launch HMX `uA attn_output`.
+            let ua_vk_ok = !force_vk_dual_cpu && q_gpu_a > 0 && crate::vk_attn::mt_slot_ok(0);
+            let mut ua_tail_done = ua_cpu_tail_done;
+            if !ua_tail_done && (ua_vk_ok || q_gpu_a == 0) && q_gpu_a < n_a {
+                self.pf_dual_run_ua_cpu_tail(pf, ts, l, q_gpu_a, n_a, p0, fa2_a, lub, tid);
+                ua_tail_done = true;
+            }
+            if ua_vk_ok && tid == 0 {
+                unsafe {
+                    crate::vk_attn::mt_wait(0);
                 }
-                ctx.barrier();
-                if crate::vk_attn::mt_slot_ok(0) {
-                    unsafe {
-                        crate::vk_attn::mt_copy_out_heads(
-                            0,
-                            n_a,
-                            nh,
-                            nkv,
-                            0,
-                            gpu_kvh_a,
-                            pf.o.p(0),
-                            tid,
-                            nth,
-                        );
-                    }
-                } else {
-                    self.pf_attention_tiled_head_range(
-                        pf,
-                        ts,
-                        l,
+                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                    tr.mark_gpu_wait(
                         0,
-                        n_a,
-                        p0,
-                        tid,
-                        fa2_a,
-                        0..gpu_kvh_a,
-                        |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx),
+                        Some(format!(
+                            "\"q_gpu_a\":{q_gpu_a},\"prelaunched\":{}",
+                            usize::from(ua_was_prelaunched)
+                        )),
                     );
                 }
-            } else {
-                if ua_vk_ok && tid == 0 {
-                    unsafe {
-                        crate::vk_attn::mt_wait(0);
-                    }
-                    if let Some(tr) = pf_tracer_mut(pf, tid) {
-                        tr.mark_gpu_wait(
-                            0,
-                            Some(format!(
-                                "\"prelaunched\":{}",
-                                usize::from(ua_was_prelaunched)
-                            )),
-                        );
-                    }
+            }
+            ctx.barrier();
+            if ua_vk_ok && crate::vk_attn::mt_slot_ok(0) {
+                unsafe {
+                    crate::vk_attn::mt_copy_out(0, q_gpu_a, nh, nkv, pf.o.p(0), tid, nth);
                 }
-                ctx.barrier();
-                if ua_vk_ok && crate::vk_attn::mt_slot_ok(0) {
-                    unsafe {
-                        crate::vk_attn::mt_copy_out(0, n_a, nh, nkv, pf.o.p(0), tid, nth);
-                    }
+            } else if q_gpu_a > 0 {
+                if !force_vk_dual_cpu {
+                    // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_a)`; materialize lazily now.
+                    self.pf_materialize_cpu_q_range(pf, ts, 0, q_gpu_a, tid);
+                    ctx.barrier();
+                }
+                if ua_tail_done {
+                    // CPU already computed `[q_gpu_a..n_a)`; fill only `[0..q_gpu_a)`.
+                    let fa2_ag = pf.fa2 && padded_n_kv(p0 + q_gpu_a - 1, n_ctx) > pf.cap;
+                    self.pf_attention_tiled_range(pf, ts, l, 0, q_gpu_a, p0, tid, fa2_ag, |t| {
+                        padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                    });
                 } else {
                     self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
                         padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
@@ -8792,7 +9346,7 @@ impl<'a> Engine<'a> {
             }
         } else {
             // ---- Overlap 2: HMX uB Q(+gate/+K+V) || CPU uA att_prep + uA pf_attention_tiled + (uB K,V if !batch_qkv) + pack uA attn_output (act[0]) ----
-            self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid);
+            self.pf_att_prep_range(pf, ts, l, 0, n_a, p0, tid, 0);
             if !use_batch_qkv {
                 let op_kb = self.dense_cpu_at(
                     pf,
@@ -8959,7 +9513,7 @@ impl<'a> Engine<'a> {
             };
 
             // ---- Overlap 3: HMX uA attn_output || CPU uB att_prep + uB pf_attention_tiled + pack uB attn_output (act[1]) ----
-            self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid);
+            self.pf_att_prep_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, 0);
             ctx.barrier(); // uB K/V cache writes complete (uA already complete above!)
             self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
                 padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
@@ -9002,9 +9556,9 @@ impl<'a> Engine<'a> {
         // concurrently while Adreno finishes `[0..q_gpu_b)`, then wait Adreno uB (slot 1) -> copy
         // GPU rows -> pack HMX uB attn_output into act[1].
         let finish_vk_b_and_pack_out = |ctx: &mut Ctx, ts: &mut PfThread| {
-            let ub_vk_ok = !force_vk_dual_cpu && crate::vk_attn::mt_slot_ok(1);
+            let ub_vk_ok = !force_vk_dual_cpu && q_gpu_b > 0 && crate::vk_attn::mt_slot_ok(1);
             let ub_token_split = ub_vk_ok && q_gpu_b < n_b;
-            if ub_token_split {
+            if ub_token_split || (!ub_vk_ok && q_gpu_b == 0) {
                 let cpu_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
                 let n_cpu_b = n_b - q_gpu_b;
                 self.pf_attention_tiled_range(
@@ -9049,24 +9603,31 @@ impl<'a> Engine<'a> {
                 unsafe {
                     crate::vk_attn::mt_copy_out(1, q_gpu_b, nh, nkv, pf.o.p(n_a * att_w), tid, nth);
                 }
-            } else if ub_token_split {
-                // GPU failed mid-flight: CPU already computed `[q_gpu_b..n_b)`, so fill `[0..q_gpu_b)`.
-                let fa2_bg = pf.fa2 && padded_n_kv(p0 + n_a + q_gpu_b - 1, n_ctx) > pf.cap;
-                self.pf_attention_tiled_range(
-                    pf,
-                    ts,
-                    l,
-                    n_a,
-                    q_gpu_b,
-                    p0 + n_a,
-                    tid,
-                    fa2_bg,
-                    |t| padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx),
-                );
-            } else {
-                self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
-                    padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
-                });
+            } else if q_gpu_b > 0 {
+                if !force_vk_dual_cpu {
+                    // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_b)`; materialize lazily now.
+                    self.pf_materialize_cpu_q_range(pf, ts, n_a, q_gpu_b, tid);
+                    ctx.barrier();
+                }
+                if ub_token_split {
+                    // GPU failed mid-flight: CPU already computed `[q_gpu_b..n_b)`, so fill `[0..q_gpu_b)`.
+                    let fa2_bg = pf.fa2 && padded_n_kv(p0 + n_a + q_gpu_b - 1, n_ctx) > pf.cap;
+                    self.pf_attention_tiled_range(
+                        pf,
+                        ts,
+                        l,
+                        n_a,
+                        q_gpu_b,
+                        p0 + n_a,
+                        tid,
+                        fa2_bg,
+                        |t| padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx),
+                    );
+                } else {
+                    self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {
+                        padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx)
+                    });
+                }
             }
             if tid == 0 {
                 unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
@@ -9271,8 +9832,9 @@ impl<'a> Engine<'a> {
                             } else {
                                 false
                             };
-                            // (6d) CONCURRENT with HMX uB ffn_swiglu_down(l): launch Adreno uA Attn(l+1) [slot 0]!
-                            self.pf_dual_launch_ua_vk_slot0(
+                            // (6d) CONCURRENT with HMX uB ffn_swiglu_down(l): launch Adreno uA Attn(l+1) [slot 0]
+                            //      AND run Oryon CPU tail `[q_gpu_next..n_a)` in 3-way HMX || GPU || CPU overlap!
+                            let (q_gpu_next, ua_prepared) = self.pf_dual_launch_ua_vk_slot0(
                                 ctx,
                                 pf,
                                 ts,
@@ -9282,12 +9844,28 @@ impl<'a> Engine<'a> {
                                 p0,
                                 force_vk_dual_cpu,
                             );
+                            let ran_tail = (ua_prepared || q_gpu_next == 0) && q_gpu_next < n_a;
+                            if ran_tail {
+                                self.pf_dual_run_ua_cpu_tail(
+                                    pf,
+                                    ts,
+                                    l + 1,
+                                    q_gpu_next,
+                                    n_a,
+                                    p0,
+                                    fa2_a,
+                                    lub,
+                                    tid,
+                                );
+                            }
                             // (6e) Wait & unpack HMX uB ffn_swiglu_down(l) + residual -> pf.x[n_a..n]!
                             self.pf_dual_dense_swiglu_down_finish(
                                 ctx, pf, ts, npu, f, n_a, n_b, sub_b_ffn,
                             );
                             cross.ua_prelaunched = true;
-                            cross.ua_vk_submitted = !force_vk_dual_cpu;
+                            cross.ua_vk_submitted = !force_vk_dual_cpu && q_gpu_next > 0;
+                            cross.ua_q_gpu = q_gpu_next;
+                            cross.ua_cpu_tail_done = ran_tail;
                         } else {
                             finish_b_out(ctx, ts, sub_b_out);
                             self.pf_norm_act_sub(
@@ -9455,8 +10033,9 @@ impl<'a> Engine<'a> {
                             } else {
                                 false
                             };
-                            // (6d) CONCURRENT with HMX uB ffn_gate+up(l): uA att_prep(l+1) + launch Adreno uA Attn(l+1) [slot 0]!
-                            self.pf_dual_launch_ua_vk_slot0(
+                            // (6d) CONCURRENT with HMX uB ffn_gate+up(l): uA att_prep(l+1) + launch Adreno
+                            //      uA Attn(l+1) [slot 0] + Oryon CPU tail `[q_gpu_next..n_a)` (3-way overlap)!
+                            let (q_gpu_next, ua_prepared) = self.pf_dual_launch_ua_vk_slot0(
                                 ctx,
                                 pf,
                                 ts,
@@ -9466,13 +10045,29 @@ impl<'a> Engine<'a> {
                                 p0,
                                 force_vk_dual_cpu,
                             );
+                            let ran_tail = (ua_prepared || q_gpu_next == 0) && q_gpu_next < n_a;
+                            if ran_tail {
+                                self.pf_dual_run_ua_cpu_tail(
+                                    pf,
+                                    ts,
+                                    l + 1,
+                                    q_gpu_next,
+                                    n_a,
+                                    p0,
+                                    fa2_a,
+                                    lub,
+                                    tid,
+                                );
+                            }
                             // (6e) Finish HMX uB ffn_gate+up(l) + SwiGLU + HMX uB ffn_down(l)
                             //      100% OVERLAPPED with Adreno uA Attn(l+1) [slot 0]!
                             self.pf_dual_dense_gate_up_finish(
                                 ctx, pf, ts, npu, f, n_a, n_b, sub_b_gu,
                             );
                             cross.ua_prelaunched = true;
-                            cross.ua_vk_submitted = !force_vk_dual_cpu;
+                            cross.ua_vk_submitted = !force_vk_dual_cpu && q_gpu_next > 0;
+                            cross.ua_q_gpu = q_gpu_next;
+                            cross.ua_cpu_tail_done = ran_tail;
                         } else {
                             finish_b_out(ctx, ts, sub_b_out);
                             // 6. uB post_norm + HMX uB ffn_gate+up
@@ -9891,7 +10486,7 @@ impl<'a> Engine<'a> {
                         };
                         // (5d) CONCURRENT with HMX uB Wave 0(l):
                         //      uA att_prep(l+1) + stage & launch Adreno uA Attn(l+1) [slot 0]!
-                        self.pf_dual_launch_ua_vk_slot0(
+                        let (q_gpu_next, _) = self.pf_dual_launch_ua_vk_slot0(
                             ctx,
                             pf,
                             ts,
@@ -9940,7 +10535,9 @@ impl<'a> Engine<'a> {
                         self.pf_moe_sum_residual_range(pf, ts, l, n_a, n_b, tid);
                         self.bar(ctx, pf, PH_MOE_SUM_RESIDUAL);
                         cross.ua_prelaunched = true;
-                        cross.ua_vk_submitted = !force_vk_dual_cpu;
+                        cross.ua_vk_submitted = !force_vk_dual_cpu && q_gpu_next > 0;
+                        cross.ua_q_gpu = q_gpu_next;
+                        cross.ua_cpu_tail_done = false;
                     } else {
                         // 4. Finish HMX uB attn_output + residual -> pf.x1[n_a..n]
                         finish_b_out(ctx, ts, sub_b_out);
@@ -11909,20 +12506,66 @@ mod tests {
             Some(5)
         );
 
-        // DualPipe uA split: Nanbeige Dense H_kv=8 -> 5 (8c) / 4 (12c); MiniCPM5 MoE -> None.
+        // DualPipe uA TokenSplit: calibrated for Nanbeige Dense (600/720) & MiniCPM5 MoE (680/800)
+        // with 64-row alignment on 64-aligned p0 for lock-free persist_q8 & F16 share_kv.
+        let nb_ua_8c =
+            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, None)
+                .expect("Nanbeige 2K 8c uA split");
+        assert_eq!(nb_ua_8c % 64, 0);
+        assert!((960..=1024).contains(&nb_ua_8c), "nb_ua_8c={nb_ua_8c}");
+        let nb_ua_12c =
+            dual_ua_gpu_token_split_with_override(1280, 0, 12, true, 6, true, false, None)
+                .expect("Nanbeige 2K 12c uA split");
+        assert_eq!(nb_ua_12c % 64, 0);
+        assert!(nb_ua_12c > nb_ua_8c, "12c X1-85 should take >= 8c X1-45");
+        let nb_ua_1k = dual_ua_gpu_token_split_with_override(512, 0, 8, true, 6, true, false, None)
+            .expect("Nanbeige 1K 8c uA 3-way split");
+        assert_eq!(nb_ua_1k % 64, 0);
+        assert_eq!(nb_ua_1k, 384);
+        let mc_ua_8c =
+            dual_ua_gpu_token_split_with_override(1152, 0, 8, false, 16, false, false, None)
+                .expect("MiniCPM5 2K 8c uA split");
+        assert_eq!(mc_ua_8c % 64, 0);
+        assert_eq!(mc_ua_8c, 1088);
+        let mc_ua_12c =
+            dual_ua_gpu_token_split_with_override(1152, 0, 12, false, 16, false, false, None)
+                .expect("MiniCPM5 2K 12c uA split");
+        assert_eq!(mc_ua_12c % 64, 0);
+        assert!(mc_ua_12c >= mc_ua_8c);
+        // MiniCPM5 1K chunk 1 (p0+n_a < 1024) stays full GPU; chunk 2 (p0=512, n_a=512) splits.
         assert_eq!(
-            dual_ua_gpu_kvh_split(8, 8, true, 1280, 1280, false),
-            Some(5)
+            dual_ua_gpu_token_split_with_override(576, 0, 8, false, 16, false, false, None),
+            None
+        );
+        let mc_ua_p512 =
+            dual_ua_gpu_token_split_with_override(512, 512, 8, false, 16, false, false, None)
+                .expect("MiniCPM5 chunk2 uA split");
+        assert_eq!((512 + mc_ua_p512) % 64, 0);
+        // Guards & env overrides: 0 -> Some(0), 1000 -> None, force_vk_dual_cpu -> None.
+        assert_eq!(
+            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, true, None),
+            None
         );
         assert_eq!(
-            dual_ua_gpu_kvh_split(8, 12, true, 1280, 1280, false),
-            Some(4)
+            dual_ua_gpu_token_split_with_override(128, 1024, 8, true, 6, true, false, None),
+            None
         );
-        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 512, 512, false), Some(5));
-        assert_eq!(dual_ua_gpu_kvh_split(2, 8, false, 1024, 1024, false), None);
-        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 1280, 1280, true), None);
-        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 128, 1024, false), None);
-        assert_eq!(dual_ua_gpu_kvh_split(8, 8, true, 256, 256, false), None);
+        assert_eq!(
+            dual_ua_gpu_token_split_with_override(256, 0, 8, true, 6, true, false, None),
+            None
+        );
+        assert_eq!(
+            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, Some(0)),
+            Some(0)
+        );
+        assert_eq!(
+            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, Some(1000)),
+            None
+        );
+        assert_eq!(
+            dual_ua_gpu_token_split_with_override(1280, 0, 8, true, 6, true, false, Some(500)),
+            Some(896)
+        );
     }
 
     #[test]
@@ -12292,14 +12935,48 @@ mod tests {
             "1K 8c q_gpu={q_1k} out of balanced range"
         );
 
-        let q_ub_2k = dual_ub_gpu_token_split(896, 1152, 8, false).expect("2K uB token split");
-        assert_eq!(q_ub_2k % 16, 0);
+        let q_ub_mc_8c =
+            dual_ub_gpu_token_split_with_override(896, 1152, 8, false, 16, false, false, None)
+                .expect("MiniCPM5 2K uB 8c token split");
+        assert_eq!(q_ub_mc_8c % 16, 0);
         assert!(
-            (656..=752).contains(&q_ub_2k),
-            "2K uB 8c q_gpu_b={q_ub_2k} out of ~76% FLOP range"
+            (752..=816).contains(&q_ub_mc_8c),
+            "MiniCPM5 2K uB 8c q_gpu_b={q_ub_mc_8c} out of ~85% FLOP range"
         );
+        let q_ub_nb_8c =
+            dual_ub_gpu_token_split_with_override(768, 1280, 8, true, 6, true, false, None)
+                .expect("Nanbeige 2K uB 8c token split");
+        assert_eq!(q_ub_nb_8c % 16, 0);
+        assert!(
+            (448..=512).contains(&q_ub_nb_8c),
+            "Nanbeige 2K uB 8c q_gpu_b={q_ub_nb_8c} out of ~58% FLOP range"
+        );
+        let q_ub_nb_12c =
+            dual_ub_gpu_token_split_with_override(768, 1280, 12, true, 6, true, false, None)
+                .expect("Nanbeige 2K uB 12c token split");
+        assert!(q_ub_nb_12c > q_ub_nb_8c);
         // Shorter 1K uB hides under uA FFN -> stays full GPU (`None`)
-        assert_eq!(dual_ub_gpu_token_split(512, 512, 8, false), None);
+        assert_eq!(
+            dual_ub_gpu_token_split_with_override(512, 512, 8, false, 16, false, false, None),
+            None
+        );
+        assert_eq!(
+            dual_ub_gpu_token_split_with_override(896, 1152, 8, false, 16, false, false, Some(0)),
+            Some(0)
+        );
+        assert_eq!(
+            dual_ub_gpu_token_split_with_override(
+                896,
+                1152,
+                8,
+                false,
+                16,
+                false,
+                false,
+                Some(1000)
+            ),
+            None
+        );
 
         // 2. Verify `persist_q8_stage_begin` append-only & invalidation invariants
         assert_eq!(crate::vk_attn::persist_q8_stage_begin(1, 1, 0, 0), 0);
@@ -12420,6 +13097,832 @@ mod tests {
                 tok_split, tok_gpu,
                 "{label}: TokenSplit argmax mismatch vs GPU"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0513_t1b_neon_vt_transpose_bit_exact() {
+        let specials: [f32; 12] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            65504.0,
+            -65504.0,
+            70000.0,
+            1e-7,
+            -3.0517578e-5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.12345679,
+        ];
+        for &(n_toks, kvw, p_start, v_stride) in &[
+            (1usize, 1usize, 0usize, 16usize),
+            (7, 5, 3, 24),
+            (8, 8, 0, 16),
+            (13, 19, 5, 32),
+            (31, 130, 17, 64),
+            (32, 256, 32, 96),
+            (65, 1024, 7, 128),
+        ] {
+            let mut vr = vec![0.0f32; n_toks * kvw];
+            for tl in 0..n_toks {
+                for r in 0..kvw {
+                    let idx = tl * kvw + r;
+                    vr[idx] = if idx % 37 == 0 {
+                        specials[(idx / 37) % specials.len()]
+                    } else {
+                        ((idx as f32 * 0.0173).sin()) * 13.75 - ((r as f32) * 0.0031)
+                    };
+                }
+            }
+            let sentinel = 0xDEADu16;
+            let mut vc_neon = vec![sentinel; kvw * v_stride];
+            let mut vc_ref = vec![sentinel; kvw * v_stride];
+
+            unsafe {
+                vt_fp32_to_fp16_block(
+                    vr.as_ptr(),
+                    kvw,
+                    vc_neon.as_mut_ptr(),
+                    v_stride,
+                    p_start,
+                    n_toks,
+                );
+            }
+            let mut h16 = [0u16; 1];
+            for r in 0..kvw {
+                for tl in 0..n_toks {
+                    ops::fp32_to_fp16(&[vr[tl * kvw + r]], &mut h16);
+                    vc_ref[r * v_stride + p_start + tl] = h16[0];
+                }
+            }
+            assert_eq!(
+                vc_neon, vc_ref,
+                "vt_fp32_to_fp16_block mismatch on n_toks={n_toks} kvw={kvw} p_start={p_start} v_stride={v_stride}"
+            );
+        }
+    }
+
+    #[test]
+    fn v0513_t1b_chunked_neon_rope_accuracy_and_lazy_q_fallback() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0513-t1b-prep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mcpm_path = dir.join("minicpm5_gqa16_1l.gguf");
+        let nb_path = dir.join("nanbeige_gqa6_1l.gguf");
+        write_minicpm5_gqa16_1l(&mcpm_path);
+        write_nanbeige_gqa6_1l(&nb_path);
+
+        let cfg = EngineConfig {
+            n_ctx: 1024,
+            logits: false,
+            trace: false,
+            profile: false,
+        };
+
+        for &(label, path, kv_type, p0, n_sub, q_gpu) in &[
+            (
+                "MiniCPM5_NeoX_p0_0",
+                &mcpm_path,
+                KvType::F16,
+                0usize,
+                97usize,
+                64usize,
+            ),
+            ("MiniCPM5_NeoX_p0_512", &mcpm_path, KvType::F16, 512, 97, 64),
+            ("Nanbeige_Llama_p0_0", &nb_path, KvType::KV8, 0, 97, 64),
+            ("Nanbeige_Llama_p0_512", &nb_path, KvType::KV8, 512, 97, 64),
+        ] {
+            let (plan, ws, pool) = load_prefill_test_parts(path, 4);
+            let eng = Engine::with_options(
+                &plan,
+                &ws,
+                cfg.clone(),
+                EngineOptions {
+                    verify_lanes: 1,
+                    mtp: None,
+                    kv_type: Some(kv_type),
+                },
+            )
+            .unwrap();
+            let d = &eng.plan.desc;
+            let (hd, nh, nkv) = (d.head_dim, d.n_head, d.n_head_kv);
+            let (group, att_w, kvw) = (nh / nkv, nh * hd, nkv * hd);
+            let rb = kv8::row_bytes(hd);
+            let k8 = eng.kv.k8();
+
+            // Allocate Pf scratch via a tiny warm-up prefill.
+            {
+                let _g = TestVkAttnOverrideGuard::new(&eng, TestVkAttnOverride::Off);
+                let dummy: Vec<u32> = (0..n_sub).map(|i| (i % 64) as u32).collect();
+                eng.prefill(&pool, &dummy, n_sub).unwrap();
+            }
+
+            let mut guard = eng.pf[0].lock().unwrap();
+            let pf = guard.as_mut().unwrap();
+            // Fill deterministic inputs in pf.qkv, pf.kr, pf.vr and exact pf.rope for [p0..p0+n_sub).
+            let mut qkv_in = vec![0.0f32; n_sub * att_w];
+            let mut kr_in = vec![0.0f32; n_sub * kvw];
+            let mut vr_in = vec![0.0f32; n_sub * kvw];
+            for (i, v) in qkv_in.iter_mut().enumerate() {
+                *v = ((i as f32 * 0.0317).sin()) * 2.5;
+            }
+            for (i, v) in kr_in.iter_mut().enumerate() {
+                *v = ((i as f32 * 0.0513).cos()) * 2.0;
+            }
+            for (i, v) in vr_in.iter_mut().enumerate() {
+                *v = ((i as f32 * 0.0719).sin()) * 1.75;
+            }
+            unsafe {
+                pf.qkv.s(0..n_sub * att_w).copy_from_slice(&qkv_in);
+                pf.kr.s(0..n_sub * kvw).copy_from_slice(&kr_in);
+                pf.vr.s(0..n_sub * kvw).copy_from_slice(&vr_in);
+                for t in 0..n_sub {
+                    ffi::oxe_mrope_cache_init(
+                        (p0 + t) as i64,
+                        d.rope_sections.as_ptr(),
+                        d.is_imrope as i32,
+                        d.n_rot as i32,
+                        d.n_rot as i64,
+                        d.rope_freq_base,
+                        1.0,
+                        0.0,
+                        1.0,
+                        32.0,
+                        1.0,
+                        d.n_ctx_train as i32,
+                        0,
+                        pf.rope.p(t * hd),
+                    );
+                }
+            }
+
+            // Compute exact scalar reference `qf_ref` and `k_ref` using `apply_rope_inplace`.
+            let mut qf_ref = vec![0.0f32; n_sub * att_w];
+            let mut k_ref = vec![0.0f32; n_sub * kvw];
+            let mut tmp = vec![0.0f32; hd];
+            for t in 0..n_sub {
+                let cache = unsafe { pf.rope.s(t * hd..(t + 1) * hd) };
+                for h in 0..nh {
+                    tmp.copy_from_slice(&qkv_in[t * att_w + h * hd..t * att_w + (h + 1) * hd]);
+                    super::apply_rope_inplace(&mut tmp, d.n_rot, cache, d.rope_neox);
+                    qf_ref[t * att_w + h * hd..t * att_w + (h + 1) * hd].copy_from_slice(&tmp);
+                }
+                for kvh in 0..nkv {
+                    tmp.copy_from_slice(&kr_in[t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd]);
+                    super::apply_rope_inplace(&mut tmp, d.n_rot, cache, d.rope_neox);
+                    k_ref[t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd].copy_from_slice(&tmp);
+                }
+            }
+
+            // Poison `pf.q16` and `pf.q8` before running `pf_att_prep_range(..., cpu_q_start = q_gpu)`.
+            let q16_sentinel = 0x5A5Au16;
+            let q8_sentinel = 0xA5u8;
+            unsafe {
+                pf.q16.s(0..nh * pf.ub * hd).fill(q16_sentinel);
+                if k8 {
+                    pf.q8.s(0..nh * pf.ub * rb).fill(q8_sentinel);
+                }
+            }
+            for c in &pf.ctrs {
+                c.0.store(0, Relaxed);
+            }
+            let pf_ref: &Pf = pf;
+            pool.run(|ctx| {
+                let tid = ctx.tid;
+                let ts = unsafe { &mut *pf_ref.th[tid].get() };
+                ts.step = 0;
+                eng.pf_att_prep_range(pf_ref, ts, 0, 0, n_sub, p0, tid, q_gpu);
+                ctx.barrier();
+            });
+
+            // 1. Verify fused NEON RoPE `pf.qf` is 0-ULP bit-exact vs `apply_rope_inplace`
+            //    (`max_abs < 1e-5`, in fact exact 0.0 on both NeoX and Llama!).
+            let qf_got = unsafe { pf_ref.qf.s(0..n_sub * att_w).to_vec() };
+            let mut max_abs = 0.0f32;
+            let mut bit_mismatches = 0usize;
+            for (&a, &b) in qf_got.iter().zip(qf_ref.iter()) {
+                max_abs = max_abs.max((a - b).abs());
+                if a.to_bits() != b.to_bits() {
+                    bit_mismatches += 1;
+                }
+            }
+            assert!(
+                max_abs < 1e-5,
+                "{label}: fused NEON RoPE pf.qf max_abs={max_abs:.3e} >= 1e-5"
+            );
+            assert_eq!(
+                bit_mismatches, 0,
+                "{label}: fused NEON RoPE pf.qf expected 0-ULP match vs apply_rope_inplace (max_abs={max_abs:.3e})"
+            );
+
+            // 2. Verify GPU-owned rows [0..q_gpu) skipped `pf.q16`/`pf.q8` (still hold sentinel!).
+            for t in 0..q_gpu {
+                for h in 0..nh {
+                    let c = ((h / group) * pf_ref.ub + t) * group + h % group;
+                    let row16 = unsafe { pf_ref.q16.s(c * hd..(c + 1) * hd) };
+                    assert!(
+                        row16.iter().all(|&x| x == q16_sentinel),
+                        "{label}: GPU-owned row t={t} h={h} unexpectedly wrote pf.q16"
+                    );
+                    if k8 {
+                        let row8 = unsafe { pf_ref.q8.s(c * rb..(c + 1) * rb) };
+                        assert!(
+                            row8.iter().all(|&x| x == q8_sentinel),
+                            "{label}: GPU-owned row t={t} h={h} unexpectedly wrote pf.q8"
+                        );
+                    }
+                }
+            }
+
+            // 3. Simulate GPU fault: materialize [0..q_gpu) lazily via `pf_materialize_cpu_q_range`
+            //    and assert 0-ULP bit-exact `pf.q16`/`pf.q8` vs a full-CPU `cpu_q_start = 0` prep!
+            for c in &pf_ref.ctrs {
+                c.0.store(0, Relaxed);
+            }
+            pool.run(|ctx| {
+                let tid = ctx.tid;
+                let ts = unsafe { &mut *pf_ref.th[tid].get() };
+                ts.step = 0;
+                eng.pf_materialize_cpu_q_range(pf_ref, ts, 0, q_gpu, tid);
+                ctx.barrier();
+            });
+            let q16_lazy = unsafe { pf_ref.q16.s(0..nh * pf_ref.ub * hd).to_vec() };
+            let q8_lazy = if k8 {
+                unsafe { pf_ref.q8.s(0..nh * pf_ref.ub * rb).to_vec() }
+            } else {
+                Vec::new()
+            };
+
+            // Run full `cpu_q_start = 0` prep into clean buffers and compare bit-for-bit!
+            unsafe {
+                pf_ref.q16.s(0..nh * pf_ref.ub * hd).fill(0);
+                if k8 {
+                    pf_ref.q8.s(0..nh * pf_ref.ub * rb).fill(0);
+                }
+            }
+            for c in &pf_ref.ctrs {
+                c.0.store(0, Relaxed);
+            }
+            pool.run(|ctx| {
+                let tid = ctx.tid;
+                let ts = unsafe { &mut *pf_ref.th[tid].get() };
+                ts.step = 0;
+                eng.pf_att_prep_range(pf_ref, ts, 0, 0, n_sub, p0, tid, 0);
+                ctx.barrier();
+            });
+            for t in 0..n_sub {
+                for h in 0..nh {
+                    let c = ((h / group) * pf_ref.ub + t) * group + h % group;
+                    let r0 = &q16_lazy[c * hd..(c + 1) * hd];
+                    let r1 = unsafe { pf_ref.q16.s(c * hd..(c + 1) * hd) };
+                    assert_eq!(r0, r1, "{label}: lazy q16 mismatch at t={t} h={h}");
+                    if k8 {
+                        let b0 = &q8_lazy[c * rb..(c + 1) * rb];
+                        let b1 = unsafe { pf_ref.q8.s(c * rb..(c + 1) * rb) };
+                        assert_eq!(b0, b1, "{label}: lazy q8 mismatch at t={t} h={h}");
+                    }
+                }
+            }
+            drop(guard);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0513_t1b_dualpipe_ua_ub_token_split_bit_exact_parity() {
+        // Verify full DualPipe `uA` (`slot 0` [0..q_gpu_a) || CPU [q_gpu_a..n_a)) +
+        // `uB` (`slot 1` [0..q_gpu_b) || CPU [q_gpu_b..n_b)) parity on MiniCPM5 (F16 gated GQA16)
+        // and Nanbeige (KV8 ungated GQA6) for BOTH `p0 = 0` AND `p0 = 256` (multi-chunk!),
+        // including `pf_att_prep_range(..., cpu_q_start = q_gpu)` and `share_kv` on 64-aligned uA!
+        let dir = std::env::temp_dir().join(format!("oxe-v0513-t1b-dual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mcpm_path = dir.join("minicpm5_gqa16_1l.gguf");
+        let nb_path = dir.join("nanbeige_gqa6_1l.gguf");
+        write_minicpm5_gqa16_1l(&mcpm_path);
+        write_nanbeige_gqa6_1l(&nb_path);
+
+        let cfg = EngineConfig {
+            n_ctx: 1024,
+            logits: false,
+            trace: false,
+            profile: false,
+        };
+        let n = 256usize;
+        let n_a = 128usize;
+        let n_b = n - n_a;
+        let q_gpu_a = 64usize; // 64-aligned -> (p0 + q_gpu_a) % 64 == 0!
+        let q_gpu_b = 80usize; // 16-aligned!
+        let pass1: Vec<u32> = (0..n).map(|i| ((i * 11 + 3) % 64) as u32).collect();
+        let pass2: Vec<u32> = (0..n).map(|i| ((i * 23 + 7) % 64) as u32).collect();
+
+        for &(label, path, kv_type) in &[
+            ("MiniCPM5_F16_DualSplit", &mcpm_path, KvType::F16),
+            ("Nanbeige_KV8_DualSplit", &nb_path, KvType::KV8),
+        ] {
+            let (plan, ws, pool) = load_prefill_test_parts(path, 4);
+            let d = &plan.desc;
+            let (hd, nh, nkv) = (d.head_dim, d.n_head, d.n_head_kv);
+            let att_w = nh * hd;
+            let is_q8 = matches!(kv_type, KvType::KV8);
+            let rb = kv8::row_bytes(hd);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mk_eng = || {
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg.clone(),
+                    EngineOptions {
+                        verify_lanes: 1,
+                        mtp: None,
+                        kv_type: Some(kv_type),
+                    },
+                )
+                .unwrap()
+            };
+
+            let eng_cpu = mk_eng();
+            let eng_gpu = mk_eng();
+
+            for &(chunk_idx, toks, p0) in &[(0usize, &pass1, 0usize), (1usize, &pass2, n)] {
+                // Full CPU reference pass (populates KV + pf.qkv/kr/vr/rope/qf/o).
+                {
+                    let _g = TestVkAttnOverrideGuard::new(&eng_cpu, TestVkAttnOverride::Off);
+                    eng_cpu.prefill(&pool, toks, n).unwrap();
+                }
+                let o_cpu = snapshot_pf_o(&eng_cpu, n);
+
+                // Full GPU reference pass (same chunk).
+                {
+                    let _g =
+                        TestVkAttnOverrideGuard::new(&eng_gpu, TestVkAttnOverride::GpuKvh(nkv));
+                    eng_gpu.prefill(&pool, toks, n).unwrap();
+                }
+                let o_gpu = snapshot_pf_o(&eng_gpu, n);
+
+                // Now execute DualPipe uA+uB TokenSplit directly on `eng_cpu`'s populated QKV buffers
+                // (re-running `pf_att_prep_range` with `cpu_q_start = q_gpu_a / q_gpu_b`, Vulkan
+                // slot 0 + slot 1 with `share_kv`, and CPU tails `[q_gpu_a..n_a)` + `[q_gpu_b..n_b)`!).
+                let mut guard = eng_cpu.pf[0].lock().unwrap();
+                let pf = guard.as_mut().unwrap();
+                let n_ctx = eng_cpu.n_ctx;
+                let ai = eng_cpu.att_index[0];
+                let kv_len = nkv * n_ctx * hd;
+                let kv_gen = eng_cpu.kv_gen.load(Acquire);
+                let lub = pf.lub.load(Relaxed).max(1);
+                let fa2_a = pf.fa2 && padded_n_kv(p0 + n_a - 1, n_ctx) > pf.cap;
+                let fa2_b = pf.fa2 && padded_n_kv(p0 + n - 1, n_ctx) > pf.cap;
+                let sentinel = f32::from_bits(0x7fc0_1357);
+                unsafe {
+                    pf.o.s(0..n * att_w).fill(sentinel);
+                    pf.q16.s(0..nh * pf.ub * hd).fill(0x55AA);
+                    if is_q8 {
+                        pf.q8.s(0..nh * pf.ub * rb).fill(0xAA);
+                    }
+                }
+                for c in &pf.ctrs {
+                    c.0.store(0, Relaxed);
+                }
+                let pf_ref: &Pf = pf;
+                let nth = pf_ref.nth;
+                let vk_used = std::sync::atomic::AtomicBool::new(false);
+                pool.run(|ctx| {
+                    let tid = ctx.tid;
+                    let ts = unsafe { &mut *pf_ref.th[tid].get() };
+                    ts.step = 0;
+                    let gate_a = if d.has_attn_gate {
+                        Some(crate::vk_attn::VkGateInput::contiguous(
+                            pf_ref.qkv.p(pf_ref.ub * att_w),
+                            nh,
+                        ))
+                    } else {
+                        None
+                    };
+                    let gate_b = if d.has_attn_gate {
+                        Some(crate::vk_attn::VkGateInput::contiguous(
+                            pf_ref.qkv.p((pf_ref.ub + n_a) * att_w),
+                            nh,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    // 1. uA att_prep (skipping q16/q8 for GPU rows [0..q_gpu_a)) + launch slot 0
+                    eng_cpu.pf_att_prep_range(pf_ref, ts, 0, 0, n_a, p0, tid, q_gpu_a);
+                    if tid == 0 {
+                        let zc_a = Some(crate::vk_attn::VkMtZeroCopyHints {
+                            q_f32: pf_ref.qf.p(0),
+                            k_f16: if !is_q8 {
+                                eng_cpu.kcache.ptr_at(ai * kv_len)
+                            } else {
+                                std::ptr::null()
+                            },
+                            k_head_stride: n_ctx * hd,
+                            vt_f16: if !is_q8 {
+                                eng_cpu.vcache.ptr_at(eng_cpu.vrow(ai, 0))
+                            } else {
+                                std::ptr::null()
+                            },
+                            v_stride: eng_cpu.v_stride,
+                            gate: gate_a,
+                            out_f32: pf_ref.o.p(0),
+                            k8_base: if is_q8 {
+                                eng_cpu.kcache8.ptr_at(eng_cpu.k8row(ai, 0, 0))
+                            } else {
+                                std::ptr::null()
+                            },
+                            v8_base: if is_q8 {
+                                eng_cpu.vcache8.ptr_at(eng_cpu.v8row(ai, 0, 0))
+                            } else {
+                                std::ptr::null()
+                            },
+                            kv_gen,
+                        });
+                        unsafe {
+                            crate::vk_attn::mt_prepare(
+                                0,
+                                is_q8,
+                                q_gpu_a,
+                                nh,
+                                nkv,
+                                p0 + q_gpu_a,
+                                p0 + n,
+                                p0,
+                                scale,
+                                d.has_attn_gate,
+                                false,
+                                zc_a,
+                            );
+                        }
+                    }
+                    ctx.barrier();
+                    let ua_ok = crate::vk_attn::mt_slot_ok(0);
+                    if ua_ok {
+                        unsafe {
+                            if !is_q8 {
+                                crate::vk_attn::mt_stage_f16_vt(
+                                    0,
+                                    q_gpu_a,
+                                    nh,
+                                    nkv,
+                                    0,
+                                    p0 + q_gpu_a,
+                                    pf_ref.qf.p(0),
+                                    eng_cpu.kcache.ptr_at(ai * kv_len),
+                                    n_ctx * hd,
+                                    eng_cpu.vcache.ptr_at(eng_cpu.vrow(ai, 0)),
+                                    eng_cpu.v_stride,
+                                    gate_a,
+                                    tid,
+                                    nth,
+                                );
+                            } else {
+                                crate::vk_attn::mt_stage_q8(
+                                    0,
+                                    q_gpu_a,
+                                    nh,
+                                    nkv,
+                                    0,
+                                    p0 + q_gpu_a,
+                                    pf_ref.qf.p(0),
+                                    eng_cpu.kcache8.ptr_at(eng_cpu.k8row(ai, 0, 0)),
+                                    n_ctx * rb,
+                                    eng_cpu.vcache8.ptr_at(eng_cpu.v8row(ai, 0, 0)),
+                                    n_ctx * rb,
+                                    gate_a,
+                                    tid,
+                                    nth,
+                                );
+                            }
+                        }
+                        ctx.barrier();
+                        if tid == 0 {
+                            unsafe {
+                                crate::vk_attn::mt_submit(0);
+                            }
+                        }
+                    }
+
+                    // 2. uB att_prep (skipping q16/q8 for GPU rows [0..q_gpu_b)) + launch slot 1
+                    eng_cpu.pf_att_prep_range(pf_ref, ts, 0, n_a, n_b, p0 + n_a, tid, q_gpu_b);
+                    let n_kv_a_gpu = p0 + q_gpu_a;
+                    let n_kv_b_gpu = p0 + n_a + q_gpu_b;
+                    let share_kv = ua_ok && n_kv_a_gpu % 64 == 0;
+                    let kv_begin_b = if share_kv { n_kv_a_gpu } else { 0 };
+                    if tid == 0 {
+                        let zc_b = Some(crate::vk_attn::VkMtZeroCopyHints {
+                            q_f32: pf_ref.qf.p(n_a * att_w),
+                            k_f16: if !is_q8 {
+                                eng_cpu.kcache.ptr_at(ai * kv_len)
+                            } else {
+                                std::ptr::null()
+                            },
+                            k_head_stride: n_ctx * hd,
+                            vt_f16: if !is_q8 {
+                                eng_cpu.vcache.ptr_at(eng_cpu.vrow(ai, 0))
+                            } else {
+                                std::ptr::null()
+                            },
+                            v_stride: eng_cpu.v_stride,
+                            gate: gate_b,
+                            out_f32: pf_ref.o.p(n_a * att_w),
+                            k8_base: if is_q8 {
+                                eng_cpu.kcache8.ptr_at(eng_cpu.k8row(ai, 0, 0))
+                            } else {
+                                std::ptr::null()
+                            },
+                            v8_base: if is_q8 {
+                                eng_cpu.vcache8.ptr_at(eng_cpu.v8row(ai, 0, 0))
+                            } else {
+                                std::ptr::null()
+                            },
+                            kv_gen,
+                        });
+                        unsafe {
+                            crate::vk_attn::mt_prepare(
+                                1,
+                                is_q8,
+                                q_gpu_b,
+                                nh,
+                                nkv,
+                                n_kv_b_gpu,
+                                p0 + n,
+                                p0 + n_a,
+                                scale,
+                                d.has_attn_gate,
+                                share_kv,
+                                zc_b,
+                            );
+                        }
+                    }
+                    ctx.barrier();
+                    let ub_ok = crate::vk_attn::mt_slot_ok(1);
+                    if ub_ok {
+                        unsafe {
+                            if !is_q8 {
+                                crate::vk_attn::mt_stage_f16_vt(
+                                    1,
+                                    q_gpu_b,
+                                    nh,
+                                    nkv,
+                                    kv_begin_b,
+                                    n_kv_b_gpu,
+                                    pf_ref.qf.p(n_a * att_w),
+                                    eng_cpu.kcache.ptr_at(ai * kv_len),
+                                    n_ctx * hd,
+                                    eng_cpu.vcache.ptr_at(eng_cpu.vrow(ai, 0)),
+                                    eng_cpu.v_stride,
+                                    gate_b,
+                                    tid,
+                                    nth,
+                                );
+                            } else {
+                                crate::vk_attn::mt_stage_q8(
+                                    1,
+                                    q_gpu_b,
+                                    nh,
+                                    nkv,
+                                    kv_begin_b,
+                                    n_kv_b_gpu,
+                                    pf_ref.qf.p(n_a * att_w),
+                                    eng_cpu.kcache8.ptr_at(eng_cpu.k8row(ai, 0, 0)),
+                                    n_ctx * rb,
+                                    eng_cpu.vcache8.ptr_at(eng_cpu.v8row(ai, 0, 0)),
+                                    n_ctx * rb,
+                                    gate_b,
+                                    tid,
+                                    nth,
+                                );
+                            }
+                        }
+                        ctx.barrier();
+                        if tid == 0 {
+                            unsafe {
+                                crate::vk_attn::mt_submit(1);
+                            }
+                        }
+                    }
+
+                    // 3. uA CPU tail [q_gpu_a..n_a) + wait/copy slot 0 (or lazy fallback)
+                    if ua_ok {
+                        eng_cpu.pf_attention_tiled_range(
+                            pf_ref,
+                            ts,
+                            0,
+                            q_gpu_a,
+                            n_a - q_gpu_a,
+                            p0 + q_gpu_a,
+                            tid,
+                            fa2_a,
+                            |t| {
+                                padded_n_kv(
+                                    p0 + (((q_gpu_a + t) / lub + 1) * lub).min(n_a) - 1,
+                                    n_ctx,
+                                )
+                            },
+                        );
+                        if tid == 0 {
+                            unsafe {
+                                crate::vk_attn::mt_wait(0);
+                            }
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            crate::vk_attn::mt_copy_out(
+                                0,
+                                q_gpu_a,
+                                nh,
+                                nkv,
+                                pf_ref.o.p(0),
+                                tid,
+                                nth,
+                            );
+                        }
+                    } else {
+                        eng_cpu.pf_materialize_cpu_q_range(pf_ref, ts, 0, q_gpu_a, tid);
+                        ctx.barrier();
+                        eng_cpu.pf_attention_tiled_range(
+                            pf_ref,
+                            ts,
+                            0,
+                            0,
+                            n_a,
+                            p0,
+                            tid,
+                            fa2_a,
+                            |t| padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx),
+                        );
+                    }
+
+                    // 4. uB CPU tail [q_gpu_b..n_b) + wait/copy slot 1 (or lazy fallback)
+                    if ub_ok {
+                        eng_cpu.pf_attention_tiled_range(
+                            pf_ref,
+                            ts,
+                            0,
+                            n_a + q_gpu_b,
+                            n_b - q_gpu_b,
+                            p0 + n_a + q_gpu_b,
+                            tid,
+                            fa2_b,
+                            |t| {
+                                padded_n_kv(
+                                    p0 + n_a + (((q_gpu_b + t) / lub + 1) * lub).min(n_b) - 1,
+                                    n_ctx,
+                                )
+                            },
+                        );
+                        if tid == 0 {
+                            unsafe {
+                                crate::vk_attn::mt_wait(1);
+                            }
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            crate::vk_attn::mt_copy_out(
+                                1,
+                                q_gpu_b,
+                                nh,
+                                nkv,
+                                pf_ref.o.p(n_a * att_w),
+                                tid,
+                                nth,
+                            );
+                        }
+                    } else {
+                        eng_cpu.pf_materialize_cpu_q_range(pf_ref, ts, n_a, q_gpu_b, tid);
+                        ctx.barrier();
+                        eng_cpu.pf_attention_tiled_range(
+                            pf_ref,
+                            ts,
+                            0,
+                            n_a,
+                            n_b,
+                            p0 + n_a,
+                            tid,
+                            fa2_b,
+                            |t| padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx),
+                        );
+                    }
+                    ctx.barrier();
+                    if tid == 0 {
+                        vk_used.store(ua_ok && ub_ok, Relaxed);
+                    }
+                });
+
+                let vk_used = vk_used.load(Relaxed);
+                let o_dual = unsafe { pf_ref.o.s(0..n * att_w).to_vec() };
+
+                // Also run full-CPU attention on the SAME `pf_att_prep_range` outputs via
+                // `pf_materialize_cpu_q_range` (verifying 0-ULP bit-exact CPU tail rows AND
+                // 0-ULP bit-exact lazy GPU-fault fallback!).
+                unsafe {
+                    pf_ref.o.s(0..n * att_w).fill(sentinel);
+                }
+                for c in &pf_ref.ctrs {
+                    c.0.store(0, Relaxed);
+                }
+                pool.run(|ctx| {
+                    let tid = ctx.tid;
+                    let ts = unsafe { &mut *pf_ref.th[tid].get() };
+                    ts.step = 0;
+                    eng_cpu.pf_materialize_cpu_q_range(pf_ref, ts, 0, q_gpu_a, tid);
+                    eng_cpu.pf_materialize_cpu_q_range(pf_ref, ts, n_a, q_gpu_b, tid);
+                    ctx.barrier();
+                    eng_cpu.pf_attention_tiled_range(pf_ref, ts, 0, 0, n_a, p0, tid, fa2_a, |t| {
+                        padded_n_kv(p0 + ((t / lub + 1) * lub).min(n_a) - 1, n_ctx)
+                    });
+                    eng_cpu.pf_attention_tiled_range(
+                        pf_ref,
+                        ts,
+                        0,
+                        n_a,
+                        n_b,
+                        p0 + n_a,
+                        tid,
+                        fa2_b,
+                        |t| padded_n_kv(p0 + n_a + ((t / lub + 1) * lub).min(n_b) - 1, n_ctx),
+                    );
+                    ctx.barrier();
+                });
+                let o_lazy_cpu = unsafe { pf_ref.o.s(0..n * att_w).to_vec() };
+                drop(guard);
+
+                // 1. CPU tail rows of DualPipe TokenSplit MUST be 0-ULP bit-exact vs full-CPU!
+                let ua_cpu_bits = o_dual[q_gpu_a * att_w..n_a * att_w]
+                    .iter()
+                    .zip(o_lazy_cpu[q_gpu_a * att_w..n_a * att_w].iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                let ub_cpu_bits = o_dual[(n_a + q_gpu_b) * att_w..n * att_w]
+                    .iter()
+                    .zip(o_lazy_cpu[(n_a + q_gpu_b) * att_w..n * att_w].iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    ua_cpu_bits, 0,
+                    "{label} chunk={chunk_idx}: uA CPU tail rows must be 0-ULP bit-exact vs full CPU"
+                );
+                assert_eq!(
+                    ub_cpu_bits, 0,
+                    "{label} chunk={chunk_idx}: uB CPU tail rows must be 0-ULP bit-exact vs full CPU"
+                );
+
+                // 2. End-to-end parity vs single-batch `pf_attention` (GPU rows vs Full GPU,
+                //    CPU rows & lazy GPU-fault fallback vs Full CPU).
+                let (ua_gpu_ma, ua_gpu_cos) = cos_sim_f32(
+                    &o_dual[..q_gpu_a * att_w],
+                    if vk_used {
+                        &o_gpu[..q_gpu_a * att_w]
+                    } else {
+                        &o_cpu[..q_gpu_a * att_w]
+                    },
+                );
+                let (ua_cpu_ma, ua_cpu_cos) = cos_sim_f32(
+                    &o_dual[q_gpu_a * att_w..n_a * att_w],
+                    &o_cpu[q_gpu_a * att_w..n_a * att_w],
+                );
+                let (ub_gpu_ma, ub_gpu_cos) = cos_sim_f32(
+                    &o_dual[n_a * att_w..(n_a + q_gpu_b) * att_w],
+                    if vk_used {
+                        &o_gpu[n_a * att_w..(n_a + q_gpu_b) * att_w]
+                    } else {
+                        &o_cpu[n_a * att_w..(n_a + q_gpu_b) * att_w]
+                    },
+                );
+                let (ub_cpu_ma, ub_cpu_cos) = cos_sim_f32(
+                    &o_dual[(n_a + q_gpu_b) * att_w..n * att_w],
+                    &o_cpu[(n_a + q_gpu_b) * att_w..n * att_w],
+                );
+                let (lazy_ma, lazy_cos) = cos_sim_f32(&o_lazy_cpu, &o_cpu);
+                assert!(
+                    ua_gpu_cos >= 0.999999,
+                    "{label} chunk={chunk_idx}: uA GPU rows cos={ua_gpu_cos} ma={ua_gpu_ma:.3e}"
+                );
+                assert!(
+                    ua_cpu_cos >= 0.999999,
+                    "{label} chunk={chunk_idx}: uA CPU rows cos={ua_cpu_cos} ma={ua_cpu_ma:.3e}"
+                );
+                assert!(
+                    ub_gpu_cos >= 0.999999,
+                    "{label} chunk={chunk_idx}: uB GPU rows cos={ub_gpu_cos} ma={ub_gpu_ma:.3e}"
+                );
+                assert!(
+                    ub_cpu_cos >= 0.999999,
+                    "{label} chunk={chunk_idx}: uB CPU rows cos={ub_cpu_cos} ma={ub_cpu_ma:.3e}"
+                );
+                assert!(
+                    lazy_cos >= 0.999999,
+                    "{label} chunk={chunk_idx}: lazy GPU-fault CPU fallback cos={lazy_cos} ma={lazy_ma:.3e}"
+                );
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);
