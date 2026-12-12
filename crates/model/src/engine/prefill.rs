@@ -1380,14 +1380,16 @@ pub(crate) fn dual_ub_gpu_token_split_with_override(
     if n_b < VK_HYBRID_MIN_N || pos0_b + n_b < 1536 {
         return None;
     }
-    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 4-SP X1-85 (>8c):
-    // - MiniCPM5 (MoE / GQA=16): 550 (<=8c) / 680 (>8c)
-    // - Nanbeige (Dense GQA=6):  580 (<=8c) / 680 (>8c)
+    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 6-SP X1-85 (>8c):
+    // - MiniCPM5 (MoE / GQA=16): 850 (<=8c) / 900 (>8c) — Oryon is busy with uA MoE, so keeping
+    //   ~85% of uB attention on Adreno avoids adding serial CPU attention onto the critical path
+    //   (empirically 451.2 tok/s / 531.1 tok/s 2K chunk vs 412.1 at 550!).
+    // - Nanbeige (Dense GQA=6):  580 (<=8c) / 680 (>8c) — empirical global optimum (334 / 427 2K).
     let permille = if !is_dense_ffn || group >= 16 {
         if nth <= 8 {
-            550
+            850
         } else {
-            680
+            900
         }
     } else if is_dense_ffn && group == 6 {
         if nth <= 8 {
@@ -1471,14 +1473,14 @@ pub(crate) fn dual_ua_gpu_token_split_with_override(
     if n_a < VK_HYBRID_MIN_N || p0 + n_a < min_kv_a {
         return None;
     }
-    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 4-SP X1-85 (>8c):
-    // - MiniCPM5 (MoE / GQA=16): 680 (<=8c) / 800 (>8c)
+    // Calibrated per GQA/arch for 2-SP X1-45 (<=8c) vs 6-SP X1-85 (>8c):
+    // - MiniCPM5 (MoE / GQA=16): 850 (<=8c) / 900 (>8c)
     // - Nanbeige (Dense GQA=6):  600 (<=8c) / 720 (>8c)
     let permille = if !is_dense_ffn || group >= 16 {
         if nth <= 8 {
-            680
+            850
         } else {
-            800
+            900
         }
     } else if is_dense_ffn && group == 6 {
         if nth <= 8 {
@@ -12524,12 +12526,12 @@ mod tests {
             dual_ua_gpu_token_split_with_override(1152, 0, 8, false, 16, false, false, None)
                 .expect("MiniCPM5 2K 8c uA split");
         assert_eq!(mc_ua_8c % 64, 0);
-        assert_eq!(mc_ua_8c, 960);
+        assert_eq!(mc_ua_8c, 1024);
         let mc_ua_12c =
             dual_ua_gpu_token_split_with_override(1152, 0, 12, false, 16, false, false, None)
                 .expect("MiniCPM5 2K 12c uA split");
         assert_eq!(mc_ua_12c % 64, 0);
-        assert!(mc_ua_12c > mc_ua_8c);
+        assert!(mc_ua_12c >= mc_ua_8c);
         // MiniCPM5 1K chunk 1 (p0+n_a < 1024) stays full GPU; chunk 2 (p0=512, n_a=512) splits.
         assert_eq!(
             dual_ua_gpu_token_split_with_override(576, 0, 8, false, 16, false, false, None),
@@ -12938,8 +12940,8 @@ mod tests {
                 .expect("MiniCPM5 2K uB 8c token split");
         assert_eq!(q_ub_mc_8c % 16, 0);
         assert!(
-            (512..=576).contains(&q_ub_mc_8c),
-            "MiniCPM5 2K uB 8c q_gpu_b={q_ub_mc_8c} out of ~55% FLOP range"
+            (752..=816).contains(&q_ub_mc_8c),
+            "MiniCPM5 2K uB 8c q_gpu_b={q_ub_mc_8c} out of ~85% FLOP range"
         );
         let q_ub_nb_8c =
             dual_ub_gpu_token_split_with_override(768, 1280, 8, true, 6, true, false, None)

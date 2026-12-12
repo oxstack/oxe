@@ -9216,9 +9216,10 @@ impl DsparkDriver {
             &mut self.sam_draft_buf,
         ) {
             let avail = self.sam_draft_buf.len();
-            if !self
-                .copy_survivals
-                .allow_burst31(LinearCopySource::LiveSam, ml, avail)
+            if !self.cost_model.is_moe()
+                || !self
+                    .copy_survivals
+                    .allow_burst31(LinearCopySource::LiveSam, ml, avail)
             {
                 self.sam_draft_buf.truncate(base_k_max);
             }
@@ -16918,9 +16919,10 @@ impl DFlash2Driver {
             &mut self.sam_draft_buf,
         ) {
             let avail = self.sam_draft_buf.len();
-            if !self
-                .copy_survivals
-                .allow_burst31(LinearCopySource::LiveSam, ml, avail)
+            if !self.cost_model.is_moe()
+                || !self
+                    .copy_survivals
+                    .allow_burst31(LinearCopySource::LiveSam, ml, avail)
             {
                 self.sam_draft_buf.truncate(base_k_max);
             }
