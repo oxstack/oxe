@@ -131,6 +131,9 @@ struct LayerGeom {
 const NO_NPU_SLOT: u32 = u32::MAX;
 const HOT_SCORE_AGE_INTERVAL: u64 = 64;
 const MAX_PROMOTES_PER_LAYER: usize = 2;
+const MAX_SPEC_PREFETCH_DECODE: usize = 4;
+const MAX_SPEC_PREFETCH_VERIFY: usize = 6;
+const SPEC_RECENT_RING: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -587,6 +590,86 @@ impl LayerPool {
         issued
     }
 
+    /// Strictly LFU-safe speculative `ReqClass::Prefetch` for Layer `l+1` during 16 GiB
+    /// SSD-streaming decode/verify:
+    /// - Skips any expert already mapped (`READY`, `PENDING`, or `FAILED`).
+    /// - NEVER evicts a Main LFU hotset slot `[0..main_n)` and NEVER modifies `cnt[e]` or `last[s]`.
+    /// - NEVER spins/blocks on a `PENDING` slot (if no free/evictable Window slot exists, returns
+    ///   `false` immediately).
+    /// - Sets `stamp[s] = 0` so any demand read at Layer `l+1` can immediately reclaim the slot
+    ///   without stalling.
+    fn try_speculative_prefetch(
+        &mut self,
+        e: usize,
+        fd: i32,
+        geom: &LayerGeom,
+        out_reqs: &mut Vec<Req>,
+    ) -> bool {
+        if e >= EXPERTS || self.map[e] >= 0 {
+            return false;
+        }
+        let target = if self.n == EXPERTS {
+            if self.all_warm {
+                return false;
+            }
+            self.warm_alloc_slot(e, false)
+        } else if self.main_n < self.n {
+            // Partial-residency W-TinyLFU mode: strictly confine speculative prefetches to the
+            // Window ring `[main_n..n)` so Main hotset `[0..main_n)` is NEVER evicted or polluted.
+            let mut empty = None;
+            for s in self.main_n..self.n {
+                if self.owner[s] < 0 && self.state[s].load(Acquire) != PENDING {
+                    empty = Some(s);
+                    break;
+                }
+            }
+            empty.or_else(|| {
+                // Recycle the oldest non-PENDING Window slot (preferring previously speculative
+                // `stamp == 0` slots before demanded Window slots, then smallest `last[s]`).
+                let mut best = None;
+                let mut best_key = (u8::MAX, u64::MAX);
+                for s in self.main_n..self.n {
+                    if self.state[s].load(Acquire) == PENDING {
+                        continue;
+                    }
+                    let key = (u8::from(self.stamp[s] != 0), self.last[s]);
+                    if key < best_key {
+                        best_key = key;
+                        best = Some(s);
+                    }
+                }
+                best
+            })
+        } else {
+            // Tiny pool (< 48 slots, no Window): only fill empty slots, never evict resident ones.
+            (0..self.n).find(|&s| self.owner[s] < 0 && self.state[s].load(Acquire) != PENDING)
+        };
+        let Some(s) = target else {
+            return false;
+        };
+        let old = self.owner[s];
+        if old >= 0 {
+            let ou = old as usize;
+            if self.map[ou] == s as i32 {
+                self.map[ou] = -1;
+            }
+        }
+        self.owner[s] = e as i32;
+        self.map[e] = s as i32;
+        self.stamp[s] = 0;
+        self.state[s].store(PENDING, Release);
+        let buf = self.slot_ptr(s);
+        out_reqs.push(Req {
+            class: ReqClass::Prefetch,
+            fd,
+            buf,
+            len: geom.slot as u32,
+            off: geom.base_off + (e * geom.slot) as u64,
+            state: &self.state[s] as *const AtomicU8,
+        });
+        true
+    }
+
     /// Bounded warm-state promotion of super-hot prefill experts from CPU `Arena` slots
     /// `[hot_n..n)` into zero-copy `rpcmem` slots `[0..hot_n)`. Must be called only on `ith == 0`
     /// before thread barriers when no worker thread is reading this pool.
@@ -1006,6 +1089,336 @@ impl LayerPool {
     }
 }
 
+/// Strictly-lossless history & cross-layer co-activation predictor for Layer `l+1` speculative
+/// `ReqClass::Prefetch` during partial-residency (16 GiB) SSD-streaming decode and verify.
+///
+/// Combines two complementary low-overhead signals (~40 KiB total, L1/L2 resident):
+/// 1. Cross-layer co-activation (`Layer l expert -> Layer l+1 expert` with hysteresis confidence):
+///    predicts non-resident Layer `l+1` experts immediately from Layer `l`'s router output.
+/// 2. Per-layer rolling recent-routed history (`SPEC_RECENT_RING = 16`): catches experts from
+///    the previous 1-2 decode/verify steps that rotated out of Layer `l+1`'s Window ring.
+///
+/// Prefetch is strictly bounded by current-layer demand misses (demand-first), Window capacity,
+/// and an adaptive hit-rate backoff guard so unpredictable routing wastes negligible NVMe IOPS.
+struct SpecPrefetcher {
+    recent: [[u16; SPEC_RECENT_RING]; LAYERS],
+    recent_len: [u8; LAYERS],
+    trans_target: Box<[[u16; EXPERTS]; LAYERS]>,
+    trans_conf: Box<[[u8; EXPERTS]; LAYERS]>,
+    prev_layer: usize,
+    prev_layer_experts: [u16; TOP_K],
+    prev_layer_len: u8,
+    pending_layer: usize,
+    pending_experts: [u16; MAX_SPEC_PREFETCH_VERIFY],
+    pending_len: u8,
+    issued: u64,
+    hits: u64,
+    win_issued: u32,
+    win_hits: u32,
+    backoff_countdown: u16,
+}
+
+impl SpecPrefetcher {
+    fn new() -> Self {
+        Self {
+            recent: [[0u16; SPEC_RECENT_RING]; LAYERS],
+            recent_len: [0u8; LAYERS],
+            trans_target: Box::new([[0u16; EXPERTS]; LAYERS]),
+            trans_conf: Box::new([[0u8; EXPERTS]; LAYERS]),
+            prev_layer: usize::MAX,
+            prev_layer_experts: [0u16; TOP_K],
+            prev_layer_len: 0,
+            pending_layer: usize::MAX,
+            pending_experts: [0u16; MAX_SPEC_PREFETCH_VERIFY],
+            pending_len: 0,
+            issued: 0,
+            hits: 0,
+            win_issued: 0,
+            win_hits: 0,
+            backoff_countdown: 0,
+        }
+    }
+
+    fn reset_pending(&mut self) {
+        self.prev_layer = usize::MAX;
+        self.prev_layer_len = 0;
+        self.pending_layer = usize::MAX;
+        self.pending_len = 0;
+    }
+
+    fn record_recent(&mut self, l: usize, routed: &[u16]) {
+        if l >= LAYERS || routed.is_empty() {
+            return;
+        }
+        let mut next = [0u16; SPEC_RECENT_RING];
+        let mut len = 0usize;
+        for &e in routed {
+            if (e as usize) >= EXPERTS {
+                continue;
+            }
+            if !next[..len].contains(&e) {
+                next[len] = e;
+                len += 1;
+                if len == SPEC_RECENT_RING {
+                    break;
+                }
+            }
+        }
+        let old_len = self.recent_len[l] as usize;
+        for &e in &self.recent[l][..old_len] {
+            if len == SPEC_RECENT_RING {
+                break;
+            }
+            if !next[..len].contains(&e) {
+                next[len] = e;
+                len += 1;
+            }
+        }
+        self.recent[l] = next;
+        self.recent_len[l] = len as u8;
+    }
+
+    fn budget_for_layer(
+        &mut self,
+        nt_eff: usize,
+        cur_misses: usize,
+        next_pool: &LayerPool,
+    ) -> usize {
+        if next_pool.all_warm {
+            return 0;
+        }
+        let mut budget = if next_pool.n == EXPERTS {
+            if cur_misses >= 6 {
+                0
+            } else if cur_misses >= 3 {
+                2
+            } else if nt_eff == 1 {
+                MAX_SPEC_PREFETCH_DECODE
+            } else {
+                MAX_SPEC_PREFETCH_VERIFY
+            }
+        } else if next_pool.main_n < next_pool.n {
+            let base = if nt_eff == 1 {
+                if cur_misses >= 6 {
+                    0
+                } else if cur_misses >= 4 {
+                    2
+                } else {
+                    MAX_SPEC_PREFETCH_DECODE
+                }
+            } else if cur_misses >= 16 {
+                0
+            } else if cur_misses >= 8 {
+                2
+            } else {
+                MAX_SPEC_PREFETCH_VERIFY
+            };
+            let win_cap = (next_pool.window_slots() / 2).clamp(1, MAX_SPEC_PREFETCH_VERIFY);
+            base.min(win_cap)
+        } else {
+            if cur_misses >= 4 {
+                0
+            } else {
+                2
+            }
+        };
+        if self.backoff_countdown > 0 {
+            self.backoff_countdown -= 1;
+            budget = budget.min(1);
+        }
+        budget
+    }
+
+    /// Observe Layer `l`'s routed experts (updating hit telemetry, cross-layer co-activation, and
+    /// recent history), then enqueue up to `budget` strictly non-resident, LFU-safe
+    /// `ReqClass::Prefetch` reads for Layer `l+1` into `out_reqs`.
+    ///
+    /// `cold_targets` lists routed experts at Layer `l` that were outside `Main` (misses or Window
+    /// hits) so the transition table prioritizes predicting actual NVMe-miss candidates rather than
+    /// always-resident hot Main experts.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_and_prefetch(
+        &mut self,
+        l: usize,
+        nt_eff: usize,
+        cur_misses: usize,
+        anchor: &[u16],
+        routed_all: &[u16],
+        cold_targets: &[u16],
+        next_pool: Option<&mut LayerPool>,
+        fd: i32,
+        next_geom: Option<&LayerGeom>,
+        out_reqs: &mut Vec<Req>,
+    ) -> usize {
+        // 1. Credit any speculative prefetches that were issued for Layer `l` at Layer `l-1`.
+        if self.pending_layer == l && self.pending_len > 0 {
+            let mut h = 0u32;
+            for &pe in &self.pending_experts[..self.pending_len as usize] {
+                if routed_all.contains(&pe) {
+                    h += 1;
+                }
+            }
+            self.hits += h as u64;
+            self.win_hits = self.win_hits.saturating_add(h);
+            self.pending_layer = usize::MAX;
+            self.pending_len = 0;
+            if self.win_issued >= 64 {
+                if self.win_hits.saturating_mul(100) < self.win_issued.saturating_mul(12) {
+                    self.backoff_countdown = 16;
+                }
+                self.win_issued >>= 1;
+                self.win_hits >>= 1;
+            }
+        }
+
+        // 2. Update cross-layer transition table `(l - 1, e_prev) -> e_cur`, prioritizing
+        //    non-Main `cold_targets` so table capacity focuses on predicting real SSD misses.
+        let learn_targets = if !cold_targets.is_empty() {
+            cold_targets
+        } else {
+            anchor
+        };
+        if l > 0 && self.prev_layer == l - 1 && !learn_targets.is_empty() {
+            let pl = l - 1;
+            let plen = self.prev_layer_len as usize;
+            for i in 0..plen {
+                let ep = self.prev_layer_experts[i] as usize;
+                if ep >= EXPERTS {
+                    continue;
+                }
+                let cur_t = self.trans_target[pl][ep];
+                let conf = self.trans_conf[pl][ep];
+                if conf > 0 && routed_all.contains(&cur_t) {
+                    self.trans_conf[pl][ep] = conf.saturating_add(2).min(32);
+                } else if conf > 1 {
+                    self.trans_conf[pl][ep] = conf - 1;
+                } else {
+                    self.trans_target[pl][ep] = learn_targets[i % learn_targets.len()];
+                    self.trans_conf[pl][ep] = 1;
+                }
+            }
+        }
+
+        // 3. Update rolling recent history for Layer `l` and save anchors for Layer `l + 1`.
+        self.record_recent(l, routed_all);
+        self.prev_layer = l;
+        let alen = anchor.len().min(TOP_K);
+        self.prev_layer_experts[..alen].copy_from_slice(&anchor[..alen]);
+        self.prev_layer_len = alen as u8;
+
+        // 4. Predict & prefetch non-resident candidates for Layer `l + 1`.
+        let (Some(np), Some(ng)) = (next_pool, next_geom) else {
+            return 0;
+        };
+        let next_l = l + 1;
+        if next_l >= LAYERS {
+            return 0;
+        }
+        let in_backoff = self.backoff_countdown > 0;
+        let budget = self.budget_for_layer(nt_eff, cur_misses, np);
+        if budget == 0 {
+            return 0;
+        }
+
+        // Gather deduplicated non-resident candidates in priority order:
+        //   P1: High-confidence cross-layer co-activations (`conf >= 2`, strongest first)
+        //   P2: Topic-specific cold-expert cross-layer co-activations (`conf == 1`, sharper than
+        //       ubiquitous hot experts that fire on every token)
+        //   P3: Rolling recent history of Layer `l+1` (evicted Window experts from prior steps)
+        //   P4: Remaining 1-hit anchor co-activations (`conf == 1`) when not in backoff
+        let mut cands = [0u16; MAX_SPEC_PREFETCH_VERIFY];
+        let mut n_cands = 0usize;
+        let try_add = |cand: u16, cands: &mut [u16; MAX_SPEC_PREFETCH_VERIFY], n: &mut usize| {
+            let cu = cand as usize;
+            if *n >= budget || cu >= EXPERTS || np.map[cu] >= 0 {
+                return;
+            }
+            if !cands[..*n].contains(&cand) {
+                cands[*n] = cand;
+                *n += 1;
+            }
+        };
+
+        // P1: Cross-layer transitions with conf >= 2, sorted descending by confidence.
+        let mut hi_trans = [(0u8, 0u16); TOP_K];
+        let mut n_hi = 0usize;
+        for &ea in &anchor[..alen] {
+            let eu = ea as usize;
+            if eu >= EXPERTS {
+                continue;
+            }
+            let conf = self.trans_conf[l][eu];
+            if conf >= 2 {
+                hi_trans[n_hi] = (conf, self.trans_target[l][eu]);
+                n_hi += 1;
+            }
+        }
+        hi_trans[..n_hi].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, target) in &hi_trans[..n_hi] {
+            try_add(target, &mut cands, &mut n_cands);
+        }
+
+        // P2: 1-hit transitions keyed by topic-specific cold experts (`cold_targets`).
+        let mut cold_trans_hits = 0usize;
+        if !in_backoff && n_cands < budget {
+            for &ec in cold_targets {
+                let eu = ec as usize;
+                if eu >= EXPERTS {
+                    continue;
+                }
+                if self.trans_conf[l][eu] == 1 {
+                    cold_trans_hits += 1;
+                    try_add(self.trans_target[l][eu], &mut cands, &mut n_cands);
+                }
+            }
+        }
+
+        // P3: Recent history at Layer `l+1` — only for multi-token verify batches (where step
+        // s-1's experts rotated out of Window) or when cross-layer transitions had zero signal
+        // yet (cold start), so we never backfill high-confidence decode hits with stale tokens.
+        if !in_backoff && n_cands < budget && (nt_eff >= 2 || (n_hi == 0 && cold_trans_hits == 0)) {
+            let rlen = (self.recent_len[next_l] as usize).min(TOP_K);
+            for &re in &self.recent[next_l][..rlen] {
+                try_add(re, &mut cands, &mut n_cands);
+            }
+        }
+
+        // P4: Remaining 1-hit anchor transitions (`conf == 1`) only when no stronger signal fired.
+        if !in_backoff && n_cands < budget && n_hi == 0 && cold_trans_hits == 0 {
+            for &ea in &anchor[..alen] {
+                let eu = ea as usize;
+                if eu >= EXPERTS {
+                    continue;
+                }
+                if self.trans_conf[l][eu] == 1 {
+                    try_add(self.trans_target[l][eu], &mut cands, &mut n_cands);
+                }
+            }
+        }
+
+        if n_cands == 0 {
+            return 0;
+        }
+        // Sort ascending by expert ID (sidecar file offset) for sequential NVMe prefetch order.
+        cands[..n_cands].sort_unstable();
+
+        let mut queued = 0usize;
+        for &cand in &cands[..n_cands] {
+            if np.try_speculative_prefetch(cand as usize, fd, ng, out_reqs) {
+                self.pending_experts[queued] = cand;
+                queued += 1;
+            }
+        }
+        if queued > 0 {
+            self.pending_layer = next_l;
+            self.pending_len = queued as u8;
+            self.issued += queued as u64;
+            self.win_issued = self.win_issued.saturating_add(queued as u32);
+        }
+        queued
+    }
+}
+
 #[derive(Default)]
 #[repr(align(128))]
 struct Line<T>(T);
@@ -1082,6 +1495,8 @@ struct Shared {
     fetched_stamp: u64,
     // Single-slot scratch buffer for bounded hot-tier swap promotion (empty when hot_n == 0).
     promote_tmp: Vec<u8>,
+    // Lossless history & cross-layer co-activation predictor for Layer l+1 speculative prefetch.
+    spec_prefetch: SpecPrefetcher,
     // Schedule-inversion handshake: set by FG_EXP_BATCH_PREP_STEAL so FG_EXP_BATCH_LAUNCH skips Step 0 + b_xq.
     b_prep_layer: usize,
     b_prep_nt: usize,
@@ -1917,10 +2332,14 @@ impl Qwen4Experts {
                 io::IoTuning::flash_from_env().map_err(|e| format!("qwen4-r4 IO tuning: {e}"))?
             }
             Err(_) => {
-                // Default to up to 4 unpinned io_uring workers so dm-crypt `no_read_workqueue`
-                // inline AES-XTS decryption scales across cores during cold-start / post-idle
-                // refill (~4x throughput vs 1 core), while keeping default idle_spins (20k) so
-                // workers park quickly to 0% CPU once warm.
+                // Default to up to 4 unpinned Rocket Mode io_uring workers:
+                // - Auto-probes `SQPOLL` (`sqpoll_idle_ms = 20` ms, respecting `OXE_URING_SQPOLL=0|1|auto`),
+                //   cleanly falling back to `DEFER_TASKRUN` / plain ring when unavailable.
+                // - Registers `sidecar_fd` upfront via `IOSQE_FIXED_FILE` and registers the CPU
+                //   expert-cache `arena` for zero-pin `IORING_OP_READ_FIXED` within safe
+                //   `RLIMIT_MEMLOCK` bounds (cleanly falling back to standard `READ` when bounded).
+                // - Keeps default `idle_spins` (20k) + 20 ms SQPOLL idle so workers and kernel
+                //   poll threads park quickly to ~0% CPU once warm/idle.
                 let n_workers = std::thread::available_parallelism()
                     .map(|n| (n.get() / 2).clamp(1, io::MAX_WORKERS))
                     .unwrap_or(1);
@@ -1928,8 +2347,15 @@ impl Qwen4Experts {
                 if n_workers > 1 {
                     t.cpus = vec![usize::MAX; n_workers];
                 }
+                t.rocket = true;
+                t.sqpoll = crate::uring::sqpoll_env_enabled();
+                t.sqpoll_idle_ms = crate::uring::ROCKET_SQPOLL_IDLE_MS;
                 t.fixed_file = true;
+                t.fixed_fds = vec![sidecar_fd];
                 t.defer_taskrun = true;
+                if let Some(ref a) = arena {
+                    t.fixed_buf = Some((a.ptr as usize, a.len));
+                }
                 t
             }
         };
@@ -2027,6 +2453,7 @@ impl Qwen4Experts {
                 fetched_nt: 0,
                 fetched_stamp: 0,
                 promote_tmp: Vec::new(),
+                spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
                 #[cfg(feature = "npu-prefill")]
@@ -2948,6 +3375,11 @@ impl Qwen4Experts {
             for pool in pools.iter_mut() {
                 pool.release_cpu_pages();
             }
+            (&mut *self.sh.get()).spec_prefetch.reset_pending();
+            // Unregister any `IORING_REGISTER_BUFFERS` pinning `self._arena` BEFORE
+            // `MADV_DONTNEED` discards PTEs, so subsequent `O_DIRECT` reads never DMA into
+            // orphaned pinned physical pages.
+            self.io.unregister_fixed_buffers();
             if let Some(ref arena) = self._arena {
                 let ps = libc::sysconf(libc::_SC_PAGESIZE) as usize;
                 let p0 = arena.ptr as usize;
@@ -4495,10 +4927,59 @@ impl Qwen4Experts {
                         sh.dec_entries.push(ent);
                     }
                 }
-                if sh.b_io_reqs.len() > 1 {
+                let cur_misses = sh.b_io_reqs.len();
+                if cur_misses > 1 {
                     sh.b_io_reqs.sort_unstable_by_key(|r| r.off);
                 }
                 self.io.push_batch(&mut sh.b_io_reqs);
+                // Strictly-lossless Layer l+1 speculative prefetch during partial-residency
+                // decode/verify (overlaps Layer l+1 NVMe reads with Layer l FFN + Layer l+1 Attn).
+                if l + 1 < pools.len() && l + 1 < self.geom.len() && !pools[l + 1].all_warm {
+                    let cur_main_n = pools[l].main_n;
+                    let mut anchor = [0u16; TOP_K];
+                    let mut n_anchor = 0usize;
+                    let mut routed = [0u16; MAX_DECODE_TOKENS * TOP_K];
+                    let mut n_routed = 0usize;
+                    let mut cold = [0u16; TOP_K];
+                    let mut n_cold = 0usize;
+                    for (idx, &e_raw) in sh.dec_ids.iter().enumerate() {
+                        if e_raw < 0 || (e_raw as usize) >= EXPERTS {
+                            continue;
+                        }
+                        let eu = e_raw as u16;
+                        if idx < TOP_K && n_anchor < TOP_K && !anchor[..n_anchor].contains(&eu) {
+                            anchor[n_anchor] = eu;
+                            n_anchor += 1;
+                        }
+                        if n_routed < routed.len() && !routed[..n_routed].contains(&eu) {
+                            routed[n_routed] = eu;
+                            n_routed += 1;
+                        }
+                        let s_map = pools[l].map[eu as usize];
+                        if (s_map < 0 || (s_map as usize) >= cur_main_n)
+                            && n_cold < TOP_K
+                            && !cold[..n_cold].contains(&eu)
+                        {
+                            cold[n_cold] = eu;
+                            n_cold += 1;
+                        }
+                    }
+                    let next_g = self.geom[l + 1];
+                    sh.b_io_reqs.clear();
+                    sh.spec_prefetch.observe_and_prefetch(
+                        l,
+                        nt_eff,
+                        cur_misses,
+                        &anchor[..n_anchor],
+                        &routed[..n_routed],
+                        &cold[..n_cold],
+                        Some(&mut pools[l + 1]),
+                        self.sidecar_fd,
+                        Some(&next_g),
+                        &mut sh.b_io_reqs,
+                    );
+                    self.io.push_batch(&mut sh.b_io_reqs);
+                }
                 sh.fetched_layer = l;
                 sh.fetched_nt = nt_eff;
                 sh.fetched_stamp = stamp;
@@ -4708,8 +5189,11 @@ impl Qwen4Experts {
                             sh.stamp
                         };
                         sh.dec_entries.clear();
+                        sh.b_io_reqs.clear();
                         let row = c.ids;
                         let mut n_active = 0usize;
+                        let mut routed = [0u16; TOP_K];
+                        let mut n_routed = 0usize;
                         for s in 0..TOP_K {
                             let e_raw = *row.add(s);
                             if e_raw < 0 {
@@ -4718,7 +5202,11 @@ impl Qwen4Experts {
                             }
                             n_active += 1;
                             let e = e_raw as usize;
-                            let ent = pool.lookup(
+                            if e < EXPERTS && n_routed < TOP_K {
+                                routed[n_routed] = e as u16;
+                                n_routed += 1;
+                            }
+                            let ent = pool.lookup_into(
                                 e,
                                 stamp,
                                 stamp,
@@ -4728,9 +5216,15 @@ impl Qwen4Experts {
                                 self.sidecar_fd,
                                 &g,
                                 &self.io,
+                                Some(&mut sh.b_io_reqs),
                             );
                             sh.dec_entries.push(ent);
                         }
+                        let cur_misses = sh.b_io_reqs.len();
+                        if cur_misses > 1 {
+                            sh.b_io_reqs.sort_unstable_by_key(|r| r.off);
+                        }
+                        self.io.push_batch(&mut sh.b_io_reqs);
                         // Order active slots resident-first so all threads crunch resident chunks while misses stream from NVMe.
                         let mut ord_n = 0usize;
                         for s in 0..TOP_K {
@@ -4748,6 +5242,40 @@ impl Qwen4Experts {
                                 sh.dec_order[ord_n] = s as u8;
                                 ord_n += 1;
                             }
+                        }
+                        if !pre_fetched
+                            && l + 1 < pools.len()
+                            && l + 1 < self.geom.len()
+                            && !pools[l + 1].all_warm
+                        {
+                            let cur_main_n = pools[l].main_n;
+                            let mut cold = [0u16; TOP_K];
+                            let mut n_cold = 0usize;
+                            for &eu in &routed[..n_routed] {
+                                let s_map = pools[l].map[eu as usize];
+                                if (s_map < 0 || (s_map as usize) >= cur_main_n)
+                                    && n_cold < TOP_K
+                                    && !cold[..n_cold].contains(&eu)
+                                {
+                                    cold[n_cold] = eu;
+                                    n_cold += 1;
+                                }
+                            }
+                            let next_g = self.geom[l + 1];
+                            sh.b_io_reqs.clear();
+                            sh.spec_prefetch.observe_and_prefetch(
+                                l,
+                                1,
+                                cur_misses,
+                                &routed[..n_routed],
+                                &routed[..n_routed],
+                                &cold[..n_cold],
+                                Some(&mut pools[l + 1]),
+                                self.sidecar_fd,
+                                Some(&next_g),
+                                &mut sh.b_io_reqs,
+                            );
+                            self.io.push_batch(&mut sh.b_io_reqs);
                         }
                         sh.b_next_idx.store(0, Relaxed);
                         kernels_sys::quantize_row_raw(
@@ -5544,6 +6072,7 @@ impl Qwen4Experts {
                         // (`bypass = true, count_lfu = false`) so rejected drafts never pollute Main LFU.
                         let surv_opt = self.active_verify_survival(nt_eff, pool);
                         let mut w0_all_ready = n_waves > 0;
+                        let mut w0_misses = 0usize;
                         if n_waves > 0 {
                             let s0 = if pre_fetched && n_waves == 1 {
                                 sh.fetched_stamp
@@ -5587,7 +6116,8 @@ impl Qwen4Experts {
                                 }
                                 sh.b_wave_entries[0].push(ent);
                             }
-                            if single_io_wave && sh.b_io_reqs.len() > 1 {
+                            w0_misses = sh.b_io_reqs.len();
+                            if single_io_wave && w0_misses > 1 {
                                 sh.b_io_reqs.sort_unstable_by_key(|r| r.off);
                             }
                             self.io.push_batch(&mut sh.b_io_reqs);
@@ -5746,6 +6276,63 @@ impl Qwen4Experts {
                                 );
                                 self.io.push_batch(&mut sh.b_io_reqs);
                             }
+                        } else if !pre_fetched
+                            && nt <= MAX_DECODE_TOKENS
+                            && n_waves == 1
+                            && l + 1 < pools.len()
+                            && l + 1 < self.geom.len()
+                            && !pools[l + 1].all_warm
+                        {
+                            // Strictly-lossless Layer l+1 speculative prefetch for partial-residency
+                            // verify batches (`nt in 2..=MAX_DECODE_TOKENS`).
+                            let mut anchor = [0u16; TOP_K];
+                            let mut n_anchor = 0usize;
+                            let row0 = c.ids;
+                            for s in 0..TOP_K {
+                                let e_raw = *row0.add(s);
+                                if e_raw >= 0 && (e_raw as usize) < EXPERTS {
+                                    let eu = e_raw as u16;
+                                    if !anchor[..n_anchor].contains(&eu) {
+                                        anchor[n_anchor] = eu;
+                                        n_anchor += 1;
+                                    }
+                                }
+                            }
+                            let cur_main_n = pools[l].main_n;
+                            let mut routed = [0u16; MAX_DECODE_TOKENS * TOP_K];
+                            let mut n_routed = 0usize;
+                            let mut cold = [0u16; TOP_K];
+                            let mut n_cold = 0usize;
+                            for &e in &sh.b_experts {
+                                if (e as usize) < EXPERTS && n_routed < routed.len() {
+                                    let eu = e as u16;
+                                    routed[n_routed] = eu;
+                                    n_routed += 1;
+                                    let s_map = pools[l].map[eu as usize];
+                                    if (s_map < 0 || (s_map as usize) >= cur_main_n)
+                                        && n_cold < TOP_K
+                                        && !cold[..n_cold].contains(&eu)
+                                    {
+                                        cold[n_cold] = eu;
+                                        n_cold += 1;
+                                    }
+                                }
+                            }
+                            let next_g = self.geom[l + 1];
+                            sh.b_io_reqs.clear();
+                            sh.spec_prefetch.observe_and_prefetch(
+                                l,
+                                nt_eff,
+                                w0_misses,
+                                &anchor[..n_anchor],
+                                &routed[..n_routed],
+                                &cold[..n_cold],
+                                Some(&mut pools[l + 1]),
+                                self.sidecar_fd,
+                                Some(&next_g),
+                                &mut sh.b_io_reqs,
+                            );
+                            self.io.push_batch(&mut sh.b_io_reqs);
                         }
                         sh.b_next_idx.store(0, Relaxed);
                         sh.b_next_dn.store(0, Relaxed);
@@ -7396,6 +7983,7 @@ mod mid_verify_tests {
                 fetched_nt: 0,
                 fetched_stamp: 0,
                 promote_tmp: Vec::new(),
+                spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
                 #[cfg(feature = "npu-prefill")]
@@ -8712,6 +9300,7 @@ mod tests {
                 fetched_nt: 0,
                 fetched_stamp: 0,
                 promote_tmp: Vec::new(),
+                spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
                 #[cfg(feature = "npu-prefill")]
@@ -9092,6 +9681,7 @@ mod tests {
                 fetched_nt: 0,
                 fetched_stamp: 0,
                 promote_tmp: Vec::new(),
+                spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
                 #[cfg(feature = "npu-prefill")]
@@ -9642,6 +10232,7 @@ mod tests {
                 fetched_nt: 0,
                 fetched_stamp: 0,
                 promote_tmp: Vec::new(),
+                spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
                 #[cfg(feature = "npu-prefill")]
@@ -10565,6 +11156,7 @@ mod tests {
                 fetched_nt: 0,
                 fetched_stamp: 0,
                 promote_tmp: Vec::new(),
+                spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
                 #[cfg(feature = "npu-prefill")]
@@ -10719,5 +11311,293 @@ mod tests {
             7,
             "second shrink at layer 15 must preserve earliest drop_layer == 7"
         );
+    }
+
+    /// Speculative Layer `l+1` `ReqClass::Prefetch` for 16 GiB partial-residency decode/verify:
+    /// verifies (a) high hit rate on correlated cross-layer & recent-history cold experts,
+    /// (b) 100% LFU-safety (never evicts Main `[0..main_n)` hotset or mutates `cnt[e]`),
+    /// (c) strict demand-first gating (0 prefetches when Layer `l` has heavy demand misses),
+    /// (d) adaptive backoff under unpredictable random routing, and
+    /// (e) zero overhead when `next_pool.all_warm == true`.
+    #[test]
+    fn spec_prefetch_layer_next_hit_rate_lfu_safety_and_throttling() {
+        const SLOT: usize = 64;
+        const POOL_N: usize = 64; // 48 Main + 16 Window (16 GiB partial residency)
+        let mut backing = vec![0u8; 4 * POOL_N * SLOT];
+        let mut pools: Vec<LayerPool> = (0..4)
+            .map(|l| {
+                LayerPool::new(SLOT, POOL_N, unsafe {
+                    backing.as_mut_ptr().add(l * POOL_N * SLOT)
+                })
+            })
+            .collect();
+        let geom = LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: SLOT,
+            base_off: 4096,
+        };
+        let io = IoQueue::new();
+        let mark_ready = |p: &LayerPool| {
+            for st in &p.state {
+                if st.load(Acquire) == PENDING {
+                    st.store(READY, Release);
+                }
+            }
+        };
+
+        // Fill Main [0..48) in all 4 layers with hot Zipfian experts 0..48 (cnt == 10).
+        let mut stamp = 1u64;
+        for p in &mut pools {
+            assert_eq!(p.main_n, 48);
+            assert_eq!(p.window_slots(), 16);
+            for _ in 0..10 {
+                for e in 0..48 {
+                    stamp += 1;
+                    p.lookup(
+                        e,
+                        stamp,
+                        stamp,
+                        ReqClass::Demand,
+                        false,
+                        true,
+                        -1,
+                        &geom,
+                        &io,
+                    );
+                }
+                mark_ready(p);
+            }
+        }
+
+        // Simulate 36 decode steps across 6 repeating topic clusters (6 * 4 = 24 distinct cold
+        // experts > 16 Window slots!) so earlier clusters genuinely rotate out of Window between
+        // visits while remaining correlated across Layer l -> Layer l+1.
+        let mut spec = SpecPrefetcher::new();
+        let mut reqs = Vec::new();
+        let mut prefetched_ram_hits = 0usize;
+        let mut cold_lookups = 0usize;
+
+        for step in 0..36usize {
+            let cluster = step % 6;
+            for l in 0..4usize {
+                // 4 hot Main experts + 4 cold topic experts per layer (distinct across clusters).
+                let base_cold = 60 + cluster * 24 + l * 4;
+                let routed = [
+                    0u16,
+                    1,
+                    2,
+                    3,
+                    base_cold as u16,
+                    (base_cold + 1) as u16,
+                    (base_cold + 2) as u16,
+                    (base_cold + 3) as u16,
+                ];
+                let cold = [
+                    base_cold as u16,
+                    (base_cold + 1) as u16,
+                    (base_cold + 2) as u16,
+                    (base_cold + 3) as u16,
+                ];
+                stamp += 1;
+                let mut cur_misses = 0usize;
+                for &e in &routed {
+                    let eu = e as usize;
+                    let was_ready = pools[l].is_resident(eu);
+                    if eu >= 60 {
+                        cold_lookups += 1;
+                        if was_ready {
+                            prefetched_ram_hits += 1;
+                        }
+                    }
+                    reqs.clear();
+                    pools[l].lookup_into(
+                        eu,
+                        stamp,
+                        stamp,
+                        ReqClass::Demand,
+                        false,
+                        false, // keep cnt[] frozen to verify LFU-safety of speculative prefetch
+                        -1,
+                        &geom,
+                        &io,
+                        Some(&mut reqs),
+                    );
+                    cur_misses += reqs.len();
+                }
+                mark_ready(&pools[l]);
+
+                // Issue Layer l+1 speculative prefetch (strictly non-resident, LFU-safe).
+                reqs.clear();
+                let next_pool = if l + 1 < 4 {
+                    Some(&mut pools[l + 1])
+                } else {
+                    None
+                };
+                let issued = spec.observe_and_prefetch(
+                    l,
+                    1,
+                    cur_misses.min(2),
+                    &routed,
+                    &routed,
+                    &cold,
+                    next_pool,
+                    -1,
+                    if l + 1 < 4 { Some(&geom) } else { None },
+                    &mut reqs,
+                );
+                assert_eq!(issued, reqs.len());
+                assert!(issued <= MAX_SPEC_PREFETCH_DECODE);
+                for r in &reqs {
+                    assert_eq!(r.class, ReqClass::Prefetch);
+                }
+                if l + 1 < 4 {
+                    mark_ready(&pools[l + 1]);
+                }
+            }
+        }
+
+        // 1. High hit rate on correlated cold experts.
+        assert!(
+            spec.issued >= 60,
+            "expected >= 60 speculative prefetches, got {}",
+            spec.issued
+        );
+        let hit_rate = spec.hits as f64 / spec.issued as f64;
+        assert!(
+            hit_rate >= 0.65,
+            "speculative Layer l+1 prefetch hit rate too low: {:.1}% ({}/{})",
+            hit_rate * 100.0,
+            spec.hits,
+            spec.issued
+        );
+        assert!(
+            prefetched_ram_hits > cold_lookups / 3,
+            "expected speculative prefetch to convert cold misses into RAM hits ({prefetched_ram_hits}/{cold_lookups})"
+        );
+
+        // 2. 100% LFU-safety: every Main hot expert 0..48 stays resident with cnt == 10, and
+        //    no cold prefetched expert had its LFU count mutated.
+        for (l, p) in pools.iter().enumerate() {
+            for e in 0..48 {
+                assert!(
+                    p.is_resident(e) && (p.map[e] as usize) < p.main_n,
+                    "layer {l}: speculative prefetch evicted Main hot expert {e}"
+                );
+                assert_eq!(
+                    p.cnt[e], 10,
+                    "layer {l}: speculative prefetch mutated Main LFU count for expert {e}"
+                );
+            }
+            for e in 60..EXPERTS {
+                assert_eq!(
+                    p.cnt[e], 0,
+                    "layer {l}: speculative prefetch polluted cold expert {e} LFU count"
+                );
+            }
+        }
+
+        // 3. Demand-first gating: heavy misses on Layer l suppress Layer l+1 prefetch completely.
+        reqs.clear();
+        let heavy = spec.observe_and_prefetch(
+            0,
+            1,
+            6,
+            &[60, 61, 62, 63],
+            &[60, 61, 62, 63],
+            &[60, 61, 62, 63],
+            Some(&mut pools[1]),
+            -1,
+            Some(&geom),
+            &mut reqs,
+        );
+        assert_eq!(
+            heavy, 0,
+            "heavy Layer l misses must suppress speculative prefetch"
+        );
+        assert!(reqs.is_empty());
+
+        // 4. Adaptive backoff triggers under unpredictable routing (< 12% hit rate).
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_rand_exp = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (60 + (rng as usize % 180)) as u16
+        };
+        let mut saw_backoff = false;
+        let mut spec_rand = SpecPrefetcher::new();
+        for _ in 0..120 {
+            let r0 = [
+                next_rand_exp(),
+                next_rand_exp(),
+                next_rand_exp(),
+                next_rand_exp(),
+            ];
+            let r1 = [
+                next_rand_exp(),
+                next_rand_exp(),
+                next_rand_exp(),
+                next_rand_exp(),
+            ];
+            reqs.clear();
+            let n0 = spec_rand.observe_and_prefetch(
+                0,
+                1,
+                0,
+                &r0,
+                &r0,
+                &r0,
+                Some(&mut pools[1]),
+                -1,
+                Some(&geom),
+                &mut reqs,
+            );
+            mark_ready(&pools[1]);
+            if spec_rand.backoff_countdown > 0 {
+                saw_backoff = true;
+                assert!(
+                    n0 <= 1,
+                    "backoff must throttle speculative prefetch to <= 1"
+                );
+            }
+            reqs.clear();
+            spec_rand.observe_and_prefetch(1, 1, 0, &r1, &r1, &r1, None, -1, None, &mut reqs);
+        }
+        assert!(
+            saw_backoff,
+            "adaptive backoff must trigger on pure-random routing"
+        );
+
+        // 5. Zero overhead when next_pool.all_warm == true (32 GiB full residency).
+        let mut full_backing = vec![0u8; EXPERTS * SLOT];
+        let mut full_pool = LayerPool::new(SLOT, EXPERTS, full_backing.as_mut_ptr());
+        for e in 0..EXPERTS {
+            full_pool.owner[e] = e as i32;
+            full_pool.map[e] = e as i32;
+            full_pool.state[e].store(READY, Release);
+        }
+        full_pool.refresh_all_warm();
+        assert!(full_pool.all_warm);
+        reqs.clear();
+        let warm_issued = spec.observe_and_prefetch(
+            0,
+            1,
+            0,
+            &[60, 61, 62, 63],
+            &[60, 61, 62, 63],
+            &[60, 61, 62, 63],
+            Some(&mut full_pool),
+            -1,
+            Some(&geom),
+            &mut reqs,
+        );
+        assert_eq!(warm_issued, 0);
+        assert!(reqs.is_empty());
     }
 }

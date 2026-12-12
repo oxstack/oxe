@@ -156,7 +156,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_NPU_DENSE_Q6K_MOE` | model/src/npu_prefill.rs | `1`/`true`/`on` enables; unset/`0`: off when native Q6_K `OXN_OP_GEMM` is available | opt-in legacy `OXN_OP_MOE_FFN` (`dense_q6k_plan`) path for pure-dense Q6_K FFNs on single-session PDs | experiment |
 | `OXE_NPU_VERIFY` | model/src/npu_prefill.rs | `1`/`true`/`on` enables; unset/`0`: off | opt-in Hexagon HMX dense speculative verify (`T >= 6`) on pure-dense models (e.g. `Nanbeige4.3-3B`) | experiment |
 | `OXE_PREWARM` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | background expert pre-warming at startup for lower first-request TTFT | tuning |
-| `OXE_URING_SQPOLL` | qwen4exp/src/uring.rs | `0` disables; `1` or unset: on | enables Linux `io_uring` `IORING_SETUP_SQPOLL` + `READ_FIXED` for zero-syscall NVMe expert streaming | experiment |
+| `OXE_URING_SQPOLL` | qwen4exp/src/uring.rs, qwen4exp/src/io.rs | `0` disables; `1`, `auto`, or unset: auto-probe | enables Linux `io_uring` Rocket Mode (`IORING_SETUP_SQPOLL` + `IOSQE_FIXED_FILE` + `READ_FIXED`) for zero-syscall NVMe expert & PLE streaming | experiment |
 | `OXE_VK_QSA` | qwen4exp/src/vk_qsa.rs | `0` disables; `1` or unset: on | Adreno Vulkan QSA prefill attention offload for Qwen4 | experiment |
 | `OXN_DEVICE_SESSIONS` | qwen4exp/src/npu_prefill.rs | integer `1..=8`; unset: auto (`1`, auto-expanding to `3`/`4` on FastRPC PD exhaustion) | overrides the number of Hexagon CDSP FastRPC sessions opened by Qwen4 NPU prefill | tuning |
 | `OXF_EXPERT_TRACE` | qwen4exp/src/bin/flash-m0.rs | path to an expert-id CSV; unset: the cached fixed353 trace | trace file of the `flash-m0` tool (`--trace` overrides) | option |
