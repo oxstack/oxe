@@ -874,20 +874,20 @@ impl FaQ8 {
     }
 
     /// Effective Q8_0 PV mode for this run:
-    /// - `OXE_KV8_PV_MODE=fast|i16|i8` overrides for benchmarking.
-    /// - Otherwise, `:strict` (`fast_max_mid_chunks == 0`) stays 100% lossless bit-identical
-    ///   (`PvMode::Fast`), while `:fast` / `:turbo` (`fast_max_mid_chunks > 0`) enables
-    ///   `PvMode::I16` with attention-sink (`pos < 4`) + recency-tail (`last 16`) FP32 pinning.
+    /// - `:strict` (`fast_max_mid_chunks == 0`) ALWAYS stays 100% lossless bit-identical
+    ///   (`PvMode::Fast`), ignoring `OXE_KV8_PV_MODE`.
+    /// - `:fast` / `:turbo` (`fast_max_mid_chunks > 0`) defaults to `PvMode::I16` with
+    ///   attention-sink (`pos < 4`) + recency-tail (`last 16`) FP32 pinning, overridable via
+    ///   `OXE_KV8_PV_MODE=fast|i16|i8`.
     #[inline]
     pub fn effective_pv_mode(&self) -> PvMode {
+        if self.fast_max_mid_chunks == 0 {
+            return PvMode::Fast;
+        }
         if let Some(m) = kv8_pv_mode_env_override() {
             return m;
         }
-        if self.fast_max_mid_chunks > 0 {
-            PvMode::I16
-        } else {
-            PvMode::Fast
-        }
+        PvMode::I16
     }
 
     /// Step 1 (before the single internal barrier): this thread's (KV head, chunk) items.

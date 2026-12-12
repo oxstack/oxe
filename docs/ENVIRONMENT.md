@@ -51,6 +51,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_KV_V_THP` | model/src/engine.rs | `0` off; anything else or unset: on | transparent huge page advice on the V cache; no layout or result change | tuning |
 | `OXE_KV8_FUSED` | model/src/engine/kv8.rs | `0` = off; anything else or unset: on | int8 KV: fused reads, or the first-version dequantise-to-scratch path | experiment |
 | `OXE_KV8_PV` | model/src/engine/kv8.rs | `fast` (default), `ref`, `i16`, `i8`; unknown: `fast` with a warning | kernel of the fused V . p for int8 V; `i16` and `i8` are lossy | experiment |
+| `OXE_KV8_PV_MODE` | model/src/engine/fattn.rs | `fast`, `i16` (default in `:fast`/`:turbo`), `i8`; unset/unknown: `i16` in `:fast`/`:turbo`, always `fast` in `:strict` | overrides sink/tail-pinned `i8mm` USMMLA Q8_0 PV mode for `:fast`/`:turbo` decode/verify (`:strict` always stays lossless `fast`) | experiment |
 | `OXE_ATTN` | model/src/engine.rs | `fused` enables fused decode attention; `legacy` selects the per-head path; unset: tiled | decode attention path | experiment |
 | `OXE_ATTN_OUT` | model/src/engine.rs | `legacy` (default), `pb`, `pb<N>` (N multiple of 32 in 32..=4096); unparsable: `legacy` with a warning | V^T . p kernel of the tiled decode and verify attention (`--attn-out`) | experiment |
 | `OXE_ATTN_TILED_MIN_KV` | model/src/engine.rs | integer; unset or unparsable: 4096 | decode cutoff (padded n_kv) from which the tiled attention is used | experiment |

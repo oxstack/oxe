@@ -693,7 +693,7 @@ impl Device {
         if self.imports.is_readonly(session as u32, p.o_slot) {
             return Err("attn output is read-only weight slot".into());
         }
-        let a = p.to_wire_args();
+        let a = p.try_to_wire_args()?;
         let mut rsp = OxnRsp {
             status: 0,
             op: 0,

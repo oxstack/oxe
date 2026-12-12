@@ -220,9 +220,87 @@ impl AttnParams {
         self
     }
 
+    /// Validate that all packed wire dimensions fit their exact bitfield widths
+    /// (`nq, nkv, q_pos0 <= 65535`, `hq, hkv <= 255`) so packing can never silently truncate.
+    #[inline]
+    pub fn validate_wire_bounds(&self) -> Result<(), String> {
+        if self.nq == 0 || self.nq > 0xffff {
+            return Err(format!(
+                "oxn ATTN: nq={} out of 1..=65535 wire range",
+                self.nq
+            ));
+        }
+        if self.nkv == 0 || self.nkv > 0xffff {
+            return Err(format!(
+                "oxn ATTN: nkv={} out of 1..=65535 wire range",
+                self.nkv
+            ));
+        }
+        if self.q_pos0 > 0xffff {
+            return Err(format!(
+                "oxn ATTN: q_pos0={} out of 0..=65535 wire range",
+                self.q_pos0
+            ));
+        }
+        if self.hq == 0 || self.hq > 0xff {
+            return Err(format!(
+                "oxn ATTN: hq={} out of 1..=255 wire range",
+                self.hq
+            ));
+        }
+        if self.hkv == 0 || self.hkv > 0xff {
+            return Err(format!(
+                "oxn ATTN: hkv={} out of 1..=255 wire range",
+                self.hkv
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checked packing into the 14-word wire argument array for `OXN_OP_ATTN = 19`.
+    #[inline]
+    pub fn try_to_wire_args(&self) -> Result<[u32; 14], String> {
+        self.validate_wire_bounds()?;
+        Ok([
+            self.q_slot,
+            self.q_off,
+            self.kv_slot,
+            self.k_off,
+            self.v_off,
+            self.o_slot,
+            self.o_off,
+            self.gate_off,
+            self.nq | (self.nkv << 16),
+            self.hq | (self.hkv << 8) | (self.q_pos0 << 16),
+            self.kv_head_stride_elems,
+            self.scale_f32_bits,
+            self.flags.0,
+            self.head_dim,
+        ])
+    }
+
     /// Pack into the 14-word wire argument array for `OXN_OP_ATTN = 19`.
+    /// Panics if any packed dimension exceeds its wire bitfield width (`nq/nkv/q_pos0 <= 65535`,
+    /// `hq/hkv <= 255`); prefer [`Self::try_to_wire_args`] for runtime error handling.
     #[inline]
     pub const fn to_wire_args(&self) -> [u32; 14] {
+        assert!(
+            self.nq > 0 && self.nq <= 0xffff,
+            "oxn ATTN: nq out of wire range"
+        );
+        assert!(
+            self.nkv > 0 && self.nkv <= 0xffff,
+            "oxn ATTN: nkv out of wire range"
+        );
+        assert!(self.q_pos0 <= 0xffff, "oxn ATTN: q_pos0 out of wire range");
+        assert!(
+            self.hq > 0 && self.hq <= 0xff,
+            "oxn ATTN: hq out of wire range"
+        );
+        assert!(
+            self.hkv > 0 && self.hkv <= 0xff,
+            "oxn ATTN: hkv out of wire range"
+        );
         [
             self.q_slot,
             self.q_off,
@@ -232,8 +310,8 @@ impl AttnParams {
             self.o_slot,
             self.o_off,
             self.gate_off,
-            (self.nq & 0xffff) | ((self.nkv & 0xffff) << 16),
-            (self.hq & 0xff) | ((self.hkv & 0xff) << 8) | ((self.q_pos0 & 0xffff) << 16),
+            self.nq | (self.nkv << 16),
+            self.hq | (self.hkv << 8) | (self.q_pos0 << 16),
             self.kv_head_stride_elems,
             self.scale_f32_bits,
             self.flags.0,
@@ -578,6 +656,14 @@ impl BatchCmd {
         }
     }
 
+    pub fn try_attn(a: &AttnParams) -> Result<Self, String> {
+        Ok(Self {
+            op: OP_ATTN,
+            ver: OXN_PROTO_VER,
+            a: a.try_to_wire_args()?,
+        })
+    }
+
     pub const fn attn(a: &AttnParams) -> Self {
         Self {
             op: OP_ATTN,
@@ -598,6 +684,17 @@ pub enum BatchOp {
 }
 
 impl BatchOp {
+    #[inline]
+    pub fn try_to_cmd(&self) -> Result<BatchCmd, String> {
+        match self {
+            Self::Gemm(g) => Ok(BatchCmd::gemm(g)),
+            Self::MoeFfn(m) => Ok(BatchCmd::moe_ffn(m)),
+            Self::HcChain(h) => Ok(BatchCmd::hc_chain(h)),
+            Self::GemmW8a8(w) => Ok(BatchCmd::gemm_w8a8(w)),
+            Self::Attn(a) => BatchCmd::try_attn(a),
+        }
+    }
+
     #[inline]
     pub const fn to_cmd(&self) -> BatchCmd {
         match self {
@@ -769,5 +866,42 @@ pub trait Backend: Send {
     /// so partial multi-buffer staging allocations never leak IOVA or slots on failure.
     fn free_last(&mut self, _buf: Buf) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod attn_wire_tests {
+    use super::*;
+
+    #[test]
+    fn attn_wire_bounds_reject_oversized_fields() {
+        let base = AttnParams {
+            nq: 1,
+            nkv: 128,
+            hq: 32,
+            hkv: 2,
+            q_pos0: 0,
+            head_dim: 128,
+            ..Default::default()
+        };
+        assert!(base.try_to_wire_args().is_ok());
+        assert!(BatchCmd::try_attn(&base).is_ok());
+
+        let bad_nkv = AttnParams {
+            nkv: 65537,
+            q_pos0: 65536,
+            ..base
+        };
+        assert!(bad_nkv.try_to_wire_args().is_err());
+        assert!(BatchCmd::try_attn(&bad_nkv).is_err());
+
+        let bad_nq = AttnParams { nq: 65536, ..base };
+        assert!(bad_nq.try_to_wire_args().is_err());
+
+        let bad_hq = AttnParams { hq: 256, ..base };
+        assert!(bad_hq.try_to_wire_args().is_err());
+
+        let bad_hkv = AttnParams { hkv: 256, ..base };
+        assert!(bad_hkv.try_to_wire_args().is_err());
     }
 }

@@ -41,7 +41,7 @@ impl WeightImports {
     pub fn new() -> Self {
         Self {
             device: NEXT_DEVICE
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
                 .expect("device identity exhausted"),
             next: 1,
             pending: Vec::new(),

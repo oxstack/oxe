@@ -1214,7 +1214,7 @@ impl NpuCtx {
             }
             let vtcm = st.be.vtcm_bytes() as usize;
             let mut cmds = Vec::with_capacity(1 + out_proj.blobs.len());
-            cmds.push(BatchCmd::attn(params));
+            cmds.push(BatchCmd::try_attn(params)?);
             Self::push_linear_cmds(out_proj, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
             let s = st.run_batch_cmds(session, &cmds)?;
             (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
