@@ -145,10 +145,20 @@ unsafe impl Send for Entry {}
 unsafe impl Sync for Entry {}
 
 impl Entry {
+    const EMPTY: Self = Self {
+        ptr: std::ptr::null(),
+        state: std::ptr::null(),
+        npu_slot: NO_NPU_SLOT,
+        npu_off: 0,
+    };
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.ptr.is_null()
+    }
     #[inline]
     fn ready(&self) -> bool {
         // SAFETY: points into LayerPool::state which outlives every Entry.
-        unsafe { (*self.state).load(Acquire) == READY }
+        !self.state.is_null() && unsafe { (*self.state).load(Acquire) == READY }
     }
     #[inline]
     fn failed(&self) -> bool {
@@ -1033,7 +1043,8 @@ struct Shared {
     // Per-token decode / verify (T <= 16)
     dec_entries: Vec<Entry>, // [T * TOP_K]
     dec_order: [u8; TOP_K],  // resident-first slot ordering for T == 1 work-stealing
-    dec_all_ready: bool,     // true when all TOP_K slots of T == 1 are already READY
+    dec_active: usize,       // active (non-pruned) expert slot count for T == 1
+    dec_all_ready: bool,     // true when all active slots of T == 1 are already READY
     dec_ids: Vec<i32>,       // [T * TOP_K]
     dec_xq: Vec<u8>,         // [T * q8k(N_EMBD)]
     // Fast load-balanced T == 1 decode scratch inside FG_EXP_BATCH
@@ -1968,6 +1979,7 @@ impl Qwen4Experts {
                 stamp: 1,
                 dec_entries: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_active: 0,
                 dec_all_ready: false,
                 dec_ids: Vec::new(),
                 dec_xq: Vec::new(),
@@ -2431,7 +2443,14 @@ impl Qwen4Experts {
             surv,
             |t| {
                 let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
-                std::array::from_fn(|s| (*row.add(s)).max(0) as usize)
+                std::array::from_fn(|s| {
+                    let e = *row.add(s);
+                    if e < 0 {
+                        EXPERTS
+                    } else {
+                        e as usize
+                    }
+                })
             },
             |e| pool.is_resident(e),
         )
@@ -2915,21 +2934,27 @@ impl Qwen4Experts {
         ith: usize,
         nth: usize,
         xq_ptr: *const u8,
+        active_slots: &[u8],
         ent_ptr_for_slot: F,
     ) {
-        let full = if nth >= TOP_K {
-            TOP_K
-        } else {
-            (TOP_K / nth) * nth
-        };
-        let mut s = ith;
-        while s < full {
-            let ent_ptr = ent_ptr_for_slot(s);
-            let out = (c.dst as *mut u8).add(s * c.dst_nb1) as *mut f32;
-            Self::run_whole_expert_l1(g, ent_ptr, xq_ptr, out);
-            s += nth;
+        let n_active = active_slots.len();
+        if n_active == 0 {
+            return;
         }
-        let rem = TOP_K - full;
+        let full = if nth >= n_active {
+            n_active
+        } else {
+            (n_active / nth) * nth
+        };
+        let mut idx = ith;
+        while idx < full {
+            let slot = active_slots[idx] as usize;
+            let ent_ptr = ent_ptr_for_slot(slot);
+            let out = (c.dst as *mut u8).add(slot * c.dst_nb1) as *mut f32;
+            Self::run_whole_expert_l1(g, ent_ptr, xq_ptr, out);
+            idx += nth;
+        }
+        let rem = n_active - full;
         if rem == 0 {
             return;
         }
@@ -2948,7 +2973,7 @@ impl Qwen4Experts {
         let mut g_cur = g0;
         while g_cur < g1 {
             let ri = g_cur / GU_GRPS;
-            let slot = full + ri;
+            let slot = active_slots[full + ri] as usize;
             let g_next = g1.min((ri + 1) * GU_GRPS);
             let r0 = (g_cur - ri * GU_GRPS) * ROW_GRP;
             let nr = (g_next - g_cur) * ROW_GRP;
@@ -2989,7 +3014,7 @@ impl Qwen4Experts {
         let mut d_cur = d0;
         while d_cur < d1 {
             let ri = d_cur / DN_GRPS;
-            let slot = full + ri;
+            let slot = active_slots[full + ri] as usize;
             let d_next = d1.min((ri + 1) * DN_GRPS);
             let r0 = (d_cur - ri * DN_GRPS) * ROW_GRP;
             let nr = (d_next - d_cur) * ROW_GRP;
@@ -4257,7 +4282,11 @@ impl Qwen4Experts {
                         let s_t = if t == 0 { 1.0 } else { surv[t] };
                         let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                         for s in 0..TOP_K {
-                            let e = (*row.add(s)).max(0) as usize;
+                            let e_raw = *row.add(s);
+                            if e_raw < 0 {
+                                continue;
+                            }
+                            let e = e_raw as usize;
                             if e < EXPERTS && s_t > max_surv[e] {
                                 max_surv[e] = s_t;
                             }
@@ -4276,8 +4305,12 @@ impl Qwen4Experts {
                     let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                     for s in 0..TOP_K {
                         let e = *row.add(s);
-                        let eu = e as usize;
                         sh.dec_ids.push(e);
+                        if e < 0 {
+                            sh.dec_entries.push(Entry::EMPTY);
+                            continue;
+                        }
+                        let eu = e as usize;
                         let e_ephemeral = surv_opt.is_some()
                             && eu < EXPERTS
                             && spec_expert_is_ephemeral(pool.all_warm, pool.n, max_surv[eu]);
@@ -4337,6 +4370,9 @@ impl Qwen4Experts {
                 for u in u0..u1 {
                     let p = u / n_chunks;
                     let ent = sh.dec_entries[p];
+                    if ent.is_empty() {
+                        continue;
+                    }
                     if ent.ready() {
                         let t = p / TOP_K;
                         let s = p % TOP_K;
@@ -4392,6 +4428,10 @@ impl Qwen4Experts {
                 let u1 = total_units * (ith + 1) / nth;
                 for u in u0..u1 {
                     let p = u / n_chunks;
+                    let ent = sh.dec_entries[p];
+                    if ent.is_empty() {
+                        continue;
+                    }
                     let t = p / TOP_K;
                     let s = p % TOP_K;
                     if p != cached_p {
@@ -4405,7 +4445,6 @@ impl Qwen4Experts {
                         );
                         cached_p = p;
                     }
-                    let ent = sh.dec_entries[p];
                     self.wait_ready(ent);
                     let r0 = (u % n_chunks) * CHUNK_R;
                     let out =
@@ -4451,7 +4490,15 @@ impl Qwen4Experts {
                 if !is_prep_steal && !is_launch_only && !is_wait_only && nt == 1 {
                     let pool = &(&*self.pools.get())[l];
                     if pool.all_warm {
-                        if ith >= TOP_K {
+                        let mut active_slots = [0u8; TOP_K];
+                        let mut n_active = 0usize;
+                        for s in 0..TOP_K {
+                            if *c.ids.add(s) >= 0 {
+                                active_slots[n_active] = s as u8;
+                                n_active += 1;
+                            }
+                        }
+                        if ith >= n_active {
                             return;
                         }
                         let mut xq_local = std::mem::MaybeUninit::<[u8; 8 * 292]>::uninit();
@@ -4463,11 +4510,19 @@ impl Qwen4Experts {
                             xq_ptr,
                             N_EMBD,
                         );
-                        self.run_t1_l1_fused(&g, c, ith, nth, xq_ptr, |slot| {
-                            let e = *c.ids.add(slot) as usize;
-                            let s = pool.map[e] as usize;
-                            pool.slot_ptr(s)
-                        });
+                        self.run_t1_l1_fused(
+                            &g,
+                            c,
+                            ith,
+                            nth,
+                            xq_ptr,
+                            &active_slots[..n_active],
+                            |slot| {
+                                let e = *c.ids.add(slot) as usize;
+                                let s = pool.map[e] as usize;
+                                pool.slot_ptr(s)
+                            },
+                        );
                         return;
                     }
 
@@ -4488,8 +4543,15 @@ impl Qwen4Experts {
                         };
                         sh.dec_entries.clear();
                         let row = c.ids;
+                        let mut n_active = 0usize;
                         for s in 0..TOP_K {
-                            let e = *row.add(s) as usize;
+                            let e_raw = *row.add(s);
+                            if e_raw < 0 {
+                                sh.dec_entries.push(Entry::EMPTY);
+                                continue;
+                            }
+                            n_active += 1;
+                            let e = e_raw as usize;
                             let ent = pool.lookup(
                                 e,
                                 stamp,
@@ -4503,17 +4565,20 @@ impl Qwen4Experts {
                             );
                             sh.dec_entries.push(ent);
                         }
-                        // Order slots resident-first so all threads crunch resident chunks while misses stream from NVMe.
+                        // Order active slots resident-first so all threads crunch resident chunks while misses stream from NVMe.
                         let mut ord_n = 0usize;
                         for s in 0..TOP_K {
-                            if sh.dec_entries[s].ready() {
+                            let ent = sh.dec_entries[s];
+                            if !ent.is_empty() && ent.ready() {
                                 sh.dec_order[ord_n] = s as u8;
                                 ord_n += 1;
                             }
                         }
-                        sh.dec_all_ready = ord_n == TOP_K;
+                        sh.dec_active = n_active;
+                        sh.dec_all_ready = ord_n == n_active;
                         for s in 0..TOP_K {
-                            if !sh.dec_entries[s].ready() {
+                            let ent = sh.dec_entries[s];
+                            if !ent.is_empty() && !ent.ready() {
                                 sh.dec_order[ord_n] = s as u8;
                                 ord_n += 1;
                             }
@@ -4537,31 +4602,39 @@ impl Qwen4Experts {
 
                     let xq_ptr = (*self.sh.get()).b_xq.as_ptr();
                     let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
+                    let n_active = (*self.sh.get()).dec_active;
+                    let dec_order = (*self.sh.get()).dec_order;
 
                     if (*self.sh.get()).dec_all_ready {
-                        if ith >= TOP_K {
+                        if ith >= n_active {
                             return;
                         }
-                        self.run_t1_l1_fused(&g, c, ith, nth, xq_ptr, |slot| {
-                            (*entries_ptr.add(slot)).ptr
-                        });
+                        self.run_t1_l1_fused(
+                            &g,
+                            c,
+                            ith,
+                            nth,
+                            xq_ptr,
+                            &dec_order[..n_active],
+                            |slot| (*entries_ptr.add(slot)).ptr,
+                        );
                         return;
                     }
 
                     let t1_gate = (*self.sh.get()).t1_gate.as_mut_ptr();
                     let t1_up = (*self.sh.get()).t1_up.as_mut_ptr();
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
-                    let dec_order = (*self.sh.get()).dec_order;
 
-                    // Step 1: 64 units (8 experts x 8 chunks of 64 rows) for gate + up, resident-first work-stealing
+                    // Step 1: up to 64 units (`n_active` experts x 8 chunks of 64 rows) for gate + up, resident-first work-stealing
                     const GU_CHUNK: usize = 64;
                     const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 8
-                    const GU_TOTAL: usize = TOP_K * GU_PER_EXP; // 64
-                    let mut deferred = [0u16; GU_TOTAL];
+                    const GU_MAX: usize = TOP_K * GU_PER_EXP; // 64
+                    let gu_total = n_active * GU_PER_EXP;
+                    let mut deferred = [0u16; GU_MAX];
                     let mut n_def = 0usize;
                     loop {
                         let u = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
-                        if u >= GU_TOTAL {
+                        if u >= gu_total {
                             break;
                         }
                         let s = dec_order[u / GU_PER_EXP] as usize;
@@ -4622,10 +4695,11 @@ impl Qwen4Experts {
                     }
                     self.barrier.wait(nth);
 
-                    // Step 2: SwiGLU + quantize Q8_K for the 8 slots (512 floats each)
+                    // Step 2: SwiGLU + quantize Q8_K for the `n_active` active slots (512 floats each)
                     let mut act_buf = [0f32; FF_EXP];
-                    let mut s = ith;
-                    while s < TOP_K {
+                    let mut idx = ith;
+                    while idx < n_active {
+                        let s = dec_order[idx] as usize;
                         fg_vec_swiglu(
                             FF_EXP as c_int,
                             act_buf.as_mut_ptr(),
@@ -4638,18 +4712,18 @@ impl Qwen4Experts {
                             t1_aq.add(s * aq_rb),
                             FF_EXP,
                         );
-                        s += nth;
+                        idx += nth;
                     }
                     self.barrier.wait(nth);
 
-                    // Step 3: 64 units (8 experts x 8 chunks of 256 rows) for down
+                    // Step 3: up to 64 units (`n_active` experts x 8 chunks of 256 rows) for down
                     const DN_CHUNK: usize = 256;
                     const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 8
-                    const DN_TOTAL: usize = TOP_K * DN_PER_EXP; // 64
-                    let d0 = DN_TOTAL * ith / nth;
-                    let d1 = DN_TOTAL * (ith + 1) / nth;
+                    let dn_total = n_active * DN_PER_EXP;
+                    let d0 = dn_total * ith / nth;
+                    let d1 = dn_total * (ith + 1) / nth;
                     for u in d0..d1 {
-                        let s = u / DN_PER_EXP;
+                        let s = dec_order[u / DN_PER_EXP] as usize;
                         let r0 = (u % DN_PER_EXP) * DN_CHUNK;
                         let ent = *entries_ptr.add(s);
                         let out = ((c.dst as *mut u8).add(s * c.dst_nb1) as *mut f32).add(r0);
@@ -4719,7 +4793,11 @@ impl Qwen4Experts {
                         for t in 0..nt_eff {
                             let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                             for s in 0..TOP_K {
-                                let e = *row.add(s) as usize;
+                                let e_raw = *row.add(s);
+                                if e_raw < 0 {
+                                    continue;
+                                }
+                                let e = e_raw as usize;
                                 if sh.b_buckets[e].is_empty() {
                                     sh.b_experts.push(e as u32);
                                 }
@@ -4979,7 +5057,11 @@ impl Qwen4Experts {
                         for t in 0..nt_eff {
                             let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                             for s in 0..TOP_K {
-                                let e = *row.add(s) as usize;
+                                let e_raw = *row.add(s);
+                                if e_raw < 0 {
+                                    continue;
+                                }
+                                let e = e_raw as usize;
                                 if sh.b_buckets[e].is_empty() {
                                     sh.b_first_seen.push(e as u32);
                                 }
@@ -6104,6 +6186,51 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     this.run(&*call);
 }
 
+kernel_decls! {
+    fn fg_ctx_set_verify_relax(
+        c: *mut crate::graph::FgCtx,
+        delta: f32,
+        strict_toks: *const u32,
+        n_strict_toks: c_int,
+    );
+    fn fg_ctx_verify_max_val(c: *const crate::graph::FgCtx, lane: c_int) -> f32;
+    fn fg_ctx_verify_cand_val(c: *const crate::graph::FgCtx, lane: c_int) -> f32;
+    fn fg_ctx_set_moe_prune(c: *mut crate::graph::FgCtx, tau: f32, min_k: c_int);
+}
+
+impl crate::graph::GraphCtx {
+    /// Configure Lever A relaxed speculative acceptance (`delta = 0.0` disables; 100% strict bit-exact)
+    /// and the special-token lock list (EOG/EOS/`<|im_end|>`/`<think>`/`</think>`/`<tool_call>`/`</tool_call>`).
+    pub fn set_verify_relax(&mut self, delta: f32, strict_toks: &[u32]) {
+        let ptr = if strict_toks.is_empty() {
+            std::ptr::null()
+        } else {
+            strict_toks.as_ptr()
+        };
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe { fg_ctx_set_verify_relax(self.c, delta, ptr, strict_toks.len() as c_int) };
+    }
+
+    /// Reduced per-lane maximum logit from the most recent greedy verify call (`-inf` if unavailable).
+    pub fn verify_max_val(&self, lane: usize) -> f32 {
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe { fg_ctx_verify_max_val(self.c, lane as c_int) }
+    }
+
+    /// L1-captured target logit of child lane `lane`'s proposed token in its parent row (`-inf` if unavailable).
+    pub fn verify_cand_val(&self, lane: usize) -> f32 {
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe { fg_ctx_verify_cand_val(self.c, lane as c_int) }
+    }
+
+    /// Configure Lever B dynamic MoE expert weight-threshold pruning for decode/verify (`nt <= 16` ONLY).
+    /// `tau = 0.0` disables pruning (100% strict bit-exact); `min_k = 0` uses the default floor (`6`).
+    pub fn set_moe_prune(&mut self, tau: f32, min_k: usize) {
+        // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
+        unsafe { fg_ctx_set_moe_prune(self.c, tau, min_k as c_int) };
+    }
+}
+
 #[cfg(test)]
 mod mid_verify_tests {
     use super::*;
@@ -6412,6 +6539,7 @@ mod mid_verify_tests {
                 stamp: 1,
                 dec_entries: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_active: 0,
                 dec_all_ready: false,
                 dec_ids: Vec::new(),
                 dec_xq: Vec::new(),
@@ -7717,6 +7845,7 @@ mod tests {
                 stamp: 1,
                 dec_entries: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_active: 0,
                 dec_all_ready: false,
                 dec_ids: Vec::new(),
                 dec_xq: Vec::new(),
@@ -8087,6 +8216,7 @@ mod tests {
                 stamp: 1,
                 dec_entries: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_active: 0,
                 dec_all_ready: false,
                 dec_ids: Vec::new(),
                 dec_xq: Vec::new(),
@@ -8419,5 +8549,324 @@ mod tests {
         }
         assert_eq!(unsafe { fg_selftest_gdn_chunked(1) }, 0);
         assert_eq!(unsafe { fg_selftest_gdn_chunked(8) }, 0);
+    }
+
+    #[test]
+    fn moe_prune_cpp_selftest_and_nan_guard() {
+        extern "C" {
+            fn fg_selftest_moe_prune(nth: c_int) -> c_int;
+        }
+        assert_eq!(
+            unsafe { fg_selftest_moe_prune(1) },
+            0,
+            "Lever B MoE prune C++ selftest failed at nth=1"
+        );
+        assert_eq!(
+            unsafe { fg_selftest_moe_prune(8) },
+            0,
+            "Lever B MoE prune C++ selftest failed at nth=8"
+        );
+    }
+
+    #[test]
+    fn pruned_expert_slots_skipped_cleanly_in_t1_and_verify() {
+        // 1. Mid-verify lane drop helper skips pruned `EXPERTS` sentinel slots without false drops.
+        let surv = [1.0f32, 0.90, 0.70, 0.20];
+        let kept = decide_mid_verify_active_lanes(
+            4,
+            true,
+            &surv,
+            |t| {
+                if t == 3 {
+                    // Only 5 unique experts + 3 pruned sentinels -> delta_exp = 5 (< 6) -> stays active!
+                    [100, 101, 102, 103, 104, EXPERTS, EXPERTS, EXPERTS]
+                } else {
+                    [
+                        t * 8,
+                        t * 8 + 1,
+                        t * 8 + 2,
+                        t * 8 + 3,
+                        t * 8 + 4,
+                        t * 8 + 5,
+                        EXPERTS,
+                        EXPERTS,
+                    ]
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(
+            kept, 4,
+            "pruned slots must not count toward novel expert delta"
+        );
+
+        // 2. End-to-end `Qwen4Experts::run` with pruned slots (`e = -1`) in both `nt = 1`
+        //    (`run_t1_l1_fused` + non-`all_warm`) and `nt = 4` verify (`all_warm` bucket shrink):
+        //    active slots match exact reference bitwise and pruned slots are never touched (stay NAN).
+        let gate_w = W::Q4K;
+        let down_w = W::Q5K;
+        let gate_layout = ExpertLayout::for_weight(gate_w);
+        let down_layout = ExpertLayout::for_weight(down_w);
+        let gate_qt = kernels_sys::QType::Q4K;
+        let down_qt = kernels_sys::QType::Q5K;
+        let gate_bytes = FF_EXP * gate_layout.row_bytes(gate_w, N_EMBD);
+        let down_bytes = N_EMBD * down_layout.row_bytes(down_w, FF_EXP);
+        let record = 2 * gate_bytes + down_bytes;
+        let slot_sz = record.next_multiple_of(4096);
+
+        let mut seed = 0x51a7_u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| ((next_u64(s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+        let make_repacked =
+            |qt: kernels_sys::QType, rows: usize, k: usize, s: &mut u64| -> Vec<u8> {
+                let rb = qt.row_bytes(k);
+                let mut raw = vec![0u8; rows * rb];
+                for b in &mut raw {
+                    *b = (next_u64(s) >> 56) as u8;
+                }
+                let nb = k / 256;
+                let bb = qt.block_bytes();
+                for r in 0..rows {
+                    for b in 0..nb {
+                        let off = r * rb + b * bb;
+                        raw[off] = 0x00;
+                        raw[off + 1] = 0x34; // d = 0.25
+                        raw[off + 2] = 0x00;
+                        raw[off + 3] = 0x30; // dmin = 0.125
+                    }
+                }
+                let mut packed = vec![0u8; raw.len()];
+                kernels_sys::repack(qt, &raw, &mut packed, rows, k);
+                packed
+            };
+
+        // Allocate backing for 6 distinct resident experts (slots 0..6); slots 6..8 are pruned (-1).
+        let active_ids: [i32; 6] = [5, 22, 61, 104, 177, 233];
+        let mut backing = vec![0u8; 6 * slot_sz];
+        for slot in 0..6 {
+            let g_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let u_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let d_p = make_repacked(down_qt, N_EMBD, FF_EXP, &mut seed);
+            let base = slot * slot_sz;
+            backing[base..base + gate_bytes].copy_from_slice(&g_p);
+            backing[base + gate_bytes..base + 2 * gate_bytes].copy_from_slice(&u_p);
+            backing[base + 2 * gate_bytes..base + 2 * gate_bytes + down_bytes]
+                .copy_from_slice(&d_p);
+        }
+
+        let mut src = vec![0f32; 4 * N_EMBD];
+        for v in &mut src {
+            *v = next_f32(&mut seed) * 1.5;
+        }
+        let geom = vec![LayerGeom {
+            gate_w,
+            down_w,
+            gate_layout,
+            down_layout,
+            gate_bytes,
+            down_bytes,
+            record,
+            slot: slot_sz,
+            base_off: 0,
+        }];
+        let mut pool = LayerPool::new(slot_sz, 6, backing.as_mut_ptr());
+        for (slot, &e) in active_ids.iter().enumerate() {
+            pool.map[e as usize] = slot as i32;
+            pool.owner[slot] = e as i32;
+            pool.state[slot].store(READY, Release);
+        }
+        pool.all_warm = true;
+
+        let exp = Qwen4Experts {
+            geom,
+            pools: UnsafeCell::new(vec![pool]),
+            _arena: None,
+            sidecar_fd: -1,
+            io: Arc::new(IoQueue::new()),
+            io_thread: None,
+            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm_thread: None,
+            sh: UnsafeCell::new(Shared {
+                stamp: 1,
+                dec_entries: Vec::new(),
+                dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_active: 0,
+                dec_all_ready: false,
+                dec_ids: Vec::new(),
+                dec_xq: Vec::new(),
+                t1_gate: vec![0.0; TOP_K * FF_EXP],
+                t1_up: vec![0.0; TOP_K * FF_EXP],
+                t1_aq: vec![0u8; TOP_K * kernels_sys::ActType::Q8K.bytes(FF_EXP)],
+                b_xq: Vec::new(),
+                b_buckets: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_first_seen: Vec::new(),
+                b_resident: Vec::new(),
+                b_missing: Vec::new(),
+                b_experts: Vec::new(),
+                b_pairs: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_work: Vec::new(),
+                b_wave_entries: [Vec::new(), Vec::new()],
+                b_wave_bounds: Vec::new(),
+                b_n_waves: 0,
+                b_wave_stamp: [0, 0],
+                b_bypass: false,
+                b_w0_all_ready: false,
+                b_next_idx: AtomicUsize::new(0),
+                b_next_dn: AtomicUsize::new(0),
+                b_claimed: Vec::new(),
+                b_io_reqs: Vec::new(),
+                fetched_layer: usize::MAX,
+                fetched_nt: 0,
+                fetched_stamp: 0,
+                promote_tmp: Vec::new(),
+                b_prep_layer: usize::MAX,
+                b_prep_nt: 0,
+                #[cfg(feature = "npu-prefill")]
+                moe_waves: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_staging: None,
+            }),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
+            scratch: Vec::new(),
+            barrier: SpinBarrier::default(),
+            #[cfg(feature = "npu-prefill")]
+            npu: None,
+            verify_active_lanes: std::ptr::null_mut(),
+            verify_lane_surv: std::ptr::null(),
+            verify_drop_enabled: std::ptr::null(),
+            quota_per_layer: 6,
+            hot_slots_per_layer: 0,
+            hot_tier_bytes: 0,
+            total_sidecar_bytes: 0,
+            cache_bytes: backing.len(),
+        };
+
+        // Test nt = 1 (`run_t1_l1_fused` at nth = 1, 4, 6, 8) with 2 pruned slots (-1):
+        let ids_t1: [i32; TOP_K] = [5, 22, 61, 104, 177, 233, -1, -1];
+        let mut ref_t1 = vec![f32::NAN; TOP_K * N_EMBD];
+        for (all_warm, nth) in [(true, 1usize), (true, 4), (true, 6), (true, 8), (false, 4)] {
+            unsafe {
+                (&mut *exp.pools.get())[0].all_warm = all_warm;
+            }
+            let mut got = vec![f32::NAN; TOP_K * N_EMBD];
+            let got_ptr = got.as_mut_ptr() as usize;
+            let src_ptr = src.as_ptr() as usize;
+            let ids_ptr = ids_t1.as_ptr() as usize;
+            std::thread::scope(|sc| {
+                for ith in 0..nth {
+                    let exp_ref = &exp;
+                    sc.spawn(move || {
+                        let call = FgExpertCall {
+                            il: 0,
+                            kind: FG_EXP_BATCH,
+                            n_tokens: 1,
+                            ith: ith as c_int,
+                            nth: nth as c_int,
+                            src: src_ptr as *const f32,
+                            src_nb1: N_EMBD * 4,
+                            src_nb2: N_EMBD * 4,
+                            ids: ids_ptr as *const i32,
+                            ids_nb1: TOP_K * 4,
+                            dst: got_ptr as *mut f32,
+                            dst_nb1: N_EMBD * 4,
+                            dst_nb2: TOP_K * N_EMBD * 4,
+                        };
+                        unsafe {
+                            exp_ref.run(&call);
+                        }
+                    });
+                }
+            });
+            for s in 0..6 {
+                let row = &got[s * N_EMBD..(s + 1) * N_EMBD];
+                assert!(
+                    row.iter().all(|v| v.is_finite()),
+                    "active slot {s} must be finite"
+                );
+            }
+            for s in 6..TOP_K {
+                let row = &got[s * N_EMBD..(s + 1) * N_EMBD];
+                assert!(
+                    row.iter().all(|v| v.is_nan()),
+                    "pruned slot {s} must remain untouched"
+                );
+            }
+            if all_warm && nth == 1 {
+                ref_t1.copy_from_slice(&got);
+            } else {
+                for s in 0..6 {
+                    assert_eq!(
+                        &got[s * N_EMBD..(s + 1) * N_EMBD],
+                        &ref_t1[s * N_EMBD..(s + 1) * N_EMBD],
+                        "t1 pruned mismatch at all_warm={all_warm} nth={nth} slot={s}"
+                    );
+                }
+            }
+        }
+
+        // Test nt = 4 verify (`all_warm` bucket shrink): only 6 distinct experts scheduled!
+        unsafe {
+            (&mut *exp.pools.get())[0].all_warm = true;
+        }
+        let ids_t4: [i32; 4 * TOP_K] = [
+            5, 22, 61, 104, 177, 233, -1, -1, 22, 61, 104, 177, 233, 5, -1, -1, 61, 104, 177, 233,
+            5, 22, -1, -1, 104, 177, 233, 5, 22, 61, -1, -1,
+        ];
+        let mut got_t4 = vec![f32::NAN; 4 * TOP_K * N_EMBD];
+        let got_ptr = got_t4.as_mut_ptr() as usize;
+        let src_ptr = src.as_ptr() as usize;
+        let ids_ptr = ids_t4.as_ptr() as usize;
+        let nth = 4usize;
+        std::thread::scope(|sc| {
+            for ith in 0..nth {
+                let exp_ref = &exp;
+                sc.spawn(move || {
+                    let call = FgExpertCall {
+                        il: 0,
+                        kind: FG_EXP_BATCH,
+                        n_tokens: 4,
+                        ith: ith as c_int,
+                        nth: nth as c_int,
+                        src: src_ptr as *const f32,
+                        src_nb1: N_EMBD * 4,
+                        src_nb2: N_EMBD * 4,
+                        ids: ids_ptr as *const i32,
+                        ids_nb1: TOP_K * 4,
+                        dst: got_ptr as *mut f32,
+                        dst_nb1: N_EMBD * 4,
+                        dst_nb2: TOP_K * N_EMBD * 4,
+                    };
+                    unsafe {
+                        exp_ref.run(&call);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            unsafe { (*exp.sh.get()).b_experts.len() },
+            6,
+            "verify batch must shrink unique b_experts directly when slots are pruned"
+        );
+        for t in 0..4 {
+            for s in 0..6 {
+                let off = (t * TOP_K + s) * N_EMBD;
+                assert!(
+                    got_t4[off..off + N_EMBD].iter().all(|v| v.is_finite()),
+                    "t={t} active slot {s} must be finite"
+                );
+            }
+            for s in 6..TOP_K {
+                let off = (t * TOP_K + s) * N_EMBD;
+                assert!(
+                    got_t4[off..off + N_EMBD].iter().all(|v| v.is_nan()),
+                    "t={t} pruned slot {s} must remain untouched"
+                );
+            }
+        }
     }
 }

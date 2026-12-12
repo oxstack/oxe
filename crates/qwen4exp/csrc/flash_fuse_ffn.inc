@@ -163,9 +163,37 @@ static FuseRouterLayout fuse_router_layout(int64_t nt, ggml_type vdt, int64_t em
     return L;
 }
 
+// Lever B: Dynamic MoE expert weight-threshold pruning (decode/verify nt <= 16 ONLY).
+// `sel[0..n_used]` and `wn[0..n_used]` are sorted descending by weight (`sum(wn) == 1.0`).
+// Drops trailing slots `j >= eff_min_k` with `wn[j] < tau` (`sel[j] = -1, wn[j] = 0.0f`)
+// and renormalizes surviving `wn[0..k_eff]` so their sum equals `1.0f`.
+static inline void fuse_router_prune_weights(
+    int32_t * sel, float * wn, int64_t n_used, float tau, int min_k) {
+    if (!(tau > 0.0f) || n_used <= 1) return;
+    int64_t eff_min_k = (min_k > 0) ? (int64_t) min_k : 6;
+    if (eff_min_k < 1) eff_min_k = 1;
+    if (eff_min_k > n_used) eff_min_k = n_used;
+    int64_t k_eff = n_used;
+    while (k_eff > eff_min_k && wn[k_eff - 1] < tau) {
+        --k_eff;
+        sel[k_eff] = -1;
+        wn[k_eff] = 0.0f;
+    }
+    if (k_eff < n_used) {
+        double s = 0.0;
+        for (int64_t j = 0; j < k_eff; ++j) s += (double) wn[j];
+        const float fs = (float) s;
+        const float lo = 6.103515625e-5f;
+        float c = fs < INFINITY ? fs : INFINITY;
+        c = c > lo ? c : lo;
+        for (int64_t j = 0; j < k_eff; ++j) wn[j] = wn[j] / c;
+    }
+}
+
 // One token: soft_max over n_exp logits, argsort DESC (full std::sort, as production's argsort; the top-k view is
 // its first n_used entries), gather, sum_rows (sequential double), clamp, div.
-static void fuse_router_token(const float * lg, float * pr, int32_t * sel, float * wn, int64_t n_exp, int64_t n_used) {
+static void fuse_router_token(const float * lg, float * pr, int32_t * sel, float * wn, int64_t n_exp, int64_t n_used,
+                              float prune_tau = 0.0f, int prune_min_k = 0) {
     float mx = -INFINITY;
     for (int64_t i = 0; i < n_exp; ++i) mx = mx > lg[i] ? mx : lg[i];
     const double s0 = ggml_vec_soft_max_f32((int) n_exp, pr, lg, mx);
@@ -191,11 +219,15 @@ static void fuse_router_token(const float * lg, float * pr, int32_t * sel, float
     c = c > lo ? c : lo;
 
     for (int64_t j = 0; j < n_used; ++j) wn[j] = w[j] / c;
+    if (prune_tau > 0.0f) {
+        fuse_router_prune_weights(sel, wn, n_used, prune_tau, prune_min_k);
+    }
 }
 
 // Fast O(n_exp) top-k selection for prefill (nt >= 4): identical softmax + normalization as fuse_router_token,
 // replacing full O(n_exp log n_exp) std::sort over all 256 experts with a single linear scan for the top n_used.
-static void fuse_router_token_fast(const float * lg, float * pr, int32_t * sel, float * wn, int64_t n_exp, int64_t n_used) {
+static void fuse_router_token_fast(const float * lg, float * pr, int32_t * sel, float * wn, int64_t n_exp, int64_t n_used,
+                                   float prune_tau = 0.0f, int prune_min_k = 0) {
     float mx = -INFINITY;
     for (int64_t i = 0; i < n_exp; ++i) mx = mx > lg[i] ? mx : lg[i];
     const double s0 = ggml_vec_soft_max_f32((int) n_exp, pr, lg, mx);
@@ -238,6 +270,9 @@ static void fuse_router_token_fast(const float * lg, float * pr, int32_t * sel, 
     float c = fs < INFINITY ? fs : INFINITY;
     c = c > lo ? c : lo;
     for (int64_t j = 0; j < n_used; ++j) wn[j] = top_p[j] / c;
+    if (prune_tau > 0.0f) {
+        fuse_router_prune_weights(sel, wn, n_used, prune_tau, prune_min_k);
+    }
 }
 
 #if defined(__ARM_NEON)
@@ -622,6 +657,17 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     char * q = base + L.o_q;
     const size_t qs = ggml_row_size(vdt, embd);
 
+    // Lever B: Dynamic MoE expert weight-threshold pruning ONLY for decode/verify (`nt_full <= 16`)
+    // on contexts wired with streaming routed experts (`bar->tap_ctx != nullptr`, NEVER prefill `nt > 16`
+    // and NEVER `repack_moe_op` MTP blk.40!).
+    float prune_tau = 0.0f;
+    int prune_min_k = 0;
+    if (nt_full <= 16 && bar && bar->tap_ctx) {
+        const fg_ctx * pctx = (const fg_ctx *) bar->tap_ctx;
+        prune_tau = pctx->moe_prune_tau;
+        prune_min_k = pctx->moe_prune_min_k;
+    }
+
     // S0 + S1: 2D-tiled 6x8 outer-product exact FP32 NEON SGEMM when weights are F32 and nt >= 16 (prefill),
     // with 4x4 fallback for 9 <= nt < 16 or n_exp % 8 != 0.
     // Decode/verify widths nt = 1..8 stay on the exact vec_dot path for bit-identical parity with T=1.
@@ -638,7 +684,8 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         bar->wait(ith, nth);
         if (ith == 0) bar->work_next.store(0, std::memory_order_relaxed);
         for (int64_t t = ith; t < nt; t += nth) {
-            fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
+            fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used,
+                                   prune_tau, prune_min_k);
         }
         return;
     }
@@ -663,7 +710,8 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // S2: one token per thread (O(n_exp) top-k scan, identical softmax + normalization to fuse_router_token)
     for (int64_t t = ith; t < nt; t += nth) {
-        fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used);
+        fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used,
+                               prune_tau, prune_min_k);
     }
 }
 
@@ -885,7 +933,9 @@ void fuse_shexp_combine_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const char * wtt = (const char *) wt->data + t * wt->nb[2];
         fuse_mul_store(o, (const float *) (mdt + 0 * md->nb[1]) + e0, *(const float *) (wtt + 0 * wt->nb[1]), Ln);
         for (int64_t j = 1; j < n_used; ++j) {
-            fuse_mul_store(p, (const float *) (mdt + j * md->nb[1]) + e0, *(const float *) (wtt + j * wt->nb[1]), Ln);
+            const float wj = *(const float *) (wtt + j * wt->nb[1]);
+            if (wj == 0.0f) continue; // pruned slot: md->data[j] is uninitialized / may contain NaN
+            fuse_mul_store(p, (const float *) (mdt + j * md->nb[1]) + e0, wj, Ln);
             fuse_add_inplace(o, p, Ln);
         }
         fuse_add_inplace(o, d, Ln); // ffn_out = moe_out + ffn_shexp_gated
