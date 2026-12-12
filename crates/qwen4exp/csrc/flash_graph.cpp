@@ -532,11 +532,19 @@ struct fg_ctx {
     int gpu_min_tokens = 64;
     bool gpu_failed = false;
 
-    // Fused L1-streaming argmax inside `repack_mm_op` for `output.weight` during greedy verify:
-    // eliminates the second OpenMP parallel pass and 6 MiB DRAM re-read on every verify cycle.
+    // Fused L1-streaming argmax + Two-Wave Conditional Head inside `repack_mm_op` for `output.weight`
+    // during greedy verify: eliminates the second OpenMP pass / 6 MiB DRAM re-read, and when
+    // `T_eff > 8 && P(enter Wave B) <= 0.35`, evaluates Wave A (`0..8`) first and skips Wave B
+    // (`8..T_eff`) completely when the greedy verified path rejects inside Wave A (100% bit-exact).
     struct FusedArgmax {
         int32_t idx[64][16];
         float   val[64][16];
+        int32_t toks[16] = {};
+        int32_t parents[16] = {};
+        float   surv[16] = {};
+        bool    has_surv = false;
+        bool    two_wave_skip_b = false;
+        FuseBarrier bar;
         int     nth = 0;
         int     nt = 0;
         bool    active = false;
@@ -3589,87 +3597,165 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     fg_ctx * am_ctx = (fg_ctx *) ud;
     const int64_t T_eff = (am_ctx && am_ctx->lane_drop_enabled != 0)
-        ? std::min<int64_t>(T, std::max<int64_t>(1, am_ctx->active_lanes.load(std::memory_order_relaxed)))
+        ? std::min<int64_t>(T, std::max<int64_t>(1, am_ctx->active_lanes.load(std::memory_order_acquire)))
         : T;
-    const bool do_am = am_ctx && am_ctx->fused_am.active && src1->type == GGML_TYPE_F32 && T_eff >= 1 && T_eff <= 16 && ith < 64;
+    const bool do_am = am_ctx && am_ctx->fused_am.active && src1->type == GGML_TYPE_F32 &&
+                       T_eff >= 1 && T_eff <= 16 && nth <= 64 && ith < nth;
     const int64_t g0 = ng_r * ith / nth;
     const int64_t g1 = ng_r * (ith + 1) / nth;
-    if (g0 >= g1) {
-        if (do_am) {
-            for (int64_t t = 0; t < T_eff; ++t) {
-                am_ctx->fused_am.idx[ith][t] = 0;
-                am_ctx->fused_am.val[ith][t] = -INFINITY;
-            }
-        }
+    if (!do_am && g0 >= g1) {
         return;
     }
     const int64_t r0 = g0 * nr_grp;
-    const int64_t nc = (g1 - g0) * nr_grp;
+    const int64_t nc = (g0 < g1) ? (g1 - g0) * nr_grp : 0;
     const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
 
     if (do_am) {
-        // Fused L1-streaming matvec + NEON argmax in 2048-row (8 KiB/row) strips so output rows are
-        // reduced right out of L1d without a second OpenMP pass or 6 MiB DRAM re-read.
-        thread_local std::vector<uint8_t> qbuf;
-        const size_t need = (size_t) T_eff * act_rb;
-        if (qbuf.size() < need) qbuf.resize(need);
-        const float * xp = (const float *) src1->data;
-        for (int64_t t = 0; t < T_eff; ++t) {
-            repack_quant_row(wty, xp + (size_t) t * K, qbuf.data() + (size_t) t * act_rb, K);
-        }
-        int32_t b_idx[16];
-        float   b_val[16];
-        for (int64_t t = 0; t < T_eff; ++t) {
-            b_idx[t] = (int32_t) r0;
-            b_val[t] = -INFINITY;
-        }
-        const int vl_ty = repack_vl_ty(wty);
-        // L1-resident strip buffer (16 KiB = 4096 floats): GEMV writes strictly into contiguous
-        // L1D (avoiding 8-way DRAM page RFO + L1 set-aliasing across `Y`'s ~1 MiB row stride),
-        // NEON argmax reduces directly out of L1D, and non-temporal `stnp` streams the strip to
-        // `Y` without evicting weights from L2 while preserving exact logits for `fg_verify_copy_row`.
-        // For T_eff > 8 (T=9..16 verify), strip-mine in L2-resident <= 256 KiB slabs (64/128 rows)
-        // so both t0=0..8 and t0=8..16 passes hit L2 instead of re-reading `output.weight` from DRAM.
+        // Fused L1-streaming matvec + NEON argmax + Two-Wave Conditional `Head` (`T_eff > 8`):
+        // When `T_eff > 8` and `P(verified path enters Wave B) <= 0.35`, evaluate Wave A (`0..8`)
+        // first across all threads, synchronize via `fused_am.bar`, let thread 0 walk the exact
+        // greedy acceptance path over Wave A, and skip Wave B (`8..T_eff`) entirely if the path
+        // never enters Wave B (100% bit-exact!). Otherwise run single-wave L2-chunked `Head`.
+        constexpr int64_t WAVE_A_LANES = 8;
         constexpr int64_t STRIP_BUF_FLOATS = 4096;
         alignas(64) float strip_buf[STRIP_BUF_FLOATS];
-        const int64_t max_lanes_in_group = std::min<int64_t>(8, T_eff);
-        const int64_t max_strip_l1 = ((STRIP_BUF_FLOATS / max_lanes_in_group) / nr_grp) * nr_grp;
-        const int64_t strip = (T_eff > 8)
-            ? std::min<int64_t>(max_strip_l1, std::min<int64_t>(repack_l2_strip(w), std::max<int64_t>(nr_grp, ((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)))
-            : std::min<int64_t>(max_strip_l1, ((2048 / nr_grp) * nr_grp));
-        for (int64_t s0 = 0; s0 < nc; s0 += strip) {
-            const int64_t sc = std::min<int64_t>(strip, nc - s0);
-            const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
-            for (int64_t t0 = 0; t0 < T_eff; t0 += 8) {
-                const int nl = (int) std::min<int64_t>(8, T_eff - t0);
-                float * outs[8];
-                const void * acts[8];
-                for (int l = 0; l < nl; ++l) {
-                    outs[l] = strip_buf + (size_t) l * (size_t) strip;
-                    acts[l] = qbuf.data() + (size_t) (t0 + l) * act_rb;
+        thread_local std::vector<uint8_t> qbuf;
+        const float * xp = (const float *) src1->data;
+        const int vl_ty = repack_vl_ty(wty);
+
+        auto run_wave = [&](int64_t t_beg, int64_t t_cnt, int64_t strip_sz) {
+            if (nc <= 0) {
+                for (int64_t j = 0; j < t_cnt; ++j) {
+                    am_ctx->fused_am.idx[ith][t_beg + j] = 0;
+                    am_ctx->fused_am.val[ith][t_beg + j] = -INFINITY;
                 }
-                if (nl == 1 && !repack_vl_1lane_ok(wty)) {
-                    repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
-                } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
-                    for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
-                }
-                for (int l = 0; l < nl; ++l) {
-                    const int32_t loc = fg_row_argmax_neon(outs[l], sc);
-                    const float v = outs[l][loc];
-                    if (v > b_val[t0 + l]) {
-                        b_val[t0 + l] = v;
-                        b_idx[t0 + l] = (int32_t) (r0 + s0) + loc;
+                return;
+            }
+            const size_t need = (size_t) t_cnt * act_rb;
+            if (qbuf.size() < need) qbuf.resize(need);
+            for (int64_t j = 0; j < t_cnt; ++j) {
+                repack_quant_row(wty, xp + (size_t) (t_beg + j) * K, qbuf.data() + (size_t) j * act_rb, K);
+            }
+            int32_t b_idx[16];
+            float   b_val[16];
+            for (int64_t j = 0; j < t_cnt; ++j) {
+                b_idx[j] = (int32_t) r0;
+                b_val[j] = -INFINITY;
+            }
+            for (int64_t s0 = 0; s0 < nc; s0 += strip_sz) {
+                const int64_t sc = std::min<int64_t>(strip_sz, nc - s0);
+                const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
+                for (int64_t lt0 = 0; lt0 < t_cnt; lt0 += 8) {
+                    const int nl = (int) std::min<int64_t>(8, t_cnt - lt0);
+                    float * outs[8];
+                    const void * acts[8];
+                    for (int l = 0; l < nl; ++l) {
+                        outs[l] = strip_buf + (size_t) l * (size_t) strip_sz;
+                        acts[l] = qbuf.data() + (size_t) (lt0 + l) * act_rb;
                     }
-                    fg_stream_store_f32(Y + (size_t) (t0 + l) * bs + r0 + s0, outs[l], sc);
+                    if (nl == 1 && !repack_vl_1lane_ok(wty)) {
+                        repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
+                    } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
+                        for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
+                    }
+                    for (int l = 0; l < nl; ++l) {
+                        const int32_t loc = fg_row_argmax_neon(outs[l], sc);
+                        const float v = outs[l][loc];
+                        if (v > b_val[lt0 + l]) {
+                            b_val[lt0 + l] = v;
+                            b_idx[lt0 + l] = (int32_t) (r0 + s0) + loc;
+                        }
+                        fg_stream_store_f32(Y + (size_t) (t_beg + lt0 + l) * bs + r0 + s0, outs[l], sc);
+                    }
                 }
             }
+            for (int64_t j = 0; j < t_cnt; ++j) {
+                am_ctx->fused_am.idx[ith][t_beg + j] = b_idx[j];
+                am_ctx->fused_am.val[ith][t_beg + j] = b_val[j];
+            }
+        };
+
+        bool use_two_wave = false;
+        if (T_eff > WAVE_A_LANES && am_ctx->fused_am.has_surv) {
+            float entry_prob = 0.0f;
+            for (int64_t ln = WAVE_A_LANES; ln < T_eff; ++ln) {
+                const int32_t par = am_ctx->fused_am.parents[ln];
+                if (par >= 0 && par < WAVE_A_LANES) {
+                    entry_prob += am_ctx->fused_am.surv[ln];
+                }
+            }
+            use_two_wave = (entry_prob <= 0.35f);
         }
-        for (int64_t t = 0; t < T_eff; ++t) {
-            am_ctx->fused_am.idx[ith][t] = b_idx[t];
-            am_ctx->fused_am.val[ith][t] = b_val[t];
+
+        const int64_t max_lanes_in_group = std::min<int64_t>(8, T_eff);
+        const int64_t max_strip_l1 = ((STRIP_BUF_FLOATS / max_lanes_in_group) / nr_grp) * nr_grp;
+        const int64_t strip_l1 = std::min<int64_t>(max_strip_l1, ((2048 / nr_grp) * nr_grp));
+
+        if (use_two_wave) {
+            // Wave A: lanes 0..8 across all threads.
+            run_wave(0, WAVE_A_LANES, strip_l1);
+            am_ctx->fused_am.bar.wait(ith, nth);
+            if (ith == 0) {
+                int32_t wave_a_am[WAVE_A_LANES];
+                for (int t = 0; t < WAVE_A_LANES; ++t) {
+                    int32_t best = am_ctx->fused_am.idx[0][t];
+                    float bv = am_ctx->fused_am.val[0][t];
+                    for (int th = 1; th < nth; ++th) {
+                        if (am_ctx->fused_am.val[th][t] > bv) {
+                            bv = am_ctx->fused_am.val[th][t];
+                            best = am_ctx->fused_am.idx[th][t];
+                        }
+                    }
+                    wave_a_am[t] = best;
+                }
+                bool need_wave_b = false;
+                int cur = 0;
+                for (;;) {
+                    const int32_t pred = wave_a_am[cur];
+                    int next = -1;
+                    for (int ln = cur + 1; ln < (int) T_eff; ++ln) {
+                        if (am_ctx->fused_am.parents[ln] == cur &&
+                            am_ctx->fused_am.toks[ln] == pred) {
+                            next = ln;
+                            break;
+                        }
+                    }
+                    if (next < 0) break;
+                    if (next >= WAVE_A_LANES) {
+                        need_wave_b = true;
+                        break;
+                    }
+                    cur = next;
+                }
+                am_ctx->fused_am.two_wave_skip_b = !need_wave_b;
+                if (!need_wave_b) {
+                    am_ctx->active_lanes.store((int) WAVE_A_LANES, std::memory_order_release);
+                    am_ctx->fused_am.nth = nth;
+                    am_ctx->fused_am.nt = (int) WAVE_A_LANES;
+                    am_ctx->fused_am.done = true;
+                }
+            }
+            am_ctx->fused_am.bar.wait(ith, nth);
+            if (am_ctx->fused_am.two_wave_skip_b) {
+                return;
+            }
+            // Wave B: greedy path entered lanes 8..T_eff -> evaluate remaining lanes!
+            run_wave(WAVE_A_LANES, T_eff - WAVE_A_LANES, strip_l1);
+            if (ith == 0) {
+                am_ctx->fused_am.nth = nth;
+                am_ctx->fused_am.nt = (int) T_eff;
+                am_ctx->fused_am.done = true;
+            }
+            return;
         }
+
+        // Single-wave L2-chunked `Head` (for `T_eff <= 8` or high Wave-B entry prob `> 0.35`).
+        const int64_t strip = (T_eff > 8)
+            ? std::min<int64_t>(max_strip_l1, std::min<int64_t>(repack_l2_strip(w), std::max<int64_t>(nr_grp, ((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)))
+            : strip_l1;
+        run_wave(0, T_eff, strip);
         if (ith == 0) {
-            am_ctx->fused_am.nth = nth < 64 ? nth : 64;
+            am_ctx->fused_am.nth = nth;
             am_ctx->fused_am.nt = (int) T_eff;
             am_ctx->fused_am.done = true;
         }
@@ -3742,6 +3828,12 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
     }
+}
+
+// Output-head wrapper for `repack_mm_op`: intentionally NOT in `ex_pure` so `ex_build` always
+// isolates `m.output` behind a graph barrier when Two-Wave Conditional `Head` uses `FuseBarrier`.
+static void repack_mm_head_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    repack_mm_op(dst, ith, nth, ud);
 }
 
 // Fused resident repacked MoE FFN (for blk.40 MTP head): gate + up + swiglu + down in one node,
@@ -8956,9 +9048,12 @@ struct G {
                                       GGML_N_TASKS_MAX, nullptr);
             }
             ggml_tensor * a[2] = {w, x};
-            void * mm_ud = (w == m.output) ? (void *) &c : nullptr;
+            if (w == m.output) {
+                return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, repack_mm_head_op,
+                                      GGML_N_TASKS_MAX, (void *) &c);
+            }
             return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, repack_mm_op,
-                                  GGML_N_TASKS_MAX, mm_ud);
+                                  GGML_N_TASKS_MAX, nullptr);
         }
 #if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
         if (w->type == GGML_TYPE_BF16 && w->ne[0] % 8 == 0 && w->ne[1] % 4 == 0 &&
@@ -14816,6 +14911,15 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     for (int il = 0; il < N_LAYER; ++il) c->pend.layer_n[il] = n_tokens;
     c->fused_am.active = (vmode == 1 && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= 16);
     c->fused_am.done = false;
+    c->fused_am.two_wave_skip_b = false;
+    if (c->fused_am.active) {
+        c->fused_am.has_surv = (c->lane_drop_enabled != 0);
+        for (int i = 0; i < n_tokens; ++i) {
+            c->fused_am.toks[i] = tokens[i];
+            c->fused_am.parents[i] = is_tree ? c->tree.parent[i] : (i - 1);
+            c->fused_am.surv[i] = c->lane_drop_enabled ? c->lane_surv[i] : 1.0f;
+        }
+    }
     ggml_backend_cpu_set_n_threads(c->backend, n_threads);
     if (c->opts.profile) {
         // node by node: each node in a one-node graph (its sources are already computed)
@@ -15383,6 +15487,189 @@ int fg_selftest_repack(int nth) {
             ok = false;
         }
     }
+    ggml_free(ctx);
+    int fg_selftest_two_wave_head(int nth);
+    if (fg_selftest_two_wave_head(nth) != 0) ok = false;
+    return ok ? 0 : 1;
+}
+
+int fg_selftest_two_wave_head(int nth) {
+    if (nth < 1) nth = 1;
+    if (!g_repack_ops.repack_q6k || !g_repack_ops.gemv_q6k) return 0;
+    ggml_init_params gp = { 64u * 1024u * 1024u, nullptr, false };
+    ggml_context * ctx = ggml_init(gp);
+    if (!ctx) return 1;
+    uint32_t rng = 0x2468ace1u;
+    auto rnd = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((int32_t) (rng >> 8) / 8388608.0f) - 1.0f;
+    };
+    const int64_t K = 256, R = 512, T = 14;
+    ggml_tensor * w_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, K, R);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, K, R);
+    w->extra = (void *) &g_repack_tag;
+    std::vector<float> wf((size_t) K * R);
+    for (auto & v : wf) v = rnd() * 0.1f;
+    ggml_quantize_chunk(GGML_TYPE_Q6_K, wf.data(), w_raw->data, 0, R, K, nullptr);
+    if (g_repack_ops.repack_q6k(w_raw->data, w->data, R, K) != 0) {
+        ggml_free(ctx);
+        return 1;
+    }
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+    for (int64_t i = 0; i < K * T; ++i) ((float *) x->data)[i] = rnd();
+
+    auto reduce_am = [](const fg_ctx & fc, int nt, std::vector<int32_t> & out_am) {
+        out_am.resize(nt);
+        for (int t = 0; t < nt; ++t) {
+            int32_t best = fc.fused_am.idx[0][t];
+            float bv = fc.fused_am.val[0][t];
+            for (int th = 1; th < fc.fused_am.nth; ++th) {
+                if (fc.fused_am.val[th][t] > bv) {
+                    bv = fc.fused_am.val[th][t];
+                    best = fc.fused_am.idx[th][t];
+                }
+            }
+            out_am[t] = best;
+        }
+    };
+
+    // Baseline: single-wave fused argmax (has_surv = false) across all T = 14 lanes.
+    auto fc = std::make_unique<fg_ctx>();
+    fc->lane_drop_enabled = 1;
+    fc->active_lanes.store((int) T, std::memory_order_relaxed);
+    fc->fused_am.active = true;
+    fc->fused_am.has_surv = false;
+    fc->fused_am.done = false;
+    fc->fused_am.two_wave_skip_b = false;
+    ggml_tensor * a[2] = {w, x};
+    ggml_tensor * y_ref = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+    ggml_cgraph * gf_ref = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf_ref, y_ref);
+    ggml_graph_compute_with_ctx(ctx, gf_ref, nth);
+
+    bool ok = fc->fused_am.done && fc->fused_am.nt == T;
+    std::vector<int32_t> ref_am;
+    reduce_am(*fc, (int) T, ref_am);
+    std::vector<float> ref_logits((const float *) y_ref->data, (const float *) y_ref->data + (size_t) T * R);
+
+    // Build branching tree topology: 0->1->2->3->4->5->6->7, plus branch 3->8->9->10 and 7->11->12->13.
+    const int32_t parents[14] = {-1, 0, 1, 2, 3, 4, 5, 6, 3, 8, 9, 7, 11, 12};
+
+    // Case 1: entry_prob = 0.20 <= 0.35, greedy path rejects at lane 2 (never enters Wave B) -> Wave B skipped!
+    {
+        fc->active_lanes.store((int) T, std::memory_order_relaxed);
+        fc->fused_am.active = true;
+        fc->fused_am.has_surv = true;
+        fc->fused_am.done = false;
+        fc->fused_am.two_wave_skip_b = false;
+        for (int i = 0; i < T; ++i) {
+            fc->fused_am.parents[i] = parents[i];
+            fc->fused_am.surv[i] = (i == 8 || i == 11) ? 0.10f : 0.90f; // entry_prob = 0.20
+            fc->fused_am.toks[i] = (i == 0) ? 0 : (ref_am[parents[i]] ^ 1); // mismatch everywhere
+        }
+        fc->fused_am.toks[1] = ref_am[0];
+        fc->fused_am.toks[2] = ref_am[1];
+        // Lane 3 mismatches ref_am[2] -> stops at lane 2 (< 8)!
+        ggml_tensor * y1 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf1 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf1, y1);
+        ggml_graph_compute_with_ctx(ctx, gf1, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b ||
+            fc->fused_am.nt != 8 || fc->active_lanes.load() != 8) {
+            std::fprintf(stderr, "fg_selftest_two_wave_head FAIL case1 skip_b=%d nt=%d active=%d\n",
+                         (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt, fc->active_lanes.load());
+            ok = false;
+        }
+        std::vector<int32_t> am1;
+        reduce_am(*fc, 8, am1);
+        for (int t = 0; t < 8; ++t) {
+            if (am1[t] != ref_am[t]) {
+                std::fprintf(stderr, "fg_selftest_two_wave_head FAIL case1 am[%d] %d != %d\n", t, am1[t], ref_am[t]);
+                ok = false;
+            }
+            const float * r_got = (const float *) y1->data + (size_t) t * R;
+            const float * r_ref = ref_logits.data() + (size_t) t * R;
+            if (std::memcmp(r_got, r_ref, sizeof(float) * (size_t) R) != 0) {
+                std::fprintf(stderr, "fg_selftest_two_wave_head FAIL case1 logits[%d] not bitwise exact\n", t);
+                ok = false;
+            }
+        }
+    }
+
+    // Case 2: entry_prob = 0.20 <= 0.35, greedy path matches 0->1->2->3->8 (enters Wave B!) -> Wave B runs & bitwise exact!
+    {
+        fc->active_lanes.store((int) T, std::memory_order_relaxed);
+        fc->fused_am.active = true;
+        fc->fused_am.has_surv = true;
+        fc->fused_am.done = false;
+        fc->fused_am.two_wave_skip_b = false;
+        for (int i = 0; i < T; ++i) {
+            fc->fused_am.parents[i] = parents[i];
+            fc->fused_am.surv[i] = (i == 8 || i == 11) ? 0.10f : 0.90f; // entry_prob = 0.20
+            fc->fused_am.toks[i] = (i == 0) ? 0 : (ref_am[parents[i]] ^ 1);
+        }
+        fc->fused_am.toks[1] = ref_am[0];
+        fc->fused_am.toks[2] = ref_am[1];
+        fc->fused_am.toks[3] = ref_am[2];
+        fc->fused_am.toks[8] = ref_am[3]; // enters Wave B via branch 3 -> 8!
+        ggml_tensor * y2 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf2 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf2, y2);
+        ggml_graph_compute_with_ctx(ctx, gf2, nth);
+        if (!fc->fused_am.done || fc->fused_am.two_wave_skip_b ||
+            fc->fused_am.nt != T || fc->active_lanes.load() != T) {
+            std::fprintf(stderr, "fg_selftest_two_wave_head FAIL case2 skip_b=%d nt=%d active=%d\n",
+                         (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt, fc->active_lanes.load());
+            ok = false;
+        }
+        std::vector<int32_t> am2;
+        reduce_am(*fc, (int) T, am2);
+        for (int t = 0; t < T; ++t) {
+            if (am2[t] != ref_am[t]) {
+                std::fprintf(stderr, "fg_selftest_two_wave_head FAIL case2 am[%d] %d != %d\n", t, am2[t], ref_am[t]);
+                ok = false;
+            }
+            const float * r_got = (const float *) y2->data + (size_t) t * R;
+            const float * r_ref = ref_logits.data() + (size_t) t * R;
+            if (std::memcmp(r_got, r_ref, sizeof(float) * (size_t) R) != 0) {
+                std::fprintf(stderr, "fg_selftest_two_wave_head FAIL case2 logits[%d] not bitwise exact\n", t);
+                ok = false;
+            }
+        }
+    }
+
+    // Case 3: entry_prob = 0.60 > 0.35 -> single-wave L2-chunked Head runs all 14 lanes bitwise exact!
+    {
+        fc->active_lanes.store((int) T, std::memory_order_relaxed);
+        fc->fused_am.active = true;
+        fc->fused_am.has_surv = true;
+        fc->fused_am.done = false;
+        fc->fused_am.two_wave_skip_b = false;
+        for (int i = 0; i < T; ++i) {
+            fc->fused_am.parents[i] = parents[i];
+            fc->fused_am.surv[i] = (i == 8 || i == 11) ? 0.30f : 0.90f; // entry_prob = 0.60 > 0.35
+            fc->fused_am.toks[i] = (i == 0) ? 0 : (ref_am[parents[i]] ^ 1);
+        }
+        ggml_tensor * y3 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf3 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf3, y3);
+        ggml_graph_compute_with_ctx(ctx, gf3, nth);
+        if (!fc->fused_am.done || fc->fused_am.two_wave_skip_b ||
+            fc->fused_am.nt != T || fc->active_lanes.load() != T) {
+            std::fprintf(stderr, "fg_selftest_two_wave_head FAIL case3 skip_b=%d nt=%d active=%d\n",
+                         (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt, fc->active_lanes.load());
+            ok = false;
+        }
+        std::vector<int32_t> am3;
+        reduce_am(*fc, (int) T, am3);
+        for (int t = 0; t < T; ++t) {
+            if (am3[t] != ref_am[t]) ok = false;
+            const float * r_got = (const float *) y3->data + (size_t) t * R;
+            const float * r_ref = ref_logits.data() + (size_t) t * R;
+            if (std::memcmp(r_got, r_ref, sizeof(float) * (size_t) R) != 0) ok = false;
+        }
+    }
+
     ggml_free(ctx);
     return ok ? 0 : 1;
 }

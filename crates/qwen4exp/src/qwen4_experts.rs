@@ -161,7 +161,7 @@ impl Entry {
     }
 }
 
-/// FastRPC-mapped `rpcmem` backing for slots `[0..hot_n)` of a single `LayerPool`.
+/// FastRPC-mapped `rpcmem` backing for slots `[0..hot_n)` of a single `LayerPool` (contiguous run).
 #[derive(Clone, Copy, Debug)]
 struct HotBacking {
     slab_slot: u32,
@@ -171,12 +171,22 @@ struct HotBacking {
 unsafe impl Send for HotBacking {}
 unsafe impl Sync for HotBacking {}
 
+/// FastRPC-mapped `rpcmem` location for a single hot-tier slot (supports multi-slab hot tiers).
+#[derive(Clone, Copy, Debug)]
+struct HotSlot {
+    slab_slot: u32,
+    slab_off: u32,
+    ptr: *mut u8,
+}
+unsafe impl Send for HotSlot {}
+unsafe impl Sync for HotSlot {}
+
 struct LayerPool {
     slot: usize,
     n: usize,
     hot_n: usize,  // [0..hot_n) = zero-copy rpcmem tier (0 when disabled)
     main_n: usize, // [0..main_n) = main LFU hotset (hot_n <= main_n); [main_n..n) = Window ring
-    hot: Option<HotBacking>,
+    hot_slots: Vec<HotSlot>,
     cpu_base: *mut u8, // backing for slots [hot_n..n): slot s -> cpu_base + (s - hot_n) * slot
     map: Vec<i32>,     // expert -> slot (-1 = absent)
     owner: Vec<i32>,   // slot -> expert (-1 = empty)
@@ -201,12 +211,37 @@ impl LayerPool {
         Self::new_tiered(slot, n, base, 0, None)
     }
 
+    #[cfg_attr(feature = "npu-prefill", allow(dead_code))]
     fn new_tiered(
         slot: usize,
         n: usize,
         cpu_base: *mut u8,
         hot_n: usize,
         hot: Option<HotBacking>,
+    ) -> Self {
+        let hot_slots = if let Some(hb) = hot {
+            (0..hot_n)
+                .map(|s| {
+                    let off = s * slot;
+                    HotSlot {
+                        slab_slot: hb.slab_slot,
+                        slab_off: hb.slab_off + off as u32,
+                        // SAFETY: caller guarantees `hb.base` covers `hot_n * slot` bytes.
+                        ptr: unsafe { hb.base.add(off) },
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self::new_tiered_slots(slot, n, cpu_base, hot_slots)
+    }
+
+    fn new_tiered_slots(
+        slot: usize,
+        n: usize,
+        cpu_base: *mut u8,
+        mut hot_slots: Vec<HotSlot>,
     ) -> Self {
         let mut state = Vec::with_capacity(n);
         for _ in 0..n {
@@ -218,13 +253,14 @@ impl LayerPool {
             0
         };
         let main_n = n - win_n;
-        let hot_n = if hot.is_some() { hot_n.min(main_n) } else { 0 };
+        hot_slots.truncate(main_n);
+        let hot_n = hot_slots.len();
         Self {
             slot,
             n,
             hot_n,
             main_n,
-            hot: if hot_n > 0 { hot } else { None },
+            hot_slots,
             cpu_base,
             map: vec![-1; EXPERTS],
             owner: vec![-1; n],
@@ -245,9 +281,7 @@ impl LayerPool {
     fn slot_ptr(&self, s: usize) -> *mut u8 {
         debug_assert!(s < self.n);
         if s < self.hot_n {
-            let hb = self.hot.expect("hot backing present when s < hot_n");
-            // SAFETY: `s < hot_n` lies within the layer's contiguous hot `rpcmem` slice.
-            unsafe { hb.base.add(s * self.slot) }
+            self.hot_slots[s].ptr
         } else {
             // SAFETY: `s - hot_n < n - hot_n` lies within the layer's CPU arena slice.
             unsafe { self.cpu_base.add((s - self.hot_n) * self.slot) }
@@ -257,9 +291,8 @@ impl LayerPool {
     #[inline]
     fn slot_npu_loc(&self, s: usize) -> (u32, u32) {
         if s < self.hot_n {
-            if let Some(hb) = self.hot {
-                return (hb.slab_slot, hb.slab_off + (s * self.slot) as u32);
-            }
+            let hs = self.hot_slots[s];
+            return (hs.slab_slot, hs.slab_off);
         }
         (NO_NPU_SLOT, 0)
     }
@@ -1707,18 +1740,20 @@ impl Qwen4Experts {
         let (self_rss, self_anon) = self_rss_and_anon_bytes();
         let avail = mi.avail;
         let has_swap = mi.swap_free >= (2u64 << 30);
+        // Reserve headroom for `ub=2048` prefill scratch, DFlash2 KV/scratch, and kernel DMA-BUF
+        // allocations that happen after expert arena sizing under `MemorySwapMax=0`.
         let os_floor = if has_swap {
-            1024u64 << 20
+            2048u64 << 20
         } else if mi.avail >= (16u64 << 30) {
-            1664u64 << 20
+            2304u64 << 20
         } else {
-            2560u64 << 20
+            2816u64 << 20
         };
         // Only anonymous pages held by *other* processes can actually be paged out to swap;
         // unswappable kernel/DMA/slab memory cannot be reclaimed even when SwapFree is large.
         let swappable_other = mi.anon_total.saturating_sub(self_anon);
         let reclaimable_desktop = if has_swap {
-            (mi.swap_free / 2).min(swappable_other / 2).min(4u64 << 30)
+            (mi.swap_free / 2).min(swappable_other / 3).min(2u64 << 30)
         } else {
             0
         };
@@ -1732,17 +1767,22 @@ impl Qwen4Experts {
         let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
         let cache_bytes = quota * sum_slot;
 
+        #[cfg(feature = "npu-prefill")]
+        let main_n = {
+            let win_n = if quota < EXPERTS && quota >= 48 {
+                (quota / 8).clamp(16, 24)
+            } else {
+                0
+            };
+            quota - win_n
+        };
+
         // Carve out the zero-copy `rpcmem` hot tier from `npu_opt` (when active and supported by
-        // the DSP skeleton), replacing those exact bytes in the CPU `Arena` (0 B net extra RAM).
+        // the DSP skeleton), replacing those exact per-layer bytes in the CPU `Arena` (0 B net
+        // extra RAM). Each CDSP session may allocate its own `hot_n[s]` independently!
         #[cfg(feature = "npu-prefill")]
         let hot_slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) = npu_opt {
             if npu.supports_moe_ffn_slab() {
-                let win_n = if quota < EXPERTS && quota >= 48 {
-                    (quota / 8).clamp(16, 24)
-                } else {
-                    0
-                };
-                let main_n = quota - win_n;
                 let layer_slots: Vec<usize> = geom.iter().map(|g| g.slot).collect();
                 match npu.alloc_moe_hot_tier(&layer_slots, main_n) {
                     Ok(slices) if slices.len() == LAYERS => slices,
@@ -1760,14 +1800,36 @@ impl Qwen4Experts {
         } else {
             Vec::new()
         };
-        #[cfg(feature = "npu-prefill")]
-        let hot_slots_per_layer = hot_slices.first().map(|s| s.slots).unwrap_or(0);
-        #[cfg(not(feature = "npu-prefill"))]
-        let hot_slots_per_layer = 0usize;
 
-        let hot_tier_bytes = hot_slots_per_layer * sum_slot;
-        let cpu_slots = quota - hot_slots_per_layer;
-        let arena_bytes = cpu_slots * sum_slot;
+        let layer_hot_slots: Vec<usize> = (0..LAYERS)
+            .map(|l| {
+                #[cfg(feature = "npu-prefill")]
+                {
+                    hot_slices.get(l).map(|s| s.slots).unwrap_or(0).min(main_n)
+                }
+                #[cfg(not(feature = "npu-prefill"))]
+                {
+                    let _ = l;
+                    0usize
+                }
+            })
+            .collect();
+        let total_hot_slots: usize = layer_hot_slots.iter().copied().sum();
+        let min_hot_slots = layer_hot_slots.iter().copied().min().unwrap_or(0);
+        let max_hot_slots = layer_hot_slots.iter().copied().max().unwrap_or(0);
+        let hot_slots_per_layer = total_hot_slots / LAYERS;
+
+        let hot_tier_bytes: usize = geom
+            .iter()
+            .zip(&layer_hot_slots)
+            .map(|(g, &h)| h * g.slot)
+            .sum();
+        let arena_bytes: usize = geom
+            .iter()
+            .zip(&layer_hot_slots)
+            .map(|(g, &h)| (quota - h) * g.slot)
+            .sum();
+        debug_assert_eq!(hot_tier_bytes + arena_bytes, cache_bytes);
         let arena = if arena_bytes > 0 {
             Some(
                 Arena::new(arena_bytes, false)
@@ -1780,30 +1842,41 @@ impl Qwen4Experts {
         let mut pools = Vec::with_capacity(LAYERS);
         let mut aoff = 0usize;
         for (l, g) in geom.iter().enumerate() {
-            let cpu_base = match arena {
-                // SAFETY: aoff + cpu_slots * g.slot <= arena_bytes == arena.len.
-                Some(ref a) => unsafe { a.ptr.add(aoff) },
-                None => std::ptr::null_mut(),
+            let hot_n = layer_hot_slots[l];
+            let cpu_slots = quota - hot_n;
+            let cpu_base = if cpu_slots > 0 {
+                match arena {
+                    // SAFETY: aoff + cpu_slots * g.slot <= arena_bytes == arena.len.
+                    Some(ref a) => unsafe { a.ptr.add(aoff) },
+                    None => std::ptr::null_mut(),
+                }
+            } else {
+                std::ptr::null_mut()
             };
             #[cfg(feature = "npu-prefill")]
-            let hot_backing = if hot_slots_per_layer > 0 {
-                let sl = hot_slices[l];
-                Some(HotBacking {
-                    slab_slot: sl.slab_slot,
-                    slab_off: sl.slab_off,
-                    base: sl.ptr,
-                })
+            let hot_slots_vec: Vec<HotSlot> = if hot_n > 0 {
+                let sl = &hot_slices[l];
+                let mut v = Vec::with_capacity(hot_n);
+                for i in 0..hot_n {
+                    if let Some((slab_slot, slab_off, ptr)) = sl.slot_loc(i) {
+                        v.push(HotSlot {
+                            slab_slot,
+                            slab_off,
+                            ptr,
+                        });
+                    }
+                }
+                v
             } else {
-                None
+                Vec::new()
             };
             #[cfg(not(feature = "npu-prefill"))]
-            let hot_backing: Option<HotBacking> = None;
-            pools.push(LayerPool::new_tiered(
+            let hot_slots_vec: Vec<HotSlot> = Vec::new();
+            pools.push(LayerPool::new_tiered_slots(
                 g.slot,
                 quota,
                 cpu_base,
-                hot_slots_per_layer,
-                hot_backing,
+                hot_slots_vec,
             ));
             aoff += cpu_slots * g.slot;
         }
@@ -1868,8 +1941,13 @@ impl Qwen4Experts {
             scratch.push(Line(UnsafeCell::new(ThreadScratch::default())));
         }
 
+        let hot_desc = if min_hot_slots == max_hot_slots {
+            format!("{hot_slots_per_layer}/layer")
+        } else {
+            format!("{min_hot_slots}..{max_hot_slots}/layer (avg {hot_slots_per_layer}, {total_hot_slots} total)")
+        };
         eprintln!(
-            "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} experts/layer, {:.0}% resident, hot_rpcmem={hot_slots_per_layer}/layer [{:.2} GiB], cpu_arena={:.2} GiB, MemAvailable {:.2} GiB)",
+            "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} experts/layer, {:.0}% resident, hot_rpcmem={hot_desc} [{:.2} GiB], cpu_arena={:.2} GiB, MemAvailable {:.2} GiB)",
             cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             quota as f64 * 100.0 / EXPERTS as f64,
             hot_tier_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -4065,9 +4143,10 @@ impl Qwen4Experts {
         }
         self.barrier.wait(nth);
         if ith == 0 && !w.failed.load(Acquire) {
+            let d_rel = (w.args.d_off - st.d_off) as usize;
             std::ptr::copy_nonoverlapping(
                 w.descs.as_ptr(),
-                st.d.ptr.add(w.args.d_off as usize).cast(),
+                st.d.ptr.add(d_rel).cast(),
                 w.descs.len(),
             );
             if let Err(e) = (&*self.npu.unwrap()).launch_moe_ffn_on(st.x.session as usize, w.args) {
@@ -5813,10 +5892,12 @@ fn plan_moe_waves(
         let bank = waves.len() % banks;
         let args = oxn::MoeFfnArgs {
             x_slot: st.x.slot,
+            x_off: st.x_off,
             y_slot: st.y.slot,
+            y_off: st.y_off,
             w_slot: st.w.slot,
             d_slot: st.d.slot,
-            d_off: (bank * d_half) as u32,
+            d_off: st.d_off + (bank * d_half) as u32,
             k: N_EMBD as u32,
             ff: FF_EXP as u32,
             gate_kind,
@@ -5887,7 +5968,7 @@ fn plan_moe_waves(
                 let ta = w.tiles.partition_point(|&(e, _)| e < ea);
                 let ca = w.copies.partition_point(|&(e, _)| e < ea);
                 let mut args_b = w.args;
-                args_b.d_off = 4096;
+                args_b.d_off = st.d_off + 4096;
                 args_b.experts = (w.descs.len() - da) as u32;
                 let b = MoeWave {
                     first: ea,
@@ -7333,7 +7414,7 @@ mod tests {
                     }
                     std::ptr::copy_nonoverlapping(
                         w.descs.as_ptr(),
-                        st.d.ptr.add(w.args.d_off as usize).cast(),
+                        st.d.ptr.add((w.args.d_off - st.d_off) as usize).cast(),
                         w.descs.len(),
                     );
                     backend.launch_moe_ffn(w.args).unwrap();
@@ -7722,6 +7803,182 @@ mod tests {
                     want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "t1 L1-fused mismatch for all_warm={all_warm} nth={nth}"
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn npu_moe_fused_xyd_16mib_slot_disjoint_and_emulated_exec() {
+        let gk = oxn::MOE_KIND_LUT4_IQ4_XS;
+        let dk = oxn::MOE_KIND_LUT4_IQ4_XS;
+        let gate_bytes = oxn::moe_matrix_bytes(gk, FF_EXP as u32, N_EMBD as u32);
+        let down_bytes = oxn::moe_matrix_bytes(dk, N_EMBD as u32, FF_EXP as u32);
+        let exp_w_bytes = 2 * gate_bytes + down_bytes;
+        let slot_sz = exp_w_bytes.div_ceil(4096) * 4096;
+
+        // Multi-session fused MoeStaging: w = 16 MiB (1 slot) + xyd = 16 MiB (1 slot) = 32 MiB.
+        let npu = crate::npu_prefill::Qwen4NpuPrefill::open_for_fused_moe_test(
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT,
+            crate::npu_prefill::QWEN4_NPU_MULTI_MOE_W_BYTES,
+        );
+        let st = npu.moe_staging().unwrap();
+        assert!(st.is_fused_xyd());
+        assert_eq!(st.x.slot, st.y.slot);
+        assert_eq!(st.y.slot, st.d.slot);
+        assert_ne!(st.w.slot, st.x.slot);
+        assert_eq!(st.x_off, 0);
+        assert_eq!(st.x.len, crate::npu_prefill::QWEN4_NPU_MULTI_MOE_XY_BYTES);
+        assert_eq!(st.y_off as usize, st.x.len);
+        assert_eq!(st.y.len, crate::npu_prefill::QWEN4_NPU_MULTI_MOE_XY_BYTES);
+        assert_eq!(st.d_off, crate::npu_prefill::QWEN4_NPU_MULTI_MOE_D_OFF);
+        assert_eq!(st.d.len, crate::npu_prefill::QWEN4_NPU_MOE_D_BYTES);
+        assert_eq!(st.backing_bytes(), 32 << 20);
+        // Verify strict disjointness and 64 KiB / 4 KiB alignment within the 16 MiB Po2 slot.
+        let x_end = st.x_off as usize + st.x.len;
+        let y_start = st.y_off as usize;
+        let y_end = y_start + st.y.len;
+        let d_start = st.d_off as usize;
+        let d_end = d_start + st.d.len;
+        assert!(x_end <= y_start && y_end <= d_start && d_end <= (16 << 20));
+        assert_eq!(y_start % 65536, 0);
+        assert_eq!(d_start % 4096, 0);
+        let tile_bytes = N_EMBD * 32 * 2;
+        assert_eq!((st.x.len / 2) % tile_bytes, 0);
+
+        // Allocate 2 layers x 12 hot slots (39.4 MiB > 32 MiB -> concrete Po2 slabs: 32 MiB + 16 MiB)
+        // so Layer 1 spans BOTH slabs (7 slots in slab 0 + 5 slots in slab 1 = 12 slots across 2
+        // FastRPC w_slots!), proving multi-chunk LayerPool::new_tiered_slots + MOE_F_PER_EXPERT_WSLOT
+        // + fused 16 MiB x+y+d staging all work together end-to-end!
+        let base_bytes = npu.pd_reserved_bytes();
+        let slices = npu
+            .alloc_moe_hot_tier_with_cap(&[slot_sz, slot_sz], 12, base_bytes + (48 << 20), 32 << 20)
+            .unwrap();
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[1].slots, 12);
+        assert_eq!(
+            slices[1].chunks.len(),
+            2,
+            "layer 1 must span 2 separate rpcmem slabs (slab 0 tail + slab 1)"
+        );
+        // Take 6 hot slots from Layer 1 straddling the slab boundary (slots 4..10 -> 3 from slab 0 + 3 from slab 1).
+        let mut hot_slots = Vec::with_capacity(6);
+        for i in 0..6usize {
+            let (slab_slot, slab_off, ptr) = slices[1].slot_loc(4 + i).unwrap();
+            unsafe {
+                *ptr = (11 + i) as u8;
+                *ptr.add(gate_bytes) = (31 + i) as u8;
+                *ptr.add(2 * gate_bytes) = (51 + i) as u8;
+            }
+            hot_slots.push(HotSlot {
+                slab_slot,
+                slab_off,
+                ptr,
+            });
+        }
+        assert_ne!(
+            hot_slots[0].slab_slot, hot_slots[5].slab_slot,
+            "hot_slots must span two distinct FastRPC w_slots"
+        );
+        let mut cpu_buf = vec![0u8; 12 * slot_sz];
+        let pool = LayerPool::new_tiered_slots(slot_sz, 18, cpu_buf.as_mut_ptr(), hot_slots);
+        assert_eq!(pool.hot_n, 6);
+
+        let ready_state = AtomicU8::new(READY);
+        let mut entries = Vec::with_capacity(18);
+        for i in 0..6usize {
+            let (ns, no) = pool.slot_npu_loc(i);
+            assert_ne!(ns, NO_NPU_SLOT);
+            entries.push(Entry {
+                ptr: pool.slot_ptr(i),
+                state: &ready_state as *const AtomicU8,
+                npu_slot: ns,
+                npu_off: no,
+            });
+        }
+        for j in 0..12usize {
+            let ptr = pool.slot_ptr(6 + j);
+            unsafe {
+                *ptr = (71 + j) as u8;
+                *ptr.add(gate_bytes) = (91 + j) as u8;
+                *ptr.add(2 * gate_bytes) = (111 + j) as u8;
+            }
+            entries.push(Entry {
+                ptr,
+                state: &ready_state as *const AtomicU8,
+                npu_slot: NO_NPU_SLOT,
+                npu_off: 0,
+            });
+        }
+
+        // 19 experts: top 18 have 48 tokens each (2 tiles/expert) -> exercises both multiwave
+        // 2-bank ping-pong AND single-bank Batch A/B split inside the fused 16 MiB x+y+d slot!
+        let mut w0_pairs: Vec<Vec<(u32, u32)>> = (0..19)
+            .map(|e| (0..48u32).map(|t| (t, (e % TOP_K) as u32)).collect())
+            .collect();
+        w0_pairs[18].truncate(4);
+
+        for multiwave in [true, false] {
+            let waves = plan_moe_waves(
+                &w0_pairs,
+                &entries,
+                st,
+                true,
+                exp_w_bytes,
+                gk,
+                dk,
+                8,
+                false,
+                multiwave,
+            );
+            assert!(!waves.is_empty());
+            for w in &waves {
+                assert_eq!(w.args.x_slot, st.x.slot);
+                assert_eq!(w.args.y_slot, st.y.slot);
+                assert_eq!(w.args.d_slot, st.d.slot);
+                assert_eq!(w.args.x_off, st.x_off);
+                assert_eq!(w.args.y_off, st.y_off);
+                assert!(w.args.d_off >= st.d_off);
+                let d_rel = (w.args.d_off - st.d_off) as usize;
+                assert!(
+                    d_rel + w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() <= st.d.len,
+                    "descriptor slice must fit inside st.d"
+                );
+                unsafe {
+                    std::ptr::write_bytes(st.w.ptr, 0xdd, st.w.len);
+                    for &(local, off) in &w.copies {
+                        assert!(local >= 6, "zero-copy expert must skip staging memcpy");
+                        std::ptr::copy_nonoverlapping(
+                            entries[local].ptr,
+                            st.w.ptr.add(off),
+                            exp_w_bytes,
+                        );
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        w.descs.as_ptr(),
+                        st.d.ptr.add(d_rel).cast(),
+                        w.descs.len(),
+                    );
+                    npu.launch_moe_ffn(w.args).unwrap();
+                    npu.wait_moe_ffn().unwrap();
+                    for (i, &off) in w.x_offs.iter().enumerate() {
+                        assert!(
+                            off + 2 * tile_bytes <= st.x.len,
+                            "expert x/y range must stay strictly inside its 7.5 MiB region"
+                        );
+                        let src = entries[w.first + i].ptr;
+                        let tag = ((*src as u32) * 3
+                            ^ (*src.add(gate_bytes) as u32) * 5
+                            ^ (*src.add(2 * gate_bytes) as u32) * 7)
+                            & 0xff;
+                        assert_eq!(
+                            *st.y.ptr.add(off).cast::<u16>(),
+                            oxn::tiles::f32_to_half(tag as f32 * 0.0625),
+                            "fused x+y+d mismatch on multiwave={multiwave} expert {}",
+                            w.first + i
+                        );
+                    }
+                }
             }
         }
     }
