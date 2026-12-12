@@ -698,8 +698,8 @@ impl OxeEngine {
             }
         };
         self.npu_prefill_identity = Some(format!(
-            "{}-v3-rec-{}-mask{:016x}-rows32-1024",
-            stats.weights_fmt, stats.recurrent_mode, stats.recurrent_mask
+            "{}-v3-rec-{}-mask{:016x}-rows32-1024-attn-{}",
+            stats.weights_fmt, stats.recurrent_mode, stats.recurrent_mask, stats.attn_identity
         ));
         self.log_npu_prefill();
         Ok(())
