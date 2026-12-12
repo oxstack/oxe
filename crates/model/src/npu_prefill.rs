@@ -279,12 +279,40 @@ impl WeightRows for ConcatWeightRows<'_> {
     }
 }
 
+/// Interleaved 32-row tile-pair weight source `[g_j, u_j]` required by `OXN_GF_SWIGLU` (W9-3).
+struct InterleavedSwigluRows<'a> {
+    gate: GgufRows<'a>,
+    up: GgufRows<'a>,
+}
+
+impl WeightRows for InterleavedSwigluRows<'_> {
+    fn shape(&self) -> (usize, usize) {
+        let (og, k) = self.gate.shape();
+        let (ou, _) = self.up.shape();
+        (og + ou, k)
+    }
+    fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        let tile = row / 32;
+        let col = row % 32;
+        let pair_idx = tile / 2;
+        if (tile & 1) == 0 {
+            self.gate.read_row(pair_idx * 32 + col, dst)
+        } else {
+            self.up.read_row(pair_idx * 32 + col, dst)
+        }
+    }
+}
+
 /// Fused two-output dense linear (`attn_q + attn_gate`, or `ffn_gate + ffn_up`).
 #[derive(Clone, Debug)]
 pub(crate) struct FusedLinear {
     pub lin: NpuLinear,
     pub o_a: usize,
     pub o_b: usize,
+    /// True when output tiles are interleaved `[g_j, u_j]` for `OXN_GF_SWIGLU` (`run_swiglu_and_down`).
+    pub swiglu_interleaved: bool,
+    /// Companion `ffn_down` CPU weight pointer when `swiglu_interleaved` is true.
+    pub down_ptr: Option<usize>,
 }
 
 struct PdUsage {
@@ -420,6 +448,12 @@ impl Backend for BoundedBackend {
     fn supports_hc_out_act(&mut self) -> bool {
         self.inner.supports_hc_out_act()
     }
+    fn supports_gemm_swiglu(&mut self) -> bool {
+        self.inner.supports_gemm_swiglu()
+    }
+    fn supports_moe_ffn_gather_rows(&mut self) -> bool {
+        self.inner.supports_moe_ffn_gather_rows()
+    }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
         self.inner.set_resmode(s, hold)
     }
@@ -465,6 +499,7 @@ pub(crate) struct MoeStagingView {
     pub y_ptr: *mut u8,
     pub d_slot: u32,
     pub d_base: usize,
+    pub d_len: usize,
     pub d_ptr: *mut u8,
 }
 unsafe impl Send for MoeStagingView {}
@@ -487,6 +522,7 @@ impl MoeStaging {
             y_ptr: self.y.ptr,
             d_slot: self.d.slot,
             d_base: 0,
+            d_len: self.d.len,
             d_ptr: self.d.ptr,
         }
     }
@@ -519,6 +555,7 @@ impl MoeStaging {
                 y_ptr: self.y.ptr.add(yb),
                 d_slot: self.d.slot,
                 d_base: db,
+                d_len: hd,
                 d_ptr: self.d.ptr.add(db),
             }
         }
@@ -1055,6 +1092,13 @@ pub(crate) struct MoeBatchPlan {
     pub zc_experts: u64,
     /// Experts that hit the layer-shared window with zero memcpy (subset of `zc_experts`).
     pub window_hits: u64,
+    /// True when this wave uses W9-1 `OXN_MOE_F_GATHER_ROWS` (shared row-major fp16 X + `tok_idx`).
+    pub gather_rows: bool,
+    /// Byte offset from `view.d_base` to Batch B's descriptor table (`4096` for host-gathered,
+    /// or 128B-aligned past Batch A's descriptors + `tok_idx` for `gather_rows`).
+    pub d_off_b_rel: u32,
+    /// Per-descriptor `(entry_idx, row_start_in_entry)` for populating `u16 tok_idx[R_e * 32]`.
+    pub desc_meta: Vec<(u16, u32)>,
     pub args_a: oxn::MoeFfnArgs,
     pub args_b: Option<oxn::MoeFfnArgs>,
 }
@@ -1098,6 +1142,7 @@ pub(crate) fn plan_moe_waves(
         hot,
         None,
         slab_supported,
+        None,
         nth,
         ctx_pos,
         dual_overlap,
@@ -1107,7 +1152,8 @@ pub(crate) fn plan_moe_waves(
 
 /// Build a 1..=`max_waves` pipelined `OXN_OP_MOE_FFN` plan across `views` (1 or 2 staging banks),
 /// using an optional single-copy layer-shared [`LayerWindowBank`] so cold experts copied in `uA`
-/// hit zero-copy in `uB` on the same layer.
+/// hit zero-copy in `uB` on the same layer, and optional W9-1 `gather_x = Some((x_slot, x_base))`
+/// for DSP-side `OXN_MOE_F_GATHER_ROWS`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_moe_waves_with_window(
     n: usize,
@@ -1119,6 +1165,7 @@ pub(crate) fn plan_moe_waves_with_window(
     hot: Option<&LayerHotCache>,
     mut window: Option<&mut LayerWindowBank>,
     slab_supported: bool,
+    gather_x: Option<(u32, usize)>,
     _nth: usize,
     _ctx_pos: usize,
     dual_overlap: bool,
@@ -1170,6 +1217,7 @@ pub(crate) fn plan_moe_waves_with_window(
             hot,
             window.as_deref_mut(),
             slab_supported,
+            gather_x,
             pair_budget,
             min_np,
             w == 0,
@@ -1220,6 +1268,7 @@ fn plan_moe_single_wave(
     hot: Option<&LayerHotCache>,
     mut window: Option<&mut LayerWindowBank>,
     slab_supported: bool,
+    gather_x: Option<(u32, usize)>,
     target_pairs: usize,
     min_np: usize,
     include_shexp: bool,
@@ -1228,18 +1277,32 @@ fn plan_moe_single_wave(
     const MAX_DESCS: usize = 256;
     const MAX_R_PER_DESC: usize = 16;
 
+    let gather_rows = gather_x.is_some();
     let r_tile_bytes = (k / 32) * 2048;
-    let max_r_tiles = view.x_len.min(view.y_len) / r_tile_bytes;
+    let max_r_tiles = if gather_rows {
+        view.y_len / r_tile_bytes
+    } else {
+        view.x_len.min(view.y_len) / r_tile_bytes
+    };
     let w_stride = (meta.exp_w_bytes + 127) & !127;
     if max_r_tiles == 0 {
         return None;
     }
+    let d_fits = |n_descs: usize, r_tot: usize| -> bool {
+        if !gather_rows {
+            return true;
+        }
+        // Conservative bound covering both unified and A/B-split descriptor + tok_idx layout:
+        // <= 256B alignment slack across Batch A and Batch B headers + descs * 16 + r_tot * 64.
+        n_descs * std::mem::size_of::<oxn::MoeDesc>() + 256 + r_tot * 64 <= view.d_len
+    };
 
     let mut plan = MoeBatchPlan::default();
-    let mut raw_descs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(64);
+    // `(dy_off, w_slot, w_off, r_c, entry_idx, row_start_in_entry)`
+    let mut raw_descs: Vec<(u32, u32, u32, u32, u16, u32)> = Vec::with_capacity(64);
     let mut entry_desc_end: Vec<usize> = Vec::with_capacity(64);
     let mut r_sum = 0usize;
-    let mut x_off = 0usize;
+    let mut y_off = 0usize;
     let mut stage_w_off = 0usize;
     let mut any_zc = false;
 
@@ -1248,25 +1311,38 @@ fn plan_moe_single_wave(
         if let Some((w_slot, w_off)) = hot.and_then(|h| h.shexp_wslot()) {
             let r_e = n.div_ceil(32);
             let n_chunks = r_e.div_ceil(MAX_R_PER_DESC);
-            if r_e > 0 && r_sum + r_e <= max_r_tiles && raw_descs.len() + n_chunks <= MAX_DESCS {
+            if r_e > 0
+                && r_sum + r_e <= max_r_tiles
+                && raw_descs.len() + n_chunks <= MAX_DESCS
+                && d_fits(raw_descs.len() + n_chunks, r_sum + r_e)
+            {
                 any_zc = true;
                 plan.has_shexp = true;
                 plan.zc_experts += 1;
                 let entry_idx = plan.entries.len() as u16;
-                plan.entries.push((true, 0, n, r_e, x_off as u32));
+                plan.entries.push((true, 0, n, r_e, y_off as u32));
                 let mut rem_r = r_e;
-                let mut cur_x = x_off;
+                let mut cur_y = y_off;
+                let mut row_start = 0u32;
                 while rem_r > 0 {
                     let chunk_r = rem_r.min(MAX_R_PER_DESC);
-                    raw_descs.push((cur_x as u32, w_slot, w_off, chunk_r as u32));
-                    cur_x += chunk_r * r_tile_bytes;
+                    raw_descs.push((
+                        cur_y as u32,
+                        w_slot,
+                        w_off,
+                        chunk_r as u32,
+                        entry_idx,
+                        row_start,
+                    ));
+                    cur_y += chunk_r * r_tile_bytes;
+                    row_start += (chunk_r * 32) as u32;
                     rem_r -= chunk_r;
                 }
                 entry_desc_end.push(raw_descs.len());
                 for rt in 0..r_e {
                     plan.tiles.push((entry_idx, rt as u16));
                 }
-                x_off = cur_x;
+                y_off = cur_y;
                 r_sum += r_e;
             }
         }
@@ -1287,7 +1363,10 @@ fn plan_moe_single_wave(
         }
         let r_e = np.div_ceil(32);
         let n_chunks = r_e.div_ceil(MAX_R_PER_DESC);
-        if r_sum + r_e > max_r_tiles || raw_descs.len() + n_chunks > MAX_DESCS {
+        if r_sum + r_e > max_r_tiles
+            || raw_descs.len() + n_chunks > MAX_DESCS
+            || !d_fits(raw_descs.len() + n_chunks, r_sum + r_e)
+        {
             continue;
         }
         let (w_slot, w_off) = if slab_supported {
@@ -1330,21 +1409,30 @@ fn plan_moe_single_wave(
         };
 
         let entry_idx = plan.entries.len() as u16;
-        plan.entries.push((false, e, np, r_e, x_off as u32));
+        plan.entries.push((false, e, np, r_e, y_off as u32));
         plan.routed_experts.push(e);
         let mut rem_r = r_e;
-        let mut cur_x = x_off;
+        let mut cur_y = y_off;
+        let mut row_start = 0u32;
         while rem_r > 0 {
             let chunk_r = rem_r.min(MAX_R_PER_DESC);
-            raw_descs.push((cur_x as u32, w_slot, w_off, chunk_r as u32));
-            cur_x += chunk_r * r_tile_bytes;
+            raw_descs.push((
+                cur_y as u32,
+                w_slot,
+                w_off,
+                chunk_r as u32,
+                entry_idx,
+                row_start,
+            ));
+            cur_y += chunk_r * r_tile_bytes;
+            row_start += (chunk_r * 32) as u32;
             rem_r -= chunk_r;
         }
         entry_desc_end.push(raw_descs.len());
         for rt in 0..r_e {
             plan.tiles.push((entry_idx, rt as u16));
         }
-        x_off = cur_x;
+        y_off = cur_y;
         r_sum += r_e;
         p_sum += np;
     }
@@ -1353,19 +1441,13 @@ fn plan_moe_single_wave(
         return None;
     }
 
-    let flags = if slab_supported && any_zc {
+    let mut flags = if slab_supported && any_zc {
         oxn::MOE_F_PER_EXPERT_WSLOT
     } else {
         oxn::MOE_F_FULL
     };
-    for &(dx_off, w_slot, w_off, r_c) in &raw_descs {
-        let desc = if flags == oxn::MOE_F_PER_EXPERT_WSLOT {
-            oxn::MoeDesc::with_wslot(dx_off, w_slot, w_off, dx_off, r_c)
-        } else {
-            // Legacy single-w_slot mode: `w_off` is relative to `args.w_off` (`view.w_base`).
-            oxn::MoeDesc::new(dx_off, w_off - view.w_base as u32, dx_off, r_c)
-        };
-        plan.descs.push(desc);
+    if gather_rows {
+        flags |= oxn::MOE_F_GATHER_ROWS;
     }
 
     // Split into pipelined Batch A (4..=12 hottest + shexp, launch immediately!) and Batch B
@@ -1378,7 +1460,49 @@ fn plan_moe_single_wave(
         n_entries
     };
     let da = entry_desc_end[ea - 1];
-    let db = plan.descs.len() - da;
+    let db = raw_descs.len() - da;
+
+    let use_wslot = (flags & oxn::MOE_F_PER_EXPERT_WSLOT) != 0;
+    let desc_sz = std::mem::size_of::<oxn::MoeDesc>();
+    let mut idx_off_a = (da * desc_sz + 63) & !63;
+    let mut idx_off_b = (db * desc_sz + 63) & !63;
+    plan.descs.reserve(raw_descs.len());
+    plan.desc_meta.reserve(raw_descs.len());
+    for (i, &(dy_off, w_slot, w_off, r_c, entry_idx, row_start)) in raw_descs.iter().enumerate() {
+        let dx_off = if gather_rows {
+            let off = if i < da {
+                let o = idx_off_a;
+                idx_off_a += r_c as usize * 64;
+                o
+            } else {
+                let o = idx_off_b;
+                idx_off_b += r_c as usize * 64;
+                o
+            };
+            off as u32
+        } else {
+            dy_off
+        };
+        let desc = if use_wslot {
+            oxn::MoeDesc::with_wslot(dx_off, w_slot, w_off, dy_off, r_c)
+        } else {
+            // Legacy single-w_slot mode: `w_off` is relative to `args.w_off` (`view.w_base`).
+            oxn::MoeDesc::new(dx_off, w_off - view.w_base as u32, dy_off, r_c)
+        };
+        plan.descs.push(desc);
+        plan.desc_meta.push((entry_idx, row_start));
+    }
+    let d_off_b_rel = if gather_rows {
+        ((idx_off_a + 127) & !127) as u32
+    } else {
+        4096
+    };
+    debug_assert!(
+        !gather_rows || db == 0 || (d_off_b_rel as usize) + idx_off_b <= view.d_len,
+        "gather_rows d_buf overflow: d_off_b_rel={d_off_b_rel}, idx_off_b={idx_off_b}, d_len={}",
+        view.d_len
+    );
+
     let ta: usize = if db == 0 {
         plan.tiles.len()
     } else {
@@ -1424,14 +1548,20 @@ fn plan_moe_single_wave(
         (n_sa, n_wa)
     };
 
+    let (args_x_slot, args_x_off) = match gather_x {
+        Some((xs, xb)) => (xs, xb as u32),
+        None => (view.x_slot, view.x_base as u32),
+    };
     plan.ea = ea;
     plan.da = da;
     plan.ta = ta;
     plan.stage_a = stage_a;
     plan.window_stage_a = window_stage_a;
+    plan.gather_rows = gather_rows;
+    plan.d_off_b_rel = d_off_b_rel;
     plan.args_a = oxn::MoeFfnArgs {
-        x_slot: view.x_slot,
-        x_off: view.x_base as u32,
+        x_slot: args_x_slot,
+        x_off: args_x_off,
         w_slot: view.w_slot,
         w_off: view.w_base as u32,
         y_slot: view.y_slot,
@@ -1447,14 +1577,14 @@ fn plan_moe_single_wave(
     };
     plan.args_b = if db > 0 {
         Some(oxn::MoeFfnArgs {
-            x_slot: view.x_slot,
-            x_off: view.x_base as u32,
+            x_slot: args_x_slot,
+            x_off: args_x_off,
             w_slot: view.w_slot,
             w_off: view.w_base as u32,
             y_slot: view.y_slot,
             y_off: view.y_base as u32,
             d_slot: view.d_slot,
-            d_off: (view.d_base + 4096) as u32, // 128B aligned second descriptor table
+            d_off: (view.d_base + d_off_b_rel as usize) as u32,
             k: k as u32,
             ff: ff as u32,
             experts: db as u32,
@@ -1467,6 +1597,59 @@ fn plan_moe_single_wave(
     };
 
     Some((plan, p_sum))
+}
+
+/// Convert one token row (`k` f32s, `k % 8 == 0`) to row-major IEEE fp16 (`u16`) for W9-1
+/// `OXN_MOE_F_GATHER_ROWS`, returning `false` if any element is non-finite or overflows fp16.
+///
+/// # Safety
+/// `src` must be readable for `k` floats and `dst` must be writable for `k` `u16` elements.
+pub(crate) unsafe fn pack_moe_x_rowmajor_row(src: *const f32, k: usize, dst: *mut u16) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            uint16x8_t, vandq_u16, vceqq_u16, vdupq_n_u16, vld1q_f32, vmaxvq_u16, vorrq_u16,
+            vst1q_u16,
+        };
+        let exp_m = vdupq_n_u16(0x7c00);
+        let mut bad = vdupq_n_u16(0);
+        let mut i = 0usize;
+        while i + 8 <= k {
+            let a0 = vld1q_f32(src.add(i));
+            let a1 = vld1q_f32(src.add(i + 4));
+            let ha: uint16x8_t;
+            core::arch::asm!(
+                "fcvtn  {0:v}.4h, {1:v}.4s",
+                "fcvtn2 {0:v}.8h, {2:v}.4s",
+                out(vreg) ha,
+                in(vreg) a0,
+                in(vreg) a1,
+                options(pure, nomem, nostack),
+            );
+            bad = vorrq_u16(bad, vceqq_u16(vandq_u16(ha, exp_m), exp_m));
+            vst1q_u16(dst.add(i), ha);
+            i += 8;
+        }
+        if vmaxvq_u16(bad) != 0 {
+            return false;
+        }
+        if i < k {
+            let sr = std::slice::from_raw_parts(src.add(i), k - i);
+            let dr = std::slice::from_raw_parts_mut(dst.add(i), k - i);
+            oxn::tiles::f32s_to_halfs(sr, dr);
+            if dr.iter().any(|&h| (h & 0x7c00) == 0x7c00) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let sr = std::slice::from_raw_parts(src, k);
+        let dr = std::slice::from_raw_parts_mut(dst, k);
+        oxn::tiles::f32s_to_halfs(sr, dr);
+        !dr.iter().any(|&h| (h & 0x7c00) == 0x7c00)
+    }
 }
 
 /// Pack one 32-row fp16 HMX input tile `rt` for `OXN_OP_MOE_FFN` directly from f32 `xn` rows.
@@ -2362,9 +2545,23 @@ struct PackSlot {
     ok: bool,
     lins: Vec<NpuLinear>,
     act: Option<NpuAct>,
+    /// Optional intermediate `[T, down.k]` activation view in `sess.out` for W9-3 `run_swiglu_and_down`.
+    mid_act: Option<NpuAct>,
     n: usize,
     o_a: usize,
     o_b: usize,
+    swiglu_interleaved: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct InFlightMeta {
+    n: usize,
+    o: usize,
+    o_a: usize,
+    o_b: usize,
+    flops: u64,
+    was_batch: bool,
+    swiglu_interleaved: bool,
 }
 
 #[derive(Default)]
@@ -2372,22 +2569,72 @@ struct UnpackSlot {
     ok: bool,
     out: Option<BatchOut>,
     n: usize,
-    k: usize,
     o: usize,
     o_a: usize,
     o_b: usize,
+    flops: u64,
     was_batch: bool,
+    swiglu_interleaved: bool,
+}
+
+enum DenseJob {
+    Gemms(Vec<NpuLinear>, NpuAct),
+    SwigluDown {
+        gate_up: NpuLinear,
+        down: NpuLinear,
+        act: NpuAct,
+        mid_act: NpuAct,
+    },
 }
 
 #[derive(Default)]
 struct AsyncSlot {
-    dense_job: Option<(Vec<NpuLinear>, NpuAct)>,
+    dense_job: Option<DenseJob>,
     dense_in_flight: bool,
     dense_result: Option<Result<BatchOut, String>>,
     moe_queue: VecDeque<(usize, oxn::MoeFfnArgs)>,
     moe_in_flight: usize,
     moe_results: VecDeque<Result<oxn::GemmStats, String>>,
     shutdown: bool,
+}
+
+/// Check that `(gate_up, down)` satisfy every `NpuCtx::run_swiglu_and_down` shape/session/blob rule.
+fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear) -> bool {
+    if gate_up.session != down.session
+        || gate_up.dense_fmt().is_w8a8()
+        || gate_up.k != gate_up.kc
+        || gate_up.o != 2 * down.k
+        || gate_up.o == 0
+        || !gate_up.o.is_multiple_of(64)
+        || down.kc == 0
+        || !down.k.is_multiple_of(down.kc)
+    {
+        return false;
+    }
+    let nchunks = down.k / down.kc;
+    if nchunks + down.blobs.len() > oxn::BATCH_MAX as usize {
+        return false;
+    }
+    let chunk_nt = ((2 * down.kc) / 32) as u32;
+    for c in 0..nchunks {
+        let ot_start = (c as u32) * chunk_nt;
+        let ot_end = ot_start + chunk_nt;
+        if !gate_up
+            .blobs
+            .iter()
+            .any(|b| b.chunk == 0 && b.ot0 <= ot_start && b.ot0 + b.nt >= ot_end)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Minimum VTCM bytes required by `OXN_GF_SWIGLU` (mirrors `oxn_gemm_vtcm_min_flags` in `oxn_check.h`).
+#[inline]
+const fn swiglu_gemm_vtcm_min(k: usize) -> usize {
+    let nkt = k / 32;
+    4096 + 2048 * nkt + 2 * 2 * 2048 * nkt + 2 * 2 * 2048
 }
 
 struct Inner {
@@ -2413,6 +2660,10 @@ pub(crate) struct Prefill {
     cpu_f32: Option<crate::cpu_recurrent::Rows>,
     moe: Option<MoeStaging>,
     moe_slab_supported: bool,
+    /// True when backend supports W9-1 `OXN_MOE_F_GATHER_ROWS` DSP-side row gather.
+    moe_gather_rows_supported: bool,
+    /// True when backend supports W9-3 `OXN_GF_SWIGLU` + `OXN_OP_BATCH` (`run_swiglu_and_down`).
+    swiglu_supported: bool,
     /// Per-layer MoE metadata (`None` for dense layers or unsupported quant layers).
     moe_layers: Vec<Option<MoeLayerMeta>>,
     /// Per-layer dynamic hot-expert cache (`None` if hot tier not allocated for that layer).
@@ -2439,7 +2690,7 @@ pub(crate) struct Prefill {
     /// Cache-line padded dynamic tile-stealing counter for `unpack_active_single` / `unpack_active_fused`.
     unpack_tile_ctr: sched::Padded<AtomicUsize>,
     /// In-flight dense job metadata for `wait_dense_begin_unpack`.
-    in_flight_meta: UnsafeCell<(usize, usize, usize, usize, usize, bool)>,
+    in_flight_meta: UnsafeCell<InFlightMeta>,
     /// Dedicated background `npu-rpc` thread state.
     async_slot: Arc<Mutex<AsyncSlot>>,
     async_cv: Arc<Condvar>,
@@ -2573,7 +2824,7 @@ impl Prefill {
             .name("oxe-npu-rpc".into())
             .spawn(move || loop {
                 enum Work {
-                    Dense(Vec<NpuLinear>, NpuAct),
+                    Dense(DenseJob),
                     Moe(usize, oxn::MoeFfnArgs),
                 }
                 let work = {
@@ -2584,27 +2835,41 @@ impl Prefill {
                     if s.shutdown {
                         break;
                     }
-                    if let Some((lins, act)) = s.dense_job.take() {
-                        Work::Dense(lins, act)
+                    if let Some(job) = s.dense_job.take() {
+                        Work::Dense(job)
                     } else {
                         let (sess, args) = s.moe_queue.pop_front().expect("moe_queue non-empty");
                         Work::Moe(sess, args)
                     }
                 };
                 match work {
-                    Work::Dense(lins, act) => {
-                        let use_batch = (lins.len() > 1
-                            || (lins.len() == 1 && lins[0].blobs.len() > 1))
-                            && cmd_bufs.get(act.session).copied().flatten().is_some()
-                            && pd_usage.out_buf(act.session).is_some();
-                        let res = if use_batch {
-                            let out_buf = pd_usage.out_buf(act.session).unwrap();
-                            let cmd_buf = cmd_bufs[act.session].unwrap();
-                            execute_batch_gemms(&ctx, vtcm_bytes, out_buf, cmd_buf, &lins, &act)
-                        } else if let Some(lin) = lins.first() {
-                            ctx.run(lin, &act).map(BatchOut::Single)
-                        } else {
-                            Err("npu prefill: empty dense job".into())
+                    Work::Dense(job) => {
+                        let res = match job {
+                            DenseJob::Gemms(lins, act) => {
+                                let use_batch = (lins.len() > 1
+                                    || (lins.len() == 1 && lins[0].blobs.len() > 1))
+                                    && cmd_bufs.get(act.session).copied().flatten().is_some()
+                                    && pd_usage.out_buf(act.session).is_some();
+                                if use_batch {
+                                    let out_buf = pd_usage.out_buf(act.session).unwrap();
+                                    let cmd_buf = cmd_bufs[act.session].unwrap();
+                                    execute_batch_gemms(
+                                        &ctx, vtcm_bytes, out_buf, cmd_buf, &lins, &act,
+                                    )
+                                } else if let Some(lin) = lins.first() {
+                                    ctx.run(lin, &act).map(BatchOut::Single)
+                                } else {
+                                    Err("npu prefill: empty dense job".into())
+                                }
+                            }
+                            DenseJob::SwigluDown {
+                                gate_up,
+                                down,
+                                act,
+                                mid_act,
+                            } => ctx
+                                .run_swiglu_and_down(&gate_up, &down, &act, &mid_act)
+                                .map(BatchOut::Single),
                         };
                         let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
                         s.dense_in_flight = false;
@@ -2725,10 +2990,20 @@ impl Prefill {
             }
         }
         has_layer_linear
-            && self
-                .fused_linears
-                .values()
-                .all(|fl| self.fits_staging(&fl.lin, n_a) && self.fits_staging(&fl.lin, n_b))
+            && self.fused_linears.values().all(|fl| {
+                if fl.swiglu_interleaved {
+                    if let Some(lin_d) = fl.down_ptr.and_then(|dp| self.linears.get(&dp)) {
+                        if self.swiglu_supported
+                            && swiglu_down_blobs_ok(&fl.lin, lin_d)
+                            && self.pd_usage.out_buf(fl.lin.session).is_some()
+                        {
+                            return self.fits_swiglu_down_staging(&fl.lin, lin_d, n_a)
+                                && self.fits_swiglu_down_staging(&fl.lin, lin_d, n_b);
+                        }
+                    }
+                }
+                self.fits_staging(&fl.lin, n_a) && self.fits_staging(&fl.lin, n_b)
+            })
     }
 
     #[inline]
@@ -2871,6 +3146,7 @@ impl Prefill {
         let native_quant_ok =
             cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
         let batch_supported = ctx.supports_batch();
+        let swiglu_supported = !w8a8_active && batch_supported && ctx.supports_gemm_swiglu();
 
         // Query MoE hardware capabilities upfront so we know which layers fuse `shexp` into slot 0
         // (or run Q6_K dense FFNs natively via `OXN_OP_MOE_FFN`).
@@ -2881,6 +3157,7 @@ impl Prefill {
         let moe_supported = moe_want && moe_hw_ok;
         let moe_slab_supported = moe_supported && ctx.supports_moe_ffn_slab();
         let moe_q6k_supported = moe_supported && ctx.supports_moe_ffn_q6k();
+        let moe_gather_rows_supported = moe_supported && ctx.supports_moe_ffn_gather_rows();
         // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) is capped at `R_cap=8`
         // (`6x` weight re-streaming on long prompts) and disables Dense DualPipe, so when Wave 5
         // native Q6_K `OXN_OP_GEMM` (`kc_max=4096` K-tiling + DualPipe) is available we keep
@@ -2966,7 +3243,9 @@ impl Prefill {
         let n_phys_blocks = plan.desc.n_blocks.max(1);
         let sess_for_blk =
             |blk: usize| -> usize { contiguous_session_for_block(blk, n_phys_blocks, ns) };
-        let mut fused_pairs: BTreeMap<(Tid, Tid), usize> = BTreeMap::new();
+        // Value is `(blk, optional_down_tid)`: `Some(down_tid)` marks a dense FFN `(gate, up)` pair
+        // eligible for W9-3 interleaved `[g_j, u_j]` packing (`OXN_GF_SWIGLU` -> `run_swiglu_and_down`).
+        let mut fused_pairs: BTreeMap<(Tid, Tid), (usize, Option<Tid>)> = BTreeMap::new();
         let mut single_ids: BTreeMap<Tid, usize> = BTreeMap::new();
         let mut dense_q6k_candidates: BTreeMap<(Tid, Tid, Tid), usize> = BTreeMap::new();
         for (index, l) in plan.layers.iter().enumerate() {
@@ -2987,7 +3266,7 @@ impl Prefill {
                     if let Some(g_id) = gate {
                         // Fuse attn_q + attn_gate (2048 -> 8192); run tiny attn_k/attn_v on CPU
                         // concurrently with HMX attn_q+gate (saves 31.5 MiB PD + 28 RPCs).
-                        fused_pairs.entry((q, g_id)).or_insert(blk);
+                        fused_pairs.entry((q, g_id)).or_insert((blk, None));
                         single_ids.entry(out).or_insert(blk);
                     } else {
                         single_ids.entry(q).or_insert(blk);
@@ -3037,8 +3316,11 @@ impl Prefill {
                             .entry((f.gate, f.up, f.down))
                             .or_insert(blk);
                     } else {
-                        // Fuse blk.L.ffn_gate + blk.L.ffn_up (2048 -> 16384).
-                        fused_pairs.entry((f.gate, f.up)).or_insert(blk);
+                        // Fuse blk.L.ffn_gate + blk.L.ffn_up (interleaved [g_j, u_j] when W9-3
+                        // `OXN_GF_SWIGLU` qualifies, else concatenated [gate, up]).
+                        fused_pairs
+                            .entry((f.gate, f.up))
+                            .or_insert((blk, Some(f.down)));
                         single_ids.entry(f.down).or_insert(blk);
                     }
                 }
@@ -3050,13 +3332,15 @@ impl Prefill {
         let mut audit = HashMap::new();
         let mut skipped = 0usize;
         let mut native_quant_linears = 0usize;
+        let max_blob: usize = if ns > 1 { 64 << 20 } else { 128 << 20 };
 
         let mut place_dense = |ctx: &mut NpuCtx,
-                               pairs: BTreeMap<(Tid, Tid), usize>,
+                               pairs: BTreeMap<(Tid, Tid), (usize, Option<Tid>)>,
                                mut singles: BTreeMap<Tid, usize>|
          -> Result<(), String> {
             let mut fallback_singles: Vec<(Tid, usize)> = Vec::new();
-            for ((id_a, id_b), blk) in pairs {
+            let mut down_pref_sess: HashMap<Tid, usize> = HashMap::new();
+            for ((id_a, id_b), (blk, down_tid)) in pairs {
                 let ta = g
                     .header
                     .tensors
@@ -3111,22 +3395,93 @@ impl Prefill {
                 } else {
                     None
                 };
+                // W9-3: Interleave `[g_j, u_j]` 32-row tile pairs at load time (zero duplicate
+                // weight copies!) whenever `OXN_GF_SWIGLU` + `run_swiglu_and_down` statically qualify.
+                let (use_swiglu_interleave, down_ptr) = if swiglu_supported {
+                    if let Some(d_id) = down_tid {
+                        let wd = ws.get(d_id);
+                        let gu_fmt =
+                            native_pair.unwrap_or_else(|| oxn::wfmt::DenseWFmt::from(cfg.weights));
+                        let gu_kc = kc_for_limit(wa.k, kc_max);
+                        let dn_kc = kc_for_limit(wd.k, kc_max);
+                        let shape_ok = wd.n_expert == 1
+                            && !wd.is_f32()
+                            && wa.rows == wb.rows
+                            && wa.rows == wd.k
+                            && wa.rows > 0
+                            && wa.rows.is_multiple_of(32)
+                            && wa.k > 0
+                            && wa.k.is_multiple_of(32)
+                            && wd.rows > 0
+                            && wd.rows.is_multiple_of(32)
+                            && gu_kc == wa.k
+                            && dn_kc > 0
+                            && wd.k.is_multiple_of(dn_kc)
+                            && vtcm_bytes >= swiglu_gemm_vtcm_min(wa.k);
+                        if shape_ok {
+                            let gu_strip = gu_fmt.strip_bytes(wa.k);
+                            let gu_ntile_o = (wa.rows + wb.rows) / 32;
+                            let gu_nt_max = max_blob
+                                .checked_div(gu_strip)
+                                .map_or(0, |v| v.min(gu_ntile_o));
+                            let dn_nchunks = wd.k / dn_kc;
+                            let chunk_nt = (2 * dn_kc) / 32;
+                            let blobs_aligned = gu_nt_max > 0
+                                && (0..dn_nchunks).all(|c| {
+                                    let ot0 = c * chunk_nt;
+                                    let ot1 = ot0 + chunk_nt - 1;
+                                    ot0 / gu_nt_max == ot1 / gu_nt_max
+                                });
+                            if blobs_aligned {
+                                (true, Some(wd.ptr))
+                            } else {
+                                (false, None)
+                            }
+                        } else {
+                            (false, None)
+                        }
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                };
                 let placed = if let Some(nfmt) = native_pair {
                     let a_bytes = wa.expert_bytes();
                     let b_bytes = wb.expert_bytes();
                     let mut packed = vec![0u8; a_bytes + b_bytes];
                     // SAFETY: repacked WeightStore slices are immutable and exact length.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            wa.ptr as *const u8,
-                            packed.as_mut_ptr(),
-                            a_bytes,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            wb.ptr as *const u8,
-                            packed.as_mut_ptr().add(a_bytes),
-                            b_bytes,
-                        );
+                        if use_swiglu_interleave {
+                            let strip_bytes = nfmt.strip_bytes(wa.k);
+                            let n_tiles = wa.rows / 32;
+                            let src_a = wa.ptr as *const u8;
+                            let src_b = wb.ptr as *const u8;
+                            let dst = packed.as_mut_ptr();
+                            for j in 0..n_tiles {
+                                std::ptr::copy_nonoverlapping(
+                                    src_a.add(j * strip_bytes),
+                                    dst.add((2 * j) * strip_bytes),
+                                    strip_bytes,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    src_b.add(j * strip_bytes),
+                                    dst.add((2 * j + 1) * strip_bytes),
+                                    strip_bytes,
+                                );
+                            }
+                        } else {
+                            std::ptr::copy_nonoverlapping(
+                                wa.ptr as *const u8,
+                                packed.as_mut_ptr(),
+                                a_bytes,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                wb.ptr as *const u8,
+                                packed.as_mut_ptr().add(a_bytes),
+                                b_bytes,
+                            );
+                        }
                     }
                     let res = ctx.add_linear_native_quant_on_session(
                         &fused_name,
@@ -3140,6 +3495,12 @@ impl Prefill {
                         native_quant_linears += 1;
                     }
                     res
+                } else if use_swiglu_interleave {
+                    let rows = InterleavedSwigluRows {
+                        gate: GgufRows::new(ta, g.tensor_data(ta))?,
+                        up: GgufRows::new(tb, g.tensor_data(tb))?,
+                    };
+                    ctx.add_linear_rows_w8_on_session(&fused_name, &rows, pref)?
                 } else {
                     let rows = ConcatWeightRows {
                         a: GgufRows::new(ta, g.tensor_data(ta))?,
@@ -3160,6 +3521,11 @@ impl Prefill {
                 };
                 match placed {
                     Some(lin) => {
+                        if use_swiglu_interleave {
+                            if let Some(d_id) = down_tid {
+                                down_pref_sess.insert(d_id, lin.session);
+                            }
+                        }
                         if fused_linears
                             .insert(
                                 (wa.ptr, wb.ptr),
@@ -3167,6 +3533,8 @@ impl Prefill {
                                     lin,
                                     o_a: wa.rows,
                                     o_b: wb.rows,
+                                    swiglu_interleaved: use_swiglu_interleave,
+                                    down_ptr,
                                 },
                             )
                             .is_some()
@@ -3201,11 +3569,13 @@ impl Prefill {
                 if t.shape[0] != w.k as u64 || t.shape[1] != w.rows as u64 {
                     return Err("npu prefill: source shape mismatch".into());
                 }
-                let pref = if ns > 1 {
-                    Some(sess_for_blk(blk))
-                } else {
-                    None
-                };
+                let pref = down_pref_sess.get(&id).copied().or_else(|| {
+                    if ns > 1 {
+                        Some(sess_for_blk(blk))
+                    } else {
+                        None
+                    }
+                });
                 let native_fmt = if native_quant_ok {
                     native_dense_fmt(w.layout).filter(|&f| {
                         w.rows % 32 == 0
@@ -3430,7 +3800,7 @@ impl Prefill {
                     }
                 }
                 for ((g_id, u_id, d_id), blk) in items {
-                    fb_pairs.entry((g_id, u_id)).or_insert(blk);
+                    fb_pairs.entry((g_id, u_id)).or_insert((blk, Some(d_id)));
                     fb_singles.entry(d_id).or_insert(blk);
                 }
             }
@@ -3851,8 +4221,13 @@ impl Prefill {
                         let need_slabs = need_bytes.div_ceil(slab_unit);
                         let reserved = pd_usage.reserved_bytes(out_sess);
                         let used_slots = pd_usage.used_slots(out_sess);
+                        let slot_cap = if swiglu_supported {
+                            oxn::MAX_SLOTS.saturating_sub(1)
+                        } else {
+                            oxn::MAX_SLOTS
+                        };
                         if reserved.saturating_add(need_bytes) <= MAX_PD_BYTES
-                            && used_slots.saturating_add(need_slabs) <= oxn::MAX_SLOTS
+                            && used_slots.saturating_add(need_slabs) <= slot_cap
                         {
                             // SAFETY: immutable WeightStore slice of exact packed length.
                             let packed = unsafe {
@@ -3879,15 +4254,21 @@ impl Prefill {
         let s = ctx.stats();
         let reserved_pd = pd_usage.reserved_bytes(0);
         let used_slots = pd_usage.used_slots(0);
-        if moe.is_some() || native_quant_linears > 0 || w8a8_active {
+        let swiglu_ffns = fused_linears
+            .values()
+            .filter(|fl| fl.swiglu_interleaved)
+            .count();
+        if moe.is_some() || native_quant_linears > 0 || w8a8_active || swiglu_ffns > 0 {
             eprintln!(
-                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, swiglu={}, gather={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
                 cfg.weights,
                 linears.len(),
                 fused_linears.len(),
                 native_quant_linears,
                 w8a8_active,
                 cmd_bufs.iter().any(|b| b.is_some()),
+                swiglu_ffns,
+                moe_gather_rows_supported,
                 moe_q6k_supported,
                 moe_hot_slots_per_layer,
                 moe_hot_slabs,
@@ -3921,6 +4302,8 @@ impl Prefill {
             cpu_f32,
             moe,
             moe_slab_supported,
+            moe_gather_rows_supported,
+            swiglu_supported,
             moe_layers,
             hot_caches,
             layer_window,
@@ -3941,7 +4324,7 @@ impl Prefill {
             unpack_slot: UnsafeCell::new(UnpackSlot::default()),
             unpack_err: AtomicBool::new(false),
             unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
-            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0, false)),
+            in_flight_meta: UnsafeCell::new(InFlightMeta::default()),
             async_slot,
             async_cv,
             async_thread: Some(async_thread),
@@ -4012,6 +4395,91 @@ impl Prefill {
                 .saturating_mul(2)
                 .saturating_mul(nchunks)
                 <= out_bytes
+    }
+
+    #[inline]
+    fn fits_swiglu_down_staging(&self, gate_up: &NpuLinear, down: &NpuLinear, n: usize) -> bool {
+        let (act_bytes, out_bytes) = self.staging_limits();
+        let n_pad = (n + 31) & !31;
+        let nchunks = down.k.checked_div(down.kc).unwrap_or(1).max(1);
+        let x_bytes = n_pad.saturating_mul(gate_up.k).saturating_mul(2);
+        let out_lay_bytes = n_pad
+            .saturating_mul(down.o)
+            .saturating_mul(2)
+            .saturating_mul(nchunks);
+        let mid_bytes = n_pad.saturating_mul(down.k).saturating_mul(2);
+        x_bytes <= act_bytes && out_lay_bytes.saturating_add(mid_bytes) <= out_bytes
+    }
+
+    #[inline]
+    fn max_fit_n_swiglu_down(&self, gate_up: &NpuLinear, down: &NpuLinear) -> usize {
+        if gate_up.k == 0 || down.k == 0 || down.o == 0 {
+            return 0;
+        }
+        let (act_bytes, out_bytes) = self.staging_limits();
+        let nchunks = down.k.checked_div(down.kc).unwrap_or(1).max(1);
+        let by_act = act_bytes / (gate_up.k * 2);
+        let by_out = out_bytes / ((down.o * nchunks + down.k) * 2);
+        (by_act.min(by_out) & !31).min(self.cfg.max_rows)
+    }
+
+    /// True if W9-3 chained `OXN_GF_SWIGLU -> down` (`run_swiglu_and_down`) statically fits `n`
+    /// rows in a single chunk (reads only immutable state after `prepare`, so all threads agree).
+    pub(crate) fn swiglu_down_fits_static(
+        &self,
+        g_key: usize,
+        u_key: usize,
+        d_key: usize,
+        n: usize,
+    ) -> bool {
+        if !self.swiglu_supported || n < self.cfg.min_rows || n > self.cfg.max_rows {
+            return false;
+        }
+        let (Some(fl), Some(lin_d)) = (
+            self.fused_linears.get(&(g_key, u_key)),
+            self.linears.get(&d_key),
+        ) else {
+            return false;
+        };
+        fl.swiglu_interleaved
+            && swiglu_down_blobs_ok(&fl.lin, lin_d)
+            && self.pd_usage.out_buf(fl.lin.session).is_some()
+            && self.fits_swiglu_down_staging(&fl.lin, lin_d, n)
+    }
+
+    /// Largest tile-aligned cooperative chunk size `<= min(t_npu, max_fit_n_swiglu_down)` for
+    /// W9-3 chained `OXN_GF_SWIGLU -> down`, or `0` if unavailable.
+    pub(crate) fn swiglu_down_chunk_n(
+        &self,
+        g_key: usize,
+        u_key: usize,
+        d_key: usize,
+        t_npu: usize,
+    ) -> usize {
+        if self.is_failed()
+            || !self.swiglu_supported
+            || t_npu < self.cfg.min_rows
+            || t_npu > self.cfg.max_rows
+        {
+            return 0;
+        }
+        let (Some(fl), Some(lin_d)) = (
+            self.fused_linears.get(&(g_key, u_key)),
+            self.linears.get(&d_key),
+        ) else {
+            return 0;
+        };
+        if !fl.swiglu_interleaved
+            || !swiglu_down_blobs_ok(&fl.lin, lin_d)
+            || self.pd_usage.out_buf(fl.lin.session).is_none()
+        {
+            return 0;
+        }
+        let cap = self.max_fit_n_swiglu_down(&fl.lin, lin_d);
+        if cap < self.cfg.min_rows {
+            return 0;
+        }
+        t_npu.min(cap)
     }
 
     /// Maximum tile-aligned chunk height (`multiple of 32`, `<= max_rows`) that fits per-session
@@ -4163,6 +4631,46 @@ impl Prefill {
     #[inline]
     pub(crate) fn moe_slab_supported(&self) -> bool {
         !self.is_failed() && self.moe.is_some() && self.moe_slab_supported
+    }
+
+    /// Return `Some((x_slot, x_base))` if W9-1 `OXN_MOE_F_GATHER_ROWS` is supported and safe for
+    /// `n_sub` tokens of width `k` in shared row-major fp16 staging `[x_base .. x_base + x_len)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_gather_x_for(
+        &self,
+        n_sub: usize,
+        k: usize,
+        ff: usize,
+        meta: MoeLayerMeta,
+        x_slot: u32,
+        x_base: usize,
+        x_len: usize,
+    ) -> Option<(u32, usize)> {
+        if self.is_failed() || !self.moe_gather_rows_supported || self.moe.is_none() {
+            return None;
+        }
+        // Never allow a valid token index to collide with `MOE_GATHER_PAD` (`0xffffu16`).
+        if n_sub == 0 || n_sub >= oxn::MOE_GATHER_PAD as usize {
+            return None;
+        }
+        if (x_base & 127) != 0 {
+            return None;
+        }
+        let need_x_bytes = n_sub.checked_mul(k)?.checked_mul(2)?;
+        if need_x_bytes > x_len {
+            return None;
+        }
+        let vtcm_min = oxn::moe_ffn_vtcm_min(
+            k as u32,
+            ff as u32,
+            meta.gate_kind,
+            meta.down_kind,
+            oxn::MOE_F_GATHER_ROWS,
+        );
+        if self.vtcm_bytes < (4 << 20) || (self.vtcm_bytes as u64) < vtcm_min {
+            return None;
+        }
+        Some((x_slot, x_base))
     }
 
     /// Borrow mutable hot-cache state for layer `l`.
@@ -4328,6 +4836,8 @@ impl Prefill {
         self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
         slot.lins.clear();
+        slot.mid_act = None;
+        slot.swiglu_interleaved = false;
         if self.is_failed() || n == 0 || n > self.cfg.max_rows {
             slot.ok = false;
             slot.act = None;
@@ -4381,6 +4891,8 @@ impl Prefill {
         self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
         slot.lins.clear();
+        slot.mid_act = None;
+        slot.swiglu_interleaved = false;
         if self.is_failed() || n == 0 || n > self.cfg.max_rows {
             slot.ok = false;
             slot.act = None;
@@ -4407,6 +4919,97 @@ impl Prefill {
                 slot.n = n;
                 slot.o_a = fl.o_a;
                 slot.o_b = fl.o_b;
+                slot.swiglu_interleaved = fl.swiglu_interleaved;
+                true
+            }
+            Err(e) => {
+                self.latch_error(e);
+                slot.ok = false;
+                slot.act = None;
+                false
+            }
+        }
+    }
+
+    /// Thread-0 setup before barrier: prepare `act[act_buf_id]` and `mid_act` (inside `sess.out`
+    /// past the down output region, keeping `act[1 - act_buf_id]` 100% free for DualPipe!) for
+    /// W9-3 chained `OXN_GF_SWIGLU -> down` (`run_swiglu_and_down`).
+    ///
+    /// # Safety
+    /// Called only on `tid == 0` while `act[act_buf_id]` is not read by an in-flight HMX job.
+    pub(crate) unsafe fn swiglu_down_begin_pack(
+        &self,
+        g_key: usize,
+        u_key: usize,
+        d_key: usize,
+        act_buf_id: usize,
+        n: usize,
+    ) -> bool {
+        debug_assert!(act_buf_id < 2);
+        self.pack_errs[act_buf_id].store(false, Ordering::Relaxed);
+        self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
+        let slot = &mut *self.pack_slots[act_buf_id].get();
+        slot.lins.clear();
+        slot.mid_act = None;
+        slot.swiglu_interleaved = false;
+        if self.is_failed() || !self.swiglu_supported || n == 0 || n > self.cfg.max_rows {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        }
+        let (Some(fl), Some(lin_d)) = (
+            self.fused_linears.get(&(g_key, u_key)),
+            self.linears.get(&d_key),
+        ) else {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        };
+        if !fl.swiglu_interleaved
+            || !swiglu_down_blobs_ok(&fl.lin, lin_d)
+            || !self.fits_swiglu_down_staging(&fl.lin, lin_d, n)
+        {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        }
+        let Some(out_buf) = self.pd_usage.out_buf(fl.lin.session) else {
+            slot.ok = false;
+            slot.act = None;
+            return false;
+        };
+        let n_pad = (n + 31) & !31;
+        let nchunks = lin_d.k / lin_d.kc;
+        let mid_off = (n_pad * lin_d.o * 2 * nchunks + 127) & !127;
+        let mid_act = match NpuAct::from_raw_prepacked_at(
+            out_buf,
+            mid_off as u32,
+            fl.lin.session,
+            n,
+            lin_d.k,
+            lin_d.kc,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                self.latch_error(e);
+                slot.ok = false;
+                slot.act = None;
+                return false;
+            }
+        };
+        match self
+            .ctx
+            .act_zero_pad(fl.lin.session, act_buf_id, n, fl.lin.k, fl.lin.kc)
+        {
+            Ok(act) => {
+                slot.ok = true;
+                slot.lins.push(fl.lin.clone());
+                slot.lins.push(lin_d.clone());
+                slot.act = Some(act);
+                slot.mid_act = Some(mid_act);
+                slot.n = n;
+                slot.o_a = lin_d.o;
+                slot.o_b = 0;
                 true
             }
             Err(e) => {
@@ -4436,6 +5039,8 @@ impl Prefill {
         self.pack_tile_ctr[act_buf_id].0.store(0, Ordering::Relaxed);
         let slot = &mut *self.pack_slots[act_buf_id].get();
         slot.lins.clear();
+        slot.mid_act = None;
+        slot.swiglu_interleaved = false;
         if self.is_failed() || n == 0 || n > self.cfg.max_rows {
             slot.ok = false;
             slot.act = None;
@@ -4572,18 +5177,55 @@ impl Prefill {
         if slot.lins.is_empty() {
             return false;
         }
-        let lins = std::mem::take(&mut slot.lins);
-        let k = lins[0].k;
-        let o_tot: usize = lins.iter().map(|l| l.o).sum();
-        let was_batch = (lins.len() > 1 || (lins.len() == 1 && lins[0].blobs.len() > 1))
-            && self.cmd_bufs.get(act.session).copied().flatten().is_some()
-            && self.pd_usage.out_buf(act.session).is_some();
-        *self.in_flight_meta.get() = (slot.n, k, o_tot, slot.o_a, slot.o_b, was_batch);
+        let mut lins = std::mem::take(&mut slot.lins);
+        let (job, meta) = if let Some(mid_act) = slot.mid_act.take() {
+            if lins.len() != 2 {
+                return false;
+            }
+            let down = lins.pop().unwrap();
+            let gate_up = lins.pop().unwrap();
+            let flops = 6u64 * slot.n as u64 * gate_up.k as u64 * down.k as u64;
+            let meta = InFlightMeta {
+                n: slot.n,
+                o: down.o,
+                o_a: down.o,
+                o_b: 0,
+                flops,
+                was_batch: true,
+                swiglu_interleaved: false,
+            };
+            (
+                DenseJob::SwigluDown {
+                    gate_up,
+                    down,
+                    act,
+                    mid_act,
+                },
+                meta,
+            )
+        } else {
+            let k = lins[0].k;
+            let o_tot: usize = lins.iter().map(|l| l.o).sum();
+            let was_batch = (lins.len() > 1 || (lins.len() == 1 && lins[0].blobs.len() > 1))
+                && self.cmd_bufs.get(act.session).copied().flatten().is_some()
+                && self.pd_usage.out_buf(act.session).is_some();
+            let meta = InFlightMeta {
+                n: slot.n,
+                o: o_tot,
+                o_a: slot.o_a,
+                o_b: slot.o_b,
+                flops: 2u64 * slot.n as u64 * k as u64 * o_tot as u64,
+                was_batch,
+                swiglu_interleaved: slot.swiglu_interleaved,
+            };
+            (DenseJob::Gemms(lins, act), meta)
+        };
+        *self.in_flight_meta.get() = meta;
         let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(!s.dense_in_flight && s.dense_job.is_none());
         s.dense_result = None;
         s.dense_in_flight = true;
-        s.dense_job = Some((lins, act));
+        s.dense_job = Some(job);
         self.async_cv.notify_all();
         true
     }
@@ -4618,18 +5260,19 @@ impl Prefill {
                 .take()
                 .unwrap_or_else(|| Err("npu prefill: wait without pending dense launch".into()))
         };
-        let (n, k, o, o_a, o_b, was_batch) = *self.in_flight_meta.get();
+        let meta = *self.in_flight_meta.get();
         let us = &mut *self.unpack_slot.get();
         match run_res {
             Ok(out) => {
                 us.ok = true;
                 us.out = Some(out);
-                us.n = n;
-                us.k = k;
-                us.o = o;
-                us.o_a = o_a;
-                us.o_b = o_b;
-                us.was_batch = was_batch;
+                us.n = meta.n;
+                us.o = meta.o;
+                us.o_a = meta.o_a;
+                us.o_b = meta.o_b;
+                us.flops = meta.flops;
+                us.was_batch = meta.was_batch;
+                us.swiglu_interleaved = meta.swiglu_interleaved;
                 true
             }
             Err(e) => {
@@ -4810,6 +5453,68 @@ impl Prefill {
                 }
             }
         };
+        if us.swiglu_interleaved {
+            let mut tile_buf = [0.0f32; 32 * 32];
+            let mut row_buf = [0.0f32; 32];
+            let n_pairs = oa / 32;
+            debug_assert_eq!(oa, ob);
+            loop {
+                let u = ctr.fetch_add(1, Ordering::Relaxed);
+                if u >= total_units {
+                    break;
+                }
+                if u < n_full {
+                    let rt = u;
+                    for j in 0..n_pairs {
+                        if !read_tile(rt, (2 * j) * 32, 32, &mut tile_buf) {
+                            self.unpack_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        for r in 0..32 {
+                            std::ptr::copy_nonoverlapping(
+                                tile_buf.as_ptr().add(r * 32),
+                                out_a.add((rt * 32 + r) * oa + j * 32),
+                                32,
+                            );
+                        }
+                        if !read_tile(rt, (2 * j + 1) * 32, 32, &mut tile_buf) {
+                            self.unpack_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        for r in 0..32 {
+                            std::ptr::copy_nonoverlapping(
+                                tile_buf.as_ptr().add(r * 32),
+                                out_b.add((rt * 32 + r) * ob + j * 32),
+                                32,
+                            );
+                        }
+                    }
+                } else {
+                    let row = tail_start + (u - n_full);
+                    for j in 0..n_pairs {
+                        if !read_row(row, (2 * j) * 32, &mut row_buf) {
+                            self.unpack_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        std::ptr::copy_nonoverlapping(
+                            row_buf.as_ptr(),
+                            out_a.add(row * oa + j * 32),
+                            32,
+                        );
+                        if !read_row(row, (2 * j + 1) * 32, &mut row_buf) {
+                            self.unpack_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        std::ptr::copy_nonoverlapping(
+                            row_buf.as_ptr(),
+                            out_b.add(row * ob + j * 32),
+                            32,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         loop {
             let u = ctr.fetch_add(1, Ordering::Relaxed);
             if u >= total_units {
@@ -4945,10 +5650,7 @@ impl Prefill {
         if tid == 0 {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.rows.fetch_add(us.n as u64, Ordering::Relaxed);
-            self.gemm_flops.fetch_add(
-                2 * us.n as u64 * us.k as u64 * us.o as u64,
-                Ordering::Relaxed,
-            );
+            self.gemm_flops.fetch_add(us.flops, Ordering::Relaxed);
             if us.was_batch {
                 self.batch_calls.fetch_add(1, Ordering::Relaxed);
             }
@@ -5365,6 +6067,70 @@ impl Prefill {
         if fl_gu.o_a != ff || fl_gu.o_b != ff || lin_d.k != ff || lin_d.o != k {
             return false;
         }
+        // W9-3: Single-ioctl chained `OXN_GF_SWIGLU -> down` when interleaved & staging fits!
+        if fl_gu.swiglu_interleaved
+            && self.swiglu_supported
+            && swiglu_down_blobs_ok(&fl_gu.lin, lin_d)
+            && self.fits_swiglu_down_staging(&fl_gu.lin, lin_d, n)
+        {
+            if let Some(out_buf) = self.pd_usage.out_buf(fl_gu.lin.session) {
+                let res = (|| -> Result<(), String> {
+                    let act = self.ctx.act_zero_pad(
+                        fl_gu.lin.session,
+                        0,
+                        n,
+                        fl_gu.lin.k,
+                        fl_gu.lin.kc,
+                    )?;
+                    for ln in 0..n {
+                        let row = std::slice::from_raw_parts(xn_row(ln), fl_gu.lin.k);
+                        if !act.put_checked(ln, 0, row) {
+                            return Err("npu verify swiglu: nonfinite/fp16-range input".into());
+                        }
+                    }
+                    let n_pad = (n + 31) & !31;
+                    let nchunks = lin_d.k / lin_d.kc;
+                    let mid_off = (n_pad * lin_d.o * 2 * nchunks + 127) & !127;
+                    let mid_act = NpuAct::from_raw_prepacked_at(
+                        out_buf,
+                        mid_off as u32,
+                        fl_gu.lin.session,
+                        n,
+                        lin_d.k,
+                        lin_d.kc,
+                    )?;
+                    let out = self
+                        .ctx
+                        .run_swiglu_and_down(&fl_gu.lin, lin_d, &act, &mid_act)?;
+                    sc.x.resize(n * k, 0.0);
+                    for ln in 0..n {
+                        if !out.row_checked(ln, 0, &mut sc.x[ln * k..(ln + 1) * k]) {
+                            return Err("npu verify swiglu: nonfinite output".into());
+                        }
+                    }
+                    for ln in 0..n {
+                        add_f32_slice(sc.x.as_ptr().add(ln * k), x1_row(ln), x2_row(ln), k);
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        sc.ok = true;
+                        self.calls.fetch_add(1, Ordering::Relaxed);
+                        self.rows.fetch_add(n as u64, Ordering::Relaxed);
+                        self.gemm_flops
+                            .fetch_add(6 * n as u64 * k as u64 * ff as u64, Ordering::Relaxed);
+                        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                        self.verify_calls.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    Err(e) => {
+                        self.latch_error(e);
+                        return false;
+                    }
+                }
+            }
+        }
         let res = (|| -> Result<u64, String> {
             let mut bcalls = 0u64;
             sc.ffn_g.resize(n * (2 * ff), 0.0);
@@ -5372,13 +6138,26 @@ impl Prefill {
                 bcalls += 1;
             }
             sc.ffn_h.resize(n * ff, 0.0);
-            for ln in 0..n {
-                let row = &sc.ffn_g[ln * 2 * ff..(ln + 1) * 2 * ff];
-                kernels_sys::ops::swiglu(
-                    &row[..ff],
-                    &row[ff..2 * ff],
-                    &mut sc.ffn_h[ln * ff..(ln + 1) * ff],
-                );
+            if fl_gu.swiglu_interleaved {
+                let n_pairs = ff / 32;
+                for ln in 0..n {
+                    let row = &sc.ffn_g[ln * 2 * ff..(ln + 1) * 2 * ff];
+                    let dst = &mut sc.ffn_h[ln * ff..(ln + 1) * ff];
+                    for j in 0..n_pairs {
+                        let g_sl = &row[(2 * j) * 32..(2 * j + 1) * 32];
+                        let u_sl = &row[(2 * j + 1) * 32..(2 * j + 2) * 32];
+                        kernels_sys::ops::swiglu(g_sl, u_sl, &mut dst[j * 32..(j + 1) * 32]);
+                    }
+                }
+            } else {
+                for ln in 0..n {
+                    let row = &sc.ffn_g[ln * 2 * ff..(ln + 1) * 2 * ff];
+                    kernels_sys::ops::swiglu(
+                        &row[..ff],
+                        &row[ff..2 * ff],
+                        &mut sc.ffn_h[ln * ff..(ln + 1) * ff],
+                    );
+                }
             }
             sc.x.resize(n * k, 0.0);
             if self.run_verify_single(lin_d, n, |ln| sc.ffn_h.as_ptr().add(ln * ff), &mut sc.x)? {
@@ -5847,6 +6626,8 @@ mod tests {
             cpu_f32: None,
             moe: None,
             moe_slab_supported: false,
+            moe_gather_rows_supported: false,
+            swiglu_supported: false,
             moe_layers: Vec::new(),
             hot_caches: Vec::new(),
             layer_window: None,
@@ -5867,7 +6648,7 @@ mod tests {
             unpack_slot: UnsafeCell::new(UnpackSlot::default()),
             unpack_err: AtomicBool::new(false),
             unpack_tile_ctr: sched::Padded(AtomicUsize::new(0)),
-            in_flight_meta: UnsafeCell::new((0, 0, 0, 0, 0, false)),
+            in_flight_meta: UnsafeCell::new(InFlightMeta::default()),
             async_slot,
             async_cv,
             async_thread: Some(async_thread),
@@ -6004,6 +6785,7 @@ mod tests {
             y_ptr: std::ptr::null_mut(),
             d_slot: 4,
             d_base: base_off,
+            d_len: 32 << 10,
             d_ptr: std::ptr::null_mut(),
         };
         let banks = [make_view(0), make_view(1 << 20)];
@@ -7965,6 +8747,7 @@ mod tests {
             y_ptr: std::ptr::null_mut(),
             d_slot: 4,
             d_base: base,
+            d_len: 32 << 10,
             d_ptr: std::ptr::null_mut(),
         };
         let banks = [make_half(0), make_half(8 << 20)];
@@ -8876,6 +9659,7 @@ mod tests {
             w_ptr: std::ptr::null_mut(),
             d_slot: 4,
             d_base: idx * 8192,
+            d_len: 32 << 10,
             d_ptr: std::ptr::null_mut(),
         };
         let banks = [make_half(0), make_half(1)];
@@ -9295,6 +10079,7 @@ mod tests {
             y_ptr: std::ptr::null_mut(),
             d_slot: 4,
             d_base: base,
+            d_len: 32 << 10,
             d_ptr: std::ptr::null_mut(),
         };
         let banks = [make_half(0), make_half(8 << 20)];
@@ -9335,6 +10120,7 @@ mod tests {
             None,
             Some(wb),
             true,
+            None,
             8,
             1024,
             true,
@@ -9380,6 +10166,7 @@ mod tests {
             None,
             Some(wb),
             true,
+            None,
             8,
             1024,
             true,
@@ -9559,6 +10346,540 @@ mod tests {
                 .map(|x| x.to_bits())
                 .collect::<Vec<_>>(),
             "MiniCPM5 p0=512 cross-layer DualPipe logits must be 0-ULP bit-identical to non-vk DualPipe"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_3_chained_dense_swiglu_vs_unfused_parity_dualpipe_and_verify() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 2-block 2-loop Nanbeige Q6_K model with real K-chunked `FF = 10752` (`3 * 3584`)
+        // so `OXN_GF_SWIGLU` -> K-chunked `down` runs in a single `OXN_OP_BATCH` ioctl!
+        let dir = std::env::temp_dir().join(format!("oxe-w9-3-swiglu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_w9_3.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 4u64, 2u64, 64u64, 10752u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 256),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 801);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 802);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 803);
+        for blk in 0..n_blocks {
+            let p = |s: &str| format!("blk.{blk}.{s}");
+            let s = 2300 * (blk + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q6_K, s + 8);
+        }
+        let small_d_q6 = [0x18u8, 0x10];
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d_q6);
+                }
+            }
+        }
+        w.write(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Box::leak(Box::new(
+            crate::plan::Plan::build(&g.header, &desc, 2, 256).unwrap(),
+        ));
+        let ws = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g,
+                plan,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g = gguf::Gguf::open(&path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt = EngineOptions {
+            verify_lanes: 8,
+            mtp: None,
+            kv_type: None,
+        };
+
+        let mk_eng = |caps: u32, dual: Option<bool>| -> Engine<'_> {
+            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt).unwrap();
+            eng.set_dual_microbatch(dual);
+            eng.enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    dense_verify: true,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+
+        let caps_unfused = oxn::CAPS_ALL & !oxn::CAP_GEMM_SWIGLU;
+
+        // 1. Single-batch with non-multiple-of-32 token count (n = 45):
+        //    verifies zero duplicate weight memory AND exact parity + call reduction!
+        let toks45: Vec<u32> = (0..45).map(|i| ((i * 29 + 7) % 64) as u32).collect();
+        let eng_fused_s = mk_eng(oxn::CAPS_ALL, Some(false));
+        let eng_unfused_s = mk_eng(caps_unfused, Some(false));
+        let mut hid_fused_s = Vec::new();
+        let mut hid_unfused_s = Vec::new();
+        let tok_fused_s = eng_fused_s
+            .prefill_ext(&pool, &toks45, 45, Some(&mut hid_fused_s))
+            .unwrap();
+        let tok_unfused_s = eng_unfused_s
+            .prefill_ext(&pool, &toks45, 45, Some(&mut hid_unfused_s))
+            .unwrap();
+        let st_fs = eng_fused_s.npu_prefill_stats().unwrap();
+        let st_us = eng_unfused_s.npu_prefill_stats().unwrap();
+        assert!(st_fs.first_error.is_none(), "{:?}", st_fs.first_error);
+        assert!(st_us.first_error.is_none(), "{:?}", st_us.first_error);
+        assert_eq!(
+            st_fs.occupied_weight_bytes, st_us.occupied_weight_bytes,
+            "interleaved SwiGLU weights must have ZERO extra weight footprint"
+        );
+        assert!(
+            st_fs.calls < st_us.calls,
+            "fused run_swiglu_and_down must issue fewer calls ({}) than unfused ({})",
+            st_fs.calls,
+            st_us.calls
+        );
+        assert_eq!(tok_fused_s, tok_unfused_s);
+        let cos_s = {
+            let (a, b) = (eng_fused_s.logits(), eng_unfused_s.logits());
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb).max(1e-12)
+        };
+        assert!(
+            cos_s >= 0.999999,
+            "single-batch W9-3 SwiGLU vs unfused cosine {cos_s:.9} < 0.999999"
+        );
+
+        // 2. DualPipe (both non-vk DualPipe and vk_dual Cross-Layer DualPipe) at n = 96:
+        let toks96: Vec<u32> = (0..96).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+        let eng_fused_d = mk_eng(oxn::CAPS_ALL, Some(true));
+        let eng_fused_vk = mk_eng(oxn::CAPS_ALL, Some(true));
+        let eng_unfused_d = mk_eng(caps_unfused, Some(true));
+
+        let tok_fd = eng_fused_d.prefill(&pool, &toks96, 96).unwrap();
+        let _vk_g = eng_fused_vk.test_force_vk_dual();
+        let tok_fvk = eng_fused_vk.prefill(&pool, &toks96, 96).unwrap();
+        drop(_vk_g);
+        let tok_ud = eng_unfused_d.prefill(&pool, &toks96, 96).unwrap();
+
+        let st_fd = eng_fused_d.npu_prefill_stats().unwrap();
+        let st_fvk = eng_fused_vk.npu_prefill_stats().unwrap();
+        let st_ud = eng_unfused_d.npu_prefill_stats().unwrap();
+        assert!(st_fd.first_error.is_none(), "{:?}", st_fd.first_error);
+        assert!(st_fvk.first_error.is_none(), "{:?}", st_fvk.first_error);
+        assert!(st_fd.calls < st_ud.calls && st_fvk.calls < st_ud.calls);
+        assert_eq!(tok_fd, tok_ud);
+        assert_eq!(tok_fvk, tok_ud);
+        assert_eq!(
+            eng_fused_d
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            eng_fused_vk
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "vk_dual and non-vk DualPipe W9-3 SwiGLU logits must be 0-ULP bit-identical"
+        );
+        let cos_d = {
+            let (a, b) = (eng_fused_d.logits(), eng_unfused_d.logits());
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb).max(1e-12)
+        };
+        assert!(
+            cos_d >= 0.999999,
+            "DualPipe W9-3 SwiGLU vs unfused cosine {cos_d:.9} < 0.999999"
+        );
+
+        // 3. Speculative verify (`T = 8`, exercising `verify_dense_ffn` W9-3 fast path!):
+        let draft: Vec<u32> = (0..8).map(|i| ((i * 11 + 5) % 64) as u32).collect();
+        let vf = eng_fused_d.verify(&pool, &draft);
+        let vu = eng_unfused_d.verify(&pool, &draft);
+        assert_eq!(vf, vu, "W9-3 verify_dense_ffn argmax must match unfused");
+        let st_vf = eng_fused_d.npu_prefill_stats().unwrap();
+        let st_vu = eng_unfused_d.npu_prefill_stats().unwrap();
+        assert!(
+            st_vf.verify_calls < st_vu.verify_calls,
+            "W9-3 verify_dense_ffn must issue fewer verify calls ({}) than unfused ({})",
+            st_vf.verify_calls,
+            st_vu.verify_calls
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_1_moe_gather_rows_vs_host_gather_parity_and_sentinel_safety() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions, KvType};
+        use crate::testkit::mini_minicpm5_mixed_model;
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        // 1. Unit-test `plan_moe_waves_with_window` with `gather_x = Some(...)` (both A/B split
+        //    and unified waves): verify `MOE_F_GATHER_ROWS | MOE_F_PER_EXPERT_WSLOT`, 64B-aligned
+        //    `tok_idx` offsets in `d_buf`, and 128B-aligned disjoint Batch B `d_off`.
+        let k = 2048usize;
+        let ff = 512usize;
+        let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
+        let slot_bytes = exp_w_bytes.div_ceil(4096) * 4096;
+        let meta = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q6K_8X8,
+            exp_w_bytes,
+            shexp_in_slot0: false,
+        };
+        let view = MoeStagingView {
+            x_slot: 1,
+            x_base: 0,
+            x_len: 16 << 20,
+            x_ptr: std::ptr::null_mut(),
+            w_slot: 2,
+            w_base: 0,
+            w_len: 32 << 20,
+            w_ptr: std::ptr::null_mut(),
+            y_slot: 3,
+            y_base: 0,
+            y_len: 16 << 20,
+            y_ptr: std::ptr::null_mut(),
+            d_slot: 4,
+            d_base: 0,
+            d_len: 64 << 10,
+            d_ptr: std::ptr::null_mut(),
+        };
+        let active: Vec<(u32, u32)> = (0..20u32).map(|e| (35 - e, e)).collect();
+        let slots: Vec<(u32, u32, *mut u8)> = (0..20usize)
+            .map(|s| (10u32, (s * slot_bytes) as u32, std::ptr::null_mut()))
+            .collect();
+        let mut wb = LayerWindowBank::new(slots, slot_bytes, 20);
+        wb.prepare_layer(1);
+        let plan_g = plan_moe_waves_with_window(
+            77, // non-multiple of 32
+            k,
+            ff,
+            &active,
+            meta,
+            &[view],
+            None,
+            Some(&mut wb),
+            true,
+            Some((view.x_slot, view.x_base)),
+            8,
+            128,
+            false, // allow A/B split on Wave 0!
+            1,
+        )
+        .expect("gather plan");
+        let w0 = &plan_g.waves[0];
+        assert!(w0.gather_rows);
+        assert_ne!(w0.args_a.flags & oxn::MOE_F_GATHER_ROWS, 0);
+        assert_ne!(
+            w0.args_a.flags & oxn::MOE_F_PER_EXPERT_WSLOT,
+            0,
+            "MOE_F_PER_EXPERT_WSLOT must remain active alongside MOE_F_GATHER_ROWS"
+        );
+        let args_b = w0.args_b.expect("A/B split expected for 20 experts");
+        assert_eq!(args_b.flags, w0.args_a.flags);
+        assert_eq!(args_b.d_off & 127, 0, "Batch B d_off must be 128B aligned");
+        let desc_bytes_a = w0.da * std::mem::size_of::<oxn::MoeDesc>();
+        let mut max_end_a = desc_bytes_a;
+        for d in &w0.descs[..w0.da] {
+            assert_eq!(d.x_off & 63, 0, "tok_idx offset must be 64B aligned");
+            assert!(d.x_off as usize >= desc_bytes_a);
+            let r_c = d.r_tiles_val(w0.args_a.flags) as usize;
+            max_end_a = max_end_a.max(d.x_off as usize + r_c * 64);
+        }
+        assert!(
+            args_b.d_off as usize >= max_end_a,
+            "Batch B d_off ({}) must not overlap Batch A tok_idx end ({})",
+            args_b.d_off,
+            max_end_a
+        );
+        let desc_bytes_b = (w0.descs.len() - w0.da) * std::mem::size_of::<oxn::MoeDesc>();
+        for d in &w0.descs[w0.da..] {
+            assert_eq!(d.x_off & 63, 0);
+            assert!(d.x_off as usize >= desc_bytes_b);
+            let r_c = d.r_tiles_val(args_b.flags) as usize;
+            assert!(args_b.d_off as usize + d.x_off as usize + r_c * 64 <= view.d_len);
+        }
+
+        // 2. End-to-end Emu parity: MiniCPM5 mixed Q4K/Q6K comparing `MOE_CAP_GATHER_ROWS` ON vs OFF
+        //    on non-multiple-of-32 single-batch (`n = 45`) AND DualPipe (`n = 512`), plus explicit
+        //    `0xffffu16` (`MOE_GATHER_PAD`) sentinel bounds checks on `Prefill::moe_gather_x_for`.
+        let dir = std::env::temp_dir().join(format!("oxe-w9-1-gather-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_w9_1.gguf");
+        mini_minicpm5_mixed_model(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Box::leak(Box::new(
+            crate::plan::Plan::build(&g.header, &desc, 2, 1024).unwrap(),
+        ));
+        let ws = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g,
+                plan,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g = gguf::Gguf::open(&path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 1024,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt = EngineOptions {
+            verify_lanes: 1,
+            mtp: None,
+            kv_type: Some(KvType::KV8),
+        };
+
+        // Direct sentinel & bounds checks on `Prefill::moe_gather_x_for`:
+        let prep_check = Prefill::prepare(
+            plan,
+            ws,
+            &g,
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                weights: WFmt::W8,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+        let m_meta = prep_check.moe_layer_meta(1).expect("MoE layer 1");
+        let huge_x = 1usize << 30;
+        assert!(prep_check
+            .moe_gather_x_for(0, desc.n_embd, desc.ff_exp, m_meta, 1, 0, huge_x)
+            .is_none());
+        assert!(
+            prep_check
+                .moe_gather_x_for(
+                    oxn::MOE_GATHER_PAD as usize,
+                    desc.n_embd,
+                    desc.ff_exp,
+                    m_meta,
+                    1,
+                    0,
+                    huge_x,
+                )
+                .is_none(),
+            "T == 0xffff must be rejected so valid rows never collide with MOE_GATHER_PAD"
+        );
+        assert!(prep_check
+            .moe_gather_x_for(
+                oxn::MOE_GATHER_PAD as usize + 1,
+                desc.n_embd,
+                desc.ff_exp,
+                m_meta,
+                1,
+                0,
+                huge_x,
+            )
+            .is_none());
+        assert!(
+            prep_check
+                .moe_gather_x_for(
+                    oxn::MOE_GATHER_PAD as usize - 1,
+                    desc.n_embd,
+                    desc.ff_exp,
+                    m_meta,
+                    1,
+                    0,
+                    huge_x,
+                )
+                .is_some(),
+            "T == 0xfffe must be accepted when shared X fits"
+        );
+        assert!(
+            prep_check
+                .moe_gather_x_for(
+                    45,
+                    desc.n_embd,
+                    desc.ff_exp,
+                    m_meta,
+                    1,
+                    0,
+                    44 * desc.n_embd * 2
+                )
+                .is_none(),
+            "must fall back when shared X buffer is smaller than T * K * 2"
+        );
+        drop(prep_check);
+
+        let mk_eng = |caps: u32, dual: Option<bool>| -> Engine<'_> {
+            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt).unwrap();
+            eng.set_dual_microbatch(dual);
+            eng.enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+        let caps_no_gather = oxn::CAPS_ALL & !oxn::MOE_CAP_GATHER_ROWS;
+
+        // 2a. Non-multiple-of-32 single-batch (`n = 45`, testing padded rows + 0xffff sentinel!)
+        let toks45: Vec<u32> = (0..45).map(|i| ((i * 31 + 11) % 64) as u32).collect();
+        let eng_g_s = mk_eng(oxn::CAPS_ALL, Some(false));
+        let eng_h_s = mk_eng(caps_no_gather, Some(false));
+        let mut hid_g_s = Vec::new();
+        let mut hid_h_s = Vec::new();
+        let tok_g_s = eng_g_s
+            .prefill_ext(&pool, &toks45, 45, Some(&mut hid_g_s))
+            .unwrap();
+        let tok_h_s = eng_h_s
+            .prefill_ext(&pool, &toks45, 45, Some(&mut hid_h_s))
+            .unwrap();
+        assert!(eng_g_s.npu_prefill_stats().unwrap().first_error.is_none());
+        assert!(eng_h_s.npu_prefill_stats().unwrap().first_error.is_none());
+        assert_eq!(tok_g_s, tok_h_s);
+        assert_eq!(
+            eng_g_s
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            eng_h_s
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "W9-1 gather-rows single-batch (n=45 padded) must be 0-ULP bit-identical to host-gather"
+        );
+        assert_eq!(
+            hid_g_s.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            hid_h_s.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "W9-1 gather-rows hidden states (n=45) must be 0-ULP bit-identical to host-gather"
+        );
+
+        // 2b. Multi-wave DualPipe (`n = 512`, non-vk DualPipe + vk_dual Cross-Layer DualPipe + LayerWindowCache!)
+        let toks512: Vec<u32> = (0..512).map(|i| ((i * 41 + 9) % 64) as u32).collect();
+        let eng_g_d = mk_eng(oxn::CAPS_ALL, Some(true));
+        let eng_g_vk = mk_eng(oxn::CAPS_ALL, None);
+        let eng_h_d = mk_eng(caps_no_gather, Some(true));
+        let tok_g_d = eng_g_d.prefill(&pool, &toks512, 512).unwrap();
+        let _vk_g = eng_g_vk.test_force_vk_dual();
+        let tok_g_vk = eng_g_vk.prefill(&pool, &toks512, 512).unwrap();
+        drop(_vk_g);
+        let tok_h_d = eng_h_d.prefill(&pool, &toks512, 512).unwrap();
+        assert!(eng_g_d.npu_prefill_stats().unwrap().first_error.is_none());
+        assert!(eng_g_vk.npu_prefill_stats().unwrap().first_error.is_none());
+        assert_eq!(tok_g_d, tok_h_d);
+        assert_eq!(tok_g_vk, tok_h_d);
+        assert_eq!(
+            eng_g_d
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            eng_h_d
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "W9-1 gather-rows DualPipe (n=512) must be 0-ULP bit-identical to host-gather"
+        );
+        assert_eq!(
+            eng_g_vk
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            eng_h_d
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "W9-1 gather-rows Cross-Layer DualPipe (n=512) must be 0-ULP bit-identical to host-gather"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
