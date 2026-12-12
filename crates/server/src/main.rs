@@ -174,13 +174,16 @@ fn default_oxe_cpu_pools_from(
     }
 }
 
-/// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
-/// when heterogeneous, preserving exact X1 Elite (`8` / `12`) and X Plus (`6` / `8`) defaults.
+/// Default `(dec_t1, verify_threads, prefill_threads)` for `--engine qwen4`:
+/// - Keeps barrier-sensitive single-token `T=1` decode at `dec_t1` (`6` on 8c, `8` on 12c / 12-Prime X2 Elite).
+/// - Unclamps speculative verify (`T >= 4`, i.e. `verify` / `verify_tree` / `Burst-24`) to
+///   `verify_threads = prefill_threads` (`8` on 8c, `12` on 12c / 12-Prime X2 Elite) so Oryon cores
+///   are never starved by 25%–33% during multi-token verify passes.
 #[allow(dead_code)]
-fn default_qwen4_threads_from(
+fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let all: Vec<usize> = (0..total_cpus).collect();
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
         if let Ok(placed) =
@@ -188,11 +191,26 @@ fn default_qwen4_threads_from(
         {
             if placed.cpus.len() < total_cpus {
                 let prime_n = placed.cpus.len();
-                return (prime_n.clamp(1, 8), prime_n.min(16));
+                let dec = prime_n.clamp(1, 8);
+                let batch = prime_n.min(16);
+                return (dec, batch, batch);
             }
         }
     }
-    (total_cpus.saturating_sub(2).clamp(4, 8), total_cpus.min(16))
+    let dec = total_cpus.saturating_sub(2).clamp(4, 8);
+    let batch = total_cpus.min(16);
+    (dec, batch, batch)
+}
+
+/// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
+/// when heterogeneous, preserving exact X1 Elite (`8` / `12`) and X Plus (`6` / `8`) defaults.
+#[allow(dead_code)]
+fn default_qwen4_threads_from(
+    total_cpus: usize,
+    sysfs_cpu_root: &std::path::Path,
+) -> (usize, usize) {
+    let (dec, _verify, prefill) = default_qwen4_thread_tiers_from(total_cpus, sysfs_cpu_root);
+    (dec, prefill)
 }
 
 fn default_oxe_cpu_pools(all_cpus: &[usize]) -> (Vec<usize>, Option<Vec<usize>>) {
@@ -2341,9 +2359,26 @@ mod default_pool_tests {
         assert_eq!(pf.len(), 12);
         assert!(pf.iter().all(|&c| c >= 6));
 
-        // Qwen4 default threads size from the 12 Prime cores -> (8, 12).
+        // Qwen4 default threads size from the 12 Prime cores -> (dec=8, verify=12, prefill=12).
         assert_eq!(default_qwen4_threads_from(18, &dir), (8, 12));
+        assert_eq!(
+            super::default_qwen4_thread_tiers_from(18, &dir),
+            (8, 12, 12)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4_thread_tiers_unclamp_verify_on_8c_and_12c_hosts() {
+        use super::default_qwen4_thread_tiers_from;
+
+        let empty =
+            std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        // 8-core homogeneous host (oscar-mini / X Plus): dec=6, verify=8, prefill=8.
+        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
+        // 12-core homogeneous host (Yoga / X1 Elite): dec=8, verify=12, prefill=12.
+        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 12, 12));
     }
 }

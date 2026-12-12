@@ -315,8 +315,7 @@ struct fg_ctx {
         if (bind_active_lanes) b.active_lanes = &active_lanes;
         return &b;
     }
-    ggml_threadpool * ex_tp = nullptr; // S-b executor's threadpool (its n_graph / current_chunk serve ggml's ops)
-    int ex_tp_nth = 0;
+    std::vector<std::pair<int, ggml_threadpool *>> ex_tps; // S-b executor threadpools keyed by nth (dec_t1 vs verify/prefill)
     fg_ex_pool_run_fn ex_pool_fn = nullptr;
     void * ex_pool_ud = nullptr;
     double ex_stats[3] = {};           // graphs scheduled, nodes, barriers (last schedule)
@@ -13647,7 +13646,10 @@ void fg_ctx_free(fg_ctx * c) {
         c->verify_galloc = nullptr;
     }
     c->verify_galloc_owner = nullptr;
-    if (c->ex_tp) ggml_threadpool_free(c->ex_tp);
+    for (auto & kv : c->ex_tps) {
+        if (kv.second) ggml_threadpool_free(kv.second);
+    }
+    c->ex_tps.clear();
     ggml_gallocr_free(c->galloc);
     if (c->s_alt_mem) {
         std::free(c->s_alt_mem);
@@ -14627,8 +14629,14 @@ static void ex_build(fg_ctx * c, ggml_cgraph * gf, int nth) {
         if (fused >= 0) ++i;
     }
     // work buffer and the threadpool whose n_graph (= nth) ggml_barrier and mul_mat's chunk counter read
-    if (!c->ex_tp || c->ex_tp_nth != nth) {
-        if (c->ex_tp) ggml_threadpool_free(c->ex_tp);
+    ggml_threadpool * tp = nullptr;
+    for (auto & kv : c->ex_tps) {
+        if (kv.first == nth) {
+            tp = kv.second;
+            break;
+        }
+    }
+    if (!tp) {
         ggml_threadpool_params tpp = ggml_threadpool_params_default(nth);
 #if defined(__linux__)
         cpu_set_t saved_ex_tp_mask{};
@@ -14642,8 +14650,8 @@ static void ex_build(fg_ctx * c, ggml_cgraph * gf, int nth) {
             }
         }
 #endif
-        c->ex_tp = ggml_threadpool_new(&tpp);
-        c->ex_tp_nth = nth;
+        tp = ggml_threadpool_new(&tpp);
+        c->ex_tps.emplace_back(nth, tp);
         // one small compute sets tp->n_graph = nth (ggml_graph_compute does it under OpenMP). It must be a node ggml
         // plans with n_tasks = n_threads (ADD), else the plan runs 1 thread, n_graph becomes 1 and ggml_barrier turns
         // into a no-op inside ggml's ops (selftest: mul_mat read its quantised src1 before it was written)
@@ -14654,7 +14662,7 @@ static void ex_build(fg_ctx * c, ggml_cgraph * gf, int nth) {
         std::memset(x->data, 0, ggml_nbytes(x));
         ggml_cgraph * g1 = ggml_new_graph_custom(cc, 1, false);
         ggml_graph_add_node(g1, ggml_add(cc, x, x));
-        ggml_cplan cpl = ggml_graph_plan(g1, nth, c->ex_tp);
+        ggml_cplan cpl = ggml_graph_plan(g1, nth, tp);
         GGML_ASSERT(cpl.n_threads == nth && "executor threadpool init must run nth threads");
         std::vector<uint8_t> w(cpl.work_size + 64);
         cpl.work_data = w.data();
@@ -14668,7 +14676,7 @@ static void ex_build(fg_ctx * c, ggml_cgraph * gf, int nth) {
         }
 #endif
     }
-    ggml_cplan cplan = ggml_graph_plan(gf, nth, c->ex_tp);
+    ggml_cplan cplan = ggml_graph_plan(gf, nth, tp);
     if (d.ex_work.size() < cplan.work_size + 64) {
         d.ex_work.resize(cplan.work_size + 64, 0);
     }
@@ -14712,6 +14720,7 @@ struct ExRunJob {
     fg_ctx * c;
     fg_ctx::DecCache * d;
     ggml_cgraph * gf;
+    ggml_threadpool * tp;
     int n;
     void * wdata;
     size_t wsize;
@@ -14756,7 +14765,7 @@ static void ex_run_worker(int ith, int nth, fg_ex_barrier_fn barrier, void * bct
     ggml_cgraph * gf = job->gf;
     const int n = job->n;
     const bool tr = job->tr;
-    ggml_compute_params p = {ith, nth, job->wsize, job->wdata, c->ex_tp, false};
+    ggml_compute_params p = {ith, nth, job->wsize, job->wdata, job->tp, false};
     for (int k = 0; k < n; ++k) {
         if (d.ex_barrier[k]) {
             if (ith == 0 && c->abort_flag && *c->abort_flag) {
@@ -14793,7 +14802,14 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
         waitv.assign((size_t) nth * n, 0);
     }
     const auto r0 = std::chrono::steady_clock::now();
-    ExRunJob job{c, &d, gf, n, wdata, wsize, tr, {}, tr ? work.data() : nullptr, tr ? waitv.data() : nullptr};
+    ggml_threadpool * tp = nullptr;
+    for (auto & kv : c->ex_tps) {
+        if (kv.first == nth) {
+            tp = kv.second;
+            break;
+        }
+    }
+    ExRunJob job{c, &d, gf, tp, n, wdata, wsize, tr, {}, tr ? work.data() : nullptr, tr ? waitv.data() : nullptr};
     bool ran_pool = false;
     if (c->ex_pool_fn && fg_ex_pool_enabled()) {
         ran_pool = (c->ex_pool_fn(nth, ex_run_worker, &job, c->ex_pool_ud) == 0);
@@ -14837,7 +14853,7 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
                 tl_pinned_cpu = -1;
             }
 #endif
-            ggml_compute_params p = {ith, nth, wsize, wdata, c->ex_tp, false};
+            ggml_compute_params p = {ith, nth, wsize, wdata, tp, false};
             for (int k = 0; k < n; ++k) {
                 if (d.ex_barrier[k]) {
                     if (ith == 0 && c->abort_flag && *c->abort_flag) {
@@ -14963,8 +14979,10 @@ int fg_selftest_exec_with_pool(int nth, fg_ex_pool_run_fn pool_fn, void * pool_u
     }
     std::fprintf(stderr, "fg_selftest_exec nth %d (pool=%d): schedule ok %d, %zu nodes, %d barriers, bitwise == ggml_graph_compute %d\n", nth,
                  pool_fn != nullptr ? 1 : 0, (int) tmp.dcs[0].ex_ok, tmp.dcs[0].ex_node.size(), tmp.dcs[0].ex_barriers, (int) same);
-    if (tmp.ex_tp) ggml_threadpool_free(tmp.ex_tp);
-    tmp.ex_tp = nullptr;
+    for (auto & kv : tmp.ex_tps) {
+        if (kv.second) ggml_threadpool_free(kv.second);
+    }
+    tmp.ex_tps.clear();
     ggml_free(ctx);
     return same ? 0 : 1;
 }

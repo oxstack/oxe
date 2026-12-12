@@ -138,7 +138,9 @@ struct Entry {
     state: *const AtomicU8,
     /// FastRPC `(slab_slot, byte_off)` when this slot lives in the zero-copy `rpcmem` hot tier;
     /// `NO_NPU_SLOT` (`u32::MAX`) means CPU `Arena` (copied to `staging.w` when offloaded to NPU).
+    #[cfg_attr(not(any(feature = "npu-prefill", test)), allow(dead_code))]
     npu_slot: u32,
+    #[cfg_attr(not(any(feature = "npu-prefill", test)), allow(dead_code))]
     npu_off: u32,
 }
 unsafe impl Send for Entry {}
@@ -165,6 +167,7 @@ impl Entry {
         // SAFETY: points into LayerPool::state which outlives every Entry.
         unsafe { (*self.state).load(Acquire) == FAILED }
     }
+    #[cfg(any(feature = "npu-prefill", test))]
     #[inline]
     fn is_npu_zero_copy(&self) -> bool {
         self.npu_slot != NO_NPU_SLOT
@@ -172,13 +175,16 @@ impl Entry {
 }
 
 /// FastRPC-mapped `rpcmem` backing for slots `[0..hot_n)` of a single `LayerPool` (contiguous run).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct HotBacking {
     slab_slot: u32,
     slab_off: u32,
     base: *mut u8,
 }
+#[cfg(test)]
 unsafe impl Send for HotBacking {}
+#[cfg(test)]
 unsafe impl Sync for HotBacking {}
 
 /// FastRPC-mapped `rpcmem` location for a single hot-tier slot (supports multi-slab hot tiers).
@@ -216,12 +222,12 @@ struct LayerPool {
 }
 
 impl LayerPool {
-    #[cfg_attr(feature = "npu-prefill", allow(dead_code))]
+    #[cfg(test)]
     fn new(slot: usize, n: usize, base: *mut u8) -> Self {
         Self::new_tiered(slot, n, base, 0, None)
     }
 
-    #[cfg_attr(feature = "npu-prefill", allow(dead_code))]
+    #[cfg(test)]
     fn new_tiered(
         slot: usize,
         n: usize,
@@ -1205,6 +1211,8 @@ pub struct Qwen4Experts {
     verify_drop_layer: *mut std::sync::atomic::AtomicI32,
     verify_lane_surv: *const f32,
     verify_drop_enabled: *const u8,
+    verify_unique_experts_sum: AtomicU64,
+    verify_unique_experts_layers: AtomicU64,
     pub quota_per_layer: usize,
     pub hot_slots_per_layer: usize,
     pub hot_tier_bytes: usize,
@@ -2041,6 +2049,8 @@ impl Qwen4Experts {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            verify_unique_experts_sum: AtomicU64::new(0),
+            verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: quota,
             hot_slots_per_layer,
             hot_tier_bytes,
@@ -2051,6 +2061,39 @@ impl Qwen4Experts {
 
     pub fn is_fully_resident(&self) -> bool {
         self.quota_per_layer >= EXPERTS
+    }
+
+    /// Average DRAM footprint (bytes) of one routed expert (`gate + up + down`) across layers.
+    pub fn avg_expert_bytes(&self) -> usize {
+        if self.geom.is_empty() {
+            return 0;
+        }
+        let sum: usize = self
+            .geom
+            .iter()
+            .map(|g| 2 * g.gate_bytes + g.down_bytes)
+            .sum();
+        sum / self.geom.len()
+    }
+
+    /// Reset per-round unique active expert counters before a speculative verify pass.
+    #[inline]
+    pub fn reset_verify_expert_stats(&self) {
+        self.verify_unique_experts_sum.store(0, Relaxed);
+        self.verify_unique_experts_layers.store(0, Relaxed);
+    }
+
+    /// Take mean unique active experts per MoE layer observed since the last
+    /// [`Self::reset_verify_expert_stats`] call (returns `None` when no MoE layer ran).
+    #[inline]
+    pub fn take_verify_expert_stats(&self) -> Option<f64> {
+        let layers = self.verify_unique_experts_layers.swap(0, Relaxed);
+        let sum = self.verify_unique_experts_sum.swap(0, Relaxed);
+        if layers == 0 {
+            None
+        } else {
+            Some(sum as f64 / layers as f64)
+        }
     }
 
     /// Whether background expert pre-warming is enabled (`OXE_PREWARM`, default ON `1`;
@@ -4041,6 +4084,7 @@ impl Qwen4Experts {
         }
     }
 
+    #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn run_cpu_moe_slice(
@@ -4125,6 +4169,7 @@ impl Qwen4Experts {
 
     /// Cooperative CPU tail stealing over Wave 0 while `!should_stop()`.
     /// Never blocks on NVMe when `!w0_all_ready` (only steals READY unclaimed experts).
+    #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
     unsafe fn steal_cpu_w0_while(
         &self,
@@ -4935,6 +4980,8 @@ impl Qwen4Experts {
                             });
                         }
                         let nd = sh.b_experts.len();
+                        self.verify_unique_experts_sum.fetch_add(nd as u64, Relaxed);
+                        self.verify_unique_experts_layers.fetch_add(1, Relaxed);
                         for idx in 0..nd {
                             let e = sh.b_experts[idx] as usize;
                             sh.b_pairs[idx].clear();
@@ -5436,6 +5483,10 @@ impl Qwen4Experts {
                             sh.b_experts.extend_from_slice(&sh.b_missing);
                         }
                         let nd = sh.b_experts.len();
+                        if nt <= MAX_DECODE_TOKENS && !is_launch_only {
+                            self.verify_unique_experts_sum.fetch_add(nd as u64, Relaxed);
+                            self.verify_unique_experts_layers.fetch_add(1, Relaxed);
+                        }
                         for idx in 0..nd {
                             let e = sh.b_experts[idx] as usize;
                             sh.b_pairs[idx].clear();
@@ -5548,7 +5599,10 @@ impl Qwen4Experts {
                         // Deterministic 2-bank ping-pong multi-wave HMX MoE planning over Wave 0
                         // (membership depends ONLY on (pair_count DESC, expert_id ASC), never on
                         // w0_ready_prefix or runtime-mutated zero-copy hot-tier slot state).
+                        #[cfg(feature = "npu-prefill")]
                         let mut npu_moe_e = 0usize;
+                        #[cfg(not(feature = "npu-prefill"))]
+                        let npu_moe_e = 0usize;
                         #[cfg(feature = "npu-prefill")]
                         {
                             sh.moe_waves.clear();
@@ -7364,6 +7418,8 @@ mod mid_verify_tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            verify_unique_experts_sum: AtomicU64::new(0),
+            verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: EXPERTS,
             hot_slots_per_layer: 0,
             hot_tier_bytes: 0,
@@ -8678,6 +8734,8 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            verify_unique_experts_sum: AtomicU64::new(0),
+            verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: TOP_K,
             hot_slots_per_layer: 0,
             hot_tier_bytes: 0,
@@ -9058,6 +9116,8 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            verify_unique_experts_sum: AtomicU64::new(0),
+            verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: N_EXP,
             hot_slots_per_layer: 0,
             hot_tier_bytes: 0,
@@ -9604,6 +9664,8 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            verify_unique_experts_sum: AtomicU64::new(0),
+            verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: 6,
             hot_slots_per_layer: 0,
             hot_tier_bytes: 0,
@@ -10527,6 +10589,8 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            verify_unique_experts_sum: AtomicU64::new(0),
+            verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: N_EXP,
             hot_slots_per_layer: 0,
             hot_tier_bytes: 0,

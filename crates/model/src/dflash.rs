@@ -4745,16 +4745,27 @@ pub fn exact_markov_argmax_parallel<P: Team + ?Sized>(
 // Online SpecCostModel (Optimal Stopping)
 // ---------------------------------------------------------------------------
 
+/// Minimum Block-1 depth-7 survival (`S_7`) required for EcoSpec conditional 2-block chaining
+/// (`T = 9..12`) on wide MoE models (e.g. Qwen4 256E/top-8).
+pub const ECOSPEC_2BLOCK_MIN_S7: f32 = 0.65;
+
+/// Maximum verify batch size (`T = 12`, i.e. 11 drafts) unlocked by EcoSpec auto 2-block chaining
+/// when `S_7 >= ECOSPEC_2BLOCK_MIN_S7` and observed expert overlap justifies the wider batch.
+pub const ECOSPEC_2BLOCK_MAX_VERIFY: usize = 12;
+
+/// Upper bound on observed `chain_novel_ratio` (observed novel experts vs i.i.d. coupon-collector)
+/// below which MoE expert sharing is strong enough to justify EcoSpec conditional 2-block chaining.
+pub const ECOSPEC_MAX_CHAIN_NOVEL_RATIO: f64 = 0.90;
+
 /// Online throughput cost model for optimal draft-length stopping:
 /// Online concave MoE expert-union speculative verify cost model & exact Sequoia/OPT-Tree 2D DP:
 ///
 /// Models verify latency for batch size `M in 1..=16` with `s` sibling branches as:
-///   `V_concave(M, s) = V_fixed + c_exp * U_{E,K}((M - s) + sibling_alpha * s) + c_tok * (M - 1)`
-/// where `U_{E,K}(n_eff) = E * (1 - (1 - K / E)^n_eff)` is the analytical expected distinct
-/// routed expert union per MoE layer (`E = n_expert`, `K = n_expert_used`; defaults to MiniCPM5
-/// `160E/top-16` with cold-start prior `V_fixed = 10.41, c_exp = 0.443, c_tok = 0.55,
-/// sibling_alpha = 0.65`, where `dV/dT` drops `3.4x` from `6.93 ms/tok` at `T=2` to `2.01 ms/tok`
-/// at `T=16`). For dense models (`E == 0`, e.g. Nanbeige4.3-3B), `c_exp = 0`.
+///   `V_concave(M, s) = V_fixed + c_exp * U_cal(M, s) + c_tok * (M - 1)`
+/// where `U_cal(M, s)` is the online-calibrated expected distinct routed expert union per MoE
+/// layer (combining analytical `U_{E,K}((M - s) + sibling_alpha * s)` with online EWMA of actual
+/// observed `unique_experts_per_layer` distinguishing high-overlap copy/syntax chains vs
+/// novel-token prose branches). For dense models (`E == 0`, e.g. Nanbeige4.3-3B), `c_exp = 0`.
 #[derive(Clone, Debug)]
 pub struct SpecCostModel {
     /// EWMA neural draft time (ms).
@@ -4768,6 +4779,18 @@ pub struct SpecCostModel {
     /// MoE geometry (`n_expert == 0` for dense targets).
     n_expert: usize,
     n_expert_used: usize,
+    /// Average DRAM footprint (bytes) of one routed expert (`gate + up + down`, `0` if unknown).
+    expert_bytes: usize,
+    /// Per-width online EWMA of actual observed unique active experts per MoE layer.
+    unique_experts_ewma: [f64; SPEC_TREE_MAX_VERIFY + 1],
+    unique_experts_obs: [u32; SPEC_TREE_MAX_VERIFY + 1],
+    /// Online EWMA ratio `(U_obs - K) / (U_iid - K)` for depth continuations (`s == 0`):
+    /// `< 1.0` = high-overlap copy/syntax chain; `>= 1.0` = novel-token prose dispersion.
+    chain_novel_ratio: f64,
+    /// Online EWMA ratio `(U_obs - K) / (U_iid - K)` for branching verify trees (`s > 0`).
+    branch_novel_ratio: f64,
+    /// Total count of `observe_unique_experts` updates in the current session.
+    novel_ratio_obs: u32,
     /// Online-calibrated concave verify model parameters `(V_fixed, c_exp, c_tok, sibling_alpha)`.
     v_fixed: f64,
     c_exp: f64,
@@ -5065,6 +5088,12 @@ impl SpecCostModel {
             chain_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
             n_expert: 0,
             n_expert_used: 0,
+            expert_bytes: 0,
+            unique_experts_ewma: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            unique_experts_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_novel_ratio: 1.0,
+            branch_novel_ratio: 1.0,
+            novel_ratio_obs: 0,
             v_fixed: prior_v_fixed,
             c_exp: 0.0,
             c_tok: prior_c_tok,
@@ -5125,6 +5154,12 @@ impl SpecCostModel {
             chain_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
             n_expert: if is_moe { n_expert } else { 0 },
             n_expert_used: if is_moe { n_expert_used } else { 0 },
+            expert_bytes: 0,
+            unique_experts_ewma: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            unique_experts_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_novel_ratio: 1.0,
+            branch_novel_ratio: 1.0,
+            novel_ratio_obs: 0,
             v_fixed: prior_v_fixed,
             c_exp: prior_c_exp,
             c_tok: prior_c_tok,
@@ -5161,6 +5196,11 @@ impl SpecCostModel {
         self.cal_acc_sum_fast = 24.0;
         self.slot_succ_fast = [0.75; SPEC_TREE_MAX_VERIFY];
         self.slot_tries_fast = [1.0; SPEC_TREE_MAX_VERIFY];
+        self.unique_experts_ewma = [0.0; SPEC_TREE_MAX_VERIFY + 1];
+        self.unique_experts_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
+        self.chain_novel_ratio = 1.0;
+        self.branch_novel_ratio = 1.0;
+        self.novel_ratio_obs = 0;
         if reset_verify_for_ctx_drop {
             self.verify_ms = [0.0; SPEC_TREE_MAX_VERIFY + 1];
             self.verify_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
@@ -5224,6 +5264,59 @@ impl SpecCostModel {
         e_gain_b2 / extra_ms.max(1e-3) > cur_tps
     }
 
+    /// EcoSpec conditional 2-block chaining gate (`T = 9..12`) for wide MoE models:
+    /// unlocks Block 2 ONLY when:
+    /// 1. Block-1 depth-7 survival `s7 >= ECOSPEC_2BLOCK_MIN_S7` (`0.65`),
+    /// 2. `max_verify >= 9` (target capped to `ECOSPEC_2BLOCK_MAX_VERIFY = 12`),
+    /// 3. Online expert calibration has observed genuine expert sharing
+    ///    (`novel_ratio_obs > 0 && chain_novel_ratio < ECOSPEC_MAX_CHAIN_NOVEL_RATIO`), and
+    /// 4. Calibrated expert-byte expected throughput `(b1_exp_toks + e_gain_b2) / (t_b1 + t_b2 + V_cal(target_m))`
+    ///    is strictly higher than Block-1 throughput `b1_exp_toks / (t_b1 + V_cal(b1_m))`.
+    pub fn should_chain_second_block_ecospec(
+        &self,
+        max_verify: usize,
+        s7: f32,
+        b1_exp_toks: f64,
+        b1_nodes: usize,
+        b1_draft_ms: f64,
+    ) -> bool {
+        if !self.is_moe()
+            || max_verify < 9
+            || s7 < ECOSPEC_2BLOCK_MIN_S7
+            || self.novel_ratio_obs == 0
+            || self.chain_novel_ratio >= ECOSPEC_MAX_CHAIN_NOVEL_RATIO
+        {
+            return false;
+        }
+        let b1_m = b1_nodes.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let target_m = max_verify.min(ECOSPEC_2BLOCK_MAX_VERIFY);
+        if target_m <= b1_m {
+            return false;
+        }
+        let rem_drafts = (target_m - b1_m).min(DFLASH2_MAX_DRAFT);
+        let t_b1 = if b1_draft_ms.is_finite() && b1_draft_ms > 0.0 {
+            b1_draft_ms
+        } else {
+            self.draft_ms.max(0.1)
+        };
+        let t_b2 = self.draft_ms.max(0.1);
+        let v_b1 = self.predict_verify_ms(b1_m);
+        let v_target = self.predict_verify_ms(target_m).max(v_b1);
+        let b1_toks = b1_exp_toks.max(1.0);
+        let b1_tps = b1_toks / (t_b1 + v_b1);
+
+        let s7_f = (s7 as f64).clamp(0.0, 1.0);
+        let r = s7_f.powf(1.0 / 7.0);
+        let mut e_gain_b2 = 0.0f64;
+        let mut cur = s7_f;
+        for _ in 0..rem_drafts {
+            cur *= r;
+            e_gain_b2 += cur;
+        }
+        let b2_tps = (b1_toks + e_gain_b2) / (t_b1 + t_b2 + v_target);
+        b2_tps > b1_tps + 1e-12
+    }
+
     #[inline]
     pub fn is_moe(&self) -> bool {
         self.n_expert > 0 && self.n_expert_used > 0 && self.n_expert_used < self.n_expert
@@ -5259,6 +5352,42 @@ impl SpecCostModel {
         self.sibling_alpha
     }
 
+    /// Configure the average DRAM footprint (bytes) of one routed expert (`gate + up + down`).
+    #[inline]
+    pub fn set_expert_bytes(&mut self, bytes_per_expert: usize) {
+        self.expert_bytes = bytes_per_expert;
+    }
+
+    #[inline]
+    pub fn expert_bytes(&self) -> usize {
+        self.expert_bytes
+    }
+
+    #[inline]
+    pub fn chain_novel_ratio(&self) -> f64 {
+        self.chain_novel_ratio
+    }
+
+    #[inline]
+    pub fn branch_novel_ratio(&self) -> f64 {
+        self.branch_novel_ratio
+    }
+
+    #[inline]
+    pub fn novel_ratio_obs(&self) -> u32 {
+        self.novel_ratio_obs
+    }
+
+    /// Online EWMA of observed unique active experts per layer at linear width `m` (if observed).
+    #[inline]
+    pub fn observed_unique_experts(&self, m: usize) -> Option<f64> {
+        if m == 0 || m > SPEC_TREE_MAX_VERIFY || self.unique_experts_obs[m] == 0 {
+            None
+        } else {
+            Some(self.unique_experts_ewma[m])
+        }
+    }
+
     /// Whether at least one direct plain (`M = 1`) target step has been observed in this session.
     #[inline]
     pub fn has_plain_obs(&self) -> bool {
@@ -5290,6 +5419,213 @@ impl SpecCostModel {
         e * (1.0 - p_miss.powf(n_eff))
     }
 
+    /// Record actual measured mean `unique_per_layer` active routed experts observed during a
+    /// verify pass of width `m` with `n_siblings` sibling branches.
+    ///
+    /// Distinguishes high-overlap copy/syntax chains (`chain_novel_ratio < 1.0`) from novel-token
+    /// prose branches (`chain_novel_ratio >= 1.0` / `branch_novel_ratio >= 1.0`) so subsequent
+    /// tree pricing and conditional 2-block sizing reflect real expert DRAM bytes instead of
+    /// static i.i.d. coupon-collector assumptions.
+    pub fn observe_unique_experts(&mut self, m: usize, n_siblings: usize, unique_per_layer: f64) {
+        if !self.is_moe()
+            || m == 0
+            || m > SPEC_TREE_MAX_VERIFY
+            || !unique_per_layer.is_finite()
+            || unique_per_layer <= 0.0
+        {
+            return;
+        }
+        let e = self.n_expert as f64;
+        let k = self.n_expert_used as f64;
+        let max_u = e.min(m as f64 * k);
+        let u_obs = unique_per_layer.clamp(k, max_u);
+        let s = n_siblings.min(m.saturating_sub(2));
+        if s == 0 {
+            if self.unique_experts_obs[m] == 0 {
+                self.unique_experts_ewma[m] = u_obs;
+            } else {
+                self.unique_experts_ewma[m] = 0.75 * self.unique_experts_ewma[m] + 0.25 * u_obs;
+            }
+            self.unique_experts_obs[m] = self.unique_experts_obs[m].saturating_add(1);
+            if m >= 2 {
+                let u_iid = self.expected_expert_union(m as f64);
+                let denom = (u_iid - k).max(1e-6);
+                let ratio = ((u_obs - k) / denom).clamp(0.25, 1.35);
+                if self.novel_ratio_obs == 0 {
+                    self.chain_novel_ratio = (0.5 * 1.0 + 0.5 * ratio).clamp(0.25, 1.35);
+                } else {
+                    self.chain_novel_ratio =
+                        (0.75 * self.chain_novel_ratio + 0.25 * ratio).clamp(0.25, 1.35);
+                }
+                self.novel_ratio_obs = self.novel_ratio_obs.saturating_add(1);
+            }
+        } else if m >= 2 {
+            let n_eff = (m - s) as f64 + self.sibling_alpha * (s as f64);
+            let u_iid = self.expected_expert_union(n_eff);
+            let denom = (u_iid - k).max(1e-6);
+            let ratio = ((u_obs - k) / denom).clamp(0.25, 1.35);
+            if self.novel_ratio_obs == 0 {
+                self.branch_novel_ratio = (0.5 * 1.0 + 0.5 * ratio).clamp(0.25, 1.35);
+            } else {
+                self.branch_novel_ratio =
+                    (0.75 * self.branch_novel_ratio + 0.25 * ratio).clamp(0.25, 1.35);
+            }
+            self.novel_ratio_obs = self.novel_ratio_obs.saturating_add(1);
+        }
+        self.refit_concave();
+    }
+
+    /// Online-calibrated expected distinct routed experts activated per MoE layer for batch width
+    /// `m` with `n_siblings` sibling branches.
+    ///
+    /// Reduces identically to [`Self::expected_expert_union`] before any online unique-expert
+    /// measurements arrive, and smoothly adapts to observed expert overlap on copy/syntax chains
+    /// vs novel-token prose branches once [`Self::observe_unique_experts`] is called.
+    #[inline]
+    pub fn calibrated_expert_union(&self, m: usize, n_siblings: usize) -> f64 {
+        if !self.is_moe() || m == 0 {
+            return 0.0;
+        }
+        let m = m.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let k = self.n_expert_used as f64;
+        if m == 1 {
+            return k;
+        }
+        let e = self.n_expert as f64;
+        let s = n_siblings.min(m.saturating_sub(2));
+        let n_eff = (m - s) as f64 + self.sibling_alpha * (s as f64);
+        let u_iid = self.expected_expert_union(n_eff);
+        let depth_nodes = (m - 1 - s) as f64;
+        let sib_nodes = s as f64;
+        let rho = (depth_nodes * self.chain_novel_ratio + sib_nodes * self.branch_novel_ratio)
+            / ((m - 1) as f64).max(1.0);
+        let max_u = e.min(m as f64 * k);
+        let u_param = (k + rho * (u_iid - k).max(0.0)).clamp(k, max_u);
+
+        let obs = self.unique_experts_obs[m];
+        if obs == 0 {
+            return u_param;
+        }
+        let w = if obs >= 2 { 0.75 } else { 0.5 };
+        if s == 0 {
+            (w * self.unique_experts_ewma[m] + (1.0 - w) * u_param).clamp(k, max_u)
+        } else {
+            let u_chain_iid = self.expected_expert_union(m as f64);
+            let u_chain_param =
+                (k + self.chain_novel_ratio * (u_chain_iid - k).max(0.0)).clamp(k, max_u);
+            let novel_chain = (u_chain_param - k).max(1e-6);
+            let tree_frac = ((u_param - k) / novel_chain).clamp(0.35, 1.35);
+            let direct_tree =
+                (k + (self.unique_experts_ewma[m] - k).max(0.0) * tree_frac).clamp(k, max_u);
+            (w * direct_tree + (1.0 - w) * u_param).clamp(k, max_u)
+        }
+    }
+
+    /// Expected novel routed experts per MoE layer beyond single-token decode (`U_cal(m, s) - K`).
+    #[inline]
+    pub fn expected_novel_experts(&self, m: usize, n_siblings: usize) -> f64 {
+        if !self.is_moe() || m <= 1 {
+            return 0.0;
+        }
+        (self.calibrated_expert_union(m, n_siblings) - self.n_expert_used as f64).max(0.0)
+    }
+
+    /// Expected total routed-expert DRAM bytes per layer (`expert_bytes * U_cal(m, s)`).
+    #[inline]
+    pub fn expected_expert_dram_bytes(&self, m: usize, n_siblings: usize) -> f64 {
+        self.expert_bytes as f64 * self.calibrated_expert_union(m, n_siblings)
+    }
+
+    /// Expected novel routed-expert DRAM bytes per layer beyond single-token decode.
+    #[inline]
+    pub fn expected_novel_expert_dram_bytes(&self, m: usize, n_siblings: usize) -> f64 {
+        self.expert_bytes as f64 * self.expected_novel_experts(m, n_siblings)
+    }
+
+    /// Marginal novel experts added by growing a `(cur_m, cur_sibs)` verify tree by one node
+    /// (either a depth continuation when `!add_sibling` or a sibling branch when `add_sibling`).
+    #[inline]
+    pub fn marginal_novel_experts(&self, cur_m: usize, cur_sibs: usize, add_sibling: bool) -> f64 {
+        if !self.is_moe() || cur_m == 0 || cur_m >= SPEC_TREE_MAX_VERIFY {
+            return 0.0;
+        }
+        let next_m = cur_m + 1;
+        let next_s = (cur_sibs + usize::from(add_sibling)).min(next_m.saturating_sub(2));
+        (self.calibrated_expert_union(next_m, next_s)
+            - self.calibrated_expert_union(cur_m, cur_sibs))
+        .max(0.0)
+    }
+
+    /// Marginal routed-expert DRAM bytes per layer added by one speculative branch node.
+    #[inline]
+    pub fn marginal_expert_dram_bytes(
+        &self,
+        cur_m: usize,
+        cur_sibs: usize,
+        add_sibling: bool,
+    ) -> f64 {
+        self.expert_bytes as f64 * self.marginal_novel_experts(cur_m, cur_sibs, add_sibling)
+    }
+
+    /// Fraction of routed-expert slots shared across tokens in a `(m, n_siblings)` verify tree
+    /// (`1.0 - U_cal(m, s) / (m * K)`): `0.0` = disjoint experts, higher = stronger reuse.
+    #[inline]
+    pub fn expert_overlap_ratio(&self, m: usize, n_siblings: usize) -> f64 {
+        if !self.is_moe() || m <= 1 {
+            return 0.0;
+        }
+        let total_slots = (m as f64) * (self.n_expert_used as f64);
+        if total_slots <= 0.0 {
+            return 0.0;
+        }
+        (1.0 - self.calibrated_expert_union(m, n_siblings) / total_slots).clamp(0.0, 1.0)
+    }
+
+    /// Novel-expert-aware verify width cap for candidate tree `cand` under calibrated MoE
+    /// expert-byte pricing:
+    /// - On high-dispersion novel-token prose (`chain_novel_ratio >= 0.95` on `>= 128E` MoE),
+    ///   prevents low-confidence tail branches from blowing up unique expert DRAM reads.
+    /// - On high-overlap copy/syntax chains (`chain_novel_ratio < 0.90`), preserves full width
+    ///   (including `T = 9..12` conditional 2-block chains).
+    pub fn recommended_width_cap_expert_bytes(
+        &self,
+        cand: &CandidateTree,
+        n: usize,
+        max_verify: usize,
+        cal: f64,
+    ) -> usize {
+        let mut budget = max_verify.clamp(1, SPEC_TREE_MAX_VERIFY).min(n.max(1));
+        if self.n_expert >= 128 && self.n_expert_used >= 12 && budget > 6 {
+            let mut s4_sum = 0.0f64;
+            for u in 1..n {
+                if cand.depth[u] == 4 {
+                    s4_sum += (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0);
+                }
+            }
+            if s4_sum < 0.60 {
+                budget = budget.min(6);
+            }
+        } else if self.is_moe()
+            && self.n_expert >= 128
+            && self.novel_ratio_obs > 0
+            && self.chain_novel_ratio >= 0.95
+            && budget > 6
+        {
+            let mut s4_sum = 0.0f64;
+            for u in 1..n {
+                if cand.depth[u] == 4 {
+                    s4_sum += (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0);
+                }
+            }
+            if s4_sum < 0.55 {
+                budget = budget.min(6);
+            } else if budget > 8 {
+                budget = budget.min(8);
+            }
+        }
+        budget
+    }
+
     /// Count sibling branches in a rooted verify tree (`parents[0] == -1`, `0 <= parents[i] < i`).
     /// Each parent's first child is a depth continuation; additional children are sibling branches.
     #[inline]
@@ -5311,13 +5647,13 @@ impl SpecCostModel {
         (parents.len() - 1).saturating_sub(distinct_parents)
     }
 
-    /// Pure parametric concave verify latency `V_concave(M, s)` (ms).
+    /// Pure parametric concave verify latency `V_concave(M, s)` (ms), incorporating online
+    /// calibrated unique-expert counts when available.
     #[inline]
     pub fn concave_verify_ms(&self, m: usize, n_siblings: usize) -> f64 {
         let m = m.clamp(1, SPEC_TREE_MAX_VERIFY);
         let s = n_siblings.min(m.saturating_sub(2));
-        let n_eff = (m - s) as f64 + self.sibling_alpha * (s as f64);
-        let u = self.expected_expert_union(n_eff);
+        let u = self.calibrated_expert_union(m, s);
         (self.v_fixed + self.c_exp * u + self.c_tok * (m - 1) as f64).max(0.5)
     }
 
@@ -5516,15 +5852,15 @@ impl SpecCostModel {
             let m = obs_m[0];
             let y = obs_y[0];
             let prior_y = self.prior_v_fixed
-                + self.prior_c_exp * self.expected_expert_union(m as f64)
+                + self.prior_c_exp * self.calibrated_expert_union(m, 0)
                 + self.prior_c_tok * (m - 1) as f64;
             let ratio = (y / prior_y.max(0.5)).clamp(0.1, 20.0);
             if m > 1 && ratio > 1.0 {
                 // Never scale V(1) upward from a single slow V(m>1) measurement (e.g. cold V(8)
                 // on 160E MoE): anchor V(1) at its prior and attribute excess latency to marginal
                 // multi-lane cost so V(m) matches `y` without distorting plain-decode TPS!
-                let u1 = self.expected_expert_union(1.0);
-                let um = self.expected_expert_union(m as f64);
+                let u1 = self.calibrated_expert_union(1, 0);
+                let um = self.calibrated_expert_union(m, 0);
                 let prior_v1 = self.prior_v_fixed + self.prior_c_exp * u1;
                 self.v_fixed = self.prior_v_fixed.max(0.5);
                 self.c_exp = self.prior_c_exp;
@@ -5562,11 +5898,11 @@ impl SpecCostModel {
             return;
         }
 
-        let u1 = self.expected_expert_union(1.0);
+        let u1 = self.calibrated_expert_union(1, 0);
         if n == 2 {
             // 2 observed widths: fit intercept + scale along prior concave shape.
             let phi = |m: usize| -> f64 {
-                self.prior_c_exp * (self.expected_expert_union(m as f64) - u1)
+                self.prior_c_exp * (self.calibrated_expert_union(m, 0) - u1)
                     + self.prior_c_tok * (m - 1) as f64
             };
             let p0 = phi(obs_m[0]);
@@ -5590,7 +5926,7 @@ impl SpecCostModel {
         for i in 0..n {
             let m = obs_m[i];
             prior_sum += self.prior_v_fixed
-                + self.prior_c_exp * self.expected_expert_union(m as f64)
+                + self.prior_c_exp * self.calibrated_expert_union(m, 0)
                 + self.prior_c_tok * (m - 1) as f64;
             y_sum += obs_y[i];
         }
@@ -5604,11 +5940,7 @@ impl SpecCostModel {
         let mut b = [0.0f64; 3];
         for i in 0..n {
             let m = obs_m[i];
-            let f = [
-                1.0,
-                self.expected_expert_union(m as f64) - u1,
-                (m - 1) as f64,
-            ];
+            let f = [1.0, self.calibrated_expert_union(m, 0) - u1, (m - 1) as f64];
             let y = obs_y[i];
             for r in 0..3 {
                 b[r] += f[r] * y;
@@ -5670,7 +6002,7 @@ impl SpecCostModel {
             let nf = n as f64;
             let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
             for i in 0..n {
-                let x = self.expected_expert_union(obs_m[i] as f64) - u1;
+                let x = self.calibrated_expert_union(obs_m[i], 0) - u1;
                 let y = obs_y[i] - ct * (obs_m[i] - 1) as f64;
                 sx += x;
                 sy += y;
@@ -5686,7 +6018,7 @@ impl SpecCostModel {
                     .map(|i| {
                         let m = obs_m[i];
                         let pred =
-                            vf + ce * self.expected_expert_union(m as f64) + ct * (m - 1) as f64;
+                            vf + ce * self.calibrated_expert_union(m, 0) + ct * (m - 1) as f64;
                         let e = pred - obs_y[i];
                         e * e
                     })
@@ -6065,20 +6397,7 @@ impl SpecCostModel {
         const NEG_INF: f32 = f32::NEG_INFINITY;
 
         let n = n.min(cand.len).min(TREE_DP_MAX_CAND);
-        let mut budget = max_verify.clamp(1, MAX_B).min(n.max(1));
-        // Constrain concave 160E/top-16 MoE tree verify budget to T = 4..6 unless total depth-4
-        // calibrated survival S_4 >= 0.60 (prevents wasteful expert-union blow-up on prose/hard code).
-        if self.n_expert >= 128 && self.n_expert_used >= 12 && budget > 6 {
-            let mut s4_sum = 0.0f64;
-            for u in 1..n {
-                if cand.depth[u] == 4 {
-                    s4_sum += (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0);
-                }
-            }
-            if s4_sum < 0.60 {
-                budget = budget.min(6);
-            }
-        }
+        let budget = self.recommended_width_cap_expert_bytes(cand, n, max_verify, cal);
         let mut out = SelectedTree::default();
         if n == 0 {
             return out;
@@ -22546,6 +22865,154 @@ mod tests {
         assert_eq!(
             cm.verify_obs[SPEC_TREE_MAX_VERIFY], 0,
             "Burst-31 latency must NOT be attributed to width 16"
+        );
+    }
+
+    #[test]
+    fn v0515_ecospec_online_unique_expert_calibration_and_expert_byte_tree_pricing() {
+        // Qwen4-35B-A3B geometry: 256 routed experts, top-8 per token, ~1.85 MiB/expert.
+        let expert_bytes = 1_940_000usize;
+        let mut copy_cost = SpecCostModel::for_model(256, 8);
+        copy_cost.set_expert_bytes(expert_bytes);
+        let mut prose_cost = SpecCostModel::for_model(256, 8);
+        prose_cost.set_expert_bytes(expert_bytes);
+        for _ in 0..8 {
+            copy_cost.observe_draft(2.5);
+            prose_cost.observe_draft(2.5);
+        }
+
+        // Before online unique-expert observations, calibrated union matches static i.i.d. union.
+        let iid_u8 = copy_cost.expected_expert_union(8.0);
+        assert!((copy_cost.calibrated_expert_union(8, 0) - iid_u8).abs() < 1e-9);
+        assert!(
+            !copy_cost.should_chain_second_block_ecospec(16, 0.80, 6.8, 8, 2.5),
+            "uncalibrated MoE model must NOT auto-chain Block 2 before observing expert overlap"
+        );
+
+        // Regime A: High-overlap copy/syntax chain (~31 unique experts/layer at T=8 vs 57.4 i.i.d.).
+        for _ in 0..10 {
+            copy_cost.observe_unique_experts(8, 0, 31.0);
+            copy_cost.observe_unique_experts(8, 2, 27.0);
+        }
+        // Regime B: Novel-token prose (~61 unique experts/layer at T=8 vs 57.4 i.i.d., branches ~60).
+        for _ in 0..10 {
+            prose_cost.observe_unique_experts(8, 0, 61.0);
+            prose_cost.observe_unique_experts(8, 2, 60.0);
+        }
+
+        assert!(
+            copy_cost.chain_novel_ratio() < 0.60,
+            "copy/syntax chain must calibrate low novel ratio, got {}",
+            copy_cost.chain_novel_ratio()
+        );
+        assert!(
+            prose_cost.chain_novel_ratio() > 1.0,
+            "novel prose must calibrate high novel ratio, got {}",
+            prose_cost.chain_novel_ratio()
+        );
+        assert!(
+            copy_cost.expected_expert_dram_bytes(12, 0)
+                < 0.65 * prose_cost.expected_expert_dram_bytes(12, 0),
+            "high-overlap chain must price T=12 at much lower expert DRAM bytes"
+        );
+        assert!(
+            copy_cost.expert_overlap_ratio(8, 0) > prose_cost.expert_overlap_ratio(8, 0) + 0.30,
+            "copy/syntax overlap ratio ({}) must exceed prose ({})",
+            copy_cost.expert_overlap_ratio(8, 0),
+            prose_cost.expert_overlap_ratio(8, 0)
+        );
+
+        // Conditional 2-block chaining (`T = 9..12`):
+        // - High-overlap copy chain with S_7 = 0.78 >= 0.65 -> UNLOCKED!
+        assert!(
+            copy_cost.should_chain_second_block_ecospec(16, 0.78, 6.8, 8, 2.5),
+            "high-overlap copy chain with S_7=0.78 must unlock EcoSpec 2-block chaining"
+        );
+        // - High-overlap copy chain with S_7 = 0.60 < 0.65 -> BLOCKED!
+        assert!(
+            !copy_cost.should_chain_second_block_ecospec(16, 0.60, 5.8, 8, 2.5),
+            "S_7 < 0.65 must NOT unlock EcoSpec 2-block chaining"
+        );
+        // - Novel-token prose even with S_7 = 0.80 -> BLOCKED by observed low expert overlap!
+        assert!(
+            !prose_cost.should_chain_second_block_ecospec(16, 0.80, 6.8, 8, 2.5),
+            "novel-token prose with low expert overlap must NOT unlock EcoSpec 2-block chaining"
+        );
+
+        // Tree selection comparison against naive uniform-width pricing (c_exp = 0 linear cost):
+        // Build a prose candidate tree with strong 4-token prefix (p=0.80/step) + weak tail (p=0.45)
+        // + low-probability sibling branches (p=0.16..0.18).
+        let mut cand = CandidateTree::root_only(10);
+        let mut par = 0usize;
+        let mut surv = 1.0f32;
+        for (i, &p) in [0.82f32, 0.80, 0.78, 0.55, 0.45, 0.42, 0.40]
+            .iter()
+            .enumerate()
+        {
+            surv *= p;
+            par = cand.push(par, 100 + i as u32, surv).unwrap();
+        }
+        // Add 4 sibling branches that cost many novel experts in prose.
+        let _ = cand.push(0, 200, 0.16);
+        let _ = cand.push(1, 201, 0.15);
+        let _ = cand.push(2, 202, 0.14);
+        let _ = cand.push(3, 203, 0.12);
+
+        // Uniform width pricing (ignores MoE novel expert DRAM bytes: dense/linear slope only).
+        let mut uniform_cost = SpecCostModel::for_dense(40, 2048, 8192);
+        uniform_cost.observe_draft(2.5);
+        // Give uniform cost the same V(1) ≈ 17.5 ms and flat per-token slope 1.8 ms/tok.
+        uniform_cost.observe_verify(1, 17.5);
+        uniform_cost.observe_verify(8, 17.5 + 7.0 * 1.8);
+
+        let sel_uniform = uniform_cost.select_optimal_subtree_2d(&cand, 12, 1.0, 0.0);
+        let sel_ecospec = prose_cost.select_optimal_subtree_2d(&cand, 12, 1.0, 0.0);
+
+        // Under true prose MoE verify latency (`prose_cost.concave_verify_ms`), EcoSpec selects a
+        // strictly higher tok/ms tree than uniform width pricing by pruning expensive novel-expert
+        // tail/sibling nodes!
+        let true_tps_uniform = sel_uniform.expected_tokens
+            / (2.5 + prose_cost.concave_verify_ms(sel_uniform.len, sel_uniform.n_siblings));
+        let true_tps_ecospec = sel_ecospec.expected_tokens
+            / (2.5 + prose_cost.concave_verify_ms(sel_ecospec.len, sel_ecospec.n_siblings));
+        assert!(
+            sel_ecospec.len < sel_uniform.len,
+            "EcoSpec prose pruner must pick a tighter tree ({}) than uniform width pricing ({})",
+            sel_ecospec.len,
+            sel_uniform.len
+        );
+        assert!(
+            true_tps_ecospec > true_tps_uniform,
+            "EcoSpec tree ({:.4} tok/ms, len={}) must beat uniform pricing ({:.4} tok/ms, len={}) under true expert-byte cost",
+            true_tps_ecospec,
+            sel_ecospec.len,
+            true_tps_uniform,
+            sel_uniform.len
+        );
+
+        // Conversely, on a high-overlap 12-token copy chain (Block 1 + Block 2), calibrated
+        // `copy_cost` unlocks T=9..12 with higher tok/ms than static i.i.d. `SpecCostModel`!
+        let mut chain12 = CandidateTree::root_only(10);
+        let mut p = 0usize;
+        let mut s = 1.0f32;
+        for i in 0..7 {
+            s *= 0.965;
+            p = chain12.push(p, 300 + i as u32, s).unwrap();
+        }
+        let b2_toks = [400u32, 401, 402, 403];
+        let b2_survs = [0.965f32, 0.965 * 0.965, 0.965f32.powi(3), 0.965f32.powi(4)];
+        assert_eq!(chain12.chain_linear_block2(p, &b2_toks, &b2_survs), 4);
+        let sel_copy = copy_cost.select_optimal_subtree_2d(&chain12, 12, 1.0, 2.5);
+        let sel_prose = prose_cost.select_optimal_subtree_2d(&chain12, 12, 1.0, 2.5);
+        assert!(
+            sel_copy.len >= 9 && sel_copy.len <= 12,
+            "high-overlap copy chain must select T in 9..=12, got {}",
+            sel_copy.len
+        );
+        assert!(
+            sel_prose.len <= 8,
+            "high-dispersion prose must stay <= 8 nodes, got {}",
+            sel_prose.len
         );
     }
 }

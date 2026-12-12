@@ -136,9 +136,42 @@ pub fn default_device_session_plan(explicit_sess: Option<usize>) -> Vec<usize> {
     out
 }
 
+/// Observed multi-session `OXN_RES_HOLD` handoff telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HmxLeaseStats {
+    pub active_hold_session: Option<usize>,
+    pub acquires: u64,
+    pub releases: u64,
+    pub active_lease_depth: usize,
+}
+
+/// RAII Session-Window HMX Lease guard for multi-PD (`ns > 1`) Qwen4 NPU prefill.
+///
+/// While active across a prefill pass (`L0..9 -> PD0`, `L10..19 -> PD1`, `L20..29 -> PD2`,
+/// `L30..39 -> PD3`), each PD holds `OXN_RES_HOLD` across all consecutive layers in its window
+/// and releases ONLY when switching to the next PD. Dropping the outermost guard (on normal
+/// completion, early return, error, or panic) drains any in-flight async RPCs and releases the
+/// held PD back to `OXN_RES_PEROP` so VTCM+HMX is never left held across decode/idle or errors.
+#[must_use = "dropping PrefillHmxLeaseGuard immediately releases the HMX session lease"]
+pub struct PrefillHmxLeaseGuard<'a> {
+    npu: &'a Qwen4NpuPrefill,
+}
+
+impl Drop for PrefillHmxLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.npu.pd_usage.lease_depth.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.npu.end_prefill_lease();
+        }
+    }
+}
+
 struct PdUsage {
     reserved: Vec<AtomicUsize>,
     slots: Vec<AtomicUsize>,
+    held_session: AtomicI32,
+    resmode_acquires: AtomicU64,
+    resmode_releases: AtomicU64,
+    lease_depth: AtomicUsize,
 }
 
 impl PdUsage {
@@ -146,6 +179,10 @@ impl PdUsage {
         Self {
             reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
+            held_session: AtomicI32::new(-1),
+            resmode_acquires: AtomicU64::new(0),
+            resmode_releases: AtomicU64::new(0),
+            lease_depth: AtomicUsize::new(0),
         }
     }
 
@@ -161,6 +198,15 @@ impl PdUsage {
             .get(session)
             .map(|a| a.load(Ordering::Acquire))
             .unwrap_or(0)
+    }
+
+    fn active_hold_session(&self) -> Option<usize> {
+        let s = self.held_session.load(Ordering::Acquire);
+        if s >= 0 {
+            Some(s as usize)
+        } else {
+            None
+        }
     }
 }
 
@@ -253,7 +299,20 @@ impl Backend for BoundedBackend {
         self.inner.supports_hc_out_act()
     }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
-        self.inner.set_resmode(s, hold)
+        self.inner.set_resmode(s, hold)?;
+        if hold {
+            self.usage.resmode_acquires.fetch_add(1, Ordering::Relaxed);
+            self.usage.held_session.store(s as i32, Ordering::Release);
+        } else {
+            self.usage.resmode_releases.fetch_add(1, Ordering::Relaxed);
+            let _ = self.usage.held_session.compare_exchange(
+                s as i32,
+                -1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        Ok(())
     }
     fn free_last(&mut self, b: oxn::Buf) -> Result<(), String> {
         self.inner.free_last(b)?;
@@ -1272,6 +1331,7 @@ impl Drop for Qwen4NpuPrefill {
         if let Some(h) = self.async_thread.take() {
             let _ = h.join();
         }
+        let _ = self.release_hmx_lease();
     }
 }
 
@@ -2229,6 +2289,50 @@ impl Qwen4NpuPrefill {
         self.moe_ready.store(0, Ordering::Release);
     }
 
+    /// Enter a re-entrant multi-PD Session-Window HMX Lease scope for one prefill pass.
+    /// Dropping the outermost [`PrefillHmxLeaseGuard`] drains async RPCs and releases any held
+    /// multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP` (even on early return or error).
+    pub fn begin_prefill_lease(&self) -> PrefillHmxLeaseGuard<'_> {
+        self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel);
+        PrefillHmxLeaseGuard { npu: self }
+    }
+
+    fn end_prefill_lease(&self) {
+        self.drain_async();
+        let _ = self.release_hmx_lease();
+    }
+
+    /// Explicitly release any multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP`.
+    /// No-op for single-session contexts or when no session currently holds `OXN_RES_HOLD`.
+    pub fn release_hmx_lease(&self) -> Result<(), String> {
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| "qwen4-npu: ctx mutex poisoned")?;
+        ctx.release_resmode()
+    }
+
+    /// Latch permanent CPU fallback and immediately drain + release any held multi-session
+    /// `OXN_RES_HOLD` lock so a mid-prefill NPU error never leaves VTCM+HMX pinned.
+    fn latch_fail_and_release(&self) -> bool {
+        let first = !self.failed.swap(true, Ordering::AcqRel);
+        if first {
+            self.drain_async();
+            let _ = self.release_hmx_lease();
+        }
+        first
+    }
+
+    /// Current multi-session `OXN_RES_HOLD` lease state and acquire/release counts.
+    pub fn hmx_lease_stats(&self) -> HmxLeaseStats {
+        HmxLeaseStats {
+            active_hold_session: self.pd_usage.active_hold_session(),
+            acquires: self.pd_usage.resmode_acquires.load(Ordering::Relaxed),
+            releases: self.pd_usage.resmode_releases.load(Ordering::Relaxed),
+            active_lease_depth: self.pd_usage.lease_depth.load(Ordering::Acquire),
+        }
+    }
+
     pub fn moe_staging(&self) -> Option<MoeStaging> {
         if self.failed.load(Ordering::Acquire) {
             return None;
@@ -2665,25 +2769,28 @@ impl Qwen4NpuPrefill {
     }
 
     pub fn wait_moe_ffn(&self) -> Result<oxn::GemmStats, String> {
-        let mut s = self
-            .async_slot
-            .lock()
-            .expect("qwen4-npu: async_slot poisoned");
-        while s.moe_results.is_empty() {
-            if s.moe_in_flight == 0 && s.moe_queue.is_empty() {
-                return Err("qwen4-npu: wait_moe_ffn without pending launch".into());
+        let res = {
+            let mut s = self
+                .async_slot
+                .lock()
+                .expect("qwen4-npu: async_slot poisoned");
+            while s.moe_results.is_empty() {
+                if s.moe_in_flight == 0 && s.moe_queue.is_empty() {
+                    return Err("qwen4-npu: wait_moe_ffn without pending launch".into());
+                }
+                s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
             }
-            s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
-        }
-        let res = s.moe_results.pop_front().expect("moe_results non-empty");
-        self.moe_ready.fetch_sub(1, Ordering::Relaxed);
+            let res = s.moe_results.pop_front().expect("moe_results non-empty");
+            self.moe_ready.fetch_sub(1, Ordering::Relaxed);
+            res
+        };
         match res {
             Ok(st) => {
                 self.moe_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(st)
             }
             Err(e) => {
-                self.failed.store(true, Ordering::Release);
+                let _ = self.latch_fail_and_release();
                 Err(e)
             }
         }
@@ -5492,7 +5599,7 @@ unsafe extern "C" fn npu_mm_cb(
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
+            if ith == 0 && npu.latch_fail_and_release() {
                 eprintln!("qwen4-npu: disabled after error ({e}); falling back to CPU");
             }
             -1
@@ -5553,7 +5660,7 @@ unsafe extern "C" fn npu_hc_mix_cb(
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
+            if ith == 0 && npu.latch_fail_and_release() {
                 eprintln!("qwen4-npu: hc_mix disabled after error ({e}); falling back to CPU");
             }
             -1
@@ -5658,7 +5765,7 @@ unsafe extern "C" fn npu_hc_chain_cb(
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
+            if ith == 0 && npu.latch_fail_and_release() {
                 eprintln!("qwen4-npu: hc_chain disabled after error ({e}); falling back to CPU");
             }
             -1
@@ -5723,7 +5830,7 @@ unsafe extern "C" fn npu_shexp_chain_cb(
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && !npu.failed.swap(true, Ordering::AcqRel) {
+            if ith == 0 && npu.latch_fail_and_release() {
                 eprintln!("qwen4-npu: shexp_chain disabled after error ({e}); falling back to CPU");
             }
             -1
@@ -9098,5 +9205,320 @@ mod tests {
             "chunked eval_mt must match single-pass bit-exact"
         );
         assert!(!diet_mt.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn four_pd_session_window_hmx_lease_handoff_and_error_release() {
+        struct TraceFailBackend {
+            inner: oxn::emu::Emu,
+            events: Arc<Mutex<Vec<(usize, bool)>>>,
+            fail_on_gemm_call: Arc<AtomicUsize>,
+            gemm_calls: Arc<AtomicUsize>,
+        }
+
+        impl Backend for TraceFailBackend {
+            fn name(&self) -> &'static str {
+                self.inner.name()
+            }
+            fn sessions(&self) -> usize {
+                self.inner.sessions()
+            }
+            fn vtcm_bytes(&self) -> u32 {
+                self.inner.vtcm_bytes()
+            }
+            fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
+                self.inner.alloc(s, bytes)
+            }
+            fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
+                let n = self.gemm_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                let fail_at = self.fail_on_gemm_call.load(Ordering::Acquire);
+                if fail_at > 0 && n == fail_at {
+                    return Err(format!("injected mid-prefill DSP fault on s={s} call={n}"));
+                }
+                self.inner.gemm(s, a)
+            }
+            fn moe_ffn(&mut self, s: usize, a: &oxn::MoeFfnArgs) -> Result<oxn::GemmStats, String> {
+                self.inner.moe_ffn(s, a)
+            }
+            fn supports_moe_ffn(&mut self) -> bool {
+                self.inner.supports_moe_ffn()
+            }
+            fn supports_moe_ffn_slab(&mut self) -> bool {
+                self.inner.supports_moe_ffn_slab()
+            }
+            fn supports_moe_ffn_q6k(&mut self) -> bool {
+                self.inner.supports_moe_ffn_q6k()
+            }
+            fn supports_moe_ffn_gather_rows(&mut self) -> bool {
+                self.inner.supports_moe_ffn_gather_rows()
+            }
+            fn hc_chain(
+                &mut self,
+                s: usize,
+                a: &oxn::HcChainArgs,
+            ) -> Result<oxn::GemmStats, String> {
+                self.inner.hc_chain(s, a)
+            }
+            fn supports_hc_chain(&mut self) -> bool {
+                self.inner.supports_hc_chain()
+            }
+            fn supports_hc_pre_gated(&mut self) -> bool {
+                self.inner.supports_hc_pre_gated()
+            }
+            fn supports_hc_swiglu(&mut self) -> bool {
+                self.inner.supports_hc_swiglu()
+            }
+            fn supports_gemm_native_quant(&mut self) -> bool {
+                self.inner.supports_gemm_native_quant()
+            }
+            fn batch(&mut self, s: usize, a: &oxn::BatchArgs) -> Result<oxn::GemmStats, String> {
+                self.inner.batch(s, a)
+            }
+            fn supports_batch(&mut self) -> bool {
+                self.inner.supports_batch()
+            }
+            fn gemm_w8a8(
+                &mut self,
+                s: usize,
+                a: &oxn::GemmW8a8Args,
+            ) -> Result<oxn::GemmStats, String> {
+                self.inner.gemm_w8a8(s, a)
+            }
+            fn supports_w8a8(&mut self) -> bool {
+                self.inner.supports_w8a8()
+            }
+            fn supports_hc_out_act(&mut self) -> bool {
+                self.inner.supports_hc_out_act()
+            }
+            fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
+                self.inner.set_resmode(s, hold)?;
+                self.events.lock().unwrap().push((s, hold));
+                Ok(())
+            }
+            fn free_last(&mut self, b: oxn::Buf) -> Result<(), String> {
+                self.inner.free_last(b)
+            }
+        }
+
+        let ns = 4usize;
+        let n_layers = 40usize;
+        let (k, o, t) = (64usize, 64usize, 32usize);
+        let build_4pd = || {
+            let events = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+            let fail_at = Arc::new(AtomicUsize::new(0));
+            let gemm_calls = Arc::new(AtomicUsize::new(0));
+            let pd_usage = Arc::new(PdUsage::new(ns));
+            let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+                inner: Box::new(TraceFailBackend {
+                    inner: oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL),
+                    events: Arc::clone(&events),
+                    fail_on_gemm_call: Arc::clone(&fail_at),
+                    gemm_calls: Arc::clone(&gemm_calls),
+                }),
+                usage: Arc::clone(&pd_usage),
+            });
+            let mut ctx = NpuCtx::new(
+                backend,
+                NpuConfig {
+                    budget_bytes: ns * (64 << 20),
+                    kc_max: 0,
+                    ycol: true,
+                    pack_threads: 1,
+                    cpu_rows_pct: 0,
+                    weights: WFmt::W8,
+                    max_blob_bytes: 32 << 20,
+                    audit: false,
+                    act_bytes: 1 << 20,
+                    out_bytes: 1 << 20,
+                },
+            )
+            .unwrap();
+            let (q8, _) = make_q8_0_matrix(o, k);
+            let mut linears = HashMap::new();
+            for l in 0..n_layers {
+                let s = contiguous_layer_session(l as i32, n_layers, ns);
+                for suffix in ["attn_q.weight", "attn_out.weight"] {
+                    let name = format!("blk.{l}.{suffix}");
+                    let lin = ctx
+                        .add_linear_w8_on_session(&name, &q8, o, k, None, Some(s))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(lin.session, s);
+                    linears.insert(name, lin);
+                }
+            }
+            let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+            let next_act_buf = (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect();
+            let ctx = Arc::new(Mutex::new(ctx));
+            let (async_slot, async_cv, async_done, moe_ready, async_thread) =
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            let npu = Qwen4NpuPrefill {
+                ctx,
+                act_bufs,
+                next_act_buf,
+                last_dense_session: AtomicUsize::new(0),
+                direct_act_enabled: false,
+                direct_act: DirectActSlot::default(),
+                direct_act_hits: AtomicU64::new(0),
+                hc_out_buf: vec![None; ns],
+                hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
+                hc_out_pending: HcOutPending::default(),
+                hc_out_act_hits: AtomicU64::new(0),
+                pd_usage,
+                linears,
+                moe: vec![None; ns],
+                n_trunk_layers: n_layers,
+                act_bytes: 1 << 20,
+                out_bytes: 1 << 20,
+                vtcm_bytes: 8 << 20,
+                moe_slab_supported: true,
+                moe_gather_rows_supported: true,
+                hc_chain_supported: true,
+                hc_pre_gated_supported: true,
+                hc_swiglu_supported: true,
+                batch_supported: true,
+                hc_out_act_supported: false,
+                w8a8_supported: false,
+                mt_bar: SpinBarrier::default(),
+                tile_next: CacheLine(AtomicUsize::new(0)),
+                mt_slot: UnsafeCell::new(MtSlot::default()),
+                async_slot,
+                async_cv,
+                async_done,
+                moe_ready,
+                async_thread: Some(async_thread),
+                pack_err: AtomicBool::new(false),
+                unpack_err: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                calls: AtomicU64::new(0),
+                rows: AtomicU64::new(0),
+                moe_calls: AtomicU64::new(0),
+                moe_experts: AtomicU64::new(0),
+                moe_zero_copy_experts: AtomicU64::new(0),
+                min_tokens: 32,
+                fmt: WFmt::W8,
+                placed_bytes: 0,
+            };
+            (npu, events, fail_at)
+        };
+
+        let x = vec![0.125f32; t * k];
+        let mut y = vec![0.0f32; t * o];
+
+        // 1. Full 40-layer pass (80 dense ops across 4 PDs, 10 layers/PD):
+        //    only 4 HOLD acquires + 4 PEROP releases (zero per-op thrashing!).
+        let (npu, events, _) = build_4pd();
+        assert!(events.lock().unwrap().is_empty());
+        {
+            let _outer = npu.begin_prefill_lease();
+            assert_eq!(npu.hmx_lease_stats().active_lease_depth, 1);
+            for l in 0..n_layers {
+                let inner = (l == 5).then(|| npu.begin_prefill_lease());
+                npu.eval(&format!("blk.{l}.attn_q.weight"), k, o, t, &x, &mut y)
+                    .unwrap();
+                npu.eval(&format!("blk.{l}.attn_out.weight"), k, o, t, &x, &mut y)
+                    .unwrap();
+                drop(inner); // nested guard drop must NOT prematurely release HOLD!
+                assert_eq!(
+                    npu.hmx_lease_stats().active_hold_session,
+                    Some(contiguous_layer_session(l as i32, n_layers, ns))
+                );
+            }
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    (0, true),
+                    (0, false),
+                    (1, true),
+                    (1, false),
+                    (2, true),
+                    (2, false),
+                    (3, true),
+                ],
+                "80 ops across 40 contiguous layers on 4 PDs must switch HOLD only 3 times"
+            );
+        }
+        // Outermost PrefillHmxLeaseGuard dropped -> PD3 released cleanly back to PEROP!
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                (0, true),
+                (0, false),
+                (1, true),
+                (1, false),
+                (2, true),
+                (2, false),
+                (3, true),
+                (3, false),
+            ]
+        );
+        let st = npu.hmx_lease_stats();
+        assert_eq!(st.active_hold_session, None);
+        assert_eq!(st.acquires, 4);
+        assert_eq!(st.releases, 4);
+        assert_eq!(st.active_lease_depth, 0);
+
+        // 2. Early exit (e.g. `?` error on layer 15 mid-PD1) MUST release PD1 via RAII guard!
+        events.lock().unwrap().clear();
+        let early: Result<(), &'static str> = (|| {
+            let _lease = npu.begin_prefill_lease();
+            for l in 0..=15 {
+                npu.eval(&format!("blk.{l}.attn_q.weight"), k, o, t, &x, &mut y)
+                    .unwrap();
+                if l == 15 {
+                    return Err("simulated early exit mid-PD1");
+                }
+            }
+            Ok(())
+        })();
+        assert!(early.is_err());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![(0, true), (0, false), (1, true), (1, false)],
+            "RAII guard drop on early return must release PD1 back to PEROP"
+        );
+        assert_eq!(npu.hmx_lease_stats().active_hold_session, None);
+
+        // 3. Mid-layer DSP error on PD1 via C callback MUST latch fail AND immediately release PD1!
+        let (npu_err, events_err, fail_at) = build_4pd();
+        fail_at.store(12, Ordering::Release); // 10 ops on PD0 + 2nd op on PD1
+        {
+            let _lease = npu_err.begin_prefill_lease();
+            let ud = (&npu_err as *const Qwen4NpuPrefill) as *mut c_void;
+            let mut saw_err = false;
+            for l in 0..20 {
+                let cname = std::ffi::CString::new(format!("blk.{l}.attn_q.weight")).unwrap();
+                let rc = unsafe {
+                    npu_mm_cb(
+                        cname.as_ptr(),
+                        k as i64,
+                        o as i64,
+                        t as i64,
+                        x.as_ptr(),
+                        y.as_mut_ptr(),
+                        0,
+                        1,
+                        ud,
+                    )
+                };
+                if rc != 0 {
+                    saw_err = true;
+                    // Even BEFORE `_lease` drops, `latch_fail_and_release` released PD1!
+                    assert_eq!(
+                        npu_err.hmx_lease_stats().active_hold_session,
+                        None,
+                        "mid-prefill DSP fault must immediately release VTCM+HMX HOLD"
+                    );
+                    break;
+                }
+            }
+            assert!(saw_err, "expected injected DSP fault on PD1");
+        }
+        assert_eq!(
+            *events_err.lock().unwrap(),
+            vec![(0, true), (0, false), (1, true), (1, false)],
+            "fault release + guard drop must release PD1 exactly once without double-release"
+        );
+        assert_eq!(npu_err.hmx_lease_stats().active_hold_session, None);
     }
 }
