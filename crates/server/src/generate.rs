@@ -3971,7 +3971,7 @@ mod v055_ttft_tests {
             "test-build",
             false,
         );
-        let mut st = StateStore::open(&dir, ident, 1 << 26, 3600, false).unwrap();
+        let mut st = StateStore::open(&dir, ident, 1 << 26, 3600, true).unwrap();
         st.min_tokens = 64;
         w.states = Some(st);
 
