@@ -25,6 +25,53 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 /// call's start); see `Engine::set_cancel`.
 pub const CANCELLED_MARK: &str = "[cancelled]";
 
+/// Per-request near-lossless `:fast` decode/verify acceleration knobs.
+/// All levers stay disabled in `FastMode::Strict` (the default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FastConfig {
+    /// Logit margin delta for relaxed greedy speculative acceptance (0.0 = strict exact).
+    pub relax_delta: f32,
+    /// Dynamic MoE router weight threshold for decode/verify pruning (0.0 = strict off).
+    pub moe_prune_tau: f32,
+    /// Minimum active experts retained when MoE pruning is enabled (0 = engine default).
+    pub moe_min_k: usize,
+    /// Enable per-request Hexagon HMX dense speculative verify (e.g. Nanbeige).
+    pub npu_verify: bool,
+}
+
+impl FastConfig {
+    /// Default near-lossless `:fast` configuration (Levers A + B + C).
+    pub const fn default_near_lossless() -> Self {
+        Self {
+            relax_delta: 0.20,
+            moe_prune_tau: 0.035,
+            moe_min_k: 0,
+            npu_verify: true,
+        }
+    }
+}
+
+/// Per-request inference precision mode. `Strict` is always the default and 100% lossless.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FastMode {
+    #[default]
+    Strict,
+    NearLossless(FastConfig),
+}
+
+impl FastMode {
+    pub const fn is_fast(&self) -> bool {
+        matches!(self, Self::NearLossless(_))
+    }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::NearLossless(_) => "fast",
+        }
+    }
+}
+
 pub trait Engine: Send + 'static {
     /// Opaque saved state at one position (recurrent state + position; KV is kept in place).
     type Snapshot: Send + 'static;
@@ -53,6 +100,14 @@ pub trait Engine: Send + 'static {
     /// requests or when `WorkspaceSam` is disabled). Default no-op so engines without cross-turn
     /// SAM (`StubEngine`, etc.) need no changes.
     fn set_sam_scope(&mut self, _scope: Option<crate::workspace_sam::WorkspaceSamScope>) {}
+    /// v0.5.10: per-request precision mode (`FastMode::Strict` by default). Prompt prefill always
+    /// runs under `FastMode::Strict`; decode/verify sets the request's mode and always resets back
+    /// to `FastMode::Strict` on completion, cancel, or error.
+    fn set_fast_mode(&mut self, _mode: FastMode) {}
+    /// v0.5.10: token IDs that remain strictly locked (`delta = 0.0`) even under
+    /// `FastMode::NearLossless` (EOG/EOS, `<|im_end|>`, `<|endoftext|>`, `<think>`, `</think>`,
+    /// `<tool_call>`, `</tool_call>`). Passed once at worker startup.
+    fn set_strict_tokens(&mut self, _ids: &[u32]) {}
     /// W2 opt-in backend teardown while the worker owns its engine exclusively.
     /// Must complete before the process exits; ordinary engines own no devices.
     #[cfg(feature = "npu-prefill")]
@@ -243,6 +298,12 @@ pub struct StubEngine {
     pub scripts_by_first: Vec<(u32, Vec<u32>)>,
     /// number of `save_state` calls (tests: a state copy that was made at all)
     pub saves: usize,
+    /// v0.5.10 tests: current fast mode and recorded mode per call
+    pub fast_mode: FastMode,
+    pub fast_mode_log: Vec<FastMode>,
+    pub prefill_fast_modes: Vec<FastMode>,
+    pub decode_fast_modes: Vec<FastMode>,
+    pub strict_tokens: Vec<u32>,
 }
 
 /// Stub snapshot: the token prefix it was taken at (checked on restore).
@@ -271,6 +332,11 @@ impl StubEngine {
             decode_sleep: std::time::Duration::ZERO,
             scripts_by_first: Vec::new(),
             saves: 0,
+            fast_mode: FastMode::Strict,
+            fast_mode_log: Vec::new(),
+            prefill_fast_modes: Vec::new(),
+            decode_fast_modes: Vec::new(),
+            strict_tokens: Vec::new(),
         }
     }
 
@@ -342,6 +408,7 @@ impl Engine for StubEngine {
         }
         self.calls
             .push(("prefill", self.tokens.len(), tokens.len()));
+        self.prefill_fast_modes.push(self.fast_mode);
         if !self.prefill_sleep_per_token.is_zero() {
             std::thread::sleep(self.prefill_sleep_per_token * tokens.len() as u32);
         }
@@ -368,6 +435,7 @@ impl Engine for StubEngine {
             return Err(EngineError("context full".into()));
         }
         self.calls.push(("decode", self.tokens.len(), 1));
+        self.decode_fast_modes.push(self.fast_mode);
         if !self.decode_sleep.is_zero() {
             std::thread::sleep(self.decode_sleep);
         }
@@ -497,5 +565,12 @@ impl Engine for StubEngine {
         self.fresh = true;
         self.rescript();
         Ok(())
+    }
+    fn set_fast_mode(&mut self, mode: FastMode) {
+        self.fast_mode = mode;
+        self.fast_mode_log.push(mode);
+    }
+    fn set_strict_tokens(&mut self, ids: &[u32]) {
+        self.strict_tokens = ids.to_vec();
     }
 }

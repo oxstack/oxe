@@ -98,6 +98,7 @@ fn state(spec: bool) -> Arc<State<ThinkForever>> {
     };
     let cfg = Config {
         model_name: "synthetic".into(),
+        fast_alias: None,
         model_path: "/model.gguf".into(),
         chat_opts: chat::ServerChatOptions {
             enable_thinking: true,

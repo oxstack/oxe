@@ -82,6 +82,7 @@ pub(crate) fn srv(
     }
     let cfg = Config {
         model_name: "synth".into(),
+        fast_alias: None,
         model_path: "/synth.gguf".into(),
         chat_opts: chat::ServerChatOptions {
             enable_thinking: thinking,

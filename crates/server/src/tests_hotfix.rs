@@ -47,6 +47,7 @@ fn synthetic_state(reply: &str, n_ctx: usize, stall: Option<Duration>) -> Arc<St
     );
     let cfg = Config {
         model_name: "synthetic".into(),
+        fast_alias: None,
         model_path: "/m.gguf".into(),
         chat_opts: Default::default(),
         fingerprint: "oxe-test".into(),
@@ -669,6 +670,7 @@ async fn panic_in_generate_clears_running_and_resets_the_cache() {
     let (panic_flag, resets) = (eng.panic_decode.clone(), eng.resets.clone());
     let cfg = Config {
         model_name: "synthetic".into(),
+        fast_alias: None,
         model_path: "/m.gguf".into(),
         chat_opts: Default::default(),
         fingerprint: "oxe-test".into(),

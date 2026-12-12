@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 pub type Launch = Arc<dyn Fn(u16) -> Result<Model, OxaError> + Send + Sync>;
 pub struct LocalModel {
     pub alias: String,
+    /// Optional `:fast` alias routed onto this same resident child (zero reload).
+    pub fast_alias: Option<String>,
     pub context_window: u32,
     pub max_output: u32,
     pub thinking: Option<bool>,
@@ -72,6 +74,8 @@ impl Sample for MemorySource {
 pub struct LocalEngine {
     inner: Arc<Inner>,
     models: BTreeMap<String, LocalModel>,
+    /// Maps each configured `:fast` alias to its base `LocalModel::alias`.
+    route_base: BTreeMap<String, String>,
     gate: RequestGate,
     private_dir: PathBuf,
     opts: StreamOpts,
@@ -169,6 +173,7 @@ impl LocalEngine {
             return Err(invalid());
         }
         let mut catalog = BTreeMap::new();
+        let mut route_base = BTreeMap::new();
         for model in models {
             if model.alias.is_empty()
                 || model.alias.len() > 128
@@ -179,9 +184,24 @@ impl LocalEngine {
             {
                 return Err(invalid());
             }
+            if let Some(ref fa) = model.fast_alias {
+                if fa.is_empty()
+                    || fa.len() > 128
+                    || fa.chars().any(char::is_control)
+                    || fa == &model.alias
+                {
+                    return Err(invalid());
+                }
+                if route_base.insert(fa.clone(), model.alias.clone()).is_some() {
+                    return Err(invalid());
+                }
+            }
             if catalog.insert(model.alias.clone(), model).is_some() {
                 return Err(invalid());
             }
+        }
+        if route_base.keys().any(|fa| catalog.contains_key(fa)) {
+            return Err(invalid());
         }
         let mut lifecycle = Lifecycle::new(32, policy);
         lifecycle.platform = source.platform();
@@ -202,10 +222,30 @@ impl LocalEngine {
                 source,
             }),
             models: catalog,
+            route_base,
             gate,
             private_dir,
             opts,
         })
+    }
+
+    fn resolve_model(&self, name: &str) -> Option<&LocalModel> {
+        if let Some(model) = self.models.get(name) {
+            return Some(model);
+        }
+        let base = self.route_base.get(name)?;
+        self.models.get(base)
+    }
+
+    fn all_model_ids(&self) -> Vec<String> {
+        let mut ids = Vec::with_capacity(self.models.len() + self.route_base.len());
+        for (alias, model) in &self.models {
+            ids.push(alias.clone());
+            if let Some(fa) = &model.fast_alias {
+                ids.push(fa.clone());
+            }
+        }
+        ids
     }
     pub fn status(&self) -> LocalStatus {
         let mut status = self
@@ -298,12 +338,13 @@ impl Engine for LocalEngine {
         let selected = target
             .or(status.model.as_deref())
             .unwrap_or_else(|| self.models.keys().next().unwrap());
-        let model = self.models.get(selected).ok_or_else(invalid)?;
+        let model = self.resolve_model(selected).ok_or_else(invalid)?;
+        let limits_for = selected.to_string();
         Ok(EngineInfo {
             base_url: "in-process-local".into(),
-            models: self.models.keys().cloned().collect(),
+            models: self.all_model_ids(),
             model: status.model.unwrap_or_else(|| model.alias.clone()),
-            limits_for: model.alias.clone(),
+            limits_for,
             n_ctx: model.context_window,
             max_output: model.max_output,
             queue: status.waiting.try_into().unwrap_or(u32::MAX),
@@ -322,7 +363,12 @@ impl Engine for LocalEngine {
     }
     fn local_memory_status(&self, model: &str) -> Option<(u32, &'static str, u64)> {
         let status = self.status();
-        (model.is_empty() || status.model.as_deref() == Some(model))
+        let base = self
+            .route_base
+            .get(model)
+            .map(String::as_str)
+            .unwrap_or(model);
+        (base.is_empty() || status.model.as_deref() == Some(base))
             .then_some(status.pid.zip(status.memory_policy))
             .flatten()
             .map(|(pid, policy)| (pid, policy, status.launcher_micros.unwrap_or(0)))
@@ -400,7 +446,7 @@ impl LocalEngine {
         on: &mut dyn FnMut(StreamEvent),
         acquire: impl Future<Output = Result<RequestLease, AdmissionError>>,
     ) -> Result<AssistantTurn, OxaError> {
-        let model = self.models.get(request.model).ok_or_else(invalid)?;
+        let model = self.resolve_model(request.model).ok_or_else(invalid)?;
         let operation = wait_operation(acquire, cancel)?;
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_driver(&mut state)?;
@@ -484,9 +530,10 @@ impl LocalEngine {
         } = &mut *state;
         let endpoint = endpoints.get(&model.alias).ok_or_else(down)?;
         let pid = lifecycle.status().pid;
-        let result = endpoint.transport.chat(
+        let result = endpoint.transport.chat_for_loaded(
             lifecycle,
             lease,
+            &model.alias,
             request,
             &mut Monitor {
                 cancel,
@@ -724,6 +771,7 @@ mod tests {
                 let version = version.clone();
                 LocalModel {
                     alias: alias.into(),
+                    fast_alias: None,
                     context_window: 1048576,
                     max_output: 1024,
                     thinking: None,
@@ -1244,5 +1292,50 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn fast_alias_reuses_resident_child_with_zero_restart() {
+        let env = TestEnv::new();
+        let mut engine = engine_for_case(&env, "continuation");
+        engine.models.get_mut("fake-model").unwrap().fast_alias = Some("fake-model:fast".into());
+        engine
+            .route_base
+            .insert("fake-model:fast".into(), "fake-model".into());
+
+        let info = engine.info(Some("fake-model:fast")).unwrap();
+        assert!(info.models.contains(&"fake-model".to_string()));
+        assert!(info.models.contains(&"fake-model:fast".to_string()));
+        assert_eq!(info.limits_for, "fake-model:fast");
+
+        let prefix = prefix();
+        let r1 = engine
+            .chat(
+                &ChatRequest::new(&prefix, &[WireMsg::user("strict turn")], "fake-model"),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(r1.msg.content.as_deref(), Some("First synthetic answer"));
+        let pid_strict = engine.status().pid.unwrap();
+
+        let r2 = engine
+            .chat(
+                &ChatRequest::new(&prefix, &[WireMsg::user("fast turn")], "fake-model:fast"),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(r2.msg.content.as_deref(), Some("Second synthetic answer"));
+        assert_eq!(
+            engine.status().pid,
+            Some(pid_strict),
+            "switching to :fast alias must reuse the resident child with zero restart"
+        );
+        assert_eq!(
+            engine.local_memory_status("fake-model:fast"),
+            engine.local_memory_status("fake-model")
+        );
+        assert_eq!(engine.info(None).unwrap().model, "fake-model");
     }
 }
