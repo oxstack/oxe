@@ -1651,9 +1651,9 @@ fn try_sam_bypass_reanchored(
         }
     }
     // Indentation-aware copy re-anchoring across live SAM & WorkspaceSam for warm code edits:
-    // re-locks at `min_match - 1` (4 in strict, 3 in fast; e.g. `[indent, t1, t2, t3]`).
-    let reanchor_live_min = min_match.saturating_sub(1).max(3);
-    let reanchor_ws_min = ws_min_match.saturating_sub(1).max(4);
+    // never lower live re-anchor below 5 tokens (or WorkspaceSam below 6) to avoid false hits.
+    let reanchor_live_min = min_match.max(5);
+    let reanchor_ws_min = ws_min_match.max(6);
     if !indent_table.is_empty() {
         let mut from_ws = false;
         if let Some((ml, _, _)) = indent_table.try_reanchor_tail(
@@ -3339,19 +3339,25 @@ impl Qwen4Engine {
             .verify_cap()
             .min(qwen4exp::mtp_graph::MAX_VERIFY)
             .min(1 + avail);
+        let tree_verify_cap = verify_max_nodes.min(model::dflash::SPEC_TREE_MAX_VERIFY);
         let sam_max_draft = if df_depth >= single_cap {
+            tree_verify_cap.saturating_sub(1)
+        } else {
+            tree_verify_cap.saturating_sub(1).min(df_depth)
+        };
+        let burst_sam_max_draft = if df_depth >= single_cap {
             verify_max_nodes.saturating_sub(1)
         } else {
-            verify_max_nodes.saturating_sub(1).min(df_depth)
+            sam_max_draft
         };
         let budget = if df_depth >= single_cap {
-            verify_max_nodes
+            tree_verify_cap
         } else {
-            (df_depth + 1).min(verify_max_nodes)
+            (df_depth + 1).min(tree_verify_cap)
         };
         let neural_max_draft = df_depth
             .min(single_cap)
-            .min(verify_max_nodes.saturating_sub(1));
+            .min(tree_verify_cap.saturating_sub(1));
         if sam_max_draft == 0 {
             return Ok(None);
         }
@@ -3429,7 +3435,7 @@ impl Qwen4Engine {
                     token,
                     sam_min_match,
                     ws_min_match,
-                    sam_max_draft,
+                    burst_sam_max_draft,
                     &mut df.sam_draft_buf,
                 )
             } else {
@@ -3449,21 +3455,43 @@ impl Qwen4Engine {
             });
 
             if let Some((copy_src, match_len, ws_sam_hit)) = linear_copy_hit {
-                // Arm 1: `LinearCopy` (`0.00 ms` draft) with calibrated empirical per-source &
-                // match-length survivals so Mid-Verify Lane Drop & Two-Wave `Head` fire on
-                // early copy divergence instead of wasting full-width FLOPs!
-                let k = df
-                    .sam_draft_buf
-                    .len()
-                    .min(verify_max_nodes.saturating_sub(1));
+                // Arm 1: `LinearCopy` (`0.00 ms` draft).
+                // - Cap `ReanchoredSam` to 8 tokens until empirically proven (>= 2 obs & rate >= 0.80).
+                // - Adaptive Burst-24 (`k = 24`, `T = 25`): only unlock past 15 tokens when
+                //   `allow_burst31` confirms sustained exact copy streak (`obs >= 2, rate >= 0.90,
+                //   match_len >= 8`) AND all 24 draft tokens are available — snapping straight to
+                //   `k = 24` so Qwen4 lazily builds only 1 extra cached verify graph (`dcs[24]`)!
+                // - High-confidence exact copies (`LiveSam`/`WorkspaceSam`/`ToolJump` with
+                //   `match_len >= 8` or proven `rate >= 0.90`) pass `surv_len = 0` for zero
+                //   Mid-Verify Lane Drop / Two-Wave `Head` overhead on Qwen4 warm edits!
+                let base_k = tree_verify_cap.saturating_sub(1);
+                let max_k = if copy_src == model::dflash::LinearCopySource::ReanchoredSam {
+                    df.copy_survivals.reanchor_draft_cap(base_k)
+                } else if df.copy_survivals.allow_burst31(
+                    copy_src,
+                    match_len,
+                    df.sam_draft_buf.len(),
+                ) && burst_sam_max_draft >= 24
+                {
+                    24
+                } else {
+                    base_k
+                };
+                let k = df.sam_draft_buf.len().min(max_k);
                 for i in 0..k {
                     vtoks[1 + i] = df.sam_draft_buf[i] as i32;
                     parents[1 + i] = i as i32;
                 }
                 let mut surv = [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
-                let slen = df
+                let slen = if df
                     .copy_survivals
-                    .fill_survivals(copy_src, match_len, k, &mut surv);
+                    .is_high_confidence_exact(copy_src, match_len)
+                {
+                    0
+                } else {
+                    df.copy_survivals
+                        .fill_survivals(copy_src, match_len, k, &mut surv)
+                };
                 (
                     model::dflash::DraftArm::LinearCopy,
                     k,
@@ -3942,27 +3970,18 @@ impl Qwen4Engine {
         let planned_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let active_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
         let total_layers = qwen4exp::qwen4_experts::LAYERS;
-        let surv_at_active = if n_active < n && n_active < surv_len {
-            surv_arr[n_active]
-        } else {
-            1.0
-        };
-        let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
-            n,
-            n_active,
-            surv_at_active,
-            true,
-            total_layers,
-        );
-        self.spec_cost.observe_verify_tree_with_drop(
-            n,
-            n_active,
-            planned_sibs,
-            active_sibs,
-            drop_layer,
-            total_layers,
-            verify_s * 1e3,
-        );
+        let drop_layer = self.ctx.drop_layer().min(total_layers);
+        if n <= model::dflash::SPEC_TREE_MAX_VERIFY {
+            self.spec_cost.observe_verify_tree_with_drop(
+                n,
+                n_active,
+                planned_sibs,
+                active_sibs,
+                drop_layer,
+                total_layers,
+                verify_s * 1e3,
+            );
+        }
         if used_neural && n >= 2 {
             let mut path_u = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
             for r in 0..commit_m {
@@ -7528,12 +7547,12 @@ mod tests {
         // Historical line with 4-space indent (20) followed by continuation + another 4-space indent.
         let hist = [
             20, 400, 401, 402, 403, 404, 20, 405, 406, 407, 408, 409,
-            // Edited line with 8-space indent (24): `[24, 400, 401]` (anchor = 402)
-            999, 24, 400, 401,
+            // Edited line with 8-space indent (24): `[24, 400, 401, 402]` (anchor = 403, 5-token match)
+            999, 24, 400, 401, 402,
         ];
         live_sam.extend_slice(&hist);
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
-        let tlen = build_workspace_sam_tail(live_sam.tokens(), 402, &mut tail_buf);
+        let tlen = build_workspace_sam_tail(live_sam.tokens(), 403, &mut tail_buf);
         let mut out = Vec::new();
         let hit = try_sam_bypass_reanchored(
             &live_sam,
@@ -7541,19 +7560,19 @@ mod tests {
             None,
             &indent_tbl,
             &tail_buf[..tlen],
-            402,
+            403,
             5,
             6,
             8,
             &mut out,
         );
         assert!(
-            matches!(hit, Some((model::dflash::LinearCopySource::ReanchoredSam, ml, false)) if ml >= 4),
+            matches!(hit, Some((model::dflash::LinearCopySource::ReanchoredSam, ml, false)) if ml >= 5),
             "indent re-anchor must fire in Qwen4 SAM bypass: {hit:?}"
         );
         assert_eq!(
             out,
-            vec![403, 404, 24, 405, 406, 407, 408, 409],
+            vec![404, 24, 405, 406, 407, 408, 409, 999],
             "next-line indent must remap 20 -> 24"
         );
 
@@ -7604,5 +7623,58 @@ mod tests {
             "blended effective width 8 must record observation"
         );
         assert!(!qcost2.inner().has_plain_obs());
+    }
+
+    #[test]
+    fn v0513_1b_1c_qwen4_reanchor_min5_and_high_conf_exact_copy() {
+        let indent_tbl = model::dflash::IndentReanchorTable::from_encoder(|s| match s {
+            " " => Some(19),
+            "\n    " => Some(20),
+            "\n        " => Some(24),
+            _ => None,
+        });
+        assert!(
+            !indent_tbl.is_indent(19),
+            "single space must be excluded from Qwen4 IndentReanchorTable"
+        );
+
+        let mut live_sam = model::dflash::SuffixAutomaton::new();
+        // Historical `[20, 400, 20, 401, 402, 403, 404, 405, 406]`; edited tail `[24, 400, 24]` + anchor `401`:
+        // - Exact LiveSam only matches `[401]` (len 1 < min_match=3 -> misses).
+        // - Shifted indent matches `[20, 400, 20, 401]` (len 4 < reanchor_live_min=5 -> MUST reject!).
+        live_sam.extend_slice(&[20, 400, 20, 401, 402, 403, 404, 405, 406, 999, 24, 400, 24]);
+        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+        let tlen4 = build_workspace_sam_tail(live_sam.tokens(), 401, &mut tail_buf);
+        let mut out = Vec::new();
+        // Even in `:fast` mode (`min_match = 3`), live re-anchor MUST NOT fire below 5 tokens!
+        let short_hit = try_sam_bypass_reanchored(
+            &live_sam,
+            true,
+            None,
+            &indent_tbl,
+            &tail_buf[..tlen4],
+            401,
+            3,
+            4,
+            15,
+            &mut out,
+        );
+        assert!(
+            short_hit.is_none(),
+            "4-token shifted indent match must be rejected (reanchor_live_min >= 5): {short_hit:?}"
+        );
+
+        // High-confidence exact copy detection for Qwen4 `surv_len = 0` fast path (Fix 1C).
+        let mut est = model::dflash::CopySurvivalEstimator::new();
+        assert!(est.is_high_confidence_exact(model::dflash::LinearCopySource::LiveSam, 8));
+        assert!(est.is_high_confidence_exact(model::dflash::LinearCopySource::WorkspaceSam, 8));
+        assert!(est.is_high_confidence_exact(model::dflash::LinearCopySource::ToolJump, 8));
+        assert!(!est.is_high_confidence_exact(model::dflash::LinearCopySource::LiveSam, 5));
+        assert!(!est.is_high_confidence_exact(model::dflash::LinearCopySource::ReanchoredSam, 12));
+        // After 2 full accepts, even shorter exact matches qualify; ReanchoredSam stays capped to 8 until proven.
+        assert_eq!(est.reanchor_draft_cap(15), 8);
+        est.observe(model::dflash::LinearCopySource::LiveSam, 15, 15);
+        est.observe(model::dflash::LinearCopySource::LiveSam, 15, 15);
+        assert!(est.is_high_confidence_exact(model::dflash::LinearCopySource::LiveSam, 5));
     }
 }

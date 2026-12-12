@@ -1386,6 +1386,16 @@ impl NpuCtx {
         b.be.alloc(session, bytes)
     }
 
+    /// Allocate (or return the cached) 4 KiB `OXN_OP_BATCH` command-list buffer for `session`,
+    /// sharing one FastRPC slot across `NpuCtx::run`, `NpuCtx::run_swiglu_and_down`, and callers.
+    pub fn alloc_batch_cmd_buf(&self, session: usize) -> Result<Buf, String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        b.batch_cmd_buf(session)
+    }
+
     /// Release the most recently allocated auxiliary buffer in `buf.session` (`slot == nbuf - 1`)
     /// so multi-buffer staging sequences can roll back cleanly without leaking IOVA or slots.
     pub fn free_aux_buf(&self, buf: Buf) -> Result<(), String> {
@@ -1637,6 +1647,7 @@ impl NpuCtx {
             k,
             DenseWFmt::from(fmt),
             preferred_session,
+            1,
             |dst, kc, c, ot0, threads, cpus| {
                 pack_blob(dst, fmt, q8, o, k, kc, perm, c, ot0, threads, cpus)
             },
@@ -1663,7 +1674,13 @@ impl NpuCtx {
         rows: &dyn WeightRows,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
-        self.add_linear_rows_inner(name, rows, preferred_session, Some(wfmt::w8a8_env_config()))
+        self.add_linear_rows_inner(
+            name,
+            rows,
+            preferred_session,
+            Some(wfmt::w8a8_env_config()),
+            1,
+        )
     }
 
     /// Like [`Self::add_linear_rows_on_session`], defaulting to safe 3-pass exact 24-bit W8A8
@@ -1680,6 +1697,7 @@ impl NpuCtx {
             rows,
             preferred_session,
             Some(wfmt::w8a8_env_config_default_safe()),
+            1,
         )
     }
 
@@ -1691,7 +1709,19 @@ impl NpuCtx {
         rows: &dyn WeightRows,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
-        self.add_linear_rows_inner(name, rows, preferred_session, None)
+        self.add_linear_rows_inner(name, rows, preferred_session, None, 1)
+    }
+
+    /// Like [`Self::add_linear_rows_w8_on_session`], aligning multi-slab output splits to
+    /// multiples of `part_align_nt` 32-row output tiles when possible (for `OXN_GF_SWIGLU`).
+    pub fn add_linear_rows_w8_on_session_aligned(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        preferred_session: Option<usize>,
+        part_align_nt: usize,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_rows_inner(name, rows, preferred_session, None, part_align_nt)
     }
 
     fn add_linear_rows_inner(
@@ -1700,6 +1730,7 @@ impl NpuCtx {
         rows: &dyn WeightRows,
         preferred_session: Option<usize>,
         w8a8_cfg: Option<wfmt::W8a8Config>,
+        part_align_nt: usize,
     ) -> Result<Option<NpuLinear>, String> {
         let (o, k) = rows.shape();
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
@@ -1729,6 +1760,7 @@ impl NpuCtx {
             k,
             DenseWFmt::from(fmt),
             preferred_session,
+            part_align_nt,
             |dst, kc, c, ot0, threads, cpus| {
                 pack_rows_blob(dst, fmt, rows, k, kc, c, ot0, threads, cpus)
             },
@@ -1757,6 +1789,30 @@ impl NpuCtx {
         k: usize,
         fmt: DenseWFmt,
         preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_native_quant_on_session_aligned(
+            name,
+            packed,
+            o,
+            k,
+            fmt,
+            preferred_session,
+            1,
+        )
+    }
+
+    /// Like [`Self::add_linear_native_quant_on_session`], aligning multi-slab output splits to
+    /// multiples of `part_align_nt` 32-row output tiles when possible (for `OXN_GF_SWIGLU`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_linear_native_quant_on_session_aligned(
+        &mut self,
+        name: &str,
+        packed: &[u8],
+        o: usize,
+        k: usize,
+        fmt: DenseWFmt,
+        preferred_session: Option<usize>,
+        part_align_nt: usize,
     ) -> Result<Option<NpuLinear>, String> {
         if !fmt.is_native_quant() {
             return Err(format!("npu: {name}: {fmt:?} is not a native quant format"));
@@ -1794,6 +1850,7 @@ impl NpuCtx {
             k,
             fmt,
             preferred_session,
+            part_align_nt,
             |dst, kc, chunk, ot0, _threads, _cpus| {
                 let dst_strip = fmt.strip_bytes(kc);
                 let nt = dst.len() / dst_strip;
@@ -1868,6 +1925,7 @@ impl NpuCtx {
             k,
             fmt,
             preferred_session,
+            1,
             |dst, kc, chunk, ot0, threads, cpus| {
                 pack_w8a8_rows_blob(
                     dst,
@@ -1885,6 +1943,216 @@ impl NpuCtx {
         )
     }
 
+    fn compute_output_parts(
+        ntile_o: usize,
+        strip: usize,
+        max_blob: usize,
+        part_align_nt: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut nt_max = (max_blob / strip).min(ntile_o);
+        if nt_max < ntile_o && part_align_nt > 1 && nt_max >= part_align_nt {
+            nt_max = (nt_max / part_align_nt) * part_align_nt;
+        }
+        (0..ntile_o)
+            .step_by(nt_max)
+            .map(|ot0| (ot0, nt_max.min(ntile_o - ot0)))
+            .collect()
+    }
+
+    fn blobs_fit_existing(s: &Session, blob_lens: &[usize]) -> bool {
+        if blob_lens.is_empty() {
+            return true;
+        }
+        let mut sim: Vec<usize> = s.weights.iter().map(|w| w.used).collect();
+        for &len in blob_lens {
+            match s
+                .weights
+                .iter()
+                .enumerate()
+                .position(|(wi, w)| align_up(sim[wi]) + len <= w.buf.len)
+            {
+                Some(wi) => sim[wi] = align_up(sim[wi]) + len,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Exact byte lengths of each weight blob that `place_linear_fmt` will reserve for `(o, k, fmt)`.
+    /// Returns `None` if the shape is unsupported (stays on CPU) or overflows.
+    pub fn linear_blob_lens(
+        &self,
+        o: usize,
+        k: usize,
+        fmt: DenseWFmt,
+        part_align_nt: usize,
+    ) -> Option<Vec<usize>> {
+        if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
+            return None;
+        }
+        if fmt.is_native_quant() && (k % 256 != 0 || !self.supports_gemm_native_quant()) {
+            return None;
+        }
+        k.checked_mul(o)?.checked_mul(2)?;
+        let kc = self.kc_for(k);
+        if fmt.is_native_quant() && kc % 256 != 0 {
+            return None;
+        }
+        if let DenseWFmt::W8A8 { k_blk, .. } = fmt {
+            if k_blk == 0
+                || k_blk % 64 != 0
+                || k_blk > crate::W8A8_MAX_K_BLK
+                || k % k_blk as usize != 0
+                || kc % k_blk as usize != 0
+                || !self.supports_w8a8()
+            {
+                return None;
+            }
+        }
+        let nchunks = k / kc;
+        let strip = fmt.strip_bytes(kc);
+        let ntile_o = o / 32;
+        nchunks.checked_mul(ntile_o)?.checked_mul(strip)?;
+        let max_blob = self.max_blob_bytes();
+        if strip > max_blob {
+            return None;
+        }
+        let parts = Self::compute_output_parts(ntile_o, strip, max_blob, part_align_nt);
+        let mut lens = Vec::with_capacity(nchunks * parts.len());
+        for _ in 0..nchunks {
+            for &(_, nt) in &parts {
+                lens.push(nt * strip);
+            }
+        }
+        Some(lens)
+    }
+
+    /// Atomically select and pre-reserve weight slabs on a single session so EVERY blob in
+    /// `blob_lens` fits on that session without cross-session spilling (e.g. guaranteeing
+    /// `gate_up.session == down.session` for `OXN_GF_SWIGLU` or whole-block co-location).
+    ///
+    /// Rolls back newly allocated slabs via [`Backend::free_last`] if a candidate session hits
+    /// FastRPC/IOVA capacity mid-group, then tries the next candidate session.
+    pub fn reserve_session_for_blobs(
+        &mut self,
+        preferred_session: Option<usize>,
+        blob_lens: &[usize],
+    ) -> Result<Option<usize>, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        if blob_lens.is_empty() {
+            return Ok(preferred_session);
+        }
+        let total_bytes = blob_lens
+            .iter()
+            .try_fold(0usize, |acc, &b| acc.checked_add(b))
+            .ok_or_else(|| "npu: group blob size overflow".to_string())?;
+        let cap = self.cfg.budget_bytes / self.sess.len();
+        let mut cand_sessions: Vec<usize> = self
+            .sess
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| total_bytes <= cap.saturating_sub(s.weight_bytes))
+            .map(|(i, _)| i)
+            .collect();
+        cand_sessions.sort_by_key(|&i| {
+            let s = &self.sess[i];
+            let not_pref = usize::from(preferred_session != Some(i));
+            let blocked = usize::from(s.alloc_full && !Self::blobs_fit_existing(s, blob_lens));
+            let tie = if preferred_session.is_some() {
+                i
+            } else {
+                s.weight_bytes
+            };
+            (blocked, not_pref, tie)
+        });
+        if cand_sessions.is_empty() {
+            return Ok(None);
+        }
+        let mut last_alloc_err: Option<String> = None;
+        'session_try: for &session in &cand_sessions {
+            let mut be = self.backend.lock().expect("npu backend");
+            let s = &mut self.sess[session];
+            let saved_slab = s.weight_slab_bytes;
+            let mut sim_used: Vec<(usize, usize)> =
+                s.weights.iter().map(|w| (w.used, w.buf.len)).collect();
+            let mut newly_allocated = 0usize;
+            let mut failed: Option<(String, usize)> = None;
+            for &len in blob_lens {
+                let fit = sim_used
+                    .iter()
+                    .position(|&(u, cap_len)| align_up(u) + len <= cap_len);
+                if let Some(wi) = fit {
+                    sim_used[wi].0 = align_up(sim_used[wi].0) + len;
+                    continue;
+                }
+                if s.alloc_full {
+                    failed = Some((
+                        format!("npu: session {session} weight mappings exhausted"),
+                        16 << 20,
+                    ));
+                    break;
+                }
+                let min_slab = align_up_page(len)
+                    .max(16 << 20)
+                    .next_power_of_two()
+                    .min(WEIGHT_BYTES);
+                let mut slab = s.weight_slab_bytes.max(min_slab).min(WEIGHT_BYTES);
+                let mut got = None;
+                let mut err_msg = String::new();
+                loop {
+                    match be.be.alloc(session, slab) {
+                        Ok(buf) => {
+                            s.weight_slab_bytes = slab;
+                            got = Some(buf);
+                            break;
+                        }
+                        Err(e) => {
+                            err_msg = e;
+                            if slab <= min_slab {
+                                break;
+                            }
+                            slab = (slab / 2).max(min_slab);
+                        }
+                    }
+                }
+                match got {
+                    Some(buf) => {
+                        s.weights.push(WeightBuf { buf, used: 0 });
+                        sim_used.push((len, buf.len));
+                        newly_allocated += 1;
+                    }
+                    None => {
+                        failed = Some((err_msg, min_slab));
+                        break;
+                    }
+                }
+            }
+            if let Some((err_msg, min_slab)) = failed {
+                let had_new = newly_allocated > 0;
+                while newly_allocated > 0 {
+                    newly_allocated -= 1;
+                    if let Some(wb) = s.weights.pop() {
+                        if be.be.free_last(wb.buf).is_err() {
+                            s.weights.push(wb);
+                            break;
+                        }
+                    }
+                }
+                s.weight_slab_bytes = saved_slab;
+                if !had_new && min_slab <= (16 << 20) {
+                    s.alloc_full = true;
+                }
+                last_alloc_err = Some(err_msg);
+                continue 'session_try;
+            }
+            return Ok(Some(session));
+        }
+        Err(last_alloc_err.unwrap_or_else(|| "npu: weight mappings exhausted".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn place_linear_fmt(
         &mut self,
         name: &str,
@@ -1892,6 +2160,7 @@ impl NpuCtx {
         k: usize,
         fmt: DenseWFmt,
         preferred_session: Option<usize>,
+        part_align_nt: usize,
         mut pack: impl FnMut(&mut [u8], usize, usize, usize, usize, &[usize]) -> Result<usize, String>,
     ) -> Result<Option<NpuLinear>, String> {
         if self.packing_failed {
@@ -1912,6 +2181,14 @@ impl NpuCtx {
         if strip > max_blob {
             return Err(format!("npu: {name}: one {fmt:?} strip of {strip} bytes (kc {kc}) does not fit max_blob_bytes {max_blob}"));
         }
+        // output parts: (first output tile, tiles), in order
+        let parts = Self::compute_output_parts(ntile_o, strip, max_blob, part_align_nt);
+        let mut blob_lens = Vec::with_capacity(nchunks * parts.len());
+        for _ in 0..nchunks {
+            for &(_, nt) in &parts {
+                blob_lens.push(nt * strip);
+            }
+        }
         let cap = self.cfg.budget_bytes / self.sess.len();
         let mut cand_sessions: Vec<usize> = self
             .sess
@@ -1923,23 +2200,17 @@ impl NpuCtx {
         cand_sessions.sort_by_key(|&i| {
             let s = &self.sess[i];
             let not_pref = usize::from(preferred_session != Some(i));
-            let is_full = usize::from(s.alloc_full);
+            let blocked = usize::from(s.alloc_full && !Self::blobs_fit_existing(s, &blob_lens));
             let tie = if preferred_session.is_some() {
                 i
             } else {
                 s.weight_bytes
             };
-            (is_full, not_pref, tie)
+            (blocked, not_pref, tie)
         });
         if cand_sessions.is_empty() {
             return self.stay_on_cpu();
         }
-        let nt_max = (max_blob / strip).min(ntile_o);
-        // output parts: (first output tile, tiles), in order
-        let parts: Vec<(usize, usize)> = (0..ntile_o)
-            .step_by(nt_max)
-            .map(|ot0| (ot0, nt_max.min(ntile_o - ot0)))
-            .collect();
         let threads = self.pack_threads();
         self.packing_failed = true; // cleared only after all allocations and workers succeed
         let t_pack = Instant::now();
@@ -4089,6 +4360,7 @@ mod tests {
                 &rows,
                 None,
                 Some(wfmt::parse_w8a8_env_default_safe(None)),
+                1,
             )
             .unwrap()
             .unwrap();
@@ -4106,6 +4378,7 @@ mod tests {
                 &rows,
                 None,
                 Some(wfmt::parse_w8a8_env_default_safe(Some("0"))),
+                1,
             )
             .unwrap()
             .unwrap();
@@ -4669,5 +4942,120 @@ mod tests {
             ref_rows, got_rows,
             "fused swiglu+down must match unfused bit-exact"
         );
+    }
+
+    #[test]
+    fn swiglu_aligned_split_avoids_chunk_straddle_and_shares_batch_cmd_slot() {
+        // K = 128, FF = 384 (3 K-chunks of dn_kc = 128 -> chunk_nt = (2*128)/32 = 8 tiles).
+        // gate+up has O = 768 -> 24 output tiles. W8 strip at K = 128 is 4 * 1088 = 4352 B.
+        // Pick max_blob = 19 * 4352 (fits 19 tiles unaligned -> splits [0..19, 19..24], which
+        // straddles chunk 2 [16..24]!). With part_align_nt = 8, splits align cleanly to
+        // [0..16, 16..24] so every down K-chunk stays inside a single gate+up blob!
+        let (t, k, ff) = (32usize, 128usize, 384usize);
+        let strip = DenseWFmt::W8.strip_bytes(k);
+        let max_blob = 19 * strip;
+        let emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        let mut ctx = NpuCtx::new(
+            Box::new(emu),
+            NpuConfig {
+                kc_max: 128,
+                max_blob_bytes: max_blob,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..emu_cfg(256 << 20, 1, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        // Pre-allocate shared batch cmd buf and verify reuse returns the exact same slot.
+        let cmd0 = ctx.alloc_batch_cmd_buf(0).unwrap();
+        let cmd1 = ctx.alloc_batch_cmd_buf(0).unwrap();
+        assert_eq!(cmd0.slot, cmd1.slot);
+
+        let mut r = Rng(0x2026_0513_cafe_1234);
+        let o_gu = 2 * ff;
+        let q8_gu = random_q8(&mut r, o_gu, k);
+        let q8_dn = random_q8(&mut r, k, ff);
+
+        struct Q8Rows<'a> {
+            q8: &'a [u8],
+            o: usize,
+            k: usize,
+        }
+        impl WeightRows for Q8Rows<'_> {
+            fn shape(&self) -> (usize, usize) {
+                (self.o, self.k)
+            }
+            fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+                let nb = self.k / 32;
+                for (i, out) in dst.chunks_exact_mut(32).enumerate() {
+                    let b = &self.q8[(row * nb + i) * 34..][..34];
+                    let d = tiles::half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                    for (v, &q) in out.iter_mut().zip(&b[2..]) {
+                        *v = d * (q as i8) as f32;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let gu_rows = Q8Rows {
+            q8: &q8_gu,
+            o: o_gu,
+            k,
+        };
+        let dn_rows = Q8Rows {
+            q8: &q8_dn,
+            o: k,
+            k: ff,
+        };
+        // Unaligned split produces [0..19, 19..24] (straddles [16..24]).
+        let unaligned = ctx
+            .add_linear_rows_w8_on_session("gu_unaligned", &gu_rows, Some(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unaligned
+                .blobs
+                .iter()
+                .map(|b| (b.ot0, b.nt))
+                .collect::<Vec<_>>(),
+            vec![(0, 19), (19, 5)]
+        );
+
+        // Aligned split with part_align_nt = 8 produces [0..16, 16..24]!
+        let lin_gu = ctx
+            .add_linear_rows_w8_on_session_aligned("gu_aligned", &gu_rows, Some(0), 8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lin_gu
+                .blobs
+                .iter()
+                .map(|b| (b.ot0, b.nt))
+                .collect::<Vec<_>>(),
+            vec![(0, 16), (16, 8)]
+        );
+        let lin_dn = ctx
+            .add_linear_rows_w8_on_session("dn", &dn_rows, Some(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lin_dn.kc, 128);
+        assert_eq!(lin_dn.k / lin_dn.kc, 3);
+
+        // Execute `run_swiglu_and_down` end-to-end on the aligned multi-blob W8 pair!
+        let x_f32: Vec<f32> = (0..t * k)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 4e-4)
+            .collect();
+        let x_act = ctx.act_zero_pad(0, 0, t, lin_gu.k, lin_gu.kc).unwrap();
+        for m in 0..t {
+            unsafe { x_act.put(m, 0, &x_f32[m * k..(m + 1) * k]) };
+        }
+        let mid_act = ctx.act_zero_pad(0, 1, t, lin_dn.k, lin_dn.kc).unwrap();
+        let out = ctx
+            .run_swiglu_and_down(&lin_gu, &lin_dn, &x_act, &mid_act)
+            .unwrap();
+        let mut row = vec![0f32; k];
+        unsafe { out.row(0, 0, &mut row) };
+        assert!(row.iter().all(|v| v.is_finite()));
     }
 }

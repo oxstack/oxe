@@ -311,11 +311,11 @@ static void fg_gdn_replay_two_bank_path(fg_ctx * c, const int32_t * path, int m,
         const size_t state_elems = (size_t) (S_v * S_v);
         const float * st_in = c->gdn_bank_ptr(il, src_bank) + (size_t) h * state_elems;
         float * st_out = c->gdn_bank_ptr(il, dst_bank) + (size_t) h * state_elems;
-        if (m <= 16 && S_v <= 128) {
-            const float * k_ptrs[16];
-            const float * v_ptrs[16];
-            float g_vals[16];
-            float b_vals[16];
+        if (m <= FG_GRAPH_SLOTS && S_v <= 128) {
+            const float * k_ptrs[FG_GRAPH_SLOTS];
+            const float * v_ptrs[FG_GRAPH_SLOTS];
+            float g_vals[FG_GRAPH_SLOTS];
+            float b_vals[FG_GRAPH_SLOTS];
             for (int r = 0; r < m; ++r) {
                 const int t = path ? path[r] : r;
                 k_ptrs[r] = pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) hk) * (size_t) S_v;
@@ -362,11 +362,11 @@ static void fg_gdn_commit_two_bank(fg_ctx * c, int m, int src_bank, int dst_bank
         const size_t state_elems = (size_t) (S_v * S_v);
         const float * st_in = c->gdn_bank_ptr(il, src_bank) + (size_t) h * state_elems;
         float * st_out = c->gdn_bank_ptr(il, dst_bank) + (size_t) h * state_elems;
-        if (m <= 16 && S_v <= 128) {
-            const float * k_ptrs[16];
-            const float * v_ptrs[16];
-            float g_vals[16];
-            float b_vals[16];
+        if (m <= FG_GRAPH_SLOTS && S_v <= 128) {
+            const float * k_ptrs[FG_GRAPH_SLOTS];
+            const float * v_ptrs[FG_GRAPH_SLOTS];
+            float g_vals[FG_GRAPH_SLOTS];
+            float b_vals[FG_GRAPH_SLOTS];
             for (int r = 0; r < m; ++r) {
                 k_ptrs[r] = pq.k.data() + ((size_t) r * (size_t) H_k + (size_t) hk) * (size_t) S_v;
                 v_ptrs[r] = pq.v.data() + ((size_t) r * (size_t) H_v + (size_t) h) * (size_t) S_v;
@@ -2486,6 +2486,51 @@ int fg_selftest_compact_idx(int nth) {
             }
             if (!(dl16 < 1e-3 && dl16_post < 1e-3)) {
                 std::fprintf(stderr, "fg_selftest_compact_idx FAIL T=16 tree dl16=%.3e dl16_post=%.3e\n", dl16, dl16_post);
+                ok = false;
+            }
+
+            // Burst-24 (`T = 25`) linear verify -> commit(21) -> follow-up decode parity against T=1!
+            // Exercises `FG_GRAPH_SLOTS = 25`, 32-bit `u_mask` (bits 16..24), 16-lane `acc03/acc47`
+            // sub-tiling, `IK_RING = 32` (`3 + 25 = 28 <= 32`), and `fg_ctx_drop_layer == shape.layers`.
+            const int32_t lin25[25] = {
+                7, 17, 23, 31, 41, 47, 59, 67, 73, 83, 97, 103, 109,
+                127, 131, 139, 151, 163, 173, 181, 191, 197, 211, 223, 229
+            };
+            std::vector<float> l25_all(25 * (size_t) N_VOCAB);
+            std::vector<float> h25_all(25 * (size_t) HC_DIM);
+            if (fg_verify(ctx_tree, lin25, 25, nth, l25_all.data(), h25_all.data()) != 0 ||
+                fg_ctx_drop_layer(ctx_tree) != (int) ctx_tree->m->shape.layers ||
+                fg_commit(ctx_tree, 21) != 0) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL T=25 Burst-24 verify/commit drop_layer=%d\n",
+                             fg_ctx_drop_layer(ctx_tree));
+                ok = false;
+            }
+            if (count_live_verify_meta(ctx_tree) != 1) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL live_verify_meta=%d after T=25\n",
+                             count_live_verify_meta(ctx_tree));
+                ok = false;
+            }
+            double dl25 = 0.0;
+            for (int i = 0; i < 21; ++i) {
+                if (fg_decode(ctx_seq, &lin25[i], 1, nth, ls_out.data(), nullptr) != 0) ok = false;
+                const float * got = l25_all.data() + (size_t) i * N_VOCAB;
+                for (size_t j = 0; j < (size_t) N_VOCAB; ++j) {
+                    const double d = std::fabs((double) got[j] - (double) ls_out[j]);
+                    if (d > dl25) dl25 = d;
+                }
+            }
+            const int32_t follow25 = 233;
+            if (fg_decode(ctx_tree, &follow25, 1, nth, lt_out.data(), nullptr) != 0 ||
+                fg_decode(ctx_seq, &follow25, 1, nth, ls_out.data(), nullptr) != 0) {
+                ok = false;
+            }
+            double dl25_post = 0.0;
+            for (size_t j = 0; j < (size_t) N_VOCAB; ++j) {
+                const double d = std::fabs((double) lt_out[j] - (double) ls_out[j]);
+                if (d > dl25_post) dl25_post = d;
+            }
+            if (!(dl25 < 1e-3 && dl25_post < 1e-3)) {
+                std::fprintf(stderr, "fg_selftest_compact_idx FAIL T=25 Burst-24 dl25=%.3e dl25_post=%.3e\n", dl25, dl25_post);
                 ok = false;
             }
         }

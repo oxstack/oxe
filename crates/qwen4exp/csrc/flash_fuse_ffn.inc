@@ -71,12 +71,12 @@ __attribute__((noinline)) static void fuse_scale_inplace(float * a, float s, int
 // (or when the weight is 8x8/4x8 i8mm repacked and nt <= FG_GRAPH_SLOTS).
 static bool fuse_matvec_ok(const ggml_tensor * w, int64_t nt, bool exact = false) {
     if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
-        return nt >= 1 && nt <= 16;
+        return nt >= 1 && nt <= FG_GRAPH_SLOTS;
     }
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     if (!tr || !tr->vec_dot || !tr->from_float) return false;
     if (w->nb[0] != ggml_type_size(w->type)) return false;
-    if (exact) return nt >= 1 && nt <= 16;
+    if (exact) return nt >= 1 && nt <= FG_GRAPH_SLOTS;
     return tr->nrows == 1 || (nt % 2) == 1;
 }
 
@@ -657,14 +657,14 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     char * q = base + L.o_q;
     const size_t qs = ggml_row_size(vdt, embd);
 
-    // Lever B: Layer-adaptive + batch-aware MoE expert pruning ONLY for decode/verify (`nt_full <= 16`)
-    // on contexts wired with streaming routed experts (`bar->tap_ctx != nullptr`, NEVER prefill `nt > 16`
-    // and NEVER `repack_moe_op` MTP blk.40!). Edge layers (`0..edge_first` and `n_layers - edge_last..`)
-    // stay at full k=8 (0 pruning).
+    // Lever B: Layer-adaptive + batch-aware MoE expert pruning ONLY for actual decode (`vmode==0, nt==1`)
+    // or speculative verification (`vmode==1, nt <= FG_GRAPH_SLOTS`, e.g. Burst-24) on contexts wired
+    // with streaming routed experts (`bar->tap_ctx != nullptr && allow_fast_decode`, NEVER prompt prefill
+    // of any width and NEVER `repack_moe_op` MTP blk.40!). Edge layers stay at full k=8 (0 pruning).
     float prune_tau = 0.0f;
     float prune_tau_solo = 0.0f;
     int prune_min_k = 0;
-    if (nt_full <= 16 && bar && bar->tap_ctx) {
+    if (nt_full <= FG_GRAPH_SLOTS && bar && bar->tap_ctx && ((const fg_ctx *) bar->tap_ctx)->allow_fast_decode) {
         const fg_ctx * pctx = (const fg_ctx *) bar->tap_ctx;
         const int il = bar->layer_idx;
         const int n_layers = (pctx->m && pctx->m->shape.layers > 0) ? (int) pctx->m->shape.layers : (int) N_LAYER;

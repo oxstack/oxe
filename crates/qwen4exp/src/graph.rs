@@ -282,6 +282,8 @@ kernel_decls! {
     fn fg_ctx_set_verify_survival(c: *mut FgCtx, surv: *const f32, n: c_int);
     fn fg_ctx_active_lanes(c: *const FgCtx) -> c_int;
     fn fg_ctx_active_lanes_ptr(c: *mut FgCtx) -> *mut i32;
+    fn fg_ctx_drop_layer(c: *const FgCtx) -> c_int;
+    fn fg_ctx_drop_layer_ptr(c: *mut FgCtx) -> *mut i32;
     fn fg_ctx_lane_surv_ptr(c: *const FgCtx) -> *const f32;
     fn fg_ctx_lane_drop_enabled_ptr(c: *const FgCtx) -> *const u8;
     fn fg_selftest_repack(nth: c_int) -> c_int;
@@ -1515,6 +1517,20 @@ impl GraphCtx {
     pub fn active_lanes(&self) -> usize {
         // SAFETY: valid context.
         unsafe { fg_ctx_active_lanes(self.c).max(0) as usize }
+    }
+
+    /// Exact transformer layer index where mid-verify lane dropping first shrank `active_lanes`
+    /// during the last verify call, or `LAYERS` (`shape.layers`) if no mid-verify shrink occurred
+    /// (including when Two-Wave `Head` skipped Wave B at the final head).
+    pub fn drop_layer(&self) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_drop_layer(self.c).max(0) as usize }
+    }
+
+    /// Raw atomic pointer to `fg_ctx::drop_layer` for direct `Qwen4Experts` mid-verify wiring.
+    pub fn drop_layer_ptr(&mut self) -> *mut i32 {
+        // SAFETY: valid context; pointer remains stable for the lifetime of `self`.
+        unsafe { fg_ctx_drop_layer_ptr(self.c) }
     }
 
     /// Raw pointers for wiring `Qwen4Experts` mid-verify lane dropping directly to this `GraphCtx`.

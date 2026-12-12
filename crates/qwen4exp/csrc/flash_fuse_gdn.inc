@@ -76,7 +76,7 @@
 
 namespace {
 
-constexpr int64_t GDN_MAX_TOK = 16;         // scratch sized for this many tokens
+constexpr int64_t GDN_MAX_TOK = FG_GRAPH_SLOTS;         // scratch sized for this many tokens
 constexpr int64_t GDN_MAX_NT = GDN_MAX_TOK; // matvec routing (repacked up to 16 lanes in chunks of 8)
 constexpr int64_t GDN_QK = SSM_D * SSM_KH;  // 2048: q (and k) width inside the conv output
 constexpr int64_t GDN_V = SSM_D * SSM_VH;   // 6144: v width, z width, gated-output width

@@ -219,6 +219,9 @@ impl Backend for BoundedBackend {
     fn supports_moe_ffn_q6k(&mut self) -> bool {
         self.inner.supports_moe_ffn_q6k()
     }
+    fn supports_moe_ffn_gather_rows(&mut self) -> bool {
+        self.inner.supports_moe_ffn_gather_rows()
+    }
     fn hc_chain(&mut self, s: usize, a: &oxn::HcChainArgs) -> Result<oxn::GemmStats, String> {
         self.inner.hc_chain(s, a)
     }
@@ -1225,7 +1228,9 @@ pub struct Qwen4NpuPrefill {
     n_trunk_layers: usize,
     act_bytes: usize,
     out_bytes: usize,
+    vtcm_bytes: u32,
     moe_slab_supported: bool,
+    moe_gather_rows_supported: bool,
     hc_chain_supported: bool,
     hc_pre_gated_supported: bool,
     hc_swiglu_supported: bool,
@@ -1482,6 +1487,7 @@ impl Qwen4NpuPrefill {
         max_blob_bytes: usize,
     ) -> Result<Box<Self>, String> {
         let ns = backend.sessions();
+        let vtcm_bytes = backend.vtcm_bytes();
         let pd_usage = Arc::new(PdUsage::new(ns));
         let bounded = Box::new(BoundedBackend {
             inner: backend,
@@ -1850,6 +1856,7 @@ impl Qwen4NpuPrefill {
         }
 
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
+        let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_env = std::env::var("OXE_NPU_HC_PRE_GATED")
             .map(|v| v != "0")
@@ -1896,7 +1903,12 @@ impl Qwen4NpuPrefill {
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         let moe = if moe_env_on && ctx.supports_moe_ffn() {
-            Self::try_alloc_moe_staging_all(&ctx, &pd_usage, moe_slab_supported)
+            Self::try_alloc_moe_staging_all(
+                &ctx,
+                &pd_usage,
+                moe_slab_supported,
+                moe_gather_rows_supported,
+            )
         } else {
             vec![None; ns]
         };
@@ -1926,7 +1938,9 @@ impl Qwen4NpuPrefill {
             n_trunk_layers,
             act_bytes,
             out_bytes,
+            vtcm_bytes,
             moe_slab_supported,
+            moe_gather_rows_supported,
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -2015,6 +2029,7 @@ impl Qwen4NpuPrefill {
         ctx: &NpuCtx,
         _pd_usage: &PdUsage,
         moe_slab_supported: bool,
+        moe_gather_rows_supported: bool,
     ) -> Vec<Option<MoeStaging>> {
         let ns = ctx.sessions();
         // Per-session MoE staging tiers:
@@ -2054,12 +2069,13 @@ impl Qwen4NpuPrefill {
         }
         if !enabled_sessions.is_empty() {
             eprintln!(
-                "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sessions={:?}/{}, {} MiB staging total, fused_xyd={}, zero_copy_slab={})",
+                "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sessions={:?}/{}, {} MiB staging total, fused_xyd={}, zero_copy_slab={}, gather_rows={})",
                 enabled_sessions,
                 ns,
                 total_mib,
                 any_fused,
-                moe_slab_supported
+                moe_slab_supported,
+                moe_gather_rows_supported
             );
         } else {
             eprintln!("qwen4-npu: MoE staging alloc skipped ({last_err}); dense-only NPU");
@@ -2073,7 +2089,7 @@ impl Qwen4NpuPrefill {
         pd_usage: &PdUsage,
         moe_slab_supported: bool,
     ) -> Option<MoeStaging> {
-        Self::try_alloc_moe_staging_all(ctx, pd_usage, moe_slab_supported)
+        Self::try_alloc_moe_staging_all(ctx, pd_usage, moe_slab_supported, false)
             .into_iter()
             .flatten()
             .next()
@@ -2236,6 +2252,19 @@ impl Qwen4NpuPrefill {
         !self.failed.load(Ordering::Acquire)
             && self.moe.iter().any(Option::is_some)
             && self.moe_slab_supported
+    }
+
+    /// True when the loaded accelerator skeleton supports Wave 9 `OXN_MOE_F_GATHER_ROWS`
+    /// DSP-side row-major fp16 gather and MoE staging is active.
+    pub fn supports_moe_ffn_gather_rows(&self) -> bool {
+        !self.failed.load(Ordering::Acquire)
+            && self.moe.iter().any(Option::is_some)
+            && self.moe_gather_rows_supported
+    }
+
+    /// Accelerator VTCM capacity in bytes (queried from the backend at init).
+    pub fn vtcm_bytes(&self) -> u32 {
+        self.vtcm_bytes
     }
 
     /// True when the loaded accelerator skeleton supports `OXN_OP_HC_CHAIN` (in-VTCM `hc_down -> scale*SiLU -> hc_up`).
@@ -2688,6 +2717,7 @@ impl Qwen4NpuPrefill {
             inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
             usage: Arc::clone(&pd_usage),
         });
+        let vtcm_bytes = backend.vtcm_bytes();
         let ctx = NpuCtx::new(
             backend,
             NpuConfig {
@@ -2705,6 +2735,7 @@ impl Qwen4NpuPrefill {
         )
         .unwrap();
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
+        let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
         let hc_swiglu_supported = ctx.supports_hc_swiglu();
@@ -2747,7 +2778,9 @@ impl Qwen4NpuPrefill {
             n_trunk_layers: 1,
             act_bytes: QWEN4_NPU_ACT_BYTES,
             out_bytes: QWEN4_NPU_OUT_BYTES,
+            vtcm_bytes,
             moe_slab_supported,
+            moe_gather_rows_supported,
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -2785,6 +2818,7 @@ impl Qwen4NpuPrefill {
             inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
             usage: Arc::clone(&pd_usage),
         });
+        let vtcm_bytes = backend.vtcm_bytes();
         let ctx = NpuCtx::new(
             backend,
             NpuConfig {
@@ -2802,6 +2836,7 @@ impl Qwen4NpuPrefill {
         )
         .unwrap();
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
+        let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
         let hc_swiglu_supported = ctx.supports_hc_swiglu();
@@ -2841,7 +2876,9 @@ impl Qwen4NpuPrefill {
             n_trunk_layers: 1,
             act_bytes: QWEN4_NPU_MULTI_ACT_BYTES,
             out_bytes: QWEN4_NPU_MULTI_OUT_BYTES,
+            vtcm_bytes,
             moe_slab_supported,
+            moe_gather_rows_supported,
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -5850,7 +5887,9 @@ mod tests {
             n_trunk_layers: 1,
             act_bytes: QWEN4_NPU_ACT_BYTES,
             out_bytes: QWEN4_NPU_OUT_BYTES,
+            vtcm_bytes: 8 << 20,
             moe_slab_supported: false,
+            moe_gather_rows_supported: false,
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
             hc_swiglu_supported: false,
@@ -6094,6 +6133,7 @@ mod tests {
             )
             .unwrap();
             let moe_slab_supported = ctx.supports_moe_ffn_slab();
+            let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
             let hc_chain_supported = ctx.supports_hc_chain();
             let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
             let hc_swiglu_supported = ctx.supports_hc_swiglu();
@@ -6129,7 +6169,9 @@ mod tests {
                 n_trunk_layers: 1,
                 act_bytes: QWEN4_NPU_ACT_BYTES,
                 out_bytes: QWEN4_NPU_OUT_BYTES,
+                vtcm_bytes: 8 << 20,
                 moe_slab_supported,
+                moe_gather_rows_supported,
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -6325,7 +6367,9 @@ mod tests {
             n_trunk_layers: 1,
             act_bytes: QWEN4_NPU_ACT_BYTES,
             out_bytes: QWEN4_NPU_OUT_BYTES,
+            vtcm_bytes: 8 << 20,
             moe_slab_supported: false,
+            moe_gather_rows_supported: false,
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
             hc_swiglu_supported: false,
@@ -6584,7 +6628,9 @@ mod tests {
                 n_trunk_layers: 1,
                 act_bytes: QWEN4_NPU_ACT_BYTES,
                 out_bytes: QWEN4_NPU_OUT_BYTES,
+                vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
+                moe_gather_rows_supported: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -6960,7 +7006,9 @@ mod tests {
                 n_trunk_layers: 1,
                 act_bytes: QWEN4_NPU_ACT_BYTES,
                 out_bytes: QWEN4_NPU_OUT_BYTES,
+                vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
+                moe_gather_rows_supported: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -7679,7 +7727,9 @@ mod tests {
                 n_trunk_layers: 1,
                 act_bytes: QWEN4_NPU_ACT_BYTES,
                 out_bytes: QWEN4_NPU_OUT_BYTES,
+                vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
+                moe_gather_rows_supported: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -8126,7 +8176,7 @@ mod tests {
             .collect();
         assert!(hc_out_buf.iter().all(Option::is_some));
         let slots_before_moe = pd_usage.used_slots(0);
-        let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true);
+        let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true, true);
         assert!(
             moe.iter().all(Option::is_some),
             "all 3 sessions should allocate MoE staging"
@@ -8173,7 +8223,9 @@ mod tests {
             n_trunk_layers: 40,
             act_bytes,
             out_bytes,
+            vtcm_bytes: 8 << 20,
             moe_slab_supported: true,
+            moe_gather_rows_supported: true,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -8487,7 +8539,9 @@ mod tests {
             n_trunk_layers: 40,
             act_bytes: qwen4_npu_act_bytes(ns),
             out_bytes: qwen4_npu_out_bytes(ns),
+            vtcm_bytes: 8 << 20,
             moe_slab_supported: true,
+            moe_gather_rows_supported: true,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -8884,7 +8938,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true);
+            let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true, true);
             assert_eq!(moe.len(), ns);
             for (s, st_opt) in moe.iter().enumerate() {
                 let st = st_opt.expect("MoE staging should allocate");
@@ -8960,7 +9014,9 @@ mod tests {
                 n_trunk_layers: 1,
                 act_bytes: act_b,
                 out_bytes: out_b,
+                vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
+                moe_gather_rows_supported: false,
                 hc_chain_supported: true,
                 hc_pre_gated_supported: true,
                 hc_swiglu_supported: true,

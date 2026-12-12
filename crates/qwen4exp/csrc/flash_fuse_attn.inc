@@ -90,7 +90,7 @@ constexpr int64_t ATN_D = HEAD_D;                    // 256 head dim
 constexpr int64_t ATN_QW = 2 * ATN_D * ATN_NH;       // 12288: wq rows (per head: q 256, then gate 256)
 constexpr int64_t ATN_KW = ATN_D * ATN_NKV;          // 512: wk / wv rows
 constexpr int64_t ATN_QD = ATN_D * ATN_NH;           // 6144: attention output / gate width
-constexpr int64_t ATN_MAX_TOK = 16;                  // scratch sized for this many tokens
+constexpr int64_t ATN_MAX_TOK = FG_GRAPH_SLOTS;                  // scratch sized for this many tokens
 constexpr int64_t ATN_MAX_NT = ATN_MAX_TOK;          // matvec routing (repacked up to 16 lanes in chunks of 8)
 
 static_assert(ATN_QD == 6144 && ATN_KW == 512 && ATN_QW == 12288, "production attention shapes");
