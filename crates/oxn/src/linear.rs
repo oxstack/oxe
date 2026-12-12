@@ -1358,6 +1358,31 @@ impl NpuCtx {
         )
     }
 
+    /// Like [`Self::add_linear_on_session`], defaulting to safe 3-pass exact 24-bit W8A8
+    /// (`two_pass = false`, `FWHT64`, `K_blk = 512`) even when `OXN_W8A8` is unset, while still
+    /// honoring the `OXN_W8A8=0|off|false` kill-switch and explicit mode overrides (`2pass`, etc.).
+    /// Falls back cleanly to `self.cfg.weights` when dimensions do not divide `k_blk` or the
+    /// backend does not advertise `CAP_GEMM_W8A8`.
+    pub fn add_linear_w8a8_safe_on_session(
+        &mut self,
+        name: &str,
+        q8: &[u8],
+        o: usize,
+        k: usize,
+        perm: Option<&[u32]>,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_q8_inner(
+            name,
+            q8,
+            o,
+            k,
+            perm,
+            preferred_session,
+            Some(wfmt::w8a8_env_config_default_safe()),
+        )
+    }
+
     /// Like [`Self::add_linear_on_session`], but forces the configured `W8`/`Fp16` format without
     /// promoting to `W8A8` (required for `OXN_OP_HC_CHAIN` / `shexp_chain` weights, whose in-VTCM
     /// DSP kernel exclusively consumes `DenseWFmt::W8` records).
@@ -1477,7 +1502,24 @@ impl NpuCtx {
         rows: &dyn WeightRows,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
-        self.add_linear_rows_inner(name, rows, preferred_session, true)
+        self.add_linear_rows_inner(name, rows, preferred_session, Some(wfmt::w8a8_env_config()))
+    }
+
+    /// Like [`Self::add_linear_rows_on_session`], defaulting to safe 3-pass exact 24-bit W8A8
+    /// (`two_pass = false`, `FWHT64`, `K_blk = 512`) even when `OXN_W8A8` is unset, while still
+    /// honoring the `OXN_W8A8=0|off|false` kill-switch and explicit mode overrides (`2pass`, etc.).
+    pub fn add_linear_rows_w8a8_safe_on_session(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        preferred_session: Option<usize>,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_rows_inner(
+            name,
+            rows,
+            preferred_session,
+            Some(wfmt::w8a8_env_config_default_safe()),
+        )
     }
 
     /// Like [`Self::add_linear_rows_on_session`], forcing `self.cfg.weights` (`W8`/`Fp16`) without
@@ -1488,7 +1530,7 @@ impl NpuCtx {
         rows: &dyn WeightRows,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
-        self.add_linear_rows_inner(name, rows, preferred_session, false)
+        self.add_linear_rows_inner(name, rows, preferred_session, None)
     }
 
     fn add_linear_rows_inner(
@@ -1496,14 +1538,13 @@ impl NpuCtx {
         name: &str,
         rows: &dyn WeightRows,
         preferred_session: Option<usize>,
-        allow_w8a8: bool,
+        w8a8_cfg: Option<wfmt::W8a8Config>,
     ) -> Result<Option<NpuLinear>, String> {
         let (o, k) = rows.shape();
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
         }
-        if allow_w8a8 {
-            let w8a8 = wfmt::w8a8_env_config();
+        if let Some(w8a8) = w8a8_cfg {
             if w8a8.mode != W8a8Mode::Off
                 && self.cfg.weights == WFmt::W8
                 && k % w8a8.k_blk as usize == 0
@@ -3846,6 +3887,74 @@ mod tests {
         }
         let rel = (se / sr).sqrt();
         assert!(rel < 0.02, "Q8->W8A8 rel RMSE {rel}");
+
+        // Verify safe 3-pass default-on helper (Q8 + WeightRows) + kill-switch + non-512 fallback.
+        let q8_safe = ctx1
+            .add_linear_q8_inner(
+                "q8_safe_3pass",
+                &q8_trunk,
+                64,
+                512,
+                Some(&perm),
+                None,
+                Some(wfmt::parse_w8a8_env_default_safe(None)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            q8_safe.dense_fmt(),
+            DenseWFmt::W8A8 {
+                k_blk: 512,
+                fwht64: true,
+                two_pass: false,
+            }
+        );
+        let q8_killed = ctx1
+            .add_linear_q8_inner(
+                "q8_safe_killed",
+                &q8_trunk,
+                64,
+                512,
+                Some(&perm),
+                None,
+                Some(wfmt::parse_w8a8_env_default_safe(Some("off"))),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(q8_killed.dense_fmt(), DenseWFmt::W8);
+        let rows_safe = ctx1
+            .add_linear_rows_inner(
+                "rows_safe_3pass",
+                &rows,
+                None,
+                Some(wfmt::parse_w8a8_env_default_safe(None)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rows_safe.dense_fmt(),
+            DenseWFmt::W8A8 {
+                k_blk: 512,
+                fwht64: true,
+                two_pass: false,
+            }
+        );
+        let rows_killed = ctx1
+            .add_linear_rows_inner(
+                "rows_safe_killed",
+                &rows,
+                None,
+                Some(wfmt::parse_w8a8_env_default_safe(Some("0"))),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows_killed.dense_fmt(), DenseWFmt::W8);
+        let q8_small_k = random_q8(&mut r, 64, 256);
+        let q8_fallback = ctx1
+            .add_linear_w8a8_safe_on_session("q8_fallback_k256", &q8_small_k, 64, 256, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(q8_fallback.dense_fmt(), DenseWFmt::W8);
     }
 
     #[test]
