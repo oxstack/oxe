@@ -894,6 +894,136 @@ fn moe_kind_of(layout: Layout, supports_q6k: bool) -> Option<u32> {
     }
 }
 
+/// One expert weight copy into a layer-shared `LayerWindowBank` slot (performed ONCE per layer
+/// and shared across `uA` and `uB` microbatches).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowStageItem {
+    pub expert: u32,
+    pub dst_ptr: *mut u8,
+}
+// SAFETY: `dst_ptr` points into an owned FastRPC `rpcmem` slab; disjoint across items in a wave.
+unsafe impl Send for WindowStageItem {}
+unsafe impl Sync for WindowStageItem {}
+
+/// Single-copy layer-shared expert staging bank backed by Po2 `rpcmem` slabs.
+///
+/// Holds up to `slots.len()` routed experts (up to a full layer, e.g. 160 experts on MiniCPM5)
+/// so cold experts staged during `uA` are reused ZERO-COPY by `uB` on the same layer `l`,
+/// cutting cold-copy DRAM traffic nearly in half and eliminating 16 MiB half-bank wave truncation.
+pub(crate) struct LayerWindowBank {
+    /// Pre-sliced `(slab_slot, slab_off, host_ptr)` entries of stride `slot_bytes`.
+    slots: Vec<(u32, u32, *mut u8)>,
+    slot_bytes: usize,
+    active_layer: Option<usize>,
+    /// `exp_to_slot[e] >= 0` means expert `e` of `active_layer` is staged at `slots[s]`.
+    exp_to_slot: Vec<i32>,
+    next_free: usize,
+}
+// SAFETY: mutated solely on `tid == 0` during planning between team barriers; pointers remain
+// valid for the lifetime of `Prefill`'s `NpuCtx`.
+unsafe impl Send for LayerWindowBank {}
+unsafe impl Sync for LayerWindowBank {}
+
+impl LayerWindowBank {
+    pub(crate) fn new(slots: Vec<(u32, u32, *mut u8)>, slot_bytes: usize, n_expert: usize) -> Self {
+        Self {
+            slots,
+            slot_bytes,
+            active_layer: None,
+            exp_to_slot: vec![-1i32; n_expert],
+            next_free: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    #[inline]
+    pub(crate) fn staged_count(&self) -> usize {
+        self.next_free
+    }
+
+    /// Switch this bank to layer `l`. If already active for `l` (e.g. `uB` following `uA`),
+    /// preserves all previously staged experts for zero-copy reuse.
+    #[inline]
+    pub(crate) fn prepare_layer(&mut self, l: usize) {
+        if self.active_layer != Some(l) {
+            self.active_layer = Some(l);
+            self.exp_to_slot.fill(-1);
+            self.next_free = 0;
+        }
+    }
+
+    /// Invalidate all staged entries (called on pack/RPC fault so partial copies are never reused).
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.active_layer = None;
+        self.exp_to_slot.fill(-1);
+        self.next_free = 0;
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, e: usize) -> Option<(u32, u32)> {
+        let s = *self.exp_to_slot.get(e)?;
+        if s >= 0 {
+            let (slot, off, _) = self.slots[s as usize];
+            Some((slot, off))
+        } else {
+            None
+        }
+    }
+
+    /// Allocate a fresh slot for expert `e` if room remains and `exp_w_bytes <= self.slot_bytes`.
+    #[inline]
+    pub(crate) fn alloc(&mut self, e: usize, exp_w_bytes: usize) -> Option<(u32, u32, *mut u8)> {
+        if exp_w_bytes > self.slot_bytes || e >= self.exp_to_slot.len() {
+            return None;
+        }
+        if self.exp_to_slot[e] >= 0 || self.next_free >= self.slots.len() {
+            return None;
+        }
+        let s = self.next_free;
+        self.next_free += 1;
+        self.exp_to_slot[e] = s as i32;
+        Some(self.slots[s])
+    }
+}
+
+/// 1-bank (Purwa 850 MiB PD0) or 2-bank (`[L, L+1]` double-buffered when PD0 budget permits)
+/// layer-shared expert staging cache.
+pub(crate) struct LayerWindowCache {
+    banks: Vec<LayerWindowBank>,
+}
+
+impl LayerWindowCache {
+    pub(crate) fn new(banks: Vec<LayerWindowBank>) -> Self {
+        Self { banks }
+    }
+
+    #[inline]
+    pub(crate) fn num_banks(&self) -> usize {
+        self.banks.len()
+    }
+
+    #[inline]
+    pub(crate) fn slots_per_bank(&self) -> usize {
+        self.banks.first().map_or(0, |b| b.capacity())
+    }
+
+    #[inline]
+    pub(crate) fn bank_for_layer(&mut self, l: usize) -> &mut LayerWindowBank {
+        let n = self.banks.len();
+        &mut self.banks[l % n]
+    }
+}
+
 /// Plan for a 2-batch pipelined `OXN_OP_MOE_FFN` pass (Batch A immediate, Batch B staged behind A).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MoeBatchPlan {
@@ -905,8 +1035,10 @@ pub(crate) struct MoeBatchPlan {
     pub entries: Vec<(bool, u32, usize, usize, u32)>,
     /// Flat list of `(entry_idx, rt)` tiles for parallel NEON pack/unpack.
     pub tiles: Vec<(u16, u16)>,
-    /// Non-zero-copy experts needing weight staging: `(routed_expert_id, w_off_rel)`.
+    /// Non-zero-copy experts needing transient weight staging in `view.w_ptr`: `(routed_expert_id, w_off_rel)`.
     pub stage_list: Vec<(u32, u32)>,
+    /// Cold experts copied ONCE into `LayerWindowBank` for this layer (reused zero-copy by `uB`).
+    pub window_stage_list: Vec<WindowStageItem>,
     /// FastRPC descriptors for Batch A + Batch B.
     pub descs: Vec<oxn::MoeDesc>,
     /// Number of entries in Batch A (includes shexp if present).
@@ -915,10 +1047,14 @@ pub(crate) struct MoeBatchPlan {
     pub da: usize,
     /// Number of tiles in Batch A (`tiles[..ta]`).
     pub ta: usize,
-    /// Number of staged weight copies in Batch A (`stage_list[..stage_a]`).
+    /// Number of transient staged weight copies in Batch A (`stage_list[..stage_a]`).
     pub stage_a: usize,
-    /// Zero-copy experts counted for stats.
+    /// Number of layer-window staged weight copies in Batch A (`window_stage_list[..window_stage_a]`).
+    pub window_stage_a: usize,
+    /// Zero-copy experts counted for stats (persistent hot tier + layer-window hits).
     pub zc_experts: u64,
+    /// Experts that hit the layer-shared window with zero memcpy (subset of `zc_experts`).
+    pub window_hits: u64,
     pub args_a: oxn::MoeFfnArgs,
     pub args_b: Option<oxn::MoeFfnArgs>,
 }
@@ -952,6 +1088,42 @@ pub(crate) fn plan_moe_waves(
     dual_overlap: bool,
     max_waves: usize,
 ) -> Option<MoeMultiWavePlan> {
+    plan_moe_waves_with_window(
+        n,
+        k,
+        ff,
+        active_ex,
+        meta,
+        views,
+        hot,
+        None,
+        slab_supported,
+        nth,
+        ctx_pos,
+        dual_overlap,
+        max_waves,
+    )
+}
+
+/// Build a 1..=`max_waves` pipelined `OXN_OP_MOE_FFN` plan across `views` (1 or 2 staging banks),
+/// using an optional single-copy layer-shared [`LayerWindowBank`] so cold experts copied in `uA`
+/// hit zero-copy in `uB` on the same layer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_moe_waves_with_window(
+    n: usize,
+    k: usize,
+    ff: usize,
+    active_ex: &[(u32, u32)],
+    meta: MoeLayerMeta,
+    views: &[MoeStagingView],
+    hot: Option<&LayerHotCache>,
+    mut window: Option<&mut LayerWindowBank>,
+    slab_supported: bool,
+    _nth: usize,
+    _ctx_pos: usize,
+    dual_overlap: bool,
+    max_waves: usize,
+) -> Option<MoeMultiWavePlan> {
     if active_ex.is_empty()
         || views.is_empty()
         || max_waves == 0
@@ -962,30 +1134,14 @@ pub(crate) fn plan_moe_waves(
         return None;
     }
 
-    // Dynamic HMX vs CPU routed-expert share:
-    // - Env override `OXE_NPU_MOE_PCT` (1..=100)
-    // - DualPipe: 90% (95% when ctx >= 4096) since CPU overlaps the other microbatch
-    // - Sync: 75% on <=8c / 65% on >8c, +10% when ctx >= 4096 (capped at 90%)
+    // Wave 9 (W9-1): Default 100% HMX MoE share under both DualPipe and single-batch (HMX beats
+    // CPU from >=4 pairs/expert, eliminating the 36.5-45.8 ms/layer CPU MoE tail). Tiny <4-pair
+    // experts remain on CPU via `min_np`. Env override `OXE_NPU_MOE_PCT` (1..=100) still applies.
     let pct = std::env::var("OXE_NPU_MOE_PCT")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|p| p.clamp(1, 100))
-        .unwrap_or_else(|| {
-            if dual_overlap {
-                if ctx_pos >= 4096 {
-                    95
-                } else {
-                    90
-                }
-            } else {
-                let base = if nth <= 8 { 75 } else { 65 };
-                if ctx_pos >= 4096 {
-                    (base + 10).min(90)
-                } else {
-                    base
-                }
-            }
-        });
+        .unwrap_or(100);
 
     let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
     let target_pairs = total_pairs * pct / 100;
@@ -1012,6 +1168,7 @@ pub(crate) fn plan_moe_waves(
             meta,
             view,
             hot,
+            window.as_deref_mut(),
             slab_supported,
             pair_budget,
             min_np,
@@ -1061,6 +1218,7 @@ fn plan_moe_single_wave(
     meta: MoeLayerMeta,
     view: MoeStagingView,
     hot: Option<&LayerHotCache>,
+    mut window: Option<&mut LayerWindowBank>,
     slab_supported: bool,
     target_pairs: usize,
     min_np: usize,
@@ -1137,6 +1295,21 @@ fn plan_moe_single_wave(
                 any_zc = true;
                 plan.zc_experts += 1;
                 (hs, ho)
+            } else if let Some((ws, wo)) = window.as_deref().and_then(|w| w.lookup(e as usize)) {
+                // Zero-copy hit in layer-shared staging window (already copied by `uA`)!
+                any_zc = true;
+                plan.zc_experts += 1;
+                plan.window_hits += 1;
+                (ws, wo)
+            } else if let Some((ws, wo, dst_ptr)) = window
+                .as_deref_mut()
+                .and_then(|w| w.alloc(e as usize, meta.exp_w_bytes))
+            {
+                // Single-copy stage into layer-shared staging window (reused zero-copy by `uB`)!
+                any_zc = true;
+                plan.window_stage_list
+                    .push(WindowStageItem { expert: e, dst_ptr });
+                (ws, wo)
             } else {
                 if stage_w_off + meta.exp_w_bytes > view.w_len {
                     continue;
@@ -1214,10 +1387,10 @@ fn plan_moe_single_wave(
             .map(|d| d.r_tiles_val(flags) as usize)
             .sum()
     };
-    let stage_a = if db == 0 {
-        plan.stage_list.len()
+    let (stage_a, window_stage_a) = if db == 0 {
+        (plan.stage_list.len(), plan.window_stage_list.len())
     } else {
-        // Partition `stage_list` by whether the routed expert belongs to Batch A entries `[0..ea)`.
+        // Partition `stage_list` and `window_stage_list` by Batch A entries `[0..ea)`.
         let a_set: HashSet<u32> = plan.entries[..ea]
             .iter()
             .filter(|&&(is_sh, ..)| !is_sh)
@@ -1235,13 +1408,27 @@ fn plan_moe_single_wave(
         let n_sa = stage_a_vec.len();
         plan.stage_list = stage_a_vec;
         plan.stage_list.extend(stage_b_vec);
-        n_sa
+
+        let mut win_a_vec = Vec::new();
+        let mut win_b_vec = Vec::new();
+        for item in plan.window_stage_list.drain(..) {
+            if a_set.contains(&item.expert) {
+                win_a_vec.push(item);
+            } else {
+                win_b_vec.push(item);
+            }
+        }
+        let n_wa = win_a_vec.len();
+        plan.window_stage_list = win_a_vec;
+        plan.window_stage_list.extend(win_b_vec);
+        (n_sa, n_wa)
     };
 
     plan.ea = ea;
     plan.da = da;
     plan.ta = ta;
     plan.stage_a = stage_a;
+    plan.window_stage_a = window_stage_a;
     plan.args_a = oxn::MoeFfnArgs {
         x_slot: view.x_slot,
         x_off: view.x_base as u32,
@@ -2230,6 +2417,9 @@ pub(crate) struct Prefill {
     moe_layers: Vec<Option<MoeLayerMeta>>,
     /// Per-layer dynamic hot-expert cache (`None` if hot tier not allocated for that layer).
     hot_caches: Vec<Option<UnsafeCell<LayerHotCache>>>,
+    /// Single-copy layer-shared expert staging cache (1 bank on tight PD0, 2 banks `[L, L+1]`
+    /// when PD0 headroom permits) so cold experts staged by `uA` hit zero-copy in `uB`.
+    layer_window: Option<UnsafeCell<LayerWindowCache>>,
     /// Per-session staging + zero-copy Q6_K dense FFN slabs (`OXN_OP_MOE_FFN`, e.g. Nanbeige4.3-3B).
     dense_q6k_staging: Vec<Option<DenseQ6kStaging>>,
     dense_q6k_layers: HashMap<(usize, usize, usize), DenseQ6kLayer>,
@@ -3321,9 +3511,12 @@ impl Prefill {
 
         let mut hot_caches: Vec<Option<UnsafeCell<LayerHotCache>>> =
             (0..plan.layers.len()).map(|_| None).collect();
+        let mut layer_window: Option<UnsafeCell<LayerWindowCache>> = None;
         let mut moe_hot_slots_per_layer = 0usize;
         let mut moe_hot_slabs = 0usize;
         let mut moe_hot_bytes = 0usize;
+        let mut moe_window_slots = 0usize;
+        let mut moe_window_banks = 0usize;
 
         if moe.is_some() && moe_slab_supported {
             let eligible: Vec<(usize, usize)> = moe_layers
@@ -3397,18 +3590,12 @@ impl Prefill {
                         }
                     }
                 } else {
-                    // Zero-leak power-of-2 slab pool (`32 MiB`, stepping down to `16 MiB`):
+                    // Zero-leak power-of-2 slab pool (`64 -> 32 -> 16 MiB`):
                     // allocates concrete slabs first and NEVER discards already-mapped slabs if a
                     // later `fastrpc_mmap` hits Purwa's `~850 MiB` PD0 IOVA ceiling!
                     let min_pow2 = max_layer_slot.max(4096).next_power_of_two();
                     let min_slab = (16usize << 20).max(min_pow2).min(oxn::MAX_SLOT_BYTES);
-                    let mut cur_slab = moe
-                        .as_ref()
-                        .map(|m| m.w.len)
-                        .unwrap_or(32usize << 20)
-                        .min(32usize << 20)
-                        .max(min_slab)
-                        .min(oxn::MAX_SLOT_BYTES);
+                    let mut cur_slab = (64usize << 20).max(min_slab).min(oxn::MAX_SLOT_BYTES);
                     let mut pool_bufs: Vec<oxn::Buf> = Vec::new();
                     let mut pool_lens: Vec<usize> = Vec::new();
                     let mut pool_bytes = 0usize;
@@ -3455,15 +3642,103 @@ impl Prefill {
                     }
 
                     if !pool_bufs.is_empty() {
+                        let full_hot_n =
+                            pack_hot_slabs_into_bufs(&slot_bytes_vec, max_slots, &pool_lens).0;
+                        let n_exp = plan.desc.n_expert;
+                        // Wave 9 (W9-1): When all experts across all layers cannot reside in hot
+                        // slabs, partition `pool_bufs` into:
+                        //   1. Minimal slabs for `shexp` (slot 0 across every MoE layer)
+                        //   2. Single-copy layer-shared window (1 or 2 banks of up to `n_exp` slots)
+                        //   3. Any leftover slabs returned to persistent hot routed experts!
+                        let mut hot_bufs: Vec<oxn::Buf> = Vec::new();
+                        let mut hot_lens: Vec<usize> = Vec::new();
+                        if full_hot_n < max_slots && max_layer_slot > 0 && n_exp > 0 {
+                            // Find minimal prefix of slabs needed to give every layer slot 0 (`shexp`).
+                            let mut shexp_end = 0usize;
+                            for k in 1..=pool_bufs.len() {
+                                if pack_hot_slabs_into_bufs(&slot_bytes_vec, 1, &pool_lens[..k]).0
+                                    >= 1
+                                {
+                                    shexp_end = k;
+                                    break;
+                                }
+                            }
+                            if shexp_end > 0 && shexp_end < pool_bufs.len() {
+                                let rem_bufs = &pool_bufs[shexp_end..];
+                                let total_win_slots: usize =
+                                    rem_bufs.iter().map(|b| b.len / max_layer_slot).sum();
+                                if total_win_slots >= 8 {
+                                    let (want_banks, want_slots_per_bank) =
+                                        if total_win_slots >= 2 * n_exp {
+                                            (2usize, n_exp)
+                                        } else {
+                                            (1usize, total_win_slots.min(n_exp))
+                                        };
+                                    let total_want = want_banks * want_slots_per_bank;
+                                    let mut win_slots: Vec<(u32, u32, *mut u8)> =
+                                        Vec::with_capacity(total_want);
+                                    let mut used_rem = 0usize;
+                                    for b in rem_bufs {
+                                        if win_slots.len() >= total_want {
+                                            break;
+                                        }
+                                        let cap = b.len / max_layer_slot;
+                                        if cap == 0 {
+                                            continue;
+                                        }
+                                        for s in 0..cap {
+                                            if win_slots.len() >= total_want {
+                                                break;
+                                            }
+                                            let off = s * max_layer_slot;
+                                            // SAFETY: `off + max_layer_slot <= b.len`.
+                                            let ptr = unsafe { b.ptr.add(off) };
+                                            win_slots.push((b.slot, off as u32, ptr));
+                                        }
+                                        used_rem += 1;
+                                    }
+                                    let mut banks_vec = Vec::with_capacity(want_banks);
+                                    for bi in 0..want_banks {
+                                        let lo = bi * want_slots_per_bank;
+                                        let hi = (lo + want_slots_per_bank).min(win_slots.len());
+                                        if lo < hi {
+                                            banks_vec.push(LayerWindowBank::new(
+                                                win_slots[lo..hi].to_vec(),
+                                                max_layer_slot,
+                                                n_exp,
+                                            ));
+                                        }
+                                    }
+                                    if !banks_vec.is_empty() {
+                                        moe_window_banks = banks_vec.len();
+                                        moe_window_slots = banks_vec[0].capacity();
+                                        layer_window =
+                                            Some(UnsafeCell::new(LayerWindowCache::new(banks_vec)));
+                                        hot_bufs.extend_from_slice(&pool_bufs[..shexp_end]);
+                                        hot_lens.extend_from_slice(&pool_lens[..shexp_end]);
+                                        // Any unused slabs after filling the window go to hot tier!
+                                        let leftover = shexp_end + used_rem;
+                                        if leftover < pool_bufs.len() {
+                                            hot_bufs.extend_from_slice(&pool_bufs[leftover..]);
+                                            hot_lens.extend_from_slice(&pool_lens[leftover..]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if hot_bufs.is_empty() {
+                            hot_bufs = pool_bufs;
+                            hot_lens = pool_lens;
+                        }
                         let (fit_n, assigns) =
-                            pack_hot_slabs_into_bufs(&slot_bytes_vec, max_slots, &pool_lens);
+                            pack_hot_slabs_into_bufs(&slot_bytes_vec, max_slots, &hot_lens);
                         if fit_n > 0 {
                             moe_hot_slots_per_layer = fit_n;
-                            moe_hot_slabs = pool_bufs.len();
+                            moe_hot_slabs = hot_bufs.len();
                             moe_hot_bytes = pool_bytes;
                             for (ei, bi, off) in assigns {
                                 let (il, sb) = eligible[ei];
-                                let buf = pool_bufs[bi];
+                                let buf = hot_bufs[bi];
                                 // SAFETY: `off + fit_n * sb <= buf.len`.
                                 let ptr = unsafe { buf.ptr.add(off) };
                                 allocated_slices.push((
@@ -3481,16 +3756,16 @@ impl Prefill {
                             // Even if total allocated pool < 1 full slot across every layer,
                             // greedily assign slot 0 (`shexp`) to as many layers as fit so zero
                             // allocated slabs are ever leaked.
-                            let mut used = vec![0usize; pool_lens.len()];
+                            let mut used = vec![0usize; hot_lens.len()];
                             for &(il, sb) in &eligible {
-                                if let Some((bi, _)) = pool_lens
+                                if let Some((bi, _)) = hot_lens
                                     .iter()
                                     .enumerate()
                                     .find(|&(bi, &cap)| used[bi] + sb <= cap)
                                 {
                                     let off = used[bi];
                                     used[bi] += sb;
-                                    let buf = pool_bufs[bi];
+                                    let buf = hot_bufs[bi];
                                     // SAFETY: `off + sb <= buf.len`.
                                     let ptr = unsafe { buf.ptr.add(off) };
                                     allocated_slices.push((
@@ -3506,7 +3781,7 @@ impl Prefill {
                                 }
                             }
                             if !allocated_slices.is_empty() {
-                                moe_hot_slabs = pool_bufs.len();
+                                moe_hot_slabs = hot_bufs.len();
                                 moe_hot_bytes = pool_bytes;
                             }
                         }
@@ -3606,7 +3881,7 @@ impl Prefill {
         let used_slots = pd_usage.used_slots(0);
         if moe.is_some() || native_quant_linears > 0 || w8a8_active {
             eprintln!(
-                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
                 cfg.weights,
                 linears.len(),
                 fused_linears.len(),
@@ -3616,6 +3891,8 @@ impl Prefill {
                 moe_q6k_supported,
                 moe_hot_slots_per_layer,
                 moe_hot_slabs,
+                moe_window_banks,
+                moe_window_slots,
                 reserved_pd as f64 / (1024.0 * 1024.0),
                 MAX_PD_BYTES as f64 / (1024.0 * 1024.0),
                 used_slots,
@@ -3646,6 +3923,7 @@ impl Prefill {
             moe_slab_supported,
             moe_layers,
             hot_caches,
+            layer_window,
             dense_q6k_staging,
             dense_q6k_layers,
             dense_q6k_err: AtomicBool::new(false),
@@ -3908,6 +4186,33 @@ impl Prefill {
             .get(l)
             .and_then(|o| o.as_ref())
             .map(|c| &*c.get())
+    }
+
+    /// Borrow mutable single-copy layer-shared staging bank for layer `l`.
+    ///
+    /// # Safety
+    /// Caller must be `tid == 0` between team barriers while no HMX MoE job for a *different*
+    /// layer is reading this bank.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn layer_window_mut(&self, l: usize) -> Option<&mut LayerWindowBank> {
+        self.layer_window
+            .as_ref()
+            .map(|c| (*c.get()).bank_for_layer(l))
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn layer_window_info(&self) -> (usize, usize) {
+        self.layer_window.as_ref().map_or((0, 0), |c| unsafe {
+            let w = &*c.get();
+            (w.num_banks(), w.slots_per_bank())
+        })
+    }
+
+    /// Cumulative DSP execution microseconds reported by the backend (used by `OXE_PF_TRACE`).
+    #[inline]
+    pub(crate) fn dsp_us_total(&self) -> u64 {
+        self.ctx.stats().dsp_us
     }
 
     pub(crate) fn launch_moe_ffn(&self, args: oxn::MoeFfnArgs) -> Result<(), String> {
@@ -5544,6 +5849,7 @@ mod tests {
             moe_slab_supported: false,
             moe_layers: Vec::new(),
             hot_caches: Vec::new(),
+            layer_window: None,
             dense_q6k_staging: Vec::new(),
             dense_q6k_layers: HashMap::new(),
             dense_q6k_err: AtomicBool::new(false),
@@ -8951,6 +9257,309 @@ mod tests {
                 "reverted strict verify must be 100% bit-identical to CPU ln={ln}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w9_1_default_100_pct_hmx_and_layer_window_single_copy_reuse() {
+        // Real MiniCPM5-15B-A2.5B geometry (K=2048, FF=512, Q4_K gate/up + Q6_K down, 160 experts)
+        // verifying Wave 9 (W9-1):
+        //  1. Default `OXE_NPU_MOE_PCT` is 100% (only <4-pair tiny experts remain on CPU).
+        //  2. `LayerWindowCache` copies cold experts ONCE in `uA` (`window_stage_list`), then
+        //     `uB` hits 100% of `uA`'s experts ZERO-COPY (`window_hits`), while collapsing wave
+        //     count from ~20+ waves down to <=6 waves!
+        let k = 2048usize;
+        let ff = 512usize;
+        let exp_w_bytes = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, k as u32, ff as u32);
+        let slot_bytes = exp_w_bytes.div_ceil(4096) * 4096;
+        let meta = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q6K_8X8,
+            exp_w_bytes,
+            shexp_in_slot0: false,
+        };
+        let make_half = |base: usize| MoeStagingView {
+            x_slot: 1,
+            x_base: base,
+            x_len: 8 << 20, // 64 tiles at K = 2048
+            x_ptr: std::ptr::null_mut(),
+            w_slot: 2,
+            w_base: base,
+            w_len: 16 << 20, // 7 cold experts if uncached
+            w_ptr: std::ptr::null_mut(),
+            y_slot: 3,
+            y_base: base,
+            y_len: 8 << 20,
+            y_ptr: std::ptr::null_mut(),
+            d_slot: 4,
+            d_base: base,
+            d_ptr: std::ptr::null_mut(),
+        };
+        let banks = [make_half(0), make_half(8 << 20)];
+
+        // uA touches experts 0..150 (>=4 pairs) + experts 150..155 (2 pairs -> CPU tail)
+        let mut active_a: Vec<(u32, u32)> = (0..150u32)
+            .map(|e| (32 - (e / 8), e))
+            .chain((150..155u32).map(|e| (2, e)))
+            .collect();
+        active_a.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+        // uB touches experts 0..150 (overlap with uA!) + experts 155..160 (5 brand-new cold experts)
+        let mut active_b: Vec<(u32, u32)> = (0..150u32)
+            .map(|e| (28 - (e / 10), e))
+            .chain((155..160u32).map(|e| (12, e)))
+            .collect();
+        active_b.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+        let slots: Vec<(u32, u32, *mut u8)> = (0..160usize)
+            .map(|s| (10u32, (s * slot_bytes) as u32, std::ptr::null_mut()))
+            .collect();
+        let mut win_cache =
+            LayerWindowCache::new(vec![LayerWindowBank::new(slots, slot_bytes, 160)]);
+        assert_eq!(win_cache.num_banks(), 1);
+        assert_eq!(win_cache.slots_per_bank(), 160);
+        let wb = win_cache.bank_for_layer(3);
+        assert_eq!(wb.slot_bytes(), slot_bytes);
+        wb.prepare_layer(3);
+
+        // 1. uA plan on layer 3: 100% of >=4-pair experts (150/150) offloaded to HMX!
+        let plan_a = plan_moe_waves_with_window(
+            512,
+            k,
+            ff,
+            &active_a,
+            meta,
+            &banks,
+            None,
+            Some(wb),
+            true,
+            8,
+            1024,
+            true,
+            24,
+        )
+        .expect("uA plan");
+        let a_routed: usize = plan_a.waves.iter().map(|w| w.routed_experts.len()).sum();
+        let a_win_staged: usize = plan_a.waves.iter().map(|w| w.window_stage_list.len()).sum();
+        let a_transient: usize = plan_a.waves.iter().map(|w| w.stage_list.len()).sum();
+        assert_eq!(
+            a_routed, 150,
+            "default 100% HMX must offload all 150 >=4-pair experts"
+        );
+        assert_eq!(
+            plan_a.cpu_experts.len(),
+            5,
+            "only the 5 tiny <4-pair experts should stay on CPU"
+        );
+        assert_eq!(
+            a_win_staged, 150,
+            "uA stages all 150 cold experts once into layer window"
+        );
+        assert_eq!(
+            a_transient, 0,
+            "zero transient w_ptr staging needed when window fits"
+        );
+        assert!(
+            plan_a.waves.len() <= 6,
+            "layer window eliminates 7-expert half-bank wave cap (got {} waves)",
+            plan_a.waves.len()
+        );
+        assert_eq!(wb.staged_count(), 150);
+
+        // 2. uB plan on SAME layer 3: 150/155 experts HIT zero-copy in layer window!
+        wb.prepare_layer(3);
+        let plan_b = plan_moe_waves_with_window(
+            512,
+            k,
+            ff,
+            &active_b,
+            meta,
+            &banks,
+            None,
+            Some(wb),
+            true,
+            8,
+            1024,
+            true,
+            24,
+        )
+        .expect("uB plan");
+        let b_routed: usize = plan_b.waves.iter().map(|w| w.routed_experts.len()).sum();
+        let b_win_hits: u64 = plan_b.waves.iter().map(|w| w.window_hits).sum();
+        let b_win_staged: usize = plan_b.waves.iter().map(|w| w.window_stage_list.len()).sum();
+        let b_transient: usize = plan_b.waves.iter().map(|w| w.stage_list.len()).sum();
+        assert_eq!(b_routed, 155);
+        assert_eq!(
+            b_win_hits, 150,
+            "uB must reuse all 150 experts staged by uA ZERO-COPY"
+        );
+        assert_eq!(
+            b_win_staged, 5,
+            "uB must only stage the 5 new experts not touched by uA"
+        );
+        assert_eq!(b_transient, 0);
+        assert_eq!(wb.staged_count(), 155);
+
+        // 3. Switching to layer 4 resets the bank cleanly, and invalidate() clears state.
+        wb.prepare_layer(4);
+        assert_eq!(wb.staged_count(), 0);
+        assert!(wb.lookup(0).is_none());
+        wb.invalidate();
+        assert_eq!(wb.staged_count(), 0);
+    }
+
+    #[test]
+    fn w9_2_minicpm5_n512_default_dualpipe_and_cross_layer_halfstep_parity() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions, KvType};
+        use crate::testkit::mini_minicpm5_mixed_model;
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        let dir = std::env::temp_dir().join(format!("oxe-w9-2-cross-dual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_w9_2.gguf");
+        mini_minicpm5_mixed_model(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Box::leak(Box::new(
+            crate::plan::Plan::build(&g.header, &desc, 2, 1024).unwrap(),
+        ));
+        let ws = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g,
+                plan,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g = gguf::Gguf::open(&path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 1024,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt = EngineOptions {
+            verify_lanes: 1,
+            mtp: None,
+            kv_type: Some(KvType::KV8),
+        };
+        // n = 512 exercises the lowered Wave 9 MiniCPM5 DualPipe gate (`n >= 512`) WITHOUT
+        // forcing `dual_microbatch = Some(true)`!
+        let toks: Vec<u32> = (0..512).map(|i| ((i * 37 + 13) % 64) as u32).collect();
+
+        let mk_npu = |dual_override: Option<bool>| -> Engine<'_> {
+            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt.clone()).unwrap();
+            eng.set_dual_microbatch(dual_override);
+            eng.enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+
+        let single = mk_npu(Some(false));
+        let mut s_hid = Vec::new();
+        let s_tok = single
+            .prefill_ext(&pool, &toks, 512, Some(&mut s_hid))
+            .unwrap();
+
+        let dual_non_vk = mk_npu(Some(true));
+        let mut ref_hid = Vec::new();
+        let ref_tok = dual_non_vk
+            .prefill_ext(&pool, &toks, 512, Some(&mut ref_hid))
+            .unwrap();
+
+        // Default (`None`) at n = 512 MUST activate DualPipe, and `test_force_vk_dual()`
+        // exercises our Cross-Layer DualPipe Half-Step (`uB FFN(L) || uA Attn(L+1)`).
+        let cross_dual = mk_npu(None);
+        let _vk_guard = cross_dual.test_force_vk_dual();
+        let mut d_hid = Vec::new();
+        let d_tok = cross_dual
+            .prefill_ext(&pool, &toks, 512, Some(&mut d_hid))
+            .unwrap();
+        drop(_vk_guard);
+
+        let st_d = cross_dual.npu_prefill_stats().unwrap();
+        assert!(st_d.first_error.is_none(), "{:?}", st_d.first_error);
+        assert_eq!(
+            d_tok, ref_tok,
+            "MiniCPM5 n=512 cross-layer DualPipe argmax mismatch vs non-vk DualPipe"
+        );
+        assert_eq!(
+            d_tok, s_tok,
+            "MiniCPM5 n=512 cross-layer DualPipe argmax mismatch vs single-batch"
+        );
+        assert_eq!(
+            cross_dual
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            dual_non_vk
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "MiniCPM5 n=512 cross-layer DualPipe logits must be 0-ULP bit-identical to non-vk DualPipe"
+        );
+        assert_eq!(
+            d_hid.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            ref_hid.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "MiniCPM5 n=512 cross-layer DualPipe hidden states must be 0-ULP bit-identical to non-vk DualPipe"
+        );
+        let cos_vs_single = {
+            let (a, b) = (cross_dual.logits(), single.logits());
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb).max(1e-12)
+        };
+        assert!(
+            cos_vs_single >= 0.999,
+            "MiniCPM5 n=512 cross-layer DualPipe vs single-batch cos {cos_vs_single:.6} < 0.999"
+        );
+
+        // Also verify append chunk (`p0 = 512, n = 512`) stays 0-ULP bit-identical!
+        let toks2: Vec<u32> = (0..512).map(|i| ((i * 53 + 7) % 64) as u32).collect();
+        let ref_tok2 = dual_non_vk.prefill(&pool, &toks2, 512).unwrap();
+        let _vk_guard2 = cross_dual.test_force_vk_dual();
+        let d_tok2 = cross_dual.prefill(&pool, &toks2, 512).unwrap();
+        drop(_vk_guard2);
+        assert_eq!(
+            d_tok2, ref_tok2,
+            "MiniCPM5 p0=512 cross-layer DualPipe argmax mismatch"
+        );
+        assert_eq!(
+            cross_dual
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            dual_non_vk
+                .logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            "MiniCPM5 p0=512 cross-layer DualPipe logits must be 0-ULP bit-identical to non-vk DualPipe"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

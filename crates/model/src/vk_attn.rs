@@ -196,9 +196,9 @@ impl VkGateInput {
     }
 }
 
-/// Optional host buffer pointers for zero-copy `VK_EXT_external_memory_host` import in
-/// cooperative `mt_*` prefill paths. Any null pointer or unaligned/incompatible stride cleanly
-/// falls back to the unified coherent cached staging buffer.
+/// Optional host buffer pointers for zero-copy `VK_EXT_external_memory_host` import and
+/// persistent append-only split-Q8 KV tracking in cooperative `mt_*` prefill paths. Any null
+/// pointer or unaligned/incompatible stride cleanly falls back to unified coherent staging.
 #[derive(Clone, Copy, Debug)]
 pub struct VkMtZeroCopyHints {
     pub q_f32: *const f32,
@@ -208,6 +208,31 @@ pub struct VkMtZeroCopyHints {
     pub v_stride: usize,
     pub gate: Option<VkGateInput>,
     pub out_f32: *mut f32,
+    /// Optional layer `kcache8` base pointer for persistent append-only split-Q8 KV device staging.
+    pub k8_base: *const u8,
+    /// Optional layer `vcache8` base pointer for persistent append-only split-Q8 KV device staging.
+    pub v8_base: *const u8,
+    /// Engine KV generation counter (bumped on reset/read_state/compaction to invalidate stale Q8 KV).
+    pub kv_gen: u64,
+}
+
+/// Compute the append-only Q8 KV staging start offset `stage_begin` in `[0..=pos0]` given a
+/// persistent layer's cached generation (`cached_gen`), requested generation (`req_gen`),
+/// previously staged valid prefix (`valid_pos`), and current prefill start position (`pos0`).
+#[inline]
+pub(crate) const fn persist_q8_stage_begin(
+    cached_gen: u64,
+    req_gen: u64,
+    valid_pos: usize,
+    pos0: usize,
+) -> usize {
+    if cached_gen != req_gen {
+        0
+    } else if valid_pos < pos0 {
+        valid_pos
+    } else {
+        pos0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5958,6 +5983,9 @@ mod imp {
         mt_zc_out: bool,
         mt_zc_gate: bool,
         mt_zc_bufs: Vec<VkHostBuf>,
+        mt_persist_q8_key: Option<usize>,
+        mt_persist_kv_begin: usize,
+        mt_persist_kv_end: usize,
         mt_n_grp: u32,
         mt_grid_y: u32,
         mt_grid_z: u32,
@@ -6082,6 +6110,9 @@ mod imp {
                 mt_zc_out: false,
                 mt_zc_gate: false,
                 mt_zc_bufs: Vec::new(),
+                mt_persist_q8_key: None,
+                mt_persist_kv_begin: 0,
+                mt_persist_kv_end: 0,
                 mt_n_grp: 0,
                 mt_grid_y: 0,
                 mt_grid_z: 1,
@@ -6104,6 +6135,30 @@ mod imp {
             self.buf_gate.destroy(f, dev);
             self.buf_q14.destroy(f, dev);
             self.buf_q.destroy(f, dev);
+        }
+    }
+
+    /// Persistent per-layer append-only split-Q8 KV device staging (`K_q`/`K_s`/`V_q`/`V_s`).
+    /// Eliminates O(ctx) per-layer re-splitting across multi-chunk prefills and multi-turn chats.
+    struct PersistQ8Layer {
+        buf_k: VkBuf,
+        buf_ks: VkBuf,
+        buf_v: VkBuf,
+        buf_vs: VkBuf,
+        h_kv: usize,
+        kv_stride: usize,
+        valid_pos: usize,
+        v8_base_addr: usize,
+        kv_gen: u64,
+        alloc_bytes: usize,
+    }
+
+    impl PersistQ8Layer {
+        unsafe fn destroy(&self, f: &VkFns, dev: VkDevice) {
+            self.buf_vs.destroy(f, dev);
+            self.buf_v.destroy(f, dev);
+            self.buf_ks.destroy(f, dev);
+            self.buf_k.destroy(f, dev);
         }
     }
 
@@ -6142,9 +6197,18 @@ mod imp {
         ext_mem_host: Option<ExtMemHost>,
         zerocopy_enabled: bool,
         kv_host_cache: HashMap<(usize, usize), VkHostBuf>,
+        /// Cached zero-copy host imports for persistent `Pf` scratch buffers (`qf`, `o`, `gate`)
+        /// reused across all layers of a prefill pass (evicted cleanly on `Pf`/`Engine` drop).
+        scratch_host_cache: HashMap<(usize, usize), VkHostBuf>,
+        /// Persistent append-only split-Q8 KV staging buffers keyed by `kcache8` layer base ptr.
+        persist_q8_layers: HashMap<usize, PersistQ8Layer>,
+        persist_q8_bytes: usize,
     }
 
     const MAX_KV_HOST_CACHE: usize = 256;
+    const MAX_SCRATCH_HOST_CACHE: usize = 64;
+    /// Strict RAM ceiling for persistent split-Q8 KV staging under `MemorySwapMax=0`.
+    const MAX_PERSIST_Q8_KV_BYTES: usize = 512 << 20;
 
     // SAFETY: External callers hold `&mut VkGqaAttn` (or synchronize via the global `Mutex`).
     unsafe impl Send for VkGqaAttn {}
@@ -6165,6 +6229,13 @@ mod imp {
                 for (_, hb) in self.kv_host_cache.drain() {
                     hb.destroy(&self.f, self.dev);
                 }
+                for (_, hb) in self.scratch_host_cache.drain() {
+                    hb.destroy(&self.f, self.dev);
+                }
+                for (_, pl) in self.persist_q8_layers.drain() {
+                    pl.destroy(&self.f, self.dev);
+                }
+                self.persist_q8_bytes = 0;
                 (self.f.vkDestroyCommandPool)(self.dev, self.cpool, null());
                 (self.f.vkDestroyDescriptorPool)(self.dev, self.dpool, null());
                 (self.f.vkDestroyPipeline)(self.dev, self.pipe_verify_q8, null());
@@ -6745,6 +6816,9 @@ mod imp {
                 ext_mem_host,
                 zerocopy_enabled,
                 kv_host_cache: HashMap::new(),
+                scratch_host_cache: HashMap::new(),
+                persist_q8_layers: HashMap::new(),
+                persist_q8_bytes: 0,
             };
             eng.update_slot_descriptors(0);
             eng.update_slot_descriptors(1);
@@ -7156,6 +7230,236 @@ mod imp {
             }
         }
 
+        /// Destroy all cached zero-copy `kcache`/`vcache`/`qf`/`o`/`gate` imports and persistent
+        /// split-Q8 KV entries whose host pointer falls within `[start_addr, end_addr)`.
+        pub unsafe fn evict_host_range(&mut self, start_addr: usize, end_addr: usize) {
+            if start_addr >= end_addr {
+                return;
+            }
+            let overlaps = |addr: usize, len: usize| -> bool {
+                let end = addr.saturating_add(len);
+                addr < end_addr && end > start_addr
+            };
+            let hit_kv = self.kv_host_cache.keys().any(|&(a, l)| overlaps(a, l));
+            let hit_sc = self.scratch_host_cache.keys().any(|&(a, l)| overlaps(a, l));
+            let hit_q8 = self.persist_q8_layers.iter().any(|(&k8, pl)| {
+                (k8 >= start_addr && k8 < end_addr)
+                    || (pl.v8_base_addr >= start_addr && pl.v8_base_addr < end_addr)
+            });
+            if !hit_kv && !hit_sc && !hit_q8 {
+                return;
+            }
+            let _ = self.wait_slot(0);
+            let _ = self.wait_slot(1);
+            if hit_kv {
+                let keys: Vec<(usize, usize)> = self
+                    .kv_host_cache
+                    .keys()
+                    .copied()
+                    .filter(|&(a, l)| overlaps(a, l))
+                    .collect();
+                for k in keys {
+                    if let Some(hb) = self.kv_host_cache.remove(&k) {
+                        hb.destroy(&self.f, self.dev);
+                    }
+                }
+            }
+            if hit_sc {
+                let keys: Vec<(usize, usize)> = self
+                    .scratch_host_cache
+                    .keys()
+                    .copied()
+                    .filter(|&(a, l)| overlaps(a, l))
+                    .collect();
+                for k in keys {
+                    if let Some(hb) = self.scratch_host_cache.remove(&k) {
+                        hb.destroy(&self.f, self.dev);
+                    }
+                }
+            }
+            if hit_q8 {
+                let keys: Vec<usize> = self
+                    .persist_q8_layers
+                    .iter()
+                    .filter(|(&k8, pl)| {
+                        (k8 >= start_addr && k8 < end_addr)
+                            || (pl.v8_base_addr >= start_addr && pl.v8_base_addr < end_addr)
+                    })
+                    .map(|(&k8, _)| k8)
+                    .collect();
+                for k in keys {
+                    if let Some(pl) = self.persist_q8_layers.remove(&k) {
+                        self.persist_q8_bytes =
+                            self.persist_q8_bytes.saturating_sub(pl.alloc_bytes);
+                        pl.destroy(&self.f, self.dev);
+                    }
+                }
+                for s in &mut self.slots {
+                    if s.mt_persist_q8_key
+                        .is_some_and(|k| !self.persist_q8_layers.contains_key(&k))
+                    {
+                        s.mt_persist_q8_key = None;
+                    }
+                }
+            }
+        }
+
+        /// Look up or import a persistent `Pf` scratch buffer (`qf`/`o`/`gate`) via
+        /// `VK_EXT_external_memory_host`, reusing its `VkBuffer`/`VkDeviceMemory` across all
+        /// layers of a prefill pass instead of re-importing on every layer.
+        unsafe fn get_or_import_scratch_host_buf(
+            &mut self,
+            ptr: *const c_void,
+            byte_len: usize,
+        ) -> Option<(VkBuffer, VkDeviceSize)> {
+            if !self.zerocopy_enabled {
+                return None;
+            }
+            let ext = self.ext_mem_host?;
+            if !host_import_eligible(ptr as usize, byte_len, ext.min_align) {
+                return None;
+            }
+            let key = (ptr as usize, byte_len);
+            if let Some(hb) = self.scratch_host_cache.get(&key) {
+                return Some((hb.buf, hb.size));
+            }
+            if self.scratch_host_cache.len() >= MAX_SCRATCH_HOST_CACHE {
+                let _ = self.wait_slot(0);
+                let _ = self.wait_slot(1);
+                for (_, hb) in self.scratch_host_cache.drain() {
+                    hb.destroy(&self.f, self.dev);
+                }
+            }
+            let hb = VkHostBuf::try_import(&self.f, self.dev, &ext, ptr, byte_len)?;
+            let out = (hb.buf, hb.size);
+            self.scratch_host_cache.insert(key, hb);
+            Some(out)
+        }
+
+        /// Prepare or grow a persistent append-only split-Q8 KV device buffer for `(k8_addr, v8_addr)`.
+        /// Returns `Some((k8_addr, effective_kv_begin, kv_stride))` if persistent Q8 staging is active,
+        /// or `None` if budget/allocation falls back cleanly to transient per-slot staging.
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn prepare_persist_q8_layer(
+            &mut self,
+            slot: usize,
+            k8_addr: usize,
+            v8_addr: usize,
+            kv_gen: u64,
+            h_kv: usize,
+            pos0: usize,
+            n_kv: usize,
+            n_kv_stride_req: usize,
+        ) -> Result<Option<(usize, usize, usize)>, String> {
+            let other = 1 - slot;
+            let need_stride = {
+                let base = n_kv_stride_req.max(n_kv);
+                if self.use_q8_dp4a {
+                    (base + 63) & !63
+                } else {
+                    base
+                }
+            };
+            let need_realloc = match self.persist_q8_layers.get(&k8_addr) {
+                Some(pl) => {
+                    pl.h_kv != h_kv || pl.v8_base_addr != v8_addr || pl.kv_stride < need_stride
+                }
+                None => true,
+            };
+            if need_realloc {
+                // Ensure the other slot isn't reading this layer's buffers before reallocating.
+                if self.slots[other].in_flight
+                    && self.slots[other].mt_persist_q8_key == Some(k8_addr)
+                {
+                    self.wait_slot(other)?;
+                }
+                let old_bytes = self
+                    .persist_q8_layers
+                    .get(&k8_addr)
+                    .map_or(0, |pl| pl.alloc_bytes);
+                let new_stride = ((need_stride.max(1024) * 3 / 2) + 63) & !63;
+                let kq_bytes = h_kv * new_stride * VK_ATTN_HD;
+                let ks_bytes = h_kv * new_stride * Q8_0_NBLK * 2;
+                let new_bytes = 2 * (kq_bytes + ks_bytes);
+                let projected = self
+                    .persist_q8_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                if projected > MAX_PERSIST_Q8_KV_BYTES {
+                    // Stay strictly within RAM budget under `MemorySwapMax=0`; fall back to slot.
+                    return Ok(None);
+                }
+                if let Some(old) = self.persist_q8_layers.remove(&k8_addr) {
+                    self.persist_q8_bytes = self.persist_q8_bytes.saturating_sub(old.alloc_bytes);
+                    old.destroy(&self.f, self.dev);
+                }
+                let Ok(buf_k) =
+                    VkBuf::new(&self.f, self.dev, self.mem_idx, kq_bytes as VkDeviceSize)
+                else {
+                    return Ok(None);
+                };
+                let Ok(buf_ks) =
+                    VkBuf::new(&self.f, self.dev, self.mem_idx, ks_bytes as VkDeviceSize)
+                else {
+                    buf_k.destroy(&self.f, self.dev);
+                    return Ok(None);
+                };
+                let Ok(buf_v) =
+                    VkBuf::new(&self.f, self.dev, self.mem_idx, kq_bytes as VkDeviceSize)
+                else {
+                    buf_ks.destroy(&self.f, self.dev);
+                    buf_k.destroy(&self.f, self.dev);
+                    return Ok(None);
+                };
+                let Ok(buf_vs) =
+                    VkBuf::new(&self.f, self.dev, self.mem_idx, ks_bytes as VkDeviceSize)
+                else {
+                    buf_v.destroy(&self.f, self.dev);
+                    buf_ks.destroy(&self.f, self.dev);
+                    buf_k.destroy(&self.f, self.dev);
+                    return Ok(None);
+                };
+                self.persist_q8_layers.insert(
+                    k8_addr,
+                    PersistQ8Layer {
+                        buf_k,
+                        buf_ks,
+                        buf_v,
+                        buf_vs,
+                        h_kv,
+                        kv_stride: new_stride,
+                        valid_pos: 0,
+                        v8_base_addr: v8_addr,
+                        kv_gen,
+                        alloc_bytes: new_bytes,
+                    },
+                );
+                self.persist_q8_bytes = self.persist_q8_bytes.saturating_add(new_bytes);
+            }
+
+            let (kv_begin, kv_stride) = {
+                let pl = self.persist_q8_layers.get_mut(&k8_addr).unwrap();
+                let begin = super::persist_q8_stage_begin(pl.kv_gen, kv_gen, pl.valid_pos, pos0);
+                if pl.kv_gen != kv_gen {
+                    pl.kv_gen = kv_gen;
+                    pl.valid_pos = 0;
+                }
+                (begin, pl.kv_stride)
+            };
+
+            // If the other slot is currently reading this SAME layer on Adreno, concurrent append
+            // is strictly disjoint ONLY when `kv_begin >= other_n_kv` and `kv_begin % 64 == 0`
+            // (zero overlap on 64-row KV tiles); otherwise wait the other slot first.
+            if self.slots[other].in_flight && self.slots[other].mt_persist_q8_key == Some(k8_addr) {
+                let other_end = self.slots[other].mt_pc.n_kv as usize;
+                if kv_begin < other_end || kv_begin % 64 != 0 {
+                    self.wait_slot(other)?;
+                }
+            }
+
+            Ok(Some((k8_addr, kv_begin, kv_stride)))
+        }
+
         /// Destroy all cached zero-copy `kcache`/`vcache` `VkHostBuf` imports (waiting for any
         /// in-flight slots first).
         #[allow(dead_code)]
@@ -7195,6 +7499,13 @@ mod imp {
                 for (_, hb) in self.kv_host_cache.drain() {
                     hb.destroy(&self.f, self.dev);
                 }
+                for (_, hb) in self.scratch_host_cache.drain() {
+                    hb.destroy(&self.f, self.dev);
+                }
+                for (_, pl) in self.persist_q8_layers.drain() {
+                    pl.destroy(&self.f, self.dev);
+                }
+                self.persist_q8_bytes = 0;
             }
             let hb = VkHostBuf::try_import(&self.f, self.dev, &ext, ptr, byte_len)?;
             let out = (hb.buf, hb.size);
@@ -8365,8 +8676,8 @@ mod imp {
             }
             self.destroy_slot_zc_bufs(slot);
 
-            // Attempt zero-copy host pointer imports (cached for kcache/vcache, transient per-slot
-            // for qf/o/gate). Any unaligned pointer or unsupported stride falls back to staging.
+            // Attempt zero-copy host pointer imports (cached for kcache/vcache AND persistent `Pf`
+            // scratch `qf`/`o`/`gate` so zero `vkAllocateMemory`/`vkFreeMemory` ioctls run per layer).
             let mut zc_q_info: Option<(VkBuffer, VkDeviceSize)> = None;
             let mut zc_k_info: Option<(VkBuffer, VkDeviceSize)> = None;
             let mut zc_v_info: Option<(VkBuffer, VkDeviceSize)> = None;
@@ -8374,35 +8685,19 @@ mod imp {
             let mut zc_gate_info: Option<(VkBuffer, VkDeviceSize)> = None;
             let mut zc_k_stride_kv: usize = 0;
             let mut zc_v_stride: usize = 0;
-            let mut transient_bufs: Vec<VkHostBuf> = Vec::new();
+            let transient_bufs: Vec<VkHostBuf> = Vec::new();
 
             if self.zerocopy_enabled {
-                if let (Some(ext), Some(hints)) = (self.ext_mem_host, zc_hints) {
+                if let (Some(_ext), Some(hints)) = (self.ext_mem_host, zc_hints) {
                     let q_bytes = t * h * VK_ATTN_HD * 4;
                     if is_full_range && group_pad == group {
                         if !hints.q_f32.is_null() {
-                            if let Some(hb) = VkHostBuf::try_import(
-                                &self.f,
-                                self.dev,
-                                &ext,
-                                hints.q_f32.cast(),
-                                q_bytes,
-                            ) {
-                                zc_q_info = Some((hb.buf, hb.size));
-                                transient_bufs.push(hb);
-                            }
+                            zc_q_info =
+                                self.get_or_import_scratch_host_buf(hints.q_f32.cast(), q_bytes);
                         }
                         if !hints.out_f32.is_null() {
-                            if let Some(hb) = VkHostBuf::try_import(
-                                &self.f,
-                                self.dev,
-                                &ext,
-                                hints.out_f32.cast(),
-                                q_bytes,
-                            ) {
-                                zc_out_info = Some((hb.buf, hb.size));
-                                transient_bufs.push(hb);
-                            }
+                            zc_out_info =
+                                self.get_or_import_scratch_host_buf(hints.out_f32.cast(), q_bytes);
                         }
                         if has_gate {
                             if let Some(gi) = hints.gate {
@@ -8410,16 +8705,8 @@ mod imp {
                                     && gi.head_stride == VK_ATTN_HD
                                     && gi.tok_stride == h * VK_ATTN_HD
                                 {
-                                    if let Some(hb) = VkHostBuf::try_import(
-                                        &self.f,
-                                        self.dev,
-                                        &ext,
-                                        gi.ptr.cast(),
-                                        q_bytes,
-                                    ) {
-                                        zc_gate_info = Some((hb.buf, hb.size));
-                                        transient_bufs.push(hb);
-                                    }
+                                    zc_gate_info =
+                                        self.get_or_import_scratch_host_buf(gi.ptr.cast(), q_bytes);
                                 }
                             }
                         }
@@ -8455,10 +8742,39 @@ mod imp {
                 }
             }
 
+            // Persistent append-only split-Q8 KV staging (full-head dispatches: FullGpu & TokenSplit).
+            let persist_q8 = if is_q8 && is_full_range {
+                if let Some(hints) = zc_hints {
+                    if !hints.k8_base.is_null() && !hints.v8_base.is_null() {
+                        self.prepare_persist_q8_layer(
+                            slot,
+                            hints.k8_base as usize,
+                            hints.v8_base as usize,
+                            hints.kv_gen,
+                            h_kv,
+                            pos0,
+                            n_kv,
+                            n_kv_stride_req,
+                        )?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let persist_q8_key = persist_q8.map(|(k, _, _)| k);
+            let persist_kv_begin = persist_q8.map_or(0, |(_, b, _)| b);
+
             let both_kv_zc = zc_k_info.is_some() && zc_v_info.is_some();
-            let use_shared = slot == 1 && share_kv_from_slot0 && !both_kv_zc;
+            let use_shared =
+                slot == 1 && share_kv_from_slot0 && !both_kv_zc && persist_q8_key.is_none();
             let mut shared_kvh_staged = 0usize;
-            let n_kv_stride = if use_shared {
+            let n_kv_stride = if let Some((_, _, p_stride)) = persist_q8 {
+                p_stride
+            } else if use_shared {
                 if self.slots[0].mt_kvh_start != kvh_start || self.slots[0].mt_kvh_cap < kvh_count {
                     for hb in transient_bufs {
                         hb.destroy(&self.f, self.dev);
@@ -8488,7 +8804,7 @@ mod imp {
                 }
             };
 
-            let need_kv_staging = !use_shared && !both_kv_zc;
+            let need_kv_staging = !use_shared && !both_kv_zc && persist_q8_key.is_none();
             // When slot 0 starts at head 0 (including hybrid GPU+CPU uA splits), size slot 0's KV
             // staging bank to full `h_kv` so slot 1 (`uB`) can share the GPU-staged `0..gpu_kvh_a`
             // heads and only stage `gpu_kvh_a..h_kv` + `[p0+n_a..p0+n)`.
@@ -8517,10 +8833,22 @@ mod imp {
                 || zc_k_info.is_some()
                 || zc_v_info.is_some()
                 || zc_out_info.is_some()
-                || zc_gate_info.is_some();
+                || zc_gate_info.is_some()
+                || persist_q8_key.is_some();
             if any_zc {
                 let s = &self.slots[slot];
                 let kv_slot = if use_shared { &self.slots[0] } else { s };
+                let (pk_buf, pks_buf, pv_buf, pvs_buf) = if let Some(pk) = persist_q8_key {
+                    let pl = &self.persist_q8_layers[&pk];
+                    (&pl.buf_k, &pl.buf_ks, &pl.buf_v, &pl.buf_vs)
+                } else {
+                    (
+                        &kv_slot.buf_k,
+                        &kv_slot.buf_ks,
+                        &kv_slot.buf_v,
+                        &kv_slot.buf_vs,
+                    )
+                };
                 let bi = |zc: Option<(VkBuffer, VkDeviceSize)>,
                           fallback: &VkBuf|
                  -> VkDescriptorBufferInfo {
@@ -8548,13 +8876,13 @@ mod imp {
                         let bis_q14 = [bi(zc_q_info, &s.buf_q), Self::buf_info(&s.buf_q14)];
                         self.update_q14_dset(s.dset_q14_zc, &bis_q14);
                     }
-                    if zc_out_info.is_some() || zc_gate_info.is_some() {
+                    if zc_out_info.is_some() || zc_gate_info.is_some() || persist_q8_key.is_some() {
                         let bis = [
                             Self::buf_info(&s.buf_q14),
-                            Self::buf_info(&kv_slot.buf_k),
-                            Self::buf_info(&kv_slot.buf_ks),
-                            Self::buf_info(&kv_slot.buf_v),
-                            Self::buf_info(&kv_slot.buf_vs),
+                            Self::buf_info(pk_buf),
+                            Self::buf_info(pks_buf),
+                            Self::buf_info(pv_buf),
+                            Self::buf_info(pvs_buf),
                             bi(zc_out_info, &s.buf_out),
                             bi(zc_gate_info, &s.buf_gate),
                         ];
@@ -8563,10 +8891,10 @@ mod imp {
                 } else {
                     let bis = [
                         bi(zc_q_info, &s.buf_q),
-                        Self::buf_info(&kv_slot.buf_k),
-                        Self::buf_info(&kv_slot.buf_ks),
-                        Self::buf_info(&kv_slot.buf_v),
-                        Self::buf_info(&kv_slot.buf_vs),
+                        Self::buf_info(pk_buf),
+                        Self::buf_info(pks_buf),
+                        Self::buf_info(pv_buf),
+                        Self::buf_info(pvs_buf),
                         bi(zc_out_info, &s.buf_out),
                         bi(zc_gate_info, &s.buf_gate),
                     ];
@@ -8626,6 +8954,9 @@ mod imp {
             s.mt_zc_out = zc_out_info.is_some();
             s.mt_zc_gate = zc_gate_info.is_some();
             s.mt_zc_bufs = transient_bufs;
+            s.mt_persist_q8_key = persist_q8_key;
+            s.mt_persist_kv_begin = persist_kv_begin;
+            s.mt_persist_kv_end = n_kv;
             s.mt_n_grp = n_grp;
             s.mt_grid_y = grid_y;
             s.last_kv_stride = n_kv_stride;
@@ -8928,6 +9259,27 @@ mod imp {
                     );
                 }
             }
+            if let Some(pk) = s.mt_persist_q8_key {
+                let pl = &self.persist_q8_layers[&pk];
+                Self::stage_kv_q8_range(
+                    k8_base.add(kvh_start * k8_head_stride),
+                    k8_head_stride,
+                    v8_base.add(kvh_start * v8_head_stride),
+                    v8_head_stride,
+                    pl.buf_k.ptr as *mut u8,
+                    pl.buf_ks.ptr as *mut u16,
+                    pl.buf_v.ptr as *mut u8,
+                    pl.buf_vs.ptr as *mut u16,
+                    kvh_count,
+                    s.mt_persist_kv_begin,
+                    n_kv,
+                    kv_stride,
+                    kv_pad,
+                    ith,
+                    nth,
+                );
+                return;
+            }
             let split_shared = s.mt_shared_kv && kv_begin > 0 && s.mt_shared_kvh_staged < kvh_count;
             if split_shared {
                 let sh = s.mt_shared_kvh_staged;
@@ -9011,7 +9363,7 @@ mod imp {
                 self.submit_slot(slot, p, self.pl_f16, ds, &pc, n_grp, grid_y)
             } else if self.use_q8_dp4a {
                 let dset_q14 = if s.mt_zc_q { s.dset_q14_zc } else { s.dset_q14 };
-                let dset_attn = if s.mt_zc_out || s.mt_zc_gate {
+                let dset_attn = if s.mt_zc_out || s.mt_zc_gate || s.mt_persist_q8_key.is_some() {
                     s.dset_q8_zc
                 } else if s.mt_shared_kv {
                     s.dset_q8_shared
@@ -9023,7 +9375,19 @@ mod imp {
                 } else {
                     self.pipe_q8
                 };
-                self.submit_slot_q8_2pass(slot, dset_q14, pipe, dset_attn, &pc, n_grp, grid_y)
+                let persist_upd = s.mt_persist_q8_key.map(|k| (k, s.mt_persist_kv_end));
+                let res =
+                    self.submit_slot_q8_2pass(slot, dset_q14, pipe, dset_attn, &pc, n_grp, grid_y);
+                if let Some((pk, end)) = persist_upd {
+                    if let Some(pl) = self.persist_q8_layers.get_mut(&pk) {
+                        if res.is_ok() {
+                            pl.valid_pos = end;
+                        } else {
+                            pl.valid_pos = 0;
+                        }
+                    }
+                }
+                res
             } else {
                 let ds = if s.mt_use_zc_dset {
                     s.dset_q8_zc
@@ -9032,7 +9396,18 @@ mod imp {
                 } else {
                     s.dset_q8
                 };
-                self.submit_slot(slot, self.pipe_q8, self.pl_q8, ds, &pc, n_grp, grid_y)
+                let persist_upd = s.mt_persist_q8_key.map(|k| (k, s.mt_persist_kv_end));
+                let res = self.submit_slot(slot, self.pipe_q8, self.pl_q8, ds, &pc, n_grp, grid_y);
+                if let Some((pk, end)) = persist_upd {
+                    if let Some(pl) = self.persist_q8_layers.get_mut(&pk) {
+                        if res.is_ok() {
+                            pl.valid_pos = end;
+                        } else {
+                            pl.valid_pos = 0;
+                        }
+                    }
+                }
+                res
             }
         }
 
@@ -9928,6 +10303,20 @@ mod imp {
             sync_lock: Mutex::new(()),
             slot_ok: [AtomicBool::new(false), AtomicBool::new(false)],
         })
+    }
+
+    /// Evict cached host zero-copy imports and persistent split-Q8 KV staging buffers overlapping
+    /// `[start_addr, end_addr)` if Vulkan has already been initialized. Zero-cost no-op otherwise.
+    pub unsafe fn evict_host_range(start_addr: usize, end_addr: usize) {
+        if start_addr >= end_addr {
+            return;
+        }
+        if let Some(st) = GLOBAL_VK_ATTN.get() {
+            let _lock = st.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(eng) = (*st.eng.get()).as_mut() {
+                eng.evict_host_range(start_addr, end_addr);
+            }
+        }
     }
 
     /// True when the global Vulkan engine has `VK_EXT_external_memory_host` active and
@@ -12163,6 +12552,9 @@ mod imp {
                             v_stride: n_kv,
                             gate: Some(VkGateInput::contiguous(g_dp.as_ptr(), h)),
                             out_f32: mt_dp.as_mut_ptr(),
+                            k8_base: null(),
+                            v8_base: null(),
+                            kv_gen: 0,
                         })
                     } else {
                         None
@@ -12234,6 +12626,9 @@ mod imp {
                                 h,
                             )),
                             out_f32: mt_dp.as_mut_ptr().add(na_dp * h * hd),
+                            k8_base: null(),
+                            v8_base: null(),
+                            kv_gen: 0,
                         })
                     } else {
                         None
@@ -12912,6 +13307,9 @@ mod imp {
                         v_stride,
                         gate: None,
                         out_f32: out_mt.as_mut_ptr(),
+                        k8_base: null(),
+                        v8_base: null(),
+                        kv_gen: 0,
                     });
                     eng.mt_prepare(
                         0, false, t, h, h_kv, n_kv, n_kv, pos0, scale, false, false, hints,
@@ -14072,6 +14470,8 @@ mod imp {
         }
     }
 
+    pub unsafe fn evict_host_range(_start_addr: usize, _end_addr: usize) {}
+
     pub fn verify_zerocopy_active() -> bool {
         false
     }
@@ -14343,9 +14743,9 @@ mod imp {
 }
 
 pub use imp::{
-    mt_copy_out, mt_copy_out_heads, mt_prepare, mt_prepare_head_range, mt_slot_ok, mt_stage_f16_vt,
-    mt_stage_f16_vt_heads, mt_stage_q8, mt_stage_q8_heads, mt_submit, mt_verify_merge_f16_vt,
-    mt_verify_merge_q8, mt_verify_prepare, mt_verify_stage_kv_f16_vt, mt_verify_stage_kv_q8,
-    mt_verify_stage_q_head, mt_verify_submit_and_wait, mt_wait, try_run_f16_vt, try_run_q8,
-    verify_zerocopy_active, VkAttnPending, VkGqaAttn,
+    evict_host_range, mt_copy_out, mt_copy_out_heads, mt_prepare, mt_prepare_head_range,
+    mt_slot_ok, mt_stage_f16_vt, mt_stage_f16_vt_heads, mt_stage_q8, mt_stage_q8_heads, mt_submit,
+    mt_verify_merge_f16_vt, mt_verify_merge_q8, mt_verify_prepare, mt_verify_stage_kv_f16_vt,
+    mt_verify_stage_kv_q8, mt_verify_stage_q_head, mt_verify_submit_and_wait, mt_wait,
+    try_run_f16_vt, try_run_q8, verify_zerocopy_active, VkAttnPending, VkGqaAttn,
 };
