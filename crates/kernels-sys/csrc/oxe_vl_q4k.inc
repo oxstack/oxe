@@ -97,26 +97,30 @@ OXE_VL_INLINE void oxe_vl_q4k_1lane_sb(const block_q4_Kx8 & wb,
 }
 
 // Dedicated 1-lane Q4_K 8x8 GEMV: hoists bsums pairwise-add and duplicated q8 pairs once per
-// call (<= 16.5 KiB in L1 for K <= 8192), keeps mins/scales/bsums in NEON registers (no stack
-// bounce), prefetches next super-block / row-group, and is bit-identical to ggml_gemv_q4_K_8x8_q8_K.
-static void oxe_vl_q4k_1lane_impl(int n, float * s0, const void * vx, const void * vy0, int nc) {
+// call (<= 16.5 KiB in L1 for K <= 8192; noinline large-K split up to K <= 16384 / nb <= 64 with
+// zero stack bloat on nb <= 32), keeps mins/scales/bsums in NEON registers, prefetches next
+// super-block / row-group, and is bit-identical to ggml_gemv_q4_K_8x8_q8_K.
+template <int MAX_PRE_NB, bool USE_PRE>
+OXE_VL_INLINE void oxe_vl_q4k_1lane_body(int n, float * s0, const void * vx, const void * vy0, int nc) {
     const int          nb  = n / QK_K;
     const uint8x16_t   m4b = vdupq_n_u8(0x0f);
     const int32x4_t    vz  = vdupq_n_s32(0);
     const block_q8_K * y0  = (const block_q8_K *) vy0;
 
-    constexpr int MAX_PRE_NB = 32;
-    alignas(64) int16_t bsums_pre[MAX_PRE_NB][8];
-    alignas(64) int8_t  q8_pre[MAX_PRE_NB][4][8][16];
-    const bool use_pre = (nb <= MAX_PRE_NB);
-    if (use_pre) {
+    struct EmptyPre {};
+    struct HoistedPre {
+        alignas(64) int16_t bsums[MAX_PRE_NB][8];
+        alignas(64) int8_t  q8[MAX_PRE_NB][4][8][16];
+    };
+    typename std::conditional<USE_PRE, HoistedPre, EmptyPre>::type pre;
+    if constexpr (USE_PRE) {
         for (int b = 0; b < nb; b++) {
             const int16x8_t bs = vpaddq_s16(vld1q_s16(y0[b].bsums), vld1q_s16(y0[b].bsums + 8));
-            vst1q_s16(bsums_pre[b], bs);
+            vst1q_s16(pre.bsums[b], bs);
             for (int sb = 0; sb < 4; sb++) {
                 const int8_t * qb = y0[b].qs + sb * 64;
                 for (int i = 0; i < 8; i++) {
-                    vst1q_s8(q8_pre[b][sb][i], vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb + i * 8))));
+                    vst1q_s8(pre.q8[b][sb][i], vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (qb + i * 8))));
                 }
             }
         }
@@ -147,18 +151,28 @@ static void oxe_vl_q4k_1lane_impl(int n, float * s0, const void * vx, const void
             const float32x4_t q8_d       = vdupq_n_f32(y0[b].d);
             const float32x4_t sb_scale_0 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d)),     q8_d);
             const float32x4_t sb_scale_1 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4)), q8_d);
-            const int16x8_t   bsums      = use_pre
-                ? vld1q_s16(bsums_pre[b])
-                : vpaddq_s16(vld1q_s16(y0[b].bsums), vld1q_s16(y0[b].bsums + 8));
+            int16x8_t bsums;
+            if constexpr (USE_PRE) {
+                bsums = vld1q_s16(pre.bsums[b]);
+            } else {
+                bsums = vpaddq_s16(vld1q_s16(y0[b].bsums), vld1q_s16(y0[b].bsums + 8));
+            }
 
             int32x4_t bias_acc0 = vz;
             int32x4_t bias_acc1 = vz;
             const int8_t * qs_b = y0[b].qs;
 
-            oxe_vl_q4k_1lane_sb<0>(w[b], use_pre ? q8_pre[b][0] : nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
-            oxe_vl_q4k_1lane_sb<1>(w[b], use_pre ? q8_pre[b][1] : nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
-            oxe_vl_q4k_1lane_sb<2>(w[b], use_pre ? q8_pre[b][2] : nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
-            oxe_vl_q4k_1lane_sb<3>(w[b], use_pre ? q8_pre[b][3] : nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+            if constexpr (USE_PRE) {
+                oxe_vl_q4k_1lane_sb<0>(w[b], pre.q8[b][0], qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+                oxe_vl_q4k_1lane_sb<1>(w[b], pre.q8[b][1], qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+                oxe_vl_q4k_1lane_sb<2>(w[b], pre.q8[b][2], qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+                oxe_vl_q4k_1lane_sb<3>(w[b], pre.q8[b][3], qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+            } else {
+                oxe_vl_q4k_1lane_sb<0>(w[b], nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+                oxe_vl_q4k_1lane_sb<1>(w[b], nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+                oxe_vl_q4k_1lane_sb<2>(w[b], nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+                oxe_vl_q4k_1lane_sb<3>(w[b], nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
+            }
 
             const float32x4_t sb_min_0 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin)),     q8_d);
             const float32x4_t sb_min_1 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin + 4)), q8_d);
@@ -170,8 +184,31 @@ static void oxe_vl_q4k_1lane_impl(int n, float * s0, const void * vx, const void
     }
 }
 
-template <int NP>
-static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+static __attribute__((noinline)) void oxe_vl_q4k_1lane_small(int n, float * s0, const void * vx, const void * vy0, int nc) {
+    oxe_vl_q4k_1lane_body<32, true>(n, s0, vx, vy0, nc);
+}
+
+static __attribute__((noinline)) void oxe_vl_q4k_1lane_large_k(int n, float * s0, const void * vx, const void * vy0, int nc) {
+    oxe_vl_q4k_1lane_body<64, true>(n, s0, vx, vy0, nc);
+}
+
+static __attribute__((noinline)) void oxe_vl_q4k_1lane_fallback(int n, float * s0, const void * vx, const void * vy0, int nc) {
+    oxe_vl_q4k_1lane_body<1, false>(n, s0, vx, vy0, nc);
+}
+
+static void oxe_vl_q4k_1lane_impl(int n, float * s0, const void * vx, const void * vy0, int nc) {
+    const int nb = n / QK_K;
+    if (nb <= 32) {
+        oxe_vl_q4k_1lane_small(n, s0, vx, vy0, nc);
+    } else if (nb <= 64) {
+        oxe_vl_q4k_1lane_large_k(n, s0, vx, vy0, nc);
+    } else {
+        oxe_vl_q4k_1lane_fallback(n, s0, vx, vy0, nc);
+    }
+}
+
+template <int NP, int MAX_PRE_NB, bool USE_PRE>
+OXE_VL_INLINE void oxe_vl_q4k_run_body(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     const int        nb  = n / QK_K;
     const uint8x16_t m4b = vdupq_n_u8(0x0f);
     const block_q8_K * ya[NP];
@@ -185,27 +222,30 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
         oa[p] = s[la];
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
-    // Hoist activation-pair interleaving + bsum reduction + scale zips out of the nc/8 row-group loop
-    // (<= 34 KiB L1D for nb <= 16): eliminates per-row-group oxe_vl_x zips & vpaddq_s16.
-    constexpr int MAX_PRE_NB = 16;
-    alignas(64) int8_t      x_pre[MAX_PRE_NB][4][NP][8][16];
-    alignas(64) int32_t     bsz_pre[MAX_PRE_NB][NP][8];
-    alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
-    const bool use_pre = (nb <= MAX_PRE_NB);
-    if (use_pre) {
+    // Hoist activation-pair interleaving + bsum reduction + scale zips out of the nc/8 row-group loop:
+    // small-K (`nb <= 16`) keeps its tiny L1 stack frame; large-K (`16 < nb <= 64`) runs in a separate
+    // noinline frame (`MAX_PRE_NB = 64`), covering Nanbeige-DFlash2 fc/ffn_down/attn_out & MiniCPM5 fc/ffn_down.
+    struct EmptyPre {};
+    struct HoistedPre {
+        alignas(64) int8_t      x[MAX_PRE_NB][4][NP][8][16];
+        alignas(64) int32_t     bsz[MAX_PRE_NB][NP][8];
+        alignas(64) float32x4_t xd[MAX_PRE_NB][NP];
+    };
+    typename std::conditional<USE_PRE, HoistedPre, EmptyPre>::type pre;
+    if constexpr (USE_PRE) {
         for (int b = 0; b < nb; b++) {
             for (int p = 0; p < NP; p++) {
                 const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
-                xd_pre[b][p]          = vcombine_f32(dab, dab);
+                pre.xd[b][p]          = vcombine_f32(dab, dab);
                 const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
                 const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
-                vst1q_s32(bsz_pre[b][p],     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
-                vst1q_s32(bsz_pre[b][p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                vst1q_s32(pre.bsz[b][p],     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
+                vst1q_s32(pre.bsz[b][p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
                 for (int sb = 0; sb < QK_K / 64; sb++) {
                     const int8_t * qa = ya[p][b].qs + sb * 64;
                     const int8_t * qb = yb[p][b].qs + sb * 64;
                     for (int k = 0; k < 8; k++) {
-                        vst1q_s8(x_pre[b][sb][p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                        vst1q_s8(pre.x[b][sb][p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
                     }
                 }
             }
@@ -256,20 +296,41 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
             const float32x4_t wm1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin + 4));
             const float32x4_t wmq[4] = { oxe_vl_rr_lo(wm0), oxe_vl_rr_hi(wm0), oxe_vl_rr_lo(wm1), oxe_vl_rr_hi(wm1) };
 
-            float32x4_t xd_local[NP];
-            int32_t     bsz_local[NP][8];
-            if (!use_pre) {
+            struct LocalStage {
+                alignas(16) float32x4_t xd[NP];
+                alignas(16) int32_t     bsz[NP][8];
+                alignas(16) int8_t      xp[4][NP][8][16];
+            };
+            typename std::conditional<USE_PRE, EmptyPre, LocalStage>::type loc;
+            const float32x4_t * xd;
+            const int32_t (*bsz)[8];
+            const int8_t (*xp_blk)[NP][8][16];
+            if constexpr (USE_PRE) {
+                xd     = pre.xd[b];
+                bsz    = pre.bsz[b];
+                xp_blk = pre.x[b];
+            } else {
                 for (int p = 0; p < NP; p++) {
                     const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
-                    xd_local[p]           = vcombine_f32(dab, dab);   // [d_a, d_b, d_a, d_b]
+                    loc.xd[p]             = vcombine_f32(dab, dab);   // [d_a, d_b, d_a, d_b]
                     const int16x8_t ba    = vpaddq_s16(vld1q_s16(ya[p][b].bsums), vld1q_s16(ya[p][b].bsums + 8));
                     const int16x8_t bb    = vpaddq_s16(vld1q_s16(yb[p][b].bsums), vld1q_s16(yb[p][b].bsums + 8));
-                    vst1q_s32(bsz_local[p],     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
-                    vst1q_s32(bsz_local[p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
+                    vst1q_s32(loc.bsz[p],     vreinterpretq_s32_s16(vzip1q_s16(ba, bb)));
+                    vst1q_s32(loc.bsz[p] + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
                 }
+                for (int sb = 0; sb < 4; sb++) {
+                    for (int p = 0; p < NP; p++) {
+                        const int8_t * qa = ya[p][b].qs + sb * 64;
+                        const int8_t * qb = yb[p][b].qs + sb * 64;
+                        for (int k = 0; k < 8; k++) {
+                            vst1q_s8(loc.xp[sb][p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                        }
+                    }
+                }
+                xd     = loc.xd;
+                bsz    = loc.bsz;
+                xp_blk = loc.xp;
             }
-            const float32x4_t * xd  = use_pre ? xd_pre[b] : xd_local;
-            const int32_t (*bsz)[8] = use_pre ? bsz_pre[b] : bsz_local;
 
             // Decode all 8 sub-blocks' 6-bit scales & mins once per block b into L1 (512 B total),
             // pre-zipped per row pair q so inner SMMLA loops keep zero scale/min registers live.
@@ -289,21 +350,6 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
                 vst1_s16(sc_q[2][j], vget_low_s16(s1));
                 vst1_s16(sc_q[3][j], vget_high_s16(s1));
             }
-
-            // Reuse hoisted activation pairs when nb <= MAX_PRE_NB, else stage into L1 stack tile.
-            alignas(16) int8_t xp_local[4][NP][8][16];
-            if (!use_pre) {
-                for (int sb = 0; sb < 4; sb++) {
-                    for (int p = 0; p < NP; p++) {
-                        const int8_t * qa = ya[p][b].qs + sb * 64;
-                        const int8_t * qb = yb[p][b].qs + sb * 64;
-                        for (int k = 0; k < 8; k++) {
-                            vst1q_s8(xp_local[sb][p][k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
-                        }
-                    }
-                }
-            }
-            const int8_t (*xp_blk)[NP][8][16] = use_pre ? x_pre[b] : xp_local;
 
             // Row-pair q outer, sub-block sb inner: loads/stores accf_mem ONCE per block b (4 Q-regs
             // live instead of 16), splits lo/hi nibbles across p=0..NP (peak <= 24 Q-regs, 0 spills).
@@ -380,6 +426,33 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
                 oxe_vl_store8(accf[p], oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
             }
         }
+    }
+}
+
+template <int NP>
+static __attribute__((noinline)) void oxe_vl_q4k_run_small(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+    oxe_vl_q4k_run_body<NP, 16, true>(n, s, vx, vy, nl, nc);
+}
+
+template <int NP>
+static __attribute__((noinline)) void oxe_vl_q4k_run_large_k(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+    oxe_vl_q4k_run_body<NP, 64, true>(n, s, vx, vy, nl, nc);
+}
+
+template <int NP>
+static __attribute__((noinline)) void oxe_vl_q4k_run_fallback(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+    oxe_vl_q4k_run_body<NP, 1, false>(n, s, vx, vy, nl, nc);
+}
+
+template <int NP>
+static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+    const int nb = n / QK_K;
+    if (nb <= 16) {
+        oxe_vl_q4k_run_small<NP>(n, s, vx, vy, nl, nc);
+    } else if (nb <= 64) {
+        oxe_vl_q4k_run_large_k<NP>(n, s, vx, vy, nl, nc);
+    } else {
+        oxe_vl_q4k_run_fallback<NP>(n, s, vx, vy, nl, nc);
     }
 }
 
