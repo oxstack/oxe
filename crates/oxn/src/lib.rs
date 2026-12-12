@@ -19,11 +19,16 @@ pub mod wfmt;
 pub const OXN_PROTO_VER: u32 = 3;
 
 pub const OP_GEMM: u32 = 6;
+pub const OP_RESMODE: u32 = 10;
 pub const OP_NATIVE_BATCH: u32 = 14;
 pub const OP_MOE_FFN: u32 = 15;
 pub const OP_HC_CHAIN: u32 = 16;
 pub const OP_BATCH: u32 = 17;
 pub const OP_GEMM_W8A8: u32 = 18;
+
+/// `OXN_OP_RESMODE` mode values (`npu/oxn/common/oxn_proto.h`: `OXN_RES_HOLD = 0`, `OXN_RES_PEROP = 1`).
+pub const RES_HOLD: u32 = 0;
+pub const RES_PEROP: u32 = 1;
 
 pub const GF_YCOL: u32 = 0x01;
 pub const GF_NO_WFETCH: u32 = 0x02;
@@ -457,5 +462,15 @@ pub trait Backend: Send {
     /// True when the loaded accelerator skeleton advertises `OXN_HC_F_OUT_ACT` + `abuf[2]` overlap (bit 9).
     fn supports_hc_out_act(&mut self) -> bool {
         false
+    }
+    /// Switch VTCM+HMX resource mode on `session` (`hold == true` => `OXN_RES_HOLD`,
+    /// `hold == false` => `OXN_RES_PEROP`). Default no-op for non-device backends.
+    fn set_resmode(&mut self, _session: usize, _hold: bool) -> Result<(), String> {
+        Ok(())
+    }
+    /// Release the most recently allocated owned buffer slot (`slot == nbuf - 1`) in `buf.session`
+    /// so partial multi-buffer staging allocations never leak IOVA or slots on failure.
+    fn free_last(&mut self, _buf: Buf) -> Result<(), String> {
+        Ok(())
     }
 }

@@ -109,6 +109,20 @@ extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn oxn_host_set_resmode(
+        h: *mut Opaque,
+        session: c_int,
+        mode: u32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn oxn_host_free_last(
+        h: *mut Opaque,
+        session: c_int,
+        slot: u32,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
     fn oxn_host_failed(h: *const Opaque) -> c_int;
     fn oxn_host_close(h: *mut Opaque);
     fn oxn_host_window_bytes(h: *const Opaque, session: c_int) -> usize;
@@ -302,6 +316,8 @@ pub struct Device {
     h: *mut Opaque,
     imports: WeightImports,
     import_failed: bool,
+    /// Multi-session PD currently holding `OXN_RES_HOLD` (released cleanly on drop).
+    held_session: Option<usize>,
 }
 
 // The session is only moved between threads, never used from two at once.
@@ -327,6 +343,7 @@ impl Device {
             h,
             imports: WeightImports::new(),
             import_failed: false,
+            held_session: None,
         })
     }
 
@@ -543,6 +560,20 @@ impl Device {
     fn close_inner(&mut self) -> Result<(), String> {
         if self.h.is_null() {
             return Ok(());
+        }
+        if let Some(sess) = self.held_session.take() {
+            if !self.failed() {
+                let mut err = [0 as c_char; ERR_LEN];
+                let _ = unsafe {
+                    oxn_host_set_resmode(
+                        self.h,
+                        sess as c_int,
+                        crate::RES_PEROP,
+                        err.as_mut_ptr(),
+                        ERR_LEN,
+                    )
+                };
+            }
         }
         let mut err = [0 as c_char; ERR_LEN];
         let mut release_error = None;
@@ -997,5 +1028,63 @@ impl Backend for Device {
             r: v[GV_ROWBLK],
             c: v[GV_COLBLK],
         })
+    }
+
+    fn set_resmode(&mut self, session: usize, hold: bool) -> Result<(), String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err(format!(
+                "set_resmode: session {session} out of range (have {})",
+                self.sessions()
+            ));
+        }
+        let mode = if hold {
+            crate::RES_HOLD
+        } else {
+            crate::RES_PEROP
+        };
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_set_resmode(self.h, session as c_int, mode, err.as_mut_ptr(), ERR_LEN)
+        };
+        if rc != 0 {
+            return Err(format!(
+                "oxn_host_set_resmode(s={session}, hold={hold}): {}",
+                err_text(&err.map(|c| c as u8))
+            ));
+        }
+        if hold {
+            self.held_session = Some(session);
+        } else if self.held_session == Some(session) {
+            self.held_session = None;
+        }
+        Ok(())
+    }
+
+    fn free_last(&mut self, buf: Buf) -> Result<(), String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_free_last(
+                self.h,
+                buf.session as c_int,
+                buf.slot,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "oxn_host_free_last(s={}, slot={}): {}",
+                buf.session,
+                buf.slot,
+                err_text(&err.map(|c| c as u8))
+            ));
+        }
+        Ok(())
     }
 }

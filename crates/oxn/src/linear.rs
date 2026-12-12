@@ -35,6 +35,8 @@ const OUT_BYTES: usize = DEFAULT_OUT_BYTES;
 const WEIGHT_BYTES: usize = 128 << 20;
 /// Alignment of every offset handed to the backend (oxn GEMM_ALIGN).
 const ALIGN: usize = 128;
+/// Page size required by `oxn_host_alloc_map` (4 KiB).
+const PAGE: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub struct NpuConfig {
@@ -245,9 +247,35 @@ struct BackendState {
     be: Box<dyn Backend>,
     /// Lazily allocated 4 KiB command buffer per session for `OXN_OP_BATCH` (`BATCH_MAX * 64` bytes).
     batch_cmd: Vec<Option<Buf>>,
+    /// For multi-session backends (`sessions > 1`), the single session currently holding
+    /// `OXN_RES_HOLD` (VTCM+HMX). `None` for single-session backends (permanently `HOLD` at
+    /// `START`) or when all multi-session PDs are released back to `OXN_RES_PEROP`.
+    active_hold_session: Option<usize>,
 }
 
 impl BackendState {
+    fn ensure_hold_session(&mut self, session: usize) -> Result<(), String> {
+        if self.be.sessions() <= 1 {
+            return Ok(());
+        }
+        if self.active_hold_session == Some(session) {
+            return Ok(());
+        }
+        if let Some(prev) = self.active_hold_session.take() {
+            self.be.set_resmode(prev, false)?;
+        }
+        self.be.set_resmode(session, true)?;
+        self.active_hold_session = Some(session);
+        Ok(())
+    }
+
+    fn release_resmode(&mut self) -> Result<(), String> {
+        if let Some(prev) = self.active_hold_session.take() {
+            self.be.set_resmode(prev, false)?;
+        }
+        Ok(())
+    }
+
     fn batch_cmd_buf(&mut self, session: usize) -> Result<Buf, String> {
         let slot = self
             .batch_cmd
@@ -269,6 +297,7 @@ impl BackendState {
             return Err("oxn: batch unsupported by backend".into());
         }
         let cmd_buf = self.batch_cmd_buf(session)?;
+        self.ensure_hold_session(session)?;
         let mut tot = GemmStats::default();
         for chunk in cmds.chunks(BATCH_MAX as usize) {
             let bytes = std::mem::size_of_val(chunk);
@@ -307,6 +336,14 @@ pub struct NpuCtx {
     audit: Mutex<AuditStore>,
     pack_cpus: Vec<usize>,
     packing_failed: bool,
+}
+
+impl Drop for NpuCtx {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.backend.lock() {
+            let _ = st.release_resmode();
+        }
+    }
 }
 
 impl NpuCtx {
@@ -349,7 +386,10 @@ impl NpuCtx {
             return Err("npu: the backend has no sessions".into());
         }
         let init_slab = if cfg.max_blob_bytes >= (32 << 20) {
-            cfg.max_blob_bytes.min(WEIGHT_BYTES)
+            cfg.max_blob_bytes
+                .min(WEIGHT_BYTES)
+                .next_power_of_two()
+                .min(WEIGHT_BYTES)
         } else {
             WEIGHT_BYTES
         };
@@ -377,6 +417,7 @@ impl NpuCtx {
             backend: Mutex::new(BackendState {
                 be: backend,
                 batch_cmd: vec![None; n],
+                active_hold_session: None,
             }),
             cfg,
             sess,
@@ -398,6 +439,16 @@ impl NpuCtx {
     /// Number of backend sessions managed by this context.
     pub fn sessions(&self) -> usize {
         self.sess.len()
+    }
+
+    /// Explicitly release any multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP`.
+    /// No-op for single-session contexts (which hold VTCM+HMX for the lifetime of the session).
+    pub fn release_resmode(&self) -> Result<(), String> {
+        let mut st = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        st.release_resmode()
     }
 
     /// Raw activation staging buffer descriptor for `session` and ping-pong buffer `id` (`0` or `1`).
@@ -651,6 +702,7 @@ impl NpuCtx {
             self.build_hc_chain_args(down, up, x, scale, flags, out.slot, 0, out.len)?;
         let s = {
             let mut st = self.backend.lock().expect("npu backend");
+            st.ensure_hold_session(down.session)?;
             st.be.hc_chain(down.session, &args)?
         };
         self.record_gemm_stats(1, &s);
@@ -697,6 +749,7 @@ impl NpuCtx {
         )?;
         let s = {
             let mut st = self.backend.lock().expect("npu backend");
+            st.ensure_hold_session(down.session)?;
             st.be.hc_chain(down.session, &args)?
         };
         self.record_gemm_stats(1, &s);
@@ -793,6 +846,7 @@ impl NpuCtx {
         let (args, lay) = self.build_shexp_chain_args(gate_up, down, x, out.slot, 0, out.len)?;
         let s = {
             let mut st = self.backend.lock().expect("npu backend");
+            st.ensure_hold_session(gate_up.session)?;
             st.be.hc_chain(gate_up.session, &args)?
         };
         self.record_gemm_stats(1, &s);
@@ -1171,6 +1225,16 @@ impl NpuCtx {
         b.be.alloc(session, bytes)
     }
 
+    /// Release the most recently allocated auxiliary buffer in `buf.session` (`slot == nbuf - 1`)
+    /// so multi-buffer staging sequences can roll back cleanly without leaking IOVA or slots.
+    pub fn free_aux_buf(&self, buf: Buf) -> Result<(), String> {
+        let mut b = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        b.be.free_last(buf)
+    }
+
     /// Allocate an auxiliary shared DMA buffer in `session`, stepping down by halves from
     /// `preferred_bytes` to `min_bytes` if `fastrpc_mmap` rejects larger contiguous VA windows.
     pub fn alloc_aux_buf_adaptive(
@@ -1183,8 +1247,8 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
-        let min_sz = align_up(min_bytes.max(ALIGN));
-        let mut sz = align_up(preferred_bytes.max(min_sz));
+        let min_sz = align_up_page(min_bytes.max(PAGE));
+        let mut sz = align_up_page(preferred_bytes.max(min_sz));
         loop {
             match b.be.alloc(session, sz) {
                 Ok(buf) => return Ok(buf),
@@ -1192,7 +1256,7 @@ impl NpuCtx {
                     if sz <= min_sz {
                         return Err(e);
                     }
-                    sz = align_up((sz / 2).max(min_sz));
+                    sz = align_up_page((sz / 2).max(min_sz));
                 }
             }
         }
@@ -1204,6 +1268,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
+        b.ensure_hold_session(session)?;
         b.be.moe_ffn(session, args)
     }
 
@@ -1213,6 +1278,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
+        b.ensure_hold_session(session)?;
         b.be.batch(session, args)
     }
 
@@ -1222,6 +1288,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
+        b.ensure_hold_session(session)?;
         b.be.gemm_w8a8(session, args)
     }
 
@@ -1655,7 +1722,12 @@ impl NpuCtx {
             let s = &self.sess[i];
             let not_pref = usize::from(preferred_session != Some(i));
             let is_full = usize::from(s.alloc_full);
-            (is_full, not_pref, s.weight_bytes)
+            let tie = if preferred_session.is_some() {
+                i
+            } else {
+                s.weight_bytes
+            };
+            (is_full, not_pref, tie)
         });
         if cand_sessions.is_empty() {
             return self.stay_on_cpu();
@@ -1698,7 +1770,10 @@ impl NpuCtx {
                                 }
                                 return Err(last_alloc_err.unwrap());
                             }
-                            let min_slab = align_up(len).max(16 << 20).min(WEIGHT_BYTES);
+                            let min_slab = align_up_page(len)
+                                .max(16 << 20)
+                                .next_power_of_two()
+                                .min(WEIGHT_BYTES);
                             let mut slab = s.weight_slab_bytes.max(min_slab).min(WEIGHT_BYTES);
                             let mut got = None;
                             let mut err_msg = String::new();
@@ -1714,7 +1789,7 @@ impl NpuCtx {
                                         if slab <= min_slab {
                                             break;
                                         }
-                                        slab = align_up((slab / 2).max(min_slab));
+                                        slab = (slab / 2).max(min_slab);
                                     }
                                 }
                             }
@@ -1960,6 +2035,7 @@ impl NpuCtx {
                 }
             }
             if !batched_done {
+                st.ensure_hold_session(lin.session)?;
                 match lin.fmt {
                     DenseWFmt::W8A8 {
                         k_blk,
@@ -2293,6 +2369,11 @@ fn pick_c(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: crate::wfmt::WFmt
 #[inline]
 fn align_up(x: usize) -> usize {
     x.div_ceil(ALIGN) * ALIGN
+}
+
+#[inline]
+fn align_up_page(x: usize) -> usize {
+    x.div_ceil(PAGE) * PAGE
 }
 
 /// Spacing of fp16 values at `v` (the step of the rounding grid): 2^(e-10) for a normal half with exponent e,
@@ -4024,5 +4105,213 @@ mod tests {
         }
         assert_eq!(mid_got, mid_ref);
         assert_eq!(yse_got, yse_ref);
+    }
+
+    struct ResmodeRecordingBackend {
+        inner: Emu,
+        events: std::sync::Arc<Mutex<Vec<(usize, bool)>>>,
+    }
+
+    impl Backend for ResmodeRecordingBackend {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn sessions(&self) -> usize {
+            self.inner.sessions()
+        }
+        fn vtcm_bytes(&self) -> u32 {
+            self.inner.vtcm_bytes()
+        }
+        fn alloc(&mut self, session: usize, bytes: usize) -> Result<Buf, String> {
+            self.inner.alloc(session, bytes)
+        }
+        fn gemm(&mut self, session: usize, a: &GemmArgs) -> Result<GemmStats, String> {
+            self.inner.gemm(session, a)
+        }
+        fn moe_ffn(&mut self, session: usize, a: &MoeFfnArgs) -> Result<GemmStats, String> {
+            self.inner.moe_ffn(session, a)
+        }
+        fn supports_moe_ffn(&mut self) -> bool {
+            self.inner.supports_moe_ffn()
+        }
+        fn supports_moe_ffn_slab(&mut self) -> bool {
+            self.inner.supports_moe_ffn_slab()
+        }
+        fn supports_moe_ffn_q6k(&mut self) -> bool {
+            self.inner.supports_moe_ffn_q6k()
+        }
+        fn hc_chain(&mut self, session: usize, a: &HcChainArgs) -> Result<GemmStats, String> {
+            self.inner.hc_chain(session, a)
+        }
+        fn supports_hc_chain(&mut self) -> bool {
+            self.inner.supports_hc_chain()
+        }
+        fn supports_hc_pre_gated(&mut self) -> bool {
+            self.inner.supports_hc_pre_gated()
+        }
+        fn supports_hc_swiglu(&mut self) -> bool {
+            self.inner.supports_hc_swiglu()
+        }
+        fn supports_gemm_native_quant(&mut self) -> bool {
+            self.inner.supports_gemm_native_quant()
+        }
+        fn batch(&mut self, session: usize, a: &BatchArgs) -> Result<GemmStats, String> {
+            self.inner.batch(session, a)
+        }
+        fn supports_batch(&mut self) -> bool {
+            self.inner.supports_batch()
+        }
+        fn gemm_w8a8(&mut self, session: usize, a: &GemmW8a8Args) -> Result<GemmStats, String> {
+            self.inner.gemm_w8a8(session, a)
+        }
+        fn supports_w8a8(&mut self) -> bool {
+            self.inner.supports_w8a8()
+        }
+        fn supports_hc_out_act(&mut self) -> bool {
+            self.inner.supports_hc_out_act()
+        }
+        fn set_resmode(&mut self, session: usize, hold: bool) -> Result<(), String> {
+            self.inner.set_resmode(session, hold)?;
+            self.events.lock().unwrap().push((session, hold));
+            Ok(())
+        }
+        fn free_last(&mut self, buf: Buf) -> Result<(), String> {
+            self.inner.free_last(buf)
+        }
+    }
+
+    #[test]
+    fn multi_session_hold_handoff_switches_once_per_session_and_releases_on_drop() {
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+        let be = ResmodeRecordingBackend {
+            inner: Emu::with_moe_caps(8 << 20, 3, crate::CAPS_ALL),
+            events: std::sync::Arc::clone(&events),
+        };
+        let cfg = NpuConfig {
+            kc_max: 0,
+            act_bytes: 1 << 20,
+            out_bytes: 1 << 20,
+            ..emu_cfg(3 * (64 << 20), 1, WFmt::W8, 0)
+        };
+        let mut r = Rng(0x5600_1234_abcd_ef01);
+        let q8 = random_q8(&mut r, 64, 64);
+        let q8_dn = random_q8(&mut r, 32, 128);
+        let q8_up = random_q8(&mut r, 128, 32);
+        {
+            let mut ctx = NpuCtx::new(Box::new(be), cfg).unwrap();
+            let mut lins = Vec::new();
+            let mut hcs = Vec::new();
+            for s in 0..3 {
+                let lin = ctx
+                    .add_linear_w8_on_session(&format!("s{s}.lin"), &q8, 64, 64, None, Some(s))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(lin.session, s);
+                let dn = ctx
+                    .add_linear_w8_on_session(&format!("s{s}.dn"), &q8_dn, 32, 128, None, Some(s))
+                    .unwrap()
+                    .unwrap();
+                let up = ctx
+                    .add_linear_w8_on_session(&format!("s{s}.up"), &q8_up, 128, 32, None, Some(s))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((dn.session, up.session), (s, s));
+                lins.push(lin);
+                hcs.push((dn, up));
+            }
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "placement must not touch resmode"
+            );
+
+            // Contiguous execution: 10 ops on s0 -> 10 ops on s1 -> 10 ops on s2 (30 ops total).
+            for s in 0..3 {
+                let act64 = ctx.act(s, 0, 32, 64, 64).unwrap();
+                let act128 = ctx.act(s, 1, 32, 128, 128).unwrap();
+                for i in 0..10 {
+                    if i % 2 == 0 {
+                        let _ = ctx.run(&lins[s], &act64).unwrap();
+                    } else {
+                        let _ = ctx
+                            .run_hc_chain(&hcs[s].0, &hcs[s].1, &act128, 0.25)
+                            .unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![(0, true), (0, false), (1, true), (1, false), (2, true)],
+                "30 contiguous ops across 3 sessions must issue only 3 HOLD acquisitions"
+            );
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                (0, true),
+                (0, false),
+                (1, true),
+                (1, false),
+                (2, true),
+                (2, false),
+            ],
+            "dropping NpuCtx must release the active HOLD session back to PEROP"
+        );
+
+        // Single-session contexts must NOT issue any OXN_OP_RESMODE calls (already HOLD at START).
+        let events1 = std::sync::Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+        let be1 = ResmodeRecordingBackend {
+            inner: Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL),
+            events: std::sync::Arc::clone(&events1),
+        };
+        {
+            let mut ctx1 = NpuCtx::new(Box::new(be1), cfg).unwrap();
+            let lin = ctx1
+                .add_linear_w8_on_session("s0.lin", &q8, 64, 64, None, None)
+                .unwrap()
+                .unwrap();
+            let act = ctx1.act(0, 0, 32, 64, 64).unwrap();
+            for _ in 0..5 {
+                let _ = ctx1.run(&lin, &act).unwrap();
+            }
+        }
+        assert!(
+            events1.lock().unwrap().is_empty(),
+            "single-session NpuCtx must never call set_resmode"
+        );
+    }
+
+    #[test]
+    fn contiguous_fallback_packs_session_zero_before_session_one() {
+        let mut r = Rng(0x2026_0560_1111_2222);
+        let (o, k) = (64usize, 64usize);
+        let q8 = random_q8(&mut r, o, k);
+        let lin_bytes = WFmt::W8.strip_bytes(k) * (o / 32);
+        // Exactly 2 linears fit per session cap; 6 linears across 3 sessions must pack
+        // contiguously: [0, 0, 1, 1, 2, 2], NOT round-robin [0, 1, 2, 0, 1, 2].
+        let cfg = NpuConfig {
+            kc_max: 0,
+            act_bytes: 1 << 20,
+            out_bytes: 1 << 20,
+            ..emu_cfg(3 * (2 * lin_bytes), 1, WFmt::W8, 0)
+        };
+        let mut ctx = NpuCtx::new(Box::new(Emu::new(8 << 20, 3)), cfg).unwrap();
+        let mut got_sessions = Vec::new();
+        for i in 0..6 {
+            let lin = ctx
+                .add_linear_on_session(&format!("l{i}"), &q8, o, k, None, Some(0))
+                .unwrap()
+                .unwrap();
+            got_sessions.push(lin.session);
+        }
+        assert_eq!(got_sessions, vec![0, 0, 1, 1, 2, 2]);
+
+        // Verify LIFO aux buffer rollback reclaims top slots cleanly.
+        let b0 = ctx.alloc_aux_buf(0, 4096).unwrap();
+        let b1 = ctx.alloc_aux_buf(0, 8192).unwrap();
+        assert_eq!(b1.slot, b0.slot + 1);
+        ctx.free_aux_buf(b1).unwrap();
+        ctx.free_aux_buf(b0).unwrap();
+        let b_reused = ctx.alloc_aux_buf(0, 4096).unwrap();
+        assert_eq!(b_reused.slot, b0.slot);
     }
 }
