@@ -184,7 +184,7 @@ pub struct Fa {
     pub out: *mut f32,
     pub out_ls: usize,
     /// v0.5.11 zero-RAM Sink256 + Local768 + Top-Chunk landmark sparse attention cap:
-    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 > 1024`.
+    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 >= 4096`.
     pub fast_max_mid_chunks: usize,
 }
 // SAFETY: plain pointers into buffers whose ownership rules the callers uphold (see `chunks`).
@@ -226,7 +226,7 @@ impl Fa {
     /// True when zero-RAM Sink256 + Local768 + Top-Chunk sparse attention is active.
     #[inline]
     pub fn is_sparse(&self, nch_full: usize) -> bool {
-        self.pos0 > 1024 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
+        self.pos0 >= 4096 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
     }
 
     /// Effective number of attended chunks per KV head (reduced when sparse is active).
@@ -725,7 +725,7 @@ pub struct FaQ8 {
     pub out: *mut f32,
     pub out_ls: usize,
     /// v0.5.11 zero-RAM Sink256 + Local768 + Top-Chunk landmark sparse attention cap:
-    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 > 1024`.
+    /// `0` = strict all chunks; `> 0` (e.g. `2` `:fast`, `1` `:turbo`) activates when `pos0 >= 4096`.
     pub fast_max_mid_chunks: usize,
 }
 // SAFETY: plain pointers into buffers whose ownership rules the callers uphold.
@@ -763,7 +763,7 @@ impl FaQ8 {
 
     #[inline]
     pub fn is_sparse(&self, nch_full: usize) -> bool {
-        self.pos0 > 1024 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
+        self.pos0 >= 4096 && self.fast_max_mid_chunks > 0 && nch_full > 4 + self.fast_max_mid_chunks
     }
 
     #[inline]
@@ -1430,9 +1430,9 @@ mod tests {
         let group = 4usize;
         let nhead = nkv * group;
         let ch = 256usize;
-        let pos0 = 1536usize; // 6 chunks of 256: chunk 0 (sink), chunks 1..=2 (mid), chunks 3..=5 (local 768)
+        let pos0 = 4096usize; // 17 chunks of 256: chunk 0 (sink), chunks 1..=13 (mid), chunks 14..=16 (local+tail)
         let nl = 2usize;
-        let n_ctx = 2048usize;
+        let n_ctx = 4352usize;
         let scale = 1.0f32 / (hd as f32).sqrt();
 
         let mut seed = 0x511a_c0de_2026_0511u64;
@@ -1458,18 +1458,16 @@ mod tests {
             }
         }
         // Plant strong landmark keys in middle chunk 2 (pos 512..768, stride-128 probes at 512 & 640)
-        // so `fast_max_mid_chunks = 1` unambiguously selects chunk 2 over chunk 1!
+        // and negative keys across all other mid chunks (1, 3..=13) so `fast_max_mid_chunks = 1`
+        // unambiguously selects chunk 2!
         for kvh in 0..nkv {
-            for &p in &[512usize, 640usize] {
-                let row = &mut k_f32[(kvh * n_ctx + p) * hd..(kvh * n_ctx + p + 1) * hd];
-                for d in 0..8 {
-                    row[d] = 3.0;
-                }
-            }
-            for &p in &[256usize, 384usize] {
-                let row = &mut k_f32[(kvh * n_ctx + p) * hd..(kvh * n_ctx + p + 1) * hd];
-                for d in 0..8 {
-                    row[d] = -2.0;
+            for c in 1usize..=13usize {
+                let val = if c == 2 { 3.0 } else { -2.0 };
+                for &p in &[c * 256, c * 256 + 128] {
+                    let row = &mut k_f32[(kvh * n_ctx + p) * hd..(kvh * n_ctx + p + 1) * hd];
+                    for d in 0..8 {
+                        row[d] = val;
+                    }
                 }
             }
         }
@@ -1558,8 +1556,8 @@ mod tests {
         }
 
         // Verify exact chunk selection for both Fa (F16) and FaQ8 (KV8):
-        // With pos0=1536, ch=256 -> full_nch = 7 (chunks 0..=6; 0=sink, 1..=2=mid, 3..=6=local+tail)
-        // fast_max_mid_chunks=1 must select `[0, 2, 3, 4, 5, 6]` (selecting planted landmark chunk 2)!
+        // With pos0=4096, ch=256 -> full_nch = 17 (chunks 0..=16; 0=sink, 1..=13=mid, 14..=16=local+tail)
+        // fast_max_mid_chunks=1 must select `[0, 2, 14, 15, 16]` (selecting planted landmark chunk 2)!
         let mut part = vec![0.0f32; part_len(n_ctx, nkv, group, hd, nl)];
         let mut ml = vec![0.0f32; ml_len(n_ctx, nkv, group, nl)];
         let mut out = vec![0.0f32; nl * nhead * hd];
@@ -1586,8 +1584,8 @@ mod tests {
             fast_max_mid_chunks: 1,
         };
         let mut scr_p = FaScratch::default();
-        unsafe { fa_probe.select_sparse_chunks(0, 7, true, &mut scr_p) };
-        assert_eq!(&scr_p.sparse_chunks, &[0, 2, 4, 5, 6]);
+        unsafe { fa_probe.select_sparse_chunks(0, 17, true, &mut scr_p) };
+        assert_eq!(&scr_p.sparse_chunks, &[0, 2, 14, 15, 16]);
 
         let fa_q8_probe = FaQ8 {
             hd,
@@ -1612,8 +1610,8 @@ mod tests {
             fast_max_mid_chunks: 1,
         };
         let mut scr_p8 = FaScratch::default();
-        unsafe { fa_q8_probe.select_sparse_chunks(0, 7, &mut scr_p8) };
-        assert_eq!(&scr_p8.sparse_chunks, &[0, 2, 4, 5, 6]);
+        unsafe { fa_q8_probe.select_sparse_chunks(0, 17, &mut scr_p8) };
+        assert_eq!(&scr_p8.sparse_chunks, &[0, 2, 14, 15, 16]);
 
         // Verify thread-count invariance (nth = 1, 2, 4) for both F16 and KV8 sparse modes
         // AND verify fast_max_mid_chunks = 0 vs 2 (since only 2 mid chunks exist, 2 == all chunks!).

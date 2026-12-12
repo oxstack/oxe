@@ -96,9 +96,8 @@ pub const DEFAULT_SAM_TREE_MIN_MATCH: usize = 2;
 const SAM_QUERY_WINDOW: usize = 64;
 
 /// Quantization format for DSpark dense backbone matrices (`fc` + 5 layers).
-/// Selected via `OXE_DSPARK_QUANT=q4_k|q8_0|bf16` (default `q4_k`: mixed-precision MSE-`Q4_K`
-/// for big dense projections with `fc` and `K/V` kept in `Q8_0`, matching `DFlash2Quant::from_env()`
-/// and cutting DSpark backbone DRAM in half).
+/// Selected via `OXE_DSPARK_QUANT=q8_0|q4_k|bf16` (default `q8_0`: full precision DSpark
+/// backbone for maximum strict & warm-edit acceptance; `q4_k` opts into half-DRAM mixed MSE-`Q4_K`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DsparkQuant {
     Q8_0,
@@ -115,8 +114,8 @@ impl DsparkQuant {
             .as_str()
         {
             "bf16" | "f32" => DsparkQuant::Bf16,
-            "q8_0" | "q80" | "q8" => DsparkQuant::Q8_0,
-            _ => DsparkQuant::Q4K,
+            "q4_k" | "q4k" => DsparkQuant::Q4K,
+            _ => DsparkQuant::Q8_0,
         }
     }
 
@@ -2424,21 +2423,11 @@ impl DsparkModel {
                 return Ok(None);
             }
             None | Some("") => {
-                if self.cfg.n_vocab <= DEFAULT_STATIC_DRAFT_VOCAB
-                    || self.cfg.n_embd % QType::Q4K.qk() != 0
-                {
-                    self.draft_head = None;
-                    self.scratch
-                        .logits
-                        .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
-                    return Ok(None);
-                }
-                let g = Gguf::open(target_gguf)
-                    .map_err(|e| format!("{}: {e}", target_gguf.display()))?;
-                (
-                    select_ascii_first_vocab_ids(&g, self.cfg.n_vocab, DEFAULT_STATIC_DRAFT_VOCAB),
-                    true,
-                )
+                self.draft_head = None;
+                self.scratch
+                    .logits
+                    .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
+                return Ok(None);
             }
             Some(s) if s.eq_ignore_ascii_case("2slice") || s.eq_ignore_ascii_case("auto") => {
                 if self.cfg.n_vocab <= DEFAULT_STATIC_DRAFT_VOCAB
@@ -8339,19 +8328,10 @@ impl DsparkDriver {
             return;
         }
 
-        // Sync zero-RAM `:fast` prefix slice cap (`16,384` DSpark in `:fast`, `0` full in `:strict`)
-        // BEFORE `observe_tokens` so any misses outside the fast prefix land in `dyn_w`!
+        // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
+        // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
         let fast_mode = eng.is_fast_mode();
-        let fast_cap = if fast_mode {
-            let req = eng.fast_vocab_cap();
-            if req > 0 {
-                req
-            } else {
-                FAST_DSPARK_VOCAB_CAP
-            }
-        } else {
-            0
-        };
+        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
@@ -11206,7 +11186,7 @@ const DFLASH2_MAX_TOPK: usize = 32;
 /// compact `Q4_K_8x8` (or `Q2_K`) hot vocab for large vocabularies (`n_vocab >= 100K`, e.g.
 /// Qwen4 `248,320` -> `21.2 MiB` `Q4_K` or `12.4 MiB` `Q2_K`), with automatic fallback to full
 /// vocab on CJK/multilingual sessions (`> 10%` miss EWMA).
-pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 16_384;
+pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 36_864;
 
 /// Quantization format for unquantized BF16/F16 DFlash2 dense backbone weights
 /// (`OXE_DFLASH2_QUANT=q4_k|q8_0|bf16`). Default `q4_k` uses mixed-precision MSE-`Q4_K` for big
@@ -15753,19 +15733,10 @@ impl DFlash2Driver {
             return;
         }
 
-        // Sync zero-RAM `:fast` prefix slice cap (`12,288` DFlash2 in `:fast`, `0` full in `:strict`)
-        // BEFORE `observe_tokens` so any misses outside the fast prefix land in `dyn_w`!
+        // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
+        // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
         let fast_mode = eng.is_fast_mode();
-        let fast_cap = if fast_mode {
-            let req = eng.fast_vocab_cap();
-            if req > 0 {
-                req
-            } else {
-                FAST_DFLASH2_VOCAB_CAP
-            }
-        } else {
-            0
-        };
+        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
@@ -19376,8 +19347,8 @@ mod tests {
         assert_eq!(legacy_decoded.kv_start, 0);
         assert_eq!(legacy_decoded.sam_tokens, vec![1, 2, 3, 4]);
 
-        // 6. Verify DFlash2 default static hot vocab is 16,384 (16K + 2K dynamic for large vocabs).
-        assert_eq!(DEFAULT_DFLASH2_STATIC_VOCAB, 16_384);
+        // 6. Verify DFlash2 default static hot vocab is 36,864 (36K + 2K dynamic for large vocabs).
+        assert_eq!(DEFAULT_DFLASH2_STATIC_VOCAB, 36_864);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

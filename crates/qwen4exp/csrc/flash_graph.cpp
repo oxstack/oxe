@@ -4476,7 +4476,11 @@ void npu_hc_up_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     int rc = -1;
     if (c && !c->npu_failed && c->npu_hc_mix_fn) {
         const int64_t t_npu = npu_cpu_split_tokens(c, K, O, T, nth, can_cpu, false);
-        if (t_npu < T) {
+        const int64_t t_npu_pad = (t_npu + 31) & ~31LL;
+        const bool split_fits = t_npu < T &&
+                                t_npu_pad * K * 2 <= c->npu_max_act_bytes &&
+                                t_npu_pad * O * 2 <= c->npu_max_out_bytes;
+        if (split_fits) {
             rc = c->npu_hc_mix_fn(w->name, K, embd, HC, t_npu, lo_f, nullptr, nullptr, ith, nth, c->npu_hc_mix_ud);
             if (rc >= 0) {
                 const bool do_cal = (ith == 0 && T >= 256);
@@ -4775,6 +4779,11 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                          can_cpu && nth >= 4 && T >= 128;
     int rc = -1;
     if (c && !c->npu_failed && c->npu_mm_fn) {
+        auto fits_staging = [&](int64_t t_rows) -> bool {
+            const int64_t tp = (t_rows + 31) & ~31LL;
+            return tp * K * 2 <= c->npu_max_act_bytes &&
+                   tp * O * 2 <= c->npu_max_out_bytes;
+        };
         if (can_gpu) {
             // 3-way simultaneous split: Hexagon HMX [0..t_npu) + Oryon CPU [t_npu..t_npu+t_cpu) + Adreno GPU [t_npu+t_cpu..T).
             int64_t t_gpu = ((T / 8) & ~31LL);
@@ -4782,7 +4791,7 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             int64_t t_cpu = ((T / 4) & ~31LL);
             if (t_cpu < 32) t_cpu = 32;
             const int64_t t_npu = T - t_cpu - t_gpu;
-            if (t_npu >= 32) {
+            if (t_npu >= 32 && fits_staging(t_npu)) {
                 const int rc_gpu_l = c->gpu_mm_fn(
                     w->name, K, O, t_gpu,
                     (const float *) x->data + (size_t) (t_npu + t_cpu) * K, nullptr,
@@ -4810,7 +4819,7 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         if (rc < 0 && !c->npu_failed) {
             const int64_t t_npu = npu_cpu_split_tokens(c, K, O, T, nth, can_cpu, false);
-            if (t_npu < T) {
+            if (t_npu < T && fits_staging(t_npu)) {
                 rc = c->npu_mm_fn(w->name, K, O, t_npu, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
                 if (rc >= 0) {
                     const bool do_cal = (ith == 0 && T >= 256);
@@ -11260,6 +11269,7 @@ struct G {
         }
         ggml_tensor * y = mm(w, x);
         cb(y, name, il);
+        ggml_build_forward_expand(gf, y);
         return {false, false, w, nullptr, x, nullptr, y};
     }
 

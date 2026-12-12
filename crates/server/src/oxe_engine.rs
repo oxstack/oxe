@@ -1193,47 +1193,16 @@ impl OxeEngine {
         false
     }
 
-    /// Configure per-request v0.5.10 near-lossless fast-mode levers on the inner `model::Engine`.
-    /// Strict mode is `(0.0, 0.0, 0, false)`.
-    pub(crate) fn configure_fast_mode(
-        &mut self,
-        relax_delta: f32,
-        moe_prune_tau: f32,
-        moe_min_k: usize,
-        npu_verify: bool,
-    ) {
-        self.eng
-            .set_fast_config(relax_delta, moe_prune_tau, moe_min_k, npu_verify);
-    }
-
     /// Configure v0.5.11 `:strict` / `:fast` / `:turbo` knobs on the inner `model::Engine`
     /// (zero reload, 0 B extra model RAM) and sync zero-RAM draft hot-vocab prefix caps.
-    #[allow(dead_code)]
     pub(crate) fn configure_fast_mode_v2(&mut self, cfg: model::engine::FastModeV2Config) {
         self.eng.set_fast_config_v2(cfg);
         let fast = self.eng.is_fast_mode();
+        let cap = if fast { cfg.fast_vocab_cap } else { 0 };
         if let Some(d) = &mut self.dspark {
-            let cap = if fast {
-                if cfg.fast_vocab_cap > 0 {
-                    cfg.fast_vocab_cap
-                } else {
-                    model::dflash::FAST_DSPARK_VOCAB_CAP
-                }
-            } else {
-                0
-            };
             d.model.set_fast_vocab_cap(cap);
         }
         if let Some(d) = &mut self.dflash2 {
-            let cap = if fast {
-                if cfg.fast_vocab_cap > 0 {
-                    cfg.fast_vocab_cap
-                } else {
-                    model::dflash::FAST_DFLASH2_VOCAB_CAP
-                }
-            } else {
-                0
-            };
             d.model.set_fast_vocab_cap(cap);
         }
     }
@@ -1246,7 +1215,6 @@ impl OxeEngine {
 
     /// Install the packed 2-bit per-token lock table (4 tokens/byte = 64 KiB for 256K vocab):
     /// `0=open`, `1=soft (0.5x)`, `2=tight (0.25x)`, `3=hard (0.0)`.
-    #[allow(dead_code)]
     pub(crate) fn configure_token_lock_tiers(&mut self, tiers: &[u8]) {
         self.eng.set_token_lock_tiers(tiers);
     }
@@ -1292,8 +1260,8 @@ impl Engine for OxeEngine {
     fn n_past(&self) -> usize {
         self.eng.pos()
     }
-    #[cfg(feature = "npu-prefill")]
     fn release_accelerators(&mut self) {
+        #[cfg(feature = "npu-prefill")]
         if let Some(s) = self.eng.npu_prefill_stats() {
             self.eng.release_npu_prefill();
             eprintln!(
@@ -1308,17 +1276,54 @@ impl Engine for OxeEngine {
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
         match mode {
-            FastMode::Strict => self.configure_fast_mode(0.0, 0.0, 0, false),
-            FastMode::NearLossless(cfg) => self.configure_fast_mode(
-                cfg.relax_delta,
-                cfg.moe_prune_tau,
-                cfg.moe_min_k,
-                cfg.npu_verify,
-            ),
+            FastMode::Strict => {
+                self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
+            }
+            FastMode::NearLossless(cfg) => {
+                let mut v2 = if cfg.turbo {
+                    model::engine::FastModeV2Config::turbo()
+                } else {
+                    model::engine::FastModeV2Config::fast()
+                };
+                v2.relax_delta = cfg.relax_delta;
+                v2.gap_lock = cfg.gap_lock;
+                v2.moe_prune_tau = cfg.moe_prune_tau;
+                v2.moe_tau_solo = cfg.moe_prune_tau_solo;
+                if cfg.moe_min_k > 0 {
+                    v2.moe_min_k = cfg.moe_min_k;
+                    v2.moe_k_mid = cfg.moe_min_k;
+                }
+                v2.moe_edge_first = cfg.moe_edge_first;
+                v2.moe_edge_last = cfg.moe_edge_last;
+                v2.npu_verify = cfg.npu_verify;
+                v2.fast_loop1_cascade = cfg.loop1_cascade;
+                v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
+                v2.fast_vocab_cap = cfg.fast_vocab_cap;
+                self.configure_fast_mode_v2(v2);
+            }
         }
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.configure_strict_tokens(ids);
+    }
+    fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
+        // Remap server packed 2-bit encoding (`0=HARD, 1=TIGHT, 2=NORMAL`) to
+        // `model::Engine` packed 2-bit encoding (`3=hard, 2=tight, 0=open`).
+        let mut remapped = Vec::with_capacity(tiers.len());
+        for &byte in tiers {
+            let mut out = 0u8;
+            for lane in 0..4 {
+                let shift = lane * 2;
+                let mapped = match (byte >> shift) & 0x03 {
+                    crate::engine::TOKEN_LOCK_HARD => 3u8,
+                    crate::engine::TOKEN_LOCK_TIGHT => 2u8,
+                    _ => 0u8,
+                };
+                out |= mapped << shift;
+            }
+            remapped.push(out);
+        }
+        self.configure_token_lock_tiers(&remapped);
     }
     fn reset(&mut self) {
         self.ws_last_step = None;
@@ -2237,7 +2242,7 @@ HugePages_Total:       0
             (3, 2, 8, 6)
         );
         assert_eq!(f.fast_max_mid_chunks, 2);
-        assert!(f.fast_loop1_cascade);
+        assert!(!f.fast_loop1_cascade);
 
         let t = model::engine::FastModeV2Config::turbo();
         assert!(t.relax_delta > f.relax_delta);
@@ -2251,7 +2256,7 @@ HugePages_Total:       0
             (3, 2, 6, 6)
         );
         assert_eq!(t.fast_max_mid_chunks, 1);
-        assert!(t.fast_loop1_cascade);
+        assert!(!t.fast_loop1_cascade);
 
         // Verify `:fast` live SAM min_match = 3 triggers a 3-token suffix match while strict (5) skips!
         use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};

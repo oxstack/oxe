@@ -272,8 +272,11 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
     let mut has_tight = false;
     for &b in piece {
         match b {
-            b'0'..=b'9'
-            | b'='
+            // Hard-lock digits (numbers/IDs/indices must never drift even under :turbo).
+            b'0'..=b'9' => return TOKEN_LOCK_HARD,
+            // Tight-lock operators, delimiters, identifiers, and capitalized tokens so they get
+            // conservative 0.35x margin without fragmenting every code/markdown speculative chain.
+            b'='
             | b'+'
             | b'-'
             | b'*'
@@ -296,12 +299,13 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
             | b';'
             | b','
             | b'"'
-            | b'\'' => return TOKEN_LOCK_HARD,
-            b'_' | b'A'..=b'Z' => has_tight = true,
+            | b'\''
+            | b'_'
+            | b'A'..=b'Z' => has_tight = true,
             _ => {}
         }
     }
-    // Check logical/control keywords (trimmed of leading/trailing ASCII whitespace).
+    // Tight-lock logical/control keywords (trimmed of leading/trailing ASCII whitespace).
     let trimmed = piece.trim_ascii();
     if trimmed.len() <= 6
         && (trimmed.eq_ignore_ascii_case(b"not")
@@ -314,7 +318,7 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
             || trimmed.eq_ignore_ascii_case(b"return")
             || trimmed.eq_ignore_ascii_case(b"break"))
     {
-        return TOKEN_LOCK_HARD;
+        return TOKEN_LOCK_TIGHT;
     }
     if has_tight {
         TOKEN_LOCK_TIGHT
@@ -4709,10 +4713,16 @@ mod v055_ttft_tests {
             TOKEN_LOCK_HARD
         );
 
-        for hard in [
-            b"0".as_slice(),
-            b"a9",
-            b" =",
+        for hard in [b"0".as_slice(), b"a9", b"42"] {
+            assert_eq!(
+                classify_token_piece_tier(hard),
+                TOKEN_LOCK_HARD,
+                "expected HARD_LOCK for {:?}",
+                String::from_utf8_lossy(hard)
+            );
+        }
+        for tight in [
+            b" =".as_slice(),
             b"+",
             b"-",
             b"*",
@@ -4744,16 +4754,7 @@ mod v055_ttft_tests {
             b"None",
             b" return",
             b"break",
-        ] {
-            assert_eq!(
-                classify_token_piece_tier(hard),
-                TOKEN_LOCK_HARD,
-                "expected HARD_LOCK for {:?}",
-                String::from_utf8_lossy(hard)
-            );
-        }
-        for tight in [
-            b"Hello".as_slice(),
+            b"Hello",
             b" fooBar",
             b"snake_case",
             b"_priv",
@@ -4930,33 +4931,33 @@ mod v055_ttft_tests {
 
         let fc = FastConfig::default_near_lossless();
         assert_eq!(fc.relax_delta, 0.80);
-        assert_eq!(fc.gap_lock, 2.5);
+        assert_eq!(fc.gap_lock, 3.0);
         assert_eq!(fc.moe_prune_tau, 0.035);
-        assert_eq!(fc.moe_prune_tau_solo, 0.075);
+        assert_eq!(fc.moe_prune_tau_solo, 0.055);
         assert_eq!(fc.moe_min_k, 0);
         assert_eq!(fc.moe_edge_first, 3);
         assert_eq!(fc.moe_edge_last, 2);
         assert_eq!(fc.qsa_top_k, 512);
         assert_eq!(fc.fattn_mid_chunks, 2);
-        assert_eq!(fc.fast_vocab_cap, 12288);
-        assert!(fc.loop1_cascade);
+        assert_eq!(fc.fast_vocab_cap, 0);
+        assert!(!fc.loop1_cascade);
         assert!(!fc.loop1_deferred);
         assert!(!fc.npu_verify);
         assert!(!fc.turbo);
 
         let tc = FastConfig::default_turbo();
-        assert_eq!(tc.relax_delta, 1.20);
-        assert_eq!(tc.gap_lock, 3.5);
+        assert_eq!(tc.relax_delta, 1.40);
+        assert_eq!(tc.gap_lock, 4.5);
         assert_eq!(tc.moe_prune_tau, 0.05);
-        assert_eq!(tc.moe_prune_tau_solo, 0.10);
+        assert_eq!(tc.moe_prune_tau_solo, 0.075);
         assert_eq!(tc.moe_min_k, 0);
         assert_eq!(tc.moe_edge_first, 2);
         assert_eq!(tc.moe_edge_last, 1);
         assert_eq!(tc.qsa_top_k, 256);
         assert_eq!(tc.fattn_mid_chunks, 1);
-        assert_eq!(tc.fast_vocab_cap, 12288);
-        assert!(tc.loop1_cascade);
-        assert!(tc.loop1_deferred);
+        assert_eq!(tc.fast_vocab_cap, 0);
+        assert!(!tc.loop1_cascade);
+        assert!(!tc.loop1_deferred);
         assert!(!tc.npu_verify);
         assert!(tc.turbo);
 

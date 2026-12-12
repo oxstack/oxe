@@ -856,7 +856,7 @@ impl Qwen4Mtp {
     }
 }
 
-const DFLASH2_DEFAULT_HOT_PREFIX: usize = 16_384;
+const DFLASH2_DEFAULT_HOT_PREFIX: usize = 32_768;
 const DFLASH2_HOT_DYN_CAP: usize = 2_048;
 
 /// Adaptive zero-copy hot-vocab prefix + 2K prompt-union tracker for `DFlash2Vocab::Full`
@@ -1712,6 +1712,7 @@ fn should_chain_second_block_for_mode(
         s7,
         b1_exp_toks,
         b1_nodes,
+        false,
     ) {
         return true;
     }
@@ -2723,26 +2724,13 @@ impl Qwen4Engine {
             || self.fast_vocab_cap > 0
     }
 
-    /// Configure per-request near-lossless fast levers (0 ms switch, 0 B extra RAM):
-    /// - `relax_delta`: Lever A L1 relaxed speculative acceptance logit margin (`0.0` = strict bit-exact).
-    /// - `moe_prune_tau`: Lever B dynamic MoE router weight threshold for decode/verify (`0.0` = strict).
-    /// - `moe_min_k`: hard floor on surviving routed experts per token when pruning (`0` -> default `6`).
-    pub(crate) fn configure_fast_mode(
-        &mut self,
-        relax_delta: f32,
-        moe_prune_tau: f32,
-        moe_min_k: usize,
-    ) {
-        self.configure_fast_mode_v2(relax_delta, 0.0, moe_prune_tau, 0.0, moe_min_k, 0, 0, 0, 0);
-    }
-
     /// Configure v2 `:fast` / `:turbo` per-request levers (0 ms switch, 0 B extra model RAM):
     /// - `relax_delta` / `gap_lock`: Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
     /// - `moe_prune_tau` / `moe_prune_tau_solo` / `moe_min_k` / `moe_edge_first` / `moe_edge_last`:
     ///   layer-adaptive + batch-aware singleton tail MoE pruning (edge layers stay at full `k = 8`).
     /// - `qsa_top_k`: decode/verify QSA token cap (`0` = strict `2048`, `512` = `:fast`, `256` = `:turbo`).
-    /// - `fast_vocab_cap`: draft LM-head vocab row cap in `:fast` (`0` = default hot prefix, e.g. `12288`).
-    #[allow(clippy::too_many_arguments, dead_code)]
+    /// - `fast_vocab_cap`: draft LM-head vocab row cap in `:fast` (`0` = keep strict hot prefix).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn configure_fast_mode_v2(
         &mut self,
         relax_delta: f32,
@@ -2799,7 +2787,6 @@ impl Qwen4Engine {
 
     /// Install the packed 64 KiB 2-bit syntax/digit/operator token-lock table
     /// (`0 = HARD_LOCK (0.0)`, `1 = TIGHT (0.35)`, `2 = NORMAL (1.0)`).
-    #[allow(dead_code)]
     pub(crate) fn configure_token_lock_tiers(&mut self, tiers: &[u8]) {
         self.token_lock_tiers.clear();
         self.token_lock_tiers.extend_from_slice(tiers);
@@ -4367,16 +4354,38 @@ impl Engine for Qwen4Engine {
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
         match mode {
-            FastMode::Strict => self.configure_fast_mode(0.0, 0.0, 0),
+            FastMode::Strict => {
+                self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
+            }
             FastMode::NearLossless(cfg) => {
-                self.configure_fast_mode(cfg.relax_delta, cfg.moe_prune_tau, cfg.moe_min_k)
+                let min_k = if cfg.moe_min_k > 0 {
+                    cfg.moe_min_k
+                } else if cfg.turbo {
+                    5
+                } else {
+                    6
+                };
+                let tau_solo = cfg.moe_prune_tau_solo;
+                self.configure_fast_mode_v2(
+                    cfg.relax_delta,
+                    cfg.gap_lock,
+                    cfg.moe_prune_tau,
+                    tau_solo,
+                    min_k,
+                    cfg.moe_edge_first,
+                    cfg.moe_edge_last,
+                    cfg.qsa_top_k,
+                    cfg.fast_vocab_cap,
+                );
             }
         }
     }
     fn set_strict_tokens(&mut self, ids: &[u32]) {
         self.configure_strict_tokens(ids);
     }
-    #[cfg(feature = "npu-prefill")]
+    fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
+        self.configure_token_lock_tiers(tiers);
+    }
     fn release_accelerators(&mut self) {
         #[cfg(feature = "flash-npu")]
         {
@@ -6724,13 +6733,13 @@ mod tests {
         assert!(
             !cost
                 .inner()
-                .should_chain_second_block_cost(true, true, false, 16, 0.56, 6.2, 8),
+                .should_chain_second_block_cost(true, true, false, 16, 0.56, 6.2, 8, false),
             "cost gate must block marginal S_7=0.56 Block 2 on Qwen4"
         );
         // Strong edit/copy S_7 = 0.92 with b1_exp_toks = 7.4: marginal Block 2 cleanly beats Block 1!
         assert!(
             cost.inner()
-                .should_chain_second_block_cost(true, true, false, 16, 0.92, 7.4, 8),
+                .should_chain_second_block_cost(true, true, false, 16, 0.92, 7.4, 8, false),
             "cost gate should permit strong S_7=0.92 Block 2 on Qwen4"
         );
     }
@@ -7046,8 +7055,8 @@ mod tests {
     }
 
     #[test]
-    fn v0511_fast_two_block_unlock_sam3_and_hot_prefix_16k() {
-        assert_eq!(DFLASH2_DEFAULT_HOT_PREFIX, 16_384);
+    fn v0511_fast_two_block_unlock_sam3_and_hot_prefix_32k() {
+        assert_eq!(DFLASH2_DEFAULT_HOT_PREFIX, 32_768);
 
         // 1. 2-block chaining unlock in :fast even when draft_ms = 6.5 (> 4.5) and s7 = 0.40 (>= 0.35).
         let mut cost = model::dflash::SpecCostModel::new();
