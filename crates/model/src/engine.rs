@@ -5013,13 +5013,22 @@ impl<'a> Engine<'a> {
         let hd = d.head_dim;
         let nkv = d.n_head_kv;
         let group = d.n_head / nkv;
+        let is_q8 = matches!(self.kv, KvType::KV8);
         let vk_mode = crate::vk_attn::VkAttnMode::from_env();
-        if !vk_mode.should_try_verify(nl, pos0, hd, group, !d.has_qk_norm) {
+        let zc_verify_kv = !is_q8
+            && vk_mode == crate::vk_attn::VkAttnMode::Auto
+            && !d.has_qk_norm
+            && nl >= crate::vk_attn::VK_ATTN_VERIFY_MIN_T
+            && (crate::vk_attn::VK_ATTN_VERIFY_MIN_KV_ZEROCOPY
+                ..crate::vk_attn::VK_ATTN_VERIFY_MIN_KV)
+                .contains(&pos0)
+            && crate::vk_attn::verify_zerocopy_active();
+        if !vk_mode.should_try_verify_with_zc(nl, pos0, hd, group, !d.has_qk_norm, zc_verify_kv) {
             return false;
         }
         let (tid, nth) = (ctx.tid, ctx.nthreads);
-        let is_q8 = matches!(self.kv, KvType::KV8);
         let scale = 1.0 / (hd as f32).sqrt();
+        let ai = self.att_index[l];
 
         // Populate current lanes' K (and Q8 V) into the KV cache before the prepare barrier so
         // both local-suffix reads and post-verify `commit_tree` see exact cache rows.
@@ -5041,9 +5050,19 @@ impl<'a> Engine<'a> {
             }
         }
         if tid == 0 {
+            let kv_hints = if !is_q8 {
+                Some((
+                    self.kcache.ptr_at(ai * nkv * self.n_ctx * hd).cast_const(),
+                    self.n_ctx * hd,
+                    self.vcache.ptr_at(self.vrow(ai, 0)).cast_const(),
+                    self.v_stride,
+                ))
+            } else {
+                None
+            };
             // SAFETY: tid == 0 owns Vulkan prepare; slot_ok published by ibar below.
             unsafe {
-                crate::vk_attn::mt_verify_prepare(is_q8, nl, d.n_head, nkv, pos0, scale);
+                crate::vk_attn::mt_verify_prepare(is_q8, nl, d.n_head, nkv, pos0, scale, kv_hints);
             }
         }
         self.ibar(ctx);
@@ -5051,7 +5070,8 @@ impl<'a> Engine<'a> {
             return false;
         }
 
-        // Stage exact FP32 Q for owned heads and cooperatively stage shared prefix KV [0..pos0).
+        // Stage exact FP32 Q for owned heads and cooperatively stage shared prefix KV [0..pos0)
+        // (skipped automatically when zero-copy KV host import succeeded in `mt_verify_prepare`).
         for (ln, ts) in tss.iter().enumerate() {
             for h in qheads.clone() {
                 // SAFETY: disjoint (ln, h) heads per thread; buf_q sized for T * H * 128.
@@ -5060,7 +5080,6 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        let ai = self.att_index[l];
         if !is_q8 {
             // SAFETY: prefix KV [0..pos0) complete and read-only; threads write disjoint staging slices.
             unsafe {
