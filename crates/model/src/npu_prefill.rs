@@ -4558,7 +4558,7 @@ impl Prefill {
                 .layers
                 .iter()
                 .any(|&k| k == crate::desc::LayerKind::Attention);
-        if attn_supported && has_attn_128 {
+        if attn_supported && attn_mode != NpuAttnMode::Off && has_attn_128 {
             let (kv_pref, kv_min) = if plan.desc.n_embd < 1024 {
                 (4usize << 20, 1usize << 20)
             } else if plan.desc.has_moe_ffn() {
