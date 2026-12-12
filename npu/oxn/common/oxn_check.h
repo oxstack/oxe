@@ -144,6 +144,8 @@ static inline const char * oxn_strerror(int e) {
         case OXN_E_K1_ARGS:         return "K1_ARGS: synthetic matvec bounds rejected";
         case OXN_E_K1_KERNEL:       return "K1_KERNEL: synthetic matvec worker failed";
         case OXN_E_BATCH_ARGS:      return "BATCH_ARGS: bad batch slot, bounds, count, flags, or sub-op";
+        case OXN_E_ATTN_ARGS:       return "ATTN_ARGS: bad attention dims, slots, bounds, alignment, overlap, or flags";
+        case OXN_E_ATTN_KERNEL:     return "ATTN_KERNEL: attention DSP kernel error";
         default:                    return (uint32_t) e >= 0x80000400u && (uint32_t) e < 0x80000600u
                                            ? "remote framework error (raw code retained)" : "unknown";
     }

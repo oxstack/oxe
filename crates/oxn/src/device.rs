@@ -11,8 +11,8 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Mutex;
 
 use crate::{
-    Backend, BatchArgs, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeFfnArgs, OP_BATCH,
-    OP_GEMM_W8A8,
+    AttnParams, Backend, BatchArgs, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
+    MoeFfnArgs, OP_ATTN, OP_BATCH, OP_GEMM_W8A8,
 };
 
 #[repr(C)]
@@ -676,6 +676,63 @@ impl Device {
             0
         }
     }
+
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_ATTN` (`OXN_OP_ATTN = 19`).
+    pub fn has_attn(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_ATTN) != 0
+    }
+
+    /// Execute Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`).
+    pub fn attn(&mut self, session: usize, p: &AttnParams) -> Result<GemmStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("attn session out of range".into());
+        }
+        if self.imports.is_readonly(session as u32, p.o_slot) {
+            return Err("attn output is read-only weight slot".into());
+        }
+        let a = p.try_to_wire_args()?;
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                OP_ATTN,
+                a.as_ptr(),
+                a.len() as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn ATTN: {}", err_text(&err.map(|c| c as u8))));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s: wall,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[GV_DEQ] as u64,
+            steps: v[GV_STEPS],
+            r: v[GV_ROWBLK],
+            c: v[GV_COLBLK],
+        })
+    }
 }
 
 impl Drop for Device {
@@ -974,6 +1031,14 @@ impl Backend for Device {
         (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::MOE_CAP_GATHER_ROWS) != 0
     }
 
+    fn attn(&mut self, session: usize, a: &AttnParams) -> Result<GemmStats, String> {
+        Device::attn(self, session, a)
+    }
+
+    fn supports_attn(&mut self) -> bool {
+        Device::has_attn(self)
+    }
+
     fn batch(&mut self, session: usize, b: &BatchArgs) -> Result<GemmStats, String> {
         if self.failed() {
             return Err("device failed or closed".into());
@@ -1150,5 +1215,702 @@ impl Backend for Device {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod attn_device_tests {
+    use super::*;
+    use crate::{AttnFlags, BatchCmd, BatchOp, ATTN_GATE_NONE};
+
+    fn rng(s: &mut u32) -> u32 {
+        let mut x = *s;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *s = x;
+        x
+    }
+
+    fn rand_f(s: &mut u32, scale: f32) -> f32 {
+        let u = (rng(s) >> 8) as f32 * (1.0 / 16_777_216.0);
+        (2.0 * u - 1.0) * scale
+    }
+
+    fn f32_to_f16(f: f32) -> u16 {
+        let x = f.to_bits();
+        let sign = ((x >> 16) & 0x8000) as u16;
+        let exp = ((x >> 23) & 0xff) as i32;
+        let man = x & 0x7f_ffff;
+        if exp == 0xff {
+            return if man != 0 {
+                sign | 0x7e00
+            } else {
+                sign | 0x7c00
+            };
+        }
+        let e = exp - 127 + 15;
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
+        if e <= 0 {
+            if e < -10 {
+                return sign;
+            }
+            let m = man | 0x80_0000;
+            let shift = (14 - e) as u32;
+            let mut hm = m >> shift;
+            let rem = m & ((1u32 << shift) - 1);
+            let half = 1u32 << (shift - 1);
+            if rem > half || (rem == half && hm & 1 != 0) {
+                hm += 1;
+            }
+            return sign | hm as u16;
+        }
+        let hm = man >> 13;
+        let rem = man & 0x1fff;
+        let mut h = sign | ((e as u16) << 10) | hm as u16;
+        if rem > 0x1000 || (rem == 0x1000 && hm & 1 != 0) {
+            h += 1;
+        }
+        h
+    }
+
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = ((h as u32) & 0x8000) << 16;
+        let e = ((h >> 10) & 0x1f) as u32;
+        let m = (h & 0x3ff) as u32;
+        let bits = if e == 0 {
+            if m == 0 {
+                sign
+            } else {
+                let mut mm = m;
+                let mut ex: u32 = 113;
+                while mm & 0x400 == 0 {
+                    mm <<= 1;
+                    ex -= 1;
+                }
+                sign | (ex << 23) | ((mm & 0x3ff) << 13)
+            }
+        } else if e == 31 {
+            sign | 0x7f80_0000 | (m << 13)
+        } else {
+            sign | ((e + 112) << 23) | (m << 13)
+        };
+        f32::from_bits(bits)
+    }
+
+    fn round_4k(n: usize) -> usize {
+        n.div_ceil(4096) * 4096
+    }
+
+    fn tile_idx(m: usize, k: usize) -> usize {
+        ((m % 32) >> 1) * 64 + 2 * (k % 32) + ((m % 32) & 1)
+    }
+
+    fn write_u16_buf(buf: &Buf, off: usize, src: &[u16]) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr() as *const u8,
+                buf.ptr.add(off),
+                src.len() * 2,
+            );
+        }
+    }
+
+    fn read_u16_buf(buf: &Buf, off: usize, len: usize) -> Vec<u16> {
+        let mut out = vec![0u16; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.ptr.add(off), out.as_mut_ptr() as *mut u8, len * 2);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_attn_token(
+        q: &[u16],
+        gate: Option<&[u16]>,
+        k: &[u16],
+        v: &[u16],
+        nq: usize,
+        nkv: usize,
+        hq: usize,
+        hkv: usize,
+        q_pos0: usize,
+        kv_stride: usize,
+        scale: f32,
+        causal: bool,
+        t: usize,
+    ) -> Vec<f32> {
+        let d = 128usize;
+        let gqa = hq / hkv;
+        let valid_end = if causal {
+            (q_pos0 + t + 1).min(nkv)
+        } else {
+            nkv
+        };
+        let mut out = vec![0.0f32; hq * d];
+        let mut scores = vec![0.0f32; valid_end];
+        for hkv_i in 0..hkv {
+            for g in 0..gqa {
+                let h = hkv_i * gqa + g;
+                let q_row = ((hkv_i * nq + t) * gqa + g) * d;
+                let mut qf = [0.0f32; 128];
+                for dim in 0..d {
+                    qf[dim] = f16_to_f32(q[q_row + dim]);
+                }
+                let mut m = f32::NEG_INFINITY;
+                for (j, sj) in scores.iter_mut().enumerate() {
+                    let k_row = hkv_i * kv_stride + j * d;
+                    let mut dot = 0.0f32;
+                    for dim in 0..d {
+                        dot += qf[dim] * f16_to_f32(k[k_row + dim]);
+                    }
+                    let s = dot * scale;
+                    *sj = s;
+                    if s > m {
+                        m = s;
+                    }
+                }
+                let mut acc = [0.0f32; 128];
+                let mut l = 0.0f32;
+                for (j, &s) in scores.iter().enumerate() {
+                    let p = (s - m).exp();
+                    l += p;
+                    let v_row = hkv_i * kv_stride + j * d;
+                    for dim in 0..d {
+                        acc[dim] += p * f16_to_f32(v[v_row + dim]);
+                    }
+                }
+                let inv_l = 1.0 / l;
+                for dim in 0..d {
+                    let mut val = acc[dim] * inv_l;
+                    if let Some(gs) = gate {
+                        let gv = f16_to_f32(gs[q_row + dim]);
+                        val *= 1.0 / (1.0 + (-gv).exp());
+                    }
+                    out[h * d + dim] = val;
+                }
+            }
+        }
+        out
+    }
+
+    fn compare_metrics(got: &[f32], exp: &[f32]) -> (f64, f32, f64) {
+        let mut dot = 0.0f64;
+        let mut n1 = 0.0f64;
+        let mut n2 = 0.0f64;
+        let mut max_abs = 0.0f32;
+        let mut sum_abs = 0.0f64;
+        for (&a, &b) in got.iter().zip(exp.iter()) {
+            let af = a as f64;
+            let bf = b as f64;
+            dot += af * bf;
+            n1 += af * af;
+            n2 += bf * bf;
+            let diff = (a - b).abs();
+            if diff > max_abs {
+                max_abs = diff;
+            }
+            sum_abs += diff as f64;
+        }
+        let cos = dot / (n1.sqrt() * n2.sqrt());
+        (cos, max_abs, sum_abs / got.len() as f64)
+    }
+
+    #[test]
+    #[ignore]
+    fn wave10_live_hexagon_v73_accuracy_and_bench() {
+        let mut dev = Device::open(1).expect("Device::open(1) failed");
+        assert!(
+            dev.has_attn(),
+            "loaded DSP skeleton does not advertise OXN_CAP_ATTN"
+        );
+        eprintln!(
+            "[Wave10] Opened Hexagon v73 CDSP: vtcm={} KiB, has_attn={}",
+            dev.vtcm_bytes() >> 10,
+            dev.has_attn()
+        );
+
+        let d = 128usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+
+        // 1. Accuracy sweep across MiniCPM5 (GQA=16), Nanbeige (GQA=6), q_pos0>0, gated, fast_exp, non-aligned tail!
+        struct AccCase {
+            name: &'static str,
+            nq: usize,
+            nkv: usize,
+            hq: usize,
+            hkv: usize,
+            q_pos0: usize,
+            kv_stride_tok: usize,
+            flags: AttnFlags,
+            min_cos: f64,
+        }
+        let acc_cases = [
+            AccCase {
+                name: "MiniCPM5_GQA16_1024_causal",
+                nq: 1024,
+                nkv: 1024,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "MiniCPM5_GQA16_1024of2048_pos1024",
+                nq: 1024,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 1024,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "MiniCPM5_GQA16_2048_causal",
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "MiniCPM5_GQA16_2048_causal_FAST_EXP",
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::FAST_EXP,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "MiniCPM5_GQA16_2048_causal_GATED",
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "MiniCPM5_GQA16_tail_37x513_HMX_TILES",
+                nq: 37,
+                nkv: 513,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 476,
+                kv_stride_tok: 576,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::OUT_HMX_TILES,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "Nanbeige_GQA6_1024of2048_pos1024",
+                nq: 1024,
+                nkv: 2048,
+                hq: 24,
+                hkv: 4,
+                q_pos0: 1024,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "Nanbeige_GQA6_2048_causal",
+                nq: 2048,
+                nkv: 2048,
+                hq: 24,
+                hkv: 4,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "Nanbeige_GQA6_tail_73x513_HMX_TILES",
+                nq: 73,
+                nkv: 513,
+                hq: 24,
+                hkv: 4,
+                q_pos0: 440,
+                kv_stride_tok: 576,
+                flags: AttnFlags::CAUSAL | AttnFlags::OUT_HMX_TILES,
+                min_cos: 0.99995,
+            },
+            AccCase {
+                name: "MiniCPM5_GQA16_stream_16x8320",
+                nq: 16,
+                nkv: 8320,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 8304,
+                kv_stride_tok: 8320,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99995,
+            },
+        ];
+
+        for (ci, c) in acc_cases.iter().enumerate() {
+            let mut seed = 0x2026_0001u32 + ci as u32 * 7919;
+            let kv_stride = c.kv_stride_tok * d;
+            let q_len = c.nq * c.hq * d;
+            let kv_len = (c.hkv - 1) * kv_stride + c.nkv * d;
+            let q_vals: Vec<u16> = (0..q_len)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+            let gated = c.flags.contains(AttnFlags::GATED);
+            let out_tiles = c.flags.contains(AttnFlags::OUT_HMX_TILES);
+            let g_vals: Vec<u16> = if gated {
+                (0..q_len)
+                    .map(|_| f32_to_f16(rand_f(&mut seed, 2.0)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let k_vals: Vec<u16> = (0..kv_len)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+            let v_vals: Vec<u16> = (0..kv_len)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+
+            let q_bytes = q_len * 2;
+            let gate_off = ((q_bytes + 127) & !127) as u32;
+            let qb = dev
+                .alloc(
+                    0,
+                    round_4k(if gated {
+                        gate_off as usize + q_bytes
+                    } else {
+                        q_bytes
+                    }),
+                )
+                .unwrap();
+            let kv_bytes = kv_len * 2;
+            let v_off = ((kv_bytes + 127) & !127) as u32;
+            let kvb = dev.alloc(0, round_4k(v_off as usize + kv_bytes)).unwrap();
+            let t_out = if out_tiles { (c.nq + 31) & !31 } else { c.nq };
+            let ob = dev.alloc(0, round_4k(t_out * c.hq * d * 2)).unwrap();
+
+            write_u16_buf(&qb, 0, &q_vals);
+            if gated {
+                write_u16_buf(&qb, gate_off as usize, &g_vals);
+            }
+            write_u16_buf(&kvb, 0, &k_vals);
+            write_u16_buf(&kvb, v_off as usize, &v_vals);
+            unsafe { std::ptr::write_bytes(ob.ptr, 0xaa, ob.len) };
+
+            let params = AttnParams {
+                q_slot: qb.slot,
+                q_off: 0,
+                kv_slot: kvb.slot,
+                k_off: 0,
+                v_off,
+                o_slot: ob.slot,
+                o_off: 0,
+                gate_off: if gated { gate_off } else { ATTN_GATE_NONE },
+                nq: c.nq as u32,
+                nkv: c.nkv as u32,
+                hq: c.hq as u32,
+                hkv: c.hkv as u32,
+                q_pos0: c.q_pos0 as u32,
+                kv_head_stride_elems: kv_stride as u32,
+                scale_f32_bits: scale.to_bits(),
+                flags: c.flags,
+                head_dim: d as u32,
+            };
+
+            // Warmup + timed runs for latency
+            let _ = dev.attn(0, &params).unwrap();
+            let mut dsp_us_runs = Vec::new();
+            let mut wall_ms_runs = Vec::new();
+            let mut last_st = GemmStats::default();
+            for _ in 0..5 {
+                let st = dev.attn(0, &params).unwrap();
+                dsp_us_runs.push(st.dsp_us);
+                wall_ms_runs.push(st.wall_s * 1e3);
+                last_st = st;
+            }
+            dsp_us_runs.sort_unstable();
+            wall_ms_runs.sort_by(|a, b| a.total_cmp(b));
+            let med_dsp_ms = dsp_us_runs[2] as f64 / 1e3;
+            let min_dsp_ms = dsp_us_runs[0] as f64 / 1e3;
+            let med_wall_ms = wall_ms_runs[2];
+
+            // Compute exact causal FLOPs: 4 * Hq * D * sum_{t} valid_keys(t)
+            let causal = c.flags.contains(AttnFlags::CAUSAL);
+            let total_pairs: u64 = (0..c.nq)
+                .map(|t| if causal { (c.q_pos0 + t + 1).min(c.nkv) } else { c.nkv } as u64)
+                .sum();
+            let flops = 4.0 * (c.hq as f64) * (d as f64) * (total_pairs as f64);
+            let tflops = flops / (med_dsp_ms * 1e9);
+
+            // Accuracy check against exact FP32 reference (sample evenly up to 64 tokens + first/last)
+            let raw_o = read_u16_buf(&ob, 0, t_out * c.hq * d);
+            let nkt = c.hq * (d / 32);
+            if out_tiles {
+                for t in c.nq..t_out {
+                    for h in 0..c.hq {
+                        for dim in 0..d {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            let v = raw_o[(rt * nkt + kt) * 1024 + tile_idx(t % 32, dim % 32)];
+                            assert_eq!(v, 0, "non-zero pad row at t={t} h={h} dim={dim}");
+                        }
+                    }
+                }
+            }
+            let mut check_tokens: Vec<usize> = if c.nq <= 64 {
+                (0..c.nq).collect()
+            } else {
+                let step = c.nq / 32;
+                let mut v: Vec<usize> = (0..c.nq).step_by(step).collect();
+                if *v.last().unwrap() != c.nq - 1 {
+                    v.push(c.nq - 1);
+                }
+                v
+            };
+            check_tokens.sort_unstable();
+            check_tokens.dedup();
+            let mut got_f32 = Vec::with_capacity(check_tokens.len() * c.hq * d);
+            let mut exp_f32 = Vec::with_capacity(check_tokens.len() * c.hq * d);
+            for &t in &check_tokens {
+                let ref_t = ref_attn_token(
+                    &q_vals,
+                    if gated { Some(&g_vals) } else { None },
+                    &k_vals,
+                    &v_vals,
+                    c.nq,
+                    c.nkv,
+                    c.hq,
+                    c.hkv,
+                    c.q_pos0,
+                    kv_stride,
+                    scale,
+                    causal,
+                    t,
+                );
+                exp_f32.extend_from_slice(&ref_t);
+                for h in 0..c.hq {
+                    for dim in 0..d {
+                        let bits = if out_tiles {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            raw_o[(rt * nkt + kt) * 1024 + tile_idx(t % 32, dim % 32)]
+                        } else {
+                            raw_o[(t * c.hq + h) * d + dim]
+                        };
+                        got_f32.push(f16_to_f32(bits));
+                    }
+                }
+            }
+            let (cos, max_abs, mean_abs) = compare_metrics(&got_f32, &exp_f32);
+            let hmx_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.hmx_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let s1_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.deq_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let mhz = if last_st.dsp_us > 0 {
+                last_st.pcycles as f64 / last_st.dsp_us as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[Wave10] {:38} | cos={:.7} max_abs={:.5} mean_abs={:.6} | dsp={:.3}ms (min {:.3}ms) wall={:.3}ms | {:.2} TFLOPS | HMX={:.1}% S1={:.1}% {:.0}MHz steps={}",
+                c.name, cos, max_abs, mean_abs, med_dsp_ms, min_dsp_ms, med_wall_ms, tflops, hmx_pct, s1_pct, mhz, last_st.steps
+            );
+            assert!(
+                cos >= c.min_cos,
+                "{}: cos {:.7} < {:.5}",
+                c.name,
+                cos,
+                c.min_cos
+            );
+
+            dev.free_last(ob).unwrap();
+            dev.free_last(kvb).unwrap();
+            dev.free_last(qb).unwrap();
+        }
+
+        // 2. Live OXN_OP_BATCH chain: Attn(GATED | OUT_HMX_TILES) -> Gemm(out_proj) in ONE RPC!
+        {
+            let (nq, nkv, hq, hkv, o_dim) = (512usize, 512usize, 32usize, 2usize, 2048usize);
+            let k_out = hq * d; // 4096
+            let mut seed = 0x9999_u32;
+            let q_vals: Vec<u16> = (0..nq * k_out)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.6)))
+                .collect();
+            let g_vals: Vec<u16> = (0..nq * k_out)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 1.5)))
+                .collect();
+            let k_vals: Vec<u16> = (0..hkv * nkv * d)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.6)))
+                .collect();
+            let v_vals: Vec<u16> = (0..hkv * nkv * d)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.6)))
+                .collect();
+            let w_rm: Vec<u16> = (0..o_dim * k_out)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.05)))
+                .collect();
+            // Pack W[o_dim, k_out] -> HMX weight tiles [ot][kt]
+            let nkt = k_out / 32;
+            let mut w_tiles = vec![0u16; o_dim * k_out];
+            for n in 0..o_dim {
+                for kk in 0..k_out {
+                    let tile = (n / 32) * nkt + kk / 32;
+                    let wt_idx = ((kk % 32) >> 1) * 64 + 2 * (n % 32) + ((kk % 32) & 1);
+                    w_tiles[tile * 1024 + wt_idx] = w_rm[n * k_out + kk];
+                }
+            }
+
+            let q_bytes = q_vals.len() * 2;
+            let gate_off = ((q_bytes + 127) & !127) as u32;
+            let qb = dev.alloc(0, round_4k(gate_off as usize + q_bytes)).unwrap();
+            let kv_bytes = k_vals.len() * 2;
+            let v_off = ((kv_bytes + 127) & !127) as u32;
+            let kvb = dev.alloc(0, round_4k(v_off as usize + kv_bytes)).unwrap();
+            let ob = dev.alloc(0, round_4k(nq * k_out * 2)).unwrap();
+            let wb = dev.alloc(0, round_4k(w_tiles.len() * 2)).unwrap();
+            let yb_batch = dev.alloc(0, round_4k(nq * o_dim * 2)).unwrap();
+            let yb_solo = dev.alloc(0, round_4k(nq * o_dim * 2)).unwrap();
+            let cb = dev.alloc(0, 4096).unwrap();
+
+            write_u16_buf(&qb, 0, &q_vals);
+            write_u16_buf(&qb, gate_off as usize, &g_vals);
+            write_u16_buf(&kvb, 0, &k_vals);
+            write_u16_buf(&kvb, v_off as usize, &v_vals);
+            write_u16_buf(&wb, 0, &w_tiles);
+
+            let attn_p = AttnParams {
+                q_slot: qb.slot,
+                q_off: 0,
+                kv_slot: kvb.slot,
+                k_off: 0,
+                v_off,
+                o_slot: ob.slot,
+                o_off: 0,
+                gate_off,
+                nq: nq as u32,
+                nkv: nkv as u32,
+                hq: hq as u32,
+                hkv: hkv as u32,
+                q_pos0: 0,
+                kv_head_stride_elems: (nkv * d) as u32,
+                scale_f32_bits: scale.to_bits(),
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::OUT_HMX_TILES,
+                head_dim: d as u32,
+            };
+            let gemm_a = GemmArgs {
+                x_slot: ob.slot,
+                x_off: 0,
+                w_slot: wb.slot,
+                w_off: 0,
+                y_slot: yb_batch.slot,
+                y_off: 0,
+                t: nq as u32,
+                k: k_out as u32,
+                o: o_dim as u32,
+                flags: 0,
+                r: 0,
+                c: 0,
+            };
+            let cmds: [BatchCmd; 2] = [BatchOp::Attn(attn_p).into(), BatchOp::Gemm(gemm_a).into()];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    cmds.as_ptr() as *const u8,
+                    cb.ptr,
+                    std::mem::size_of_val(&cmds),
+                );
+            }
+            let st_batch = dev
+                .batch(
+                    0,
+                    &BatchArgs {
+                        cmd_slot: cb.slot,
+                        cmd_off: 0,
+                        count: 2,
+                        flags: 0,
+                    },
+                )
+                .unwrap();
+
+            // Standalone comparison: exact bit-for-bit match!
+            dev.attn(0, &attn_p).unwrap();
+            dev.gemm(
+                0,
+                &GemmArgs {
+                    y_slot: yb_solo.slot,
+                    ..gemm_a
+                },
+            )
+            .unwrap();
+            let got_b = read_u16_buf(&yb_batch, 0, nq * o_dim);
+            let got_s = read_u16_buf(&yb_solo, 0, nq * o_dim);
+            assert_eq!(got_b, got_s, "OXN_OP_BATCH Attn->out_proj not bit-exact");
+
+            // Also verify chained output against F32 reference of token 0 & token 511!
+            let not_o = o_dim / 32;
+            let mut got_f = Vec::new();
+            let mut exp_f = Vec::new();
+            for &t in &[0usize, 255, 511] {
+                let attn_t = ref_attn_token(
+                    &q_vals,
+                    Some(&g_vals),
+                    &k_vals,
+                    &v_vals,
+                    nq,
+                    nkv,
+                    hq,
+                    hkv,
+                    0,
+                    nkv * d,
+                    scale,
+                    true,
+                    t,
+                );
+                for o_i in 0..o_dim {
+                    let mut acc = 0.0f32;
+                    for kk in 0..k_out {
+                        acc += attn_t[kk] * f16_to_f32(w_rm[o_i * k_out + kk]);
+                    }
+                    exp_f.push(acc);
+                    let tile = (t / 32) * not_o + o_i / 32;
+                    got_f.push(f16_to_f32(got_b[tile * 1024 + tile_idx(t % 32, o_i % 32)]));
+                }
+            }
+            let (cos, max_abs, mean_abs) = compare_metrics(&got_f, &exp_f);
+            eprintln!(
+                "[Wave10] BATCH Attn(512,GATED,HMX_TILES)->out_proj(4096->2048): bit-exact vs solo, ref cos={:.7} max_abs={:.5} mean_abs={:.6} dsp={:.3}ms",
+                cos, max_abs, mean_abs, st_batch.dsp_us as f64 / 1e3
+            );
+            assert!(
+                cos >= 0.99995,
+                "chained Attn->out_proj cos {:.7} < 0.99995",
+                cos
+            );
+
+            dev.free_last(cb).unwrap();
+            dev.free_last(yb_solo).unwrap();
+            dev.free_last(yb_batch).unwrap();
+            dev.free_last(wb).unwrap();
+            dev.free_last(ob).unwrap();
+            dev.free_last(kvb).unwrap();
+            dev.free_last(qb).unwrap();
+        }
     }
 }

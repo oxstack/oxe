@@ -22,6 +22,7 @@
 #include "oxn_moe_check.h"
 #include "oxn_hc_check.h"
 #include "oxn_w8a8.h"
+#include "oxn_attn_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -212,6 +213,17 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         if (h->s[si].bufs[a[OXN_W8A8_Y_SLOT]].borrowed_readonly)
             return fail(h, err, errlen, "GEMM_W8A8 output is a read-only imported weight slot");
     }
+    if (op == OXN_OP_ATTN) {
+        if (na < OXN_ATTN_NARGS) return fail(h, err, errlen, "ATTN: %d args, need %d", na, OXN_ATTN_NARGS);
+        uint32_t detail = 0;
+        int lc = oxn_attn_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) {
+            return fail(h, err, errlen, "local refusal: session %d oxn_attn_check 0x%08x detail %u: %s", si,
+                        (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        }
+        if (h->s[si].bufs[a[OXN_ATTN_O_SLOT]].borrowed_readonly)
+            return fail(h, err, errlen, "ATTN output is a read-only imported weight slot");
+    }
     if (op == OXN_OP_BATCH) {
         if (na < OXN_BATCH_NARGS) return fail(h, err, errlen, "BATCH: %d args, need %d", na, OXN_BATCH_NARGS);
         uint32_t detail = 0;
@@ -252,6 +264,10 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                 case OXN_OP_GEMM_W8A8:
                     sc = oxn_w8a8_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[OXN_W8A8_Y_SLOT];
+                    break;
+                case OXN_OP_ATTN:
+                    sc = oxn_attn_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_ATTN_O_SLOT];
                     break;
                 default:
                     return fail(h, err, errlen, "BATCH[%u]: unsupported sub-op %u", (unsigned) i, (unsigned) sub->op);

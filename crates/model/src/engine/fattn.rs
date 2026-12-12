@@ -21,9 +21,31 @@
 //! (`tests/fattn.rs`, `tests/fattn_kbench.rs`).
 
 use kernels_sys::ffi;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    OnceLock,
+};
 
+use super::kv8::PvMode;
 use super::MAX_LANES;
+
+/// v0.5.14 Track D (backport of v0.6.0): leading attention-sink positions (`pos < 4`) pinned to
+/// exact FP32 inside quantized `i8mm` (`USMMLA`) Q8_0 PV (`oxe_pv_q8_int_pinned`).
+pub const Q8_PV_PIN_HEAD: usize = 4;
+/// v0.5.14 Track D: trailing recency-tail positions (`last 16`) pinned to exact FP32 inside
+/// quantized `i8mm` (`USMMLA`) Q8_0 PV (`oxe_pv_q8_int_pinned`).
+pub const Q8_PV_PIN_TAIL: usize = 16;
+
+/// Optional benchmark override `OXE_KV8_PV_MODE=fast|i16|i8` (read once via `OnceLock`).
+fn kv8_pv_mode_env_override() -> Option<PvMode> {
+    static OVERRIDE: OnceLock<Option<PvMode>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("OXE_KV8_PV_MODE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|v| PvMode::parse(&v))
+    })
+}
 
 /// Precomputed topology for tree verification (up to `MAX_LANES` = 32 nodes in topological order:
 /// `parents[0] == -1`, and for `ln >= 1`, `0 <= parents[ln] < ln`).
@@ -485,9 +507,7 @@ impl Fa {
                         );
                     }
                     let nv_ln = (pos_eff + 1).saturating_sub(s0).min(len) as i32;
-                    for g in 0..group {
-                        scr.nv[g] = nv_ln;
-                    }
+                    scr.nv[..group].fill(nv_ln);
                     let (vt_ptr, vt_stride) = if tr.linear[ln] || loc_start >= loc_end {
                         (self.vt.add(kvh * hd * self.v_stride + s0), self.v_stride)
                     } else {
@@ -853,6 +873,23 @@ impl FaQ8 {
         scr.sparse_kvh = kvh;
     }
 
+    /// Effective Q8_0 PV mode for this run:
+    /// - `:strict` (`fast_max_mid_chunks == 0`) ALWAYS stays 100% lossless bit-identical
+    ///   (`PvMode::Fast`), ignoring `OXE_KV8_PV_MODE`.
+    /// - `:fast` / `:turbo` (`fast_max_mid_chunks > 0`) defaults to `PvMode::I16` with
+    ///   attention-sink (`pos < 4`) + recency-tail (`last 16`) FP32 pinning, overridable via
+    ///   `OXE_KV8_PV_MODE=fast|i16|i8`.
+    #[inline]
+    pub fn effective_pv_mode(&self) -> PvMode {
+        if self.fast_max_mid_chunks == 0 {
+            return PvMode::Fast;
+        }
+        if let Some(m) = kv8_pv_mode_env_override() {
+            return m;
+        }
+        PvMode::I16
+    }
+
     /// Step 1 (before the single internal barrier): this thread's (KV head, chunk) items.
     ///
     /// # Safety
@@ -881,6 +918,24 @@ impl FaQ8 {
         stats: Option<&[AtomicU64; 3]>,
         tree: Option<&TreeSpec>,
     ) {
+        self.chunks_stats_tree_pv(tid, nth, scr, stats, tree, self.effective_pv_mode())
+    }
+
+    /// [`Self::chunks_stats_tree`] with an explicit [`PvMode`] override (`Fast` = lossless FP32;
+    /// `I16` / `I8` = `i8mm` USMMLA with attention-sink [`Q8_PV_PIN_HEAD`] + recency-tail
+    /// [`Q8_PV_PIN_TAIL`] FP32 pinning).
+    ///
+    /// # Safety
+    /// As [`Self::chunks_stats`].
+    pub unsafe fn chunks_stats_tree_pv(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        stats: Option<&[AtomicU64; 3]>,
+        tree: Option<&TreeSpec>,
+        pv_mode: PvMode,
+    ) {
         let (hd, group, nl, pos0) = (self.hd, self.group, self.nl, self.pos0);
         let rb = super::kv8::row_bytes(hd);
         let ncol = self.ncol();
@@ -896,6 +951,11 @@ impl FaQ8 {
         };
         let items = self.nkv * nch;
         let ss = self.ch;
+        let pv_bits: i32 = match pv_mode {
+            PvMode::I16 => 16,
+            PvMode::I8 => 8,
+            PvMode::Fast | PvMode::Ref => 0,
+        };
         if scr.s.len() < ncol * ss {
             scr.s.resize(ncol * ss, 0.0);
         }
@@ -905,8 +965,14 @@ impl FaQ8 {
         if scr.nv.len() < ncol {
             scr.nv.resize(ncol, 0);
         }
-        if scr.pv_scr.len() < 2 * ss * nc4 {
-            scr.pv_scr.resize(2 * ss * nc4, 0.0);
+        let int_floats = if pv_bits != 0 {
+            (ffi::oxe_pv_q8_int_scratch(hd as i32, ss as i32, ncol as i32) as usize).div_ceil(4)
+        } else {
+            0
+        };
+        let need_pv = (2 * ss * nc4).max(int_floats);
+        if scr.pv_scr.len() < need_pv {
+            scr.pv_scr.resize(need_pv, 0.0);
         }
         if scr.v_local.len() < nl * rb {
             scr.v_local.resize(nl * rb, 0);
@@ -914,6 +980,7 @@ impl FaQ8 {
         if sparse {
             scr.sparse_kvh = usize::MAX;
         }
+        let tail_start = (pos0 + 1).saturating_sub(Q8_PV_PIN_TAIL);
         let s = scr.s.as_mut_ptr();
         for it in items * tid / nth..items * (tid + 1) / nth {
             let (kvh, slot) = (it / nch, it % nch);
@@ -946,6 +1013,11 @@ impl FaQ8 {
                     ss as i64,
                 );
             }
+            let pin_head = if pv_bits != 0 {
+                Q8_PV_PIN_HEAD.saturating_sub(s0).min(n_cached) as i32
+            } else {
+                0
+            };
             let idx = kvh * nch + slot;
             if let Some(tr) = tree.filter(|_| e > pos0) {
                 if scr.ml_tmp.len() < 2 * group {
@@ -981,10 +1053,14 @@ impl FaQ8 {
                         v_loc_ptrs[li] = scr.v_local.as_ptr().add(anc_ln * rb);
                     }
                     let nv_ln = (pos_eff + 1).saturating_sub(s0).min(len) as i32;
-                    for g in 0..group {
-                        scr.nv[g] = nv_ln;
-                    }
-                    ffi::oxe_attn_fchunk_q8(
+                    scr.nv[..group].fill(nv_ln);
+                    let pin_tail_ln = if pv_bits != 0 {
+                        let ts_ln = (pos_eff + 1).saturating_sub(Q8_PV_PIN_TAIL);
+                        (s0 + n_cached).saturating_sub(ts_ln.max(s0)) as i32
+                    } else {
+                        0
+                    };
+                    ffi::oxe_attn_fchunk_q8_ex(
                         s.add(ln * group * ss),
                         ss as i64,
                         group as i32,
@@ -999,9 +1075,12 @@ impl FaQ8 {
                         rb as i64,
                         hd as i32,
                         scr.p.as_mut_ptr().add(ln * group * len),
-                        scr.pv_scr.as_mut_ptr(),
+                        scr.pv_scr.as_mut_ptr() as *mut core::ffi::c_void,
                         self.part.add(idx * ncol * hd + ln * group * hd),
                         scr.ml_tmp.as_mut_ptr(),
+                        pv_bits,
+                        pin_head,
+                        pin_tail_ln,
                     );
                     let ml_dst = self.ml.add(idx * 2 * ncol);
                     for g in 0..group {
@@ -1055,7 +1134,12 @@ impl FaQ8 {
             for (c, v) in scr.nv.iter_mut().enumerate().take(ncol) {
                 *v = (pos0 + c / group + 1).saturating_sub(s0).min(len) as i32;
             }
-            ffi::oxe_attn_fchunk_q8(
+            let pin_tail = if pv_bits != 0 {
+                (s0 + n_cached).saturating_sub(tail_start.max(s0)) as i32
+            } else {
+                0
+            };
+            ffi::oxe_attn_fchunk_q8_ex(
                 s,
                 ss as i64,
                 ncol as i32,
@@ -1070,9 +1154,12 @@ impl FaQ8 {
                 rb as i64,
                 hd as i32,
                 scr.p.as_mut_ptr(),
-                scr.pv_scr.as_mut_ptr(),
+                scr.pv_scr.as_mut_ptr() as *mut core::ffi::c_void,
                 self.part.add(idx * ncol * hd),
                 self.ml.add(idx * 2 * ncol),
+                pv_bits,
+                pin_head,
+                pin_tail,
             );
             if let Some(st) = stats {
                 let (mut full, mut z, mut t) = (0u64, 0u64, 0u64);
@@ -1708,6 +1795,206 @@ mod tests {
                         assert_eq!(&bits_q, prev, "FaQ8 sparse mid_cap={mid_cap} nth={nth}")
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn v0514_fattn_q8_pv_i16_sink_tail_pinning_and_strict_parity() {
+        let hd = 128usize;
+        let rb = kv8::row_bytes(hd);
+        let nkv = 2usize;
+        let group = 4usize;
+        let nhead = nkv * group;
+        let ch = 256usize;
+        let pos0 = 516usize; // crosses chunk 2 boundary so recency tail spans chunk 1 (256..512) & chunk 2 (512..516)
+        let nl = 4usize;
+        let last = pos0 + nl - 1;
+        let n_ctx = 768usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let cpk = nl * group;
+
+        let mut seed = 0x514d_fa77_0001_0514u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+
+        let mut k8 = vec![0u8; nkv * n_ctx * rb];
+        let mut v8 = vec![0u8; nkv * n_ctx * rb];
+        let mut k_local_buf = vec![vec![0u8; nkv * rb]; nl];
+        let mut vraw_buf = vec![vec![0.0f32; nkv * hd]; nl];
+        let mut q8 = vec![0u8; nkv * cpk * rb];
+        let mut gate = vec![1.0f32; nkv * cpk * hd];
+        let mut row = vec![0.0f32; hd];
+
+        // Plant strong attention-sink keys at pos 0..4 (holding ~90% softmax mass) with outlier V
+        // magnitude (12x) AND strong recency keys in the last 16 tokens!
+        for kvh in 0..nkv {
+            for p in 0..=last {
+                for (d, x) in row.iter_mut().enumerate() {
+                    *x = if p < 4 {
+                        if d < 16 {
+                            2.6
+                        } else {
+                            next_f32() * 0.2
+                        }
+                    } else if p + 16 >= pos0 {
+                        if d < 16 {
+                            1.2
+                        } else {
+                            next_f32() * 0.2
+                        }
+                    } else {
+                        next_f32() * 0.35
+                    };
+                }
+                let mut qk = vec![0u8; rb];
+                kv8::quant_row(&row, &mut qk);
+                if p < pos0 {
+                    k8[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb].copy_from_slice(&qk);
+                } else {
+                    let i = p - pos0;
+                    k_local_buf[i][kvh * rb..(kvh + 1) * rb].copy_from_slice(&qk);
+                }
+
+                let v_amp = if p < 4 {
+                    12.0
+                } else if p + 16 >= pos0 {
+                    3.0
+                } else {
+                    1.0
+                };
+                for x in &mut row {
+                    *x = next_f32() * v_amp;
+                }
+                if p < pos0 {
+                    kv8::quant_row(
+                        &row,
+                        &mut v8[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb],
+                    );
+                } else {
+                    let i = p - pos0;
+                    vraw_buf[i][kvh * hd..(kvh + 1) * hd].copy_from_slice(&row);
+                }
+            }
+        }
+        for c in 0..nkv * cpk {
+            for (d, x) in row.iter_mut().enumerate() {
+                *x = if d < 16 { 2.2 } else { next_f32() * 0.4 };
+            }
+            kv8::quant_row(&row, &mut q8[c * rb..(c + 1) * rb]);
+            for d in 0..hd {
+                gate[c * hd + d] = 0.3 + 0.7 * (next_f32() * 0.5 + 0.5);
+            }
+        }
+
+        let mut k_local = [std::ptr::null::<u8>(); MAX_LANES];
+        let mut vraw = [std::ptr::null::<f32>(); MAX_LANES];
+        for i in 0..nl {
+            k_local[i] = k_local_buf[i].as_ptr();
+            vraw[i] = vraw_buf[i].as_ptr();
+        }
+
+        let run_faq8 = |fast_mid: usize,
+                        pv_override: Option<PvMode>,
+                        tree: Option<&TreeSpec>,
+                        nth: usize|
+         -> Vec<f32> {
+            let mut part = vec![0.0f32; part_len(n_ctx, nkv, group, hd, nl)];
+            let mut ml = vec![0.0f32; ml_len(n_ctx, nkv, group, nl)];
+            let mut out = vec![f32::NAN; nl * nhead * hd];
+            let fa = FaQ8 {
+                hd,
+                nkv,
+                group,
+                nl,
+                pos0,
+                ch,
+                scale,
+                k: k8.as_ptr(),
+                n_ctx,
+                k_local,
+                v: v8.as_ptr(),
+                vraw,
+                q8: q8.as_ptr(),
+                gate: gate.as_ptr(),
+                cpk,
+                part: part.as_mut_ptr(),
+                ml: ml.as_mut_ptr(),
+                out: out.as_mut_ptr(),
+                out_ls: nhead * hd,
+                fast_max_mid_chunks: fast_mid,
+            };
+            if pv_override.is_none() && kv8_pv_mode_env_override().is_none() {
+                if fast_mid == 0 {
+                    assert_eq!(fa.effective_pv_mode(), PvMode::Fast);
+                } else {
+                    assert_eq!(fa.effective_pv_mode(), PvMode::I16);
+                }
+            }
+            let mut scrs: Vec<FaScratch> = (0..nth).map(|_| FaScratch::default()).collect();
+            for (tid, scr) in scrs.iter_mut().enumerate() {
+                unsafe {
+                    match pv_override {
+                        Some(m) => fa.chunks_stats_tree_pv(tid, nth, scr, None, tree, m),
+                        None => fa.chunks_stats_tree(tid, nth, scr, None, tree),
+                    }
+                }
+            }
+            for (tid, scr) in scrs.iter_mut().enumerate() {
+                unsafe { fa.merge_tree(tid, nth, scr, tree) };
+            }
+            assert!(out.iter().all(|v| v.is_finite()));
+            out
+        };
+
+        let cos_rel = |a: &[f32], b: &[f32]| -> (f64, f64) {
+            let (mut dot, mut na, mut nb, mut e2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let (xf, yf) = (x as f64, y as f64);
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+                e2 += (xf - yf).powi(2);
+            }
+            (
+                dot / (na.sqrt() * nb.sqrt()).max(1e-30),
+                (e2 / nb.max(1e-30)).sqrt(),
+            )
+        };
+
+        // Test both linear decode/verify and branching tree verify!
+        let tree = TreeSpec::from_parents(&[-1, 0, 0, 1]).unwrap();
+        for (label, tr) in [("linear", None), ("tree", Some(&tree))] {
+            let out_strict = run_faq8(0, Some(PvMode::Fast), tr, 1);
+            let out_strict_default = run_faq8(0, None, tr, 4);
+            if kv8_pv_mode_env_override().is_none() {
+                assert_eq!(
+                    out_strict.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    out_strict_default
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "{label}: strict default must stay 100% bit-identical to PvMode::Fast"
+                );
+            }
+            for &pv_m in &[PvMode::I16, PvMode::I8] {
+                let out_1 = run_faq8(2, Some(pv_m), tr, 1);
+                let out_4 = run_faq8(2, Some(pv_m), tr, 4);
+                assert_eq!(
+                    out_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    out_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label} {pv_m:?}: must be thread-count bit-invariant"
+                );
+                let (cos, rel) = cos_rel(&out_1, &out_strict);
+                eprintln!("[fattn FaQ8 {label} {pv_m:?}] cos={cos:.8} rel_L2={rel:.3e}");
+                assert!(
+                    cos >= 0.99998,
+                    "{label} {pv_m:?}: cos={cos:.8} < 0.99998 (rel={rel:.3e})"
+                );
             }
         }
     }

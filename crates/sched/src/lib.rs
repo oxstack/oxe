@@ -580,15 +580,16 @@ impl DetachedPool {
                             spin_loop();
                             spins = spins.wrapping_add(1);
                             if spins.is_multiple_of(1024) && start.elapsed() >= dd.spin {
-                                let g = dd.lock.lock().unwrap();
+                                let mut g = dd.lock.lock().unwrap();
                                 dd.sleepers.fetch_add(1, SeqCst);
-                                let s2 = dd.state.load(SeqCst);
-                                let _g = if s2 != 1 && s2 != 3 {
-                                    dd.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0
-                                } else {
-                                    g
-                                };
+                                s = dd.state.load(SeqCst);
+                                while s != 1 && s != 3 {
+                                    g = dd.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
+                                    s = dd.state.load(SeqCst);
+                                }
                                 dd.sleepers.fetch_sub(1, SeqCst);
+                                drop(g);
+                                break;
                             }
                         }
                     }
@@ -655,14 +656,14 @@ impl Team for DetachedPool {
                 spin_loop();
                 spins = spins.wrapping_add(1);
                 if spins.is_multiple_of(1024) && start.elapsed() >= d.spin {
-                    let g = d.lock.lock().unwrap();
+                    let mut g = d.lock.lock().unwrap();
                     d.sleepers.fetch_add(1, SeqCst);
-                    let _g = if d.state.load(SeqCst) != 2 {
-                        d.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0
-                    } else {
-                        g
-                    };
+                    while d.state.load(SeqCst) != 2 {
+                        g = d.cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
+                    }
                     d.sleepers.fetch_sub(1, SeqCst);
+                    drop(g);
+                    break;
                 }
             }
         }
@@ -766,3 +767,82 @@ mod tests_cli;
 mod tests_decode_team;
 #[cfg(test)]
 mod tests_placement;
+
+#[cfg(test)]
+mod tests_detached_idle {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn thread_cpu_ns(pt: libc::pthread_t) -> u64 {
+        let mut cid: libc::clockid_t = 0;
+        // SAFETY: `pt` is a live thread of `DetachedPool` until `pool` drops.
+        let rc = unsafe { libc::pthread_getcpuclockid(pt, &mut cid) };
+        assert_eq!(rc, 0, "pthread_getcpuclockid failed: {rc}");
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::clock_gettime(cid, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime failed: {rc}");
+        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+    }
+
+    #[test]
+    fn detached_pool_idle_consumes_near_zero_cpu_and_dispatches_promptly() {
+        let avail = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let n = 3usize.min(avail).max(1);
+        let cpus: Vec<usize> = (0..n).map(|i| i % avail).collect();
+        let pool = DetachedPool::new(&cpus, Duration::from_micros(50)).unwrap();
+
+        let pthreads: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+        pool.run_job(&|c: &mut Ctx| {
+            // SAFETY: `pthread_self()` is always safe to call on the running thread.
+            pthreads[c.tid].store(unsafe { libc::pthread_self() as usize }, Relaxed);
+        });
+        let pthreads: Vec<libc::pthread_t> = pthreads
+            .iter()
+            .map(|p| p.load(Relaxed) as libc::pthread_t)
+            .collect();
+
+        // Wait until the leader has parked on its condvar and workers have settled on their futex.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.inner.sleepers.load(SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for DetachedPool leader to park"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        let cpu0: u64 = pthreads.iter().map(|&pt| thread_cpu_ns(pt)).sum();
+        std::thread::sleep(Duration::from_millis(300));
+        let cpu1: u64 = pthreads.iter().map(|&pt| thread_cpu_ns(pt)).sum();
+        let cpu_ms = cpu1.saturating_sub(cpu0) as f64 / 1e6;
+        assert!(
+            cpu_ms < 5.0,
+            "idle DetachedPool ({n} threads) burned {cpu_ms:.2} ms CPU over 300 ms wall"
+        );
+
+        // Verify immediate dispatch from parked state across three idle -> dispatch trials.
+        let mut ms = Vec::new();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(80));
+            let hits = AtomicUsize::new(0);
+            let t0 = Instant::now();
+            pool.run_job(&|_: &mut Ctx| {
+                hits.fetch_add(1, Relaxed);
+            });
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(hits.load(Relaxed), n);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(
+            ms[1] < 40.0,
+            "median parked dispatch took {:.2} ms (samples {ms:?})",
+            ms[1]
+        );
+    }
+}

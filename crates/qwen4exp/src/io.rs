@@ -124,6 +124,8 @@ struct WorkerQ {
     pushed: AtomicU64,
     sleeping: AtomicBool,
     cv: Condvar,
+    #[cfg(test)]
+    pthread: AtomicUsize,
 }
 
 /// What `IoQueue::promote` did.
@@ -605,6 +607,10 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     }
     let mut file_registered = false;
     let me = &q.w[wi];
+    #[cfg(test)]
+    // SAFETY: `pthread_self()` is always safe to call on the running thread.
+    me.pthread
+        .store(unsafe { libc::pthread_self() as usize }, Release);
     let mut seen = 0u64;
     let mut backlog = false;
     let mut cap_changed = false;
@@ -645,7 +651,17 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     let mut efault_bounce: Option<crate::uring::Arena> = None;
     let c = &q.counters;
     loop {
-        let busy0 = Instant::now();
+        let p = me.pushed.load(Acquire);
+        let busy0 = if p != seen
+            || ring.inflight > 0
+            || !batch.is_empty()
+            || !bounce_wait.is_empty()
+            || (backlog && cap_changed)
+        {
+            Some(Instant::now())
+        } else {
+            None
+        };
         // Promote any waiting async bounce parts into free bounce slots ahead of new reads.
         while let Some(front) = bounce_wait.front() {
             let need = front.len as usize;
@@ -680,7 +696,6 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
         }
         // take from the shared queues only what fits the ring now: demand, then N-gram, then prefetch (capped);
         // what stays queued stays promotable
-        let p = me.pushed.load(Acquire);
         if batch.is_empty() && (p != seen || (backlog && cap_changed)) {
             cap_changed = false;
             let mut room = cfg.qd.saturating_sub(ring.inflight).min(free.len() as u32);
@@ -885,9 +900,8 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
         if n > 0 {
             cap_changed = true;
         }
-        if queued || n > 0 {
-            c.busy_ns
-                .fetch_add(busy0.elapsed().as_nanos() as u64, Relaxed);
+        if let Some(t0) = busy0.filter(|_| queued || n > 0) {
+            c.busy_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         }
         if ring.inflight == 0 && batch.is_empty() && backlog {
             cap_changed = true; // nothing in flight can free capacity later: look at the queue again
@@ -907,19 +921,18 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
         if idle_now && !queued && n == 0 {
             idle += 1;
             if idle > t.idle_spins {
-                let g = q.q.lock().unwrap();
+                let mut g = q.q.lock().unwrap();
                 me.sleeping.store(true, SeqCst);
-                if me.pushed.load(SeqCst) == seen && !q.stop.load(SeqCst) {
+                while me.pushed.load(SeqCst) == seen && !q.stop.load(SeqCst) {
                     c.parks.fetch_add(1, Relaxed);
-                    drop(
-                        me.cv
-                            .wait_timeout(g, std::time::Duration::from_millis(100))
-                            .unwrap(),
-                    );
-                } else {
-                    drop(g);
+                    g = me
+                        .cv
+                        .wait_timeout(g, std::time::Duration::from_millis(100))
+                        .unwrap()
+                        .0;
                 }
                 me.sleeping.store(false, SeqCst);
+                drop(g);
                 idle = 0;
                 continue;
             }
@@ -1408,6 +1421,92 @@ mod tests {
         let got = unsafe { std::slice::from_raw_parts(arena.ptr, N * BLK) };
         assert_eq!(got, &want[..]);
         assert_eq!(q.counters.completed[0].load(Relaxed), N as u64);
+        q.stop();
+        h.join().unwrap();
+        unsafe { libc_close(fd) };
+    }
+
+    fn thread_cpu_ns(pt: libc::pthread_t) -> u64 {
+        let mut cid: libc::clockid_t = 0;
+        // SAFETY: `pt` is a live worker thread owned by the test until `h.join()`.
+        let rc = unsafe { libc::pthread_getcpuclockid(pt, &mut cid) };
+        assert_eq!(rc, 0, "pthread_getcpuclockid failed: {rc}");
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::clock_gettime(cid, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime failed: {rc}");
+        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+    }
+
+    /// Idle quiescence: 4 parked IO workers re-sleep on condvar timeout without re-spinning,
+    /// burning near-zero CPU (< 5 ms over 300 ms wall) and still waking cleanly on push.
+    #[test]
+    fn idle_four_workers_consume_near_zero_cpu_and_wake_on_push() {
+        let p = scratch("idle4", 1 << 20);
+        let Ok(fd) = open_direct(&p) else { return };
+        let q = Arc::new(IoQueue::new());
+        let t = IoTuning {
+            cpus: vec![usize::MAX; 4],
+            split: 4,
+            ..IoTuning::default()
+        };
+        let h = spawn_tuned_unpinned(
+            q.clone(),
+            IoConfig {
+                qd: 8,
+                prefetch_qd: 4,
+                cpu: None,
+            },
+            t,
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !q.w[..4]
+            .iter()
+            .all(|w| w.sleeping.load(SeqCst) && w.pthread.load(Acquire) != 0)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 4 IO workers to park"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pthreads: Vec<libc::pthread_t> = q.w[..4]
+            .iter()
+            .map(|w| w.pthread.load(Acquire) as libc::pthread_t)
+            .collect();
+        let cpu0: u64 = pthreads.iter().map(|&pt| thread_cpu_ns(pt)).sum();
+        let parks0 = q.counters.parks.load(Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let cpu1: u64 = pthreads.iter().map(|&pt| thread_cpu_ns(pt)).sum();
+        let parks1 = q.counters.parks.load(Relaxed);
+        let cpu_ms = cpu1.saturating_sub(cpu0) as f64 / 1e6;
+        assert!(
+            cpu_ms < 5.0,
+            "4 idle IO workers burned {cpu_ms:.2} ms CPU over 300 ms wall (parks {parks0} -> {parks1})"
+        );
+        assert!(
+            parks1 > parks0,
+            "expected timeout re-parks during 300 ms idle ({parks0} -> {parks1})"
+        );
+        // Verify a striped demand read wakes all 4 parked workers cleanly and promptly.
+        let arena = Arena::new(1 << 20, false).unwrap();
+        let st = AtomicU8::new(PENDING);
+        let t0 = Instant::now();
+        q.push(Req {
+            class: ReqClass::Demand,
+            fd,
+            buf: arena.ptr,
+            len: 1 << 20,
+            off: 0,
+            state: &st,
+        });
+        assert!(wait_state(&st, READY, 2000), "woken read did not complete");
+        let wake_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert!(wake_ms < 500.0, "wake + striped read took {wake_ms:.1} ms");
+        let got = unsafe { std::slice::from_raw_parts(arena.ptr, 1 << 20) };
+        assert_eq!(got, &pattern(0, 1 << 20)[..]);
         q.stop();
         h.join().unwrap();
         unsafe { libc_close(fd) };
