@@ -19,7 +19,7 @@
 namespace {
 
 // Dedicated 1-lane Q8_0 4x8 GEMV: hoists duplicated 8-byte activation pairs + f16->f32 scales
-// once per call (<= 21.25 KiB in L1D for K <= 10240), uses 8 SDOT + 1 VPADD per block_q8_0x4 (half
+// once per call (<= 10 KiB in L1 for K <= 4096), uses 8 SDOT + 1 VPADD per block_q8_0x4 (half
 // the MACs of self-paired SMMLA), streams cold weights 4 blocks (~544 B) ahead via PRFM PLDL1STRM,
 // and is bit-identical to ggml_gemv_q8_0_4x8_q8_0.
 static void oxe_vl_q80_1lane_impl(int n, float * s0, const void * vx, const void * vy0, int nc) {
@@ -27,7 +27,7 @@ static void oxe_vl_q80_1lane_impl(int n, float * s0, const void * vx, const void
     const int32x4_t    vz = vdupq_n_s32(0);
     const block_q8_0 * y0 = (const block_q8_0 *) vy0;
 
-    constexpr int MAX_PRE_NB = 320;
+    constexpr int MAX_PRE_NB = 128;
     alignas(64) int8_t q8_pre[MAX_PRE_NB][4][16];
     alignas(64) float  xd_pre[MAX_PRE_NB];
     const bool use_pre = (nb <= MAX_PRE_NB);
@@ -107,8 +107,8 @@ static void oxe_vl_q80_run(int n, float * const * s, const void * vx, const void
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
     // Hoist activation-pair interleaving + FP16->FP32 scale zips out of the nc/4 row-group loop
-    // (<= 100 KiB L2-resident at NP=4 for nb <= 320, covering DSpark/Qwen4 K <= 10240).
-    constexpr int MAX_PRE_NB = 320;
+    // (16 KiB x_pre + 4 KiB xd_pre for K=2048, NP=4; L1D-resident for nb <= 128, i.e. K <= 4096).
+    constexpr int MAX_PRE_NB = 128;
     alignas(64) int8_t      x_pre[MAX_PRE_NB][NP][4][16];
     alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
     if (nb <= MAX_PRE_NB) {

@@ -1987,7 +1987,10 @@ impl Qwen4NpuPrefill {
             let sum_slot: usize = sess_slots.iter().copied().sum();
             let max_layer_slot = sess_slots.iter().copied().max().unwrap_or(0);
             let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
-            let avail_slots = oxn::MAX_SLOTS.saturating_sub(self.pd_usage.used_slots(s));
+            // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
+            let avail_slots = oxn::MAX_SLOTS
+                .saturating_sub(1)
+                .saturating_sub(self.pd_usage.used_slots(s));
             if sum_slot == 0 || avail_slots == 0 || avail_bytes < sum_slot {
                 uniform_hot_n = 0;
                 break;

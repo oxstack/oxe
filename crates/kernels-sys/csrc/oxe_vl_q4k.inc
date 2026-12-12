@@ -186,8 +186,8 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
     // Hoist activation-pair interleaving + bsum reduction + scale zips out of the nc/8 row-group loop
-    // (<= 70 KiB L2-resident at NP=4 for nb <= 32; covers MiniCPM5 blk.0.ffn_down & DSpark nb=32).
-    constexpr int MAX_PRE_NB = 32;
+    // (<= 34 KiB L1D for nb <= 16): eliminates per-row-group oxe_vl_x zips & vpaddq_s16.
+    constexpr int MAX_PRE_NB = 16;
     alignas(64) int8_t      x_pre[MAX_PRE_NB][4][NP][8][16];
     alignas(64) int32_t     bsz_pre[MAX_PRE_NB][NP][8];
     alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];

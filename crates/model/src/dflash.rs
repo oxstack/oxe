@@ -81,8 +81,9 @@ pub const DEFAULT_SAM_TREE_MIN_MATCH: usize = 2;
 const SAM_QUERY_WINDOW: usize = 64;
 
 /// Quantization format for DSpark dense backbone matrices (`fc` + 5 layers).
-/// Selected via `OXE_DSPARK_QUANT=q4_k|q8_0|bf16` (default `q4_k`: mixed-precision MSE-`Q4_K`
-/// for the big dense projections `Q, O, Gate, Up, Down` with `fc` and `K/V` kept in `Q8_0`).
+/// Selected via `OXE_DSPARK_QUANT=q8_0|q4_k|bf16` (default `q8_0`: highest lossless draft
+/// acceptance on Snapdragon; `q4_k` uses mixed-precision MSE-`Q4_K` for big dense projections
+/// with `fc` and `K/V` kept in `Q8_0` to save RAM on 16 GiB hosts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DsparkQuant {
     Q8_0,
@@ -99,9 +100,8 @@ impl DsparkQuant {
             .as_str()
         {
             "bf16" | "f32" => DsparkQuant::Bf16,
-            "q8_0" | "q80" | "q8" => DsparkQuant::Q8_0,
             "q4_k" | "q4k" | "q4" => DsparkQuant::Q4K,
-            _ => DsparkQuant::Q4K,
+            _ => DsparkQuant::Q8_0,
         }
     }
 
@@ -2140,11 +2140,11 @@ impl DsparkModel {
     }
 
     /// Apply `OXE_DSPARK_DRAFT_VOCAB`:
-    /// - Unset / empty / `auto` / `2slice` (default): adaptive 2-slice MSE-`Q4_K_8x8` hot vocab
-    ///   (`48,128` static core covering GPT-2/BPE English + code + `2,048` dynamic ring ≈ `58.9 MB`,
-    ///   saving `160.4 MB`/step vs `130,560`-row `Q6_K` full head) with automatic fallback to full
-    ///   vocab whenever the session high-ID miss EWMA exceeds `10%` (e.g., CJK/multilingual).
-    /// - `full` or `0`: explicitly use full target `output.weight` (zero extra RAM).
+    /// - Unset / empty / `full` / `0` (default): use full target `output.weight` (zero extra RAM,
+    ///   highest lossless acceptance on live Snapdragon silicon).
+    /// - `2slice` or `auto`: adaptive 2-slice MSE-`Q4_K_8x8` hot vocab (`48,128` static core +
+    ///   `2,048` dynamic ring ≈ `58.9 MB`) with automatic fallback to full vocab if high-ID miss
+    ///   EWMA exceeds `10%`.
     /// - Integer `N`: pinned `0..N` static core + `2,048` dynamic session slice.
     /// - Path to token-ID ranking file: pinned static IDs from file + `2,048` dynamic session slice.
     pub fn apply_draft_vocab_from_env(
@@ -2154,16 +2154,11 @@ impl DsparkModel {
         let env_val = std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok();
         let (ids, auto_widen): (Vec<u32>, bool) = match env_val.as_deref().map(str::trim) {
             None | Some("") => {
-                if self.cfg.n_vocab <= DEFAULT_STATIC_DRAFT_VOCAB
-                    || self.cfg.n_embd % QType::Q4K.qk() != 0
-                {
-                    self.draft_head = None;
-                    self.scratch
-                        .logits
-                        .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
-                    return Ok(None);
-                }
-                ((0..DEFAULT_STATIC_DRAFT_VOCAB as u32).collect(), true)
+                self.draft_head = None;
+                self.scratch
+                    .logits
+                    .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
+                return Ok(None);
             }
             Some(s) if s == "0" || s.eq_ignore_ascii_case("full") => {
                 self.draft_head = None;
@@ -10087,7 +10082,10 @@ const DFLASH2_MAX_TOPK: usize = 32;
 /// Default static core size for `DFlash2VocabHead` (`16,384` + `2,048` dynamic).
 pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 16_384;
 
-/// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q4_k|q8_0|bf16`).
+/// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q8_0|q4_k|bf16`).
+/// Default `q8_0` yields highest lossless acceptance on live Snapdragon silicon; `q4_k` uses
+/// mixed-precision MSE-`Q4_K` for big dense projections while keeping `fc`, `selector_hidden`, and
+/// `K/V` in `Q8_0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DFlash2Quant {
     Q4K,
@@ -10104,9 +10102,8 @@ impl DFlash2Quant {
             .as_str()
         {
             "bf16" | "f32" => DFlash2Quant::Bf16,
-            "q8_0" | "q80" | "q8" => DFlash2Quant::Q8_0,
             "q4_k" | "q4k" | "q4" => DFlash2Quant::Q4K,
-            _ => DFlash2Quant::Q4K,
+            _ => DFlash2Quant::Q8_0,
         }
     }
 

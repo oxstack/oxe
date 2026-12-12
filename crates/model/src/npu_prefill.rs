@@ -2948,7 +2948,8 @@ impl Prefill {
                 let sess_slices = items.len() * e_slices;
                 let reserved = pd_usage.reserved_bytes(s_idx);
                 let used_slots = pd_usage.used_slots(s_idx);
-                let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+                // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
+                let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
                 let avail_bytes = MAX_PD_BYTES.saturating_sub(reserved);
                 let min_slab_cap = slice_bytes.next_power_of_two();
                 let slab_cap_64 = (64usize << 20).max(min_slab_cap);
@@ -3166,7 +3167,8 @@ impl Prefill {
             let reserved = pd_usage.reserved_bytes(0);
             let used_slots = pd_usage.used_slots(0);
             let avail_bytes = HOT_TIER_PD_CAP.saturating_sub(reserved);
-            let avail_slots = oxn::MAX_SLOTS.saturating_sub(used_slots);
+            // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
+            let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
             let max_slots = plan.desc.n_expert + 1;
             let max_useful_bytes = sum_slot.saturating_mul(max_slots).min(avail_bytes);
 

@@ -1323,7 +1323,7 @@ impl<'a> Engine<'a> {
                     .unwrap_or(true)
             });
             let minicpm5_dual = d.arch == "minicpm5_moe"
-                && n >= 256
+                && (n >= 1536 || (self.dual_microbatch == Some(true) && n >= 256))
                 && self.npu_prefill.as_ref().is_some_and(|p| {
                     let n_a = dual_na;
                     let n_b = n - n_a;
