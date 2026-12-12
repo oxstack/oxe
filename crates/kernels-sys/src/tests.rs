@@ -2653,3 +2653,191 @@ fn pv_q8_fast_sparse_zero_skip_bitwise() {
         }
     }
 }
+
+/// v0.5.9 Track 5: split `noinline` large-K hoisted paths (`oxe_vl_q4k_run_large_k` up to
+/// `nb = 64` / `K = 16384`, `oxe_vl_q80_run_large_k` up to `nb = 384` / `K = 12288`) plus
+/// beyond-cap fallback (`nb = 65` / `nb = 392`) are 0-ULP bit-identical to `ggml_gemv`.
+#[test]
+fn v059_vl_large_k_noinline_hoist_bitwise() {
+    // 1. Q4_K at K = 6144 (nb=24), 8192 (nb=32), 10752 (nb=42), 15360 (nb=60), and 16640 (nb=65 fallback)
+    for &k in &[6144usize, 8192, 10752, 15360, 16640] {
+        let ncols = 16usize;
+        let mut rng = Rng::new(0x0594_0000 ^ (k as u64));
+        let mut rows = random_rows(QType::Q4K, ncols, k, &mut rng);
+        // Exercise extreme scales / nibbles in row 0 and zeros in row 1
+        let rbw = QType::Q4K.row_bytes(k);
+        let bb = QType::Q4K.block_bytes();
+        rows[4..bb].fill(0xff);
+        rows[rbw + 4..rbw + bb].fill(0x00);
+        let mut packed = vec![0u8; rows.len()];
+        repack(QType::Q4K, &rows, &mut packed, ncols, k);
+
+        let max_nl = VL_MAX_LANES;
+        let mut acts = Vec::with_capacity(max_nl);
+        let mut refs = Vec::with_capacity(max_nl);
+        for l in 0..max_nl {
+            let x: Vec<f32> = if l == 0 {
+                (0..k)
+                    .map(|i| if i % 2 == 0 { 3.0 } else { -3.0 })
+                    .collect()
+            } else {
+                (0..k).map(|_| rng.f32() * 6.0 - 3.0).collect()
+            };
+            let mut act = vec![0u8; ActType::Q8K.bytes(k)];
+            quantize_act(ActType::Q8K, &x, &mut act);
+            let mut want = vec![f32::NAN; ncols];
+            gemv(QType::Q4K, k, &mut want, &packed, &act);
+            acts.push(act);
+            refs.push(want);
+        }
+
+        // Direct 1-lane FFI
+        let mut got1 = vec![f32::NAN; ncols];
+        unsafe {
+            ffi::oxe_vl_q4k_1lane(
+                k as c_int,
+                got1.as_mut_ptr(),
+                packed.as_ptr(),
+                acts[0].as_ptr(),
+                ncols as c_int,
+            );
+        }
+        for c in 0..ncols {
+            assert!(refs[0][c].is_finite());
+            assert_eq!(
+                got1[c].to_bits(),
+                refs[0][c].to_bits(),
+                "oxe_vl_q4k_1lane mismatch at k={k} c={c}: {} vs {}",
+                got1[c],
+                refs[0][c]
+            );
+        }
+
+        // Multi-lane FFI (nl = 1, 2, 4, 6, 8)
+        for nl in [1usize, 2, 4, 6, 8] {
+            let mut outs_v: Vec<Vec<f32>> = (0..nl).map(|_| vec![f32::NAN; ncols + 1]).collect();
+            let out_ptrs: Vec<*mut f32> = outs_v.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let act_ptrs: Vec<*const u8> = acts[..nl].iter().map(|a| a.as_ptr()).collect();
+            assert!(unsafe {
+                gemv_lanes_raw(QType::Q4K, k, &out_ptrs, packed.as_ptr(), &act_ptrs, ncols)
+            });
+            for l in 0..nl {
+                for c in 0..ncols {
+                    assert_eq!(
+                        outs_v[l][c].to_bits(),
+                        refs[l][c].to_bits(),
+                        "Q4_K large-K mismatch k={k} nl={nl} lane={l} c={c}: {} vs {}",
+                        outs_v[l][c],
+                        refs[l][c]
+                    );
+                }
+                assert!(
+                    outs_v[l][ncols].is_nan(),
+                    "Q4_K overwrote canary at k={k} nl={nl} lane={l}"
+                );
+            }
+        }
+    }
+
+    // 2. Q8_0 at K = 6144 (nb=192), 10240 (nb=320), and 12544 (nb=392 fallback)
+    for &k in &[6144usize, 10240, 12544] {
+        let ncols = 16usize;
+        let mut rng = Rng::new(0x0598_0000 ^ (k as u64));
+        let mut rows = random_rows(QType::Q8_0, ncols, k, &mut rng);
+        let rbw = QType::Q8_0.row_bytes(k);
+        let bb = QType::Q8_0.block_bytes();
+        rows[2..bb].fill(0x7f);
+        rows[rbw + 2..rbw + bb].fill(0x00);
+        let mut packed = vec![0u8; rows.len()];
+        repack(QType::Q8_0, &rows, &mut packed, ncols, k);
+
+        let max_nl = VL_MAX_LANES;
+        let mut acts = Vec::with_capacity(max_nl);
+        let mut refs = Vec::with_capacity(max_nl);
+        for l in 0..max_nl {
+            let x: Vec<f32> = if l == 0 {
+                (0..k)
+                    .map(|i| if i % 2 == 0 { 3.0 } else { -3.0 })
+                    .collect()
+            } else {
+                (0..k).map(|_| rng.f32() * 6.0 - 3.0).collect()
+            };
+            let mut act = vec![0u8; ActType::Q8_0.bytes(k)];
+            quantize_act(ActType::Q8_0, &x, &mut act);
+            let mut want = vec![f32::NAN; ncols];
+            gemv(QType::Q8_0, k, &mut want, &packed, &act);
+            acts.push(act);
+            refs.push(want);
+        }
+
+        // Direct 1-lane FFI
+        let mut got1 = vec![f32::NAN; ncols];
+        unsafe {
+            ffi::oxe_vl_q80_1lane(
+                k as c_int,
+                got1.as_mut_ptr(),
+                packed.as_ptr(),
+                acts[0].as_ptr(),
+                ncols as c_int,
+            );
+        }
+        for c in 0..ncols {
+            assert!(refs[0][c].is_finite());
+            assert_eq!(
+                got1[c].to_bits(),
+                refs[0][c].to_bits(),
+                "oxe_vl_q80_1lane mismatch at k={k} c={c}: {} vs {}",
+                got1[c],
+                refs[0][c]
+            );
+        }
+
+        // Multi-lane FFI (nl = 1, 2, 4, 6, 8) via both gemv_lanes_raw and oxe_vl_q80_nlanes
+        for nl in [1usize, 2, 4, 6, 8] {
+            let mut outs_v: Vec<Vec<f32>> = (0..nl).map(|_| vec![f32::NAN; ncols + 1]).collect();
+            let out_ptrs: Vec<*mut f32> = outs_v.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let act_ptrs: Vec<*const u8> = acts[..nl].iter().map(|a| a.as_ptr()).collect();
+            assert!(unsafe {
+                gemv_lanes_raw(QType::Q8_0, k, &out_ptrs, packed.as_ptr(), &act_ptrs, ncols)
+            });
+            for l in 0..nl {
+                for c in 0..ncols {
+                    assert_eq!(
+                        outs_v[l][c].to_bits(),
+                        refs[l][c].to_bits(),
+                        "Q8_0 large-K mismatch k={k} nl={nl} lane={l} c={c}: {} vs {}",
+                        outs_v[l][c],
+                        refs[l][c]
+                    );
+                }
+                assert!(
+                    outs_v[l][ncols].is_nan(),
+                    "Q8_0 overwrote canary at k={k} nl={nl} lane={l}"
+                );
+            }
+
+            let mut outs_n: Vec<Vec<f32>> = (0..nl).map(|_| vec![f32::NAN; ncols]).collect();
+            let out_n_ptrs: Vec<*mut f32> = outs_n.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let ok = unsafe {
+                ffi::oxe_vl_q80_nlanes(
+                    k as c_int,
+                    out_n_ptrs.as_ptr(),
+                    packed.as_ptr(),
+                    act_ptrs.as_ptr(),
+                    nl as c_int,
+                    ncols as c_int,
+                )
+            };
+            assert_eq!(ok, 1);
+            for l in 0..nl {
+                for c in 0..ncols {
+                    assert_eq!(
+                        outs_n[l][c].to_bits(),
+                        refs[l][c].to_bits(),
+                        "oxe_vl_q80_nlanes large-K mismatch k={k} nl={nl} lane={l} c={c}"
+                    );
+                }
+            }
+        }
+    }
+}

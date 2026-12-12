@@ -1418,6 +1418,10 @@ impl GraphCtx {
             .unwrap_or(true);
         // SAFETY: `c` is a newly allocated, non-null context.
         unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
+        // Keep Adreno Vulkan QSA opt-in by default (`OXE_VK_QSA=auto` for n_kv >= 2048,
+        // `OXE_VK_QSA=1` for all n_kv, `OXE_VK_QSA=0` off): live Adreno X1-45 A/B at T=1024
+        // (1107 MHz, parallel build_union_4 + KvSyncCache[10]) runs 95-181 ms vs 33-71 ms on
+        // 8c Oryon `qsa_union.inc` because the 31 KiB LDS shader is 1 WG/SP on 2-SP X1-45.
         if crate::vk_qsa::is_enabled(false) {
             crate::vk_qsa::ensure_global_hooks_installed();
         }

@@ -1172,10 +1172,10 @@ pub struct Qwen4Experts {
     prewarm: Arc<PrewarmCtl>,
     prewarm_thread: Option<std::thread::JoinHandle<()>>,
     sh: UnsafeCell<Shared>,
-    /// Fixed cacheline-stable Q8_K input activation buffer for small verify batches (`nt <= 8`),
+    /// Fixed cacheline-stable Q8_K input activation buffer for small verify batches (`nt <= 16`),
     /// allowing all worker threads to quantize input tokens in parallel with Thread 0's bucket
     /// planning before the existing single barrier (zero extra barriers, zero aliasing with `sh`).
-    dec_verify_xq: UnsafeCell<[[u8; 8 * 292]; 8]>,
+    dec_verify_xq: UnsafeCell<[[u8; 8 * 292]; MAX_DECODE_TOKENS]>,
     scratch: Vec<Line<UnsafeCell<ThreadScratch>>>,
     barrier: SpinBarrier,
     #[cfg(feature = "npu-prefill")]
@@ -2003,7 +2003,7 @@ impl Qwen4Experts {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
             }),
-            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; 8]),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch,
             barrier: SpinBarrier::default(),
             #[cfg(feature = "npu-prefill")]
@@ -2368,7 +2368,7 @@ impl Qwen4Experts {
         immediate + deferred_n
     }
 
-    /// Attach `fg_ctx` mid-verify lane-dropping handles (`active_lanes`, `lane_surv[8]`,
+    /// Attach `fg_ctx` mid-verify lane-dropping handles (`active_lanes`, `lane_surv[16]`,
     /// `lane_drop_enabled`) so `expert_cb` can shrink `active_lanes` before cold NVMe IO or
     /// expert GEMV when trailing verify lanes have low cumulative survival probability.
     ///
@@ -2388,7 +2388,7 @@ impl Qwen4Experts {
 
     #[inline]
     unsafe fn active_verify_survival(&self, nt_eff: usize, pool: &LayerPool) -> Option<&[f32]> {
-        if !(2..=8).contains(&nt_eff)
+        if !(2..=MAX_DECODE_TOKENS).contains(&nt_eff)
             || pool.all_warm
             || pool.n >= EXPERTS
             || self.verify_lane_surv.is_null()
@@ -4244,7 +4244,7 @@ impl Qwen4Experts {
                 let pools = &mut *self.pools.get();
                 let pool = &mut pools[l];
                 // Shrink low-survival trailing verify lanes BEFORE submitting any io_uring reads!
-                let nt_eff = if (2..=8).contains(&nt) {
+                let nt_eff = if (2..=MAX_DECODE_TOKENS).contains(&nt) {
                     self.maybe_shrink_verify_lanes(c, nt, pool)
                 } else {
                     nt
@@ -4667,20 +4667,20 @@ impl Qwen4Experts {
                     return;
                 }
 
-                // Ultra-fast single-barrier L1-fused verify path for `nt in 2..=8` when the layer
+                // Ultra-fast single-barrier L1-fused verify path for `nt in 2..=16` when the layer
                 // is 100% resident (`all_warm`): skips `pool.lookup`, wave planning, `ent.ready()`,
                 // DRAM `t1_aq`, and the second barrier completely. LPT ordering runs multi-token
                 // experts first so 1-token experts balance the tail across all cores.
                 if !is_prep_steal
                     && !is_launch_only
                     && !is_wait_only
-                    && (2..=8).contains(&nt)
+                    && (2..=MAX_DECODE_TOKENS).contains(&nt)
                     && (&(&*self.pools.get())[l]).all_warm
                 {
                     debug_assert_eq!(xq_rb, 8 * 292);
                     // Parallel input Q8_K quantization overlapped with Thread 0's expert bucket
                     // planning before the existing single barrier (0 extra barriers). When
-                    // `nth > nt` (e.g. 12-core Yoga with `nt <= 8`), threads `1..=nt` quantize
+                    // `nth > nt` (e.g. 12-core Yoga with `nt <= 11`), threads `1..=nt` quantize
                     // every row so Thread 0 finishes bucket planning with zero quant delay.
                     let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
                     if nth > nt {
@@ -4930,7 +4930,7 @@ impl Qwen4Experts {
 
                 // Step 0: thread 0 sizes shared xq buffer & plans waves; barrier before parallel quantize
                 if !is_wait_only {
-                    if nt <= 8 {
+                    if nt <= MAX_DECODE_TOKENS {
                         debug_assert_eq!(xq_rb, 8 * 292);
                         let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
                         if nth > nt {
@@ -4963,7 +4963,7 @@ impl Qwen4Experts {
                         let pool = &mut pools[l];
                         // Plan shrink BEFORE barrier without mutating `verify_active_lanes` so
                         // worker threads entering `expert_trampoline` all see the same `nt`.
-                        let nt_eff = if !is_launch_only && (2..=8).contains(&nt) {
+                        let nt_eff = if !is_launch_only && (2..=MAX_DECODE_TOKENS).contains(&nt) {
                             self.plan_shrink_verify_lanes(c, nt, pool)
                         } else {
                             nt
@@ -4990,8 +4990,8 @@ impl Qwen4Experts {
                         // fit in a single IO wave (full residency); resident-first when pool must stream.
                         let pre_fetched = sh.fetched_layer == l && sh.fetched_nt == nt_eff;
                         sh.fetched_layer = usize::MAX;
-                        let bypass = nt >= 16 && !pre_fetched;
-                        let count_lfu = nt < 16 && !pre_fetched;
+                        let bypass = nt > MAX_DECODE_TOKENS && !pre_fetched;
+                        let count_lfu = nt <= MAX_DECODE_TOKENS && !pre_fetched;
                         sh.b_bypass = bypass;
                         sh.b_resident.clear();
                         sh.b_missing.clear();
@@ -5101,12 +5101,15 @@ impl Qwen4Experts {
                         }
                         let n_waves = sh.b_wave_bounds.len();
                         sh.b_n_waves = n_waves;
-                        if nt <= 8 && n_waves == 1 {
+                        if nt <= MAX_DECODE_TOKENS && n_waves == 1 {
                             let need_f = nt * TOP_K * FF_EXP;
                             if sh.t1_gate.len() < need_f {
                                 sh.t1_gate.resize(need_f, 0.0);
                                 sh.t1_up.resize(need_f, 0.0);
-                                sh.t1_aq.resize(nt * TOP_K * aq_rb, 0);
+                            }
+                            let need_aq = nt * TOP_K * aq_rb;
+                            if sh.t1_aq.len() < need_aq {
+                                sh.t1_aq.resize(need_aq, 0);
                             }
                         }
 
@@ -5206,11 +5209,11 @@ impl Qwen4Experts {
                                 }
                             }
                         }
-                        // For all-resident wave 0 during prefill (nt > 8), split only extreme hot experts
+                        // For all-resident wave 0 during prefill (nt > 16), split only extreme hot experts
                         // (np > 96) into balanced multiple-of-8 token chunks so no single core stalls at
                         // the wave barrier without doubling weight bandwidth on medium experts.
                         sh.b_work.clear();
-                        if w0_all_ready && nt > 8 && n_waves > 0 {
+                        if w0_all_ready && nt > MAX_DECODE_TOKENS && n_waves > 0 {
                             let (w0_start, w0_end) = sh.b_wave_bounds[0];
                             for local in npu_moe_e..(w0_end - w0_start) {
                                 let np = sh.b_pairs[w0_start + local].len();
@@ -5301,7 +5304,7 @@ impl Qwen4Experts {
                         }
                         // Finish Thread 0's share of small-batch quantization when `nth <= nt`
                         // (when `nth > nt`, worker threads `1..=nt` already quantized all rows).
-                        if nt <= 8 && nth <= nt {
+                        if nt <= MAX_DECODE_TOKENS && nth <= nt {
                             let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
                             let mut t = 0usize;
                             while t < nt_eff {
@@ -5320,17 +5323,17 @@ impl Qwen4Experts {
                     if ith == 0 {
                         (&mut *self.pools.get())[l].refresh_all_warm();
                     }
-                    if ith == 0 && !is_launch_only && (2..=8).contains(&nt) {
+                    if ith == 0 && !is_launch_only && (2..=MAX_DECODE_TOKENS).contains(&nt) {
                         self.publish_verify_lanes((*self.sh.get()).b_prep_nt, nt);
                     }
 
-                    // Parallel activation quantization of input tokens for larger batches (nt > 8).
+                    // Parallel activation quantization of input tokens for larger batches (nt > 16).
                     // - In `PREP_STEAL`: quantize `b_xq` then cooperatively steal CPU tail experts
                     //   while `qkv_gate`/`wq` runs on DSP (polling `is_async_done()` between slices).
                     // - In `LAUNCH` (legacy non-inverted) or `BATCH`: launch HMX wave 0 -> quantize
                     //   `b_xq` (overlapped with wave 0!) -> barrier -> launch HMX wave 1.
                     let xq_base = (*self.sh.get()).b_xq.as_mut_ptr();
-                    if nt > 8 {
+                    if nt > MAX_DECODE_TOKENS {
                         #[cfg(feature = "npu-prefill")]
                         if !is_prep_steal && !(*self.sh.get()).moe_waves.is_empty() {
                             self.launch_moe_wave(c, &g, 0);
@@ -5377,7 +5380,7 @@ impl Qwen4Experts {
                     }
                 } // !is_wait_only
 
-                let xq_base = if nt <= 8 {
+                let xq_base = if nt <= MAX_DECODE_TOKENS {
                     (*self.dec_verify_xq.get()).as_ptr() as *const u8
                 } else {
                     (*self.sh.get()).b_xq.as_ptr()
@@ -5441,11 +5444,11 @@ impl Qwen4Experts {
                     }
                 }
 
-                // Fused L1-resident chunked path for small verify batches (nt in 2..=8, single wave):
+                // Fused L1-resident chunked path for small verify batches (nt in 2..=16, single wave):
                 // splits each unique expert into 2 Q8_K-block-aligned halves (256 rows each), computing
                 // gate + up -> SwiGLU -> Q8_K quantize completely in L1 stack buffers without writing
                 // intermediate f32 gate/up matrices to DRAM, cutting 4 barriers/layer down to 2.
-                if !is_tail_only && nt <= 8 && n_waves == 1 && nd > 0 {
+                if !is_tail_only && nt <= MAX_DECODE_TOKENS && n_waves == 1 && nd > 0 {
                     let entries = &(&(*self.sh.get()).b_wave_entries)[0];
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
 
@@ -5456,7 +5459,7 @@ impl Qwen4Experts {
                     const Q8K_BLK_BYTES: usize = 292;
                     debug_assert_eq!(aq_rb, GU_PER_EXP * Q8K_BLK_BYTES);
                     let gu_total = nd * GU_PER_EXP;
-                    let mut deferred = [0u16; 256];
+                    let mut deferred = [0u16; EXPERTS * GU_PER_EXP];
                     let mut n_def = 0usize;
                     let mut g_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 8]>::uninit();
                     let mut u_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 8]>::uninit();
@@ -5822,8 +5825,8 @@ fn plan_moe_waves(
     multiwave: bool,
 ) -> Vec<MoeWave> {
     let pct = match (overlap, nth <= 8) {
-        (true, true) => 85,
-        (true, false) => 75,
+        (true, true) => 92,
+        (true, false) => 82,
         (false, true) => 68,
         (false, false) => 55,
     };
@@ -6444,7 +6447,7 @@ mod mid_verify_tests {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
             }),
-            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; 8]),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
             barrier: SpinBarrier::default(),
             #[cfg(feature = "npu-prefill")]
@@ -7749,7 +7752,7 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 npu_moe_staging: None,
             }),
-            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; 8]),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
             barrier: SpinBarrier::default(),
             #[cfg(feature = "npu-prefill")]
@@ -7981,5 +7984,440 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verify_t12_and_t16_all_warm_l1_fused_and_mid_verify_lane_drop_bitwise() {
+        let gate_w = W::Q4K;
+        let down_w = W::Q4K;
+        let gate_qt = kernels_sys::QType::Q4K;
+        let down_qt = kernels_sys::QType::Q4K;
+        let gate_layout = ExpertLayout::for_weight(gate_w);
+        let down_layout = ExpertLayout::for_weight(down_w);
+        let gate_bytes = FF_EXP * gate_layout.row_bytes(gate_w, N_EMBD);
+        let down_bytes = N_EMBD * down_layout.row_bytes(down_w, FF_EXP);
+        let record = 2 * gate_bytes + down_bytes;
+        let slot_sz = record.div_ceil(4096) * 4096;
+
+        let mut seed = 0x1357_9bdf_2468_ace0u64;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| ((next_u64(s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+
+        let make_repacked =
+            |qt: kernels_sys::QType, rows: usize, k: usize, s: &mut u64| -> Vec<u8> {
+                let rb = qt.row_bytes(k);
+                let mut raw = vec![0u8; rows * rb];
+                for b in &mut raw {
+                    *b = (next_u64(s) >> 56) as u8;
+                }
+                let nb = k / 256;
+                let bb = qt.block_bytes();
+                for r in 0..rows {
+                    for b in 0..nb {
+                        let off = r * rb + b * bb;
+                        raw[off] = 0x00;
+                        raw[off + 1] = 0x34; // d = 0.25
+                        raw[off + 2] = 0x00;
+                        raw[off + 3] = 0x30; // dmin = 0.125
+                    }
+                }
+                let mut packed = vec![0u8; raw.len()];
+                kernels_sys::repack(qt, &raw, &mut packed, rows, k);
+                packed
+            };
+
+        // 16 distinct resident experts: lanes 0..9 share experts 0..8 (giving >= 9 pairs per
+        // expert so `pairs.chunks(8)` splits into 2 chunks!), lane 9 (for T=12) or lane 10
+        // (for T=16) introduces 6 new unique experts [8..14] to trigger Mid-Verify Lane Drop.
+        const N_EXP: usize = 16;
+        let mut backing = vec![0u8; N_EXP * slot_sz];
+        for slot in 0..N_EXP {
+            let g_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let u_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
+            let d_p = make_repacked(down_qt, N_EMBD, FF_EXP, &mut seed);
+            let base = slot * slot_sz;
+            backing[base..base + gate_bytes].copy_from_slice(&g_p);
+            backing[base + gate_bytes..base + 2 * gate_bytes].copy_from_slice(&u_p);
+            backing[base + 2 * gate_bytes..base + 2 * gate_bytes + down_bytes]
+                .copy_from_slice(&d_p);
+        }
+
+        let mut src = vec![0f32; MAX_DECODE_TOKENS * N_EMBD];
+        for v in &mut src {
+            *v = next_f32(&mut seed) * 2.0;
+        }
+
+        let geom = vec![LayerGeom {
+            gate_w,
+            down_w,
+            gate_layout,
+            down_layout,
+            gate_bytes,
+            down_bytes,
+            record,
+            slot: slot_sz,
+            base_off: 0,
+        }];
+        let mut pool = LayerPool::new(slot_sz, N_EXP, backing.as_mut_ptr());
+        for slot in 0..N_EXP {
+            pool.map[slot] = slot as i32;
+            pool.owner[slot] = slot as i32;
+            pool.state[slot].store(READY, Release);
+        }
+
+        let active_lanes = std::sync::atomic::AtomicI32::new(MAX_DECODE_TOKENS as i32);
+        let lane_surv = UnsafeCell::new([1.0f32; MAX_DECODE_TOKENS]);
+        let drop_enabled = AtomicU8::new(0);
+
+        let mut exp = Box::new(Qwen4Experts {
+            geom,
+            pools: UnsafeCell::new(vec![pool]),
+            _arena: None,
+            sidecar_fd: -1,
+            io: Arc::new(IoQueue::new()),
+            io_thread: None,
+            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm_thread: None,
+            sh: UnsafeCell::new(Shared {
+                stamp: 1,
+                dec_entries: Vec::new(),
+                dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
+                dec_all_ready: false,
+                dec_ids: Vec::new(),
+                dec_xq: Vec::new(),
+                t1_gate: Vec::new(),
+                t1_up: Vec::new(),
+                t1_aq: Vec::new(),
+                b_xq: Vec::new(),
+                b_buckets: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_first_seen: Vec::new(),
+                b_resident: Vec::new(),
+                b_missing: Vec::new(),
+                b_experts: Vec::new(),
+                b_pairs: (0..EXPERTS).map(|_| Vec::new()).collect(),
+                b_work: Vec::new(),
+                b_wave_entries: [Vec::new(), Vec::new()],
+                b_wave_bounds: Vec::new(),
+                b_n_waves: 0,
+                b_wave_stamp: [0, 0],
+                b_bypass: false,
+                b_w0_all_ready: false,
+                b_next_idx: AtomicUsize::new(0),
+                b_next_dn: AtomicUsize::new(0),
+                b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
+                b_io_reqs: Vec::new(),
+                fetched_layer: usize::MAX,
+                fetched_nt: 0,
+                fetched_stamp: 0,
+                promote_tmp: Vec::new(),
+                b_prep_layer: usize::MAX,
+                b_prep_nt: 0,
+                #[cfg(feature = "npu-prefill")]
+                moe_waves: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                npu_moe_staging: None,
+            }),
+            dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
+            scratch: (0..16)
+                .map(|_| Line(UnsafeCell::new(ThreadScratch::default())))
+                .collect(),
+            barrier: SpinBarrier::default(),
+            #[cfg(feature = "npu-prefill")]
+            npu: None,
+            verify_active_lanes: std::ptr::null_mut(),
+            verify_lane_surv: std::ptr::null(),
+            verify_drop_enabled: std::ptr::null(),
+            quota_per_layer: N_EXP,
+            hot_slots_per_layer: 0,
+            hot_tier_bytes: 0,
+            total_sidecar_bytes: 0,
+            cache_bytes: backing.len(),
+        });
+        unsafe {
+            exp.set_verify_drop_handles(
+                (&active_lanes as *const std::sync::atomic::AtomicI32)
+                    .cast_mut()
+                    .cast::<i32>(),
+                (*lane_surv.get()).as_ptr(),
+                (&drop_enabled as *const AtomicU8).cast::<u8>(),
+            );
+        }
+
+        for (nt, drop_at) in [(12usize, 9usize), (16usize, 10usize)] {
+            // Build per-token routing table:
+            // - lanes 0..drop_at use experts [0..8] (rotated per token so experts 0..8 each get >= 9 pairs)
+            // - lane drop_at introduces 6 new unique experts [8, 9, 10, 11, 12, 13] + [0, 1]
+            // - remaining lanes use [0, 1, 2, 3, 14, 15, 6, 7]
+            let mut ids = vec![0i32; nt * TOP_K];
+            for t in 0..nt {
+                let row = &mut ids[t * TOP_K..(t + 1) * TOP_K];
+                if t < drop_at {
+                    for s in 0..TOP_K {
+                        row[s] = ((s + t) % 8) as i32;
+                    }
+                } else if t == drop_at {
+                    row.copy_from_slice(&[8, 9, 10, 11, 12, 13, 0, 1]);
+                } else {
+                    row.copy_from_slice(&[0, 1, 2, 3, 14, 15, 6, 7]);
+                }
+            }
+
+            // Compute exact reference for every (token, slot) via `kernels_sys::gemv_raw`.
+            let mut want = vec![0f32; nt * TOP_K * N_EMBD];
+            let mut xq_ref = vec![0u8; kernels_sys::ActType::Q8K.bytes(N_EMBD)];
+            let mut gate = vec![0f32; FF_EXP];
+            let mut up = vec![0f32; FF_EXP];
+            let mut act = vec![0f32; FF_EXP];
+            let mut aq = vec![0u8; kernels_sys::ActType::Q8K.bytes(FF_EXP)];
+            for t in 0..nt {
+                unsafe {
+                    kernels_sys::quantize_row_raw(
+                        kernels_sys::ActType::Q8K,
+                        src[t * N_EMBD..].as_ptr(),
+                        xq_ref.as_mut_ptr(),
+                        N_EMBD,
+                    );
+                }
+                for s in 0..TOP_K {
+                    let e = ids[t * TOP_K + s] as usize;
+                    let ent = unsafe { backing.as_ptr().add(e * slot_sz) };
+                    unsafe {
+                        kernels_sys::gemv_raw(
+                            gate_qt,
+                            N_EMBD,
+                            gate.as_mut_ptr(),
+                            ent,
+                            xq_ref.as_ptr(),
+                            FF_EXP,
+                        );
+                        kernels_sys::gemv_raw(
+                            gate_qt,
+                            N_EMBD,
+                            up.as_mut_ptr(),
+                            ent.add(gate_bytes),
+                            xq_ref.as_ptr(),
+                            FF_EXP,
+                        );
+                        fg_vec_swiglu(
+                            FF_EXP as c_int,
+                            act.as_mut_ptr(),
+                            gate.as_ptr(),
+                            up.as_ptr(),
+                        );
+                        kernels_sys::quantize_row_raw(
+                            kernels_sys::ActType::Q8K,
+                            act.as_ptr(),
+                            aq.as_mut_ptr(),
+                            FF_EXP,
+                        );
+                        kernels_sys::gemv_raw(
+                            down_qt,
+                            FF_EXP,
+                            want[(t * TOP_K + s) * N_EMBD..].as_mut_ptr(),
+                            ent.add(2 * gate_bytes),
+                            aq.as_ptr(),
+                            N_EMBD,
+                        );
+                    }
+                }
+            }
+            assert!(want.iter().all(|v| v.is_finite()));
+
+            for all_warm in [true, false] {
+                for do_drop in [false, true] {
+                    // Only full-residency `all_warm=true` triggers `delta_exp >= 6` with all experts resident;
+                    // for `all_warm=false` with all experts resident, `delta_miss == 0` so no drop occurs.
+                    let expect_nt = if all_warm && do_drop { drop_at } else { nt };
+                    unsafe {
+                        let surv_mut = &mut *lane_surv.get();
+                        for (t, slot) in surv_mut.iter_mut().enumerate() {
+                            *slot = if t < drop_at { 0.90 } else { 0.15 };
+                        }
+                    }
+                    drop_enabled.store(u8::from(do_drop), Release);
+
+                    for &nth in &[1usize, 4, 8, 13] {
+                        unsafe {
+                            (&mut *exp.pools.get())[0].all_warm = all_warm;
+                            let sh = &mut *exp.sh.get();
+                            sh.b_wave_bounds.clear();
+                            sh.b_n_waves = 0;
+                            sh.b_prep_nt = 0;
+                        }
+                        active_lanes.store(nt as i32, Release);
+
+                        let mut got = vec![f32::NAN; nt * TOP_K * N_EMBD];
+                        let got_addr = got.as_mut_ptr() as usize;
+                        let src_addr = src.as_ptr() as usize;
+                        let ids_addr = ids.as_ptr() as usize;
+                        let exp_ref = &*exp;
+                        std::thread::scope(|sc| {
+                            for ith in 0..nth {
+                                sc.spawn(move || {
+                                    let call = FgExpertCall {
+                                        kind: FG_EXP_BATCH,
+                                        il: 0,
+                                        ith: ith as c_int,
+                                        nth: nth as c_int,
+                                        n_tokens: nt as c_int,
+                                        ids: ids_addr as *const i32,
+                                        ids_nb1: TOP_K * std::mem::size_of::<i32>(),
+                                        src: src_addr as *const f32,
+                                        src_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                                        src_nb2: N_EMBD * std::mem::size_of::<f32>(),
+                                        dst: got_addr as *mut f32,
+                                        dst_nb1: N_EMBD * std::mem::size_of::<f32>(),
+                                        dst_nb2: TOP_K * N_EMBD * std::mem::size_of::<f32>(),
+                                    };
+                                    unsafe {
+                                        exp_ref.run(&call);
+                                    }
+                                });
+                            }
+                        });
+
+                        let (got_n_waves, got_bounds_empty, got_prep_nt) = unsafe {
+                            let sh = &*exp.sh.get();
+                            (sh.b_n_waves, sh.b_wave_bounds.is_empty(), sh.b_prep_nt)
+                        };
+                        if all_warm {
+                            assert_eq!(
+                                got_n_waves, 0,
+                                "T={nt} all_warm must take 1-barrier L1-fused fast path (not 3-barrier fallback)"
+                            );
+                            assert!(got_bounds_empty, "T={nt} all_warm must skip wave planning");
+                        } else {
+                            assert_eq!(
+                                got_n_waves, 1,
+                                "T={nt} partial-residency single-wave verify must run 1 wave"
+                            );
+                        }
+                        assert_eq!(
+                            got_prep_nt, expect_nt,
+                            "T={nt} all_warm={all_warm} do_drop={do_drop} nth={nth} b_prep_nt mismatch"
+                        );
+                        assert_eq!(
+                            active_lanes.load(Acquire) as usize,
+                            expect_nt,
+                            "T={nt} all_warm={all_warm} do_drop={do_drop} nth={nth} active_lanes mismatch"
+                        );
+                        let active_elems = expect_nt * TOP_K * N_EMBD;
+                        assert_eq!(
+                            got[..active_elems]
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            want[..active_elems]
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            "T={nt} all_warm={all_warm} do_drop={do_drop} nth={nth} active lanes not bit-exact"
+                        );
+                        assert!(
+                            got[active_elems..].iter().all(|v| v.is_nan()),
+                            "T={nt} dropped lanes must remain untouched"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn plan_moe_waves_overlap_92_82_deterministic_and_min_np4() {
+        let gk = oxn::MOE_KIND_LUT4_IQ4_XS;
+        let dk = oxn::MOE_KIND_LUT4_IQ4_XS;
+        let gate_bytes = oxn::moe_matrix_bytes(gk, FF_EXP as u32, N_EMBD as u32);
+        let down_bytes = oxn::moe_matrix_bytes(dk, N_EMBD as u32, FF_EXP as u32);
+        let exp_w_bytes = 2 * gate_bytes + down_bytes;
+        let slot_sz = exp_w_bytes.div_ceil(4096) * 4096;
+
+        let npu = crate::npu_prefill::Qwen4NpuPrefill::open_for_moe_test(
+            oxn::MOE_CAP_FFN | oxn::MOE_CAP_PER_EXPERT_WSLOT,
+            32 << 20,
+        );
+        let st = npu.moe_staging().unwrap();
+        let ready_state = AtomicU8::new(READY);
+        let mut buf = vec![0u8; 25 * slot_sz];
+        let entries_zc: Vec<Entry> = (0..25)
+            .map(|i| Entry {
+                ptr: unsafe { buf.as_mut_ptr().add(i * slot_sz) },
+                state: &ready_state as *const AtomicU8,
+                npu_slot: if i < 12 { 1 } else { NO_NPU_SLOT },
+                npu_off: (i * slot_sz) as u32,
+            })
+            .collect();
+        let entries_no_zc: Vec<Entry> = entries_zc
+            .iter()
+            .map(|e| Entry {
+                npu_slot: NO_NPU_SLOT,
+                npu_off: 0,
+                ..*e
+            })
+            .collect();
+
+        // 20 experts x 20 tokens (= 400 pairs) + 5 tiny experts x 2 tokens (= 10 pairs, np < 4).
+        // Total pairs = 410.
+        // overlap=true, nth=8 (92% -> target 377): ceil(377/20) = 19 experts (never touches np < 4!).
+        // overlap=true, nth=12 (82% -> target 336): ceil(336/20) = 17 experts.
+        let mut pairs: Vec<Vec<(u32, u32)>> = (0..20)
+            .map(|e| (0..20u32).map(|t| (t, (e % TOP_K) as u32)).collect())
+            .collect();
+        for e in 20..25 {
+            pairs.push((0..2u32).map(|t| (t, (e % TOP_K) as u32)).collect());
+        }
+
+        for (nth, want_n) in [(8usize, 19usize), (12usize, 17usize)] {
+            let w_zc = plan_moe_waves(
+                &pairs,
+                &entries_zc,
+                st,
+                true,
+                exp_w_bytes,
+                gk,
+                dk,
+                nth,
+                true,
+                true,
+            );
+            let w_no = plan_moe_waves(
+                &pairs,
+                &entries_no_zc,
+                st,
+                true,
+                exp_w_bytes,
+                gk,
+                dk,
+                nth,
+                true,
+                true,
+            );
+            let n_zc: usize = w_zc.iter().map(|w| w.x_offs.len()).sum();
+            let n_no: usize = w_no.iter().map(|w| w.x_offs.len()).sum();
+            assert_eq!(n_zc, want_n, "nth={nth} overlap pct mismatch");
+            assert_eq!(
+                n_zc, n_no,
+                "nth={nth} HMX membership must not depend on is_npu_zero_copy()"
+            );
+            assert!(
+                n_zc <= 20,
+                "experts with np < 4 must never be dispatched to HMX"
+            );
+        }
+    }
+
+    #[test]
+    fn gdn_chunked_c64_and_gram_selftest() {
+        extern "C" {
+            fn fg_selftest_gdn_chunked(nth: c_int) -> c_int;
+        }
+        assert_eq!(unsafe { fg_selftest_gdn_chunked(1) }, 0);
+        assert_eq!(unsafe { fg_selftest_gdn_chunked(8) }, 0);
     }
 }
