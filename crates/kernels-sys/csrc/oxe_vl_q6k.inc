@@ -23,9 +23,9 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
     const int32x4_t    vz      = vdupq_n_s32(0);
     const block_q8_K * y0      = (const block_q8_K *) vy0;
 
-    // Hoist duplicated 8-byte activation pairs out of the nc/8 row-group loop (<= 16 KiB in L1
-    // for K <= 8192; 5 KiB at K = 2560). Each (half, sb) loads one contiguous 64-byte cache line.
-    constexpr int MAX_PRE_NB = 32;
+    // Hoist duplicated 8-byte activation pairs out of the nc/8 row-group loop (<= 24 KiB in L1D
+    // for K <= 12288; covers Nanbeige ffn_down K = 10752, nb = 42). Each (half, sb) loads one 64B line.
+    constexpr int MAX_PRE_NB = 48;
     alignas(64) int8_t q8_pre[MAX_PRE_NB][2][4][64];
     const bool use_pre = (nb <= MAX_PRE_NB);
     if (use_pre) {
@@ -174,10 +174,12 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
         oa[p] = s[la];
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
-    // Hoist activation-pair interleaving + scale zips out of the nc/8 row-group loop (<= 33 KiB L1D for nb <= 16).
-    alignas(64) int8_t      x_pre[16][2][4][NP][64];
-    alignas(64) float32x4_t xd_pre[16][NP];
-    const bool use_pre = (nb <= 16);
+    // Hoist activation-pair interleaving + scale zips out of the nc/8 row-group loop (<= 99 KiB
+    // L2-resident at NP=4 for nb <= 48; covers Nanbeige attn_output nb=24 & ffn_down nb=42).
+    constexpr int MAX_PRE_NB = 48;
+    alignas(64) int8_t      x_pre[MAX_PRE_NB][2][4][NP][64];
+    alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
+    const bool use_pre = (nb <= MAX_PRE_NB);
     if (use_pre) {
         for (int b = 0; b < nb; b++) {
             for (int p = 0; p < NP; p++) {
@@ -274,15 +276,11 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
                     const uint8_t * ql_base = w[b].ql + half * 512 + 16 * q;
                     const uint8_t * qh_base = w[b].qh + half * 256 + 16 * q;
                     const int8_t *  sc_base = w[b].scales + half * 64 + 2 * q;
-                    const auto do_sb = [&](int sb, int qh_off, bool shift_qh) {
-                        const uint8x16_t l0  = vld1q_u8(ql_base + sb * QK_K / 2);
-                        const uint8x16_t l1  = vld1q_u8(ql_base + sb * QK_K / 2 + 64);
-                        uint8x16_t       hq0 = vld1q_u8(qh_base + qh_off);
-                        uint8x16_t       hq1 = vld1q_u8(qh_base + qh_off + 64);
-                        if (shift_qh) {
-                            hq0 = vshrq_n_u8(hq0, 2);
-                            hq1 = vshrq_n_u8(hq1, 2);
-                        }
+                    // Pair (sb=0, sb=2) and (sb=1, sb=3) so each qh slice is loaded ONCE per half
+                    // instead of twice (exact int32 associativity -> bit-identical I_q[p]).
+                    const auto do_sb_with_qh = [&](int sb, uint8x16_t hq0, uint8x16_t hq1) {
+                        const uint8x16_t l0 = vld1q_u8(ql_base + sb * QK_K / 2);
+                        const uint8x16_t l1 = vld1q_u8(ql_base + sb * QK_K / 2 + 64);
                         const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l0, m4b), vandq_u8(hq0, mask_lo), 4)), m32s);
                         const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(vsliq_n_u8(vandq_u8(l1, m4b), vandq_u8(hq1, mask_lo), 4)), m32s);
                         const int8_t *  sp = sc_base + sb * 8;
@@ -305,10 +303,16 @@ static void oxe_vl_q6k_run(int n, float * const * s, const void * vx, const void
                         // Prevent pre-RA scheduler from overlapping consecutive sb unpacks past 32 Q-regs.
                         asm volatile("" : "+w"(I_q[0]));
                     };
-                    do_sb(0,   0, false);
-                    do_sb(1, 128, false);
-                    do_sb(2,   0, true);
-                    do_sb(3, 128, true);
+                    const auto do_pair = [&](int sb_a, int qh_off) {
+                        uint8x16_t hq0 = vld1q_u8(qh_base + qh_off);
+                        uint8x16_t hq1 = vld1q_u8(qh_base + qh_off + 64);
+                        do_sb_with_qh(sb_a, hq0, hq1);
+                        hq0 = vshrq_n_u8(hq0, 2);
+                        hq1 = vshrq_n_u8(hq1, 2);
+                        do_sb_with_qh(sb_a + 2, hq0, hq1);
+                    };
+                    do_pair(0,   0);
+                    do_pair(1, 128);
                 }
                 for (int p = 0; p < NP; p++) {
                     float32x4_t xd;

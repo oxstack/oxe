@@ -249,6 +249,71 @@ pub fn plan_hot_slabs(
     (0, Vec::new())
 }
 
+/// Best-Fit-Decreasing packer into an already-allocated set of concrete `rpcmem` slab buffers.
+///
+/// Given per-layer `slot_bytes` and concrete slab capacities `buf_lens`, finds the maximum uniform
+/// `hot_n` in `1..=max_slots_per_layer` such that every layer fits contiguously
+/// (`hot_n * slot_bytes`) inside one of the buffers.
+///
+/// Returns `(hot_n, assignments)` where each assignment is `(layer_idx, buf_idx, byte_offset)`.
+pub fn pack_hot_slabs_into_bufs(
+    layer_slot_bytes: &[usize],
+    max_slots_per_layer: usize,
+    buf_lens: &[usize],
+) -> (usize, Vec<(usize, usize, usize)>) {
+    if layer_slot_bytes.is_empty() || max_slots_per_layer == 0 || buf_lens.is_empty() {
+        return (0, Vec::new());
+    }
+    let sum_slot: usize = layer_slot_bytes.iter().copied().sum();
+    let total_cap: usize = buf_lens.iter().copied().sum();
+    if sum_slot == 0 || total_cap < sum_slot {
+        return (0, Vec::new());
+    }
+    let upper = (total_cap / sum_slot).min(max_slots_per_layer);
+    let mut order: Vec<usize> = (0..layer_slot_bytes.len()).collect();
+    order.sort_by(|&a, &b| {
+        layer_slot_bytes[b]
+            .cmp(&layer_slot_bytes[a])
+            .then(a.cmp(&b))
+    });
+
+    for cand in (1..=upper).rev() {
+        let mut used = vec![0usize; buf_lens.len()];
+        let mut assigns: Vec<(usize, usize, usize)> = Vec::with_capacity(layer_slot_bytes.len());
+        let mut ok = true;
+        for &idx in &order {
+            let need = match layer_slot_bytes[idx].checked_mul(cand) {
+                Some(b) if b > 0 && b % 4096 == 0 => b,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            let mut best_bin: Option<(usize, usize)> = None;
+            for (bi, &cap) in buf_lens.iter().enumerate() {
+                if used[bi] + need <= cap {
+                    let slack = cap - (used[bi] + need);
+                    if best_bin.map_or(true, |(_, bs)| slack < bs) {
+                        best_bin = Some((bi, slack));
+                    }
+                }
+            }
+            if let Some((bi, _)) = best_bin {
+                let off = used[bi];
+                used[bi] += need;
+                assigns.push((idx, bi, off));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return (cand, assigns);
+        }
+    }
+    (0, Vec::new())
+}
+
 #[derive(Clone, Copy)]
 enum RowSource {
     Quant(QType),
@@ -1867,8 +1932,6 @@ impl Qwen4NpuPrefill {
         let n_layers = layer_slot_bytes.len();
         let n_trunk = self.n_trunk_layers.max(n_layers);
 
-        // Partition contiguous layer ranges across sessions and compute the uniform maximum
-        // `hot_n` that fits in EVERY session's remaining IOVA & slot budget.
         let mut sess_ranges: Vec<(usize, usize)> = Vec::with_capacity(ns);
         let mut l_cur = 0usize;
         for s in 0..ns {
@@ -1878,88 +1941,202 @@ impl Qwen4NpuPrefill {
             }
             sess_ranges.push((l_start, l_cur));
         }
-        let mut uniform_hot_n = max_slots_per_layer;
-        for (s, &(l0, l1)) in sess_ranges.iter().enumerate() {
-            if l0 >= l1 {
-                continue;
-            }
-            let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
-            let avail_slots = oxn::MAX_SLOTS.saturating_sub(self.pd_usage.used_slots(s));
-            let (hn, _) = plan_hot_slabs(
-                &layer_slot_bytes[l0..l1],
-                uniform_hot_n,
-                avail_bytes,
-                avail_slots,
-                eff_max_slab,
-            );
-            uniform_hot_n = uniform_hot_n.min(hn);
-            if uniform_hot_n == 0 {
-                return Ok(Vec::new());
-            }
-        }
+
+        // Compact fast path for small models / tight unit tests (`eff_max_slab < 16 MiB` or every
+        // session's maximum useful hot-tier bytes <= 32 MiB) avoids over-allocating 16/32 MiB
+        // slabs while still tolerating partial ENOMEM without discarding already-mapped slabs.
+        let compact_mode = eff_max_slab < (16usize << 20)
+            || sess_ranges.iter().enumerate().all(|(s, &(l0, l1))| {
+                if l0 >= l1 {
+                    return true;
+                }
+                let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
+                let sum_slot: usize = layer_slot_bytes[l0..l1].iter().copied().sum();
+                sum_slot
+                    .saturating_mul(max_slots_per_layer)
+                    .min(avail_bytes)
+                    <= (32usize << 20)
+            });
 
         let ctx = self
             .ctx
             .lock()
             .map_err(|_| "qwen4-npu: ctx mutex poisoned")?;
+        let rollback_all = |sess_bufs: &mut [Vec<oxn::Buf>]| {
+            for bufs in sess_bufs.iter_mut() {
+                while let Some(prev) = bufs.pop() {
+                    let _ = ctx.free_aux_buf(prev);
+                }
+            }
+        };
+
+        let mut sess_bufs: Vec<Vec<oxn::Buf>> = vec![Vec::new(); ns];
+        let mut sess_lens: Vec<Vec<usize>> = vec![Vec::new(); ns];
+        let mut uniform_hot_n = max_slots_per_layer;
+
+        // Zero-leak concrete power-of-2 slab probe (`32 MiB -> 16 MiB` on multi-session Purwa,
+        // `eff_max_slab -> 16 MiB` on single-session): keeps all succeeded slabs when a session
+        // reaches its hardware IOVA ceiling (e.g. Purwa's ~850 MiB/PD) instead of rolling back
+        // the entire hot tier, then computes the uniform `min(hot_n)` across sessions and trims
+        // excess slabs LIFO via `free_aux_buf`!
+        for (s, &(l0, l1)) in sess_ranges.iter().enumerate() {
+            if l0 >= l1 {
+                continue;
+            }
+            let sess_slots = &layer_slot_bytes[l0..l1];
+            let sum_slot: usize = sess_slots.iter().copied().sum();
+            let max_layer_slot = sess_slots.iter().copied().max().unwrap_or(0);
+            let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
+            // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
+            let avail_slots = oxn::MAX_SLOTS
+                .saturating_sub(1)
+                .saturating_sub(self.pd_usage.used_slots(s));
+            if sum_slot == 0 || avail_slots == 0 || avail_bytes < sum_slot {
+                uniform_hot_n = 0;
+                break;
+            }
+
+            if compact_mode {
+                let (plan_hn, slabs) = plan_hot_slabs(
+                    sess_slots,
+                    uniform_hot_n,
+                    avail_bytes,
+                    avail_slots,
+                    eff_max_slab,
+                );
+                if plan_hn == 0 || slabs.is_empty() {
+                    uniform_hot_n = 0;
+                    break;
+                }
+                for &(_, _, slab_bytes) in &slabs {
+                    match ctx.alloc_aux_buf(s, slab_bytes) {
+                        Ok(buf) => {
+                            sess_bufs[s].push(buf);
+                            sess_lens[s].push(slab_bytes);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "qwen4-npu: hot-expert slab (s={s}, {slab_bytes} B) stopped ({e}); keeping {} allocated slabs",
+                                sess_bufs[s].len()
+                            );
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let min_pow2 = max_layer_slot.max(4096).next_power_of_two();
+                let min_slab = (16usize << 20).max(min_pow2).min(eff_max_slab);
+                let mut cur_slab = eff_max_slab.max(min_slab);
+                let mut pool_bytes = 0usize;
+
+                while sess_bufs[s].len() < avail_slots {
+                    if pool_bytes.saturating_add(cur_slab) > avail_bytes {
+                        if cur_slab > min_slab {
+                            cur_slab = (cur_slab / 2).max(min_slab);
+                            continue;
+                        }
+                        break;
+                    }
+                    if pack_hot_slabs_into_bufs(sess_slots, uniform_hot_n, &sess_lens[s]).0
+                        >= uniform_hot_n
+                    {
+                        break;
+                    }
+                    match ctx.alloc_aux_buf(s, cur_slab) {
+                        Ok(buf) => {
+                            sess_bufs[s].push(buf);
+                            sess_lens[s].push(cur_slab);
+                            pool_bytes += cur_slab;
+                        }
+                        Err(e) => {
+                            if cur_slab > min_slab {
+                                let next_slab = (cur_slab / 2).max(min_slab);
+                                eprintln!(
+                                    "qwen4-npu: hot-expert rpcmem slab (s={s}, {} MiB) hit PD cap ({e}); stepping down to {} MiB (keeping {} slabs)",
+                                    cur_slab >> 20,
+                                    next_slab >> 20,
+                                    sess_bufs[s].len()
+                                );
+                                cur_slab = next_slab;
+                                continue;
+                            }
+                            eprintln!(
+                                "qwen4-npu: hot-expert rpcmem pool on s={s} reached PD cap at {} slabs ({} MiB) ({e})",
+                                sess_bufs[s].len(),
+                                pool_bytes >> 20
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let (hn, _) = pack_hot_slabs_into_bufs(sess_slots, uniform_hot_n, &sess_lens[s]);
+            uniform_hot_n = uniform_hot_n.min(hn);
+            if uniform_hot_n == 0 {
+                break;
+            }
+        }
+
+        if uniform_hot_n == 0 {
+            rollback_all(&mut sess_bufs);
+            return Ok(Vec::new());
+        }
+
+        // LIFO-trim any excess unused slabs on sessions that probed more headroom than `uniform_hot_n`.
+        for (s, &(l0, l1)) in sess_ranges.iter().enumerate() {
+            if l0 >= l1 {
+                continue;
+            }
+            let sess_slots = &layer_slot_bytes[l0..l1];
+            while sess_bufs[s].len() > 1 {
+                let keep = sess_lens[s].len() - 1;
+                if pack_hot_slabs_into_bufs(sess_slots, uniform_hot_n, &sess_lens[s][..keep]).0
+                    >= uniform_hot_n
+                {
+                    let excess = sess_bufs[s].pop().unwrap();
+                    let excess_len = sess_lens[s].pop().unwrap();
+                    if ctx.free_aux_buf(excess).is_err() {
+                        sess_bufs[s].push(excess);
+                        sess_lens[s].push(excess_len);
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
         let mut slices = Vec::with_capacity(n_layers);
-        let mut allocated_slabs = Vec::new();
         let mut total_hot_bytes = 0usize;
         let mut total_slabs = 0usize;
         for (s, &(l0, l1)) in sess_ranges.iter().enumerate() {
             if l0 >= l1 {
                 continue;
             }
-            let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
-            let avail_slots = oxn::MAX_SLOTS.saturating_sub(self.pd_usage.used_slots(s));
-            let (hn, slabs) = plan_hot_slabs(
-                &layer_slot_bytes[l0..l1],
-                uniform_hot_n,
-                avail_bytes,
-                avail_slots,
-                eff_max_slab,
-            );
-            if hn != uniform_hot_n || slabs.is_empty() {
-                while let Some(prev) = allocated_slabs.pop() {
-                    let _ = ctx.free_aux_buf(prev);
-                }
+            let sess_slots = &layer_slot_bytes[l0..l1];
+            let (fit_n, mut assigns) =
+                pack_hot_slabs_into_bufs(sess_slots, uniform_hot_n, &sess_lens[s]);
+            if fit_n != uniform_hot_n || assigns.len() != l1 - l0 {
+                rollback_all(&mut sess_bufs);
                 return Ok(Vec::new());
             }
-            for &(rel_l0, rel_l1, slab_bytes) in &slabs {
-                let buf = match ctx.alloc_aux_buf(s, slab_bytes) {
-                    Ok(b) => {
-                        allocated_slabs.push(b);
-                        b
-                    }
-                    Err(e) => {
-                        while let Some(prev) = allocated_slabs.pop() {
-                            let _ = ctx.free_aux_buf(prev);
-                        }
-                        return Err(format!(
-                            "qwen4-npu: hot-expert rpcmem slab (s={s}, {slab_bytes} B for layers {}..{}) failed: {e}",
-                            l0 + rel_l0,
-                            l0 + rel_l1
-                        ));
-                    }
-                };
-                total_hot_bytes += slab_bytes;
-                total_slabs += 1;
-                let mut off = 0usize;
-                for &slot_bytes in &layer_slot_bytes[l0 + rel_l0..l0 + rel_l1] {
-                    let layer_bytes = uniform_hot_n * slot_bytes;
-                    // SAFETY: `off + layer_bytes <= slab_bytes == buf.len`.
-                    let ptr = unsafe { buf.ptr.add(off) };
-                    slices.push(MoeHotSlice {
-                        slab_slot: buf.slot,
-                        slab_off: off as u32,
-                        ptr,
-                        slots: uniform_hot_n,
-                        slot_bytes,
-                    });
-                    off += layer_bytes;
-                }
-                debug_assert_eq!(off, slab_bytes);
+            assigns.sort_by_key(|&(rel_l, _, _)| rel_l);
+            for (rel_l, bi, off) in assigns {
+                let slot_bytes = sess_slots[rel_l];
+                let buf = sess_bufs[s][bi];
+                // SAFETY: `off + uniform_hot_n * slot_bytes <= buf.len`.
+                let ptr = unsafe { buf.ptr.add(off) };
+                slices.push(MoeHotSlice {
+                    slab_slot: buf.slot,
+                    slab_off: off as u32,
+                    ptr,
+                    slots: uniform_hot_n,
+                    slot_bytes,
+                });
             }
+            total_slabs += sess_bufs[s].len();
+            total_hot_bytes += sess_lens[s].iter().copied().sum::<usize>();
         }
         let max_pd = (0..ns)
             .map(|s| self.pd_usage.reserved_bytes(s))
@@ -7490,6 +7667,247 @@ mod tests {
                 "no IOVA leak on s{s}"
             );
             assert_eq!(pd2.used_slots(s), before_slots[s], "no slot leak on s{s}");
+        }
+    }
+
+    #[test]
+    fn qwen4_3sess_hot_tier_850mib_cap_zero_leak_po2_slabs() {
+        // Simulate Purwa's `~850 MiB/PD` hardware IOVA ceiling across 3 CDSP sessions while
+        // `HOT_TIER_PD_CAP` remains 3.0 GiB: concrete Po2 slab probing (`32 MiB -> 16 MiB`
+        // step-down) MUST retain succeeded slabs, compute uniform `min(hot_n)` across sessions,
+        // and LIFO-trim excess slabs via `free_aux_buf` with ZERO leaked bytes or slots!
+        struct CapFail3SessBackend {
+            inner: oxn::emu::Emu,
+            cap_bytes: usize,
+            used: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Backend for CapFail3SessBackend {
+            fn name(&self) -> &'static str {
+                "cap-fail-3sess"
+            }
+            fn sessions(&self) -> usize {
+                self.inner.sessions()
+            }
+            fn vtcm_bytes(&self) -> u32 {
+                self.inner.vtcm_bytes()
+            }
+            fn alloc(&mut self, s: usize, bytes: usize) -> Result<oxn::Buf, String> {
+                let mut u = self.used.lock().unwrap();
+                if u[s] + bytes > self.cap_bytes {
+                    return Err(format!(
+                        "simulated fastrpc_mmap ENOMEM on s={s} (used={} MiB + {} MiB > {} MiB)",
+                        u[s] >> 20,
+                        bytes >> 20,
+                        self.cap_bytes >> 20
+                    ));
+                }
+                let b = self.inner.alloc(s, bytes)?;
+                u[s] += bytes;
+                Ok(b)
+            }
+            fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
+                self.inner.gemm(s, a)
+            }
+            fn supports_moe_ffn(&mut self) -> bool {
+                true
+            }
+            fn supports_moe_ffn_slab(&mut self) -> bool {
+                true
+            }
+            fn free_last(&mut self, b: oxn::Buf) -> Result<(), String> {
+                self.inner.free_last(b)?;
+                let mut u = self.used.lock().unwrap();
+                u[b.session as usize] -= b.len;
+                Ok(())
+            }
+        }
+
+        let make_3sess_npu =
+            |pre_used_mib: [usize; 3]| -> (Qwen4NpuPrefill, Arc<Mutex<Vec<usize>>>) {
+                let ns = 3usize;
+                let pd_usage = Arc::new(PdUsage::new(ns));
+                // Pre-seed simulated hardware IOVA usage (representing trunk weights already mapped)
+                // without allocating ~1.8 GiB of unused host RAM in unit tests.
+                let used = Arc::new(Mutex::new(
+                    pre_used_mib.iter().map(|&m| m << 20).collect::<Vec<_>>(),
+                ));
+                let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+                    inner: Box::new(CapFail3SessBackend {
+                        inner: oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL),
+                        cap_bytes: 850 << 20,
+                        used: Arc::clone(&used),
+                    }),
+                    usage: Arc::clone(&pd_usage),
+                });
+                let ctx = NpuCtx::new(
+                    backend,
+                    NpuConfig {
+                        budget_bytes: 64 << 20,
+                        kc_max: 0,
+                        ycol: true,
+                        pack_threads: 1,
+                        cpu_rows_pct: 0,
+                        weights: WFmt::W8,
+                        max_blob_bytes: 32 << 20,
+                        audit: false,
+                        act_bytes: 1 << 20,
+                        out_bytes: 1 << 20,
+                    },
+                )
+                .unwrap();
+                let moe: Vec<Option<MoeStaging>> = (0..ns)
+                    .map(|s| {
+                        Some(MoeStaging {
+                            x: ctx.alloc_aux_buf(s, 1 << 20).unwrap(),
+                            w: ctx.alloc_aux_buf(s, 2 << 20).unwrap(),
+                            y: ctx.alloc_aux_buf(s, 1 << 20).unwrap(),
+                            d: ctx.alloc_aux_buf(s, 64 << 10).unwrap(),
+                        })
+                    })
+                    .collect();
+                let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+                let ctx = Arc::new(Mutex::new(ctx));
+                let (async_slot, async_cv, async_done, moe_ready, async_thread) =
+                    Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+                let npu = Qwen4NpuPrefill {
+                    ctx,
+                    act_bufs,
+                    next_act_buf: (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect(),
+                    last_dense_session: AtomicUsize::new(0),
+                    direct_act_enabled: false,
+                    direct_act: DirectActSlot::default(),
+                    direct_act_hits: AtomicU64::new(0),
+                    hc_out_buf: vec![None; ns],
+                    hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
+                    hc_out_pending: HcOutPending::default(),
+                    hc_out_act_hits: AtomicU64::new(0),
+                    pd_usage,
+                    linears: HashMap::new(),
+                    moe,
+                    n_trunk_layers: 40,
+                    moe_slab_supported: true,
+                    hc_chain_supported: true,
+                    hc_pre_gated_supported: true,
+                    hc_swiglu_supported: true,
+                    batch_supported: true,
+                    hc_out_act_supported: true,
+                    w8a8_supported: true,
+                    mt_bar: SpinBarrier::default(),
+                    tile_next: CacheLine(AtomicUsize::new(0)),
+                    mt_slot: UnsafeCell::new(MtSlot::default()),
+                    async_slot,
+                    async_cv,
+                    async_done,
+                    moe_ready,
+                    async_thread: Some(async_thread),
+                    pack_err: AtomicBool::new(false),
+                    unpack_err: AtomicBool::new(false),
+                    failed: AtomicBool::new(false),
+                    calls: AtomicU64::new(0),
+                    rows: AtomicU64::new(0),
+                    moe_calls: AtomicU64::new(0),
+                    moe_experts: AtomicU64::new(0),
+                    moe_zero_copy_experts: AtomicU64::new(0),
+                    min_tokens: 64,
+                    fmt: WFmt::W8,
+                    placed_bytes: 0,
+                };
+                (npu, used)
+            };
+
+        // Real Qwen4-35B-A3B 40-layer geometry (~1.0 MiB/expert LUT4 slot = 1,048,576 B).
+        let layer_slots = vec![1usize << 20; 40];
+
+        // Case 1: Asymmetric remaining IOVA under 850 MiB/PD:
+        // - s0 has ~270 MiB free -> probes 32 MiB slabs + 16 MiB step-down, then trims LIFO!
+        // - s1 has ~170 MiB free -> hits 850 MiB cap after 5x32 MiB = 160 MiB (bottleneck!)
+        // - s2 has ~230 MiB free -> stops probing early once it matches s1's `uniform_hot_n`!
+        let (npu, cap_used) = make_3sess_npu([570, 670, 610]);
+        let base_pd: Vec<usize> = (0..3).map(|s| npu.pd_usage.reserved_bytes(s)).collect();
+        let base_slots: Vec<usize> = (0..3).map(|s| npu.pd_usage.used_slots(s)).collect();
+        let base_cap: Vec<usize> = cap_used.lock().unwrap().clone();
+
+        let slices = npu.alloc_moe_hot_tier(&layer_slots, 64).unwrap();
+        assert_eq!(slices.len(), 40, "all 40 layers must receive a hot slice");
+        let uniform_n = slices[0].slots;
+        assert!(
+            uniform_n >= 10,
+            "expected >=10 uniform hot slots/layer under 850 MiB/PD cap, got {uniform_n}"
+        );
+        for (l, sl) in slices.iter().enumerate() {
+            assert_eq!(
+                sl.slots, uniform_n,
+                "layer {l} must have uniform slot count"
+            );
+            assert_eq!(sl.slot_bytes, 1 << 20);
+            assert_eq!(sl.slab_off % 4096, 0);
+            assert!(!sl.ptr.is_null());
+        }
+        // Verify ZERO leaked bytes/slots and that s0 LIFO-trimmed its excess slabs!
+        let end_cap = cap_used.lock().unwrap().clone();
+        for s in 0..3 {
+            let delta_pd = npu.pd_usage.reserved_bytes(s) - base_pd[s];
+            let delta_cap = end_cap[s] - base_cap[s];
+            let delta_slots = npu.pd_usage.used_slots(s) - base_slots[s];
+            assert_eq!(
+                delta_pd, delta_cap,
+                "s={s} pd_usage delta ({delta_pd}) != backend cap delta ({delta_cap}) -> IOVA leak!"
+            );
+            assert!(end_cap[s] <= 850 << 20, "s={s} exceeded 850 MiB cap");
+            assert!(delta_slots > 0, "s={s} must retain >0 hot slabs");
+            // s0 had ~270 MiB free (8x32 MiB = 256 MiB), but bottleneck s1 only fit ~160 MiB;
+            // LIFO trimming must have freed s0's excess slabs down to <= 192 MiB!
+            if s == 0 {
+                assert!(
+                    delta_pd <= 192 << 20,
+                    "s=0 failed to LIFO-trim excess slabs (retained {} MiB)",
+                    delta_pd >> 20
+                );
+            }
+        }
+        // Verify non-overlapping byte ranges within every `(session, slab_slot)`.
+        let mut ranges: HashMap<(usize, u32), Vec<(usize, usize)>> = HashMap::new();
+        for (l, sl) in slices.iter().enumerate() {
+            let s = contiguous_layer_session(l as i32, 40, 3);
+            let start = sl.slab_off as usize;
+            let end = start + sl.slots * sl.slot_bytes;
+            let entry = ranges.entry((s, sl.slab_slot)).or_default();
+            for &(prev_s, prev_e) in entry.iter() {
+                assert!(
+                    end <= prev_s || start >= prev_e,
+                    "overlapping hot slice on s={s} slot={}: [{start}..{end}) vs [{prev_s}..{prev_e})",
+                    sl.slab_slot
+                );
+            }
+            entry.push((start, end));
+        }
+
+        // Case 2: If one session (s2) cannot hold even 1 slot/layer under 850 MiB/PD, ALL slabs
+        // already probed on s0 and s1 MUST be rolled back LIFO with ZERO leaked bytes or slots!
+        let (npu_tight, cap_tight) = make_3sess_npu([600, 600, 836]);
+        let tight_pd: Vec<usize> = (0..3)
+            .map(|s| npu_tight.pd_usage.reserved_bytes(s))
+            .collect();
+        let tight_slots: Vec<usize> = (0..3).map(|s| npu_tight.pd_usage.used_slots(s)).collect();
+        let tight_cap: Vec<usize> = cap_tight.lock().unwrap().clone();
+        let empty = npu_tight.alloc_moe_hot_tier(&layer_slots, 64).unwrap();
+        assert!(empty.is_empty());
+        let tight_cap_end = cap_tight.lock().unwrap().clone();
+        for s in 0..3 {
+            assert_eq!(
+                npu_tight.pd_usage.reserved_bytes(s),
+                tight_pd[s],
+                "rollback leaked reserved bytes on s={s}"
+            );
+            assert_eq!(
+                npu_tight.pd_usage.used_slots(s),
+                tight_slots[s],
+                "rollback leaked slots on s={s}"
+            );
+            assert_eq!(
+                tight_cap_end[s], tight_cap[s],
+                "rollback leaked backend IOVA on s={s}"
+            );
         }
     }
 }

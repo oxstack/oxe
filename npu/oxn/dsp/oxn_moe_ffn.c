@@ -40,11 +40,18 @@ struct moe_deq_job {
     const uint8_t *sbuf;
     uint8_t *vtcm_luts;      /* 3 x 128 B in VTCM */
     uint32_t total;          /* Cb * nb super-blocks (8 tiles each) */
+    uint32_t chunk;          /* super-blocks stolen per atomic fetch-add (1..4) */
     uint32_t nb;
     uint32_t strip_bytes;
     uint32_t kind;
     atomic_uint next;
 };
+
+static inline uint32_t moe_deq_chunk(uint32_t total) {
+    if (total >= 48u) return 4u;
+    if (total >= 8u)  return 2u;
+    return 1u;
+}
 
 static inline uint32_t moe_div_nb(uint32_t idx, uint32_t nb, uint32_t inv_nb) {
     return (nb == 1u) ? idx : (uint32_t)(((uint64_t)idx * inv_nb) >> 32);
@@ -52,62 +59,82 @@ static inline uint32_t moe_div_nb(uint32_t idx, uint32_t nb, uint32_t inv_nb) {
 
 static __attribute__((noinline)) void moe_deq_lut4_loop(struct moe_deq_job *j) {
     const uint32_t total = j->total;
+    const uint32_t chunk = j->chunk;
     const uint32_t nb    = j->nb;
     const uint32_t inv_nb = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     const HVX_Vector v_lut = hvx_vmem(j->vtcm_luts + (size_t)j->kind * 128u);
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = moe_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_lut4_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
-                              j->sbuf + (size_t)c * strip_bytes, nb, kb, v_lut);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = moe_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_lut4_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
+                                  j->sbuf + (size_t)c * strip_bytes, nb, kb, v_lut);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
 static __attribute__((noinline)) void moe_deq_q4k_loop(struct moe_deq_job *j) {
     const uint32_t total = j->total;
+    const uint32_t chunk = j->chunk;
     const uint32_t nb    = j->nb;
     const uint32_t inv_nb = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = moe_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_q45k_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
-                              j->sbuf + (size_t)c * strip_bytes, nb, kb, 0);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = moe_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_q45k_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
+                                  j->sbuf + (size_t)c * strip_bytes, nb, kb, 0);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
 static __attribute__((noinline)) void moe_deq_q5k_loop(struct moe_deq_job *j) {
     const uint32_t total = j->total;
+    const uint32_t chunk = j->chunk;
     const uint32_t nb    = j->nb;
     const uint32_t inv_nb = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = moe_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_q45k_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
-                              j->sbuf + (size_t)c * strip_bytes, nb, kb, 1);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = moe_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_q45k_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
+                                  j->sbuf + (size_t)c * strip_bytes, nb, kb, 1);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
 static __attribute__((noinline)) void moe_deq_q6k_loop(struct moe_deq_job *j) {
     const uint32_t total = j->total;
+    const uint32_t chunk = j->chunk;
     const uint32_t nb    = j->nb;
     const uint32_t inv_nb = (nb > 1u) ? (uint32_t)((0x100000000ull + nb - 1u) / nb) : 0u;
     const uint32_t strip_bytes = j->strip_bytes;
     for (;;) {
-        const uint32_t idx = atomic_fetch_add_explicit(&j->next, 1u, memory_order_relaxed);
-        if (idx >= total) break;
-        const uint32_t c  = moe_div_nb(idx, nb, inv_nb);
-        const uint32_t kb = idx - c * nb;
-        oxn_moe_q6k_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
-                             j->sbuf + (size_t)c * strip_bytes, nb, kb);
+        const uint32_t start = atomic_fetch_add_explicit(&j->next, chunk, memory_order_relaxed);
+        if (start >= total) break;
+        const uint32_t end = (start + chunk < total) ? (start + chunk) : total;
+        uint32_t c  = moe_div_nb(start, nb, inv_nb);
+        uint32_t kb = start - c * nb;
+        for (uint32_t idx = start; idx < end; idx++) {
+            oxn_moe_q6k_k256_hvx(j->wbuf + (size_t)idx * 8u * 1024u,
+                                 j->sbuf + (size_t)c * strip_bytes, nb, kb);
+            if (++kb == nb) { kb = 0u; c++; }
+        }
     }
 }
 
@@ -143,19 +170,24 @@ static void moe_swiglu_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
     }
 }
 
-/* Pre-launched UDMA weight strips already targeting sbuf[slot[0..count-1]]. */
+/* Pre-launched UDMA weight strips already targeting sbuf[slot[0..count-1]],
+ * plus optional pre-dequantized step-0 fp16 tiles in wbuf[w_slot]. */
 struct moe_prefetched {
     uint32_t count;      /* 0, 1, or 2 */
     uint32_t slot[2];    /* slot[1] == (slot[0] ^ 1) whenever count == 2 */
     uint32_t seq[2];
+    uint32_t deq_ready;  /* 1 if step 0 is already dequantized into wbuf[w_slot] (sbuf[slot[0]] free!) */
+    uint32_t w_slot;     /* wbuf index (0 or 1) holding pre-dequantized step 0 */
 };
 
-/* Next-stage / next-expert UDMA prefetch descriptor launched during tail HMX steps. */
+/* Next-stage / next-expert UDMA prefetch + step-0 HVX dequant overlap descriptor. */
 struct moe_next_pref {
     const uint8_t *w_ddr;
     uint32_t no;
     uint32_t C;
     uint32_t strip;
+    uint32_t kind;
+    uint32_t nb;
     uint16_t *next_abuf;
     const uint8_t *next_x;
     uint32_t next_x_bytes;
@@ -184,9 +216,19 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
     const uint32_t n_steps = (no + C - 1u) / C;
 
     const uint32_t s_base = (in_pre && in_pre->count > 0u) ? (in_pre->slot[0] & 1u) : 0u;
+    const int step0_ready = (in_pre && in_pre->deq_ready != 0u) ? 1 : 0;
+    const uint32_t w_base = step0_ready ? (in_pre->w_slot & 1u) : 0u;
     uint32_t s_seq[2]   = { 0, 0 };
     uint32_t out_seq[2] = { 0, 0 };
-    if (out_pre) { out_pre->count = 0u; out_pre->slot[0] = 0u; out_pre->slot[1] = 0u; }
+    if (out_pre) {
+        out_pre->count     = 0u;
+        out_pre->slot[0]   = 0u;
+        out_pre->slot[1]   = 0u;
+        out_pre->seq[0]    = 0u;
+        out_pre->seq[1]    = 0u;
+        out_pre->deq_ready = 0u;
+        out_pre->w_slot    = 0u;
+    }
     if (out_has_next_act) *out_has_next_act = 0;
 
     struct moe_deq_job job;
@@ -195,20 +237,26 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
     job.strip_bytes = strip;
     job.kind        = kind;
 
+    int pool_busy = 0;
+
 #define MPUSH(dst, src, dstr, sstr, rsz, nr) do { \
     if (!dma_queue_push(dq, dma_make_data((dst), (src)), (dstr), (sstr), (rsz), (nr))) { \
+        if (pool_busy) oxn_hvx_pool_wait(pool); \
         return OXN_GEMM_EDMA; \
     } \
     (*pushed)++; \
 } while (0)
 
-    /* Use pre-fetched weight strips for step 0 / step 1 when available, else push now */
-    if (in_pre && in_pre->count >= 1u) {
-        s_seq[s_base] = in_pre->seq[0];
-    } else {
-        const uint32_t Cb0 = no < C ? no : C;
-        MPUSH(sbuf[s_base], w_ddr, Cb0 * strip, Cb0 * strip, Cb0 * strip, 1);
-        s_seq[s_base] = *pushed - 1u;
+    /* Use pre-fetched weight strips for step 0 / step 1 when available, else push now.
+     * When step0_ready != 0, step 0 is ALREADY dequantized in wbuf[w_base] and sbuf[s_base] is free! */
+    if (!step0_ready) {
+        if (in_pre && in_pre->count >= 1u) {
+            s_seq[s_base] = in_pre->seq[0];
+        } else {
+            const uint32_t Cb0 = no < C ? no : C;
+            MPUSH(sbuf[s_base], w_ddr, Cb0 * strip, Cb0 * strip, Cb0 * strip, 1);
+            s_seq[s_base] = *pushed - 1u;
+        }
     }
     if (n_steps > 1u) {
         const uint32_t s1 = s_base ^ 1u;
@@ -221,14 +269,15 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         }
     }
 
-    /* Dequant step 0 across ALL 4 HVX threads (3 pool workers + Thread 0 work-stealing!) */
-    st->wait_pcycles += moe_wait(dq, popped, s_seq[s_base]);
-    {
+    /* Dequant step 0 across ALL 4 HVX threads unless already overlapped by previous stage's tail HMX */
+    if (!step0_ready) {
+        st->wait_pcycles += moe_wait(dq, popped, s_seq[s_base]);
         const uint32_t Cb0 = no < C ? no : C;
         const uint64_t d0 = moe_cycles();
-        job.wbuf  = wbuf[0];
+        job.wbuf  = wbuf[w_base];
         job.sbuf  = sbuf[s_base];
         job.total = Cb0 * nb;
+        job.chunk = moe_deq_chunk(job.total);
         atomic_init(&job.next, 0u);
         if (use_pool) {
             oxn_hvx_pool_submit(pool, moe_deq_worker, &job);
@@ -246,14 +295,17 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
 
     const uint32_t next_C = (next_p && next_p->w_ddr) ? (next_p->no < next_p->C ? next_p->no : next_p->C) : 0u;
     const uint32_t next_n_steps = next_C ? ((next_p->no + next_C - 1u) / next_C) : 0u;
-    int next_act_pushed = 0;
+    int next_act_pushed  = 0;
+    int next_deq_pending = 0;
+    uint32_t next_deq_w_slot = 0u;
 
     for (uint32_t s = 0; s < n_steps; s++) {
         const uint32_t cb     = s;
         const uint32_t Cb     = (no - cb * C) < C ? (no - cb * C) : C;
         const uint32_t s_slot = (s + s_base) & 1u;
+        const uint32_t w_slot = (s + w_base) & 1u;
 
-        if (s > 0u && use_pool) {
+        if (pool_busy) {
             const uint64_t d0 = moe_cycles();
             if (t0_hvx) {
                 /* Thread 0 joins work-stealing for any remaining super-blocks of step s */
@@ -261,6 +313,7 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                 asm volatile("syncht" ::: "memory");
             }
             oxn_hvx_pool_wait(pool);
+            pool_busy = 0;
             st->deq_pcycles += moe_cycles() - d0;
         }
 
@@ -272,13 +325,8 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             MPUSH(sbuf[s_slot], src, nCb * strip, nCb * strip, nCb * strip, 1);
             s_seq[s_slot] = *pushed - 1u;
         } else if (next_p && out_pre) {
-            if (next_p->next_abuf && !next_act_pushed) {
-                MPUSH(next_p->next_abuf, next_p->next_x,
-                      next_p->next_x_bytes, next_p->next_x_bytes, next_p->next_x_bytes, 1);
-                if (out_next_act_seq) *out_next_act_seq = *pushed - 1u;
-                if (out_has_next_act) *out_has_next_act = 1;
-                next_act_pushed = 1;
-            }
+            /* Push next stage's step-0 weights BEFORE next_abuf so step-0 HVX overlap on s=n_steps-1
+             * never waits behind a large activation DMA in the FIFO UDMA queue! */
             if (next_n_steps > 0u) {
                 if (out_pre->count == 0u) {
                     const uint32_t nCb0 = next_p->no < next_C ? next_p->no : next_C;
@@ -306,26 +354,57 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                     out_pre->count   = 2u;
                 }
             }
+            if (next_p->next_abuf && !next_act_pushed) {
+                MPUSH(next_p->next_abuf, next_p->next_x,
+                      next_p->next_x_bytes, next_p->next_x_bytes, next_p->next_x_bytes, 1);
+                if (out_next_act_seq) *out_next_act_seq = *pushed - 1u;
+                if (out_has_next_act) *out_has_next_act = 1;
+                next_act_pushed = 1;
+            }
         }
 
-        /* Kick 3 HVX pool workers for step s+1 overlapped with step s HMX */
+        /* Kick 3 HVX pool workers for step s+1 (OR next-stage step-0 on s == n_steps - 1!) overlapped with step s HMX */
         if (s + 1u < n_steps) {
             const uint32_t ncb     = s + 1u;
             const uint32_t nCb     = (no - ncb * C) < C ? (no - ncb * C) : C;
             const uint32_t ns_slot = s_slot ^ 1u;
             st->wait_pcycles += moe_wait(dq, popped, s_seq[ns_slot]);
-            job.wbuf  = wbuf[(s + 1u) & 1u];
-            job.sbuf  = sbuf[ns_slot];
-            job.total = nCb * nb;
+            job.wbuf        = wbuf[w_slot ^ 1u];
+            job.sbuf        = sbuf[ns_slot];
+            job.total       = nCb * nb;
+            job.chunk       = moe_deq_chunk(job.total);
+            job.nb          = nb;
+            job.strip_bytes = strip;
+            job.kind        = kind;
             atomic_store_explicit(&job.next, 0u, memory_order_relaxed);
             if (use_pool) {
                 oxn_hvx_pool_submit(pool, moe_deq_worker, &job);
+                pool_busy = 1;
             } else {
                 const uint64_t d0 = moe_cycles();
                 moe_deq_worker(&job, 0, 1);
                 asm volatile("syncht" ::: "memory");
                 st->deq_pcycles += moe_cycles() - d0;
             }
+        } else if (use_pool && n_steps >= 2u && next_p && next_n_steps > 0u &&
+                   out_pre && out_pre->count >= 1u) {
+            /* Tail HMX step (s == n_steps - 1): wbuf[w_slot ^ 1] is 100% idle and out_pre->slot[0]
+             * was already prefetched at s == n_steps - 2. Overlap next-stage/next-expert step-0 HVX dequant! */
+            const uint32_t next_w = w_slot ^ 1u;
+            const uint32_t nCb0   = next_p->no < next_C ? next_p->no : next_C;
+            st->wait_pcycles += moe_wait(dq, popped, out_pre->seq[0]);
+            job.wbuf        = wbuf[next_w];
+            job.sbuf        = sbuf[out_pre->slot[0]];
+            job.total       = nCb0 * next_p->nb;
+            job.chunk       = moe_deq_chunk(job.total);
+            job.nb          = next_p->nb;
+            job.strip_bytes = next_p->strip;
+            job.kind        = next_p->kind;
+            atomic_store_explicit(&job.next, 0u, memory_order_relaxed);
+            oxn_hvx_pool_submit(pool, moe_deq_worker, &job);
+            pool_busy        = 1;
+            next_deq_pending = 1;
+            next_deq_w_slot  = next_w;
         }
 
         if (has_act_seq && s == 0u) {
@@ -344,10 +423,10 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             const uint64_t h0 = moe_cycles();
             if (vtcm_out) {
                 oxn_hmx_dot_block(vtcm_out + (size_t)(cb * C) * 1024u, no, 1u,
-                                  act_vtcm, wbuf[s & 1u], scales, R, Cb, nkt);
+                                  act_vtcm, wbuf[w_slot], scales, R, Cb, nkt);
             } else {
                 oxn_hmx_dot_block(obuf[s & 1u], C, 1u,
-                                  act_vtcm, wbuf[s & 1u], scales, R, Cb, nkt);
+                                  act_vtcm, wbuf[w_slot], scales, R, Cb, nkt);
             }
             asm volatile("syncht" ::: "memory");
             st->hmx_pcycles += moe_cycles() - h0;
@@ -369,6 +448,19 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             out_seq[s & 1u] = *pushed - 1u;
         }
         st->steps++;
+    }
+
+    if (next_deq_pending) {
+        const uint64_t d0 = moe_cycles();
+        if (t0_hvx) {
+            moe_deq_worker(&job, 0, 1);
+            asm volatile("syncht" ::: "memory");
+        }
+        oxn_hvx_pool_wait(pool);
+        pool_busy = 0;
+        st->deq_pcycles += moe_cycles() - d0;
+        out_pre->deq_ready = 1u;
+        out_pre->w_slot    = next_deq_w_slot;
     }
 #undef MPUSH
     return 0;
@@ -503,7 +595,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     const uint32_t total_nw = pool_nw + (t0_hvx ? 1u : 0u);
 
     /* Inter-expert / inter-slice pipeline state */
-    struct moe_prefetched cur_gate_pre = { 0u, { 0u, 0u }, { 0u, 0u } };
+    struct moe_prefetched cur_gate_pre = { 0u, { 0u, 0u }, { 0u, 0u }, 0u, 0u };
     uint32_t cur_a         = 0u;
     uint32_t cur_act_seq   = 0u;
     int      has_cur_act   = 0;
@@ -537,6 +629,8 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_item_pref.no           = nkt_ff;
                 next_item_pref.C            = C_gu;
                 next_item_pref.strip        = gu_strip;
+                next_item_pref.kind         = gate_kind;
+                next_item_pref.nb           = K / 256u;
                 next_item_pref.next_abuf    = (!gate_only || dbl_abuf) ? abuf[next_a] : NULL;
                 next_item_pref.next_x       = x_base + d.x_off + (size_t)(r0 + R) * nkt_k * OXN_TB;
                 next_item_pref.next_x_bytes = nR * nkt_k * OXN_TB;
@@ -552,6 +646,8 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_item_pref.no           = nkt_ff;
                 next_item_pref.C            = C_gu;
                 next_item_pref.strip        = gu_strip;
+                next_item_pref.kind         = gate_kind;
+                next_item_pref.nb           = K / 256u;
                 next_item_pref.next_abuf    = (!gate_only || dbl_abuf) ? abuf[next_a] : NULL;
                 next_item_pref.next_x       = x_base + nd.x_off;
                 next_item_pref.next_x_bytes = nR * nkt_k * OXN_TB;
@@ -589,8 +685,8 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 continue;
             }
 
-            /* 1. Gate: abuf[cur_a] -> gbuf (in VTCM), prefetching w_up[0..1] during Gate tail HMX! */
-            struct moe_next_pref up_next = { w_up, nkt_ff, C_gu, gu_strip, NULL, NULL, 0u };
+            /* 1. Gate: abuf[cur_a] -> gbuf (in VTCM), prefetching w_up[0..1] + overlapping w_up[0] HVX dequant! */
+            struct moe_next_pref up_next = { w_up, nkt_ff, C_gu, gu_strip, gate_kind, K / 256u, NULL, NULL, 0u };
             struct moe_prefetched up_pre;
             rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                               w_gate, K, FF, R, gate_kind, C_gu,
@@ -600,8 +696,8 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                               &cur_gate_pre, &up_next, &up_pre, NULL, NULL, st);
             if (rc) break;
 
-            /* 2. Up: abuf[cur_a] -> ubuf (in VTCM), prefetching w_down[0..1] during Up tail HMX (before SwiGLU)! */
-            struct moe_next_pref dn_next = { w_down, nkt_k, C_dn, dn_strip, NULL, NULL, 0u };
+            /* 2. Up: abuf[cur_a] -> ubuf (in VTCM), prefetching w_down[0..1] + overlapping w_down[0] HVX dequant! */
+            struct moe_next_pref dn_next = { w_down, nkt_k, C_dn, dn_strip, down_kind, FF / 256u, NULL, NULL, 0u };
             struct moe_prefetched dn_pre;
             rc = moe_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, scales, abuf[cur_a],
                               w_up, K, FF, R, gate_kind, C_gu,

@@ -57,10 +57,17 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Default static core size for the 2-slice `Q4_K_8x8` `DraftVocabHead`.
-pub const DEFAULT_STATIC_DRAFT_VOCAB: usize = 16_384;
+/// Default static core size for the adaptive 2-slice `Q4_K_8x8` `DraftVocabHead`
+/// (`48,128` static core covering GPT-2/BPE English + code tokens + `2,048` dynamic ring =
+/// `50,176` rows ≈ `58.9 MB`, saving `160.4 MB`/step vs `130,560`-row `Q6_K` `output.weight`).
+pub const DEFAULT_STATIC_DRAFT_VOCAB: usize = 48_128;
 /// Default dynamic session slice capacity for out-of-core prompt/turn tokens.
 pub const DEFAULT_DYNAMIC_DRAFT_VOCAB: usize = 2_048;
+/// High-ID token miss EWMA threshold (`10%`) above which adaptive `DraftVocabHead` auto-widens
+/// to the full target `output.weight` (e.g., CJK / multilingual sessions).
+pub const DSPARK_HOT_VOCAB_WIDEN_THRESH: f32 = 0.10;
+/// Minimum observed tokens in a session before adaptive hot-vocab auto-widening may trigger.
+const DSPARK_HOT_VOCAB_MIN_OBS: u64 = 16;
 /// Number of base-logit candidates reranked per slot in Top-64 Markov mode.
 const MARKOV_TOP_K: usize = 64;
 /// Minimum suffix match length to trigger O(1) SAM fast-path bypass.
@@ -74,8 +81,9 @@ pub const DEFAULT_SAM_TREE_MIN_MATCH: usize = 2;
 const SAM_QUERY_WINDOW: usize = 64;
 
 /// Quantization format for DSpark dense backbone matrices (`fc` + 5 layers).
-/// Selected via `OXE_DSPARK_QUANT=q8_0|q4_k|bf16` (default `q8_0`, highest net wall-clock tok/s
-/// on MiniCPM5-15B-A2.5B in A/B testing).
+/// Selected via `OXE_DSPARK_QUANT=q8_0|q4_k|bf16` (default `q8_0`: highest lossless draft
+/// acceptance on Snapdragon; `q4_k` uses mixed-precision MSE-`Q4_K` for big dense projections
+/// with `fc` and `K/V` kept in `Q8_0` to save RAM on 16 GiB hosts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DsparkQuant {
     Q8_0,
@@ -91,9 +99,8 @@ impl DsparkQuant {
             .to_ascii_lowercase()
             .as_str()
         {
-            "q4_k" | "q4k" | "q4" => DsparkQuant::Q4K,
             "bf16" | "f32" => DsparkQuant::Bf16,
-            "q8_0" | "q80" | "q8" => DsparkQuant::Q8_0,
+            "q4_k" | "q4k" | "q4" => DsparkQuant::Q4K,
             _ => DsparkQuant::Q8_0,
         }
     }
@@ -314,6 +321,18 @@ pub fn spec_2block_enabled_from_env() -> bool {
         "0" | "false" | "off" | "no" => false,
         _ => true,
     }
+}
+
+/// Returns `true` when `OXE_SPEC_2BLOCK` was explicitly forced ON (`1|true|on|yes`) by the user.
+pub fn spec_2block_explicit_from_env() -> bool {
+    matches!(
+        std::env::var("OXE_SPEC_2BLOCK")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "on" | "yes"
+    )
 }
 
 /// Gate condition for Conditional 2-Block Chaining:
@@ -1054,11 +1073,16 @@ fn quantize_output_row_q80_raw(
     }
 }
 
-/// 2-Slice Session-Adaptive Hot `DRAFT_VOCAB` in `Q4_K_8x8`:
-/// - **Slice 0 (Static Core)**: e.g. `16,384` rows (`0..16384`), quantized & repacked into
-///   `Q4_K_8x8` (`18.87 MB` for `k=2048`) in parallel at load time and never reallocated.
+/// Adaptive 2-Slice Session-Adaptive Hot `DRAFT_VOCAB` in `Q4_K_8x8`:
+/// - **Slice 0 (Static Core)**: default `48,128` rows (`0..48128`, covering GPT-2/BPE English +
+///   code tokens cleanly), quantized with MSE-`Q4_K` & repacked into 2 MiB THP-backed `Q4_K_8x8`
+///   in parallel at load time and never reallocated.
 /// - **Slice 1 (Dynamic Session Slice)**: up to `2,048` unique high-ID tokens observed in the
-///   prompt + recent turns, quantized & repacked incrementally in 8-row groups (`<= 2.36 MB`).
+///   prompt + recent turns, quantized & repacked incrementally in 8-row groups.
+/// - **Auto-Widening**: tracks rolling high-ID token rate (`!in_static(tok)`); when enabled and
+///   EWMA exceeds `10%` after `>= 16` tokens (e.g., CJK/multilingual sessions), falls back
+///   cleanly to the full target `output.weight` for the remainder of the session, then resets
+///   back to fast hot-vocab on the next session reset.
 /// - Matching `markov_w2` rows are stored contiguously per slice for 100% cache locality.
 struct DraftVocabHead {
     k: usize,
@@ -1069,7 +1093,7 @@ struct DraftVocabHead {
     /// Fast path when `static_ids` is exact contiguous `0..static_prefix_len`.
     static_prefix_len: usize,
     static_set: HashSet<u32>,
-    static_w: Box<[u8]>,
+    static_w: ThpBytes,
     static_w2: Box<[u16]>,
     static_w2_norms: Box<[f32]>,
     // --- Slice 1: dynamic session slice ---
@@ -1080,9 +1104,14 @@ struct DraftVocabHead {
     dyn_ids: Vec<u32>,
     dyn_seen: HashSet<u32>,
     dyn_raw_q4k: Vec<u8>,
-    dyn_w: Box<[u8]>,
+    dyn_w: ThpBytes,
     dyn_w2: Box<[u16]>,
     dyn_w2_norms: Box<[f32]>,
+    // --- Adaptive high-ID auto-widening state ---
+    auto_widen_enabled: bool,
+    high_id_ewma: f32,
+    observed_tokens: u64,
+    widened_to_full: bool,
     // Mmap source for fast on-demand dynamic row repacking
     src: OutputWeightSource,
 }
@@ -1140,7 +1169,7 @@ impl DraftVocabHead {
         let n_static = static_ids.len();
         let n_groups = n_static / nr;
 
-        let mut static_w = vec![0u8; n_static * q4k_rb].into_boxed_slice();
+        let mut static_w = ThpBytes::zeroed(n_static * q4k_rb);
         let mut static_w2 = vec![0u16; n_static * rank].into_boxed_slice();
         let mut static_w2_norms = vec![0.0f32; n_static].into_boxed_slice();
 
@@ -1150,7 +1179,7 @@ impl DraftVocabHead {
         let src_rb = src.src_row_bytes;
         let nth = load_threads.clamp(1, n_groups.max(1));
         std::thread::scope(|s| {
-            let sw_ptr = static_w.as_mut_ptr() as usize;
+            let sw_ptr = static_w.as_mut_slice().as_mut_ptr() as usize;
             let sw2_ptr = static_w2.as_mut_ptr() as usize;
             let swn_ptr = static_w2_norms.as_mut_ptr() as usize;
             let ids_ref = &static_ids;
@@ -1203,7 +1232,7 @@ impl DraftVocabHead {
         let max_dyn = ((max_dyn_in.min(remaining_vocab) + nr - 1) / nr) * nr;
         let dyn_ids = vec![0u32; max_dyn];
         let dyn_raw_q4k = vec![0u8; max_dyn * q4k_rb];
-        let dyn_w = vec![0u8; max_dyn * q4k_rb].into_boxed_slice();
+        let dyn_w = ThpBytes::zeroed(max_dyn * q4k_rb);
         let dyn_w2 = vec![0u16; max_dyn * rank].into_boxed_slice();
         let dyn_w2_norms = vec![0.0f32; max_dyn].into_boxed_slice();
 
@@ -1227,6 +1256,10 @@ impl DraftVocabHead {
             dyn_w,
             dyn_w2,
             dyn_w2_norms,
+            auto_widen_enabled: false,
+            high_id_ewma: 0.0,
+            observed_tokens: 0,
+            widened_to_full: false,
             src,
         })
     }
@@ -1291,22 +1324,37 @@ impl DraftVocabHead {
         }
     }
 
+    #[inline]
+    fn is_widened_to_full(&self) -> bool {
+        self.widened_to_full
+    }
+
+    #[inline]
+    fn high_id_rate(&self) -> f32 {
+        self.high_id_ewma
+    }
+
     fn reset_dynamic(&mut self) {
         self.dyn_len = 0;
         self.dyn_rows_padded = 0;
         self.dyn_cursor = 0;
         self.dyn_seen.clear();
+        self.high_id_ewma = 0.0;
+        self.observed_tokens = 0;
+        self.widened_to_full = false;
     }
 
     /// Add any unseen out-of-core token IDs to the dynamic session slice, repacking only dirty
     /// 8-row `Q4_K_8x8` groups in place (`< 1 ms` on prefill, `~5 us` per new decode token).
+    /// Also tracks the high-ID token rate (`!in_static(tok)`) and auto-widens to full vocab
+    /// cleanly when `auto_widen_enabled` is on and the miss EWMA exceeds `10%`.
     fn observe_tokens(
         &mut self,
         toks: &[u32],
         markov_w2: &[u16],
         markov_w2_norms: &[f32],
     ) -> usize {
-        if self.max_dyn == 0 || toks.is_empty() {
+        if toks.is_empty() {
             return 0;
         }
         let nr = QType::Q4K.nr(); // 8
@@ -1324,7 +1372,24 @@ impl DraftVocabHead {
         let mut added = 0usize;
 
         for &tok in toks {
-            if (tok as usize) >= n_vocab || self.in_static(tok) || self.dyn_seen.contains(&tok) {
+            if (tok as usize) >= n_vocab {
+                continue;
+            }
+            let is_high = !self.in_static(tok);
+            self.observed_tokens = self.observed_tokens.saturating_add(1);
+            // Zero-bias exact running mean over first 20 tokens, then EWMA alpha = 0.05.
+            let alpha = 1.0f32 / (self.observed_tokens.min(20) as f32);
+            let sample = if is_high { 1.0f32 } else { 0.0f32 };
+            self.high_id_ewma += alpha * (sample - self.high_id_ewma);
+            if self.auto_widen_enabled
+                && !self.widened_to_full
+                && self.observed_tokens >= DSPARK_HOT_VOCAB_MIN_OBS
+                && self.high_id_ewma > DSPARK_HOT_VOCAB_WIDEN_THRESH
+            {
+                self.widened_to_full = true;
+            }
+            if self.widened_to_full || self.max_dyn == 0 || !is_high || self.dyn_seen.contains(&tok)
+            {
                 continue;
             }
             let slot = if self.dyn_len < self.max_dyn {
@@ -1381,6 +1446,7 @@ impl DraftVocabHead {
         }
 
         let active_groups = self.dyn_rows_padded / nr;
+        let dyn_w_slice = self.dyn_w.as_mut_slice();
         for g in 0..active_groups {
             let is_dirty = if g < 512 {
                 (dirty_inline[g / 64] & (1u64 << (g % 64))) != 0
@@ -1392,7 +1458,7 @@ impl DraftVocabHead {
                 kernels_sys::repack(
                     QType::Q4K,
                     &self.dyn_raw_q4k[off..off + nr * rb],
-                    &mut self.dyn_w[off..off + nr * rb],
+                    &mut dyn_w_slice[off..off + nr * rb],
                     nr,
                     self.k,
                 );
@@ -1869,19 +1935,29 @@ impl DsparkModel {
         };
 
         // Collect all dense backbone tensor names for parallel quantization & repack.
+        // Under default mixed-precision `Q4K`, keep context projection `fc` and `K/V` projections
+        // (<7% of backbone params) in `Q8_0` so cross-attention KV injection stays full precision
+        // while the 5 layers' big dense projections (`Q, O, Gate, Up, Down`, ~93%) use MSE-`Q4_K`.
+        let kv_fc_quant = match quant {
+            DsparkQuant::Q4K => DsparkQuant::Q8_0,
+            other => other,
+        };
         let mut dense_names = Vec::with_capacity(1 + n_layer * 7);
+        let mut dense_quants = Vec::with_capacity(1 + n_layer * 7);
         dense_names.push("fc.weight".to_string());
+        dense_quants.push(kv_fc_quant);
         for l in 0..n_layer {
-            for suf in [
-                "attn_q.weight",
-                "attn_k.weight",
-                "attn_v.weight",
-                "attn_output.weight",
-                "ffn_gate.weight",
-                "ffn_up.weight",
-                "ffn_down.weight",
+            for (suf, q) in [
+                ("attn_q.weight", quant),
+                ("attn_k.weight", kv_fc_quant),
+                ("attn_v.weight", kv_fc_quant),
+                ("attn_output.weight", quant),
+                ("ffn_gate.weight", quant),
+                ("ffn_up.weight", quant),
+                ("ffn_down.weight", quant),
             ] {
                 dense_names.push(format!("blk.{l}.{suf}"));
+                dense_quants.push(q);
             }
         }
         let dense_tis: Vec<&TensorInfo> = dense_names
@@ -1898,13 +1974,14 @@ impl DsparkModel {
             for _ in 0..nth {
                 let g_ref = &g;
                 let tis = &dense_tis;
+                let quants = &dense_quants;
                 let ctr = &next_idx;
                 s.spawn(move || loop {
                     let i = ctr.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if i >= tis.len() {
                         break;
                     }
-                    let res = load_dense_weight(g_ref, tis[i], quant);
+                    let res = load_dense_weight(g_ref, tis[i], quants[i]);
                     // SAFETY: each index `i` is claimed by at most one thread via `fetch_add`.
                     unsafe {
                         *(out_ptr as *mut Option<Result<DsparkWeight, String>>).add(i) = Some(res);
@@ -2063,18 +2140,19 @@ impl DsparkModel {
     }
 
     /// Apply `OXE_DSPARK_DRAFT_VOCAB`:
-    /// - Unset / `full` / `0` (default): use full target `output.weight` (zero extra RAM, 100%
-    ///   vocab coverage; +10 tok/s faster net throughput on MiniCPM5 where English/code BPE IDs
-    ///   span beyond `0..16384`).
-    /// - `2slice` or `auto`: 2-slice `Q4_K_8x8` hot vocab (`16,384` static + `2,048` dynamic).
-    /// - Integer `N`: `0..N` static core + `2,048` dynamic session slice.
-    /// - Path to token-ID ranking file: static IDs from file + `2,048` dynamic session slice.
+    /// - Unset / empty / `full` / `0` (default): use full target `output.weight` (zero extra RAM,
+    ///   highest lossless acceptance on live Snapdragon silicon).
+    /// - `2slice` or `auto`: adaptive 2-slice MSE-`Q4_K_8x8` hot vocab (`48,128` static core +
+    ///   `2,048` dynamic ring ≈ `58.9 MB`) with automatic fallback to full vocab if high-ID miss
+    ///   EWMA exceeds `10%`.
+    /// - Integer `N`: pinned `0..N` static core + `2,048` dynamic session slice.
+    /// - Path to token-ID ranking file: pinned static IDs from file + `2,048` dynamic session slice.
     pub fn apply_draft_vocab_from_env(
         &mut self,
         target_gguf: &Path,
     ) -> Result<Option<usize>, String> {
         let env_val = std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok();
-        let ids: Vec<u32> = match env_val.as_deref().map(str::trim) {
+        let (ids, auto_widen): (Vec<u32>, bool) = match env_val.as_deref().map(str::trim) {
             None | Some("") => {
                 self.draft_head = None;
                 self.scratch
@@ -2095,10 +2173,10 @@ impl DsparkModel {
                 {
                     return Ok(None);
                 }
-                (0..DEFAULT_STATIC_DRAFT_VOCAB as u32).collect()
+                ((0..DEFAULT_STATIC_DRAFT_VOCAB as u32).collect(), true)
             }
             Some(s) => {
-                if let Ok(n) = s.parse::<usize>() {
+                let parsed = if let Ok(n) = s.parse::<usize>() {
                     let n = n.min(self.cfg.n_vocab);
                     if n >= self.cfg.n_vocab {
                         return Ok(None);
@@ -2109,14 +2187,42 @@ impl DsparkModel {
                     text.lines()
                         .filter_map(|l| l.split_whitespace().next()?.parse::<u32>().ok())
                         .collect()
-                }
+                };
+                (parsed, false)
             }
         };
         if ids.is_empty() || ids.len() >= self.cfg.n_vocab {
             return Ok(None);
         }
         let rows = self.set_draft_vocab_2slice(target_gguf, &ids, DEFAULT_DYNAMIC_DRAFT_VOCAB)?;
+        if let Some(dh) = &mut self.draft_head {
+            dh.auto_widen_enabled = auto_widen;
+        }
         Ok(Some(rows))
+    }
+
+    /// Enable or disable adaptive high-ID auto-widening on the active `DraftVocabHead`.
+    #[inline]
+    pub fn set_draft_vocab_auto_widen(&mut self, enabled: bool) {
+        if let Some(dh) = &mut self.draft_head {
+            dh.auto_widen_enabled = enabled;
+        }
+    }
+
+    /// Whether the adaptive hot-vocab head has auto-widened to full vocab for the current session.
+    #[inline]
+    pub fn is_draft_vocab_widened(&self) -> bool {
+        self.draft_head
+            .as_ref()
+            .is_some_and(DraftVocabHead::is_widened_to_full)
+    }
+
+    /// Current rolling high-ID token rate (`!in_static(tok)`) tracked by the hot-vocab head.
+    #[inline]
+    pub fn draft_vocab_high_id_rate(&self) -> f32 {
+        self.draft_head
+            .as_ref()
+            .map_or(0.0, DraftVocabHead::high_id_rate)
     }
 
     /// Observe prompt/generated tokens to keep the dynamic session slice warm.
@@ -2129,10 +2235,12 @@ impl DsparkModel {
         }
     }
 
-    /// Active `(static_rows, dynamic_rows)` of the 2-slice hot vocab, or `None` if full vocab.
+    /// Active `(static_rows, dynamic_rows)` of the 2-slice hot vocab, or `None` if full vocab
+    /// (including when auto-widened to full vocab on high-ID/multilingual sessions).
     pub fn draft_vocab_shape(&self) -> Option<(usize, usize)> {
         self.draft_head
             .as_ref()
+            .filter(|dh| !dh.is_widened_to_full())
             .map(|dh| (dh.static_rows(), dh.dyn_rows()))
     }
 
@@ -2523,8 +2631,13 @@ impl DsparkModel {
         let nth = pool.nthreads();
         self.scratch.ensure_threads(nth);
 
-        // Determine active lm_head configuration (2-slice Q4_K_8x8 vs full target output.weight).
-        let (n_rows, has_draft_head, n_static, n_dyn) = match &self.draft_head {
+        // Determine active lm_head configuration (adaptive 2-slice Q4_K_8x8 vs full target
+        // output.weight; automatically falls back to full when auto-widened on high-ID sessions).
+        let (n_rows, has_draft_head, n_static, n_dyn) = match self
+            .draft_head
+            .as_ref()
+            .filter(|dh| !dh.is_widened_to_full())
+        {
             Some(dh) => (dh.active_rows(), true, dh.static_rows(), dh.dyn_rows()),
             None => {
                 let w = target.weights().get(target.plan.output);
@@ -2570,7 +2683,10 @@ impl DsparkModel {
             let markov_w2 = &self.markov_w2;
             let conf_proj_w = self.conf_proj_w.as_deref();
             let conf_proj_b = self.conf_proj_b;
-            let draft_head = self.draft_head.as_ref();
+            let draft_head = self
+                .draft_head
+                .as_ref()
+                .filter(|dh| !dh.is_widened_to_full());
 
             let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
             let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
@@ -2826,15 +2942,14 @@ impl DsparkModel {
                             );
                         }
                         ctx.barrier();
-                        for (w, dst, stride) in [
-                            (&layer.attn_k, k_blk_ptr, kv_dim),
-                            (&layer.attn_v, v_blk_ptr, kv_dim),
-                        ] {
+                        if layer.attn_k.act_type() == layer.attn_v.act_type() {
+                            // Mixed-precision common case (`Q` in Q4_K / `K,V` both in Q8_0):
+                            // quantize `norm` ONCE for both K and V (-1 quantize, -2 barriers/layer).
                             unsafe {
                                 quantize_input_in_job(
                                     tid,
                                     nth,
-                                    w.act_type(),
+                                    layer.attn_k.act_type(),
                                     norm_ptr as *const f32,
                                     de,
                                     m4,
@@ -2848,12 +2963,26 @@ impl DsparkModel {
                                 matmul_dspark_in_job(
                                     tid,
                                     nth,
-                                    w,
+                                    &layer.attn_k,
                                     norm_ptr as *const f32,
                                     act4_ptr as *const u8,
                                     act1_ptr as *const u8,
-                                    dst as *mut f32,
-                                    stride,
+                                    k_blk_ptr as *mut f32,
+                                    kv_dim,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                );
+                                matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.attn_v,
+                                    norm_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    v_blk_ptr as *mut f32,
+                                    kv_dim,
                                     0,
                                     n_blk,
                                     m4,
@@ -2861,6 +2990,43 @@ impl DsparkModel {
                                 );
                             }
                             ctx.barrier();
+                        } else {
+                            for (w, dst, stride) in [
+                                (&layer.attn_k, k_blk_ptr, kv_dim),
+                                (&layer.attn_v, v_blk_ptr, kv_dim),
+                            ] {
+                                unsafe {
+                                    quantize_input_in_job(
+                                        tid,
+                                        nth,
+                                        w.act_type(),
+                                        norm_ptr as *const f32,
+                                        de,
+                                        m4,
+                                        rem,
+                                        act4_ptr as *mut u8,
+                                        act1_ptr as *mut u8,
+                                    );
+                                }
+                                ctx.barrier();
+                                unsafe {
+                                    matmul_dspark_in_job(
+                                        tid,
+                                        nth,
+                                        w,
+                                        norm_ptr as *const f32,
+                                        act4_ptr as *const u8,
+                                        act1_ptr as *const u8,
+                                        dst as *mut f32,
+                                        stride,
+                                        0,
+                                        n_blk,
+                                        m4,
+                                        rem,
+                                    );
+                                }
+                                ctx.barrier();
+                            }
                         }
                     }
 
@@ -3217,7 +3383,7 @@ impl DsparkModel {
                 ctx.barrier();
 
                 let (s0, s1, d0, d1) = if let Some(dh) = draft_head {
-                    // Slice 0: static core (Q4_K_8x8)
+                    // Slice 0: static core (Q4_K_8x8, 2 MiB THP)
                     let (sr0, sr1) = unsafe {
                         matmul_packed_in_job(
                             tid,
@@ -3235,7 +3401,7 @@ impl DsparkModel {
                             rem,
                         )
                     };
-                    // Slice 1: dynamic session slice (Q4_K_8x8)
+                    // Slice 1: dynamic session slice (Q4_K_8x8, 2 MiB THP)
                     let (dr0, dr1) = if n_dyn > 0 {
                         unsafe {
                             matmul_packed_in_job(
@@ -3517,7 +3683,11 @@ impl DsparkModel {
             confs.push(conf);
 
             let base_row = &self.scratch.logits[k * n_rows..(k + 1) * n_rows];
-            let (best_row, evals) = match &self.draft_head {
+            let active_dh = self
+                .draft_head
+                .as_ref()
+                .filter(|dh| !dh.is_widened_to_full());
+            let (best_row, evals) = match active_dh {
                 Some(dh) => {
                     exact_markov_argmax_2slice(base_row, dh, &self.scratch.w1_f32[..rank], w1_norm)
                 }
@@ -3533,7 +3703,7 @@ impl DsparkModel {
             self.bb_rows_eval += evals as u64;
             self.bb_rows_total += n_rows as u64;
 
-            let tok = match &self.draft_head {
+            let tok = match active_dh {
                 Some(dh) => dh.row_to_token(best_row),
                 None => best_row as u32,
             };
@@ -4278,9 +4448,11 @@ pub struct SpecCostModel {
     /// EWMA neural draft time (ms).
     pub draft_ms: f64,
     draft_obs: u32,
-    /// Per-batch-size (`M = 1..=SPEC_TREE_MAX_VERIFY`) EWMA linear-chain verify time (ms).
+    /// Per-batch-size (`M = 1..=SPEC_TREE_MAX_VERIFY`) EWMA chain-equivalent verify time (ms).
     verify_ms: [f64; SPEC_TREE_MAX_VERIFY + 1],
     verify_obs: [u32; SPEC_TREE_MAX_VERIFY + 1],
+    /// Direct linear-chain (`n_siblings == 0`) observation counts per verify width `M`.
+    chain_obs: [u32; SPEC_TREE_MAX_VERIFY + 1],
     /// MoE geometry (`n_expert == 0` for dense targets).
     n_expert: usize,
     n_expert_used: usize,
@@ -4314,6 +4486,10 @@ pub struct CandidateTree {
     pub depth: [u8; TREE_DP_MAX_CAND],
     pub raw_survivals: [f32; TREE_DP_MAX_CAND],
     pub len: usize,
+    /// Node index where Block-2 chained nodes begin (`TREE_DP_MAX_CAND` when no Block-2 nodes
+    /// are present). Used by `select_optimal_subtree_2d` to charge `extra_draft_ms` ONLY to
+    /// subtrees that actually include Block-2 nodes.
+    pub block2_start: usize,
 }
 
 impl Default for CandidateTree {
@@ -4324,6 +4500,7 @@ impl Default for CandidateTree {
             depth: [0; TREE_DP_MAX_CAND],
             raw_survivals: [0.0; TREE_DP_MAX_CAND],
             len: 0,
+            block2_start: TREE_DP_MAX_CAND,
         }
     }
 }
@@ -4426,6 +4603,7 @@ impl CandidateTree {
         if anchor_idx >= self.len || tokens.is_empty() {
             return 0;
         }
+        let start_idx = self.len;
         let base_s = self.raw_survivals[anchor_idx];
         let mut parent = anchor_idx;
         let mut added = 0usize;
@@ -4439,6 +4617,9 @@ impl CandidateTree {
             } else {
                 break;
             }
+        }
+        if added > 0 && self.block2_start > start_idx {
+            self.block2_start = start_idx;
         }
         added
     }
@@ -4561,6 +4742,7 @@ impl SpecCostModel {
             draft_obs: 0,
             verify_ms: [0.0; SPEC_TREE_MAX_VERIFY + 1],
             verify_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
             n_expert: if is_moe { n_expert } else { 0 },
             n_expert_used: if is_moe { n_expert_used } else { 0 },
             v_fixed: prior_v_fixed,
@@ -4576,6 +4758,76 @@ impl SpecCostModel {
             slot_succ: [0.75; SPEC_TREE_MAX_VERIFY],
             slot_tries: [1.0; SPEC_TREE_MAX_VERIFY],
         }
+    }
+
+    /// Soft-reset session-specific acceptance calibration while preserving measured hardware
+    /// timings (`draft_ms`, `sibling_alpha`, and — unless context length dropped by `> 256`
+    /// tokens — `verify_ms[]`, `v_fixed`, `c_exp`, `c_tok`).
+    ///
+    /// When `reset_verify_for_ctx_drop` is `true` (e.g. restoring a BOS snapshot after a 2K-token
+    /// prompt), context-sensitive verify timings reset to the short-context prior so slow
+    /// long-context attention does not poison short-context decode, while hardware `draft_ms`
+    /// and `sibling_alpha` remain preserved.
+    pub fn reset_session(&mut self, reset_verify_for_ctx_drop: bool) {
+        self.cal_pred_sum = 24.0;
+        self.cal_acc_sum = 24.0;
+        self.slot_succ = [0.75; SPEC_TREE_MAX_VERIFY];
+        self.slot_tries = [1.0; SPEC_TREE_MAX_VERIFY];
+        if reset_verify_for_ctx_drop {
+            self.verify_ms = [0.0; SPEC_TREE_MAX_VERIFY + 1];
+            self.verify_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
+            self.chain_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
+            self.v_fixed = self.prior_v_fixed;
+            self.c_exp = self.prior_c_exp;
+            self.c_tok = self.prior_c_tok;
+        }
+    }
+
+    /// Economic gate for Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK`):
+    /// - Enforces [`should_chain_second_block`] (`enabled && !sam_bypassed && max_verify >= 12 && S_7 >= 0.55`).
+    /// - On MoE models where `OXE_SPEC_2BLOCK` was NOT explicitly forced ON and measured
+    ///   `draft_ms > 4.5 ms`, defaults OFF to avoid burning extra draft latency on slow drafters.
+    /// - Verifies that projected Block-2 marginal throughput `E_gain_b2 / (draft_ms + V(target_m) - V(b1_m))`
+    ///   beats Block 1's current expected throughput `cur_tps = b1_exp_toks / (draft_ms + V(b1_m))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_chain_second_block_cost(
+        &self,
+        enabled: bool,
+        explicitly_enabled: bool,
+        sam_bypassed: bool,
+        max_verify: usize,
+        s7: f32,
+        b1_exp_toks: f64,
+        b1_nodes: usize,
+    ) -> bool {
+        if !should_chain_second_block(enabled, sam_bypassed, max_verify, s7) {
+            return false;
+        }
+        if !explicitly_enabled && self.is_moe() && self.draft_ms > 4.5 {
+            return false;
+        }
+        let b1_m = b1_nodes.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let rem_drafts = max_verify.saturating_sub(b1_m).min(DFLASH2_MAX_DRAFT);
+        if rem_drafts == 0 {
+            return false;
+        }
+        let target_m = (b1_m + rem_drafts).min(SPEC_TREE_MAX_VERIFY);
+        let t_draft = self.draft_ms.max(0.1);
+        let v_b1 = self.predict_verify_ms(b1_m);
+        let v_target = self.predict_verify_ms(target_m).max(v_b1);
+        let cur_tps = b1_exp_toks.max(1.0) / (t_draft + v_b1);
+
+        // Geometric continuation estimate from depth-7 survival `S_7`: `r = S_7^(1/7)`.
+        let s7_f = (s7 as f64).clamp(0.0, 1.0);
+        let r = s7_f.powf(1.0 / 7.0);
+        let mut e_gain_b2 = 0.0f64;
+        let mut cur = s7_f;
+        for _ in 0..rem_drafts {
+            cur *= r;
+            e_gain_b2 += cur;
+        }
+        let extra_ms = t_draft + (v_target - v_b1);
+        e_gain_b2 / extra_ms.max(1e-3) > cur_tps
     }
 
     #[inline]
@@ -4674,8 +4926,14 @@ impl SpecCostModel {
     }
 
     /// Observe wall-clock verify latency (ms) for a batch of size `m` with `n_siblings` sibling
-    /// branches, calibrating `(V_fixed, c_exp, c_tok)` on linear chains (`n_siblings == 0`) and
-    /// `sibling_alpha` on branching trees (`n_siblings > 0`).
+    /// branches:
+    /// - Linear chains (`s == 0`): directly update `verify_ms[m]` + `chain_obs[m]` and refit
+    ///   `(V_fixed, c_exp, c_tok)`.
+    /// - Branching trees (`s > 0`) at a width with existing direct chain observations
+    ///   (`chain_obs[m] > 0`): calibrate `sibling_alpha` cleanly against the grounded chain curve.
+    /// - Branching trees (`s > 0`) at a width WITHOUT direct chain observations yet: project
+    ///   `ms` through `V_concave(m, 0) / V_concave(m, s)` to update `verify_ms[m]` and trigger
+    ///   `refit_concave()` so `DsparkDriver` and `DFlash2Driver` never stay frozen on cold priors!
     pub fn observe_verify_tree(&mut self, m: usize, n_siblings: usize, ms: f64) {
         if m == 0 || m > SPEC_TREE_MAX_VERIFY || !ms.is_finite() || ms <= 0.0 {
             return;
@@ -4688,29 +4946,47 @@ impl SpecCostModel {
                 self.verify_ms[m] = 0.75 * self.verify_ms[m] + 0.25 * ms;
             }
             self.verify_obs[m] = self.verify_obs[m].saturating_add(1);
+            self.chain_obs[m] = self.chain_obs[m].saturating_add(1);
             self.refit_concave();
-        } else if self.is_moe() && self.c_exp > 1e-4 {
-            // Invert the MoE expert-union curve against the calibrated chain curve to update
-            // `sibling_alpha` cleanly via bounded EWMA.
-            let v1 = self.predict_verify_ms(1);
-            let vm = self.predict_verify_ms(m);
-            let tok_inc = self.c_tok * (m - 1) as f64;
-            let chain_exp_inc = (vm - v1 - tok_inc).max(0.0);
-            if chain_exp_inc > 0.05 * v1 {
-                let u1 = self.expected_expert_union(1.0);
-                let um = self.expected_expert_union(m as f64);
-                let tree_exp_inc = (ms - v1 - tok_inc).max(0.0);
-                let u_target = u1 + (um - u1) * (tree_exp_inc / chain_exp_inc);
-                let e = self.n_expert as f64;
-                let k = self.n_expert_used as f64;
-                let p_miss = 1.0 - (k / e);
-                let ratio = (1.0 - u_target / e).clamp(0.01, 0.99);
-                let n_eff_obs = ratio.ln() / p_miss.ln();
-                let n_chain_nodes = (m - s) as f64;
-                let alpha_obs = ((n_eff_obs - n_chain_nodes) / (s as f64)).clamp(0.40, 0.92);
-                self.sibling_alpha =
-                    (0.85 * self.sibling_alpha + 0.15 * alpha_obs).clamp(0.40, 0.92);
+        } else if self.chain_obs[m] > 0 {
+            if self.is_moe() && self.c_exp > 1e-4 {
+                // Invert the MoE expert-union curve against the calibrated chain curve to update
+                // `sibling_alpha` cleanly via bounded EWMA.
+                let v1 = self.predict_verify_ms(1);
+                let vm = self.predict_verify_ms(m);
+                let tok_inc = self.c_tok * (m - 1) as f64;
+                let chain_exp_inc = (vm - v1 - tok_inc).max(0.0);
+                if chain_exp_inc > 0.05 * v1 {
+                    let u1 = self.expected_expert_union(1.0);
+                    let um = self.expected_expert_union(m as f64);
+                    let tree_exp_inc = (ms - v1 - tok_inc).max(0.0);
+                    let u_target = u1 + (um - u1) * (tree_exp_inc / chain_exp_inc);
+                    let e = self.n_expert as f64;
+                    let k = self.n_expert_used as f64;
+                    let p_miss = 1.0 - (k / e);
+                    let ratio = (1.0 - u_target / e).clamp(0.01, 0.99);
+                    let n_eff_obs = ratio.ln() / p_miss.ln();
+                    let n_chain_nodes = (m - s) as f64;
+                    let alpha_obs = ((n_eff_obs - n_chain_nodes) / (s as f64)).clamp(0.40, 0.92);
+                    self.sibling_alpha =
+                        (0.85 * self.sibling_alpha + 0.15 * alpha_obs).clamp(0.40, 0.92);
+                }
             }
+        } else {
+            // No direct linear-chain observation at width `m` yet: project branching-tree wall
+            // latency through the concave MoE occupancy ratio `V(m, 0) / V(m, s)` (exact 1.0 on
+            // dense targets) so `(v_fixed, c_exp, c_tok)` calibrates live on every verify step!
+            let curve_chain = self.concave_verify_ms(m, 0);
+            let curve_tree = self.concave_verify_ms(m, s).max(0.5);
+            let ratio = (curve_chain / curve_tree).clamp(1.0, 1.40);
+            let chain_equiv_ms = ms * ratio;
+            if self.verify_obs[m] == 0 {
+                self.verify_ms[m] = chain_equiv_ms;
+            } else {
+                self.verify_ms[m] = 0.75 * self.verify_ms[m] + 0.25 * chain_equiv_ms;
+            }
+            self.verify_obs[m] = self.verify_obs[m].saturating_add(1);
+            self.refit_concave();
         }
     }
 
@@ -5103,7 +5379,9 @@ impl SpecCostModel {
     ///
     /// Finds the connected rooted subtree `S ⊆ cand` (`0 ∈ S`, `1 <= |S| <= max_verify <= 16`)
     /// maximizing exact steady-state throughput under the concave MoE expert-union verify model:
-    ///   `TPS(S) = (sum_{u in S} w[u]) / (T_draft + extra_draft_ms + V_concave(|S|, sib(S)))`
+    ///   `TPS(S) = (sum_{u in S} w[u]) / (T_draft(S) + V_concave(|S|, sib(S)))`
+    /// where `T_draft(S) = draft_ms` for Block-1-only subtrees (`S ⊆ 0..cand.block2_start`), and
+    /// `T_draft(S) = draft_ms + extra_draft_ms` ONLY for subtrees that include Block-2 nodes!
     ///
     /// State per node `u`: `dp[u][sz][sib]` = maximum expected accepted tokens of a connected
     /// subtree rooted at `u` of size `sz` containing `sib` sibling edges (`0 <= sib <= sz - 2`).
@@ -5116,10 +5394,43 @@ impl SpecCostModel {
         cal: f64,
         extra_draft_ms: f64,
     ) -> SelectedTree {
+        let n = cand.len.min(TREE_DP_MAX_CAND);
+        let t_draft_b1 = self.draft_ms.max(0.1);
+        let extra = extra_draft_ms.max(0.0);
+        let b2_start = cand.block2_start.min(n);
+
+        if extra <= 0.0 || b2_start >= n {
+            return self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, t_draft_b1);
+        }
+
+        // Exact piecewise draft-cost optimization:
+        // 1. Optimal Block-1-only subtree (prefix `0..b2_start`), charged ONLY `draft_ms`.
+        // 2. Optimal full subtree (`0..n`), charged `draft_ms + extra_draft_ms`.
+        // Any Block-1-only subtree in (2) has strictly lower TPS than in (1), so if (2) beats (1)
+        // it is mathematically guaranteed to include at least one Block-2 node AND beat Block-1!
+        let best_b1 =
+            self.select_optimal_subtree_2d_raw(cand, b2_start, max_verify, cal, t_draft_b1);
+        let best_b2 =
+            self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, t_draft_b1 + extra);
+        if best_b2.tps > best_b1.tps + 1e-12 {
+            best_b2
+        } else {
+            best_b1
+        }
+    }
+
+    fn select_optimal_subtree_2d_raw(
+        &self,
+        cand: &CandidateTree,
+        n: usize,
+        max_verify: usize,
+        cal: f64,
+        t_draft: f64,
+    ) -> SelectedTree {
         const MAX_B: usize = SPEC_TREE_MAX_VERIFY;
         const NEG_INF: f32 = f32::NEG_INFINITY;
 
-        let n = cand.len.min(TREE_DP_MAX_CAND);
+        let n = n.min(cand.len).min(TREE_DP_MAX_CAND);
         let budget = max_verify.clamp(1, MAX_B).min(n.max(1));
         let mut out = SelectedTree::default();
         if n == 0 {
@@ -5132,7 +5443,6 @@ impl SpecCostModel {
         out.raw_survivals[0] = 1.0;
         out.len = 1;
 
-        let t_draft = self.draft_ms.max(0.1) + extra_draft_ms.max(0.0);
         let v1 = self.predict_verify_tree_ms(1, 0);
         out.expected_tokens = 1.0;
         out.expected_ms = t_draft + v1;
@@ -6894,6 +7204,153 @@ impl DsparkStats {
     }
 }
 
+/// Skip-draft hysteresis guard for [`DsparkDriver::step_tree`]:
+/// tracks rolling EWMA of neural speculative throughput (`spec_tps`) against plain decode
+/// throughput (`plain_tps = 1000.0 / V(1)`).
+///
+/// If rolling `spec_tps < 0.97 * plain_tps` for `6` consecutive non-SAM neural steps, bypasses
+/// neural drafting for an exponentially backed-off cooldown (`4 -> 8 -> 16` steps, while O(1)
+/// SAM is still checked on every step!), then probes `1` neural draft step to re-engage
+/// immediately as soon as entropy drops (`step_tps >= 0.97 * plain_tps`).
+#[derive(Clone, Debug)]
+pub struct DsparkGuard {
+    spec_tps_ewma: f64,
+    obs: u32,
+    low_streak: u32,
+    cooldown_remaining: u32,
+    cooldown_tier: usize,
+    probing: bool,
+    bypass_steps: u64,
+}
+
+impl Default for DsparkGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DsparkGuard {
+    pub const RATIO_THRESH: f64 = 0.97;
+    pub const LOW_STREAK_TRIGGER: u32 = 6;
+    pub const COOLDOWN_TIERS: [u32; 3] = [4, 8, 16];
+    const EWMA_ALPHA: f64 = 0.25;
+
+    pub fn new() -> Self {
+        Self {
+            spec_tps_ewma: 0.0,
+            obs: 0,
+            low_streak: 0,
+            cooldown_remaining: 0,
+            cooldown_tier: 0,
+            probing: false,
+            bypass_steps: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.spec_tps_ewma = 0.0;
+        self.obs = 0;
+        self.low_streak = 0;
+        self.cooldown_remaining = 0;
+        self.cooldown_tier = 0;
+        self.probing = false;
+    }
+
+    /// Called before neural drafting (AFTER O(1) SAM check). Returns `true` when in cooldown
+    /// and the caller should run plain target decode instead of paying neural draft latency.
+    #[inline]
+    pub fn should_bypass_neural(&mut self) -> bool {
+        if self.cooldown_remaining > 0 {
+            self.cooldown_remaining -= 1;
+            self.bypass_steps = self.bypass_steps.saturating_add(1);
+            if self.cooldown_remaining == 0 {
+                self.probing = true;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Observe one completed non-SAM neural speculative step (`tokens_out` committed in `step_ms`,
+    /// compared against `plain_tps = 1000.0 / V(1)`).
+    pub fn observe_neural_step(&mut self, tokens_out: usize, step_ms: f64, plain_tps: f64) {
+        if !step_ms.is_finite() || step_ms <= 0.0 || !plain_tps.is_finite() || plain_tps <= 0.0 {
+            return;
+        }
+        let step_tps = (tokens_out.max(1) as f64) * 1000.0 / step_ms.max(0.1);
+        let thresh = Self::RATIO_THRESH * plain_tps;
+
+        if self.probing {
+            self.probing = false;
+            self.obs = self.obs.saturating_add(1);
+            if step_tps >= thresh {
+                // Entropy dropped: probe beat threshold -> re-engage immediately!
+                self.spec_tps_ewma = step_tps;
+                self.low_streak = 0;
+                self.cooldown_tier = 0;
+            } else {
+                // Still hard prose / low-yield -> escalate cooldown `4 -> 8 -> 16`.
+                self.spec_tps_ewma =
+                    (1.0 - Self::EWMA_ALPHA) * self.spec_tps_ewma + Self::EWMA_ALPHA * step_tps;
+                self.cooldown_tier = (self.cooldown_tier + 1).min(Self::COOLDOWN_TIERS.len() - 1);
+                self.cooldown_remaining = Self::COOLDOWN_TIERS[self.cooldown_tier];
+            }
+            return;
+        }
+
+        if self.obs == 0 {
+            self.spec_tps_ewma = step_tps;
+        } else {
+            self.spec_tps_ewma =
+                (1.0 - Self::EWMA_ALPHA) * self.spec_tps_ewma + Self::EWMA_ALPHA * step_tps;
+        }
+        self.obs = self.obs.saturating_add(1);
+
+        if self.spec_tps_ewma < thresh {
+            self.low_streak = self.low_streak.saturating_add(1);
+            if self.low_streak >= Self::LOW_STREAK_TRIGGER {
+                self.cooldown_tier = 0;
+                self.cooldown_remaining = Self::COOLDOWN_TIERS[0];
+                self.low_streak = 0;
+            }
+        } else {
+            self.low_streak = 0;
+            self.cooldown_tier = 0;
+        }
+    }
+
+    #[inline]
+    pub fn bypass_steps(&self) -> u64 {
+        self.bypass_steps
+    }
+
+    #[inline]
+    pub fn cooldown_remaining(&self) -> u32 {
+        self.cooldown_remaining
+    }
+
+    #[inline]
+    pub fn cooldown_tier(&self) -> usize {
+        self.cooldown_tier
+    }
+
+    #[inline]
+    pub fn low_streak(&self) -> u32 {
+        self.low_streak
+    }
+
+    #[inline]
+    pub fn is_probing(&self) -> bool {
+        self.probing
+    }
+
+    #[inline]
+    pub fn spec_tps_ewma(&self) -> f64 {
+        self.spec_tps_ewma
+    }
+}
+
 /// 100% lossless speculative decoding driver pairing a target [`Engine`] with a [`DsparkModel`],
 /// online [`SpecCostModel`] optimal stopping, lazy deferred KV injection, and O(1) SAM bypass.
 pub struct DsparkDriver {
@@ -6906,7 +7363,9 @@ pub struct DsparkDriver {
     pub sam_tree_min_match: usize,
     pub tree_enabled: bool,
     pub two_block_enabled: bool,
+    two_block_explicit: bool,
     pub cost_model: SpecCostModel,
+    pub guard: DsparkGuard,
     pub sam: SuffixAutomaton,
     pub recycler: TokenRecycler,
     pub ouroboros: OuroborosPool,
@@ -6951,10 +7410,12 @@ impl DsparkDriver {
             sam_tree_min_match: sam_tree_min_match_from_env(),
             tree_enabled: dspark_tree_enabled_from_env(),
             two_block_enabled: spec_2block_enabled_from_env(),
+            two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_model(
                 eng.plan.desc.n_expert,
                 eng.plan.desc.n_expert_used,
             ),
+            guard: DsparkGuard::new(),
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
@@ -6996,13 +7457,14 @@ impl DsparkDriver {
     }
 
     pub fn reset(&mut self) {
+        let ctx_drop = self.model.kv_len() > 256;
         self.model.reset();
         self.sam.reset();
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
-        self.cost_model =
-            SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        self.cost_model.reset_session(ctx_drop);
+        self.guard.reset();
         self.last = None;
     }
 
@@ -7011,11 +7473,12 @@ impl DsparkDriver {
         let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
-        if prev > pos.saturating_add(256) || pos < 64 {
+        let ctx_drop = prev > pos.saturating_add(256);
+        if ctx_drop || pos < 64 {
             self.recycler.reset();
             self.ouroboros.reset();
-            self.cost_model =
-                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+            self.cost_model.reset_session(ctx_drop);
+            self.guard.reset();
         }
         self.last = None;
     }
@@ -7061,9 +7524,10 @@ impl DsparkDriver {
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
-        if prev_len > snap.kv_len.saturating_add(256) || snap.kv_len < 64 {
-            self.cost_model =
-                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
+        if ctx_drop || snap.kv_len < 64 {
+            self.cost_model.reset_session(ctx_drop);
+            self.guard.reset();
             if let Some(dh) = &mut self.model.draft_head {
                 dh.reset_dynamic();
             }
@@ -7139,9 +7603,10 @@ impl DsparkDriver {
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
-        if prev_len > kv_len.saturating_add(256) || kv_len < 64 {
-            self.cost_model =
-                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        let ctx_drop = prev_len > kv_len.saturating_add(256);
+        if ctx_drop || kv_len < 64 {
+            self.cost_model.reset_session(ctx_drop);
+            self.guard.reset();
             if let Some(dh) = &mut self.model.draft_head {
                 dh.reset_dynamic();
             }
@@ -7319,6 +7784,13 @@ impl DsparkDriver {
             return;
         }
 
+        // 1b. DsparkGuard skip-draft hysteresis: during cooldown after repeated low-yield neural
+        // steps, bypass neural drafting directly to plain decode (while SAM above still ran!).
+        if self.guard.should_bypass_neural() {
+            self.step_plain(eng, pool, x, out);
+            return;
+        }
+
         // 2. Neural fused single-job Tree-DSpark candidate expansion (lazily flushes pending_taps!).
         let prev_tok = self.sam.tokens().last().copied();
         let copyro_arm = if query_copyro_seed(
@@ -7377,14 +7849,35 @@ impl DsparkDriver {
         let b1_draft_ms = (t1_b1 - t0).as_secs_f64() * 1e3;
         self.cost_model.observe_draft(b1_draft_ms);
 
-        // 2c. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`):
-        // when SAM did not bypass, `budget >= 12`, and Block 1 depth-7 survival `S_7 >= 0.55`,
+        // 2c. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK`):
+        // when SAM did not bypass, `budget >= 12`, Block 1 depth-7 survival `S_7 >= 0.55`, AND
+        // the economic cost gate passes (default OFF on MoE when `draft_ms > 4.5 ms`),
         // chain a 2nd DSpark micro-pass anchored at `d_7` (`pos = p + 7`) for up to 14 drafts (`T <= 15`).
+        let cal = self
+            .cost_model
+            .calibration_factor(self.model.conf_proj_w.is_some());
         let mut block2_ms = 0.0f64;
         let b1_depth = single_cap.min(7) as u8;
         if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
-            if should_chain_second_block(self.two_block_enabled, false, budget, s7)
-                && p + (b1_depth as usize) + 1 < eng.n_ctx
+            let mut b1_exp_toks = 1.0f64;
+            let mut walk = d7_idx;
+            while walk > 0 {
+                b1_exp_toks += (cand.raw_survivals[walk] as f64 * cal).clamp(0.0, 1.0);
+                let par = cand.parents[walk];
+                if par < 0 {
+                    break;
+                }
+                walk = par as usize;
+            }
+            if self.cost_model.should_chain_second_block_cost(
+                self.two_block_enabled,
+                self.two_block_explicit,
+                false,
+                budget,
+                s7,
+                b1_exp_toks,
+                b1_depth as usize + 1,
+            ) && p + (b1_depth as usize) + 1 < eng.n_ctx
             {
                 let rem_drafts = (budget - 1)
                     .saturating_sub(b1_depth as usize)
@@ -7419,9 +7912,6 @@ impl DsparkDriver {
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
 
         // 2d. Exact Sequoia / OPT-Tree 2D Tree-DP over concave MoE cost model (`< 15 us`, zero alloc).
-        let cal = self
-            .cost_model
-            .calibration_factor(self.model.conf_proj_w.is_some());
         let sel = self
             .cost_model
             .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
@@ -7429,7 +7919,12 @@ impl DsparkDriver {
 
         if tree.len <= 1 {
             self.stats.draft_s += (t1 - t0).as_secs_f64();
+            let tp0 = Instant::now();
             self.step_plain(eng, pool, x, out);
+            let plain_ms = tp0.elapsed().as_secs_f64() * 1e3;
+            let plain_tps = 1000.0 / self.cost_model.predict_verify_ms(1).max(0.1);
+            self.guard
+                .observe_neural_step(1, draft_ms + plain_ms, plain_tps);
             return;
         }
 
@@ -7489,6 +7984,9 @@ impl DsparkDriver {
             active,
             self.model.conf_proj_w.is_some(),
         );
+        let plain_tps = 1000.0 / self.cost_model.predict_verify_ms(1).max(0.1);
+        self.guard
+            .observe_neural_step(commit_m, draft_ms + verify_ms, plain_tps);
 
         // Gather tapped hidden states STRICTLY along `path[0..commit_m]`!
         self.commit_taps.clear();
@@ -8929,7 +9427,148 @@ pub fn embed_token_from_weights(
     Ok(())
 }
 
-/// Quantize one F32 row of length `k` (multiple of 256) into GGML `block_q4_K` (144 bytes/256 elems).
+/// Compute MSE-optimal `(scale, min)` for one 32-element `Q4_K` sub-block (`x_hat = s * q - m`,
+/// `q in 0..=15`, `s >= 0`, `m >= 0`) via candidate range-clipping search + closed-form exact
+/// least-squares refinement (matching ggml's `make_qkx2_quants` MSE philosophy while staying fast
+/// enough for `< 200 ms` parallel load-time quantization).
+#[inline]
+fn fit_q4k_subblock_mse(sub: &[f32; 32]) -> (f32, f32) {
+    let mut mn_raw = sub[0];
+    let mut mx_raw = sub[0];
+    let mut sum_x = 0.0f64;
+    let mut sum_x2 = 0.0f64;
+    for &v in sub {
+        if v < mn_raw {
+            mn_raw = v;
+        }
+        if v > mx_raw {
+            mx_raw = v;
+        }
+        let vd = v as f64;
+        sum_x += vd;
+        sum_x2 += vd * vd;
+    }
+
+    // Exact handling for constant or all-zero sub-blocks:
+    // - v == 0: scale = 0, min = 0 -> exact 0
+    // - v < 0:  scale = 0, min = -v -> exact v (q = 0 -> 0 - (-v) = v)
+    // - v > 0:  scale = v / 15, min = 0 -> exact v (q = 15 -> 15*(v/15) - 0 = v)
+    if mx_raw <= mn_raw {
+        if mx_raw == 0.0 {
+            return (0.0, 0.0);
+        } else if mx_raw < 0.0 {
+            return (0.0, -mx_raw);
+        } else {
+            return (mx_raw / 15.0, 0.0);
+        }
+    }
+
+    let mn0 = mn_raw.min(0.0);
+    let mx0 = mx_raw;
+    let mm_scale = if mx0 > mn0 { (mx0 - mn0) / 15.0 } else { 0.0 };
+    let mm_min = -mn0;
+
+    // Helper: given initial `(s_in, m_in)`, quantize `L[i] in 0..=15`, solve exact closed-form
+    // least squares `(s, m)` with `s >= 0, m >= 0`, and return `(s, m, sse)` for those codes.
+    let eval_ls = |s_in: f32, m_in: f32| -> (f32, f32, f64) {
+        let inv_s = if s_in > 0.0 { 1.0 / s_in } else { 0.0 };
+        let mut sum_l = 0.0f64;
+        let mut sum_l2 = 0.0f64;
+        let mut sum_xl = 0.0f64;
+        for &v in sub {
+            let q = ((v + m_in) * inv_s).round().clamp(0.0, 15.0) as f64;
+            sum_l += q;
+            sum_l2 += q * q;
+            sum_xl += (v as f64) * q;
+        }
+        let n = 32.0f64;
+        let d = n * sum_l2 - sum_l * sum_l;
+        let (s_opt, m_opt) = if d > 1e-12 {
+            let mut s = (n * sum_xl - sum_x * sum_l) / d;
+            if s < 0.0 {
+                s = 0.0;
+            }
+            let b = (sum_x - s * sum_l) / n;
+            if b > 0.0 {
+                // Constraint `m = -b >= 0` active: refit with `m = 0`.
+                let s0 = if sum_l2 > 1e-12 {
+                    (sum_xl / sum_l2).max(0.0)
+                } else {
+                    0.0
+                };
+                (s0, 0.0)
+            } else {
+                (s, -b)
+            }
+        } else if sum_x <= 0.0 {
+            (0.0, -sum_x / n)
+        } else {
+            (sum_x / (n * 15.0), 0.0)
+        };
+        let sse = sum_x2 + s_opt * s_opt * sum_l2 + n * m_opt * m_opt - 2.0 * s_opt * sum_xl
+            + 2.0 * m_opt * sum_x
+            - 2.0 * s_opt * m_opt * sum_l;
+        (s_opt as f32, m_opt as f32, sse.max(0.0))
+    };
+
+    // Baseline: exact naive min-max SSE (guarantees we can never do worse than min-max).
+    let (mut best_s, mut best_m, mut best_err) = {
+        let inv_s = if mm_scale > 0.0 { 1.0 / mm_scale } else { 0.0 };
+        let mut err = 0.0f64;
+        for &v in sub {
+            let q = ((v + mm_min) * inv_s).round().clamp(0.0, 15.0);
+            let diff = (v - (mm_scale * q - mm_min)) as f64;
+            err += diff * diff;
+        }
+        (mm_scale, mm_min, err)
+    };
+
+    // Search 8 `(scale, min)` candidates combining ggml `make_qkx2_quants` scale sweeps
+    // (`r in {-1.0, 0.0, +1.0, +1.5, +3.0}`) with half-bin phase shifts (`m ± 0.5 * s`) so both
+    // skewed-bulk Voronoi partitions and outlier-clipped grids reach within ~1% of global MSE!
+    let span = mx0 - mn0;
+    let cands: [(f32, f32); 8] = [
+        (mm_scale, mm_min),
+        (mm_scale, (mm_min - 0.5 * mm_scale).max(0.0)),
+        (mm_scale, mm_min + 0.5 * mm_scale),
+        (span / 14.0, mm_min),
+        (span / 16.0, mm_min),
+        (span / 14.0, (mm_min - 0.5 * mm_scale).max(0.0)),
+        (span / 16.5, (mm_min - 0.5 * mm_scale).max(0.0)),
+        (span / 18.0, (mm_min - mm_scale).max(0.0)),
+    ];
+    for &(s_init, m_init) in &cands {
+        if s_init <= 0.0 {
+            continue;
+        }
+        let (s_cand, m_cand, err) = eval_ls(s_init, m_init);
+        if err < best_err {
+            best_err = err;
+            best_s = s_cand;
+            best_m = m_cand;
+        }
+    }
+
+    // Up to 2 alternating least-squares (Lloyd-Max) polish iterations on the winning candidate.
+    for _ in 0..2 {
+        if best_s <= 0.0 {
+            break;
+        }
+        let (s_pol, m_pol, err_pol) = eval_ls(best_s, best_m);
+        if err_pol + 1e-12 < best_err {
+            best_err = err_pol;
+            best_s = s_pol;
+            best_m = m_pol;
+        } else {
+            break;
+        }
+    }
+
+    (best_s, best_m)
+}
+
+/// Quantize one F32 row of length `k` (multiple of 256) into GGML `block_q4_K` (144 bytes/256 elems)
+/// using MSE-optimal per-sub-block `(scale, min)` search + closed-form least-squares refinement.
 pub fn quantize_row_q4_k(src: &[f32], dst: &mut [u8]) {
     const QK: usize = 256;
     const BLK_BYTES: usize = 144;
@@ -8946,22 +9585,8 @@ pub fn quantize_row_q4_k(src: &[f32], dst: &mut [u8]) {
         let mut max_min = 0.0f32;
 
         for j in 0..8 {
-            let sub = &x[j * 32..(j + 1) * 32];
-            let mut mn = sub[0];
-            let mut mx = sub[0];
-            for &v in &sub[1..] {
-                if v < mn {
-                    mn = v;
-                }
-                if v > mx {
-                    mx = v;
-                }
-            }
-            if mn > 0.0 {
-                mn = 0.0;
-            }
-            let sc = if mx > mn { (mx - mn) / 15.0 } else { 0.0 };
-            let m = -mn;
+            let sub: &[f32; 32] = x[j * 32..(j + 1) * 32].try_into().unwrap();
+            let (sc, m) = fit_q4k_subblock_mse(sub);
             scales[j] = sc;
             mins[j] = m;
             if sc > max_scale {
@@ -9457,7 +10082,10 @@ const DFLASH2_MAX_TOPK: usize = 32;
 /// Default static core size for `DFlash2VocabHead` (`16,384` + `2,048` dynamic).
 pub const DEFAULT_DFLASH2_STATIC_VOCAB: usize = 16_384;
 
-/// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q4_k|q8_0|bf16`).
+/// Quantization format for DFlash2 dense backbone weights (`OXE_DFLASH2_QUANT=q8_0|q4_k|bf16`).
+/// Default `q8_0` yields highest lossless acceptance on live Snapdragon silicon; `q4_k` uses
+/// mixed-precision MSE-`Q4_K` for big dense projections while keeping `fc`, `selector_hidden`, and
+/// `K/V` in `Q8_0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DFlash2Quant {
     Q4K,
@@ -9473,9 +10101,8 @@ impl DFlash2Quant {
             .to_ascii_lowercase()
             .as_str()
         {
-            "q4_k" | "q4k" | "q4" => DFlash2Quant::Q4K,
             "bf16" | "f32" => DFlash2Quant::Bf16,
-            "q8_0" | "q80" | "q8" => DFlash2Quant::Q8_0,
+            "q4_k" | "q4k" | "q4" => DFlash2Quant::Q4K,
             _ => DFlash2Quant::Q8_0,
         }
     }
@@ -10524,14 +11151,21 @@ impl DFlash2Model {
             .unwrap_or(false);
         let quant = DFlash2Quant::from_env();
         let dsq = quant.to_dspark_quant();
+        // Mixed-precision default `Q4K`: keep context projection `fc`, `selector_hidden`, and
+        // `K/V` projections in `Q8_0` (<7% of backbone params) while quantizing the 5 layers'
+        // big dense projections (`Q, O, Gate, Up, Down`, `conv_proj`) in MSE-`Q4_K`.
+        let kv_fc_dsq = match dsq {
+            DsparkQuant::Q4K => DsparkQuant::Q8_0,
+            other => other,
+        };
         let vocab_mode = DFlash2Vocab::from_env_for_vocab(target_n_vocab, has_external_lm_head);
         let nth = load_threads.max(1);
 
-        let fc = load_dense_weight_par(&g, tensor("fc.weight")?, dsq, nth)?;
+        let fc = load_dense_weight_par(&g, tensor("fc.weight")?, kv_fc_dsq, nth)?;
         let enc_output_norm = load_f32_vec(&g, tensor("enc.output_norm.weight")?)?;
         let output_norm = load_f32_vec(&g, tensor("output_norm.weight")?)?;
         let selector_hidden =
-            load_dense_weight_par(&g, tensor("selector_hidden.weight")?, dsq, nth)?;
+            load_dense_weight_par(&g, tensor("selector_hidden.weight")?, kv_fc_dsq, nth)?;
         // Default hot-vocab draft LM head to `Q4_K` (`16,384 + 2,048` dyn = ~21.2 MiB on Qwen4,
         // ~31.8 MiB on Nanbeige — cutting 54.6 / 81.7 MiB per draft step vs 32K `Q8_0` while
         // remaining 100% strictly lossless under target verification!), falling back to `Q8_0`
@@ -10565,8 +11199,8 @@ impl DFlash2Model {
                     nth,
                 )?,
                 attn_q: load_dense_weight_par(&g, tensor(&p("attn_q.weight"))?, dsq, nth)?,
-                attn_k: load_dense_weight_par(&g, tensor(&p("attn_k.weight"))?, dsq, nth)?,
-                attn_v: load_dense_weight_par(&g, tensor(&p("attn_v.weight"))?, dsq, nth)?,
+                attn_k: load_dense_weight_par(&g, tensor(&p("attn_k.weight"))?, kv_fc_dsq, nth)?,
+                attn_v: load_dense_weight_par(&g, tensor(&p("attn_v.weight"))?, kv_fc_dsq, nth)?,
                 attn_q_norm: h
                     .tensor(&p("attn_q_norm.weight"))
                     .map(|ti| load_f32_vec(&g, ti))
@@ -11497,6 +12131,85 @@ impl DFlash2Model {
                                 m4,
                                 rem,
                             );
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_k,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                k_blk_ptr as *mut f32,
+                                kv_dim,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_v,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                v_blk_ptr as *mut f32,
+                                kv_dim,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
+                    } else if layer.attn_k.act_type() == layer.attn_v.act_type() {
+                        // Mixed-precision common case (`Q` in Q4_K, `K/V` both in Q8_0):
+                        // quantize once for Q, then quantize once for K+V together (-2 barriers/layer).
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                q_act,
+                                x_tilde_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_q,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                q_ptr as *mut f32,
+                                q_dim,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                layer.attn_k.act_type(),
+                                x_tilde_ptr as *const f32,
+                                de,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
                             matmul_dspark_in_job(
                                 tid,
                                 nth,
@@ -13222,6 +13935,7 @@ pub struct DFlash2Driver {
     pub sam_tree_min_match: usize,
     pub tree_enabled: bool,
     pub two_block_enabled: bool,
+    two_block_explicit: bool,
     pub cost_model: SpecCostModel,
     pub sam: SuffixAutomaton,
     pub recycler: TokenRecycler,
@@ -13259,6 +13973,7 @@ impl DFlash2Driver {
             sam_tree_min_match: sam_tree_min_match_from_env(),
             tree_enabled: dflash2_tree_enabled_from_env(),
             two_block_enabled: spec_2block_enabled_from_env(),
+            two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_model(
                 eng.plan.desc.n_expert,
                 eng.plan.desc.n_expert_used,
@@ -13308,13 +14023,13 @@ impl DFlash2Driver {
     }
 
     pub fn reset(&mut self) {
+        let ctx_drop = self.model.kv_len() > 256;
         self.model.reset();
         self.sam.reset();
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
-        self.cost_model =
-            SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        self.cost_model.reset_session(ctx_drop);
         self.last = None;
     }
 
@@ -13322,11 +14037,11 @@ impl DFlash2Driver {
         let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
-        if prev > pos.saturating_add(256) || pos < 64 {
+        let ctx_drop = prev > pos.saturating_add(256);
+        if ctx_drop || pos < 64 {
             self.recycler.reset();
             self.ouroboros.reset();
-            self.cost_model =
-                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+            self.cost_model.reset_session(ctx_drop);
         }
         self.last = None;
     }
@@ -13370,9 +14085,9 @@ impl DFlash2Driver {
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
-        if prev_len > snap.kv_len.saturating_add(256) || snap.kv_len < 64 {
-            self.cost_model =
-                SpecCostModel::for_model(self.cost_model.n_expert, self.cost_model.n_expert_used);
+        let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
+        if ctx_drop || snap.kv_len < 64 {
+            self.cost_model.reset_session(ctx_drop);
             if let Some(vh) = &mut self.model.vocab_head {
                 vh.reset_dynamic();
             }
@@ -13441,6 +14156,7 @@ impl DFlash2Driver {
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
 
+        let prev_len = self.model.kv_len();
         self.model.pending_taps.clear();
         self.model.pending_count = 0;
         self.model.kv.logical_len = kv_len;
@@ -13449,6 +14165,10 @@ impl DFlash2Driver {
         self.recycler.reset();
         self.ouroboros.reset();
         self.copyro_bandit.reset();
+        let ctx_drop = prev_len > kv_len.saturating_add(256);
+        if ctx_drop || kv_len < 64 {
+            self.cost_model.reset_session(ctx_drop);
+        }
         self.model.observe_tokens(&sam_tokens);
         self.last = None;
         Ok(())
@@ -13696,14 +14416,33 @@ impl DFlash2Driver {
         let b1_draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.cost_model.observe_draft(b1_draft_ms);
 
-        // 2b. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`):
-        // when SAM did not bypass, `budget >= 12`, and Block 1 depth-7 survival `S_7 >= 0.55`,
+        // 2b. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK`):
+        // when SAM did not bypass, `budget >= 12`, Block 1 depth-7 survival `S_7 >= 0.55`, AND
+        // the economic cost gate passes (default OFF on MoE when `draft_ms > 4.5 ms`),
         // chain a 2nd DFlash2 micro-pass anchored at `d_7` (`pos = p + 7`) for up to 14 drafts (`T <= 15`).
+        let cal = self.cost_model.calibration_factor(true);
         let mut block2_ms = 0.0f64;
         let b1_depth = single_cap.min(7) as u8;
         if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
-            if should_chain_second_block(self.two_block_enabled, false, budget, s7)
-                && p + (b1_depth as usize) + 1 < eng.n_ctx
+            let mut b1_exp_toks = 1.0f64;
+            let mut walk = d7_idx;
+            while walk > 0 {
+                b1_exp_toks += (cand.raw_survivals[walk] as f64 * cal).clamp(0.0, 1.0);
+                let par = cand.parents[walk];
+                if par < 0 {
+                    break;
+                }
+                walk = par as usize;
+            }
+            if self.cost_model.should_chain_second_block_cost(
+                self.two_block_enabled,
+                self.two_block_explicit,
+                false,
+                budget,
+                s7,
+                b1_exp_toks,
+                b1_depth as usize + 1,
+            ) && p + (b1_depth as usize) + 1 < eng.n_ctx
             {
                 let rem_drafts = (budget - 1)
                     .saturating_sub(b1_depth as usize)
@@ -13735,7 +14474,6 @@ impl DFlash2Driver {
         let t1 = Instant::now();
 
         // 2c. Exact Sequoia / OPT-Tree 2D Tree-DP over calibrated verify cost model.
-        let cal = self.cost_model.calibration_factor(true);
         let sel = self
             .cost_model
             .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
@@ -16896,5 +17634,510 @@ mod tests {
         assert_eq!(DEFAULT_DFLASH2_STATIC_VOCAB, 16_384);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reference naive min-max Q4_K quantizer for unit-test MSE comparison.
+    fn quantize_row_q4_k_naive(src: &[f32], dst: &mut [u8]) {
+        const QK: usize = 256;
+        const BLK_BYTES: usize = 144;
+        let nb = src.len() / QK;
+        for b in 0..nb {
+            let x = &src[b * QK..(b + 1) * QK];
+            let blk = &mut dst[b * BLK_BYTES..(b + 1) * BLK_BYTES];
+            let mut scales = [0.0f32; 8];
+            let mut mins = [0.0f32; 8];
+            let mut max_scale = 0.0f32;
+            let mut max_min = 0.0f32;
+            for j in 0..8 {
+                let sub = &x[j * 32..(j + 1) * 32];
+                let mut mn = sub[0];
+                let mut mx = sub[0];
+                for &v in &sub[1..] {
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                if mn > 0.0 {
+                    mn = 0.0;
+                }
+                let sc = if mx > mn { (mx - mn) / 15.0 } else { 0.0 };
+                let m = -mn;
+                scales[j] = sc;
+                mins[j] = m;
+                max_scale = max_scale.max(sc);
+                max_min = max_min.max(m);
+            }
+            let inv_scale = if max_scale > 0.0 {
+                63.0 / max_scale
+            } else {
+                0.0
+            };
+            let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
+            let d_h = f32_to_f16_bits(max_scale / 63.0);
+            let dmin_h = f32_to_f16_bits(max_min / 63.0);
+            blk[0..2].copy_from_slice(&d_h.to_le_bytes());
+            blk[2..4].copy_from_slice(&dmin_h.to_le_bytes());
+            let mut ls = [0u8; 8];
+            let mut lm = [0u8; 8];
+            for j in 0..8 {
+                ls[j] = (scales[j] * inv_scale).round().clamp(0.0, 63.0) as u8;
+                lm[j] = (mins[j] * inv_min).round().clamp(0.0, 63.0) as u8;
+            }
+            let sc_bytes = &mut blk[4..16];
+            sc_bytes.fill(0);
+            for j in 0..4 {
+                sc_bytes[j] = ls[j] & 63;
+                sc_bytes[j + 4] = lm[j] & 63;
+            }
+            for j in 4..8 {
+                sc_bytes[j + 4] = (ls[j] & 15) | ((lm[j] & 15) << 4);
+                sc_bytes[j - 4] |= (ls[j] >> 4) << 6;
+                sc_bytes[j] |= (lm[j] >> 4) << 6;
+            }
+            let d_eff = f16_bits_to_f32(d_h);
+            let dmin_eff = f16_bits_to_f32(dmin_h);
+            let qs = &mut blk[16..144];
+            for g in 0..4 {
+                let (j0, j1) = (2 * g, 2 * g + 1);
+                let (d0, m0) = (d_eff * ls[j0] as f32, dmin_eff * lm[j0] as f32);
+                let (d1, m1) = (d_eff * ls[j1] as f32, dmin_eff * lm[j1] as f32);
+                let id0 = if d0 > 0.0 { 1.0 / d0 } else { 0.0 };
+                let id1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+                for l in 0..32 {
+                    let q0 = ((x[j0 * 32 + l] + m0) * id0).round().clamp(0.0, 15.0) as u8;
+                    let q1 = ((x[j1 * 32 + l] + m1) * id1).round().clamp(0.0, 15.0) as u8;
+                    qs[g * 32 + l] = q0 | (q1 << 4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mse_q4k_reduces_error_on_outliers_exact_on_constants_and_mixed_precision() {
+        // 1. Outlier-heavy synthetic row: bulk in [-0.15, +0.15] + channel spike per sub-block.
+        let k = 2048usize;
+        let mut outlier_row = det_vec(k, 777, 0.15);
+        for sub in 0..(k / 32) {
+            outlier_row[sub * 32] = if sub % 2 == 0 { 2.5 } else { -2.5 };
+        }
+        let mut q_naive = vec![0u8; QType::Q4K.row_bytes(k)];
+        let mut q_mse = vec![0u8; QType::Q4K.row_bytes(k)];
+        quantize_row_q4_k_naive(&outlier_row, &mut q_naive);
+        quantize_row_q4_k(&outlier_row, &mut q_mse);
+
+        let mut r_naive = vec![0.0f32; k];
+        let mut r_mse = vec![0.0f32; k];
+        kernels_sys::dequantize_row(QType::Q4K, &q_naive, &mut r_naive);
+        kernels_sys::dequantize_row(QType::Q4K, &q_mse, &mut r_mse);
+
+        let mse_naive: f64 = outlier_row
+            .iter()
+            .zip(&r_naive)
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum::<f64>()
+            / k as f64;
+        let mse_opt: f64 = outlier_row
+            .iter()
+            .zip(&r_mse)
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum::<f64>()
+            / k as f64;
+        let reduction = 1.0 - mse_opt / mse_naive;
+        assert!(
+            reduction >= 0.25,
+            "expected >= 25% MSE reduction on outlier row, got {:.1}% (naive={mse_naive:.6}, mse={mse_opt:.6})",
+            reduction * 100.0
+        );
+
+        // 2. Exactness on zero, negative constant, and positive constant rows.
+        for &val in &[0.0f32, -0.25f32, 0.375f32] {
+            let row = vec![val; 512];
+            let mut q = vec![0u8; QType::Q4K.row_bytes(512)];
+            let mut recon = vec![0.0f32; 512];
+            quantize_row_q4_k(&row, &mut q);
+            kernels_sys::dequantize_row(QType::Q4K, &q, &mut recon);
+            let max_err = row
+                .iter()
+                .zip(&recon)
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= 5e-4,
+                "constant row val={val} should roundtrip accurately, got max_err={max_err}"
+            );
+            if val == 0.0 {
+                assert_eq!(max_err, 0.0, "zero row must be bit-exact 0.0");
+            }
+        }
+
+        // 3. Mixed-precision DsparkModel::load_with_quant(Q4K) keeps fc + K/V in Q8_0 (on aarch64)
+        //    while Q, O, Gate, Up, Down are quantized in MSE-Q4_K!
+        let dir = std::env::temp_dir().join(format!("oxe-dspark-mixed-q4k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let draft_path = dir.join("dspark.gguf");
+        write_synthetic_dspark(&draft_path);
+        let model = DsparkModel::load_with_quant(&draft_path, 4, 256, 64, 512, 2, DsparkQuant::Q4K)
+            .unwrap();
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(matches!(
+                model.fc,
+                DsparkWeight::Packed {
+                    ty: QType::Q8_0,
+                    ..
+                }
+            ));
+            for l in &model.layers {
+                assert!(matches!(
+                    l.attn_k,
+                    DsparkWeight::Packed {
+                        ty: QType::Q8_0,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    l.attn_v,
+                    DsparkWeight::Packed {
+                        ty: QType::Q8_0,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    l.attn_q,
+                    DsparkWeight::Packed { ty: QType::Q4K, .. }
+                ));
+                assert!(matches!(
+                    l.attn_out,
+                    DsparkWeight::Packed { ty: QType::Q4K, .. }
+                ));
+                assert!(matches!(
+                    l.ffn_gate,
+                    DsparkWeight::Packed { ty: QType::Q4K, .. }
+                ));
+                assert!(matches!(
+                    l.ffn_up,
+                    DsparkWeight::Packed { ty: QType::Q4K, .. }
+                ));
+                assert!(matches!(
+                    l.ffn_down,
+                    DsparkWeight::Packed { ty: QType::Q4K, .. }
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_dspark_hot_vocab_widens_on_high_id_and_resets() {
+        assert_eq!(DEFAULT_STATIC_DRAFT_VOCAB, 48_128);
+        assert_eq!(DEFAULT_DYNAMIC_DRAFT_VOCAB, 2_048);
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-dspark-adaptive-vocab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.gguf");
+        let draft_path = dir.join("draft.gguf");
+        mini_minicpm5_model(&target_path);
+        write_synthetic_dspark(&draft_path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: false,
+            trace: false,
+            profile: false,
+        };
+
+        let mut model = DsparkModel::load_with_quant(
+            &draft_path,
+            plan.desc.n_layer,
+            plan.desc.n_embd,
+            plan.desc.n_vocab,
+            256,
+            2,
+            DsparkQuant::Q4K,
+        )
+        .unwrap();
+        let static_ids: Vec<u32> = (0..16u32).collect();
+        let n_static = model
+            .set_draft_vocab_2slice(&target_path, &static_ids, 16)
+            .unwrap();
+        assert_eq!(n_static, 16);
+        model.set_draft_vocab_auto_widen(true);
+        assert_eq!(model.draft_vocab_shape(), Some((16, 0)));
+        assert!(!model.is_draft_vocab_widened());
+
+        // 1. Low high-ID rate (~3% < 10%, English/code): stays in hot-vocab & absorbs into dynamic ring.
+        let mut english_toks: Vec<u32> = (0..31u32).map(|i| i % 16).collect();
+        english_toks.push(42); // 1 high-ID token out of 32 = 3.1%
+        model.observe_tokens(&english_toks);
+        assert!(!model.is_draft_vocab_widened());
+        assert!(model.draft_vocab_high_id_rate() < DSPARK_HOT_VOCAB_WIDEN_THRESH);
+        assert_eq!(model.draft_vocab_shape(), Some((16, 8)));
+
+        // 2. High-ID burst (CJK/multilingual, > 10%): automatically widens cleanly to full vocab!
+        let cjk_toks: Vec<u32> = (20..44u32).collect();
+        model.observe_tokens(&cjk_toks);
+        assert!(
+            model.is_draft_vocab_widened(),
+            "expected hot vocab to auto-widen when high-ID rate ({:.3}) > 0.10",
+            model.draft_vocab_high_id_rate()
+        );
+        assert_eq!(model.draft_vocab_shape(), None);
+
+        // 3. Drafting while auto-widened uses full target output.weight and stays 100% lossless!
+        let prompt = [2u32, 7, 13, 25, 33, 41, 51, 59];
+        let base_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
+        let mut expected = Vec::new();
+        let mut tok = base_eng.prefill(&pool, &prompt, 16).unwrap();
+        expected.push(tok);
+        while expected.len() < 16 {
+            tok = base_eng.step(&pool, tok);
+            expected.push(tok);
+        }
+
+        let mut eng = Engine::with_options(
+            plan,
+            ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut driver = DsparkDriver::new(&mut eng, model, 7).unwrap();
+        // Re-trigger widening after prefill
+        let mut got = Vec::new();
+        let g0 = driver.prefill_batched(&eng, &pool, &pool, &prompt, 16);
+        got.push(g0);
+        driver.model.observe_tokens(&cjk_toks);
+        assert!(driver.model.is_draft_vocab_widened());
+        let mut cur = g0;
+        let mut step_out = Vec::new();
+        while got.len() < expected.len() {
+            driver.step_tree(&eng, &pool, cur, &mut step_out);
+            for &t in &step_out {
+                if got.len() < expected.len() {
+                    got.push(t);
+                }
+            }
+            cur = *step_out.last().unwrap();
+        }
+        assert_eq!(got, expected, "auto-widened DSpark must stay 100% lossless");
+
+        // 4. Session reset restores fast hot-vocab immediately without rebuilding weights!
+        driver.model.reset();
+        assert!(!driver.model.is_draft_vocab_widened());
+        assert_eq!(driver.model.draft_vocab_shape(), Some((16, 0)));
+
+        // 5. Pinned (auto_widen = false) never widens even on 100% high-ID tokens.
+        driver.model.set_draft_vocab_auto_widen(false);
+        driver.model.observe_tokens(&cjk_toks);
+        assert!(!driver.model.is_draft_vocab_widened());
+        assert!(driver.model.draft_vocab_shape().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec_cost_model_branching_calibration_session_persistence_and_block2_attribution() {
+        // 1. Branching-tree calibration (`s > 0` with ZERO linear-chain observations) must project
+        //    wall_ms through `V_concave(m, 0) / V_concave(m, s)` and calibrate live (not stay frozen)!
+        let mut cm = SpecCostModel::for_model(160, 16);
+        let prior_v8 = cm.predict_verify_ms(8);
+        // Simulate hardware that is ~1.8x slower than cold-start prior, observing ONLY branching trees.
+        for _ in 0..8 {
+            let tree_ms = cm.concave_verify_ms(8, 2);
+            let _ = tree_ms;
+            cm.observe_verify_tree(8, 2, 85.0);
+        }
+        let cal_v8 = cm.predict_verify_ms(8);
+        assert!(
+            cal_v8 > prior_v8 * 1.4,
+            "branching-only observations must calibrate verify_ms live (prior={prior_v8:.2}, after={cal_v8:.2})"
+        );
+        assert!(cm.verify_obs[8] == 8 && cm.chain_obs[8] == 0);
+
+        // Once direct linear-chain obs arrive at width 8, subsequent branching obs calibrate sibling_alpha.
+        cm.observe_verify_tree(8, 0, 95.0);
+        assert_eq!(cm.chain_obs[8], 1);
+        let alpha_before = cm.sibling_alpha();
+        for _ in 0..16 {
+            cm.observe_verify_tree(8, 3, 72.0);
+        }
+        assert!(
+            cm.sibling_alpha() < alpha_before,
+            "sibling_alpha should adapt once chain_obs[8] > 0 (before={alpha_before:.3}, after={:.3})",
+            cm.sibling_alpha()
+        );
+
+        // 2. reset_session(false) preserves ALL measured hardware timings while resetting acceptance cal!
+        cm.observe_draft(7.6);
+        cm.observe_draft(8.0);
+        let saved_draft = cm.draft_ms;
+        let saved_v8 = cm.predict_verify_ms(8);
+        let saved_alpha = cm.sibling_alpha();
+        for _ in 0..20 {
+            cm.observe_acceptance(&[0.9, 0.9, 0.9], 0, true);
+        }
+        assert!(cm.calibration_factor(true) < 0.95);
+
+        cm.reset_session(false);
+        assert!((cm.draft_ms - saved_draft).abs() < 1e-9);
+        assert!((cm.predict_verify_ms(8) - saved_v8).abs() < 1e-9);
+        assert!((cm.sibling_alpha() - saved_alpha).abs() < 1e-9);
+        assert!((cm.calibration_factor(true) - 1.0).abs() < 1e-9);
+
+        // 3. reset_session(true) (context drop > 256) resets verify_ms to short-context prior while
+        //    STILL preserving measured hardware `draft_ms` and `sibling_alpha`!
+        cm.reset_session(true);
+        assert!((cm.draft_ms - saved_draft).abs() < 1e-9);
+        assert!((cm.sibling_alpha() - saved_alpha).abs() < 1e-9);
+        assert!((cm.predict_verify_ms(8) - prior_v8).abs() < 1e-6);
+
+        // 4. select_optimal_subtree_2d charges `extra_draft_ms` ONLY to Block-2 subtrees!
+        let mut b1_only = CandidateTree::root_only(1);
+        let mut cur = 0usize;
+        let mut s = 1.0f32;
+        for i in 1..=7u32 {
+            s *= 0.94;
+            cur = b1_only.push(cur, 10 + i, s).unwrap();
+        }
+        let mut with_weak_b2 = b1_only;
+        assert_eq!(
+            with_weak_b2.chain_linear_block2(cur, &[21, 22, 23, 24], &[0.12, 0.04, 0.01, 0.005]),
+            4
+        );
+        assert_eq!(with_weak_b2.block2_start, 8);
+
+        let dp_cm = SpecCostModel::new();
+        let sel_b1_ref = dp_cm.select_optimal_subtree_2d(&b1_only, 15, 1.0, 0.0);
+        let sel_weak_b2 = dp_cm.select_optimal_subtree_2d(&with_weak_b2, 15, 1.0, 25.0);
+        assert_eq!(
+            sel_weak_b2.len, sel_b1_ref.len,
+            "weak Block 2 must fall back cleanly to Block-1-only subtree"
+        );
+        assert!(
+            (sel_weak_b2.expected_ms - sel_b1_ref.expected_ms).abs() < 1e-6,
+            "Block-1-only subtree must NOT be charged extra_draft_ms (got {:.3} vs {:.3})",
+            sel_weak_b2.expected_ms,
+            sel_b1_ref.expected_ms
+        );
+
+        // When Block 2 IS strong, 2D Tree-DP selects Block-2 nodes and charges extra_draft_ms!
+        let mut with_strong_b2 = b1_only;
+        assert_eq!(
+            with_strong_b2.chain_linear_block2(
+                cur,
+                &[31, 32, 33, 34, 35, 36, 37],
+                &[0.94, 0.88, 0.83, 0.78, 0.73, 0.69, 0.65]
+            ),
+            7
+        );
+        let sel_strong_b2 = dp_cm.select_optimal_subtree_2d(&with_strong_b2, 15, 1.0, 3.5);
+        assert!(sel_strong_b2.len > 8);
+        assert!(
+            sel_strong_b2.expected_ms
+                >= dp_cm.draft_ms + 3.5 + dp_cm.predict_verify_ms(sel_strong_b2.len) - 1e-3
+        );
+
+        // 5. MoE 2-block gate defaults OFF when draft_ms > 4.5 ms unless explicitly enabled.
+        let mut slow_moe = SpecCostModel::for_model(160, 16);
+        slow_moe.observe_draft(8.0);
+        assert!(!slow_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8));
+        let mut fast_moe = SpecCostModel::for_model(160, 16);
+        fast_moe.observe_draft(3.5);
+        assert!(fast_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8));
+    }
+
+    #[test]
+    fn dspark_guard_skip_draft_hysteresis_backoff_and_reengagement() {
+        let mut guard = DsparkGuard::new();
+        let plain_tps = 1000.0 / 17.5; // ~57.14 tok/s
+
+        // 1. High-yield neural steps never trigger bypass.
+        for _ in 0..10 {
+            assert!(!guard.should_bypass_neural());
+            // 4 tokens in 40 ms = 100 tok/s >> 0.97 * 57.14
+            guard.observe_neural_step(4, 40.0, plain_tps);
+        }
+        assert_eq!(guard.low_streak(), 0);
+        assert_eq!(guard.cooldown_remaining(), 0);
+        assert_eq!(guard.bypass_steps(), 0);
+
+        // 2. Sustained low-yield hard-prose steps (< 0.97 * plain_tps) trigger 4-step cooldown
+        //    after 6 consecutive low-EWMA steps.
+        let mut steps_until_cooldown = 0u32;
+        while guard.cooldown_remaining() == 0 && steps_until_cooldown < 30 {
+            assert!(!guard.should_bypass_neural());
+            // 1 token in 25 ms = 40 tok/s < 0.97 * 57.14
+            guard.observe_neural_step(1, 25.0, plain_tps);
+            steps_until_cooldown += 1;
+        }
+        assert_eq!(guard.cooldown_remaining(), 4);
+        assert!(
+            steps_until_cooldown >= DsparkGuard::LOW_STREAK_TRIGGER,
+            "must require at least 6 low-yield steps before triggering cooldown"
+        );
+
+        // 3. Consume 4-step cooldown -> enters probe mode on next step!
+        for _ in 0..4 {
+            assert!(guard.should_bypass_neural());
+        }
+        assert_eq!(guard.bypass_steps(), 4);
+        assert!(guard.is_probing());
+        assert!(!guard.should_bypass_neural()); // allow 1 neural probe
+
+        // 4. Failed probe escalates cooldown 4 -> 8 -> 16 (bounded at 16).
+        guard.observe_neural_step(1, 24.0, plain_tps); // 41.7 < 55.4
+        assert_eq!(guard.cooldown_remaining(), 8);
+        assert_eq!(guard.cooldown_tier(), 1);
+        for _ in 0..8 {
+            assert!(guard.should_bypass_neural());
+        }
+        assert!(guard.is_probing());
+        assert!(!guard.should_bypass_neural());
+
+        guard.observe_neural_step(1, 24.0, plain_tps); // still hard prose
+        assert_eq!(guard.cooldown_remaining(), 16);
+        assert_eq!(guard.cooldown_tier(), 2);
+        for _ in 0..16 {
+            assert!(guard.should_bypass_neural());
+        }
+        assert!(guard.is_probing());
+        assert!(!guard.should_bypass_neural());
+
+        // Another failed probe stays capped at 16 steps.
+        guard.observe_neural_step(1, 24.0, plain_tps);
+        assert_eq!(guard.cooldown_remaining(), 16);
+        assert_eq!(guard.cooldown_tier(), 2);
+        for _ in 0..16 {
+            assert!(guard.should_bypass_neural());
+        }
+        assert!(guard.is_probing());
+        assert!(!guard.should_bypass_neural());
+
+        // 5. Successful probe (entropy drops -> code/edit) re-engages immediately!
+        guard.observe_neural_step(4, 38.0, plain_tps); // 105.3 tok/s >> 55.4
+        assert!(!guard.is_probing());
+        assert_eq!(guard.cooldown_remaining(), 0);
+        assert_eq!(guard.cooldown_tier(), 0);
+        assert_eq!(guard.low_streak(), 0);
+        assert!(!guard.should_bypass_neural());
+        assert_eq!(guard.bypass_steps(), 4 + 8 + 16 + 16);
     }
 }

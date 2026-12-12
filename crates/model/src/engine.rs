@@ -3930,26 +3930,19 @@ impl<'a> Engine<'a> {
                     {
                         // Done on Hexagon HMX.
                     } else {
-                        self.head(
+                        self.head_dispatch(
+                            ctx,
+                            run,
                             tss,
                             tid,
                             rows.clone(),
                             mask,
-                            run.head_norm,
-                            run.mtp,
+                            active,
                             xin_ready,
                         );
                     }
                     #[cfg(not(feature = "npu-prefill"))]
-                    self.head(
-                        tss,
-                        tid,
-                        rows.clone(),
-                        mask,
-                        run.head_norm,
-                        run.mtp,
-                        xin_ready,
-                    );
+                    self.head_dispatch(ctx, run, tss, tid, rows.clone(), mask, active, xin_ready);
                 }
                 (k, w) => panic!("plan mismatch: {k:?} with {w:?}"),
             }
@@ -7673,8 +7666,118 @@ impl<'a> Engine<'a> {
 
     // ---------------------------------------------------------------- head
 
+    /// Two-Wave Conditional `Head` for `T = 9..16` (`verify_with_survivals`):
+    /// When `P(verified path enters Wave B) <= 0.35`, evaluate Wave A (`lanes 0..8`) first,
+    /// walk the verified greedy path from root `0`, and skip Wave B (`lanes 8..active`) entirely
+    /// (shrinking `active_lanes` to 8) if dead. When entry probability is high (`> 0.35`), fall
+    /// through to single-wave L2-chunked `Head` so `output.weight` is read once from DRAM.
+    #[allow(clippy::too_many_arguments)]
+    fn head_dispatch(
+        &self,
+        ctx: &mut Ctx,
+        run: &Run<'_>,
+        tss: &mut [ThreadState],
+        tid: usize,
+        rows: Range<usize>,
+        mask: u32,
+        active: usize,
+        xin_ready: bool,
+    ) {
+        let wave_a_mask = mask & ((1u32 << kernels_sys::VL_MAX_LANES) - 1);
+        let wave_b_mask = mask & !((1u32 << kernels_sys::VL_MAX_LANES) - 1);
+        let use_two_wave = !run.mtp
+            && (wave_a_mask & 1) != 0
+            && wave_b_mask != 0
+            && run.survivals.is_some_and(|surv| {
+                let entry_prob: f32 = surv
+                    .iter()
+                    .enumerate()
+                    .skip(kernels_sys::VL_MAX_LANES)
+                    .take(active.saturating_sub(kernels_sys::VL_MAX_LANES))
+                    .filter(|&(ln, _)| {
+                        let parent = match &run.tree {
+                            Some(s) => s.parents[ln],
+                            None => (ln - 1) as i32,
+                        };
+                        parent >= 0 && (parent as usize) < kernels_sys::VL_MAX_LANES
+                    })
+                    .map(|(_, &p)| p)
+                    .sum();
+                entry_prob <= 0.35
+            });
+        if use_two_wave {
+            self.head(
+                tss,
+                tid,
+                rows.clone(),
+                wave_a_mask,
+                run.head_norm,
+                false,
+                xin_ready,
+                true,
+            );
+            self.ibar(ctx);
+            if tid == 0 {
+                let mut need_wave_b = false;
+                let mut cur = 0usize;
+                loop {
+                    let pred = self.gather_argmax(cur);
+                    let mut next = None;
+                    for ln in (cur + 1)..active {
+                        let parent = match &run.tree {
+                            Some(s) => s.parents[ln],
+                            None => (ln - 1) as i32,
+                        };
+                        if parent == cur as i32 && run.toks[ln] == pred {
+                            next = Some(ln);
+                            break;
+                        }
+                    }
+                    match next {
+                        Some(ln) if ln < kernels_sys::VL_MAX_LANES => cur = ln,
+                        Some(_) => {
+                            need_wave_b = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                if !need_wave_b {
+                    run.active_lanes.store(kernels_sys::VL_MAX_LANES, Release);
+                }
+            }
+            self.ibar(ctx);
+            if run.active_lanes.load(Acquire) > kernels_sys::VL_MAX_LANES {
+                self.head(
+                    tss,
+                    tid,
+                    rows,
+                    wave_b_mask,
+                    run.head_norm,
+                    false,
+                    xin_ready,
+                    true,
+                );
+            }
+        } else {
+            self.head(
+                tss,
+                tid,
+                rows,
+                mask,
+                run.head_norm,
+                run.mtp,
+                xin_ready,
+                false,
+            );
+        }
+    }
+
     /// `mtp`: an MTP draft run; with a restricted draft head (WP-D3b) the rows are that head's
     /// and the argmax maps back through its id list (no logits row: drafts need only the argmax).
+    /// `only_mask_lanes`: when true (Two-Wave Conditional Head), only normalize and write `hout`
+    /// and `argmax` for lanes whose bit is set in `mask` (preserving the other wave's slots).
+    #[allow(clippy::too_many_arguments)]
     fn head(
         &self,
         tss: &mut [ThreadState],
@@ -7684,9 +7787,13 @@ impl<'a> Engine<'a> {
         norm: Tid,
         mtp: bool,
         xin_ready: bool,
+        only_mask_lanes: bool,
     ) {
         let d = &self.plan.desc;
         for (ln, ts) in tss.iter_mut().enumerate() {
+            if only_mask_lanes && mask & (1 << ln) == 0 {
+                continue;
+            }
             if !xin_ready {
                 // SAFETY: x2 of the last layer complete (MoeDown/DenseDown barrier).
                 ts.xin
@@ -7698,7 +7805,7 @@ impl<'a> Engine<'a> {
                 unsafe { self.hout.at(ln, 0..d.n_embd).copy_from_slice(&ts.xn) };
             }
         }
-        if tid == 0 && self.trace.is_some() {
+        if tid == 0 && self.trace.is_some() && (!only_mask_lanes || mask & 1 != 0) {
             self.tr("result_norm", None, d.n_embd, 0, &tss[0].xn.clone());
         }
         let draft = if mtp {
@@ -7842,6 +7949,9 @@ impl<'a> Engine<'a> {
             }
         }
         for (ln, b) in best.iter().enumerate().take(tss.len()) {
+            if only_mask_lanes && mask & (1 << ln) == 0 {
+                continue;
+            }
             // restricted draft head: local row -> token id (ids ascending, so the first maximum
             // is still the lowest id)
             let b = match draft {
@@ -10401,6 +10511,149 @@ mod w5c_tests {
                     );
                 }
             }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_wave_conditional_head_t12_bitwise_exact() {
+        let dir = std::env::temp_dir().join(format!("oxe-v057-2wave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_2wave.gguf");
+        write_nanbeige_mini_model(&path, false);
+
+        let prefix = [3u32, 17, 29, 41];
+        // 12-node branching tree: Wave A = 0..8, Wave B = 8..12 (node 8 is child of 3, node 9 of 5).
+        let parents = [-1i32, 0, 0, 1, 1, 2, 2, 3, 3, 5, 8, 9];
+        let spec = fattn::TreeSpec::from_parents(&parents).unwrap();
+        let low_surv = [
+            1.0f32, 0.8, 0.2, 0.6, 0.1, 0.15, 0.05, 0.3, 0.1, 0.1, 0.05, 0.05,
+        ];
+        let high_surv = [
+            1.0f32, 0.9, 0.5, 0.8, 0.4, 0.5, 0.3, 0.7, 0.5, 0.4, 0.3, 0.2,
+        ];
+
+        for nth in [1usize, 4] {
+            let (plan, ws, pool) = load_test_parts(&path, nth);
+            let make_eng = || {
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: MAX_LANES,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )
+                .unwrap()
+            };
+
+            // Compute true greedy continuation from root=7 along 0 -> 1 -> 3 -> 8 -> 10
+            let ref_eng = make_eng();
+            for &t in &prefix {
+                ref_eng.step(&pool, t);
+            }
+            let g0 = ref_eng.step(&pool, 7);
+            let g1 = ref_eng.step(&pool, g0);
+            let g3 = ref_eng.step(&pool, g1);
+            let g8 = ref_eng.step(&pool, g3);
+
+            // Case 1: Path diverges at root (none of children 1,2 match g0) + low Wave-B entry prob
+            // -> Wave B MUST be skipped (active shrinks to 8), lanes 0..8 100% bit-exact!
+            let miss_toks = [
+                7u32,
+                (g0 + 1) % 64,
+                (g0 + 2) % 64,
+                5,
+                6,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+            ];
+            let eng_skip = make_eng();
+            for &t in &prefix {
+                eng_skip.step(&pool, t);
+            }
+            let (am_skip, act_skip) =
+                eng_skip.verify_with_survivals(&pool, &miss_toks, Some(&parents), &low_surv);
+            assert_eq!(act_skip, kernels_sys::VL_MAX_LANES);
+            for &dropped in &am_skip[act_skip..MAX_LANES] {
+                assert_eq!(dropped, u32::MAX);
+            }
+            let eng_ref = make_eng();
+            for &t in &prefix {
+                eng_ref.step(&pool, t);
+            }
+            let ref_all = eng_ref.verify_tree(&pool, &miss_toks, &parents);
+            for ln in 0..act_skip {
+                assert_eq!(
+                    am_skip[ln], ref_all[ln],
+                    "skip wave-A argmax mismatch ln={ln}"
+                );
+                assert!(
+                    same_bits(eng_skip.logits_lane(ln), eng_ref.logits_lane(ln)),
+                    "skip wave-A logits mismatch ln={ln}"
+                );
+            }
+
+            // Case 2: Path crosses into Wave B (0 -> 1 -> 3 -> 8 -> 10) with low Wave-B entry prob
+            // -> Wave B MUST execute (active == 12), ALL 12 lanes 100% bit-exact!
+            let hit_toks = [
+                7u32,
+                g0,
+                (g0 + 2) % 64,
+                g1,
+                6,
+                9,
+                10,
+                (g3 + 1) % 64,
+                g3,
+                13,
+                g8,
+                15,
+            ];
+            let eng_hit = make_eng();
+            for &t in &prefix {
+                eng_hit.step(&pool, t);
+            }
+            let (am_hit, act_hit) =
+                eng_hit.verify_with_survivals(&pool, &hit_toks, Some(&parents), &low_surv);
+            assert_eq!(act_hit, hit_toks.len());
+            let eng_ref2 = make_eng();
+            for &t in &prefix {
+                eng_ref2.step(&pool, t);
+            }
+            let ref_hit = eng_ref2.verify_tree(&pool, &hit_toks, &parents);
+            for ln in 0..hit_toks.len() {
+                assert_eq!(
+                    am_hit[ln], ref_hit[ln],
+                    "hit two-wave argmax mismatch ln={ln}"
+                );
+                assert!(
+                    same_bits(eng_hit.logits_lane(ln), eng_ref2.logits_lane(ln)),
+                    "hit two-wave logits mismatch ln={ln}"
+                );
+            }
+
+            // Case 3: High Wave-B entry prob (> 0.35) -> single-wave L2-chunked Head, all 12 lanes!
+            let eng_hi = make_eng();
+            for &t in &prefix {
+                eng_hi.step(&pool, t);
+            }
+            let (am_hi, act_hi) =
+                eng_hi.verify_with_survivals(&pool, &miss_toks, Some(&parents), &high_surv);
+            assert_eq!(act_hi, miss_toks.len());
+            for ln in 0..miss_toks.len() {
+                assert_eq!(am_hi[ln], ref_all[ln]);
+                assert!(same_bits(eng_hi.logits_lane(ln), eng_ref.logits_lane(ln)));
+            }
+            let _ = &spec;
         }
         std::fs::remove_dir_all(&dir).ok();
     }
