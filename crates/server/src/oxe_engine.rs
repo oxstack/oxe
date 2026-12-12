@@ -26,7 +26,7 @@ use model::engine::{
 };
 use model::mtp::{MtpDriver, MtpWeights};
 use model::weights::LoadOptions;
-use sched::DetachedPool;
+use sched::{DetachedPool, Team};
 use std::path::Path;
 use std::time::Duration;
 
@@ -339,6 +339,7 @@ impl OxeEngine {
             }),
             Err(_) => model::dflash::IndentReanchorTable::default(),
         };
+        let verify_nthreads = prefill_pool.as_ref().map_or(0, |p| p.nthreads());
         let (eng, mtp, mut dspark, mut dflash2, nanbeige_spec) = if let Some(src) = dflash_src {
             if is_dflash2_gguf(&src) {
                 let has_ext_lm = matches!(
@@ -368,7 +369,7 @@ impl OxeEngine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src.display().to_string());
                 mtp_id = Some(format!("dflash2:{fname}:{}:kv1", dmodel.quant.name()));
-                let mut eng = Core::with_options(
+                let mut eng = Core::with_options_and_verify_threads(
                     plan,
                     ws,
                     cfg,
@@ -377,14 +378,16 @@ impl OxeEngine {
                         mtp: None,
                         kv_type: None,
                     },
+                    verify_nthreads,
                 )?;
                 let drv = DFlash2Driver::new(&mut eng, dmodel, depth)?;
                 eprintln!(
-                    "oxe-server: DFlash2 speculative decoding on ({} layers, block {}, depth {}, lanes {}, causal={}, sw={}, vocab {}, sam={}, tree={}, 2block={}, taps {:?})",
+                    "oxe-server: DFlash2 speculative decoding on ({} layers, block {}, depth {}, lanes {}, verify_threads {}, causal={}, sw={}, vocab {}, sam={}, tree={}, 2block={}, taps {:?})",
                     drv.model.cfg.n_layer,
                     drv.model.cfg.block_size,
                     drv.depth,
                     verify_lanes,
+                    eng.verify_nthreads(),
                     drv.model.cfg.causal,
                     drv.model.cfg.sliding_window,
                     drv.model.vocab_desc(),
@@ -418,7 +421,7 @@ impl OxeEngine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src.display().to_string());
                 mtp_id = Some(format!("dspark:{fname}:{}:kv1", dmodel.quant.name()));
-                let mut eng = Core::with_options(
+                let mut eng = Core::with_options_and_verify_threads(
                     plan,
                     ws,
                     cfg,
@@ -427,14 +430,16 @@ impl OxeEngine {
                         mtp: None,
                         kv_type: None,
                     },
+                    verify_nthreads,
                 )?;
                 let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
                 eprintln!(
-                    "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, lanes {}, quant {}, markov {}, stop {}, sam={}, 2block={}, taps {:?})",
+                    "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, lanes {}, verify_threads {}, quant {}, markov {}, stop {}, sam={}, 2block={}, taps {:?})",
                     drv.model.cfg.n_layer,
                     drv.model.cfg.block_size,
                     drv.depth,
                     verify_lanes,
+                    eng.verify_nthreads(),
                     drv.model.quant.name(),
                     drv.model.markov_mode.name(),
                     drv.stop_policy_summary(),
@@ -452,7 +457,7 @@ impl OxeEngine {
             let max_sam = model::engine::MAX_LANES - 1;
             let loop1_d = depth.clamp(1, max_sam);
             depth = loop1_d;
-            let eng = Core::with_options(
+            let eng = Core::with_options_and_verify_threads(
                 plan,
                 ws,
                 cfg,
@@ -461,11 +466,12 @@ impl OxeEngine {
                     mtp: None,
                     kv_type: None,
                 },
+                verify_nthreads,
             )?;
             let drv = NanbeigeSpecDriver::new(plan.desc.n_embd, loop1_d, max_sam);
             eprintln!(
-                "oxe-server: Nanbeige zero-RAM lossless speculation on (sam={}, sam_max {}, loop1={}, loop1_depth {})",
-                drv.sam_enabled, drv.max_sam_depth, drv.loop1_enabled, drv.depth
+                "oxe-server: Nanbeige zero-RAM lossless speculation on (sam={}, sam_max {}, verify_threads {}, loop1={}, loop1_depth {})",
+                drv.sam_enabled, drv.max_sam_depth, eng.verify_nthreads(), drv.loop1_enabled, drv.depth
             );
             (eng, None, None, None, Some(drv))
         } else {
@@ -1068,9 +1074,10 @@ impl OxeEngine {
             d.copy_survivals
                 .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let (g, active) =
-                self.eng
-                    .verify_with_survivals(&self.pool, &vt[..n], None, &surv[..n]);
+            let vteam = Core::select_verify_team(&self.pool, self.prefill_pool.as_ref(), n);
+            let (g, active) = self
+                .eng
+                .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -1195,9 +1202,10 @@ impl OxeEngine {
             d.copy_survivals
                 .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let (g, active) =
-                self.eng
-                    .verify_with_survivals(&self.pool, &vt[..n], None, &surv[..n]);
+            let vteam = Core::select_verify_team(&self.pool, self.prefill_pool.as_ref(), n);
+            let (g, active) = self
+                .eng
+                .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -1320,9 +1328,10 @@ impl OxeEngine {
                 k,
                 &mut surv[..n],
             );
-            let (g, active) =
-                self.eng
-                    .verify_with_survivals(&self.pool, &vt[..n], None, &surv[..n]);
+            let vteam = Core::select_verify_team(&self.pool, self.prefill_pool.as_ref(), n);
+            let (g, active) = self
+                .eng
+                .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
             let relaxed = self.eng.relax_delta() > 0.0;
             let mut a = 0usize;
             while a < k && a + 1 < active {
@@ -1999,7 +2008,14 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
-            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
+            d.step_with_hints_and_verify_pool(
+                &self.eng,
+                &self.pool,
+                self.prefill_pool.as_ref(),
+                token,
+                &hint_refs,
+                &mut out,
+            );
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
@@ -2035,14 +2051,27 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
-            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
+            d.step_with_hints_and_verify_pool(
+                &self.eng,
+                &self.pool,
+                self.prefill_pool.as_ref(),
+                token,
+                &hint_refs,
+                &mut out,
+            );
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
                 .map(|&ln| self.eng.logits_lane(ln).to_vec())
                 .collect()
         } else if let Some(d) = &mut self.nanbeige_spec {
-            d.step(&self.eng, &self.pool, token, &mut out);
+            d.step_with_verify_pool(
+                &self.eng,
+                &self.pool,
+                self.prefill_pool.as_ref(),
+                token,
+                &mut out,
+            );
             (0..out.len())
                 .map(|i| self.eng.logits_lane(i).to_vec())
                 .collect()
@@ -2143,7 +2172,14 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
-            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
+            d.step_with_hints_and_verify_pool(
+                &self.eng,
+                &self.pool,
+                self.prefill_pool.as_ref(),
+                token,
+                &hint_refs,
+                &mut out,
+            );
         } else if let Some(d) = &mut self.dflash2 {
             let pending = d
                 .model
@@ -2174,9 +2210,22 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
-            d.step_with_hints(&self.eng, &self.pool, token, &hint_refs, &mut out);
+            d.step_with_hints_and_verify_pool(
+                &self.eng,
+                &self.pool,
+                self.prefill_pool.as_ref(),
+                token,
+                &hint_refs,
+                &mut out,
+            );
         } else if let Some(d) = &mut self.nanbeige_spec {
-            d.step(&self.eng, &self.pool, token, &mut out);
+            d.step_with_verify_pool(
+                &self.eng,
+                &self.pool,
+                self.prefill_pool.as_ref(),
+                token,
+                &mut out,
+            );
         } else if let Some(d) = &mut self.mtp {
             d.step(&self.eng, &self.pool, token, &mut out);
         }
@@ -2481,6 +2530,7 @@ HugePages_Total:       0
         let s = model::engine::FastModeV2Config::strict();
         assert_eq!(s.relax_delta, 0.0);
         assert_eq!(s.fast_max_mid_chunks, 0);
+        assert!(!s.npu_verify);
         assert!(!s.fast_loop1_cascade);
 
         let f = model::engine::FastModeV2Config::fast();
@@ -2495,7 +2545,8 @@ HugePages_Total:       0
             (3, 2, 8, 6)
         );
         assert_eq!(f.fast_max_mid_chunks, 2);
-        assert!(!f.fast_loop1_cascade);
+        assert!(f.npu_verify);
+        assert!(f.fast_loop1_cascade);
 
         let t = model::engine::FastModeV2Config::turbo();
         assert!(t.relax_delta > f.relax_delta);
@@ -2509,7 +2560,8 @@ HugePages_Total:       0
             (3, 2, 6, 6)
         );
         assert_eq!(t.fast_max_mid_chunks, 1);
-        assert!(!t.fast_loop1_cascade);
+        assert!(t.npu_verify);
+        assert!(t.fast_loop1_cascade);
 
         // Verify `:fast` live SAM min_match = 3 triggers a 3-token suffix match while strict (5) skips!
         use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};

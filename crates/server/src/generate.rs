@@ -5015,9 +5015,9 @@ mod v055_ttft_tests {
         assert_eq!(fc.qsa_top_k, 512);
         assert_eq!(fc.fattn_mid_chunks, 2);
         assert_eq!(fc.fast_vocab_cap, 0);
-        assert!(!fc.loop1_cascade);
+        assert!(fc.loop1_cascade);
         assert!(!fc.loop1_deferred);
-        assert!(!fc.npu_verify);
+        assert!(fc.npu_verify);
         assert!(!fc.turbo);
 
         let tc = FastConfig::default_turbo();
@@ -5031,9 +5031,9 @@ mod v055_ttft_tests {
         assert_eq!(tc.qsa_top_k, 256);
         assert_eq!(tc.fattn_mid_chunks, 1);
         assert_eq!(tc.fast_vocab_cap, 0);
-        assert!(!tc.loop1_cascade);
+        assert!(tc.loop1_cascade);
         assert!(!tc.loop1_deferred);
-        assert!(!tc.npu_verify);
+        assert!(tc.npu_verify);
         assert!(tc.turbo);
 
         let m_turbo = FastMode::Turbo(tc);

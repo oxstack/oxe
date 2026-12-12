@@ -7402,6 +7402,7 @@ impl Prefill {
         n: usize,
         k: usize,
         ff: usize,
+        fast_swiglu: bool,
         xn_row: impl Fn(usize) -> *const f32,
         x1_row: impl Fn(usize) -> *const f32,
         x2_row: impl Fn(usize) -> *mut f32,
@@ -7526,10 +7527,77 @@ impl Prefill {
         if fl_gu.o_a != ff || fl_gu.o_b != ff || lin_d.k != ff || lin_d.o != k {
             return false;
         }
-        // Keep `verify_dense_ffn` on the exact unfused `gate_up -> CPU f32 SwiGLU -> down` path
-        // (unpacking interleaved `[g_j, u_j]` tiles transparently below!) so strict speculative
-        // decode maintains 100% bit-exact SHA-256 parity against plain CPU `T=1` decode (`f32::exp`),
-        // while ALL prefills (`pf_dense_ffn` / `pf_layer_dual`) run full-speed W9-3 `OXN_GF_SWIGLU`.
+        // Fast path B1 (v0.5.15 Track 4 `:fast`/`:turbo`): W9-3 chained `OXN_GF_SWIGLU -> down`
+        // in ONE single `OXN_OP_BATCH` ioctl, eliminating 44 extra FastRPC round-trips and 44 CPU
+        // SwiGLU unpack/repack passes per Nanbeige verify step! Strict `OXE_NPU_VERIFY=1`
+        // (`fast_swiglu == false`) stays on Fast path B2 (`f32::exp` CPU SwiGLU) for exactness.
+        if fast_swiglu
+            && self.swiglu_supported
+            && fl_gu.swiglu_interleaved
+            && swiglu_down_blobs_ok(&fl_gu.lin, lin_d)
+            && self.fits_swiglu_down_staging(&fl_gu.lin, lin_d, n)
+        {
+            if let Some(out_buf) = self.pd_usage.out_buf(fl_gu.lin.session) {
+                let res = (|| -> Result<(), String> {
+                    let n_pad = (n + 31) & !31;
+                    let nchunks = lin_d.k / lin_d.kc;
+                    let mid_off = (n_pad * lin_d.o * 2 * nchunks + 127) & !127;
+                    let mid_act = NpuAct::from_raw_prepacked_at(
+                        out_buf,
+                        mid_off as u32,
+                        fl_gu.lin.session,
+                        n,
+                        lin_d.k,
+                        lin_d.kc,
+                    )?;
+                    let act = self.ctx.act_zero_pad(
+                        fl_gu.lin.session,
+                        0,
+                        n,
+                        fl_gu.lin.k,
+                        fl_gu.lin.kc,
+                    )?;
+                    for ln in 0..n {
+                        let row = std::slice::from_raw_parts(xn_row(ln), fl_gu.lin.k);
+                        if !act.put_checked(ln, 0, row) {
+                            return Err("npu verify swiglu ffn: nonfinite/fp16-range input".into());
+                        }
+                    }
+                    let no = self
+                        .ctx
+                        .run_swiglu_and_down(&fl_gu.lin, lin_d, &act, &mid_act)?;
+                    sc.x.resize(n * k, 0.0);
+                    for ln in 0..n {
+                        if !no.row_checked(ln, 0, &mut sc.x[ln * k..(ln + 1) * k]) {
+                            return Err("npu verify swiglu ffn: nonfinite output".into());
+                        }
+                    }
+                    for ln in 0..n {
+                        add_f32_slice(sc.x.as_ptr().add(ln * k), x1_row(ln), x2_row(ln), k);
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        sc.ok = true;
+                        self.calls.fetch_add(1, Ordering::Relaxed);
+                        self.rows.fetch_add((2 * n) as u64, Ordering::Relaxed);
+                        self.gemm_flops
+                            .fetch_add(6 * n as u64 * k as u64 * ff as u64, Ordering::Relaxed);
+                        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                        self.verify_calls.fetch_add(2, Ordering::Relaxed);
+                        return true;
+                    }
+                    Err(e) => {
+                        self.latch_error(e);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Fast path B2: unfused `gate_up -> CPU f32 SwiGLU -> down` (unpacking interleaved
+        // `[g_j, u_j]` tiles transparently below) so strict `OXE_NPU_VERIFY=1` matches CPU `f32::exp`.
         let res = (|| -> Result<u64, String> {
             let mut bcalls = 0u64;
             sc.ffn_g.resize(n * (2 * ff), 0.0);
