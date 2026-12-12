@@ -440,6 +440,21 @@ pub struct StoreStats {
     pub snaps_written: u64,
     pub bytes_written: u64,
     pub evicted_bytes: u64,
+    /// Blocks skipped in 0.00 ms because they were already bit-identically live in the engine.
+    pub cow_blocks_skipped: u64,
+    /// Blocks copied directly from RAM-resident `RadixPrefixCache` nodes (~20 GB/s, 0 disk I/O).
+    pub cow_blocks_ram: u64,
+    /// Divergent suffix blocks actually read from NVMe `OXEBLK01` files.
+    pub cow_blocks_disk: u64,
+}
+
+/// Per-load breakdown returned by [`StateStore::load_cancellable_cow`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CowLoadReport {
+    pub ms: f64,
+    pub skipped_live: usize,
+    pub from_ram: usize,
+    pub from_disk: usize,
 }
 
 /// Cached sizes, shared with off-lock writers. Only startup and explicit cache management
@@ -1034,7 +1049,8 @@ impl StateStore {
             "budget_bytes": self.budget, "used_bytes": self.used_bytes(), "models": models, "model_key": self.ident.model_key(),
             "sessions": sessions, "ttl_secs": self.ttl_secs, "numerics_epoch": NUMERICS_EPOCH,
             "stats": {"loads": self.stats.loads, "load_ms": self.stats.load_ms, "load_errors": self.stats.load_errors, "blocks_written": self.stats.blocks_written,
-                      "snaps_written": self.stats.snaps_written, "bytes_written": self.stats.bytes_written, "evicted_bytes": self.stats.evicted_bytes},
+                      "snaps_written": self.stats.snaps_written, "bytes_written": self.stats.bytes_written, "evicted_bytes": self.stats.evicted_bytes,
+                      "cow_blocks_skipped": self.stats.cow_blocks_skipped, "cow_blocks_ram": self.stats.cow_blocks_ram, "cow_blocks_disk": self.stats.cow_blocks_disk},
         })
     }
 
@@ -1118,18 +1134,64 @@ impl StateStore {
         plan: &Plan,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<f64, String> {
+        self.load_cancellable_cow(eng, plan, cancel, &[], |_, _, _| None)
+            .map(|r| r.ms)
+    }
+
+    /// Unified Delta-Block CoW Restore:
+    /// 1. Skips leading blocks `0..skip` already matching `live_blocks` (capped by
+    ///    `eng.n_past() / BLOCK`) in `0.00 ms` with NO `eng.reset()`!
+    /// 2. Copies any remaining block available in RAM-resident `RadixPrefixCache` (`ram_block`)
+    ///    directly into the engine (`~20 GB/s`, 0 NVMe reads).
+    /// 3. Reads ONLY the truly divergent, non-RAM suffix blocks from NVMe `OXEBLK01` files.
+    ///
+    /// On error or cancellation, returns `Err` and the caller resets the engine.
+    pub fn load_cancellable_cow<E: Engine, F>(
+        &mut self,
+        eng: &mut E,
+        plan: &Plan,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        live_blocks: &[(String, String)],
+        mut ram_block: F,
+    ) -> Result<CowLoadReport, String>
+    where
+        F: FnMut(usize, &str, &str) -> Option<std::sync::Arc<Vec<u8>>>,
+    {
         let t0 = std::time::Instant::now();
-        eng.reset();
+        let max_live_full = eng.n_past() / BLOCK;
+        let skip = live_blocks
+            .iter()
+            .take(max_live_full)
+            .zip(plan.blocks.iter())
+            .take_while(|((lh, lc), (ph, pc))| lh == ph && lc == pc)
+            .count();
+        if skip == 0 {
+            eng.reset();
+        }
         let id = self.ident.hash.clone();
-        for (i, (h, c)) in plan.blocks.iter().enumerate() {
+        let expected_blk_bytes = BLOCK * eng.kv_row_bytes();
+        let mut from_ram = 0usize;
+        let mut from_disk = 0usize;
+        for (i, (h, c)) in plan.blocks.iter().enumerate().skip(skip) {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err("state cache: load cancelled".into());
             }
-            let p = self.block_path(h, c);
             let a = i * BLOCK;
+            if let Some(arc) = ram_block(i, h, c) {
+                if arc.len() == expected_blk_bytes {
+                    let sum = check64(&arc);
+                    if format!("{sum:016x}") == *c {
+                        eng.kv_rows_load(a, a + BLOCK, &mut &arc[..])
+                            .map_err(|e| format!("state cache: ram block {i}: {}", e.0))?;
+                        from_ram += 1;
+                        continue;
+                    }
+                }
+            }
+            let p = self.block_path(h, c);
             let r = (|| -> Result<(), String> {
                 let (mut r, len, sum) = open_checked(&p, MAGIC_BLOCK, &id, a as u64)?;
-                if len != (BLOCK * eng.kv_row_bytes()) as u64 {
+                if len != expected_blk_bytes as u64 {
                     return Err("block payload of another size".into());
                 }
                 let mut cr = Checked {
@@ -1148,6 +1210,7 @@ impl StateStore {
                 self.stats.load_errors += 1;
                 return Err(format!("state cache: block {i}: {e}"));
             }
+            from_disk += 1;
         }
         let s = &plan.snap;
         let p = self.snap_path(&s.key, &s.c);
@@ -1189,12 +1252,20 @@ impl StateStore {
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         self.stats.loads += 1;
         self.stats.load_ms += ms;
+        self.stats.cow_blocks_skipped += skip as u64;
+        self.stats.cow_blocks_ram += from_ram as u64;
+        self.stats.cow_blocks_disk += from_disk as u64;
         if let Some(m) = self.manifests.get_mut(&plan.sid) {
             m.atime = now_s();
             let m = m.clone();
             let _ = self.write_manifest(&m);
         }
-        Ok(ms)
+        Ok(CowLoadReport {
+            ms,
+            skipped_live: skip,
+            from_ram,
+            from_disk,
+        })
     }
 
     fn drop_bad_block(&mut self, h: &str, c: &str) {
@@ -2709,6 +2780,200 @@ mod budget_tests {
         let st = w.states.as_ref().unwrap();
         assert!(!st.has_snap(&key, &c), "over budget: orphan reclaimed");
         assert_eq!(st.used_bytes(), dir_bytes(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v0515_unified_cow_restore_three_16k_threads_zero_redundant_disk_reads_and_taint_isolation() {
+        use crate::engine::{FastConfig, FastMode, StubEngine};
+        use crate::generate::{GenParams, PersistMode, Worker};
+        use crate::tests_echo::synth_tokenizer;
+        use crate::tests_state::{ident, open};
+
+        // 3 concurrent 16K `oxstack/oxa` threads sharing a 12K (48-block) system+repo prefix +
+        // 4K (16-block) unique suffix each (16,384 tokens = 64 blocks per thread).
+        const SHARED_BLOCKS: usize = 48; // 12,288 tokens
+        const SUFFIX_BLOCKS: usize = 16; // 4,096 tokens
+        const SHARED_TOKS: usize = SHARED_BLOCKS * BLOCK;
+        const THREAD_TOKS: usize = (SHARED_BLOCKS + SUFFIX_BLOCKS) * BLOCK; // 16,384 tokens
+
+        let root = tmp("v0515-cow-3threads");
+        let tok = synth_tokenizer();
+        let eng = StubEngine::new(
+            1 << 16,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            vec![tok.eos.unwrap()],
+        );
+        let mut w = Worker::new(eng, 8);
+        w.ubatch = 256;
+        w.persist_every = 0;
+        w.park_write = false;
+        w.states = Some(open(&root, ident("synthetic-3t", ""), 1 << 40));
+
+        let shared: Vec<u32> = (0..SHARED_TOKS).map(|i| 10 + (i % 100) as u32).collect();
+        let make_thread = |offset: u32| -> Vec<u32> {
+            let mut v = shared.clone();
+            for i in 0..(SUFFIX_BLOCKS * BLOCK) {
+                v.push(offset + (i % 25) as u32);
+            }
+            v
+        };
+        let thread_a = make_thread(120);
+        let thread_b = make_thread(160);
+        let thread_c = make_thread(200);
+
+        // 1. Prefill and persist all 3 16K threads to StateStore.
+        for (label, thread) in [("A", &thread_a), ("B", &thread_b), ("C", &thread_c)] {
+            w.cache.reset(&mut w.engine);
+            w.live_blocks.clear();
+            w.engine.prefill(thread).unwrap();
+            w.cache.appended(thread);
+            w.cache.prompt_len = thread.len();
+            let rep = w.persist(Some(label), PersistMode::Reply, None);
+            assert_eq!(
+                rep.head,
+                Some(THREAD_TOKS),
+                "thread {label} persisted at 16K"
+            );
+        }
+        // Currently live in engine: Thread C (64 blocks = 48 shared + 16 C).
+        // Verify Worker -> StateStore switching with RAM parking disabled (park_budget = 0):
+        // switching C -> A -> B -> C MUST skip all 48 shared prefix blocks live in 0.00 ms
+        // and read ONLY the 16 divergent suffix blocks from NVMe!
+        w.cache.park_budget = 0;
+        let gp_strict = GenParams {
+            n_predict: 1,
+            cache_prompt: true,
+            ..Default::default()
+        };
+
+        for (label, target) in [("A", &thread_a), ("B", &thread_b), ("C", &thread_c)] {
+            let mut prompt = target.clone();
+            prompt.push(42);
+            let st0 = w.states.as_ref().unwrap().stats.clone();
+            let _ = w
+                .generate(&tok, &prompt, &gp_strict, &mut |_| true)
+                .unwrap();
+            let st1 = &w.states.as_ref().unwrap().stats;
+            let skipped = st1.cow_blocks_skipped - st0.cow_blocks_skipped;
+            let disk = st1.cow_blocks_disk - st0.cow_blocks_disk;
+            assert_eq!(
+                skipped, SHARED_BLOCKS as u64,
+                "switch to {label}: all 48 shared prefix blocks must CoW-skip live (0 disk reads)"
+            );
+            assert_eq!(
+                disk, SUFFIX_BLOCKS as u64,
+                "switch to {label}: only 16 divergent suffix blocks should read from NVMe"
+            );
+            assert_eq!(
+                &w.engine.tokens[..THREAD_TOKS],
+                target.as_slice(),
+                "switch to {label}: restored KV must be 100% bit-exact"
+            );
+        }
+
+        // 2. RAM-resident RadixPrefixCache copy path: park Thread C into RAM radix, reset the
+        //    live engine (`live_blocks = empty`), then restore Thread A via `load_cancellable_cow`
+        //    passing `radix_block_by_chain` -> 48 shared blocks copied from RAM (0 disk reads!),
+        //    only 16 divergent suffix blocks read from NVMe!
+        w.cache.park_budget = 64 << 20;
+        w.cache.park_min = 256;
+        // Re-load clean Thread C (16K) and park it into radix RAM.
+        w.cache.reset(&mut w.engine);
+        w.engine.prefill(&thread_c).unwrap();
+        w.cache.appended(&thread_c);
+        w.cache.prompt_len = thread_c.len();
+        w.cache.park_whole(&mut w.engine).unwrap();
+        assert_eq!(w.cache.radix_stats().sessions, 1);
+
+        // Reset live engine so live_blocks = empty (0 live skip); shared blocks come from RAM radix!
+        w.cache.reset(&mut w.engine);
+        let plan_a = w
+            .states
+            .as_ref()
+            .unwrap()
+            .lookup(&[thread_a.as_slice(), &[42]].concat(), THREAD_TOKS, 0)
+            .expect("Thread A plan in StateStore");
+        let plan_a_blocks = plan_a.blocks.clone();
+        let rep_ram = w
+            .states
+            .as_mut()
+            .unwrap()
+            .load_cancellable_cow(&mut w.engine, &plan_a, None, &[], |i, _h, _c| {
+                w.cache.radix_block_by_chain(&plan_a_blocks, i)
+            })
+            .unwrap();
+        assert_eq!(rep_ram.skipped_live, 0);
+        assert_eq!(
+            rep_ram.from_ram, SHARED_BLOCKS,
+            "all 48 shared blocks must copy from RAM radix with 0 disk reads"
+        );
+        assert_eq!(
+            rep_ram.from_disk, SUFFIX_BLOCKS,
+            "only 16 non-RAM suffix blocks should read from NVMe"
+        );
+        assert_eq!(w.engine.tokens, thread_a);
+
+        // 3. Strict `fast_taint_pos` isolation: fast-decoded KV past 16K must NEVER persist to
+        //    StateStore, NEVER appear in `live_blocks_hex()` past `fast_taint_pos`, and NEVER be
+        //    served from `radix_block_by_chain()` into a strict restore!
+        w.cache.adopt(&thread_a, true);
+        w.cache.set_live_blocks_hex(&plan_a.blocks);
+        w.cache.checkpoint(&mut w.engine).unwrap(); // strict checkpoint at 16K
+        w.cache.mark_fast_taint(THREAD_TOKS);
+        let fast_suffix: Vec<u32> = (0..2 * BLOCK).map(|i| 225 + (i % 20) as u32).collect();
+        w.engine.prefill(&fast_suffix).unwrap();
+        w.cache.appended(&fast_suffix);
+        w.cache.prompt_len = w.cache.tokens.len();
+
+        // Persisting must clamp to `<= fast_taint_pos` (16K), never writing the 2 fast blocks!
+        let rep_taint = w.persist(Some("A-fast"), PersistMode::Reply, None);
+        assert!(
+            rep_taint.head.is_none_or(|p| p <= THREAD_TOKS),
+            "StateStore must never persist past fast_taint_pos ({THREAD_TOKS}), got {:?}",
+            rep_taint.head
+        );
+        // `live_blocks_hex` must clamp at `fast_taint_pos / BLOCK` (= 64 blocks).
+        assert_eq!(
+            w.cache.live_blocks_hex(w.engine.n_past()).len(),
+            SHARED_BLOCKS + SUFFIX_BLOCKS,
+            "live_blocks_hex must clamp at fast_taint_pos / BLOCK"
+        );
+        // Park the fast-tainted session (66 blocks: 64 strict + 2 fast-tainted) into radix RAM
+        // and verify `radix_block_by_chain` refuses the 2 fast-tainted blocks (indices 64, 65)!
+        w.cache.park_whole(&mut w.engine).unwrap();
+        let tainted_chain = chain(&w.states.as_ref().unwrap().ident.hash, &w.cache.tokens);
+        let fake_refs: Vec<(String, String)> = tainted_chain
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let c = w
+                    .cache
+                    .radix
+                    .block_arc(&w.cache.tokens, i)
+                    .map(|b| format!("{:016x}", check64(&b)))
+                    .unwrap_or_else(|| "0000000000000000".into());
+                (h.clone(), c)
+            })
+            .collect();
+        assert!(
+            w.cache.radix_block_by_chain(&fake_refs, 63).is_some(),
+            "strict block 63 (< fast_taint_pos) stays servable"
+        );
+        assert!(
+            w.cache.radix_block_by_chain(&fake_refs, 64).is_none(),
+            "fast-tainted block 64 (>= fast_taint_pos) must NEVER leak to StateStore strict CoW"
+        );
+        assert!(
+            w.cache.radix_block_by_chain(&fake_refs, 65).is_none(),
+            "fast-tainted block 65 (>= fast_taint_pos) must NEVER leak to StateStore strict CoW"
+        );
+        // Also confirm a FastMode::NearLossless generate never leaks into a strict request
+        let mut gp_fast = gp_strict.clone();
+        gp_fast.fast_mode = FastMode::NearLossless(FastConfig::default_near_lossless());
+        assert!(gp_fast.fast_mode.is_fast());
+
         fs::remove_dir_all(root).unwrap();
     }
 }

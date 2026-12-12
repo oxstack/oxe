@@ -35,10 +35,11 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 pub mod fattn;
 mod kv8;
+pub mod long_ctx;
 pub mod pfattn;
 mod prefill;
 use kv8::Kv8Scratch;
@@ -982,6 +983,14 @@ pub struct Engine<'a> {
     fast_max_mid_chunks: usize,
     /// v0.5.11 zero-RAM draft hot-vocab prefix slice cap (`0` = full static slice).
     fast_vocab_cap: usize,
+    /// v0.5.15 Rank #6 DuoAttention per-(layer, kv_head) Retrieval vs Streaming head mask
+    /// (opt-in via `OXE_DUO_ATTN` or [`Engine::set_duo_mask`]; strictly ignored in `:strict`).
+    duo_mask: Option<long_ctx::DuoAttentionMask>,
+    /// v0.5.15 Rank #6 Quest `4×64` sub-page bounding-box index (lazily allocated ONLY when
+    /// `:fast` / `:turbo` runs at `pos0 >= 4096` with `KvType::KV8`; `0 B` in `:strict`).
+    quest_index: RwLock<Option<long_ctx::QuestEngineIndex>>,
+    quest_synced_pos: AtomicUsize,
+    quest_synced_gen: AtomicU64,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
     cand_val: [AtomicU32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
@@ -1987,6 +1996,10 @@ impl<'a> Engine<'a> {
             loop1_skip_head_gap: 0.0,
             fast_max_mid_chunks: 0,
             fast_vocab_cap: 0,
+            duo_mask: long_ctx::DuoAttentionMask::from_env(n_att, d.n_head_kv),
+            quest_index: RwLock::new(None),
+            quest_synced_pos: AtomicUsize::new(0),
+            quest_synced_gen: AtomicU64::new(u64::MAX),
             cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             mtp,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
@@ -2071,6 +2084,49 @@ impl<'a> Engine<'a> {
             };
         self.fast_max_mid_chunks = cfg.fast_max_mid_chunks;
         self.fast_vocab_cap = cfg.fast_vocab_cap;
+    }
+
+    /// Attach or clear a calibrated [`long_ctx::DuoAttentionMask`] (active ONLY in `:fast` /
+    /// `:turbo`; `:strict` always treats 100% of heads as full retrieval).
+    pub fn set_duo_mask(&mut self, mask: Option<long_ctx::DuoAttentionMask>) {
+        self.duo_mask = mask;
+    }
+
+    /// Current optional DuoAttention head mask.
+    pub fn duo_mask(&self) -> Option<&long_ctx::DuoAttentionMask> {
+        self.duo_mask.as_ref()
+    }
+
+    /// Lazily allocate and incrementally sync the Quest `4×64` sub-page bounding-box index up to
+    /// `pos` when `:fast` / `:turbo` sparse Q8_0 attention is active (`0 B` and `0 ns` in `:strict`).
+    fn sync_quest_index_if_fast(&self, pos: usize) {
+        if self.fast_max_mid_chunks == 0 || self.kv != KvType::KV8 || pos < 4096 || self.n_att == 0
+        {
+            return;
+        }
+        let gen = self.kv_gen.load(Acquire);
+        if self.quest_synced_pos.load(Relaxed) == pos && self.quest_synced_gen.load(Relaxed) == gen
+        {
+            return;
+        }
+        let mut guard = self.quest_index.write().expect("quest_index lock");
+        let idx = guard.get_or_insert_with(|| {
+            long_ctx::QuestEngineIndex::new(
+                self.n_att,
+                self.plan.desc.n_head_kv,
+                self.plan.desc.head_dim,
+                self.n_ctx,
+            )
+        });
+        // SAFETY: called on the owner thread before `pool.run_job`; `kcache8` rows `< pos` are
+        // complete and read-only.
+        unsafe {
+            idx.sync_all_q8(pos, gen, self.n_ctx, |ai| {
+                self.kcache8.ptr_at(self.k8row(ai, 0, 0))
+            });
+        }
+        self.quest_synced_pos.store(pos, Relaxed);
+        self.quest_synced_gen.store(gen, Release);
     }
 
     /// Set the packed 2-bit per-token lock tier table (4 tokens/byte, 64 KiB for 256K vocab):
@@ -4048,6 +4104,7 @@ impl<'a> Engine<'a> {
             self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
         }
         self.reset_cand_vals();
+        self.sync_quest_index_if_fast(pos);
         let run = Run {
             phases: &self.plan.phases,
             toks: tokens,
@@ -4182,6 +4239,7 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
+        self.sync_quest_index_if_fast(pos);
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases: &self.plan.phases,
@@ -6513,13 +6571,19 @@ impl<'a> Engine<'a> {
         }
         if self.fused_at(last, nl) {
             if qkv_row_split {
-                let nch = ((last + 1).div_ceil(32) * 32).div_ceil(self.attn_fused_ch);
-                let items = nkv * nch;
-                let it0 = items * tid / nth;
-                let it1 = items * (tid + 1) / nth;
-                if it0 < it1 {
-                    for kvh in (it0 / nch)..=((it1 - 1) / nch) {
+                if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
+                    for kvh in 0..nkv {
                         self.pack_q_local_kvh(tss, l, kvh, &qheads);
+                    }
+                } else {
+                    let nch = ((last + 1).div_ceil(32) * 32).div_ceil(self.attn_fused_ch);
+                    let items = nkv * nch;
+                    let it0 = items * tid / nth;
+                    let it1 = items * (tid + 1) / nth;
+                    if it0 < it1 {
+                        for kvh in (it0 / nch)..=((it1 - 1) / nch) {
+                            self.pack_q_local_kvh(tss, l, kvh, &qheads);
+                        }
                     }
                 }
             }
@@ -7281,18 +7345,40 @@ impl<'a> Engine<'a> {
             // SAFETY: cached K/V rows < pos0 complete and read-only; local K rows and vraw complete
             // and read-only; aq8 complete (AttnQkv barrier or local prologue); partial slots
             // disjoint per thread; after the single internal barrier every partial and agate are complete.
-            unsafe {
-                fa.chunks_stats_tree(tid, nth, &mut ts0.fa, self.att_stats.as_ref(), tree);
+            let duo_layer = if self.fast_max_mid_chunks > 0 {
+                self.duo_mask.as_ref().map(|m| m.layer_mask(ai))
+            } else {
+                None
+            };
+            if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
+                let q_guard = self.quest_index.read().expect("quest_index read");
+                let quest_layer = q_guard.as_ref().map(|q| q.layer(ai));
+                unsafe {
+                    fa.chunks_stats_tree_long_ctx(
+                        tid,
+                        nth,
+                        &mut ts0.fa,
+                        self.att_stats.as_ref(),
+                        tree,
+                        fa.effective_pv_mode(),
+                        quest_layer,
+                        duo_layer,
+                    );
+                }
+            } else {
+                unsafe {
+                    fa.chunks_stats_tree(tid, nth, &mut ts0.fa, self.att_stats.as_ref(), tree);
+                }
             }
             self.ibar(ctx);
             if let Some(out_rows) = fused_out_rows {
                 unsafe {
-                    fa.merge_all_1lane(&mut ts0.fa, &mut ts0.o_local);
+                    fa.merge_all_1lane_long_ctx(&mut ts0.fa, &mut ts0.o_local, duo_layer);
                 }
                 self.mixer_out_1lane_from_local(ts0, l, out_rows);
             } else {
                 unsafe {
-                    fa.merge_tree(tid, nth, &mut ts0.fa, tree);
+                    fa.merge_tree_long_ctx(tid, nth, &mut ts0.fa, tree, duo_layer);
                 }
             }
             return;

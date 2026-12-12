@@ -1608,16 +1608,34 @@ impl<E: Engine> Worker<E> {
             else {
                 return n_cached;
             };
-            match st.load(&mut self.engine, &plan) {
-                Ok(ms) => {
+            let live_blocks = self.cache.live_blocks_hex(self.engine.n_past());
+            let plan_blocks = plan.blocks.clone();
+            match st.load_cancellable_cow(
+                &mut self.engine,
+                &plan,
+                None,
+                &live_blocks,
+                |i, _h, _c| self.cache.radix_block_by_chain(&plan_blocks, i),
+            ) {
+                Ok(rep) => {
                     let pos = plan.snap.pos;
-                    eprintln!("oxe-server: state cache: resumed {pos} tokens ({} blocks + {} snapshot) in {ms:.0} ms", plan.blocks.len(), plan.snap.class);
+                    eprintln!(
+                        "oxe-server: state cache: resumed {pos} tokens ({} blocks [live_skip={} ram={} disk={}] + {} snapshot) in {:.0} ms",
+                        plan.blocks.len(),
+                        rep.skipped_live,
+                        rep.from_ram,
+                        rep.from_disk,
+                        plan.snap.class,
+                        rep.ms
+                    );
                     if let Some(scope) = sam_scope {
                         scope.observe_tokens(&prompt[..pos]);
                     }
                     self.cache.adopt(&prompt[..pos], plan.snap.clean);
                     self.cache.last_src = "state";
                     self.live_blocks = plan.blocks.clone();
+                    self.cache.set_live_blocks_hex(&plan.blocks);
+                    self.cache.attach_disk_refs(&prompt[..pos], &plan.blocks);
                     self.cache.low_water = pos;
                     return pos;
                 }
@@ -1756,6 +1774,7 @@ impl<E: Engine> Worker<E> {
         }
         self.cache.low_water = n;
         self.cache.set_radix_identity(st.ident.hash.clone());
+        self.cache.set_live_blocks_hex(&self.live_blocks);
         self.cache.attach_disk_refs(&tokens, &self.live_blocks);
         let now = crate::state_store::now_s();
         let (sid, absorbed, prev, kept0) =
@@ -2153,6 +2172,7 @@ impl<E: Engine> Worker<E> {
         rep.sid = Some(s.manifest.sid.clone());
         if self.cache.epoch == s.epoch && self.cache.tokens.len() == s.n {
             self.live_blocks = s.manifest.blocks.clone();
+            self.cache.set_live_blocks_hex(&self.live_blocks);
             self.cache.low_water = s.n;
             self.persisted_head = Some(s.head_key.clone());
             self.state_dirty = false;
@@ -2530,6 +2550,7 @@ impl<E: Engine> Worker<E> {
         }
         self.cache.adopt(&prompt[..pos], pre.plan.snap.clean);
         self.live_blocks = pre.plan.blocks.clone();
+        self.cache.set_live_blocks_hex(&pre.plan.blocks);
         self.cache.low_water = pos;
         eprintln!(
             "oxe-server: state cache: the preloaded state ({pos} tokens) continues in this request"
@@ -2727,12 +2748,49 @@ impl<E: Engine> Worker<E> {
         if p.cache_prompt {
             self.park_large_for(prompt, p.fast_mode.is_fast());
         }
-        let mut n_cached = self.cache.prepare_for(
-            &mut self.engine,
-            prompt,
-            p.cache_prompt,
-            p.fast_mode.is_fast(),
-        )?;
+        // Unified Radix<->StateStore delta-block CoW: if `prepare_for` would reset the live
+        // engine to 0, check whether `StateStore` is about to restore a plan sharing live prefix
+        // blocks. If so, park the outgoing session WITHOUT calling `eng.reset()` so
+        // `load_cancellable_cow` skips the shared leading blocks in 0.00 ms!
+        let mut deferred_reset = false;
+        let mut pre_plan: Option<(Vec<RestoreSrc>, Option<crate::state_store::Plan>)> = None;
+        let mut n_cached = if p.cache_prompt
+            && self.engine.kv_row_bytes() > 0
+            && self.states.as_ref().is_some_and(|s| s.budget > 0)
+            && self
+                .cache
+                .would_reset_live(&self.engine, prompt, p.fast_mode.is_fast())
+        {
+            let live_hex = self.cache.live_blocks_hex(self.engine.n_past());
+            let (order, sp) = self.plan_restore_with_state(prompt, 0);
+            let cow_shared = order.first() == Some(&RestoreSrc::State)
+                && sp.as_ref().is_some_and(|pl| {
+                    live_hex
+                        .first()
+                        .zip(pl.blocks.first())
+                        .is_some_and(|(a, b)| a == b)
+                });
+            if cow_shared {
+                self.cache.park_for_cow_restore(&mut self.engine)?;
+                deferred_reset = true;
+                pre_plan = Some((order, sp));
+                0
+            } else {
+                self.cache.prepare_for(
+                    &mut self.engine,
+                    prompt,
+                    p.cache_prompt,
+                    p.fast_mode.is_fast(),
+                )?
+            }
+        } else {
+            self.cache.prepare_for(
+                &mut self.engine,
+                prompt,
+                p.cache_prompt,
+                p.fast_mode.is_fast(),
+            )?
+        };
         self.last_first_user = p.first_user;
         if pre.is_some() && n_cached > 0 {
             self.cache.last_src = "preload";
@@ -2749,7 +2807,9 @@ impl<E: Engine> Worker<E> {
             // segmented store's deepest snapshot, the legacy session cache, the prefix store) is
             // priced as restore time + recompute of what is left; the cheapest one is restored. A
             // failed restore falls back to the next candidate.
-            let (order, mut state_plan) = self.plan_restore_with_state(prompt, n_cached);
+            let (order, mut state_plan) = pre_plan
+                .take()
+                .unwrap_or_else(|| self.plan_restore_with_state(prompt, n_cached));
             for src in order {
                 let before = n_cached;
                 n_cached = match src {
@@ -2760,16 +2820,31 @@ impl<E: Engine> Worker<E> {
                         state_plan.take(),
                     ),
                     RestoreSrc::Session => {
+                        if deferred_reset {
+                            self.cache.reset(&mut self.engine);
+                            self.live_blocks.clear();
+                            deferred_reset = false;
+                        }
                         self.load_stored(true, prompt, n_cached, p.sam_scope.as_ref())
                     }
                     RestoreSrc::Prefix => {
+                        if deferred_reset {
+                            self.cache.reset(&mut self.engine);
+                            self.live_blocks.clear();
+                            deferred_reset = false;
+                        }
                         self.load_stored(false, prompt, n_cached, p.sam_scope.as_ref())
                     }
                 };
                 self.restores += 1;
                 if n_cached > before {
+                    deferred_reset = false;
                     break; // restored: no second restore on top
                 }
+            }
+            if deferred_reset {
+                self.cache.reset(&mut self.engine);
+                self.live_blocks.clear();
             }
             if n_cached != n0 {
                 disk_ms = t.elapsed().as_secs_f64() * 1e3;
