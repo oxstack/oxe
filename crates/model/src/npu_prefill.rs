@@ -472,13 +472,100 @@ impl Backend for BoundedBackend {
     }
 }
 
+/// Threshold above which pure-dense multi-session device setup skips low session counts (`1.9 GiB`).
+pub const DENSE_MULTI_SESSION_THRESHOLD_BYTES: usize = (19usize << 30) / 10;
+
+/// Target dense weight bytes per CDSP session when probing initial session count (`700 MiB`).
+pub const DENSE_PER_SESSION_TARGET_BYTES: usize = 700usize << 20;
+
+/// Estimate deduplicated dense weight bytes on Hexagon for `plan` and `g` under `weights`.
+/// Deduplicates shared physical block tensors (e.g. 2-loop `Arch::Nanbeige` counts 22 unique blocks).
+pub fn estimate_dense_weight_bytes(plan: &Plan, g: &gguf::Gguf, weights: WFmt) -> usize {
+    let mut tids: BTreeSet<Tid> = BTreeSet::new();
+    for l in &plan.layers {
+        match l.mixer {
+            Mixer::Recurrent { qkv, z, out, .. } => {
+                tids.extend([qkv, z, out]);
+            }
+            Mixer::Attention {
+                q, k, v, gate, out, ..
+            } => {
+                tids.insert(q);
+                tids.insert(out);
+                if let Some(g_id) = gate {
+                    tids.insert(g_id);
+                } else if !plan.desc.has_moe_ffn() {
+                    tids.insert(k);
+                    tids.insert(v);
+                }
+            }
+        }
+        if let Ffn::Dense(f) = &l.ffn {
+            tids.extend([f.gate, f.up, f.down]);
+        }
+    }
+    let mut total = 0usize;
+    for id in tids {
+        let Some(t) = g.header.tensors.get(id) else {
+            continue;
+        };
+        if t.shape.len() != 2 {
+            continue;
+        }
+        let k = t.shape[0] as usize;
+        let o = t.shape[1] as usize;
+        if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
+            continue;
+        }
+        let bytes = match weights {
+            WFmt::Fp16 => (o / 32).saturating_mul(oxn::wfmt::DenseWFmt::Fp16.strip_bytes(k)),
+            WFmt::W8 => {
+                let native_fmt = match crate::desc::qtype(t.ty) {
+                    Some(QType::Q4K) => Some(oxn::wfmt::DenseWFmt::Q4K),
+                    Some(QType::Q5K) => Some(oxn::wfmt::DenseWFmt::Q5K),
+                    Some(QType::Q6K) => Some(oxn::wfmt::DenseWFmt::Q6K),
+                    _ => None,
+                };
+                if let Some(nf) = native_fmt.filter(|_| k % 256 == 0) {
+                    (o / 32).saturating_mul(nf.strip_bytes(k))
+                } else {
+                    (o / 32).saturating_mul(oxn::wfmt::DenseWFmt::W8.strip_bytes(k))
+                }
+            }
+        };
+        total = total.saturating_add(bytes);
+    }
+    total
+}
+
+/// Starting CDSP session count for device probe (`ns >= 1`).
+/// For pure-dense models above `1.9 GiB`, starts at `ceil(est_bytes / 700 MiB)` (e.g. `4` for
+/// Nanbeige4.3-3B `Q6_K` `2.46 GiB` -> `[6, 5, 6, 5]` blocks/PD <= 800 MiB/PD, zero spills).
+#[inline]
+pub fn initial_device_session_count(has_moe: bool, est_dense_bytes: usize, max_ns: usize) -> usize {
+    if !has_moe && est_dense_bytes > DENSE_MULTI_SESSION_THRESHOLD_BYTES {
+        est_dense_bytes
+            .div_ceil(DENSE_PER_SESSION_TARGET_BYTES)
+            .clamp(1, max_ns.max(1))
+    } else {
+        1
+    }
+}
+
 /// FastRPC staging buffers for `OXN_OP_MOE_FFN`.
+///
+/// Coalesces `x`, `y`, and `d` (`64 KiB` tail) into a single power-of-2 FastRPC buffer (`xyd`)
+/// alongside `w`, using only 2 FastRPC slots while keeping `x` at offset `0` (exact half-buffer
+/// size for DualPipe `gather_rows`) and `y`/`d` at disjoint 4 KiB-aligned offsets.
 #[derive(Clone, Copy, Debug)]
 pub struct MoeStaging {
     pub x: oxn::Buf,
     pub w: oxn::Buf,
     pub y: oxn::Buf,
     pub d: oxn::Buf,
+    pub x_off: usize,
+    pub y_off: usize,
+    pub d_off: usize,
 }
 
 /// Slice view of `MoeStaging` (either full staging for single-batch, or half 0 / half 1 for
@@ -506,10 +593,56 @@ unsafe impl Send for MoeStagingView {}
 unsafe impl Sync for MoeStagingView {}
 
 impl MoeStaging {
+    /// Construct coalesced staging packing `x` (`0 .. xyd.len/2`), `y` (`xyd.len/2 .. xyd.len - 64 KiB`),
+    /// and `d` (`xyd.len - 64 KiB .. xyd.len`) into one power-of-2 FastRPC buffer `xyd` plus `w`
+    /// (2 FastRPC slots total instead of 4).
+    pub(crate) fn coalesced_xyd(w: oxn::Buf, xyd: oxn::Buf) -> Result<Self, String> {
+        let d_len = 64usize << 10;
+        if xyd.len < (256 << 10) || (xyd.len & 16383) != 0 {
+            return Err(format!(
+                "npu prefill: invalid coalesced MoeStaging xyd buffer len={}",
+                xyd.len
+            ));
+        }
+        let x_len = xyd.len / 2;
+        let y_off = x_len;
+        let d_off = xyd.len - d_len;
+        let y_len = d_off - y_off;
+        // SAFETY: `[0..x_len)`, `[y_off..y_off+y_len)`, and `[d_off..d_off+d_len)` are disjoint,
+        // 4096B-aligned (and 128B-aligned) sub-ranges strictly within `xyd`.
+        let x = oxn::Buf {
+            session: xyd.session,
+            slot: xyd.slot,
+            ptr: xyd.ptr,
+            len: x_len,
+        };
+        let y = oxn::Buf {
+            session: xyd.session,
+            slot: xyd.slot,
+            ptr: unsafe { xyd.ptr.add(y_off) },
+            len: y_len,
+        };
+        let d = oxn::Buf {
+            session: xyd.session,
+            slot: xyd.slot,
+            ptr: unsafe { xyd.ptr.add(d_off) },
+            len: d_len,
+        };
+        Ok(Self {
+            x,
+            w,
+            y,
+            d,
+            x_off: 0,
+            y_off,
+            d_off,
+        })
+    }
+
     pub(crate) fn full_view(self) -> MoeStagingView {
         MoeStagingView {
             x_slot: self.x.slot,
-            x_base: 0,
+            x_base: self.x_off,
             x_len: self.x.len,
             x_ptr: self.x.ptr,
             w_slot: self.w.slot,
@@ -517,11 +650,11 @@ impl MoeStaging {
             w_len: self.w.len,
             w_ptr: self.w.ptr,
             y_slot: self.y.slot,
-            y_base: 0,
+            y_base: self.y_off,
             y_len: self.y.len,
             y_ptr: self.y.ptr,
             d_slot: self.d.slot,
-            d_base: 0,
+            d_base: self.d_off,
             d_len: self.d.len,
             d_ptr: self.d.ptr,
         }
@@ -533,30 +666,30 @@ impl MoeStaging {
         let hw = (self.w.len / 2) & !4095;
         let hy = (self.y.len / 2) & !4095;
         let hd = (self.d.len / 2) & !4095;
-        let (xb, wb, yb, db) = if half == 0 {
+        let (dx, dw, dy, dd) = if half == 0 {
             (0, 0, 0, 0)
         } else {
             (hx, hw, hy, hd)
         };
-        // SAFETY: offsets are in bounds of each owned staging buffer.
+        // SAFETY: offsets are in bounds of each owned staging sub-range.
         unsafe {
             MoeStagingView {
                 x_slot: self.x.slot,
-                x_base: xb,
+                x_base: self.x_off + dx,
                 x_len: hx,
-                x_ptr: self.x.ptr.add(xb),
+                x_ptr: self.x.ptr.add(dx),
                 w_slot: self.w.slot,
-                w_base: wb,
+                w_base: dw,
                 w_len: hw,
-                w_ptr: self.w.ptr.add(wb),
+                w_ptr: self.w.ptr.add(dw),
                 y_slot: self.y.slot,
-                y_base: yb,
+                y_base: self.y_off + dy,
                 y_len: hy,
-                y_ptr: self.y.ptr.add(yb),
+                y_ptr: self.y.ptr.add(dy),
                 d_slot: self.d.slot,
-                d_base: db,
+                d_base: self.d_off + dd,
                 d_len: hd,
-                d_ptr: self.d.ptr.add(db),
+                d_ptr: self.d.ptr.add(dd),
             }
         }
     }
@@ -3337,13 +3470,55 @@ impl Prefill {
         let mut native_quant_linears = 0usize;
         let max_blob: usize = if ns > 1 { 64 << 20 } else { 128 << 20 };
 
+        #[derive(Default)]
+        struct BlockDenseGroup {
+            attn_pairs: Vec<(Tid, Tid)>,
+            other_singles: Vec<Tid>,
+            ffn_pairs: Vec<(Tid, Tid, Tid)>,
+        }
+        struct FusedPlan {
+            id_a: Tid,
+            id_b: Tid,
+            native_pair: Option<oxn::wfmt::DenseWFmt>,
+            use_swiglu_interleave: bool,
+            part_align_nt: usize,
+            down_ptr: Option<usize>,
+            fmt: oxn::wfmt::DenseWFmt,
+        }
+        struct SinglePlan {
+            id: Tid,
+            native_fmt: Option<oxn::wfmt::DenseWFmt>,
+            fmt: oxn::wfmt::DenseWFmt,
+        }
+
         let mut place_dense = |ctx: &mut NpuCtx,
                                pairs: BTreeMap<(Tid, Tid), (usize, Option<Tid>)>,
                                mut singles: BTreeMap<Tid, usize>|
          -> Result<(), String> {
-            let mut fallback_singles: Vec<(Tid, usize)> = Vec::new();
-            let mut down_pref_sess: HashMap<Tid, usize> = HashMap::new();
+            // Group all dense linears by physical block index `blk` so every block's attention
+            // and FFN (`gate+up` + `down`) are placed atomically together on the same session!
+            let mut groups: BTreeMap<usize, BlockDenseGroup> = BTreeMap::new();
             for ((id_a, id_b), (blk, down_tid)) in pairs {
+                if let Some(d_id) = down_tid {
+                    if singles.remove(&d_id).is_some() {
+                        groups
+                            .entry(blk)
+                            .or_default()
+                            .ffn_pairs
+                            .push((id_a, id_b, d_id));
+                        continue;
+                    }
+                }
+                groups.entry(blk).or_default().attn_pairs.push((id_a, id_b));
+            }
+            for (id, blk) in singles {
+                groups.entry(blk).or_default().other_singles.push(id);
+            }
+
+            let build_fused_plan = |id_a: Tid,
+                                    id_b: Tid,
+                                    down_tid: Option<Tid>|
+             -> Result<Option<FusedPlan>, String> {
                 let ta = g
                     .header
                     .tensors
@@ -3364,9 +3539,7 @@ impl Prefill {
                     || wb.is_f32()
                     || wa.k != wb.k
                 {
-                    fallback_singles.push((id_a, blk));
-                    fallback_singles.push((id_b, blk));
-                    continue;
+                    return Ok(None);
                 }
                 if ta.shape[0] != wa.k as u64
                     || ta.shape[1] != wa.rows as u64
@@ -3375,12 +3548,6 @@ impl Prefill {
                 {
                     return Err("npu prefill: source shape mismatch".into());
                 }
-                let fused_name = format!("{}+{}.fused", ta.name, tb.name);
-                let pref = if ns > 1 {
-                    Some(sess_for_blk(blk))
-                } else {
-                    None
-                };
                 let native_pair = if native_quant_ok {
                     match (native_dense_fmt(wa.layout), native_dense_fmt(wb.layout)) {
                         (Some(fa), Some(fb))
@@ -3399,8 +3566,10 @@ impl Prefill {
                     None
                 };
                 // W9-3: Interleave `[g_j, u_j]` 32-row tile pairs at load time (zero duplicate
-                // weight copies!) whenever `OXN_GF_SWIGLU` + `run_swiglu_and_down` statically qualify.
-                let (use_swiglu_interleave, down_ptr) = if swiglu_supported {
+                // weight copies!) whenever `OXN_GF_SWIGLU` + `run_swiglu_and_down` statically
+                // qualify, aligning multi-slab splits to `chunk_nt` so even `W8`/`Q8_0` blocks
+                // satisfy `swiglu_down_blobs_ok`.
+                let (use_swiglu_interleave, part_align_nt, down_ptr) = if swiglu_supported {
                     if let Some(d_id) = down_tid {
                         let wd = ws.get(d_id);
                         let gu_fmt =
@@ -3429,33 +3598,126 @@ impl Prefill {
                                 .map_or(0, |v| v.min(gu_ntile_o));
                             let dn_nchunks = wd.k / dn_kc;
                             let chunk_nt = (2 * dn_kc) / 32;
-                            let blobs_aligned = gu_nt_max > 0
+                            let gu_nt_step = if gu_nt_max < gu_ntile_o
+                                && chunk_nt > 0
+                                && gu_nt_max >= chunk_nt
+                            {
+                                (gu_nt_max / chunk_nt) * chunk_nt
+                            } else {
+                                gu_nt_max
+                            };
+                            let blobs_aligned = gu_nt_step > 0
                                 && (0..dn_nchunks).all(|c| {
                                     let ot0 = c * chunk_nt;
                                     let ot1 = ot0 + chunk_nt - 1;
-                                    ot0 / gu_nt_max == ot1 / gu_nt_max
+                                    ot0 / gu_nt_step == ot1 / gu_nt_step
                                 });
                             if blobs_aligned {
-                                (true, Some(wd.ptr))
+                                (true, chunk_nt.max(1), Some(wd.ptr))
                             } else {
-                                (false, None)
+                                (false, 1, None)
                             }
                         } else {
-                            (false, None)
+                            (false, 1, None)
                         }
                     } else {
-                        (false, None)
+                        (false, 1, None)
                     }
                 } else {
-                    (false, None)
+                    (false, 1, None)
                 };
-                let placed = if let Some(nfmt) = native_pair {
+                let fmt = if let Some(nf) = native_pair {
+                    nf
+                } else if use_swiglu_interleave {
+                    oxn::wfmt::DenseWFmt::from(cfg.weights)
+                } else if w8a8_active
+                    && wa.k % w8a8_cfg.k_blk as usize == 0
+                    && kc_for_limit(wa.k, kc_max) % w8a8_cfg.k_blk as usize == 0
+                {
+                    oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk: w8a8_cfg.k_blk,
+                        fwht64: w8a8_cfg.fwht64,
+                        two_pass: w8a8_cfg.two_pass,
+                    }
+                } else {
+                    oxn::wfmt::DenseWFmt::from(cfg.weights)
+                };
+                Ok(Some(FusedPlan {
+                    id_a,
+                    id_b,
+                    native_pair,
+                    use_swiglu_interleave,
+                    part_align_nt,
+                    down_ptr,
+                    fmt,
+                }))
+            };
+
+            let build_single_plan = |id: Tid| -> Result<Option<SinglePlan>, String> {
+                let t = g
+                    .header
+                    .tensors
+                    .get(id)
+                    .ok_or("npu prefill: tensor index outside source")?;
+                let w = ws.get(id);
+                if t.shape.len() != 2 || w.n_expert != 1 || w.is_f32() {
+                    return Ok(None);
+                }
+                if t.shape[0] != w.k as u64 || t.shape[1] != w.rows as u64 {
+                    return Err("npu prefill: source shape mismatch".into());
+                }
+                let native_fmt = if native_quant_ok {
+                    native_dense_fmt(w.layout).filter(|&f| {
+                        w.rows % 32 == 0
+                            && w.k % 256 == 0
+                            && w.expert_bytes() == (w.rows / 32) * f.strip_bytes(w.k)
+                    })
+                } else {
+                    None
+                };
+                let fmt = if let Some(nf) = native_fmt {
+                    nf
+                } else if w8a8_active
+                    && w.k % w8a8_cfg.k_blk as usize == 0
+                    && kc_for_limit(w.k, kc_max) % w8a8_cfg.k_blk as usize == 0
+                {
+                    oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk: w8a8_cfg.k_blk,
+                        fwht64: w8a8_cfg.fwht64,
+                        two_pass: w8a8_cfg.two_pass,
+                    }
+                } else {
+                    oxn::wfmt::DenseWFmt::from(cfg.weights)
+                };
+                Ok(Some(SinglePlan {
+                    id,
+                    native_fmt,
+                    fmt,
+                }))
+            };
+
+            let mut place_fused_one = |ctx: &mut NpuCtx,
+                                       fp: &FusedPlan,
+                                       pref: Option<usize>,
+                                       force_no_swiglu: bool,
+                                       skipped: &mut usize,
+                                       native_quant_linears: &mut usize|
+             -> Result<(), String> {
+                let ta = &g.header.tensors[fp.id_a];
+                let tb = &g.header.tensors[fp.id_b];
+                let wa = ws.get(fp.id_a);
+                let wb = ws.get(fp.id_b);
+                let fused_name = format!("{}+{}.fused", ta.name, tb.name);
+                let use_swiglu = fp.use_swiglu_interleave && !force_no_swiglu;
+                let part_align_nt = if use_swiglu { fp.part_align_nt } else { 1 };
+                let down_ptr = if use_swiglu { fp.down_ptr } else { None };
+                let placed = if let Some(nfmt) = fp.native_pair {
                     let a_bytes = wa.expert_bytes();
                     let b_bytes = wb.expert_bytes();
                     let mut packed = vec![0u8; a_bytes + b_bytes];
                     // SAFETY: repacked WeightStore slices are immutable and exact length.
                     unsafe {
-                        if use_swiglu_interleave {
+                        if use_swiglu {
                             let strip_bytes = nfmt.strip_bytes(wa.k);
                             let n_tiles = wa.rows / 32;
                             let src_a = wa.ptr as *const u8;
@@ -3486,24 +3748,30 @@ impl Prefill {
                             );
                         }
                     }
-                    let res = ctx.add_linear_native_quant_on_session(
+                    let res = ctx.add_linear_native_quant_on_session_aligned(
                         &fused_name,
                         &packed,
                         wa.rows + wb.rows,
                         wa.k,
                         nfmt,
                         pref,
+                        part_align_nt,
                     )?;
                     if res.is_some() {
-                        native_quant_linears += 1;
+                        *native_quant_linears += 1;
                     }
                     res
-                } else if use_swiglu_interleave {
+                } else if use_swiglu {
                     let rows = InterleavedSwigluRows {
                         gate: GgufRows::new(ta, g.tensor_data(ta))?,
                         up: GgufRows::new(tb, g.tensor_data(tb))?,
                     };
-                    ctx.add_linear_rows_w8_on_session(&fused_name, &rows, pref)?
+                    ctx.add_linear_rows_w8_on_session_aligned(
+                        &fused_name,
+                        &rows,
+                        pref,
+                        part_align_nt,
+                    )?
                 } else {
                     let rows = ConcatWeightRows {
                         a: GgufRows::new(ta, g.tensor_data(ta))?,
@@ -3524,11 +3792,6 @@ impl Prefill {
                 };
                 match placed {
                     Some(lin) => {
-                        if use_swiglu_interleave {
-                            if let Some(d_id) = down_tid {
-                                down_pref_sess.insert(d_id, lin.session);
-                            }
-                        }
                         if fused_linears
                             .insert(
                                 (wa.ptr, wb.ptr),
@@ -3536,7 +3799,7 @@ impl Prefill {
                                     lin,
                                     o_a: wa.rows,
                                     o_b: wb.rows,
-                                    swiglu_interleaved: use_swiglu_interleave,
+                                    swiglu_interleaved: use_swiglu,
                                     down_ptr,
                                 },
                             )
@@ -3546,49 +3809,25 @@ impl Prefill {
                         }
                     }
                     None => {
-                        skipped += 2;
+                        *skipped += 2;
                     }
                 }
                 g.release_range(ta, 0, ta.bytes() as usize);
                 g.drop_cache(ta);
                 g.release_range(tb, 0, tb.bytes() as usize);
                 g.drop_cache(tb);
-            }
+                Ok(())
+            };
 
-            for (id, blk) in fallback_singles {
-                singles.entry(id).or_insert(blk);
-            }
-            for (id, blk) in singles {
-                let t = g
-                    .header
-                    .tensors
-                    .get(id)
-                    .ok_or("npu prefill: tensor index outside source")?;
-                let w = ws.get(id);
-                if t.shape.len() != 2 || w.n_expert != 1 || w.is_f32() {
-                    skipped += 1;
-                    continue;
-                }
-                if t.shape[0] != w.k as u64 || t.shape[1] != w.rows as u64 {
-                    return Err("npu prefill: source shape mismatch".into());
-                }
-                let pref = down_pref_sess.get(&id).copied().or_else(|| {
-                    if ns > 1 {
-                        Some(sess_for_blk(blk))
-                    } else {
-                        None
-                    }
-                });
-                let native_fmt = if native_quant_ok {
-                    native_dense_fmt(w.layout).filter(|&f| {
-                        w.rows % 32 == 0
-                            && w.k % 256 == 0
-                            && w.expert_bytes() == (w.rows / 32) * f.strip_bytes(w.k)
-                    })
-                } else {
-                    None
-                };
-                let placed = if let Some(nfmt) = native_fmt {
+            let mut place_single_one = |ctx: &mut NpuCtx,
+                                        sp: &SinglePlan,
+                                        pref: Option<usize>,
+                                        skipped: &mut usize,
+                                        native_quant_linears: &mut usize|
+             -> Result<(), String> {
+                let t = &g.header.tensors[sp.id];
+                let w = ws.get(sp.id);
+                let placed = if let Some(nfmt) = sp.native_fmt {
                     // SAFETY: repacked WeightStore slice is immutable and exact length.
                     let packed =
                         unsafe { std::slice::from_raw_parts(w.ptr as *const u8, w.expert_bytes()) };
@@ -3596,7 +3835,7 @@ impl Prefill {
                         &t.name, packed, w.rows, w.k, nfmt, pref,
                     )?;
                     if res.is_some() {
-                        native_quant_linears += 1;
+                        *native_quant_linears += 1;
                     }
                     res
                 } else {
@@ -3624,10 +3863,260 @@ impl Prefill {
                             return Err("npu prefill: aliased CPU tensors".into());
                         }
                     }
-                    None => skipped += 1,
+                    None => *skipped += 1,
                 }
                 g.release_range(t, 0, t.bytes() as usize);
                 g.drop_cache(t);
+                Ok(())
+            };
+
+            for (blk, group) in groups {
+                let mut attn_plans: Vec<FusedPlan> = Vec::with_capacity(group.attn_pairs.len());
+                let mut single_tids: Vec<Tid> = group.other_singles;
+                let mut ffn_plans: Vec<(FusedPlan, Option<SinglePlan>)> =
+                    Vec::with_capacity(group.ffn_pairs.len());
+
+                for (id_a, id_b) in group.attn_pairs {
+                    match build_fused_plan(id_a, id_b, None)? {
+                        Some(fp) => attn_plans.push(fp),
+                        None => {
+                            single_tids.push(id_a);
+                            single_tids.push(id_b);
+                        }
+                    }
+                }
+                for (g_id, u_id, d_id) in group.ffn_pairs {
+                    match build_fused_plan(g_id, u_id, Some(d_id))? {
+                        Some(fp) => {
+                            let dn = build_single_plan(d_id)?;
+                            if dn.is_none() {
+                                skipped += 1;
+                            }
+                            ffn_plans.push((fp, dn));
+                        }
+                        None => {
+                            single_tids.push(g_id);
+                            single_tids.push(u_id);
+                            single_tids.push(d_id);
+                        }
+                    }
+                }
+                let mut single_plans: Vec<SinglePlan> = Vec::with_capacity(single_tids.len());
+                for id in single_tids {
+                    match build_single_plan(id)? {
+                        Some(sp) => single_plans.push(sp),
+                        None => skipped += 1,
+                    }
+                }
+
+                let pref = if ns > 1 {
+                    Some(sess_for_blk(blk))
+                } else {
+                    None
+                };
+
+                let push_fused_blobs = |ctx: &NpuCtx, fp: &FusedPlan, out: &mut Vec<usize>| {
+                    let wa = ws.get(fp.id_a);
+                    let wb = ws.get(fp.id_b);
+                    if let Some(lens) =
+                        ctx.linear_blob_lens(wa.rows + wb.rows, wa.k, fp.fmt, fp.part_align_nt)
+                    {
+                        out.extend(lens);
+                    }
+                };
+                let push_single_blobs = |ctx: &NpuCtx, sp: &SinglePlan, out: &mut Vec<usize>| {
+                    let w = ws.get(sp.id);
+                    if let Some(lens) = ctx.linear_blob_lens(w.rows, w.k, sp.fmt, 1) {
+                        out.extend(lens);
+                    }
+                };
+
+                if ns > 1 {
+                    // First try to reserve ONE session for the entire physical block (attention +
+                    // FFN) so `batch_qkv`, `OXN_GF_SWIGLU`, and zero mid-layer `HOLD` handoffs
+                    // are structurally guaranteed together.
+                    let mut block_blobs = Vec::new();
+                    for fp in &attn_plans {
+                        push_fused_blobs(ctx, fp, &mut block_blobs);
+                    }
+                    for sp in &single_plans {
+                        push_single_blobs(ctx, sp, &mut block_blobs);
+                    }
+                    for (fp, dn_opt) in &ffn_plans {
+                        push_fused_blobs(ctx, fp, &mut block_blobs);
+                        if let Some(dn) = dn_opt {
+                            push_single_blobs(ctx, dn, &mut block_blobs);
+                        }
+                    }
+
+                    if !block_blobs.is_empty() {
+                        if let Ok(Some(blk_sess)) =
+                            ctx.reserve_session_for_blobs(pref, &block_blobs)
+                        {
+                            for fp in &attn_plans {
+                                place_fused_one(
+                                    ctx,
+                                    fp,
+                                    Some(blk_sess),
+                                    false,
+                                    &mut skipped,
+                                    &mut native_quant_linears,
+                                )?;
+                            }
+                            for sp in &single_plans {
+                                place_single_one(
+                                    ctx,
+                                    sp,
+                                    Some(blk_sess),
+                                    &mut skipped,
+                                    &mut native_quant_linears,
+                                )?;
+                            }
+                            for (fp, dn_opt) in &ffn_plans {
+                                place_fused_one(
+                                    ctx,
+                                    fp,
+                                    Some(blk_sess),
+                                    false,
+                                    &mut skipped,
+                                    &mut native_quant_linears,
+                                )?;
+                                if let Some(dn) = dn_opt {
+                                    place_single_one(
+                                        ctx,
+                                        dn,
+                                        Some(blk_sess),
+                                        &mut skipped,
+                                        &mut native_quant_linears,
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Fallback if the whole block couldn't fit on any single session: place
+                    // attention/other linears first, then atomically reserve each `(gate+up, down)`
+                    // pair on a single session so `gate_up.session == down.session` still holds!
+                    for fp in &attn_plans {
+                        place_fused_one(
+                            ctx,
+                            fp,
+                            pref,
+                            false,
+                            &mut skipped,
+                            &mut native_quant_linears,
+                        )?;
+                    }
+                    for sp in &single_plans {
+                        place_single_one(ctx, sp, pref, &mut skipped, &mut native_quant_linears)?;
+                    }
+                    for (fp, dn_opt) in &ffn_plans {
+                        if let Some(dn) = dn_opt {
+                            let mut ffn_blobs = Vec::new();
+                            push_fused_blobs(ctx, fp, &mut ffn_blobs);
+                            push_single_blobs(ctx, dn, &mut ffn_blobs);
+                            if !ffn_blobs.is_empty() {
+                                match ctx.reserve_session_for_blobs(pref, &ffn_blobs)? {
+                                    Some(ffn_sess) => {
+                                        place_fused_one(
+                                            ctx,
+                                            fp,
+                                            Some(ffn_sess),
+                                            false,
+                                            &mut skipped,
+                                            &mut native_quant_linears,
+                                        )?;
+                                        place_single_one(
+                                            ctx,
+                                            dn,
+                                            Some(ffn_sess),
+                                            &mut skipped,
+                                            &mut native_quant_linears,
+                                        )?;
+                                    }
+                                    None => {
+                                        // Budget cap prevents co-locating `(gate+up, down)` on any
+                                        // single session; disable SwiGLU interleave cleanly.
+                                        place_fused_one(
+                                            ctx,
+                                            fp,
+                                            pref,
+                                            true,
+                                            &mut skipped,
+                                            &mut native_quant_linears,
+                                        )?;
+                                        place_single_one(
+                                            ctx,
+                                            dn,
+                                            pref,
+                                            &mut skipped,
+                                            &mut native_quant_linears,
+                                        )?;
+                                    }
+                                }
+                            } else {
+                                place_fused_one(
+                                    ctx,
+                                    fp,
+                                    pref,
+                                    true,
+                                    &mut skipped,
+                                    &mut native_quant_linears,
+                                )?;
+                                place_single_one(
+                                    ctx,
+                                    dn,
+                                    pref,
+                                    &mut skipped,
+                                    &mut native_quant_linears,
+                                )?;
+                            }
+                        } else {
+                            place_fused_one(
+                                ctx,
+                                fp,
+                                pref,
+                                true,
+                                &mut skipped,
+                                &mut native_quant_linears,
+                            )?;
+                        }
+                    }
+                } else {
+                    for fp in &attn_plans {
+                        place_fused_one(
+                            ctx,
+                            fp,
+                            None,
+                            false,
+                            &mut skipped,
+                            &mut native_quant_linears,
+                        )?;
+                    }
+                    for sp in &single_plans {
+                        place_single_one(ctx, sp, None, &mut skipped, &mut native_quant_linears)?;
+                    }
+                    for (fp, dn_opt) in &ffn_plans {
+                        place_fused_one(
+                            ctx,
+                            fp,
+                            None,
+                            false,
+                            &mut skipped,
+                            &mut native_quant_linears,
+                        )?;
+                        if let Some(dn) = dn_opt {
+                            place_single_one(
+                                ctx,
+                                dn,
+                                None,
+                                &mut skipped,
+                                &mut native_quant_linears,
+                            )?;
+                        }
+                    }
+                }
             }
             Ok(())
         };
@@ -3836,13 +4325,14 @@ impl Prefill {
         }
 
         // Allocate one tiny 4 KiB command-list buffer per session for `OXN_OP_BATCH` (64 x 64 B)
-        // BEFORE optional MoE / hot-expert slabs so batching is never starved by hot-tier growth.
+        // BEFORE optional MoE / hot-expert slabs so batching is never starved by hot-tier growth,
+        // sharing the exact same FastRPC slot with `NpuCtx::run` / `run_swiglu_and_down`.
         // Refusal never poisons the session (falls back cleanly to per-blob `ctx.run`).
         let mut cmd_bufs: Vec<Option<oxn::Buf>> = vec![None; ns];
         if batch_supported {
             for (s_idx, entry) in cmd_bufs.iter_mut().enumerate() {
                 if pd_usage.out_buf(s_idx).is_some() {
-                    if let Ok(buf) = ctx.alloc_aux_buf(s_idx, 4096) {
+                    if let Ok(buf) = ctx.alloc_batch_cmd_buf(s_idx) {
                         *entry = Some(buf);
                     }
                 }
@@ -3850,26 +4340,30 @@ impl Prefill {
         }
         let cmd_bufs = Arc::new(cmd_bufs);
 
-        // Stage 2: Allocate `MoeStaging` and optional zero-copy `rpcmem` hot-expert tier.
+        // Stage 2: Allocate coalesced `MoeStaging` (`xyd` + `w` = 2 FastRPC slots, reclaiming 2
+        // slots vs separate `x`/`w`/`y`/`d`) and optional zero-copy `rpcmem` hot-expert tier.
         // Refusal of optional MoE or hot-tier buffers NEVER poisons the dense NPU session!
         let any_moe_layer = moe_layers.iter().any(|m| m.is_some());
         let moe = if moe_supported && any_moe_layer {
-            // Strict power-of-2 sizes eliminate Linux `iommu_dma_alloc_iova` rounding waste
-            // (`48 -> 64 MiB`) and shrink MiniCPM5 MoE staging from 256 MiB to 64 MiB IOVA
-            // while retaining >3x headroom for `ub = 2048` / `n_a = 1024` waves.
-            let (xy_pref, xy_min, w_pref, w_min) = if plan.desc.n_embd < 2048 {
-                (4usize << 20, 4usize << 20, 16usize << 20, 8usize << 20)
+            // Strict power-of-2 sizes eliminate Linux `iommu_dma_alloc_iova` rounding waste and
+            // pack `x`, `y`, and `d` (`64 KiB` tail) into ONE FastRPC buffer `xyd` alongside `w`.
+            let (xyd_pref, xyd_min, w_pref, w_min) = if plan.desc.n_embd < 2048 {
+                (8usize << 20, 8usize << 20, 16usize << 20, 8usize << 20)
             } else if plan.desc.n_embd <= 4096 {
-                (16usize << 20, 8usize << 20, 32usize << 20, 16usize << 20)
+                (32usize << 20, 16usize << 20, 32usize << 20, 16usize << 20)
             } else {
-                (32usize << 20, 16usize << 20, 64usize << 20, 32usize << 20)
+                (64usize << 20, 32usize << 20, 64usize << 20, 32usize << 20)
             };
             let alloc_res = (|| -> Result<MoeStaging, String> {
-                let x = ctx.alloc_aux_buf_adaptive(0, xy_pref, xy_min)?;
-                let w = ctx.alloc_aux_buf_adaptive(0, w_pref, w_min)?;
-                let y = ctx.alloc_aux_buf_adaptive(0, xy_pref, xy_min)?;
-                let d = ctx.alloc_aux_buf(0, 64 << 10)?;
-                Ok(MoeStaging { x, w, y, d })
+                let xyd = ctx.alloc_aux_buf_adaptive(0, xyd_pref, xyd_min)?;
+                let w = match ctx.alloc_aux_buf_adaptive(0, w_pref, w_min) {
+                    Ok(buf) => buf,
+                    Err(e) => {
+                        let _ = ctx.free_aux_buf(xyd);
+                        return Err(e);
+                    }
+                };
+                MoeStaging::coalesced_xyd(w, xyd)
             })();
             match alloc_res {
                 Ok(m) => Some(m),
@@ -3903,8 +4397,12 @@ impl Prefill {
             let reserved = pd_usage.reserved_bytes(0);
             let used_slots = pd_usage.used_slots(0);
             let avail_bytes = HOT_TIER_PD_CAP.saturating_sub(reserved);
-            // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
-            let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
+            // Reserve 1 FastRPC slot for `OXN_OP_BATCH` command buffer ONLY if not already allocated
+            // (reclaims slot #32 when `cmd_bufs[0]` is already mapped!).
+            let reserve_cmd_slot = usize::from(batch_supported && cmd_bufs[0].is_none());
+            let avail_slots = oxn::MAX_SLOTS
+                .saturating_sub(reserve_cmd_slot)
+                .saturating_sub(used_slots);
             let max_slots = plan.desc.n_expert + 1;
             let max_useful_bytes = sum_slot.saturating_mul(max_slots).min(avail_bytes);
 
@@ -3963,12 +4461,12 @@ impl Prefill {
                         }
                     }
                 } else {
-                    // Zero-leak power-of-2 slab pool (`64 -> 32 -> 16 MiB`):
+                    // Zero-leak power-of-2 slab pool (`128 -> 64 -> 32 -> 16 MiB`):
                     // allocates concrete slabs first and NEVER discards already-mapped slabs if a
-                    // later `fastrpc_mmap` hits Purwa's `~850 MiB` PD0 IOVA ceiling!
+                    // later `fastrpc_mmap` hits Purwa's PD0 IOVA ceiling!
                     let min_pow2 = max_layer_slot.max(4096).next_power_of_two();
                     let min_slab = (16usize << 20).max(min_pow2).min(oxn::MAX_SLOT_BYTES);
-                    let mut cur_slab = (64usize << 20).max(min_slab).min(oxn::MAX_SLOT_BYTES);
+                    let mut cur_slab = MAX_HOT_SLAB_BYTES.max(min_slab).min(oxn::MAX_SLOT_BYTES);
                     let mut pool_bufs: Vec<oxn::Buf> = Vec::new();
                     let mut pool_lens: Vec<usize> = Vec::new();
                     let mut pool_bytes = 0usize;
@@ -4224,7 +4722,7 @@ impl Prefill {
                         let need_slabs = need_bytes.div_ceil(slab_unit);
                         let reserved = pd_usage.reserved_bytes(out_sess);
                         let used_slots = pd_usage.used_slots(out_sess);
-                        let slot_cap = if swiglu_supported {
+                        let slot_cap = if swiglu_supported && cmd_bufs[out_sess].is_none() {
                             oxn::MAX_SLOTS.saturating_sub(1)
                         } else {
                             oxn::MAX_SLOTS
@@ -4257,10 +4755,26 @@ impl Prefill {
         let s = ctx.stats();
         let reserved_pd = pd_usage.reserved_bytes(0);
         let used_slots = pd_usage.used_slots(0);
-        let swiglu_ffns = fused_linears
-            .values()
-            .filter(|fl| fl.swiglu_interleaved)
-            .count();
+        let mut swiglu_ffns = 0usize;
+        let mut swiglu_split = 0usize;
+        for fl in fused_linears.values() {
+            if fl.swiglu_interleaved {
+                let ok = fl
+                    .down_ptr
+                    .and_then(|dp| linears.get(&dp))
+                    .is_some_and(|lin_d| swiglu_down_blobs_ok(&fl.lin, lin_d));
+                if ok {
+                    swiglu_ffns += 1;
+                } else {
+                    swiglu_split += 1;
+                }
+            }
+        }
+        if swiglu_split > 0 {
+            eprintln!(
+                "oxe: npu-prefill WARNING: {swiglu_split} swiglu_interleaved FFN(s) missed co-located down ({swiglu_ffns} active); falling back to unfused FFN on split blocks"
+            );
+        }
         if moe.is_some() || native_quant_linears > 0 || w8a8_active || swiglu_ffns > 0 {
             eprintln!(
                 "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, swiglu={}, gather={}, MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
@@ -10818,6 +11332,805 @@ mod tests {
                 .collect::<Vec<_>>(),
             "W9-1 gather-rows Cross-Layer DualPipe (n=512) must be 0-ULP bit-identical to host-gather"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0513_t1c_nanbeige_atomic_block_placement_3sess_and_4sess_zero_swiglu_splits() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 1. Verify initial CDSP session count heuristic (`oxe_engine.rs` multi-session probe):
+        //    - Nanbeige4.3-3B Q6_K (~2,463.4 MiB > 1.9 GiB, pure-dense) -> starts at ns = 4.
+        //    - Nanbeige4.3-3B W8 (~3,190.7 MiB > 1.9 GiB, pure-dense) -> starts at ns = 5.
+        //    - Small dense model (~1,500 MiB <= 1.9 GiB) -> starts at ns = 1.
+        //    - MoE model (~2,500 MiB, has_moe = true) -> starts at ns = 1.
+        assert_eq!(initial_device_session_count(false, 2_583_060_480, 5), 4);
+        assert_eq!(initial_device_session_count(false, 3_345_678_336, 5), 5);
+        assert_eq!(initial_device_session_count(false, 1_500usize << 20, 5), 1);
+        assert_eq!(initial_device_session_count(true, 2_583_060_480, 5), 1);
+
+        // 2. Build a 10-block 2-loop Nanbeige Q6_K model (20 logical layers, exact FF = 10752 ->
+        //    3 K-chunks of 3584, ~7.0 MiB/block).
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-v0513-t1c-nanbeige-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_10blk_q6k.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 256u64, 4u64, 2u64, 64u64, 10752u64, 10u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 256),
+            ("vocab_size", vocab as u32),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 901);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 902);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 903);
+        for blk in 0..n_blocks {
+            let p = |s: &str| format!("blk.{blk}.{s}");
+            let s = 2300 * (blk + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q6_K, s + 8);
+        }
+        let small_d_q6 = [0x18u8, 0x10];
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q6_K {
+                for b in data.chunks_exact_mut(210) {
+                    b[208..210].copy_from_slice(&small_d_q6);
+                }
+            }
+        }
+        w.write(&path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.clone()),
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            ..Default::default()
+        };
+        let loaded = crate::load::open(&path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let g = gguf::Gguf::open(&path).unwrap();
+
+        // Deduplicated estimator must count 10 unique physical blocks (not 20 looped layers).
+        let est_q6k = estimate_dense_weight_bytes(plan, &g, WFmt::W8);
+        let blk_q6k = {
+            let strip_e = oxn::wfmt::DenseWFmt::Q6K.strip_bytes(e as usize);
+            let strip_ff = oxn::wfmt::DenseWFmt::Q6K.strip_bytes(ff as usize);
+            ((aw + kvw + kvw + e + 2 * ff) as usize / 32) * strip_e + (e as usize / 32) * strip_ff
+        };
+        assert_eq!(est_q6k, (n_blocks as usize) * blk_q6k);
+
+        // Per-session IOVA-capped emulator simulating Purwa's PD ceiling where Session 0 overflows
+        // mid-range under `ns = 3` (only 16 MiB weight room on S0 -> fits 2 blocks, forces blk 2 & 3
+        // to spill!), while S1 and S2 have 48 MiB weight room.
+        struct PerSessCapBackend {
+            emu: oxn::emu::Emu,
+            caps: Vec<usize>,
+            used: Vec<usize>,
+        }
+        impl Backend for PerSessCapBackend {
+            fn name(&self) -> &'static str {
+                "per-sess-cap-emu"
+            }
+            fn sessions(&self) -> usize {
+                self.emu.sessions()
+            }
+            fn vtcm_bytes(&self) -> u32 {
+                self.emu.vtcm_bytes()
+            }
+            fn alloc(&mut self, s: usize, n: usize) -> Result<oxn::Buf, String> {
+                let iova = n.max(4096).next_power_of_two();
+                if self.used[s].saturating_add(iova) > self.caps[s] {
+                    return Err(format!(
+                        "fastrpc_mmap session {s} cap exceeded ({} + {} > {})",
+                        self.used[s], iova, self.caps[s]
+                    ));
+                }
+                let buf = self.emu.alloc(s, n)?;
+                self.used[s] += iova;
+                Ok(buf)
+            }
+            fn free_last(&mut self, buf: oxn::Buf) -> Result<(), String> {
+                let iova = buf.len.max(4096).next_power_of_two();
+                self.emu.free_last(buf)?;
+                self.used[buf.session as usize] =
+                    self.used[buf.session as usize].saturating_sub(iova);
+                Ok(())
+            }
+            fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
+                self.emu.gemm(s, a)
+            }
+            fn supports_gemm_native_quant(&mut self) -> bool {
+                self.emu.supports_gemm_native_quant()
+            }
+            fn batch(&mut self, s: usize, a: &oxn::BatchArgs) -> Result<oxn::GemmStats, String> {
+                self.emu.batch(s, a)
+            }
+            fn supports_batch(&mut self) -> bool {
+                self.emu.supports_batch()
+            }
+            fn supports_gemm_swiglu(&mut self) -> bool {
+                self.emu.supports_gemm_swiglu()
+            }
+            fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
+                self.emu.set_resmode(s, hold)
+            }
+        }
+
+        let check_all_blocks_atomic = |prefill: &Prefill, label: &str| {
+            let mut active_swiglu = 0usize;
+            for blk in 0..(n_blocks as usize) {
+                let l = &plan.layers[blk];
+                let Mixer::Attention { q, k, v, out, .. } = l.mixer else {
+                    panic!("expected attention");
+                };
+                let Ffn::Dense(f) = &l.ffn else {
+                    panic!("expected dense FFN");
+                };
+                let lq = prefill.linears.get(&ws.get(q).ptr).expect("attn_q placed");
+                let lk = prefill.linears.get(&ws.get(k).ptr).expect("attn_k placed");
+                let lv = prefill.linears.get(&ws.get(v).ptr).expect("attn_v placed");
+                let lo = prefill
+                    .linears
+                    .get(&ws.get(out).ptr)
+                    .expect("attn_out placed");
+                let fl_gu = prefill
+                    .fused_linears
+                    .get(&(ws.get(f.gate).ptr, ws.get(f.up).ptr))
+                    .expect("ffn_gate+up placed");
+                let l_dn = prefill
+                    .linears
+                    .get(&ws.get(f.down).ptr)
+                    .expect("ffn_down placed");
+
+                assert_eq!(
+                    fl_gu.lin.session, l_dn.session,
+                    "{label}: blk {blk} gate+up (sess {}) != down (sess {})!",
+                    fl_gu.lin.session, l_dn.session
+                );
+                assert!(
+                    fl_gu.swiglu_interleaved && swiglu_down_blobs_ok(&fl_gu.lin, l_dn),
+                    "{label}: blk {blk} must qualify for OXN_GF_SWIGLU"
+                );
+                assert_eq!(
+                    lq.session, lk.session,
+                    "{label}: blk {blk} attn_q/k session mismatch"
+                );
+                assert_eq!(
+                    lq.session, lv.session,
+                    "{label}: blk {blk} attn_q/v session mismatch"
+                );
+                assert_eq!(
+                    lq.session, lo.session,
+                    "{label}: blk {blk} attn_q/out session mismatch"
+                );
+                assert_eq!(
+                    lq.session, fl_gu.lin.session,
+                    "{label}: blk {blk} mid-layer attention/FFN session split"
+                );
+                active_swiglu += 1;
+            }
+            assert_eq!(
+                active_swiglu, n_blocks as usize,
+                "{label}: expected 100% ({n_blocks}/{n_blocks}) OXN_GF_SWIGLU blocks"
+            );
+        };
+
+        // 3a. `ns = 3` with Session 0 tightly capped (`12 MiB` staging + `16 MiB` weight slab =
+        //     `28 MiB`, plus 4 KiB cmd_buf -> `30 MiB` cap): S0 holds blk 0..2 and MUST spill
+        //     blk 2 & blk 3 ATOMICALLY (zero cross-session gate+up vs down splits!).
+        let be3 = PerSessCapBackend {
+            emu: oxn::emu::Emu::with_moe_caps(8 << 20, 3, oxn::CAPS_ALL),
+            caps: vec![30 << 20, 64 << 20, 64 << 20],
+            used: vec![0; 3],
+        };
+        let prep3 = Prefill::prepare(
+            plan,
+            ws,
+            &g,
+            &ws.info.model_sha256,
+            Box::new(be3),
+            Config {
+                pack_threads: 2,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..Default::default()
+            },
+            &[0, 1],
+        )
+        .unwrap();
+        check_all_blocks_atomic(&prep3, "ns=3 S0-spilled");
+        // Confirm S0 actually spilled blk 2/3 onto S1 instead of fitting all 4!
+        let Ffn::Dense(f0) = &plan.layers[0].ffn else {
+            unreachable!()
+        };
+        let Ffn::Dense(f3) = &plan.layers[3].ffn else {
+            unreachable!()
+        };
+        assert_eq!(
+            prep3.linears[&ws.get(f0.down).ptr].session,
+            0,
+            "blk 0 must reside on S0"
+        );
+        assert_ne!(
+            prep3.linears[&ws.get(f3.down).ptr].session,
+            0,
+            "blk 3 must have spilled off capped S0 atomically"
+        );
+        drop(prep3);
+
+        // 3b. `ns = 4` balanced (`[3, 2, 3, 2]` blocks/session -> <= 21 MiB weights/sess, zero spills)
+        //     plus full Engine prefill parity against CPU reference!
+        let be4_check = PerSessCapBackend {
+            emu: oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL),
+            caps: vec![48 << 20; 4],
+            used: vec![0; 4],
+        };
+        let prep4 = Prefill::prepare(
+            plan,
+            ws,
+            &g,
+            &ws.info.model_sha256,
+            Box::new(be4_check),
+            Config {
+                pack_threads: 2,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..Default::default()
+            },
+            &[0, 1],
+        )
+        .unwrap();
+        check_all_blocks_atomic(&prep4, "ns=4 balanced");
+        for blk in 0..(n_blocks as usize) {
+            let Ffn::Dense(f) = &plan.layers[blk].ffn else {
+                unreachable!()
+            };
+            let want = contiguous_session_for_block(blk, n_blocks as usize, 4);
+            assert_eq!(
+                prep4.linears[&ws.get(f.down).ptr].session, want,
+                "ns=4 blk {blk} should land on its exact contiguous session {want} with zero spills"
+            );
+        }
+        drop(prep4);
+
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..64).map(|i| ((i * 19 + 5) % 64) as u32).collect();
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 64).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        let be4_run = PerSessCapBackend {
+            emu: oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL),
+            caps: vec![48 << 20; 4],
+            used: vec![0; 4],
+        };
+        let mut eng = Engine::new(plan, ws, ecfg).unwrap();
+        eng.enable_npu_prefill(
+            &g,
+            &ws.info.model_sha256,
+            Box::new(be4_run),
+            Config {
+                pack_threads: 2,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+        let npu_tok = eng.prefill(&pool, &toks, 64).unwrap();
+        let st = eng.npu_prefill_stats().unwrap();
+        assert!(st.first_error.is_none(), "{:?}", st.first_error);
+        assert_eq!(npu_tok, cpu_tok, "ns=4 atomic Nanbeige top-1 mismatch");
+        let dot: f64 = eng
+            .logits()
+            .iter()
+            .zip(&cpu_logits)
+            .map(|(&a, &b)| a as f64 * b as f64)
+            .sum();
+        let na: f64 = eng
+            .logits()
+            .iter()
+            .map(|&a| (a as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = cpu_logits
+            .iter()
+            .map(|&b| (b as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let cos = dot / (na * nb);
+        assert!(cos >= 0.995, "ns=4 atomic Nanbeige cos {cos:.6} < 0.995");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0513_t1c_minicpm5_slot32_reclaim_128mib_stepdown_and_coalesced_moe_staging_parity() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::{mini_minicpm5_mixed_model, GgufWriter};
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 1. Unit-verify `MoeStaging::coalesced_xyd` geometry for MiniCPM5 (`32 MiB` xyd + `32 MiB` w):
+        //    - Uses 2 FastRPC slots total (`x.slot == y.slot == d.slot`, separate from `w.slot`).
+        //    - `x` sits at offset `0` with exact `16 MiB` (`8 MiB` per half-bank -> fits `n_a=2048, K=2048`!).
+        //    - `y` (`16 MiB - 64 KiB`) and `d` (`64 KiB` tail) are 4096B/128B-aligned and strictly disjoint
+        //      across BOTH `full_view()` AND `half_view(0)`/`half_view(1)`.
+        {
+            let mut fake_xyd = vec![0u8; 32 << 20];
+            let mut fake_w = vec![0u8; 32 << 20];
+            let xyd_buf = oxn::Buf {
+                session: 0,
+                slot: 7,
+                ptr: fake_xyd.as_mut_ptr(),
+                len: fake_xyd.len(),
+            };
+            let w_buf = oxn::Buf {
+                session: 0,
+                slot: 8,
+                ptr: fake_w.as_mut_ptr(),
+                len: fake_w.len(),
+            };
+            let stg = MoeStaging::coalesced_xyd(w_buf, xyd_buf).unwrap();
+            assert_eq!(stg.x.slot, 7);
+            assert_eq!(stg.y.slot, 7);
+            assert_eq!(stg.d.slot, 7);
+            assert_eq!(stg.w.slot, 8);
+            assert_eq!(stg.x_off, 0);
+            assert_eq!(stg.x.len, 16 << 20);
+            assert_eq!(stg.y_off, 16 << 20);
+            assert_eq!(stg.y.len, (16 << 20) - (64 << 10));
+            assert_eq!(stg.d_off, (32 << 20) - (64 << 10));
+            assert_eq!(stg.d.len, 64 << 10);
+
+            let fv = stg.full_view();
+            assert_eq!(fv.x_base, 0);
+            assert_eq!(fv.x_base + fv.x_len, fv.y_base);
+            assert_eq!(fv.y_base + fv.y_len, fv.d_base);
+            assert_eq!(fv.d_base + fv.d_len, 32 << 20);
+
+            let h0 = stg.half_view(0);
+            let h1 = stg.half_view(1);
+            assert_eq!(h0.x_len, 8 << 20);
+            assert_eq!(h1.x_len, 8 << 20);
+            let ranges = [
+                (h0.x_base, h0.x_base + h0.x_len),
+                (h1.x_base, h1.x_base + h1.x_len),
+                (h0.y_base, h0.y_base + h0.y_len),
+                (h1.y_base, h1.y_base + h1.y_len),
+                (h0.d_base, h0.d_base + h0.d_len),
+                (h1.d_base, h1.d_base + h1.d_len),
+            ];
+            for (i, &(lo_i, hi_i)) in ranges.iter().enumerate() {
+                assert!(lo_i < hi_i && hi_i <= (32 << 20));
+                assert_eq!(lo_i % 4096, 0, "range {i} start not 4096B aligned");
+                assert_eq!((hi_i - lo_i) % 4096, 0, "range {i} len not 4096B aligned");
+                for (j, &(lo_j, hi_j)) in ranges.iter().enumerate() {
+                    if i != j {
+                        assert!(
+                            hi_i <= lo_j || hi_j <= lo_i,
+                            "half_view ranges {i} ({lo_i}..{hi_i}) and {j} ({lo_j}..{hi_j}) overlap!"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. End-to-end coalesced `MoeStaging` (`x_slot == y_slot == d_slot`) parity through
+        //    `oxn::emu::Emu` for BOTH single-batch (`full_view`) AND DualPipe (`half_view(0..2)`).
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-v0513-t1c-minicpm5-coalesced-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mini_minicpm5.gguf");
+        mini_minicpm5_mixed_model(&path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.clone()),
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            ..Default::default()
+        };
+        let loaded = crate::load::open(&path, 2, 512, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let g = gguf::Gguf::open(&path).unwrap();
+
+        let prep = Prefill::prepare(
+            plan,
+            ws,
+            &g,
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            &[0, 1],
+        )
+        .unwrap();
+        let stg = prep.moe_staging().expect("coalesced MoeStaging allocated");
+        assert_eq!(
+            stg.x.slot, stg.y.slot,
+            "coalesced MoeStaging must share x and y slot"
+        );
+        assert_eq!(
+            stg.x.slot, stg.d.slot,
+            "coalesced MoeStaging must share x and d slot"
+        );
+        assert_ne!(stg.x.slot, stg.w.slot, "w must live in its own slot");
+        assert_eq!(stg.x_off, 0);
+        assert!(stg.y_off >= stg.x.len);
+        assert!(stg.d_off >= stg.y_off + stg.y.len);
+        drop(prep);
+
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks64: Vec<u32> = (0..64).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks64, 64).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        let mut eng = Engine::new(plan, ws, ecfg).unwrap();
+        eng.enable_npu_prefill(
+            &g,
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .unwrap();
+        let npu_tok = eng.prefill(&pool, &toks64, 64).unwrap();
+        let st = eng.npu_prefill_stats().unwrap();
+        assert!(st.first_error.is_none(), "{:?}", st.first_error);
+        assert!(st.moe_enabled && st.moe_calls > 0);
+        assert_eq!(npu_tok, cpu_tok, "coalesced MoeStaging top-1 mismatch");
+        let dot: f64 = eng
+            .logits()
+            .iter()
+            .zip(&cpu_logits)
+            .map(|(&a, &b)| a as f64 * b as f64)
+            .sum();
+        let na: f64 = eng
+            .logits()
+            .iter()
+            .map(|&a| (a as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = cpu_logits
+            .iter()
+            .map(|&b| (b as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let cos = dot / (na * nb);
+        assert!(
+            cos >= 0.999,
+            "coalesced MoeStaging Emu parity cos {cos:.6} < 0.999"
+        );
+
+        // 3. Verify `128 MiB -> 64 -> 32 -> 16 MiB` hot-tier slab step-down AND Slot #32 reclaim
+        //    (`pd_used_slots == 32 == oxn::MAX_SLOTS`, NOT capped at 31/32!).
+        //    Build a tiny 2-layer MoE model with `n_expert = 160` so `max_useful_bytes > 32 MiB`,
+        //    triggering the large-model power-of-2 hot-slab pool at `L3966`!
+        let path_pool = dir.join("minicpm5_160exp_pool.gguf");
+        {
+            let mut w = GgufWriter {
+                kv: vec![],
+                n_kv: 0,
+                tensors: vec![],
+            };
+            let a = "minicpm5_moe";
+            let (vocab, e, nh, nkvh, hd, ff, n_exp, k_used) =
+                (64u64, 256u64, 4u64, 2u64, 128u64, 256u64, 160u64, 2u64);
+            let (aw, kvw) = (nh * hd, nkvh * hd);
+            w.str("general.architecture", a);
+            w.u32("general.alignment", 32);
+            for (k, v) in [
+                ("block_count", 2u32),
+                ("leading_dense_block_count", 0u32),
+                ("embedding_length", e as u32),
+                ("feed_forward_length", ff as u32),
+                ("attention.head_count", nh as u32),
+                ("attention.head_count_kv", nkvh as u32),
+                ("attention.key_length", hd as u32),
+                ("attention.value_length", hd as u32),
+                ("rope.dimension_count", hd as u32),
+                ("context_length", 256),
+                ("expert_count", n_exp as u32),
+                ("expert_used_count", k_used as u32),
+                ("expert_shared_count", 1u32),
+                ("expert_feed_forward_length", ff as u32),
+                ("expert_gating_func", 2u32),
+            ] {
+                w.u32(&format!("{a}.{k}"), v);
+            }
+            w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+            w.f32(&format!("{a}.rope.freq_base"), 5_000_000.0);
+            w.bool(&format!("{a}.expert_weights_norm"), true);
+            w.f32(&format!("{a}.expert_weights_scale"), 3.66);
+            w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q4_K, 1);
+            w.tensor("output_norm.weight", &[e], GgmlType::F32, 2);
+            w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 3);
+            for il in 0..2u64 {
+                let p = |s: &str| format!("blk.{il}.{s}");
+                let s = 500 * (il + 1);
+                w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+                w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q4_K, s + 1);
+                w.tensor(&p("attn_gate.weight"), &[e, aw], GgmlType::Q4_K, s + 2);
+                w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q4_K, s + 3);
+                w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 4);
+                w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q4_K, s + 5);
+                w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 6);
+                w.tensor(&p("ffn_gate_inp.weight"), &[e, n_exp], GgmlType::F32, s + 7);
+                w.tensor(&p("exp_probs_b.bias"), &[n_exp], GgmlType::F32, s + 8);
+                w.tensor(
+                    &p("ffn_gate_exps.weight"),
+                    &[e, ff, n_exp],
+                    GgmlType::Q4_K,
+                    s + 9,
+                );
+                w.tensor(
+                    &p("ffn_up_exps.weight"),
+                    &[e, ff, n_exp],
+                    GgmlType::Q4_K,
+                    s + 10,
+                );
+                w.tensor(
+                    &p("ffn_down_exps.weight"),
+                    &[ff, e, n_exp],
+                    GgmlType::Q4_K,
+                    s + 11,
+                );
+                w.tensor(
+                    &p("ffn_gate_shexp.weight"),
+                    &[e, ff],
+                    GgmlType::Q4_K,
+                    s + 12,
+                );
+                w.tensor(&p("ffn_up_shexp.weight"), &[e, ff], GgmlType::Q4_K, s + 13);
+                w.tensor(
+                    &p("ffn_down_shexp.weight"),
+                    &[ff, e],
+                    GgmlType::Q4_K,
+                    s + 14,
+                );
+            }
+            w.write(&path_pool);
+        }
+        let loaded_pool = crate::load::open(&path_pool, 2, 256, &opt).unwrap();
+        let g_pool = gguf::Gguf::open(&path_pool).unwrap();
+
+        // Real `oxn::emu::Emu` wrapper enforcing `MAX_SLOTS = 32` and simulating CMA/IOVA limits
+        // for `128 MiB` and `64 MiB` hot-tier slabs to exercise the full `128 -> 64 -> 32 -> 16 MiB`
+        // step-down AND Slot #32 reclaim with 100% real `Emu` buffers.
+        struct StepDownSlot32Backend {
+            emu: oxn::emu::Emu,
+            slots_used: usize,
+            attempts: Arc<Mutex<Vec<(usize, bool)>>>,
+            allow_128: usize,
+            allow_64: usize,
+            allow_32: usize,
+        }
+        impl Backend for StepDownSlot32Backend {
+            fn name(&self) -> &'static str {
+                "stepdown-slot32-emu"
+            }
+            fn sessions(&self) -> usize {
+                1
+            }
+            fn vtcm_bytes(&self) -> u32 {
+                8 << 20
+            }
+            fn alloc(&mut self, s: usize, n: usize) -> Result<oxn::Buf, String> {
+                if self.slots_used >= oxn::MAX_SLOTS {
+                    self.attempts.lock().unwrap().push((n, false));
+                    return Err("FastRPC table full (32/32)".into());
+                }
+                // After initial dense+staging+cmd_buf+MoeStaging (7 slots), hot-tier requests
+                // start at `128 MiB` (`MAX_HOT_SLAB_BYTES`).
+                if self.slots_used >= 7 && n >= (16 << 20) {
+                    let ok = match n {
+                        x if x == (128 << 20) => {
+                            if self.allow_128 > 0 {
+                                self.allow_128 -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        x if x == (64 << 20) => {
+                            if self.allow_64 > 0 {
+                                self.allow_64 -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        x if x == (32 << 20) => {
+                            if self.allow_32 > 0 {
+                                self.allow_32 -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => true,
+                    };
+                    self.attempts.lock().unwrap().push((n, ok));
+                    if !ok {
+                        return Err(format!(
+                            "fastrpc_mmap simulated CMA limit for {} MiB",
+                            n >> 20
+                        ));
+                    }
+                }
+                let buf = self.emu.alloc(s, n)?;
+                self.slots_used += 1;
+                Ok(buf)
+            }
+            fn free_last(&mut self, buf: oxn::Buf) -> Result<(), String> {
+                self.emu.free_last(buf)?;
+                self.slots_used = self.slots_used.saturating_sub(1);
+                Ok(())
+            }
+            fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
+                self.emu.gemm(s, a)
+            }
+            fn batch(&mut self, s: usize, a: &oxn::BatchArgs) -> Result<oxn::GemmStats, String> {
+                self.emu.batch(s, a)
+            }
+            fn moe_ffn(&mut self, s: usize, a: &oxn::MoeFfnArgs) -> Result<oxn::GemmStats, String> {
+                self.emu.moe_ffn(s, a)
+            }
+            fn supports_moe_ffn(&mut self) -> bool {
+                true
+            }
+            fn supports_moe_ffn_slab(&mut self) -> bool {
+                true
+            }
+            fn supports_moe_ffn_q6k(&mut self) -> bool {
+                true
+            }
+            fn supports_batch(&mut self) -> bool {
+                true
+            }
+            fn supports_gemm_native_quant(&mut self) -> bool {
+                true
+            }
+            fn supports_gemm_swiglu(&mut self) -> bool {
+                true
+            }
+            fn supports_moe_ffn_gather_rows(&mut self) -> bool {
+                true
+            }
+        }
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let be_step = StepDownSlot32Backend {
+            emu: oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL),
+            slots_used: 0,
+            attempts: Arc::clone(&attempts),
+            allow_128: 0,
+            allow_64: 0,
+            allow_32: 1,
+        };
+        let prep_step = Prefill::prepare(
+            &loaded_pool.plan,
+            &loaded_pool.ws,
+            &g_pool,
+            &loaded_pool.ws.info.model_sha256,
+            Box::new(be_step),
+            Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            &[0, 1],
+        )
+        .unwrap();
+        let att = attempts.lock().unwrap().clone();
+        assert_eq!(
+            att[0],
+            (128 << 20, false),
+            "hot-tier slab pool must start at 128 MiB (MAX_HOT_SLAB_BYTES), got {att:?}"
+        );
+        assert_eq!(
+            att[1],
+            (64 << 20, false),
+            "hot-tier slab pool must step down 128 -> 64 MiB, got {att:?}"
+        );
+        assert_eq!(
+            att[2],
+            (32 << 20, true),
+            "hot-tier slab pool must step down 64 -> 32 MiB and succeed, got {att:?}"
+        );
+        assert_eq!(
+            att[3],
+            (32 << 20, false),
+            "hot-tier slab pool must retry 32 MiB before stepping down to 16 MiB, got {att:?}"
+        );
+        assert_eq!(
+            att[4],
+            (16 << 20, true),
+            "hot-tier slab pool must step down 32 -> 16 MiB and succeed, got {att:?}"
+        );
+        // Verify `cmd_bufs[0]` is populated AND shared with `NpuCtx::alloc_batch_cmd_buf(0)`,
+        // so filling all 32/32 FastRPC slots still succeeds and never needs a 33rd slot!
+        let cmd_slot = prep_step.cmd_bufs[0]
+            .expect("cmd_bufs[0] must be allocated")
+            .slot;
+        while prep_step.pd_usage.used_slots(0) < oxn::MAX_SLOTS {
+            prep_step.ctx.alloc_aux_buf(0, 4096).unwrap();
+        }
+        assert_eq!(
+            prep_step.pd_usage.used_slots(0),
+            oxn::MAX_SLOTS,
+            "all 32/32 FastRPC slots must be usable (slot #32 reclaimed)"
+        );
+        assert_eq!(
+            prep_step.ctx.alloc_batch_cmd_buf(0).unwrap().slot,
+            cmd_slot,
+            "NpuCtx::batch_cmd[0] must reuse cmd_bufs[0] even at 32/32 slots"
+        );
+        drop(prep_step);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

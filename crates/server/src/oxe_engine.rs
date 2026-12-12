@@ -635,9 +635,24 @@ impl OxeEngine {
             #[cfg(feature = "npu-device")]
             {
                 let plan = [1usize, 2, 3, 4, 5];
+                let est_dense_bytes =
+                    model::npu_prefill::estimate_dense_weight_bytes(self.eng.plan, &g, weights);
+                let start_ns = model::npu_prefill::initial_device_session_count(
+                    self.eng.plan.desc.has_moe_ffn(),
+                    est_dense_bytes,
+                    *plan.last().unwrap_or(&1),
+                );
+                let start_idx = plan.iter().position(|&n| n >= start_ns).unwrap_or(0);
+                let probe = &plan[start_idx..];
+                if start_ns > 1 {
+                    eprintln!(
+                        "oxe-server: pure-dense model estimated {:.1} MiB > 1.9 GiB; starting CDSP probe at {start_ns} sessions",
+                        est_dense_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
                 let mut last_err = String::new();
                 let mut ok_stats = None;
-                for (attempt, &nsess) in plan.iter().enumerate() {
+                for (attempt, &nsess) in probe.iter().enumerate() {
                     let backend: Box<dyn oxn::Backend> =
                         Box::new(oxn::device::Device::open(nsess)?);
                     match self.eng.enable_npu_prefill(
@@ -665,12 +680,12 @@ impl OxeEngine {
                                 || e.contains("weight mappings exhausted")
                                 || e.contains("FastRPC table");
                             last_err = e;
-                            if !is_cap_err || attempt + 1 >= plan.len() {
+                            if !is_cap_err || attempt + 1 >= probe.len() {
                                 return Err(last_err);
                             }
                             eprintln!(
                                 "oxe-server: {nsess}-session PD FastRPC window exhausted ({last_err}); auto-expanding to {} CDSP sessions (64 MiB slabs)",
-                                plan[attempt + 1]
+                                probe[attempt + 1]
                             );
                         }
                     }
