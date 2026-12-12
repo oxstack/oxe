@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::MAX_LANES;
 
-/// Precomputed topology for tree verification (up to `MAX_LANES` = 16 nodes in topological order:
+/// Precomputed topology for tree verification (up to `MAX_LANES` = 32 nodes in topological order:
 /// `parents[0] == -1`, and for `ln >= 1`, `0 <= parents[ln] < ln`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeSpec {
@@ -33,8 +33,11 @@ pub struct TreeSpec {
     pub parents: [i32; MAX_LANES],
     /// Depth of each lane (`depth[0] == 0`, `depth[ln] == depth[parents[ln]] + 1`).
     pub depth: [u8; MAX_LANES],
-    /// Bit `j` is set iff `j == ln` or `j` is an ancestor of `ln`.
+    /// Low 16-bit ancestor mask for `vk_attn` (`T <= 16`) compatibility (`ln < 16`).
+    /// Full 32-lane ancestor bitmask lives in [`TreeSpec::mask32`].
     pub mask: [u16; MAX_LANES],
+    /// Full 32-bit ancestor mask: bit `j` is set iff `j == ln` or `j` is an ancestor of `ln`.
+    pub mask32: [u32; MAX_LANES],
     /// Root-to-`ln` ancestor list `anc[ln][0..=depth[ln]]` (`anc[ln][0] == 0`, `anc[ln][d] == ln`).
     pub anc: [[u8; MAX_LANES]; MAX_LANES],
     /// True iff `anc[ln][k] == k` for all `k <= depth[ln]`.
@@ -58,12 +61,14 @@ impl TreeSpec {
             parents: [-1; MAX_LANES],
             depth: [0; MAX_LANES],
             mask: [0; MAX_LANES],
+            mask32: [0; MAX_LANES],
             anc: [[0; MAX_LANES]; MAX_LANES],
             linear: [false; MAX_LANES],
         };
         spec.parents[0] = -1;
         spec.depth[0] = 0;
         spec.mask[0] = 1;
+        spec.mask32[0] = 1;
         spec.anc[0][0] = 0;
         spec.linear[0] = true;
         for ln in 1..n {
@@ -77,7 +82,8 @@ impl TreeSpec {
             let d = spec.depth[pu] + 1;
             spec.parents[ln] = p;
             spec.depth[ln] = d;
-            spec.mask[ln] = spec.mask[pu] | (1u16 << ln);
+            spec.mask32[ln] = spec.mask32[pu] | (1u32 << ln);
+            spec.mask[ln] = spec.mask32[ln] as u16;
             let parent_anc = spec.anc[pu];
             spec.anc[ln][..d as usize].copy_from_slice(&parent_anc[..d as usize]);
             spec.anc[ln][d as usize] = ln as u8;
@@ -1416,10 +1422,40 @@ mod tests {
         // Ancestors of node 15: 0 -> 2 -> 5 -> 11 -> 15
         let expected_mask = (1u16 << 0) | (1u16 << 2) | (1u16 << 5) | (1u16 << 11) | (1u16 << 15);
         assert_eq!(spec.mask[15], expected_mask);
+        assert_eq!(spec.mask32[15], expected_mask as u32);
         assert_eq!(&spec.anc[15][..=4], &[0, 2, 5, 11, 15]);
         assert!(!spec.linear[15]);
         assert!(spec.linear[0]);
         assert!(spec.linear[1]);
+    }
+
+    #[test]
+    fn v0513_tree_spec_32_lanes_u32_mask() {
+        let mut lin_parents = [-1i32; 32];
+        for i in 1..32 {
+            lin_parents[i] = (i - 1) as i32;
+        }
+        let lin = TreeSpec::from_parents(&lin_parents).unwrap();
+        assert_eq!(lin.n, 32);
+        assert!(lin.is_all_linear());
+        assert_eq!(lin.depth[31], 31);
+        assert_eq!(lin.mask32[31], u32::MAX);
+
+        // 32-node branching tree with node 31 descending 0 -> 1 -> 16 -> 24 -> 31.
+        let mut br_parents = [-1i32; 32];
+        for i in 1..32 {
+            br_parents[i] = (i - 1) as i32;
+        }
+        br_parents[16] = 1;
+        br_parents[24] = 16;
+        br_parents[31] = 24;
+        let br = TreeSpec::from_parents(&br_parents).unwrap();
+        assert_eq!(br.depth[31], 4);
+        assert_eq!(
+            br.mask32[31],
+            (1u32 << 0) | (1u32 << 1) | (1u32 << 16) | (1u32 << 24) | (1u32 << 31)
+        );
+        assert_eq!(&br.anc[31][..=4], &[0, 1, 16, 24, 31]);
     }
 
     #[test]

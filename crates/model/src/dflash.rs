@@ -5359,16 +5359,18 @@ impl SpecCostModel {
     }
 
     /// Estimate the layer checkpoint where `planned_lanes` shrank to `active_lanes` when the
-    /// target backend reports only the final `active_lanes` (e.g. FFI `fg_ctx_active_lanes` or
-    /// `Engine::verify_with_survivals`):
+    /// target backend reports only the final `active_lanes` (e.g. FFI `fg_ctx_active_lanes`):
     /// - Dense targets (`!is_moe`): only Two-Wave Conditional `Head` shrinks `active_lanes` after
     ///   all trunk layers ran at `planned_lanes` -> `~7/8 * total_layers`.
     /// - MoE targets (`is_moe`):
     ///   - `surv_at_active >= 0.55`: Two-Wave `Head` only -> `~7/8 * total_layers`.
-    ///   - `0.25 <= surv_at_active < 0.55`: partial-residency cold-miss drop or Two-Wave `Head` ->
+    ///   - `active_lanes >= 8`: Two-Wave `Head` skips Wave B at `wave_a_lanes = 8` whenever
+    ///     `surv_at_active <= 0.35`, so never misclassify `active >= 8` as an early Layer-12 MoE
+    ///     drop -> `>= 3/4 * total_layers`.
+    ///   - `active_lanes < 8 && 0.25 <= surv_at_active < 0.55`: partial-residency cold-miss drop ->
     ///     `total_layers / 2`.
-    ///   - `surv_at_active < 0.25`: early/mid MoE router-dispersion lane drop (`l >= 4`) ->
-    ///     `max(4, 3/10 * total_layers)`.
+    ///   - `active_lanes < 8 && surv_at_active < 0.25`: early/mid MoE router-dispersion lane drop
+    ///     (`l >= 4`) -> `max(4, 3/10 * total_layers)`.
     #[inline]
     pub fn estimate_drop_layer(
         planned_lanes: usize,
@@ -5383,6 +5385,9 @@ impl SpecCostModel {
         }
         if !is_moe || surv_at_active >= 0.55 {
             return ((tot * 7) / 8).clamp(1, tot);
+        }
+        if active_lanes >= 8 {
+            return ((tot * 3) / 4).clamp(1, tot);
         }
         if surv_at_active >= 0.25 {
             return (tot / 2).clamp(1, tot);
@@ -5408,6 +5413,9 @@ impl SpecCostModel {
         total_layers: usize,
         ms: f64,
     ) {
+        if planned_lanes == 0 || planned_lanes > SPEC_TREE_MAX_VERIFY {
+            return;
+        }
         let planned = planned_lanes.clamp(1, SPEC_TREE_MAX_VERIFY);
         let active = active_lanes.clamp(1, planned);
         if active == planned {
@@ -7365,8 +7373,8 @@ impl IndentReanchorTable {
                 },
             );
         }
-        // Pure spaces 1..=16 (inline indent / continuation).
-        for n in 1usize..=16 {
+        // Pure spaces 2..=16 (inline indent / continuation; exclude single space `" "`!).
+        for n in 2usize..=16 {
             let s = " ".repeat(n);
             register(
                 &s,
@@ -7429,6 +7437,8 @@ impl IndentReanchorTable {
         }
         let min_c = if spec.has_nl && !spec.is_tab {
             0i32
+        } else if !spec.has_nl && !spec.is_tab {
+            2i32
         } else {
             1i32
         };
@@ -7491,6 +7501,13 @@ impl IndentReanchorTable {
                 continue;
             }
             if let Some(ml) = probe(&alt[..win_len], out) {
+                // Only accept when a shifted indent token actually lies inside the matched suffix;
+                // otherwise an unshifted short suffix would trigger a false remap of `out`!
+                let match_start = win_len.saturating_sub(ml);
+                if !(match_start..win_len).any(|i| alt[i] != win[i]) {
+                    out.clear();
+                    continue;
+                }
                 // Remap indent tokens in the drafted continuation back into the new indentation level.
                 for tok in out.iter_mut() {
                     if let Some(mapped) = self.shift_token(*tok, -ds, -dt) {
@@ -7818,8 +7835,10 @@ impl OuroborosPool {
     /// Extract all maximal target-verified chains from a linear verify sequence (`parents[i] = i - 1`).
     #[inline]
     pub fn harvest_verify_linear(&mut self, vtoks: &[u32], argmaxes: &[u32]) -> usize {
-        const LINEAR_PARENTS: [i32; MAX_LANES] =
-            [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        const LINEAR_PARENTS: [i32; MAX_LANES] = [
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+            23, 24, 25, 26, 27, 28, 29, 30,
+        ];
         let n = vtoks.len().min(argmaxes.len()).min(MAX_LANES);
         self.harvest_verify_tree(&vtoks[..n], &LINEAR_PARENTS[..n], &argmaxes[..n])
     }
@@ -8458,18 +8477,22 @@ impl CopySurvivalEstimator {
         }
         let (prior_first, prior_decay) = Self::prior_curve(source, match_len);
         let si = Self::idx(source);
-        let (p_first, decay) = if self.obs[si] >= 2 {
-            let emp = self.rate_ewma[si].clamp(0.55, 0.96);
+        let (mut p_first, mut decay) = if self.obs[si] >= 2 {
+            let emp = self.rate_ewma[si].clamp(0.55, 0.992);
             (
-                (0.5 * prior_first + 0.5 * emp).clamp(0.50, 0.98),
-                (0.5 * prior_decay + 0.5 * emp).clamp(0.55, 0.96),
+                (0.20 * prior_first + 0.80 * emp).clamp(0.50, 0.995),
+                (0.20 * prior_decay + 0.80 * emp).clamp(0.55, 0.992),
             )
         } else {
             (prior_first, prior_decay)
         };
+        if self.is_high_confidence_exact(source, match_len) {
+            p_first = p_first.max(0.985);
+            decay = decay.max(0.985);
+        }
         let mut s = p_first;
         for slot in &mut out[1..n] {
-            *slot = s.clamp(0.05, 0.99);
+            *slot = s.clamp(0.05, 0.995);
             s *= decay;
         }
         n
@@ -8485,7 +8508,7 @@ impl CopySurvivalEstimator {
         // Geometric MLE for continuation probability: `accepted / min(drafted, accepted + 1)`
         // captures exact full-burst survival (`k / k = 1.0`) AND early divergence (`a / (a + 1)`).
         let denom = drafted.min(accepted + 1).max(1) as f32;
-        let obs_rate = ((accepted as f32) / denom).clamp(0.45, 0.97);
+        let obs_rate = ((accepted as f32) / denom).clamp(0.45, 0.995);
         if self.obs[si] == 0 {
             self.rate_ewma[si] = obs_rate;
         } else {
@@ -8497,6 +8520,61 @@ impl CopySurvivalEstimator {
     #[inline]
     pub fn empirical_rate(&self, source: LinearCopySource) -> f32 {
         self.rate_ewma[Self::idx(source)]
+    }
+
+    #[inline]
+    pub fn observations(&self, source: LinearCopySource) -> u32 {
+        self.obs[Self::idx(source)]
+    }
+
+    /// True for exact (`LiveSam` / `WorkspaceSam` / `ToolJump`) linear copies that should never
+    /// suffer premature Mid-Verify Lane Drop or 2x Two-Wave `Head` overhead:
+    /// - Cold start (`obs < 2`): `match_len >= 8`
+    /// - Calibrated (`obs >= 2`): `empirical_rate >= 0.90`
+    /// Always `false` for `ReanchoredSam` (keeps full drop protection) and empirically diverging
+    /// copies (`obs >= 2 && empirical_rate < 0.90`).
+    #[inline]
+    pub fn is_high_confidence_exact(&self, source: LinearCopySource, match_len: usize) -> bool {
+        if !matches!(
+            source,
+            LinearCopySource::LiveSam | LinearCopySource::WorkspaceSam | LinearCopySource::ToolJump
+        ) {
+            return false;
+        }
+        let si = Self::idx(source);
+        if self.obs[si] >= 2 {
+            self.rate_ewma[si] >= 0.90
+        } else {
+            match_len >= 8
+        }
+    }
+
+    /// Cap `ReanchoredSam` draft length to `8` tokens until at least 2 observations confirm
+    /// empirical survival rate `>= 0.80` (Fix 1B).
+    #[inline]
+    pub fn reanchor_draft_cap(&self, max_draft: usize) -> usize {
+        if self.observations(LinearCopySource::ReanchoredSam) < 2
+            || self.empirical_rate(LinearCopySource::ReanchoredSam) < 0.80
+        {
+            max_draft.min(8)
+        } else {
+            max_draft
+        }
+    }
+
+    /// Adaptive `LinearCopy` Burst-31 unlock gate (Fix 1E):
+    /// allow `k > SPEC_TREE_MAX_VERIFY - 1` (up to `MAX_LANES - 1 = 31`) ONLY for exact
+    /// `LiveSam` / `WorkspaceSam` hits with `match_len >= 8`, `obs >= 2 && empirical_rate >= 0.90`,
+    /// and `avail >= 24`.
+    #[inline]
+    pub fn allow_burst31(&self, source: LinearCopySource, match_len: usize, avail: usize) -> bool {
+        matches!(
+            source,
+            LinearCopySource::LiveSam | LinearCopySource::WorkspaceSam
+        ) && match_len >= 8
+            && self.observations(source) >= 2
+            && self.empirical_rate(source) >= 0.90
+            && avail >= 24
     }
 }
 
@@ -9129,6 +9207,7 @@ impl DsparkDriver {
         if !self.sam_enabled || sam_k_max < SAM_MIN_AVAIL || self.sam.len() != p {
             return None;
         }
+        let base_k_max = sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1);
         if let Some(ml) = self.sam.try_draft_with_match_len(
             x,
             sam_min_match,
@@ -9136,10 +9215,18 @@ impl DsparkDriver {
             sam_k_max,
             &mut self.sam_draft_buf,
         ) {
+            let avail = self.sam_draft_buf.len();
+            if !self
+                .copy_survivals
+                .allow_burst31(LinearCopySource::LiveSam, ml, avail)
+            {
+                self.sam_draft_buf.truncate(base_k_max);
+            }
             return Some((LinearCopySource::LiveSam, ml));
         }
-        let reanchor_min = sam_min_match.saturating_sub(1).max(3);
-        if !self.indent_table.is_empty() {
+        let reanchor_min = sam_min_match.max(5);
+        let reanchor_k_max = self.copy_survivals.reanchor_draft_cap(base_k_max);
+        if !self.indent_table.is_empty() && reanchor_k_max >= SAM_MIN_AVAIL {
             let live_toks = self.sam.tokens();
             let mut tail = [0u32; 25];
             let keep = live_toks.len().min(24);
@@ -9152,7 +9239,7 @@ impl DsparkDriver {
                         alt,
                         reanchor_min,
                         SAM_MIN_AVAIL,
-                        sam_k_max,
+                        reanchor_k_max,
                         out,
                     )
                 },
@@ -9164,16 +9251,18 @@ impl DsparkDriver {
         // 1-token skip-anchor re-anchoring requires strong structural framing (`>= 3` left + `>= 2`
         // right, `>= 6` total) so it recovers code-edit renames without firing false prose matches.
         let skip_min_total = sam_min_match.max(6);
-        if let Some(ml) = self.sam.try_draft_reanchored(
-            x,
-            3,
-            2,
-            skip_min_total,
-            SAM_MIN_AVAIL,
-            sam_k_max,
-            &mut self.sam_draft_buf,
-        ) {
-            return Some((LinearCopySource::ReanchoredSam, ml));
+        if reanchor_k_max >= SAM_MIN_AVAIL {
+            if let Some(ml) = self.sam.try_draft_reanchored(
+                x,
+                3,
+                2,
+                skip_min_total,
+                SAM_MIN_AVAIL,
+                reanchor_k_max,
+                &mut self.sam_draft_buf,
+            ) {
+                return Some((LinearCopySource::ReanchoredSam, ml));
+            }
         }
         None
     }
@@ -9259,14 +9348,7 @@ impl DsparkDriver {
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.copy_survivals.observe(source, k, a);
-        let surv_at_active = if active < n { surv[active] } else { 1.0 };
-        let drop_layer = SpecCostModel::estimate_drop_layer(
-            n,
-            active,
-            surv_at_active,
-            self.cost_model.is_moe(),
-            eng.plan.desc.n_layer,
-        );
+        let drop_layer = eng.last_verify_drop_layer();
         self.cost_model.observe_verify_tree_with_drop(
             n,
             active,
@@ -9395,18 +9477,7 @@ impl DsparkDriver {
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
         let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
-        let surv_at_active = if active < n {
-            tree.survivals[active]
-        } else {
-            1.0
-        };
-        let drop_layer = SpecCostModel::estimate_drop_layer(
-            n,
-            active,
-            surv_at_active,
-            self.cost_model.is_moe(),
-            eng.plan.desc.n_layer,
-        );
+        let drop_layer = eng.last_verify_drop_layer();
         self.cost_model.observe_verify_tree_with_drop(
             n,
             active,
@@ -9507,10 +9578,11 @@ impl DsparkDriver {
             return;
         }
 
+        let tree_max_verify = max_verify.min(SPEC_TREE_MAX_VERIFY);
         let budget = if self.depth >= single_cap {
-            max_verify
+            tree_max_verify
         } else {
-            (k_max + 1).min(max_verify)
+            (k_max + 1).min(tree_max_verify)
         };
         let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
         let prev_tok = self.sam.tokens().last().copied();
@@ -9522,25 +9594,6 @@ impl DsparkDriver {
                 return;
             }
             GuardDecision::Cooldown => {
-                let cheap_cand =
-                    self.build_cheap_candidate_tree(x, p, prev_tok, true, cand_cap, extra_hints);
-                if cheap_cand.len >= 2 {
-                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
-                        &cheap_cand,
-                        budget,
-                        1.0,
-                        0.0,
-                    );
-                    if cheap_sel.len >= 2 {
-                        let tree = cheap_sel.to_dspark_tree();
-                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
-                        return;
-                    }
-                }
-                self.step_plain(eng, pool, x, out);
-                return;
-            }
-            GuardDecision::RunNeural => {
                 let cheap_cand =
                     self.build_cheap_candidate_tree(x, p, prev_tok, true, cand_cap, extra_hints);
                 if cheap_cand.len >= 3 {
@@ -9556,6 +9609,12 @@ impl DsparkDriver {
                         return;
                     }
                 }
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::RunNeural => {
+                // Cheap hints are grafted into Arm 3 (`NeuralPlusHints`) alongside DSpark; never
+                // bypass neural drafting with uncalibrated 2-token hint trees during `RunNeural`.
             }
         }
 
@@ -9767,18 +9826,7 @@ impl DsparkDriver {
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
         let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
-        let surv_at_active = if active < n {
-            tree.survivals[active]
-        } else {
-            1.0
-        };
-        let drop_layer = SpecCostModel::estimate_drop_layer(
-            n,
-            active,
-            surv_at_active,
-            self.cost_model.is_moe(),
-            eng.plan.desc.n_layer,
-        );
+        let drop_layer = eng.last_verify_drop_layer();
         self.cost_model.observe_verify_tree_with_drop(
             n,
             active,
@@ -9896,7 +9944,7 @@ impl DsparkDriver {
 
         // Guard decision + linear Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
         let allow_branching = eng.plan.desc.n_recurrent() == 0;
-        let budget = (k_max + 1).min(MAX_LANES);
+        let budget = (k_max + 1).min(SPEC_TREE_MAX_VERIFY);
         let prev_tok = self.sam.tokens().last().copied();
         match self.guard.decide() {
             GuardDecision::CalibratePlain => {
@@ -16861,6 +16909,7 @@ impl DFlash2Driver {
         if !self.sam_enabled || sam_k_max < SAM_MIN_AVAIL || self.sam.len() != p {
             return None;
         }
+        let base_k_max = sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1);
         if let Some(ml) = self.sam.try_draft_with_match_len(
             x,
             sam_min_match,
@@ -16868,10 +16917,18 @@ impl DFlash2Driver {
             sam_k_max,
             &mut self.sam_draft_buf,
         ) {
+            let avail = self.sam_draft_buf.len();
+            if !self
+                .copy_survivals
+                .allow_burst31(LinearCopySource::LiveSam, ml, avail)
+            {
+                self.sam_draft_buf.truncate(base_k_max);
+            }
             return Some((LinearCopySource::LiveSam, ml));
         }
-        let reanchor_min = sam_min_match.saturating_sub(1).max(3);
-        if !self.indent_table.is_empty() {
+        let reanchor_min = sam_min_match.max(5);
+        let reanchor_k_max = self.copy_survivals.reanchor_draft_cap(base_k_max);
+        if !self.indent_table.is_empty() && reanchor_k_max >= SAM_MIN_AVAIL {
             let live_toks = self.sam.tokens();
             let mut tail = [0u32; 25];
             let keep = live_toks.len().min(24);
@@ -16884,7 +16941,7 @@ impl DFlash2Driver {
                         alt,
                         reanchor_min,
                         SAM_MIN_AVAIL,
-                        sam_k_max,
+                        reanchor_k_max,
                         out,
                     )
                 },
@@ -16896,16 +16953,18 @@ impl DFlash2Driver {
         // 1-token skip-anchor re-anchoring requires strong structural framing (`>= 3` left + `>= 2`
         // right, `>= 6` total) so it recovers code-edit renames without firing false prose matches.
         let skip_min_total = sam_min_match.max(6);
-        if let Some(ml) = self.sam.try_draft_reanchored(
-            x,
-            3,
-            2,
-            skip_min_total,
-            SAM_MIN_AVAIL,
-            sam_k_max,
-            &mut self.sam_draft_buf,
-        ) {
-            return Some((LinearCopySource::ReanchoredSam, ml));
+        if reanchor_k_max >= SAM_MIN_AVAIL {
+            if let Some(ml) = self.sam.try_draft_reanchored(
+                x,
+                3,
+                2,
+                skip_min_total,
+                SAM_MIN_AVAIL,
+                reanchor_k_max,
+                &mut self.sam_draft_buf,
+            ) {
+                return Some((LinearCopySource::ReanchoredSam, ml));
+            }
         }
         None
     }
@@ -16987,14 +17046,7 @@ impl DFlash2Driver {
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.copy_survivals.observe(source, k, a);
-        let surv_at_active = if active < n { surv[active] } else { 1.0 };
-        let drop_layer = SpecCostModel::estimate_drop_layer(
-            n,
-            active,
-            surv_at_active,
-            self.cost_model.is_moe(),
-            eng.plan.desc.n_layer,
-        );
+        let drop_layer = eng.last_verify_drop_layer();
         self.cost_model.observe_verify_tree_with_drop(
             n,
             active,
@@ -17121,18 +17173,7 @@ impl DFlash2Driver {
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
         let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
-        let surv_at_active = if active < n {
-            tree.survivals[active]
-        } else {
-            1.0
-        };
-        let drop_layer = SpecCostModel::estimate_drop_layer(
-            n,
-            active,
-            surv_at_active,
-            self.cost_model.is_moe(),
-            eng.plan.desc.n_layer,
-        );
+        let drop_layer = eng.last_verify_drop_layer();
         self.cost_model.observe_verify_tree_with_drop(
             n,
             active,
@@ -17223,10 +17264,11 @@ impl DFlash2Driver {
             return;
         }
 
+        let tree_max_verify = max_verify.min(SPEC_TREE_MAX_VERIFY);
         let budget = if self.depth >= single_cap {
-            max_verify
+            tree_max_verify
         } else {
-            (k_max + 1).min(max_verify)
+            (k_max + 1).min(tree_max_verify)
         };
         let prev_tok = self.sam.tokens().last().copied();
         let use_tree = self.tree_enabled && eng.plan.desc.n_recurrent() == 0;
@@ -17690,18 +17732,7 @@ impl DFlash2Driver {
         let drop_layer = if use_loop1_cascade && active < n {
             total_layers / eng.plan.desc.num_loops.max(1)
         } else {
-            let surv_at_active = if active < n {
-                tree.survivals[active]
-            } else {
-                1.0
-            };
-            SpecCostModel::estimate_drop_layer(
-                n,
-                active,
-                surv_at_active,
-                self.cost_model.is_moe(),
-                total_layers,
-            )
+            eng.last_verify_drop_layer()
         };
         self.cost_model.observe_verify_tree_with_drop(
             n,
@@ -22243,5 +22274,276 @@ mod tests {
             "skip-anchor must recover rename: {re:?}"
         );
         assert_eq!(out, vec![55, 56, 57, 58, 59, 60]);
+    }
+
+    #[test]
+    fn v0513_1a_step_tree_with_hints_no_cheaptree_hijack() {
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0513-1a-cheaptree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.gguf");
+        let draft_path = dir.join("draft.gguf");
+        mini_minicpm5_model(&target_path);
+        write_synthetic_dspark(&draft_path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+
+        let mut eng = Engine::with_options(
+            plan,
+            ws,
+            cfg.clone(),
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let draft = DsparkModel::load_with_quant(
+            &draft_path,
+            plan.desc.n_layer,
+            plan.desc.n_embd,
+            plan.desc.n_vocab,
+            256,
+            2,
+            DsparkQuant::Q8_0,
+        )
+        .unwrap();
+        let mut driver = DsparkDriver::new(&mut eng, draft, 7).unwrap();
+        driver.tree_enabled = true;
+        driver.sam_enabled = false; // isolate GuardDecision::RunNeural vs Cooldown
+
+        let prompt = [1u32, 3, 5, 7, 9, 11, 13, 15];
+        let mut cur = driver.prefill_batched(&eng, &pool, &pool, &prompt, prompt.len());
+
+        // Seed cost model so strong external hints WOULD beat neural under `cheap_tree_beats_neural`.
+        driver.cost_model.observe_verify(1, 20.0);
+        driver.cost_model.observe_verify(4, 22.0);
+        driver.cost_model.observe_draft(15.0);
+        let strong_hint = [11u32, 12, 13, 14];
+        let mut step_out = Vec::new();
+
+        // 1. During `RunNeural`, `step_tree_with_hints` MUST run neural DSpark (`draft_s > 0`)
+        //    and graft hints into Arm 3 instead of hijacking with Arm 2 `CheapTree`!
+        assert_eq!(driver.guard.decide(), GuardDecision::RunNeural);
+        driver.step_tree_with_hints(&eng, &pool, cur, &[(6, &strong_hint)], &mut step_out);
+        assert!(
+            driver.stats.draft_s > 0.0,
+            "RunNeural must NOT be hijacked by CheapTree (draft_s={})",
+            driver.stats.draft_s
+        );
+        cur = *step_out.last().unwrap();
+
+        // 2. Drive guard into `Cooldown`: weak 1-token hint (`cheap_cand.len == 2 < 3`) must fall
+        //    back to `Plain` (`plain_steps` increments) rather than firing uncalibrated CheapTree!
+        driver.guard.reset();
+        for _ in 0..DsparkGuard::LOW_STREAK_TRIGGER {
+            driver
+                .guard
+                .observe_neural_step_with_plain_obs(1, 50.0, 30.0, true);
+        }
+        assert!(driver.guard.cooldown_remaining > 0);
+        let plain_before = driver.stats.plain_steps;
+        let draft_before = driver.stats.draft_s;
+        driver.step_tree_with_hints(&eng, &pool, cur, &[(2, &[11u32])], &mut step_out);
+        assert_eq!(
+            driver.stats.plain_steps,
+            plain_before + 1,
+            "Cooldown with weak 1-token hint must fall back to Plain"
+        );
+        assert_eq!(
+            driver.stats.draft_s, draft_before,
+            "Cooldown must skip neural draft"
+        );
+        cur = *step_out.last().unwrap();
+
+        // 3. During `Cooldown` with strong multi-token hints clearing `cheap_tree_beats_neural`,
+        //    Arm 2 `CheapTree` executes at 0.00 ms neural draft cost!
+        assert!(driver.guard.cooldown_remaining > 0);
+        let plain_before2 = driver.stats.plain_steps;
+        let steps_before2 = driver.stats.steps;
+        driver.step_tree_with_hints(&eng, &pool, cur, &[(6, &strong_hint)], &mut step_out);
+        assert_eq!(
+            driver.stats.plain_steps, plain_before2,
+            "Cooldown with strong hints clearing cheap_tree_beats_neural should run CheapTree"
+        );
+        assert_eq!(driver.stats.steps, steps_before2 + 1);
+        assert_eq!(driver.stats.draft_s, draft_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0513_1b_indent_reanchor_rejects_single_space_and_non_suffix_shift() {
+        // 1. Single space `" "` must NOT be registered as an indent token, while `\n` indents
+        //    and `n >= 2` pure-space indents remain registered.
+        let tbl = IndentReanchorTable::from_encoder(|s| match s {
+            " " => Some(5),
+            "  " => Some(6),
+            "    " => Some(7),
+            "      " => Some(8),
+            "\n" => Some(10),
+            "\n    " => Some(12),
+            "\n        " => Some(14),
+            _ => None,
+        });
+        assert!(
+            !tbl.is_indent(5),
+            "single space token must be excluded from IndentReanchorTable"
+        );
+        assert!(tbl.is_indent(6));
+        assert!(tbl.is_indent(7));
+        assert!(tbl.is_indent(10));
+        assert!(tbl.is_indent(12));
+        assert!(tbl.is_indent(14));
+        assert!(
+            tbl.shift_token(6, -1, 0).is_none(),
+            "pure-space indent must never shift down to single space"
+        );
+
+        // 2. Non-suffix shift must be rejected so `out` is NEVER falsely remapped!
+        //    `win` has shifted indent `14` at index 0, followed by 5 unshifted tokens `[200..204]`.
+        //    `sam` only contains `[999, 200, 201, 202, 203, 204, 12, 300, 301, 302, 303]`,
+        //    so probing `alt` matches `ml = 5` (`[200..204]`), which contains ZERO shifted tokens!
+        let mut sam = SuffixAutomaton::new();
+        sam.extend_slice(&[999, 200, 201, 202, 203, 204, 12, 300, 301, 302, 303]);
+        let tail = [14u32, 200, 201, 202, 203, 204];
+        let mut out = Vec::new();
+        let false_hit = tbl.try_reanchor_tail(
+            &tail,
+            |alt, buf| sam.try_draft_slice_with_match_len(alt, 5, 4, 8, buf),
+            &mut out,
+        );
+        assert!(
+            false_hit.is_none() && out.is_empty(),
+            "match whose suffix contains no shifted indent token must be rejected: hit={false_hit:?} out={out:?}"
+        );
+
+        // 3. When the shifted indent token IS inside the matched suffix (`ml = 6`), re-anchor hits!
+        let mut sam_ok = SuffixAutomaton::new();
+        sam_ok.extend_slice(&[12, 200, 201, 202, 203, 204, 12, 300, 301, 302, 303]);
+        let hit = tbl.try_reanchor_tail(
+            &tail,
+            |alt, buf| sam_ok.try_draft_slice_with_match_len(alt, 5, 4, 8, buf),
+            &mut out,
+        );
+        assert!(hit.is_some(), "valid shifted suffix must re-anchor");
+        assert_eq!(out, vec![14, 300, 301, 302, 303]);
+
+        // 4. `ReanchoredSam` draft length caps to 8 until >= 2 observations with rate >= 0.80.
+        let mut est = CopySurvivalEstimator::new();
+        assert_eq!(est.reanchor_draft_cap(15), 8);
+        est.observe(LinearCopySource::ReanchoredSam, 8, 8);
+        assert_eq!(est.reanchor_draft_cap(15), 8, "1 obs still capped to 8");
+        est.observe(LinearCopySource::ReanchoredSam, 8, 8);
+        assert_eq!(
+            est.reanchor_draft_cap(15),
+            15,
+            "2 high-rate obs unlocks full cap"
+        );
+        for _ in 0..5 {
+            est.observe(LinearCopySource::ReanchoredSam, 8, 1);
+        }
+        assert_eq!(
+            est.reanchor_draft_cap(15),
+            8,
+            "low empirical rate re-engages 8-token cap"
+        );
+    }
+
+    #[test]
+    fn v0513_1c_copy_survival_high_confidence_and_burst31_gate() {
+        let mut est = CopySurvivalEstimator::new();
+        let mut surv = [0.0f32; MAX_LANES];
+
+        // 1. Exact `LiveSam` / `WorkspaceSam` / `ToolJump` with `match_len >= 8` keeps surv[15] >= 0.78!
+        for src in [
+            LinearCopySource::LiveSam,
+            LinearCopySource::WorkspaceSam,
+            LinearCopySource::ToolJump,
+        ] {
+            let n = est.fill_survivals(src, 8, 15, &mut surv);
+            assert_eq!(n, 16);
+            assert!(
+                surv[15] >= 0.78,
+                "{src:?} match_len=8 must keep surv[15] >= 0.78, got {}",
+                surv[15]
+            );
+            assert!(est.is_high_confidence_exact(src, 8));
+        }
+
+        // 2. Short `match_len < 8` (cold) and `ReanchoredSam` keep full drop protection.
+        assert!(!est.is_high_confidence_exact(LinearCopySource::LiveSam, 5));
+        assert!(!est.is_high_confidence_exact(LinearCopySource::ReanchoredSam, 12));
+        est.fill_survivals(LinearCopySource::ReanchoredSam, 12, 15, &mut surv);
+        assert!(
+            surv[15] < 0.25,
+            "ReanchoredSam must retain tail drop protection, got {}",
+            surv[15]
+        );
+
+        // 3. Burst-31 unlock requires ALL 4 gates: exact Live/WorkspaceSam, match_len >= 8,
+        //    obs >= 2 && empirical_rate >= 0.90, and avail >= 24.
+        assert!(!est.allow_burst31(LinearCopySource::LiveSam, 12, 31));
+        est.observe(LinearCopySource::LiveSam, 15, 15);
+        assert!(!est.allow_burst31(LinearCopySource::LiveSam, 12, 31));
+        est.observe(LinearCopySource::LiveSam, 15, 15);
+        assert!(est.empirical_rate(LinearCopySource::LiveSam) >= 0.99);
+        assert!(est.allow_burst31(LinearCopySource::LiveSam, 8, 24));
+        assert!(est.allow_burst31(LinearCopySource::LiveSam, 12, 31));
+        assert!(!est.allow_burst31(LinearCopySource::LiveSam, 7, 31));
+        assert!(!est.allow_burst31(LinearCopySource::LiveSam, 12, 23));
+        assert!(!est.allow_burst31(LinearCopySource::ReanchoredSam, 12, 31));
+        assert!(!est.allow_burst31(LinearCopySource::ToolJump, 12, 31));
+
+        // Burst-31 survivals stay well above Mid-Verify (< 0.25) and Two-Wave Head (<= 0.35) all the way to lane 31!
+        let n32 = est.fill_survivals(LinearCopySource::LiveSam, 12, 31, &mut surv);
+        assert_eq!(n32, 32);
+        assert!(surv[15] >= 0.78, "surv[15]={}", surv[15]);
+        assert!(surv[31] > 0.55, "surv[31]={}", surv[31]);
+    }
+
+    #[test]
+    fn v0513_1d_estimate_drop_layer_two_wave_head_and_burst31_no_pollute() {
+        // Two-Wave Conditional `Head` skips Wave B at `active = 8` with `surv <= 0.35`:
+        // MUST NOT be misclassified as a Layer-12 MoE drop (`>= 3/4 * tot = 30`).
+        let d_tw = SpecCostModel::estimate_drop_layer(12, 8, 0.20, true, 40);
+        assert!(
+            d_tw >= 30,
+            "MoE active=8 Two-Wave Head skip must charge >= 3/4*tot (30), got {d_tw}"
+        );
+        let d_tw16 = SpecCostModel::estimate_drop_layer(16, 8, 0.15, true, 40);
+        assert!(
+            d_tw16 >= 30,
+            "MoE 16->8 Two-Wave Head skip must charge >= 3/4*tot (30), got {d_tw16}"
+        );
+        // True early MoE drop (`active < 8`, `surv < 0.25`) still maps to early/mid layer.
+        let d_early = SpecCostModel::estimate_drop_layer(12, 4, 0.15, true, 40);
+        assert!(
+            (4..=16).contains(&d_early),
+            "true early MoE drop active=4 expected in 4..=16, got {d_early}"
+        );
+
+        // Burst-31 verify (`planned_lanes = 32 > SPEC_TREE_MAX_VERIFY`) must NOT pollute verify_obs[16]!
+        let mut cm = SpecCostModel::for_model(256, 8);
+        cm.observe_verify_tree_with_drop(32, 32, 0, 0, 40, 40, 120.0);
+        assert_eq!(
+            cm.verify_obs[SPEC_TREE_MAX_VERIFY], 0,
+            "Burst-31 latency must NOT be attributed to width 16"
+        );
     }
 }
