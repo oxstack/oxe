@@ -186,11 +186,12 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
     // Hoist activation-pair interleaving + bsum reduction + scale zips out of the nc/8 row-group loop
-    // (<= 34 KiB L1D for nb <= 16): eliminates per-row-group oxe_vl_x zips & vpaddq_s16.
-    alignas(64) int8_t      x_pre[16][4][NP][8][16];
-    alignas(64) int32_t     bsz_pre[16][NP][8];
-    alignas(64) float32x4_t xd_pre[16][NP];
-    const bool use_pre = (nb <= 16);
+    // (<= 70 KiB L2-resident at NP=4 for nb <= 32; covers MiniCPM5 blk.0.ffn_down & DSpark nb=32).
+    constexpr int MAX_PRE_NB = 32;
+    alignas(64) int8_t      x_pre[MAX_PRE_NB][4][NP][8][16];
+    alignas(64) int32_t     bsz_pre[MAX_PRE_NB][NP][8];
+    alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
+    const bool use_pre = (nb <= MAX_PRE_NB);
     if (use_pre) {
         for (int b = 0; b < nb; b++) {
             for (int p = 0; p < NP; p++) {
@@ -289,7 +290,7 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
                 vst1_s16(sc_q[3][j], vget_high_s16(s1));
             }
 
-            // Reuse hoisted activation pairs when nb <= 16, else stage into L1 stack tile.
+            // Reuse hoisted activation pairs when nb <= MAX_PRE_NB, else stage into L1 stack tile.
             alignas(16) int8_t xp_local[4][NP][8][16];
             if (!use_pre) {
                 for (int sb = 0; sb < 4; sb++) {
