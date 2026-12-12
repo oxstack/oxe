@@ -11622,6 +11622,12 @@ impl<'a> Engine<'a> {
             } else {
                 let mut ua_tail_done = ua_cpu_tail_done;
                 if !ua_tail_done && (ua_vk_ok || q_gpu_a == 0) && q_gpu_a < n_a {
+                    if ua_npu_staged && !ua_use_cpu_tail {
+                        // Mid-layer NPU fault (e.g. overlapping uB QKV latched `npu.failed`) left
+                        // `[q_gpu_a..n_a)` queries unmaterialized in `pf.q16`/`pf.q8`; materialize now.
+                        self.pf_materialize_cpu_q_range(pf, ts, q_gpu_a, n_a - q_gpu_a, tid);
+                        ctx.barrier();
+                    }
                     self.pf_dual_run_ua_cpu_tail(pf, ts, l, q_gpu_a, n_a, p0, fa2_a, lub, tid);
                     ua_tail_done = true;
                 }
@@ -11646,8 +11652,14 @@ impl<'a> Engine<'a> {
                     }
                 } else if q_gpu_a > 0 {
                     if !force_vk_dual_cpu || ua_npu_staged {
-                        // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_a)`; materialize lazily now.
-                        self.pf_materialize_cpu_q_range(pf, ts, 0, q_gpu_a, tid);
+                        // `pf_att_prep_range` skipped `q16`/`q8` for GPU-owned `[0..q_gpu_a)` (and
+                        // for `[q_gpu_a..n_a)` when staged for HMX); materialize every row CPU will run.
+                        let mat_n = if !ua_tail_done && ua_npu_staged && !ua_use_cpu_tail {
+                            n_a
+                        } else {
+                            q_gpu_a
+                        };
+                        self.pf_materialize_cpu_q_range(pf, ts, 0, mat_n, tid);
                         ctx.barrier();
                     }
                     if ua_tail_done {
