@@ -2511,6 +2511,105 @@ extern "C" void fg_set_vk_qsa_hybrid(int mode) {
     g_vk_qsa_hybrid_mode.store(mode, std::memory_order_release);
 }
 
+// Optional Wave 10B Hexagon v73 D=256 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`) callback for
+// dense causal QSA prefill (`n_kv <= QSA top-k`), registered once by `Qwen4NpuPrefill`.
+typedef int (*fg_npu_qsa_ready_fn)(
+    int layer_il, int64_t n_rows, int64_t heads, int64_t n_kvh, int64_t n_kv, int is_q8, void * ud);
+typedef int (*fg_npu_qsa_fn)(
+    int layer_il, int64_t n_rows, int64_t heads, int64_t n_kvh, int64_t n_kv, int64_t q_pos0,
+    const float * q, size_t q_nb1, size_t q_nb2,
+    const uint8_t * k, size_t k_nb1, size_t k_nb2,
+    const uint8_t * v, size_t v_nb1, size_t v_nb2,
+    float * out, size_t out_nb1, size_t out_nb2,
+    float scale, int kv_q8, int ith, int nth, void * ud);
+
+static std::atomic<fg_npu_qsa_fn>       g_npu_qsa_fn{nullptr};
+static std::atomic<fg_npu_qsa_ready_fn> g_npu_qsa_ready_fn{nullptr};
+static std::atomic<fg_npu_mm_fn>        g_npu_qsa_mm_fn{nullptr};
+
+extern "C" void fg_set_npu_qsa_fn(fg_npu_qsa_fn fn, fg_npu_qsa_ready_fn ready_fn, fg_npu_mm_fn expected_mm_fn) {
+    g_npu_qsa_mm_fn.store(expected_mm_fn, std::memory_order_release);
+    g_npu_qsa_ready_fn.store(ready_fn, std::memory_order_release);
+    g_npu_qsa_fn.store(fn, std::memory_order_release);
+}
+
+static inline bool fg_npu_qsa_ready_for_ctx(
+    const fg_ctx * c, int layer_il, int64_t n_rows, int64_t heads, int64_t n_kvh,
+    int64_t n_kv, int64_t n_sel, const ggml_tensor * kk, const ggml_tensor * vv
+) {
+    if (!c || c->npu_failed || !c->npu_mm_ud || n_rows < 32 || HEAD_D != 256 || !kk || !vv) {
+        return false;
+    }
+    // Only dispatch when QSA is dense causal (`n_kv <= n_sel`, i.e., no sparse pool eviction!).
+    if (n_kv <= 0 || n_kv > n_sel) {
+        return false;
+    }
+    const bool is_q8 = (kk->type == GGML_TYPE_Q8_0 && vv->type == GGML_TYPE_Q8_0);
+    const bool is_f16 = (kk->type == GGML_TYPE_F16 && vv->type == GGML_TYPE_F16);
+    if (!is_q8 && !is_f16) {
+        return false;
+    }
+    fg_npu_qsa_ready_fn ready_fn = g_npu_qsa_ready_fn.load(std::memory_order_acquire);
+    fg_npu_mm_fn expected_mm = g_npu_qsa_mm_fn.load(std::memory_order_acquire);
+    if (!ready_fn || !g_npu_qsa_fn.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (expected_mm && c->npu_mm_fn != expected_mm) {
+        return false;
+    }
+    return ready_fn(layer_il, n_rows, heads, n_kvh, n_kv, is_q8 ? 1 : 0, c->npu_mm_ud) != 0;
+}
+
+static inline int fg_npu_qsa_try_dispatch(
+    ggml_tensor * dst,
+    const ggml_tensor * q,
+    const ggml_tensor * k,
+    const ggml_tensor * v,
+    const ggml_tensor * mask,
+    const Qwen4AttnShared * sh,
+    int ith, int nth,
+    float scale,
+    int kv_q8
+) {
+    if (!sh || !sh->ctx || sh->ctx->npu_failed || !sh->ctx->npu_mm_ud) {
+        return -1;
+    }
+    fg_npu_qsa_fn fn = g_npu_qsa_fn.load(std::memory_order_acquire);
+    fg_npu_mm_fn expected_mm = g_npu_qsa_mm_fn.load(std::memory_order_acquire);
+    if (!fn || (expected_mm && sh->ctx->npu_mm_fn != expected_mm)) {
+        return -1;
+    }
+    const int64_t n_rows = q->ne[1];
+    const int64_t n_kv   = k->ne[1];
+    if (n_rows < 32 || n_kv <= 0) {
+        return -1;
+    }
+    // Exact O(n_rows) dense causal verification: `fg_qsa_emit_*` outputs strictly increasing unique
+    // indices in `[0..n_kv)`, so `na == q_pos0 + t + 1 && row[1] == 0 && row[na] == na - 1`
+    // guarantees `row[1..=na] == 0, 1, ..., q_pos0 + t` (automatically rejects sparse QSA!).
+    const int32_t * row0 = (const int32_t *) mask->data;
+    const int64_t na0 = (int64_t) row0[0];
+    if (na0 < 1 || na0 + n_rows - 1 > n_kv) {
+        return -1;
+    }
+    const int64_t q_pos0 = na0 - 1;
+    for (int64_t t = 0; t < n_rows; ++t) {
+        const int32_t * row = (const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]);
+        const int64_t expect_na = q_pos0 + t + 1;
+        if ((int64_t) row[0] != expect_na || row[1] != 0 || (int64_t) row[expect_na] != expect_na - 1) {
+            return -1;
+        }
+    }
+    const int32_t layer_il = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] - 1;
+    return fn(
+        layer_il, n_rows, q->ne[2], k->ne[2], n_kv, q_pos0,
+        (const float *) q->data, q->nb[1], q->nb[2],
+        (const uint8_t *) k->data, k->nb[1], k->nb[2],
+        (const uint8_t *) v->data, v->nb[1], v->nb[2],
+        (float *) dst->data, dst->nb[1], dst->nb[2],
+        scale, kv_q8, ith, nth, sh->ctx->npu_mm_ud);
+}
+
 // Compute deterministic token count `t_gpu` for Adreno GPU:
 //   - returns `0`        -> CPU-only (below auto-hybrid threshold)
 //   - returns `n_rows`   -> full GPU (`0..n_rows` on GPU)
@@ -3212,6 +3311,17 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     thread_local std::vector<float> all_M;
     thread_local std::vector<float> all_S;
     thread_local std::vector<float> all_O;
+    // Wave 10B Hexagon v73 D=256 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`, `ATTN_F_KV_Q8` / `F16`):
+    // Fires strictly on dense causal prefill (`n_rows >= 32`, `n_kv <= QSA top-k`), falling back
+    // seamlessly to Adreno/CPU when sparse pool selection is active, on Wave 9/10A, or on `v_q40`.
+    if (n_rows >= 32 && HEAD_D == 256 && is_compact_sel && !v_q40 &&
+        ((k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0) ||
+         (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16)) &&
+        g_qsa_union_override.load(std::memory_order_relaxed) < 0) {
+        if (fg_npu_qsa_try_dispatch(dst, q, k, v, mask, sh, ith, nth, scale, is_q80 ? 1 : 0) == 0) {
+            return;
+        }
+    }
     // Optional Adreno Vulkan QSA offload (prefill only: n_rows > FG_GRAPH_SLOTS so T=1..16
     // speculative verify stays bitwise identical to T=1 FP32 decode; bypassed when CPU selftest
     // explicitly overrides `g_qsa_union_override`).
@@ -12157,6 +12267,7 @@ struct G {
             ggml_tensor * inputs[] = {q, k, v, sel};
             cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, HEAD_D, m.shape.heads, s.nt, 1, inputs, 4,
                                  qwen4_attention, GGML_N_TASKS_MAX, c.qwen4_attn);
+            ((int32_t *) cur->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = il + 1;
             cb(cur, "qwen4_attn", il);
         } else if (c.opts.fixed_attn) {
             const int64_t nb = (n_kv + FG_ATTN_BLOCK - 1) / FG_ATTN_BLOCK;
@@ -12882,6 +12993,7 @@ struct G {
             if (!fg_is_qwen4_fast(m) || c.trace) gate = ggml_cont_2d(ctx0, gate, HEAD_D * m.shape.heads, s_attn.nt);
 #endif
             ggml_tensor * kqv = nullptr;
+            bool shexp_finished_early = false;
             if (can_vk_qsa_async(s_attn, il_attn, qsa_sel)) {
                 VkQsaAsyncOp vk_op = launch_vk_qsa_slice(Qcur, qsa_sel, s_attn, il_attn);
                 finish_shexp_and_hmx_moe();
@@ -12897,6 +13009,12 @@ struct G {
                 moe_pulled_up = true;
                 kqv = wait_vk_qsa_slice(vk_op, s_attn, il_attn);
             } else {
+                if (fg_npu_qsa_ready_for_ctx(
+                        &c, il_attn, s_attn.nt, m.shape.heads, N_HEAD_KV, n_kv, n_sel,
+                        c.k_l[il_attn], c.v_l[il_attn])) {
+                    finish_shexp_and_hmx_moe();
+                    shexp_finished_early = true;
+                }
                 kqv = build_attn_qsa_slice(Qcur, qsa_sel, s_attn, il_attn);
             }
             if (gate->ne[0] == HEAD_D && gate->ne[1] == m.shape.heads && gate->ne[2] == s_attn.nt) {
@@ -12906,7 +13024,7 @@ struct G {
                 attn_proj_in = build_mul_sigmoid(kqv, gate);
             }
             ggml_build_forward_expand(gf, attn_proj_in);
-            if (!moe_pulled_up) {
+            if (!moe_pulled_up && !shexp_finished_early) {
                 finish_shexp_and_hmx_moe();
             }
         }
