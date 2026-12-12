@@ -11170,7 +11170,7 @@ impl<'a> Engine<'a> {
             std::ptr::null()
         };
         let scale = 1.0 / (hd as f32).sqrt();
-        let sub_a_out = if vk_dual {
+        let (sub_a_out, ua_chained_attn) = if vk_dual {
             let is_q8 = is_q8_kv;
             let ai = self.att_index[l];
             let kv_len = nkv * n_ctx * hd;
@@ -11517,7 +11517,7 @@ impl<'a> Engine<'a> {
                 q_gpu_a == 0 && st_a_opt.is_some() && npu.attn_out_proj_fits(wout.ptr, n_a, nh, hd);
             if ua_chain_out {
                 let st_a = st_a_opt.unwrap();
-                if tid == 0 {
+                let ok = if tid == 0 {
                     let dsp0 = npu.dsp_us_total();
                     let ok = unsafe {
                         npu.submit_attn_and_out_proj(
@@ -11538,7 +11538,8 @@ impl<'a> Engine<'a> {
                     ok
                 } else {
                     false
-                }
+                };
+                (ok, true)
             } else if let Some(st_a) = st_a_opt {
                 let sub_a_attn = if tid == 0 {
                     let dsp0 = npu.dsp_us_total();
@@ -11607,7 +11608,7 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
                 unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
                 ctx.barrier();
-                if tid == 0 {
+                let ok = if tid == 0 {
                     let dsp0 = npu.dsp_us_total();
                     let ok = unsafe { npu.submit_active_dense(0) };
                     if ok {
@@ -11618,7 +11619,8 @@ impl<'a> Engine<'a> {
                     ok
                 } else {
                     false
-                }
+                };
+                (ok, false)
             } else {
                 let mut ua_tail_done = ua_cpu_tail_done;
                 if !ua_tail_done && (ua_vk_ok || q_gpu_a == 0) && q_gpu_a < n_a {
@@ -11688,7 +11690,7 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
                 unsafe { npu.pack_active_slice(0, pf.o.p(0), tid, nth) };
                 ctx.barrier();
-                if tid == 0 {
+                let ok = if tid == 0 {
                     let dsp0 = npu.dsp_us_total();
                     let ok = unsafe { npu.submit_active_dense(0) };
                     if ok {
@@ -11699,7 +11701,8 @@ impl<'a> Engine<'a> {
                     ok
                 } else {
                     false
-                }
+                };
+                (ok, false)
             }
         } else {
             // ---- Overlap 2: HMX uB Q(+gate/+K+V) || CPU uA att_prep + uA pf_attention_tiled + (uB K,V if !batch_qkv) + pack uA attn_output (act[0]) ----
@@ -11880,7 +11883,7 @@ impl<'a> Engine<'a> {
             }
             ctx.barrier();
             unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
-            sub_a
+            (sub_a, false)
         };
 
         // Wait & unpack uA attn_output + residual -> pf.x1[0..n_a]
@@ -11898,9 +11901,7 @@ impl<'a> Engine<'a> {
         unsafe { npu.unpack_active_single(pf.x1.p(0), de, pf.x.p(0), tid, nth) };
         ctx.barrier();
         if !unsafe { npu.finish_unpack_dense(tid) } {
-            if matches!(attn_plan, DualAttnPlan::NpuHybrid { q_gpu_a: 0, .. })
-                && npu.attn_out_proj_fits(wout.ptr, n_a, nh, hd)
-            {
+            if ua_chained_attn {
                 self.pf_materialize_cpu_q_range(pf, ts, 0, n_a, tid);
                 ctx.barrier();
                 self.pf_attention_tiled_range(pf, ts, l, 0, n_a, p0, tid, fa2_a, |t| {
@@ -12085,10 +12086,12 @@ impl<'a> Engine<'a> {
         // ioctl when `q_gpu_b == 0`). When `overlap_prep_next` is true and `q_gpu_b > 0`, overlaps
         // `pf_dual_prep_ua_qkv_pack(l + 1)` into `act[0]` CONCURRENTLY with HMX `npu_attn_uB`!
         // Returns `(sub_b_out, prep_next_already_done)`.
+        let ub_chained_attn = std::cell::Cell::new(false);
         let run_npu_b_and_submit_out = |ctx: &mut Ctx,
                                         ts: &mut PfThread,
                                         overlap_prep_next: bool|
          -> (bool, bool) {
+            ub_chained_attn.set(false);
             if !is_npu_hybrid_b {
                 let ok = if tid == 0 {
                     let dsp0 = npu.dsp_us_total();
@@ -12132,6 +12135,7 @@ impl<'a> Engine<'a> {
                 return (false, false);
             };
             if hmx_start_b == 0 && npu.attn_out_proj_fits(wout.ptr, n_b, nh, hd) {
+                ub_chained_attn.set(true);
                 let ok = if tid == 0 {
                     let dsp0 = npu.dsp_us_total();
                     let ok = unsafe {
@@ -12250,10 +12254,7 @@ impl<'a> Engine<'a> {
             }
             ctx.barrier();
             if !unsafe { npu.finish_unpack_dense(tid) } {
-                if is_npu_hybrid_b
-                    && hmx_start_b == 0
-                    && npu.attn_out_proj_fits(wout.ptr, n_b, nh, hd)
-                {
+                if ub_chained_attn.get() {
                     self.pf_materialize_cpu_q_range(pf, ts, n_a, n_b, tid);
                     ctx.barrier();
                     self.pf_attention_tiled_range(pf, ts, l, n_a, n_b, p0 + n_a, tid, fa2_b, |t| {

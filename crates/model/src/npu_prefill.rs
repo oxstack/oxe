@@ -260,6 +260,9 @@ pub struct Stats {
     pub verify_calls: u64,
     /// Number of Wave 10 Hexagon HMX FlashAttention-2 (`OXN_OP_ATTN = 19`) calls executed.
     pub attn_calls: u64,
+    /// Effective Wave 10 HMX attention execution profile for persisted-state identity (`"off"` or
+    /// `"<mode>-g<gpu>-ug<ua_gpu>-c<cpu>"`).
+    pub attn_identity: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -5047,6 +5050,26 @@ impl Prefill {
 
         let dense_q6k_count = dense_q6k_layers.len();
         let any_dense_q6k = dense_q6k_staging.iter().any(|s| s.is_some());
+        let attn_active = attn_supported
+            && attn_mode != NpuAttnMode::Off
+            && attn_kv_bufs.iter().any(|b| b.is_some());
+        let attn_identity = if !attn_active {
+            "off".to_string()
+        } else {
+            format!(
+                "{}-g{}-ug{}-c{}",
+                attn_mode.name(),
+                attn_hybrid_gpu_permille
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "auto".into()),
+                attn_hybrid_ua_gpu_permille
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "auto".into()),
+                attn_hybrid_cpu_permille
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "auto".into()),
+            )
+        };
         let ctx = Arc::new(ctx);
         let (async_slot, async_cv, async_thread) = Self::spawn_async_worker(
             Arc::clone(&ctx),
@@ -5134,6 +5157,7 @@ impl Prefill {
                     moe_hot_slabs,
                     moe_hot_bytes,
                     native_quant_linears,
+                    attn_identity,
                     ..Default::default()
                 },
             }),

@@ -107,6 +107,13 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
     "OXE_PF_GROUP_T2",
     "OXE_KV8_FUSED",
     "OXE_KV8_PV",
+    "OXE_KV8_PV_MODE",
+    // v0.5.14 Wave 10 Hexagon HMX FlashAttention-2 prefill routing (also reflected in
+    // `OxeEngine::npu_prefill_identity` from the effective DSP capability + resolved policy).
+    "OXE_NPU_ATTN",
+    "OXE_NPU_ATTN_HYBRID_GPU_PERMILLE",
+    "OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE",
+    "OXE_NPU_ATTN_HYBRID_CPU_PERMILLE",
     // v0.1.3 (lane A, PREFILL-LONG): the prefill attention path and the fused-attention cutoffs.
     // An engine that picks fa2 by itself (auto at 256K, no variable set) must key on its actual
     // path too: OxeEngine::arith_id appends ` pf_attn=fa2` from `Engine::pf_attn_fa2()`
