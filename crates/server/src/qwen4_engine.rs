@@ -190,6 +190,37 @@ impl Qwen4SpecCost {
         }
     }
 
+    /// Observe wall-clock verify latency (ms) with layer-weighted effective width calibration
+    /// when Mid-Verify Lane Drop or Two-Wave Conditional `Head` shrinks `planned_lanes -> active_lanes`.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_verify_tree_with_drop(
+        &mut self,
+        planned_lanes: usize,
+        active_lanes: usize,
+        planned_sibs: usize,
+        active_sibs: usize,
+        drop_layer: usize,
+        total_layers: usize,
+        wall_ms: f64,
+    ) {
+        let planned = planned_lanes.clamp(1, qwen4exp::mtp_graph::MAX_VERIFY);
+        let active = active_lanes.clamp(1, planned);
+        if active == planned {
+            self.observe_verify_tree(active, active_sibs, wall_ms);
+            return;
+        }
+        let tot = total_layers.max(1);
+        let d = drop_layer.min(tot);
+        let mut eff_w =
+            model::dflash::SpecCostModel::effective_verify_width(planned, active, d, tot);
+        if planned > 1 {
+            eff_w = eff_w.max(2);
+        }
+        let eff_sibs = ((planned_sibs * d + active_sibs * (tot - d) + tot / 2) / tot)
+            .min(eff_w.saturating_sub(2));
+        self.observe_verify_tree(eff_w, eff_sibs, wall_ms);
+    }
+
     fn observe_draft(&mut self, wall_ms: f64) {
         if !wall_ms.is_finite() || wall_ms <= 0.0 {
             return;
@@ -231,6 +262,17 @@ impl Qwen4SpecCost {
     ) -> model::dflash::SelectedTree {
         self.inner
             .select_optimal_subtree_2d(cand, max_verify, cal, extra_draft_ms)
+    }
+
+    fn select_optimal_subtree_2d_with_draft_ms(
+        &self,
+        cand: &model::dflash::CandidateTree,
+        max_verify: usize,
+        cal: f64,
+        draft_ms: f64,
+    ) -> model::dflash::SelectedTree {
+        self.inner
+            .select_optimal_subtree_2d_with_draft_ms(cand, max_verify, cal, draft_ms)
     }
 
     /// Marginal verify latency (ms) of adding one node to a tree currently containing `cur_n`
@@ -1484,8 +1526,199 @@ fn build_workspace_sam_tail(
     hist.len() + 1
 }
 
+/// Graft zero-draft-cost history hints (`live SAM min>=2`, cross-turn `WorkspaceSam min>=4`,
+/// `PromptLookup N-gram gram>=3`, `OuroborosPool`, and `TokenRecycler`) into `cand` (`<= cap`).
+/// Shared by both `DraftArm::CheapTree` (0.00 ms neural draft) and `DraftArm::NeuralPlusHints`.
+#[allow(clippy::too_many_arguments)]
+fn graft_cheap_hints_into_candidate_tree(
+    sam: &model::dflash::SuffixAutomaton,
+    sam_enabled: bool,
+    sam_len_matches_pos: bool,
+    sam_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    lookup: &PromptLookup,
+    ouroboros: &model::dflash::OuroborosPool,
+    recycler: &model::dflash::TokenRecycler,
+    prev_tok: Option<u32>,
+    token: u32,
+    tail_slice: &[u32],
+    sam_max_draft: usize,
+    cand_cap: usize,
+    draft_buf: &mut Vec<u32>,
+    cand: &mut model::dflash::CandidateTree,
+) -> bool {
+    let mut grafted = false;
+    let live_sam_hits = if sam_enabled && sam_len_matches_pos {
+        model::dflash::merge_sam_into_candidate_tree(sam, token, 2, cand_cap, cand)
+    } else {
+        0
+    };
+    if live_sam_hits > 0 {
+        grafted = true;
+    } else if sam_enabled {
+        let ws_branches = sam_scope
+            .map(|scope| scope.query_tree_branches(tail_slice, 4, 2, sam_max_draft))
+            .unwrap_or_default();
+        if !ws_branches.is_empty() {
+            for (match_len, branch) in &ws_branches {
+                if merge_history_into_candidate_tree(
+                    cand,
+                    branch,
+                    HybridHintSource::Sam {
+                        min_match_tier: (*match_len).min(6),
+                    },
+                    cand_cap,
+                ) {
+                    grafted = true;
+                }
+            }
+        } else {
+            let gram = lookup.propose_for_hybrid(token, sam_max_draft, draft_buf);
+            if gram >= 3
+                && merge_history_into_candidate_tree(
+                    cand,
+                    draft_buf,
+                    HybridHintSource::Ngram { gram },
+                    cand_cap,
+                )
+            {
+                grafted = true;
+            }
+        }
+    } else {
+        let gram = lookup.propose_for_hybrid(token, sam_max_draft, draft_buf);
+        if gram >= 3
+            && merge_history_into_candidate_tree(
+                cand,
+                draft_buf,
+                HybridHintSource::Ngram { gram },
+                cand_cap,
+            )
+        {
+            grafted = true;
+        }
+    }
+    if model::dflash::merge_recycled_into_candidate_tree(
+        ouroboros, recycler, prev_tok, token, cand_cap, cand,
+    ) > 0
+    {
+        grafted = true;
+    }
+    grafted
+}
+
+/// Arbitrate `0.00 ms` verbatim + indentation/skip-anchor re-anchored SAM bypass (`SAM-15`):
+/// 1) exact live `sam` (`min_match`),
+/// 2) exact cross-turn `WorkspaceSam` (`ws_min_match`),
+/// 3) indentation-normalized suffix re-anchoring on live `sam` / `WorkspaceSam` (translating
+///    subsequent indent tokens in the drafted continuation back to the new indent level),
+/// 4) 1-token skip-anchor edit re-anchoring on live `sam` (identifier rename / 1-token edit).
+///
+/// Returns `Some((source, match_len, from_workspace))` on hit, `None` on miss.
+#[allow(clippy::too_many_arguments)]
+fn try_sam_bypass_reanchored(
+    sam: &model::dflash::SuffixAutomaton,
+    sam_len_matches_pos: bool,
+    workspace_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    indent_table: &model::dflash::IndentReanchorTable,
+    tail_slice: &[u32],
+    anchor: u32,
+    min_match: usize,
+    ws_min_match: usize,
+    max_draft: usize,
+    out: &mut Vec<u32>,
+) -> Option<(model::dflash::LinearCopySource, usize, bool)> {
+    out.clear();
+    if max_draft < 4 {
+        return None;
+    }
+    if sam_len_matches_pos {
+        if let Some(ml) = sam.try_draft_with_match_len(anchor, min_match, 4, max_draft, out) {
+            return Some((model::dflash::LinearCopySource::LiveSam, ml, false));
+        }
+    }
+    if let Some(scope) = workspace_scope {
+        let branches = scope.query_tree_branches(tail_slice, ws_min_match, 2, max_draft);
+        if let Some((ml, branch)) = branches.into_iter().find(|(_, b)| b.len() >= 4) {
+            out.extend_from_slice(&branch);
+            return Some((model::dflash::LinearCopySource::WorkspaceSam, ml, true));
+        }
+        if scope.try_draft_min_avail(tail_slice, ws_min_match, 4, max_draft, out) {
+            return Some((
+                model::dflash::LinearCopySource::WorkspaceSam,
+                ws_min_match,
+                true,
+            ));
+        }
+    }
+    // Indentation-aware copy re-anchoring across live SAM & WorkspaceSam for warm code edits:
+    // re-locks at `min_match - 1` (4 in strict, 3 in fast; e.g. `[indent, t1, t2, t3]`).
+    let reanchor_live_min = min_match.saturating_sub(1).max(3);
+    let reanchor_ws_min = ws_min_match.saturating_sub(1).max(4);
+    if !indent_table.is_empty() {
+        let mut from_ws = false;
+        if let Some((ml, _, _)) = indent_table.try_reanchor_tail(
+            tail_slice,
+            |alt_tail, draft_out| {
+                if sam_len_matches_pos {
+                    if let Some(m) = sam.try_draft_slice_with_match_len(
+                        alt_tail,
+                        reanchor_live_min,
+                        4,
+                        max_draft,
+                        draft_out,
+                    ) {
+                        from_ws = false;
+                        return Some(m);
+                    }
+                }
+                if let Some(scope) = workspace_scope {
+                    let br = scope.query_tree_branches(alt_tail, reanchor_ws_min, 2, max_draft);
+                    if let Some((m, b)) = br.into_iter().find(|(_, b)| b.len() >= 4) {
+                        draft_out.clear();
+                        draft_out.extend_from_slice(&b);
+                        from_ws = true;
+                        return Some(m);
+                    }
+                    if scope.try_draft_min_avail(alt_tail, reanchor_ws_min, 4, max_draft, draft_out)
+                    {
+                        from_ws = true;
+                        return Some(reanchor_ws_min);
+                    }
+                }
+                None
+            },
+            out,
+        ) {
+            return Some((model::dflash::LinearCopySource::ReanchoredSam, ml, from_ws));
+        }
+    }
+    // 1-token skip-anchor re-anchoring on live SAM requires strong structural framing
+    // (`>= 3` left + `>= 2` right, `>= 6` total) to recover code-edit renames without false prose hits.
+    if sam_len_matches_pos {
+        let skip_min_total = min_match.max(6);
+        if let Some(ml) = sam.try_draft_reanchored(anchor, 3, 2, skip_min_total, 4, max_draft, out)
+        {
+            return Some((model::dflash::LinearCopySource::ReanchoredSam, ml, false));
+        }
+    }
+    None
+}
+
+/// Build an [`model::dflash::IndentReanchorTable`] from a loaded [`tokenizer::Tokenizer`].
+fn indent_table_from_tokenizer(tok: &tokenizer::Tokenizer) -> model::dflash::IndentReanchorTable {
+    model::dflash::IndentReanchorTable::from_encoder(|s| {
+        let ids = tok.encode(s, false, false);
+        if ids.len() == 1 {
+            Some(ids[0])
+        } else {
+            None
+        }
+    })
+}
+
 /// Arbitrate `0.00 ms` verbatim SAM bypass (`SAM-15`): query live `sam` first (`min_match`),
 /// then fall back to tenant-scoped `WorkspaceSam` (`ws_min_match`). Returns `(hit, from_workspace)`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn try_sam_bypass_with_min_match(
     sam: &model::dflash::SuffixAutomaton,
@@ -1557,13 +1790,6 @@ struct ToolCallJumpTable {
 }
 
 impl ToolCallJumpTable {
-    fn from_gguf_path(path: &Path) -> Self {
-        match tokenizer::Tokenizer::from_gguf(path) {
-            Ok(tok) => Self::from_tokenizer(&tok),
-            Err(_) => Self::default(),
-        }
-    }
-
     fn from_tokenizer(tok: &tokenizer::Tokenizer) -> Self {
         let mut t = Self::default();
         let mut add_rule = |prefix: &str, full: &str| {
@@ -1756,6 +1982,7 @@ struct Qwen4DFlash2 {
     ouroboros: model::dflash::OuroborosPool,
     copyro_bandit: model::dflash::CoPyroBandit,
     guard: model::dflash::DsparkGuard,
+    copy_survivals: model::dflash::CopySurvivalEstimator,
     hot_vocab: DFlash2HotVocab,
     sam_enabled: bool,
     tree_enabled: bool,
@@ -1775,6 +2002,8 @@ struct Qwen4DFlash2 {
     steps: u64,
     tree_steps: u64,
     hybrid_steps: u64,
+    cheap_tree_steps: u64,
+    reanchor_steps: u64,
     two_block_steps: u64,
     sam_steps: u64,
     workspace_sam_steps: u64,
@@ -1792,6 +2021,8 @@ pub struct Qwen4DFlash2Stats {
     pub steps: u64,
     pub tree_steps: u64,
     pub hybrid_steps: u64,
+    pub cheap_tree_steps: u64,
+    pub reanchor_steps: u64,
     pub two_block_steps: u64,
     pub sam_steps: u64,
     pub workspace_sam_steps: u64,
@@ -2113,6 +2344,7 @@ pub struct Qwen4Engine {
     strict_tokens: Vec<u32>,
     token_lock_tiers: Vec<u8>,
     tool_call_jump: ToolCallJumpTable,
+    indent_table: model::dflash::IndentReanchorTable,
     cold_mmap_tick: u64,
     sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
     sam_scope_new_turn: bool,
@@ -2529,6 +2761,7 @@ impl Qwen4Engine {
                 ouroboros: model::dflash::OuroborosPool::new(),
                 copyro_bandit: model::dflash::CoPyroBandit::new(),
                 guard: model::dflash::DsparkGuard::new(),
+                copy_survivals: model::dflash::CopySurvivalEstimator::new(),
                 hot_vocab,
                 sam_enabled,
                 tree_enabled,
@@ -2547,6 +2780,8 @@ impl Qwen4Engine {
                 steps: 0,
                 tree_steps: 0,
                 hybrid_steps: 0,
+                cheap_tree_steps: 0,
+                reanchor_steps: 0,
                 two_block_steps: 0,
                 sam_steps: 0,
                 workspace_sam_steps: 0,
@@ -2672,7 +2907,16 @@ impl Qwen4Engine {
                 "qwen4-spec: standalone prompt-lookup enabled (max_depth={PL_MAX_DEPTH}, no blk.40 MTP head)"
             );
         }
-        let tool_call_jump = ToolCallJumpTable::from_gguf_path(path);
+        let (tool_call_jump, indent_table) = match tokenizer::Tokenizer::from_gguf(path) {
+            Ok(tok) => (
+                ToolCallJumpTable::from_tokenizer(&tok),
+                indent_table_from_tokenizer(&tok),
+            ),
+            Err(_) => (
+                ToolCallJumpTable::default(),
+                model::dflash::IndentReanchorTable::default(),
+            ),
+        };
         Ok(Self {
             ctx,
             _experts: experts,
@@ -2709,6 +2953,7 @@ impl Qwen4Engine {
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
             tool_call_jump,
+            indent_table,
             cold_mmap_tick: 0,
             sam_scope: None,
             sam_scope_new_turn: false,
@@ -2817,6 +3062,8 @@ impl Qwen4Engine {
             steps: df.steps,
             tree_steps: df.tree_steps,
             hybrid_steps: df.hybrid_steps,
+            cheap_tree_steps: df.cheap_tree_steps,
+            reanchor_steps: df.reanchor_steps,
             two_block_steps: df.two_block_steps,
             sam_steps: df.sam_steps,
             workspace_sam_steps: df.workspace_sam_steps,
@@ -3018,6 +3265,7 @@ impl Qwen4Engine {
         if let Some(df) = &mut self.dflash2 {
             if cur_pos == 0 || tokens.len() > 1 {
                 df.guard.reset();
+                df.copy_survivals.reset();
             }
             let n_cap = self.ctx.dflash_taps_n();
             let taps = self.ctx.dflash_taps_slice();
@@ -3118,10 +3366,10 @@ impl Qwen4Engine {
 
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
         let (
+            draft_arm,
             n_draft,
-            used_sam,
+            copy_source,
             used_ws_sam,
-            used_guard_bypass,
             used_hybrid,
             copyro_arm,
             surv_len,
@@ -3170,11 +3418,13 @@ impl Qwen4Engine {
 
             let sam_min_match = if fast_active { 3 } else { 5 };
             let ws_min_match = if fast_active { 4 } else { 6 };
-            let (sam_hit, ws_sam_hit) = if df.sam_enabled {
-                try_sam_bypass_with_min_match(
+            let sam_len_matches = df.sam.len() == pos;
+            let linear_copy_hit = if df.sam_enabled {
+                try_sam_bypass_reanchored(
                     &df.sam,
-                    df.sam.len() == pos,
+                    sam_len_matches,
                     self.sam_scope.as_ref(),
+                    &self.indent_table,
                     tail_slice,
                     token,
                     sam_min_match,
@@ -3183,20 +3433,25 @@ impl Qwen4Engine {
                     &mut df.sam_draft_buf,
                 )
             } else {
-                (false, false)
+                None
             };
-            let tool_jump_hit = if !sam_hit {
-                self.tool_call_jump.try_jump(
+            let linear_copy_hit = linear_copy_hit.or_else(|| {
+                if self.tool_call_jump.try_jump(
                     df.sam.tokens(),
                     tail_slice,
                     sam_max_draft,
                     &mut df.sam_draft_buf,
-                )
-            } else {
-                false
-            };
+                ) {
+                    Some((model::dflash::LinearCopySource::ToolJump, 8, false))
+                } else {
+                    None
+                }
+            });
 
-            if sam_hit || tool_jump_hit {
+            if let Some((copy_src, match_len, ws_sam_hit)) = linear_copy_hit {
+                // Arm 1: `LinearCopy` (`0.00 ms` draft) with calibrated empirical per-source &
+                // match-length survivals so Mid-Verify Lane Drop & Two-Wave `Head` fire on
+                // early copy divergence instead of wasting full-width FLOPs!
                 let k = df
                     .sam_draft_buf
                     .len()
@@ -3205,333 +3460,378 @@ impl Qwen4Engine {
                     vtoks[1 + i] = df.sam_draft_buf[i] as i32;
                     parents[1 + i] = i as i32;
                 }
+                let mut surv = [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
+                let slen = df
+                    .copy_survivals
+                    .fill_survivals(copy_src, match_len, k, &mut surv);
                 (
+                    model::dflash::DraftArm::LinearCopy,
                     k,
-                    true,
+                    Some(copy_src),
                     ws_sam_hit,
                     false,
-                    false,
                     None,
-                    0usize,
-                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
-                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
-                    0.0f64,
-                )
-            } else if df.guard.should_bypass_neural() {
-                // 1b. DsparkGuard skip-draft hysteresis (after O(1) SAM check): run a 1-token
-                // plain target verify (`n = 1`, zero neural draft latency) to anchor live `V(1)`
-                // or ride through high-entropy prose without dipping below plain decode throughput.
-                (
-                    0usize,
-                    false,
-                    false,
-                    true,
-                    false,
-                    None,
-                    1usize,
-                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
-                    [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                    slen,
+                    surv,
+                    surv,
                     0.0f64,
                 )
             } else {
-                self._model
-                    .embed_token(token, &mut df.anchor_emb)
-                    .map_err(EngineError)?;
-                let mut copyro_arm: Option<model::dflash::CoPyroArm> = None;
-                let mut grafted_hybrid = false;
-                let b1_draft_ms;
-                let effective_two_block =
-                    df.two_block_enabled || (fast_active && !df.two_block_disabled_by_env);
-                let b1_cand_cap = if neural_max_draft < single_cap {
-                    (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
-                } else if effective_two_block && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY {
-                    (budget * 2)
-                        .clamp(16, model::dflash::TREE_DP_MAX_CAND)
-                        .min(model::dflash::TREE_DP_MAX_CAND.saturating_sub(single_cap))
-                } else {
-                    (budget * 2).clamp(16, model::dflash::TREE_DP_MAX_CAND)
-                };
-
-                let mut cand = if df.tree_enabled && neural_max_draft > 0 {
-                    let de = df.model.cfg.n_embd;
-                    let seed_embs: Option<&[f32]> = if model::dflash::query_copyro_seed(
-                        &df.sam,
-                        df.sam_enabled && df.sam.len() == pos,
-                        &df.ouroboros,
-                        prev_tok,
-                        token,
-                        neural_max_draft
-                            .saturating_sub(1)
-                            .max(2)
-                            .min(neural_max_draft),
-                        &mut df.copyro_seed_buf,
-                    ) {
-                        let arm = df.copyro_bandit.choose_arm();
-                        copyro_arm = Some(arm);
-                        if arm == model::dflash::CoPyroArm::Seeded {
-                            let n_seed = df
-                                .copyro_seed_buf
-                                .len()
-                                .min(model::dflash::COPYRO_MAX_SEED_SLOTS);
-                            if df.copyro_emb_buf.len() < n_seed * de {
-                                df.copyro_emb_buf.resize(n_seed * de, 0.0);
-                            }
-                            let mut valid_seed = 0usize;
-                            for (i, &stok) in df.copyro_seed_buf[..n_seed].iter().enumerate() {
-                                if (stok as usize) >= self.logits.len() {
-                                    break;
-                                }
-                                self._model
-                                    .embed_token(stok, &mut df.copyro_emb_buf[i * de..(i + 1) * de])
-                                    .map_err(EngineError)?;
-                                valid_seed += 1;
-                            }
-                            if valid_seed >= 2 {
-                                Some(&df.copyro_emb_buf[..valid_seed * de])
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
+                let guard_dec = df.guard.decide();
+                let cheap_cand_cap = (budget * 2).clamp(16, model::dflash::TREE_DP_MAX_CAND);
+                let try_cheap_tree =
+                    |df: &mut Qwen4DFlash2, require_beat_neural: bool| -> Option<VerifyTree> {
+                        if budget < 2 {
+                            return None;
                         }
-                    } else {
-                        None
-                    };
-                    let tau_stop = df.tree_tau_stop;
-                    let td = std::time::Instant::now();
-                    let mut c = {
-                        let _pin = PinCpu0Guard::enter();
-                        df.model.draft_candidate_tree_seeded(
-                            &df.pool,
-                            token,
-                            &df.anchor_emb,
-                            pos,
-                            b1_cand_cap,
-                            tau_stop,
-                            ext_lm,
-                            seed_embs,
-                        )
-                    };
-                    let dt_s = td.elapsed().as_secs_f64();
-                    df.draft_s += dt_s;
-                    b1_draft_ms = dt_s * 1e3;
-                    self.spec_cost.observe_draft(b1_draft_ms);
-
-                    // Hybrid `live SAM (min>=2) + WorkspaceSam (min>=4) + N-gram + Ouroboros +
-                    // TokenRecycler` grafting directly into `CandidateTree` (<= 32 nodes) before
-                    // exact Sequoia 2D Tree-DP selects the optimal <= 16-node `VerifyTree`.
-                    if df.hybrid_tree_enabled && budget >= 2 {
-                        let live_sam_hits = if df.sam_enabled && df.sam.len() == pos {
-                            model::dflash::merge_sam_into_candidate_tree(
-                                &df.sam,
-                                token,
-                                2,
-                                b1_cand_cap,
-                                &mut c,
-                            )
-                        } else {
-                            0
-                        };
-                        if live_sam_hits > 0 {
-                            grafted_hybrid = true;
-                        } else if df.sam_enabled {
-                            // Cross-turn WorkspaceSam hybrid tree grafting (`min_match >= 4`).
-                            let ws_branches = self
-                                .sam_scope
-                                .as_ref()
-                                .map(|scope| {
-                                    scope.query_tree_branches(tail_slice, 4, 2, sam_max_draft)
-                                })
-                                .unwrap_or_default();
-                            if !ws_branches.is_empty() {
-                                for (match_len, branch) in &ws_branches {
-                                    if merge_history_into_candidate_tree(
-                                        &mut c,
-                                        branch,
-                                        HybridHintSource::Sam {
-                                            min_match_tier: (*match_len).min(6),
-                                        },
-                                        b1_cand_cap,
-                                    ) {
-                                        grafted_hybrid = true;
-                                    }
-                                }
-                            } else {
-                                let gram = self.lookup.propose_for_hybrid(
-                                    token,
-                                    sam_max_draft,
-                                    &mut df.sam_draft_buf,
-                                );
-                                if gram >= 3
-                                    && merge_history_into_candidate_tree(
-                                        &mut c,
-                                        &df.sam_draft_buf,
-                                        HybridHintSource::Ngram { gram },
-                                        b1_cand_cap,
-                                    )
-                                {
-                                    grafted_hybrid = true;
-                                }
-                            }
-                        } else {
-                            let gram = self.lookup.propose_for_hybrid(
-                                token,
-                                sam_max_draft,
-                                &mut df.sam_draft_buf,
-                            );
-                            if gram >= 3
-                                && merge_history_into_candidate_tree(
-                                    &mut c,
-                                    &df.sam_draft_buf,
-                                    HybridHintSource::Ngram { gram },
-                                    b1_cand_cap,
-                                )
-                            {
-                                grafted_hybrid = true;
-                            }
-                        }
-
-                        // Graft zero-draft-cost Ouroboros verified phrases + TokenRecycler chains
-                        // into `CandidateTree` (still 100% verified by exact target model).
-                        if model::dflash::merge_recycled_into_candidate_tree(
+                        let mut cheap_cand = model::dflash::CandidateTree::root_only(token);
+                        graft_cheap_hints_into_candidate_tree(
+                            &df.sam,
+                            df.sam_enabled,
+                            sam_len_matches,
+                            self.sam_scope.as_ref(),
+                            &self.lookup,
                             &df.ouroboros,
                             &df.recycler,
                             prev_tok,
                             token,
-                            b1_cand_cap,
-                            &mut c,
-                        ) > 0
+                            tail_slice,
+                            sam_max_draft,
+                            cheap_cand_cap,
+                            &mut df.sam_draft_buf,
+                            &mut cheap_cand,
+                        );
+                        if cheap_cand.len < 2 || (require_beat_neural && cheap_cand.len < 3) {
+                            return None;
+                        }
+                        let sel = self.spec_cost.select_optimal_subtree_2d_with_draft_ms(
+                            &cheap_cand,
+                            budget,
+                            1.0,
+                            0.0,
+                        );
+                        if sel.len < 2 {
+                            return None;
+                        }
+                        if require_beat_neural
+                            && !model::dflash::cheap_tree_beats_neural(
+                                &sel,
+                                self.spec_cost.inner(),
+                                &df.guard,
+                            )
                         {
-                            grafted_hybrid = true;
+                            return None;
                         }
-                    }
-                    c
-                } else {
-                    let td = std::time::Instant::now();
-                    let draft = {
-                        let _pin = PinCpu0Guard::enter();
-                        df.model.draft_block(
-                            &df.pool,
-                            token,
-                            &df.anchor_emb,
-                            pos,
-                            neural_max_draft,
-                            ext_lm,
-                        )
+                        Some(VerifyTree::from_selected(&sel))
                     };
-                    let dt_s = td.elapsed().as_secs_f64();
-                    df.draft_s += dt_s;
-                    b1_draft_ms = dt_s * 1e3;
-                    self.spec_cost.observe_draft(b1_draft_ms);
 
-                    let mut c = model::dflash::CandidateTree::root_only(token);
-                    let mut par = 0usize;
-                    for i in 0..draft.len {
-                        if let Some(idx) = c.push(par, draft.tokens[i], draft.survivals[i + 1]) {
-                            par = idx;
-                        }
+                match guard_dec {
+                    model::dflash::GuardDecision::CalibratePlain => {
+                        // Arm 4: 1-token plain calibration step to anchor live `V(1)`.
+                        (
+                            model::dflash::DraftArm::Plain,
+                            0usize,
+                            None,
+                            false,
+                            false,
+                            None,
+                            1usize,
+                            [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                            [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                            0.0f64,
+                        )
                     }
-                    c
-                };
-
-                // Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`, cost-gated via
-                // `SpecCostModel::should_chain_second_block_cost`): run a read-only Block 2 pass
-                // anchored at Block 1's highest-probability depth-7 leaf (strictly without mutating
-                // DFlash2 KV state since Block 1 already flushed `pending_taps`) ONLY when Block 2's
-                // projected marginal throughput beats Block 1's expected throughput.
-                let cal = self.spec_cost.calibration_factor(true);
-                let mut block2_ms = 0.0f64;
-                let b1_depth = single_cap.min(7) as u8;
-                if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
-                    let mut b1_exp_toks = 1.0f64;
-                    let mut walk = d7_idx;
-                    while walk > 0 {
-                        b1_exp_toks += (cand.raw_survivals[walk] as f64 * cal).clamp(0.0, 1.0);
-                        let par = cand.parents[walk];
-                        if par < 0 {
-                            break;
-                        }
-                        walk = par as usize;
-                    }
-                    if should_chain_second_block_for_mode(
-                        self.spec_cost.inner(),
-                        fast_active,
-                        effective_two_block,
-                        df.two_block_explicit || fast_active,
-                        budget,
-                        s7,
-                        b1_exp_toks,
-                        b1_depth as usize + 1,
-                        b1_draft_ms,
-                    ) && (d7_tok as usize) < self.logits.len()
-                        && pos + (b1_depth as usize) + 1 < self.context
-                    {
-                        let rem_drafts = (budget - 1)
-                            .saturating_sub(b1_depth as usize)
-                            .min(single_cap)
-                            .min(self.context.saturating_sub(pos + (b1_depth as usize) + 1));
-                        if rem_drafts > 0 {
-                            self._model
-                                .embed_token(d7_tok, &mut df.anchor_emb)
-                                .map_err(EngineError)?;
-                            let tb2 = std::time::Instant::now();
-                            let b2 = {
-                                let _pin = PinCpu0Guard::enter();
-                                df.model.draft_block(
-                                    &df.pool,
-                                    d7_tok,
-                                    &df.anchor_emb,
-                                    pos + (b1_depth as usize),
-                                    rem_drafts,
-                                    ext_lm,
-                                )
-                            };
-                            let b2_s = tb2.elapsed().as_secs_f64();
-                            df.draft_s += b2_s;
-                            block2_ms = b2_s * 1e3;
-                            if cand.chain_linear_block2(
-                                d7_idx,
-                                &b2.tokens[..b2.len],
-                                &b2.survivals[1..=b2.len],
-                            ) > 0
-                            {
-                                df.two_block_steps += 1;
+                    model::dflash::GuardDecision::Cooldown => {
+                        // Neural cooldown: keep Arm 2 (`CheapTree`) alive at 0.00 ms draft cost
+                        // ONLY when cheap hints clear the high-confidence `cheap_tree_beats_neural` bar!
+                        if let Some(vtree) = try_cheap_tree(df, true) {
+                            let n_nodes = vtree.len.min(verify_max_nodes);
+                            for i in 0..n_nodes {
+                                vtoks[i] = vtree.tokens[i] as i32;
+                                parents[i] = vtree.parents[i];
                             }
+                            (
+                                model::dflash::DraftArm::CheapTree,
+                                n_nodes.saturating_sub(1),
+                                None,
+                                false,
+                                true,
+                                None,
+                                n_nodes,
+                                vtree.survivals,
+                                vtree.raw_survivals,
+                                0.0f64,
+                            )
+                        } else {
+                            // Arm 4: `Plain` (`T = 1`) only when cheap hints don't beat plain.
+                            (
+                                model::dflash::DraftArm::Plain,
+                                0usize,
+                                None,
+                                false,
+                                false,
+                                None,
+                                1usize,
+                                [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                                [1.0f32; qwen4exp::mtp_graph::MAX_VERIFY],
+                                0.0f64,
+                            )
+                        }
+                    }
+                    model::dflash::GuardDecision::RunNeural => {
+                        // Arm 3: `NeuralPlusHints` (DFlash2 + cheap hints + exact Sequoia 2D Tree-DP).
+                        // Cheap hints are grafted alongside DFlash2; never bypass neural drafting
+                        // with uncalibrated 2-token hint trees during `RunNeural`.
+                        {
+                            self._model
+                                .embed_token(token, &mut df.anchor_emb)
+                                .map_err(EngineError)?;
+                            let mut copyro_arm: Option<model::dflash::CoPyroArm> = None;
+                            let mut grafted_hybrid = false;
+                            let b1_draft_ms;
+                            let effective_two_block = df.two_block_enabled
+                                || (fast_active && !df.two_block_disabled_by_env);
+                            let b1_cand_cap = if neural_max_draft < single_cap {
+                                (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
+                            } else if effective_two_block
+                                && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY
+                            {
+                                (budget * 2)
+                                    .clamp(16, model::dflash::TREE_DP_MAX_CAND)
+                                    .min(model::dflash::TREE_DP_MAX_CAND.saturating_sub(single_cap))
+                            } else {
+                                (budget * 2).clamp(16, model::dflash::TREE_DP_MAX_CAND)
+                            };
+
+                            let mut cand = if df.tree_enabled && neural_max_draft > 0 {
+                                let de = df.model.cfg.n_embd;
+                                let seed_embs: Option<&[f32]> = if model::dflash::query_copyro_seed(
+                                    &df.sam,
+                                    df.sam_enabled && sam_len_matches,
+                                    &df.ouroboros,
+                                    prev_tok,
+                                    token,
+                                    neural_max_draft
+                                        .saturating_sub(1)
+                                        .max(2)
+                                        .min(neural_max_draft),
+                                    &mut df.copyro_seed_buf,
+                                ) {
+                                    let arm = df.copyro_bandit.choose_arm();
+                                    copyro_arm = Some(arm);
+                                    if arm == model::dflash::CoPyroArm::Seeded {
+                                        let n_seed = df
+                                            .copyro_seed_buf
+                                            .len()
+                                            .min(model::dflash::COPYRO_MAX_SEED_SLOTS);
+                                        if df.copyro_emb_buf.len() < n_seed * de {
+                                            df.copyro_emb_buf.resize(n_seed * de, 0.0);
+                                        }
+                                        let mut valid_seed = 0usize;
+                                        for (i, &stok) in
+                                            df.copyro_seed_buf[..n_seed].iter().enumerate()
+                                        {
+                                            if (stok as usize) >= self.logits.len() {
+                                                break;
+                                            }
+                                            self._model
+                                                .embed_token(
+                                                    stok,
+                                                    &mut df.copyro_emb_buf[i * de..(i + 1) * de],
+                                                )
+                                                .map_err(EngineError)?;
+                                            valid_seed += 1;
+                                        }
+                                        if valid_seed >= 2 {
+                                            Some(&df.copyro_emb_buf[..valid_seed * de])
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                let tau_stop = df.tree_tau_stop;
+                                let td = std::time::Instant::now();
+                                let mut c = {
+                                    let _pin = PinCpu0Guard::enter();
+                                    df.model.draft_candidate_tree_seeded(
+                                        &df.pool,
+                                        token,
+                                        &df.anchor_emb,
+                                        pos,
+                                        b1_cand_cap,
+                                        tau_stop,
+                                        ext_lm,
+                                        seed_embs,
+                                    )
+                                };
+                                let dt_s = td.elapsed().as_secs_f64();
+                                df.draft_s += dt_s;
+                                b1_draft_ms = dt_s * 1e3;
+                                self.spec_cost.observe_draft(b1_draft_ms);
+
+                                if df.hybrid_tree_enabled && budget >= 2 {
+                                    grafted_hybrid = graft_cheap_hints_into_candidate_tree(
+                                        &df.sam,
+                                        df.sam_enabled,
+                                        sam_len_matches,
+                                        self.sam_scope.as_ref(),
+                                        &self.lookup,
+                                        &df.ouroboros,
+                                        &df.recycler,
+                                        prev_tok,
+                                        token,
+                                        tail_slice,
+                                        sam_max_draft,
+                                        b1_cand_cap,
+                                        &mut df.sam_draft_buf,
+                                        &mut c,
+                                    );
+                                }
+                                c
+                            } else {
+                                let td = std::time::Instant::now();
+                                let draft = {
+                                    let _pin = PinCpu0Guard::enter();
+                                    df.model.draft_block(
+                                        &df.pool,
+                                        token,
+                                        &df.anchor_emb,
+                                        pos,
+                                        neural_max_draft,
+                                        ext_lm,
+                                    )
+                                };
+                                let dt_s = td.elapsed().as_secs_f64();
+                                df.draft_s += dt_s;
+                                b1_draft_ms = dt_s * 1e3;
+                                self.spec_cost.observe_draft(b1_draft_ms);
+
+                                let mut c = model::dflash::CandidateTree::root_only(token);
+                                let mut par = 0usize;
+                                for i in 0..draft.len {
+                                    if let Some(idx) =
+                                        c.push(par, draft.tokens[i], draft.survivals[i + 1])
+                                    {
+                                        par = idx;
+                                    }
+                                }
+                                c
+                            };
+
+                            let cal = self.spec_cost.calibration_factor(true);
+                            let mut block2_ms = 0.0f64;
+                            let b1_depth = single_cap.min(7) as u8;
+                            if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
+                                let mut b1_exp_toks = 1.0f64;
+                                let mut walk = d7_idx;
+                                while walk > 0 {
+                                    b1_exp_toks +=
+                                        (cand.raw_survivals[walk] as f64 * cal).clamp(0.0, 1.0);
+                                    let par = cand.parents[walk];
+                                    if par < 0 {
+                                        break;
+                                    }
+                                    walk = par as usize;
+                                }
+                                if should_chain_second_block_for_mode(
+                                    self.spec_cost.inner(),
+                                    fast_active,
+                                    effective_two_block,
+                                    df.two_block_explicit || fast_active,
+                                    budget,
+                                    s7,
+                                    b1_exp_toks,
+                                    b1_depth as usize + 1,
+                                    b1_draft_ms,
+                                ) && (d7_tok as usize) < self.logits.len()
+                                    && pos + (b1_depth as usize) + 1 < self.context
+                                {
+                                    let rem_drafts = (budget - 1)
+                                        .saturating_sub(b1_depth as usize)
+                                        .min(single_cap)
+                                        .min(
+                                            self.context
+                                                .saturating_sub(pos + (b1_depth as usize) + 1),
+                                        );
+                                    if rem_drafts > 0 {
+                                        self._model
+                                            .embed_token(d7_tok, &mut df.anchor_emb)
+                                            .map_err(EngineError)?;
+                                        let tb2 = std::time::Instant::now();
+                                        let b2 = {
+                                            let _pin = PinCpu0Guard::enter();
+                                            df.model.draft_block(
+                                                &df.pool,
+                                                d7_tok,
+                                                &df.anchor_emb,
+                                                pos + (b1_depth as usize),
+                                                rem_drafts,
+                                                ext_lm,
+                                            )
+                                        };
+                                        let b2_s = tb2.elapsed().as_secs_f64();
+                                        df.draft_s += b2_s;
+                                        block2_ms = b2_s * 1e3;
+                                        if cand.chain_linear_block2(
+                                            d7_idx,
+                                            &b2.tokens[..b2.len],
+                                            &b2.survivals[1..=b2.len],
+                                        ) > 0
+                                        {
+                                            df.two_block_steps += 1;
+                                        }
+                                    }
+                                }
+                            }
+
+                            let vtree = if df.conf_thresh > 0.0 {
+                                VerifyTree::from_candidate_conf_thresh(
+                                    &cand,
+                                    budget,
+                                    df.conf_thresh,
+                                )
+                            } else {
+                                let sel = self
+                                    .spec_cost
+                                    .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
+                                VerifyTree::from_selected(&sel)
+                            };
+
+                            let n_nodes = vtree.len.min(verify_max_nodes);
+                            for i in 0..n_nodes {
+                                vtoks[i] = vtree.tokens[i] as i32;
+                                parents[i] = vtree.parents[i];
+                            }
+                            let k = n_nodes.saturating_sub(1);
+                            (
+                                if k == 0 {
+                                    model::dflash::DraftArm::Plain
+                                } else {
+                                    model::dflash::DraftArm::NeuralPlusHints
+                                },
+                                k,
+                                None,
+                                false,
+                                grafted_hybrid,
+                                copyro_arm,
+                                n_nodes,
+                                vtree.survivals,
+                                vtree.raw_survivals,
+                                b1_draft_ms + block2_ms,
+                            )
                         }
                     }
                 }
-
-                // Exact Sequoia / OPT-Tree 2D Tree-DP over the concave `256E/top-8` cost model
-                // (or explicit confidence threshold override if `OXE_DFLASH2_CONF_THRESH > 0`).
-                let vtree = if df.conf_thresh > 0.0 {
-                    VerifyTree::from_candidate_conf_thresh(&cand, budget, df.conf_thresh)
-                } else {
-                    let sel = self
-                        .spec_cost
-                        .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
-                    VerifyTree::from_selected(&sel)
-                };
-
-                let n_nodes = vtree.len.min(verify_max_nodes);
-                for i in 0..n_nodes {
-                    vtoks[i] = vtree.tokens[i] as i32;
-                    parents[i] = vtree.parents[i];
-                }
-                let k = n_nodes.saturating_sub(1);
-                (
-                    k,
-                    false,
-                    false,
-                    false,
-                    grafted_hybrid,
-                    copyro_arm,
-                    n_nodes,
-                    vtree.survivals,
-                    vtree.raw_survivals,
-                    b1_draft_ms + block2_ms,
-                )
             }
         };
+        let used_sam = draft_arm == model::dflash::DraftArm::LinearCopy;
+        let used_cheap_tree = draft_arm == model::dflash::DraftArm::CheapTree;
+        let used_neural = draft_arm == model::dflash::DraftArm::NeuralPlusHints
+            || (draft_arm == model::dflash::DraftArm::Plain && neural_draft_ms > 0.0);
 
         if surv_len == 0 && n_draft == 0 {
             eprintln!(
@@ -3639,10 +3939,31 @@ impl Qwen4Engine {
             (na, cm)
         };
         let verify_s = tv.elapsed().as_secs_f64();
-        let n_siblings = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
-        self.spec_cost
-            .observe_verify_tree(n_active, n_siblings, verify_s * 1e3);
-        if !used_sam && n >= 2 {
+        let planned_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
+        let active_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
+        let total_layers = qwen4exp::qwen4_experts::LAYERS;
+        let surv_at_active = if n_active < n && n_active < surv_len {
+            surv_arr[n_active]
+        } else {
+            1.0
+        };
+        let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
+            n,
+            n_active,
+            surv_at_active,
+            true,
+            total_layers,
+        );
+        self.spec_cost.observe_verify_tree_with_drop(
+            n,
+            n_active,
+            planned_sibs,
+            active_sibs,
+            drop_layer,
+            total_layers,
+            verify_s * 1e3,
+        );
+        if used_neural && n >= 2 {
             let mut path_u = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
             for r in 0..commit_m {
                 path_u[r] = path[r] as usize;
@@ -3681,7 +4002,10 @@ impl Qwen4Engine {
         let has_plain_obs = self.spec_cost.inner().has_plain_obs();
         {
             let df = self.dflash2.as_mut().unwrap();
-            if !used_sam && !used_guard_bypass {
+            if let Some(src) = copy_source {
+                df.copy_survivals.observe(src, n_draft, accepted);
+            }
+            if used_neural {
                 df.guard.observe_neural_step_with_plain_obs(
                     commit_m,
                     neural_draft_ms + verify_s * 1e3,
@@ -3725,7 +4049,7 @@ impl Qwen4Engine {
             }
             df.model.observe_tokens(&argmaxes);
             df.hot_vocab.observe(&argmaxes);
-            if !used_sam && df.tree_enabled && n >= 2 && self.fast_relax_delta == 0.0 {
+            if used_neural && df.tree_enabled && n >= 2 && self.fast_relax_delta == 0.0 {
                 df.model.observe_tree_calibration(surv_arr[1], commit_m > 1);
             }
             df.steps += 1;
@@ -3734,6 +4058,9 @@ impl Qwen4Engine {
             }
             if used_hybrid {
                 df.hybrid_steps += 1;
+            }
+            if used_cheap_tree {
+                df.cheap_tree_steps += 1;
             }
             df.verify_s += verify_s;
             df.total_lanes_planned += n as u64;
@@ -3745,6 +4072,9 @@ impl Qwen4Engine {
                 df.sam_steps += 1;
                 if used_ws_sam {
                     df.workspace_sam_steps += 1;
+                }
+                if copy_source == Some(model::dflash::LinearCopySource::ReanchoredSam) {
+                    df.reanchor_steps += 1;
                 }
                 df.sam_drafted += n_draft as u64;
                 df.sam_accepted += accepted as u64;
@@ -4445,6 +4775,7 @@ impl Engine for Qwen4Engine {
             df.ouroboros.reset();
             df.copyro_bandit.reset();
             df.guard.reset();
+            df.copy_survivals.reset();
             df.hot_vocab.reset();
         }
     }
@@ -4613,6 +4944,7 @@ impl Engine for Qwen4Engine {
             df.ouroboros.reset();
             df.copyro_bandit.reset();
             df.guard.reset();
+            df.copy_survivals.reset();
             df.model.observe_tokens(&s.toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&s.toks);
@@ -4723,6 +5055,7 @@ impl Engine for Qwen4Engine {
             df.ouroboros.reset();
             df.copyro_bandit.reset();
             df.guard.reset();
+            df.copy_survivals.reset();
             df.model.observe_tokens(&toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&toks);
@@ -4837,6 +5170,7 @@ impl Engine for Qwen4Engine {
             df.ouroboros.reset();
             df.copyro_bandit.reset();
             df.guard.reset();
+            df.copy_survivals.reset();
             df.model.observe_tokens(&u32_toks);
             df.hot_vocab.reset();
             df.hot_vocab.observe(&u32_toks);
@@ -7180,5 +7514,95 @@ mod tests {
             "hybrid placement must pick Prime cores 4..12, got {chosen:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v0512_qwen4_reanchored_sam_cheap_tree_and_drop_cost_calibration() {
+        // 1. Indentation-aware + 1-token skip-anchor re-anchoring in `try_sam_bypass_reanchored`.
+        let indent_tbl = model::dflash::IndentReanchorTable::from_encoder(|s| match s {
+            "\n    " => Some(20),
+            "\n        " => Some(24),
+            _ => None,
+        });
+        let mut live_sam = model::dflash::SuffixAutomaton::new();
+        // Historical line with 4-space indent (20) followed by continuation + another 4-space indent.
+        let hist = [
+            20, 400, 401, 402, 403, 404, 20, 405, 406, 407, 408, 409,
+            // Edited line with 8-space indent (24): `[24, 400, 401]` (anchor = 402)
+            999, 24, 400, 401,
+        ];
+        live_sam.extend_slice(&hist);
+        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+        let tlen = build_workspace_sam_tail(live_sam.tokens(), 402, &mut tail_buf);
+        let mut out = Vec::new();
+        let hit = try_sam_bypass_reanchored(
+            &live_sam,
+            true,
+            None,
+            &indent_tbl,
+            &tail_buf[..tlen],
+            402,
+            5,
+            6,
+            8,
+            &mut out,
+        );
+        assert!(
+            matches!(hit, Some((model::dflash::LinearCopySource::ReanchoredSam, ml, false)) if ml >= 4),
+            "indent re-anchor must fire in Qwen4 SAM bypass: {hit:?}"
+        );
+        assert_eq!(
+            out,
+            vec![403, 404, 24, 405, 406, 407, 408, 409],
+            "next-line indent must remap 20 -> 24"
+        );
+
+        // 2. CheapTree (`0.00 ms` neural draft) grafts short SAM + N-gram + Ouroboros into
+        //    CandidateTree and selects a multi-token tree via zero-draft Sequoia 2D DP.
+        let mut qcost = Qwen4SpecCost::new();
+        qcost.observe_verify(1, 22.0);
+        qcost.observe_verify(4, 28.0);
+        let mut lookup = PromptLookup::new();
+        lookup.extend(&[10, 11, 12, 13, 14, 15, 16, 17, 99, 10, 11, 12]);
+        let ouro = model::dflash::OuroborosPool::new();
+        let rec = model::dflash::TokenRecycler::new();
+        let mut cand = model::dflash::CandidateTree::root_only(13);
+        let mut buf = Vec::new();
+        let grafted = graft_cheap_hints_into_candidate_tree(
+            &model::dflash::SuffixAutomaton::new(),
+            false,
+            false,
+            None,
+            &lookup,
+            &ouro,
+            &rec,
+            Some(12),
+            13,
+            &[10, 11, 12, 13],
+            7,
+            16,
+            &mut buf,
+            &mut cand,
+        );
+        assert!(grafted && cand.len >= 4);
+        let sel = qcost.select_optimal_subtree_2d_with_draft_ms(&cand, 8, 1.0, 0.0);
+        assert!(
+            sel.len >= 3,
+            "CheapTree DP should select N-gram chain during cooldown: len={}",
+            sel.len
+        );
+
+        // 3. `Qwen4SpecCost::observe_verify_tree_with_drop` blends planned & active widths.
+        let mut qcost2 = Qwen4SpecCost::new();
+        qcost2.observe_verify_tree_with_drop(12, 4, 0, 0, 20, 40, 45.0);
+        assert_eq!(
+            qcost2.chain_obs[4], 0,
+            "dropped 12->4 must not skew chain_obs[4]"
+        );
+        assert_eq!(
+            qcost2.chain_obs[8], 1,
+            "blended effective width 8 must record observation"
+        );
+        assert!(!qcost2.inner().has_plain_obs());
     }
 }

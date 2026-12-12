@@ -42,10 +42,12 @@ pub const GF_Q6K: u32 = 0x80;
 pub const GF_LUT4_IQ4_XS: u32 = 0x100;
 pub const GF_LUT4_IQ3_S: u32 = 0x200;
 pub const GF_LUT4_IQ3_XXS: u32 = 0x400;
+/// W9-3: fused gate+up HVX SwiGLU epilogue (interleaved `[g_j, u_j]` 32-col tile pairs -> half-width `Y[T, O/2]`).
+pub const GF_SWIGLU: u32 = 0x800;
 pub const GF_NATIVE_MASK: u32 =
     GF_Q4K | GF_Q5K | GF_Q6K | GF_LUT4_IQ4_XS | GF_LUT4_IQ3_S | GF_LUT4_IQ3_XXS;
 pub const GF_WFMT_MASK: u32 = GF_W8 | GF_NATIVE_MASK;
-pub const GF_KNOWN: u32 = 0x1f | GF_NATIVE_MASK;
+pub const GF_KNOWN: u32 = 0x1f | GF_NATIVE_MASK | GF_SWIGLU;
 
 pub const MOE_KIND_LUT4_IQ4_XS: u32 = 0;
 pub const MOE_KIND_LUT4_IQ3_S: u32 = 1;
@@ -59,7 +61,13 @@ pub const MOE_F_FULL: u32 = 0;
 pub const MOE_F_GATE_ONLY: u32 = 1;
 /// High 16 bits of `MoeDesc::r_tiles` carry per-expert `w_slot` (zero-copy multi-slab weights).
 pub const MOE_F_PER_EXPERT_WSLOT: u32 = 2;
-pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT;
+/// W9-1: X slot holds shared row-major fp16 `[T, K]`; `MoeDesc::x_off` is 64B-aligned byte offset
+/// inside `d_slot` (from `d_off`) to `u16 tok_idx[R_e * 32]` (`MOE_GATHER_PAD` = zero-pad row).
+pub const MOE_F_GATHER_ROWS: u32 = 4;
+pub const MOE_F_KNOWN: u32 = MOE_F_GATE_ONLY | MOE_F_PER_EXPERT_WSLOT | MOE_F_GATHER_ROWS;
+
+/// Sentinel token index in `u16 tok_idx[R_e * 32]` for `MOE_F_GATHER_ROWS` (emits exact 0.0 row).
+pub const MOE_GATHER_PAD: u16 = 0xffff;
 
 /// `OXN_OP_INFO` capability bits in `rsp.v[4]` (and `OXN_OP_START` `rsp.v[6]`).
 pub const MOE_CAP_FFN: u32 = 1 << 0;
@@ -72,7 +80,9 @@ pub const CAP_GEMM_NATIVE_QUANT: u32 = 1 << 6;
 pub const CAP_BATCH: u32 = 1 << 7;
 pub const CAP_GEMM_W8A8: u32 = 1 << 8;
 pub const HC_CAP_OUT_ACT: u32 = 1 << 9;
-pub const CAPS_ALL: u32 = 0x3ff;
+pub const CAP_GEMM_SWIGLU: u32 = 1 << 10;
+pub const MOE_CAP_GATHER_ROWS: u32 = 1 << 11;
+pub const CAPS_ALL: u32 = 0xfff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -194,6 +204,61 @@ pub const fn moe_strip32_bytes(kind: u32, k: u32) -> u32 {
 #[inline]
 pub const fn moe_matrix_bytes(kind: u32, o: u32, k: u32) -> usize {
     (o / 32) as usize * moe_strip32_bytes(kind, k) as usize
+}
+
+/// Exact VTCM bytes needed by `oxn_moe_ffn_run` (`oxn_moe_ffn_vtcm_need` in `oxn_moe_check.h`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn moe_ffn_vtcm_need(
+    k: u32,
+    ff: u32,
+    gate_kind: u32,
+    down_kind: u32,
+    r_cap: u32,
+    c_gu: u32,
+    flags: u32,
+    dbl_abuf: bool,
+) -> u64 {
+    const fn au2048(v: u64) -> u64 {
+        (v + 2047) & !2047
+    }
+    let nkt_k = (k / 32) as u64;
+    let nkt_ff = (ff / 32) as u64;
+    let c_dn: u64 = if k >= 512 && ff <= 512 && nkt_k >= 16 {
+        16
+    } else if nkt_k < 4 {
+        nkt_k
+    } else {
+        4
+    };
+    let gu_strip = moe_strip32_bytes(gate_kind, k) as u64;
+    let dn_strip = moe_strip32_bytes(down_kind, ff) as u64;
+    let r = r_cap as u64;
+    let cg = c_gu as u64;
+    let a_blk_sz = au2048(r * nkt_k * 2048);
+    let gu_act_sz = au2048(r * nkt_ff * 2048);
+    let s_gu = cg * gu_strip;
+    let s_dn = c_dn * dn_strip;
+    let s_blk_sz = au2048((if s_gu > s_dn { s_gu } else { s_dn }) + 128);
+    let w_gu = cg * nkt_k * 2048;
+    let w_dn = c_dn * nkt_ff * 2048;
+    let w_blk_sz = au2048(if w_gu > w_dn { w_gu } else { w_dn });
+    let c_max = if c_dn > cg { c_dn } else { cg };
+    let o_blk_sz = au2048(r * c_max * 2048);
+    let act_bytes = if (flags & MOE_F_GATHER_ROWS) != 0 || dbl_abuf {
+        2 * a_blk_sz
+    } else {
+        a_blk_sz
+    };
+    8192 + act_bytes + 2 * gu_act_sz + 2 * s_blk_sz + 2 * w_blk_sz + 2 * o_blk_sz
+}
+
+/// Minimum VTCM bytes (`R_cap = 1`, `C_gu = min(FF/32, 4)`) required by `oxn_moe_ffn_check`.
+#[inline]
+pub const fn moe_ffn_vtcm_min(k: u32, ff: u32, gate_kind: u32, down_kind: u32, flags: u32) -> u64 {
+    let nkt_ff = ff / 32;
+    let c_min = if nkt_ff < 4 { nkt_ff } else { 4 };
+    moe_ffn_vtcm_need(k, ff, gate_kind, down_kind, 1, c_min, flags, false)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -462,6 +527,14 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_HC_F_OUT_ACT` + `abuf[2]` overlap (bit 9).
     fn supports_hc_out_act(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_GF_SWIGLU` fused gate+up HVX SwiGLU epilogue (bit 10).
+    fn supports_gemm_swiglu(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_MOE_F_GATHER_ROWS` DSP-side row gather (bit 11).
+    fn supports_moe_ffn_gather_rows(&mut self) -> bool {
         false
     }
     /// Switch VTCM+HMX resource mode on `session` (`hold == true` => `OXN_RES_HOLD`,

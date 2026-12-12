@@ -63,7 +63,9 @@ enum oxn_op {
 #define OXN_CAP_BATCH                (1u << 7) /* OXN_OP_BATCH multi-op command list */
 #define OXN_CAP_GEMM_W8A8            (1u << 8) /* OXN_OP_GEMM_W8A8 45 TOPS INT8 HMX */
 #define OXN_CAP_HC_OUT_ACT           (1u << 9) /* OXN_HC_F_OUT_ACT + abuf[2] inter-slice overlap */
-#define OXN_CAPS_ALL                 0x3ffu
+#define OXN_CAP_GEMM_SWIGLU          (1u << 10) /* OXN_GF_SWIGLU fused gate+up HVX SwiGLU epilogue */
+#define OXN_CAP_MOE_GATHER_ROWS      (1u << 11) /* OXN_MOE_F_GATHER_ROWS DSP-side row gather */
+#define OXN_CAPS_ALL                 0xfffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -107,9 +109,10 @@ enum {
 #define OXN_GF_LUT4_IQ4_XS  0x100u /* native block_lut4_r4 IQ4_XS  (560 B / 4 rows x 256 K), K % 256 == 0 */
 #define OXN_GF_LUT4_IQ3_S   0x200u /* native block_lut4_r4 IQ3_S   (560 B / 4 rows x 256 K), K % 256 == 0 */
 #define OXN_GF_LUT4_IQ3_XXS 0x400u /* native block_lut4_r4 IQ3_XXS (560 B / 4 rows x 256 K), K % 256 == 0 */
+#define OXN_GF_SWIGLU       0x800u /* W9-3: fused gate+up HVX SwiGLU epilogue (interleaved [g_j,u_j] -> half-width Y[T,O/2]) */
 #define OXN_GF_NATIVE_MASK  (OXN_GF_Q4K | OXN_GF_Q5K | OXN_GF_Q6K | OXN_GF_LUT4_IQ4_XS | OXN_GF_LUT4_IQ3_S | OXN_GF_LUT4_IQ3_XXS)
 #define OXN_GF_WFMT_MASK    (OXN_GF_W8 | OXN_GF_NATIVE_MASK)
-#define OXN_GF_KNOWN        (0x1fu | OXN_GF_NATIVE_MASK)
+#define OXN_GF_KNOWN        (0x1fu | OXN_GF_NATIVE_MASK | OXN_GF_SWIGLU)
 #define OXN_GF_PROBES       (OXN_GF_NO_WFETCH | OXN_GF_NO_YWRITE | OXN_GF_NO_HMX)
 enum {
     OXN_GV_PCYCLES = 0,  /* total UPCYCLE delta inside the DSP op (lo/hi in v[0], v[1]) */

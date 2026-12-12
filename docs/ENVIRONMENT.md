@@ -123,6 +123,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXN_W8A8` | oxn/src/wfmt.rs | `off`/`0` (default); `auto`, `1`/`2pass`, `3pass`, `nofwht` | enables Wave 5 45 TOPS INT8 HMX (`OXN_OP_GEMM_W8A8`) with FWHT-64 & dynamic per-row INT8 quant | experiment |
 | `OXE_WEIGHTS_BACKING` | model/src/weights.rs | `mmap`, `anon`, or `auto`; default `auto` | backing memory strategy for repacked model weight buffers | tuning |
 | `OXE_WORKSPACE_SAM` | server/src/workspace_sam.rs | `0` disables; `1` or unset: on | enables tenant-scoped cross-turn `WorkspaceSam` LRU (`SAM-15` bypass & hybrid tree grafting) | experiment |
+| `OXE_PF_TRACE` | model/src/engine/prefill.rs | output path for Chrome-trace JSON; unset/empty: off (zero overhead) | records per-op HMX (`dsp_us`, RPC gap), Adreno GPU (`vk_attn`), and Oryon CPU timeline spans in DualPipe/MoE prefill | tuning |
 
 ## Flash engine (`qwen4exp`)
 
@@ -131,7 +132,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXF_IO` | qwen4exp/src/io.rs | `IoTuning` spec; `default` = `IoTuning::default()`; unset: `spins=1000000` (Flash) | IO thread tuning of the expert streamer; a malformed value is an error | tuning |
 | `OXE_PLE_IO` | qwen4exp/src/ple_io.rs | `0` disables (falls back to mmap `ggml_get_rows`); unset or other: on | async `O_DIRECT` + `io_uring` + Clock row-cache loader for `per_layer_token_embd.weight` | experiment |
 | `OXE_PLE_CACHE_MB` | qwen4exp/src/ple_io.rs | integer MiB (`0` = uncached `io_uring`); unset or unparsable: `64` | bounded Clock row-cache budget for `per_layer_token_embd.weight` | tuning |
-| `OXE_DUAL_MICROBATCH` | qwen4exp/src/graph.rs | `0` disables; `1` or unset: on (when NPU prefill active and `nt >= 128`) | two-microbatch CPU↔HMX prefill pipelining (DeepSeek-style DualPipe overlap across Layers 2..39) | experiment |
+| `OXE_DUAL_MICROBATCH` | qwen4exp/src/graph.rs, model/src/engine/prefill.rs | `0` disables; `1` or unset: on (when NPU prefill active and `nt >= 128` / `n >= 512`) | two-microbatch cross-layer DualPipe CPU↔HMX↔GPU prefill pipelining | experiment |
 | `OXE_EX_POOL` | qwen4exp/src/graph.rs | `0` disables (OpenMP fallback); `1` or unset: on | runs Qwen4 `ex_run` on a persistent L2-cluster-strided `sched::Pool` (~200 ns spin barriers) | experiment |
 | `OXE_DIRECT_NPU_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | fuses RMSNorm directly into Hexagon NPU ping-pong `act` tiles on single-session prefill | experiment |
 | `OXE_MID_VERIFY_DROP` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | lossless progressive lane dropping during linear verify once an earlier draft token diverges | experiment |
@@ -140,7 +141,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_NPU_HC_OUT_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on (when Wave 5 DSP supports `HC_F_OUT_ACT`) | keeps `hc_chain` output in pre-packed HMX activation tiles for zero-repack `OXN_OP_BATCH` chaining | experiment |
 | `OXE_NPU_HC_PRE_GATED` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-DSP fused HyperConnections pre-gated reduction (`OXN_HC_F_PRE_GATED`) | experiment |
 | `OXE_NPU_MOE` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | Hexagon HMX routed-MoE FFN offload (`OXN_OP_MOE_FFN`) | experiment |
-| `OXE_NPU_MOE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | target share of prefill MoE experts offloaded to Hexagon HMX | tuning |
+| `OXE_NPU_MOE_PCT` | qwen4exp/src/npu_prefill.rs, model/src/npu_prefill.rs | integer `0..=100`; unset: auto (`100` in `model` engine) | target share of prefill MoE experts offloaded to Hexagon HMX | tuning |
 | `OXE_NPU_SHEXP_CHAIN` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-VTCM fused shared-expert SwiGLU chain (`OXN_HC_F_SWIGLU`) | experiment |
 | `OXE_NPU_STRICT` | server/src/oxe_engine.rs | `1`/`true`/`yes`/`on` fails fast; unset/`0`: fallback to CPU | aborts startup on Hexagon NPU init failure instead of falling back to CPU prefill | option |
 | `OXE_NPU_DENSE_Q6K_MOE` | model/src/npu_prefill.rs | `1`/`true`/`on` enables; unset/`0`: off when native Q6_K `OXN_OP_GEMM` is available | opt-in legacy `OXN_OP_MOE_FFN` (`dense_q6k_plan`) path for pure-dense Q6_K FFNs on single-session PDs | experiment |

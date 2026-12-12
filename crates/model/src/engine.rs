@@ -813,6 +813,9 @@ pub struct Engine<'a> {
     vcache8: Raw<u8>,
     k8_len: usize,
     v8_len: usize,
+    /// Monotonic KV-cache mutation generation (bumped on reset/read_state/read_kv_rows/compaction)
+    /// so persistent Adreno split-Q8 KV staging invalidates stale prefixes cleanly.
+    kv_gen: AtomicU64,
     /// attention layers with KV (the MTP layer included)
     n_att: usize,
     /// int8 V: raw V rows per lane (f32), quantised after the AttnQkv barrier by the designated
@@ -981,6 +984,18 @@ pub struct Engine<'a> {
 
 // SAFETY: see the module-level ownership invariants; ThreadState cells are per-thread.
 unsafe impl Sync for Engine<'_> {}
+
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        let base = self._state.base() as usize;
+        let end = base.saturating_add(self._state.len());
+        // SAFETY: Engine is being dropped between runs; evict any cached Vulkan host imports
+        // and persistent split-Q8 KV entries pointing into `_state` before `_state` unmaps.
+        unsafe {
+            crate::vk_attn::evict_host_range(base, end);
+        }
+    }
+}
 
 fn index_of(d: &ModelDesc, kind: LayerKind) -> Vec<usize> {
     let mut c = 0;
@@ -1803,6 +1818,7 @@ impl<'a> Engine<'a> {
             vcache8: Raw::new(&state, vcache8.0, vcache8.1),
             k8_len,
             v8_len,
+            kv_gen: AtomicU64::new(1),
             n_att,
             vraw: lf(vraw),
             kv8_fused: kv8::fused_from_env(),
@@ -2834,6 +2850,7 @@ impl<'a> Engine<'a> {
             self.vcache8.at(0..self.vcache8.len).fill(0);
         }
         self.pos.store(0, Relaxed);
+        self.kv_gen.fetch_add(1, Release);
         self.cur_slot.store(0, Relaxed);
         self.pend[2].store(0, Relaxed);
     }
@@ -3029,6 +3046,7 @@ impl<'a> Engine<'a> {
             self.zero_v(s.pos, cur);
         }
         self.pos.store(s.pos, Relaxed);
+        self.kv_gen.fetch_add(1, Release);
         self.pend[2].store(0, Relaxed);
     }
 
@@ -3176,6 +3194,7 @@ impl<'a> Engine<'a> {
         }
         // rows < b may be written even if the read fails midway: reset must zero them (W4-4 d)
         self.note_kv(b);
+        self.kv_gen.fetch_add(1, Release);
         let d = &self.plan.desc;
         let (n, hd, kvw) = (b - a, d.head_dim, d.n_head_kv * d.head_dim);
         let kv_len = d.n_head_kv * self.n_ctx * hd;
@@ -3273,6 +3292,7 @@ impl<'a> Engine<'a> {
         }
         self.note_kv(n_pos);
         self.pos.store(n_pos, Relaxed);
+        self.kv_gen.fetch_add(1, Release);
         self.pend[2].store(0, Relaxed);
         Ok(())
     }
@@ -3766,6 +3786,7 @@ impl<'a> Engine<'a> {
         let ne = d.n_embd;
 
         // Ascending order ensures `s <= src`, so source slots are never overwritten before read.
+        self.kv_gen.fetch_add(1, Release);
         for (s, &src_ln) in surv_orig.iter().enumerate().skip(1) {
             if src_ln == s {
                 continue;
@@ -4195,6 +4216,7 @@ impl<'a> Engine<'a> {
         let rb = kv8::row_bytes(hd);
         // Since path is strictly increasing (r <= path[r]), ascending copies never overwrite an
         // unread source slot.
+        self.kv_gen.fetch_add(1, Release);
         for r in 1..m {
             let src_ln = path[r];
             if src_ln == r {

@@ -238,6 +238,7 @@ int fg_npu_acquire_act_ptr(fg_ctx * c, uintptr_t xn_key, int64_t T, int64_t K,
                            uint16_t ** act_ptr_out, volatile uint8_t ** overflow_out,
                            int ith, int nth);
 void fg_set_vk_qsa_async_fns(fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * userdata);
+void fg_set_vk_qsa_hybrid(int mode);
 int fg_model_mark_gpu(fg_model * m, const char * name);
 void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
 
@@ -306,6 +307,11 @@ int fg_selftest_verify_relax(int nth);
 int fg_selftest_moe_prune(int nth);
 int fg_selftest_gdn_verify_slab(int nth);
 int fg_selftest_qsa_fast_topk(int nth);
+int fg_selftest_qsa_skip_iq(int nth);
+int fg_selftest_qsa_hybrid(
+    int n_kv, int n_rows, int nth,
+    fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * ud,
+    double * out5);
 
 #ifdef __cplusplus
 }

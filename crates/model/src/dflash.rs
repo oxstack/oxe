@@ -5337,6 +5337,94 @@ impl SpecCostModel {
         self.observe_verify_tree(m, 0, ms);
     }
 
+    /// Compute the layer-weighted effective verify width when Mid-Verify Lane Drop or Two-Wave
+    /// Conditional `Head` shrinks `planned_lanes -> active_lanes` at checkpoint `drop_layer` out
+    /// of `total_layers`:
+    /// `round((planned * drop_layer + active * (total_layers - drop_layer)) / total_layers)`.
+    #[inline]
+    pub fn effective_verify_width(
+        planned_lanes: usize,
+        active_lanes: usize,
+        drop_layer: usize,
+        total_layers: usize,
+    ) -> usize {
+        let planned = planned_lanes.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let active = active_lanes.clamp(1, planned);
+        if active == planned || total_layers == 0 {
+            return active;
+        }
+        let d = drop_layer.min(total_layers);
+        let num = planned * d + active * (total_layers - d);
+        ((num + total_layers / 2) / total_layers).clamp(active, planned)
+    }
+
+    /// Estimate the layer checkpoint where `planned_lanes` shrank to `active_lanes` when the
+    /// target backend reports only the final `active_lanes` (e.g. FFI `fg_ctx_active_lanes` or
+    /// `Engine::verify_with_survivals`):
+    /// - Dense targets (`!is_moe`): only Two-Wave Conditional `Head` shrinks `active_lanes` after
+    ///   all trunk layers ran at `planned_lanes` -> `~7/8 * total_layers`.
+    /// - MoE targets (`is_moe`):
+    ///   - `surv_at_active >= 0.55`: Two-Wave `Head` only -> `~7/8 * total_layers`.
+    ///   - `0.25 <= surv_at_active < 0.55`: partial-residency cold-miss drop or Two-Wave `Head` ->
+    ///     `total_layers / 2`.
+    ///   - `surv_at_active < 0.25`: early/mid MoE router-dispersion lane drop (`l >= 4`) ->
+    ///     `max(4, 3/10 * total_layers)`.
+    #[inline]
+    pub fn estimate_drop_layer(
+        planned_lanes: usize,
+        active_lanes: usize,
+        surv_at_active: f32,
+        is_moe: bool,
+        total_layers: usize,
+    ) -> usize {
+        let tot = total_layers.max(1);
+        if active_lanes >= planned_lanes {
+            return tot;
+        }
+        if !is_moe || surv_at_active >= 0.55 {
+            return ((tot * 7) / 8).clamp(1, tot);
+        }
+        if surv_at_active >= 0.25 {
+            return (tot / 2).clamp(1, tot);
+        }
+        ((tot * 3) / 10).max(4.min(tot)).clamp(1, tot)
+    }
+
+    /// Observe wall-clock verify latency (ms) for a pass that planned `planned_lanes`
+    /// (`planned_sibs` siblings) and shrank to `active_lanes` (`active_sibs` siblings) at
+    /// `drop_layer` out of `total_layers`.
+    ///
+    /// Charges the elapsed time to the layer-weighted effective width and blended sibling count
+    /// instead of attributing early wider-layer work solely to `active_lanes`, and never lets a
+    /// dropped multi-lane pass (`planned_lanes > 1`) pollute ground-truth plain decode `V(1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_verify_tree_with_drop(
+        &mut self,
+        planned_lanes: usize,
+        active_lanes: usize,
+        planned_sibs: usize,
+        active_sibs: usize,
+        drop_layer: usize,
+        total_layers: usize,
+        ms: f64,
+    ) {
+        let planned = planned_lanes.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let active = active_lanes.clamp(1, planned);
+        if active == planned {
+            self.observe_verify_tree(active, active_sibs, ms);
+            return;
+        }
+        let tot = total_layers.max(1);
+        let d = drop_layer.min(tot);
+        let mut eff_w = Self::effective_verify_width(planned, active, d, tot);
+        if planned > 1 {
+            eff_w = eff_w.max(2);
+        }
+        let eff_sibs = ((planned_sibs * d + active_sibs * (tot - d) + tot / 2) / tot)
+            .min(eff_w.saturating_sub(2));
+        self.observe_verify_tree(eff_w, eff_sibs, ms);
+    }
+
     /// Observe wall-clock verify latency (ms) for a batch of size `m` with `n_siblings` sibling
     /// branches:
     /// - Linear chains (`s == 0`): directly update `verify_ms[m]` + `chain_obs[m]` and refit
@@ -5943,6 +6031,20 @@ impl SpecCostModel {
         }
     }
 
+    /// Exact Sequoia / OPT-Tree 2D Tree-DP with an explicit draft cost `draft_ms` (e.g. `0.0`
+    /// for zero-neural `DraftArm::CheapTree` built from SAM + WorkspaceSam + N-gram + Ouroboros +
+    /// TokenRecycler hints).
+    pub fn select_optimal_subtree_2d_with_draft_ms(
+        &self,
+        cand: &CandidateTree,
+        max_verify: usize,
+        cal: f64,
+        draft_ms: f64,
+    ) -> SelectedTree {
+        let n = cand.len.min(TREE_DP_MAX_CAND);
+        self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, draft_ms.max(0.0))
+    }
+
     fn select_optimal_subtree_2d_raw(
         &self,
         cand: &CandidateTree,
@@ -6500,10 +6602,24 @@ impl SuffixAutomaton {
         max_draft: usize,
         out: &mut Vec<u32>,
     ) -> bool {
+        self.try_draft_with_match_len(x_anchor, min_match, min_avail, max_draft, out)
+            .is_some()
+    }
+
+    /// Like [`Self::try_draft`], returning `Some(match_len)` on hit so callers can calibrate
+    /// empirical `LinearCopy` survival probabilities for Mid-Verify Lane Drop & Two-Wave `Head`.
+    pub fn try_draft_with_match_len(
+        &self,
+        x_anchor: u32,
+        min_match: usize,
+        min_avail: usize,
+        max_draft: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
         out.clear();
         let n = self.tokens.len();
         if n < min_match + min_avail || max_draft == 0 {
-            return false;
+            return None;
         }
 
         // Walk the last `min(n, SAM_QUERY_WINDOW - 1)` committed tokens followed by `x_anchor`.
@@ -6528,7 +6644,7 @@ impl SuffixAutomaton {
         }
 
         if l < min_match {
-            return false;
+            return None;
         }
 
         // Prefer the most recent occurrence with enough following tokens, falling back to first
@@ -6547,7 +6663,7 @@ impl SuffixAutomaton {
                     if avail >= min_avail {
                         let take = avail.min(max_draft);
                         out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + take]);
-                        return true;
+                        return Some(cur_len);
                     }
                 }
             }
@@ -6557,7 +6673,196 @@ impl SuffixAutomaton {
             cur = st.link as usize;
             cur_len = self.states[cur].len as usize;
         }
-        false
+        None
+    }
+
+    /// Query the longest suffix of an arbitrary `query` slice matching an earlier span in `tokens`
+    /// (used for whitespace/indentation-normalized re-anchoring on warm code edits).
+    pub fn try_draft_slice_with_match_len(
+        &self,
+        query: &[u32],
+        min_match: usize,
+        min_avail: usize,
+        max_draft: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
+        out.clear();
+        let n = self.tokens.len();
+        if query.is_empty() || n < min_match + min_avail || max_draft == 0 {
+            return None;
+        }
+        let start = query.len().saturating_sub(SAM_QUERY_WINDOW);
+        let mut v = 0usize;
+        let mut l = 0usize;
+        for &t in &query[start..] {
+            while v != 0 && self.trans_get(v, t).is_none() {
+                v = self.states[v].link as usize;
+                l = self.states[v].len as usize;
+            }
+            if let Some(nxt) = self.trans_get(v, t) {
+                v = nxt as usize;
+                l += 1;
+            } else {
+                v = 0;
+                l = 0;
+            }
+        }
+        if l < min_match {
+            return None;
+        }
+        let mut cur = v;
+        let mut cur_len = l;
+        while cur != 0 && cur_len >= min_match {
+            let st = &self.states[cur];
+            for ep_u32 in [st.latest_end_pos, st.first_end_pos] {
+                if ep_u32 == u32::MAX {
+                    continue;
+                }
+                let ep = ep_u32 as usize;
+                if ep + 1 < n {
+                    let avail = n - (ep + 1);
+                    if avail >= min_avail {
+                        let take = avail.min(max_draft);
+                        out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + take]);
+                        return Some(cur_len);
+                    }
+                }
+            }
+            if st.link <= 0 {
+                break;
+            }
+            cur = st.link as usize;
+            cur_len = self.states[cur].len as usize;
+        }
+        None
+    }
+
+    /// 1-token skip-anchor copy re-anchoring for warm code edits (identifier renames, literal
+    /// edits, 1-token insertions/deletions):
+    ///
+    /// When raw exact SAM misses because a single token changed `s` (`>= min_right`) tokens ago,
+    /// verifies at least `min_left` tokens immediately to the LEFT of the 1-token edit match the
+    /// historical occurrence (substitution, insertion, or deletion) with `left + s >= min_total`
+    /// and `>= min_avail` continuation tokens available. 100% lossless (target verifies all tokens).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_draft_reanchored(
+        &self,
+        x_anchor: u32,
+        min_right: usize,
+        min_left: usize,
+        min_total: usize,
+        min_avail: usize,
+        max_draft: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
+        out.clear();
+        let n = self.tokens.len();
+        let min_right = min_right.max(2);
+        let min_left = min_left.max(2);
+        if max_draft == 0 || n < min_right + min_left + min_avail {
+            return None;
+        }
+
+        let start = n.saturating_sub(SAM_QUERY_WINDOW - 1);
+        let mut v = 0usize;
+        let mut l = 0usize;
+        for &t in self.tokens[start..n]
+            .iter()
+            .chain(std::iter::once(&x_anchor))
+        {
+            while v != 0 && self.trans_get(v, t).is_none() {
+                v = self.states[v].link as usize;
+                l = self.states[v].len as usize;
+            }
+            if let Some(nxt) = self.trans_get(v, t) {
+                v = nxt as usize;
+                l += 1;
+            } else {
+                v = 0;
+                l = 0;
+            }
+        }
+        if l < min_right {
+            return None;
+        }
+
+        let mut best: Option<(usize, usize, usize)> = None; // (total_match, ep, take)
+        let mut cur = v;
+        let mut cur_len = l;
+        let mut steps = 0usize;
+        while cur != 0 && cur_len >= min_right && steps < 6 {
+            steps += 1;
+            let st = &self.states[cur];
+            // Live stream is `[self.tokens[0..n], x_anchor]` (virtual len `n + 1`).
+            // The matched `cur_len`-token suffix covers virtual `[n + 1 - cur_len ..= n]`,
+            // so the token immediately before the suffix in live stream is at `n - cur_len`.
+            if cur_len > n {
+                if st.link <= 0 {
+                    break;
+                }
+                cur = st.link as usize;
+                cur_len = self.states[cur].len as usize;
+                continue;
+            }
+            let live_before = n - cur_len;
+            for ep_u32 in [st.latest_end_pos, st.first_end_pos] {
+                if ep_u32 == u32::MAX {
+                    continue;
+                }
+                let ep = ep_u32 as usize;
+                if ep + 1 >= n || ep < cur_len {
+                    continue;
+                }
+                let avail = n - (ep + 1);
+                if avail < min_avail {
+                    continue;
+                }
+                let hist_before = ep - cur_len;
+                // Test 1-token substitution, 1-token insertion in live, and 1-token deletion in live.
+                let alignments = [
+                    // Substitution: skip 1 token in both history and live.
+                    (hist_before.checked_sub(1), live_before.checked_sub(1)),
+                    // Insertion in live: skip 1 token in live only.
+                    (Some(hist_before), live_before.checked_sub(1)),
+                    // Deletion in live: skip 1 token in history only.
+                    (hist_before.checked_sub(1), Some(live_before)),
+                ];
+                for (hi_opt, li_opt) in alignments {
+                    let (Some(mut hi), Some(mut li)) = (hi_opt, li_opt) else {
+                        continue;
+                    };
+                    if hi == li {
+                        continue;
+                    }
+                    let mut left = 0usize;
+                    while left < 16 && self.tokens[hi] == self.tokens[li] {
+                        left += 1;
+                        if hi == 0 || li == 0 {
+                            break;
+                        }
+                        hi -= 1;
+                        li -= 1;
+                    }
+                    let total = left + cur_len;
+                    if left >= min_left && total >= min_total {
+                        let take = avail.min(max_draft);
+                        if best.is_none_or(|(bt, bep, _)| total > bt || (total == bt && ep > bep)) {
+                            best = Some((total, ep, take));
+                        }
+                    }
+                }
+            }
+            if st.link <= 0 {
+                break;
+            }
+            cur = st.link as usize;
+            cur_len = self.states[cur].len as usize;
+        }
+        if let Some((total, ep, take)) = best {
+            out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + take]);
+            return Some(total);
+        }
+        None
     }
 
     /// Query up to `max_branches` distinct SAM / N-gram continuation chains of length `<= max_depth`
@@ -6913,6 +7218,290 @@ pub fn merge_sam_into_candidate_tree(
         Some(&mut tree.raw_survivals),
         &mut tree.len,
     )
+}
+
+/// Extract the single highest-expected-tokens root-to-leaf linear chain from a `CandidateTree`
+/// (used when `CheapTree` runs on recurrent targets where branching `verify_tree` is unsupported).
+fn restrict_candidate_to_linear(cand: &CandidateTree) -> CandidateTree {
+    if cand.len <= 1 {
+        return *cand;
+    }
+    let n = cand.len.min(TREE_DP_MAX_CAND);
+    let mut best_leaf = 0usize;
+    let mut best_sum = 1.0f32;
+    let mut path_sum = [0.0f32; TREE_DP_MAX_CAND];
+    path_sum[0] = 1.0;
+    for i in 1..n {
+        let p = cand.parents[i];
+        if p >= 0 && (p as usize) < i {
+            path_sum[i] = path_sum[p as usize] + cand.raw_survivals[i];
+            if path_sum[i] > best_sum {
+                best_sum = path_sum[i];
+                best_leaf = i;
+            }
+        }
+    }
+    let mut chain = [0usize; TREE_DP_MAX_CAND];
+    let mut clen = 0usize;
+    let mut cur = best_leaf;
+    while cur > 0 && clen < TREE_DP_MAX_CAND {
+        chain[clen] = cur;
+        clen += 1;
+        let p = cand.parents[cur];
+        if p < 0 {
+            break;
+        }
+        cur = p as usize;
+    }
+    let mut out = CandidateTree::root_only(cand.tokens[0]);
+    let mut par = 0usize;
+    for idx in chain[..clen].iter().rev().copied() {
+        if let Some(new_i) = out.push(par, cand.tokens[idx], cand.raw_survivals[idx]) {
+            par = new_i;
+        }
+    }
+    out
+}
+
+/// Merge external `(match_len, tokens)` history chains (e.g. cross-turn `WorkspaceSam` branches)
+/// into a [`CandidateTree`] before exact Sequoia 2D Tree-DP (`<= max_nodes <= TREE_DP_MAX_CAND`).
+pub fn merge_external_hints_into_candidate_tree(
+    hints: &[(usize, &[u32])],
+    max_nodes: usize,
+    tree: &mut CandidateTree,
+) -> usize {
+    let cap = max_nodes.clamp(1, TREE_DP_MAX_CAND);
+    if tree.len == 0 || hints.is_empty() || cap <= 1 {
+        return 0;
+    }
+    let mut added = 0usize;
+    for &(match_len, chain) in hints {
+        let mut cur = 0usize;
+        for (step, &tok) in chain.iter().enumerate() {
+            let edge_p = sam_edge_prob(match_len, step);
+            if edge_p <= 0.0 || (tree.depth[cur] as usize) + 1 >= SPEC_TREE_MAX_VERIFY {
+                break;
+            }
+            let cand_s = (tree.raw_survivals[cur] * edge_p).min(tree.raw_survivals[cur]);
+            let mut found = None;
+            for v in 1..tree.len {
+                if tree.parents[v] == cur as i32 && tree.tokens[v] == tok {
+                    found = Some(v);
+                    break;
+                }
+            }
+            if let Some(v) = found {
+                let boosted = (1.0 - (1.0 - tree.raw_survivals[v]) * (1.0 - edge_p * 0.5))
+                    .min(tree.raw_survivals[cur]);
+                if boosted > tree.raw_survivals[v] {
+                    tree.raw_survivals[v] = boosted;
+                    added += 1;
+                }
+                cur = v;
+            } else if tree.len < cap {
+                if let Some(idx) = tree.push(cur, tok, cand_s) {
+                    cur = idx;
+                    added += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    added
+}
+
+/// Compact description of a single-token whitespace/indentation piece (`"\n   "`, `"    "`,
+/// `"\n\t"`, etc.) for indentation-aware copy re-anchoring on warm code edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndentSpec {
+    has_nl: bool,
+    is_tab: bool,
+    count: u8,
+}
+
+/// Lightweight (`< 2 KiB`) tokenizer-derived indentation token mapper that enables `SAM` /
+/// `WorkspaceSam` to re-anchor immediately across re-indented code blocks (`    ` -> `        `
+/// or `\t` -> `\t\t`, including BPE leading-space-absorbed indents like `"\n   "` + `" let"`),
+/// and translates subsequent indent tokens inside the drafted continuation!
+#[derive(Clone, Debug, Default)]
+pub struct IndentReanchorTable {
+    tok_to_spec: HashMap<u32, IndentSpec>,
+    /// `[has_nl as usize][is_tab as usize][count]` -> single token ID if present in vocab.
+    spec_to_tok: [[[Option<u32>; 17]; 2]; 2],
+}
+
+impl IndentReanchorTable {
+    /// Build from any single-token encoder closure `encode_single(piece) -> Option<token_id>`
+    /// (returns `Some(id)` iff `piece` encodes to exactly 1 token).
+    pub fn from_encoder(mut encode_single: impl FnMut(&str) -> Option<u32>) -> Self {
+        let mut t = Self::default();
+        let mut register = |s: &str, spec: IndentSpec| {
+            if let Some(id) = encode_single(s) {
+                let nl = usize::from(spec.has_nl);
+                let tb = usize::from(spec.is_tab);
+                let c = (spec.count as usize).min(16);
+                if t.spec_to_tok[nl][tb][c].is_none() {
+                    t.spec_to_tok[nl][tb][c] = Some(id);
+                    t.tok_to_spec.entry(id).or_insert(spec);
+                }
+            }
+        };
+        // Newline + 0..=16 spaces (covers both `\n    ` and BPE-absorbed `\n   ` before ` let`).
+        for n in 0usize..=16 {
+            let mut s = String::with_capacity(1 + n);
+            s.push('\n');
+            for _ in 0..n {
+                s.push(' ');
+            }
+            register(
+                &s,
+                IndentSpec {
+                    has_nl: true,
+                    is_tab: false,
+                    count: n as u8,
+                },
+            );
+        }
+        // Pure spaces 1..=16 (inline indent / continuation).
+        for n in 1usize..=16 {
+            let s = " ".repeat(n);
+            register(
+                &s,
+                IndentSpec {
+                    has_nl: false,
+                    is_tab: false,
+                    count: n as u8,
+                },
+            );
+        }
+        // Newline + 1..=4 tabs and pure 1..=4 tabs.
+        for n in 1usize..=4 {
+            let mut s = String::with_capacity(1 + n);
+            s.push('\n');
+            for _ in 0..n {
+                s.push('\t');
+            }
+            register(
+                &s,
+                IndentSpec {
+                    has_nl: true,
+                    is_tab: true,
+                    count: n as u8,
+                },
+            );
+            let st = "\t".repeat(n);
+            register(
+                &st,
+                IndentSpec {
+                    has_nl: false,
+                    is_tab: true,
+                    count: n as u8,
+                },
+            );
+        }
+        t
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tok_to_spec.is_empty()
+    }
+
+    #[inline]
+    pub fn is_indent(&self, tok: u32) -> bool {
+        self.tok_to_spec.contains_key(&tok)
+    }
+
+    /// Shift an indent token by `(delta_spaces, delta_tabs)` within the same newline/tab class.
+    #[inline]
+    pub fn shift_token(&self, tok: u32, delta_spaces: i32, delta_tabs: i32) -> Option<u32> {
+        let spec = *self.tok_to_spec.get(&tok)?;
+        let (delta, max_c) = if spec.is_tab {
+            (delta_tabs, 4i32)
+        } else {
+            (delta_spaces, 16i32)
+        };
+        if delta == 0 {
+            return Some(tok);
+        }
+        let min_c = if spec.has_nl && !spec.is_tab {
+            0i32
+        } else {
+            1i32
+        };
+        let next_c = spec.count as i32 + delta;
+        if next_c < min_c || next_c > max_c {
+            return None;
+        }
+        self.spec_to_tok[usize::from(spec.has_nl)][usize::from(spec.is_tab)][next_c as usize]
+    }
+
+    /// Try indentation-shifted copy re-anchoring on `tail` (last tokens ending at the current
+    /// anchor). Zero heap allocations on miss. When `probe(&alt_tail, out)` returns
+    /// `Some(match_len)`, translates every indent token inside `out` by the inverse indent shift
+    /// so multi-line re-indented code blocks draft at full `SAM-15` speed!
+    pub fn try_reanchor_tail(
+        &self,
+        tail: &[u32],
+        mut probe: impl FnMut(&[u32], &mut Vec<u32>) -> Option<usize>,
+        out: &mut Vec<u32>,
+    ) -> Option<(usize, i32, i32)> {
+        out.clear();
+        if self.is_empty() || tail.len() < 3 {
+            return None;
+        }
+        // Only activate when an indent token appeared in the last 8 tokens (fast O(1) bailout on prose).
+        let recent_start = tail.len().saturating_sub(8);
+        let mut recent_spec: Option<IndentSpec> = None;
+        for &tok in tail[recent_start..].iter().rev() {
+            if let Some(&spec) = self.tok_to_spec.get(&tok) {
+                recent_spec = Some(spec);
+                break;
+            }
+        }
+        let recent_spec = recent_spec?;
+
+        let win_start = tail.len().saturating_sub(24);
+        let win = &tail[win_start..];
+        let win_len = win.len();
+        let mut alt = [0u32; 24];
+
+        let deltas: &[(i32, i32)] = if recent_spec.is_tab {
+            &[(0, -1), (0, 1), (0, -2), (0, 2)]
+        } else {
+            &[(-4, 0), (4, 0), (-2, 0), (2, 0), (-8, 0), (8, 0)]
+        };
+
+        for &(ds, dt) in deltas {
+            let mut changed = false;
+            for (i, &tok) in win.iter().enumerate() {
+                if let Some(mapped) = self.shift_token(tok, ds, dt) {
+                    if mapped != tok {
+                        changed = true;
+                    }
+                    alt[i] = mapped;
+                } else {
+                    alt[i] = tok;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            if let Some(ml) = probe(&alt[..win_len], out) {
+                // Remap indent tokens in the drafted continuation back into the new indentation level.
+                for tok in out.iter_mut() {
+                    if let Some(mapped) = self.shift_token(*tok, -ds, -dt) {
+                        *tok = mapped;
+                    }
+                }
+                return Some((ml, ds, dt));
+            }
+        }
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7706,6 +8295,8 @@ pub struct DsparkStats {
     pub sam_steps: u64,
     pub sam_drafted: u64,
     pub sam_accepted: u64,
+    pub cheap_tree_steps: u64,
+    pub reanchor_steps: u64,
     pub two_block_steps: u64,
     pub draft_s: f64,
     pub verify_s: f64,
@@ -7738,6 +8329,212 @@ impl DsparkStats {
         } else {
             self.tokens_out as f64 / self.steps as f64
         }
+    }
+}
+
+/// 4-arm speculative draft decision chosen on every decode round:
+/// 1. [`DraftArm::LinearCopy`]: `0.00 ms` linear verbatim / re-anchored copy burst (`SAM-15`,
+///    `WorkspaceSam`, indent/skip re-anchor, or deterministic tool-call jump) verified with
+///    empirical per-source & match-length survival curves so Mid-Verify Lane Drop & Two-Wave `Head`
+///    fire on early copy divergence!
+/// 2. [`DraftArm::CheapTree`]: `0.00 ms` candidate tree built from short SAM (`min>=2`),
+///    `WorkspaceSam` (`min>=4`), PromptLookup N-gram (`gram>=3`), `OuroborosPool`, and
+///    `TokenRecycler`, pruned by exact Sequoia 2D Tree-DP at `t_draft = 0.0` (keeps cheap copy
+///    bursts alive during neural cooldown AND skips neural drafting when cheap hints alone beat
+///    neural throughput!).
+/// 3. [`DraftArm::NeuralPlusHints`]: DFlash2/DSpark neural block(s) + cheap hints grafted into
+///    exact Sequoia 2D Tree-DP.
+/// 4. [`DraftArm::Plain`]: `T = 1` plain target verify (calibration plain step, or when neither
+///    cheap hints nor neural drafting beat plain decode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftArm {
+    LinearCopy,
+    CheapTree,
+    NeuralPlusHints,
+    Plain,
+}
+
+/// Source of a `0.00 ms` [`DraftArm::LinearCopy`] burst for empirical survival calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearCopySource {
+    LiveSam,
+    WorkspaceSam,
+    ReanchoredSam,
+    ToolJump,
+}
+
+/// Empirical per-source & match-length survival estimator for [`DraftArm::LinearCopy`] bursts.
+///
+/// Replaces `None` survivals on direct `SAM-15` / `WorkspaceSam` / re-anchored copy verify calls
+/// so **Mid-Verify Lane Drop** (`surv < 0.25` all-warm / `< 0.55` streaming) and **Two-Wave
+/// Conditional `Head`** (`entry_prob <= 0.35` for `T=9..16`, `<= 0.25` for `T=5..8`) fire
+/// automatically whenever a copy burst is short-matched or empirically diverging early, while
+/// deep verbatim copy streaks stay at full width!
+#[derive(Clone, Debug)]
+pub struct CopySurvivalEstimator {
+    rate_ewma: [f32; 4],
+    obs: [u32; 4],
+}
+
+impl Default for CopySurvivalEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CopySurvivalEstimator {
+    pub fn new() -> Self {
+        Self {
+            // Prior per-step continuation rate for [LiveSam, WorkspaceSam, ReanchoredSam, ToolJump].
+            rate_ewma: [0.88, 0.82, 0.78, 0.92],
+            obs: [0; 4],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline]
+    fn idx(source: LinearCopySource) -> usize {
+        match source {
+            LinearCopySource::LiveSam => 0,
+            LinearCopySource::WorkspaceSam => 1,
+            LinearCopySource::ReanchoredSam => 2,
+            LinearCopySource::ToolJump => 3,
+        }
+    }
+
+    #[inline]
+    fn prior_curve(source: LinearCopySource, match_len: usize) -> (f32, f32) {
+        match source {
+            LinearCopySource::LiveSam => {
+                if match_len >= 12 {
+                    (0.94, 0.93)
+                } else if match_len >= 8 {
+                    (0.90, 0.89)
+                } else if match_len >= 5 {
+                    (0.86, 0.84)
+                } else {
+                    (0.76, 0.78)
+                }
+            }
+            LinearCopySource::WorkspaceSam => {
+                if match_len >= 12 {
+                    (0.91, 0.90)
+                } else if match_len >= 8 {
+                    (0.85, 0.85)
+                } else {
+                    (0.78, 0.80)
+                }
+            }
+            LinearCopySource::ReanchoredSam => {
+                if match_len >= 8 {
+                    (0.84, 0.86)
+                } else {
+                    (0.76, 0.80)
+                }
+            }
+            LinearCopySource::ToolJump => (0.95, 0.92),
+        }
+    }
+
+    /// Fill `out[0..=k]` with calibrated monotonically non-increasing cumulative survivals
+    /// (`out[0] = 1.0`, `out[1..=k]`) and return `k + 1`.
+    pub fn fill_survivals(
+        &self,
+        source: LinearCopySource,
+        match_len: usize,
+        k: usize,
+        out: &mut [f32],
+    ) -> usize {
+        let n = (k + 1).min(out.len());
+        if n == 0 {
+            return 0;
+        }
+        out[0] = 1.0;
+        if n == 1 {
+            return 1;
+        }
+        let (prior_first, prior_decay) = Self::prior_curve(source, match_len);
+        let si = Self::idx(source);
+        let (p_first, decay) = if self.obs[si] >= 2 {
+            let emp = self.rate_ewma[si].clamp(0.55, 0.96);
+            (
+                (0.5 * prior_first + 0.5 * emp).clamp(0.50, 0.98),
+                (0.5 * prior_decay + 0.5 * emp).clamp(0.55, 0.96),
+            )
+        } else {
+            (prior_first, prior_decay)
+        };
+        let mut s = p_first;
+        for slot in &mut out[1..n] {
+            *slot = s.clamp(0.05, 0.99);
+            s *= decay;
+        }
+        n
+    }
+
+    /// Update the empirical per-token continuation rate for `source` after verifying `drafted`
+    /// tokens and accepting `accepted` (`0 <= accepted <= drafted`).
+    pub fn observe(&mut self, source: LinearCopySource, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        let si = Self::idx(source);
+        // Geometric MLE for continuation probability: `accepted / min(drafted, accepted + 1)`
+        // captures exact full-burst survival (`k / k = 1.0`) AND early divergence (`a / (a + 1)`).
+        let denom = drafted.min(accepted + 1).max(1) as f32;
+        let obs_rate = ((accepted as f32) / denom).clamp(0.45, 0.97);
+        if self.obs[si] == 0 {
+            self.rate_ewma[si] = obs_rate;
+        } else {
+            self.rate_ewma[si] = 0.70 * self.rate_ewma[si] + 0.30 * obs_rate;
+        }
+        self.obs[si] = self.obs[si].saturating_add(1);
+    }
+
+    #[inline]
+    pub fn empirical_rate(&self, source: LinearCopySource) -> f32 {
+        self.rate_ewma[Self::idx(source)]
+    }
+}
+
+/// Decision returned by [`DsparkGuard::decide`] to drive the 4-arm draft controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardDecision {
+    /// Neural drafting is healthy (or probing): evaluate `CheapTree` fast-bypass or run `NeuralPlusHints`.
+    RunNeural,
+    /// Neural drafting is in cooldown: skip neural draft, try `CheapTree`, else `Plain`.
+    Cooldown,
+    /// Run a 1-token `Plain` step so `SpecCostModel` anchors ground-truth `V(1)`.
+    CalibratePlain,
+}
+
+/// Decide whether a `0.00 ms` `CheapTree` already delivers higher expected throughput (`tok/ms`)
+/// than paying for neural drafting (when NOT in neural cooldown).
+///
+/// Requires at least 2 draft tokens (`cheap_sel.len >= 3`), at least `1.25x` plain decode
+/// throughput, and beating the guard's rolling neural throughput EWMA by `>= 5%` when known.
+#[inline]
+pub fn cheap_tree_beats_neural(
+    cheap_sel: &SelectedTree,
+    cost_model: &SpecCostModel,
+    guard: &DsparkGuard,
+) -> bool {
+    if cheap_sel.len < 3 {
+        return false;
+    }
+    let plain_tps_ms = 1.0 / cost_model.plain_verify_ms().max(0.1);
+    if cheap_sel.tps < plain_tps_ms * 1.25 {
+        return false;
+    }
+    let neural_tps_ms = guard.spec_tps_ewma() / 1000.0;
+    if neural_tps_ms > 0.0 {
+        cheap_sel.tps >= neural_tps_ms * 1.05
+    } else {
+        // Before neural EWMA is populated, require a strong cheap-hint gain (>= 1.5x plain).
+        cheap_sel.tps >= plain_tps_ms * 1.50
     }
 }
 
@@ -7825,15 +8622,16 @@ impl DsparkGuard {
         self.cal_plain_pending = false;
     }
 
-    /// Called before neural drafting (AFTER O(1) SAM check). Returns `true` when in cooldown
-    /// (or running a 1-step `V(1)` calibration plain step) and the caller should run plain target
-    /// decode instead of paying neural draft latency.
+    /// Classify the neural-draft guard state for the 4-arm draft controller:
+    /// - [`GuardDecision::CalibratePlain`]: force 1-token plain verify to measure ground-truth `V(1)`.
+    /// - [`GuardDecision::Cooldown`]: skip neural drafting, keep `CheapTree` alive, else `Plain`.
+    /// - [`GuardDecision::RunNeural`]: neural drafting permitted.
     #[inline]
-    pub fn should_bypass_neural(&mut self) -> bool {
+    pub fn decide(&mut self) -> GuardDecision {
         if self.cal_plain_pending {
             self.cal_plain_pending = false;
             self.cal_plain_steps = self.cal_plain_steps.saturating_add(1);
-            return true;
+            return GuardDecision::CalibratePlain;
         }
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
@@ -7841,10 +8639,17 @@ impl DsparkGuard {
             if self.cooldown_remaining == 0 {
                 self.probing = true;
             }
-            true
+            GuardDecision::Cooldown
         } else {
-            false
+            GuardDecision::RunNeural
         }
+    }
+
+    /// Called before neural drafting (AFTER O(1) SAM check). Returns `true` when in cooldown
+    /// (or running a 1-step `V(1)` calibration plain step) and the caller should skip neural draft.
+    #[inline]
+    pub fn should_bypass_neural(&mut self) -> bool {
+        !matches!(self.decide(), GuardDecision::RunNeural)
     }
 
     /// Observe one completed non-SAM neural speculative step (`tokens_out` committed in `step_ms`,
@@ -7977,6 +8782,8 @@ pub struct DsparkDriver {
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
     pub guard: DsparkGuard,
+    pub copy_survivals: CopySurvivalEstimator,
+    pub indent_table: IndentReanchorTable,
     pub sam: SuffixAutomaton,
     pub recycler: TokenRecycler,
     pub ouroboros: OuroborosPool,
@@ -8024,6 +8831,8 @@ impl DsparkDriver {
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
             guard: DsparkGuard::new_for_model(eng.plan.desc.n_expert > 0),
+            copy_survivals: CopySurvivalEstimator::new(),
+            indent_table: IndentReanchorTable::default(),
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
@@ -8056,6 +8865,11 @@ impl DsparkDriver {
         self.last_path_len = n;
     }
 
+    #[inline]
+    pub fn set_indent_table(&mut self, table: IndentReanchorTable) {
+        self.indent_table = table;
+    }
+
     pub fn stop_policy_summary(&self) -> String {
         if self.use_optimal_stop {
             "optimal".to_string()
@@ -8073,6 +8887,7 @@ impl DsparkDriver {
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
         self.guard.reset();
+        self.copy_survivals.reset();
         self.last = None;
     }
 
@@ -8300,14 +9115,364 @@ impl DsparkDriver {
         out.push(g);
     }
 
-    /// One 100% lossless greedy speculative step using best-first pairwise tree drafting
-    /// (`DsparkTreeDraft`), `Engine::verify_with_survivals` (with mid-verify lane dropping),
-    /// and `Engine::commit_tree`, gathering tapped features strictly along the accepted path!
+    /// Try Arm 1 (`DraftArm::LinearCopy`) against live `SuffixAutomaton`:
+    /// 1) exact suffix match (`LiveSam`),
+    /// 2) indentation-normalized suffix re-anchor (`ReanchoredSam`),
+    /// 3) 1-token skip-anchor edit re-anchor (`ReanchoredSam`).
+    fn try_linear_copy_sam(
+        &mut self,
+        x: u32,
+        p: usize,
+        sam_min_match: usize,
+        sam_k_max: usize,
+    ) -> Option<(LinearCopySource, usize)> {
+        if !self.sam_enabled || sam_k_max < SAM_MIN_AVAIL || self.sam.len() != p {
+            return None;
+        }
+        if let Some(ml) = self.sam.try_draft_with_match_len(
+            x,
+            sam_min_match,
+            SAM_MIN_AVAIL,
+            sam_k_max,
+            &mut self.sam_draft_buf,
+        ) {
+            return Some((LinearCopySource::LiveSam, ml));
+        }
+        let reanchor_min = sam_min_match.saturating_sub(1).max(3);
+        if !self.indent_table.is_empty() {
+            let live_toks = self.sam.tokens();
+            let mut tail = [0u32; 25];
+            let keep = live_toks.len().min(24);
+            tail[..keep].copy_from_slice(&live_toks[live_toks.len() - keep..]);
+            tail[keep] = x;
+            if let Some((ml, _, _)) = self.indent_table.try_reanchor_tail(
+                &tail[..=keep],
+                |alt, out| {
+                    self.sam.try_draft_slice_with_match_len(
+                        alt,
+                        reanchor_min,
+                        SAM_MIN_AVAIL,
+                        sam_k_max,
+                        out,
+                    )
+                },
+                &mut self.sam_draft_buf,
+            ) {
+                return Some((LinearCopySource::ReanchoredSam, ml));
+            }
+        }
+        // 1-token skip-anchor re-anchoring requires strong structural framing (`>= 3` left + `>= 2`
+        // right, `>= 6` total) so it recovers code-edit renames without firing false prose matches.
+        let skip_min_total = sam_min_match.max(6);
+        if let Some(ml) = self.sam.try_draft_reanchored(
+            x,
+            3,
+            2,
+            skip_min_total,
+            SAM_MIN_AVAIL,
+            sam_k_max,
+            &mut self.sam_draft_buf,
+        ) {
+            return Some((LinearCopySource::ReanchoredSam, ml));
+        }
+        None
+    }
+
+    /// Build a zero-neural `CandidateTree` (`DraftArm::CheapTree`) from short SAM (`min>=2`),
+    /// external history hints (e.g. `WorkspaceSam` `min>=4`), `OuroborosPool`, and `TokenRecycler`.
+    fn build_cheap_candidate_tree(
+        &self,
+        x: u32,
+        p: usize,
+        prev_tok: Option<u32>,
+        allow_branching: bool,
+        cap: usize,
+        extra_hints: &[(usize, &[u32])],
+    ) -> CandidateTree {
+        let mut cand = CandidateTree::root_only(x);
+        if self.sam_enabled && self.sam.len() == p {
+            merge_sam_into_candidate_tree(&self.sam, x, 2, cap, &mut cand);
+        }
+        if !extra_hints.is_empty() {
+            merge_external_hints_into_candidate_tree(extra_hints, cap, &mut cand);
+        }
+        merge_recycled_into_candidate_tree(
+            &self.ouroboros,
+            &self.recycler,
+            prev_tok,
+            x,
+            cap,
+            &mut cand,
+        );
+        if !allow_branching && cand.len > 1 {
+            restrict_candidate_to_linear(&cand)
+        } else {
+            cand
+        }
+    }
+
+    /// Execute Arm 1 (`DraftArm::LinearCopy`) verify with empirical per-source & match-length
+    /// survivals so Mid-Verify Lane Drop and Two-Wave Conditional `Head` fire on early divergence.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_linear_copy<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        p: usize,
+        source: LinearCopySource,
+        match_len: usize,
+        out: &mut Vec<u32>,
+    ) {
+        let k = self.sam_draft_buf.len();
+        let n = k + 1;
+        let t1 = Instant::now();
+        let mut vt = [0u32; MAX_LANES];
+        let mut surv = [1.0f32; MAX_LANES];
+        vt[0] = x;
+        vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
+        self.copy_survivals
+            .fill_survivals(source, match_len, k, &mut surv[..n]);
+        let (g, active) = eng.verify_with_survivals(pool, &vt[..n], None, &surv[..n]);
+        self.recycler.observe_verify(&vt[..active], &g[..active]);
+        self.ouroboros
+            .harvest_verify_linear(&vt[..active], &g[..active]);
+        let relaxed = eng.relax_delta() > 0.0;
+        let mut a = 0usize;
+        while a < k && a + 1 < active {
+            let d = self.sam_draft_buf[a];
+            let ok = if d == g[a] {
+                true
+            } else if relaxed {
+                let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+            } else {
+                false
+            };
+            if ok {
+                a += 1;
+            } else {
+                break;
+            }
+        }
+        eng.commit(a + 1);
+        let t2 = Instant::now();
+        let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+        self.copy_survivals.observe(source, k, a);
+        let surv_at_active = if active < n { surv[active] } else { 1.0 };
+        let drop_layer = SpecCostModel::estimate_drop_layer(
+            n,
+            active,
+            surv_at_active,
+            self.cost_model.is_moe(),
+            eng.plan.desc.n_layer,
+        );
+        self.cost_model.observe_verify_tree_with_drop(
+            n,
+            active,
+            0,
+            0,
+            drop_layer,
+            eng.plan.desc.n_layer,
+            verify_ms,
+        );
+
+        self.commit_taps.clear();
+        for ln in 0..=a {
+            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        }
+        self.model
+            .queue_target_features(&self.commit_taps, p, a + 1);
+        if self.sam.len() == p {
+            self.sam.extend(x);
+            for i in 0..a {
+                self.sam.extend(self.sam_draft_buf[i]);
+            }
+        }
+        out.extend_from_slice(&self.sam_draft_buf[..a]);
+        out.push(g[a]);
+        self.model.observe_tokens(out);
+        let t3 = Instant::now();
+
+        self.last = Some((p, a + 1));
+        self.set_linear_last_path(a + 1);
+        let s = &mut self.stats;
+        s.steps += 1;
+        s.drafted += k as u64;
+        s.accepted += a as u64;
+        s.sam_steps += 1;
+        s.sam_drafted += k as u64;
+        s.sam_accepted += a as u64;
+        if source == LinearCopySource::ReanchoredSam {
+            s.reanchor_steps += 1;
+        }
+        for i in 0..a {
+            s.accepted_at[i] += 1;
+        }
+        s.tokens_out += a as u64 + 1;
+        s.verify_s += (t2 - t1).as_secs_f64();
+        s.inject_s += (t3 - t2).as_secs_f64();
+    }
+
+    /// Execute Arm 2 (`DraftArm::CheapTree`) verify (`0.00 ms` neural draft, exact target verify
+    /// with Mid-Verify Lane Drop & Two-Wave `Head`, lazy tap queue, no neural guard update).
+    fn execute_cheap_tree<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        p: usize,
+        tree: &DsparkTreeDraft,
+        out: &mut Vec<u32>,
+    ) {
+        let n = tree.len;
+        let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
+        let t1 = Instant::now();
+        let (g, active) = eng.verify_with_survivals(
+            pool,
+            &tree.tokens[..n],
+            is_tree.then_some(&tree.parents[..n]),
+            &tree.survivals[..n],
+        );
+        self.recycler
+            .observe_verify(&tree.tokens[..active], &g[..active]);
+        self.ouroboros.harvest_verify_tree(
+            &tree.tokens[..active],
+            &tree.parents[..active],
+            &g[..active],
+        );
+
+        let mut path = [0usize; MAX_LANES];
+        let mut commit_m = 1usize;
+        path[0] = 0;
+        let mut cur = 0usize;
+        let relaxed = eng.relax_delta() > 0.0;
+        loop {
+            let (pred_id, pred_val) = if relaxed {
+                eng.gather_argmax_val(cur)
+            } else {
+                (g[cur], 0.0)
+            };
+            let mut next_lane = None;
+            let mut best_relaxed = f32::NEG_INFINITY;
+            for ln in (cur + 1)..active {
+                if tree.parents[ln] == cur as i32 {
+                    let tok = tree.tokens[ln];
+                    if tok == pred_id {
+                        next_lane = Some(ln);
+                        break;
+                    }
+                    if relaxed {
+                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                            if val > best_relaxed {
+                                best_relaxed = val;
+                                next_lane = Some(ln);
+                            }
+                        }
+                    }
+                }
+            }
+            match next_lane {
+                Some(ln) => {
+                    out.push(tree.tokens[ln]);
+                    path[commit_m] = ln;
+                    commit_m += 1;
+                    cur = ln;
+                }
+                None => {
+                    out.push(pred_id);
+                    break;
+                }
+            }
+        }
+        let a = commit_m - 1;
+        if is_tree {
+            eng.commit_tree(&path[..commit_m]);
+        } else {
+            eng.commit(commit_m);
+        }
+        let t2 = Instant::now();
+        let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+        let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
+        let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
+        let surv_at_active = if active < n {
+            tree.survivals[active]
+        } else {
+            1.0
+        };
+        let drop_layer = SpecCostModel::estimate_drop_layer(
+            n,
+            active,
+            surv_at_active,
+            self.cost_model.is_moe(),
+            eng.plan.desc.n_layer,
+        );
+        self.cost_model.observe_verify_tree_with_drop(
+            n,
+            active,
+            planned_sibs,
+            active_sibs,
+            drop_layer,
+            eng.plan.desc.n_layer,
+            verify_ms,
+        );
+
+        self.commit_taps.clear();
+        for &ln in &path[..commit_m] {
+            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        }
+        self.model
+            .queue_target_features(&self.commit_taps, p, commit_m);
+        if self.sam.len() == p {
+            self.sam.extend(x);
+            for &tok in &out[..a] {
+                self.sam.extend(tok);
+            }
+        }
+        self.model.observe_tokens(out);
+        let t3 = Instant::now();
+
+        self.last = Some((p, commit_m));
+        self.last_path[..commit_m].copy_from_slice(&path[..commit_m]);
+        self.last_path_len = commit_m;
+
+        let s = &mut self.stats;
+        s.steps += 1;
+        s.drafted += (n - 1) as u64;
+        s.accepted += a as u64;
+        s.cheap_tree_steps += 1;
+        for i in 0..a {
+            s.accepted_at[i] += 1;
+        }
+        s.tokens_out += commit_m as u64;
+        s.verify_s += (t2 - t1).as_secs_f64();
+        s.inject_s += (t3 - t2).as_secs_f64();
+    }
+
+    /// One 100% lossless greedy speculative step using the 4-arm draft controller:
+    /// 1) `LinearCopy` (SAM / indent re-anchor / 1-token skip-anchor with empirical survivals),
+    /// 2) `CheapTree` (short SAM + WorkspaceSam + Ouroboros + TokenRecycler during neural cooldown
+    ///    or when cheap hints alone already beat neural throughput),
+    /// 3) `NeuralPlusHints` (best-first pairwise tree + Sequoia 2D Tree-DP + mid-verify lane drop),
+    /// 4) `Plain` (`T = 1`).
     pub fn step_tree<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
         pool: &P,
         x: u32,
+        out: &mut Vec<u32>,
+    ) {
+        self.step_tree_with_hints(eng, pool, x, &[], out);
+    }
+
+    /// Like [`Self::step_tree`], also grafting external `(match_len, tokens)` hints (e.g.
+    /// cross-turn `WorkspaceSam` branches from `OxeEngine`) into `CheapTree` and `NeuralPlusHints`.
+    pub fn step_tree_with_hints<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
     ) {
         out.clear();
@@ -8335,93 +9500,66 @@ impl DsparkDriver {
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
-        // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
+        // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        if self.sam_enabled
-            && sam_k_max >= SAM_MIN_AVAIL
-            && self.sam.len() == p
-            && self.sam.try_draft(
-                x,
-                sam_min_match,
-                SAM_MIN_AVAIL,
-                sam_k_max,
-                &mut self.sam_draft_buf,
-            )
-        {
-            let k = self.sam_draft_buf.len();
-            let t1 = Instant::now();
-            let mut vt = [0u32; MAX_LANES];
-            vt[0] = x;
-            vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
-            let g = eng.verify(pool, &vt[..=k]);
-            self.recycler.observe_verify(&vt[..=k], &g[..=k]);
-            self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
-            let relaxed = eng.relax_delta() > 0.0;
-            let mut a = 0usize;
-            while a < k {
-                let d = self.sam_draft_buf[a];
-                let ok = if d == g[a] {
-                    true
-                } else if relaxed {
-                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
-                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
-                } else {
-                    false
-                };
-                if ok {
-                    a += 1;
-                } else {
-                    break;
+        if let Some((src, match_len)) = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max) {
+            self.execute_linear_copy(eng, pool, x, p, src, match_len, out);
+            return;
+        }
+
+        let budget = if self.depth >= single_cap {
+            max_verify
+        } else {
+            (k_max + 1).min(max_verify)
+        };
+        let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
+        let prev_tok = self.sam.tokens().last().copied();
+
+        // Guard decision + Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
+        match self.guard.decide() {
+            GuardDecision::CalibratePlain => {
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::Cooldown => {
+                let cheap_cand =
+                    self.build_cheap_candidate_tree(x, p, prev_tok, true, cand_cap, extra_hints);
+                if cheap_cand.len >= 2 {
+                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
+                        &cheap_cand,
+                        budget,
+                        1.0,
+                        0.0,
+                    );
+                    if cheap_sel.len >= 2 {
+                        let tree = cheap_sel.to_dspark_tree();
+                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
+                        return;
+                    }
+                }
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::RunNeural => {
+                let cheap_cand =
+                    self.build_cheap_candidate_tree(x, p, prev_tok, true, cand_cap, extra_hints);
+                if cheap_cand.len >= 3 {
+                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
+                        &cheap_cand,
+                        budget,
+                        1.0,
+                        0.0,
+                    );
+                    if cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard) {
+                        let tree = cheap_sel.to_dspark_tree();
+                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
+                        return;
+                    }
                 }
             }
-            eng.commit(a + 1);
-            let t2 = Instant::now();
-            let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-            self.cost_model.observe_verify_tree(k + 1, 0, verify_ms);
-
-            self.commit_taps.clear();
-            for ln in 0..=a {
-                self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
-            }
-            self.model
-                .queue_target_features(&self.commit_taps, p, a + 1);
-            self.sam.extend(x);
-            for i in 0..a {
-                self.sam.extend(self.sam_draft_buf[i]);
-            }
-            out.extend_from_slice(&self.sam_draft_buf[..a]);
-            out.push(g[a]);
-            self.model.observe_tokens(out);
-            let t3 = Instant::now();
-
-            self.last = Some((p, a + 1));
-            self.set_linear_last_path(a + 1);
-            let s = &mut self.stats;
-            s.steps += 1;
-            s.drafted += k as u64;
-            s.accepted += a as u64;
-            s.sam_steps += 1;
-            s.sam_drafted += k as u64;
-            s.sam_accepted += a as u64;
-            for i in 0..a {
-                s.accepted_at[i] += 1;
-            }
-            s.tokens_out += a as u64 + 1;
-            s.verify_s += (t2 - t1).as_secs_f64();
-            s.inject_s += (t3 - t2).as_secs_f64();
-
-            return;
         }
 
-        // 1b. DsparkGuard skip-draft hysteresis: during cooldown after repeated low-yield neural
-        // steps, bypass neural drafting directly to plain decode (while SAM above still ran!).
-        if self.guard.should_bypass_neural() {
-            self.step_plain(eng, pool, x, out);
-            return;
-        }
-
-        // 2. Neural fused single-job Tree-DSpark candidate expansion (lazily flushes pending_taps!).
-        let prev_tok = self.sam.tokens().last().copied();
+        // Arm 3: `NeuralPlusHints` (fused single-job Tree-DSpark + cheap hints + Sequoia 2D Tree-DP).
         let copyro_arm = if query_copyro_seed(
             &self.sam,
             self.sam_enabled && self.sam.len() == p,
@@ -8441,12 +9579,6 @@ impl DsparkDriver {
             &[]
         };
         let t0 = Instant::now();
-        let budget = if self.depth >= single_cap {
-            max_verify
-        } else {
-            (k_max + 1).min(max_verify)
-        };
-        let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
         let mut cand = self.model.draft_block_candidate_tree_seeded(
             pool,
             eng,
@@ -8456,7 +9588,7 @@ impl DsparkDriver {
             DEFAULT_DSPARK_TREE_TAU_STOP,
             seed_slice,
         );
-        // 2b. Unified Hybrid SAM (min>=2) + N-gram + Ouroboros + TokenRecycling merge (0.00 ms).
+        // 2b. Unified Hybrid SAM (min>=2) + WorkspaceSam + Ouroboros + TokenRecycling merge (0.00 ms).
         if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
             merge_sam_into_candidate_tree(
                 &self.sam,
@@ -8465,6 +9597,9 @@ impl DsparkDriver {
                 cand_cap,
                 &mut cand,
             );
+        }
+        if !extra_hints.is_empty() {
+            merge_external_hints_into_candidate_tree(extra_hints, cand_cap, &mut cand);
         }
         merge_recycled_into_candidate_tree(
             &self.ouroboros,
@@ -8630,9 +9765,29 @@ impl DsparkDriver {
         eng.commit_tree(&path[..commit_m]);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+        let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
         let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
-        self.cost_model
-            .observe_verify_tree(active, active_sibs, verify_ms);
+        let surv_at_active = if active < n {
+            tree.survivals[active]
+        } else {
+            1.0
+        };
+        let drop_layer = SpecCostModel::estimate_drop_layer(
+            n,
+            active,
+            surv_at_active,
+            self.cost_model.is_moe(),
+            eng.plan.desc.n_layer,
+        );
+        self.cost_model.observe_verify_tree_with_drop(
+            n,
+            active,
+            planned_sibs,
+            active_sibs,
+            drop_layer,
+            eng.plan.desc.n_layer,
+            verify_ms,
+        );
         self.cost_model.observe_tree_acceptance_for(
             &tree,
             &path[..commit_m],
@@ -8694,14 +9849,28 @@ impl DsparkDriver {
 
     /// One 100% lossless greedy speculative step:
     /// - When `tree_enabled` is on (default, `OXE_DSPARK_TREE=1`) and the target is pure-attention,
-    ///   delegates to [`DsparkDriver::step_tree`] (best-first pairwise tree + mid-verify lane drop).
-    /// - Otherwise runs linear chain drafting with O(1) SAM bypass + `SpecCostModel` / `conf_thresh`.
+    ///   delegates to [`DsparkDriver::step_tree`] (4-arm controller + mid-verify lane drop).
+    /// - Otherwise runs linear 4-arm drafting with empirical SAM survivals, linear `CheapTree`
+    ///   during cooldown, and `SpecCostModel` / `conf_thresh`.
     pub fn step<P: Team + ?Sized>(&mut self, eng: &Engine, pool: &P, x: u32, out: &mut Vec<u32>) {
+        self.step_with_hints(eng, pool, x, &[], out);
+    }
+
+    /// Like [`Self::step`], also accepting external `(match_len, tokens)` hints (e.g. cross-turn
+    /// `WorkspaceSam` branches from `OxeEngine`).
+    pub fn step_with_hints<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        out: &mut Vec<u32>,
+    ) {
         if self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.model.markov_mode == MarkovMode::Top64
         {
-            self.step_tree(eng, pool, x, out);
+            self.step_tree_with_hints(eng, pool, x, extra_hints, out);
             return;
         }
         out.clear();
@@ -8718,90 +9887,51 @@ impl DsparkDriver {
 
         self.model.observe_tokens(&[x]);
 
-        // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
-        if self.sam_enabled
-            && k_max >= SAM_MIN_AVAIL
-            && self.sam.len() == p
-            && self.sam.try_draft(
-                x,
-                SAM_MIN_MATCH,
-                SAM_MIN_AVAIL,
-                k_max,
-                &mut self.sam_draft_buf,
-            )
-        {
-            let k = self.sam_draft_buf.len();
-            let t1 = Instant::now();
-            let mut vt = [0u32; MAX_LANES];
-            vt[0] = x;
-            vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
-            let g = eng.verify(pool, &vt[..=k]);
-            self.recycler.observe_verify(&vt[..=k], &g[..=k]);
-            self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
-            let relaxed = eng.relax_delta() > 0.0;
-            let mut a = 0usize;
-            while a < k {
-                let d = self.sam_draft_buf[a];
-                let ok = if d == g[a] {
-                    true
-                } else if relaxed {
-                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
-                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
-                } else {
-                    false
-                };
-                if ok {
-                    a += 1;
-                } else {
-                    break;
-                }
-            }
-            eng.commit(a + 1);
-            let t2 = Instant::now();
-            let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-            self.cost_model.observe_verify(k + 1, verify_ms);
-
-            // Lazy deferred tap queue (0.00 ms neural inject!).
-            self.commit_taps.clear();
-            for ln in 0..=a {
-                self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
-            }
-            self.model
-                .queue_target_features(&self.commit_taps, p, a + 1);
-            self.sam.extend(x);
-            for i in 0..a {
-                self.sam.extend(self.sam_draft_buf[i]);
-            }
-            out.extend_from_slice(&self.sam_draft_buf[..a]);
-            out.push(g[a]);
-            self.model.observe_tokens(out);
-            let t3 = Instant::now();
-
-            self.last = Some((p, a + 1));
-            self.set_linear_last_path(a + 1);
-            let s = &mut self.stats;
-            s.steps += 1;
-            s.drafted += k as u64;
-            s.accepted += a as u64;
-            s.sam_steps += 1;
-            s.sam_drafted += k as u64;
-            s.sam_accepted += a as u64;
-            for i in 0..a {
-                s.accepted_at[i] += 1;
-            }
-            s.tokens_out += a as u64 + 1;
-            s.verify_s += (t2 - t1).as_secs_f64();
-            s.inject_s += (t3 - t2).as_secs_f64();
-
-            if std::env::var_os("OXE_DSPARK_TRACE").is_some() {
-                eprintln!(
-                    "oxe dspark SAM step: pos={p} x={x} drafts={:?} accept={a}/{k} verify={:.2}ms",
-                    &self.sam_draft_buf[..k],
-                    verify_ms,
-                );
-            }
-
+        // Arm 1: `LinearCopy` (SAM / indent re-anchor / 1-token skip-anchor with empirical survivals!).
+        let sam_min_match = if eng.is_fast_mode() { 3 } else { SAM_MIN_MATCH };
+        if let Some((src, match_len)) = self.try_linear_copy_sam(x, p, sam_min_match, k_max) {
+            self.execute_linear_copy(eng, pool, x, p, src, match_len, out);
             return;
+        }
+
+        // Guard decision + linear Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
+        let allow_branching = eng.plan.desc.n_recurrent() == 0;
+        let budget = (k_max + 1).min(MAX_LANES);
+        let prev_tok = self.sam.tokens().last().copied();
+        match self.guard.decide() {
+            GuardDecision::CalibratePlain => {
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::Cooldown => {
+                let cheap_cand = self.build_cheap_candidate_tree(
+                    x,
+                    p,
+                    prev_tok,
+                    allow_branching,
+                    budget,
+                    extra_hints,
+                );
+                if cheap_cand.len >= 3 {
+                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
+                        &cheap_cand,
+                        budget,
+                        1.0,
+                        0.0,
+                    );
+                    if cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard) {
+                        let tree = cheap_sel.to_dspark_tree();
+                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
+                        return;
+                    }
+                }
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::RunNeural => {
+                // Cheap hints are grafted into Arm 3 (`NeuralPlusHints`) alongside DSpark; never
+                // bypass neural drafting with uncalibrated 2-token hint trees during `RunNeural`.
+            }
         }
 
         // 2. Neural fused single-job draft_block (also lazily flushes pending_taps!).
@@ -15404,6 +16534,8 @@ pub struct DFlash2Driver {
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
     pub guard: DsparkGuard,
+    pub copy_survivals: CopySurvivalEstimator,
+    pub indent_table: IndentReanchorTable,
     pub sam: SuffixAutomaton,
     pub recycler: TokenRecycler,
     pub ouroboros: OuroborosPool,
@@ -15445,6 +16577,8 @@ impl DFlash2Driver {
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
             guard: DsparkGuard::new_for_model(eng.plan.desc.n_expert > 0),
+            copy_survivals: CopySurvivalEstimator::new(),
+            indent_table: IndentReanchorTable::default(),
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
@@ -15500,6 +16634,7 @@ impl DFlash2Driver {
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
         self.guard.reset();
+        self.copy_survivals.reset();
         self.last = None;
     }
 
@@ -15680,6 +16815,11 @@ impl DFlash2Driver {
         g
     }
 
+    #[inline]
+    pub fn set_indent_table(&mut self, table: IndentReanchorTable) {
+        self.indent_table = table;
+    }
+
     pub fn step_plain<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -15711,10 +16851,346 @@ impl DFlash2Driver {
         out.push(g);
     }
 
-    /// One 100% lossless greedy speculative step using native DFlash2 + O(1) SAM bypass +
-    /// Hybrid SAM-in-Tree + Conditional 2-Block Chaining + Sequoia/OPT-Tree 2D Tree-DP +
-    /// `Engine::verify_with_survivals` + `Engine::commit_tree`.
+    fn try_linear_copy_sam(
+        &mut self,
+        x: u32,
+        p: usize,
+        sam_min_match: usize,
+        sam_k_max: usize,
+    ) -> Option<(LinearCopySource, usize)> {
+        if !self.sam_enabled || sam_k_max < SAM_MIN_AVAIL || self.sam.len() != p {
+            return None;
+        }
+        if let Some(ml) = self.sam.try_draft_with_match_len(
+            x,
+            sam_min_match,
+            SAM_MIN_AVAIL,
+            sam_k_max,
+            &mut self.sam_draft_buf,
+        ) {
+            return Some((LinearCopySource::LiveSam, ml));
+        }
+        let reanchor_min = sam_min_match.saturating_sub(1).max(3);
+        if !self.indent_table.is_empty() {
+            let live_toks = self.sam.tokens();
+            let mut tail = [0u32; 25];
+            let keep = live_toks.len().min(24);
+            tail[..keep].copy_from_slice(&live_toks[live_toks.len() - keep..]);
+            tail[keep] = x;
+            if let Some((ml, _, _)) = self.indent_table.try_reanchor_tail(
+                &tail[..=keep],
+                |alt, out| {
+                    self.sam.try_draft_slice_with_match_len(
+                        alt,
+                        reanchor_min,
+                        SAM_MIN_AVAIL,
+                        sam_k_max,
+                        out,
+                    )
+                },
+                &mut self.sam_draft_buf,
+            ) {
+                return Some((LinearCopySource::ReanchoredSam, ml));
+            }
+        }
+        // 1-token skip-anchor re-anchoring requires strong structural framing (`>= 3` left + `>= 2`
+        // right, `>= 6` total) so it recovers code-edit renames without firing false prose matches.
+        let skip_min_total = sam_min_match.max(6);
+        if let Some(ml) = self.sam.try_draft_reanchored(
+            x,
+            3,
+            2,
+            skip_min_total,
+            SAM_MIN_AVAIL,
+            sam_k_max,
+            &mut self.sam_draft_buf,
+        ) {
+            return Some((LinearCopySource::ReanchoredSam, ml));
+        }
+        None
+    }
+
+    fn build_cheap_candidate_tree(
+        &self,
+        x: u32,
+        p: usize,
+        prev_tok: Option<u32>,
+        allow_branching: bool,
+        cap: usize,
+        extra_hints: &[(usize, &[u32])],
+    ) -> CandidateTree {
+        let mut cand = CandidateTree::root_only(x);
+        if self.sam_enabled && self.sam.len() == p {
+            merge_sam_into_candidate_tree(&self.sam, x, 2, cap, &mut cand);
+        }
+        if !extra_hints.is_empty() {
+            merge_external_hints_into_candidate_tree(extra_hints, cap, &mut cand);
+        }
+        merge_recycled_into_candidate_tree(
+            &self.ouroboros,
+            &self.recycler,
+            prev_tok,
+            x,
+            cap,
+            &mut cand,
+        );
+        if !allow_branching && cand.len > 1 {
+            restrict_candidate_to_linear(&cand)
+        } else {
+            cand
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_linear_copy<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        p: usize,
+        source: LinearCopySource,
+        match_len: usize,
+        out: &mut Vec<u32>,
+    ) {
+        let k = self.sam_draft_buf.len();
+        let n = k + 1;
+        let t1 = Instant::now();
+        let mut vt = [0u32; MAX_LANES];
+        let mut surv = [1.0f32; MAX_LANES];
+        vt[0] = x;
+        vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
+        self.copy_survivals
+            .fill_survivals(source, match_len, k, &mut surv[..n]);
+        let (g, active) = eng.verify_with_survivals(pool, &vt[..n], None, &surv[..n]);
+        self.recycler.observe_verify(&vt[..active], &g[..active]);
+        self.ouroboros
+            .harvest_verify_linear(&vt[..active], &g[..active]);
+        let relaxed = eng.relax_delta() > 0.0;
+        let mut a = 0usize;
+        while a < k && a + 1 < active {
+            let d = self.sam_draft_buf[a];
+            let ok = if d == g[a] {
+                true
+            } else if relaxed {
+                let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+            } else {
+                false
+            };
+            if ok {
+                a += 1;
+            } else {
+                break;
+            }
+        }
+        eng.commit(a + 1);
+        let t2 = Instant::now();
+        let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+        self.copy_survivals.observe(source, k, a);
+        let surv_at_active = if active < n { surv[active] } else { 1.0 };
+        let drop_layer = SpecCostModel::estimate_drop_layer(
+            n,
+            active,
+            surv_at_active,
+            self.cost_model.is_moe(),
+            eng.plan.desc.n_layer,
+        );
+        self.cost_model.observe_verify_tree_with_drop(
+            n,
+            active,
+            0,
+            0,
+            drop_layer,
+            eng.plan.desc.n_layer,
+            verify_ms,
+        );
+
+        self.commit_taps.clear();
+        for ln in 0..=a {
+            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        }
+        self.model
+            .queue_target_features(&self.commit_taps, p, a + 1);
+        if self.sam.len() == p {
+            self.sam.extend(x);
+            for i in 0..a {
+                self.sam.extend(self.sam_draft_buf[i]);
+            }
+        }
+        out.extend_from_slice(&self.sam_draft_buf[..a]);
+        out.push(g[a]);
+        self.model.observe_tokens(out);
+        let t3 = Instant::now();
+
+        self.last = Some((p, a + 1));
+        self.set_linear_last_path(a + 1);
+        let s = &mut self.stats;
+        s.steps += 1;
+        s.drafted += k as u64;
+        s.accepted += a as u64;
+        s.sam_steps += 1;
+        s.sam_drafted += k as u64;
+        s.sam_accepted += a as u64;
+        if source == LinearCopySource::ReanchoredSam {
+            s.reanchor_steps += 1;
+        }
+        for i in 0..a {
+            s.accepted_at[i] += 1;
+        }
+        s.tokens_out += a as u64 + 1;
+        s.verify_s += (t2 - t1).as_secs_f64();
+        s.inject_s += (t3 - t2).as_secs_f64();
+    }
+
+    fn execute_cheap_tree<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        p: usize,
+        tree: &DsparkTreeDraft,
+        out: &mut Vec<u32>,
+    ) {
+        let n = tree.len;
+        let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
+        let t1 = Instant::now();
+        let (g, active) = eng.verify_with_survivals(
+            pool,
+            &tree.tokens[..n],
+            is_tree.then_some(&tree.parents[..n]),
+            &tree.survivals[..n],
+        );
+        self.recycler
+            .observe_verify(&tree.tokens[..active], &g[..active]);
+        self.ouroboros.harvest_verify_tree(
+            &tree.tokens[..active],
+            &tree.parents[..active],
+            &g[..active],
+        );
+
+        let mut path = [0usize; MAX_LANES];
+        let mut commit_m = 1usize;
+        path[0] = 0;
+        let mut cur = 0usize;
+        let relaxed = eng.relax_delta() > 0.0;
+        loop {
+            let (pred_id, pred_val) = if relaxed {
+                eng.gather_argmax_val(cur)
+            } else {
+                (g[cur], 0.0)
+            };
+            let mut next_lane = None;
+            let mut best_relaxed = f32::NEG_INFINITY;
+            for ln in (cur + 1)..active {
+                if tree.parents[ln] == cur as i32 {
+                    let tok = tree.tokens[ln];
+                    if tok == pred_id {
+                        next_lane = Some(ln);
+                        break;
+                    }
+                    if relaxed {
+                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                            if val > best_relaxed {
+                                best_relaxed = val;
+                                next_lane = Some(ln);
+                            }
+                        }
+                    }
+                }
+            }
+            match next_lane {
+                Some(ln) => {
+                    out.push(tree.tokens[ln]);
+                    path[commit_m] = ln;
+                    commit_m += 1;
+                    cur = ln;
+                }
+                None => {
+                    out.push(pred_id);
+                    break;
+                }
+            }
+        }
+        let a = commit_m - 1;
+        if is_tree {
+            eng.commit_tree(&path[..commit_m]);
+        } else {
+            eng.commit(commit_m);
+        }
+        let t2 = Instant::now();
+        let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+        let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
+        let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
+        let surv_at_active = if active < n {
+            tree.survivals[active]
+        } else {
+            1.0
+        };
+        let drop_layer = SpecCostModel::estimate_drop_layer(
+            n,
+            active,
+            surv_at_active,
+            self.cost_model.is_moe(),
+            eng.plan.desc.n_layer,
+        );
+        self.cost_model.observe_verify_tree_with_drop(
+            n,
+            active,
+            planned_sibs,
+            active_sibs,
+            drop_layer,
+            eng.plan.desc.n_layer,
+            verify_ms,
+        );
+
+        self.commit_taps.clear();
+        for &ln in &path[..commit_m] {
+            self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
+        }
+        self.model
+            .queue_target_features(&self.commit_taps, p, commit_m);
+        if self.sam.len() == p {
+            self.sam.extend(x);
+            for &tok in &out[..a] {
+                self.sam.extend(tok);
+            }
+        }
+        self.model.observe_tokens(out);
+        let t3 = Instant::now();
+
+        self.last = Some((p, commit_m));
+        self.last_path[..commit_m].copy_from_slice(&path[..commit_m]);
+        self.last_path_len = commit_m;
+
+        let s = &mut self.stats;
+        s.steps += 1;
+        s.drafted += (n - 1) as u64;
+        s.accepted += a as u64;
+        s.cheap_tree_steps += 1;
+        for i in 0..a {
+            s.accepted_at[i] += 1;
+        }
+        s.tokens_out += commit_m as u64;
+        s.verify_s += (t2 - t1).as_secs_f64();
+        s.inject_s += (t3 - t2).as_secs_f64();
+    }
+
+    /// One 100% lossless greedy speculative step using the 4-arm draft controller:
+    /// `LinearCopy` -> `CheapTree` (cooldown or high-EV fast bypass) -> `NeuralPlusHints` -> `Plain`.
     pub fn step<P: Team + ?Sized>(&mut self, eng: &Engine, pool: &P, x: u32, out: &mut Vec<u32>) {
+        self.step_with_hints(eng, pool, x, &[], out);
+    }
+
+    /// Like [`Self::step`], also grafting external `(match_len, tokens)` hints (e.g. cross-turn
+    /// `WorkspaceSam` branches from `OxeEngine`) into `CheapTree` and `NeuralPlusHints`.
+    pub fn step_with_hints<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         let p = eng.pos();
         let max_verify = eng
@@ -15740,97 +17216,13 @@ impl DFlash2Driver {
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
-        // 1. O(1) Suffix Automaton fast-path bypass (0.00 ms draft + 0.00 ms neural inject!).
+        // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        if self.sam_enabled
-            && sam_k_max >= SAM_MIN_AVAIL
-            && self.sam.len() == p
-            && self.sam.try_draft(
-                x,
-                sam_min_match,
-                SAM_MIN_AVAIL,
-                sam_k_max,
-                &mut self.sam_draft_buf,
-            )
-        {
-            let k = self.sam_draft_buf.len();
-            let t1 = Instant::now();
-            let mut vt = [0u32; MAX_LANES];
-            vt[0] = x;
-            vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
-            let g = eng.verify(pool, &vt[..=k]);
-            self.recycler.observe_verify(&vt[..=k], &g[..=k]);
-            self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
-            let relaxed = eng.relax_delta() > 0.0;
-            let mut a = 0usize;
-            while a < k {
-                let d = self.sam_draft_buf[a];
-                let ok = if d == g[a] {
-                    true
-                } else if relaxed {
-                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
-                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
-                } else {
-                    false
-                };
-                if ok {
-                    a += 1;
-                } else {
-                    break;
-                }
-            }
-            eng.commit(a + 1);
-            let t2 = Instant::now();
-            let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-            self.cost_model.observe_verify_tree(k + 1, 0, verify_ms);
-
-            self.commit_taps.clear();
-            for ln in 0..=a {
-                self.commit_taps.extend_from_slice(eng.tapped_lane(ln));
-            }
-            self.model
-                .queue_target_features(&self.commit_taps, p, a + 1);
-            self.sam.extend(x);
-            for i in 0..a {
-                self.sam.extend(self.sam_draft_buf[i]);
-            }
-            out.extend_from_slice(&self.sam_draft_buf[..a]);
-            out.push(g[a]);
-            self.model.observe_tokens(out);
-            let t3 = Instant::now();
-
-            self.last = Some((p, a + 1));
-            self.set_linear_last_path(a + 1);
-            let s = &mut self.stats;
-            s.steps += 1;
-            s.drafted += k as u64;
-            s.accepted += a as u64;
-            s.sam_steps += 1;
-            s.sam_drafted += k as u64;
-            s.sam_accepted += a as u64;
-            for i in 0..a {
-                s.accepted_at[i] += 1;
-            }
-            s.tokens_out += a as u64 + 1;
-            s.verify_s += (t2 - t1).as_secs_f64();
-            s.inject_s += (t3 - t2).as_secs_f64();
-
+        if let Some((src, match_len)) = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max) {
+            self.execute_linear_copy(eng, pool, x, p, src, match_len, out);
             return;
         }
 
-        // 1b. DsparkGuard skip-draft hysteresis (after O(1) SAM check): protects high-entropy
-        // prose from ever dipping below plain decode throughput.
-        if self.guard.should_bypass_neural() {
-            self.step_plain(eng, pool, x, out);
-            return;
-        }
-
-        // 2. Neural single-job DFlash2 draft (lazily flushes pending_taps!).
-        let embd_ref = *eng.weights().get(eng.plan.embd);
-        let ext_lm = Self::external_lm_head(eng);
-        embed_token(eng, &embd_ref, x as usize, &mut self.anchor_emb_buf);
-
-        let t0 = Instant::now();
         let budget = if self.depth >= single_cap {
             max_verify
         } else {
@@ -15838,6 +17230,51 @@ impl DFlash2Driver {
         };
         let prev_tok = self.sam.tokens().last().copied();
         let use_tree = self.tree_enabled && eng.plan.desc.n_recurrent() == 0;
+        let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
+
+        // Guard decision + Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
+        match self.guard.decide() {
+            GuardDecision::CalibratePlain => {
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::Cooldown => {
+                let cheap_cand = self.build_cheap_candidate_tree(
+                    x,
+                    p,
+                    prev_tok,
+                    use_tree,
+                    cand_cap,
+                    extra_hints,
+                );
+                if cheap_cand.len >= 3 {
+                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
+                        &cheap_cand,
+                        budget,
+                        1.0,
+                        0.0,
+                    );
+                    if cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard) {
+                        let tree = cheap_sel.to_dspark_tree();
+                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
+                        return;
+                    }
+                }
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::RunNeural => {
+                // Cheap hints are grafted into Arm 3 (`NeuralPlusHints`) alongside DFlash2; never
+                // bypass neural drafting with uncalibrated 2-token hint trees during `RunNeural`.
+            }
+        }
+
+        // Arm 3: `NeuralPlusHints` (single-job DFlash2 draft + cheap hints + Sequoia 2D Tree-DP).
+        let embd_ref = *eng.weights().get(eng.plan.embd);
+        let ext_lm = Self::external_lm_head(eng);
+        embed_token(eng, &embd_ref, x as usize, &mut self.anchor_emb_buf);
+
+        let t0 = Instant::now();
         let mut copyro_arm: Option<CoPyroArm> = None;
         let mut cand = if use_tree {
             let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
@@ -15893,6 +17330,9 @@ impl DFlash2Driver {
                     cand_cap,
                     &mut c,
                 );
+            }
+            if !extra_hints.is_empty() {
+                merge_external_hints_into_candidate_tree(extra_hints, cand_cap, &mut c);
             }
             merge_recycled_into_candidate_tree(
                 &self.ouroboros,
@@ -16245,8 +17685,33 @@ impl DFlash2Driver {
         }
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-        self.cost_model
-            .observe_verify_tree(active, active_sibs, verify_ms);
+        let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
+        let total_layers = eng.plan.desc.n_layer;
+        let drop_layer = if use_loop1_cascade && active < n {
+            total_layers / eng.plan.desc.num_loops.max(1)
+        } else {
+            let surv_at_active = if active < n {
+                tree.survivals[active]
+            } else {
+                1.0
+            };
+            SpecCostModel::estimate_drop_layer(
+                n,
+                active,
+                surv_at_active,
+                self.cost_model.is_moe(),
+                total_layers,
+            )
+        };
+        self.cost_model.observe_verify_tree_with_drop(
+            n,
+            active,
+            planned_sibs,
+            active_sibs,
+            drop_layer,
+            total_layers,
+            verify_ms,
+        );
         self.cost_model.observe_tree_acceptance_for(
             &tree,
             &orig_path[..commit_m],
@@ -20582,5 +22047,201 @@ mod tests {
         assert!(dh.in_active_static(50));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0512_copy_survival_estimator_and_mid_verify_thresholds() {
+        let mut est = CopySurvivalEstimator::new();
+        let mut s_deep = [0.0f32; MAX_LANES];
+        let mut s_short = [0.0f32; MAX_LANES];
+        let n_deep = est.fill_survivals(LinearCopySource::LiveSam, 14, 15, &mut s_deep);
+        let n_short = est.fill_survivals(LinearCopySource::LiveSam, 5, 15, &mut s_short);
+        assert_eq!(n_deep, 16);
+        assert_eq!(n_short, 16);
+        assert_eq!(s_deep[0], 1.0);
+        assert_eq!(s_short[0], 1.0);
+        // Deep match stays well above Two-Wave Head threshold (0.35) at lane 8.
+        assert!(s_deep[8] > 0.45, "deep SAM should stay wide: {}", s_deep[8]);
+        // Short 5-token match drops into Two-Wave Head (<= 0.35 at lane 8) and Mid-Verify (< 0.25).
+        assert!(
+            s_short[8] <= 0.35,
+            "short SAM must arm Two-Wave Head: {}",
+            s_short[8]
+        );
+        assert!(
+            s_short[11] < 0.25,
+            "short SAM tail must arm Mid-Verify Lane Drop: {}",
+            s_short[11]
+        );
+        // Strictly monotonically non-increasing.
+        for i in 1..16 {
+            assert!(s_deep[i] <= s_deep[i - 1] + 1e-6);
+            assert!(s_short[i] <= s_short[i - 1] + 1e-6);
+        }
+
+        // Empirical adaptation: repeated early divergence lowers tail survivals further.
+        let before = s_deep[8];
+        for _ in 0..5 {
+            est.observe(LinearCopySource::LiveSam, 15, 2);
+        }
+        let mut s_adapted = [0.0f32; MAX_LANES];
+        est.fill_survivals(LinearCopySource::LiveSam, 14, 15, &mut s_adapted);
+        assert!(
+            s_adapted[8] < before - 0.15,
+            "early divergence must pull survival down: before={before} after={}",
+            s_adapted[8]
+        );
+    }
+
+    #[test]
+    fn v0512_spec_cost_model_effective_width_drop_calibration() {
+        // Exact blend formula: (12 * 10 + 4 * 30) / 40 = 6.
+        assert_eq!(SpecCostModel::effective_verify_width(12, 4, 10, 40), 6);
+        // No drop -> exact active width.
+        assert_eq!(SpecCostModel::effective_verify_width(8, 8, 20, 40), 8);
+        // Dense target drop only happens at Two-Wave Head (~7/8 of trunk layers).
+        let d_dense = SpecCostModel::estimate_drop_layer(12, 8, 0.20, false, 40);
+        assert!(
+            d_dense >= 32,
+            "dense drop must weight trunk heavily: {d_dense}"
+        );
+        // MoE early router-dispersion drop (surv < 0.25) estimates early/mid checkpoint.
+        let d_moe = SpecCostModel::estimate_drop_layer(12, 4, 0.15, true, 40);
+        assert!(d_moe <= 16 && d_moe >= 4, "MoE drop layer={d_moe}");
+
+        // Charging a dropped 12->4 pass at layer 20/40 attributes to effective width 8, NOT 4!
+        let mut cm = SpecCostModel::for_model(256, 8);
+        cm.observe_verify_tree_with_drop(12, 4, 0, 0, 20, 40, 42.0);
+        assert_eq!(
+            cm.verify_obs[4], 0,
+            "must NOT charge dropped 12->4 to width 4"
+        );
+        assert_eq!(cm.verify_obs[8], 1, "must charge blended width 8");
+        assert!(
+            !cm.has_plain_obs(),
+            "dropped multi-lane pass must NEVER pollute V(1)"
+        );
+
+        // Even an extreme 4->1 drop at layer 0/40 must NEVER pollute plain decode V(1).
+        cm.observe_verify_tree_with_drop(4, 1, 0, 0, 0, 40, 30.0);
+        assert!(
+            !cm.has_plain_obs(),
+            "planned > 1 must never record into verify_obs[1]"
+        );
+        assert_eq!(cm.verify_obs[2], 1);
+    }
+
+    #[test]
+    fn v0512_four_arm_guard_decision_and_cheap_tree_zero_draft_dp() {
+        let mut guard = DsparkGuard::new();
+        // Force calibration plain step after 2 borderline neural steps without V(1).
+        for _ in 0..DsparkGuard::CAL_PLAIN_AFTER_OBS {
+            guard.observe_neural_step_with_plain_obs(1, 35.0, 30.0, false);
+        }
+        assert_eq!(
+            guard.decide(),
+            GuardDecision::CalibratePlain,
+            "missing V(1) must force CalibratePlain (Arm 4)"
+        );
+
+        // Trigger cooldown after repeated low-yield neural steps.
+        let mut g2 = DsparkGuard::new();
+        for _ in 0..DsparkGuard::LOW_STREAK_TRIGGER {
+            g2.observe_neural_step_with_plain_obs(1, 50.0, 30.0, true);
+        }
+        assert_eq!(
+            g2.decide(),
+            GuardDecision::Cooldown,
+            "cooldown must return Cooldown so Arm 2 CheapTree stays alive!"
+        );
+
+        // Zero-draft CheapTree Sequoia 2D DP selects a multi-token cheap tree that beats V(1).
+        let mut cm = SpecCostModel::for_model(0, 0);
+        cm.observe_verify(1, 20.0);
+        cm.observe_verify(4, 24.0);
+        cm.observe_draft(5.0);
+        let mut cand = CandidateTree::root_only(10);
+        let a = cand.push(0, 11, 0.85).unwrap();
+        let b = cand.push(a, 12, 0.72).unwrap();
+        cand.push(b, 13, 0.60).unwrap();
+        let sel = cm.select_optimal_subtree_2d_with_draft_ms(&cand, 8, 1.0, 0.0);
+        assert!(
+            sel.len >= 3,
+            "zero-draft CheapTree should keep strong chain: len={}",
+            sel.len
+        );
+        assert!(
+            cheap_tree_beats_neural(&sel, &cm, &g2),
+            "strong 0ms CheapTree should beat plain & low-yield neural EWMA"
+        );
+    }
+
+    #[test]
+    fn v0512_indent_and_skip_anchor_copy_reanchoring() {
+        // 1. Indentation-aware copy re-anchoring (`\n    ` -> `\n        `) with continuation remap.
+        let tbl = IndentReanchorTable::from_encoder(|s| match s {
+            "\n" => Some(10),
+            "\n  " => Some(11),
+            "\n    " => Some(12),
+            "\n      " => Some(13),
+            "\n        " => Some(14),
+            "\n            " => Some(16),
+            _ => None,
+        });
+        assert!(!tbl.is_empty());
+
+        let mut sam = SuffixAutomaton::new();
+        // Original function at 4-space indent (12) and inner 8-space indent (14):
+        // `\n    let total = calc(x);\n    if total > 0 {\n        return total;\n    }`
+        let orig = [
+            12, 100, 101, 102, 103, 104, 12, 200, 101, 201, 202, 14, 300, 101, 104, 12, 301,
+        ];
+        sam.extend_slice(&orig);
+
+        // User refactored the block to +4 spaces (`12 -> 14`, `14 -> 16`):
+        // Current tail ends at `[14, 100, 101, 102]` (`\n        let total =`).
+        let tail = [999, 14, 100, 101, 102];
+        let mut out = Vec::new();
+        // Exact SAM fails on `[14, 100, 101, 102]` with min_match=4 because `14 != 12`!
+        assert!(sam
+            .try_draft_slice_with_match_len(&tail, 4, 4, 12, &mut out)
+            .is_none());
+        // Indent-aware re-anchor shifts `14 -> 12` (`ds = -4`), matches `[12, 100, 101, 102]`,
+        // and remaps continuation indents `12 -> 14` and `14 -> 16`!
+        let hit = tbl.try_reanchor_tail(
+            &tail,
+            |alt, buf| sam.try_draft_slice_with_match_len(alt, 4, 4, 12, buf),
+            &mut out,
+        );
+        assert!(
+            hit.is_some(),
+            "indent re-anchor must hit shifted code block"
+        );
+        assert_eq!(
+            out,
+            vec![103, 104, 14, 200, 101, 201, 202, 16, 300, 101, 104, 14],
+            "continuation indent tokens must remap to the new indentation level!"
+        );
+
+        // 2. 1-token skip-anchor edit re-anchoring (substitution, insertion, deletion).
+        let mut sam2 = SuffixAutomaton::new();
+        let file = [
+            50, 51, 52, 500, 53, 54, 55, 56, 57, 58, 59,
+            60, // original: 50 51 52 <500> 53 54 -> 55..60
+            900, 901, 50, 51, 52, 777, 53, // renamed 500 -> 777, anchor = 54
+        ];
+        sam2.extend_slice(&file);
+        out.clear();
+        // Exact min_match=5 misses (only `[53, 54]` matches at right).
+        assert!(sam2
+            .try_draft_with_match_len(54, 5, 4, 8, &mut out)
+            .is_none());
+        // 1-token skip-anchor sees left `[50, 51, 52]` + right `[53, 54]` = 5 tokens!
+        let re = sam2.try_draft_reanchored(54, 2, 2, 4, 4, 6, &mut out);
+        assert!(
+            re.is_some_and(|ml| ml >= 5),
+            "skip-anchor must recover rename: {re:?}"
+        );
+        assert_eq!(out, vec![55, 56, 57, 58, 59, 60]);
     }
 }

@@ -965,6 +965,15 @@ impl Backend for Device {
         (caps & crate::HC_CAP_CHAIN) != 0 && (caps & crate::HC_CAP_OUT_ACT) != 0
     }
 
+    fn supports_gemm_swiglu(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_GEMM_SWIGLU) != 0
+    }
+
+    fn supports_moe_ffn_gather_rows(&mut self) -> bool {
+        let caps = self.query_info_caps();
+        (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::MOE_CAP_GATHER_ROWS) != 0
+    }
+
     fn batch(&mut self, session: usize, b: &BatchArgs) -> Result<GemmStats, String> {
         if self.failed() {
             return Err("device failed or closed".into());

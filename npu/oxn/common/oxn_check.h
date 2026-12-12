@@ -9,11 +9,18 @@
 #include <stdint.h>
 #include "oxn_proto.h"
 
-/* GEMM working set: header + 1 row tile set + 2 weight blocks + 2 output tiles at R=C=1.
- * Must stay >= the oxn_gemm.c R=C=1 need (checked against the kernel in the simulator). */
+/* GEMM working set: header + 1 row tile set + 2 weight blocks + 2 output tiles at R=C=1
+ * (or R=1, C=2 when OXN_GF_SWIGLU is set, since gate/up tiles come in pairs).
+ * Must stay >= the oxn_gemm.c minimum need (checked against the kernel in the simulator). */
 static inline uint32_t oxn_gemm_vtcm_min(uint32_t K) {
     const uint32_t nkt = K / 32;
     return 4096u + 2048u * nkt /* act */ + 2u * 2048u * nkt /* weights x2 */ + 2u * 2048u /* out x2 */;
+}
+
+static inline uint32_t oxn_gemm_vtcm_min_flags(uint32_t K, uint32_t flags) {
+    const uint32_t nkt = K / 32u;
+    const uint32_t c_min = (flags & OXN_GF_SWIGLU) ? 2u : 1u;
+    return 4096u + 2048u * nkt /* act */ + 2u * c_min * 2048u * nkt /* weights x2 */ + 2u * c_min * 2048u /* out/hbuf */;
 }
 
 struct oxn_slot_view { uint32_t bytes; };  /* 0 = not mapped */
@@ -34,8 +41,11 @@ static inline int oxn_gemm_check(const uint32_t * a, const struct oxn_slot_view 
     const uint32_t wf = flags & OXN_GF_WFMT_MASK;
     if (wf & (wf - 1u)) { *detail = flags; return OXN_E_GEMM_FLAGS; }
     if ((wf & OXN_GF_NATIVE_MASK) && (K % 256u)) { *detail = K; return OXN_E_GEMM_DIMS; }
+    const uint32_t swiglu = (flags & OXN_GF_SWIGLU) != 0u;
+    if (swiglu && (O % 64u)) { *detail = O; return OXN_E_GEMM_DIMS; }
     if (a[OXN_GEMM_R] > 255u) { *detail = a[OXN_GEMM_R]; return OXN_E_GEMM_FLAGS; }
     if (a[OXN_GEMM_C] > 255u) { *detail = a[OXN_GEMM_C]; return OXN_E_GEMM_FLAGS; }
+    if (swiglu && a[OXN_GEMM_C] && (a[OXN_GEMM_C] & 1u)) { *detail = a[OXN_GEMM_C]; return OXN_E_GEMM_FLAGS; }
 
     const uint32_t sl[3]  = { a[OXN_GEMM_X_SLOT], a[OXN_GEMM_W_SLOT], a[OXN_GEMM_Y_SLOT] };
     const uint32_t off[3] = { a[OXN_GEMM_X_OFF],  a[OXN_GEMM_W_OFF],  a[OXN_GEMM_Y_OFF] };
@@ -54,7 +64,8 @@ static inline int oxn_gemm_check(const uint32_t * a, const struct oxn_slot_view 
         /* OXN_GF_LUT4_IQ4_XS / IQ3_S / IQ3_XXS */
         wlen = (uint64_t) (O / 32u) * 8ull * (K / 256u) * 560u;
     }
-    const uint64_t len[3] = { 2ull * T * K, wlen, 2ull * T * O };
+    const uint64_t ylen = swiglu ? ((uint64_t) T * O) : (2ull * T * O);
+    const uint64_t len[3] = { 2ull * T * K, wlen, ylen };
     for (int i = 0; i < 3; i++)
         if (sl[i] >= OXN_MAX_SLOTS || !slots[sl[i]].bytes) { *detail = sl[i]; return OXN_E_GEMM_SLOT_X + i; }
     for (int i = 0; i < 3; i++) {
@@ -69,7 +80,8 @@ static inline int oxn_gemm_check(const uint32_t * a, const struct oxn_slot_view 
         }
     uint32_t cap = a[OXN_GEMM_VTCM_CAP];
     if (!cap || cap > vtcm_bytes) cap = vtcm_bytes;
-    if (cap < oxn_gemm_vtcm_min(K)) { *detail = oxn_gemm_vtcm_min(K); return OXN_E_GEMM_VTCM_CAP; }
+    const uint32_t vmin = oxn_gemm_vtcm_min_flags(K, flags);
+    if (cap < vmin) { *detail = vmin; return OXN_E_GEMM_VTCM_CAP; }
     *detail = d;
     return OXN_OK;
 }

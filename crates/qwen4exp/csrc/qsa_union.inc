@@ -196,6 +196,8 @@ static inline void qsa_smmla_4x8_k32(
 #endif
 
 // Compute 8/16-token partitioned union-pool QSA for Qwen4 prefill (GQA=8, HEAD_D=256, Q8_0 K, Q8_0/Q4_0 V, I32 selector).
+// Optional `[row_begin, row_end)` restricts execution to a query-token slice (e.g. `[t_gpu, n_rows)` while Adreno GPU
+// computes `[0, t_gpu)` concurrently with zero-copy `VK_EXT_external_memory_host`!).
 static void qwen4_attention_qsa_union(
     ggml_tensor * dst,
     const ggml_tensor * q,
@@ -204,7 +206,9 @@ static void qwen4_attention_qsa_union(
     const ggml_tensor * mask,
     int ith, int nth,
     float scale,
-    bool v_q40
+    bool v_q40,
+    int64_t row_begin = 0,
+    int64_t row_end = -1
 ) {
     constexpr int64_t QSA_G    = 16;
     constexpr int64_t QSA_P    = QSA_G / 2;     // 8 panels of 16 columns = 128 query heads
@@ -213,10 +217,14 @@ static void qwen4_attention_qsa_union(
     constexpr int64_t QSA_DBLK = HEAD_D / 8;    // 32
 
     const int64_t n_rows = q->ne[1];
+    const int64_t r0     = std::max<int64_t>(0, row_begin);
+    const int64_t r1     = (row_end < 0 || row_end > n_rows) ? n_rows : row_end;
+    const int64_t n_rows_slice = r1 - r0;
+    if (n_rows_slice <= 0) return;
     const int64_t n_kvh  = k->ne[2];
     const int64_t n_kv   = k->ne[1];
-    const int64_t qsa_g  = (n_rows >= 64) ? QSA_G : 8;
-    const int64_t n_tb   = (n_rows + qsa_g - 1) / qsa_g;
+    const int64_t qsa_g  = (n_rows_slice >= 64) ? QSA_G : 8;
+    const int64_t n_tb   = (n_rows_slice + qsa_g - 1) / qsa_g;
     const int64_t units  = n_tb * n_kvh;
 
     thread_local std::vector<uint16_t> seen_mask;
@@ -255,8 +263,8 @@ static void qwen4_attention_qsa_union(
 
     for (int64_t u = ith; u < units; u += nth) {
         const int64_t g  = u % n_kvh;
-        const int64_t tb = (u / n_kvh) * qsa_g;
-        const int64_t qn = std::min<int64_t>(qsa_g, n_rows - tb);
+        const int64_t tb = r0 + (u / n_kvh) * qsa_g;
+        const int64_t qn = std::min<int64_t>(qsa_g, r1 - tb);
         const int64_t n_panels = (qn + 1) / 2;
 
         // 1. Build sorted union across `qn <= qsa_g` tokens, partitioned into `common` (>= 2 tokens) + `solo[qt]`.

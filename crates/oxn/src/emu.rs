@@ -8,15 +8,16 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::time::Instant;
 
 use crate::{
-    moe_matrix_bytes, w8a8_auto_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
+    moe_ffn_vtcm_min, moe_matrix_bytes, w8a8_auto_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
     wfmt::{fwht64_inplace, w8a8_wt_byte_idx},
     Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeDesc,
-    MoeFfnArgs, BATCH_F_KNOWN, BATCH_MAX, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_W8A8,
-    GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX, GF_NO_WFETCH,
-    GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_W8, GF_WFMT_MASK, GF_YCOL, HC_CAP_CHAIN,
-    HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT, HC_F_PRE_GATED,
-    HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_PER_EXPERT_WSLOT,
-    MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY, MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_KIND_LUT4_IQ3_S,
+    MoeFfnArgs, BATCH_F_KNOWN, BATCH_MAX, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_SWIGLU,
+    CAP_GEMM_W8A8, GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX,
+    GF_NO_WFETCH, GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK, GF_YCOL,
+    HC_CAP_CHAIN, HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT,
+    HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN,
+    MOE_CAP_GATHER_ROWS, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY,
+    MOE_F_GATHER_ROWS, MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ3_S,
     MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
     MOE_KIND_Q6K_8X8, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN, OXN_PROTO_VER, W8A8_F_2PASS,
     W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
@@ -390,11 +391,14 @@ impl Backend for Emu {
                 ));
             }
         }
-        let allowed = if (self.moe_caps & CAP_GEMM_NATIVE_QUANT) != 0 {
-            KNOWN
-        } else {
-            0x1f
-        };
+        let mut allowed = 0x1fu32;
+        if (self.moe_caps & CAP_GEMM_NATIVE_QUANT) != 0 {
+            allowed |= crate::GF_NATIVE_MASK;
+        }
+        if (self.moe_caps & CAP_GEMM_SWIGLU) != 0 {
+            allowed |= GF_SWIGLU;
+        }
+        let _ = KNOWN;
         if a.flags & !allowed != 0 {
             return Err(format!(
                 "GEMM_FLAGS: unknown flag bits 0x{:x}",
@@ -404,10 +408,23 @@ impl Backend for Emu {
         if a.flags & PROBES != 0 {
             return Err("probe flags not emulated".to_string());
         }
+        let swiglu = (a.flags & GF_SWIGLU) != 0;
+        if swiglu && a.o % 64 != 0 {
+            return Err(format!(
+                "GEMM_DIMS: GF_SWIGLU requires O % 64 == 0 (O={})",
+                a.o
+            ));
+        }
         if a.r > 255 || a.c > 255 {
             return Err(format!(
                 "GEMM_FLAGS: R/C override above 255 (r {}, c {})",
                 a.r, a.c
+            ));
+        }
+        if swiglu && a.c != 0 && (a.c & 1) != 0 {
+            return Err(format!(
+                "GEMM_FLAGS: GF_SWIGLU requires even C override (c {})",
+                a.c
             ));
         }
         let wf = a.flags & GF_WFMT_MASK;
@@ -433,7 +450,12 @@ impl Backend for Emu {
         } else {
             2 * o as u64 * k as u64
         };
-        let len = [2 * t as u64 * k as u64, wlen, 2 * t as u64 * o as u64];
+        let ylen: u64 = if swiglu {
+            t as u64 * o as u64
+        } else {
+            2 * t as u64 * o as u64
+        };
+        let len = [2 * t as u64 * k as u64, wlen, ylen];
         let slot = [a.x_slot, a.w_slot, a.y_slot];
         let off = [a.x_off as u64, a.w_off as u64, a.y_off as u64];
         let names = ["X", "W", "Y"];
@@ -468,7 +490,8 @@ impl Backend for Emu {
                 return Err(format!("GEMM_OVERLAP: Y overlaps {}", names[i]));
             }
         }
-        let min_vtcm = 4096u64 + 2048 * nkt + 2 * 2048 * nkt + 2 * 2048;
+        let c_min = if swiglu { 2u64 } else { 1u64 };
+        let min_vtcm = 4096u64 + 2048 * nkt + 2 * c_min * 2048 * nkt + 2 * c_min * 2048;
         if (self.vtcm as u64) < min_vtcm {
             return Err(format!(
                 "GEMM_VTCM_CAP: VTCM {} below the minimum {} bytes",
@@ -540,20 +563,46 @@ impl Backend for Emu {
             }
         }
 
-        // store into the Y tile layout
+        // store into the Y tile layout (or apply fused HVX SwiGLU epilogue on interleaved [g_j, u_j] 32-col tile pairs)
         let ycol = a.flags & GF_YCOL != 0;
-        let (nrt, not) = (t / 32, o / 32);
+        let nrt = t / 32;
         let yb = tab[a.y_slot as usize].ptr;
-        for m in 0..t {
-            for n in 0..o {
-                let tile = if ycol {
-                    (n / 32) * nrt + m / 32
-                } else {
-                    (m / 32) * not + n / 32
-                };
-                let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, n)) * 2;
-                let bytes = y[m * o + n].to_le_bytes();
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+        if swiglu {
+            let oh = o / 2;
+            let not_h = oh / 32;
+            for m in 0..t {
+                for j in 0..not_h {
+                    for col in 0..32 {
+                        let gn = (2 * j) * 32 + col;
+                        let un = (2 * j + 1) * 32 + col;
+                        let gh = half_to_f32(y[m * o + gn]);
+                        let uh = half_to_f32(y[m * o + un]);
+                        let h = f32_to_half((gh / (1.0f32 + (-gh).exp())) * uh);
+                        let out_n = j * 32 + col;
+                        let tile = if ycol {
+                            j * nrt + m / 32
+                        } else {
+                            (m / 32) * not_h + j
+                        };
+                        let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, out_n)) * 2;
+                        let bytes = h.to_le_bytes();
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                    }
+                }
+            }
+        } else {
+            let not = o / 32;
+            for m in 0..t {
+                for n in 0..o {
+                    let tile = if ycol {
+                        (n / 32) * nrt + m / 32
+                    } else {
+                        (m / 32) * not + n / 32
+                    };
+                    let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, n)) * 2;
+                    let bytes = y[m * o + n].to_le_bytes();
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                }
             }
         }
 
@@ -602,6 +651,14 @@ impl Backend for Emu {
 
     fn supports_hc_out_act(&mut self) -> bool {
         (self.moe_caps & (HC_CAP_CHAIN | HC_CAP_OUT_ACT)) == (HC_CAP_CHAIN | HC_CAP_OUT_ACT)
+    }
+
+    fn supports_gemm_swiglu(&mut self) -> bool {
+        (self.moe_caps & CAP_GEMM_SWIGLU) != 0
+    }
+
+    fn supports_moe_ffn_gather_rows(&mut self) -> bool {
+        (self.moe_caps & (MOE_CAP_FFN | MOE_CAP_GATHER_ROWS)) == (MOE_CAP_FFN | MOE_CAP_GATHER_ROWS)
     }
 
     fn set_resmode(&mut self, session: usize, _hold: bool) -> Result<(), String> {
@@ -966,8 +1023,17 @@ impl Backend for Emu {
         if per_expert_wslot && (self.moe_caps & MOE_CAP_PER_EXPERT_WSLOT) == 0 {
             return Err("MOE_FLAGS: MOE_F_PER_EXPERT_WSLOT unsupported by skeleton".into());
         }
-        if self.vtcm < (4 << 20) {
-            return Err(format!("MOE_VTCM_CAP: VTCM {} below 4 MiB", self.vtcm));
+        let gather_rows = (m.flags & MOE_F_GATHER_ROWS) != 0;
+        if gather_rows && (self.moe_caps & MOE_CAP_GATHER_ROWS) == 0 {
+            return Err("MOE_FLAGS: MOE_F_GATHER_ROWS unsupported by skeleton".into());
+        }
+        let vtcm_min = moe_ffn_vtcm_min(m.k, m.ff, m.gate_kind, m.down_kind, m.flags);
+        if self.vtcm < (4 << 20) || (self.vtcm as u64) < vtcm_min {
+            return Err(format!(
+                "MOE_VTCM_CAP: VTCM {} below required {} bytes",
+                self.vtcm,
+                vtcm_min.max(4 << 20)
+            ));
         }
         let tab = &self.sessions[session];
         let operands = [
@@ -1024,15 +1090,47 @@ impl Backend for Emu {
             })
             .collect();
 
+        let row_bytes = 2 * m.k as usize;
+        let max_tok = if row_bytes > 0 { x_cap / row_bytes } else { 0 };
         for (ei, &d) in descs.iter().enumerate() {
             let r_tiles = d.r_tiles_val(m.flags) as usize;
-            if r_tiles == 0 || r_tiles > 16 || ((d.x_off | d.w_off | d.y_off) & 127) != 0 {
+            if r_tiles == 0 || r_tiles > 16 || ((d.w_off | d.y_off) & 127) != 0 {
                 return Err(format!("MOE_DESC: invalid descriptor {ei}: {d:?}"));
             }
-            let x_sz = r_tiles * nkt_k * 2048;
             let y_sz = r_tiles * if gate_only { nkt_ff } else { nkt_k } * 2048;
-            if d.x_off as usize + x_sz > x_cap || d.y_off as usize + y_sz > y_cap {
-                return Err(format!("MOE_DESC_BOUNDS: expert {ei} X/Y out of bounds"));
+            if d.y_off as usize + y_sz > y_cap {
+                return Err(format!("MOE_DESC_BOUNDS: expert {ei} Y out of bounds"));
+            }
+            if gather_rows {
+                let idx_sz = r_tiles * 64;
+                if (d.x_off & 63) != 0
+                    || (d.x_off as usize) < desc_bytes
+                    || d.x_off as usize + idx_sz > d_cap
+                {
+                    return Err(format!(
+                        "MOE_DESC_GATHER: expert {ei} tok_idx offset {} / len {idx_sz} invalid (desc_bytes={desc_bytes}, d_cap={d_cap})",
+                        d.x_off
+                    ));
+                }
+                let n_rows = r_tiles * 32;
+                for ri in 0..n_rows {
+                    let idx = unsafe {
+                        let p = tab[m.d_slot as usize]
+                            .ptr
+                            .add(m.d_off as usize + d.x_off as usize + ri * 2);
+                        u16::from_le_bytes([*p, *p.add(1)])
+                    };
+                    if idx != MOE_GATHER_PAD && (idx as usize) >= max_tok {
+                        return Err(format!(
+                            "MOE_DESC_GATHER_IDX: expert {ei} row {ri} tok_idx {idx} >= max_tok {max_tok}"
+                        ));
+                    }
+                }
+            } else {
+                let x_sz = r_tiles * nkt_k * 2048;
+                if (d.x_off & 127) != 0 || d.x_off as usize + x_sz > x_cap {
+                    return Err(format!("MOE_DESC_BOUNDS: expert {ei} X out of bounds"));
+                }
             }
             if per_expert_wslot {
                 let ws = d.w_slot_val(m.flags, m.w_slot) as usize;
@@ -1048,6 +1146,7 @@ impl Backend for Emu {
         }
 
         let x_base = unsafe { tab[m.x_slot as usize].ptr.add(m.x_off as usize) };
+        let d_base = unsafe { tab[m.d_slot as usize].ptr.add(m.d_off as usize) };
         let y_base = unsafe { tab[m.y_slot as usize].ptr.add(m.y_off as usize) };
         let exact_kquant = matches!(
             m.gate_kind,
@@ -1073,15 +1172,35 @@ impl Backend for Emu {
             };
             if exact_kquant {
                 let t_rows = r_tiles * 32;
-                let xb = unsafe {
-                    std::slice::from_raw_parts(x_base.add(d.x_off as usize), r_tiles * nkt_k * 2048)
-                };
                 let mut x_f32 = vec![0f32; t_rows * k_dim];
-                for row in 0..t_rows {
-                    for kk in 0..k_dim {
-                        let tile = (row / 32) * nkt_k + kk / 32;
-                        let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
-                        x_f32[row * k_dim + kk] = half_to_f32(u16_at(xb, pos));
+                if gather_rows {
+                    let idx_bytes = unsafe {
+                        std::slice::from_raw_parts(d_base.add(d.x_off as usize), t_rows * 2)
+                    };
+                    let xb = unsafe { std::slice::from_raw_parts(x_base, x_cap) };
+                    for row in 0..t_rows {
+                        let tok = u16::from_le_bytes([idx_bytes[2 * row], idx_bytes[2 * row + 1]]);
+                        if tok == MOE_GATHER_PAD {
+                            continue;
+                        }
+                        let src_off = tok as usize * row_bytes;
+                        for kk in 0..k_dim {
+                            x_f32[row * k_dim + kk] = half_to_f32(u16_at(xb, src_off + 2 * kk));
+                        }
+                    }
+                } else {
+                    let xb = unsafe {
+                        std::slice::from_raw_parts(
+                            x_base.add(d.x_off as usize),
+                            r_tiles * nkt_k * 2048,
+                        )
+                    };
+                    for row in 0..t_rows {
+                        for kk in 0..k_dim {
+                            let tile = (row / 32) * nkt_k + kk / 32;
+                            let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
+                            x_f32[row * k_dim + kk] = half_to_f32(u16_at(xb, pos));
+                        }
                     }
                 }
                 let w_slice = unsafe { std::slice::from_raw_parts(w_ptr, exp_w_bytes) };
@@ -3251,5 +3370,489 @@ mod tests {
         assert_eq!(emu.set_hmxclk(0, true).expect("session 0 enable"), 0);
         assert_eq!(emu.set_hmxclk(1, false).expect("session 1 disable"), 0);
         assert!(emu.set_hmxclk(2, true).is_err());
+    }
+
+    #[test]
+    fn moe_gather_rows_bit_exact_and_vtcm_budget() {
+        use crate::{
+            moe_ffn_vtcm_need, moe_matrix_bytes, MOE_CAP_FFN, MOE_CAP_GATHER_ROWS, MOE_F_FULL,
+            MOE_F_GATE_ONLY, MOE_F_GATHER_ROWS, MOE_GATHER_PAD, MOE_KIND_Q4K_8X8, MOE_KIND_Q6K_8X8,
+        };
+
+        // Spec W9-1 VTCM checks (<= 6.1 MiB for K=2048, FF=512, R_cap=8, C_gu=8).
+        let vtcm_q4 = moe_ffn_vtcm_need(
+            2048,
+            512,
+            MOE_KIND_Q4K_8X8,
+            MOE_KIND_Q4K_8X8,
+            8,
+            8,
+            MOE_F_GATHER_ROWS,
+            false,
+        );
+        let vtcm_q6 = moe_ffn_vtcm_need(
+            2048,
+            512,
+            MOE_KIND_Q6K_8X8,
+            MOE_KIND_Q6K_8X8,
+            8,
+            8,
+            MOE_F_GATHER_ROWS,
+            false,
+        );
+        assert!(
+            vtcm_q4 <= 6_396_313,
+            "Q4K gather VTCM {vtcm_q4} exceeded 6.1 MiB"
+        );
+        assert!(
+            vtcm_q6 <= 6_396_313,
+            "Q6K gather VTCM {vtcm_q6} exceeded 6.1 MiB"
+        );
+        assert!(vtcm_q4 <= (8 << 20) && vtcm_q6 <= (8 << 20));
+
+        // Build synthetic shared row-major fp16 X [T=80, K=256], 2 experts (R=1 and R=2) with
+        // contiguous runs, non-contiguous jumps, and MOE_GATHER_PAD rows.
+        let (t_total, k, ff) = (80usize, 256usize, 256usize);
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_moe_ffn_gather_rows());
+
+        let x_rm_buf = emu.alloc(0, 64 << 10).unwrap();
+        let x_tile_buf = emu.alloc(0, 256 << 10).unwrap();
+        let w_buf = emu.alloc(0, 512 << 10).unwrap();
+        let y_ref_buf = emu.alloc(0, 256 << 10).unwrap();
+        let y_gath_buf = emu.alloc(0, 256 << 10).unwrap();
+        let d_ref_buf = emu.alloc(0, 64 << 10).unwrap();
+        let d_gath_buf = emu.alloc(0, 64 << 10).unwrap();
+
+        // Populate deterministic row-major fp16 X[T, K].
+        let mut x_rm_h = vec![0u16; t_total * k];
+        let mut rng = 0x1357_9bdfu32;
+        for v in &mut x_rm_h {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let f = (((rng >> 8) as f32) / 16_777_216.0 - 0.5) * 0.5;
+            *v = f32_to_half(f);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x_rm_h.as_ptr() as *const u8,
+                x_rm_buf.ptr,
+                x_rm_h.len() * 2,
+            );
+        }
+
+        // Populate 2 experts of deterministic Q4_K_8x8 gate|up|down weights.
+        let gate_bytes = moe_matrix_bytes(MOE_KIND_Q4K_8X8, ff as u32, k as u32);
+        let down_bytes = moe_matrix_bytes(MOE_KIND_Q4K_8X8, k as u32, ff as u32);
+        let exp_bytes = (2 * gate_bytes + down_bytes + 127) & !127;
+        for e in 0..2usize {
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(w_buf.ptr.add(e * exp_bytes), exp_bytes) };
+            for (i, b) in dst.iter_mut().enumerate() {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                // Keep fp16 d/dmin fields small & finite (exponent <= 12 -> ~0.125)
+                let blk_off = i % 1152;
+                *b = if blk_off < 32 {
+                    if blk_off % 2 == 1 {
+                        0x2c
+                    } else {
+                        (rng & 0xff) as u8
+                    }
+                } else {
+                    (rng & 0xff) as u8
+                };
+            }
+        }
+
+        // Expert 0: R=1 (32 rows: 25 tokens + 7 PAD); Expert 1: R=2 (64 rows: 53 tokens + 11 PAD)
+        let idx0: Vec<u16> = (0..32)
+            .map(|i| {
+                if i < 25 {
+                    (i * 3) as u16 % t_total as u16
+                } else {
+                    MOE_GATHER_PAD
+                }
+            })
+            .collect();
+        let idx1: Vec<u16> = (0..64)
+            .map(|i| {
+                if i < 20 {
+                    (10 + i) as u16 // contiguous run
+                } else if i < 53 {
+                    ((i * 7 + 5) % t_total) as u16
+                } else {
+                    MOE_GATHER_PAD
+                }
+            })
+            .collect();
+
+        // Host-pack pre-tiled X for reference non-gather call.
+        let nkt_k = k / 32;
+        let pack_expert_tiles = |idxs: &[u16], dst_off: usize| {
+            let r_tiles = idxs.len() / 32;
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(x_tile_buf.ptr.add(dst_off), r_tiles * nkt_k * 2048)
+            };
+            dst.fill(0);
+            for (row, &tok) in idxs.iter().enumerate() {
+                if tok == MOE_GATHER_PAD {
+                    continue;
+                }
+                for kk in 0..k {
+                    let h = x_rm_h[tok as usize * k + kk].to_le_bytes();
+                    let tile = (row / 32) * nkt_k + kk / 32;
+                    let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
+                    dst[pos] = h[0];
+                    dst[pos + 1] = h[1];
+                }
+            }
+        };
+        let x0_off = 0usize;
+        let x1_off = 1 * nkt_k * 2048;
+        pack_expert_tiles(&idx0, x0_off);
+        pack_expert_tiles(&idx1, x1_off);
+
+        let y0_off = 0u32;
+        let y1_off = (1 * nkt_k * 2048) as u32;
+        let ref_descs = [
+            MoeDesc::new(x0_off as u32, 0, y0_off, 1),
+            MoeDesc::new(x1_off as u32, exp_bytes as u32, y1_off, 2),
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ref_descs.as_ptr() as *const u8,
+                d_ref_buf.ptr,
+                std::mem::size_of_val(&ref_descs),
+            );
+        }
+
+        // Pack gather descriptors + u16 token indices in d_gath_buf (64B aligned after descs).
+        let idx0_off = 128u32;
+        let idx1_off = idx0_off + 64u32;
+        let gath_descs = [
+            MoeDesc::new(idx0_off, 0, y0_off, 1),
+            MoeDesc::new(idx1_off, exp_bytes as u32, y1_off, 2),
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                gath_descs.as_ptr() as *const u8,
+                d_gath_buf.ptr,
+                std::mem::size_of_val(&gath_descs),
+            );
+            std::ptr::copy_nonoverlapping(
+                idx0.as_ptr() as *const u8,
+                d_gath_buf.ptr.add(idx0_off as usize),
+                idx0.len() * 2,
+            );
+            std::ptr::copy_nonoverlapping(
+                idx1.as_ptr() as *const u8,
+                d_gath_buf.ptr.add(idx1_off as usize),
+                idx1.len() * 2,
+            );
+        }
+
+        for extra_flag in [MOE_F_FULL, MOE_F_GATE_ONLY] {
+            let ref_args = MoeFfnArgs {
+                x_slot: x_tile_buf.slot,
+                x_off: 0,
+                w_slot: w_buf.slot,
+                w_off: 0,
+                y_slot: y_ref_buf.slot,
+                y_off: 0,
+                d_slot: d_ref_buf.slot,
+                d_off: 0,
+                k: k as u32,
+                ff: ff as u32,
+                experts: 2,
+                gate_kind: MOE_KIND_Q4K_8X8,
+                down_kind: MOE_KIND_Q4K_8X8,
+                flags: extra_flag,
+            };
+            let gath_args = MoeFfnArgs {
+                x_slot: x_rm_buf.slot,
+                d_slot: d_gath_buf.slot,
+                y_slot: y_gath_buf.slot,
+                flags: extra_flag | MOE_F_GATHER_ROWS,
+                ..ref_args
+            };
+            emu.moe_ffn(0, &ref_args).expect("ref moe_ffn");
+            emu.moe_ffn(0, &gath_args).expect("gather moe_ffn");
+            let total_y_bytes = 3 * nkt_k * 2048;
+            let y_ref = unsafe { std::slice::from_raw_parts(y_ref_buf.ptr, total_y_bytes) };
+            let y_got = unsafe { std::slice::from_raw_parts(y_gath_buf.ptr, total_y_bytes) };
+            assert_eq!(
+                y_ref, y_got,
+                "gather_rows must be bit-exact (flag={extra_flag})"
+            );
+        }
+
+        // Negative checks: capability gating & OOB token index rejection.
+        let mut legacy = Emu::with_moe_caps(8 << 20, 1, MOE_CAP_FFN);
+        assert!(!legacy.supports_moe_ffn_gather_rows());
+        let lx = legacy.alloc(0, 64 << 10).unwrap();
+        let lw = legacy.alloc(0, 512 << 10).unwrap();
+        let ly = legacy.alloc(0, 256 << 10).unwrap();
+        let ld = legacy.alloc(0, 64 << 10).unwrap();
+        assert!(legacy
+            .moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    x_slot: lx.slot,
+                    w_slot: lw.slot,
+                    y_slot: ly.slot,
+                    d_slot: ld.slot,
+                    k: k as u32,
+                    ff: ff as u32,
+                    experts: 1,
+                    gate_kind: MOE_KIND_Q4K_8X8,
+                    down_kind: MOE_KIND_Q4K_8X8,
+                    flags: MOE_F_GATHER_ROWS,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+
+        // OOB token index (> x_cap / row_bytes) must fail cleanly.
+        let mut bad_emu = Emu::with_moe_caps(8 << 20, 1, MOE_CAP_FFN | MOE_CAP_GATHER_ROWS);
+        let bx = bad_emu.alloc(0, 4096).unwrap(); // 4096 / 512 = 8 tokens max
+        let bw = bad_emu.alloc(0, 256 << 10).unwrap();
+        let by = bad_emu.alloc(0, 64 << 10).unwrap();
+        let bd = bad_emu.alloc(0, 4096).unwrap();
+        let bdesc = MoeDesc::new(64, 0, 0, 1);
+        let mut bidx = [0u16; 32];
+        bidx[5] = 8; // out of bounds!
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &bdesc as *const MoeDesc as *const u8,
+                bd.ptr,
+                std::mem::size_of::<MoeDesc>(),
+            );
+            std::ptr::copy_nonoverlapping(bidx.as_ptr() as *const u8, bd.ptr.add(64), 64);
+        }
+        assert!(bad_emu
+            .moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    x_slot: bx.slot,
+                    w_slot: bw.slot,
+                    y_slot: by.slot,
+                    d_slot: bd.slot,
+                    k: k as u32,
+                    ff: ff as u32,
+                    experts: 1,
+                    gate_kind: MOE_KIND_Q4K_8X8,
+                    down_kind: MOE_KIND_Q4K_8X8,
+                    flags: MOE_F_GATHER_ROWS,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn gemm_swiglu_epilogue_and_chained_down_batch() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_gemm_swiglu());
+
+        let (t, k, ff) = (64usize, 64usize, 64usize);
+        let o_gu = 2 * ff; // 128 cols = 2 interleaved [g_j, u_j] pairs
+        let x_buf = emu.alloc(0, 64 << 10).unwrap();
+        let w_gu_buf = emu.alloc(0, 64 << 10).unwrap();
+        let w_dn_buf = emu.alloc(0, 64 << 10).unwrap();
+        let h_buf = emu.alloc(0, 64 << 10).unwrap();
+        let y_ref_gu = emu.alloc(0, 64 << 10).unwrap();
+        let y_batch_dn = emu.alloc(0, 64 << 10).unwrap();
+        let y_ref_dn = emu.alloc(0, 64 << 10).unwrap();
+        let cmd_buf = emu.alloc(0, 4096).unwrap();
+
+        let mut rng = 0x2468_ace1u32;
+        let mut next_h = || -> u16 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let f = (((rng >> 8) as f32) / 16_777_216.0 - 0.5) * 0.4;
+            f32_to_half(f)
+        };
+
+        // Pack X[t, k], W_gu[o_gu, k] (interleaved 32-col [g_j, u_j] pairs), W_dn[k, ff].
+        let nff = ff / 32;
+        let pack_act = |buf: Buf, rows: usize, cols: usize, vals: &[u16]| {
+            let nc = cols / 32;
+            for m in 0..rows {
+                for kk in 0..cols {
+                    let tile = (m / 32) * nc + kk / 32;
+                    let pos = (tile * TILE_ELMS + tile_idx(m, kk)) * 2;
+                    let b = vals[m * cols + kk].to_le_bytes();
+                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), buf.ptr.add(pos), 2) };
+                }
+            }
+        };
+        let pack_wt = |buf: Buf, out_d: usize, in_d: usize, vals: &[u16]| {
+            let ni = in_d / 32;
+            for n in 0..out_d {
+                for kk in 0..in_d {
+                    let tile = (n / 32) * ni + kk / 32;
+                    let pos = (tile * TILE_ELMS + tile_idx(kk, n)) * 2;
+                    let b = vals[n * in_d + kk].to_le_bytes();
+                    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), buf.ptr.add(pos), 2) };
+                }
+            }
+        };
+
+        let x_h: Vec<u16> = (0..t * k).map(|_| next_h()).collect();
+        let w_gu_h: Vec<u16> = (0..o_gu * k).map(|_| next_h()).collect();
+        let w_dn_h: Vec<u16> = (0..k * ff).map(|_| next_h()).collect();
+        pack_act(x_buf, t, k, &x_h);
+        pack_wt(w_gu_buf, o_gu, k, &w_gu_h);
+        pack_wt(w_dn_buf, k, ff, &w_dn_h);
+
+        // Reference: plain GEMM gate_up (ycol=0) -> host SwiGLU -> down GEMM.
+        emu.gemm(
+            0,
+            &GemmArgs {
+                x_slot: x_buf.slot,
+                w_slot: w_gu_buf.slot,
+                y_slot: y_ref_gu.slot,
+                t: t as u32,
+                k: k as u32,
+                o: o_gu as u32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut h_ref_rm = vec![0u16; t * ff];
+        let not_gu = o_gu / 32;
+        let yb_gu = unsafe { std::slice::from_raw_parts(y_ref_gu.ptr, 2 * t * o_gu) };
+        for m in 0..t {
+            for j in 0..nff {
+                for col in 0..32 {
+                    let g_tile = (m / 32) * not_gu + 2 * j;
+                    let u_tile = (m / 32) * not_gu + 2 * j + 1;
+                    let gh =
+                        half_to_f32(u16_at(yb_gu, (g_tile * TILE_ELMS + tile_idx(m, col)) * 2));
+                    let uh =
+                        half_to_f32(u16_at(yb_gu, (u_tile * TILE_ELMS + tile_idx(m, col)) * 2));
+                    h_ref_rm[m * ff + j * 32 + col] =
+                        f32_to_half((gh / (1.0f32 + (-gh).exp())) * uh);
+                }
+            }
+        }
+        pack_act(h_buf, t, ff, &h_ref_rm);
+        emu.gemm(
+            0,
+            &GemmArgs {
+                x_slot: h_buf.slot,
+                w_slot: w_dn_buf.slot,
+                y_slot: y_ref_dn.slot,
+                t: t as u32,
+                k: ff as u32,
+                o: k as u32,
+                flags: GF_YCOL,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Chained OXN_OP_BATCH: GF_SWIGLU (ycol=0 -> activation-tiled h_buf) -> down GEMM!
+        unsafe { std::ptr::write_bytes(h_buf.ptr, 0, 2 * t * ff) };
+        let cmds = [
+            BatchCmd::gemm(&GemmArgs {
+                x_slot: x_buf.slot,
+                w_slot: w_gu_buf.slot,
+                y_slot: h_buf.slot,
+                t: t as u32,
+                k: k as u32,
+                o: o_gu as u32,
+                flags: GF_SWIGLU,
+                ..Default::default()
+            }),
+            BatchCmd::gemm(&GemmArgs {
+                x_slot: h_buf.slot,
+                w_slot: w_dn_buf.slot,
+                y_slot: y_batch_dn.slot,
+                t: t as u32,
+                k: ff as u32,
+                o: k as u32,
+                flags: GF_YCOL,
+                ..Default::default()
+            }),
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cmds.as_ptr() as *const u8,
+                cmd_buf.ptr,
+                std::mem::size_of_val(&cmds),
+            );
+        }
+        emu.batch(
+            0,
+            &BatchArgs {
+                cmd_slot: cmd_buf.slot,
+                cmd_off: 0,
+                count: 2,
+                flags: 0,
+            },
+        )
+        .expect("chained swiglu+down batch");
+
+        let y_ref = unsafe { std::slice::from_raw_parts(y_ref_dn.ptr, 2 * t * k) };
+        let y_got = unsafe { std::slice::from_raw_parts(y_batch_dn.ptr, 2 * t * k) };
+        assert_eq!(y_ref, y_got, "chained GF_SWIGLU -> down must be bit-exact");
+
+        // Negative checks: O % 64 != 0, odd C override, and missing capability bit.
+        assert!(emu
+            .gemm(
+                0,
+                &GemmArgs {
+                    x_slot: x_buf.slot,
+                    w_slot: w_gu_buf.slot,
+                    y_slot: h_buf.slot,
+                    t: t as u32,
+                    k: k as u32,
+                    o: 96,
+                    flags: GF_SWIGLU,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(emu
+            .gemm(
+                0,
+                &GemmArgs {
+                    x_slot: x_buf.slot,
+                    w_slot: w_gu_buf.slot,
+                    y_slot: h_buf.slot,
+                    t: t as u32,
+                    k: k as u32,
+                    o: o_gu as u32,
+                    flags: GF_SWIGLU,
+                    c: 3,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        let mut legacy = Emu::with_moe_caps(8 << 20, 1, CAP_GEMM_NATIVE_QUANT);
+        assert!(!legacy.supports_gemm_swiglu());
+        let lx = legacy.alloc(0, 64 << 10).unwrap();
+        let lw = legacy.alloc(0, 64 << 10).unwrap();
+        let ly = legacy.alloc(0, 64 << 10).unwrap();
+        assert!(legacy
+            .gemm(
+                0,
+                &GemmArgs {
+                    x_slot: lx.slot,
+                    w_slot: lw.slot,
+                    y_slot: ly.slot,
+                    t: t as u32,
+                    k: k as u32,
+                    o: o_gu as u32,
+                    flags: GF_SWIGLU,
+                    ..Default::default()
+                }
+            )
+            .is_err());
     }
 }
