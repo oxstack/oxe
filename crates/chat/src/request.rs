@@ -577,11 +577,202 @@ fn diff_generation_prompt(no_gen: &str, gen: &str) -> String {
 
 /// Cache the template's `generation_prompt` suffix per `(enable_thinking, last_is_assistant, extra)`
 /// using a tiny 1- or 2-message dummy render. Returns `Some(suffix)` when the template appends a
-/// constant suffix for `add_generation_prompt = true`, or `None` when the caller should fall back
-/// to a full second render.
+/// Statically prove that `source`'s `add_generation_prompt` branch is a top-level trailing block
+/// whose output depends ONLY on `(add_generation_prompt, enable_thinking, bos_token, eos_token)`
+/// and never on `messages`, `tools`, template namespace variables, or `extra` kwargs.
+fn is_proven_constant_gen_prompt(source: &str) -> bool {
+    let mut matches = source.match_indices("add_generation_prompt");
+    let Some((first_idx, _)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    let Some(tag_start) = source[..first_idx].rfind("{%") else {
+        return false;
+    };
+    if source[tag_start..first_idx].contains("%}") {
+        return false;
+    }
+
+    // Check that all `{% if ... %}` and `{% for ... %}` blocks before `tag_start` are balanced
+    // (so the `add_generation_prompt` block is strictly top-level, not nested under `if tools` etc.).
+    let prefix = &source[..tag_start];
+    let mut if_depth: isize = 0;
+    let mut for_depth: isize = 0;
+    let mut pos = 0usize;
+    while let Some(rel) = prefix[pos..].find("{%") {
+        let s = pos + rel + 2;
+        let Some(end_rel) = prefix[s..].find("%}") else {
+            return false;
+        };
+        let body = prefix[s..s + end_rel].trim_matches(|c: char| c.is_whitespace() || c == '-');
+        let kw = body.split_whitespace().next().unwrap_or("");
+        match kw {
+            "if" => if_depth += 1,
+            "endif" => {
+                if_depth -= 1;
+                if if_depth < 0 {
+                    return false;
+                }
+            }
+            "for" => for_depth += 1,
+            "endfor" => {
+                for_depth -= 1;
+                if for_depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        pos = s + end_rel + 2;
+    }
+    if if_depth != 0 || for_depth != 0 {
+        return false;
+    }
+
+    // Scan every Jinja `{% ... %}` and `{{ ... }}` tag in `source[tag_start..]`, skipping comments
+    // `{# ... #}` and string literals, and require every identifier to be in the static allowlist.
+    let tail = &source[tag_start..];
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    let mut tail_if_depth: isize = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && matches!(bytes[i + 1], b'%' | b'{' | b'#') {
+            let kind = bytes[i + 1];
+            let close = match kind {
+                b'%' => b"%} ",
+                b'{' => b"}} ",
+                _ => b"#} ",
+            };
+            i += 2;
+            if kind == b'#' {
+                while i + 1 < bytes.len() && !(bytes[i] == b'#' && bytes[i + 1] == b'}') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            let tag_body_start = i;
+            let mut in_quote: u8 = 0;
+            let mut tag_body_end = None;
+            while i + 1 < bytes.len() {
+                let b = bytes[i];
+                if in_quote != 0 {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == in_quote {
+                        in_quote = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    in_quote = b;
+                    i += 1;
+                    continue;
+                }
+                if b == close[0] && bytes[i + 1] == close[1] {
+                    tag_body_end = Some(i);
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            let Some(end) = tag_body_end else {
+                return false;
+            };
+            // Tokenize identifiers inside `tail[tag_body_start..end]` outside string literals.
+            let tb = &bytes[tag_body_start..end];
+            let mut j = 0usize;
+            let mut first_ident = true;
+            while j < tb.len() {
+                let b = tb[j];
+                if b == b'\'' || b == b'"' {
+                    let q = b;
+                    j += 1;
+                    while j < tb.len() {
+                        if tb[j] == b'\\' && j + 1 < tb.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if tb[j] == q {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let s = j;
+                    j += 1;
+                    while j < tb.len() && (tb[j].is_ascii_alphanumeric() || tb[j] == b'_') {
+                        j += 1;
+                    }
+                    let ident = &tail[tag_body_start + s..tag_body_start + j];
+                    if kind == b'%' && first_ident {
+                        match ident {
+                            "if" => tail_if_depth += 1,
+                            "endif" => {
+                                tail_if_depth -= 1;
+                                if tail_if_depth < 0 {
+                                    return false;
+                                }
+                            }
+                            "elif" | "else" => {}
+                            _ => return false,
+                        }
+                    }
+                    first_ident = false;
+                    let allowed = matches!(
+                        ident,
+                        "if" | "elif"
+                            | "else"
+                            | "endif"
+                            | "is"
+                            | "not"
+                            | "and"
+                            | "or"
+                            | "in"
+                            | "defined"
+                            | "undefined"
+                            | "true"
+                            | "false"
+                            | "none"
+                            | "True"
+                            | "False"
+                            | "None"
+                            | "add_generation_prompt"
+                            | "enable_thinking"
+                            | "bos_token"
+                            | "eos_token"
+                    );
+                    if !allowed {
+                        return false;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tail_if_depth == 0
+}
+
+/// Fast-path cached generation prompt lookup: returns `Some(suffix)` when `tmpl` is statically
+/// proven to emit a constant suffix for `add_generation_prompt = true` independent of `messages`,
+/// `tools`, and `extra`, or `None` when the caller should fall back to a full second render.
 fn cached_generation_prompt(tmpl: &ChatTemplate, inp: &ChatInputs) -> Option<String> {
     if !tmpl.source.contains("add_generation_prompt") {
         return Some(String::new());
+    }
+    if !is_proven_constant_gen_prompt(&tmpl.source) {
+        return None;
     }
     if inp.extra.contains_key("messages")
         || inp.extra.contains_key("add_generation_prompt")

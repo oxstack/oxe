@@ -1289,6 +1289,32 @@ fn apply_single_pass_cache_parity_fallback_and_template_marks() {
     assert_eq!(dyn_got.prompt, dyn_want_p);
     assert_eq!(dyn_got.generation_prompt, dyn_want_gp);
     assert_eq!(dyn_got.generation_prompt, "assistant#3:");
+
+    // Codex P2 counterexample: generation_prompt depends on `tools` / `messages` BEFORE a shared
+    // constant ending (`<|im_start|>assistant\n`). Even though `prompt.ends_with(dummy_suffix)`
+    // would be true, `cached_generation_prompt` must refuse the template and take the 2-render
+    // fallback so the full generation_prompt (including `<tools_hint>`) is preserved!
+    let shared_end_src = concat!(
+        "{%- for m in messages %}{{ m.role }}:{{ m.content }}\n{%- endfor %}",
+        "{%- if add_generation_prompt %}",
+        "{%- if tools is defined and tools %}<tools_hint>{%- endif %}",
+        "<|im_start|>assistant\n",
+        "{%- endif %}",
+    );
+    let se_tmpl = ChatTemplate::new(shared_end_src, "", "").unwrap();
+    let se_body = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}]
+    });
+    let se_inp = chat_inputs(&se_body, &ServerChatOptions::default(), &se_tmpl).unwrap();
+    let (se_want_p, se_want_gp) = apply_reference_2pass(&se_tmpl, &se_inp);
+    let se_got = apply(&se_tmpl, &se_inp).unwrap();
+    assert_eq!(se_got.prompt, se_want_p);
+    assert_eq!(se_got.generation_prompt, se_want_gp);
+    assert_eq!(
+        se_got.generation_prompt,
+        "<tools_hint><|im_start|>assistant"
+    );
 }
 
 #[test]
