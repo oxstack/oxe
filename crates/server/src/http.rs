@@ -9,7 +9,7 @@
 //! compared in constant time; else 401.
 
 use crate::engine::Engine;
-use crate::service::{handle_hints_with_key, Reply, State};
+use crate::service::{handle_hints_with_key_and_mode, Reply, State};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::HeaderMap;
@@ -281,6 +281,22 @@ pub fn fast_mode_header(headers: &HeaderMap) -> bool {
         .any(|v| v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"fast"))
 }
 
+/// v0.5.11 `X-Oxe-Mode` header parser (`turbo` | `fast` | `strict`, case-insensitive).
+pub fn oxe_mode_header(headers: &HeaderMap) -> Option<&'static str> {
+    let mut out = None;
+    for v in headers.get_all("x-oxe-mode") {
+        let b = v.as_bytes().trim_ascii();
+        if b.eq_ignore_ascii_case(b"turbo") {
+            return Some("turbo");
+        } else if b.eq_ignore_ascii_case(b"fast") {
+            out = Some("fast");
+        } else if b.eq_ignore_ascii_case(b"strict") && out.is_none() {
+            out = Some("strict");
+        }
+    }
+    out
+}
+
 /// Parse an API key file (llama-server's `--api-key-file` format): every non-empty line,
 /// whitespace trimmed, is a key. An empty result is an error (fail closed).
 pub fn parse_key_file(text: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -417,10 +433,11 @@ async fn answer<E: Engine>(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(64).collect::<String>())
         .filter(|s| !s.is_empty());
-    // v0.2.0 H4: the client's snapshot hint & v0.5.10 X-Oxe-Mode: fast
+    // v0.2.0 H4: the client's snapshot hint & v0.5.10/v0.5.11 X-Oxe-Mode: fast|turbo
+    let mode_hdr = oxe_mode_header(req.headers());
     let hints = crate::service::Hints {
         snapshot_keep: snapshot_keep(req.headers()),
-        fast_mode: fast_mode_header(req.headers()),
+        fast_mode: mode_hdr == Some("fast"),
     };
     let api_key_hash = access.api_key_hash(req.headers());
     let capacity = body_capacity(
@@ -432,7 +449,7 @@ async fn answer<E: Engine>(
         Ok(b) => b,
         Err(e) => return json_resp(400, &crate::api::error_json(400, &e)),
     };
-    match handle_hints_with_key(
+    match handle_hints_with_key_and_mode(
         st,
         &method,
         &path,
@@ -443,6 +460,7 @@ async fn answer<E: Engine>(
         ephemeral,
         hints,
         api_key_hash,
+        mode_hdr,
     )
     .await
     {

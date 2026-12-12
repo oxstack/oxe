@@ -3,7 +3,10 @@
 //! UTF-8 hold-back, n_probs, timings.
 
 use crate::cache::PrefixCache;
-use crate::engine::{Engine, EngineError, FastMode};
+use crate::engine::{
+    token_lock_tier, Engine, EngineError, FastMode, TOKEN_LOCK_HARD, TOKEN_LOCK_NORMAL,
+    TOKEN_LOCK_TIGHT,
+};
 use crate::sampling::{token_prob, top_probs, Sampler, SamplingParams};
 use std::time::Instant;
 use tokenizer::{StreamDecoder, Token, Tokenizer};
@@ -197,6 +200,132 @@ pub fn collect_strict_tokens(tok: &Tokenizer) -> Vec<u32> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Build the 2-bit packed token lock tier table (`ceil(n_vocab / 4)` bytes, <= 64 KiB for a 256K
+/// vocabulary) once at startup in `<2 ms`.
+///
+/// Packing: 4 tokens per byte, LSB-first (`tier = (table[id >> 2] >> ((id & 3) * 2)) & 0x03`):
+/// - `0` (`TOKEN_LOCK_HARD`): EOG/EOS/special/control tokens, any token containing ASCII digits
+///   `0-9`, operators `=+-*/<>!&|^%~`, structural delimiters `{}[]():;,"'`, or logical/control
+///   keywords `not`/`no`/`never`/`true`/`false`/`null`/`None`/`return`/`break`.
+/// - `1` (`TOKEN_LOCK_TIGHT`): identifiers with `_`, CamelCase, or capitalized tokens.
+/// - `2` (`TOKEN_LOCK_NORMAL`): lowercase prose / whitespace.
+pub fn build_token_lock_tiers(tok: &Tokenizer) -> Vec<u8> {
+    let n_vocab = tok.n_vocab();
+    let mut table = vec![0u8; n_vocab.div_ceil(4)];
+    let strict = collect_strict_tokens(tok);
+    let is_spm = tok.pre_type() == tokenizer::PreType::Spm;
+    let mut buf: Vec<u8> = Vec::with_capacity(64);
+
+    for id in 0..n_vocab as u32 {
+        let tier = if strict.binary_search(&id).is_ok() || tok.is_eog(id) {
+            TOKEN_LOCK_HARD
+        } else {
+            let a = tok.token_attr(id);
+            if (a
+                & (tokenizer::attr::CONTROL
+                    | tokenizer::attr::USER_DEFINED
+                    | tokenizer::attr::UNKNOWN))
+                != 0
+            {
+                TOKEN_LOCK_HARD
+            } else if let Some(raw) = tok.token_text(id) {
+                buf.clear();
+                if (a & tokenizer::attr::NORMAL) != 0 {
+                    if is_spm {
+                        for c in raw.chars() {
+                            if c == '\u{2581}' {
+                                buf.push(b' ');
+                            } else {
+                                let mut tmp = [0u8; 4];
+                                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+                            }
+                        }
+                    } else {
+                        for c in raw.chars() {
+                            if let Some(b) = tokenizer::unicode::cpt_to_byte(c) {
+                                buf.push(b);
+                            } else {
+                                let mut tmp = [0u8; 4];
+                                buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+                            }
+                        }
+                    }
+                } else {
+                    buf.extend_from_slice(raw.as_bytes());
+                }
+                classify_token_piece_tier(&buf)
+            } else {
+                TOKEN_LOCK_NORMAL
+            }
+        };
+        let byte_idx = (id as usize) >> 2;
+        let shift = ((id as usize) & 3) * 2;
+        table[byte_idx] |= (tier & 0x03) << shift;
+    }
+    table
+}
+
+#[inline]
+fn classify_token_piece_tier(piece: &[u8]) -> u8 {
+    let mut has_tight = false;
+    for &b in piece {
+        match b {
+            b'0'..=b'9'
+            | b'='
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'<'
+            | b'>'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'%'
+            | b'~'
+            | b'{'
+            | b'}'
+            | b'['
+            | b']'
+            | b'('
+            | b')'
+            | b':'
+            | b';'
+            | b','
+            | b'"'
+            | b'\'' => return TOKEN_LOCK_HARD,
+            b'_' | b'A'..=b'Z' => has_tight = true,
+            _ => {}
+        }
+    }
+    // Check logical/control keywords (trimmed of leading/trailing ASCII whitespace).
+    let trimmed = piece.trim_ascii();
+    if trimmed.len() <= 6
+        && (trimmed.eq_ignore_ascii_case(b"not")
+            || trimmed.eq_ignore_ascii_case(b"no")
+            || trimmed.eq_ignore_ascii_case(b"never")
+            || trimmed.eq_ignore_ascii_case(b"true")
+            || trimmed.eq_ignore_ascii_case(b"false")
+            || trimmed.eq_ignore_ascii_case(b"null")
+            || trimmed.eq_ignore_ascii_case(b"none")
+            || trimmed.eq_ignore_ascii_case(b"return")
+            || trimmed.eq_ignore_ascii_case(b"break"))
+    {
+        return TOKEN_LOCK_HARD;
+    }
+    if has_tight {
+        TOKEN_LOCK_TIGHT
+    } else {
+        TOKEN_LOCK_NORMAL
+    }
+}
+
+/// Read the 2-bit token lock tier for `id` from a table produced by [`build_token_lock_tiers`].
+pub fn token_lock_tier_of(tiers: &[u8], id: u32) -> u8 {
+    token_lock_tier(tiers, id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -623,7 +752,7 @@ impl WarmFile {
         Some(b[head..].to_vec())
     }
 
-    fn write(&mut self, hint: &[u8]) -> std::io::Result<()> {
+    fn write(&mut self, hint: &[u8], sync_now: bool) -> std::io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         if let Some(d) = self.path.parent() {
@@ -641,8 +770,17 @@ impl WarmFile {
         f.write_all(&(self.identity.len() as u32).to_le_bytes())?;
         f.write_all(self.identity.as_bytes())?;
         f.write_all(hint)?;
-        f.sync_all()?;
-        std::fs::rename(&pending, &self.path)?;
+        if sync_now {
+            f.sync_all()?;
+            std::fs::rename(&pending, &self.path)?;
+        } else {
+            // Rename immediately so the file is visible without stalling `[DONE]` on NVMe fsync;
+            // flush data asynchronously in a background thread.
+            std::fs::rename(&pending, &self.path)?;
+            std::thread::spawn(move || {
+                let _ = f.sync_data();
+            });
+        }
         self.last = Some(Instant::now());
         Ok(())
     }
@@ -797,6 +935,200 @@ fn lineage(
 enum NextRow {
     Logits(Vec<f32>),
     Argmax(u32),
+    /// Exact Leviathan sampled token + its target logits row (for `n_probs` and `trace_logits`).
+    Sampled(u32, Vec<f32>),
+}
+
+/// SplitMix64 uniform `[0.0, 1.0)` draw for exact Leviathan rejection sampling.
+#[inline]
+fn splitmix64_next_f64(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Compute the exact target token probability distribution `p_target` matching
+/// `crate::sampling::Sampler::sample_row` for `temperature > 0.0` (top_k -> top_p -> min_p -> T).
+pub(crate) fn target_distribution(
+    logits: &[f32],
+    p: &crate::sampling::SamplingParams,
+) -> Vec<(u32, f64)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    if p.temperature <= 0.0 {
+        return vec![(crate::sampling::argmax(logits), 1.0)];
+    }
+    let k = if p.top_k <= 0 {
+        logits.len()
+    } else {
+        (p.top_k as usize).min(logits.len())
+    };
+    let mut cand = top_probs(logits, k);
+    if cand.is_empty() {
+        return vec![(crate::sampling::argmax(logits), 1.0)];
+    }
+    let s: f32 = cand.iter().map(|c| c.1).sum();
+    if s > 0.0 && s.is_finite() {
+        for c in cand.iter_mut() {
+            c.1 /= s;
+        }
+    }
+    if p.top_p < 1.0 {
+        let mut acc = 0.0f32;
+        let mut keep = cand.len();
+        for (i, c) in cand.iter().enumerate() {
+            acc += c.1;
+            if acc >= p.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        cand.truncate(keep.max(1));
+    }
+    if p.min_p > 0.0 {
+        let thr = cand[0].1 * p.min_p;
+        cand.retain(|c| c.1 >= thr);
+    }
+    if cand.is_empty() {
+        return vec![(crate::sampling::argmax(logits), 1.0)];
+    }
+    let lg: Vec<f64> = cand
+        .iter()
+        .map(|c| (logits[c.0 as usize] / p.temperature) as f64)
+        .collect();
+    let m = lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let w: Vec<f64> = lg.iter().map(|l| (l - m).exp()).collect();
+    let tot: f64 = w.iter().sum();
+    if !(tot.is_finite() && tot > 0.0) {
+        return vec![(cand[0].0, 1.0)];
+    }
+    cand.iter()
+        .zip(w.iter())
+        .map(|(c, &wi)| (c.0, wi / tot))
+        .collect()
+}
+
+fn sample_from_dist(dist: &[(u32, f64)], rng: &mut u64) -> u32 {
+    let tot: f64 = dist.iter().map(|&(_, p)| p).sum();
+    if !(tot.is_finite() && tot > 0.0) {
+        return dist.first().map_or(0, |&(id, _)| id);
+    }
+    let mut r = splitmix64_next_f64(rng) * tot;
+    for &(id, p) in dist {
+        r -= p;
+        if r <= 0.0 {
+            return id;
+        }
+    }
+    dist.last().map_or(0, |&(id, _)| id)
+}
+
+/// Exact Leviathan et al. (2023) Theorem 1 rejection step:
+/// - Accept `draft_tok` with probability `min(1, p_target(x) / q_draft(x))`.
+/// - On rejection, draw from exact residual distribution `norm(max(0, p_target - q_draft))`.
+///
+/// Returns `(accepted, chosen_token)`.
+pub(crate) fn leviathan_accept_or_resample(
+    p_target: &[(u32, f64)],
+    draft_tok: u32,
+    q_draft: &[f32],
+    rng: &mut u64,
+) -> (bool, u32) {
+    let p_x = p_target
+        .iter()
+        .find(|&&(id, _)| id == draft_tok)
+        .map_or(0.0, |&(_, p)| p);
+    let q_x = q_draft.get(draft_tok as usize).copied().unwrap_or(0.0) as f64;
+    if !(q_x.is_finite() && q_x > 0.0) {
+        let tok = sample_from_dist(p_target, rng);
+        return (tok == draft_tok, tok);
+    }
+    let u = splitmix64_next_f64(rng);
+    if p_x >= q_x || u * q_x < p_x {
+        return (true, draft_tok);
+    }
+    // Rejected: sample from residual distribution norm(max(0, p_target - q_draft)).
+    // Tokens outside `p_target` have p_target = 0 so max(0, 0 - q) = 0; only `p_target` contributes.
+    let mut residual = Vec::with_capacity(p_target.len());
+    let mut tot = 0.0f64;
+    for &(id, pi) in p_target {
+        let qi = q_draft.get(id as usize).copied().unwrap_or(0.0) as f64;
+        let diff = (pi - qi).max(0.0);
+        if diff > 0.0 {
+            residual.push((id, diff));
+            tot += diff;
+        }
+    }
+    if tot.is_finite() && tot > 0.0 {
+        let mut r = splitmix64_next_f64(rng) * tot;
+        for &(id, w) in &residual {
+            r -= w;
+            if r <= 0.0 {
+                return (false, id);
+            }
+        }
+        return (false, residual.last().unwrap().0);
+    }
+    let tok = sample_from_dist(p_target, rng);
+    (tok == draft_tok, tok)
+}
+
+/// Evaluate a speculative batch `(extra, rows, draft_probs)` using exact Leviathan rejection
+/// sampling. Returns `(first_row, first_tok, spec_q)` with `spec_q.len() == extra.len()` so
+/// `engine.n_past() - spec_q.len()` and `spec_rewind(1 + spec_used)` stay exact on early stop,
+/// EOG, cancel, or rejection.
+fn leviathan_verify_batch(
+    extra: Vec<u32>,
+    rows: Vec<Vec<f32>>,
+    draft_probs: Vec<Vec<f32>>,
+    p: &crate::sampling::SamplingParams,
+    rng: &mut u64,
+) -> (
+    Vec<f32>,
+    Option<u32>,
+    std::collections::VecDeque<(u32, NextRow)>,
+) {
+    let k = extra.len();
+    if k == 0 || rows.len() != k + 1 || draft_probs.len() != k {
+        let mut row_iter = rows.into_iter();
+        let first_row = row_iter.next().expect("decode_spec_probs returned no rows");
+        let sq = extra
+            .into_iter()
+            .zip(row_iter.map(NextRow::Logits))
+            .collect();
+        return (first_row, None, sq);
+    }
+    let mut chosen = Vec::with_capacity(k);
+    let mut all_accepted = true;
+    for i in 0..k {
+        let p_target = target_distribution(&rows[i], p);
+        let (acc, tok) = leviathan_accept_or_resample(&p_target, extra[i], &draft_probs[i], rng);
+        chosen.push(tok);
+        if !acc && tok != extra[i] {
+            all_accepted = false;
+            break;
+        }
+    }
+    let mut row_iter = rows.into_iter();
+    let first_row = row_iter.next().unwrap();
+    let first_tok = Some(chosen[0]);
+    let mut sq = std::collections::VecDeque::with_capacity(k);
+    for (i, d_tok) in extra.into_iter().enumerate() {
+        let next_row = row_iter.next().unwrap();
+        let entry = if i + 1 < chosen.len() {
+            NextRow::Sampled(chosen[i + 1], next_row)
+        } else if i + 1 == k && all_accepted {
+            NextRow::Logits(next_row)
+        } else {
+            NextRow::Argmax(0)
+        };
+        sq.push_back((d_tok, entry));
+    }
+    (first_row, first_tok, sq)
 }
 
 /// OXE_TIMING_DIAG per-request split of the decode loop (ms).
@@ -967,7 +1299,7 @@ impl<E: Engine> Worker<E> {
         let Some(hint) = self.engine.warm_hint() else {
             return false;
         };
-        match wf.write(&hint) {
+        match wf.write(&hint, force) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("oxe-server: warm file write failed: {e}");
@@ -1203,12 +1535,25 @@ impl<E: Engine> Worker<E> {
     /// sources of equal depth the cheapest estimated restore (bytes at the source's throughput),
     /// then the segmented store. Only sources deeper than `n_cached` (what the live / RAM state
     /// gives) are listed. Pure: no engine or store state changes.
+    #[cfg(test)]
     pub(crate) fn plan_restore(&self, prompt: &[Token], n_cached: usize) -> Vec<RestoreSrc> {
+        self.plan_restore_with_state(prompt, n_cached).0
+    }
+
+    /// Like [`Worker::plan_restore`], also returning the already-computed `StateStore::lookup`
+    /// [`crate::state_store::Plan`] so `load_states_with_plan` does not recompute the
+    /// SHA-256 token chain a second time.
+    fn plan_restore_with_state(
+        &self,
+        prompt: &[Token],
+        n_cached: usize,
+    ) -> (Vec<RestoreSrc>, Option<crate::state_store::Plan>) {
         let lim = prompt.len() - 1;
         let rb = self.engine.kv_row_bytes().max(1) as f64;
         let restore =
             |pos: usize, fixed: u64, bps: f64| ((pos as f64) * rb + fixed as f64) / bps * 1e3;
         let mut c: Vec<(usize, f64, u8, RestoreSrc)> = Vec::new();
+        let mut state_plan = None;
         if let Some(st) = self
             .states
             .as_ref()
@@ -1221,6 +1566,7 @@ impl<E: Engine> Worker<E> {
                     0,
                     RestoreSrc::State,
                 ));
+                state_plan = Some(pl);
             }
         }
         for (src, store, rank) in [
@@ -1235,17 +1581,19 @@ impl<E: Engine> Worker<E> {
             }
         }
         c.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
-        c.into_iter().map(|x| x.3).collect()
+        (c.into_iter().map(|x| x.3).collect(), state_plan)
     }
 
     /// CACHE-PERFECT P2: restore the deepest stored snapshot of `prompt` that beats `n_cached`
-    /// (blocks + snapshot, verified); returns the new n_cached. A bad file is dropped and the next
-    /// best one is tried once; after a failed load the engine starts cold (never a wrong state).
-    fn load_states(
+    /// (blocks + snapshot, verified); returns the new n_cached. Reuses `initial_plan` computed by
+    /// `plan_restore_with_state` on the first attempt to avoid duplicate SHA-256 chain hashing; a
+    /// bad file is dropped and the next best one is looked up and tried once.
+    fn load_states_with_plan(
         &mut self,
         prompt: &[Token],
         mut n_cached: usize,
         sam_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+        mut initial_plan: Option<crate::state_store::Plan>,
     ) -> usize {
         if self.engine.kv_row_bytes() == 0 || self.states.as_ref().is_none_or(|s| s.budget == 0) {
             return n_cached;
@@ -1253,7 +1601,11 @@ impl<E: Engine> Worker<E> {
         let lim = prompt.len() - 1;
         for _ in 0..2 {
             let st = self.states.as_mut().unwrap();
-            let Some(plan) = st.lookup(prompt, lim, n_cached) else {
+            let Some(plan) = initial_plan
+                .take()
+                .filter(|p| p.snap.pos > n_cached && p.snap.pos <= lim)
+                .or_else(|| st.lookup(prompt, lim, n_cached))
+            else {
                 return n_cached;
             };
             match st.load(&mut self.engine, &plan) {
@@ -2397,11 +2749,16 @@ impl<E: Engine> Worker<E> {
             // segmented store's deepest snapshot, the legacy session cache, the prefix store) is
             // priced as restore time + recompute of what is left; the cheapest one is restored. A
             // failed restore falls back to the next candidate.
-            let order = self.plan_restore(prompt, n_cached);
+            let (order, mut state_plan) = self.plan_restore_with_state(prompt, n_cached);
             for src in order {
                 let before = n_cached;
                 n_cached = match src {
-                    RestoreSrc::State => self.load_states(prompt, n_cached, p.sam_scope.as_ref()),
+                    RestoreSrc::State => self.load_states_with_plan(
+                        prompt,
+                        n_cached,
+                        p.sam_scope.as_ref(),
+                        state_plan.take(),
+                    ),
                     RestoreSrc::Session => {
                         self.load_stored(true, prompt, n_cached, p.sam_scope.as_ref())
                     }
@@ -3243,6 +3600,17 @@ impl<E: Engine> Worker<E> {
             spec_q: Default::default(),
             spec_used: 0,
             sampler: Sampler::new(p.sampling.clone()),
+            leviathan_rng: {
+                let s = if p.sampling.seed == 0xFFFF_FFFF || p.sampling.seed == u64::MAX {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(1)
+                } else {
+                    p.sampling.seed
+                };
+                s ^ 0xD1B5_4A32_D192_ED03
+            },
             dec: StreamDecoder::default(),
             generated: String::new(),
             n_sent: 0,
@@ -3359,8 +3727,8 @@ impl<E: Engine> Worker<E> {
             run.generated.push_str(&run.dec.push(&piece));
             let incomplete = run.dec.has_pending();
             let mut has_next = true;
+            let mut send = true;
             if !incomplete {
-                let mut send = true;
                 if let Some((pos, w)) =
                     find_stop_full(&run.generated, run.n_sent.min(run.generated.len()), &p.stop)
                 {
@@ -3371,6 +3739,40 @@ impl<E: Engine> Worker<E> {
                 } else if !is_eog && ends_with_partial_stop(&run.generated[run.n_sent..], &p.stop) {
                     send = false;
                 }
+            }
+            if has_next && self.engine.n_past() - run.spec_q.len() + 1 >= n_ctx {
+                run.stop = StopType::Limit;
+                run.truncated = true;
+                has_next = false;
+            }
+            if has_next && is_eog {
+                run.stop = StopType::Eos;
+                has_next = false;
+            }
+            if has_next && self.repeat_watchdog > 0 {
+                if let Some(l) = repeat_loop(&run.tokens, self.repeat_watchdog) {
+                    eprintln!("oxe-server: repetition watchdog: period-{l} loop over the last {} tokens at {} generated; stopping (finish_reason length)", (4 * l).max(16), run.n_decoded);
+                    run.stop = StopType::Limit;
+                    has_next = false;
+                }
+            }
+            if has_next && p.n_predict >= 0 && run.n_decoded as i64 >= p.n_predict {
+                run.stop = StopType::Limit;
+                has_next = false;
+            }
+            // SAM-15 burst coalescing: when `spec_q` already has a verified match for `t`,
+            // accumulate consecutive verified tokens into `run.generated[run.n_sent..]` and emit
+            // one `Partial` per verify step (never delaying token #1, stop strings, EOG, logprobs,
+            // limits, cancellation, or split UTF-8 boundaries).
+            let coalesce_more = !incomplete
+                && has_next
+                && send
+                && p.n_probs == 0
+                && run.n_decoded > 1
+                && !p.cancelled()
+                && run.spec_q.front().is_some_and(|&(want, _)| want == t);
+            let flush_incomplete_end = incomplete && !has_next && run.n_sent < run.generated.len();
+            if (!incomplete && !coalesce_more) || flush_incomplete_end {
                 let text = if send {
                     let s = run.generated[run.n_sent.min(run.generated.len())..].to_string();
                     run.n_sent = run.generated.len();
@@ -3402,26 +3804,6 @@ impl<E: Engine> Worker<E> {
                     return Err(GenError::Cancelled);
                 }
             }
-            if has_next && self.engine.n_past() - run.spec_q.len() + 1 >= n_ctx {
-                run.stop = StopType::Limit;
-                run.truncated = true;
-                has_next = false;
-            }
-            if has_next && is_eog {
-                run.stop = StopType::Eos;
-                has_next = false;
-            }
-            if has_next && self.repeat_watchdog > 0 {
-                if let Some(l) = repeat_loop(&run.tokens, self.repeat_watchdog) {
-                    eprintln!("oxe-server: repetition watchdog: period-{l} loop over the last {} tokens at {} generated; stopping (finish_reason length)", (4 * l).max(16), run.n_decoded);
-                    run.stop = StopType::Limit;
-                    has_next = false;
-                }
-            }
-            if has_next && p.n_predict >= 0 && run.n_decoded as i64 >= p.n_predict {
-                run.stop = StopType::Limit;
-                has_next = false;
-            }
             if !has_next {
                 return Ok(true);
             }
@@ -3434,6 +3816,10 @@ impl<E: Engine> Worker<E> {
                     match row {
                         NextRow::Logits(r) => run.logits = r,
                         NextRow::Argmax(g) => run.next_tok = Some(g),
+                        NextRow::Sampled(g, r) => {
+                            run.logits = r;
+                            run.next_tok = Some(g);
+                        }
                     }
                 }
                 popped => {
@@ -3467,48 +3853,80 @@ impl<E: Engine> Worker<E> {
                         run.cur_depth = depth;
                     }
                     let drafted0 = self.engine.spec_counters().0;
-                    let spec = if run.spec_ok && popped.is_none() && depth > 0 {
-                        if run.fast {
-                            self.engine.decode_spec_argmax(t)?.map(|(e, g)| {
-                                (e, g.into_iter().map(NextRow::Argmax).collect::<Vec<_>>())
-                            })
-                        } else {
-                            self.engine.decode_spec(t)?.map(|(e, r)| {
-                                (e, r.into_iter().map(NextRow::Logits).collect::<Vec<_>>())
-                            })
-                        }
+                    let spec_probs = if !run.greedy
+                        && run.spec_ok
+                        && popped.is_none()
+                        && depth > 0
+                        && !p.sampling.adjusts_logits()
+                    {
+                        self.engine.decode_spec_probs(t)?
                     } else {
                         None
                     };
-                    match spec {
-                        Some((extra, rows)) => {
-                            let mut rows = rows.into_iter();
-                            match rows.next().expect("decode_spec returned no rows") {
-                                NextRow::Logits(r) => run.logits = r,
-                                NextRow::Argmax(g) => run.next_tok = Some(g),
-                            }
-                            run.spec_q = extra.into_iter().zip(rows).collect();
-                            run.spec_used = 0;
-                            run.last_drafted =
-                                self.engine.spec_counters().0.saturating_sub(drafted0);
-                            if diag {
-                                run.dg.engine(lap(&mut run.tk), run.n_decoded);
-                            }
+                    if let Some((extra, rows, draft_probs)) = spec_probs {
+                        let (first_row, first_tok, sq) = leviathan_verify_batch(
+                            extra,
+                            rows,
+                            draft_probs,
+                            &p.sampling,
+                            &mut run.leviathan_rng,
+                        );
+                        run.logits = first_row;
+                        run.next_tok = first_tok;
+                        run.spec_q = sq;
+                        run.spec_used = 0;
+                        run.last_drafted = self.engine.spec_counters().0.saturating_sub(drafted0);
+                        if diag {
+                            run.dg.engine(lap(&mut run.tk), run.n_decoded);
                         }
-                        None if run.fast => {
-                            run.next_tok = Some(self.engine.decode_argmax(t)?);
-                            if diag {
-                                run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                    } else {
+                        let spec = if run.spec_ok && popped.is_none() && depth > 0 {
+                            if run.fast {
+                                self.engine.decode_spec_argmax(t)?.map(|(e, g)| {
+                                    (e, g.into_iter().map(NextRow::Argmax).collect::<Vec<_>>())
+                                })
+                            } else {
+                                self.engine.decode_spec(t)?.map(|(e, r)| {
+                                    (e, r.into_iter().map(NextRow::Logits).collect::<Vec<_>>())
+                                })
                             }
-                        }
-                        None => {
-                            let row = self.engine.decode(t)?;
-                            if diag {
-                                run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                        } else {
+                            None
+                        };
+                        match spec {
+                            Some((extra, rows)) => {
+                                let mut rows = rows.into_iter();
+                                match rows.next().expect("decode_spec returned no rows") {
+                                    NextRow::Logits(r) => run.logits = r,
+                                    NextRow::Argmax(g) => run.next_tok = Some(g),
+                                    NextRow::Sampled(g, r) => {
+                                        run.logits = r;
+                                        run.next_tok = Some(g);
+                                    }
+                                }
+                                run.spec_q = extra.into_iter().zip(rows).collect();
+                                run.spec_used = 0;
+                                run.last_drafted =
+                                    self.engine.spec_counters().0.saturating_sub(drafted0);
+                                if diag {
+                                    run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                                }
                             }
-                            run.logits = row.to_vec();
-                            if diag {
-                                run.dg.copy_ms += lap(&mut run.tk);
+                            None if run.fast => {
+                                run.next_tok = Some(self.engine.decode_argmax(t)?);
+                                if diag {
+                                    run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                                }
+                            }
+                            None => {
+                                let row = self.engine.decode(t)?;
+                                if diag {
+                                    run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                                }
+                                run.logits = row.to_vec();
+                                if diag {
+                                    run.dg.copy_ms += lap(&mut run.tk);
+                                }
                             }
                         }
                     }
@@ -3695,6 +4113,7 @@ pub struct GenRun {
     spec_q: std::collections::VecDeque<(u32, NextRow)>,
     spec_used: usize,
     sampler: Sampler,
+    leviathan_rng: u64,
     dec: StreamDecoder,
     generated: String,
     n_sent: usize,
@@ -4077,5 +4496,499 @@ mod v055_ttft_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v0.5.11: rigorous 50,000-trial statistical verification that exact Leviathan rejection
+    /// sampling (`decode_spec_probs`) preserves the exact target distribution at `T = 0.7` and
+    /// `T = 1.0` even when the draft model distribution `q_draft` is heavily biased/mismatched!
+    #[test]
+    fn leviathan_rejection_sampling_preserves_exact_target_distribution_t07_and_t10() {
+        use crate::engine::Engine;
+        use crate::sampling::SamplingParams;
+        use crate::tests_hotfix::synthetic_tokenizer;
+
+        struct LeviathanStub {
+            n_vocab: usize,
+            target_logits: Vec<f32>,
+            q_draft: Vec<f32>,
+            tokens: Vec<u32>,
+            before: Vec<u32>,
+            appended: Vec<u32>,
+            rng: u64,
+            drafted: u64,
+            spec_calls: usize,
+            rewinds: usize,
+        }
+
+        impl LeviathanStub {
+            fn draw_q(&mut self) -> u32 {
+                let mut r = splitmix64_next_f64(&mut self.rng);
+                for (id, &q) in self.q_draft.iter().enumerate() {
+                    r -= q as f64;
+                    if r <= 0.0 {
+                        return id as u32;
+                    }
+                }
+                15
+            }
+        }
+
+        impl Engine for LeviathanStub {
+            type Snapshot = Vec<u32>;
+            fn n_ctx(&self) -> usize {
+                1024
+            }
+            fn n_vocab(&self) -> usize {
+                self.n_vocab
+            }
+            fn n_past(&self) -> usize {
+                self.tokens.len()
+            }
+            fn reset(&mut self) {
+                self.tokens.clear();
+            }
+            fn prefill(&mut self, t: &[u32]) -> crate::engine::Result<&[f32]> {
+                self.tokens.extend_from_slice(t);
+                Ok(&self.target_logits)
+            }
+            fn decode(&mut self, t: u32) -> crate::engine::Result<&[f32]> {
+                self.tokens.push(t);
+                Ok(&self.target_logits)
+            }
+            fn snapshot(&mut self) -> crate::engine::Result<Vec<u32>> {
+                Ok(self.tokens.clone())
+            }
+            fn restore(&mut self, s: &Vec<u32>) -> crate::engine::Result<()> {
+                self.tokens = s.clone();
+                Ok(())
+            }
+            fn spec_counters(&self) -> (u64, u64) {
+                (self.drafted, 0)
+            }
+            fn decode_spec_probs(
+                &mut self,
+                t: u32,
+            ) -> crate::engine::Result<Option<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<f32>>)>>
+            {
+                self.spec_calls += 1;
+                self.before = self.tokens.clone();
+                self.tokens.push(t);
+                self.appended = vec![t];
+                let mut extra = Vec::with_capacity(3);
+                let mut rows = vec![self.target_logits.clone()];
+                let mut probs = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    let d = self.draw_q();
+                    extra.push(d);
+                    self.tokens.push(d);
+                    self.appended.push(d);
+                    rows.push(self.target_logits.clone());
+                    probs.push(self.q_draft.clone());
+                    self.drafted += 1;
+                }
+                Ok(Some((extra, rows, probs)))
+            }
+            fn spec_rewind(&mut self, keep: usize) -> crate::engine::Result<()> {
+                self.rewinds += 1;
+                self.tokens = self.before.clone();
+                self.tokens.extend_from_slice(&self.appended[..keep]);
+                Ok(())
+            }
+        }
+
+        let tok = synthetic_tokenizer();
+        let n_vocab = tok.n_vocab();
+        let mut target_logits = vec![-100.0f32; n_vocab];
+        let active_logits = [2.4f32, 1.9, 1.5, 1.1, 0.7, 0.3];
+        for (i, &lg) in active_logits.iter().enumerate() {
+            target_logits[10 + i] = lg;
+        }
+        // Deliberately mismatched draft distribution `q_draft` so low-prob target tokens are
+        // over-drafted and rejected frequently, exercising exact residual resampling.
+        let mut q_draft = vec![0.0f32; n_vocab];
+        let q_weights = [0.05f32, 0.08, 0.12, 0.20, 0.25, 0.30];
+        for (i, &qw) in q_weights.iter().enumerate() {
+            q_draft[10 + i] = qw;
+        }
+
+        for &temp in &[0.7f32, 1.0f32] {
+            let sp = SamplingParams {
+                temperature: temp,
+                top_k: 6,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: if temp < 0.8 { 0x517cc1b7 } else { 0x9e3779b9 },
+                ..Default::default()
+            };
+            let expected = target_distribution(&target_logits, &sp);
+            assert_eq!(expected.len(), 6);
+
+            let eng = LeviathanStub {
+                n_vocab,
+                target_logits: target_logits.clone(),
+                q_draft: q_draft.clone(),
+                tokens: Vec::new(),
+                before: Vec::new(),
+                appended: Vec::new(),
+                rng: 0x1234_5678_9abc_def0 ^ (temp.to_bits() as u64),
+                drafted: 0,
+                spec_calls: 0,
+                rewinds: 0,
+            };
+            let mut w = Worker::new(eng, 4);
+            w.mtp_sampled = true;
+
+            let mut counts = [0u64; 6];
+            let total_trials = 50_000usize;
+            let per_gen = 250usize;
+            let n_gens = total_trials / per_gen;
+            let prompt = vec![20u32, 21, 22];
+            for g in 0..n_gens {
+                w.cache.reset(&mut w.engine);
+                let gp = GenParams {
+                    n_predict: per_gen as i64,
+                    ignore_eos: true,
+                    cache_prompt: false,
+                    sampling: SamplingParams {
+                        seed: sp.seed.wrapping_add(g as u64 * 1337),
+                        ..sp.clone()
+                    },
+                    ..Default::default()
+                };
+                let r = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+                assert_eq!(r.tokens.len(), per_gen);
+                assert_eq!(w.engine.n_past(), w.cache.tokens.len());
+                for &t in &r.tokens {
+                    let idx = (t as usize)
+                        .checked_sub(10)
+                        .filter(|&k| k < 6)
+                        .expect("token outside support");
+                    counts[idx] += 1;
+                }
+            }
+
+            assert!(
+                w.engine.spec_calls > 1000 && w.engine.rewinds > 1000,
+                "T={temp}: both speculation ({}) and Leviathan rewinds ({}) must execute heavily",
+                w.engine.spec_calls,
+                w.engine.rewinds
+            );
+
+            let n = total_trials as f64;
+            let mut tv = 0.0f64;
+            let mut chi2 = 0.0f64;
+            for (i, &(_, p_exp)) in expected.iter().enumerate() {
+                let obs = counts[i] as f64;
+                let exp_c = p_exp * n;
+                tv += 0.5 * ((obs / n) - p_exp).abs();
+                chi2 += (obs - exp_c).powi(2) / exp_c;
+            }
+            assert!(
+                tv < 0.01,
+                "T={temp}: TV distance {tv:.5} too high (counts={counts:?}, expected={expected:?})"
+            );
+            assert!(
+                chi2 < 20.52,
+                "T={temp}: chi-square {chi2:.3} exceeds 99.9% critical value 20.52 (counts={counts:?}, expected={expected:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn token_lock_tiers_classifies_hard_tight_normal_and_fits_64kib() {
+        use crate::engine::{TOKEN_LOCK_HARD, TOKEN_LOCK_NORMAL, TOKEN_LOCK_TIGHT};
+        use crate::tests_hotfix::synthetic_tokenizer;
+
+        let tok = synthetic_tokenizer();
+        let tiers = build_token_lock_tiers(&tok);
+        assert_eq!(tiers.len(), tok.n_vocab().div_ceil(4));
+        assert!(tiers.len() <= 65536);
+
+        assert_eq!(
+            token_lock_tier_of(&tiers, tok.eos.unwrap()),
+            TOKEN_LOCK_HARD
+        );
+
+        for hard in [
+            b"0".as_slice(),
+            b"a9",
+            b" =",
+            b"+",
+            b"-",
+            b"*",
+            b"/",
+            b"<>",
+            b"!=",
+            b"&&",
+            b"|",
+            b"^",
+            b"%",
+            b"~",
+            b"{",
+            b"}",
+            b"[",
+            b"]",
+            b"(",
+            b")",
+            b":",
+            b";",
+            b",",
+            b"\"",
+            b"'",
+            b" not",
+            b"no",
+            b"never",
+            b"true",
+            b"false",
+            b"null",
+            b"None",
+            b" return",
+            b"break",
+        ] {
+            assert_eq!(
+                classify_token_piece_tier(hard),
+                TOKEN_LOCK_HARD,
+                "expected HARD_LOCK for {:?}",
+                String::from_utf8_lossy(hard)
+            );
+        }
+        for tight in [
+            b"Hello".as_slice(),
+            b" fooBar",
+            b"snake_case",
+            b"_priv",
+            b"API",
+        ] {
+            assert_eq!(
+                classify_token_piece_tier(tight),
+                TOKEN_LOCK_TIGHT,
+                "expected TIGHT for {:?}",
+                String::from_utf8_lossy(tight)
+            );
+        }
+        for normal in [b"hello".as_slice(), b" the", b" ", b"\n", b"world"] {
+            assert_eq!(
+                classify_token_piece_tier(normal),
+                TOKEN_LOCK_NORMAL,
+                "expected NORMAL for {:?}",
+                String::from_utf8_lossy(normal)
+            );
+        }
+    }
+
+    #[test]
+    fn sam15_burst_coalescing_reduces_emits_while_preserving_exact_text_and_stops() {
+        use crate::engine::{Engine, StubEngine, StubSnapshot};
+        use crate::tests_hotfix::synthetic_tokenizer;
+
+        struct BurstSpec {
+            inner: StubEngine,
+            depth: usize,
+            before: Option<StubSnapshot>,
+            appended: Vec<u32>,
+        }
+        impl Engine for BurstSpec {
+            type Snapshot = StubSnapshot;
+            fn n_ctx(&self) -> usize {
+                self.inner.n_ctx()
+            }
+            fn n_vocab(&self) -> usize {
+                self.inner.n_vocab()
+            }
+            fn n_past(&self) -> usize {
+                self.inner.n_past()
+            }
+            fn reset(&mut self) {
+                self.inner.reset()
+            }
+            fn prefill(&mut self, t: &[u32]) -> crate::engine::Result<&[f32]> {
+                self.inner.prefill(t)
+            }
+            fn decode(&mut self, t: u32) -> crate::engine::Result<&[f32]> {
+                self.inner.decode(t)
+            }
+            fn snapshot(&mut self) -> crate::engine::Result<StubSnapshot> {
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, s: &StubSnapshot) -> crate::engine::Result<()> {
+                self.inner.restore(s)
+            }
+            fn decode_spec(
+                &mut self,
+                t: u32,
+            ) -> crate::engine::Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+                self.before = Some(self.inner.snapshot()?);
+                let mut rows = vec![self.inner.decode(t)?.to_vec()];
+                let mut extra = Vec::new();
+                self.appended = vec![t];
+                while extra.len() < self.depth && self.inner.n_past() + 1 < self.inner.n_ctx {
+                    let d = crate::sampling::argmax(rows.last().unwrap());
+                    rows.push(self.inner.decode(d)?.to_vec());
+                    extra.push(d);
+                    self.appended.push(d);
+                }
+                Ok(Some((extra, rows)))
+            }
+            fn spec_rewind(&mut self, keep: usize) -> crate::engine::Result<()> {
+                let s = self.before.take().unwrap();
+                self.inner.restore(&s)?;
+                for &t in &self.appended[..keep] {
+                    self.inner.decode(t)?;
+                }
+                Ok(())
+            }
+        }
+
+        let tok = synthetic_tokenizer();
+        let script = tok.encode("abcdefghijklmnopqrstuvwx", false, false);
+        let prompt = tok.encode("hello", false, false);
+
+        let mut plain = Worker::new(
+            StubEngine::new(1024, tok.n_vocab(), tok.eos.unwrap(), script.clone()),
+            4,
+        );
+        let mut gp = greedy();
+        gp.n_predict = 24;
+        let mut plain_text = String::new();
+        let mut plain_emits = 0usize;
+        let r_plain = plain
+            .generate(&tok, &prompt, &gp, &mut |p| {
+                plain_text.push_str(&p.text);
+                plain_emits += 1;
+                true
+            })
+            .unwrap();
+
+        let mut spec = Worker::new(
+            BurstSpec {
+                inner: StubEngine::new(1024, tok.n_vocab(), tok.eos.unwrap(), script.clone()),
+                depth: 4,
+                before: None,
+                appended: Vec::new(),
+            },
+            4,
+        );
+        let mut spec_text = String::new();
+        let mut spec_emits = 0usize;
+        let mut first_n_decoded = 0usize;
+        let r_spec = spec
+            .generate(&tok, &prompt, &gp, &mut |p| {
+                if spec_emits == 0 {
+                    first_n_decoded = p.n_decoded;
+                }
+                spec_text.push_str(&p.text);
+                spec_emits += 1;
+                true
+            })
+            .unwrap();
+
+        assert_eq!(
+            first_n_decoded, 1,
+            "token #1 must emit immediately for TTFT"
+        );
+        assert_eq!(r_spec.tokens, r_plain.tokens);
+        assert_eq!(r_spec.text, r_plain.text);
+        assert_eq!(spec_text, plain_text);
+        assert!(
+            spec_emits < plain_emits / 2,
+            "expected burst coalescing to cut emits from {plain_emits} by >2x, got {spec_emits}"
+        );
+
+        let mut gp_stop = greedy();
+        gp_stop.n_predict = 24;
+        gp_stop.stop = vec!["mno".to_string()];
+        let mut stop_text = String::new();
+        let r_stop = spec
+            .generate(&tok, &prompt, &gp_stop, &mut |p| {
+                stop_text.push_str(&p.text);
+                true
+            })
+            .unwrap();
+        assert_eq!(r_stop.stop, StopType::Word);
+        assert_eq!(r_stop.stopping_word, "mno");
+        assert_eq!(r_stop.text, "abcdefghijkl");
+        assert_eq!(stop_text, "abcdefghijkl");
+
+        let mut gp_lp = greedy();
+        gp_lp.n_predict = 12;
+        gp_lp.n_probs = 2;
+        let mut lp_emits = 0usize;
+        let r_lp = spec
+            .generate(&tok, &prompt, &gp_lp, &mut |p| {
+                assert_eq!(p.probs.len(), 1);
+                lp_emits += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(lp_emits, r_lp.n_decoded);
+    }
+
+    #[test]
+    fn fast_config_and_turbo_mode_defaults_and_kv_isolation() {
+        use crate::engine::{FastConfig, FastMode, StubEngine};
+        use crate::tests_hotfix::synthetic_tokenizer;
+
+        let fc = FastConfig::default_near_lossless();
+        assert_eq!(fc.relax_delta, 0.80);
+        assert_eq!(fc.gap_lock, 2.5);
+        assert_eq!(fc.moe_prune_tau, 0.035);
+        assert_eq!(fc.moe_prune_tau_solo, 0.075);
+        assert_eq!(fc.moe_min_k, 0);
+        assert_eq!(fc.moe_edge_first, 3);
+        assert_eq!(fc.moe_edge_last, 2);
+        assert_eq!(fc.qsa_top_k, 512);
+        assert_eq!(fc.fattn_mid_chunks, 2);
+        assert_eq!(fc.fast_vocab_cap, 12288);
+        assert!(fc.loop1_cascade);
+        assert!(!fc.loop1_deferred);
+        assert!(!fc.npu_verify);
+        assert!(!fc.turbo);
+
+        let tc = FastConfig::default_turbo();
+        assert_eq!(tc.relax_delta, 1.20);
+        assert_eq!(tc.gap_lock, 3.5);
+        assert_eq!(tc.moe_prune_tau, 0.05);
+        assert_eq!(tc.moe_prune_tau_solo, 0.10);
+        assert_eq!(tc.moe_min_k, 0);
+        assert_eq!(tc.moe_edge_first, 2);
+        assert_eq!(tc.moe_edge_last, 1);
+        assert_eq!(tc.qsa_top_k, 256);
+        assert_eq!(tc.fattn_mid_chunks, 1);
+        assert_eq!(tc.fast_vocab_cap, 12288);
+        assert!(tc.loop1_cascade);
+        assert!(tc.loop1_deferred);
+        assert!(!tc.npu_verify);
+        assert!(tc.turbo);
+
+        let m_turbo = FastMode::Turbo(tc);
+        assert!(m_turbo.is_fast());
+        assert!(m_turbo.is_turbo());
+        assert_eq!(m_turbo.as_str(), "turbo");
+
+        let tok = synthetic_tokenizer();
+        let eng = StubEngine::new(2048, tok.n_vocab(), tok.eos.unwrap(), vec![20, 21, 22, 23]);
+        let mut w = Worker::new(eng, 8);
+        let prompt1: Vec<u32> = (30..60).collect();
+        let mut gp_turbo = greedy();
+        gp_turbo.n_predict = 4;
+        gp_turbo.fast_mode = m_turbo;
+        let r1 = w
+            .generate(&tok, &prompt1, &gp_turbo, &mut |_| true)
+            .unwrap();
+        assert_eq!(r1.timings.mode, "turbo");
+        assert_eq!(w.cache.fast_taint_pos, Some(prompt1.len()));
+
+        let mut prompt2 = prompt1.clone();
+        prompt2.extend_from_slice(&r1.tokens[..3]);
+        prompt2.push(70);
+        let mut gp_strict = greedy();
+        gp_strict.n_predict = 2;
+        gp_strict.fast_mode = FastMode::Strict;
+        let r2 = w
+            .generate(&tok, &prompt2, &gp_strict, &mut |_| true)
+            .unwrap();
+        assert_eq!(r2.timings.mode, "strict");
+        assert_eq!(r2.timings.cache_n, prompt1.len());
+        assert_eq!(w.cache.fast_taint_pos, None);
     }
 }

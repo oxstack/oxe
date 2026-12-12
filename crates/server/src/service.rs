@@ -11,6 +11,21 @@ use std::sync::{Arc, Mutex};
 use tokenizer::{Token, Tokenizer};
 use tokio::sync::mpsc;
 
+/// Maximum cached turn-prefix tokenization entries in [`State::tok_cut_cache`].
+const TOK_CUT_CACHE_CAP: usize = 4;
+/// Maximum prompt byte length cached in [`State::tok_cut_cache`].
+const TOK_CUT_CACHE_MAX_BYTES: usize = 4 << 20;
+
+/// Cached `(rendered_text, tokens, cut_byte_offsets_and_tok_indices)` entry so multi-turn chat
+/// prompts reuse the exact tokenized prefix up to the deepest matching `<|im_start|>` boundary
+/// and tokenize only the newly appended turn.
+struct TokenCutCacheEntry {
+    text: String,
+    add_special: bool,
+    tokens: Vec<Token>,
+    cuts: Vec<(usize, Option<usize>)>,
+}
+
 pub struct Config {
     pub model_name: String,
     /// Optional `:fast` alias advertised side-by-side in `/v1/models` on the same loaded engine.
@@ -89,6 +104,12 @@ pub struct State<E: Engine> {
     pub diag: crate::generate::DiagKnobs,
     /// v0.5.4: tenant-scoped cross-turn Suffix Automaton LRU (`workspace_sam.rs`; `OXE_WORKSPACE_SAM`)
     pub workspace_sam: Arc<crate::workspace_sam::WorkspaceSamStore>,
+    /// v0.5.11: optional `:turbo` model alias advertised side-by-side in `/v1/models` on the same
+    /// loaded engine (`--turbo-alias`).
+    pub turbo_alias: Option<String>,
+    /// v0.5.11: 4-entry LRU cache of `(rendered_text, tokens, cut_offsets -> tok_indices)` so
+    /// multi-turn prompts reuse exact tokenized prefixes up to the deepest matching `<|im_start|>`.
+    tok_cut_cache: Mutex<Vec<TokenCutCacheEntry>>,
 }
 
 /// One unit of [`State::work`] (dropped = done with the worker).
@@ -114,6 +135,8 @@ impl<E: Engine> State<E> {
     pub fn new(cfg: Config, tok: Tokenizer, mut worker: Worker<E>) -> Result<State<E>, String> {
         let strict_tokens = crate::generate::collect_strict_tokens(&tok);
         worker.engine.set_strict_tokens(&strict_tokens);
+        let lock_tiers = crate::generate::build_token_lock_tiers(&tok);
+        worker.engine.set_token_lock_tiers(&lock_tiers);
         let bos = tok
             .bos
             .and_then(|t| tok.token_text(t))
@@ -191,7 +214,14 @@ impl<E: Engine> State<E> {
             work: Default::default(),
             fair: crate::fair::Fair::from_env(),
             workspace_sam: Arc::new(crate::workspace_sam::WorkspaceSamStore::from_env()),
+            turbo_alias: None,
+            tok_cut_cache: Mutex::new(Vec::with_capacity(TOK_CUT_CACHE_CAP)),
         })
+    }
+
+    /// Configure an optional `:turbo` alias advertised alongside the strict and `:fast` models.
+    pub fn set_turbo_alias(&mut self, alias: Option<String>) {
+        self.turbo_alias = alias.filter(|a| !a.trim().is_empty());
     }
 
     /// Build a tenant-scoped `WorkspaceSam` handle for this request, or `None` when `ephemeral`
@@ -275,23 +305,50 @@ impl<E: Engine> State<E> {
             .filter(|fa| !fa.is_empty() && *fa != self.cfg.model_name)
     }
 
-    /// Resolve per-request `(fast_mode, echoed_model)` from `body["model"]`, `body["oxe_fast"]`,
-    /// and the `X-Oxe-Mode: fast` HTTP header.
-    fn resolve_request_mode(&self, body: &Json, header_fast: bool) -> (FastMode, String) {
+    fn active_turbo_alias(&self) -> Option<&str> {
+        self.turbo_alias.as_deref().filter(|ta| {
+            !ta.is_empty() && *ta != self.cfg.model_name && Some(*ta) != self.active_fast_alias()
+        })
+    }
+
+    /// Resolve per-request `(fast_mode, echoed_model)` from `body["model"]`, `body["oxe_mode"]`,
+    /// `body["oxe_fast"]`, and the `X-Oxe-Mode` HTTP header (`fast` | `turbo` | `strict`).
+    fn resolve_request_mode(&self, body: &Json, header_mode: Option<&str>) -> (FastMode, String) {
         let req_model = body.get("model").and_then(Json::as_str);
+        let matched_turbo_alias = self
+            .active_turbo_alias()
+            .is_some_and(|ta| req_model == Some(ta));
         let matched_fast_alias = self
             .active_fast_alias()
             .is_some_and(|fa| req_model == Some(fa));
+        let body_mode = body
+            .get("oxe_mode")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let body_fast = body
             .get("oxe_fast")
             .and_then(Json::as_bool)
             .unwrap_or(false);
-        let fast_mode = if matched_fast_alias || body_fast || header_fast {
+        let is_turbo = matched_turbo_alias
+            || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"))
+            || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"));
+        let is_fast = matched_fast_alias
+            || body_fast
+            || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"))
+            || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"));
+        let fast_mode = if is_turbo {
+            FastMode::Turbo(FastConfig::default_turbo())
+        } else if is_fast {
             FastMode::NearLossless(FastConfig::default_near_lossless())
         } else {
             FastMode::Strict
         };
-        let echoed = if matched_fast_alias {
+        let echoed = if matched_turbo_alias {
+            self.active_turbo_alias()
+                .unwrap_or(self.cfg.model_name.as_str())
+                .to_string()
+        } else if matched_fast_alias {
             self.active_fast_alias()
                 .unwrap_or(self.cfg.model_name.as_str())
                 .to_string()
@@ -309,6 +366,10 @@ impl<E: Engine> State<E> {
             models.push(self.model_catalog_entry(fa));
             data.push(self.model_data_entry(fa, created));
         }
+        if let Some(ta) = self.active_turbo_alias() {
+            models.push(self.model_catalog_entry(ta));
+            data.push(self.model_data_entry(ta, created));
+        }
         json!({
             "models": models,
             "object": "list",
@@ -325,9 +386,12 @@ impl<E: Engine> State<E> {
         }
     }
 
-    /// `GET /v1/models/{id}`: the OpenAI model object of this server's strict or `:fast` alias, else 404 model_not_found.
+    /// `GET /v1/models/{id}`: the OpenAI model object of this server's strict, `:fast`, or `:turbo`
+    /// alias, else 404 model_not_found.
     fn model(&self, id: &str) -> Reply {
-        let matches = id == self.cfg.model_name || self.active_fast_alias() == Some(id);
+        let matches = id == self.cfg.model_name
+            || self.active_fast_alias() == Some(id)
+            || self.active_turbo_alias() == Some(id);
         if !matches {
             return Reply::Json(
                 404,
@@ -401,7 +465,165 @@ impl<E: Engine> State<E> {
         }
     }
 
-    /// Tokenize a rendered chat prompt and find its message starts and assistant turn spans from
+    /// Tokenize `text` with `cuts` while reusing the deepest matching `<|im_start|>` prefix from
+    /// the 4-entry LRU [`State::tok_cut_cache`]. Produces bit-exact identical `(tokens, at)` to a
+    /// fresh `self.tok.encode_cuts(text, add_special, true, cuts)`.
+    pub(crate) fn encode_cuts_cached(
+        &self,
+        text: &str,
+        add_special: bool,
+        starts: &[usize],
+        cuts: &[usize],
+    ) -> (Vec<Token>, Vec<Option<usize>>) {
+        // When `add_eos` appends a trailing EOS token on `add_special`, fall back to fresh encode.
+        if add_special && self.tok.add_eos {
+            return self.tok.encode_cuts(text, add_special, true, cuts);
+        }
+        let im_len = chat::request::IM_START.len();
+        enum Hit {
+            Exact(Vec<Token>, Vec<Option<usize>>),
+            Prefix {
+                cut_b: usize,
+                cut_tok: usize,
+                prefix_toks: Vec<Token>,
+                prefix_at: Vec<Option<usize>>,
+            },
+        }
+        let hit = {
+            let mut cache = self.tok_cut_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let mut best_exact: Option<usize> = None;
+            let mut best_prefix: Option<(usize, usize, usize)> = None; // (entry_idx, cut_b, cut_tok)
+            let mut exact_at_buf: Option<Vec<Option<usize>>> = None;
+
+            for (ei, entry) in cache.iter().enumerate() {
+                if entry.add_special != add_special {
+                    continue;
+                }
+                if entry.text == text {
+                    let mut at_out = Vec::with_capacity(cuts.len());
+                    let mut ok = true;
+                    for &b in cuts {
+                        match entry.cuts.binary_search_by_key(&b, |&(cb, _)| cb) {
+                            Ok(pos) => at_out.push(entry.cuts[pos].1),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        best_exact = Some(ei);
+                        exact_at_buf = Some(at_out);
+                        break;
+                    }
+                }
+                // Find deepest `<|im_start|>` cut in `starts` where prefix bytes match identically.
+                for &cut_b in starts.iter().rev() {
+                    if best_prefix.is_some_and(|(_, cur_b, _)| cut_b <= cur_b) {
+                        break;
+                    }
+                    if cut_b == 0
+                        || cut_b + im_len > text.len()
+                        || cut_b + im_len > entry.text.len()
+                    {
+                        continue;
+                    }
+                    if entry.text.as_bytes()[..cut_b] != text.as_bytes()[..cut_b] {
+                        continue;
+                    }
+                    if !text[cut_b..].starts_with(chat::request::IM_START)
+                        || !entry.text[cut_b..].starts_with(chat::request::IM_START)
+                    {
+                        continue;
+                    }
+                    let Ok(pos) = entry.cuts.binary_search_by_key(&cut_b, |&(cb, _)| cb) else {
+                        continue;
+                    };
+                    let Some(cut_tok) = entry.cuts[pos].1 else {
+                        continue;
+                    };
+                    if cut_tok > entry.tokens.len() {
+                        continue;
+                    }
+                    // Verify all requested cuts before `cut_b` exist in `entry.cuts`.
+                    let mut all_ok = true;
+                    for &b in cuts.iter().take_while(|&&b| b < cut_b) {
+                        if entry.cuts.binary_search_by_key(&b, |&(cb, _)| cb).is_err() {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        best_prefix = Some((ei, cut_b, cut_tok));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(ei) = best_exact {
+                let entry = cache.remove(ei);
+                let toks = entry.tokens.clone();
+                cache.push(entry);
+                Some(Hit::Exact(toks, exact_at_buf.unwrap()))
+            } else if let Some((ei, cut_b, cut_tok)) = best_prefix {
+                let entry = &cache[ei];
+                let prefix_toks = entry.tokens[..cut_tok].to_vec();
+                let mut prefix_at = Vec::with_capacity(cuts.len());
+                for &b in cuts.iter().take_while(|&&b| b < cut_b) {
+                    let pos = entry.cuts.binary_search_by_key(&b, |&(cb, _)| cb).unwrap();
+                    prefix_at.push(entry.cuts[pos].1);
+                }
+                Some(Hit::Prefix {
+                    cut_b,
+                    cut_tok,
+                    prefix_toks,
+                    prefix_at,
+                })
+            } else {
+                None
+            }
+        };
+
+        let (tokens, at) = match hit {
+            Some(Hit::Exact(tokens, at)) => return (tokens, at),
+            Some(Hit::Prefix {
+                cut_b,
+                cut_tok,
+                mut prefix_toks,
+                mut prefix_at,
+            }) => {
+                let tail_start = cuts.partition_point(|&b| b < cut_b);
+                let tail_cuts: Vec<usize> = cuts[tail_start..].iter().map(|&b| b - cut_b).collect();
+                let (tail_toks, tail_at) =
+                    self.tok
+                        .encode_cuts(&text[cut_b..], false, true, &tail_cuts);
+                prefix_toks.reserve(tail_toks.len());
+                prefix_toks.extend_from_slice(&tail_toks);
+                for o in tail_at {
+                    prefix_at.push(o.map(|i| i + cut_tok));
+                }
+                (prefix_toks, prefix_at)
+            }
+            None => self.tok.encode_cuts(text, add_special, true, cuts),
+        };
+
+        if text.len() <= TOK_CUT_CACHE_MAX_BYTES {
+            let cut_pairs: Vec<(usize, Option<usize>)> =
+                cuts.iter().copied().zip(at.iter().copied()).collect();
+            let mut cache = self.tok_cut_cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.retain(|e| !(e.add_special == add_special && e.text == text));
+            if cache.len() >= TOK_CUT_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(TokenCutCacheEntry {
+                text: text.to_string(),
+                add_special,
+                tokens: tokens.clone(),
+                cuts: cut_pairs,
+            });
+        }
+        (tokens, at)
+    }
     /// the template's own delimiter offsets (CACHE-PERFECT M1, `chat::request::template_marks`):
     /// delimiter text inside a message becomes delimiter tokens too, so it is never counted. The
     /// tokens are exactly `encode(prompt, true, true)`.
@@ -458,7 +680,7 @@ impl<E: Engine> State<E> {
         let mut cuts: Vec<usize> = starts.iter().chain(&ends).copied().collect();
         cuts.sort_unstable();
         cuts.dedup();
-        let (tokens, at) = self.tok.encode_cuts(text, add_special, true, &cuts);
+        let (tokens, at) = self.encode_cuts_cached(text, add_special, &starts, &cuts);
         let tok_at = |b: usize| cuts.binary_search(&b).ok().and_then(|i| at[i]);
         let is = |b: usize, role: &str| text[b + chat::request::IM_START.len()..].starts_with(role);
         let msg_starts: Vec<usize> = starts.iter().filter_map(|&b| tok_at(b)).collect();
@@ -592,15 +814,15 @@ impl<E: Engine> State<E> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .record_deferred(prompt, a, e, msg, &r.tokens, end, session);
-        // audit v0.1.2 N4: the file append and its fsync run after the store's mutex is released,
-        // so the next request's splice never waits for the disk
-        if let Some(p) = pending {
-            p.write();
+        // Write to OS page cache immediately (~10 us so subsequent reads/attach see the record)
+        // and run the NVMe f.sync_data() in the background so `[DONE]` is never blocked.
+        if let Some(f) = pending.and_then(|p| p.write_buffered()) {
+            sync_files_bg(vec![f]);
         }
     }
 
     /// HISTORY-REWRITE: keep the history turns this request fed as rendered (see `EchoStore::adopt`);
-    /// the file appends run after the store's mutex is released, as for `echo_record`.
+    /// the file appends run after the store's mutex is released, with NVMe fsync in the background.
     fn echo_adopt(
         &self,
         prompt: &[Token],
@@ -615,8 +837,12 @@ impl<E: Engine> State<E> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .adopt(prompt, turns, msgs, sent, session);
-        for p in pending {
-            p.write();
+        let files: Vec<std::fs::File> = pending
+            .into_iter()
+            .filter_map(|p| p.write_buffered())
+            .collect();
+        if !files.is_empty() {
+            sync_files_bg(files);
         }
     }
 
@@ -756,6 +982,39 @@ pub async fn handle_hints_with_key<E: Engine>(
     hints: Hints,
     api_key_hash: u64,
 ) -> Reply {
+    let header_mode = hints.fast_mode.then_some("fast");
+    handle_hints_with_key_and_mode(
+        st,
+        method,
+        path,
+        query,
+        body,
+        session,
+        turn_kind,
+        ephemeral,
+        hints,
+        api_key_hash,
+        header_mode,
+    )
+    .await
+}
+
+/// [`handle_hints_with_key`] with an explicit parsed `X-Oxe-Mode` header (`"fast"` | `"turbo"` | `"strict"`).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_hints_with_key_and_mode<E: Engine>(
+    st: Arc<State<E>>,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    session: Option<String>,
+    turn_kind: Option<String>,
+    ephemeral: bool,
+    hints: Hints,
+    api_key_hash: u64,
+    header_mode: Option<&str>,
+) -> Reply {
+    let header_mode = header_mode.or_else(|| hints.fast_mode.then_some("fast"));
     // exact paths like llama-server (REVIEW S4: a trimmed `/v1/chat/completions/` ran as a chat
     // completion while the controller did not treat it as inference)
     let parse = || -> Result<Json, Reply> {
@@ -781,7 +1040,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                v1_completion(st, b, None, true, false, 0, hints.fast_mode).await
+                v1_completion(st, b, None, true, false, 0, header_mode).await
             } else {
                 v1_completion(
                     st,
@@ -790,7 +1049,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                     false,
                     hints.snapshot_keep,
                     api_key_hash,
-                    hints.fast_mode,
+                    header_mode,
                 )
                 .await
             }
@@ -1206,7 +1465,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                 ephemeral,
                 hints.snapshot_keep && !ephemeral,
                 if ephemeral { 0 } else { api_key_hash },
-                hints.fast_mode,
+                header_mode,
             )
             .await
         }
@@ -1216,7 +1475,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                chat_completion(st, b, None, None, true, false, 0, hints.fast_mode).await
+                chat_completion(st, b, None, None, true, false, 0, header_mode).await
             } else {
                 chat_completion(
                     st,
@@ -1226,7 +1485,7 @@ pub async fn handle_hints_with_key<E: Engine>(
                     false,
                     hints.snapshot_keep,
                     api_key_hash,
-                    hints.fast_mode,
+                    header_mode,
                 )
                 .await
             }
@@ -1380,81 +1639,97 @@ where
     r
 }
 
+fn sync_files_bg(files: Vec<std::fs::File>) {
+    let run = move || {
+        for f in files {
+            let _ = f.sync_data();
+        }
+    };
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        h.spawn_blocking(run);
+    } else {
+        std::thread::spawn(run);
+    }
+}
+
 /// SX-2 idle speculative re-prefill. After a chat turn that ended in `stop` or `tool_calls`, the
-/// next request will be this conversation + the reply + a new user or tool message. Render that
-/// history form now (messages + reply + an empty user/tool turn, cut before the new message) and
-/// prefill it while the client reads or executes tools. Lossless: the tokens are the next
-/// prompt's prefix; the raw session is parked (a retry still finds it); any request preempts the
-/// job.
+/// next request will be this conversation + the reply + a new user or tool message. All heavy work
+/// (Jinja render, BPE tokenization, echo splice, and idle prefill) runs inside `spawn_blocking`
+/// AFTER `[DONE]` / HTTP response so the client never waits for it.
 fn spawn_idle_reprefill<E: Engine>(
     st: &Arc<State<E>>,
-    b: &Json,
+    mut body: Json,
     reply: Json,
     req_no: u64,
     is_tool_call: bool,
 ) {
-    if !st.cfg.idle_reprefill {
+    if !st.cfg.idle_reprefill || st.user_delim.is_none() {
         return;
     }
-    if st.user_delim.is_none() {
+    if body.get("messages").and_then(Json::as_array).is_none() {
         return;
     }
-    let mut body = b.clone();
-    let Some(msgs) = body.get_mut("messages").and_then(Json::as_array_mut) else {
-        return;
-    };
-    let next_msg = if is_tool_call {
-        let tc_id = reply
-            .pointer("/tool_calls/0/id")
-            .and_then(Json::as_str)
-            .unwrap_or("call_0");
-        json!({"role": "tool", "tool_call_id": tc_id, "content": ""})
-    } else {
-        json!({"role": "user", "content": ""})
-    };
-    msgs.push(reply);
-    msgs.push(next_msg);
-    let Ok(pc) = prepare_chat(st, &body) else {
-        return;
-    };
-    let r = st.render(&pc);
-    let (toks, rep) = st.splice(&r, &pc.inputs);
-    let cut_raw = if is_tool_call {
-        if pc.inputs.add_generation_prompt {
-            r.msg_starts
-                .len()
-                .checked_sub(2)
-                .map(|i| r.msg_starts[i])
-                .or(r.last_user)
-        } else {
-            r.msg_starts.last().copied().or(r.last_user)
-        }
-    } else {
-        r.last_user
-    };
-    let Some(cut) = cut_raw.map(|c| rep.map_pos(c)) else {
-        return;
-    };
-    let hist = toks[..cut.min(toks.len())].to_vec();
     let req_no = st.fair.post_reply_req(req_no);
-    let Ok(mut gp) = api::gen_params(&body, true) else {
-        return;
-    };
-    gp.first_user = r.first_user.map(|c| rep.map_pos(c)).filter(|&c| c < cut);
-    gp.msg_starts = r
-        .msg_starts
-        .iter()
-        .map(|&c| rep.map_pos(c))
-        .filter(|&c| c < cut)
-        .collect();
-    gp.query_start = false;
     let flag = Arc::new(AtomicBool::new(false));
-    gp.cancel = Some(flag.clone());
-    *st.idle.lock().unwrap() = Some(flag);
+    *st.idle.lock().unwrap() = Some(flag.clone());
     let work = st.begin_work();
     let st2 = st.clone();
     tokio::task::spawn_blocking(move || {
-        {
+        let do_work = || {
+            if flag.load(Ordering::Relaxed) || st2.reqs.load(Ordering::SeqCst) != req_no {
+                return;
+            }
+            let Some(msgs) = body.get_mut("messages").and_then(Json::as_array_mut) else {
+                return;
+            };
+            let next_msg = if is_tool_call {
+                let tc_id = reply
+                    .pointer("/tool_calls/0/id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("call_0");
+                json!({"role": "tool", "tool_call_id": tc_id, "content": ""})
+            } else {
+                json!({"role": "user", "content": ""})
+            };
+            msgs.push(reply);
+            msgs.push(next_msg);
+            let Ok(pc) = prepare_chat(&st2, &body) else {
+                return;
+            };
+            if flag.load(Ordering::Relaxed) || st2.reqs.load(Ordering::SeqCst) != req_no {
+                return;
+            }
+            let r = st2.render(&pc);
+            let (toks, rep) = st2.splice(&r, &pc.inputs);
+            let cut_raw = if is_tool_call {
+                if pc.inputs.add_generation_prompt {
+                    r.msg_starts
+                        .len()
+                        .checked_sub(2)
+                        .map(|i| r.msg_starts[i])
+                        .or(r.last_user)
+                } else {
+                    r.msg_starts.last().copied().or(r.last_user)
+                }
+            } else {
+                r.last_user
+            };
+            let Some(cut) = cut_raw.map(|c| rep.map_pos(c)) else {
+                return;
+            };
+            let hist = toks[..cut.min(toks.len())].to_vec();
+            let Ok(mut gp) = api::gen_params(&body, true) else {
+                return;
+            };
+            gp.first_user = r.first_user.map(|c| rep.map_pos(c)).filter(|&c| c < cut);
+            gp.msg_starts = r
+                .msg_starts
+                .iter()
+                .map(|&c| rep.map_pos(c))
+                .filter(|&c| c < cut)
+                .collect();
+            gp.query_start = false;
+            gp.cancel = Some(flag.clone());
             let mut w = st2.lock_worker();
             // a newer request started (or is queued): leave the worker to it
             if gp.cancelled() || st2.reqs.load(Ordering::SeqCst) != req_no {
@@ -1471,7 +1746,8 @@ fn spawn_idle_reprefill<E: Engine>(
                     Err(e) => eprintln!("oxe-server: idle re-prefill failed: {e:?}"),
                 }
             }
-        }
+        };
+        do_work();
         drop(work);
         st2.idle_done.fetch_add(1, Ordering::SeqCst);
     });
@@ -1784,29 +2060,34 @@ fn spawn_keepalive(tx: &mpsc::Sender<String>, pr: Arc<Progress>, every: std::tim
     });
 }
 
-/// Streams: cancel when the client's end of the SSE channel is dropped (the client went
-/// away), also while the prompt is still being prefilled.
-fn cancel_on_close(gp: &mut GenParams, tx: &mpsc::Sender<String>) {
+/// Guard that stops [`cancel_on_close`]'s event-driven watcher as soon as the stream task ends,
+/// ensuring its cloned `Sender` is dropped immediately so the client observes EOF.
+struct CancelGuard(Arc<tokio::sync::Notify>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// Streams: cancel immediately (event-driven via `tx.closed()`, zero 100 ms polling!) when the
+/// client's end of the SSE channel is dropped, including while the prompt is still prefilling.
+fn cancel_on_close(gp: &mut GenParams, tx: &mpsc::Sender<String>) -> CancelGuard {
     let flag = Arc::new(AtomicBool::new(false));
     gp.cancel = Some(flag.clone());
-    // A weak handle: holding a Sender here would keep the channel open after the response
-    // ends (the client would wait for the end of the stream forever).
-    let weak = tx.downgrade();
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_bg = done.clone();
+    let tx_bg = tx.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            tick.tick().await;
-            match weak.upgrade() {
-                None => return, // the response finished: every sender is gone
-                Some(tx) => {
-                    if tx.is_closed() {
-                        flag.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                }
+        tokio::select! {
+            biased;
+            _ = done_bg.notified() => {}
+            _ = tx_bg.closed() => {
+                flag.store(true, Ordering::Relaxed);
             }
         }
     });
+    CancelGuard(done)
 }
 
 /// Structured-output fields that this server does not implement: refuse them instead of
@@ -1830,7 +2111,7 @@ async fn completion<E: Engine>(
     ephemeral: bool,
     snapshot_keep: bool,
     api_key_hash: u64,
-    header_fast: bool,
+    header_mode: Option<&str>,
 ) -> Reply {
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
@@ -1842,7 +2123,7 @@ async fn completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
-    let (fast_mode, model) = st.resolve_request_mode(&b, header_fast);
+    let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
@@ -1906,7 +2187,7 @@ async fn completion<E: Engine>(
         };
     }
     let (tx, rx) = mpsc::channel::<String>(256);
-    cancel_on_close(&mut gp, &tx);
+    let cancel_guard = cancel_on_close(&mut gp, &tx);
     let pr = Arc::new(Progress::default());
     gp.progress = Some(pr.clone());
     spawn_keepalive(&tx, pr.clone(), st.sse_keepalive);
@@ -1917,6 +2198,7 @@ async fn completion<E: Engine>(
     let session3 = session.clone();
     let stall = st.stream_stall;
     tokio::spawn(async move {
+        let _cancel_guard = cancel_guard;
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0)); // probability rows streamed
         let sent2 = sent.clone();
         let res = run_blocking(st2, prompt, gp.clone(), move |p: Partial| {
@@ -1993,7 +2275,7 @@ async fn v1_completion<E: Engine>(
     ephemeral: bool,
     snapshot_keep: bool,
     api_key_hash: u64,
-    header_fast: bool,
+    header_mode: Option<&str>,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -2070,7 +2352,7 @@ async fn v1_completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
-    let (fast_mode, model) = st.resolve_request_mode(&b, header_fast);
+    let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
@@ -2129,7 +2411,7 @@ async fn v1_completion<E: Engine>(
         return Reply::Json(200, api::text_completion(&meta, &text, &r, logprobs));
     }
     let (tx, rx) = mpsc::channel::<String>(256);
-    cancel_on_close(&mut gp, &tx);
+    let cancel_guard = cancel_on_close(&mut gp, &tx);
     let pr = Arc::new(Progress::default());
     gp.progress = Some(pr.clone());
     spawn_keepalive(&tx, pr.clone(), st.sse_keepalive);
@@ -2147,6 +2429,7 @@ async fn v1_completion<E: Engine>(
     let session3 = session.clone();
     let stall = st.stream_stall;
     tokio::spawn(async move {
+        let _cancel_guard = cancel_guard;
         let tally3 = tally2.clone();
         let res = run_blocking(st2, prompt, gp, move |p: Partial| {
             pr.decoding.store(true, Ordering::Relaxed);
@@ -2223,7 +2506,7 @@ async fn chat_completion<E: Engine>(
     ephemeral: bool,
     snapshot_keep: bool,
     api_key_hash: u64,
-    header_fast: bool,
+    header_mode: Option<&str>,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -2238,7 +2521,7 @@ async fn chat_completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
-    let (fast_mode, model) = st.resolve_request_mode(&b, header_fast);
+    let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     // v0.2.0 H6 (`max_tokens: 0`): prefill only. The prompt is the conversation itself, without the
     // assistant opener a generating request renders, so the next request (this conversation + one
@@ -2416,7 +2699,7 @@ async fn chat_completion<E: Engine>(
         if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
             spawn_idle_reprefill(
                 &st,
-                &b,
+                b,
                 sess.msg().to_json(),
                 req_no,
                 fin_reason == "tool_calls",
@@ -2427,7 +2710,7 @@ async fn chat_completion<E: Engine>(
         return Reply::Json(200, resp);
     }
     let (tx, rx) = mpsc::channel::<String>(256);
-    cancel_on_close(&mut gp, &tx);
+    let cancel_guard = cancel_on_close(&mut gp, &tx);
     let pr = Arc::new(Progress::default());
     gp.progress = Some(pr.clone());
     spawn_keepalive(&tx, pr.clone(), st.sse_keepalive);
@@ -2439,14 +2722,19 @@ async fn chat_completion<E: Engine>(
     let sess = Arc::new(Mutex::new(sess0));
     let st2 = st.clone();
     let stall = st.stream_stall;
+    let fast_sse = Arc::new(api::ChatChunkFast::new(&meta));
     // bytes of the turn's text fed to the stream parser (V014-SL-1: a length-cut turn is kept only
     // when that is all of it)
     let fed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fed2 = fed.clone();
     tokio::spawn(async move {
+        let _cancel_guard = cancel_guard;
         let tx2 = tx.clone();
         let m2 = meta.clone();
+        let fast_sse2 = fast_sse.clone();
         let s2 = sess.clone();
+        let sent_role = Arc::new(AtomicBool::new(false));
+        let sent_role2 = sent_role.clone();
         // streamed logprobs (OpenAI: choices[0].logprobs.content on the delta chunks): each token's
         // entry rides on the next delta chunk; a token the parser held back joins a later one, and
         // whatever is left goes on the finish chunk
@@ -2457,32 +2745,36 @@ async fn chat_completion<E: Engine>(
         let res = run_blocking(st2, prompt, gp, move |p: Partial| {
             pr.decoding.store(true, Ordering::Relaxed);
             fed2.fetch_add(p.text.len(), Ordering::Relaxed);
-            let mut frames = Vec::new();
-            if p.n_decoded == 1 {
-                frames.push(api::chat_chunk(
-                    &m2,
-                    json!({"role": "assistant", "content": null}),
-                    None,
-                ));
+            if !sent_role2.swap(true, Ordering::Relaxed)
+                && !send_frame(&tx2, fast_sse2.sse_role_chunk(), stall)
+            {
+                return false;
             }
             rows_seen2.fetch_add(p.probs.len(), Ordering::Relaxed);
-            pend2.lock().unwrap().extend(p.probs);
+            if !p.probs.is_empty() {
+                pend2.lock().unwrap().extend(p.probs);
+            }
             let diffs = s2.lock().unwrap().feed(&p.text, false);
             match diffs {
                 Ok(ds) => {
                     for d in ds {
-                        let mut c = api::chat_chunk(&m2, d.to_delta_json(), None);
-                        attach_logprobs(&mut c, &mut pend2.lock().unwrap());
-                        frames.push(c);
+                        let frame = if d.tool_call_index.is_none()
+                            && pend2.lock().unwrap().is_empty()
+                        {
+                            // Zero-Value fast-path SSE formatter for text/reasoning deltas.
+                            fast_sse2.sse_text_delta(&d.reasoning_content_delta, &d.content_delta)
+                        } else {
+                            let mut c = api::chat_chunk(&m2, d.to_delta_json(), None);
+                            attach_logprobs(&mut c, &mut pend2.lock().unwrap());
+                            api::sse(&c)
+                        };
+                        if !send_frame(&tx2, frame, stall) {
+                            return false;
+                        }
                     }
                 }
                 Err(e) => {
                     let _ = send_frame(&tx2, api::sse(&api::error_json(500, &e)), stall);
-                    return false;
-                }
-            }
-            for f in frames {
-                if !send_frame(&tx2, api::sse(&f), stall) {
                     return false;
                 }
             }
@@ -2513,8 +2805,8 @@ async fn chat_completion<E: Engine>(
             (d, has)
         };
         let mut frames = Vec::new();
-        if r.n_decoded == 0 {
-            // H6: no token, so no partial sent the role chunk; the stream still opens with it
+        if r.n_decoded == 0 || !sent_role.load(Ordering::Relaxed) {
+            // H6: no token (or no partial emitted), so the stream still opens with the role chunk
             frames.push(api::chat_chunk(
                 &meta,
                 json!({"role": "assistant", "content": null}),
@@ -2534,27 +2826,10 @@ async fn chat_completion<E: Engine>(
                 return;
             }
         }
-        let mut fin = api::chat_chunk(
-            &meta,
-            json!({}),
-            Some(api::finish_reason(r.stop, has_calls)),
-        );
+        let fin_reason = api::finish_reason(r.stop, has_calls);
+        let mut fin = api::chat_chunk(&meta, json!({}), Some(fin_reason));
         attach_logprobs(&mut fin, &mut pend.lock().unwrap());
         frames.push(fin);
-        if !ephemeral {
-            st.echo_adopt(&prompt_kept, adopt.as_ref(), session.as_deref());
-            if !prefill_only {
-                let msg = sess.lock().unwrap().msg().clone();
-                let delivered = fed.load(Ordering::Relaxed) == r.text.len();
-                st.echo_record(&prompt_kept, &msg, &r, session.as_deref(), delivered);
-            }
-            spawn_persist(&st, session.clone(), req_no);
-        }
-        let fin_reason = api::finish_reason(r.stop, has_calls);
-        if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
-            let reply = sess.lock().unwrap().msg().to_json();
-            spawn_idle_reprefill(&st, &b, reply, req_no, fin_reason == "tool_calls");
-        }
         if include_usage {
             frames.push(api::chat_usage_chunk(&meta, &r));
         }
@@ -2564,12 +2839,31 @@ async fn chat_completion<E: Engine>(
         if let Some(last) = frames.last_mut() {
             add_echo_timings(last, &echo_json);
         }
+        // Zero-Block `[DONE]`: deliver finish_reason, usage/timings, and `data: [DONE]\n\n`
+        // BEFORE running post-reply echo disk sync, state persistence, or idle re-prefill.
+        let mut sent_ok = true;
         for f in frames {
             if !send_final(&tx, api::sse(&f), stall).await {
-                return;
+                sent_ok = false;
+                break;
             }
         }
-        let _ = send_final(&tx, "data: [DONE]\n\n".to_string(), stall).await;
+        if sent_ok {
+            let _ = send_final(&tx, "data: [DONE]\n\n".to_string(), stall).await;
+        }
+        if !ephemeral {
+            st.echo_adopt(&prompt_kept, adopt.as_ref(), session.as_deref());
+            if !prefill_only {
+                let msg = sess.lock().unwrap().msg().clone();
+                let delivered = fed.load(Ordering::Relaxed) == r.text.len();
+                st.echo_record(&prompt_kept, &msg, &r, session.as_deref(), delivered);
+            }
+            spawn_persist(&st, session.clone(), req_no);
+        }
+        if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
+            let reply = sess.lock().unwrap().msg().to_json();
+            spawn_idle_reprefill(&st, b, reply, req_no, fin_reason == "tool_calls");
+        }
     });
     Reply::Stream(rx)
 }
@@ -2810,5 +3104,179 @@ mod v055_idle_tool_call_tests {
         };
         assert_eq!(r_native["model"], "qwen4-local:fast");
         assert_eq!(r_native["timings"]["mode"], "fast");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn v0511_turbo_mode_token_lock_tiers_cut_cache_and_event_driven_cancel() {
+        let tok = synth_tokenizer();
+        let eng = StubEngine::new(
+            4096,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            tok.encode("Hello turbo!", false, true),
+        );
+        let cfg = Config {
+            model_name: "qwen4-local".into(),
+            fast_alias: Some("qwen4-local:fast".into()),
+            model_path: "/synth.gguf".into(),
+            chat_opts: chat::ServerChatOptions {
+                enable_thinking: false,
+                ..Default::default()
+            },
+            fingerprint: "oxe-test".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let mut st_raw = State::new(cfg, tok, Worker::new(eng, 8)).unwrap();
+        st_raw.set_turbo_alias(Some("qwen4-local:turbo".into()));
+        // State::new must populate the 2-bit token lock tier table on the engine once at startup.
+        assert_eq!(
+            st_raw.worker.lock().unwrap().engine.token_lock_tiers.len(),
+            st_raw.tok.n_vocab().div_ceil(4)
+        );
+        let st = Arc::new(st_raw);
+
+        // 1. /v1/models lists strict + :fast + :turbo, and GET /v1/models/{turbo} returns 200.
+        let Reply::Json(200, models) = handle(st.clone(), "GET", "/v1/models", "", b"").await
+        else {
+            panic!("expected /v1/models");
+        };
+        let ids: Vec<&str> = models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["qwen4-local", "qwen4-local:fast", "qwen4-local:turbo"]
+        );
+        let Reply::Json(200, turbo_entry) =
+            handle(st.clone(), "GET", "/v1/models/qwen4-local:turbo", "", b"").await
+        else {
+            panic!("expected turbo model object");
+        };
+        assert_eq!(turbo_entry["id"], "qwen4-local:turbo");
+
+        // 2. model == turbo_alias -> mode="turbo", echoes turbo_alias.
+        let b_turbo_alias = serde_json::to_vec(&json!({
+            "model": "qwen4-local:turbo",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+            "max_tokens": 4
+        }))
+        .unwrap();
+        let Reply::Json(200, r_ta) = handle(
+            st.clone(),
+            "POST",
+            "/v1/chat/completions",
+            "",
+            &b_turbo_alias,
+        )
+        .await
+        else {
+            panic!("expected turbo alias reply");
+        };
+        assert_eq!(r_ta["model"], "qwen4-local:turbo");
+        assert_eq!(r_ta["timings"]["mode"], "turbo");
+
+        // 3. body["oxe_mode"] == "turbo" -> mode="turbo", echoes base model.
+        let b_turbo_body = serde_json::to_vec(&json!({
+            "model": "qwen4-local",
+            "oxe_mode": "turbo",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+            "max_tokens": 4
+        }))
+        .unwrap();
+        let Reply::Json(200, r_tb) = handle(
+            st.clone(),
+            "POST",
+            "/v1/chat/completions",
+            "",
+            &b_turbo_body,
+        )
+        .await
+        else {
+            panic!("expected oxe_mode=turbo reply");
+        };
+        assert_eq!(r_tb["model"], "qwen4-local");
+        assert_eq!(r_tb["timings"]["mode"], "turbo");
+
+        // 4. X-Oxe-Mode: TuRbO header -> oxe_mode_header == Some("turbo"), mode="turbo".
+        let mut hdrs = hyper::header::HeaderMap::new();
+        hdrs.insert("x-oxe-mode", "TuRbO".parse().unwrap());
+        assert_eq!(crate::http::oxe_mode_header(&hdrs), Some("turbo"));
+        let b_strict = serde_json::to_vec(&json!({
+            "model": "qwen4-local",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+            "max_tokens": 4
+        }))
+        .unwrap();
+        let Reply::Json(200, r_th) = handle_hints_with_key_and_mode(
+            st.clone(),
+            "POST",
+            "/v1/chat/completions",
+            "",
+            &b_strict,
+            None,
+            None,
+            false,
+            Hints::default(),
+            0,
+            Some("turbo"),
+        )
+        .await
+        else {
+            panic!("expected header turbo reply");
+        };
+        assert_eq!(r_th["timings"]["mode"], "turbo");
+
+        // 5. Turn-prefix tokenization cut cache: 100% bit-exact vs fresh `tok.encode_cuts`
+        //    across multi-turn growth, exact retry, edited branch, and >4-entry LRU eviction.
+        let prompts = [
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nTurn 1 question.<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nTurn 1 question.<|im_end|>\n<|im_start|>assistant\nTurn 1 answer.<|im_end|>\n<|im_start|>user\nTurn 2 question.<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nTurn 1 question.<|im_end|>\n<|im_start|>assistant\nTurn 1 answer.<|im_end|>\n<|im_start|>user\nTurn 2 question.<|im_end|>\n<|im_start|>assistant\nTurn 2 answer.<|im_end|>\n<|im_start|>user\nTurn 3.<|im_end|>\n<|im_start|>assistant\n",
+            // Exact repeat of turn 2
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nTurn 1 question.<|im_end|>\n<|im_start|>assistant\nTurn 1 answer.<|im_end|>\n<|im_start|>user\nTurn 2 question.<|im_end|>\n<|im_start|>assistant\n",
+            // Branch diverging at turn 2
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nTurn 1 question.<|im_end|>\n<|im_start|>assistant\nTurn 1 answer.<|im_end|>\n<|im_start|>user\nDifferent turn 2!<|im_end|>\n<|im_start|>assistant\n",
+            // Completely distinct conversation (evicts oldest LRU entry past cap=4)
+            "<|im_start|>system\nOther system.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n",
+        ];
+        for text in prompts {
+            let starts: Vec<usize> = text
+                .match_indices(chat::request::IM_START)
+                .map(|(i, _)| i)
+                .collect();
+            let ends: Vec<usize> = text.match_indices("<|im_end|>").map(|(i, _)| i).collect();
+            let mut cuts: Vec<usize> = starts.iter().chain(&ends).copied().collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            let (got_toks, got_at) = st.encode_cuts_cached(text, true, &starts, &cuts);
+            let (want_toks, want_at) = st.tok.encode_cuts(text, true, true, &cuts);
+            assert_eq!(got_toks, want_toks, "token mismatch for {text}");
+            assert_eq!(got_at, want_at, "cut index mismatch for {text}");
+        }
+        assert!(st.tok_cut_cache.lock().unwrap().len() <= TOK_CUT_CACHE_CAP);
+
+        // 6. Event-driven `cancel_on_close`: dropping `rx` triggers cancel immediately (< 50 ms).
+        let (tx, rx) = mpsc::channel::<String>(8);
+        let mut gp = GenParams::default();
+        let _guard = cancel_on_close(&mut gp, &tx);
+        let flag = gp.cancel.clone().unwrap();
+        assert!(!flag.load(Ordering::Relaxed));
+        let t0 = std::time::Instant::now();
+        drop(rx);
+        while !flag.load(Ordering::Relaxed) {
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(50),
+                "event-driven cancel_on_close took too long"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 }
