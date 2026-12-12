@@ -14941,12 +14941,9 @@ impl DFlash2Driver {
         if m == n {
             return;
         }
-        let is_linear = (0..m).all(|i| self.last_path[i] == i);
-        if is_linear {
-            eng.commit(m);
-        } else {
-            eng.commit_tree(&self.last_path[..m]);
-        }
+        // `commit_tree` already compacted the accepted path into contiguous slots `p0..p0 + n`
+        // and recorded `prev = n`; shrinking to `m < n` is always a linear `commit(m)`.
+        eng.commit(m);
         self.model.rewind(p0 + m);
         self.sam.rewind(p0 + m);
         self.last = Some((p0, m));
