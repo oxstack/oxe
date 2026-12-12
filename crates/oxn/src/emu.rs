@@ -10,17 +10,19 @@ use std::time::Instant;
 use crate::{
     moe_ffn_vtcm_min, moe_matrix_bytes, w8a8_auto_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
     wfmt::{fwht64_inplace, w8a8_wt_byte_idx},
-    Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs, MoeDesc,
-    MoeFfnArgs, BATCH_F_KNOWN, BATCH_MAX, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_SWIGLU,
-    CAP_GEMM_W8A8, GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX,
-    GF_NO_WFETCH, GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK, GF_YCOL,
-    HC_CAP_CHAIN, HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT,
-    HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN,
+    AttnParams, Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
+    MoeDesc, MoeFfnArgs, ATTN_F_CAUSAL, ATTN_F_GATED, ATTN_F_KNOWN, ATTN_F_OUT_HMX_TILES,
+    ATTN_HEAD_DIM_SUPPORTED, BATCH_F_KNOWN, BATCH_MAX, CAP_ATTN, CAP_BATCH, CAP_GEMM_NATIVE_QUANT,
+    CAP_GEMM_SWIGLU, CAP_GEMM_W8A8, GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS,
+    GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK,
+    GF_YCOL, HC_CAP_CHAIN, HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN,
+    HC_F_OUT_ACT, HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN,
     MOE_CAP_GATHER_ROWS, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY,
     MOE_F_GATHER_ROWS, MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ3_S,
     MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
-    MOE_KIND_Q6K_8X8, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN, OXN_PROTO_VER, W8A8_F_2PASS,
-    W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
+    MOE_KIND_Q6K_8X8, OP_ATTN, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN, OXN_PROTO_VER,
+    W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK,
+    W8A8_WT_TILE_BYTES,
 };
 
 const ALIGN: usize = 4096;
@@ -659,6 +661,10 @@ impl Backend for Emu {
 
     fn supports_moe_ffn_gather_rows(&mut self) -> bool {
         (self.moe_caps & (MOE_CAP_FFN | MOE_CAP_GATHER_ROWS)) == (MOE_CAP_FFN | MOE_CAP_GATHER_ROWS)
+    }
+
+    fn supports_attn(&mut self) -> bool {
+        (self.moe_caps & CAP_ATTN) != 0
     }
 
     fn set_resmode(&mut self, session: usize, _hold: bool) -> Result<(), String> {
@@ -1360,7 +1366,10 @@ impl Backend for Emu {
             if c.ver != OXN_PROTO_VER {
                 return Err(format!("BATCH[{i}]: bad proto ver {}", c.ver));
             }
-            if !matches!(c.op, OP_GEMM | OP_MOE_FFN | OP_HC_CHAIN | OP_GEMM_W8A8) {
+            if !matches!(
+                c.op,
+                OP_GEMM | OP_MOE_FFN | OP_HC_CHAIN | OP_GEMM_W8A8 | OP_ATTN
+            ) {
                 return Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op));
             }
         }
@@ -1440,6 +1449,7 @@ impl Backend for Emu {
                         vtcm_cap: c.a[12],
                     },
                 ),
+                OP_ATTN => self.attn(session, &AttnParams::from_wire_args(&c.a)),
                 _ => Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op)),
             }
             .map_err(|e| format!("BATCH[{i}]: {e}"))?;
@@ -1661,11 +1671,266 @@ impl Backend for Emu {
             ..Default::default()
         })
     }
+
+    fn attn(&mut self, session: usize, a: &AttnParams) -> Result<GemmStats, String> {
+        let t0 = Instant::now();
+        if (self.moe_caps & CAP_ATTN) == 0 {
+            return Err("oxn: attn unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "ATTN_SESSION: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+
+        // Mirror `oxn_attn_check` in npu/oxn/common/oxn_attn_check.h strictly.
+        if a.head_dim != ATTN_HEAD_DIM_SUPPORTED {
+            return Err(format!(
+                "ATTN_ARGS: unsupported head_dim {} (expected {ATTN_HEAD_DIM_SUPPORTED})",
+                a.head_dim
+            ));
+        }
+        if a.nq == 0 || a.nq > 0xffff {
+            return Err(format!("ATTN_ARGS: invalid nq {}", a.nq));
+        }
+        if a.nkv == 0 || a.nkv > 0xffff {
+            return Err(format!("ATTN_ARGS: invalid nkv {}", a.nkv));
+        }
+        if a.hq == 0 || a.hq > 0xff || a.hkv == 0 || a.hkv > 0xff || !a.hq.is_multiple_of(a.hkv) {
+            return Err(format!(
+                "ATTN_ARGS: invalid heads hq={} hkv={}",
+                a.hq, a.hkv
+            ));
+        }
+        if a.q_pos0 > 0xffff {
+            return Err(format!("ATTN_ARGS: invalid q_pos0 {}", a.q_pos0));
+        }
+        let flags = a.flags.bits();
+        if (flags & !ATTN_F_KNOWN) != 0 {
+            return Err(format!("ATTN_ARGS: unknown/reserved flags 0x{flags:x}"));
+        }
+        let scale = f32::from_bits(a.scale_f32_bits);
+        if !scale.is_finite() {
+            return Err(format!(
+                "ATTN_ARGS: non-finite scale 0x{:08x}",
+                a.scale_f32_bits
+            ));
+        }
+
+        let causal = (flags & ATTN_F_CAUSAL) != 0;
+        let gated = (flags & ATTN_F_GATED) != 0;
+        let out_tiles = (flags & ATTN_F_OUT_HMX_TILES) != 0;
+        if causal && (a.q_pos0 as u64 + a.nq as u64 > a.nkv as u64) {
+            return Err(format!(
+                "ATTN_ARGS: causal q_pos0({}) + nq({}) > nkv({})",
+                a.q_pos0, a.nq, a.nkv
+            ));
+        }
+
+        let d = a.head_dim as usize;
+        let nq = a.nq as usize;
+        let nkv = a.nkv as usize;
+        let hq = a.hq as usize;
+        let hkv = a.hkv as usize;
+        let gqa = hq / hkv;
+        let q_pos0 = a.q_pos0 as usize;
+        let kv_stride = a.kv_head_stride_elems as usize;
+        if (kv_stride as u64) < (nkv as u64 * d as u64) || (kv_stride & 63) != 0 {
+            return Err(format!(
+                "ATTN_ARGS: invalid kv_head_stride_elems {kv_stride}"
+            ));
+        }
+
+        let tab = &self.sessions[session];
+        for (name, sl) in [("Q", a.q_slot), ("KV", a.kv_slot), ("O", a.o_slot)] {
+            if sl as usize >= tab.len() {
+                return Err(format!("ATTN_ARGS: {name} slot {sl} not mapped"));
+            }
+        }
+        for (name, off) in [
+            ("q_off", a.q_off),
+            ("k_off", a.k_off),
+            ("v_off", a.v_off),
+            ("o_off", a.o_off),
+        ] {
+            if off % 128 != 0 {
+                return Err(format!("ATTN_ARGS: {name} {off} not 128B aligned"));
+            }
+        }
+        if gated && !a.gate_off.is_multiple_of(128) {
+            return Err(format!(
+                "ATTN_ARGS: gate_off {} not 128B aligned",
+                a.gate_off
+            ));
+        }
+
+        let q_bytes = nq as u64 * hq as u64 * d as u64 * 2;
+        let kv_bytes = ((hkv - 1) as u64 * kv_stride as u64 + nkv as u64 * d as u64) * 2;
+        let t_out = if out_tiles { (nq + 31) & !31 } else { nq };
+        let o_bytes = t_out as u64 * hq as u64 * d as u64 * 2;
+
+        let check_bounds = |name: &str, sl: u32, off: u32, len: u64| -> Result<(), String> {
+            let cap = tab[sl as usize].len as u64;
+            if off as u64 + len > cap {
+                Err(format!(
+                    "ATTN_ARGS: {name} {off} + {len} past slot len {cap}"
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_bounds("Q", a.q_slot, a.q_off, q_bytes)?;
+        if gated {
+            check_bounds("gate", a.q_slot, a.gate_off, q_bytes)?;
+        }
+        check_bounds("K", a.kv_slot, a.k_off, kv_bytes)?;
+        check_bounds("V", a.kv_slot, a.v_off, kv_bytes)?;
+        check_bounds("O", a.o_slot, a.o_off, o_bytes)?;
+
+        let overlaps = |s0: u32, o0: u32, l0: u64, s1: u32, o1: u32, l1: u64| -> bool {
+            s0 == s1 && (o0 as u64) < (o1 as u64 + l1) && (o1 as u64) < (o0 as u64 + l0)
+        };
+        if overlaps(a.o_slot, a.o_off, o_bytes, a.q_slot, a.q_off, q_bytes)
+            || (gated && overlaps(a.o_slot, a.o_off, o_bytes, a.q_slot, a.gate_off, q_bytes))
+            || overlaps(a.o_slot, a.o_off, o_bytes, a.kv_slot, a.k_off, kv_bytes)
+            || overlaps(a.o_slot, a.o_off, o_bytes, a.kv_slot, a.v_off, kv_bytes)
+        {
+            return Err("ATTN_ARGS: output buffer overlaps an input buffer".into());
+        }
+
+        // Minimum streaming VTCM check matching `oxn_attn_vtcm_stream_need(2, gqa, flags)`.
+        let r_min = (2u64 * gqa as u64).div_ceil(32);
+        let ml_sz = (8 * r_min * 128).div_ceil(2048) * 2048;
+        let o_rows = if out_tiles { 32u64 } else { 2u64 };
+        let o_out_sz = (o_rows * gqa as u64 * 256).div_ceil(2048) * 2048;
+        let gate_sz = if gated { r_min * 8192 } else { 0 };
+        let vtcm_min =
+            4096 + 7 * r_min * 8192 + r_min * 16384 + ml_sz + 2 * o_out_sz + gate_sz + 8 * 32768;
+        if (self.vtcm as u64) < vtcm_min {
+            return Err(format!(
+                "ATTN_ARGS: vtcm {} below minimum {vtcm_min}",
+                self.vtcm
+            ));
+        }
+
+        let q_slice = unsafe {
+            std::slice::from_raw_parts(
+                tab[a.q_slot as usize].ptr.add(a.q_off as usize),
+                q_bytes as usize,
+            )
+        };
+        let gate_slice = if gated {
+            Some(unsafe {
+                std::slice::from_raw_parts(
+                    tab[a.q_slot as usize].ptr.add(a.gate_off as usize),
+                    q_bytes as usize,
+                )
+            })
+        } else {
+            None
+        };
+        let k_slice = unsafe {
+            std::slice::from_raw_parts(
+                tab[a.kv_slot as usize].ptr.add(a.k_off as usize),
+                kv_bytes as usize,
+            )
+        };
+        let v_slice = unsafe {
+            std::slice::from_raw_parts(
+                tab[a.kv_slot as usize].ptr.add(a.v_off as usize),
+                kv_bytes as usize,
+            )
+        };
+        let o_ptr = unsafe { tab[a.o_slot as usize].ptr.add(a.o_off as usize) };
+        if out_tiles {
+            // Zero output first so padding rows [nq, t_out) are guaranteed exact 0.0 FP16.
+            unsafe { std::ptr::write_bytes(o_ptr, 0, o_bytes as usize) };
+        }
+
+        let nkt_out = hq * (d / 32);
+        let mut scores = vec![0.0f32; nkv];
+        let mut acc = vec![0.0f32; d];
+
+        for hkv_i in 0..hkv {
+            let kv_head_off = hkv_i * kv_stride;
+            for t in 0..nq {
+                let valid_end = if causal {
+                    (q_pos0 + t + 1).min(nkv)
+                } else {
+                    nkv
+                };
+                for g in 0..gqa {
+                    let h = hkv_i * gqa + g;
+                    let q_row = ((hkv_i * nq + t) * gqa + g) * d;
+
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (j, slot_s) in scores.iter_mut().enumerate().take(valid_end) {
+                        let k_row = kv_head_off + j * d;
+                        let mut dot = 0.0f32;
+                        for dim in 0..d {
+                            let qv = half_to_f32(u16_at(q_slice, (q_row + dim) * 2));
+                            let kv = half_to_f32(u16_at(k_slice, (k_row + dim) * 2));
+                            dot += qv * kv;
+                        }
+                        let s = dot * scale;
+                        *slot_s = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+
+                    acc.fill(0.0);
+                    let mut sum_p = 0.0f32;
+                    for (j, &s) in scores.iter().enumerate().take(valid_end) {
+                        let p = (s - max_s).exp();
+                        sum_p += p;
+                        let v_row = kv_head_off + j * d;
+                        for (dim, a_d) in acc.iter_mut().enumerate() {
+                            let vv = half_to_f32(u16_at(v_slice, (v_row + dim) * 2));
+                            *a_d += p * vv;
+                        }
+                    }
+
+                    let inv_l = if sum_p > 0.0 { 1.0 / sum_p } else { 0.0 };
+                    for (dim, &val) in acc.iter().enumerate() {
+                        let mut out_f = val * inv_l;
+                        if let Some(gs) = gate_slice {
+                            let gv = half_to_f32(u16_at(gs, (q_row + dim) * 2));
+                            out_f *= 1.0 / (1.0 + (-gv).exp());
+                        }
+                        let oh = f32_to_half(out_f).to_le_bytes();
+                        if out_tiles {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            let pos =
+                                ((rt * nkt_out + kt) * TILE_ELMS + tile_idx(t % 32, dim % 32)) * 2;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(oh.as_ptr(), o_ptr.add(pos), 2)
+                            };
+                        } else {
+                            let pos = ((t * hq + h) * d + dim) * 2;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(oh.as_ptr(), o_ptr.add(pos), 2)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(GemmStats {
+            wall_s: t0.elapsed().as_secs_f64(),
+            steps: (hkv * nq.div_ceil(16) * nkv.div_ceil(128)) as u32,
+            ..Default::default()
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AttnFlags, BatchOp, ATTN_GATE_NONE};
 
     fn rng(s: &mut u32) -> u32 {
         let mut x = *s;
@@ -3851,6 +4116,495 @@ mod tests {
                     o: o_gu as u32,
                     flags: GF_SWIGLU,
                     ..Default::default()
+                }
+            )
+            .is_err());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_ref_f32(
+        q: &[u16],
+        gate: Option<&[u16]>,
+        k: &[u16],
+        v: &[u16],
+        nq: usize,
+        nkv: usize,
+        hq: usize,
+        hkv: usize,
+        q_pos0: usize,
+        kv_stride: usize,
+        scale: f32,
+        causal: bool,
+    ) -> Vec<u16> {
+        let d = 128usize;
+        let gqa = hq / hkv;
+        let mut out = vec![0u16; nq * hq * d];
+        for hkv_i in 0..hkv {
+            for t in 0..nq {
+                let valid_end = if causal {
+                    (q_pos0 + t + 1).min(nkv)
+                } else {
+                    nkv
+                };
+                for g in 0..gqa {
+                    let h = hkv_i * gqa + g;
+                    let q_row = ((hkv_i * nq + t) * gqa + g) * d;
+                    let mut s = vec![0.0f32; valid_end];
+                    let mut m = f32::NEG_INFINITY;
+                    for (j, sj) in s.iter_mut().enumerate() {
+                        let k_row = hkv_i * kv_stride + j * d;
+                        let mut dot = 0.0f32;
+                        for dim in 0..d {
+                            dot += half_to_f32(q[q_row + dim]) * half_to_f32(k[k_row + dim]);
+                        }
+                        *sj = dot * scale;
+                        if *sj > m {
+                            m = *sj;
+                        }
+                    }
+                    let mut acc = [0.0f32; 128];
+                    let mut l = 0.0f32;
+                    for (j, &sj) in s.iter().enumerate() {
+                        let p = (sj - m).exp();
+                        l += p;
+                        let v_row = hkv_i * kv_stride + j * d;
+                        for dim in 0..d {
+                            acc[dim] += p * half_to_f32(v[v_row + dim]);
+                        }
+                    }
+                    let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+                    for dim in 0..d {
+                        let mut val = acc[dim] * inv_l;
+                        if let Some(gs) = gate {
+                            let gv = half_to_f32(gs[q_row + dim]);
+                            val *= 1.0 / (1.0 + (-gv).exp());
+                        }
+                        out[(t * hq + h) * d + dim] = f32_to_half(val);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn attn_emu_gqa16_gqa6_causal_gated_tails_and_batch_chain() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_attn());
+
+        let d = 128usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+
+        // 1. MiniCPM5 GQA=16 (q_pos0=0), GQA=16 chunked (q_pos0=1024), Nanbeige GQA=6, and non-aligned tail (37, 513).
+        let cases = [
+            // (nq, nkv, hq, hkv, q_pos0, kv_stride_tok, flags, seed)
+            (16, 64, 32, 2, 0, 128, AttnFlags::CAUSAL, 0x1001),
+            (
+                8,
+                1032,
+                32,
+                2,
+                1024,
+                1088,
+                AttnFlags::CAUSAL | AttnFlags::GATED,
+                0x1002,
+            ),
+            (12, 96, 24, 4, 0, 128, AttnFlags::CAUSAL, 0x1003),
+            (12, 96, 24, 4, 0, 96, AttnFlags::NONE, 0x1004),
+            (
+                37,
+                513,
+                32,
+                2,
+                476,
+                576,
+                AttnFlags::CAUSAL | AttnFlags::OUT_HMX_TILES,
+                0x1005,
+            ),
+            (
+                37,
+                513,
+                24,
+                4,
+                0,
+                513,
+                AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::OUT_HMX_TILES,
+                0x1006,
+            ),
+        ];
+
+        for &(nq, nkv, hq, hkv, q_pos0, kv_stride_tok, flags, mut seed) in &cases {
+            let kv_stride = kv_stride_tok * d;
+            let q_len = nq * hq * d;
+            let kv_len = (hkv - 1) * kv_stride + nkv * d;
+            let q_vals: Vec<u16> = (0..q_len)
+                .map(|_| f32_to_half(rand_f(&mut seed, 0.5)))
+                .collect();
+            let g_vals: Vec<u16> = (0..q_len)
+                .map(|_| f32_to_half(rand_f(&mut seed, 1.5)))
+                .collect();
+            let k_vals: Vec<u16> = (0..kv_len)
+                .map(|_| f32_to_half(rand_f(&mut seed, 0.5)))
+                .collect();
+            let v_vals: Vec<u16> = (0..kv_len)
+                .map(|_| f32_to_half(rand_f(&mut seed, 0.5)))
+                .collect();
+
+            let gated = flags.contains(AttnFlags::GATED);
+            let out_tiles = flags.contains(AttnFlags::OUT_HMX_TILES);
+            let t_out = if out_tiles { (nq + 31) & !31 } else { nq };
+
+            let q_bytes = q_len * 2;
+            let gate_off = ((q_bytes + 127) & !127) as u32;
+            let q_slot_bytes = round_up(if gated {
+                gate_off as usize + q_bytes
+            } else {
+                q_bytes
+            });
+            let kv_bytes = kv_len * 2;
+            let v_off = ((kv_bytes + 127) & !127) as u32;
+            let kv_slot_bytes = round_up(v_off as usize + kv_bytes);
+            let o_slot_bytes = round_up(t_out * hq * d * 2);
+
+            let qb = emu.alloc(0, q_slot_bytes).unwrap();
+            let kvb = emu.alloc(0, kv_slot_bytes).unwrap();
+            let ob = emu.alloc(0, o_slot_bytes).unwrap();
+
+            write_u16(&qb, 0, &q_vals);
+            if gated {
+                write_u16(&qb, gate_off as usize, &g_vals);
+            }
+            write_u16(&kvb, 0, &k_vals);
+            write_u16(&kvb, v_off as usize, &v_vals);
+            // Pre-fill O with garbage to prove padding rows get zeroed in OUT_HMX_TILES mode.
+            unsafe { std::ptr::write_bytes(ob.ptr, 0xaa, o_slot_bytes) };
+
+            let params = AttnParams {
+                q_slot: qb.slot,
+                q_off: 0,
+                kv_slot: kvb.slot,
+                k_off: 0,
+                v_off,
+                o_slot: ob.slot,
+                o_off: 0,
+                gate_off: if gated { gate_off } else { ATTN_GATE_NONE },
+                nq: nq as u32,
+                nkv: nkv as u32,
+                hq: hq as u32,
+                hkv: hkv as u32,
+                q_pos0: q_pos0 as u32,
+                kv_head_stride_elems: kv_stride as u32,
+                scale_f32_bits: scale.to_bits(),
+                flags,
+                head_dim: d as u32,
+            };
+            emu.attn(0, &params).unwrap();
+
+            let ref_o = attn_ref_f32(
+                &q_vals,
+                if gated { Some(&g_vals) } else { None },
+                &k_vals,
+                &v_vals,
+                nq,
+                nkv,
+                hq,
+                hkv,
+                q_pos0,
+                kv_stride,
+                scale,
+                flags.contains(AttnFlags::CAUSAL),
+            );
+
+            if !out_tiles {
+                let got = read_u16(&ob, 0, nq * hq * d);
+                assert_eq!(got, ref_o, "row-major attn mismatch for nq={nq} nkv={nkv}");
+            } else {
+                let got_tiles = read_u16(&ob, 0, t_out * hq * d);
+                let nkt = hq * (d / 32);
+                for t in 0..t_out {
+                    for h in 0..hq {
+                        for dim in 0..d {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            let got =
+                                got_tiles[(rt * nkt + kt) * TILE_ELMS + tile_idx(t % 32, dim % 32)];
+                            let exp = if t < nq {
+                                ref_o[(t * hq + h) * d + dim]
+                            } else {
+                                0u16
+                            };
+                            assert_eq!(got, exp, "tiled attn mismatch at t={t} h={h} dim={dim}");
+                        }
+                    }
+                }
+            }
+            emu.free_last(ob).unwrap();
+            emu.free_last(kvb).unwrap();
+            emu.free_last(qb).unwrap();
+        }
+
+        // 2. BatchOp::Attn(OUT_HMX_TILES) -> BatchOp::Gemm(out_proj) in a single OXN_OP_BATCH!
+        let (nq, nkv, hq, hkv, o_proj) = (37usize, 64usize, 4usize, 2usize, 64usize);
+        let t_pad = (nq + 31) & !31;
+        let k_out = hq * d;
+        let mut s = 0x5151_u32;
+        let q_vals: Vec<u16> = (0..nq * k_out)
+            .map(|_| f32_to_half(rand_f(&mut s, 0.5)))
+            .collect();
+        let k_vals: Vec<u16> = (0..hkv * nkv * d)
+            .map(|_| f32_to_half(rand_f(&mut s, 0.5)))
+            .collect();
+        let v_vals: Vec<u16> = (0..hkv * nkv * d)
+            .map(|_| f32_to_half(rand_f(&mut s, 0.5)))
+            .collect();
+        let w_rm: Vec<u16> = (0..o_proj * k_out)
+            .map(|_| f32_to_half(rand_f(&mut s, 0.2)))
+            .collect();
+        let w_tiles = pack_w(&w_rm, o_proj, k_out);
+
+        let qb = emu.alloc(0, round_up(q_vals.len() * 2)).unwrap();
+        let kv_voff = ((k_vals.len() * 2 + 127) & !127) as u32;
+        let kvb = emu
+            .alloc(0, round_up(kv_voff as usize + v_vals.len() * 2))
+            .unwrap();
+        let ob = emu.alloc(0, round_up(t_pad * k_out * 2)).unwrap();
+        let wb = emu.alloc(0, round_up(w_tiles.len() * 2)).unwrap();
+        let yb_batch = emu.alloc(0, round_up(t_pad * o_proj * 2)).unwrap();
+        let yb_solo = emu.alloc(0, round_up(t_pad * o_proj * 2)).unwrap();
+        let cb = emu.alloc(0, ALIGN).unwrap();
+
+        write_u16(&qb, 0, &q_vals);
+        write_u16(&kvb, 0, &k_vals);
+        write_u16(&kvb, kv_voff as usize, &v_vals);
+        write_u16(&wb, 0, &w_tiles);
+
+        let attn_p = AttnParams {
+            q_slot: qb.slot,
+            q_off: 0,
+            kv_slot: kvb.slot,
+            k_off: 0,
+            v_off: kv_voff,
+            o_slot: ob.slot,
+            o_off: 0,
+            gate_off: ATTN_GATE_NONE,
+            nq: nq as u32,
+            nkv: nkv as u32,
+            hq: hq as u32,
+            hkv: hkv as u32,
+            q_pos0: 0,
+            kv_head_stride_elems: (nkv * d) as u32,
+            scale_f32_bits: scale.to_bits(),
+            flags: AttnFlags::CAUSAL | AttnFlags::OUT_HMX_TILES,
+            head_dim: d as u32,
+        };
+        let gemm_batch = GemmArgs {
+            x_slot: ob.slot,
+            x_off: 0,
+            w_slot: wb.slot,
+            w_off: 0,
+            y_slot: yb_batch.slot,
+            y_off: 0,
+            t: t_pad as u32,
+            k: k_out as u32,
+            o: o_proj as u32,
+            flags: 0,
+            r: 0,
+            c: 0,
+        };
+        let cmds: [BatchCmd; 2] = [
+            BatchOp::Attn(attn_p).into(),
+            BatchOp::Gemm(gemm_batch).into(),
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cmds.as_ptr() as *const u8,
+                cb.ptr,
+                std::mem::size_of_val(&cmds),
+            );
+        }
+        emu.batch(
+            0,
+            &BatchArgs {
+                cmd_slot: cb.slot,
+                cmd_off: 0,
+                count: 2,
+                flags: 0,
+            },
+        )
+        .unwrap();
+
+        // Compare against standalone attn -> gemm
+        emu.attn(0, &attn_p).unwrap();
+        emu.gemm(
+            0,
+            &GemmArgs {
+                y_slot: yb_solo.slot,
+                ..gemm_batch
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_u16(&yb_batch, 0, t_pad * o_proj),
+            read_u16(&yb_solo, 0, t_pad * o_proj),
+            "BatchOp::Attn -> BatchOp::Gemm mismatch"
+        );
+    }
+
+    #[test]
+    fn attn_emu_invalid_args_rejected() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        let buf = emu.alloc(0, 1 << 20).unwrap();
+        let valid = AttnParams {
+            q_slot: buf.slot,
+            q_off: 0,
+            kv_slot: buf.slot,
+            k_off: 64 << 10,
+            v_off: 128 << 10,
+            o_slot: buf.slot,
+            o_off: 256 << 10,
+            gate_off: ATTN_GATE_NONE,
+            nq: 16,
+            nkv: 64,
+            hq: 8,
+            hkv: 2,
+            q_pos0: 0,
+            kv_head_stride_elems: 64 * 128,
+            scale_f32_bits: (1.0f32 / 128.0f32.sqrt()).to_bits(),
+            flags: AttnFlags::CAUSAL,
+            head_dim: 128,
+        };
+        assert!(emu.attn(0, &valid).is_ok());
+
+        // Bad head_dim
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    head_dim: 64,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Zero dims / bad GQA ratio
+        assert!(emu.attn(0, &AttnParams { nq: 0, ..valid }).is_err());
+        assert!(emu.attn(0, &AttnParams { nkv: 0, ..valid }).is_err());
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    hq: 7,
+                    hkv: 2,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Causal q_pos0 + nq > nkv
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    q_pos0: 49,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Reserved KV_Q8 flag & unknown flag
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    flags: AttnFlags::KV_Q8,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    flags: AttnFlags::from_bits(0x80),
+                    ..valid
+                }
+            )
+            .is_err());
+        // Non-finite scale
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    scale_f32_bits: f32::NAN.to_bits(),
+                    ..valid
+                }
+            )
+            .is_err());
+        // Unaligned offset & bad kv_stride
+        assert!(emu.attn(0, &AttnParams { q_off: 64, ..valid }).is_err());
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    kv_head_stride_elems: 64 * 128 - 64,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    kv_head_stride_elems: 64 * 128 + 32,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Output overlaps Q or K
+        assert!(emu.attn(0, &AttnParams { o_off: 0, ..valid }).is_err());
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    o_off: 64 << 10,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Gated with unaligned / out-of-bounds gate_off
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    flags: AttnFlags::CAUSAL | AttnFlags::GATED,
+                    gate_off: ATTN_GATE_NONE,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Tiny VTCM rejected
+        let mut tiny = Emu::with_moe_caps(4096, 1, crate::CAPS_ALL);
+        let tbuf = tiny.alloc(0, 1 << 20).unwrap();
+        assert!(tiny
+            .attn(
+                0,
+                &AttnParams {
+                    q_slot: tbuf.slot,
+                    kv_slot: tbuf.slot,
+                    o_slot: tbuf.slot,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Legacy backend without CAP_ATTN rejected
+        let mut legacy = Emu::with_moe_caps(8 << 20, 1, CAP_BATCH);
+        assert!(!legacy.supports_attn());
+        let lbuf = legacy.alloc(0, 1 << 20).unwrap();
+        assert!(legacy
+            .attn(
+                0,
+                &AttnParams {
+                    q_slot: lbuf.slot,
+                    kv_slot: lbuf.slot,
+                    o_slot: lbuf.slot,
+                    ..valid
                 }
             )
             .is_err());

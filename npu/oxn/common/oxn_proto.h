@@ -50,6 +50,7 @@ enum oxn_op {
     OXN_OP_HC_CHAIN = 16, /* fused in-VTCM HyperConnections chain (hc_down -> scale*SiLU -> hc_up); oxn_hc_check.h */
     OXN_OP_BATCH  = 17, /* multi-op command list: a[0]=cmd_slot, a[1]=cmd_off, a[2]=count (1..64), a[3]=flags(0) */
     OXN_OP_GEMM_W8A8 = 18, /* 45 TOPS INT8xINT8 HMX GEMM; see common/oxn_w8a8.h */
+    OXN_OP_ATTN   = 19, /* Wave 10 Hexagon v73 HMX FlashAttention-2; see common/oxn_attn_check.h */
 };
 
 /* Capability bits reported in OXN_OP_INFO rsp.v[4] and OXN_OP_START rsp.v[6]. */
@@ -65,7 +66,8 @@ enum oxn_op {
 #define OXN_CAP_HC_OUT_ACT           (1u << 9) /* OXN_HC_F_OUT_ACT + abuf[2] inter-slice overlap */
 #define OXN_CAP_GEMM_SWIGLU          (1u << 10) /* OXN_GF_SWIGLU fused gate+up HVX SwiGLU epilogue */
 #define OXN_CAP_MOE_GATHER_ROWS      (1u << 11) /* OXN_MOE_F_GATHER_ROWS DSP-side row gather */
-#define OXN_CAPS_ALL                 0xfffu
+#define OXN_CAP_ATTN                 (1u << 12) /* OXN_OP_ATTN HMX FlashAttention-2 */
+#define OXN_CAPS_ALL                 0x1fffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -181,7 +183,47 @@ enum oxn_err {
     OXN_E_K1_ARGS         = OXN_E_BASE + 0x60, /* synthetic matvec request rejected */
     OXN_E_K1_KERNEL       = OXN_E_BASE + 0x61, /* synthetic matvec worker failed */
     OXN_E_BATCH_ARGS      = OXN_E_BASE + 0x70, /* bad batch slot/bounds/count/flags/sub-op */
+    OXN_E_ATTN_ARGS       = OXN_E_BASE + 0x80, /* bad FlashAttention-2 dims/slots/bounds/align/flags */
+    OXN_E_ATTN_KERNEL     = OXN_E_BASE + 0x81, /* FlashAttention-2 DSP kernel returned an error */
 };
+
+/* OXN_OP_ATTN (op 19) FlashAttention-2 tensor layouts & arguments:
+ *   GQA = Hq / Hkv. All tensors are IEEE binary16 (fp16), all DDR offsets 128-byte aligned.
+ *   - Q    (q_slot, q_off):     [Hkv, Nq, GQA, D] row-major fp16 (contiguous per KV-head & token block).
+ *                               Element (hkv, t, g, d) -> ((hkv*Nq + t)*GQA + g)*D + d.
+ *   - Gate (q_slot, gate_off):  [Hkv, Nq, GQA, D] row-major fp16 when ATTN_F_GATED is set (else 0xFFFFFFFF).
+ *                               Fused epilogue: O[t, h, d] *= sigmoid(gate[hkv, t, g, d]) in fp32.
+ *   - K, V (kv_slot, k_off/v_off): [Hkv, kv_head_stride_elems/D, D] row-major fp16; consecutive KV heads
+ *                               are kv_head_stride_elems fp16 elements apart (>= Nkv*D, multiple of 64).
+ *   - O    (o_slot, o_off):     When ATTN_F_OUT_HMX_TILES == 0: row-major fp16 [Nq, Hq, D].
+ *                               When ATTN_F_OUT_HMX_TILES != 0: HMX fp16 activation tiles
+ *                               [align_up(Nq, 32)/32][Hq*(D/32)] (zero-padded rows [Nq, T_pad)),
+ *                               ready for zero-copy OXN_OP_BATCH chaining into out_proj GEMM/W8A8.
+ */
+enum {
+    OXN_ATTN_Q_SLOT = 0,
+    OXN_ATTN_Q_OFF,
+    OXN_ATTN_KV_SLOT,
+    OXN_ATTN_K_OFF,
+    OXN_ATTN_V_OFF,
+    OXN_ATTN_O_SLOT,
+    OXN_ATTN_O_OFF,
+    OXN_ATTN_GATE_OFF,
+    OXN_ATTN_NQ_NKV,      /* (Nq & 0xffff) | ((Nkv & 0xffff) << 16) */
+    OXN_ATTN_HEADS_POS0,  /* (Hq & 0xff) | ((Hkv & 0xff) << 8) | ((q_pos0 & 0xffff) << 16) */
+    OXN_ATTN_KV_STRIDE,   /* kv_head_stride_elems */
+    OXN_ATTN_SCALE_BITS,  /* f32 bits of attention scale (1.0f / sqrtf(D)) */
+    OXN_ATTN_FLAGS,       /* OXN_ATTN_F_* */
+    OXN_ATTN_HEAD_DIM,    /* D (currently 128) */
+    OXN_ATTN_NARGS
+};
+#define OXN_ATTN_F_CAUSAL        0x01u
+#define OXN_ATTN_F_GATED         0x02u
+#define OXN_ATTN_F_KV_Q8         0x04u /* reserved for future Q8 KV cache; currently rejected */
+#define OXN_ATTN_F_OUT_HMX_TILES 0x08u
+#define OXN_ATTN_F_FAST_EXP      0x10u
+#define OXN_ATTN_F_KNOWN         (OXN_ATTN_F_CAUSAL | OXN_ATTN_F_GATED | OXN_ATTN_F_OUT_HMX_TILES | OXN_ATTN_F_FAST_EXP)
+#define OXN_ATTN_GATE_NONE       0xffffffffu
 
 struct oxn_cmd {
     uint32_t op;
