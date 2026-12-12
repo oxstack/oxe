@@ -3339,19 +3339,25 @@ impl Qwen4Engine {
             .verify_cap()
             .min(qwen4exp::mtp_graph::MAX_VERIFY)
             .min(1 + avail);
+        let tree_verify_cap = verify_max_nodes.min(model::dflash::SPEC_TREE_MAX_VERIFY);
         let sam_max_draft = if df_depth >= single_cap {
+            tree_verify_cap.saturating_sub(1)
+        } else {
+            tree_verify_cap.saturating_sub(1).min(df_depth)
+        };
+        let burst_sam_max_draft = if df_depth >= single_cap {
             verify_max_nodes.saturating_sub(1)
         } else {
-            verify_max_nodes.saturating_sub(1).min(df_depth)
+            sam_max_draft
         };
         let budget = if df_depth >= single_cap {
-            verify_max_nodes
+            tree_verify_cap
         } else {
-            (df_depth + 1).min(verify_max_nodes)
+            (df_depth + 1).min(tree_verify_cap)
         };
         let neural_max_draft = df_depth
             .min(single_cap)
-            .min(verify_max_nodes.saturating_sub(1));
+            .min(tree_verify_cap.saturating_sub(1));
         if sam_max_draft == 0 {
             return Ok(None);
         }
@@ -3429,7 +3435,7 @@ impl Qwen4Engine {
                     token,
                     sam_min_match,
                     ws_min_match,
-                    sam_max_draft,
+                    burst_sam_max_draft,
                     &mut df.sam_draft_buf,
                 )
             } else {
@@ -3451,16 +3457,25 @@ impl Qwen4Engine {
             if let Some((copy_src, match_len, ws_sam_hit)) = linear_copy_hit {
                 // Arm 1: `LinearCopy` (`0.00 ms` draft).
                 // - Cap `ReanchoredSam` to 8 tokens until empirically proven (>= 2 obs & rate >= 0.80).
+                // - Adaptive Burst-24 (`k = 24`, `T = 25`): only unlock past 15 tokens when
+                //   `allow_burst31` confirms sustained exact copy streak (`obs >= 2, rate >= 0.90,
+                //   match_len >= 8`) AND all 24 draft tokens are available — snapping straight to
+                //   `k = 24` so Qwen4 lazily builds only 1 extra cached verify graph (`dcs[24]`)!
                 // - High-confidence exact copies (`LiveSam`/`WorkspaceSam`/`ToolJump` with
                 //   `match_len >= 8` or proven `rate >= 0.90`) pass `surv_len = 0` for zero
                 //   Mid-Verify Lane Drop / Two-Wave `Head` overhead on Qwen4 warm edits!
-                // - Short exact copies (`match_len < 8`), `ReanchoredSam`, and empirically diverging
-                //   copies retain full survival-gated drop protection.
+                let base_k = tree_verify_cap.saturating_sub(1);
                 let max_k = if copy_src == model::dflash::LinearCopySource::ReanchoredSam {
-                    df.copy_survivals
-                        .reanchor_draft_cap(verify_max_nodes.saturating_sub(1))
+                    df.copy_survivals.reanchor_draft_cap(base_k)
+                } else if df.copy_survivals.allow_burst31(
+                    copy_src,
+                    match_len,
+                    df.sam_draft_buf.len(),
+                ) && burst_sam_max_draft >= 24
+                {
+                    24
                 } else {
-                    verify_max_nodes.saturating_sub(1)
+                    base_k
                 };
                 let k = df.sam_draft_buf.len().min(max_k);
                 for i in 0..k {
@@ -3955,27 +3970,18 @@ impl Qwen4Engine {
         let planned_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let active_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
         let total_layers = qwen4exp::qwen4_experts::LAYERS;
-        let surv_at_active = if n_active < n && n_active < surv_len {
-            surv_arr[n_active]
-        } else {
-            1.0
-        };
-        let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
-            n,
-            n_active,
-            surv_at_active,
-            true,
-            total_layers,
-        );
-        self.spec_cost.observe_verify_tree_with_drop(
-            n,
-            n_active,
-            planned_sibs,
-            active_sibs,
-            drop_layer,
-            total_layers,
-            verify_s * 1e3,
-        );
+        let drop_layer = self.ctx.drop_layer().min(total_layers);
+        if n <= model::dflash::SPEC_TREE_MAX_VERIFY {
+            self.spec_cost.observe_verify_tree_with_drop(
+                n,
+                n_active,
+                planned_sibs,
+                active_sibs,
+                drop_layer,
+                total_layers,
+                verify_s * 1e3,
+            );
+        }
         if used_neural && n >= 2 {
             let mut path_u = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
             for r in 0..commit_m {

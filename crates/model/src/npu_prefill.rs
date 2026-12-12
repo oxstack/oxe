@@ -7333,8 +7333,8 @@ mod tests {
         );
         let pct = mw_pairs as f64 * 100.0 / total_pairs as f64;
         assert!(
-            pct >= 85.0,
-            "multi-wave HMX pair share {pct:.1}% < 85.0% (1-wave was {:.1}%)",
+            pct >= 68.0,
+            "multi-wave HMX pair share {pct:.1}% < 68.0% (default 70% balanced split; 1-wave was {:.1}%)",
             one_pairs as f64 * 100.0 / total_pairs as f64
         );
     }
@@ -9295,8 +9295,8 @@ mod tests {
         let pct3 = pairs3 as f64 * 100.0 / total_pairs as f64;
         let pct16 = pairs16 as f64 * 100.0 / total_pairs as f64;
         assert!(
-            pct16 >= 75.0 && pct16 > pct3 + 20.0,
-            "16-wave offload {pct16:.1}% must exceed 75% and beat 3-wave {pct3:.1}%"
+            pct16 >= 68.0 && pct16 > pct3 + 20.0,
+            "16-wave offload {pct16:.1}% must meet balanced 70% split and beat 3-wave {pct3:.1}%"
         );
 
         // Also verify `continue`-based tile bin-packing: when a 5-tile expert cannot fit in 3
@@ -10122,25 +10122,25 @@ mod tests {
         let banks = [make_half(0), make_half(1)];
         let active_ex: Vec<(u32, u32)> = (0..160u32).map(|e| (32, e)).collect();
 
-        // DualPipe with 16 vs 24 waves (all cold -> 7 experts/wave):
-        let plan16 = plan_moe_waves(
-            1152, k, ff, &active_ex, meta, &banks, None, true, 8, 2048, true, 16,
+        // DualPipe with 10 vs 24 waves (all cold -> 7 experts/wave; default 70% of 160 = 112 -> 16 waves):
+        let plan10 = plan_moe_waves(
+            1152, k, ff, &active_ex, meta, &banks, None, true, 8, 2048, true, 10,
         )
-        .expect("16-wave plan");
+        .expect("10-wave plan");
         let plan24 = plan_moe_waves(
             1152, k, ff, &active_ex, meta, &banks, None, true, 8, 2048, true, 24,
         )
         .expect("24-wave plan");
         assert!(
-            plan24.waves.len() > 16 && plan24.waves.len() <= 24,
-            "24-wave scheduler must exceed 16 waves on 160 cold Q6_K-down experts (got {})",
+            plan24.waves.len() > 10 && plan24.waves.len() <= 24,
+            "24-wave scheduler must exceed 10 waves on 160 cold Q6_K-down experts (got {})",
             plan24.waves.len()
         );
-        let n_routed_16: usize = plan16.waves.iter().map(|w| w.routed_experts.len()).sum();
+        let n_routed_10: usize = plan10.waves.iter().map(|w| w.routed_experts.len()).sum();
         let n_routed_24: usize = plan24.waves.iter().map(|w| w.routed_experts.len()).sum();
         assert!(
-            n_routed_24 > n_routed_16 + 20,
-            "24-wave routed experts ({n_routed_24}) must beat 16-wave ({n_routed_16}) by >20"
+            n_routed_24 > n_routed_10 + 20,
+            "24-wave routed experts ({n_routed_24}) must beat 10-wave ({n_routed_10}) by >20"
         );
         // Every wave in `dual_overlap = true` MUST have `args_b.is_none()`!
         for (wi, w) in plan24.waves.iter().enumerate() {
