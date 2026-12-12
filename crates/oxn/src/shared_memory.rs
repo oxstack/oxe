@@ -11,11 +11,13 @@ pub(crate) struct RawMemory {
     pub ptr: *mut u8,
     pub len: usize,
     pub fd: RawFd,
+    #[cfg(feature = "device")]
     pub token: usize,
 }
-// SAFETY: implementations allocate exclusive, zeroed, aligned CPU memory with
-// a valid borrowed fd, retaining all allocator state through release. Release
-// runs once per successful allocation. Only sealed/read-only buffers are shared.
+/// # Safety
+/// Implementations allocate exclusive, zeroed, aligned CPU memory with
+/// a valid borrowed fd, retaining all allocator state through release. Release
+/// runs once per successful allocation. Only sealed/read-only buffers are shared.
 pub(crate) unsafe trait MemoryPool: Send + Sync {
     fn allocate(&self, bytes: usize) -> Result<RawMemory, String>;
     unsafe fn release(&self, raw: &RawMemory);
@@ -32,8 +34,9 @@ pub struct SharedAllocator {
     ledger: Arc<Ledger>,
 }
 impl SharedAllocator {
+    #[cfg(any(feature = "device", test))]
     pub(crate) fn from_pool(pool: Arc<dyn MemoryPool>, limit: usize) -> Result<Self, String> {
-        if limit == 0 || limit % 4096 != 0 {
+        if limit == 0 || !limit.is_multiple_of(4096) {
             return Err("shared allocator: nonzero4KiB budget required".into());
         }
         Ok(Self {
@@ -55,7 +58,7 @@ impl SharedAllocator {
         self.ledger.owned.load(Ordering::Acquire)
     }
     pub fn allocate(&self, bytes: usize) -> Result<MutableMemory, String> {
-        if bytes == 0 || bytes % 4096 != 0 || bytes > 512 << 20 {
+        if bytes == 0 || !bytes.is_multiple_of(4096) || bytes > 512 << 20 {
             return Err("shared allocation:4KiB multiples <=512MiB required".into());
         }
         let id = NEXT_ID
@@ -74,7 +77,11 @@ impl SharedAllocator {
                 return Err(e);
             }
         };
-        if raw.ptr.is_null() || raw.ptr as usize % 4096 != 0 || raw.len != bytes || raw.fd < 0 {
+        if raw.ptr.is_null()
+            || !(raw.ptr as usize).is_multiple_of(4096)
+            || raw.len != bytes
+            || raw.fd < 0
+        {
             // SAFETY: a successful pool allocation owns raw until this release.
             unsafe { self.pool.release(&raw) };
             self.ledger.owned.fetch_sub(bytes, Ordering::AcqRel);
@@ -144,6 +151,7 @@ impl SharedMemory {
     pub fn as_bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.inner.raw.ptr, self.inner.raw.len) }
     }
+    #[cfg(any(feature = "device", test))]
     pub(crate) fn ptr(&self) -> *mut u8 {
         self.inner.raw.ptr
     }
@@ -195,6 +203,7 @@ pub(crate) mod tests {
                 ptr: p,
                 len: n,
                 fd,
+                #[cfg(feature = "device")]
                 token: 0,
             })
         }

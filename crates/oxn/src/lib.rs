@@ -26,6 +26,7 @@ pub const OP_MOE_FFN: u32 = 15;
 pub const OP_HC_CHAIN: u32 = 16;
 pub const OP_BATCH: u32 = 17;
 pub const OP_GEMM_W8A8: u32 = 18;
+pub const OP_ATTN: u32 = 19;
 
 /// `OXN_OP_RESMODE` mode values (`npu/oxn/common/oxn_proto.h`: `OXN_RES_HOLD = 0`, `OXN_RES_PEROP = 1`).
 pub const RES_HOLD: u32 = 0;
@@ -82,7 +83,8 @@ pub const CAP_GEMM_W8A8: u32 = 1 << 8;
 pub const HC_CAP_OUT_ACT: u32 = 1 << 9;
 pub const CAP_GEMM_SWIGLU: u32 = 1 << 10;
 pub const MOE_CAP_GATHER_ROWS: u32 = 1 << 11;
-pub const CAPS_ALL: u32 = 0xfff;
+pub const CAP_ATTN: u32 = 1 << 12;
+pub const CAPS_ALL: u32 = 0x1fff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -95,6 +97,252 @@ pub const HC_MAX_M: u32 = 512;
 /// `OXN_OP_BATCH` constants.
 pub const BATCH_MAX: u32 = 64;
 pub const BATCH_F_KNOWN: u32 = 0;
+
+/// `OXN_OP_ATTN` (Wave 10 Hexagon v73 HMX FlashAttention-2) flags & constants
+/// (`npu/oxn/common/oxn_proto.h`, `npu/oxn/common/oxn_attn_check.h`).
+pub const ATTN_F_CAUSAL: u32 = 0x01;
+pub const ATTN_F_GATED: u32 = 0x02;
+/// Reserved for future Q8 KV cache support; currently rejected by validation.
+pub const ATTN_F_KV_Q8: u32 = 0x04;
+/// Write FP16 output directly in HMX activation tile layout `[align_up(Nq,32)/32][Hq*(D/32)]`
+/// with exact `0.0` row padding in `[Nq, T_pad)` for zero-copy `OXN_OP_BATCH` chaining into `out_proj`.
+pub const ATTN_F_OUT_HMX_TILES: u32 = 0x08;
+/// Use degree-3 minimax polynomial for `exp(x)` on HVX (slightly faster, ~10-bit mantissa).
+pub const ATTN_F_FAST_EXP: u32 = 0x10;
+pub const ATTN_F_KNOWN: u32 = ATTN_F_CAUSAL | ATTN_F_GATED | ATTN_F_OUT_HMX_TILES | ATTN_F_FAST_EXP;
+pub const ATTN_GATE_NONE: u32 = 0xffff_ffff;
+pub const ATTN_HEAD_DIM_SUPPORTED: u32 = 128;
+
+/// Strongly-typed bitflags for [`AttnParams::flags`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttnFlags(pub u32);
+
+impl AttnFlags {
+    pub const NONE: Self = Self(0);
+    pub const CAUSAL: Self = Self(ATTN_F_CAUSAL);
+    pub const GATED: Self = Self(ATTN_F_GATED);
+    pub const KV_Q8: Self = Self(ATTN_F_KV_Q8);
+    pub const OUT_HMX_TILES: Self = Self(ATTN_F_OUT_HMX_TILES);
+    pub const FAST_EXP: Self = Self(ATTN_F_FAST_EXP);
+
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOr for AttnFlags {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for AttnFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for AttnFlags {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Parameters for `OXN_OP_ATTN = 19` (Hexagon v73 HMX FlashAttention-2).
+///
+/// ## Tensor Layouts (all IEEE binary16 FP16, all DDR byte offsets 128-byte aligned)
+/// Let `gqa = hq / hkv` and `d = head_dim` (currently `128`):
+/// - **Q** (`q_slot`, `q_off`): `[hkv, nq, gqa, d]` row-major FP16.
+///   Element `(hkv_i, t, g, dim)` (query head `h = hkv_i * gqa + g`, token `t`) is at
+///   FP16 index `((hkv_i * nq + t) * gqa + g) * d + dim`.
+/// - **Gate** (`q_slot`, `gate_off`, when [`AttnFlags::GATED`] is set; else [`ATTN_GATE_NONE`]):
+///   Same `[hkv, nq, gqa, d]` row-major FP16 layout as Q. Fused epilogue computes
+///   `O *= sigmoid(gate)` in FP32 before FP16 conversion.
+/// - **K, V** (`kv_slot`, `k_off` / `v_off`): `[hkv, kv_stride_tok, d]` row-major FP16, where
+///   consecutive KV heads are `kv_head_stride_elems` FP16 elements apart
+///   (`>= nkv * d`, multiple of 64 so every KV head is 128-byte aligned).
+///   Element `(hkv_i, j, dim)` is at FP16 index `hkv_i * kv_head_stride_elems + j * d + dim`.
+/// - **O** (`o_slot`, `o_off`):
+///   - When [`AttnFlags::OUT_HMX_TILES`] is **not** set: row-major FP16 `[nq, hq, d]`
+///     (`((t * hq + h) * d + dim)`).
+///   - When [`AttnFlags::OUT_HMX_TILES`] **is** set: HMX FP16 activation tiles
+///     `[align_up(nq, 32) / 32][hq * (d / 32)]`, with rows `[nq, align_up(nq, 32))` zero-padded,
+///     ready to feed directly into `out_proj` (`OXN_OP_GEMM` or `OXN_OP_GEMM_W8A8` with `W8A8_F_X_TILES`)
+///     inside the same `OXN_OP_BATCH`!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttnParams {
+    pub q_slot: u32,
+    pub q_off: u32,
+    pub kv_slot: u32,
+    pub k_off: u32,
+    pub v_off: u32,
+    pub o_slot: u32,
+    pub o_off: u32,
+    pub gate_off: u32,
+    pub nq: u32,
+    pub nkv: u32,
+    pub hq: u32,
+    pub hkv: u32,
+    pub q_pos0: u32,
+    pub kv_head_stride_elems: u32,
+    pub scale_f32_bits: u32,
+    pub flags: AttnFlags,
+    pub head_dim: u32,
+}
+
+impl AttnParams {
+    /// Set `scale_f32_bits` from an `f32` value (e.g. `1.0 / (head_dim as f32).sqrt()`).
+    #[inline]
+    pub const fn with_scale(mut self, scale: f32) -> Self {
+        self.scale_f32_bits = scale.to_bits();
+        self
+    }
+
+    /// Validate that all packed wire dimensions fit their exact bitfield widths
+    /// (`nq, nkv, q_pos0 <= 65535`, `hq, hkv <= 255`) so packing can never silently truncate.
+    #[inline]
+    pub fn validate_wire_bounds(&self) -> Result<(), String> {
+        if self.nq == 0 || self.nq > 0xffff {
+            return Err(format!(
+                "oxn ATTN: nq={} out of 1..=65535 wire range",
+                self.nq
+            ));
+        }
+        if self.nkv == 0 || self.nkv > 0xffff {
+            return Err(format!(
+                "oxn ATTN: nkv={} out of 1..=65535 wire range",
+                self.nkv
+            ));
+        }
+        if self.q_pos0 > 0xffff {
+            return Err(format!(
+                "oxn ATTN: q_pos0={} out of 0..=65535 wire range",
+                self.q_pos0
+            ));
+        }
+        if self.hq == 0 || self.hq > 0xff {
+            return Err(format!(
+                "oxn ATTN: hq={} out of 1..=255 wire range",
+                self.hq
+            ));
+        }
+        if self.hkv == 0 || self.hkv > 0xff {
+            return Err(format!(
+                "oxn ATTN: hkv={} out of 1..=255 wire range",
+                self.hkv
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checked packing into the 14-word wire argument array for `OXN_OP_ATTN = 19`.
+    #[inline]
+    pub fn try_to_wire_args(&self) -> Result<[u32; 14], String> {
+        self.validate_wire_bounds()?;
+        Ok([
+            self.q_slot,
+            self.q_off,
+            self.kv_slot,
+            self.k_off,
+            self.v_off,
+            self.o_slot,
+            self.o_off,
+            self.gate_off,
+            self.nq | (self.nkv << 16),
+            self.hq | (self.hkv << 8) | (self.q_pos0 << 16),
+            self.kv_head_stride_elems,
+            self.scale_f32_bits,
+            self.flags.0,
+            self.head_dim,
+        ])
+    }
+
+    /// Pack into the 14-word wire argument array for `OXN_OP_ATTN = 19`.
+    /// Panics if any packed dimension exceeds its wire bitfield width (`nq/nkv/q_pos0 <= 65535`,
+    /// `hq/hkv <= 255`); prefer [`Self::try_to_wire_args`] for runtime error handling.
+    #[inline]
+    pub const fn to_wire_args(&self) -> [u32; 14] {
+        assert!(
+            self.nq > 0 && self.nq <= 0xffff,
+            "oxn ATTN: nq out of wire range"
+        );
+        assert!(
+            self.nkv > 0 && self.nkv <= 0xffff,
+            "oxn ATTN: nkv out of wire range"
+        );
+        assert!(self.q_pos0 <= 0xffff, "oxn ATTN: q_pos0 out of wire range");
+        assert!(
+            self.hq > 0 && self.hq <= 0xff,
+            "oxn ATTN: hq out of wire range"
+        );
+        assert!(
+            self.hkv > 0 && self.hkv <= 0xff,
+            "oxn ATTN: hkv out of wire range"
+        );
+        [
+            self.q_slot,
+            self.q_off,
+            self.kv_slot,
+            self.k_off,
+            self.v_off,
+            self.o_slot,
+            self.o_off,
+            self.gate_off,
+            self.nq | (self.nkv << 16),
+            self.hq | (self.hkv << 8) | (self.q_pos0 << 16),
+            self.kv_head_stride_elems,
+            self.scale_f32_bits,
+            self.flags.0,
+            self.head_dim,
+        ]
+    }
+
+    /// Unpack from the 14-word wire argument array of `OXN_OP_ATTN = 19`.
+    #[inline]
+    pub const fn from_wire_args(a: &[u32; 14]) -> Self {
+        Self {
+            q_slot: a[0],
+            q_off: a[1],
+            kv_slot: a[2],
+            k_off: a[3],
+            v_off: a[4],
+            o_slot: a[5],
+            o_off: a[6],
+            gate_off: a[7],
+            nq: a[8] & 0xffff,
+            nkv: a[8] >> 16,
+            hq: a[9] & 0xff,
+            hkv: (a[9] >> 8) & 0xff,
+            q_pos0: a[9] >> 16,
+            kv_head_stride_elems: a[10],
+            scale_f32_bits: a[11],
+            flags: AttnFlags(a[12]),
+            head_dim: a[13],
+        }
+    }
+}
 
 /// `OXN_OP_GEMM_W8A8` flags & constants (`npu/oxn/common/oxn_w8a8.h`).
 pub const W8A8_F_YCOL: u32 = 0x01;
@@ -407,6 +655,63 @@ impl BatchCmd {
             ],
         }
     }
+
+    pub fn try_attn(a: &AttnParams) -> Result<Self, String> {
+        Ok(Self {
+            op: OP_ATTN,
+            ver: OXN_PROTO_VER,
+            a: a.try_to_wire_args()?,
+        })
+    }
+
+    pub const fn attn(a: &AttnParams) -> Self {
+        Self {
+            op: OP_ATTN,
+            ver: OXN_PROTO_VER,
+            a: a.to_wire_args(),
+        }
+    }
+}
+
+/// High-level typed sub-operation for `OXN_OP_BATCH` command lists (converts cleanly to [`BatchCmd`]).
+#[derive(Clone, Copy, Debug)]
+pub enum BatchOp {
+    Gemm(GemmArgs),
+    MoeFfn(MoeFfnArgs),
+    HcChain(HcChainArgs),
+    GemmW8a8(GemmW8a8Args),
+    Attn(AttnParams),
+}
+
+impl BatchOp {
+    #[inline]
+    pub fn try_to_cmd(&self) -> Result<BatchCmd, String> {
+        match self {
+            Self::Gemm(g) => Ok(BatchCmd::gemm(g)),
+            Self::MoeFfn(m) => Ok(BatchCmd::moe_ffn(m)),
+            Self::HcChain(h) => Ok(BatchCmd::hc_chain(h)),
+            Self::GemmW8a8(w) => Ok(BatchCmd::gemm_w8a8(w)),
+            Self::Attn(a) => BatchCmd::try_attn(a),
+        }
+    }
+
+    #[inline]
+    pub const fn to_cmd(&self) -> BatchCmd {
+        match self {
+            Self::Gemm(g) => BatchCmd::gemm(g),
+            Self::MoeFfn(m) => BatchCmd::moe_ffn(m),
+            Self::HcChain(h) => BatchCmd::hc_chain(h),
+            Self::GemmW8a8(w) => BatchCmd::gemm_w8a8(w),
+            Self::Attn(a) => BatchCmd::attn(a),
+        }
+    }
+}
+
+impl From<BatchOp> for BatchCmd {
+    #[inline]
+    fn from(op: BatchOp) -> Self {
+        op.to_cmd()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -537,6 +842,14 @@ pub trait Backend: Send {
     fn supports_moe_ffn_gather_rows(&mut self) -> bool {
         false
     }
+    /// Execute Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`).
+    fn attn(&mut self, _session: usize, _a: &AttnParams) -> Result<GemmStats, String> {
+        Err("oxn: attn unsupported by backend".into())
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_ATTN` (`OXN_OP_ATTN = 19`, bit 12).
+    fn supports_attn(&mut self) -> bool {
+        false
+    }
     /// Switch VTCM+HMX resource mode on `session` (`hold == true` => `OXN_RES_HOLD`,
     /// `hold == false` => `OXN_RES_PEROP`). Default no-op for non-device backends.
     fn set_resmode(&mut self, _session: usize, _hold: bool) -> Result<(), String> {
@@ -553,5 +866,42 @@ pub trait Backend: Send {
     /// so partial multi-buffer staging allocations never leak IOVA or slots on failure.
     fn free_last(&mut self, _buf: Buf) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod attn_wire_tests {
+    use super::*;
+
+    #[test]
+    fn attn_wire_bounds_reject_oversized_fields() {
+        let base = AttnParams {
+            nq: 1,
+            nkv: 128,
+            hq: 32,
+            hkv: 2,
+            q_pos0: 0,
+            head_dim: 128,
+            ..Default::default()
+        };
+        assert!(base.try_to_wire_args().is_ok());
+        assert!(BatchCmd::try_attn(&base).is_ok());
+
+        let bad_nkv = AttnParams {
+            nkv: 65537,
+            q_pos0: 65536,
+            ..base
+        };
+        assert!(bad_nkv.try_to_wire_args().is_err());
+        assert!(BatchCmd::try_attn(&bad_nkv).is_err());
+
+        let bad_nq = AttnParams { nq: 65536, ..base };
+        assert!(bad_nq.try_to_wire_args().is_err());
+
+        let bad_hq = AttnParams { hq: 256, ..base };
+        assert!(bad_hq.try_to_wire_args().is_err());
+
+        let bad_hkv = AttnParams { hkv: 256, ..base };
+        assert!(bad_hkv.try_to_wire_args().is_err());
     }
 }

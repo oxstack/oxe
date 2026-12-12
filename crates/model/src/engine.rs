@@ -5815,7 +5815,12 @@ impl<'a> Engine<'a> {
         let nkv = d.n_head_kv;
         let group = d.n_head / nkv;
         let is_q8 = matches!(self.kv, KvType::KV8);
-        let vk_mode = crate::vk_attn::VkAttnMode::from_env();
+        let vk_verify_forced = crate::vk_attn::verify_enabled_from_env();
+        let vk_mode = crate::vk_attn::VkAttnMode::from_env()
+            .effective_for_verify(self.is_fast_mode(), vk_verify_forced);
+        if vk_mode == crate::vk_attn::VkAttnMode::Off {
+            return false;
+        }
         let q8_dp4a_verify = is_q8
             && vk_mode == crate::vk_attn::VkAttnMode::Auto
             && !d.has_qk_norm

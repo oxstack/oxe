@@ -27,10 +27,15 @@
 
 ### 4. BYO-SDK Legal Boundary & Repo Hygiene (P0)
 - **Zero Qualcomm SDK material in the repository:** no Qualcomm headers, IDL, stubs, `fastrpc_shell_unsigned_3`, or compiled `liboxn_skel_*.so` (`python3 -I tools/ci/scan_tree.py` must pass with 0 findings).
-- Every `OXE_*` / `OXN_*` environment variable read in code must be documented in `docs/env.md` (`cargo test --locked -p gguf --test env_documented`).
+- Every `OXE_*` / `OXN_*` environment variable read in code must be documented in `docs/ENVIRONMENT.md` (`cargo test --locked -p gguf --test env_documented`).
 - Do not touch existing `crates/oxn` `Atomic::fetch_update` deprecation warnings (CI may build with an older Rust toolchain).
 
-### 5. Snapdragon X Silicon Reality (Avoid False Positives)
+### 5. Website Showcase & Benchmark Publication (Issue #67)
+- `docs/website-showcase.md` is the editorial and benchmark source of truth synced to `https://oxstack.eu/oxe`.
+- Whenever a release produces new verified end-to-end benchmarks suitable for publication, update `docs/website-showcase.md` alongside `README.md` and its immutable evidence link (commit-pinned `README.md` or tagged release artifact).
+- Lead with whole-prompt prefill (`tok/s`) and sustained decode (`tok/s`), plus wall-clock TTFT (`ms` or `s`) when useful. Preserve the exact measured release, hardware, model/quantization, prompt/output sizes, cache state, strict-mode correctness checks, and clearly label `:fast`/`:turbo` trade-offs, warm-edit reuse, or single-chunk peaks.
+
+### 6. Snapdragon X Silicon Reality (Avoid False Positives)
 - Focus performance feedback on genuine wasted DRAM reads, redundant barriers, operator overhead, or regression risks.
 - Previously measured silicon dead-ends (do not re-suggest without a new structural mechanism):
   - Offloading `DFlash2`/`DSpark` drafting to Hexagon HMX (`7/32` tile waste + FastRPC breaks is slower than CPU `Q4_K`/`Q2_K` hot-vocab drafting).

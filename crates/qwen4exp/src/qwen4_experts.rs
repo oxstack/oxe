@@ -2128,18 +2128,20 @@ impl Qwen4Experts {
             }
             if self.prewarm.busy.load(SeqCst) || self.prewarm.done.load(Acquire) {
                 let mut flag = self.prewarm.wake_mu.lock().unwrap();
-                if !self.prewarm.stop.load(SeqCst)
+                while !self.prewarm.stop.load(SeqCst)
                     && (self.prewarm.busy.load(SeqCst) || self.prewarm.done.load(Acquire))
                 {
-                    let (mut g, _) = self
-                        .prewarm
-                        .wake_cv
-                        .wait_timeout(flag, Duration::from_millis(50))
-                        .unwrap();
-                    *g = false;
-                } else {
-                    *flag = false;
+                    flag = if self.prewarm.done.load(Acquire) {
+                        self.prewarm.wake_cv.wait(flag).unwrap()
+                    } else {
+                        self.prewarm
+                            .wake_cv
+                            .wait_timeout(flag, Duration::from_millis(50))
+                            .unwrap()
+                            .0
+                    };
                 }
+                *flag = false;
                 continue;
             }
             // Keep at most ~64 background prefetch reads in flight so any arriving request sees

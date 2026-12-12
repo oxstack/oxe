@@ -144,9 +144,48 @@ impl VkAttnMode {
     ) -> bool {
         self.should_try_verify_with_zc(t, pos0, hd, group, allow_auto, false)
     }
+    /// Effective Vulkan attention mode for multi-token speculative verification (`T = 2..=16`).
+    ///
+    /// - Plain 1-token decode (`T = 1`) always runs CPU attention, so `:strict` default
+    ///   (`!is_fast_mode`) keeps multi-token verify on CPU for 100% bit-exact Plain <-> Strict
+    ///   greedy parity across all context lengths unless explicitly overridden via
+    ///   `OXE_VK_VERIFY=1` (symmetric with `OXE_NPU_VERIFY=1`).
+    /// - In `:fast`/`:turbo` (`is_fast_mode == true`), `OXE_VK_ATTN=1` (commonly set in
+    ///   `models.toml` for Vulkan prefill) stays on calibrated `Auto` long-context thresholds so
+    ///   short-context verify never incurs Vulkan launch overhead unless `OXE_VK_VERIFY=1` is set.
+    #[inline]
+    pub const fn effective_for_verify(self, is_fast_mode: bool, verify_forced: bool) -> Self {
+        match self {
+            Self::Off => Self::Off,
+            Self::Auto | Self::On => {
+                if verify_forced {
+                    Self::On
+                } else if is_fast_mode {
+                    Self::Auto
+                } else {
+                    Self::Off
+                }
+            }
+        }
+    }
 }
 
-/// Parse `OXE_VK_ZEROCOPY=1|auto|0` (default ON unless explicitly `"0"`, `"off"`, or `"false"`).
+/// Parse `OXE_VK_VERIFY=1|true|on|yes` (default OFF so `:strict` Plain <-> Speculative verify
+/// stays 100% bit-exact SHA-256 on CPU even when `OXE_VK_ATTN=1` is enabled for prefill).
+#[inline]
+pub fn parse_verify_flag(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+/// Whether `OXE_VK_VERIFY` is explicitly enabled in the environment (default OFF).
+pub fn verify_enabled_from_env() -> bool {
+    std::env::var("OXE_VK_VERIFY")
+        .map(|v| parse_verify_flag(&v))
+        .unwrap_or(false)
+}
 #[inline]
 pub fn parse_zerocopy_flag(s: &str) -> bool {
     !matches!(
@@ -11843,6 +11882,38 @@ mod imp {
             assert!(super::super::VkAttnMode::On.should_try_verify(2, 64, 128, 6, false));
             assert!(!super::super::VkAttnMode::On.should_try_verify(8, 0, 128, 16, true));
             assert!(!super::super::VkAttnMode::Off.should_try_verify(16, 8192, 128, 16, true));
+
+            // Strict parity & short-context guard: `OXE_VK_ATTN=1` (prefill) must never hijack
+            // `:strict` verify (Plain T=1 is CPU) or short-context `:fast` verify unless
+            // `OXE_VK_VERIFY=1` is explicitly requested.
+            assert_eq!(
+                super::super::VkAttnMode::On.effective_for_verify(false, false),
+                super::super::VkAttnMode::Off
+            );
+            assert_eq!(
+                super::super::VkAttnMode::Auto.effective_for_verify(false, false),
+                super::super::VkAttnMode::Off
+            );
+            assert_eq!(
+                super::super::VkAttnMode::On.effective_for_verify(true, false),
+                super::super::VkAttnMode::Auto
+            );
+            assert_eq!(
+                super::super::VkAttnMode::Off.effective_for_verify(true, true),
+                super::super::VkAttnMode::Off
+            );
+            assert_eq!(
+                super::super::VkAttnMode::On.effective_for_verify(false, true),
+                super::super::VkAttnMode::On
+            );
+            assert_eq!(
+                super::super::VkAttnMode::Auto.effective_for_verify(false, true),
+                super::super::VkAttnMode::On
+            );
+            assert!(super::super::parse_verify_flag("1"));
+            assert!(super::super::parse_verify_flag("true"));
+            assert!(!super::super::parse_verify_flag("0"));
+            assert!(!super::super::parse_verify_flag(""));
         }
 
         #[test]

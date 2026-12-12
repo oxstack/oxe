@@ -392,6 +392,31 @@ pub mod ffi {
             out: *mut f32,
             ml: *mut f32,
         );
+        /// Extended single-pass Q8_0 fused attention chunk with selectable PV mode (`pv_bits`:
+        /// 0 = lossless FP32 `oxe_pv_q8_fast`, 16 = i8mm USMMLA 16-bit, 8 = i8mm USMMLA 8-bit)
+        /// and exact FP32 attention-sink (`pin_head`) + recency-tail (`pin_tail`) pinning.
+        pub fn oxe_attn_fchunk_q8_ex(
+            s: *mut f32,
+            ss: i64,
+            ncol: c_int,
+            nvalid: *const c_int,
+            len: c_int,
+            scale: f32,
+            v_cached: *const u8,
+            n_cached: c_int,
+            v_local: *const *const u8,
+            local_off: c_int,
+            n_local: c_int,
+            vs: i64,
+            hd: c_int,
+            p16: *mut u16,
+            pv_scr: *mut core::ffi::c_void,
+            out: *mut f32,
+            ml: *mut f32,
+            pv_bits: c_int,
+            pin_head: c_int,
+            pin_tail: c_int,
+        );
         /// v0.1.3 APPEND-PREFILL (fa2x): bytes of scratch for `oxe_pfa2x_unit` (ncol columns of hd
         /// dims, chunks of up to ch positions).
         pub fn oxe_pfa2x_scratch_bytes(hd: c_int, ncol: c_int, ch: c_int) -> i64;
@@ -504,6 +529,11 @@ pub mod ffi {
         /// (block, column) to `bits` = 16 or 8 unsigned bits and summed against the int8 quants in
         /// int32 (usmmla). Needs prob >= 0, d >= 0, p1 - p0 <= 256; scr 4-aligned.
         pub fn oxe_pv_q8_int(hd: c_int, v: *const u8, vs: i64, p0: c_int, p1: c_int, prob: *const u16, ps: i64, ncol: c_int, out: *mut f32, scr: *mut core::ffi::c_void, bits: c_int);
+        /// v0.5.14 Track D: integer `i8mm` (`vusmmlaq_s32`) V . p with exact FP32 pinning on the
+        /// leading `pin_head` (attention sinks) and trailing `pin_tail` (recency tail) positions of
+        /// `[p0, p1)`. Pinned rows are excluded from `pmax` and `dmax` so sink spikes never crush
+        /// bulk quantization range. `scr` must hold `oxe_pv_q8_int_scratch(hd, p1 - p0, ncol)` bytes.
+        pub fn oxe_pv_q8_int_pinned(hd: c_int, v: *const u8, vs: i64, p0: c_int, p1: c_int, prob: *const u16, ps: i64, ncol: c_int, out: *mut f32, scr: *mut core::ffi::c_void, bits: c_int, pin_head: c_int, pin_tail: c_int);
 
         // v0.1.4 ISA-ROOF (csrc/oxe_isa_roof.cpp, the `isa-roof` probe only; never the engine).
         /// Register-only loop `kind` (0..=14, see the C header) for `iters` iterations of 24
@@ -1475,6 +1505,459 @@ mod native_expert_tests {
                 want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "oxe_pf_gemm_q8_0 mismatch for k={k} nr={nr} nc={nc}"
             );
+        }
+    }
+
+    fn cos_and_rel_l2(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
+        assert_eq!(a.len(), b.len());
+        let (mut dot, mut na, mut nb, mut e2, mut ma) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let (xf, yf) = (x as f64, y as f64);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+            let d = (xf - yf).abs();
+            if d > ma {
+                ma = d;
+            }
+            e2 += d * d;
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+        let rel = (e2 / nb.max(1e-30)).sqrt();
+        (cos, rel, ma)
+    }
+
+    #[test]
+    fn v0514_dot_q8_tile_smmla_matches_generic_bit_exact() {
+        let mut seed = 0x514d_0708_9abc_def0u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+        for &(n, nx, ny) in &[
+            (32usize, 8usize, 8usize),
+            (64, 9, 12),
+            (128, 8, 8),
+            (128, 13, 15),
+            (128, 16, 16),
+            (128, 64, 32),
+            (128, 256, 68),
+            (256, 12, 9),
+            (256, 72, 36),
+        ] {
+            let rb = ActType::Q8_0.bytes(n);
+            let xs = rb + 34; // test non-contiguous row stride too
+            let ys = rb + 34;
+            let mut x_q8 = vec![0u8; nx * xs];
+            let mut y_q8 = vec![0u8; ny * ys];
+            let mut tmp = vec![0.0f32; n];
+            for r in 0..nx {
+                for v in &mut tmp {
+                    *v = next_f32() * 3.0;
+                }
+                quantize_act(ActType::Q8_0, &tmp, &mut x_q8[r * xs..r * xs + rb]);
+            }
+            for c in 0..ny {
+                for v in &mut tmp {
+                    *v = next_f32() * 3.0;
+                }
+                quantize_act(ActType::Q8_0, &tmp, &mut y_q8[c * ys..c * ys + rb]);
+            }
+            let oy = nx + 3;
+            let mut got = vec![f32::NAN; ny * oy];
+            let mut want = vec![0.0f32; ny * oy];
+            unsafe {
+                ffi::oxe_dot_q8_tile(
+                    n as c_int,
+                    x_q8.as_ptr(),
+                    xs as i64,
+                    nx as c_int,
+                    y_q8.as_ptr(),
+                    ys as i64,
+                    ny as c_int,
+                    got.as_mut_ptr(),
+                    1,
+                    oy as i64,
+                );
+            }
+            for c in 0..ny {
+                for r in 0..nx {
+                    want[c * oy + r] = vec_dot_generic(
+                        QType::Q8_0,
+                        n,
+                        &x_q8[r * xs..r * xs + rb],
+                        &y_q8[c * ys..c * ys + rb],
+                    );
+                }
+            }
+            let mut max_abs = 0.0f32;
+            for c in 0..ny {
+                for r in 0..nx {
+                    let g = got[c * oy + r];
+                    let w = want[c * oy + r];
+                    max_abs = max_abs.max((g - w).abs());
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "SMMLA bit-exact mismatch n={n} nx={nx} ny={ny} r={r} c={c}: got={g} want={w}"
+                    );
+                }
+            }
+            assert_eq!(max_abs, 0.0);
+        }
+    }
+
+    #[test]
+    fn v0514_pv_q8_int_sink_tail_pinning_accuracy_and_edges() {
+        let mut seed = 0x514d_51aa_cafe_babeu64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+
+        // 1. Extreme attention-sink spike test: p[0..4] holds ~90% mass while bulk p[4..256] holds
+        // ~10% spread across 252 tokens — tested with BOTH uniform V scale (1x) and outlier sink
+        // V scale (15x).
+        let hd = 128usize;
+        let np = 256usize;
+        let rb = ActType::Q8_0.bytes(hd);
+        for &(sink_amp, label) in &[(1.0f32, "uniform-V"), (15.0f32, "outlier-V-15x")] {
+            for &ncol in &[1usize, 4, 5, 8, 12, 16] {
+                let mut v_q8 = vec![0u8; np * rb];
+                let mut row = vec![0.0f32; hd];
+                for p in 0..np {
+                    let amp = if p < 4 { sink_amp } else { 1.0 };
+                    for x in &mut row {
+                        *x = next_f32() * amp;
+                    }
+                    quantize_act(ActType::Q8_0, &row, &mut v_q8[p * rb..(p + 1) * rb]);
+                }
+                let mut prob_f32 = vec![0.0f32; ncol * np];
+                for c in 0..ncol {
+                    // 90% probability mass concentrated in attention sinks pos 0..4,
+                    // 10% distributed across bulk pos 4..256 (~0.0004 each).
+                    prob_f32[c * np] = 0.55;
+                    prob_f32[c * np + 1] = 0.18;
+                    prob_f32[c * np + 2] = 0.10;
+                    prob_f32[c * np + 3] = 0.07;
+                    let mut bsum = 0.0f32;
+                    for p in 4..np {
+                        let w = 0.25 + (next_f32() * 0.5 + 0.5);
+                        prob_f32[c * np + p] = w;
+                        bsum += w;
+                    }
+                    for p in 4..np {
+                        prob_f32[c * np + p] *= 0.10 / bsum;
+                    }
+                }
+                let mut prob_f16 = vec![0u16; ncol * np];
+                f32_to_f16(&prob_f32, &mut prob_f16);
+
+                let nc4 = ncol.div_ceil(4) * 4;
+                let mut fast_scr = vec![0.0f32; 2 * np * nc4];
+                let mut out_ref = vec![0.0f32; ncol * hd];
+                unsafe {
+                    ffi::oxe_pv_q8_fast(
+                        hd as c_int,
+                        v_q8.as_ptr(),
+                        rb as i64,
+                        0,
+                        np as c_int,
+                        prob_f16.as_ptr(),
+                        np as i64,
+                        ncol as c_int,
+                        out_ref.as_mut_ptr(),
+                        fast_scr.as_mut_ptr(),
+                    );
+                }
+
+                let ib =
+                    unsafe { ffi::oxe_pv_q8_int_scratch(hd as c_int, np as c_int, ncol as c_int) }
+                        as usize;
+                let mut int_scr = vec![0u32; ib.div_ceil(4)];
+                for &bits in &[16i32, 8i32] {
+                    let mut out_unpinned = vec![0.0f32; ncol * hd];
+                    let mut out_pinned = vec![0.0f32; ncol * hd];
+                    unsafe {
+                        ffi::oxe_pv_q8_int(
+                            hd as c_int,
+                            v_q8.as_ptr(),
+                            rb as i64,
+                            0,
+                            np as c_int,
+                            prob_f16.as_ptr(),
+                            np as i64,
+                            ncol as c_int,
+                            out_unpinned.as_mut_ptr(),
+                            int_scr.as_mut_ptr() as *mut core::ffi::c_void,
+                            bits,
+                        );
+                        ffi::oxe_pv_q8_int_pinned(
+                            hd as c_int,
+                            v_q8.as_ptr(),
+                            rb as i64,
+                            0,
+                            np as c_int,
+                            prob_f16.as_ptr(),
+                            np as i64,
+                            ncol as c_int,
+                            out_pinned.as_mut_ptr(),
+                            int_scr.as_mut_ptr() as *mut core::ffi::c_void,
+                            bits,
+                            4,
+                            16,
+                        );
+                    }
+                    let (cos_u, rel_u, ma_u) = cos_and_rel_l2(&out_unpinned, &out_ref);
+                    let (cos_p, rel_p, ma_p) = cos_and_rel_l2(&out_pinned, &out_ref);
+                    let ratio = rel_u / rel_p.max(1e-12);
+                    if ncol == 16 {
+                        eprintln!(
+                            "[sink-spike {label} bits={bits} ncol={ncol}] unpinned: rel={rel_u:.3e} ma={ma_u:.3e} cos={cos_u:.8} | \
+                             pinned(4,16): rel={rel_p:.3e} ma={ma_p:.3e} cos={cos_p:.8} ({ratio:.1}x lower err)"
+                        );
+                    }
+                    assert!(
+                        ratio >= 10.0,
+                        "sink pinning {label} bits={bits} ncol={ncol} did not slash error >=10x: unpinned={rel_u:.3e} pinned={rel_p:.3e} ({ratio:.2}x)"
+                    );
+                    assert!(
+                        cos_p >= 0.99998,
+                        "sink pinning {label} bits={bits} ncol={ncol} cos={cos_p:.8} < 0.99998"
+                    );
+                }
+            }
+        }
+
+        // 2. Edge cases: all-pinned (np <= 20), zero-bulk (only sinks non-zero), all-zero probs,
+        // non-zero p0 slice, and tail-only pinning.
+        for &(np_e, ph, pt, ncol) in &[
+            (1usize, 4usize, 16usize, 4usize),
+            (16, 4, 16, 9),
+            (20, 4, 16, 16),
+            (37, 4, 16, 7),
+            (64, 0, 16, 12),
+            (128, 4, 0, 5),
+        ] {
+            let mut v_q8 = vec![0u8; (np_e + 8) * rb];
+            let mut row = vec![0.0f32; hd];
+            for p in 0..np_e + 8 {
+                for x in &mut row {
+                    *x = next_f32() * 2.0;
+                }
+                quantize_act(ActType::Q8_0, &row, &mut v_q8[p * rb..(p + 1) * rb]);
+            }
+            let ps = np_e + 8;
+            let p0 = 3usize;
+            let p1 = p0 + np_e;
+            for mode in 0..3 {
+                let mut pf32 = vec![0.0f32; ncol * ps];
+                if mode == 0 {
+                    // dense positive probs
+                    for c in 0..ncol {
+                        for p in p0..p1 {
+                            pf32[c * ps + p] = (next_f32() * 0.5 + 0.5) * 0.05;
+                        }
+                    }
+                } else if mode == 1 {
+                    // only first 2 positions non-zero (zero bulk!)
+                    for c in 0..ncol {
+                        pf32[c * ps + p0] = 0.7;
+                        if np_e > 1 {
+                            pf32[c * ps + p0 + 1] = 0.3;
+                        }
+                    }
+                } // mode == 2: all-zero probs
+                let mut pf16 = vec![0u16; ncol * ps];
+                f32_to_f16(&pf32, &mut pf16);
+                let nc4 = ncol.div_ceil(4) * 4;
+                let mut fscr = vec![0.0f32; 2 * np_e * nc4];
+                let mut ref_out = vec![f32::NAN; ncol * hd];
+                let ib = unsafe {
+                    ffi::oxe_pv_q8_int_scratch(hd as c_int, np_e as c_int, ncol as c_int)
+                } as usize;
+                let mut iscr = vec![0u32; ib.div_ceil(4)];
+                let mut got_out = vec![f32::NAN; ncol * hd];
+                unsafe {
+                    ffi::oxe_pv_q8_fast(
+                        hd as c_int,
+                        v_q8.as_ptr(),
+                        rb as i64,
+                        p0 as c_int,
+                        p1 as c_int,
+                        pf16.as_ptr(),
+                        ps as i64,
+                        ncol as c_int,
+                        ref_out.as_mut_ptr(),
+                        fscr.as_mut_ptr(),
+                    );
+                    ffi::oxe_pv_q8_int_pinned(
+                        hd as c_int,
+                        v_q8.as_ptr(),
+                        rb as i64,
+                        p0 as c_int,
+                        p1 as c_int,
+                        pf16.as_ptr(),
+                        ps as i64,
+                        ncol as c_int,
+                        got_out.as_mut_ptr(),
+                        iscr.as_mut_ptr() as *mut core::ffi::c_void,
+                        16,
+                        ph as c_int,
+                        pt as c_int,
+                    );
+                }
+                assert!(got_out.iter().all(|v| v.is_finite()));
+                if mode == 2 || ph + pt >= np_e || (mode == 1 && ph >= 2) {
+                    assert_eq!(
+                        got_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        ref_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "exact FP32 edge mismatch np={np_e} ph={ph} pt={pt} ncol={ncol} mode={mode}"
+                    );
+                } else {
+                    let (cos, _, _) = cos_and_rel_l2(&got_out, &ref_out);
+                    assert!(
+                        cos >= 0.99998,
+                        "edge cos={cos:.8} np={np_e} ph={ph} pt={pt} ncol={ncol} mode={mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v0514_pv_q8_int_pinned_microbench() {
+        use std::time::Instant;
+        let hd = 128usize;
+        let ch = 256usize;
+        let rb = ActType::Q8_0.bytes(hd);
+        let group = 8usize; // Qwen3.5 / GQA-8
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+        let max_n = 8192usize;
+        let max_ncol = 16 * group;
+        let mut v_q8 = vec![0u8; max_n * rb];
+        let mut row = vec![0.0f32; hd];
+        for p in 0..max_n {
+            for x in &mut row {
+                *x = next_f32() * 1.5;
+            }
+            quantize_act(ActType::Q8_0, &row, &mut v_q8[p * rb..(p + 1) * rb]);
+        }
+        let mut pf32 = vec![0.0f32; max_ncol * ch];
+        for c in 0..max_ncol {
+            for p in 0..ch {
+                pf32[c * ch + p] = if p < 4 {
+                    0.20
+                } else {
+                    0.0005 + (next_f32() * 0.5 + 0.5) * 0.001
+                };
+            }
+        }
+        let mut pf16 = vec![0u16; max_ncol * ch];
+        f32_to_f16(&pf32, &mut pf16);
+
+        let mut out = vec![0.0f32; max_ncol * hd];
+        let mut fscr = vec![0.0f32; 2 * ch * max_ncol.div_ceil(4) * 4];
+        let ib = unsafe { ffi::oxe_pv_q8_int_scratch(hd as c_int, ch as c_int, max_ncol as c_int) }
+            as usize;
+        let mut iscr = vec![0u32; ib.div_ceil(4)];
+
+        for &(n, t_lanes) in &[
+            (2048usize, 1usize),
+            (2048, 8),
+            (4096, 1),
+            (4096, 8),
+            (8192, 1),
+            (8192, 16),
+        ] {
+            let ncol = t_lanes * group;
+            let nch = n / ch;
+            let iters = if t_lanes == 1 { 20 } else { 6 };
+
+            let out_ptr = out.as_mut_ptr();
+            let fscr_ptr = fscr.as_mut_ptr();
+            let iscr_ptr = iscr.as_mut_ptr() as *mut core::ffi::c_void;
+            let run_fast = || {
+                for c_idx in 0..nch {
+                    unsafe {
+                        ffi::oxe_pv_q8_fast(
+                            hd as c_int,
+                            v_q8.as_ptr().add(c_idx * ch * rb),
+                            rb as i64,
+                            0,
+                            ch as c_int,
+                            pf16.as_ptr(),
+                            ch as i64,
+                            ncol as c_int,
+                            out_ptr,
+                            fscr_ptr,
+                        );
+                    }
+                }
+            };
+            let run_pinned = |bits: i32| {
+                for c_idx in 0..nch {
+                    let ph = if c_idx == 0 { 4 } else { 0 };
+                    let pt = if c_idx + 1 == nch { 16 } else { 0 };
+                    unsafe {
+                        ffi::oxe_pv_q8_int_pinned(
+                            hd as c_int,
+                            v_q8.as_ptr().add(c_idx * ch * rb),
+                            rb as i64,
+                            0,
+                            ch as c_int,
+                            pf16.as_ptr(),
+                            ch as i64,
+                            ncol as c_int,
+                            out_ptr,
+                            iscr_ptr,
+                            bits,
+                            ph,
+                            pt,
+                        );
+                    }
+                }
+            };
+            // Warmup
+            run_fast();
+            run_pinned(16);
+            run_pinned(8);
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                run_fast();
+            }
+            let us_fast = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                run_pinned(16);
+            }
+            let us_i16 = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                run_pinned(8);
+            }
+            let us_i8 = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            eprintln!(
+                "[pv_q8 bench N={n} D={hd} T={t_lanes} ncol={ncol}] fast={us_fast:.1}us | \
+                 pinned_i16={us_i16:.1}us ({:.2}x) | pinned_i8={us_i8:.1}us ({:.2}x)",
+                us_fast / us_i16,
+                us_fast / us_i8
+            );
+            assert!(out[0].is_finite());
         }
     }
 }
