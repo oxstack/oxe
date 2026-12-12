@@ -8,6 +8,10 @@
 # MemorySwapMax=0 keeps the engine's no-swap admission promise: the supervisor samples this
 # unit's cgroup and attaches the child there. MemoryMax is optional: the per-model admission
 # budget refuses a launch that does not fit, with or without a hard cgroup cap.
+#
+# LimitMEMLOCK=infinity prevents pinned DMA/FastRPC buffers from hitting the default 64 KiB
+# memlock cap when allowed by session/system limits, and Nice=-5 favors interactive inference
+# scheduling when permitted by PAM/cgroup privileges.
 [Unit]
 Description=oxe local model server (OpenAI-compatible)
 Documentation=file:%h/.local/share/doc/oxe/SERVE.md
@@ -19,6 +23,8 @@ ExecStart=%h/.local/bin/oxe serve --config %h/.config/oxe/models.toml --listen 1
 Restart=on-failure
 RestartSec=2
 MemorySwapMax=0
+LimitMEMLOCK=infinity
+Nice=-5
 TimeoutStopSec=15
 KillMode=control-group
 NoNewPrivileges=true

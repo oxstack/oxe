@@ -20,6 +20,7 @@ pub const OXN_PROTO_VER: u32 = 3;
 
 pub const OP_GEMM: u32 = 6;
 pub const OP_RESMODE: u32 = 10;
+pub const OP_HMXCLK: u32 = 12;
 pub const OP_NATIVE_BATCH: u32 = 14;
 pub const OP_MOE_FFN: u32 = 15;
 pub const OP_HC_CHAIN: u32 = 16;
@@ -467,6 +468,13 @@ pub trait Backend: Send {
     /// `hold == false` => `OXN_RES_PEROP`). Default no-op for non-device backends.
     fn set_resmode(&mut self, _session: usize, _hold: bool) -> Result<(), String> {
         Ok(())
+    }
+    /// Vote explicit HMX clock corner on `session` (`OXN_OP_HMXCLK = 12`):
+    /// `enable == true` requests `HAP_power_set_HMX_v2` at `HAP_DCVS_EXP_VCORNER_MAX` /
+    /// `HAP_CLK_PERF_HIGH`; `enable == false` restores plain HMX power-on vote.
+    /// Returns the DSP firmware vote return code (data, not a fatal op error).
+    fn set_hmxclk(&mut self, _session: usize, _enable: bool) -> Result<u32, String> {
+        Ok(0)
     }
     /// Release the most recently allocated owned buffer slot (`slot == nbuf - 1`) in `buf.session`
     /// so partial multi-buffer staging allocations never leak IOVA or slots on failure.

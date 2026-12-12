@@ -292,6 +292,21 @@ int32_t * fg_ctx_active_lanes_ptr(fg_ctx * c);
 const float * fg_ctx_lane_surv_ptr(const fg_ctx * c);
 const uint8_t * fg_ctx_lane_drop_enabled_ptr(const fg_ctx * c);
 
+// Fast-mode (:fast / :turbo) verification & routing controls (0 = strict lossless)
+void fg_ctx_set_verify_relax(fg_ctx * c, float delta, const uint32_t * strict_toks, int n_strict_toks);
+void fg_ctx_set_verify_relax_v2(fg_ctx * c, float delta, float gap_lock, const uint32_t * strict_toks, int n_strict_toks);
+void fg_ctx_set_token_lock_tiers(fg_ctx * c, const uint8_t * tiers, size_t n_bytes);
+float fg_ctx_verify_max_val(const fg_ctx * c, int lane);
+float fg_ctx_verify_second_val(const fg_ctx * c, int lane);
+float fg_ctx_verify_cand_val(const fg_ctx * c, int lane);
+void fg_ctx_set_moe_prune(fg_ctx * c, float tau, int min_k);
+void fg_ctx_set_moe_prune_v2(fg_ctx * c, float tau, float tau_solo, int min_k, int edge_first, int edge_last);
+void fg_ctx_set_qsa_topk(fg_ctx * c, int top_k);
+int fg_selftest_verify_relax(int nth);
+int fg_selftest_moe_prune(int nth);
+int fg_selftest_gdn_verify_slab(int nth);
+int fg_selftest_qsa_fast_topk(int nth);
+
 #ifdef __cplusplus
 }
 #endif

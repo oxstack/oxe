@@ -1225,6 +1225,15 @@ impl<S> PrefixCache<S> {
         if len == 0 || self.recent_prompts.is_empty() {
             return None;
         }
+        // Fast length pre-check: avoid hashing multi-kilotoken prompts when no cached entry
+        // has a matching length.
+        if !self
+            .recent_prompts
+            .iter()
+            .any(|(_, el, l)| *el == len && !l.is_empty())
+        {
+            return None;
+        }
         let h = prompt_hash(prompt);
         self.recent_prompts
             .iter()

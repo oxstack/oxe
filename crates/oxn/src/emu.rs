@@ -614,6 +614,16 @@ impl Backend for Emu {
         Ok(())
     }
 
+    fn set_hmxclk(&mut self, session: usize, _enable: bool) -> Result<u32, String> {
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "set_hmxclk: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        Ok(0)
+    }
+
     fn free_last(&mut self, buf: Buf) -> Result<(), String> {
         let tab = self
             .sessions
@@ -3232,5 +3242,14 @@ mod tests {
                 }
             )
             .is_err());
+    }
+
+    #[test]
+    fn hmxclk_op_code_and_session_bounds() {
+        assert_eq!(crate::OP_HMXCLK, 12);
+        let mut emu = Emu::new(4 << 20, 2);
+        assert_eq!(emu.set_hmxclk(0, true).expect("session 0 enable"), 0);
+        assert_eq!(emu.set_hmxclk(1, false).expect("session 1 disable"), 0);
+        assert!(emu.set_hmxclk(2, true).is_err());
     }
 }

@@ -501,6 +501,95 @@ pub fn chat_chunk(m: &ChatMeta, delta: Json, finish: Option<&str>) -> Json {
     })
 }
 
+/// Write `s` as a JSON string literal (RFC 8259 / `serde_json`-identical escaping) into `out`.
+pub fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&str> = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\x08' => Some("\\b"),
+            b'\x0c' => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if let Some(e) = esc {
+            out.push_str(e);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\u{:04x}", b);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+/// Zero-`Value` fast-path SSE formatter for ordinary `chat.completion.chunk` text/reasoning
+/// deltas (avoids constructing `serde_json::Value` / `IndexMap` trees on every chunk).
+/// Output is byte-identical to `api::sse(&api::chat_chunk(m, delta, None))`.
+pub struct ChatChunkFast {
+    suffix: String,
+}
+
+impl ChatChunkFast {
+    pub fn new(m: &ChatMeta) -> Self {
+        use std::fmt::Write as _;
+        let mut suffix =
+            String::with_capacity(96 + m.id.len() + m.model.len() + m.fingerprint.len());
+        suffix.push_str("}}],\"created\":");
+        let _ = write!(suffix, "{}", m.created);
+        suffix.push_str(",\"id\":");
+        push_json_str(&mut suffix, &m.id);
+        suffix.push_str(",\"model\":");
+        push_json_str(&mut suffix, &m.model);
+        suffix.push_str(",\"system_fingerprint\":");
+        push_json_str(&mut suffix, &m.fingerprint);
+        suffix.push_str(",\"object\":\"chat.completion.chunk\"}\n\n");
+        Self { suffix }
+    }
+
+    /// Format the opening role chunk `{"role":"assistant","content":null}` as an SSE frame.
+    pub fn sse_role_chunk(&self) -> String {
+        let mut out = String::with_capacity(110 + self.suffix.len());
+        out.push_str(
+            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null",
+        );
+        out.push_str(&self.suffix);
+        out
+    }
+
+    /// Format a text and/or reasoning delta chunk directly as an SSE frame without `serde_json::Value`.
+    pub fn sse_text_delta(&self, reasoning: &str, content: &str) -> String {
+        let mut out =
+            String::with_capacity(72 + reasoning.len() + content.len() + self.suffix.len());
+        out.push_str("data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{");
+        if !reasoning.is_empty() {
+            out.push_str("\"reasoning_content\":");
+            push_json_str(&mut out, reasoning);
+            if !content.is_empty() {
+                out.push(',');
+            }
+        }
+        if !content.is_empty() {
+            out.push_str("\"content\":");
+            push_json_str(&mut out, content);
+        }
+        out.push_str(&self.suffix);
+        out
+    }
+}
+
 pub fn chat_usage_chunk(m: &ChatMeta, r: &GenResult) -> Json {
     json!({
         "choices": [],
@@ -712,4 +801,50 @@ pub fn text_completion(m: &ChatMeta, text: &str, r: &GenResult, logprobs: Option
 
 pub fn sse(v: &Json) -> String {
     format!("data: {}\n\n", serde_json::to_string(v).unwrap())
+}
+
+#[cfg(test)]
+mod fast_sse_tests {
+    use super::*;
+
+    #[test]
+    fn chat_chunk_fast_is_byte_identical_to_serde_value_sse() {
+        let meta = ChatMeta {
+            id: "chatcmpl-abc\"123\\x".into(),
+            model: "qwen4-local:turbo".into(),
+            created: 1_765_432_100,
+            fingerprint: "oxe-0.5.11\tbuild".into(),
+        };
+        let fast = ChatChunkFast::new(&meta);
+
+        // Opening role chunk must be byte-identical.
+        let want_role = sse(&chat_chunk(
+            &meta,
+            json!({"role": "assistant", "content": null}),
+            None,
+        ));
+        assert_eq!(fast.sse_role_chunk(), want_role);
+
+        // Text & reasoning deltas across tricky characters, control bytes, and UTF-8.
+        let cases: &[(&str, &str)] = &[
+            ("", ""),
+            ("", "hello world"),
+            ("thinking...", ""),
+            ("step 1\n", "answer: \"42\"\\ok\r\t"),
+            ("", "emoji 🚀 日本語 café"),
+            ("\x00\x01\x08\x0c\x1f", "normal"),
+        ];
+        for &(reasoning, content) in cases {
+            let mut d = Map::new();
+            if !reasoning.is_empty() {
+                d.insert("reasoning_content".into(), Json::String(reasoning.into()));
+            }
+            if !content.is_empty() {
+                d.insert("content".into(), Json::String(content.into()));
+            }
+            let want = sse(&chat_chunk(&meta, Json::Object(d), None));
+            let got = fast.sse_text_delta(reasoning, content);
+            assert_eq!(got, want, "mismatch for ({reasoning:?}, {content:?})");
+        }
+    }
 }

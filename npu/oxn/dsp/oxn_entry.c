@@ -345,6 +345,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
     memcpy(g.batch_cmds, g.res.vtcm, (size_t)n_cmds * sizeof(struct oxn_cmd));
 
     /* Pre-validate every sub-op BEFORE acquiring HMX/HVX or executing op 0. */
+    int has_native_batch = 0;
     for (uint32_t i = 0; i < n_cmds; i++) {
         const struct oxn_cmd * sub = &g.batch_cmds[i];
         if (sub->ver != OXN_PROTO_VER) {
@@ -356,7 +357,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         int chk = 0;
         switch (sub->op) {
             case OXN_OP_GEMM:         chk = oxn_gemm_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
-            case OXN_OP_NATIVE_BATCH: chk = oxn_native_batch_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
+            case OXN_OP_NATIVE_BATCH: has_native_batch = 1; chk = oxn_native_batch_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_MOE_FFN:      chk = oxn_moe_ffn_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_HC_CHAIN:     chk = oxn_hc_chain_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_GEMM_W8A8:    chk = oxn_w8a8_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
@@ -375,8 +376,10 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         return fail(r, OXN_E_HMX_LOCK, (uint32_t) le);
     }
 
-    /* Acquire HVX worker pool and Thread-0 HVX ONCE for the entire batch! */
-    int batch_pool = (oxn_hvx_pool_enter(&g.pool) > 0u) ? 1 : 0;
+    /* Acquire HVX worker pool and Thread-0 HVX ONCE for the entire batch!
+     * When all hardware HVX units are owned by pool workers (dedicated non-HVX T0 mode),
+     * oxn_hvx_t0_lock returns 0 unless OXN_OP_NATIVE_BATCH requires direct T0 HVX. */
+    int batch_pool = (!has_native_batch && oxn_hvx_pool_enter(&g.pool) > 0u) ? 1 : 0;
     int batch_t0   = oxn_hvx_t0_lock(&g.pool);
 
     uint64_t tot_pc = 0, tot_wait = 0, tot_hmx = 0, tot_deq = 0;

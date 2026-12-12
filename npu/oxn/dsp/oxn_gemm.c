@@ -197,7 +197,7 @@ static __attribute__((noinline)) void gemm_deq_q6k_loop(struct gemm_deq_job *j) 
     }
 }
 
-static void gemm_deq_worker(void *arg, uint32_t tid, uint32_t nw) {
+static __attribute__((noinline)) void gemm_deq_worker(void *arg, uint32_t tid, uint32_t nw) {
     (void)tid;
     (void)nw;
     struct gemm_deq_job *j = (struct gemm_deq_job *)arg;
@@ -428,10 +428,13 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     st->vtcm_used = (uint32_t) (p - vtcm);
     if (st->vtcm_used > vtcm_bytes) return OXN_GEMM_EVTCM;
 
-    /* HMX column scales (bytes 0..255) + optional LUT4 table (bytes 256..383) */
+    /* HMX column scales (bytes 0..255) + optional LUT4 table (bytes 256..383):
+     * Quantized paths pre-scale weights by 64x in HVX dequant -> HMX hardware column scale 1/64 (0x2400).
+     * Raw FP16 weights use identity column scale 1.0 (0x3c00). */
     {
+        const uint32_t col_sc = is_quant ? OXN_HMX_W_INV_SCALE : 0x00003c00u;
         volatile uint32_t * s32 = (volatile uint32_t *) scales;
-        for (int i = 0; i < 32; i++) s32[i] = 0x00003c00u;
+        for (int i = 0; i < 32; i++) s32[i] = col_sc;
         for (int i = 32; i < 64; i++) s32[i] = 0;
         if (is_native && native_kind <= (int)OXN_MOE_LUT4_IQ3_XXS) {
             oxn_moe_init_lut_vtcm(vtcm_lut128, (uint32_t)native_kind);
@@ -480,8 +483,11 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         }
     }
     if (!q_pipe && is_quant) {
+        if (pool != NULL && pool->n_workers > 0u && oxn_hvx_pool_enter(pool) > 0u) {
+            q_pipe_entered = 1;
+        }
         t0_hvx = oxn_hvx_t0_lock(pool);
-        if (!t0_hvx) return OXN_GEMM_EVTCM;
+        if (!q_pipe_entered && !t0_hvx) return OXN_GEMM_EVTCM;
     }
 
     if (q_pipe && cb_outer) {
@@ -730,8 +736,17 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 st->wait_pcycles += wait_seq(dq, &popped, s_seq[0]);
                 const uint64_t d0 = oxn_cycles();
                 gemm_deq_prepare(&deq_job, wbuf[0], sbuf[0], Cb, nkt);
-                gemm_deq_worker(&deq_job, 0, 1);
-                asm volatile("syncht" ::: "memory");
+                if (q_pipe_entered) {
+                    oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
+                    if (t0_hvx) {
+                        gemm_deq_worker(&deq_job, 0, 1);
+                        asm volatile("syncht" ::: "memory");
+                    }
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    gemm_deq_worker(&deq_job, 0, 1);
+                    asm volatile("syncht" ::: "memory");
+                }
                 st->deq_pcycles += oxn_cycles() - d0;
                 if (cb + 1u < n_cb) {
                     const uint32_t ncb = cb + 1u;
@@ -793,6 +808,7 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         }
         if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);
         if (t0_hvx) oxn_hvx_t0_unlock(pool);
+        if (q_pipe_entered) oxn_hvx_pool_leave(pool);
         st->steps   = n_steps;
         st->rblk    = R;
         st->cblk    = C;
@@ -829,8 +845,17 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 st->wait_pcycles += wait_seq(dq, &popped, s_seq[0]);
                 const uint64_t d0 = oxn_cycles();
                 gemm_deq_prepare(&deq_job, wbuf[0], sbuf[0], Cb, nkt);
-                gemm_deq_worker(&deq_job, 0, 1);
-                asm volatile("syncht" ::: "memory");  /* HVX stores visible to HMX loads */
+                if (q_pipe_entered) {
+                    oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
+                    if (t0_hvx) {
+                        gemm_deq_worker(&deq_job, 0, 1);
+                        asm volatile("syncht" ::: "memory");
+                    }
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    gemm_deq_worker(&deq_job, 0, 1);
+                    asm volatile("syncht" ::: "memory");  /* HVX stores visible to HMX loads */
+                }
                 st->deq_pcycles += oxn_cycles() - d0;
             }
             if (s + 1u < n_steps && !nowf) {
@@ -876,6 +901,7 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     }
     if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);
     if (t0_hvx) oxn_hvx_t0_unlock(pool);
+    if (q_pipe_entered) oxn_hvx_pool_leave(pool);
 #undef PUSH
 
     st->steps   = n_steps;

@@ -357,3 +357,71 @@ fn clamp_to_allowed_keeps_cpu_zero_and_drops_an_impossible_cpu() {
     assert!(dropped.contains(&100_000));
     assert!(!kept.contains(&100_000));
 }
+
+#[test]
+fn detached_pool_lock_free_stress_10000_jobs_mixed_spin_sleep() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cpus = test_cpus(3);
+
+    // 1. 10,000 rapid hot-spinning jobs across 4 concurrent submitter threads.
+    let pool = Arc::new(DetachedPool::new(&cpus, Duration::from_millis(5)).unwrap());
+    let total_workers = Arc::new(AtomicUsize::new(0));
+    let t0 = Instant::now();
+    let mut hs = Vec::new();
+    for _ in 0..4 {
+        let (p, tw) = (pool.clone(), total_workers.clone());
+        hs.push(std::thread::spawn(move || {
+            for _ in 0..2_500 {
+                let seen = AtomicUsize::new(0);
+                p.run_job(&|c: &mut Ctx| {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    c.barrier();
+                });
+                assert_eq!(seen.load(Ordering::Relaxed), 3);
+                tw.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    let hot_dt = t0.elapsed();
+    assert_eq!(total_workers.load(Ordering::Relaxed), 10_000);
+    assert_eq!(pool.barrier_episodes(), 20_000);
+    eprintln!(
+        "DetachedPool 10,000 hot-spin jobs: {hot_dt:?} ({:.2} us/job)",
+        hot_dt.as_secs_f64() * 1e6 / 10_000.0
+    );
+    drop(pool);
+
+    // 2. Mixed spin/sleep transitions (idle_spin = 0 and 2us): force both leader-side and
+    //    submitter-side condvar sleeps and verify immediate wakeups (no lost wakeups or 50ms stalls).
+    for spin in [Duration::ZERO, Duration::from_micros(2)] {
+        let pool = Arc::new(DetachedPool::new(&cpus, spin).unwrap());
+        let t1 = Instant::now();
+        for i in 0..500u32 {
+            // Periodically pause so the leader transitions from spin -> sleep on cv.
+            if i % 25 == 0 {
+                std::thread::sleep(Duration::from_micros(150));
+            }
+            let seen = AtomicUsize::new(0);
+            let slow_job = i % 37 == 0;
+            pool.run_job(&|c: &mut Ctx| {
+                // Periodically pause inside a job so the submitter transitions from spin -> sleep.
+                if slow_job && c.tid == 0 {
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(seen.load(Ordering::Relaxed), 3);
+        }
+        let dt = t1.elapsed();
+        assert_eq!(pool.barrier_episodes(), 500);
+        // If even a few wakeups were lost, 50ms condvar timeouts would push this well past 2s.
+        assert!(
+            dt < Duration::from_secs(2),
+            "possible lost wakeup / 50ms stall with spin={spin:?}: took {dt:?}"
+        );
+        eprintln!("DetachedPool 500 mixed spin/sleep jobs (spin={spin:?}): {dt:?}");
+    }
+}

@@ -74,6 +74,7 @@ pub fn configured_local_engine(
     };
     let mut installed = BTreeMap::new();
     let mut fast_aliases: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut turbo_aliases: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut sanitized_local = local.clone();
     let sanitized_models = sanitized_local
         .get_mut("models")
@@ -108,12 +109,28 @@ pub fn configured_local_engine(
         };
         let resolved_fast = explicit_fast.or_else(|| fast_mode.then(|| format!("{alias}:fast")));
         fast_aliases.insert(alias.clone(), resolved_fast);
+        let explicit_turbo = match entry.get("turbo_alias") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                Some(s.to_owned())
+            }
+        };
+        let turbo_mode = match entry.get("turbo_mode") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(invalid)?,
+        };
+        let resolved_turbo =
+            explicit_turbo.or_else(|| turbo_mode.then(|| format!("{alias}:turbo")));
+        turbo_aliases.insert(alias.clone(), resolved_turbo);
         if let Some(obj) = sanitized_models
             .get_mut(alias)
             .and_then(Value::as_object_mut)
         {
             obj.remove("fast_alias");
             obj.remove("fast_mode");
+            obj.remove("turbo_alias");
+            obj.remove("turbo_mode");
         }
         installed.insert(alias.clone(), InstalledModel { model, arguments });
     }
@@ -169,12 +186,14 @@ pub fn configured_local_engine(
         }
         let alias_owned = alias.clone();
         let fast_alias = fast_aliases.get(alias).cloned().flatten();
+        let turbo_alias = turbo_aliases.get(alias).cloned().flatten();
         let fast_alias_launch = fast_alias.clone();
         let layout = layout.clone();
         let user = user.clone();
         models.push(LocalModel {
             alias: alias.clone(),
             fast_alias,
+            turbo_alias,
             context_window: context,
             max_output: limit(value, "max_output")?,
             thinking: optional_bool(value, "thinking")?,
@@ -538,6 +557,26 @@ mod tests {
         let info = engine.info(Some("synthetic:fast")).unwrap();
         assert_eq!(info.models, vec!["synthetic", "synthetic:fast"]);
         assert_eq!(info.limits_for, "synthetic:fast");
+        assert_eq!(info.n_ctx, 4096);
+        assert_eq!(info.max_output, 64);
+        assert!(!private.exists());
+    }
+
+    #[test]
+    fn turbo_mode_and_turbo_alias_advertise_side_by_side_without_launching() {
+        let env = TestEnv::new();
+        let mut local = settings();
+        local["models"]["synthetic"]["fast_mode"] = serde_json::json!(true);
+        local["models"]["synthetic"]["turbo_mode"] = serde_json::json!(true);
+        let private = env.work().join("private");
+        let engine =
+            configured_engine(Some(&local), private.clone(), StreamOpts::default()).unwrap();
+        let info = engine.info(Some("synthetic:turbo")).unwrap();
+        assert_eq!(
+            info.models,
+            vec!["synthetic", "synthetic:fast", "synthetic:turbo"]
+        );
+        assert_eq!(info.limits_for, "synthetic:turbo");
         assert_eq!(info.n_ctx, 4096);
         assert_eq!(info.max_output, 64);
         assert!(!private.exists());

@@ -171,4 +171,17 @@ int oxe_vl_q80_nlanes(int n, float * const * s, const void * vx, const void * co
     return 0;
 #endif
 }
+
+int oxe_vl_q6k_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
+#ifdef OXE_VL_HAVE_Q6K
+    if (nl < 1 || nl > 16 || nc <= 0) {
+        return 0;
+    }
+    oxe_vl_gemv_q6_K(n, s, vx, y, nl, nc);
+    return 1;
+#else
+    (void) n; (void) s; (void) vx; (void) y; (void) nl; (void) nc;
+    return 0;
+#endif
+}
 }  // extern "C"

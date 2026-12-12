@@ -27,6 +27,10 @@
 #   tools/setup-hexagon-npu.sh --shell /path/to/fastrpc_shell_unsigned_3 \
 #                              --skel  /path/to/liboxn_skel_v73.so [--dest DIR]
 #
+#   # Optional: install udev rules granting local user access to /dev/fastrpc-*
+#   #           and /dev/cpu_dma_latency (standalone or combined with any mode):
+#   tools/setup-hexagon-npu.sh --install-udev
+#
 # Options:
 #   --download               Download official Qualcomm Hexagon SDK 6.7.0.0 to
 #                            ${XDG_CACHE_HOME:-$HOME/.cache}/oxe/hexagon-sdk/
@@ -44,6 +48,9 @@
 #   --build-only             Compile liboxn_skel_v73.so only (skip /dev/fastrpc-cdsp
 #                            check and installation; useful on x86_64 build hosts)
 #   --out DIR                Build output directory (used with --build-only or compile)
+#   --install-udev           Install /etc/udev/rules.d/99-oxe-hexagon-npu.rules granting
+#                            local user access (MODE=0660, GROUP=video, TAG+=uaccess) to
+#                            /dev/fastrpc-* and /dev/cpu_dma_latency
 #   -h, --help               Show this help message
 set -euo pipefail
 
@@ -65,9 +72,10 @@ OUT_DIR=""
 DO_DOWNLOAD=0
 ACCEPT_EULA=0
 BUILD_ONLY=0
+INSTALL_UDEV=0
 
 usage() {
-  sed -n '3,47p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,54p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -81,6 +89,7 @@ while [ $# -gt 0 ]; do
     --sysroot)              SYSROOT_DIR=${2:?--sysroot needs a path}; shift 2 ;;
     --out)                  OUT_DIR=${2:?--out needs a path}; shift 2 ;;
     --build-only)           BUILD_ONLY=1; shift ;;
+    --install-udev)         INSTALL_UDEV=1; shift ;;
     -h|--help)
       usage
       exit 0
@@ -89,8 +98,39 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+install_udev_rules() {
+  local rules_path="/etc/udev/rules.d/99-oxe-hexagon-npu.rules"
+  local tmp_rules
+  tmp_rules="$(mktemp "${TMPDIR:-/tmp}/oxe-udev.XXXXXX")"
+  cat >"$tmp_rules" <<'RULES'
+# OXE: grant local desktop/seat users and video group access to Qualcomm FastRPC & DMA latency QoS
+KERNEL=="fastrpc-*", MODE="0660", GROUP="video", TAG+="uaccess"
+KERNEL=="cpu_dma_latency", MODE="0660", GROUP="video", TAG+="uaccess"
+RULES
+  echo "==> Installing Hexagon NPU udev rules to $rules_path..."
+  if [ -d /etc/udev/rules.d ] && [ -w /etc/udev/rules.d ]; then
+    install -m 0644 "$tmp_rules" "$rules_path"
+  else
+    sudo mkdir -p /etc/udev/rules.d
+    sudo install -m 0644 "$tmp_rules" "$rules_path"
+  fi
+  rm -f "$tmp_rules"
+  if command -v udevadm >/dev/null 2>&1; then
+    if [ "$(id -u)" -eq 0 ]; then
+      udevadm control --reload-rules && udevadm trigger --name-match='fastrpc-*' --name-match='cpu_dma_latency' || true
+    else
+      sudo udevadm control --reload-rules && sudo udevadm trigger --name-match='fastrpc-*' --name-match='cpu_dma_latency' || true
+    fi
+  fi
+  echo "    Installed: $rules_path"
+}
+
 if [ "$DO_DOWNLOAD" -eq 0 ] && [ -z "$SDK_ROOT" ] && [ -z "$SKEL_BIN" ]; then
-  echo "ERROR: choose a mode: --download, --sdk PATH, or --shell PATH --skel PATH (try --help)." >&2
+  if [ "$INSTALL_UDEV" -eq 1 ]; then
+    install_udev_rules
+    exit 0
+  fi
+  echo "ERROR: choose a mode: --download, --sdk PATH, --shell PATH --skel PATH, or --install-udev (try --help)." >&2
   exit 2
 fi
 
@@ -361,6 +401,10 @@ fi
 echo "==> Installed:"
 ls -lh "$SHELL_INSTALLED_AT" "$DEST/liboxn_skel_v73.so"
 
+if [ "$INSTALL_UDEV" -eq 1 ]; then
+  install_udev_rules
+fi
+
 # Compute semicolon-separated DSP_LIBRARY_PATH / ADSP_LIBRARY_PATH hint
 if [ "$DEST" = "$SYS_DSP_DIR" ]; then
   DSP_PATH_HINT="$SYS_DSP_DIR"
@@ -389,3 +433,10 @@ cat <<EOF
 3. Restart oxe:
      systemctl --user restart oxe.service
 EOF
+if [ "$INSTALL_UDEV" -eq 0 ]; then
+  cat <<'EOF'
+
+4. Optional (for non-root access to /dev/fastrpc-* and /dev/cpu_dma_latency):
+     tools/setup-hexagon-npu.sh --install-udev
+EOF
+fi

@@ -540,16 +540,26 @@ struct fg_ctx {
     struct FusedArgmax {
         int32_t idx[64][16];
         float   val[64][16];
+        float   val2[64][16];          // per-thread runner-up logit (distinct vocab idx from idx[th][t])
         int32_t toks[16] = {};
         int32_t parents[16] = {};
         float   surv[16] = {};
         float   max_val[16] = {};      // reduced per-lane max logit
+        float   second_val[16] = {};   // reduced per-lane global runner-up logit
         float   cand_val[16] = {};     // Lever A: L1-captured target logit of child lane's proposed token
         float   relax_delta = 0.0f;    // Lever A: relaxed acceptance margin (0.0f = strict bit-exact!)
+        float   gap_lock = 0.0f;       // Gap12-adaptive lock threshold (0.0f = legacy constant delta)
         uint32_t strict_toks[32] = {}; // special-token lock list (EOG/EOS/<|im_end|>/<think>/</think>/<tool_call>/</tool_call>)
         int     n_strict_toks = 0;
+        std::vector<uint8_t> tok_tiers; // packed 2-bit token tier table (0=HARD_LOCK 0.0, 1=TIGHT 0.35, 2/3=NORMAL 1.0)
         bool    has_surv = false;
         bool    two_wave_skip_b = false;
+        bool    need_all_logits = false; // false in argmax verify: skips 8-16 MiB Y DRAM stores!
+        bool    logits_skipped = false;  // true when Y DRAM stores were skipped; fg_verify_copy_row computes lazily
+        const ggml_tensor * last_w = nullptr;
+        int64_t last_k = 0;
+        int     last_t = 0;
+        std::vector<float> last_x;     // <= 16 * 2048 floats (128 KiB) saved for lazy fg_verify_copy_row
         FuseBarrier bar;
         int     nth = 0;
         int     nt = 0;
@@ -557,9 +567,15 @@ struct fg_ctx {
         bool    done = false;
     } fused_am;
 
-    // Lever B: Dynamic MoE expert weight-threshold pruning (decode/verify nt <= 16 only; 0.0f = strict disabled!)
+    // Lever B: Layer-adaptive + batch-aware MoE expert pruning (decode/verify nt <= 16 only; 0.0f = strict disabled!)
     float moe_prune_tau = 0.0f;
+    float moe_prune_tau_solo = 0.0f;
     int   moe_prune_min_k = 0;
+    int   moe_prune_edge_first = 0;
+    int   moe_prune_edge_last = 0;
+
+    // Fast-mode QSA top-pool cap (decode/verify nt <= FG_GRAPH_SLOTS only; 0 = strict 2048 tokens / 512 pools!)
+    int   qsa_fast_top_pools = 0;
 
     // Closed-loop per-shape Hexagon HMX vs Oryon CPU token-split calibrator (auto-balances join barrier).
     struct NpuSplitCal {
@@ -1957,27 +1973,66 @@ static inline void fg_qsa_emit_from_scores(
     const float * scores, int64_t n_pool, int64_t n_top_pool, int64_t n_kv,
     const ggml_tensor * pool_idxs, const ggml_tensor * tail_idxs, int64_t t,
     int32_t * out_row, int64_t out_cap, const Qwen4AttnShared * sh = nullptr,
-    int n_vpool = 0, const float * vscores = nullptr
+    int n_vpool = 0, const float * vscores = nullptr, bool pin_sink_local = false
 ) {
     struct Cand { float s; int32_t ip; };
     thread_local std::vector<Cand> cands;
     thread_local std::vector<int32_t> pos;
     cands.clear();
-    for (int64_t ip = 0; ip < n_pool; ++ip) {
-        const float s = scores[ip];
-        if (s > -INFINITY) cands.push_back({s, (int32_t) ip});
-    }
-    for (int vp = 0; vp < n_vpool; ++vp) {
-        if (vscores && vscores[vp] > -INFINITY) {
-            cands.push_back({vscores[vp], (int32_t) (n_pool + vp)});
+    if (pin_sink_local) {
+        // Fast/turbo decode/verify cap: always pin first 4 sink pools + last 16 local pools
+        // (plus any virtual tree pools), and fill remaining budget with top semantic pools.
+        thread_local std::vector<Cand> pinned;
+        pinned.clear();
+        int64_t last_valid_ip = -1;
+        for (int64_t ip = n_pool - 1; ip >= 0; --ip) {
+            if (scores[ip] > -INFINITY) {
+                last_valid_ip = ip;
+                break;
+            }
         }
-    }
-    if ((int64_t) cands.size() > n_top_pool) {
-        auto cmp = [](const Cand & a, const Cand & b) {
-            return a.s > b.s || (a.s == b.s && a.ip < b.ip);
-        };
-        std::nth_element(cands.begin(), cands.begin() + n_top_pool, cands.end(), cmp);
-        cands.resize((size_t) n_top_pool);
+        const int64_t local_start = (last_valid_ip >= 15) ? (last_valid_ip - 15) : 0;
+        for (int64_t ip = 0; ip < n_pool; ++ip) {
+            const float s = scores[ip];
+            if (s > -INFINITY) {
+                if (ip < 4 || ip >= local_start) pinned.push_back({s, (int32_t) ip});
+                else cands.push_back({s, (int32_t) ip});
+            }
+        }
+        for (int vp = 0; vp < n_vpool; ++vp) {
+            if (vscores && vscores[vp] > -INFINITY) {
+                pinned.push_back({vscores[vp], (int32_t) (n_pool + vp)});
+            }
+        }
+        const int64_t rem = std::max<int64_t>(0, n_top_pool - (int64_t) pinned.size());
+        if ((int64_t) cands.size() > rem) {
+            auto cmp = [](const Cand & a, const Cand & b) {
+                return a.s > b.s || (a.s == b.s && a.ip < b.ip);
+            };
+            std::nth_element(cands.begin(), cands.begin() + rem, cands.end(), cmp);
+            cands.resize((size_t) rem);
+        }
+        cands.insert(cands.end(), pinned.begin(), pinned.end());
+        if ((int64_t) cands.size() > n_top_pool) {
+            cands.resize((size_t) n_top_pool);
+        }
+    } else {
+        for (int64_t ip = 0; ip < n_pool; ++ip) {
+            const float s = scores[ip];
+            if (s > -INFINITY) cands.push_back({s, (int32_t) ip});
+        }
+        for (int vp = 0; vp < n_vpool; ++vp) {
+            if (vscores && vscores[vp] > -INFINITY) {
+                cands.push_back({vscores[vp], (int32_t) (n_pool + vp)});
+            }
+        }
+        if ((int64_t) cands.size() > n_top_pool) {
+            auto cmp = [](const Cand & a, const Cand & b) {
+                return a.s > b.s || (a.s == b.s && a.ip < b.ip);
+            };
+            std::nth_element(cands.begin(), cands.begin() + n_top_pool, cands.end(), cmp);
+            cands.resize((size_t) n_top_pool);
+        }
     }
     // Sort the <= 512 selected pool IDs (4x fewer elements than sorting expanded cells); for contiguous
     // single-sequence caches, expanding pools in pool-ID order + tail yields strictly ascending cell IDs.
@@ -2100,13 +2155,18 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * pool_mask  = dst->src[3]; // F16 [n_pool, n_tokens]
     const ggml_tensor * pool_idxs  = dst->src[4]; // I32 [KPOOL, n_pool]
     const ggml_tensor * tail_idxs  = dst->src[5]; // I32 [KPOOL - 1, n_tokens]
-    const int64_t n_kv       = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
-    const int64_t n_top_pool = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2];
-    const int32_t is_pk_contig = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3];
-    const int32_t layer_il   = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 4];
-    const int64_t n_pool     = pool_cells->ne[0];
+    const int64_t n_kv            = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
+    const int64_t n_top_pool_base = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2];
+    const int32_t is_pk_contig    = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3];
+    const int32_t layer_il        = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 4];
+    const int64_t n_pool          = pool_cells->ne[0];
     auto * sh = static_cast<Qwen4AttnShared *>(ud);
     const int64_t nt_full    = q->ne[2];
+    const int64_t fast_pools = (sh && sh->ctx && nt_full <= FG_GRAPH_SLOTS && sh->ctx->qsa_fast_top_pools > 0)
+        ? (int64_t) sh->ctx->qsa_fast_top_pools
+        : 0;
+    const bool pin_sink_local = (fast_pools > 0 && fast_pools < n_top_pool_base);
+    const int64_t n_top_pool  = pin_sink_local ? fast_pools : n_top_pool_base;
     const int64_t nt         = (sh && sh->ctx && sh->ctx->lane_drop_enabled != 0 && nt_full <= FG_GRAPH_SLOTS)
         ? std::min<int64_t>(nt_full, std::max<int64_t>(1, sh->ctx->active_lanes.load(std::memory_order_relaxed)))
         : nt_full;
@@ -2273,7 +2333,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
                 fg_qsa_emit_from_scores(sh->qsa_scores.data() + (size_t) t * (size_t) n_pool,
                                         n_pool, n_top_pool, n_kv, pool_idxs, tail_idxs, t, out_row, out_cap, sh,
-                                        nvp, vscores);
+                                        nvp, vscores, pin_sink_local);
             }
         }
         return;
@@ -2394,7 +2454,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
                 fg_qsa_emit_from_scores(tscores.data() + (size_t) j * (size_t) n_pool,
                                         n_pool, n_top_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh,
-                                        nvp, vscores);
+                                        nvp, vscores, pin_sink_local);
             }
         }
     }
@@ -3633,11 +3693,27 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float * xp = (const float *) src1->data;
         const int vl_ty = repack_vl_ty(wty);
 
+        const bool write_y = am_ctx->fused_am.need_all_logits;
+        if (ith == 0) {
+            if (!write_y) {
+                am_ctx->fused_am.last_w = w;
+                am_ctx->fused_am.last_k = K;
+                am_ctx->fused_am.last_t = (int) T_eff;
+                const size_t x_elems = (size_t) T_eff * (size_t) K;
+                am_ctx->fused_am.last_x.resize(x_elems);
+                std::memcpy(am_ctx->fused_am.last_x.data(), xp, x_elems * sizeof(float));
+                am_ctx->fused_am.logits_skipped = true;
+            } else {
+                am_ctx->fused_am.logits_skipped = false;
+            }
+        }
+
         auto run_wave = [&](int64_t t_beg, int64_t t_cnt, int64_t strip_sz) {
             if (nc <= 0) {
                 for (int64_t j = 0; j < t_cnt; ++j) {
                     am_ctx->fused_am.idx[ith][t_beg + j] = 0;
                     am_ctx->fused_am.val[ith][t_beg + j] = -INFINITY;
+                    am_ctx->fused_am.val2[ith][t_beg + j] = -INFINITY;
                 }
                 return;
             }
@@ -3648,9 +3724,11 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
             int32_t b_idx[16];
             float   b_val[16];
+            float   b_val2[16];
             for (int64_t j = 0; j < t_cnt; ++j) {
                 b_idx[j] = (int32_t) r0;
                 b_val[j] = -INFINITY;
+                b_val2[j] = -INFINITY;
             }
             // Lever A: collect child lanes whose parent is in [t_beg, t_beg + t_cnt) and whose
             // proposed token lies in this thread's disjoint vocab slice [r0, r0 + nc) (<= 15 scalar
@@ -3700,17 +3778,29 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     for (int l = 0; l < nl; ++l) {
                         const int32_t loc = fg_row_argmax_neon(outs[l], sc);
                         const float v = outs[l][loc];
-                        if (v > b_val[lt0 + l]) {
-                            b_val[lt0 + l] = v;
-                            b_idx[lt0 + l] = (int32_t) (r0 + s0) + loc;
+                        const int64_t j = lt0 + l;
+                        if (v > b_val[j]) {
+                            float s2 = b_val[j];
+                            const float * sp = outs[l];
+                            for (int64_t k = 0; k < sc; ++k) {
+                                if (k != loc && sp[k] > s2) s2 = sp[k];
+                            }
+                            b_val2[j] = s2;
+                            b_val[j] = v;
+                            b_idx[j] = (int32_t) (r0 + s0) + loc;
+                        } else if (v > b_val2[j]) {
+                            b_val2[j] = v;
                         }
-                        fg_stream_store_f32(Y + (size_t) (t_beg + lt0 + l) * bs + r0 + s0, outs[l], sc);
+                        if (write_y) {
+                            fg_stream_store_f32(Y + (size_t) (t_beg + j) * bs + r0 + s0, outs[l], sc);
+                        }
                     }
                 }
             }
             for (int64_t j = 0; j < t_cnt; ++j) {
                 am_ctx->fused_am.idx[ith][t_beg + j] = b_idx[j];
                 am_ctx->fused_am.val[ith][t_beg + j] = b_val[j];
+                am_ctx->fused_am.val2[ith][t_beg + j] = b_val2[j];
             }
         };
 
@@ -3741,19 +3831,29 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             if (ith == 0) {
                 int32_t wave_a_am[8];
                 float   wave_a_max[8];
+                float   wave_a_sec[8];
                 for (int t = 0; t < (int) wave_a; ++t) {
                     int32_t best = am_ctx->fused_am.idx[0][t];
                     float bv = am_ctx->fused_am.val[0][t];
+                    float bv2 = am_ctx->fused_am.val2[0][t];
                     for (int th = 1; th < nth; ++th) {
-                        if (am_ctx->fused_am.val[th][t] > bv) {
-                            bv = am_ctx->fused_am.val[th][t];
+                        const float tv = am_ctx->fused_am.val[th][t];
+                        const float tv2 = am_ctx->fused_am.val2[th][t];
+                        if (tv > bv) {
+                            bv2 = (bv > tv2) ? bv : tv2;
+                            bv = tv;
                             best = am_ctx->fused_am.idx[th][t];
+                        } else if (tv > bv2) {
+                            bv2 = tv;
                         }
                     }
                     wave_a_am[t] = best;
                     wave_a_max[t] = bv;
+                    wave_a_sec[t] = bv2;
                 }
                 const float rdelta = am_ctx->fused_am.relax_delta;
+                const float glock = am_ctx->fused_am.gap_lock;
+                const auto & tiers = am_ctx->fused_am.tok_tiers;
                 auto is_strict_tok = [&](int32_t tok) -> bool {
                     if (tok < 0) return false;
                     const uint32_t ut = (uint32_t) tok;
@@ -3762,6 +3862,18 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         if (am_ctx->fused_am.strict_toks[i] == ut) return true;
                     }
                     return false;
+                };
+                auto tok_tier = [&](int32_t tok) -> uint8_t {
+                    if (is_strict_tok(tok)) return 0u;
+                    if (tok < 0 || tiers.empty()) return 2u;
+                    const size_t bi = (size_t) tok >> 2;
+                    if (bi >= tiers.size()) return 2u;
+                    return (uint8_t) ((tiers[bi] >> (((size_t) tok & 3u) * 2u)) & 3u);
+                };
+                auto tier_scale = [](uint8_t tr) -> float {
+                    if (tr == 0u) return 0.0f;
+                    if (tr == 1u) return 0.35f;
+                    return 1.0f;
                 };
                 bool need_wave_b = false;
                 int cur = 0;
@@ -3775,15 +3887,28 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             break;
                         }
                     }
-                    if (next < 0 && rdelta > 0.0f && !is_strict_tok(pred)) {
-                        const float thresh = wave_a_max[cur] - rdelta;
-                        float best_cv = -INFINITY;
-                        for (int ln = cur + 1; ln < (int) T_eff; ++ln) {
-                            if (am_ctx->fused_am.parents[ln] == cur) {
-                                const float cv = am_ctx->fused_am.cand_val[ln];
-                                if (cv >= thresh && cv > best_cv) {
-                                    best_cv = cv;
-                                    next = ln;
+                    if (next < 0 && rdelta > 0.0f) {
+                        const uint8_t pred_tier = tok_tier(pred);
+                        const float gap12 = std::max(0.0f, wave_a_max[cur] - wave_a_sec[cur]);
+                        const bool gap_locked = (glock > 0.0f && gap12 >= glock);
+                        if (pred_tier != 0u && !gap_locked) {
+                            float gap_factor = 1.0f;
+                            if (glock > 0.0f) {
+                                gap_factor = 1.0f - (gap12 / glock);
+                                if (gap_factor < 0.25f) gap_factor = 0.25f;
+                                if (gap_factor > 1.0f) gap_factor = 1.0f;
+                            }
+                            const float delta_eff = rdelta * tier_scale(pred_tier) * gap_factor;
+                            const float thresh = wave_a_max[cur] - delta_eff;
+                            float best_cv = -INFINITY;
+                            for (int ln = cur + 1; ln < (int) T_eff; ++ln) {
+                                if (am_ctx->fused_am.parents[ln] == cur) {
+                                    if (tok_tier(am_ctx->fused_am.toks[ln]) == 0u) continue;
+                                    const float cv = am_ctx->fused_am.cand_val[ln];
+                                    if (cv >= thresh && cv > best_cv) {
+                                        best_cv = cv;
+                                        next = ln;
+                                    }
                                 }
                             }
                         }
@@ -4351,7 +4476,11 @@ void npu_hc_up_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     int rc = -1;
     if (c && !c->npu_failed && c->npu_hc_mix_fn) {
         const int64_t t_npu = npu_cpu_split_tokens(c, K, O, T, nth, can_cpu, false);
-        if (t_npu < T) {
+        const int64_t t_npu_pad = (t_npu + 31) & ~31LL;
+        const bool split_fits = t_npu < T &&
+                                t_npu_pad * K * 2 <= c->npu_max_act_bytes &&
+                                t_npu_pad * O * 2 <= c->npu_max_out_bytes;
+        if (split_fits) {
             rc = c->npu_hc_mix_fn(w->name, K, embd, HC, t_npu, lo_f, nullptr, nullptr, ith, nth, c->npu_hc_mix_ud);
             if (rc >= 0) {
                 const bool do_cal = (ith == 0 && T >= 256);
@@ -4650,6 +4779,11 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                          can_cpu && nth >= 4 && T >= 128;
     int rc = -1;
     if (c && !c->npu_failed && c->npu_mm_fn) {
+        auto fits_staging = [&](int64_t t_rows) -> bool {
+            const int64_t tp = (t_rows + 31) & ~31LL;
+            return tp * K * 2 <= c->npu_max_act_bytes &&
+                   tp * O * 2 <= c->npu_max_out_bytes;
+        };
         if (can_gpu) {
             // 3-way simultaneous split: Hexagon HMX [0..t_npu) + Oryon CPU [t_npu..t_npu+t_cpu) + Adreno GPU [t_npu+t_cpu..T).
             int64_t t_gpu = ((T / 8) & ~31LL);
@@ -4657,7 +4791,7 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             int64_t t_cpu = ((T / 4) & ~31LL);
             if (t_cpu < 32) t_cpu = 32;
             const int64_t t_npu = T - t_cpu - t_gpu;
-            if (t_npu >= 32) {
+            if (t_npu >= 32 && fits_staging(t_npu)) {
                 const int rc_gpu_l = c->gpu_mm_fn(
                     w->name, K, O, t_gpu,
                     (const float *) x->data + (size_t) (t_npu + t_cpu) * K, nullptr,
@@ -4685,7 +4819,7 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         if (rc < 0 && !c->npu_failed) {
             const int64_t t_npu = npu_cpu_split_tokens(c, K, O, T, nth, can_cpu, false);
-            if (t_npu < T) {
+            if (t_npu < T && fits_staging(t_npu)) {
                 rc = c->npu_mm_fn(w->name, K, O, t_npu, (const float *) x->data, nullptr, ith, nth, c->npu_mm_ud);
                 if (rc >= 0) {
                     const bool do_cal = (ith == 0 && T >= 256);
@@ -4872,6 +5006,55 @@ void npu_qkv_gate_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             const double cpu_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
             c->observe_npu_cal(K, O, true, T, t_npu, cpu_us, (double) rc);
         }
+    }
+    if (rc < 0) {
+        if (ith != 0) return;
+        if (c) c->npu_failed = true;
+        std::vector<float> y1((size_t) (T * O1)), y2((size_t) (T * O2));
+        auto run_cpu = [&](const ggml_tensor * w, float * out, int64_t ow) {
+            ggml_tensor tmp = *dst;
+            tmp.ne[0] = ow;
+            tmp.nb[1] = (size_t) ow * sizeof(float);
+            tmp.data = out;
+            tmp.src[0] = const_cast<ggml_tensor *>(w);
+            tmp.src[1] = const_cast<ggml_tensor *>(x);
+            if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type)) {
+                repack_mm_op(&tmp, 0, 1, nullptr);
+            } else {
+                mm_cols_op(&tmp, 0, 1, nullptr);
+            }
+        };
+        run_cpu(w1, y1.data(), O1);
+        run_cpu(w2, y2.data(), O2);
+        float * dp = (float *) dst->data;
+        for (int64_t t = 0; t < T; ++t) {
+            std::memcpy(dp + t * O,      y1.data() + t * O1, (size_t) O1 * sizeof(float));
+            std::memcpy(dp + t * O + O1, y2.data() + t * O2, (size_t) O2 * sizeof(float));
+        }
+    }
+}
+
+// Synchronous chunked path for fused `attn_qkv_gate` when `T > max_rows_for_staging` (e.g.
+// Layers 0-1 `T = 2048` on multi-session `ns > 1` with 16/32 MiB staging). `npu_mm_cb` routes to
+// `eval_mt`, which cleanly sub-tiles `T` into `max_rows_for_shape(K, O)` chunks on Hexagon HMX!
+void npu_qkv_gate_sync_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_ctx * c = (fg_ctx *) ud;
+    const ggml_tensor * w1 = dst->src[0];
+    const ggml_tensor * w2 = dst->src[1];
+    const ggml_tensor * x  = dst->src[2];
+    const int64_t K = w1->ne[0], O1 = w1->ne[1], O2 = w2->ne[1], O = O1 + O2;
+    const int64_t T = ggml_nelements(dst) / O;
+    char fname[128];
+    const char * suff = std::strstr(w1->name, ".attn_qkv.weight");
+    const bool name_ok = (suff != nullptr) && ((size_t) (suff - w1->name) + 21 < sizeof(fname));
+    if (name_ok) {
+        const size_t plen = (size_t) (suff - w1->name);
+        std::memcpy(fname, w1->name, plen);
+        std::memcpy(fname + plen, ".attn_qkv_gate.fused", 21);
+    }
+    int rc = -1;
+    if (c && !c->npu_failed && c->npu_mm_fn && name_ok) {
+        rc = c->npu_mm_fn(fname, K, O, T, (const float *) x->data, (float *) dst->data, ith, nth, c->npu_mm_ud);
     }
     if (rc < 0) {
         if (ith != 0) return;
@@ -6781,7 +6964,52 @@ static inline void fg_gdn_steps_x4_tree(
                                          rin0, rin1, rin2, rin3,
                                          q_ptrs[t], k_ptrs[t], v_ptrs[t],
                                          vgs[t], b_vals[t], scale, j0, n, aout_ptrs[t]);
+                if (is_prim && my_slot >= 0) {
+                    fg_stream_store_f32(out0, row0, S_v);
+                    fg_stream_store_f32(out1, row1, S_v);
+                    fg_stream_store_f32(out2, row2, S_v);
+                    fg_stream_store_f32(out3, row3, S_v);
+                }
             }
+        }
+    }
+}
+
+// Row-slab fused multi-step snapshot GDN (K_snaps == T, 2 <= T <= 16, S_v <= 128):
+// loads each 4-row (2 KiB) slab ONCE from DRAM into L1, steps t = 0..T-1 inside L1, and
+// stream-stores each per-token snapshot slab via stnp (bitwise-identical to step-by-step GDN).
+static inline void fg_gdn_steps_x4_snaps(
+    float * const * snap_outs, const float * s_in,
+    const float * const * q_ptrs, const float * const * k_ptrs, const float * const * v_ptrs,
+    const float * g_vals, const float * b_vals, float * const * aout_ptrs,
+    int m, int64_t S_v) {
+    const float scale = 1.0f / sqrtf((float) S_v);
+    const int n = (int) S_v;
+    float32x4_t vgs[16];
+    for (int t = 0; t < m; ++t) {
+        vgs[t] = vdupq_n_f32(expf(g_vals[t]));
+    }
+    alignas(64) float cur[4][128];
+    for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
+        fg_gdn_prfm_slab4(s_in, j0 + 4, S_v);
+        const float * in0 = s_in + (j0 + 0) * S_v;
+        const float * in1 = s_in + (j0 + 1) * S_v;
+        const float * in2 = s_in + (j0 + 2) * S_v;
+        const float * in3 = s_in + (j0 + 3) * S_v;
+        for (int t = 0; t < m; ++t) {
+            const float * rin0 = (t == 0) ? in0 : cur[0];
+            const float * rin1 = (t == 0) ? in1 : cur[1];
+            const float * rin2 = (t == 0) ? in2 : cur[2];
+            const float * rin3 = (t == 0) ? in3 : cur[3];
+            fg_gdn_slab4_step<false>(cur[0], cur[1], cur[2], cur[3], cur[0], cur[1], cur[2], cur[3],
+                                     rin0, rin1, rin2, rin3,
+                                     q_ptrs[t], k_ptrs[t], v_ptrs[t],
+                                     vgs[t], b_vals[t], scale, j0, n, aout_ptrs[t]);
+            float * so = snap_outs[t];
+            fg_stream_store_f32(so + (j0 + 0) * S_v, cur[0], S_v);
+            fg_stream_store_f32(so + (j0 + 1) * S_v, cur[1], S_v);
+            fg_stream_store_f32(so + (j0 + 2) * S_v, cur[2], S_v);
+            fg_stream_store_f32(so + (j0 + 3) * S_v, cur[3], S_v);
         }
     }
 }
@@ -7989,6 +8217,22 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 const float bv   = *(const float *) ((const char *) bt->data + (size_t) h * bt->nb[1] + (size_t) b * bt->nb[3]);
                 float * aout = dst_f + (size_t) (b * H_v + h) * (size_t) S_v;
                 fg_gdn_step_x4_from(st_out, st_in, qp, kp, vp, gv, bv, S_v, aout, true);
+            } else if (T <= 16 && S_v <= 128) {
+                const float * q_ptrs[16];
+                const float * k_ptrs[16];
+                const float * v_ptrs[16];
+                float g_vals[16];
+                float b_vals[16];
+                float * aout_ptrs[16];
+                for (int64_t t = 0; t < T; ++t) {
+                    q_ptrs[t] = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
+                    k_ptrs[t] = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
+                    v_ptrs[t] = (const float *) ((const char *) v->data  + (size_t) h  * v->nb[1]  + (size_t) t * v->nb[2]  + (size_t) b * v->nb[3]);
+                    g_vals[t] = *(const float *) ((const char *) gt->data + (size_t) h * gt->nb[1] + (size_t) t * gt->nb[2] + (size_t) b * gt->nb[3]);
+                    b_vals[t] = *(const float *) ((const char *) bt->data + (size_t) h * bt->nb[1] + (size_t) t * bt->nb[2] + (size_t) b * bt->nb[3]);
+                    aout_ptrs[t] = dst_f + (size_t) ((b * T + t) * H_v + h) * (size_t) S_v;
+                }
+                fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T, S_v);
             } else {
                 float * buf = (S_v == 128) ? l1_state : st_out;
                 for (int64_t t = 0; t < T; ++t) {
@@ -8005,23 +8249,25 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         } else {
             // MTP verify (K_snaps == T): slot s = (T - 1) - t holds the state after token t.
-            if (S_v == 128 && T >= 2) {
+            if (S_v <= 128 && T >= 2 && T <= 16) {
+                float * snap_outs[16];
+                const float * q_ptrs[16];
+                const float * k_ptrs[16];
+                const float * v_ptrs[16];
+                float g_vals[16];
+                float b_vals[16];
+                float * aout_ptrs[16];
                 for (int64_t t = 0; t < T; ++t) {
                     const int64_t slot = (T - 1) - t;
-                    float * cur_out = snaps_base + ((size_t) slot * (size_t) (B * H_v) + (size_t) (b * H_v + h)) * state_elems;
-                    const float * qp = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
-                    const float * kp = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
-                    const float * vp = (const float *) ((const char *) v->data  + (size_t) h  * v->nb[1]  + (size_t) t * v->nb[2]  + (size_t) b * v->nb[3]);
-                    const float gv   = *(const float *) ((const char *) gt->data + (size_t) h * gt->nb[1] + (size_t) t * gt->nb[2] + (size_t) b * gt->nb[3]);
-                    const float bv   = *(const float *) ((const char *) bt->data + (size_t) h * bt->nb[1] + (size_t) t * bt->nb[2] + (size_t) b * bt->nb[3]);
-                    float * aout = dst_f + (size_t) ((b * T + t) * H_v + h) * (size_t) S_v;
-                    const float * sin_t = (t == 0) ? st_in : l1_state;
-                    float * sout_t = (t == T - 1) ? cur_out : l1_state;
-                    fg_gdn_step_x4_from(sout_t, sin_t, qp, kp, vp, gv, bv, S_v, aout, (t == T - 1));
-                    if (t < T - 1) {
-                        std::memcpy(cur_out, l1_state, state_elems * sizeof(float));
-                    }
+                    snap_outs[t] = snaps_base + ((size_t) slot * (size_t) (B * H_v) + (size_t) (b * H_v + h)) * state_elems;
+                    q_ptrs[t] = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
+                    k_ptrs[t] = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
+                    v_ptrs[t] = (const float *) ((const char *) v->data  + (size_t) h  * v->nb[1]  + (size_t) t * v->nb[2]  + (size_t) b * v->nb[3]);
+                    g_vals[t] = *(const float *) ((const char *) gt->data + (size_t) h * gt->nb[1] + (size_t) t * gt->nb[2] + (size_t) b * gt->nb[3]);
+                    b_vals[t] = *(const float *) ((const char *) bt->data + (size_t) h * bt->nb[1] + (size_t) t * bt->nb[2] + (size_t) b * bt->nb[3]);
+                    aout_ptrs[t] = dst_f + (size_t) ((b * T + t) * H_v + h) * (size_t) S_v;
                 }
+                fg_gdn_steps_x4_snaps(snap_outs, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T, S_v);
             } else {
                 const float * prev = st_in;
                 for (int64_t t = 0; t < T; ++t) {
@@ -9170,12 +9416,21 @@ struct G {
                t_pad * O * 2 <= c.npu_max_out_bytes;
     }
 
+    // Synchronous chunked NPU eligibility: true whenever at least one 32-row tile fits in
+    // staging (`eval_mt` / `eval_hc_mix_mt` / `eval_hc_chain_mix_mt` sub-tile `T` by `max_rows`
+    // so Layers 0-1 at `T = 2048` on multi-session `ns > 1` NEVER silently fall back to CPU!).
+    bool npu_can_chunk(int64_t T, int64_t K, int64_t O) const {
+        return T >= c.npu_min_tokens &&
+               32LL * K * 2 <= c.npu_max_act_bytes &&
+               32LL * O * 2 <= c.npu_max_out_bytes;
+    }
+
     ggml_tensor * mm(ggml_tensor * w, ggml_tensor * x) {
         if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_tensors.count(w) &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
             const int64_t K = w->ne[0], R = w->ne[1];
             const int64_t T = ggml_nelements(x) / K;
-            if (npu_fits(T, K, R)) {
+            if (npu_can_chunk(T, K, R)) {
                 ggml_tensor * a[2] = {w, x};
                 return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, npu_mm_op, GGML_N_TASKS_MAX, &c);
             }
@@ -9423,6 +9678,19 @@ struct G {
                 maybe_tap_mixed(mixed);
                 return {mixed, inject};
             }
+        } else if (can_npu_hc_chain_sync(w_down, w_up, xn)) {
+            if (w_inject && !inject) {
+                ggml_tensor * inj_mm = mm(w_inject, xn);
+                cb(inj_mm, "hc_inject_mm", il);
+                inject = ggml_scale(ctx0, inj_mm, 1.0f / (float) HC);
+                cb(inject, "hc_inject", il);
+            }
+            ggml_tensor * ca[3] = {w_down, w_up, xn};
+            ggml_tensor * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
+                                                 ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
+            cb(mixed, "hc_chain_mixed", il);
+            maybe_tap_mixed(mixed);
+            return {mixed, inject};
         }
         ggml_tensor * lo_raw = nullptr;
         if (!inject && !cols_exact && c.npu_mm_fn && !c.npu_failed && w_inject &&
@@ -9469,7 +9737,7 @@ struct G {
             xn->type == GGML_TYPE_F32 && ggml_is_contiguous(xn) &&
             w_up->ne[2] == 1 && w_up->ne[3] == 1 &&
             w_up->ne[1] == hc_dim && (m.shape.embedding % 32) == 0 &&
-            npu_fits(nt, w_up->ne[0], w_up->ne[1])) {
+            npu_can_chunk(nt, w_up->ne[0], w_up->ne[1])) {
             // Fused Hexagon HMX hc_up + L1-hot hc_pre_gated unpack (zero 16 MiB gate tensor in DRAM!).
             ggml_tensor * ha[3] = {w_up, lo, xn};
             mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, nt, 1, 1,
@@ -10440,6 +10708,40 @@ struct G {
             ggml_build_forward_expand(gf, comb);
             qkv_mixed = ggml_view_3d(ctx0, comb, L.wqkv->ne[1], n_seq_tokens, n_seqs, comb->nb[1], comb->nb[1] * n_seq_tokens, 0);
             z = ggml_view_2d(ctx0, comb, L.wqkv_gate->ne[1], n_seq_tokens * n_seqs, comb->nb[1], ggml_row_size(GGML_TYPE_F32, L.wqkv->ne[1]));
+        } else if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
+                   cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
+                   npu_can_chunk(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1])) {
+            // Chunked sync NPU `qkv_gate` for `T > max_rows_for_staging` (e.g. Layers 0-1 at `T = 2048` on `ns > 1`).
+            ggml_tensor * sa[3] = {L.wqkv, L.wqkv_gate, cur};
+            const int64_t o_tot = L.wqkv->ne[1] + L.wqkv_gate->ne[1];
+            ggml_tensor * comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, n_seq_tokens, n_seqs, 1, sa, 3, npu_qkv_gate_sync_op, GGML_N_TASKS_MAX, &c);
+            cb(comb, "npu_qkv_gate", il);
+            qkv_mixed = ggml_view_3d(ctx0, comb, L.wqkv->ne[1], n_seq_tokens, n_seqs, comb->nb[1], comb->nb[1] * n_seq_tokens, 0);
+            z = ggml_view_2d(ctx0, comb, L.wqkv_gate->ne[1], n_seq_tokens * n_seqs, comb->nb[1], ggml_row_size(GGML_TYPE_F32, L.wqkv->ne[1]));
+            if (!try_build_ssm_beta_alpha(L, cur, n_seq_tokens, il, beta, gate)) {
+                beta = mm(L.ssm_beta, cur);
+                beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+                ggml_tensor * alpha = mm(L.ssm_alpha, cur);
+                alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+                cb(beta, "beta", il);
+                cb(alpha, "alpha", il);
+                beta = build_sigmoid(beta);
+                cb(beta, "beta_sigmoid", il);
+                if (fg_is_qwen4_fast(m) && alpha->type == GGML_TYPE_F32 &&
+                    L.ssm_dt->type == GGML_TYPE_F32 && L.ssm_a->type == GGML_TYPE_F32) {
+                    ggml_tensor * ag[3] = {alpha, L.ssm_dt, L.ssm_a};
+                    gate = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, num_v_heads, n_seq_tokens, n_seqs, ag, 3,
+                                          fg_gdn_alpha_gate_op, GGML_N_TASKS_MAX, nullptr);
+                    cb(gate, "gate", il);
+                } else {
+                    ggml_tensor * alpha_biased = ggml_add(ctx0, alpha, L.ssm_dt);
+                    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+                    cb(alpha_softplus, "a_softplus", il);
+                    gate = ggml_mul(ctx0, alpha_softplus, L.ssm_a);
+                    cb(gate, "gate", il);
+                    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+                }
+            }
         } else {
             qkv_mixed = mm(L.wqkv, cur);
             qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
@@ -10643,7 +10945,10 @@ struct G {
         ggml_tensor * cur_in = cur;
         fused_ffn_out = nullptr;
         FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
-        if (rbar && c.expert_fn && n_tokens <= 16) rbar->tap_ctx = &c;
+        if (rbar) {
+            rbar->layer_idx = il;
+            if (c.expert_fn && n_tokens <= 16) rbar->tap_ctx = &c;
+        }
         ggml_tensor * fr = rbar ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact) : nullptr;
         ggml_tensor * selected_experts;
         ggml_tensor * weights;
@@ -10964,6 +11269,7 @@ struct G {
         }
         ggml_tensor * y = mm(w, x);
         cb(y, name, il);
+        ggml_build_forward_expand(gf, y);
         return {false, false, w, nullptr, x, nullptr, y};
     }
 
@@ -11039,6 +11345,21 @@ struct G {
             return false;
         }
         return can_npu_hc_chain_weights(w_down, w_up, xn->ne[1]);
+    }
+
+    bool can_npu_hc_chain_sync(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+        const int64_t hc_dim = HC * m.shape.embedding;
+        if (cols_exact || !c.npu_hc_chain_fn || c.npu_failed ||
+            !w_down || !w_up || !xn || xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn) ||
+            !m.npu_tensors.count(w_down) || !m.npu_tensors.count(w_up) ||
+            w_down->ne[2] != 1 || w_down->ne[3] != 1 ||
+            w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
+            w_down->ne[0] != hc_dim || w_up->ne[0] != w_down->ne[1] || w_up->ne[1] != hc_dim ||
+            w_down->ne[1] <= 0 || w_down->ne[1] > 512 || (w_down->ne[1] % 32) != 0 ||
+            (m.shape.embedding % 32) != 0) {
+            return false;
+        }
+        return npu_can_chunk(xn->ne[1], hc_dim, hc_dim);
     }
 
     NpuAsyncOp launch_hc_chain_full(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn,
@@ -11165,6 +11486,20 @@ struct G {
             const int64_t o_tot = op.w->ne[1] + op.w2->ne[1];
             ggml_tensor * comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, nt, 1, 1,
                                                 wa, 4, npu_qkv_gate_wait_op, GGML_N_TASKS_MAX, &c);
+            cb(comb, "npu_qkv_gate", il);
+            ggml_build_forward_expand(gf, comb);
+            ggml_tensor * qkv_mixed = ggml_view_3d(ctx0, comb, op.w->ne[1], nt, 1, comb->nb[1], comb->nb[1] * nt, 0);
+            ggml_tensor * z = ggml_view_2d(ctx0, comb, op.w2->ne[1], nt, comb->nb[1],
+                                           ggml_row_size(GGML_TYPE_F32, op.w->ne[1]));
+            return {qkv_mixed, z};
+        }
+        if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(op.w) &&
+            op.x->type == GGML_TYPE_F32 && ggml_is_contiguous(op.x) &&
+            npu_can_chunk(nt, op.w->ne[0], op.w->ne[1] + op.w2->ne[1])) {
+            ggml_tensor * sa[3] = {op.w, op.w2, op.x};
+            const int64_t o_tot = op.w->ne[1] + op.w2->ne[1];
+            ggml_tensor * comb = ggml_custom_4d(ctx0, GGML_TYPE_F32, o_tot, nt, 1, 1,
+                                                sa, 3, npu_qkv_gate_sync_op, GGML_N_TASKS_MAX, &c);
             cb(comb, "npu_qkv_gate", il);
             ggml_build_forward_expand(gf, comb);
             ggml_tensor * qkv_mixed = ggml_view_3d(ctx0, comb, op.w->ne[1], nt, 1, comb->nb[1], comb->nb[1] * nt, 0);
@@ -11344,8 +11679,10 @@ struct G {
 
     std::pair<ggml_tensor *, ggml_tensor *> build_router_slice(ggml_tensor * cur, int64_t nt, int il) {
         const Layer & L = m.layers[il];
-        ggml_tensor * fr = (c.opts.fuse & FG_FUSE_ROUTER)
-            ? fuse_build_router(ctx0, c.fuse_barrier(), cur, L.ffn_gate_inp, m.shape.active, cols_exact)
+        FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
+        if (rbar) rbar->layer_idx = il;
+        ggml_tensor * fr = rbar
+            ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact)
             : nullptr;
         if ((c.opts.fuse & FG_FUSE_ROUTER) && !fr) c.fuse_fallback[3]++;
         if (fr) {
@@ -11792,6 +12129,16 @@ struct G {
                 cb(attn_in, "hc_chain_mixed", il);
                 ggml_build_forward_expand(gf, attn_in);
             }
+        } else if (can_npu_hc_chain_sync(L.hc_attn_down, L.hc_attn_up, xn)) {
+            if (!fused_inj) {
+                inject = ggml_scale(ctx0, mm(L.hc_attn_inject, xn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inject);
+            }
+            ggml_tensor * ca[3] = {L.hc_attn_down, L.hc_attn_up, xn};
+            attn_in = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, s.nt, 1, 1,
+                                     ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
+            cb(attn_in, "hc_chain_mixed", il);
+            ggml_build_forward_expand(gf, attn_in);
         } else {
             ggml_tensor * lo_raw = nullptr;
             if (fused_inj) {
@@ -11945,6 +12292,16 @@ struct G {
                 cb(ffn_in, "hc_chain_mixed", il);
                 ggml_build_forward_expand(gf, ffn_in);
             }
+        } else if (can_npu_hc_chain_sync(L.hc_ffn_down, L.hc_ffn_up, xn)) {
+            if (!fused_inj) {
+                inject = ggml_scale(ctx0, mm(L.hc_ffn_inject, xn), 1.0f / (float) HC);
+                ggml_build_forward_expand(gf, inject);
+            }
+            ggml_tensor * ca[3] = {L.hc_ffn_down, L.hc_ffn_up, xn};
+            ffn_in = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, s.nt, 1, 1,
+                                    ca, 3, npu_hc_chain_mix_op, GGML_N_TASKS_MAX, &c);
+            cb(ffn_in, "hc_chain_mixed", il);
+            ggml_build_forward_expand(gf, ffn_in);
         } else {
             ggml_tensor * lo_raw = nullptr;
             if (fused_inj) {
@@ -15079,10 +15436,13 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->fused_am.active = (vmode == 1 && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= 16);
     c->fused_am.done = false;
     c->fused_am.two_wave_skip_b = false;
+    c->fused_am.need_all_logits = (ext && ext->logits_all != nullptr);
+    c->fused_am.logits_skipped = false;
     if (c->fused_am.active) {
         c->fused_am.has_surv = (c->lane_drop_enabled != 0);
         for (int i = 0; i < 16; ++i) {
             c->fused_am.max_val[i] = -INFINITY;
+            c->fused_am.second_val[i] = -INFINITY;
             c->fused_am.cand_val[i] = -INFINITY;
         }
         for (int i = 0; i < n_tokens; ++i) {
@@ -15214,14 +15574,21 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                 for (int t = 0; t < n_active; ++t) {
                     int32_t best = c->fused_am.idx[0][t];
                     float bv = c->fused_am.val[0][t];
+                    float bv2 = c->fused_am.val2[0][t];
                     for (int th = 1; th < c->fused_am.nth; ++th) {
-                        if (c->fused_am.val[th][t] > bv) {
-                            bv = c->fused_am.val[th][t];
+                        const float tv = c->fused_am.val[th][t];
+                        const float tv2 = c->fused_am.val2[th][t];
+                        if (tv > bv) {
+                            bv2 = (bv > tv2) ? bv : tv2;
+                            bv = tv;
                             best = c->fused_am.idx[th][t];
+                        } else if (tv > bv2) {
+                            bv2 = tv;
                         }
                     }
                     ext->argmax_out[t] = best;
                     c->fused_am.max_val[t] = bv;
+                    c->fused_am.second_val[t] = bv2;
                 }
                 for (int t = n_active; t < n_tokens; ++t) ext->argmax_out[t] = -1;
             } else {
@@ -15272,6 +15639,15 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                     }
                 }
                 if (c->fused_am.relax_delta > 0.0f && n_active <= 16) {
+                    for (int t = 0; t < n_active; ++t) {
+                        const float * row = out_f + (size_t) t * N_VOCAB;
+                        const int32_t best = ext->argmax_out[t];
+                        float s2 = -INFINITY;
+                        for (int32_t k = 0; k < (int32_t) N_VOCAB; ++k) {
+                            if (k != best && row[k] > s2) s2 = row[k];
+                        }
+                        c->fused_am.second_val[t] = s2;
+                    }
                     for (int ln = 1; ln < n_active; ++ln) {
                         const int32_t par = c->fused_am.parents[ln];
                         const int32_t tok = c->fused_am.toks[ln];
@@ -15730,6 +16106,7 @@ int fg_selftest_two_wave_head(int nth) {
         fc->lane_drop_enabled = 1;
         fc->active_lanes.store((int) T, std::memory_order_relaxed);
         fc->fused_am.active = true;
+        fc->fused_am.need_all_logits = true;
         fc->fused_am.has_surv = false;
         fc->fused_am.done = false;
         fc->fused_am.two_wave_skip_b = false;
@@ -18368,8 +18745,13 @@ const uint8_t * fg_ctx_lane_drop_enabled_ptr(const fg_ctx * c) {
 }
 
 void fg_ctx_set_verify_relax(fg_ctx * c, float delta, const uint32_t * strict_toks, int n_strict_toks) {
+    fg_ctx_set_verify_relax_v2(c, delta, 0.0f, strict_toks, n_strict_toks);
+}
+
+void fg_ctx_set_verify_relax_v2(fg_ctx * c, float delta, float gap_lock, const uint32_t * strict_toks, int n_strict_toks) {
     if (!c) return;
     c->fused_am.relax_delta = (std::isfinite(delta) && delta > 0.0f) ? delta : 0.0f;
+    c->fused_am.gap_lock = (std::isfinite(gap_lock) && gap_lock > 0.0f) ? gap_lock : 0.0f;
     if (strict_toks && n_strict_toks > 0) {
         const int k = std::min<int>(n_strict_toks, 32);
         for (int i = 0; i < k; ++i) c->fused_am.strict_toks[i] = strict_toks[i];
@@ -18379,9 +18761,23 @@ void fg_ctx_set_verify_relax(fg_ctx * c, float delta, const uint32_t * strict_to
     }
 }
 
+void fg_ctx_set_token_lock_tiers(fg_ctx * c, const uint8_t * tiers, size_t n_bytes) {
+    if (!c) return;
+    if (tiers && n_bytes > 0) {
+        c->fused_am.tok_tiers.assign(tiers, tiers + n_bytes);
+    } else {
+        c->fused_am.tok_tiers.clear();
+    }
+}
+
 float fg_ctx_verify_max_val(const fg_ctx * c, int lane) {
     if (!c || lane < 0 || lane >= 16) return -INFINITY;
     return c->fused_am.max_val[lane];
+}
+
+float fg_ctx_verify_second_val(const fg_ctx * c, int lane) {
+    if (!c || lane < 0 || lane >= 16) return -INFINITY;
+    return c->fused_am.second_val[lane];
 }
 
 float fg_ctx_verify_cand_val(const fg_ctx * c, int lane) {
@@ -18390,14 +18786,34 @@ float fg_ctx_verify_cand_val(const fg_ctx * c, int lane) {
 }
 
 void fg_ctx_set_moe_prune(fg_ctx * c, float tau, int min_k) {
-    if (!c) return;
-    c->moe_prune_tau = (std::isfinite(tau) && tau > 0.0f) ? tau : 0.0f;
-    c->moe_prune_min_k = (min_k > 0) ? min_k : 0;
+    fg_ctx_set_moe_prune_v2(c, tau, 0.0f, min_k, 0, 0);
 }
 
-// Model-free C++ selftest for Lever A (Zero-Overhead L1 Relaxed Speculative Acceptance):
-// verifies cand_val[16] L1 capture, relax_delta == 0.0 bit-exactness, strict_toks lock,
-// and Two-Wave Conditional Head Wave-A/Wave-B synchronization under nth = 1 and nth = 8.
+void fg_ctx_set_moe_prune_v2(fg_ctx * c, float tau, float tau_solo, int min_k, int edge_first, int edge_last) {
+    if (!c) return;
+    c->moe_prune_tau = (std::isfinite(tau) && tau > 0.0f) ? tau : 0.0f;
+    c->moe_prune_tau_solo = (std::isfinite(tau_solo) && tau_solo > 0.0f) ? tau_solo : 0.0f;
+    c->moe_prune_min_k = (min_k > 0) ? min_k : 0;
+    c->moe_prune_edge_first = (edge_first > 0) ? edge_first : 0;
+    c->moe_prune_edge_last = (edge_last > 0) ? edge_last : 0;
+}
+
+void fg_ctx_set_qsa_topk(fg_ctx * c, int top_k) {
+    if (!c) return;
+    if (top_k <= 0) {
+        c->qsa_fast_top_pools = 0;
+    } else {
+        const int pools = (top_k + (int) KPOOL - 1) / (int) KPOOL;
+        c->qsa_fast_top_pools = std::max<int>(20, pools);
+    }
+}
+
+// Forward declaration for lazy logit copy verification inside fg_selftest_verify_relax.
+int fg_verify_copy_row(const fg_ctx * c, int row_idx, float * dst);
+
+// Model-free C++ selftest for Lever A (Zero-Overhead L1 Relaxed Speculative Acceptance),
+// Part A #3 (dead DRAM Y store elimination + lazy fg_verify_copy_row), and Part B #1
+// (Gap12-adaptive lock + 2-bit token tier table) under nth = 1 and nth = 8.
 int fg_selftest_verify_relax(int nth) {
     if (!g_repack_ops.repack_q6k || !g_repack_ops.gemv_q6k) return 0;
     if (nth < 1) nth = 1;
@@ -18430,6 +18846,7 @@ int fg_selftest_verify_relax(int nth) {
     fc->lane_drop_enabled = 1;
     fc->active_lanes.store((int) T, std::memory_order_relaxed);
     fc->fused_am.active = true;
+    fc->fused_am.need_all_logits = true;
     fc->fused_am.has_surv = false;
     fc->fused_am.done = false;
     fc->fused_am.two_wave_skip_b = false;
@@ -18442,18 +18859,26 @@ int fg_selftest_verify_relax(int nth) {
 
     std::vector<int32_t> ref_am((size_t) T, 0);
     std::vector<float> ref_max((size_t) T, -INFINITY);
+    std::vector<float> ref_sec((size_t) T, -INFINITY);
     std::vector<float> ref_logits((const float *) y_ref->data, (const float *) y_ref->data + (size_t) T * R);
     for (int t = 0; t < (int) T; ++t) {
         int32_t best = fc->fused_am.idx[0][t];
         float bv = fc->fused_am.val[0][t];
+        float bv2 = fc->fused_am.val2[0][t];
         for (int th = 1; th < fc->fused_am.nth; ++th) {
-            if (fc->fused_am.val[th][t] > bv) {
-                bv = fc->fused_am.val[th][t];
+            const float tv = fc->fused_am.val[th][t];
+            const float tv2 = fc->fused_am.val2[th][t];
+            if (tv > bv) {
+                bv2 = (bv > tv2) ? bv : tv2;
+                bv = tv;
                 best = fc->fused_am.idx[th][t];
+            } else if (tv > bv2) {
+                bv2 = tv;
             }
         }
         ref_am[t] = best;
         ref_max[t] = bv;
+        ref_sec[t] = bv2;
     }
 
     // Find tight runner-up token for lane 3 (parent of Wave-B entry lane 8).
@@ -18462,7 +18887,7 @@ int fg_selftest_verify_relax(int nth) {
     for (int32_t tok = 0; tok < (int32_t) R; ++tok) {
         if (tok == ref_am[3]) continue;
         const float lv = ref_logits[(size_t) 3 * R + (size_t) tok];
-        if (lv < ref_max[3] && lv > alt3_val) {
+        if (lv <= ref_max[3] && lv > alt3_val) {
             alt3_val = lv;
             alt3 = tok;
         }
@@ -18472,18 +18897,32 @@ int fg_selftest_verify_relax(int nth) {
         return 2;
     }
     const float gap3 = ref_max[3] - alt3_val;
+    if (std::memcmp(&ref_sec[3], &alt3_val, sizeof(float)) != 0) {
+        std::fprintf(stderr, "fg_selftest_verify_relax FAIL ref_sec[3] got=%.6f exp=%.6f\n", ref_sec[3], alt3_val);
+        ggml_free(ctx);
+        return 3;
+    }
     const float delta_pass = gap3 + 0.05f;
     const float delta_fail = gap3 * 0.5f;
 
-    auto setup_case = [&](float delta, const uint32_t * stoks, int n_stoks) {
-        fg_ctx_set_verify_relax(fc.get(), delta, stoks, n_stoks);
+    auto setup_case = [&](float delta, float gap_lock, const uint32_t * stoks, int n_stoks,
+                          const std::vector<uint8_t> * tiers = nullptr, bool need_logits = true) {
+        fg_ctx_set_verify_relax_v2(fc.get(), delta, gap_lock, stoks, n_stoks);
+        if (tiers && !tiers->empty()) {
+            fg_ctx_set_token_lock_tiers(fc.get(), tiers->data(), tiers->size());
+        } else {
+            fg_ctx_set_token_lock_tiers(fc.get(), nullptr, 0);
+        }
         fc->active_lanes.store((int) T, std::memory_order_relaxed);
         fc->fused_am.active = true;
+        fc->fused_am.need_all_logits = need_logits;
+        fc->fused_am.logits_skipped = false;
         fc->fused_am.has_surv = true;
         fc->fused_am.done = false;
         fc->fused_am.two_wave_skip_b = false;
         for (int i = 0; i < 16; ++i) {
             fc->fused_am.max_val[i] = -INFINITY;
+            fc->fused_am.second_val[i] = -INFINITY;
             fc->fused_am.cand_val[i] = -INFINITY;
         }
         for (int i = 0; i < (int) T; ++i) {
@@ -18511,7 +18950,7 @@ int fg_selftest_verify_relax(int nth) {
 
     // Case 1: relax_delta == 0.0 -> strict mode skips Wave B and stays bitwise exact!
     {
-        setup_case(0.0f, nullptr, 0);
+        setup_case(0.0f, 0.0f, nullptr, 0);
         ggml_tensor * y1 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
         ggml_cgraph * gf1 = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf1, y1);
@@ -18530,7 +18969,7 @@ int fg_selftest_verify_relax(int nth) {
 
     // Case 2: relax_delta = gap3 + 0.05 (not strict-locked) -> Wave A relaxes into lane 8 -> Wave B MUST run!
     {
-        setup_case(delta_pass, nullptr, 0);
+        setup_case(delta_pass, 0.0f, nullptr, 0);
         ggml_tensor * y2 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
         ggml_cgraph * gf2 = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf2, y2);
@@ -18559,7 +18998,7 @@ int fg_selftest_verify_relax(int nth) {
     // Case 3: strict_toks lock on ref_am[3] -> MUST NOT relax at lane 3 -> Wave B skipped!
     {
         const uint32_t locked[2] = { (uint32_t) ref_am[3], 999999u };
-        setup_case(delta_pass, locked, 2);
+        setup_case(delta_pass, 0.0f, locked, 2);
         ggml_tensor * y3 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
         ggml_cgraph * gf3 = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf3, y3);
@@ -18574,7 +19013,7 @@ int fg_selftest_verify_relax(int nth) {
 
     // Case 4: relax_delta below gap3 -> alt3 rejected -> Wave B skipped!
     {
-        setup_case(delta_fail, nullptr, 0);
+        setup_case(delta_fail, 0.0f, nullptr, 0);
         ggml_tensor * y4 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
         ggml_cgraph * gf4 = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf4, y4);
@@ -18583,6 +19022,110 @@ int fg_selftest_verify_relax(int nth) {
             fc->fused_am.nt != wave_a || fc->active_lanes.load() != wave_a) {
             std::fprintf(stderr, "fg_selftest_verify_relax FAIL case4 below-margin skip_b=%d nt=%d\n",
                          (int) fc->fused_am.two_wave_skip_b, fc->fused_am.nt);
+            ok = false;
+        }
+    }
+
+    // Case 5 (Part A #3): need_all_logits == false -> ZERO DRAM writes to Y, bit-exact argmax/max/second/cand + lazy fg_verify_copy_row!
+    {
+        setup_case(delta_pass, 0.0f, nullptr, 0, nullptr, /*need_logits=*/false);
+        ggml_tensor * y5 = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        constexpr float POISON = 12345.25f;
+        float * yp = (float *) y5->data;
+        for (int64_t i = 0; i < T * R; ++i) yp[i] = POISON;
+        ggml_cgraph * gf5 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf5, y5);
+        ggml_graph_compute_with_ctx(ctx, gf5, nth);
+        if (!fc->fused_am.done || !fc->fused_am.logits_skipped || fc->fused_am.two_wave_skip_b || fc->fused_am.nt != T) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case5 skip-Y state skipped=%d nt=%d\n",
+                         (int) fc->fused_am.logits_skipped, fc->fused_am.nt);
+            ok = false;
+        }
+        for (int64_t i = 0; i < T * R; ++i) {
+            if (yp[i] != POISON) {
+                std::fprintf(stderr, "fg_selftest_verify_relax FAIL case5 Y was written at %lld (got=%f)\n",
+                             (long long) i, yp[i]);
+                ok = false;
+                break;
+            }
+        }
+        // Verify lazy fg_verify_copy_row reconstructs row 3 bit-exact!
+        fc->last_verify_n = (int) T;
+        std::vector<float> lazy_row((size_t) R, 0.0f);
+        if (fg_verify_copy_row(fc.get(), 3, lazy_row.data()) != 0 ||
+            std::memcmp(lazy_row.data(), ref_logits.data() + (size_t) 3 * R, sizeof(float) * (size_t) R) != 0) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case5 lazy fg_verify_copy_row mismatch\n");
+            ok = false;
+        }
+    }
+
+    // Case 6 (Part B #1): gap_lock blocks relaxation when gap12 >= gap_lock, allows scaled delta when gap12 < gap_lock.
+    {
+        // gap3 == gap12 for lane 3; setting gap_lock = gap3 * 0.9 -> gap12 >= gap_lock -> delta_eff = 0 -> Wave B skipped!
+        setup_case(gap3 * 4.0f, gap3 * 0.9f, nullptr, 0, nullptr, /*need_logits=*/false);
+        ggml_tensor * y6a = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf6a = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf6a, y6a);
+        ggml_graph_compute_with_ctx(ctx, gf6a, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case6a gap_lock did not block Wave B\n");
+            ok = false;
+        }
+        // Setting gap_lock = gap3 * 2.0 -> gap_factor = 0.5 -> delta_eff = (gap3 * 2.5) * 0.5 = 1.25 * gap3 > gap3 -> Wave B runs!
+        setup_case(gap3 * 2.5f, gap3 * 2.0f, nullptr, 0, nullptr, /*need_logits=*/false);
+        ggml_tensor * y6b = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf6b = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf6b, y6b);
+        ggml_graph_compute_with_ctx(ctx, gf6b, nth);
+        if (!fc->fused_am.done || fc->fused_am.two_wave_skip_b || fc->fused_am.nt != T) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case6b gap_lock scaled pass failed\n");
+            ok = false;
+        }
+    }
+
+    // Case 7 (Part B #1): 2-bit tok_tiers table (0=HARD_LOCK on cand, 1=TIGHT 0.35x on pred).
+    {
+        auto make_tiers = [&](uint8_t def_tier) {
+            const uint8_t packed = (uint8_t) (def_tier | (def_tier << 2) | (def_tier << 4) | (def_tier << 6));
+            return std::vector<uint8_t>((size_t) (R + 3) / 4, packed);
+        };
+        auto set_tier = [](std::vector<uint8_t> & t, int32_t tok, uint8_t tr) {
+            const size_t bi = (size_t) tok >> 2;
+            const unsigned sh = (unsigned) ((tok & 3) * 2);
+            t[bi] = (uint8_t) ((t[bi] & ~(3u << sh)) | ((tr & 3u) << sh));
+        };
+        // 7a: cand (alt3) HARD_LOCK (tier=0) -> Wave B skipped even with huge relax_delta!
+        auto tiers_a = make_tiers(2u);
+        set_tier(tiers_a, alt3, 0u);
+        setup_case(gap3 * 5.0f, 0.0f, nullptr, 0, &tiers_a, /*need_logits=*/false);
+        ggml_tensor * y7a = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf7a = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf7a, y7a);
+        ggml_graph_compute_with_ctx(ctx, gf7a, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case7a cand HARD_LOCK failed\n");
+            ok = false;
+        }
+        // 7b: pred (ref_am[3]) TIGHT (tier=1, scale 0.35) with delta = gap3 * 2.0 -> delta_eff = 0.70 * gap3 < gap3 -> skip Wave B!
+        auto tiers_b = make_tiers(2u);
+        set_tier(tiers_b, ref_am[3], 1u);
+        setup_case(gap3 * 2.0f, 0.0f, nullptr, 0, &tiers_b, /*need_logits=*/false);
+        ggml_tensor * y7b = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf7b = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf7b, y7b);
+        ggml_graph_compute_with_ctx(ctx, gf7b, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case7b TIGHT reject failed\n");
+            ok = false;
+        }
+        // 7c: pred TIGHT (scale 0.35) with delta = gap3 * 4.0 -> delta_eff = 1.40 * gap3 > gap3 -> enter Wave B!
+        setup_case(gap3 * 4.0f, 0.0f, nullptr, 0, &tiers_b, /*need_logits=*/false);
+        ggml_tensor * y7c = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf7c = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf7c, y7c);
+        ggml_graph_compute_with_ctx(ctx, gf7c, nth);
+        if (!fc->fused_am.done || fc->fused_am.two_wave_skip_b || fc->fused_am.nt != T) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case7c TIGHT pass failed\n");
             ok = false;
         }
     }
@@ -18797,9 +19340,348 @@ int fg_selftest_moe_prune(int nth) {
                 }
             }
         }
+
+        // 4. Layer-adaptive edge exemption (40-layer Qwen4): edge layers (0..=2, 38..=39) MUST NOT prune,
+        //    middle layers (3..=37) MUST prune!
+        {
+            auto fm = std::make_unique<fg_model>();
+            fm->shape.layers = 40;
+            fc->m = fm.get();
+            fg_ctx_set_moe_prune_v2(fc.get(), 0.50f, 0.0f, 3, 3, 2);
+            const int check_layers[6] = {0, 2, 3, 15, 38, 39};
+            const bool expect_prune[6] = {false, false, true, true, false, false};
+            for (int ci = 0; ci < 6; ++ci) {
+                FuseBarrier bl;
+                bl.tap_ctx = fc.get();
+                bl.layer_idx = check_layers[ci];
+                ggml_tensor * rn = fuse_build_router(ctx, &bl, x_dec, w_rtr, NU, false);
+                ggml_tensor * sl = fuse_router_selected(ctx, rn, NT_DEC, NU);
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, sl);
+                ggml_graph_compute_with_ctx(ctx, gf, nth);
+                const int32_t * sp = (const int32_t *) sl->data;
+                const bool did_prune = (sp[7] == -1);
+                if (did_prune != expect_prune[ci]) {
+                    std::fprintf(stderr, "fg_selftest_moe_prune FAIL edge layer %d did_prune=%d exp=%d\n",
+                                 check_layers[ci], (int) did_prune, (int) expect_prune[ci]);
+                    ok = false;
+                }
+            }
+            fc->m = nullptr;
+        }
+
+        // 5. Batch-aware singleton tail pruning: shared tail expert (freq >= 2) KEPT,
+        //    singleton tail expert (freq == 1 && wn < tau_solo) PRUNED down to k_floor=3, renorm == 1.0!
+        {
+            fg_ctx_set_moe_prune_v2(fc.get(), 0.01f, 0.085f, 4, 3, 2);
+            const int64_t NT_B = 4;
+            ggml_tensor * w_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NE);
+            ggml_tensor * x_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NT_B);
+            std::memset(w_b->data, 0, ggml_nbytes(w_b));
+            std::memset(x_b->data, 0, ggml_nbytes(x_b));
+            // Give each token t an orthogonal feature channel t in x_b so we control exact per-token logits.
+            for (int64_t t = 0; t < NT_B; ++t) ((float *) x_b->data)[t * E + t] = 1.0f;
+            auto set_w = [&](int64_t t, int64_t e, float logit) {
+                ((float *) w_b->data)[e * E + t] = logit;
+            };
+            // Default all logits to -20 so only our chosen 8 experts per token win top-8.
+            for (int64_t t = 0; t < NT_B; ++t) {
+                for (int64_t e = 0; e < NE; ++e) set_w(t, e, -20.0f);
+            }
+            // Token 0: top-4 heavy (e=0..3), slot 4 singleton (e=11, w~0.065), slot 5 shared (e=10, w~0.060),
+            //          slot 6 singleton (e=12, w~0.055), slot 7 singleton (e=13, w~0.050).
+            const float w0[8] = {0.25f, 0.20f, 0.17f, 0.15f, 0.065f, 0.060f, 0.055f, 0.050f};
+            const int e0[8] = {0, 1, 2, 3, 11, 10, 12, 13};
+            for (int j = 0; j < 8; ++j) set_w(0, e0[j], std::log(w0[j]));
+            // Token 1: shares e=10 with Token 0 (so freq[10] == 2 -> KEPT!); distinct singletons elsewhere.
+            const int e1[8] = {0, 1, 2, 3, 21, 10, 22, 23};
+            for (int j = 0; j < 8; ++j) set_w(1, e1[j], std::log(w0[j]));
+            // Token 2 & 3: distinct experts.
+            const int e2[8] = {0, 1, 2, 3, 31, 32, 33, 34};
+            const int e3[8] = {0, 1, 2, 3, 41, 42, 43, 44};
+            for (int j = 0; j < 8; ++j) {
+                set_w(2, e2[j], std::log(w0[j]));
+                set_w(3, e3[j], std::log(w0[j]));
+            }
+            FuseBarrier bb;
+            bb.tap_ctx = fc.get();
+            bb.layer_idx = 15; // middle layer
+            ggml_tensor * rnb = fuse_build_router(ctx, &bb, x_b, w_b, NU, false);
+            ggml_tensor * slb = fuse_router_selected(ctx, rnb, NT_B, NU);
+            ggml_tensor * wlb = fuse_router_weights(ctx, rnb, NT_B, NU);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, slb);
+            ggml_build_forward_expand(gf, wlb);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            const int32_t * sb = (const int32_t *) slb->data;
+            const float * wb = (const float *) wlb->data;
+            // Token 0: slots 4, 6, 7 (singletons < 0.085) MUST be pruned (-1), slot 5 (shared e=10) MUST be kept!
+            if (sb[4] != -1 || sb[5] != 10 || sb[6] != -1 || sb[7] != -1) {
+                std::fprintf(stderr, "fg_selftest_moe_prune FAIL singleton prune tok0 slots=[%d,%d,%d,%d]\n",
+                             sb[4], sb[5], sb[6], sb[7]);
+                ok = false;
+            }
+            double sum0 = 0.0;
+            for (int j = 0; j < 8; ++j) sum0 += (double) wb[j];
+            if (std::fabs(sum0 - 1.0) > 1e-5) {
+                std::fprintf(stderr, "fg_selftest_moe_prune FAIL singleton renorm sum0=%.8f\n", sum0);
+                ok = false;
+            }
+        }
         ggml_free(ctx);
     }
 
+    return ok ? 0 : 1;
+}
+
+// Model-free C++ selftest for Part A #5 (L1/L2-Tiled Multi-Token GDN Verify Recurrence):
+// compares slab-outer linear (T=2,4,8,16), tree (T=4,8,15,16 including primary_leaf with my_slot >= 0),
+// and snapshot (T=2,4,8,16) GDN kernels against step-by-step fg_gdn_step_x4_from for bitwise exactness.
+int fg_selftest_gdn_verify_slab(int nth) {
+    (void) nth;
+#if !defined(__ARM_NEON)
+    return 0;
+#else
+    constexpr int64_t S = 128;
+    constexpr size_t SE = (size_t) (S * S);
+    uint32_t rng = 0x7a2c91e3u;
+    auto rnd = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((int32_t) (rng >> 8) / 8388608.0f) - 1.0f;
+    };
+    std::vector<float> s0(SE);
+    for (auto & v : s0) v = rnd() * 0.25f;
+
+    std::vector<float> q_all(16 * S), k_all(16 * S), v_all(16 * S);
+    float g_all[16], b_all[16];
+    for (int t = 0; t < 16; ++t) {
+        for (int64_t i = 0; i < S; ++i) {
+            q_all[(size_t) t * S + i] = rnd() * 0.5f;
+            k_all[(size_t) t * S + i] = rnd() * 0.5f;
+            v_all[(size_t) t * S + i] = rnd() * 0.5f;
+        }
+        g_all[t] = -0.1f - 0.05f * (float) (t % 5);
+        b_all[t] = 0.05f + 0.02f * (float) (t % 7);
+    }
+
+    bool ok = true;
+
+    // 1. Linear & Snapshot slab kernels for T = 2, 4, 8, 16.
+    for (int T : {2, 4, 8, 16}) {
+        std::vector<float> ref_out((size_t) T * S, 0.0f);
+        std::vector<float> ref_snaps((size_t) T * SE, 0.0f);
+        const float * prev = s0.data();
+        for (int t = 0; t < T; ++t) {
+            float * cur_s = ref_snaps.data() + (size_t) t * SE;
+            fg_gdn_step_x4_from(cur_s, prev,
+                                q_all.data() + (size_t) t * S,
+                                k_all.data() + (size_t) t * S,
+                                v_all.data() + (size_t) t * S,
+                                g_all[t], b_all[t], S,
+                                ref_out.data() + (size_t) t * S, true);
+            prev = cur_s;
+        }
+
+        std::vector<float> lin_out((size_t) T * S, 0.0f);
+        std::vector<float> lin_st(SE, 0.0f);
+        const float * qp[16], * kp[16], * vp[16];
+        float * aop[16];
+        for (int t = 0; t < T; ++t) {
+            qp[t] = q_all.data() + (size_t) t * S;
+            kp[t] = k_all.data() + (size_t) t * S;
+            vp[t] = v_all.data() + (size_t) t * S;
+            aop[t] = lin_out.data() + (size_t) t * S;
+        }
+        fg_gdn_steps_x4_linear(lin_st.data(), s0.data(), qp, kp, vp, g_all, b_all, aop, T, S);
+        if (std::memcmp(lin_out.data(), ref_out.data(), ref_out.size() * sizeof(float)) != 0 ||
+            std::memcmp(lin_st.data(), ref_snaps.data() + (size_t) (T - 1) * SE, SE * sizeof(float)) != 0) {
+            std::fprintf(stderr, "fg_selftest_gdn_verify_slab FAIL linear T=%d\n", T);
+            ok = false;
+        }
+
+        std::vector<float> snp_out((size_t) T * S, 0.0f);
+        std::vector<float> snp_st((size_t) T * SE, 0.0f);
+        float * snp_ptrs[16];
+        for (int t = 0; t < T; ++t) {
+            aop[t] = snp_out.data() + (size_t) t * S;
+            snp_ptrs[t] = snp_st.data() + (size_t) t * SE;
+        }
+        fg_gdn_steps_x4_snaps(snp_ptrs, s0.data(), qp, kp, vp, g_all, b_all, aop, T, S);
+        if (std::memcmp(snp_out.data(), ref_out.data(), ref_out.size() * sizeof(float)) != 0 ||
+            std::memcmp(snp_st.data(), ref_snaps.data(), ref_snaps.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "fg_selftest_gdn_verify_slab FAIL snaps T=%d\n", T);
+            ok = false;
+        }
+    }
+
+    // 2. Tree slab kernel for T = 4, 8, 15, 16 (testing both leaf primary_leaf and internal-node primary_leaf!).
+    for (int T : {4, 8, 15, 16}) {
+        int32_t parent[16];
+        int32_t branch_slot[16];
+        int child_cnt[16] = {};
+        parent[0] = -1;
+        for (int t = 1; t < T; ++t) {
+            parent[t] = (t < 4) ? (t - 1) : ((t % 3 == 0) ? (t / 2 - 1) : (t - 1));
+            child_cnt[parent[t]]++;
+        }
+        int nslots = 0;
+        for (int t = 0; t < T; ++t) branch_slot[t] = (child_cnt[t] > 0) ? nslots++ : -1;
+
+        for (int prim : {T - 1, 1}) { // T-1 has my_slot == -1; 1 has my_slot >= 0!
+            std::vector<float> ref_out((size_t) T * S, 0.0f);
+            std::vector<float> ref_all((size_t) T * SE, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                const float * sin_t = (parent[t] < 0) ? s0.data() : (ref_all.data() + (size_t) parent[t] * SE);
+                fg_gdn_step_x4_from(ref_all.data() + (size_t) t * SE, sin_t,
+                                    q_all.data() + (size_t) t * S,
+                                    k_all.data() + (size_t) t * S,
+                                    v_all.data() + (size_t) t * S,
+                                    g_all[t], b_all[t], S,
+                                    ref_out.data() + (size_t) t * S, true);
+            }
+            std::vector<float> got_out((size_t) T * S, 0.0f);
+            std::vector<float> got_st(SE, 0.0f);
+            const float * qp[16], * kp[16], * vp[16];
+            float * aop[16];
+            for (int t = 0; t < T; ++t) {
+                qp[t] = q_all.data() + (size_t) t * S;
+                kp[t] = k_all.data() + (size_t) t * S;
+                vp[t] = v_all.data() + (size_t) t * S;
+                aop[t] = got_out.data() + (size_t) t * S;
+            }
+            fg_gdn_steps_x4_tree(got_st.data(), s0.data(), qp, kp, vp, g_all, b_all, aop,
+                                 parent, branch_slot, prim, T, S);
+            if (std::memcmp(got_out.data(), ref_out.data(), ref_out.size() * sizeof(float)) != 0 ||
+                std::memcmp(got_st.data(), ref_all.data() + (size_t) prim * SE, SE * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_gdn_verify_slab FAIL tree T=%d prim=%d\n", T, prim);
+                ok = false;
+            }
+        }
+    }
+
+    return ok ? 0 : 1;
+#endif
+}
+
+// Model-free C++ selftest for Part B #3 (QSA IDX_TOP_K reduction in :fast / :turbo):
+// verifies prefill (nt > 16) is untouched at 512 pools (2048 tokens), while decode/verify (nt <= 16)
+// caps to top_k (512 -> 128 pools, 256 -> 64 pools) while ALWAYS pinning first 4 sink pools +
+// last 16 local pools + highest-scoring semantic pools!
+int fg_selftest_qsa_fast_topk(int nth) {
+    if (nth < 1) nth = 1;
+    ggml_init_params gp = { 64u * 1024u * 1024u, nullptr, false };
+    ggml_context * ctx = ggml_init(gp);
+    if (!ctx) return 1;
+
+    const int64_t N_POOL = 600;
+    const int64_t N_KV = N_POOL * KPOOL;
+    const int64_t TOP_BASE = 512;
+    const int64_t OUT_CAP = TOP_BASE * KPOOL + KPOOL + 16;
+
+    ggml_tensor * pk = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, IDX_D, N_POOL);
+    ggml_tensor * pcells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N_POOL);
+    ggml_tensor * pidxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, KPOOL, N_POOL);
+
+    // Build keys: q = [1, 0, ...]; sink pools 0..3 and local pools 584..599 get LOW score (0.1),
+    // semantic pools 100..199 get HIGH score (10.0 - 0.01 * offset), all other pools get 1.0.
+    for (int64_t ip = 0; ip < N_POOL; ++ip) {
+        ((int32_t *) pcells->data)[ip] = (int32_t) (ip * KPOOL);
+        for (int k = 0; k < KPOOL; ++k) {
+            ((int32_t *) pidxs->data)[ip * KPOOL + k] = (int32_t) (ip * KPOOL + k);
+        }
+        ggml_fp16_t * row = (ggml_fp16_t *) pk->data + ip * IDX_D;
+        for (int64_t d = 0; d < IDX_D; ++d) row[d] = ggml_fp32_to_fp16(0.0f);
+        float s_val = 1.0f;
+        if (ip < 4 || ip >= N_POOL - 16) s_val = 0.1f;
+        else if (ip >= 100 && ip < 200) s_val = 10.0f - 0.01f * (float) (ip - 100);
+        row[0] = ggml_fp32_to_fp16(s_val);
+    }
+
+    auto run_case = [&](int64_t nt, int top_k_cfg, int64_t & out_count, bool & has_sinks, bool & has_locals, bool & has_top_sem) {
+        auto fc = std::make_unique<fg_ctx>();
+        fg_ctx_set_qsa_topk(fc.get(), top_k_cfg);
+        Qwen4AttnShared sh;
+        sh.ctx = fc.get();
+
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, IDX_D, IDX_H, nt);
+        ggml_tensor * pmask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, N_POOL, nt);
+        ggml_tensor * tidxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, KPOOL - 1, nt);
+        std::memset(q->data, 0, ggml_nbytes(q));
+        for (int64_t t = 0; t < nt; ++t) {
+            for (int h = 0; h < IDX_H; ++h) {
+                ((float *) q->data)[(t * IDX_H + h) * IDX_D + 0] = 1.0f;
+            }
+            for (int64_t ip = 0; ip < N_POOL; ++ip) {
+                ((ggml_fp16_t *) pmask->data)[t * N_POOL + ip] = ggml_fp32_to_fp16(0.0f);
+            }
+            for (int k = 0; k < KPOOL - 1; ++k) {
+                ((int32_t *) tidxs->data)[t * (KPOOL - 1) + k] = -1;
+            }
+        }
+        ggml_tensor * args[6] = {pk, q, pcells, pmask, pidxs, tidxs};
+        ggml_tensor * sel = ggml_custom_4d(ctx, GGML_TYPE_I32, OUT_CAP, nt, 1, 1, args, 6, fg_qsa_select_op, GGML_N_TASKS_MAX, &sh);
+        int32_t * op = (int32_t *) sel->op_params;
+        op[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) N_KV;
+        op[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) TOP_BASE;
+        op[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = 1; // is_pk_contig
+        op[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 4] = 0; // layer_il
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, sel);
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+
+        const int32_t * row0 = (const int32_t *) sel->data;
+        const int32_t na = row0[0];
+        out_count = na;
+        std::vector<uint8_t> present((size_t) N_KV, 0);
+        for (int32_t i = 0; i < na; ++i) {
+            if (row0[1 + i] >= 0 && row0[1 + i] < N_KV) present[(size_t) row0[1 + i]] = 1;
+        }
+        has_sinks = true;
+        for (int64_t p = 0; p < 4 * KPOOL; ++p) if (!present[(size_t) p]) has_sinks = false;
+        has_locals = true;
+        for (int64_t p = (N_POOL - 16) * KPOOL; p < N_POOL * KPOOL; ++p) if (!present[(size_t) p]) has_locals = false;
+        has_top_sem = true;
+        for (int64_t p = 100 * KPOOL; p < 140 * KPOOL; ++p) if (!present[(size_t) p]) has_top_sem = false;
+    };
+
+    bool ok = true;
+    int64_t cnt = 0;
+    bool hs = false, hl = false, hsem = false;
+
+    // 1. Prefill (nt = 20 > 16) with top_k = 256 MUST stay untouched at 512 * 4 = 2048!
+    run_case(20, 256, cnt, hs, hl, hsem);
+    if (cnt != TOP_BASE * KPOOL) {
+        std::fprintf(stderr, "fg_selftest_qsa_fast_topk FAIL prefill cnt=%lld exp=%lld\n",
+                     (long long) cnt, (long long) (TOP_BASE * KPOOL));
+        ok = false;
+    }
+
+    // 2. Decode/verify (nt = 4) with :fast top_k = 512 (128 pools): pins 4 sinks + 16 locals + top semantic pools!
+    run_case(4, 512, cnt, hs, hl, hsem);
+    if (cnt != 512 || !hs || !hl || !hsem) {
+        std::fprintf(stderr, "fg_selftest_qsa_fast_topk FAIL fast512 cnt=%lld sinks=%d locals=%d sem=%d\n",
+                     (long long) cnt, (int) hs, (int) hl, (int) hsem);
+        ok = false;
+    }
+
+    // 3. Decode/verify (nt = 4) with :turbo top_k = 256 (64 pools): pins 4 sinks + 16 locals + top 44 semantic pools!
+    run_case(4, 256, cnt, hs, hl, hsem);
+    if (cnt != 256 || !hs || !hl || !hsem) {
+        std::fprintf(stderr, "fg_selftest_qsa_fast_topk FAIL turbo256 cnt=%lld sinks=%d locals=%d sem=%d\n",
+                     (long long) cnt, (int) hs, (int) hl, (int) hsem);
+        ok = false;
+    }
+
+    // 4. Strict (top_k = 0) at nt = 4: full 2048 tokens!
+    run_case(4, 0, cnt, hs, hl, hsem);
+    if (cnt != TOP_BASE * KPOOL) {
+        std::fprintf(stderr, "fg_selftest_qsa_fast_topk FAIL strict cnt=%lld exp=%lld\n",
+                     (long long) cnt, (long long) (TOP_BASE * KPOOL));
+        ok = false;
+    }
+
+    ggml_free(ctx);
     return ok ? 0 : 1;
 }
 } // extern "C"

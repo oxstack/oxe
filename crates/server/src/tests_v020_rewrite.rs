@@ -4,7 +4,7 @@
 //! layers, MTP head, random weights, the synthetic tokenizer's vocabulary), with and without the
 //! state store, with and without the client's H6 idle prefill. Model-free.
 
-use crate::engine::{Engine, StubEngine};
+use crate::engine::Engine;
 use crate::generate::Worker;
 use crate::service::{handle_hints, Config, Hints, Reply, State};
 use crate::state_store::StateStore;

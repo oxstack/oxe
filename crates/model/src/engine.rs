@@ -491,6 +491,109 @@ pub struct EngineConfig {
     pub profile: bool,
 }
 
+/// v0.5.11 per-request `:fast` & `:turbo` acceleration configuration.
+/// `FastModeV2Config::strict()` (default) sets every lever to zero/false (100% bit-exact strict).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FastModeV2Config {
+    /// Base logit margin delta for Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
+    pub relax_delta: f32,
+    /// Logit gap threshold (`pred_val - second_val >= gap_lock`) above which target tokens lock
+    /// strictly (`0.0` = flat `relax_delta` without gap taper).
+    pub gap_lock: f32,
+    /// Dynamic MoE router weight threshold for decode/verify pruning (`0.0` = strict off).
+    pub moe_prune_tau: f32,
+    /// Minimum active experts retained when MoE pruning is enabled (`0` = engine default).
+    pub moe_min_k: usize,
+    /// Number of leading MoE layers (`0..moe_edge_first`) kept at full `k` (`3`: `0..=2`).
+    pub moe_edge_first: usize,
+    /// Number of trailing MoE layers (`n_layer - moe_edge_last..`) kept at full `k` (`2`).
+    pub moe_edge_last: usize,
+    /// Target active experts on middle MoE layers (`0` = use `moe_min_k`; `8` `:fast`, `6` `:turbo`).
+    pub moe_k_mid: usize,
+    /// Singleton (`freq[e] == 1`) tail pruning threshold in multi-lane verify batches
+    /// (`0.055` `:fast`, `0.075` `:turbo`).
+    pub moe_tau_solo: f32,
+    /// Hard floor on surviving experts per token during middle-layer singleton pruning (`6`).
+    pub moe_k_floor: usize,
+    /// Enable per-request Hexagon HMX dense speculative verify (e.g. Nanbeige).
+    pub npu_verify: bool,
+    /// Enable Nanbeige cascaded split-loop verify (`Loop 1 -> prune dead lanes -> Loop 2 surviving`).
+    pub fast_loop1_cascade: bool,
+    /// Loop-1 pruning margin (`cand_val_L1 < max_val_L1 - margin` prunes dead suffix lanes; `1.5`).
+    pub loop1_prune_delta: f32,
+    /// Loop-1 gap12 threshold to skip Loop-2 LM head on confident non-hard-locked lanes (`2.2`).
+    pub loop1_skip_head_gap: f32,
+    /// Zero-RAM `fattn.rs` sparse attention max mid-chunks (`0` = strict; `2` `:fast`; `1` `:turbo`).
+    pub fast_max_mid_chunks: usize,
+    /// Zero-RAM draft hot-vocab prefix slice cap (`0` = auto/default; `12_288` DFlash2 / `16_384` DSpark).
+    pub fast_vocab_cap: usize,
+}
+
+impl FastModeV2Config {
+    /// 100% strictly-lossless configuration (every fast lever disabled).
+    pub const fn strict() -> Self {
+        Self {
+            relax_delta: 0.0,
+            gap_lock: 0.0,
+            moe_prune_tau: 0.0,
+            moe_min_k: 0,
+            moe_edge_first: 0,
+            moe_edge_last: 0,
+            moe_k_mid: 0,
+            moe_tau_solo: 0.0,
+            moe_k_floor: 0,
+            npu_verify: false,
+            fast_loop1_cascade: false,
+            loop1_prune_delta: 0.0,
+            loop1_skip_head_gap: 0.0,
+            fast_max_mid_chunks: 0,
+            fast_vocab_cap: 0,
+        }
+    }
+
+    /// Near-lossless `:fast` preset (2x-4x decode speedup, 0 B extra model RAM).
+    pub const fn fast() -> Self {
+        Self {
+            relax_delta: 0.25,
+            gap_lock: 2.0,
+            moe_prune_tau: 0.035,
+            moe_min_k: 8,
+            moe_edge_first: 3,
+            moe_edge_last: 2,
+            moe_k_mid: 8,
+            moe_tau_solo: 0.055,
+            moe_k_floor: 6,
+            npu_verify: false,
+            fast_loop1_cascade: false,
+            loop1_prune_delta: 1.5,
+            loop1_skip_head_gap: 2.2,
+            fast_max_mid_chunks: 2,
+            fast_vocab_cap: 0,
+        }
+    }
+
+    /// Aggressive `:turbo` preset (4x-10x decode speedup, 0 B extra model RAM).
+    pub const fn turbo() -> Self {
+        Self {
+            relax_delta: 0.45,
+            gap_lock: 2.5,
+            moe_prune_tau: 0.045,
+            moe_min_k: 6,
+            moe_edge_first: 3,
+            moe_edge_last: 2,
+            moe_k_mid: 6,
+            moe_tau_solo: 0.075,
+            moe_k_floor: 6,
+            npu_verify: false,
+            fast_loop1_cascade: false,
+            loop1_prune_delta: 1.5,
+            loop1_skip_head_gap: 2.2,
+            fast_max_mid_chunks: 1,
+            fast_vocab_cap: 0,
+        }
+    }
+}
+
 /// Apply RoPE in-place to one head (`n_rot` rotated dims): NeoX split-half (`rope_neox = true`)
 /// or Llama interleaved pairs (`rope_neox = false`), sharing the same `(cos, sin)` cache.
 #[inline]
@@ -826,15 +929,40 @@ pub struct Engine<'a> {
     pend_parents: [AtomicI32; MAX_LANES],
     /// v0.5.10 per-request near-lossless fast-mode configuration (all zero/false in strict default).
     relax_delta: f32,
+    /// v0.5.11 Gap12 adaptive lock threshold (`0.0` = disabled / flat `relax_delta`).
+    gap_lock: f32,
     /// Sorted list of strict token IDs (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`,
     /// `</tool_call>`) for which Lever A relaxed acceptance always enforces `delta = 0.0`.
     strict_tokens: Vec<u32>,
+    /// v0.5.11 packed 2-bit per-token lock tiers (4 tokens/byte = 64 KiB for 256K vocab):
+    /// `0=open`, `1=soft (0.5x)`, `2=tight (0.25x)`, `3=hard (0.0)`.
+    token_lock_tiers: Vec<u8>,
     /// Lever B dynamic MoE pruning threshold (`0.0` = disabled / strict).
     moe_prune_tau: f32,
     /// Lever B hard floor on surviving experts per token (`0` = model default: 10 for k>=16, 3*k/4 else).
     moe_min_k: usize,
+    /// v0.5.11 layer-adaptive MoE edge layers (`0..moe_edge_first` and `n_layer - moe_edge_last..`)
+    /// kept at full `k`.
+    moe_edge_first: usize,
+    moe_edge_last: usize,
+    /// v0.5.11 target active experts on middle MoE layers (`0` = disabled; `8` `:fast`, `6` `:turbo`).
+    moe_k_mid: usize,
+    /// v0.5.11 batch-aware singleton (`freq[e] == 1`) tail pruning threshold (`0.055` `:fast`, `0.075` `:turbo`).
+    moe_tau_solo: f32,
+    /// v0.5.11 hard floor for middle-layer singleton tail pruning (`6`).
+    moe_k_floor: usize,
     /// Lever C per-request Hexagon HMX dense verify toggle (`false` = strict CPU unless `OXE_NPU_VERIFY=1`).
     npu_verify_req: bool,
+    /// v0.5.11 Nanbeige cascaded split-loop verify toggle (`false` = strict full 2-loop).
+    fast_loop1_cascade: bool,
+    /// v0.5.11 Loop-1 dead-suffix pruning margin (`1.5` default).
+    loop1_prune_delta: f32,
+    /// v0.5.11 Loop-1 gap12 threshold to skip Loop-2 LM head (`2.2` default; `0.0` disables).
+    loop1_skip_head_gap: f32,
+    /// v0.5.11 zero-RAM `fattn.rs` sparse attention max mid-chunks (`0` = strict all chunks; `2` `:fast`; `1` `:turbo`).
+    fast_max_mid_chunks: usize,
+    /// v0.5.11 zero-RAM draft hot-vocab prefix slice cap (`0` = full static slice).
+    fast_vocab_cap: usize,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
     cand_val: [AtomicU32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
@@ -1692,17 +1820,15 @@ impl<'a> Engine<'a> {
             },
             attn_fused_ch: fattn::chunk_from_env(),
             attn_fused_min_kv: env_usize("OXE_ATTN_FUSED_MIN_KV").unwrap_or(
-                if d.arch == "nanbeige" && kv == KvType::KV8 {
+                if matches!(d.arch.as_str(), "minicpm5_moe" | "nanbeige") && kv == KvType::KV8 {
                     1024
                 } else {
                     ATTN_FUSED_MIN_KV
                 },
             ),
             attn_fused_min_kv1: env_usize("OXE_ATTN_FUSED_1LANE_MIN_KV").unwrap_or(
-                if d.arch == "nanbeige" && kv == KvType::KV8 {
+                if matches!(d.arch.as_str(), "minicpm5_moe" | "nanbeige") && kv == KvType::KV8 {
                     1024
-                } else if d.arch == "minicpm5_moe" && kv == KvType::KV8 {
-                    ATTN_FUSED_MIN_KV
                 } else {
                     ATTN_FUSED_1LANE_MIN_KV
                 },
@@ -1812,10 +1938,22 @@ impl<'a> Engine<'a> {
             pend: Default::default(),
             pend_parents: std::array::from_fn(|_| AtomicI32::new(-1)),
             relax_delta: 0.0,
+            gap_lock: 0.0,
             strict_tokens: Vec::new(),
+            token_lock_tiers: Vec::new(),
             moe_prune_tau: 0.0,
             moe_min_k: 0,
+            moe_edge_first: 0,
+            moe_edge_last: 0,
+            moe_k_mid: 0,
+            moe_tau_solo: 0.0,
+            moe_k_floor: 0,
             npu_verify_req: false,
+            fast_loop1_cascade: false,
+            loop1_prune_delta: 0.0,
+            loop1_skip_head_gap: 0.0,
+            fast_max_mid_chunks: 0,
+            fast_vocab_cap: 0,
             cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             mtp,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
@@ -1832,8 +1970,15 @@ impl<'a> Engine<'a> {
         Ok(e)
     }
 
+    /// Token lock tier values for the packed 2-bit per-token lock table (4 tokens/byte).
+    pub const TOKEN_LOCK_OPEN: u8 = 0;
+    pub const TOKEN_LOCK_SOFT: u8 = 1;
+    pub const TOKEN_LOCK_TIGHT: u8 = 2;
+    pub const TOKEN_LOCK_HARD: u8 = 3;
+
     /// Configure per-request v0.5.10 near-lossless fast-mode levers.
     /// Strict mode is `(0.0, 0.0, 0, false)` (default: 100% bit-exact vs v0.5.9).
+    /// Also resets all v0.5.11 v2 levers so returning to `Strict` guarantees 100% bit-exactness.
     pub fn set_fast_config(
         &mut self,
         relax_delta: f32,
@@ -1841,18 +1986,65 @@ impl<'a> Engine<'a> {
         moe_min_k: usize,
         npu_verify: bool,
     ) {
-        self.relax_delta = if relax_delta.is_finite() && relax_delta > 0.0 {
-            relax_delta
+        self.set_fast_config_v2(FastModeV2Config {
+            relax_delta,
+            moe_prune_tau,
+            moe_min_k,
+            npu_verify,
+            ..FastModeV2Config::strict()
+        });
+    }
+
+    /// Configure per-request v0.5.11 `:fast` / `:turbo` levers in full.
+    pub fn set_fast_config_v2(&mut self, cfg: FastModeV2Config) {
+        self.relax_delta = if cfg.relax_delta.is_finite() && cfg.relax_delta > 0.0 {
+            cfg.relax_delta
         } else {
             0.0
         };
-        self.moe_prune_tau = if moe_prune_tau.is_finite() && moe_prune_tau > 0.0 {
-            moe_prune_tau
+        self.gap_lock = if cfg.gap_lock.is_finite() && cfg.gap_lock > 0.0 {
+            cfg.gap_lock
         } else {
             0.0
         };
-        self.moe_min_k = moe_min_k;
-        self.npu_verify_req = npu_verify;
+        self.moe_prune_tau = if cfg.moe_prune_tau.is_finite() && cfg.moe_prune_tau > 0.0 {
+            cfg.moe_prune_tau
+        } else {
+            0.0
+        };
+        self.moe_min_k = cfg.moe_min_k;
+        self.moe_edge_first = cfg.moe_edge_first;
+        self.moe_edge_last = cfg.moe_edge_last;
+        self.moe_k_mid = cfg.moe_k_mid;
+        self.moe_tau_solo = if cfg.moe_tau_solo.is_finite() && cfg.moe_tau_solo > 0.0 {
+            cfg.moe_tau_solo
+        } else {
+            0.0
+        };
+        self.moe_k_floor = cfg.moe_k_floor;
+        self.npu_verify_req = cfg.npu_verify;
+        self.fast_loop1_cascade = cfg.fast_loop1_cascade;
+        self.loop1_prune_delta = if cfg.loop1_prune_delta.is_finite() && cfg.loop1_prune_delta > 0.0
+        {
+            cfg.loop1_prune_delta
+        } else {
+            1.5
+        };
+        self.loop1_skip_head_gap =
+            if cfg.loop1_skip_head_gap.is_finite() && cfg.loop1_skip_head_gap > 0.0 {
+                cfg.loop1_skip_head_gap
+            } else {
+                0.0
+            };
+        self.fast_max_mid_chunks = cfg.fast_max_mid_chunks;
+        self.fast_vocab_cap = cfg.fast_vocab_cap;
+    }
+
+    /// Set the packed 2-bit per-token lock tier table (4 tokens/byte, 64 KiB for 256K vocab):
+    /// bits `[2*(id%4)..2*(id%4)+2]` of `tiers[id/4]` hold `0=open`, `1=soft`, `2=tight`, `3=hard`.
+    pub fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
+        self.token_lock_tiers.clear();
+        self.token_lock_tiers.extend_from_slice(tiers);
     }
 
     /// Set the sorted special-token lock list (EOG/EOS, `<|im_end|>`, `<think>`, `</think>`,
@@ -1867,6 +2059,11 @@ impl<'a> Engine<'a> {
     #[inline]
     pub fn relax_delta(&self) -> f32 {
         self.relax_delta
+    }
+
+    #[inline]
+    pub fn gap_lock(&self) -> f32 {
+        self.gap_lock
     }
 
     #[inline]
@@ -1885,8 +2082,39 @@ impl<'a> Engine<'a> {
     }
 
     #[inline]
+    pub fn fast_loop1_cascade(&self) -> bool {
+        self.fast_loop1_cascade
+    }
+
+    #[inline]
+    pub fn loop1_prune_delta(&self) -> f32 {
+        self.loop1_prune_delta
+    }
+
+    #[inline]
+    pub fn loop1_skip_head_gap(&self) -> f32 {
+        self.loop1_skip_head_gap
+    }
+
+    #[inline]
+    pub fn fast_max_mid_chunks(&self) -> usize {
+        self.fast_max_mid_chunks
+    }
+
+    #[inline]
+    pub fn fast_vocab_cap(&self) -> usize {
+        self.fast_vocab_cap
+    }
+
+    #[inline]
     pub fn is_fast_mode(&self) -> bool {
-        self.relax_delta > 0.0 || self.moe_prune_tau > 0.0 || self.npu_verify_req
+        self.relax_delta > 0.0
+            || self.moe_prune_tau > 0.0
+            || self.moe_k_mid > 0
+            || self.moe_tau_solo > 0.0
+            || self.npu_verify_req
+            || self.fast_loop1_cascade
+            || self.fast_max_mid_chunks > 0
     }
 
     #[inline]
@@ -1894,9 +2122,52 @@ impl<'a> Engine<'a> {
         self.strict_tokens.binary_search(&tok).is_ok()
     }
 
+    /// Look up the 2-bit lock tier of `tok` (`0=open`, `1=soft`, `2=tight`, `3=hard`).
+    /// Tokens in `strict_tokens` always return `TOKEN_LOCK_HARD` (`3`).
+    #[inline]
+    pub fn token_lock_tier(&self, tok: u32) -> u8 {
+        if self.is_strict_token(tok) {
+            return Self::TOKEN_LOCK_HARD;
+        }
+        let idx = tok as usize;
+        let byte_idx = idx >> 2;
+        if byte_idx < self.token_lock_tiers.len() {
+            (self.token_lock_tiers[byte_idx] >> ((idx & 3) * 2)) & 0x03
+        } else {
+            Self::TOKEN_LOCK_OPEN
+        }
+    }
+
+    /// Compute the effective Gap12-adaptive relaxed acceptance margin `delta_eff(gap12, tier)`:
+    /// - `tier == 3` (`HARD`) or `relax_delta <= 0.0`: `0.0` (exact match only).
+    /// - Tier multipliers: `0 (OPEN) -> 1.0`, `1 (SOFT) -> 0.5`, `2 (TIGHT) -> 0.25`.
+    /// - When `gap_lock > 0.0` and `gap12.is_finite()`: smoothly tapers from `1.0` at `gap12 == 0`
+    ///   to `0.0` at `gap12 >= gap_lock` (protecting decisive top-1 predictions!).
+    #[inline]
+    pub fn delta_eff(&self, gap12: f32, tier: u8) -> f32 {
+        if self.relax_delta <= 0.0 || tier >= Self::TOKEN_LOCK_HARD {
+            return 0.0;
+        }
+        let tier_scale = match tier {
+            Self::TOKEN_LOCK_OPEN => 1.0f32,
+            Self::TOKEN_LOCK_SOFT => 0.5f32,
+            Self::TOKEN_LOCK_TIGHT => 0.25f32,
+            _ => return 0.0,
+        };
+        let gap_scale = if self.gap_lock > 0.0 && gap12.is_finite() {
+            if gap12 >= self.gap_lock {
+                return 0.0;
+            }
+            (1.0 - gap12.max(0.0) / self.gap_lock).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.relax_delta * tier_scale * gap_scale
+    }
+
     #[inline]
     fn reset_cand_vals(&self) {
-        if self.relax_delta > 0.0 {
+        if self.relax_delta > 0.0 || self.fast_loop1_cascade {
             let neg_inf = f32::NEG_INFINITY.to_bits();
             for slot in &self.cand_val {
                 slot.store(neg_inf, Relaxed);
@@ -1905,7 +2176,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Candidate logit `logits[parent(ln)][toks[ln]]` captured in L1 during the last `verify*`
-    /// when `relax_delta > 0.0` (`f32::NEG_INFINITY` if unavailable or in strict mode).
+    /// when `relax_delta > 0.0` or `fast_loop1_cascade` (`f32::NEG_INFINITY` if unavailable).
     #[inline]
     pub fn cand_logit(&self, ln: usize) -> f32 {
         if ln < MAX_LANES {
@@ -1916,14 +2187,13 @@ impl<'a> Engine<'a> {
     }
 
     /// Check whether proposed child `(child_ln, child_tok)` under `parent_ln` is accepted given
-    /// `parent_ln`'s target argmax `(pred_id, pred_val)`.
+    /// `parent_ln`'s target argmax `(pred_id, pred_val)` using Gap12-adaptive `delta_eff(gap12, tier)`.
     ///
-    /// Returns `Some(score)` when accepted (exact match OR `relax_delta > 0.0` with special-token
-    /// lock satisfied and `cand_val >= pred_val - relax_delta`), or `None` on rejection.
+    /// Shared identically by Two-Wave `Head` (`head_dispatch`) and all speculative verify loops!
     #[inline]
     pub fn accepts_child(
         &self,
-        _parent_ln: usize,
+        parent_ln: usize,
         child_ln: usize,
         child_tok: u32,
         pred_id: u32,
@@ -1932,16 +2202,28 @@ impl<'a> Engine<'a> {
         if child_tok == pred_id {
             return Some(pred_val);
         }
-        if self.relax_delta > 0.0
-            && !self.is_strict_token(pred_id)
-            && !self.is_strict_token(child_tok)
-        {
-            let cand_val = self.cand_logit(child_ln);
-            if cand_val.is_finite()
-                && pred_val.is_finite()
-                && cand_val >= pred_val - self.relax_delta
-            {
-                return Some(cand_val);
+        if self.relax_delta > 0.0 && pred_val.is_finite() {
+            let tier = self
+                .token_lock_tier(pred_id)
+                .max(self.token_lock_tier(child_tok));
+            if tier < Self::TOKEN_LOCK_HARD {
+                let gap12 = if self.gap_lock > 0.0 {
+                    let (_, _, second_val) = self.gather_argmax_top2(parent_ln);
+                    if second_val.is_finite() {
+                        (pred_val - second_val).max(0.0)
+                    } else {
+                        f32::NAN
+                    }
+                } else {
+                    f32::NAN
+                };
+                let eff = self.delta_eff(gap12, tier);
+                if eff > 0.0 {
+                    let cand_val = self.cand_logit(child_ln);
+                    if cand_val.is_finite() && cand_val >= pred_val - eff {
+                        return Some(cand_val);
+                    }
+                }
             }
         }
         None
@@ -2052,7 +2334,18 @@ impl<'a> Engine<'a> {
     /// attention (the same decision on every thread of the run).
     #[inline]
     fn fused_at(&self, last: usize, nl: usize) -> bool {
-        if !self.attn_fused() || !self.attn_tiled || self.trace.is_some() {
+        if !self.attn_tiled || self.trace.is_some() {
+            return false;
+        }
+        // v0.5.11 zero-RAM sparse attention (`:fast` / `:turbo`): always route through `fattn`
+        // when `fast_max_mid_chunks > 0` and `last > 1024` on F16 or KV8-fused caches.
+        if self.fast_max_mid_chunks > 0
+            && last > 1024
+            && (!self.kv.any8() || (self.kv == KvType::KV8 && self.kv8_fused))
+        {
+            return true;
+        }
+        if !self.attn_fused() {
             return false;
         }
         let nk = padded_n_kv(last, self.n_ctx);
@@ -3149,22 +3442,41 @@ impl<'a> Engine<'a> {
     }
 
     pub fn gather_argmax_val(&self, ln: usize) -> (u32, f32) {
+        let (id, v1, _) = self.gather_argmax_top2(ln);
+        (id, v1)
+    }
+
+    /// Gather global `(best_id, best_val, second_val)` across all worker threads for lane `ln`
+    /// from the 0-byte-overhead `self.argmax` slots (`t*16` = best1, `t*16+1` = best2).
+    pub fn gather_argmax_top2(&self, ln: usize) -> (u32, f32, f32) {
         // SAFETY: all writers finished (join barrier).
         let am = unsafe { self.argmax.at(ln, 0..self.plan.nthreads * 16) };
         // threads own ascending row ranges: the first strict maximum over threads in order is
         // the first strict maximum in row order; nothing above -inf (all -inf or NaN) -> row 0,
         // as sampling::argmax
-        let mut best = (f32::NEG_INFINITY, u32::MAX);
+        let mut best1 = (f32::NEG_INFINITY, u32::MAX);
+        let mut best2 = f32::NEG_INFINITY;
         for t in 0..self.plan.nthreads {
-            let v = am[t * 16];
-            if v.1 != u32::MAX && v.0 > best.0 {
-                best = v;
+            let v1 = am[t * 16];
+            let v2 = am[t * 16 + 1];
+            if v1.1 != u32::MAX {
+                if v1.0 > best1.0 {
+                    if best1.0 > best2 {
+                        best2 = best1.0;
+                    }
+                    best1 = v1;
+                } else if v1.0 > best2 {
+                    best2 = v1.0;
+                }
+            }
+            if v2.1 != u32::MAX && v2.0 > best2 {
+                best2 = v2.0;
             }
         }
-        if best.1 == u32::MAX {
-            (0, f32::NEG_INFINITY)
+        if best1.1 == u32::MAX {
+            (0, f32::NEG_INFINITY, f32::NEG_INFINITY)
         } else {
-            (best.1, best.0)
+            (best1.1, best1.0, best2)
         }
     }
 
@@ -3300,17 +3612,253 @@ impl<'a> Engine<'a> {
         drafts
     }
 
-    /// **Loop-2-Only Batched Verification** for Loop-1-Cached Self-Speculation (`Arch::Nanbeige`):
-    /// preloads `self.x2[0..n]` from `x_loop1` (computed by [`Engine::draft_loop1_cached`], which
-    /// already populated Loop-1 KV `0..n_blocks` at `pos0..pos0+n`), runs ONLY Loop 2
-    /// (`l = n_blocks..n_layer`: `inter_loop_norm` -> `blk.0..n_blocks-1` -> `output.weight`)
-    /// across all `n` lanes in one batched pass, and returns the exact full-model argmax per lane.
-    /// Follow with [`Engine::commit`] to advance `pos` and zero rejected Loop-1 + Loop-2 V slots.
+    /// **v0.5.11 Cascaded Split-Loop Verify — Stage 1 (`Arch::Nanbeige`)**:
+    /// runs Loop 1 (`0..n_blocks`) across `tokens` (linear or tree `tree: Option<&[i32]>`) plus
+    /// Loop-1 `output_norm` + `output.weight` `Head`, leaving Loop-1 KV populated at
+    /// `pos0..pos0+n` and saving exact post-Loop-1 hidden states `x2[0..n]` into `x_loop1_out`
+    /// (`n * n_embd` floats). Does not advance `self.pos`.
+    ///
+    /// Returns per-lane `(argmax_L1, max_val_L1, second_val_L1, cand_val_L1)` where `cand_val_L1`
+    /// for child lane `ln >= 1` is `logits_L1[parent(ln)][tokens[ln]]` (and `-inf` for lane `0`).
+    /// Follow with optional [`Engine::compact_loop1_kv`] (if pruning dead suffix lanes) +
+    /// [`Engine::verify_loop2_only`] + [`Engine::commit_tree`] / [`Engine::commit`].
+    pub fn verify_loop1_cached<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        tree: Option<&[i32]>,
+        x_loop1_out: &mut Vec<f32>,
+    ) -> [(u32, f32, f32, f32); MAX_LANES] {
+        #[cfg(feature = "f32-reference")]
+        assert!(
+            self.f32_reference.is_none(),
+            "f32 reference uses sequential prefill/step, not quantized verify"
+        );
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "verify_loop1_cached requires a looped architecture (num_loops >= 2)"
+        );
+        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let n = tokens.len();
+        assert!(
+            n >= 1 && n <= self.n_slots,
+            "verify_loop1_cached of {n} tokens (engine has {} lanes)",
+            self.n_slots
+        );
+        let spec = if let Some(p) = tree {
+            assert_eq!(
+                p.len(),
+                n,
+                "verify_loop1_cached tree len {} != tokens len {n}",
+                p.len()
+            );
+            let s = fattn::TreeSpec::from_parents(p).expect("invalid verify_loop1_cached tree");
+            if !s.is_all_linear() {
+                assert_eq!(
+                    d.n_recurrent(),
+                    0,
+                    "branching verify_loop1_cached requires a pure-attention model"
+                );
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let pos = self.pos.load(Relaxed);
+        assert!(
+            pos + n <= self.n_ctx,
+            "context full ({} positions)",
+            self.n_ctx
+        );
+        self.note_kv(pos + n);
+        if let Some(ref s) = spec {
+            for ln in 0..n {
+                self.rope_init(ln, pos + s.depth[ln] as usize);
+                self.pend_parents[ln].store(s.parents[ln], Relaxed);
+            }
+        } else {
+            for ln in 0..n {
+                self.rope_init(ln, pos + ln);
+                self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
+            }
+        }
+        self.pend[0].store(pos, Relaxed);
+        self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
+        self.pend[2].store(n, Relaxed);
+        self.pend[3].store(0, Relaxed);
+        self.reset_cand_vals();
+        let run_tree = spec.filter(|s| !s.is_all_linear());
+        let run = Run {
+            phases: &self.plan.phases,
+            toks: tokens,
+            pos0: pos,
+            head_mask: (1u32 << n) - 1,
+            head_norm: self.plan.out_norm,
+            mtp: false,
+            seed: false,
+            tree: run_tree,
+            active_lanes: AtomicUsize::new(n),
+            survivals: None,
+            start_at_layer: None,
+            stop_after_layer: Some(d.n_blocks - 1),
+        };
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        let ne = d.n_embd;
+        x_loop1_out.resize(n * ne, 0.0);
+        let mut out = [(
+            u32::MAX,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ); MAX_LANES];
+        for ln in 0..n {
+            // SAFETY: thread_run finished; lane `ln` x2 holds exact post-Loop-1 hidden state.
+            let h = unsafe { self.x2.at(ln, 0..ne) };
+            x_loop1_out[ln * ne..(ln + 1) * ne].copy_from_slice(h);
+            let (id, v1, v2) = self.gather_argmax_top2(ln);
+            let cand = if ln == 0 {
+                f32::NEG_INFINITY
+            } else {
+                self.cand_logit(ln)
+            };
+            out[ln] = (id, v1, v2, cand);
+        }
+        out
+    }
+
+    /// Compact Loop-1 KV (`0..n_blocks`) and Loop-1 `hidden_tap` lanes after pruning dead suffix
+    /// lanes between [`Engine::verify_loop1_cached`] and [`Engine::verify_loop2_only`], and zero
+    /// pruned Loop-1 V slots `pos0 + surv_orig.len() .. pos0 + orig_n` so there are ZERO KV holes.
+    /// `surv_orig` must be strictly increasing, start with `0`, and have all entries `< orig_n`.
+    pub fn compact_loop1_kv(&self, orig_n: usize, surv_orig: &[usize]) {
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "compact_loop1_kv requires a looped architecture (num_loops >= 2)"
+        );
+        assert_eq!(
+            d.n_recurrent(),
+            0,
+            "compact_loop1_kv requires a pure-attention model"
+        );
+        let n_surv = surv_orig.len();
+        assert!(
+            n_surv >= 1 && n_surv <= orig_n && orig_n <= self.n_slots,
+            "compact_loop1_kv invalid sizes: n_surv={n_surv} orig_n={orig_n}"
+        );
+        assert_eq!(surv_orig[0], 0, "compact_loop1_kv must retain root lane 0");
+        for s in 1..n_surv {
+            assert!(
+                surv_orig[s] > surv_orig[s - 1] && surv_orig[s] < orig_n,
+                "compact_loop1_kv surv_orig not strictly increasing < {orig_n}"
+            );
+        }
+        let pos0 = self.pos.load(Relaxed);
+        let hd = d.head_dim;
+        let nkv = d.n_head_kv;
+        let n_att_l1 = (0..d.n_blocks)
+            .filter(|&l| d.layers[l] == LayerKind::Attention)
+            .count();
+        let kv_len = nkv * self.n_ctx * hd;
+        let rb = kv8::row_bytes(hd);
+        let tap_stride = self.hidden_tap.stride();
+        let ne = d.n_embd;
+
+        // Ascending order ensures `s <= src`, so source slots are never overwritten before read.
+        for (s, &src_ln) in surv_orig.iter().enumerate().skip(1) {
+            if src_ln == s {
+                continue;
+            }
+            let src_pos = pos0 + src_ln;
+            let dst_pos = pos0 + s;
+            for ai in 0..n_att_l1 {
+                if self.kv.k8() {
+                    for kvh in 0..nkv {
+                        let sp = self.k8row(ai, kvh, src_pos);
+                        let tp = self.k8row(ai, kvh, dst_pos);
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            let mut tmp = [0u8; 512];
+                            debug_assert!(rb <= tmp.len());
+                            tmp[..rb].copy_from_slice(self.kcache8.at(sp..sp + rb));
+                            self.kcache8.at(tp..tp + rb).copy_from_slice(&tmp[..rb]);
+                        }
+                    }
+                } else {
+                    for kvh in 0..nkv {
+                        let sp = ai * kv_len + (kvh * self.n_ctx + src_pos) * hd;
+                        let tp = ai * kv_len + (kvh * self.n_ctx + dst_pos) * hd;
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                self.kcache.ptr_at(sp),
+                                self.kcache.ptr_at(tp),
+                                hd,
+                            );
+                        }
+                    }
+                }
+                if self.kv.v8() {
+                    for kvh in 0..nkv {
+                        let sp = self.v8row(ai, kvh, src_pos);
+                        let tp = self.v8row(ai, kvh, dst_pos);
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            let mut tmp = [0u8; 512];
+                            debug_assert!(rb <= tmp.len());
+                            tmp[..rb].copy_from_slice(self.vcache8.at(sp..sp + rb));
+                            self.vcache8.at(tp..tp + rb).copy_from_slice(&tmp[..rb]);
+                        }
+                    }
+                } else {
+                    for rv in 0..nkv * hd {
+                        let base = self.vrow(ai, rv);
+                        // SAFETY: between runs; own V^T row.
+                        unsafe {
+                            let v = *self.vcache.ptr_at(base + src_pos);
+                            *self.vcache.ptr_at(base + dst_pos) = v;
+                        }
+                    }
+                }
+            }
+            if tap_stride > 0 {
+                // SAFETY: between runs; exclusive access to hidden_tap.lane_buf.
+                let buf = unsafe { &mut *self.hidden_tap.lane_buf.get() };
+                for (slot, &layer_idx) in self.hidden_tap.layers.iter().enumerate() {
+                    if layer_idx < d.n_blocks {
+                        let src_off = src_ln * tap_stride + slot * ne;
+                        let dst_off = s * tap_stride + slot * ne;
+                        buf.copy_within(src_off..src_off + ne, dst_off);
+                    }
+                }
+            }
+        }
+        if n_surv < orig_n {
+            self.zero_v(pos0 + n_surv, pos0 + orig_n);
+        }
+    }
+
+    /// **Loop-2-Only Batched Verification** for Loop-1-Cached Self-Speculation & v0.5.11 Cascaded
+    /// Split-Loop Verify (`Arch::Nanbeige`): preloads `self.x2[0..n]` from `x_loop1` (computed by
+    /// [`Engine::draft_loop1_cached`] or [`Engine::verify_loop1_cached`], which already populated
+    /// Loop-1 KV `0..n_blocks` at `pos0..pos0+n`), runs ONLY Loop 2 (`l = n_blocks..n_layer`:
+    /// `inter_loop_norm` -> `blk.0..n_blocks-1` -> optional `output.weight` on lanes in `head_mask`)
+    /// across all `n` lanes in one batched pass (supporting both linear and tree topologies via
+    /// `tree: Option<&[i32]>`).
+    ///
+    /// Every lane `0..n` always runs ALL Loop-2 transformer layers (populating Loop-2 KV and
+    /// DFlash2 taps with **ZERO KV holes**), while lanes whose bit in `head_mask == 0` skip the
+    /// `output.weight` LM-head GEMV (returning `u32::MAX` for those lanes).
+    /// Follow with [`Engine::commit_tree`] or [`Engine::commit`] to advance `pos` and zero
+    /// rejected Loop-1 + Loop-2 V slots.
     pub fn verify_loop2_only<P: Team + ?Sized>(
         &self,
         pool: &P,
         tokens: &[u32],
         x_loop1: &[f32],
+        tree: Option<&[i32]>,
+        head_mask: u32,
     ) -> [u32; MAX_LANES] {
         #[cfg(feature = "f32-reference")]
         assert!(
@@ -3336,6 +3884,25 @@ impl<'a> Engine<'a> {
             x_loop1.len(),
             n * ne
         );
+        let spec = if let Some(p) = tree {
+            assert_eq!(
+                p.len(),
+                n,
+                "verify_loop2_only tree len {} != tokens len {n}",
+                p.len()
+            );
+            let s = fattn::TreeSpec::from_parents(p).expect("invalid verify_loop2_only tree");
+            if !s.is_all_linear() {
+                assert_eq!(
+                    d.n_recurrent(),
+                    0,
+                    "branching verify_loop2_only requires a pure-attention model"
+                );
+            }
+            Some(s)
+        } else {
+            None
+        };
         let pos = self.pos.load(Relaxed);
         assert!(
             pos + n <= self.n_ctx,
@@ -3344,29 +3911,37 @@ impl<'a> Engine<'a> {
         );
         self.note_kv(pos + n);
         for ln in 0..n {
-            self.rope_init(ln, pos + ln);
+            let depth = spec.as_ref().map_or(ln, |s| s.depth[ln] as usize);
+            self.rope_init(ln, pos + depth);
             // SAFETY: no run in flight; lane `ln` x2 feeds Loop 2 (`layer_entry` at `l = n_blocks`).
             unsafe {
                 self.x2
                     .at(ln, 0..ne)
                     .copy_from_slice(&x_loop1[ln * ne..(ln + 1) * ne]);
             }
-            self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
+            let par = spec
+                .as_ref()
+                .map_or(if ln == 0 { -1 } else { (ln - 1) as i32 }, |s| {
+                    s.parents[ln]
+                });
+            self.pend_parents[ln].store(par, Relaxed);
         }
         self.pend[0].store(pos, Relaxed);
         self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
+        let eff_mask = head_mask & ((1u32 << n) - 1);
+        let run_tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases: &self.plan.phases,
             toks: tokens,
             pos0: pos,
-            head_mask: (1u32 << n) - 1,
+            head_mask: eff_mask,
             head_norm: self.plan.out_norm,
             mtp: false,
             seed: false,
-            tree: None,
+            tree: run_tree,
             active_lanes: AtomicUsize::new(n),
             survivals: None,
             start_at_layer: Some(d.n_blocks),
@@ -3375,7 +3950,9 @@ impl<'a> Engine<'a> {
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, o) in out.iter_mut().enumerate().take(n) {
-            *o = self.gather_argmax(ln);
+            if eff_mask & (1u32 << ln) != 0 {
+                *o = self.gather_argmax(ln);
+            }
         }
         out
     }
@@ -4299,6 +4876,21 @@ impl<'a> Engine<'a> {
             return;
         }
         let vl = self.dec_vl & VL_MV != 0 && !w.is_f32();
+        if vl && w.qtype() == QType::Q6K && n <= kernels_sys::VL_Q6K_MAX_LANES {
+            // v0.5.11: single-unpack Q6_K lane GEMV for 1..=16 lanes (no double unpack for T=9..16!).
+            // SAFETY: as mv() for every lane; the lanes' outputs are distinct buffers.
+            if unsafe {
+                kernels_sys::gemv_q6k_lanes_raw(
+                    w.k,
+                    outs,
+                    w.rows_ptr(e, rows.start),
+                    acts,
+                    rows.len(),
+                )
+            } {
+                return;
+            }
+        }
         if vl && n <= kernels_sys::VL_MAX_LANES {
             // OD-6b: the rows are read and unpacked once for all lanes (bitwise the GEMV per lane).
             // SAFETY: as mv() for every lane; the lanes' outputs are distinct buffers.
@@ -5161,6 +5753,11 @@ impl<'a> Engine<'a> {
         let group = d.n_head / nkv;
         let is_q8 = matches!(self.kv, KvType::KV8);
         let vk_mode = crate::vk_attn::VkAttnMode::from_env();
+        let q8_dp4a_verify = is_q8
+            && vk_mode == crate::vk_attn::VkAttnMode::Auto
+            && !d.has_qk_norm
+            && nl >= crate::vk_attn::VK_ATTN_VERIFY_Q8_MIN_T
+            && pos0 >= crate::vk_attn::VK_ATTN_VERIFY_Q8_MIN_KV;
         let zc_verify_kv = !is_q8
             && vk_mode == crate::vk_attn::VkAttnMode::Auto
             && !d.has_qk_norm
@@ -5169,7 +5766,23 @@ impl<'a> Engine<'a> {
                 ..crate::vk_attn::VK_ATTN_VERIFY_MIN_KV)
                 .contains(&pos0)
             && crate::vk_attn::verify_zerocopy_active();
-        if !vk_mode.should_try_verify_with_zc(nl, pos0, hd, group, !d.has_qk_norm, zc_verify_kv) {
+        if q8_dp4a_verify {
+            if nl == 0
+                || nl > 16
+                || pos0 == 0
+                || hd != crate::vk_attn::VK_ATTN_HD
+                || !crate::vk_attn::is_supported_group(group)
+            {
+                return false;
+            }
+        } else if !vk_mode.should_try_verify_with_zc(
+            nl,
+            pos0,
+            hd,
+            group,
+            !d.has_qk_norm,
+            zc_verify_kv,
+        ) {
             return false;
         }
         let (tid, nth) = (ctx.tid, ctx.nthreads);
@@ -6595,6 +7208,7 @@ impl<'a> Engine<'a> {
                 ml: self.fml.ptr_at(0),
                 out: self.o.ptr_at(0, 0),
                 out_ls: self.o.stride,
+                fast_max_mid_chunks: self.fast_max_mid_chunks,
             };
             // SAFETY: cached K/V rows < pos0 complete and read-only; local K rows and vraw complete
             // and read-only; aq8 complete (AttnQkv barrier or local prologue); partial slots
@@ -6645,6 +7259,7 @@ impl<'a> Engine<'a> {
             ml: self.fml.ptr_at(0),
             out: self.o.ptr_at(0, 0),
             out_ls: self.o.stride,
+            fast_max_mid_chunks: self.fast_max_mid_chunks,
         };
         // SAFETY: cache rows < pos0 complete and read-only; the local K rows are this thread's
         // (k16 is not written in this phase); V^T rows of this run written before the AttnQkv
@@ -6962,12 +7577,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Routing (redundant, identical on every thread):
-    /// - `Softmax`: softmax(logits), top-k, normalized weights (Qwen3.5 MoE).
-    /// - `Sigmoid`: sigmoid(logits), top-k by (probs + exp_probs_b.bias), weights from unbiased
-    ///   probs, normalized if `expert_weights_norm`, multiplied by `expert_weights_scale`
-    ///   (MiniCPM5 MoE, matching llama.cpp `build_moe_ffn`).
-    fn route(&self, ts: &mut ThreadState, l: usize, ln: usize) {
+    /// Base top-k routing for one lane before dynamic pruning and `expert_weights_scale`.
+    /// Returns the pre-pruning weight sum (`1.0` when `expert_weights_norm`).
+    fn route_base(&self, ts: &mut ThreadState, l: usize, ln: usize) -> f32 {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
         // SAFETY: router logits complete (MoeRouter barrier), read-only here.
@@ -7001,69 +7613,28 @@ impl<'a> Engine<'a> {
             for x in &mut ts.w[..k] {
                 *x /= s;
             }
+            1.0
+        } else {
+            ops::sum(&ts.w[..k])
         }
-        let mut k_eff = k;
-        if self.moe_prune_tau > 0.0 && k >= 4 && k <= 64 {
-            let eff_min_k = if self.moe_min_k > 0 {
-                self.moe_min_k
-            } else if k >= 16 {
-                10
+    }
+
+    /// Renormalize surviving weights after pruning and apply `expert_weights_scale`.
+    #[inline]
+    fn route_finalize(&self, ts: &mut ThreadState, orig_sum: f32, k: usize, k_eff: usize) {
+        let d = &self.plan.desc;
+        if k_eff < k {
+            let s = ops::sum(&ts.w[..k_eff])
+                .min(f32::INFINITY)
+                .max(6.103515625e-5);
+            if d.expert_weights_norm {
+                for x in &mut ts.w[..k_eff] {
+                    *x /= s;
+                }
             } else {
-                (k * 3) / 4
-            }
-            .clamp(1, k);
-            if eff_min_k < k {
-                let mut order = [0usize; 64];
-                for j in 0..k {
-                    order[j] = j;
-                }
-                for i in 1..k {
-                    let cur = order[i];
-                    let w_cur = ts.w[cur];
-                    let mut p = i;
-                    while p > 0 && ts.w[order[p - 1]] < w_cur {
-                        order[p] = order[p - 1];
-                        p -= 1;
-                    }
-                    order[p] = cur;
-                }
-                let mut keep = k;
-                while keep > eff_min_k && ts.w[order[keep - 1]] < self.moe_prune_tau {
-                    keep -= 1;
-                }
-                if keep < k {
-                    let orig_sum = if d.expert_weights_norm {
-                        1.0
-                    } else {
-                        ops::sum(&ts.w[..k])
-                    };
-                    let mut dropped = [false; 64];
-                    for &idx in &order[keep..k] {
-                        dropped[idx] = true;
-                    }
-                    let mut dst = 0usize;
-                    for j in 0..k {
-                        if !dropped[j] {
-                            ts.ids[dst] = ts.ids[j];
-                            ts.w[dst] = ts.w[j];
-                            dst += 1;
-                        }
-                    }
-                    debug_assert_eq!(dst, keep);
-                    k_eff = keep;
-                    let s = ops::sum(&ts.w[..k_eff])
-                        .min(f32::INFINITY)
-                        .max(6.103515625e-5);
-                    if d.expert_weights_norm {
-                        for x in &mut ts.w[..k_eff] {
-                            *x /= s;
-                        }
-                    } else {
-                        let scale = orig_sum / s;
-                        for x in &mut ts.w[..k_eff] {
-                            *x *= scale;
-                        }
-                    }
+                let scale = orig_sum / s;
+                for x in &mut ts.w[..k_eff] {
+                    *x *= scale;
                 }
             }
         }
@@ -7073,6 +7644,193 @@ impl<'a> Engine<'a> {
             for x in &mut ts.w[..k_eff] {
                 *x *= sc;
             }
+        }
+    }
+
+    /// True if layer `l` is a protected MoE edge layer (first `moe_edge_first` or last
+    /// `moe_edge_last` layers) that must stay at full `k = n_expert_used`.
+    #[inline]
+    fn is_moe_edge_layer(&self, l: usize) -> bool {
+        let n_layer = self.plan.desc.n_layer;
+        (self.moe_edge_first > 0 && l < self.moe_edge_first)
+            || (self.moe_edge_last > 0 && l >= n_layer.saturating_sub(self.moe_edge_last))
+    }
+
+    /// Prune one lane's top-k experts using optional batch expert frequencies `freq`.
+    /// When `freq` is `Some` (multi-lane verify batch), shared experts (`freq[e] >= 2`, 0 MB
+    /// extra DRAM!) are kept unless `w < moe_prune_tau`, while singleton tail experts
+    /// (`freq[e] == 1`) with `w < moe_tau_solo` or outside top-`k_mid` are pruned down to
+    /// `k_floor`.
+    fn route_prune_lane(&self, ts: &mut ThreadState, l: usize, freq: Option<&[u8]>) -> usize {
+        let d = &self.plan.desc;
+        let k = d.n_expert_used;
+        if k < 4 || k > 64 {
+            return k;
+        }
+        let v2_active = self.moe_k_mid > 0 || self.moe_tau_solo > 0.0;
+        if v2_active && self.is_moe_edge_layer(l) {
+            return k;
+        }
+        if !v2_active && self.moe_prune_tau <= 0.0 {
+            return k;
+        }
+        // Sort slot indices 0..k by descending weight (stable insertion sort, k <= 64).
+        let mut order = [0usize; 64];
+        for j in 0..k {
+            order[j] = j;
+        }
+        for i in 1..k {
+            let cur = order[i];
+            let w_cur = ts.w[cur];
+            let mut p = i;
+            while p > 0 && ts.w[order[p - 1]] < w_cur {
+                order[p] = order[p - 1];
+                p -= 1;
+            }
+            order[p] = cur;
+        }
+
+        let mut dropped = [false; 64];
+        let mut keep = k;
+
+        if v2_active {
+            let k_floor = if self.moe_k_floor > 0 {
+                self.moe_k_floor
+            } else if self.moe_min_k > 0 {
+                self.moe_min_k
+            } else {
+                6
+            }
+            .clamp(1, k);
+            let k_mid = if self.moe_k_mid > 0 {
+                self.moe_k_mid.clamp(k_floor, k)
+            } else {
+                k
+            };
+            let tau_shared = self.moe_prune_tau;
+            let tau_solo = self.moe_tau_solo;
+            if let Some(freq) = freq {
+                // Multi-lane verify batch: preserve shared experts (0 MB extra DRAM!) unless
+                // `w < tau_shared`, while aggressively pruning singleton tail experts (`freq == 1`)
+                // with `w < tau_solo` or outside top-`k_mid`, down to `k_floor`.
+                for rank in (0..k).rev() {
+                    if keep <= k_floor {
+                        break;
+                    }
+                    let idx = order[rank];
+                    let e = ts.ids[idx] as usize;
+                    let f = freq.get(e).copied().unwrap_or(1);
+                    let w = ts.w[idx];
+                    let drop_it = if f >= 2 {
+                        tau_shared > 0.0 && w < tau_shared
+                    } else {
+                        (tau_solo > 0.0 && w < tau_solo) || rank >= k_mid
+                    };
+                    if drop_it {
+                        dropped[idx] = true;
+                        keep -= 1;
+                    }
+                }
+            } else {
+                // Single-lane decode on middle layer: prune down to `k_mid` (and any remaining
+                // below `moe_prune_tau` down to `k_floor`).
+                for rank in (0..k).rev() {
+                    if keep <= k_floor {
+                        break;
+                    }
+                    let idx = order[rank];
+                    let w = ts.w[idx];
+                    if keep > k_mid || (tau_shared > 0.0 && w < tau_shared) {
+                        dropped[idx] = true;
+                        keep -= 1;
+                    }
+                }
+            }
+        } else {
+            // Legacy v0.5.10 Lever B pruning (`moe_prune_tau` + `moe_min_k`).
+            let eff_min_k = if self.moe_min_k > 0 {
+                self.moe_min_k
+            } else if k >= 16 {
+                10
+            } else {
+                (k * 3) / 4
+            }
+            .clamp(1, k);
+            if eff_min_k < k {
+                while keep > eff_min_k && ts.w[order[keep - 1]] < self.moe_prune_tau {
+                    dropped[order[keep - 1]] = true;
+                    keep -= 1;
+                }
+            }
+        }
+
+        if keep < k {
+            let mut dst = 0usize;
+            for j in 0..k {
+                if !dropped[j] {
+                    ts.ids[dst] = ts.ids[j];
+                    ts.w[dst] = ts.w[j];
+                    dst += 1;
+                }
+            }
+            debug_assert_eq!(dst, keep);
+        }
+        keep
+    }
+
+    /// Routing (redundant, identical on every thread):
+    /// - `Softmax`: softmax(logits), top-k, normalized weights (Qwen3.5 MoE).
+    /// - `Sigmoid`: sigmoid(logits), top-k by (probs + exp_probs_b.bias), weights from unbiased
+    ///   probs, normalized if `expert_weights_norm`, multiplied by `expert_weights_scale`
+    ///   (MiniCPM5 MoE, matching llama.cpp `build_moe_ffn`).
+    fn route(&self, ts: &mut ThreadState, l: usize, ln: usize) {
+        let k = self.plan.desc.n_expert_used;
+        let orig_sum = self.route_base(ts, l, ln);
+        let k_eff = self.route_prune_lane(ts, l, None);
+        self.route_finalize(ts, orig_sum, k, k_eff);
+    }
+
+    /// Batch-aware routing for all lanes `0..tss.len()` (identical on every thread).
+    /// When `tss.len() >= 2` and v2 layer-adaptive pruning is active on a middle layer, counts
+    /// expert frequency across lanes so shared experts (`freq[e] >= 2`, 0 MB extra DRAM!) are
+    /// preserved while singleton tail experts (`freq[e] == 1`) are pruned down to `k_floor`.
+    fn route_all(&self, tss: &mut [ThreadState], l: usize) {
+        let nl = tss.len();
+        let v2_batch = nl >= 2
+            && (self.moe_k_mid > 0 || self.moe_tau_solo > 0.0)
+            && !self.is_moe_edge_layer(l);
+        if !v2_batch {
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                self.route(ts, l, ln);
+            }
+            return;
+        }
+        let d = &self.plan.desc;
+        let k = d.n_expert_used;
+        let mut orig_sums = [0.0f32; MAX_LANES];
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            orig_sums[ln] = self.route_base(ts, l, ln);
+        }
+        let n_exp = d.n_expert;
+        let mut stack_freq = [0u8; 512];
+        let mut heap_freq = Vec::new();
+        let freq: &mut [u8] = if n_exp <= stack_freq.len() {
+            &mut stack_freq[..n_exp]
+        } else {
+            heap_freq.resize(n_exp, 0u8);
+            &mut heap_freq
+        };
+        for ts in tss.iter() {
+            for &id in &ts.ids[..k] {
+                let e = id as usize;
+                if e < n_exp {
+                    freq[e] = freq[e].saturating_add(1);
+                }
+            }
+        }
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            let k_eff = self.route_prune_lane(ts, l, Some(freq));
+            self.route_finalize(ts, orig_sums[ln], k, k_eff);
         }
     }
 
@@ -7241,9 +7999,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let ne = d.n_embd;
         let nt = self.plan.nthreads;
-        for (ln, ts) in tss.iter_mut().enumerate() {
-            self.route(ts, l, ln);
-        }
+        self.route_all(tss, l);
         let n = self.maybe_drop_lanes(run, tss, l, tid);
         let tss = &mut tss[..n];
         let mut sh_quantized = false;
@@ -7559,9 +8315,7 @@ impl<'a> Engine<'a> {
     ) -> usize {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
-        for (ln, ts) in tss.iter_mut().enumerate() {
-            self.route(ts, l, ln);
-        }
+        self.route_all(tss, l);
         let n = self.maybe_drop_lanes(run, tss, l, tid);
         let tss = &mut tss[..n];
         if self.trace.is_some() && tid == 0 {
@@ -8142,12 +8896,18 @@ impl<'a> Engine<'a> {
             None => *self.w(self.plan.output),
         };
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
-        let (cand_hits, n_cand_hits, cand_parent_mask) =
-            if self.relax_delta > 0.0 && !mtp && draft.is_none() && tss.len() > 1 {
-                Self::build_cand_hits(run, tss.len(), mask, &rows)
-            } else {
-                ([(0, 0, 0); MAX_LANES], 0, 0)
-            };
+        let mut best2 = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
+        let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
+            || self.fast_loop1_cascade
+            || run.stop_after_layer.is_some())
+            && !mtp
+            && draft.is_none()
+            && tss.len() > 1
+        {
+            Self::build_cand_hits(run, tss.len(), mask, &rows)
+        } else {
+            ([(0, 0, 0); MAX_LANES], 0, 0)
+        };
         // T=1 unchunked LM-head fast path: eliminates head_chunk=256 fragmentation (36-120x
         // redundant q8_pre hoisting + prefetch stalls per thread) and streams directly into
         // `self.logits` when enabled (zero copy, 100% bit-identical).
@@ -8160,6 +8920,7 @@ impl<'a> Engine<'a> {
                 ts.acts.get(w.qtype(), &ts.xn)
             };
             let b = &mut best[ln];
+            let b2 = &mut best2[ln];
             if self.cfg.logits && draft.is_none() && self.trace.is_none() {
                 self.prof_w(&w, rows.len());
                 // SAFETY: this thread owns `logits[ln][rows]`; rows are a valid multiple of nr.
@@ -8174,7 +8935,10 @@ impl<'a> Engine<'a> {
                 );
                 for (i, &val) in out_slice.iter().enumerate() {
                     if val > b.0 {
+                        *b2 = *b;
                         *b = (val, (rows.start + i) as u32);
+                    } else if val > b2.0 {
+                        *b2 = (val, (rows.start + i) as u32);
                     }
                 }
                 if cand_parent_mask & (1u32 << ln) != 0 {
@@ -8194,8 +8958,12 @@ impl<'a> Engine<'a> {
                     self.prof_w(&w, c);
                     self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
                     for i in 0..c {
-                        if ts.tmp[i] > b.0 {
-                            *b = (ts.tmp[i], (r + i) as u32);
+                        let val = ts.tmp[i];
+                        if val > b.0 {
+                            *b2 = *b;
+                            *b = (val, (r + i) as u32);
+                        } else if val > b2.0 {
+                            *b2 = (val, (r + i) as u32);
                         }
                     }
                     if cand_parent_mask & (1u32 << ln) != 0 {
@@ -8231,39 +8999,72 @@ impl<'a> Engine<'a> {
             while r < rows.end && mask != 0 {
                 let c = head_step.min(rows.end - r);
                 self.prof_w(&w, c);
-                // OD-6b: the chunk's rows for every lane of the mask at once (lane groups of up to 8)
+                // OD-6b / v0.5.11: the chunk's rows for every lane of the mask at once
+                // (up to 16 lanes in a single Q6_K unpack, or lane groups of up to 8 for other types).
                 let mut done = 0u32;
                 if self.dec_vl & VL_HEAD != 0 && mask & (mask - 1) != 0 {
-                    let mut go = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
-                    let mut ga = [std::ptr::null(); kernels_sys::VL_MAX_LANES];
-                    let (mut g, mut gm) = (0, 0u32);
-                    let last = 31 - mask.leading_zeros() as usize;
-                    for (ln, ts) in tss.iter_mut().enumerate() {
-                        if mask & (1 << ln) == 0 {
-                            continue;
-                        }
-                        ga[g] = ts.acts.get(w.qtype(), &ts.xn);
-                        go[g] = ts.tmp.as_mut_ptr();
-                        gm |= 1 << ln;
-                        g += 1;
-                        if g == kernels_sys::VL_MAX_LANES || ln == last {
-                            // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp (>= head_chunk floats).
-                            if g > 1
-                                && unsafe {
-                                    kernels_sys::gemv_lanes_raw(
-                                        w.qtype(),
-                                        w.k,
-                                        &go[..g],
-                                        w.rows_ptr(0, r),
-                                        &ga[..g],
-                                        c,
-                                    )
-                                }
-                            {
-                                done |= gm;
+                    if !w.is_f32()
+                        && w.qtype() == QType::Q6K
+                        && n_mask <= kernels_sys::VL_Q6K_MAX_LANES
+                    {
+                        let mut go = [std::ptr::null_mut(); kernels_sys::VL_Q6K_MAX_LANES];
+                        let mut ga = [std::ptr::null(); kernels_sys::VL_Q6K_MAX_LANES];
+                        let (mut g, mut gm) = (0usize, 0u32);
+                        for (ln, ts) in tss.iter_mut().enumerate() {
+                            if mask & (1 << ln) == 0 {
+                                continue;
                             }
-                            g = 0;
-                            gm = 0;
+                            ga[g] = ts.acts.get(QType::Q6K, &ts.xn);
+                            go[g] = ts.tmp.as_mut_ptr();
+                            gm |= 1 << ln;
+                            g += 1;
+                        }
+                        // SAFETY: as mv() for every lane of the mask; each lane writes its own ts.tmp.
+                        if g > 1
+                            && unsafe {
+                                kernels_sys::gemv_q6k_lanes_raw(
+                                    w.k,
+                                    &go[..g],
+                                    w.rows_ptr(0, r),
+                                    &ga[..g],
+                                    c,
+                                )
+                            }
+                        {
+                            done |= gm;
+                        }
+                    } else {
+                        let mut go = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
+                        let mut ga = [std::ptr::null(); kernels_sys::VL_MAX_LANES];
+                        let (mut g, mut gm) = (0, 0u32);
+                        let last = 31 - mask.leading_zeros() as usize;
+                        for (ln, ts) in tss.iter_mut().enumerate() {
+                            if mask & (1 << ln) == 0 {
+                                continue;
+                            }
+                            ga[g] = ts.acts.get(w.qtype(), &ts.xn);
+                            go[g] = ts.tmp.as_mut_ptr();
+                            gm |= 1 << ln;
+                            g += 1;
+                            if g == kernels_sys::VL_MAX_LANES || ln == last {
+                                // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp (>= head_chunk floats).
+                                if g > 1
+                                    && unsafe {
+                                        kernels_sys::gemv_lanes_raw(
+                                            w.qtype(),
+                                            w.k,
+                                            &go[..g],
+                                            w.rows_ptr(0, r),
+                                            &ga[..g],
+                                            c,
+                                        )
+                                    }
+                                {
+                                    done |= gm;
+                                }
+                                g = 0;
+                                gm = 0;
+                            }
                         }
                     }
                 }
@@ -8276,11 +9077,16 @@ impl<'a> Engine<'a> {
                         self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
                     }
                     let b = &mut best[ln];
+                    let b2 = &mut best2[ln];
                     // first strict maximum above -inf in row order (NaN never wins): with the
                     // thread-ordered gather this is exactly the server's sampling::argmax
                     for i in 0..c {
-                        if ts.tmp[i] > b.0 {
-                            *b = (ts.tmp[i], (r + i) as u32);
+                        let val = ts.tmp[i];
+                        if val > b.0 {
+                            *b2 = *b;
+                            *b = (val, (r + i) as u32);
+                        } else if val > b2.0 {
+                            *b2 = (val, (r + i) as u32);
                         }
                     }
                     if cand_parent_mask & (1u32 << ln) != 0 {
@@ -8308,12 +9114,20 @@ impl<'a> Engine<'a> {
             }
             // restricted draft head: local row -> token id (ids ascending, so the first maximum
             // is still the lowest id)
-            let b = match draft {
+            let b1 = match draft {
                 Some(dh) if b.1 != u32::MAX => (b.0, dh.ids[b.1 as usize]),
                 _ => *b,
             };
-            // SAFETY: argmax slot tid of lane ln is ours.
-            unsafe { self.argmax.at(ln, tid * 16..tid * 16 + 1)[0] = b };
+            let b2 = match draft {
+                Some(dh) if best2[ln].1 != u32::MAX => (best2[ln].0, dh.ids[best2[ln].1 as usize]),
+                _ => best2[ln],
+            };
+            // SAFETY: argmax slots tid*16..tid*16+2 of lane ln are ours (0 B extra DRAM).
+            unsafe {
+                let slot = self.argmax.at(ln, tid * 16..tid * 16 + 2);
+                slot[0] = b1;
+                slot[1] = b2;
+            }
         }
     }
 
@@ -8611,7 +9425,11 @@ impl<'a> Engine<'a> {
             return false;
         }
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
-        let (cand_hits, n_cand_hits, cand_parent_mask) = if self.relax_delta > 0.0 && tss.len() > 1
+        let mut best2 = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
+        let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
+            || self.fast_loop1_cascade
+            || run.stop_after_layer.is_some())
+            && tss.len() > 1
         {
             Self::build_cand_hits(run, tss.len(), mask, &rows)
         } else {
@@ -8629,9 +9447,13 @@ impl<'a> Engine<'a> {
                 unsafe { self.logits.at(ln, rows.clone()).copy_from_slice(slice) };
             }
             let b = &mut best[ln];
+            let b2 = &mut best2[ln];
             for (i, &val) in slice.iter().enumerate() {
                 if val > b.0 {
+                    *b2 = *b;
                     *b = (val, (rows.start + i) as u32);
+                } else if val > b2.0 {
+                    *b2 = (val, (rows.start + i) as u32);
                 }
             }
             if cand_parent_mask & (1u32 << ln) != 0 {
@@ -8644,8 +9466,12 @@ impl<'a> Engine<'a> {
             }
         }
         for (ln, b) in best.iter().enumerate().take(tss.len()) {
-            // SAFETY: argmax slot tid of lane ln is ours.
-            unsafe { self.argmax.at(ln, tid * 16..tid * 16 + 1)[0] = *b };
+            // SAFETY: argmax slots tid*16..tid*16+2 of lane ln are ours.
+            unsafe {
+                let slot = self.argmax.at(ln, tid * 16..tid * 16 + 2);
+                slot[0] = *b;
+                slot[1] = best2[ln];
+            }
         }
         true
     }
@@ -8840,7 +9666,13 @@ impl NanbeigeSpecDriver {
         self.batch.clear();
         self.batch.push(token0);
         self.batch.extend_from_slice(&drafts);
-        let verified = eng.verify_loop2_only(pool, &self.batch, &self.x_loop1);
+        let verified = eng.verify_loop2_only(
+            pool,
+            &self.batch,
+            &self.x_loop1,
+            None,
+            (1u32 << self.batch.len()) - 1,
+        );
         let relaxed = eng.relax_delta() > 0.0;
         let mut accepted = 0usize;
         for (i, &d) in drafts.iter().enumerate() {
@@ -11547,6 +12379,323 @@ mod w5c_tests {
                         "verify vs seq step logits ln={ln} nth={nth} tau={tau}"
                     );
                 }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0511_gap12_token_lock_tiers_and_layer_adaptive_batch_moe_pruning() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0511-gap12-moe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_v0511.gguf");
+        w4c_oryon_tests::write_minicpm5_12c_model(&path);
+        let (plan, ws, pool) = load_test_parts(&path, 4);
+        let mut eng = Engine::with_options(
+            &plan,
+            &ws,
+            cfg512(),
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Verify 0-B DRAM `argmax2` tracking (`gather_argmax_top2`) vs exact sorted logits,
+        //    plus packed 2-bit `token_lock_tiers` and `delta_eff(gap12, tier)` in `accepts_child`!
+        let _ = eng.verify(&pool, &[1, 7, 13]);
+        let (id0, v1, v2) = eng.gather_argmax_top2(0);
+        let lg0 = eng.logits_lane(0);
+        let mut sorted: Vec<(f32, u32)> = lg0
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i as u32))
+            .collect();
+        sorted.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        assert_eq!(id0, sorted[0].1);
+        assert_eq!(v1.to_bits(), sorted[0].0.to_bits());
+        assert_eq!(v2.to_bits(), sorted[1].0.to_bits());
+
+        // Pack 2-bit tiers: tok 0=OPEN(0), tok 1=SOFT(1), tok 2=TIGHT(2), tok 3=HARD(3).
+        let packed = [0u8 | (1u8 << 2) | (2u8 << 4) | (3u8 << 6)];
+        eng.set_token_lock_tiers(&packed);
+        assert_eq!(eng.token_lock_tier(0), Engine::TOKEN_LOCK_OPEN);
+        assert_eq!(eng.token_lock_tier(1), Engine::TOKEN_LOCK_SOFT);
+        assert_eq!(eng.token_lock_tier(2), Engine::TOKEN_LOCK_TIGHT);
+        assert_eq!(eng.token_lock_tier(3), Engine::TOKEN_LOCK_HARD);
+
+        let mut cfg = FastModeV2Config::strict();
+        cfg.relax_delta = 0.40;
+        cfg.gap_lock = 2.0;
+        eng.set_fast_config_v2(cfg);
+        assert!((eng.delta_eff(0.0, Engine::TOKEN_LOCK_OPEN) - 0.40).abs() < 1e-6);
+        assert!((eng.delta_eff(1.0, Engine::TOKEN_LOCK_OPEN) - 0.20).abs() < 1e-6);
+        assert!((eng.delta_eff(1.0, Engine::TOKEN_LOCK_SOFT) - 0.10).abs() < 1e-6);
+        assert!((eng.delta_eff(1.0, Engine::TOKEN_LOCK_TIGHT) - 0.05).abs() < 1e-6);
+        assert_eq!(eng.delta_eff(0.0, Engine::TOKEN_LOCK_HARD), 0.0);
+        assert_eq!(eng.delta_eff(2.5, Engine::TOKEN_LOCK_OPEN), 0.0);
+
+        // Verify `accepts_child` enforces the exact same `delta_eff(gap12, tier)`!
+        // Override thread 0's argmax slots to plant a controlled gap12 = 1.0 (v1=10.0, v2=9.0).
+        unsafe {
+            for t in 0..plan.nthreads {
+                let s = eng.argmax.at(0, t * 16..t * 16 + 2);
+                s[0] = (f32::NEG_INFINITY, u32::MAX);
+                s[1] = (f32::NEG_INFINITY, u32::MAX);
+            }
+            let s0 = eng.argmax.at(0, 0..2);
+            s0[0] = (10.0, 0);
+            s0[1] = (9.0, 4);
+        }
+        // Plant cand_logit[1] = 9.85 (diff = 0.15):
+        // - OPEN (delta_eff=0.20): ACCEPTED!
+        // - SOFT (delta_eff=0.10): REJECTED!
+        // - HARD (delta_eff=0.00): REJECTED!
+        eng.cand_val[1].store(9.85f32.to_bits(), Relaxed);
+        assert!(eng.accepts_child(0, 1, 0, 0, 10.0).is_some());
+        assert!(eng.accepts_child(0, 1, 4, 0, 10.0).is_some()); // tok 4 is OPEN (out of packed table)
+        assert!(eng.accepts_child(0, 1, 1, 0, 10.0).is_none()); // tok 1 is SOFT (0.10 < 0.15)
+        assert!(eng.accepts_child(0, 1, 3, 0, 10.0).is_none()); // tok 3 is HARD (0.00)
+
+        // 2. Verify Layer-Adaptive MoE Pruning + Batch-Aware Singleton Tail Pruning!
+        let moe_layers: Vec<usize> = plan
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| matches!(l.ffn, Ffn::Moe(_)).then_some(i))
+            .collect();
+        let l0 = moe_layers[0];
+        let d = &plan.desc;
+        assert_eq!(d.n_expert_used, 16);
+
+        // Configure edge_first = l0 + 1 so `l0` is an edge layer -> MUST stay at full k=16!
+        let mut moe_cfg = FastModeV2Config::fast();
+        moe_cfg.moe_edge_first = l0 + 1;
+        moe_cfg.moe_edge_last = 0;
+        moe_cfg.moe_k_mid = 8;
+        moe_cfg.moe_tau_solo = 0.055;
+        moe_cfg.moe_k_floor = 6;
+        eng.set_fast_config_v2(moe_cfg);
+        let mut lg_base = vec![-6.0f32; d.n_expert];
+        for v in lg_base.iter_mut().take(16) {
+            *v = 2.0;
+        }
+        unsafe { eng.router.at(0, 0..d.n_expert).copy_from_slice(&lg_base) };
+        {
+            let all = unsafe { &mut *eng.threads[0].get() };
+            eng.route_all(&mut all[..1], l0);
+            assert_eq!(all[0].k_eff, 16, "edge layer must stay at full k=16");
+        }
+
+        // Now mark `l0` as a middle layer (`edge_first = 0, edge_last = 0`):
+        moe_cfg.moe_edge_first = 0;
+        moe_cfg.moe_edge_last = 0;
+        eng.set_fast_config_v2(moe_cfg);
+        // Single-lane decode: must prune down to `k_mid = 8`!
+        {
+            let all = unsafe { &mut *eng.threads[0].get() };
+            eng.route_all(&mut all[..1], l0);
+            assert_eq!(
+                all[0].k_eff, 8,
+                "single-lane middle layer must prune to k_mid=8"
+            );
+        }
+
+        // Multi-lane batch (`tss.len() == 2`):
+        // Lane 0 routes to experts 0..10 (strong, shared with lane 1!) + 10..16 (weak singletons).
+        // Lane 1 routes to experts 0..10 (shared!) + 20..26 (weak singletons).
+        // Shared experts 0..10 (`freq == 2`, 0 MB extra DRAM) MUST ALL BE KEPT (> k_mid = 8!),
+        // while all 6 singleton tail experts (`freq == 1`, `rank >= 8` or `w < tau_solo`) MUST BE PRUNED!
+        let mut lg_ln0 = vec![-8.0f32; d.n_expert];
+        let mut lg_ln1 = vec![-8.0f32; d.n_expert];
+        for e in 0..10 {
+            lg_ln0[e] = 2.5;
+            lg_ln1[e] = 2.5;
+        }
+        for e in 10..16 {
+            lg_ln0[e] = -1.5; // singleton tail for lane 0
+        }
+        for e in 20..26 {
+            lg_ln1[e] = -1.5; // singleton tail for lane 1
+        }
+        unsafe {
+            eng.router.at(0, 0..d.n_expert).copy_from_slice(&lg_ln0);
+            eng.router.at(1, 0..d.n_expert).copy_from_slice(&lg_ln1);
+        }
+        {
+            let all = unsafe { &mut *eng.threads[0].get() };
+            eng.route_all(&mut all[..2], l0);
+            assert_eq!(
+                all[0].k_eff, 10,
+                "lane 0 must keep all 10 shared experts and drop all 6 singleton tails"
+            );
+            assert_eq!(
+                all[1].k_eff, 10,
+                "lane 1 must keep all 10 shared experts and drop all 6 singleton tails"
+            );
+            for ln in 0..2 {
+                let ids: Vec<i32> = all[ln].ids[..10].to_vec();
+                for e in 0..10i32 {
+                    assert!(ids.contains(&e), "shared expert {e} missing in lane {ln}");
+                }
+                let sc = if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
+                    d.expert_weights_scale
+                } else {
+                    1.0
+                };
+                let wsum: f32 = all[ln].w[..10].iter().map(|&w| w / sc).sum();
+                assert!(
+                    (wsum - 1.0).abs() < 1e-5,
+                    "renormalized batch weights must sum to 1.0, got {wsum}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0511_nanbeige_cascaded_split_loop_verify_zero_kv_holes_and_exact_kv() {
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0511-nanbeige-cascade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_cascade.gguf");
+        write_nanbeige_mini_model(&path, false);
+
+        for kv_ty in [KvType::F16, KvType::KV8] {
+            let (plan, ws, pool) = load_test_parts(&path, 4);
+            let make_eng = || {
+                let mut e = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: MAX_LANES,
+                        mtp: None,
+                        kv_type: Some(kv_ty),
+                    },
+                )
+                .unwrap();
+                // Tap BOTH Loop-1 layers (0, 1) AND Loop-2 layers (2, 3)!
+                e.set_hidden_tap(&[0, 1, 2, 3]);
+                e
+            };
+
+            let eng_cas = make_eng();
+            let eng_ref = make_eng();
+
+            // Shared prefix so pos0 > 0.
+            for &tok in &[3u32, 11, 27, 42] {
+                assert_eq!(eng_cas.step(&pool, tok), eng_ref.step(&pool, tok));
+            }
+            assert_eq!(eng_cas.pos(), 4);
+
+            // Branching 6-lane tree:
+            //   0 (tok=5) -> 1 (tok=9) -> 3 (tok=14) -> 5 (tok=21)
+            //            \-> 2 (tok=18) [DEAD BRANCH we will prune!]
+            //                  1 -> 4 (tok=31)
+            let tree_toks = [5u32, 9, 18, 14, 31, 21];
+            let tree_pars = [-1i32, 0, 0, 1, 1, 3];
+            let mut x_l1 = Vec::new();
+            let l1 = eng_cas.verify_loop1_cached(&pool, &tree_toks, Some(&tree_pars), &mut x_l1);
+            assert_eq!(x_l1.len(), tree_toks.len() * plan.desc.n_embd);
+            // Verify Loop-1 captured top-2 and finite child candidate logits!
+            for ln in 0..tree_toks.len() {
+                assert!(l1[ln].1.is_finite() && l1[ln].2.is_finite());
+                assert!(l1[ln].1 >= l1[ln].2);
+                if ln >= 1 {
+                    assert!(l1[ln].3.is_finite(), "lane {ln} cand_val_L1 must be finite");
+                }
+            }
+
+            // Prune non-contiguous dead lane 2! Surviving original lanes: [0, 1, 3, 4, 5].
+            let surv_orig = [0usize, 1, 3, 4, 5];
+            let surv_toks = [5u32, 9, 14, 31, 21];
+            let surv_pars = [-1i32, 0, 1, 1, 2]; // compacted parents for [0, 1, 3, 4, 5]
+            let ne = plan.desc.n_embd;
+            let mut surv_x_l1 = Vec::with_capacity(surv_orig.len() * ne);
+            for &orig in &surv_orig {
+                surv_x_l1.extend_from_slice(&x_l1[orig * ne..(orig + 1) * ne]);
+            }
+            eng_cas.compact_loop1_kv(tree_toks.len(), &surv_orig);
+
+            // Selective `head_mask`: SKIP Loop-2 LM-head on surviving lane 1 (bit 1 = 0) AND lane 3 (bit 3 = 0),
+            // running Loop-2 Head ONLY on lanes {0, 2, 4} (`head_mask = 0b10101`), while Loop-2 KV + taps
+            // MUST stay 100% populated on ALL 5 surviving lanes with ZERO KV holes!
+            let head_mask: u32 = (1 << 0) | (1 << 2) | (1 << 4);
+            let g2 = eng_cas.verify_loop2_only(
+                &pool,
+                &surv_toks,
+                &surv_x_l1,
+                Some(&surv_pars),
+                head_mask,
+            );
+            assert_ne!(g2[0], u32::MAX);
+            assert_eq!(g2[1], u32::MAX, "lane 1 skipped Head -> u32::MAX");
+            assert_ne!(g2[2], u32::MAX);
+            assert_eq!(g2[3], u32::MAX, "lane 3 skipped Head -> u32::MAX");
+            assert_ne!(g2[4], u32::MAX);
+
+            // Commit path [0, 1, 2, 4] (tokens [5, 9, 14, 21]) — note lane 1 skipped Loop-2 Head
+            // AND lane 4 jumped over sibling lane 3!
+            let commit_path = [0usize, 1, 2, 4];
+            let cas_taps: Vec<Vec<f32>> = commit_path
+                .iter()
+                .map(|&ln| eng_cas.tapped_lane(ln).to_vec())
+                .collect();
+            eng_cas.commit_tree(&commit_path);
+            assert_eq!(eng_cas.pos(), 8);
+
+            // Run reference engine sequentially along exact committed path [5, 9, 14, 21]:
+            let mut ref_taps = Vec::new();
+            let mut ref_g = Vec::new();
+            for &tok in &[5u32, 9, 14, 21] {
+                ref_g.push(eng_ref.step(&pool, tok));
+                ref_taps.push(eng_ref.tapped_lane(0).to_vec());
+            }
+            assert_eq!(g2[0], ref_g[0]);
+            assert_eq!(g2[2], ref_g[2]);
+            assert_eq!(g2[4], ref_g[3]);
+
+            // 1. Verify BOTH Loop-1 AND Loop-2 hidden taps are 0-ULP bit-exact on every committed lane!
+            for r in 0..4 {
+                assert!(
+                    same_bits(&cas_taps[r], &ref_taps[r]),
+                    "kv={kv_ty:?} committed step {r} Loop-1+Loop-2 tapped hidden states differ!"
+                );
+            }
+
+            // 2. Verify FULL KV cache (`0..8`, ALL Loop-1 AND Loop-2 layers) is 0-ULP bit-exact (ZERO KV holes)!
+            let n_att = plan.desc.n_attention();
+            assert_eq!(n_att, 4, "2 blocks * 2 loops = 4 KV layers");
+            let nkv = plan.desc.n_head_kv;
+            for ai in 0..n_att {
+                for kvh in 0..nkv {
+                    let (kc, vc) = eng_cas.kv_head_f32(ai, kvh, 8);
+                    let (kr, vr) = eng_ref.kv_head_f32(ai, kvh, 8);
+                    assert!(
+                        same_bits(&kc, &kr),
+                        "kv={kv_ty:?} layer {ai} kvh {kvh} K cache mismatch (KV hole!)"
+                    );
+                    assert!(
+                        same_bits(&vc, &vr),
+                        "kv={kv_ty:?} layer {ai} kvh {kvh} V cache mismatch (KV hole!)"
+                    );
+                }
+            }
+
+            // 3. Verify subsequent decode steps after cascade commit remain 100% bit-identical to reference!
+            for &tok in &[7u32, 19, 33] {
+                let gc = eng_cas.step(&pool, tok);
+                let gr = eng_ref.step(&pool, tok);
+                assert_eq!(gc, gr, "kv={kv_ty:?} post-cascade step mismatch");
+                assert!(
+                    same_bits(eng_cas.logits(), eng_ref.logits()),
+                    "kv={kv_ty:?} post-cascade logits mismatch"
+                );
             }
         }
         std::fs::remove_dir_all(&dir).ok();

@@ -74,10 +74,12 @@ pub enum Failure {
 /// One child, including its process group. Mutable access serializes control.
 ///
 /// Call `stop` and continue polling until Stopped for bounded graceful teardown.
-/// Drop is an emergency kill-and-reap fallback, not a graceful shutdown API.
+/// Drop sends `SIGTERM` with a brief grace period (400 ms) so FastRPC/DMA resources can release
+/// cleanly before escalating to `SIGKILL` and reaping.
 ///
 /// The child is created by a process-lifetime spawner thread with `PR_SET_PDEATHSIG` armed
-/// (`SIGKILL` on Linux), so it never outlives the process that owns it, however that process ends.
+/// (`SIGTERM` on Linux), so it never outlives the process that owns it while still allowing clean
+/// FastRPC PD teardown on abrupt owner death.
 pub struct Supervisor {
     config: Config,
     child: Option<Child>,
@@ -347,12 +349,36 @@ fn gate_command() -> io::Result<Command> {
     }
 }
 
+/// Clean shutdown grace on `Drop` before escalating from `SIGTERM` to `SIGKILL`, giving
+/// Hexagon CDSP FastRPC PDs time to release `dma_buf`/CMA allocations cleanly.
+const DROP_TERM_GRACE: Duration = Duration::from_millis(400);
+
 impl Drop for Supervisor {
     fn drop(&mut self) {
         if self.child.is_some() {
-            let _ = self.signal(Signal::SIGKILL);
+            let _ = self.signal(Signal::SIGTERM);
+            let deadline = Instant::now() + DROP_TERM_GRACE;
+            let mut reaped = false;
             if let Some(child) = self.child.as_mut() {
-                let _ = child.wait();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            reaped = true;
+                            break;
+                        }
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            // Escalate to SIGKILL for any uncooperative child or lingering process-group member.
+            let _ = self.signal(Signal::SIGKILL);
+            if !reaped {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.wait();
+                }
             }
         }
     }

@@ -459,8 +459,10 @@ fn parse_line(line: &str, idh: &str) -> Option<(Record, String)> {
     Some((rec, v.get("key")?.as_str()?.to_string()))
 }
 
-/// Append one line to an echo file (0600, no symlink) and sync it.
-fn append_line(p: &std::path::Path, line: &str) {
+/// Append one line to an echo file (0600, no symlink), optionally syncing immediately.
+/// Returns the open file handle when `sync_now` is `false` so the caller can run `sync_data()`
+/// on a background thread without blocking `[DONE]`.
+fn append_line_opt(p: &std::path::Path, line: &str, sync_now: bool) -> Option<std::fs::File> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let r = std::fs::OpenOptions::new()
@@ -471,11 +473,25 @@ fn append_line(p: &std::path::Path, line: &str) {
         .open(p)
         .and_then(|mut f| {
             f.write_all(line.as_bytes())?;
-            f.sync_data()
+            if sync_now {
+                f.sync_data()?;
+                Ok(None)
+            } else {
+                Ok(Some(f))
+            }
         });
-    if let Err(e) = r {
-        eprintln!("oxe-server: echo record not written: {e}");
+    match r {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("oxe-server: echo record not written: {e}");
+            None
+        }
     }
+}
+
+/// Append one line to an echo file (0600, no symlink) and sync it.
+fn append_line(p: &std::path::Path, line: &str) {
+    let _ = append_line_opt(p, line, true);
 }
 
 /// Write generations of the echo files (N4): a group's counter rises when its file is dropped, the
@@ -540,6 +556,19 @@ impl PendingAppend {
         // Include unhinted groups and partial failed appends, without waiting for a manifest.
         io.refresh(&self.path);
         true
+    }
+
+    /// Append the line to the OS page cache under the file-write lock without blocking on NVMe
+    /// `f.sync_data()`, returning the open [`std::fs::File`] so the caller can fsync it in a
+    /// background task after `[DONE]`.
+    pub fn write_buffered(self) -> Option<std::fs::File> {
+        let io = self.io.lock().unwrap_or_else(|p| p.into_inner());
+        if io.epoch(&self.group) != self.epoch {
+            return None;
+        }
+        let f = append_line_opt(&self.path, &self.line, false);
+        io.refresh(&self.path);
+        f
     }
 }
 

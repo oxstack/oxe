@@ -1204,6 +1204,8 @@ impl WeightStore {
                     map.advise(libc::MADV_HUGEPAGE);
                     map.advise(25 /* MADV_COLLAPSE */);
                 }
+                // Warm page-cache readahead on file-backed mmap for faster cold Turn-1 on 16 GiB laptops.
+                map.advise(libc::MADV_WILLNEED);
                 info.backing = "file".into();
                 (map, hdr.data_off as usize)
             }

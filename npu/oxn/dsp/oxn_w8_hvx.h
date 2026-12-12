@@ -13,14 +13,25 @@
 #include "hvx-base.h"
 #include "../common/oxn_w8.h"
 
+/* Wave 8 HMX FP16 weight scale boost (64x pre-scale in HVX dequant paired with
+ * HMX hardware column scale 1/64 = 0x2400). Lifts subnormal/small quantized weights
+ * into normal FP16 precision (up to |w| <= 1023.5 headroom) at ~0 extra cycles. */
+#ifndef OXN_HMX_W_BOOST_FP16
+#define OXN_HMX_W_BOOST_FP16 0x5400u      /* 64.0 in IEEE FP16 */
+#define OXN_HMX_W_BOOST_F32  64.0f
+#define OXN_HMX_W_INV_SCALE  0x00002400u  /* 1/64 in IEEE FP16 (HMX bias.lo scale) */
+#endif
+
 /* src: ntiles W8 records (1152 B, 128-aligned). dst: ntiles fp16 tiles (2048 B, 128-aligned). */
 static inline void oxn_w8_dequant_tiles(uint16_t * restrict dst, const uint8_t * restrict src, uint32_t ntiles) {
+    const HVX_Vector v_boost = Q6_Vh_vsplat_R(OXN_HMX_W_BOOST_FP16);
     for (uint32_t t = 0; t < ntiles; t++) {
         const uint8_t * tile_src = src + (size_t) t * OXN_W8_TILE_BYTES;
         uint16_t * dst_ptr = dst + (size_t) t * OXN_TILE_ELMS;
 
-        /* scale j is duplicated into halfword lanes 2j and 2j+1 */
-        HVX_Vector v_sc = hvx_vmem(tile_src + OXN_W8_SCALE_OFF);
+        /* scale j is boosted by 64x (exact in qf32 even for subnormal fp16 scales)
+         * and duplicated into halfword lanes 2j and 2j+1. */
+        HVX_Vector v_sc = hvx_vec_mul_f16_f16(hvx_vmem(tile_src + OXN_W8_SCALE_OFF), v_boost);
         HVX_Vector v_scale = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc, v_sc, -2));
 
         for (uint32_t g = 0; g < 8; g++) {

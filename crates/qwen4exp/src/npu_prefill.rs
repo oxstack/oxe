@@ -101,16 +101,39 @@ pub const fn qwen4_npu_hc_out_half_bytes(n_sessions: usize) -> usize {
     qwen4_npu_act_bytes(n_sessions) / 4
 }
 
-/// Default CDSP session auto-expansion plan: try single-session (`1`) first (full 3.5 GiB PD on
-/// X Elite / Yoga), auto-expand to `4` sessions on Purwa (`10L/PD`, `15–20` zero-copy hot
-/// experts/layer), and fall back cleanly to `3` sessions (`13/14/13` split, `5–8+` hot
-/// experts/layer) if opening a 4th CDSP session fails.
+/// Default CDSP `(n_sessions, max_blob_bytes)` auto-expansion plan:
+/// tries single-session with stepping slab sizes `128 -> 64 -> 32 MiB` first (eliminating
+/// unnecessary jumps from `(1, 128M)` straight to `(4, 32M)` when a PD has a smaller CMA/IOVA
+/// contiguous slab cap!), then `2` sessions (`32 MiB` slabs, `20L/PD`, upgraded `x=16, y=16, w=64 MiB`
+/// MoE staging), then `4` sessions (`10L/PD`, `x=16, y=16, w=32 MiB`), and finally `3` sessions
+/// (`13/14/13` split) if opening a 4th CDSP session fails.
+/// Every attempt enforces `oxn::MAX_SLOTS` via [`BoundedBackend`].
+#[inline]
+pub fn default_device_session_slab_plan(explicit_sess: Option<usize>) -> Vec<(usize, usize)> {
+    match explicit_sess {
+        Some(1) => vec![(1, 128 << 20), (1, 64 << 20), (1, 32 << 20)],
+        Some(n) => vec![(n, 32 << 20)],
+        None => vec![
+            (1, 128 << 20),
+            (1, 64 << 20),
+            (1, 32 << 20),
+            (2, 32 << 20),
+            (4, 32 << 20),
+            (3, 32 << 20),
+        ],
+    }
+}
+
+/// Session counts from [`default_device_session_slab_plan`] (deduplicated in order).
 #[inline]
 pub fn default_device_session_plan(explicit_sess: Option<usize>) -> Vec<usize> {
-    match explicit_sess {
-        Some(n) => vec![n],
-        None => vec![1, 4, 3],
+    let mut out = Vec::new();
+    for (ns, _) in default_device_session_slab_plan(explicit_sess) {
+        if out.last().copied() != Some(ns) {
+            out.push(ns);
+        }
     }
+    out
 }
 
 struct PdUsage {
@@ -1327,17 +1350,17 @@ impl Qwen4NpuPrefill {
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
                     .filter(|&n| (1..=8).contains(&n));
-                let plan = default_device_session_plan(explicit_sess);
-                Self::open_with_session_plan(
+                let plan = default_device_session_slab_plan(explicit_sess);
+                Self::open_with_session_slab_plan(
                     &plan,
                     open_device_backend_sessions,
-                    |nsess, backend| {
+                    |nsess, slab_bytes, backend| {
                         let eff_budget = if nsess > 1 {
                             budget_bytes.max(nsess * (768 << 20))
                         } else {
                             budget_bytes
                         };
-                        let npu = Self::from_backend_and_weights(
+                        let npu = Self::from_backend_and_weights_with_slab(
                             weights,
                             &candidates,
                             backend,
@@ -1345,12 +1368,14 @@ impl Qwen4NpuPrefill {
                             eff_budget,
                             min_tokens,
                             pack_threads,
+                            slab_bytes,
                         )?;
-                        if nsess > 1 {
+                        if nsess > 1 || slab_bytes != (128 << 20) {
                             eprintln!(
-                            "qwen4-npu: active across {nsess} CDSP sessions (32 MiB slabs, {:.2} GiB placed — no reboot needed)",
-                            npu.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                        );
+                                "qwen4-npu: active across {nsess} CDSP session(s) ({} MiB slabs, {:.2} GiB placed — no reboot needed)",
+                                slab_bytes >> 20,
+                                npu.placed_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                            );
                         }
                         Ok(npu)
                     },
@@ -1362,51 +1387,56 @@ impl Qwen4NpuPrefill {
         }
     }
 
-    /// Execute the multi-session auto-expansion plan (`[1, 4, 3]` by default):
+    /// Execute the `(n_sessions, max_blob_bytes)` auto-expansion plan
+    /// (`[(1, 128M), (1, 64M), (1, 32M), (2, 32M), (4, 32M), (3, 32M)]` by default):
     /// - On `nsess == 1`: if opening the single device fails (no DSP), returns immediately;
-    ///   if weight placement exhausts the single-PD window, advances to the next plan entry (`4`).
-    /// - On `nsess > 1`: if opening `nsess` sessions fails (e.g. a device supporting at most 3
-    ///   CDSP sessions) OR weight placement hits a capacity error, falls back cleanly to the next
-    ///   plan entry (`3`).
-    fn open_with_session_plan<T, FOpen, FBuild>(
-        plan: &[usize],
+    ///   if weight placement exhausts the single-PD window or `oxn::MAX_SLOTS`, advances to the
+    ///   next `(nsess, slab_bytes)` entry.
+    /// - On `nsess > 1`: if opening `nsess` sessions fails OR weight placement hits a capacity
+    ///   error, falls back cleanly to the next plan entry.
+    fn open_with_session_slab_plan<T, FOpen, FBuild>(
+        plan: &[(usize, usize)],
         mut open_fn: FOpen,
         mut build_fn: FBuild,
     ) -> Result<T, String>
     where
         FOpen: FnMut(usize) -> Result<Box<dyn Backend>, String>,
-        FBuild: FnMut(usize, Box<dyn Backend>) -> Result<T, String>,
+        FBuild: FnMut(usize, usize, Box<dyn Backend>) -> Result<T, String>,
     {
         let mut last_err = String::new();
-        for (attempt, &nsess) in plan.iter().enumerate() {
+        for (attempt, &(nsess, slab_bytes)) in plan.iter().enumerate() {
             let backend = match open_fn(nsess) {
                 Ok(b) => b,
                 Err(e) => {
                     last_err = e;
                     if attempt + 1 < plan.len() && nsess > 1 {
+                        let (next_ns, next_slab) = plan[attempt + 1];
                         eprintln!(
-                            "qwen4-npu: failed to open {nsess} CDSP sessions ({last_err}); falling back to {} CDSP sessions",
-                            plan[attempt + 1]
+                            "qwen4-npu: failed to open {nsess} CDSP sessions ({last_err}); falling back to ({next_ns} sess, {} MiB slabs)",
+                            next_slab >> 20
                         );
                         continue;
                     }
                     return Err(last_err);
                 }
             };
-            match build_fn(nsess, backend) {
+            match build_fn(nsess, slab_bytes, backend) {
                 Ok(val) => return Ok(val),
                 Err(e) => {
                     let is_cap_err = e.contains("fastrpc_mmap")
                         || e.contains("rpcmem_alloc")
                         || e.contains("weight mappings exhausted")
-                        || e.contains("FastRPC table");
+                        || e.contains("FastRPC table")
+                        || e.contains("reserved-capacity bound");
                     last_err = e;
                     if !is_cap_err || attempt + 1 >= plan.len() {
                         return Err(last_err);
                     }
+                    let (next_ns, next_slab) = plan[attempt + 1];
                     eprintln!(
-                        "qwen4-npu: {nsess}-session PD FastRPC window exhausted ({last_err}); auto-expanding to {} CDSP sessions (32 MiB slabs)",
-                        plan[attempt + 1]
+                        "qwen4-npu: ({nsess} sess, {} MiB slabs) exhausted ({last_err}); trying ({next_ns} sess, {} MiB slabs)",
+                        slab_bytes >> 20,
+                        next_slab >> 20
                     );
                 }
             }
@@ -1423,13 +1453,41 @@ impl Qwen4NpuPrefill {
         min_tokens: usize,
         pack_threads: usize,
     ) -> Result<Box<Self>, String> {
+        let max_blob_bytes = if backend.sessions() > 1 {
+            32 << 20
+        } else {
+            128 << 20
+        };
+        Self::from_backend_and_weights_with_slab(
+            weights,
+            candidates,
+            backend,
+            fmt,
+            budget_bytes,
+            min_tokens,
+            pack_threads,
+            max_blob_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_backend_and_weights_with_slab(
+        weights: &gguf::qwen4::Weights,
+        candidates: &[(usize, &TensorInfo)],
+        backend: Box<dyn Backend>,
+        fmt: WFmt,
+        budget_bytes: usize,
+        min_tokens: usize,
+        pack_threads: usize,
+        max_blob_bytes: usize,
+    ) -> Result<Box<Self>, String> {
         let ns = backend.sessions();
         let pd_usage = Arc::new(PdUsage::new(ns));
         let bounded = Box::new(BoundedBackend {
             inner: backend,
             usage: Arc::clone(&pd_usage),
         });
-        let max_blob_bytes = if ns > 1 { 32 << 20 } else { 128 << 20 };
+        let max_blob_bytes = max_blob_bytes.min(oxn::MAX_SLOT_BYTES);
         let act_bytes = qwen4_npu_act_bytes(ns);
         let out_bytes = qwen4_npu_out_bytes(ns);
         let mut ctx = NpuCtx::new(
@@ -1959,23 +2017,32 @@ impl Qwen4NpuPrefill {
         moe_slab_supported: bool,
     ) -> Vec<Option<MoeStaging>> {
         let ns = ctx.sessions();
-        // Multi-session PDs allocate compact strict power-of-2 staging (16 MiB `w` + ONE fused
-        // 16 MiB `x+y+d` slot = 32 MiB, 2 FastRPC slots) on EVERY session so each layer runs
-        // dense + MoE on its OWN session with zero cross-session `OXN_OP_RESMODE` ping-pong.
-        // Single-session PDs keep full 32 MiB `x` / 32 MiB `y` / 128->32 MiB `w` / 64 KiB `d`.
+        // Per-session MoE staging tiers:
+        // - `ns == 1`: separate `w=128..32 MiB`, `x=32 MiB`, `y=32 MiB`, `d=64 KiB` (`xy_half=16 MiB`).
+        // - `ns == 2`: separate `w=64..16 MiB`, `x=16 MiB`, `y=16 MiB`, `d=64 KiB` (`xy_half=8 MiB`),
+        //   falling back to compact fused `xyd` if slots/IOVA are tight.
+        // - `ns == 4`: separate power-of-2 `w=32..16 MiB`, `x=16 MiB`, `y=16 MiB`, `d=64 KiB`
+        //   (`xy_half=8 MiB` instead of `7.5 MiB` total / `3.75 MiB` per bank so waves don't shatter
+        //   into 1,000+ tiny FastRPC ioctls), falling back to compact fused `xyd` if needed.
+        // - `ns == 3` / other: compact fused `16 MiB w` + `16 MiB xyd` (2 FastRPC slots).
         let mut out = Vec::with_capacity(ns);
         let mut enabled_sessions = Vec::new();
         let mut total_mib = 0usize;
+        let mut any_fused = false;
         let mut last_err = String::new();
         for s in 0..ns {
-            let res = if ns > 1 {
-                Self::try_alloc_moe_staging_on_fused(ctx, s)
-            } else {
-                Self::try_alloc_moe_staging_on_separate(ctx, s, 128 << 20, 32 << 20, 32 << 20)
+            let res = match ns {
+                1 => Self::try_alloc_moe_staging_on_separate(ctx, s, 128 << 20, 32 << 20, 32 << 20),
+                2 => Self::try_alloc_moe_staging_on_separate(ctx, s, 64 << 20, 16 << 20, 16 << 20)
+                    .or_else(|_| Self::try_alloc_moe_staging_on_fused(ctx, s)),
+                4 => Self::try_alloc_moe_staging_on_separate(ctx, s, 32 << 20, 16 << 20, 16 << 20)
+                    .or_else(|_| Self::try_alloc_moe_staging_on_fused(ctx, s)),
+                _ => Self::try_alloc_moe_staging_on_fused(ctx, s),
             };
             match res {
                 Ok(m) => {
                     total_mib += m.backing_bytes() >> 20;
+                    any_fused |= m.is_fused_xyd();
                     enabled_sessions.push(s);
                     out.push(Some(m));
                 }
@@ -1991,7 +2058,7 @@ impl Qwen4NpuPrefill {
                 enabled_sessions,
                 ns,
                 total_mib,
-                ns > 1,
+                any_fused,
                 moe_slab_supported
             );
         } else {
@@ -8684,64 +8751,155 @@ mod tests {
 
     #[test]
     fn device_session_plan_auto_expands_1_4_3_and_falls_back_on_open_err() {
-        assert_eq!(default_device_session_plan(None), vec![1, 4, 3]);
+        assert_eq!(
+            default_device_session_slab_plan(None),
+            vec![
+                (1, 128 << 20),
+                (1, 64 << 20),
+                (1, 32 << 20),
+                (2, 32 << 20),
+                (4, 32 << 20),
+                (3, 32 << 20),
+            ]
+        );
+        assert_eq!(
+            default_device_session_slab_plan(Some(1)),
+            vec![(1, 128 << 20), (1, 64 << 20), (1, 32 << 20)]
+        );
+        assert_eq!(
+            default_device_session_slab_plan(Some(2)),
+            vec![(2, 32 << 20)]
+        );
+        assert_eq!(
+            default_device_session_slab_plan(Some(3)),
+            vec![(3, 32 << 20)]
+        );
+        assert_eq!(
+            default_device_session_slab_plan(Some(4)),
+            vec![(4, 32 << 20)]
+        );
+        assert_eq!(default_device_session_plan(None), vec![1, 2, 4, 3]);
         assert_eq!(default_device_session_plan(Some(3)), vec![3]);
         assert_eq!(default_device_session_plan(Some(4)), vec![4]);
 
-        // Case 1: ns=1 hits fastrpc_mmap cap -> expands to ns=4 -> succeeds on 4 sessions!
-        let mut opened = Vec::new();
-        let res = Qwen4NpuPrefill::open_with_session_plan(
-            &default_device_session_plan(None),
-            |ns| {
-                opened.push(ns);
-                Ok(Box::new(oxn::emu::Emu::new(8 << 20, ns)))
-            },
-            |ns, _be| {
-                if ns == 1 {
-                    Err("fastrpc_mmap ENOMEM on 1-sess PD".into())
+        // Case 1: (1, 128M) hits fastrpc_mmap cap -> steps down to (1, 64M) -> succeeds on 1 session!
+        let mut tried = Vec::new();
+        let res_64 = Qwen4NpuPrefill::open_with_session_slab_plan(
+            &default_device_session_slab_plan(None),
+            |ns| Ok(Box::new(oxn::emu::Emu::new(8 << 20, ns))),
+            |ns, slab, _be| {
+                tried.push((ns, slab));
+                if slab > (64 << 20) {
+                    Err("fastrpc_mmap ENOMEM on 128 MiB slab".into())
                 } else {
-                    Ok(ns)
+                    Ok((ns, slab))
                 }
             },
         );
-        assert_eq!(res.unwrap(), 4);
-        assert_eq!(opened, vec![1, 4]);
+        assert_eq!(res_64.unwrap(), (1, 64 << 20));
+        assert_eq!(tried, vec![(1, 128 << 20), (1, 64 << 20)]);
 
-        // Case 2: ns=1 hits cap, opening 4 CDSP sessions fails -> cleanly falls back to ns=3!
-        let mut opened2 = Vec::new();
-        let res2 = Qwen4NpuPrefill::open_with_session_plan(
-            &default_device_session_plan(None),
+        // Case 2: (1, 128M)/(1, 64M) hit mmap cap, (1, 32M) hits FastRPC MAX_SLOTS -> expands to (2, 32M)!
+        let mut tried2 = Vec::new();
+        let res_2 = Qwen4NpuPrefill::open_with_session_slab_plan(
+            &default_device_session_slab_plan(None),
+            |ns| Ok(Box::new(oxn::emu::Emu::new(8 << 20, ns))),
+            |ns, slab, _be| {
+                tried2.push((ns, slab));
+                if ns == 1 {
+                    if slab == (32 << 20) {
+                        Err("qwen4-npu: exceeded 32-slot per-PD FastRPC table".into())
+                    } else {
+                        Err("fastrpc_mmap ENOMEM on 1-sess PD".into())
+                    }
+                } else {
+                    Ok((ns, slab))
+                }
+            },
+        );
+        assert_eq!(res_2.unwrap(), (2, 32 << 20));
+        assert_eq!(
+            tried2,
+            vec![(1, 128 << 20), (1, 64 << 20), (1, 32 << 20), (2, 32 << 20)]
+        );
+
+        // Case 3: ns=1..2 hit cap, opening 4 CDSP sessions fails -> cleanly falls back to (3, 32M)!
+        let mut opened3 = Vec::new();
+        let res3 = Qwen4NpuPrefill::open_with_session_slab_plan(
+            &default_device_session_slab_plan(None),
             |ns| {
-                opened2.push(ns);
+                opened3.push(ns);
                 if ns == 4 {
                     Err("device only supports 3 CDSP sessions".into())
                 } else {
                     Ok(Box::new(oxn::emu::Emu::new(8 << 20, ns)))
                 }
             },
-            |ns, _be| {
-                if ns == 1 {
-                    Err("fastrpc_mmap ENOMEM on 1-sess PD".into())
+            |ns, _slab, _be| {
+                if ns <= 2 {
+                    Err("fastrpc_mmap ENOMEM".into())
                 } else {
                     Ok(ns)
                 }
             },
         );
-        assert_eq!(res2.unwrap(), 3);
-        assert_eq!(opened2, vec![1, 4, 3]);
+        assert_eq!(res3.unwrap(), 3);
+        assert_eq!(opened3, vec![1, 1, 1, 2, 4, 3]);
 
-        // Case 3: opening ns=1 fails (no DSP) -> fails immediately without probing 4 or 3.
-        let mut opened3 = Vec::new();
-        let res3: Result<usize, String> = Qwen4NpuPrefill::open_with_session_plan(
-            &default_device_session_plan(None),
+        // Case 4: opening ns=1 fails (no DSP) -> fails immediately without probing further entries.
+        let mut opened4 = Vec::new();
+        let res4: Result<usize, String> = Qwen4NpuPrefill::open_with_session_slab_plan(
+            &default_device_session_slab_plan(None),
             |ns| {
-                opened3.push(ns);
+                opened4.push(ns);
                 Err("no /dev/fastrpc-cdsp".into())
             },
-            |ns, _| Ok(ns),
+            |ns, _slab, _| Ok(ns),
         );
-        assert!(res3.is_err());
-        assert_eq!(opened3, vec![1]);
+        assert!(res4.is_err());
+        assert_eq!(opened4, vec![1]);
+    }
+
+    #[test]
+    fn moe_staging_upgrades_ns2_and_ns4_to_po2_16mib_xy() {
+        for &(ns, want_w_mib) in &[(2usize, 64usize), (4usize, 32usize)] {
+            let pd_usage = Arc::new(PdUsage::new(ns));
+            let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+                inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL)),
+                usage: Arc::clone(&pd_usage),
+            });
+            let ctx = NpuCtx::new(
+                backend,
+                NpuConfig {
+                    budget_bytes: ns * (64 << 20),
+                    kc_max: 0,
+                    ycol: true,
+                    pack_threads: 1,
+                    cpu_rows_pct: 0,
+                    weights: WFmt::W8,
+                    max_blob_bytes: 32 << 20,
+                    audit: false,
+                    act_bytes: qwen4_npu_act_bytes(ns),
+                    out_bytes: qwen4_npu_out_bytes(ns),
+                },
+            )
+            .unwrap();
+            let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true);
+            assert_eq!(moe.len(), ns);
+            for (s, st_opt) in moe.iter().enumerate() {
+                let st = st_opt.expect("MoE staging should allocate");
+                assert!(
+                    !st.is_fused_xyd(),
+                    "ns={ns} s={s} should use separate Po2 x=16M, y=16M staging"
+                );
+                assert_eq!(st.w.len, want_w_mib << 20, "ns={ns} s={s} w.len");
+                assert_eq!(st.x.len, 16 << 20, "ns={ns} s={s} x.len");
+                assert_eq!(st.y.len, 16 << 20, "ns={ns} s={s} y.len");
+                assert_eq!(st.d.len, QWEN4_NPU_MOE_D_BYTES, "ns={ns} s={s} d.len");
+                // Double-buffered xy_half = 16 MiB / 2 = 8 MiB!
+                assert_eq!(st.x.len.min(st.y.len) / 2, 8 << 20);
+            }
+        }
     }
 
     #[test]

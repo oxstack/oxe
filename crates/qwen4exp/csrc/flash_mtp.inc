@@ -263,7 +263,31 @@ int fg_verify_tree_argmax(fg_ctx * c, const int32_t * tokens, const int32_t * pa
 }
 
 int fg_verify_copy_row(const fg_ctx * c, int row_idx, float * dst) {
-    if (!c || !c->last_verify_logits || !dst || row_idx < 0 || row_idx >= c->last_verify_n) return -1;
+    if (!c || !dst || row_idx < 0 || row_idx >= c->last_verify_n) return -1;
+    if (c->fused_am.logits_skipped) {
+        const ggml_tensor * w = c->fused_am.last_w;
+        const int64_t K = c->fused_am.last_k;
+        if (!w || row_idx >= c->fused_am.last_t || K <= 0 ||
+            c->fused_am.last_x.size() < (size_t) (row_idx + 1) * (size_t) K) {
+            return -1;
+        }
+        const ggml_type wty = w->type;
+        const int64_t R = w->ne[1];
+        const size_t act_rb = repack_act_row_bytes(wty, K);
+        std::vector<uint8_t> qrow(act_rb);
+        repack_quant_row(wty, c->fused_am.last_x.data() + (size_t) row_idx * (size_t) K, qrow.data(), K);
+        const uint8_t * wp = (const uint8_t *) w->data;
+        if (repack_vl_1lane_ok(wty) && g_repack_ops.vl_gemv) {
+            float * out0 = dst;
+            const void * act0 = qrow.data();
+            if (g_repack_ops.vl_gemv(repack_vl_ty(wty), (int) K, &out0, wp, &act0, 1, (int) R)) {
+                return 0;
+            }
+        }
+        repack_gemv(wty, (int) K, dst, wp, qrow.data(), (int) R);
+        return 0;
+    }
+    if (!c->last_verify_logits) return -1;
     std::memcpy(dst, c->last_verify_logits + (size_t) row_idx * N_VOCAB, sizeof(float) * N_VOCAB);
     return 0;
 }

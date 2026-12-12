@@ -657,16 +657,77 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     char * q = base + L.o_q;
     const size_t qs = ggml_row_size(vdt, embd);
 
-    // Lever B: Dynamic MoE expert weight-threshold pruning ONLY for decode/verify (`nt_full <= 16`)
+    // Lever B: Layer-adaptive + batch-aware MoE expert pruning ONLY for decode/verify (`nt_full <= 16`)
     // on contexts wired with streaming routed experts (`bar->tap_ctx != nullptr`, NEVER prefill `nt > 16`
-    // and NEVER `repack_moe_op` MTP blk.40!).
+    // and NEVER `repack_moe_op` MTP blk.40!). Edge layers (`0..edge_first` and `n_layers - edge_last..`)
+    // stay at full k=8 (0 pruning).
     float prune_tau = 0.0f;
+    float prune_tau_solo = 0.0f;
     int prune_min_k = 0;
     if (nt_full <= 16 && bar && bar->tap_ctx) {
         const fg_ctx * pctx = (const fg_ctx *) bar->tap_ctx;
-        prune_tau = pctx->moe_prune_tau;
-        prune_min_k = pctx->moe_prune_min_k;
+        const int il = bar->layer_idx;
+        const int n_layers = (pctx->m && pctx->m->shape.layers > 0) ? (int) pctx->m->shape.layers : (int) N_LAYER;
+        const bool is_edge = (il >= 0) &&
+            ((pctx->moe_prune_edge_first > 0 && il < pctx->moe_prune_edge_first) ||
+             (pctx->moe_prune_edge_last > 0 && il >= n_layers - pctx->moe_prune_edge_last));
+        if (!is_edge) {
+            prune_tau = pctx->moe_prune_tau;
+            prune_tau_solo = pctx->moe_prune_tau_solo;
+            prune_min_k = pctx->moe_prune_min_k;
+        }
     }
+
+    auto apply_batch_singleton_prune = [&]() {
+        if (!(nt >= 2 && prune_tau_solo > 0.0f)) return;
+        bar->wait(ith, nth);
+        if (ith != 0) return;
+        uint8_t freq[N_EXPERT];
+        std::memset(freq, 0, (size_t) n_exp);
+        for (int64_t t = 0; t < nt; ++t) {
+            const int32_t * sel_t = ids + t * n_used;
+            for (int64_t j = 0; j < n_used; ++j) {
+                const int32_t e = sel_t[j];
+                if (e >= 0 && e < n_exp && freq[e] < 255) freq[e]++;
+            }
+        }
+        const int64_t k_floor = (prune_min_k > 0) ? std::min<int64_t>(prune_min_k, 3) : 3;
+        for (int64_t t = 0; t < nt; ++t) {
+            int32_t * sel_t = ids + t * n_used;
+            float   * wn_t  = wout + t * n_used;
+            int64_t active = 0;
+            for (int64_t j = 0; j < n_used; ++j) {
+                if (sel_t[j] >= 0) ++active;
+            }
+            if (active <= k_floor) continue;
+            bool changed = false;
+            // Keep slot 0 active (top-1 expert); keep shared experts (freq >= 2 -> 0 MB extra DRAM);
+            // prune singleton tail experts (freq == 1 && wn < prune_tau_solo) down to k_floor.
+            for (int64_t j = n_used - 1; j >= 1 && active > k_floor; --j) {
+                const int32_t e = sel_t[j];
+                if (e < 0) continue;
+                if (freq[e] == 1 && wn_t[j] < prune_tau_solo) {
+                    sel_t[j] = -1;
+                    wn_t[j] = 0.0f;
+                    --active;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                double s = 0.0;
+                for (int64_t j = 0; j < n_used; ++j) {
+                    if (sel_t[j] >= 0) s += (double) wn_t[j];
+                }
+                const float fs = (float) s;
+                const float lo = 6.103515625e-5f;
+                float c = fs < INFINITY ? fs : INFINITY;
+                c = c > lo ? c : lo;
+                for (int64_t j = 0; j < n_used; ++j) {
+                    if (sel_t[j] >= 0) wn_t[j] = wn_t[j] / c;
+                }
+            }
+        }
+    };
 
     // S0 + S1: 2D-tiled 6x8 outer-product exact FP32 NEON SGEMM when weights are F32 and nt >= 16 (prefill),
     // with 4x4 fallback for 9 <= nt < 16 or n_exp % 8 != 0.
@@ -687,6 +748,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used,
                                    prune_tau, prune_min_k);
         }
+        apply_batch_singleton_prune();
         return;
     }
 #endif
@@ -713,6 +775,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used,
                                prune_tau, prune_min_k);
     }
+    apply_batch_singleton_prune();
 }
 
 // Views of the router output (caller side). nt = number of tokens.

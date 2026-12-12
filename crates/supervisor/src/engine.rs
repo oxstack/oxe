@@ -165,6 +165,15 @@ fn connect(url: &Url, timeout_ms: u64, cancel: &CancelToken) -> Result<TcpStream
         return Err(aborted());
     }
     let timeout = Duration::from_millis(timeout_ms.max(1));
+    // Fast path for numeric loopback endpoints: avoid spawning a throwaway OS thread and
+    // DNS lookup when connecting directly to `127.0.0.1` / `::1`.
+    if let Ok(ip) = url.host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            let addr = std::net::SocketAddr::new(ip, url.port);
+            return TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| map_connect_err(url, &e));
+        }
+    }
     let (tx, rx) = mpsc::channel();
     let (host, port) = (url.host.clone(), url.port);
     thread::Builder::new()

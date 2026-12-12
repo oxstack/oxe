@@ -19,8 +19,10 @@ pub struct Session {
     /// generation_prompt + the text fed so far (what the parser runs on)
     full: String,
     msg: ChatMsg,
-    /// the last partial parse's raw result and tail (incremental path, see `parser::parse_step`)
-    last: Option<(ChatMsg, parser::Tail)>,
+    /// active incremental tail state (no cloned ChatMsg; synced with `self.msg`)
+    tail: Option<parser::Tail>,
+    /// precomputed content-end delimiters for `cfg` (avoids per-token Vec<String> allocs)
+    content_ends: Vec<String>,
     /// false: re-parse the whole text every step (reference behaviour, for tests)
     pub incremental: bool,
     /// steps served by the incremental path / by a full parse
@@ -37,12 +39,14 @@ impl Session {
         gen_id: Box<dyn FnMut() -> String + Send>,
     ) -> Session {
         let full = generation_prompt.clone();
+        let content_ends = parser::content_ends(&cfg);
         Session {
             cfg,
             generation_prompt,
             full,
             msg: ChatMsg::default(),
-            last: None,
+            tail: None,
+            content_ends,
             incremental: true,
             n_incremental: 0,
             n_full: 0,
@@ -59,27 +63,46 @@ impl Session {
     pub fn feed(&mut self, chunk: &str, is_final: bool) -> Result<Vec<MsgDiff>, String> {
         self.full.push_str(chunk);
         let partial = !is_final;
-        // incremental path: extend the open string of the last parse when the new text stays
-        // inside it (identical to a full parse, see parser::parse_step)
-        let step = match (&self.last, partial && self.incremental) {
-            (Some((prev, tail)), true) => parser::parse_step(&self.cfg, &self.full, tail, prev),
-            _ => None,
-        };
-        let (mut new, complete) = match step {
-            Some((m, t, c)) => {
-                self.n_incremental += 1;
-                self.last = Some((m.clone(), t));
-                (m, c)
+        // O(delta_len) incremental fast path: extend the open reasoning/content string in place
+        // with zero full-buffer clones and zero O(N) byte comparisons.
+        if partial && self.incremental {
+            if let Some(ref mut tail) = self.tail {
+                if let Some(delta) =
+                    parser::parse_step_in_place(&self.cfg, &self.full, tail, &self.content_ends)
+                {
+                    self.n_incremental += 1;
+                    return Ok(match delta {
+                        parser::StepDelta::Reasoning(d) => {
+                            self.msg.reasoning_content.push_str(d);
+                            vec![MsgDiff {
+                                reasoning_content_delta: d.to_string(),
+                                ..Default::default()
+                            }]
+                        }
+                        parser::StepDelta::Content(d) => {
+                            self.msg.content.push_str(d);
+                            vec![MsgDiff {
+                                content_delta: d.to_string(),
+                                ..Default::default()
+                            }]
+                        }
+                        parser::StepDelta::None => Vec::new(),
+                    });
+                }
             }
-            None => {
-                self.n_full += 1;
-                self.last = None;
-                let (m, t, c) =
-                    parser::parse_full(&self.cfg, &self.full, partial).map_err(|e| e.0)?;
-                self.last = t.map(|t| (m.clone(), t));
-                (m, c)
-            }
-        };
+        }
+
+        // Full parse fallback: tag boundaries, tool-call state transitions, final parse, or
+        // `incremental == false`.
+        self.n_full += 1;
+        self.tail = None;
+        let (mut new, t, complete) = parser::parse_full_with_delims(
+            &self.cfg,
+            &self.full,
+            partial,
+            Some(&self.content_ends),
+        )
+        .map_err(|e| e.0)?;
         // Stream a tool call only once it is complete. A partial parse's last call can vanish or
         // change when more text arrives (the model writes a parameter the grammar rejects, a
         // truncated stream): llama-server then fails the stream with "Invalid diff: now finding
@@ -87,6 +110,9 @@ impl Session {
         // never change, so the streamed message only grows; the final parse adds the rest.
         new.tool_calls.truncate(complete);
         if new.is_empty() {
+            if self.msg.is_empty() {
+                self.tail = t;
+            }
             return Ok(Vec::new());
         }
         let g = &mut self.gen_id;
@@ -94,6 +120,7 @@ impl Session {
         match compute_diffs(&self.msg, &new) {
             Ok(d) => {
                 self.msg = new;
+                self.tail = t;
                 Ok(d)
             }
             // not expected any more (the visible message only grows); never fail the stream:

@@ -242,7 +242,7 @@ static inline uint32_t hc_w8_chunk(uint32_t ntiles) {
     return c;
 }
 
-static void hc_w8_deq_worker(void *arg, uint32_t tid, uint32_t nw) {
+static __attribute__((noinline)) void hc_w8_deq_worker(void *arg, uint32_t tid, uint32_t nw) {
     (void)tid;
     (void)nw;
     struct hc_w8_deq_job *j = (struct hc_w8_deq_job *)arg;
@@ -266,7 +266,7 @@ struct hc_silu_job {
     uint32_t total_nw;
 };
 
-static void hc_silu_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
+static __attribute__((noinline)) void hc_silu_worker(void *arg, uint32_t tid, uint32_t nw_pool) {
     const struct hc_silu_job *j = (const struct hc_silu_job *)arg;
     const uint32_t nw = j->total_nw ? j->total_nw : nw_pool;
     const uint32_t start = (j->n_vecs * tid) / nw;
@@ -304,7 +304,7 @@ struct hc_pregated_step_job {
     atomic_uint deq_next;
 };
 
-static void hc_pregated_step_worker(void *arg, uint32_t tid, uint32_t nw) {
+static __attribute__((noinline)) void hc_pregated_step_worker(void *arg, uint32_t tid, uint32_t nw) {
     (void)tid;
     (void)nw;
     struct hc_pregated_step_job *j = (struct hc_pregated_step_job *)arg;
@@ -412,7 +412,7 @@ static int hc_run_w8_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             }
             oxn_hvx_pool_wait(pool);
         } else {
-            oxn_w8_dequant_tiles(job.dst, job.src, job.ntiles);
+            hc_w8_deq_worker(&job, 0, 1);
             asm volatile("syncht" ::: "memory");
         }
         st->deq_pcycles += hc_cycles() - d0;
@@ -455,7 +455,7 @@ static int hc_run_w8_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                 oxn_hvx_pool_submit(pool, hc_w8_deq_worker, &job);
             } else {
                 const uint64_t d0 = hc_cycles();
-                oxn_w8_dequant_tiles(job.dst, job.src, job.ntiles);
+                hc_w8_deq_worker(&job, 0, 1);
                 asm volatile("syncht" ::: "memory");
                 st->deq_pcycles += hc_cycles() - d0;
             }
@@ -619,7 +619,7 @@ static int hc_run_w8_pregated_stage3(dma_queue *dq, uint32_t *pushed, uint32_t *
             }
             oxn_hvx_pool_wait(pool);
         } else {
-            oxn_w8_dequant_tiles(job.wbuf, job.sbuf, job.n_deq_tiles);
+            hc_pregated_step_worker(&job, 0, 1);
             asm volatile("syncht" ::: "memory");
         }
         st->deq_pcycles += hc_cycles() - t0;
@@ -997,10 +997,10 @@ int oxn_hc_chain_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     st->vtcm_used = used1 > used3 ? used1 : used3;
     if (st->vtcm_used > vtcm_bytes) return OXN_GEMM_EVTCM;
 
-    /* Populate HMX identity scales (fp16 1.0, bias 0.0) once */
+    /* Populate HMX column scales (fp16 1/64 matching 64x W8 HVX boost, bias 0.0) once */
     {
         volatile uint32_t *s32 = (volatile uint32_t *)scales;
-        for (int i = 0; i < 32; i++) s32[i] = 0x00003c00u;
+        for (int i = 0; i < 32; i++) s32[i] = OXN_HMX_W_INV_SCALE;
         for (int i = 32; i < 64; i++) s32[i] = 0;
         asm volatile("syncht" ::: "memory");
     }

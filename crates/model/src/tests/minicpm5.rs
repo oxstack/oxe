@@ -1157,13 +1157,7 @@ fn minicpm5_pfg_kq_f32_matches_tiled_f32_and_avoids_overflow() {
         kv8_eng.attn_fused(),
         "minicpm5_moe + KvType::KV8 should enable single-pass fattn_q8 by default"
     );
-    assert_eq!(
-        kv8_eng.attn_fused_min_kv(),
-        (
-            crate::engine::ATTN_FUSED_MIN_KV,
-            crate::engine::ATTN_FUSED_MIN_KV
-        )
-    );
+    assert_eq!(kv8_eng.attn_fused_min_kv(), (1024, 1024));
     std::fs::remove_dir_all(&dir).ok();
 }
 
