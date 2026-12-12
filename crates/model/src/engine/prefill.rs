@@ -1348,7 +1348,7 @@ pub(crate) fn single_batch_vk_split(
     }
 }
 
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(feature = "npu-prefill")]
 #[inline]
 fn parse_dual_permille_env(key: &str) -> Option<usize> {
     std::env::var(key)
@@ -1415,7 +1415,7 @@ pub(crate) fn dual_ub_gpu_token_split_with_override(
 /// `uB` attention exceeds `uA FFN` time. Supports `OXE_VK_DUAL_UB_PERMILLE` (`0..=1000`).
 /// Returns `None` for full-GPU (`q_gpu_b = n_b`), `Some(0)` for full-CPU override, or
 /// `Some(q_gpu_b)` with `0 < q_gpu_b < n_b`.
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(feature = "npu-prefill")]
 #[inline]
 pub(crate) fn dual_ub_gpu_token_split(
     n_b: usize,
@@ -1650,7 +1650,7 @@ pub(crate) fn dual_ua_gpu_token_split_with_override(
 /// `[q_gpu_a..n_a)` on Oryon CPU). Supports `OXE_VK_DUAL_UA_PERMILLE` (`0..=1000`).
 /// Returns `None` for full-GPU (`q_gpu_a = n_a`), `Some(0)` for full-CPU override, or
 /// `Some(q_gpu_a)` with `0 < q_gpu_a < n_a`.
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(feature = "npu-prefill")]
 #[inline]
 pub(crate) fn dual_ua_gpu_token_split(
     n_a: usize,

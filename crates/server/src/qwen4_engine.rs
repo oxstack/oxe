@@ -2426,6 +2426,21 @@ pub struct Qwen4Snapshot {
     toks: Vec<u32>,
 }
 
+fn format_qwen4_arith_id(
+    npu_mode: Option<&str>,
+    gpu_mode: Option<&str>,
+    kv_v_q4: bool,
+    qsa_attn_id: &str,
+) -> String {
+    let npu_tag = npu_mode.unwrap_or("none");
+    let gpu_tag = gpu_mode.unwrap_or("none");
+    format!(
+        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}",
+        std::env::consts::ARCH,
+        usize::from(kv_v_q4),
+    )
+}
+
 pub struct Qwen4Engine {
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
@@ -3014,13 +3029,14 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
-        let npu_tag = effective_npu_mode.unwrap_or("none");
-        let gpu_tag = gpu_mode.unwrap_or("none");
-        let arith_id = format!(
-            "qwen4-seg-v1 arch={} npu={npu_tag} gpu={gpu_tag} kv_v_q4={}",
-            std::env::consts::ARCH,
-            usize::from(kv_v_q4),
+        #[cfg(feature = "flash-npu")]
+        let qsa_attn_tag = npu.as_deref().map_or(
+            "qsa-off",
+            qwen4exp::npu_prefill::Qwen4NpuPrefill::qsa_attn_identity,
         );
+        #[cfg(not(feature = "flash-npu"))]
+        let qsa_attn_tag = "qsa-off";
+        let arith_id = format_qwen4_arith_id(effective_npu_mode, gpu_mode, kv_v_q4, qsa_attn_tag);
         if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
             eprintln!(
@@ -7965,5 +7981,22 @@ mod tests {
             true_tps_u,
             sel_u.len
         );
+    }
+
+    #[test]
+    fn v0515_qwen4_arith_id_distinguishes_qsa_attn_profile() {
+        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2");
+        let id_qsa_off = format_qwen4_arith_id(Some("device"), None, false, "qsa-off");
+        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off");
+        assert_ne!(
+            id_qsa_on, id_qsa_off,
+            "Qwen4Engine::arith_id must differ between Wave 10B QSA-active and QSA-off/fallback"
+        );
+        assert_ne!(
+            id_qsa_off, id_npu_off,
+            "Qwen4Engine::arith_id must still distinguish NPU-enabled vs NPU-disabled"
+        );
+        assert!(id_qsa_on.contains("qsa=qsa-v2"), "{id_qsa_on}");
+        assert!(id_qsa_off.contains("qsa=qsa-off"), "{id_qsa_off}");
     }
 }

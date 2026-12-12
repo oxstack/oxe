@@ -529,6 +529,9 @@ impl Backend for BoundedBackend {
     fn supports_w8a8(&mut self) -> bool {
         self.inner.supports_w8a8()
     }
+    fn supports_w8a8_swiglu(&mut self) -> bool {
+        self.inner.supports_w8a8_swiglu()
+    }
     fn supports_hc_out_act(&mut self) -> bool {
         self.inner.supports_hc_out_act()
     }
@@ -2847,7 +2850,6 @@ struct AsyncSlot {
 /// Check that `(gate_up, down)` satisfy every `NpuCtx::run_swiglu_and_down` shape/session/blob rule.
 fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear) -> bool {
     if gate_up.session != down.session
-        || gate_up.dense_fmt().is_w8a8()
         || gate_up.k != gate_up.kc
         || gate_up.o != 2 * down.k
         || gate_up.o == 0
@@ -2862,18 +2864,81 @@ fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear) -> bool {
         return false;
     }
     let chunk_nt = ((2 * down.kc) / 32) as u32;
+    let is_w8a8 = gate_up.dense_fmt().is_w8a8();
     for c in 0..nchunks {
         let ot_start = (c as u32) * chunk_nt;
         let ot_end = ot_start + chunk_nt;
-        if !gate_up
-            .blobs
-            .iter()
-            .any(|b| b.chunk == 0 && b.ot0 <= ot_start && b.ot0 + b.nt >= ot_end)
-        {
+        let ok = if is_w8a8 {
+            // W8A8 records are K-block-outer (`[K/k_blk][b.nt]`), so each down K-chunk must match
+            // an exact W8A8 blob boundary.
+            gate_up
+                .blobs
+                .iter()
+                .any(|b| b.chunk == 0 && b.ot0 == ot_start && b.nt == chunk_nt)
+        } else {
+            gate_up
+                .blobs
+                .iter()
+                .any(|b| b.chunk == 0 && b.ot0 <= ot_start && b.ot0 + b.nt >= ot_end)
+        };
+        if !ok {
             return false;
         }
     }
     true
+}
+
+/// Pick the largest valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint
+/// fits `vtcm_bytes`. When FWHT-64 rotation is enabled, prefers larger K-blocks (`2048`/`1792`/
+/// `1024`) for 64-wide HVX combine efficiency (up to 13.88 TOPS on Nanbeige/MiniCPM5) while
+/// falling back cleanly to `cfg.k_blk` (default `512`).
+fn pick_w8a8_k_blk(
+    k: usize,
+    kc: usize,
+    cfg: oxn::wfmt::W8a8Config,
+    vtcm_bytes: usize,
+    swiglu: bool,
+) -> Option<u32> {
+    if k == 0 || kc == 0 {
+        return None;
+    }
+    let mut flags = oxn::W8A8_F_X_TILES;
+    if cfg.fwht64 {
+        flags |= oxn::W8A8_F_FWHT64;
+    }
+    if cfg.two_pass {
+        flags |= oxn::W8A8_F_2PASS;
+    }
+    if swiglu {
+        flags |= oxn::W8A8_F_SWIGLU;
+    } else {
+        flags |= oxn::W8A8_F_YCOL;
+    }
+    let mut cands = [0u32; 4];
+    let n_cands = if cfg.fwht64 {
+        cands[0] = 2048;
+        cands[1] = 1792;
+        cands[2] = 1024;
+        cands[3] = cfg.k_blk;
+        4
+    } else {
+        cands[0] = cfg.k_blk;
+        1
+    };
+    for &kb in &cands[..n_cands] {
+        if kb == 0
+            || kb % 64 != 0
+            || kb > oxn::W8A8_MAX_K_BLK
+            || k % kb as usize != 0
+            || kc % kb as usize != 0
+        {
+            continue;
+        }
+        if vtcm_bytes >= oxn::w8a8_vtcm_min(kc as u32, kb, flags) {
+            return Some(kb);
+        }
+    }
+    None
 }
 
 /// Minimum VTCM bytes required by `OXN_GF_SWIGLU` (mirrors `oxn_gemm_vtcm_min_flags` in `oxn_check.h`).
@@ -3500,7 +3565,12 @@ impl Prefill {
         let native_quant_ok =
             cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
         let batch_supported = ctx.supports_batch();
-        let swiglu_supported = !w8a8_active && batch_supported && ctx.supports_gemm_swiglu();
+        let swiglu_supported = batch_supported
+            && if w8a8_active {
+                ctx.supports_w8a8_swiglu()
+            } else {
+                ctx.supports_gemm_swiglu()
+            };
         let attn_supported = ctx.supports_attn();
         let attn_v2_supported = attn_supported && ctx.supports_attn_v2();
         let attn_mode = NpuAttnMode::from_env();
@@ -3789,55 +3859,93 @@ impl Prefill {
                 } else {
                     None
                 };
-                // W9-3: Interleave `[g_j, u_j]` 32-row tile pairs at load time (zero duplicate
-                // weight copies!) whenever `OXN_GF_SWIGLU` + `run_swiglu_and_down` statically
-                // qualify, aligning multi-slab splits to `chunk_nt` so even `W8`/`Q8_0` blocks
-                // satisfy `swiglu_down_blobs_ok`.
+                // W9-3 / Wave 11B: Interleave `[g_j, u_j]` 32-row tile pairs at load time (zero
+                // duplicate weight copies!) whenever `OXN_GF_SWIGLU` (or Wave 11B `OXN_W8A8_F_SWIGLU`)
+                // + `run_swiglu_and_down` statically qualify, aligning multi-slab splits to `chunk_nt`
+                // so even `W8`/`Q8_0`/`W8A8` blocks satisfy `swiglu_down_blobs_ok`.
+                let gu_kc = kc_for_limit(wa.k, kc_max);
+                let gu_w8a8_swiglu_k_blk = if w8a8_active && swiglu_supported && down_tid.is_some()
+                {
+                    pick_w8a8_k_blk(wa.k, gu_kc, w8a8_cfg, vtcm_bytes, true)
+                } else {
+                    None
+                };
+                let gu_w8a8_plain_k_blk = if w8a8_active {
+                    pick_w8a8_k_blk(wa.k, gu_kc, w8a8_cfg, vtcm_bytes, false)
+                } else {
+                    None
+                };
                 let (use_swiglu_interleave, part_align_nt, down_ptr) = if swiglu_supported {
                     if let Some(d_id) = down_tid {
                         let wd = ws.get(d_id);
-                        let gu_fmt =
-                            native_pair.unwrap_or_else(|| oxn::wfmt::DenseWFmt::from(cfg.weights));
-                        let gu_kc = kc_for_limit(wa.k, kc_max);
-                        let dn_kc = kc_for_limit(wd.k, kc_max);
-                        let shape_ok = wd.n_expert == 1
-                            && !wd.is_f32()
-                            && wa.rows == wb.rows
-                            && wa.rows == wd.k
-                            && wa.rows > 0
-                            && wa.rows.is_multiple_of(32)
-                            && wa.k > 0
-                            && wa.k.is_multiple_of(32)
-                            && wd.rows > 0
-                            && wd.rows.is_multiple_of(32)
-                            && gu_kc == wa.k
-                            && dn_kc > 0
-                            && wd.k.is_multiple_of(dn_kc)
-                            && vtcm_bytes >= swiglu_gemm_vtcm_min(wa.k);
-                        if shape_ok {
-                            let gu_strip = gu_fmt.strip_bytes(wa.k);
-                            let gu_ntile_o = (wa.rows + wb.rows) / 32;
-                            let gu_nt_max = max_blob
-                                .checked_div(gu_strip)
-                                .map_or(0, |v| v.min(gu_ntile_o));
-                            let dn_nchunks = wd.k / dn_kc;
-                            let chunk_nt = (2 * dn_kc) / 32;
-                            let gu_nt_step = if gu_nt_max < gu_ntile_o
-                                && chunk_nt > 0
-                                && gu_nt_max >= chunk_nt
-                            {
-                                (gu_nt_max / chunk_nt) * chunk_nt
+                        let gu_fmt = if let Some(nf) = native_pair {
+                            Some(nf)
+                        } else if let Some(k_blk) = gu_w8a8_swiglu_k_blk {
+                            Some(oxn::wfmt::DenseWFmt::W8A8 {
+                                k_blk,
+                                fwht64: w8a8_cfg.fwht64,
+                                two_pass: w8a8_cfg.two_pass,
+                            })
+                        } else if !w8a8_active {
+                            Some(oxn::wfmt::DenseWFmt::from(cfg.weights))
+                        } else {
+                            None
+                        };
+                        if let Some(gu_fmt) = gu_fmt {
+                            let dn_kc = kc_for_limit(wd.k, kc_max);
+                            let vtcm_ok = if gu_fmt.is_w8a8() {
+                                // Already validated by `pick_w8a8_k_blk(..., true)`.
+                                true
                             } else {
-                                gu_nt_max
+                                vtcm_bytes >= swiglu_gemm_vtcm_min(wa.k)
                             };
-                            let blobs_aligned = gu_nt_step > 0
-                                && (0..dn_nchunks).all(|c| {
-                                    let ot0 = c * chunk_nt;
-                                    let ot1 = ot0 + chunk_nt - 1;
-                                    ot0 / gu_nt_step == ot1 / gu_nt_step
-                                });
-                            if blobs_aligned {
-                                (true, chunk_nt.max(1), Some(wd.ptr))
+                            let shape_ok = wd.n_expert == 1
+                                && !wd.is_f32()
+                                && wa.rows == wb.rows
+                                && wa.rows == wd.k
+                                && wa.rows > 0
+                                && wa.rows.is_multiple_of(32)
+                                && wa.k > 0
+                                && wa.k.is_multiple_of(32)
+                                && wd.rows > 0
+                                && wd.rows.is_multiple_of(32)
+                                && gu_kc == wa.k
+                                && dn_kc > 0
+                                && wd.k.is_multiple_of(dn_kc)
+                                && vtcm_ok;
+                            if shape_ok {
+                                let gu_strip = gu_fmt.strip_bytes(wa.k);
+                                let gu_ntile_o = (wa.rows + wb.rows) / 32;
+                                let gu_nt_max = max_blob
+                                    .checked_div(gu_strip)
+                                    .map_or(0, |v| v.min(gu_ntile_o));
+                                let dn_nchunks = wd.k / dn_kc;
+                                let chunk_nt = (2 * dn_kc) / 32;
+                                let gu_nt_step = if gu_nt_max < gu_ntile_o
+                                    && chunk_nt > 0
+                                    && gu_nt_max >= chunk_nt
+                                {
+                                    (gu_nt_max / chunk_nt) * chunk_nt
+                                } else {
+                                    gu_nt_max
+                                };
+                                let blobs_aligned = if gu_fmt.is_w8a8() {
+                                    // `NpuCtx::run_swiglu_and_down` requires exact W8A8 blob
+                                    // boundaries (`b.ot0 == c * chunk_nt && b.nt == chunk_nt`).
+                                    gu_nt_step == chunk_nt
+                                } else {
+                                    gu_nt_step > 0
+                                        && (0..dn_nchunks).all(|c| {
+                                            let ot0 = c * chunk_nt;
+                                            let ot1 = ot0 + chunk_nt - 1;
+                                            ot0 / gu_nt_step == ot1 / gu_nt_step
+                                        })
+                                };
+                                if blobs_aligned {
+                                    (true, chunk_nt.max(1), Some(wd.ptr))
+                                } else {
+                                    (false, 1, None)
+                                }
                             } else {
                                 (false, 1, None)
                             }
@@ -3853,13 +3961,18 @@ impl Prefill {
                 let fmt = if let Some(nf) = native_pair {
                     nf
                 } else if use_swiglu_interleave {
-                    oxn::wfmt::DenseWFmt::from(cfg.weights)
-                } else if w8a8_active
-                    && wa.k % w8a8_cfg.k_blk as usize == 0
-                    && kc_for_limit(wa.k, kc_max) % w8a8_cfg.k_blk as usize == 0
-                {
+                    if let Some(k_blk) = gu_w8a8_swiglu_k_blk {
+                        oxn::wfmt::DenseWFmt::W8A8 {
+                            k_blk,
+                            fwht64: w8a8_cfg.fwht64,
+                            two_pass: w8a8_cfg.two_pass,
+                        }
+                    } else {
+                        oxn::wfmt::DenseWFmt::from(cfg.weights)
+                    }
+                } else if let Some(k_blk) = gu_w8a8_plain_k_blk {
                     oxn::wfmt::DenseWFmt::W8A8 {
-                        k_blk: w8a8_cfg.k_blk,
+                        k_blk,
                         fwht64: w8a8_cfg.fwht64,
                         two_pass: w8a8_cfg.two_pass,
                     }
@@ -3901,12 +4014,13 @@ impl Prefill {
                 };
                 let fmt = if let Some(nf) = native_fmt {
                     nf
-                } else if w8a8_active
-                    && w.k % w8a8_cfg.k_blk as usize == 0
-                    && kc_for_limit(w.k, kc_max) % w8a8_cfg.k_blk as usize == 0
-                {
+                } else if let Some(k_blk) = if w8a8_active {
+                    pick_w8a8_k_blk(w.k, kc_for_limit(w.k, kc_max), w8a8_cfg, vtcm_bytes, false)
+                } else {
+                    None
+                } {
                     oxn::wfmt::DenseWFmt::W8A8 {
-                        k_blk: w8a8_cfg.k_blk,
+                        k_blk,
                         fwht64: w8a8_cfg.fwht64,
                         two_pass: w8a8_cfg.two_pass,
                     }
@@ -3990,24 +4104,46 @@ impl Prefill {
                         gate: GgufRows::new(ta, g.tensor_data(ta))?,
                         up: GgufRows::new(tb, g.tensor_data(tb))?,
                     };
-                    ctx.add_linear_rows_w8_on_session_aligned(
-                        &fused_name,
-                        &rows,
-                        pref,
-                        part_align_nt,
-                    )?
+                    if let oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64,
+                        two_pass,
+                    } = fp.fmt
+                    {
+                        ctx.add_linear_w8a8_rows_on_session_aligned(
+                            &fused_name,
+                            &rows,
+                            k_blk,
+                            fwht64,
+                            two_pass,
+                            pref,
+                            part_align_nt,
+                        )?
+                    } else {
+                        ctx.add_linear_rows_w8_on_session_aligned(
+                            &fused_name,
+                            &rows,
+                            pref,
+                            part_align_nt,
+                        )?
+                    }
                 } else {
                     let rows = ConcatWeightRows {
                         a: GgufRows::new(ta, g.tensor_data(ta))?,
                         b: GgufRows::new(tb, g.tensor_data(tb))?,
                     };
-                    if w8a8_active && wa.k % w8a8_cfg.k_blk as usize == 0 {
+                    if let oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64,
+                        two_pass,
+                    } = fp.fmt
+                    {
                         ctx.add_linear_w8a8_rows_on_session(
                             &fused_name,
                             &rows,
-                            w8a8_cfg.k_blk,
-                            w8a8_cfg.fwht64,
-                            w8a8_cfg.two_pass,
+                            k_blk,
+                            fwht64,
+                            two_pass,
                             pref,
                         )?
                     } else {
@@ -4064,14 +4200,14 @@ impl Prefill {
                     res
                 } else {
                     let rows = GgufRows::new(t, g.tensor_data(t))?;
-                    if w8a8_active && w.k % w8a8_cfg.k_blk as usize == 0 {
+                    if let oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64,
+                        two_pass,
+                    } = sp.fmt
+                    {
                         ctx.add_linear_w8a8_rows_on_session(
-                            &t.name,
-                            &rows,
-                            w8a8_cfg.k_blk,
-                            w8a8_cfg.fwht64,
-                            w8a8_cfg.two_pass,
-                            pref,
+                            &t.name, &rows, k_blk, fwht64, two_pass, pref,
                         )?
                     } else {
                         ctx.add_linear_rows_on_session(&t.name, &rows, pref)?
@@ -5167,9 +5303,20 @@ impl Prefill {
                     skipped,
                     reserved_dma_bytes: reserved_pd,
                     occupied_weight_bytes: s.weights_bytes,
-                    weights_fmt: match cfg.weights {
-                        WFmt::W8 => "w8".into(),
-                        WFmt::Fp16 => "fp16".into(),
+                    weights_fmt: if w8a8_active {
+                        let pass = if w8a8_cfg.two_pass { "2p" } else { "3p" };
+                        let rot = if w8a8_cfg.fwht64 { "" } else { "-nofwht" };
+                        let sw = if swiglu_supported && swiglu_ffns > 0 {
+                            "-swiglu"
+                        } else {
+                            ""
+                        };
+                        format!("w8a8-{pass}{rot}{sw}")
+                    } else {
+                        match cfg.weights {
+                            WFmt::W8 => "w8".into(),
+                            WFmt::Fp16 => "fp16".into(),
+                        }
                     },
                     pd_used_slots: used_slots,
                     moe_enabled: moe.is_some() || any_dense_q6k,
@@ -14153,6 +14300,239 @@ mod tests {
             assert_eq!(st.attn_calls, 4);
             assert_eq!(st.attn_kv_q8_calls, 0);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0515_wave11b_w8a8_swiglu_down_dualpipe_parity() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 1. Verify optimal larger Wave 11B `k_blk` selection (1024/1792/2048 when FWHT-64 is on,
+        //    512 when `nofwht`, and clean VTCM step-down on 1 MiB VTCM).
+        let safe_auto = oxn::wfmt::W8a8Config::safe_auto();
+        assert_eq!(
+            pick_w8a8_k_blk(3072, 3072, safe_auto, 8 << 20, true),
+            Some(1024)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(10752, 10752, safe_auto, 8 << 20, false),
+            Some(1792)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(6144, 6144, safe_auto, 8 << 20, false),
+            Some(2048)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, safe_auto, 8 << 20, true),
+            Some(2048)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(8192, 8192, safe_auto, 8 << 20, false),
+            Some(2048)
+        );
+        let nofwht = oxn::wfmt::W8a8Config {
+            fwht64: false,
+            ..safe_auto
+        };
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, nofwht, 8 << 20, true),
+            Some(512)
+        );
+        // 1 MiB VTCM cannot fit `k_blk=2048` prep scratch (~1.16 MiB) -> steps down to 1024.
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, safe_auto, 1 << 20, true),
+            Some(1024)
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0515-w11b-w8a8-swiglu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_w11b_w8a8_swiglu.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 512u64, 8u64, 2u64, 64u64, 1024u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 256),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.u32(&format!("{a}.vocab_size"), vocab as u32);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 701);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 702);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 703);
+        for blk in 0..n_blocks {
+            let p = |s: &str| format!("blk.{blk}.{s}");
+            let s = 3100 * (blk + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            let ty = if blk == 0 {
+                GgmlType::Q8_0
+            } else {
+                GgmlType::Q6_K
+            };
+            w.tensor(&p("attn_q.weight"), &[e, aw], ty, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], ty, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], ty, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], ty, s + 4);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], ty, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], ty, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], ty, s + 8);
+        }
+        let small_d_q6 = [0x18u8, 0x10];
+        let small_d_q8 = [0x00u8, 0x14];
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d_q6);
+                }
+            } else if *ty == GgmlType::Q8_0 {
+                for blk in data.chunks_mut(34) {
+                    blk[0..2].copy_from_slice(&small_d_q8);
+                }
+            }
+        }
+        w.write(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..96).map(|i| ((i * 23 + 5) % 64) as u32).collect();
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 96).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        let _attn_g = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
+        let mk_eng = |caps: u32, w8a8_cfg: oxn::wfmt::W8a8Config, dual: bool| -> Engine<'_> {
+            let mut eng = Engine::new(plan, ws, ecfg.clone()).unwrap();
+            eng.set_dual_microbatch(Some(dual));
+            let be: Box<dyn oxn::Backend> =
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps));
+            TEST_W8A8_CFG.with(|c| c.set(Some(w8a8_cfg)));
+            let res = eng.enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            );
+            TEST_W8A8_CFG.with(|c| c.set(None));
+            res.unwrap();
+            eng
+        };
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb).max(1e-12)
+        };
+
+        // 2. Wave 11B `OXN_W8A8=auto` + `CAP_W8A8_SWIGLU` (Single-batch AND DualPipe):
+        let eng_w11b_single = mk_eng(oxn::CAPS_ALL, safe_auto, false);
+        let eng_w11b_dual = mk_eng(oxn::CAPS_ALL, safe_auto, true);
+        // 3. Fallback without `CAP_W8A8_SWIGLU` (unfused W8A8 GateUp -> CPU SwiGLU -> W8A8 Down):
+        let eng_w10b_dual = mk_eng(oxn::CAPS_ALL & !oxn::CAP_W8A8_SWIGLU, safe_auto, true);
+        // 4. Plain W8 (`OXN_W8A8=off`) for identity separation check:
+        let eng_w8 = mk_eng(
+            oxn::CAPS_ALL,
+            oxn::wfmt::W8a8Config {
+                mode: oxn::wfmt::W8a8Mode::Off,
+                ..safe_auto
+            },
+            true,
+        );
+
+        let st_w11b_pre = eng_w11b_dual.npu_prefill_stats().unwrap();
+        let st_w10b_pre = eng_w10b_dual.npu_prefill_stats().unwrap();
+        let st_w8_pre = eng_w8.npu_prefill_stats().unwrap();
+        assert_eq!(st_w11b_pre.weights_fmt, "w8a8-3p-swiglu");
+        assert_eq!(st_w10b_pre.weights_fmt, "w8a8-3p");
+        assert_eq!(st_w8_pre.weights_fmt, "w8");
+
+        let tok_s = eng_w11b_single.prefill(&pool, &toks, 96).unwrap();
+        let tok_d = eng_w11b_dual.prefill(&pool, &toks, 96).unwrap();
+        let tok_fb = eng_w10b_dual.prefill(&pool, &toks, 96).unwrap();
+
+        let st_s = eng_w11b_single.npu_prefill_stats().unwrap();
+        let st_d = eng_w11b_dual.npu_prefill_stats().unwrap();
+        let st_fb = eng_w10b_dual.npu_prefill_stats().unwrap();
+        assert!(st_s.first_error.is_none(), "{:?}", st_s.first_error);
+        assert!(st_d.first_error.is_none(), "{:?}", st_d.first_error);
+        assert!(st_fb.first_error.is_none(), "{:?}", st_fb.first_error);
+        // Chained single-ioctl `GateUp(W8A8+SwiGLU) -> Down(W8A8)` issues strictly fewer HMX calls
+        // than unfused `GateUp(W8A8) -> CPU SwiGLU -> Down(W8A8)` fallback!
+        assert!(
+            st_d.calls < st_fb.calls,
+            "Wave 11B W8A8+SwiGLU must issue fewer calls ({}) than unfused fallback ({})",
+            st_d.calls,
+            st_fb.calls
+        );
+
+        let cos_s = cos_sim(eng_w11b_single.logits(), &cpu_logits);
+        let cos_d = cos_sim(eng_w11b_dual.logits(), &cpu_logits);
+        let cos_fb = cos_sim(eng_w10b_dual.logits(), &cpu_logits);
+        assert_eq!(tok_s, cpu_tok, "W8A8+SwiGLU single top-1 mismatch vs CPU");
+        assert_eq!(tok_d, cpu_tok, "W8A8+SwiGLU DualPipe top-1 mismatch vs CPU");
+        assert_eq!(
+            tok_fb, cpu_tok,
+            "W8A8 fallback DualPipe top-1 mismatch vs CPU"
+        );
+        assert!(
+            cos_s >= 0.999,
+            "Wave 11B W8A8+SwiGLU single vs CPU cos={cos_s:.6} < 0.999"
+        );
+        assert!(
+            cos_d >= 0.999,
+            "Wave 11B W8A8+SwiGLU DualPipe vs CPU cos={cos_d:.6} < 0.999"
+        );
+        assert!(
+            cos_fb >= 0.999,
+            "Wave 11B W8A8 fallback DualPipe vs CPU cos={cos_fb:.6} < 0.999"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

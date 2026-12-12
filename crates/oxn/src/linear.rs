@@ -2076,6 +2076,30 @@ impl NpuCtx {
         two_pass: bool,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_w8a8_rows_on_session_aligned(
+            name,
+            rows,
+            k_blk,
+            fwht64,
+            two_pass,
+            preferred_session,
+            1,
+        )
+    }
+
+    /// Like [`Self::add_linear_w8a8_rows_on_session`], aligning multi-slab output splits to
+    /// `part_align_nt` 32-row tiles (used by Wave 11B `OXN_W8A8_F_SWIGLU` interleaved `gate+up`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_linear_w8a8_rows_on_session_aligned(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        k_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+        preferred_session: Option<usize>,
+        part_align_nt: usize,
+    ) -> Result<Option<NpuLinear>, String> {
         let (o, k) = rows.shape();
         if o == 0
             || k == 0
@@ -2103,7 +2127,7 @@ impl NpuCtx {
             k,
             fmt,
             preferred_session,
-            1,
+            part_align_nt.max(1),
             |dst, kc, chunk, ot0, threads, cpus| {
                 pack_w8a8_rows_blob(
                     dst,

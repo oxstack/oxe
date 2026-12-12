@@ -413,6 +413,27 @@ pub const fn w8a8_auto_shift(k_blk: u32) -> u32 {
     }
 }
 
+/// Minimum VTCM bytes required by `OXN_OP_GEMM_W8A8` (`oxn_w8a8_vtcm_min` in `oxn_w8a8.h`).
+#[inline]
+pub const fn w8a8_vtcm_min(k: u32, k_blk: u32, flags: u32) -> usize {
+    const fn au2048(v: usize) -> usize {
+        (v + 2047) & !2047
+    }
+    let nkt = (k / 32) as usize;
+    let nkb = (k / k_blk) as usize;
+    let rec = w8a8_kblk_col_bytes(k_blk);
+    let n_passes = if (flags & W8A8_F_2PASS) != 0 { 2 } else { 3 };
+    let c_min = if (flags & W8A8_F_SWIGLU) != 0 { 2 } else { 1 };
+    let fixed = 2048 + au2048(nkt * 2048) + au2048(nkb * 64 * 4);
+    let ov_prep = 2 * au2048(64 * k_blk as usize * 2) + au2048(64 * k_blk as usize * 4);
+    let ov_gemm = 2 * au2048(c_min * rec)
+        + 2 * au2048(c_min * 128)
+        + 2 * au2048(n_passes * c_min * 2048)
+        + au2048(c_min * 64 * 32 * 4)
+        + 2 * au2048(2 * 2048);
+    fixed + if ov_prep > ov_gemm { ov_prep } else { ov_gemm }
+}
+
 /// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
 pub const MAX_SLOTS: usize = 32;
 /// Maximum single buffer allocation size (`OXN_HOST_MAX_BYTES`).

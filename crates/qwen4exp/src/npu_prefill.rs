@@ -311,6 +311,9 @@ impl Backend for BoundedBackend {
     fn supports_w8a8(&mut self) -> bool {
         self.inner.supports_w8a8()
     }
+    fn supports_w8a8_swiglu(&mut self) -> bool {
+        self.inner.supports_w8a8_swiglu()
+    }
     fn supports_hc_out_act(&mut self) -> bool {
         self.inner.supports_hc_out_act()
     }
@@ -1322,6 +1325,27 @@ fn qsa_npu_attn_env_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Allocate per-session Wave 10B QSA `attn_kv` staging buffers (`8 -> 4 MiB` adaptive) while
+/// preserving 1 FastRPC slot of headroom (`oxn::MAX_SLOTS - 1`) whenever `batch_supported` is true
+/// so lazy `NpuCtx::batch_cmd_buf` allocations are never starved.
+fn try_alloc_qsa_attn_kv_bufs(
+    ctx: &NpuCtx,
+    pd_usage: &PdUsage,
+    batch_supported: bool,
+) -> Vec<Option<oxn::Buf>> {
+    let ns = ctx.sessions();
+    let slot_limit = oxn::MAX_SLOTS.saturating_sub(usize::from(batch_supported));
+    let mut bufs = vec![None; ns];
+    for (s, entry) in bufs.iter_mut().enumerate() {
+        if pd_usage.out_buf(s).is_some() && pd_usage.used_slots(s) < slot_limit {
+            if let Ok(buf) = ctx.alloc_aux_buf_adaptive(s, 8 << 20, 4 << 20) {
+                *entry = Some(buf);
+            }
+        }
+    }
+    bufs
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_QSA_NPU_ATTN_ENABLED: std::cell::Cell<Option<bool>> =
@@ -2096,20 +2120,15 @@ impl Qwen4NpuPrefill {
         // Wave 10B: Allocate 1 compact `attn_kv` staging slot per session (`8 -> 4 MiB` adaptive;
         // fits up to ~7,500 / ~3,800 tokens of Qwen4 `D=256, H_kv=2` `block_q8_0` K+V!) ONLY when
         // the loaded DSP skeleton advertises `OXN_CAP_ATTN_V2` and `OXE_NPU_ATTN != off`.
+        // Always reserve 1 FastRPC slot per session for lazy `NpuCtx::batch_cmd_buf` when
+        // `batch_supported` is true so QSA staging can never starve `OXN_OP_BATCH`.
         let attn_v2_supported = ctx.supports_attn() && ctx.supports_attn_v2();
         let attn_env_on = qsa_npu_attn_env_enabled();
-        let mut attn_kv_bufs: Vec<Option<oxn::Buf>> = vec![None; ns];
-        if attn_v2_supported && attn_env_on {
-            for (s, entry) in attn_kv_bufs.iter_mut().enumerate() {
-                if pd_usage.out_buf(s).is_some() && pd_usage.used_slots(s) < oxn::MAX_SLOTS {
-                    if let Ok(buf) = ctx.alloc_aux_buf_adaptive(s, 8 << 20, 4 << 20) {
-                        *entry = Some(buf);
-                    }
-                }
-            }
-            let n_kv_sess = attn_kv_bufs.iter().filter(|b| b.is_some()).count();
+        let attn_kv_bufs: Vec<Option<oxn::Buf>> = if attn_v2_supported && attn_env_on {
+            let bufs = try_alloc_qsa_attn_kv_bufs(&ctx, &pd_usage, batch_supported);
+            let n_kv_sess = bufs.iter().filter(|b| b.is_some()).count();
             if n_kv_sess > 0 {
-                let kv_mib: usize = attn_kv_bufs
+                let kv_mib: usize = bufs
                     .iter()
                     .filter_map(|b| b.as_ref().map(|x| x.len >> 20))
                     .sum();
@@ -2118,7 +2137,10 @@ impl Qwen4NpuPrefill {
                 );
                 register_qsa_npu_hook_once();
             }
-        }
+            bufs
+        } else {
+            vec![None; ns]
+        };
         let qsa_attn = QsaAttnState {
             v2_supported: attn_v2_supported,
             enabled: attn_v2_supported && attn_env_on && attn_kv_bufs.iter().any(Option::is_some),
@@ -2983,6 +3005,22 @@ impl Qwen4NpuPrefill {
         self.qsa_attn.enabled
             && !self.failed.load(Ordering::Acquire)
             && self.qsa_attn.kv_bufs.iter().any(Option::is_some)
+    }
+
+    /// True when Wave 10B `D=256` QSA HMX offload is allocated and active.
+    pub fn qsa_attn_active(&self) -> bool {
+        self.has_qsa_attn()
+    }
+
+    /// Stable arithmetic identity tag for QSA attention (`"qsa-v2"` when Wave 10B QSA `attn_kv`
+    /// is allocated & active, `"qsa-off"` otherwise), so persisted Qwen4 states never mix
+    /// `OXE_NPU_ATTN=off` / Wave 9-10A fallback with Wave 10B QSA HMX attention.
+    pub fn qsa_attn_identity(&self) -> &'static str {
+        if self.qsa_attn_active() {
+            "qsa-v2"
+        } else {
+            "qsa-off"
+        }
     }
 
     /// Total Wave 10B `D=256` QSA `OXN_OP_ATTN` calls executed.
@@ -10532,5 +10570,92 @@ mod tests {
         );
         async_slot.lock().unwrap().in_flight = false;
         assert_eq!(npu.attn_calls(), 0);
+        assert!(npu.qsa_attn_active());
+        assert_eq!(npu.qsa_attn_identity(), "qsa-v2");
+        assert!(!npu_10a.qsa_attn_active());
+        assert_eq!(npu_10a.qsa_attn_identity(), "qsa-off");
+    }
+
+    #[test]
+    fn v0515_wave10b_qwen4_qsa_attn_kv_preserves_batch_slot_headroom() {
+        let mk_ctx = || -> (NpuCtx, Arc<PdUsage>) {
+            let pd_usage = Arc::new(PdUsage::new(1));
+            let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+                inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+                usage: Arc::clone(&pd_usage),
+            });
+            let ctx = NpuCtx::new(
+                backend,
+                NpuConfig {
+                    budget_bytes: 64 << 20,
+                    kc_max: 0,
+                    ycol: true,
+                    pack_threads: 1,
+                    cpu_rows_pct: 0,
+                    weights: WFmt::W8,
+                    max_blob_bytes: 32 << 20,
+                    audit: false,
+                    act_bytes: 1 << 20,
+                    out_bytes: 1 << 20,
+                },
+            )
+            .unwrap();
+            (ctx, pd_usage)
+        };
+
+        // Case 1: Session already at `MAX_SLOTS - 1` with `batch_supported == true`:
+        // QSA `attn_kv` MUST skip cleanly so the final FastRPC slot stays reserved for
+        // lazy `NpuCtx::batch_cmd_buf`.
+        {
+            let (ctx, pd_usage) = mk_ctx();
+            while pd_usage.used_slots(0) < oxn::MAX_SLOTS - 1 {
+                ctx.alloc_aux_buf(0, 4096).unwrap();
+            }
+            assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS - 1);
+            let bufs = try_alloc_qsa_attn_kv_bufs(&ctx, &pd_usage, true);
+            assert!(
+                bufs[0].is_none(),
+                "QSA attn_kv must skip when used_slots == MAX_SLOTS - 1 and batch is supported"
+            );
+            assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS - 1);
+            // Lazy `OXN_OP_BATCH` command buffer must still succeed in the preserved final slot!
+            ctx.alloc_batch_cmd_buf(0)
+                .expect("batch_cmd_buf must succeed in preserved final FastRPC slot");
+            assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS);
+        }
+
+        // Case 2: Session at `MAX_SLOTS - 2` with `batch_supported == true`:
+        // QSA `attn_kv` allocates cleanly AND still leaves the final slot for `batch_cmd_buf`.
+        {
+            let (ctx, pd_usage) = mk_ctx();
+            while pd_usage.used_slots(0) < oxn::MAX_SLOTS - 2 {
+                ctx.alloc_aux_buf(0, 4096).unwrap();
+            }
+            assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS - 2);
+            let bufs = try_alloc_qsa_attn_kv_bufs(&ctx, &pd_usage, true);
+            assert!(
+                bufs[0].is_some(),
+                "QSA attn_kv must allocate when used_slots == MAX_SLOTS - 2"
+            );
+            assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS - 1);
+            ctx.alloc_batch_cmd_buf(0)
+                .expect("batch_cmd_buf must still fit after QSA attn_kv allocation");
+            assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS);
+        }
+
+        // Case 3: When `batch_supported == false`, no batch slot reservation is required so
+        // `used_slots == MAX_SLOTS - 1` can allocate `attn_kv` into the final slot.
+        {
+            let (ctx, pd_usage) = mk_ctx();
+            while pd_usage.used_slots(0) < oxn::MAX_SLOTS - 1 {
+                ctx.alloc_aux_buf(0, 4096).unwrap();
+            }
+            let bufs = try_alloc_qsa_attn_kv_bufs(&ctx, &pd_usage, false);
+            assert!(
+                bufs[0].is_some(),
+                "QSA attn_kv may use the last slot when batch_supported is false"
+            );
+            assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS);
+        }
     }
 }
