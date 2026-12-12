@@ -601,7 +601,6 @@ impl QuestSubPageIndex {
 pub struct QuestEngineIndex {
     layers: Vec<QuestSubPageIndex>,
     synced_pos: usize,
-    synced_gen: u64,
 }
 
 impl QuestEngineIndex {
@@ -611,7 +610,6 @@ impl QuestEngineIndex {
                 .map(|_| QuestSubPageIndex::new(nkv, hd, n_ctx))
                 .collect(),
             synced_pos: 0,
-            synced_gen: u64::MAX,
         }
     }
 
@@ -621,13 +619,14 @@ impl QuestEngineIndex {
     }
 
     #[inline]
-    pub fn is_synced(&self, pos: usize, kv_gen: u64) -> bool {
-        self.synced_pos == pos && self.synced_gen == kv_gen
+    pub fn synced_pos(&self) -> usize {
+        self.synced_pos
     }
 
-    /// Synchronize all attention layers against `kcache8` up to `pos` (incremental on steady-state
-    /// decode; full rebuild after `reset` / `read_kv_rows` / `restore_recurrent` when `kv_gen`
-    /// changes).
+    /// Synchronize all attention layers against `kcache8` up to `pos`, preserving the indexed
+    /// prefix strictly before `dirty_from` (`usize::MAX` when no prior rows were mutated, `pos0`
+    /// after `commit_tree`/`compact_loop1_survivors`/`rewind`, `a` after `read_kv_rows(a..b)`,
+    /// and `0` after `reset`/`read_state`). Returns the number of KV rows scanned per layer.
     ///
     /// # Safety
     /// `layer_k_ptr(ai)` must return a valid read-only pointer to attention layer `ai`'s Q8_0 K
@@ -635,34 +634,36 @@ impl QuestEngineIndex {
     pub unsafe fn sync_all_q8(
         &mut self,
         pos: usize,
-        kv_gen: u64,
+        dirty_from: usize,
         n_ctx: usize,
         layer_k_ptr: impl Fn(usize) -> *const u8,
-    ) {
-        if self.synced_pos == pos && self.synced_gen == kv_gen {
-            return;
+    ) -> usize {
+        if dirty_from >= self.synced_pos && self.synced_pos == pos {
+            return 0;
         }
-        let from_pos = if self.synced_gen != kv_gen {
+        let retain_to = self.synced_pos.min(pos).min(dirty_from);
+        let from_pos = if retain_to == 0 && self.synced_pos > 0 {
             for layer in &mut self.layers {
                 layer.reset();
             }
             0
-        } else if pos < self.synced_pos {
-            let mut aligned = pos;
+        } else if retain_to < self.synced_pos {
+            let mut aligned = retain_to;
             for layer in &mut self.layers {
-                aligned = layer.truncate_to(pos);
+                aligned = layer.truncate_to(retain_to);
             }
             aligned
         } else {
             self.synced_pos
         };
+        let scanned = pos.saturating_sub(from_pos);
         if from_pos < pos {
             for (ai, layer) in self.layers.iter_mut().enumerate() {
                 layer.sync_from_q8_cache(layer_k_ptr(ai), n_ctx, from_pos, pos);
             }
         }
         self.synced_pos = pos;
-        self.synced_gen = kv_gen;
+        scanned
     }
 
     pub fn total_box_bytes(&self) -> usize {
@@ -1480,5 +1481,55 @@ mod tests {
             .unwrap();
         assert_eq!(nb_mask.retrieval_head_count(), 88);
         assert_eq!(nb_mask.streaming_head_count(), 264);
+    }
+
+    #[test]
+    fn v0515_quest_engine_index_preserves_prefix_across_commit_tree_and_cow_writes() {
+        let n_att = 2;
+        let nkv = 2;
+        let hd = 128;
+        let n_ctx = 4352;
+        let rb = kv8::row_bytes(hd);
+        let mut k8 = vec![0u8; n_att * nkv * n_ctx * rb];
+        for ai in 0..n_att {
+            for kvh in 0..nkv {
+                for pos in 0..4200 {
+                    let off = ((ai * nkv + kvh) * n_ctx + pos) * rb;
+                    let mut row = [0.0f32; 128];
+                    row[0] = ((pos % 37) as f32 - 18.0) * 0.05 + (ai as f32) * 0.1;
+                    row[1] = (kvh as f32) * 0.25 - 0.1;
+                    kv8::quant_row(&row, &mut k8[off..off + rb]);
+                }
+            }
+        }
+        let mut idx = QuestEngineIndex::new(n_att, nkv, hd, n_ctx);
+        let ptr = |ai: usize| unsafe { k8.as_ptr().add(ai * nkv * n_ctx * rb) };
+
+        // 1. Initial sync up to 4096 scans all 4096 rows.
+        let s0 = unsafe { idx.sync_all_q8(4096, usize::MAX, n_ctx, ptr) };
+        assert_eq!(s0, 4096);
+        assert_eq!(idx.synced_pos(), 4096);
+
+        // 2. Speculative `commit_tree` at pos0=4096 accepting 8 tokens (new pos=4104) marks
+        //    `dirty_from = 4096`: MUST preserve `[0..4096)` and scan ONLY the 8 new rows!
+        let s1 = unsafe { idx.sync_all_q8(4104, 4096, n_ctx, ptr) };
+        assert_eq!(
+            s1, 8,
+            "commit_tree at 4096 must not rescan prefix [0..4096)"
+        );
+        assert_eq!(idx.synced_pos(), 4104);
+
+        // 3. Rewind/overwrite mid-subpage at 4100 (`dirty_from = 4100`, new pos = 4108) truncates
+        //    only sub-page 64 (`aligned = 4096`) and scans only `4096..4108` (12 rows).
+        let s2 = unsafe { idx.sync_all_q8(4108, 4100, n_ctx, ptr) };
+        assert_eq!(s2, 12);
+
+        // 4. Steady-state hit with no mutations scans 0 rows.
+        let s3 = unsafe { idx.sync_all_q8(4108, usize::MAX, n_ctx, ptr) };
+        assert_eq!(s3, 0);
+
+        // 5. Full reset (`dirty_from = 0`) rebuilds all rows up to the new pos.
+        let s4 = unsafe { idx.sync_all_q8(4096, 0, n_ctx, ptr) };
+        assert_eq!(s4, 4096);
     }
 }

@@ -990,7 +990,7 @@ pub struct Engine<'a> {
     /// `:fast` / `:turbo` runs at `pos0 >= 4096` with `KvType::KV8`; `0 B` in `:strict`).
     quest_index: RwLock<Option<long_ctx::QuestEngineIndex>>,
     quest_synced_pos: AtomicUsize,
-    quest_synced_gen: AtomicU64,
+    quest_dirty_from: AtomicUsize,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
     cand_val: [AtomicU32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
@@ -1999,7 +1999,7 @@ impl<'a> Engine<'a> {
             duo_mask: long_ctx::DuoAttentionMask::from_env(n_att, d.n_head_kv),
             quest_index: RwLock::new(None),
             quest_synced_pos: AtomicUsize::new(0),
-            quest_synced_gen: AtomicU64::new(u64::MAX),
+            quest_dirty_from: AtomicUsize::new(usize::MAX),
             cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             mtp,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
@@ -2097,6 +2097,14 @@ impl<'a> Engine<'a> {
         self.duo_mask.as_ref()
     }
 
+    /// Record that KV rows at or after `from_pos` were mutated or invalidated so the Quest
+    /// sub-page index retains the already-indexed prefix `[0..from_pos & !63)` instead of
+    /// rebuilding from position 0.
+    #[inline]
+    fn invalidate_quest_from(&self, from_pos: usize) {
+        self.quest_dirty_from.fetch_min(from_pos, Release);
+    }
+
     /// Lazily allocate and incrementally sync the Quest `4×64` sub-page bounding-box index up to
     /// `pos` when `:fast` / `:turbo` sparse Q8_0 attention is active (`0 B` and `0 ns` in `:strict`).
     fn sync_quest_index_if_fast(&self, pos: usize) {
@@ -2104,8 +2112,9 @@ impl<'a> Engine<'a> {
         {
             return;
         }
-        let gen = self.kv_gen.load(Acquire);
-        if self.quest_synced_pos.load(Relaxed) == pos && self.quest_synced_gen.load(Relaxed) == gen
+        let dirty = self.quest_dirty_from.swap(usize::MAX, AcqRel);
+        if dirty >= self.quest_synced_pos.load(Relaxed)
+            && self.quest_synced_pos.load(Relaxed) == pos
         {
             return;
         }
@@ -2121,12 +2130,11 @@ impl<'a> Engine<'a> {
         // SAFETY: called on the owner thread before `pool.run_job`; `kcache8` rows `< pos` are
         // complete and read-only.
         unsafe {
-            idx.sync_all_q8(pos, gen, self.n_ctx, |ai| {
+            idx.sync_all_q8(pos, dirty, self.n_ctx, |ai| {
                 self.kcache8.ptr_at(self.k8row(ai, 0, 0))
             });
         }
-        self.quest_synced_pos.store(pos, Relaxed);
-        self.quest_synced_gen.store(gen, Release);
+        self.quest_synced_pos.store(pos, Release);
     }
 
     /// Set the packed 2-bit per-token lock tier table (4 tokens/byte, 64 KiB for 256K vocab):
@@ -2924,6 +2932,7 @@ impl<'a> Engine<'a> {
         }
         self.pos.store(0, Relaxed);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(0);
         self.cur_slot.store(0, Relaxed);
         self.pend[2].store(0, Relaxed);
         self.last_verify_drop_layer
@@ -3122,6 +3131,7 @@ impl<'a> Engine<'a> {
         }
         self.pos.store(s.pos, Relaxed);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(s.pos);
         self.pend[2].store(0, Relaxed);
     }
 
@@ -3270,6 +3280,7 @@ impl<'a> Engine<'a> {
         // rows < b may be written even if the read fails midway: reset must zero them (W4-4 d)
         self.note_kv(b);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(a);
         let d = &self.plan.desc;
         let (n, hd, kvw) = (b - a, d.head_dim, d.n_head_kv * d.head_dim);
         let kv_len = d.n_head_kv * self.n_ctx * hd;
@@ -3368,6 +3379,7 @@ impl<'a> Engine<'a> {
         self.note_kv(n_pos);
         self.pos.store(n_pos, Relaxed);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(0);
         self.pend[2].store(0, Relaxed);
         Ok(())
     }
@@ -3864,6 +3876,7 @@ impl<'a> Engine<'a> {
 
         // Ascending order ensures `s <= src`, so source slots are never overwritten before read.
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(pos0);
         for (s, &src_ln) in surv_orig.iter().enumerate().skip(1) {
             if src_ln == s {
                 continue;
@@ -4311,6 +4324,7 @@ impl<'a> Engine<'a> {
         // Since path is strictly increasing (r <= path[r]), ascending copies never overwrite an
         // unread source slot.
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(pos0);
         for r in 1..m {
             let src_ln = path[r];
             if src_ln == r {
