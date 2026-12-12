@@ -1173,6 +1173,7 @@ const VK_HYBRID_MIN_N: usize = 256;
 ///   (12c X Elite).
 /// - General `h_kv >= 2`: `((h_kv * 5) / 8).clamp(1, h_kv - 1)` when `nth <= 8` else
 ///   `(h_kv / 2).clamp(1, h_kv - 1)`.
+#[cfg(any(test, feature = "npu-prefill"))]
 #[inline]
 pub(crate) fn hybrid_gpu_kvh_split(h_kv: usize, nth: usize) -> Option<usize> {
     if h_kv < 2 {
