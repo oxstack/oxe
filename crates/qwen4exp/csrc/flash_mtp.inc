@@ -560,7 +560,7 @@ int fg_commit(fg_ctx * c, int m) {
                 break;
             }
         }
-        if (any_replay) {
+        if (any_replay && !c->deferred.defer(*c, nullptr, m)) {
             fg_gdn_commit_two_bank(c, m, c->gdn_bank, c->gdn_bank ^ 1);
         }
         c->gdn_bank ^= 1;
@@ -599,7 +599,7 @@ int fg_commit_tree(fg_ctx * c, const int32_t * path, int m) {
             }
         }
     }
-    if (need_replay) {
+    if (need_replay && !c->deferred.defer(*c, path, m)) {
         fg_gdn_replay_two_bank_path(c, path, m, c->gdn_bank, c->gdn_bank ^ 1);
     }
     c->gdn_bank ^= 1;
@@ -618,6 +618,7 @@ int fg_commit_tree(fg_ctx * c, const int32_t * path, int m) {
 }
 
 int fg_rewind(fg_ctx * c, int keep) {
+    c->deferred.finish();
     auto & p = c->pend;
     if (p.active || !p.rewind_ok || keep < 1 || keep >= p.committed) return -1;
     if (p.tree_mode) {
