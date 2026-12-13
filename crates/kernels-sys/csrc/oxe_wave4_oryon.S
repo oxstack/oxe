@@ -23,8 +23,8 @@ entry oxe_w4_decode8
     fcvtl v20.4s, v20.4h
     sdot v24.4s, v0.16b, v16.16b
     sdot v25.4s, v1.16b, v16.16b
-    prfm pldl1strm, [x0, #536]
-    prfm pldl1strm, [x0, #664]
+    // x0 is past the 8-byte scale header. Hint one block seven ahead.
+    prfm pldl1strm, [x0, #944]
     fmul v20.4s, v22.4s, v20.4s
     sdot v24.4s, v2.16b, v17.16b
     sdot v25.4s, v3.16b, v17.16b
