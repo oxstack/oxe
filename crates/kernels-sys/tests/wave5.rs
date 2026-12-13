@@ -1,0 +1,581 @@
+#![cfg(all(target_arch = "aarch64", target_os = "linux"))]
+use kernels_sys::{ffi, fused, ops, wave5::*};
+use std::{hint::black_box, time::Instant};
+fn data(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (i as f32 * 0.319 + 0.21).sin() * 2.3)
+        .collect()
+}
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+fn measure(name: &str, a: impl FnMut(), b: impl FnMut()) {
+    timed(name, 500, a, b)
+}
+fn timed(name: &str, reps: usize, mut a: impl FnMut(), mut b: impl FnMut()) {
+    let mut times = [[0.; 2]; 9];
+    for (j, pair) in times.iter_mut().enumerate() {
+        for i in [j % 2, 1 - j % 2] {
+            let f: &mut dyn FnMut() = if i == 0 { &mut a } else { &mut b };
+            let t = Instant::now();
+            for _ in 0..reps {
+                f()
+            }
+            pair[i] = t.elapsed().as_secs_f64() * 1e9 / reps as f64;
+        }
+    }
+    let [a, b] = [0, 1].map(|i| {
+        let mut t = times.map(|pair| pair[i]);
+        t.sort_by(f64::total_cmp);
+        t[4]
+    });
+    println!("{name} {a:.1} -> {b:.1} ns {:.3}x", a / b);
+}
+fn recurrent(n: usize, bench: bool, record: &mut Vec<u8>) {
+    let input = data(n * 4);
+    let weights = data(n * 16);
+    let norm = data(n);
+    let z = data(n);
+    let old = data(n * n);
+    let mut history = data(n * 12);
+    let mut mixed = vec![0.; 4 * n];
+    let mut state = old.clone();
+    let mut out = vec![0.; n];
+    let (mut h, mut m, mut s, mut y) = (history.clone(), mixed.clone(), state.clone(), out.clone());
+    let mut tmp = vec![0.; n * 4];
+    let mut delta = vec![0.; n];
+    let mut attn = vec![0.; n];
+    let mut reference =
+        |h: &mut [f32], m: &mut [f32], s: &mut [f32], y: &mut [f32], reuse: bool, from: bool| {
+            let start = if reuse { 3 * n } else { 0 };
+            let end = if reuse { 4 * n } else { 3 * n };
+            // SAFETY: four history rows per head with three saved taps and four coefficients per channel.
+            unsafe {
+                ffi::oxe_ssm_conv_step_f32(
+                    h[3 * start..].as_mut_ptr(),
+                    input[start..].as_ptr(),
+                    weights[4 * start..].as_ptr(),
+                    (end - start) as i32,
+                    4,
+                    m[start..].as_mut_ptr(),
+                )
+            };
+            ops::silu(&m[start..end], &mut tmp[start..end]);
+            m[start..end].copy_from_slice(&tmp[start..end]);
+            if !reuse {
+                ops::gdn_l2_norm(&mut m[..n], 1e-5);
+                ops::gdn_l2_norm(&mut m[n..2 * n], 1e-5);
+            }
+            let src = if from { old.as_ptr() } else { s.as_ptr() };
+            // SAFETY: one square state, three full vectors and two disjoint scratch vectors.
+            unsafe {
+                ffi::oxe_gated_delta_net_step_f32_x4_from(
+                    s.as_mut_ptr(),
+                    src,
+                    m.as_ptr(),
+                    m[n..].as_ptr(),
+                    m[end - n..].as_ptr(),
+                    -0.3,
+                    0.02,
+                    n as i64,
+                    delta.as_mut_ptr(),
+                    attn.as_mut_ptr(),
+                )
+            }
+            if !fused::gdn_gate(&attn, &norm, &z, y, 1e-5) {
+                ops::rms_norm_mul(&attn, &norm, y, 1e-5);
+                ops::silu(&z, &mut tmp[..n]);
+                for i in 0..n {
+                    y[i] *= tmp[i]
+                }
+            }
+        };
+    let mega = |history: &mut [f32],
+                mixed: &mut [f32],
+                dst: &mut [f32],
+                out: &mut [f32],
+                reuse: bool,
+                from: bool| {
+        let (qh, rest) = history.split_at_mut(3 * n);
+        let (kh, rest) = rest.split_at_mut(3 * n);
+        let vh = if reuse {
+            &mut rest[3 * n..]
+        } else {
+            &mut rest[..3 * n]
+        };
+        assert!(GdnHead {
+            history: [qh, kh, vh],
+            input: &input,
+            weights: &weights,
+            mixed,
+            offsets: [0, n, if reuse { 3 * n } else { 2 * n }],
+            reuse_qk: reuse,
+            dst,
+            src: from.then_some(&old),
+            norm: &norm,
+            z: &z,
+            out
+        }
+        .run(-0.3, 0.02, 1e-5));
+    };
+    for i in 0..8 {
+        reference(&mut h, &mut m, &mut s, &mut y, i % 2 == 1, i % 3 == 0);
+        record.extend(
+            h.iter()
+                .chain(&m)
+                .chain(&s)
+                .chain(&y)
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        if !fused::enabled() {
+            continue;
+        }
+        mega(
+            &mut history,
+            &mut mixed,
+            &mut state,
+            &mut out,
+            i % 2 == 1,
+            i % 3 == 0,
+        );
+        assert_eq!(bits(&history), bits(&h));
+        assert_eq!(bits(&mixed), bits(&m));
+        assert_eq!(bits(&state), bits(&s));
+        assert_eq!(bits(&out), bits(&y));
+    }
+    if bench {
+        measure(
+            &format!("GDN {n}"),
+            || reference(&mut h, &mut m, &mut s, black_box(&mut y), false, false),
+            || {
+                mega(
+                    &mut history,
+                    &mut mixed,
+                    &mut state,
+                    black_box(&mut out),
+                    false,
+                    false,
+                )
+            },
+        );
+    }
+}
+#[test]
+fn gdn_parity() {
+    if fused::enabled() {
+        for n in [16, 64, 128, 256] {
+            recurrent(n, false, &mut vec![])
+        }
+    }
+}
+#[test]
+#[ignore]
+fn speed() {
+    for n in [64, 128] {
+        recurrent(n, true, &mut vec![])
+    }
+}
+
+use kernels_sys::{quantize_act, ActType};
+fn staging(n: usize, t: usize, bench: bool, record: &mut Vec<u8>) {
+    let w = data(n);
+    let x = data(n * t);
+    let a = data(n * t);
+    let bytes = ActType::Q8K.bytes(n);
+    let mut q = vec![0; bytes * t];
+    let mut reference = q.clone();
+    let mut tile = [0.; 256];
+    let mut tmp = vec![0.; n];
+    let mut input = x.clone();
+    let mut original = x.clone();
+    let mut old_tile = tile;
+    let old = |x: &mut [f32], q: &mut [u8], tile: &mut [f32; 256], add: bool| {
+        if add {
+            for (v, b) in x.iter_mut().zip(&a) {
+                *v += b;
+            }
+        }
+        let mut i = 0;
+        while fused::enabled() && i + 4 <= t {
+            let mut dst = q[i * bytes..].chunks_exact_mut(bytes);
+            assert!(fused::lanes(
+                std::array::from_fn(|j| &x[(i + j) * n..(i + j + 1) * n]),
+                &w,
+                std::array::from_fn(|_| dst.next().unwrap()),
+                tile,
+                1e-5
+            ));
+            i += 4;
+        }
+        for j in i..t {
+            ops::rms_norm_mul_q8k(&x[j * n..(j + 1) * n], &w, &mut q[j * bytes..], tile, 1e-5)
+        }
+    };
+    let new = |x: &mut [f32], q: &mut [u8], tile: &mut [f32; 256], add: bool| {
+        let mut xs = x.chunks_exact_mut(n);
+        let mut qs = q.chunks_exact_mut(bytes);
+        let mut rows: [Lane; 8] = std::array::from_fn(|i| Lane {
+            x: xs.next().unwrap_or_default(),
+            add: (i < t && add).then(|| &a[i * n..(i + 1) * n]),
+            packed: qs.next().unwrap_or_default(),
+        });
+        assert!(norm(
+            &mut rows[..t],
+            &w,
+            tile,
+            [w.as_ptr() as usize; 3],
+            1e-5
+        ));
+    };
+    for add in [false, true] {
+        old(&mut original, &mut reference, &mut old_tile, add);
+        record.extend_from_slice(&reference);
+        if !fused::enabled() {
+            continue;
+        }
+        new(&mut input, &mut q, &mut tile, add);
+        assert_eq!(bits(&input), bits(&original));
+        assert_eq!(q, reference);
+        if bench {
+            measure(
+                &format!("norm {n} T={t} add={add}"),
+                || old(&mut original, &mut reference, &mut old_tile, add),
+                || new(&mut input, &mut q, &mut tile, add),
+            );
+        }
+    }
+    ops::swiglu(&x[..n], &w, &mut tmp);
+    quantize_act(ActType::Q8K, &tmp, &mut reference[..bytes]);
+    record.extend_from_slice(&reference[..bytes]);
+    if !fused::enabled() {
+        return;
+    }
+    assert!(gate(&x[..n], &w, &mut q, &mut tile));
+    assert_eq!(&q[..bytes], &reference[..bytes]);
+    if bench && t == 1 {
+        measure(
+            &format!("gate {n} W4"),
+            || {
+                assert!(fused::gate(
+                    &x[..n],
+                    &w,
+                    &mut reference,
+                    &mut old_tile,
+                    false
+                ))
+            },
+            || assert!(gate(&x[..n], &w, &mut q, &mut tile)),
+        );
+        measure(
+            &format!("gate {n} separate"),
+            || {
+                ops::swiglu(&x[..n], &w, &mut tmp);
+                quantize_act(ActType::Q8K, &tmp, &mut reference[..bytes])
+            },
+            || assert!(gate(&x[..n], &w, &mut q, &mut tile)),
+        );
+    }
+}
+#[test]
+fn staging_parity() {
+    if fused::enabled() {
+        for n in [256, 768, 2048] {
+            for t in 1..=8 {
+                staging(n, t, false, &mut vec![])
+            }
+        }
+    }
+}
+#[test]
+#[ignore]
+fn staging_speed() {
+    for n in [256, 512] {
+        staging(n, 1, true, &mut vec![])
+    }
+    for t in 1..=8 {
+        staging(2048, t, true, &mut vec![])
+    }
+}
+
+fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u8>) {
+    use gguf::{
+        oxe2::{Archive, Source},
+        GgmlType,
+    };
+    use kernels_sys::{repack, QType};
+    let ty = if q6 { QType::Q6K } else { QType::Q4K };
+    let id = if q6 { GgmlType::Q6_K } else { GgmlType::Q4_K };
+    let k = 2048;
+
+    let mut seed = 65791u32;
+    let mut raw: Vec<u8> = (0..rows * ty.row_bytes(k))
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    for (i, b) in raw.chunks_exact_mut(ty.block_bytes()).enumerate() {
+        if q6 {
+            b[209] = 0x20 + (i % 6) as u8;
+            if pattern == 3 || pattern == 4 {
+                b[192..208].iter_mut().for_each(|s| *s |= 1);
+            }
+            if pattern == 1 {
+                b[128..192].fill(0);
+                b[192..208].fill(3)
+            }
+            if pattern == 2 && i % 3 == 0 {
+                b[192..199].fill(0)
+            }
+        } else {
+            b[1] = 0x21;
+            b[3] = 0x24;
+            if pattern == 3 || pattern == 4 {
+                b[4..16].iter_mut().for_each(|s| *s |= 1);
+            }
+            if pattern == 1 {
+                b[4..16].fill(1);
+                for q in b[16..].chunks_mut(16) {
+                    q[4..].fill(0);
+                }
+            }
+            if pattern == 2 && i % 3 == 0 {
+                b[4] = 0;
+                b[8] = 0
+            }
+        }
+        if (pattern == 2 && i < k / 256) || (pattern == 3 && (i / (k / 256)) % 8 != 0) {
+            b.fill(0)
+        }
+    }
+    let mut file = b"GGUF".to_vec();
+    file.extend(3u32.to_le_bytes());
+    file.extend(1u64.to_le_bytes());
+    file.extend(0u64.to_le_bytes());
+    file.extend(13u64.to_le_bytes());
+    file.extend(b"output.weight");
+    file.extend(2u32.to_le_bytes());
+    file.extend((k as u64).to_le_bytes());
+    file.extend((rows as u64).to_le_bytes());
+    file.extend(id.0.to_le_bytes());
+    file.extend(0u64.to_le_bytes());
+    file.resize(file.len().next_multiple_of(32), 0);
+    file.extend(&raw);
+    let path = std::env::temp_dir().join(format!(
+        "wave5-{}-{rows}-{bench}-{q6}-{pattern}.gguf",
+        std::process::id()
+    ));
+    let encoded = path.with_extension("oxe2");
+    use std::io::Write;
+    std::fs::File::create_new(&path)
+        .unwrap()
+        .write_all(&file)
+        .unwrap();
+    drop(file);
+    Source::open(&path)
+        .unwrap()
+        .compile(std::fs::File::create_new(&encoded).unwrap())
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let archive = Archive::open(&encoded).unwrap();
+    std::fs::remove_file(encoded).unwrap();
+    let mut packed = vec![0; raw.len()];
+    repack(ty, &raw, &mut packed, rows, k);
+    let mut act = vec![0; ActType::Q8K.bytes(k)];
+    quantize_act(ActType::Q8K, &data(k), &mut act);
+    let mut reference = vec![0.; rows];
+    let mut y = reference.clone();
+    let mut chunks = Vec::new();
+    archive.visit(|c| chunks.push(c)).unwrap();
+    assert_eq!(chunks.iter().map(|c| c.rows.len()).sum::<usize>(), rows);
+    let baseline = |out: &mut [f32]| {
+        // SAFETY: interleaved groups of eight complete rows and a full Q8_K vector.
+        unsafe {
+            kernels_sys::gemv_1lane_raw(
+                ty,
+                k,
+                out.as_mut_ptr(),
+                packed.as_ptr(),
+                act.as_ptr(),
+                rows,
+            )
+        }
+    };
+    baseline(&mut reference);
+    record.extend(reference.iter().flat_map(|v| v.to_le_bytes()));
+    if !fused::enabled() {
+        return;
+    }
+    if !bench && pattern == 4 {
+        // A live gate row whose paired up row is silent still contributes
+        // its exact GGUF dot. Exercise all native coordinates in cold.
+        use gguf::oxe2::{tiles::Tiles, Chunk};
+        let flags = vec![2; rows];
+        let empty = Tiles::parse(&[], 0).unwrap();
+        let mut c = Chunk {
+            name: "paired",
+            paired: true,
+            kind: chunks[0].kind,
+            rows: 0..rows,
+            blocks_per_row: k / 256,
+            index: Tiles::parse(&flags, rows).unwrap(),
+            low: empty,
+            high: empty,
+            cold: Tiles::parse(&raw, raw.len()).unwrap(),
+        };
+        assert!(stream_gemv(&c, &act, &mut y));
+        assert_eq!(bits(&y), bits(&reference));
+        assert!(!stream_gemv(&c, &act[1..], &mut y));
+        c.cold = Tiles::parse(&raw[1..], raw.len() - 1).unwrap();
+        assert!(!stream_gemv(&c, &act, &mut y));
+        y.fill(f32::NAN);
+    }
+    for c in &chunks {
+        if pattern == 1 {
+            assert!(c.low.raw().is_none() || c.high.raw().is_none())
+        }
+        let out = &mut y[c.rows.clone()];
+        let selected = gemv(c, &act, out);
+        assert_eq!(selected, pattern == 3);
+        if !selected {
+            assert!(stream_gemv(c, &act, out));
+        }
+    }
+    for (i, (a, b)) in y.iter().zip(&reference).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "{ty:?} pattern={pattern} row={i}: {a} vs {b}"
+        );
+    }
+    if bench {
+        timed(
+            &format!("{ty:?} rows={rows} pattern={pattern}"),
+            if rows == 64 { 500 } else { 3 },
+            || baseline(&mut reference),
+            || {
+                for c in &chunks {
+                    let out = &mut y[c.rows.clone()];
+                    assert!(if pattern == 3 {
+                        gemv(c, &act, out)
+                    } else {
+                        stream_gemv(c, &act, out)
+                    });
+                }
+            },
+        );
+    }
+}
+#[test]
+#[ignore]
+fn archive_sweep() {
+    for q6 in [false, true] {
+        for p in [1, 3, 4] {
+            streaming(q6, p, 32768, true, &mut vec![]);
+        }
+    }
+}
+#[test]
+fn stream_parity() {
+    if fused::enabled() {
+        for q6 in [false, true] {
+            for p in 0..5 {
+                streaming(q6, p, 64, false, &mut vec![])
+            }
+        }
+    }
+}
+#[test]
+#[ignore]
+fn stream_speed() {
+    for q6 in [false, true] {
+        for p in 0..5 {
+            streaming(q6, p, 64, true, &mut vec![])
+        }
+    }
+}
+
+// Compare the full deterministic reference bytes across two builds. Every
+// enabled run also asserts that the Wave 5 buffers equal these bytes.
+#[test]
+#[ignore]
+fn cross_build() {
+    let mut record = Vec::new();
+    for n in [16, 64, 128, 256] {
+        recurrent(n, false, &mut record);
+    }
+    for n in [256, 768, 2048] {
+        for t in 1..=8 {
+            staging(n, t, false, &mut record);
+        }
+    }
+    for q6 in [false, true] {
+        for p in 0..5 {
+            streaming(q6, p, 64, false, &mut record)
+        }
+    }
+    use std::io::Write;
+    if let Some(path) = std::env::var_os("WAVE5_SNAPSHOT") {
+        std::fs::File::create_new(path)
+            .unwrap()
+            .write_all(&record)
+            .unwrap();
+    }
+    println!(
+        "{} reference bytes, assembly={}",
+        record.len(),
+        fused::enabled()
+    );
+}
+#[test]
+fn replay_extreme_gate() {
+    if !fused::enabled() {
+        return;
+    }
+    let mut g = data(768);
+    let u = data(768);
+    let mut tmp = vec![0.; 768];
+    let mut reference = vec![0; ActType::Q8K.bytes(768)];
+    let mut actual = reference.clone();
+    for i in [0, 255, 256, 511, 767] {
+        g[i] = if i % 2 == 0 { 99. } else { -120. };
+        ops::swiglu(&g, &u, &mut tmp);
+        quantize_act(ActType::Q8K, &tmp, &mut reference);
+        assert!(gate(&g, &u, &mut actual, &mut [0.; 256]));
+        assert_eq!(actual, reference);
+        g[i] = 0.;
+    }
+}
+
+#[test]
+fn signed_ties_and_zero_blocks() {
+    if !fused::enabled() {
+        return;
+    }
+    let mut x = [0.; 768];
+    x[255] = -4.;
+    x[1] = 4.;
+    x[512] = -2.;
+    x[680] = 2.;
+    let mut w = [1.; 768];
+    w[8] = -0.;
+    let mut y = [0.; 768];
+    ops::rms_norm_mul(&x, &w, &mut y, 1e-6);
+    let mut reference = [0u8; 3 * 292];
+    quantize_act(ActType::Q8K, &y, &mut reference);
+    let mut actual = [0xab; 3 * 292];
+    assert!(norm(
+        &mut [Lane {
+            x: &mut x,
+            add: None,
+            packed: &mut actual
+        }],
+        &w,
+        &mut [0.; 256],
+        [w.as_ptr() as usize; 3],
+        1e-6
+    ));
+    assert_eq!(actual, reference);
+}

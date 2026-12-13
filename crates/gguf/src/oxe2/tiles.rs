@@ -184,12 +184,140 @@ impl<'a> Tiles<'a> {
     }
 }
 
+/// Independent forward cursor for consumers interleaving the four planes.
+/// Retains at most one partially consumed tile across reads.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    data: &'a [u8],
+    left: usize,
+    dense: bool,
+    run: usize,
+    mask: usize,
+    tail: [u8; 16],
+    used: usize,
+}
+impl<'a> Tiles<'a> {
+    /// Prove bytewise zero from run headers only. Semantic silence
+    /// alone is insufficient for an affine dot with rounded products.
+    pub fn zero_runs(self) -> bool {
+        if self.raw().is_some() {
+            return self.len == 0;
+        }
+        let mut rest = self.data;
+        while rest.len() > 16 {
+            if rest[0] != 0 {
+                return false;
+            }
+            rest = &rest[2..];
+        }
+        true
+    }
+    pub fn reader(self) -> Reader<'a> {
+        Reader {
+            data: self.data,
+            left: self.len,
+            dense: self.raw().is_some(),
+            run: 0,
+            mask: 0,
+            tail: [0; 16],
+            used: 16,
+        }
+    }
+}
+impl<'a> Reader<'a> {
+    #[inline(always)]
+    fn ensure_run(&mut self) {
+        if self.run == 0 {
+            self.mask = self.data[0] as usize;
+            self.run = 1 + self.data[1] as usize;
+            self.data = &self.data[2..];
+        }
+    }
+
+    /// Borrow consecutive full tiles with one presence mask. The returned
+    /// slice spans the final 16-byte load even when the stride is zero.
+    /// A run boundary leaves the cursor available for smaller reads.
+    #[inline]
+    pub fn run(&mut self, tiles: usize) -> Option<(&'a [u8], usize, &'static [u8; 16])> {
+        if tiles == 0 || self.used != 16 || tiles > self.left / 16 {
+            return None;
+        }
+        if self.dense {
+            let (head, tail) = self.data.split_at(tiles * 16);
+            self.data = tail;
+            self.left -= tiles * 16;
+            return Some((head, 16, &LUT[15]));
+        }
+        self.ensure_run();
+        if tiles > self.run {
+            return None;
+        }
+        let stride = 4 * self.mask.count_ones() as usize;
+        let head = &self.data[..(tiles - 1) * stride + 16];
+        self.data = &self.data[tiles * stride..];
+        self.run -= tiles;
+        self.left -= tiles * 16;
+        Some((head, stride, &LUT[self.mask]))
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.left
+    }
+
+    #[inline(always)]
+    fn expand(&mut self) -> [u8; 16] {
+        self.ensure_run();
+        self.run -= 1;
+        let p = &self.data[..16];
+        self.data = &self.data[4 * self.mask.count_ones() as usize..];
+        let index = LUT[self.mask];
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: parse validated every run, guard and mask. Both p and
+        // index span a full NEON register, even for a zero-length payload.
+        unsafe {
+            use std::arch::aarch64::*;
+            let mut dst = [0; 16];
+            vst1q_u8(
+                dst.as_mut_ptr(),
+                vqtbl1q_u8(vld1q_u8(p.as_ptr()), vld1q_u8(index.as_ptr())),
+            );
+            dst
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        index.map(|i| p.get(i as usize).copied().unwrap_or(0))
+    }
+
+    #[inline(always)]
+    pub fn read<const N: usize>(&mut self) -> Option<[u8; N]> {
+        const { assert!(N > 0 && N <= 16) };
+        self.left = self.left.checked_sub(N)?;
+        if self.dense {
+            let (a, b) = self.data.split_at(N);
+            self.data = b;
+            return a.try_into().ok();
+        }
+        if N == 16 && self.used == 16 {
+            return self.expand().as_slice().try_into().ok();
+        }
+        let mut value = [0; N];
+        let count = N.min(16 - self.used);
+        value[..count].copy_from_slice(&self.tail[self.used..self.used + count]);
+        self.used += count;
+        if count < N {
+            self.tail = self.expand();
+            self.used = N - count;
+            value[count..].copy_from_slice(&self.tail[..self.used]);
+        }
+        Some(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn masks_boundaries_and_guard() {
-        for mask in 0..16 {
+        for (mask, expected) in LUT.iter().enumerate() {
             for tail in 0..16 {
                 let mut bytes = vec![0u8; 16 * 515 + tail];
                 for (i, b) in bytes.iter_mut().enumerate() {
@@ -200,6 +328,26 @@ mod tests {
                 let enc = encode(&bytes);
                 let t = Tiles::parse(&enc, bytes.len()).unwrap();
                 assert_eq!(t.decode(), bytes);
+                assert_eq!(t.zero_runs(), mask == 0);
+                let mut runs = t.reader();
+                if mask != 15 {
+                    assert!(runs.run(257).is_none());
+                    for _ in 0..2 {
+                        let (payload, stride, index) = runs.run(256).unwrap();
+                        assert_eq!(index, expected);
+                        assert_eq!(payload.len(), 255 * stride + 16);
+                    }
+                    assert_eq!(runs.remaining(), bytes.len() - 512 * 16);
+                }
+
+                let mut reader = t.reader();
+                for chunk in bytes.as_chunks::<13>().0 {
+                    assert_eq!(reader.read::<13>().unwrap(), *chunk);
+                }
+                for &b in &bytes[bytes.len() - reader.remaining()..] {
+                    assert_eq!(reader.read::<1>(), Some([b]));
+                }
+                assert!(reader.read::<1>().is_none());
                 assert_eq!(t.raw().is_some(), mask == 15);
                 if mask != 15 {
                     assert!(Tiles::parse(&enc[..enc.len() - 1], bytes.len()).is_err());

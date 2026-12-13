@@ -6104,7 +6104,7 @@ impl<'a> Engine<'a> {
                     if use_moe_fused && tid == 0 {
                         self.moe_next.store(0, Relaxed);
                     }
-                    self.moe_router(tss, l, tid, rows.clone(), sh_rows.clone())
+                    self.moe_router(tss, l, tid, ctx.nthreads, rows.clone(), sh_rows.clone())
                 }
                 (PhaseKind::MoeGateUp, Work::MoeGateUp { units }) => {
                     if use_moe_fused {
@@ -6311,6 +6311,50 @@ impl<'a> Engine<'a> {
         ts.acts.ok[0] = true;
     }
 
+    // The mixer publishes its projection without the residual only when
+    // every worker will consume it into private xin before the dense down.
+    fn defer_dense_add(&self, l: usize, lanes: usize) -> bool {
+        lanes <= 8
+            && kernels_sys::fused::enabled()
+            && matches!(&self.layer(l).ffn,Ffn::Dense(f)
+            if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)))
+    }
+
+    fn wave5_norm(&self, tss: &mut [ThreadState], wid: Tid, post: bool, weights: [Tid; 3]) {
+        let n = tss.len();
+        let d = &self.plan.desc;
+        let mut tile = None;
+        let mut it = tss.iter_mut().enumerate();
+        let mut lanes: [kernels_sys::wave5::Lane; 8] = std::array::from_fn(|_| {
+            let Some((ln, ts)) = it.next() else {
+                return kernels_sys::wave5::Lane {
+                    x: &mut [],
+                    add: None,
+                    packed: &mut [],
+                };
+            };
+            if ln == 0 {
+                tile = Some(ts.xn.as_mut_slice())
+            }
+            ts.acts.ok = [true, false];
+            // SAFETY: projection complete since the mixer barrier, read-only until next layer.
+            let add = post
+                .then(|| unsafe { std::slice::from_raw_parts(self.x1.ptr_at(ln, 0), d.n_embd) });
+            kernels_sys::wave5::Lane {
+                x: &mut ts.xin,
+                add,
+                packed: &mut ts.acts.q8k,
+            }
+        });
+        assert!(kernels_sys::wave5::norm(
+            &mut lanes[..n],
+            self.w(wid).f32_slice(),
+            tile.unwrap(),
+            weights.map(|id| self.w(id).ptr),
+            d.rms_eps
+        ));
+    }
+
     // The verify GEMVs consume independent rows. Process groups of four
     // together, retaining the original single-row path for any remainder.
     fn norm_lanes(&self, tss: &mut [ThreadState], wid: Tid, post: bool) -> usize {
@@ -6359,6 +6403,10 @@ impl<'a> Engine<'a> {
             .into_iter()
             .chain(gate)
             .all(|id| self.only_q8k(self.w(id)));
+        if fused && tss.len() <= 8 && kernels_sys::fused::enabled() {
+            self.wave5_norm(tss, lt.attn_norm, false, [q, k, v]);
+            return;
+        }
         let done = if fused {
             self.norm_lanes(tss, lt.attn_norm, false)
         } else {
@@ -6744,7 +6792,12 @@ impl<'a> Engine<'a> {
                 (cur_s + local_ln - 1) % self.n_slots
             };
             let cbase = dst * self.conv_len_all + ri * conv_len;
-            let cs = unsafe { conv_state.at(cbase..cbase + conv_len) };
+            // Only borrow the channels assigned to this worker. Other heads
+            // may be updating disjoint parts of the same slot concurrently.
+            let history = |r: Range<usize>| {
+                // SAFETY: callers pass one of this worker's exclusive Q/K/V ranges.
+                unsafe { conv_state.at(cbase + r.start * (kc - 1)..cbase + r.end * (kc - 1)) }
+            };
             if src != dst {
                 let sbase = src * self.conv_len_all + ri * conv_len;
                 for r in ranges[..nr].iter() {
@@ -6752,68 +6805,77 @@ impl<'a> Engine<'a> {
                     let from = unsafe {
                         conv_state.at(sbase + r.start * (kc - 1)..sbase + r.end * (kc - 1))
                     };
-                    cs[r.start * (kc - 1)..r.end * (kc - 1)].copy_from_slice(from);
+                    history(r.clone()).copy_from_slice(from);
                 }
             }
-            for r in ranges[..nr].iter().cloned() {
-                // SAFETY: r within the channel count; state rows r of kc-1 floats; weights rows of kc.
-                unsafe {
-                    ffi::oxe_ssm_conv_step_f32(
-                        cs[r.start * (kc - 1)..].as_mut_ptr(),
-                        ts.qkv[r.start..].as_ptr(),
-                        wconv[r.start * kc..].as_ptr(),
-                        r.len() as i32,
-                        kc as i32,
-                        ts.conv[r.start..].as_mut_ptr(),
-                    );
-                }
-                let (a0, b0) = (r.start, r.end);
-                let tmp = &mut ts.tmp[..b0 - a0];
-                ops::silu(&ts.conv[a0..b0], tmp);
-                ts.conv[a0..b0].copy_from_slice(tmp);
-            }
-            if self.trace.is_some() {
+            let mega = kc == 4
+                && ds == hv
+                && hv > 0
+                && hv.is_multiple_of(16)
+                && self.dec_fused_dn
+                && self.trace.is_none()
+                && kernels_sys::fused::enabled();
+            if !mega {
                 for r in ranges[..nr].iter().cloned() {
+                    // SAFETY: r within the channel count; state rows r of kc-1 floats; weights rows of kc.
+                    unsafe {
+                        ffi::oxe_ssm_conv_step_f32(
+                            history(r.clone()).as_mut_ptr(),
+                            ts.qkv[r.start..].as_ptr(),
+                            wconv[r.start * kc..].as_ptr(),
+                            r.len() as i32,
+                            kc as i32,
+                            ts.conv[r.start..].as_mut_ptr(),
+                        );
+                    }
+                    let (a0, b0) = (r.start, r.end);
+                    let tmp = &mut ts.tmp[..b0 - a0];
+                    ops::silu(&ts.conv[a0..b0], tmp);
+                    ts.conv[a0..b0].copy_from_slice(tmp);
+                }
+                if self.trace.is_some() {
+                    for r in ranges[..nr].iter().cloned() {
+                        self.tr(
+                            "linear_attn_qkv_mixed",
+                            Some(l),
+                            nch,
+                            r.start,
+                            &ts.qkv[r.clone()],
+                        );
+                        self.tr(
+                            "conv_output_silu",
+                            Some(l),
+                            nch,
+                            r.start,
+                            &ts.conv[r.clone()],
+                        );
+                    }
+                    for m in 0..vpk {
+                        let zr = (kheads.start + m * nk) * hv..(kheads.end + m * nk) * hv;
+                        self.tr("z", Some(l), d.ssm_d_inner, zr.start, &ts.z[zr.clone()]);
+                    }
+                }
+                // l2 norm of q and k of our key heads
+                for g in kheads.clone() {
+                    ops::gdn_l2_norm(&mut ts.conv[g * ds..(g + 1) * ds], eps);
+                    ops::gdn_l2_norm(&mut ts.conv[nk * ds + g * ds..nk * ds + (g + 1) * ds], eps);
+                }
+                if self.trace.is_some() {
                     self.tr(
-                        "linear_attn_qkv_mixed",
+                        "q_conv_predelta",
                         Some(l),
-                        nch,
-                        r.start,
-                        &ts.qkv[r.clone()],
+                        nk * ds,
+                        ranges[0].start,
+                        &ts.conv[ranges[0].clone()],
                     );
                     self.tr(
-                        "conv_output_silu",
+                        "k_conv_predelta",
                         Some(l),
-                        nch,
-                        r.start,
-                        &ts.conv[r.clone()],
+                        nk * ds,
+                        ranges[0].start,
+                        &ts.conv[ranges[1].clone()],
                     );
                 }
-                for m in 0..vpk {
-                    let zr = (kheads.start + m * nk) * hv..(kheads.end + m * nk) * hv;
-                    self.tr("z", Some(l), d.ssm_d_inner, zr.start, &ts.z[zr.clone()]);
-                }
-            }
-            // l2 norm of q and k of our key heads
-            for g in kheads.clone() {
-                ops::gdn_l2_norm(&mut ts.conv[g * ds..(g + 1) * ds], eps);
-                ops::gdn_l2_norm(&mut ts.conv[nk * ds + g * ds..nk * ds + (g + 1) * ds], eps);
-            }
-            if self.trace.is_some() {
-                self.tr(
-                    "q_conv_predelta",
-                    Some(l),
-                    nk * ds,
-                    ranges[0].start,
-                    &ts.conv[ranges[0].clone()],
-                );
-                self.tr(
-                    "k_conv_predelta",
-                    Some(l),
-                    nk * ds,
-                    ranges[0].start,
-                    &ts.conv[ranges[1].clone()],
-                );
             }
             // gates: g = softplus(alpha + dt_bias) * ssm_a ; beta = sigmoid(beta)
             for m in 0..vpk {
@@ -6843,7 +6905,7 @@ impl<'a> Engine<'a> {
                     };
                     // the old state: this slot (lane 0), or the previous lane's slot; OD-6b bit 8 reads
                     // it from there in the step instead of copying it over first
-                    let mut s_in = s.as_ptr();
+                    let mut old = None;
                     if src != dst {
                         let from = unsafe {
                             ssm_state
@@ -6851,11 +6913,32 @@ impl<'a> Engine<'a> {
                                     ..src * self.ssm_len_all + hb + hv * hv)
                         };
                         if self.dec_vl & VL_DN_FROM != 0 {
-                            s_in = from.as_ptr();
+                            old = Some(&*from);
                         } else {
                             s.copy_from_slice(from);
                         }
                     }
+                    if mega {
+                        // SAFETY: only this worker produces value head vh.
+                        let out = unsafe { self.o.at(ln, vh * hv..(vh + 1) * hv) };
+                        let offsets = [kh * ds, (nk + kh) * ds, 2 * nk * ds + vh * hv];
+                        let head = kernels_sys::wave5::GdnHead {
+                            history: offsets.map(|i| history(i..i + hv)),
+                            input: &ts.qkv,
+                            weights: wconv,
+                            mixed: &mut ts.conv,
+                            offsets,
+                            reuse_qk: m != 0,
+                            dst: s,
+                            src: old,
+                            norm: wn,
+                            z: &ts.z[vh * hv..(vh + 1) * hv],
+                            out,
+                        };
+                        assert!(head.run(ts.gate[vh], ts.beta_s[vh], eps));
+                        continue;
+                    }
+                    let s_in = old.map_or(s.as_ptr(), |row| row.as_ptr());
                     // SAFETY: q/k/v slices of hv/ds floats inside conv; scratch sized hv; s_in is the
                     // slot itself or another slot's hv * hv state of this head (owned by this thread).
                     unsafe {
@@ -6946,6 +7029,10 @@ impl<'a> Engine<'a> {
             ts.acts.invalidate();
             // SAFETY: this thread owns rows of x1.
             let x1 = unsafe { self.x1.at(ln, rows.clone()) };
+            if self.defer_dense_add(l, n) {
+                x1.copy_from_slice(&ts.tmp[..rows.len()]);
+                continue;
+            }
             for (i, r) in rows.clone().enumerate() {
                 x1[i] = ts.tmp[i] + ts.xin[r];
             }
@@ -6995,6 +7082,10 @@ impl<'a> Engine<'a> {
         ts.acts.invalidate();
         // SAFETY: this thread owns rows of x1[0].
         let x1 = unsafe { self.x1.at(0, rows.clone()) };
+        if self.defer_dense_add(l, 1) {
+            x1.copy_from_slice(&ts.tmp[..rows.len()]);
+            return;
+        }
         for (i, r) in rows.enumerate() {
             x1[i] = ts.tmp[i] + ts.xin[r];
         }
@@ -9905,11 +9996,22 @@ impl<'a> Engine<'a> {
 
     // ---------------------------------------------------------------- MoE
 
+    // Preserve the balanced 8-row schedule when workers share a block.
+    // Whole blocks can publish Q8_K at the router barrier directly.
+    fn shared_packed(&self, l: usize, nt: usize) -> bool {
+        let d = &self.plan.desc;
+        d.ff_shexp.is_multiple_of(QK_K)
+            && (d.ff_shexp / QK_K).is_multiple_of(nt)
+            && kernels_sys::fused::enabled()
+            && self.only_q8k(self.w(self.layer(l).moe().down_shexp))
+    }
+
     fn moe_router(
         &self,
         tss: &mut [ThreadState],
         l: usize,
         tid: usize,
+        nt: usize,
         rows: Range<usize>,
         sh_rows: Range<usize>,
     ) {
@@ -9940,6 +10042,21 @@ impl<'a> Engine<'a> {
             self.mv_xn_lanes(tss, &wg, 0, sh_rows.clone(), |_, ts| ts.g.as_mut_ptr());
             self.mv_xn_lanes(tss, &wu, 0, sh_rows.clone(), |_, ts| ts.u.as_mut_ptr());
             for (ln, ts) in tss.iter_mut().enumerate() {
+                if self.shared_packed(l, nt) {
+                    let at = ActType::Q8K;
+                    // SAFETY: split_rows assigns complete disjoint blocks in this case.
+                    let q = unsafe {
+                        self.hsh_q
+                            .at(ln, at.bytes(sh_rows.start)..at.bytes(sh_rows.end))
+                    };
+                    assert!(kernels_sys::wave5::gate(
+                        &ts.g[..n],
+                        &ts.u[..n],
+                        q,
+                        &mut ts.moe_h
+                    ));
+                    continue;
+                }
                 // SAFETY: this thread owns h_shared rows `sh_rows`.
                 let hs = unsafe { self.hsh.at(ln, sh_rows.clone()) };
                 ops::swiglu(&ts.g[..n], &ts.u[..n], hs);
@@ -10291,12 +10408,11 @@ impl<'a> Engine<'a> {
         for (i, &(ln, j)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
             if !(self.only_q8k(&wd)
-                && kernels_sys::fused::gate(
+                && kernels_sys::wave5::gate(
                     &ts.g[..ff_exp],
                     &ts.u[..ff_exp],
                     &mut ts.moe_hq[..hq_bytes],
                     &mut ts.moe_h,
-                    false,
                 ))
             {
                 ops::swiglu(&ts.g[..ff_exp], &ts.u[..ff_exp], &mut ts.moe_h[..ff_exp]);
@@ -10316,6 +10432,7 @@ impl<'a> Engine<'a> {
         l: usize,
         rows: Range<usize>,
         sh_quantized: &mut bool,
+        nt: usize,
     ) {
         if rows.is_empty() {
             return;
@@ -10329,7 +10446,8 @@ impl<'a> Engine<'a> {
         let ne = d.n_embd;
         let k = d.n_expert_used;
         let n = tss.len();
-        if !*sh_quantized {
+        let packed = self.shared_packed(l, nt);
+        if !packed && !*sh_quantized {
             for (ln, ts) in tss.iter_mut().enumerate() {
                 // SAFETY: hsh complete since the MoeRouter barrier, read-only here.
                 let hs = unsafe { self.hsh.at(ln, 0..ff_sh) };
@@ -10342,7 +10460,11 @@ impl<'a> Engine<'a> {
         let nulls = [std::ptr::null(); MAX_LANES];
         for (ln, ts) in tss.iter().enumerate() {
             outs[ln] = self.epart.ptr_at(ln, k * ne + rows.start);
-            acts[ln] = ts.sh_hq.as_ptr();
+            acts[ln] = if packed {
+                self.hsh_q.ptr_at(ln, 0)
+            } else {
+                ts.sh_hq.as_ptr()
+            };
         }
         self.mv_lanes(&wsd, 0, rows, n, &outs[..n], &nulls[..n], &acts[..n]);
     }
@@ -10423,7 +10545,7 @@ impl<'a> Engine<'a> {
             let ng = ne / 8;
             let r0 = (ng * tid / nt) * 8;
             let r1 = (ng * (tid + 1) / nt) * 8;
-            self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
+            self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized, nt);
             return n;
         }
         if n == 1 && k0 > nt && k0 % nt != 0 {
@@ -10513,7 +10635,7 @@ impl<'a> Engine<'a> {
             let sa = d0.max(sg0).min(sg1) - sg0;
             let sb = d1.max(sg0).min(sg1) - sg0;
             if sa < sb {
-                self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized);
+                self.moe_fused_shexp_chunk(tss, l, sa * 8..sb * 8, &mut sh_quantized, nt);
             }
             return n;
         }
@@ -10681,7 +10803,7 @@ impl<'a> Engine<'a> {
                 let ci = task - n_exp;
                 let r0 = (ng * ci / sh_chunks) * 8;
                 let r1 = (ng * (ci + 1) / sh_chunks) * 8;
-                self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized);
+                self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized, nt);
             }
         }
         n
@@ -10891,7 +11013,7 @@ impl<'a> Engine<'a> {
                 &au[..nu],
             );
             for &(ln, j) in users {
-                let ts = &tss[ln];
+                let ts = &mut tss[ln];
                 let off = j * d.ff_exp + b * QK_K;
                 // SAFETY: unit (lane, j, b) owns h[off..off+256] and its activation block.
                 let hb = unsafe { self.h.at(ln, off..off + QK_K) };
@@ -10899,12 +11021,15 @@ impl<'a> Engine<'a> {
                 // SAFETY: as above.
                 let qb = unsafe { self.hq.at(ln, qoff..qoff + hq_blk) };
                 if !(self.only_q8k(self.w(lt.down_exps))
-                    && kernels_sys::fused::gate(&ts.g[..QK_K], &ts.u[..QK_K], qb, hb, false))
+                    && kernels_sys::wave5::gate(&ts.g[..QK_K], &ts.u[..QK_K], qb, &mut ts.moe_h))
                 {
                     ops::swiglu(&ts.g[..QK_K], &ts.u[..QK_K], hb);
                     quantize_act(down_at, hb, qb);
                 }
             }
+        }
+        if self.shared_packed(l, nt) {
+            return n;
         }
         // quantise the shared expert's h blocks (complete since the MoeRouter barrier)
         let sh_at = self.w(lt.down_shexp).qtype().act();
@@ -11040,6 +11165,13 @@ impl<'a> Engine<'a> {
     fn post_norm(&self, tss: &mut [ThreadState], l: usize, tid: usize) {
         let d = &self.plan.desc;
         let wid = self.layer(l).post_norm;
+        if self.defer_dense_add(l, tss.len()) {
+            let Ffn::Dense(f) = &self.layer(l).ffn else {
+                unreachable!()
+            };
+            self.wave5_norm(tss, wid, true, [f.gate, f.up, f.down]);
+            return;
+        }
         let fused = matches!(&self.layer(l).ffn, Ffn::Dense(f)
             if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)));
         let done = if fused {
@@ -11136,7 +11268,11 @@ impl<'a> Engine<'a> {
         self.mv_lanes(&wd, 0, rows.clone(), n, &outs[..n], &nulls[..n], &acts[..n]);
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: x1 read-only in this phase; this thread owns rows of x2.
-            let x1 = unsafe { self.x1.at(ln, rows.clone()) };
+            let x1 = if self.defer_dense_add(l, n) {
+                &ts.xin[rows.clone()]
+            } else {
+                unsafe { &*self.x1.at(ln, rows.clone()) }
+            };
             let x2 = unsafe { self.x2.at(ln, rows.clone()) };
             for i in 0..nr {
                 x2[i] = ts.dtmp[i] + x1[i]; // ffn_out + residual (l_out)

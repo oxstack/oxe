@@ -3127,3 +3127,27 @@ void oxe_pv_q8_int(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const 
 }
 
 }  // extern "C"
+
+#if defined(KERNELS_SYS_WAVE2_ENABLED) && defined(KERNELS_SYS_WAVE5)
+extern "C" {
+void oxe_w5_conv(float *, const float *, const float *, float *, size_t, size_t, float);
+void oxe_w4_gdn_gate(const float *, const float *, float *, size_t, const float *, float);
+
+// Process Q/K only for the first V sharing them. The x4 register tile
+// consumes V immediately. Delta never escapes the two assembly passes.
+void oxe_w5_gdn(float *const *history, const float *const *input, const float *const *weights,
+                float *const *mixed, size_t first, float *s_out, const float *s_in,
+                int64_t S_v, float g, float beta_val, float eps,
+                const float *norm, const float *z, float *attn_data) {
+    for (size_t i = first; i < 3; ++i)
+        oxe_w5_conv(history[i], input[i], weights[i], mixed[i], S_v, i != 2, eps);
+    const float *q_d = mixed[0], *k_d = mixed[1], *v_d = mixed[2];
+    const float scale = 1.f / sqrtf((float) S_v);
+    const float32x4_t vg = vdupq_n_f32(expf(g));
+#define GDN_PRIVATE_DELTA
+#include "oxe_gdn_asm.inc"
+#undef GDN_PRIVATE_DELTA
+    oxe_w4_gdn_gate(attn_data, norm, attn_data, S_v, z, eps);
+}
+}
+#endif
