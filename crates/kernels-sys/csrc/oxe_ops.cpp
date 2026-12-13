@@ -1303,11 +1303,8 @@ void oxe_attn_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, 
 // independent of the thread count.
 // ---------------------------------------------------------------------------------------------
 
-// Both KV formats use the same half-rounded probabilities and ordered sum.
-static inline void oxe_chunk_weights(const float * s, int64_t ss, int ncol, const int * nvalid,
-                                     int len, float scale, ggml_fp16_t * p16, float * ml) {
-    int c0 = 0;
 #ifdef OXE_W4_KV
+static bool oxe_contracts_scores() {
     // The assembly uses a single rounding for scale*x - max. Check the
     // compiler's NEON contraction policy once, including custom CXXFLAGS.
     // (1 + 2^-23)^2 - (1 + 2^-22) is 2^-46 fused and zero unfused.
@@ -1317,7 +1314,70 @@ static inline void oxe_chunk_weights(const float * s, int64_t ss, int ncol, cons
         const float32x4_t m = vdupq_n_f32(0x1.000004p0f);
         return vgetq_lane_f32(vsubq_f32(vmulq_n_f32(x, input), m), 0) != 0.0f;
     }();
-    if (fused && ncol >= 4 && len > 0 && len % 4 == 0) {
+    return fused;
+}
+
+void oxe_pv_q8_fast(int, const uint8_t *, int64_t, int, int, const uint16_t *, int64_t, int, float *, float *);
+void oxe_w6_weights32(const float *, int64_t, ggml_fp16_t *, int, float *, float *, float);
+void oxe_w6_half32(const ggml_fp16_t *, int64_t, int64_t, const ggml_fp16_t *, float *);
+void oxe_w6_half_pair(const ggml_fp16_t *, int64_t, int64_t, const ggml_fp16_t *, float *, int64_t);
+using W6Pv = void(const uint8_t *, int64_t, const float *, float *, int64_t, int64_t, int);
+W6Pv oxe_w6_pv_4, oxe_w6_pv_8;
+void oxe_w6_merge(int, const float *, int64_t, const float *, const float *, float *, int, float);
+
+// Same buffer contracts as fchunk. Only a complete cached chunk may
+// enter here. The caller handles masks, tails and local V separately.
+bool oxe_w6_attention(const float *s, int64_t ss, int nc, const int *valid, float scale,
+                      const void *v, int64_t vs, int hd, ggml_fp16_t *p, float *pf,
+                      float *out, float *ml, bool q8, int len) {
+    if ((len != 32 && len != 256) || (hd != 128 && hd != 256) || (nc != 4 && nc != 8 && nc != 16) ||
+        !oxe_contracts_scores()) return false;
+    for (int c = 0; c < nc; ++c) if (valid[c] < len) return false;
+    if (len == 32) oxe_w6_weights32(s, ss, p, nc, ml, ml + nc, scale);
+    else {
+        for (int c = 0; c < nc; c += 4)
+            oxe_w4_chunk4(s + c*ss, ss, p + c*len, len, len, ml + c, ml + nc + c, scale);
+    }
+    // The sparse reference skips positions with zero mass in all heads.
+    // Preserve that behavior even for nonfinite V scales.
+    if (q8) {
+        uint16x8_t least = vdupq_n_u16(0xffff);
+        for (int j = 0; j < len; j += 8) {
+            uint16x8_t any = vdupq_n_u16(0);
+            for (int c = 0; c < nc; ++c) any = vorrq_u16(any, vld1q_u16(p + len*c+j));
+            least = vminq_u16(least, any);
+        }
+        if (!vminvq_u16(least)) {
+            oxe_pv_q8_fast(hd, (const uint8_t *)v, vs, 0, len, p, len, nc, out, pf);
+            return true;
+        }
+    }
+    const int heads = q8 && nc >= 8 ? 8 : 4;
+    for (int c = 0; c < nc; c += heads) {
+        if (!q8) {
+            if (len == 32) oxe_w6_half32((const ggml_fp16_t *)v, vs, hd, p + len*c, out + c*hd);
+            else {
+                for (int j = c; j < c+4; j += 2)
+                    oxe_w6_half_pair((const ggml_fp16_t *)v, vs, hd, p + len*j, out + j*hd, len);
+            }
+        } else {
+            for (int j = 0; j < heads; j += 4)
+                oxe_w4_probs(p + len*(c+j), len, pf+j, heads, len);
+            const auto pv = heads == 8 ? oxe_w6_pv_8 : oxe_w6_pv_4;
+            for (int d = 0; d < hd; d += 64/heads)
+                pv((const uint8_t *)v + (d/32)*34, vs, pf, out + c*hd + d, hd, 2 + d%32, len);
+        }
+    }
+    return true;
+}
+#endif
+
+// Both KV formats use the same half-rounded probabilities and ordered sum.
+void oxe_chunk_weights(const float * s, int64_t ss, int ncol, const int * nvalid,
+                       int len, float scale, ggml_fp16_t * p16, float * ml) {
+    int c0 = 0;
+#ifdef OXE_W4_KV
+    if (oxe_contracts_scores() && ncol >= 4 && len > 0 && len % 4 == 0) {
         for (; c0 < (ncol & ~3); c0 += 4) {
             if (nvalid[c0] < len || nvalid[c0 + 1] < len || nvalid[c0 + 2] < len || nvalid[c0 + 3] < len)
                 break;
@@ -1395,6 +1455,10 @@ static inline void oxe_chunk_weights(const float * s, int64_t ss, int ncol, cons
 void oxe_attn_fchunk_f16(float * s, int64_t ss, int ncol, const int * nvalid, int len, int len_full, float scale,
                          const ggml_fp16_t * vt, int64_t v_stride, int hd, ggml_fp16_t * p16, float * out,
                          float * ml) {
+#ifdef OXE_W4_KV
+    if (len == len_full && (len == 32 || len == 256) &&
+        oxe_w6_attention(s, ss, ncol, nvalid, scale, vt, v_stride, hd, p16, nullptr, out, ml, false, len)) return;
+#endif
     oxe_chunk_weights(s, ss, ncol, nvalid, len, scale, p16, ml);
     int nf[256];
     const bool tail = len_full > len && ncol <= 256;
@@ -1440,7 +1504,8 @@ void oxe_attn_fmerge_f32(int nch, const float * part, int64_t ps, const float * 
 #ifdef OXE_W4_KV
     if (nch > 0 && d0 >= 0 && d1 > d0 && d1 - d0 >= 16) {
         const int count = (d1 - d0) & ~15;
-        oxe_w4_merge(nch, part + d, ps, w, gate + d, out + d, count, inv);
+        const auto merge = count == 128 || count == 256 ? oxe_w6_merge : oxe_w4_merge;
+        merge(nch, part + d, ps, w, gate + d, out + d, count, inv);
         d += count;
     }
 #endif
@@ -2717,6 +2782,10 @@ void oxe_attn_fchunk_q8_ex(float * s, int64_t ss, int ncol, const int * nvalid, 
                            const uint8_t * const * v_local, int local_off, int n_local,
                            int64_t vs, int hd, ggml_fp16_t * p16, void * pv_scr,
                            float * out, float * ml, int pv_bits, int pin_head, int pin_tail) {
+#ifdef OXE_W4_KV
+    if (pv_bits == 0 && ncol == 4 && (len == 32 || len == 256) && n_cached == len && n_local == 0 &&
+        oxe_w6_attention(s, ss, ncol, nvalid, scale, v_cached, vs, hd, p16, (float *)pv_scr, out, ml, true, len)) return;
+#endif
     oxe_chunk_weights(s, ss, ncol, nvalid, len, scale, p16, ml);
     if (n_cached > 0) {
         if (pv_bits == 16 || pv_bits == 8) {

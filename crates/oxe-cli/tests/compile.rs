@@ -118,6 +118,14 @@ fn strict_and_census() {
         let args = ["--strict", "m.gguf", "--out", "m.oxe2"];
         run(&dir, &args, true);
         run(&dir, &args, false);
+        run(
+            &dir,
+            &["--strict", "--dense", "m.gguf", "--out", "v2.oxe2"],
+            true,
+        );
+        run(&dir, &["--verify", "v2.oxe2", "--out", "v2.gguf"], true);
+        assert_eq!(fs::read(dir.join("v2.gguf")).unwrap(), original);
+        run(&dir, &["--verify", "--dense", "v2.oxe2"], false);
         let archive = Archive::open(dir.join("m.oxe2")).unwrap();
         assert_eq!(archive.stats().cold_rows, 6);
         assert!(archive.stats().cold_groups >= 5);

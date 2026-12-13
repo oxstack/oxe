@@ -801,6 +801,45 @@ pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *con
     }
 }
 
+// Only these shapes showed a repeatable gain over the existing assembly.
+// Keep the original C entries available for direct A/B measurements.
+#[cfg(draft_asm)]
+#[inline]
+unsafe fn wave6_decode(
+    ty: QType,
+    k: usize,
+    out: *mut f32,
+    w: *const u8,
+    a: *const u8,
+    nc: usize,
+) -> bool {
+    unsafe extern "C" {
+        fn oxe_w6_q4k(
+            n: i32,
+            s: *const *mut f32,
+            w: *const u8,
+            a: *const *const u8,
+            nl: i32,
+            nc: i32,
+        ) -> bool;
+        fn oxe_w6_q80(
+            n: i32,
+            s: *const *mut f32,
+            w: *const u8,
+            a: *const *const u8,
+            nl: i32,
+            nc: i32,
+        ) -> bool;
+    }
+    let kernel = match (ty, k, nc) {
+        (QType::Q4K, 2048, 8192 | 32768) => oxe_w6_q4k,
+        (QType::Q8_0, 512, 256) | (QType::Q8_0, 2048, 64) => oxe_w6_q80,
+        _ => return false,
+    };
+    // SAFETY: same spans as gemv_1lane_raw. The whitelist bounds both casts.
+    fused::enabled() && unsafe { kernel(k as i32, &out, w, &a, 1, nc as i32) }
+}
+
 /// Fast single-lane GEMV: dispatches Q4_K / Q5_K / Q6_K / Q8_0 to the dedicated streaming-prefetch
 /// 1-lane NEON kernels (`oxe_vl_q4k_1lane` / `oxe_vl_q5k_1lane` / `oxe_vl_q6k_1lane` /
 /// `oxe_vl_q80_1lane`), and falls back to [`gemv_raw`] for other types. Bitwise equal to [`gemv_raw`].
@@ -817,6 +856,10 @@ pub unsafe fn gemv_1lane_raw(
     nc: usize,
 ) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
+    #[cfg(draft_asm)]
+    if wave6_decode(ty, k, out, w, a, nc) {
+        return;
+    }
     let (k_i, nc_i) = (k as c_int, nc as c_int);
     match ty {
         QType::Q4K => ffi::oxe_vl_q4k_1lane(k_i, out, w, a, nc_i),
@@ -1097,6 +1140,10 @@ pub unsafe fn gemv_q4k_lanes_raw(
 ) -> bool {
     debug_assert!(outs.len() == acts.len() && nc % QType::Q4K.nr() == 0 && k % QK_K == 0);
     let nl = outs.len();
+    #[cfg(draft_asm)]
+    if nl == 1 && wave6_decode(QType::Q4K, k, outs[0], w, acts[0], nc) {
+        return true;
+    }
     if !(1..=VL_Q4K_MAX_LANES).contains(&nl) || nc == 0 {
         return false;
     }
@@ -1184,6 +1231,10 @@ pub unsafe fn gemv_q80_lanes_raw(
 ) -> bool {
     debug_assert!(outs.len() == acts.len() && nc % QType::Q8_0.nr() == 0 && k % QK8_0 == 0);
     let nl = outs.len();
+    #[cfg(draft_asm)]
+    if nl == 1 && wave6_decode(QType::Q8_0, k, outs[0], w, acts[0], nc) {
+        return true;
+    }
     if !(1..=VL_Q80_MAX_LANES).contains(&nl) || nc == 0 {
         return false;
     }
@@ -1218,6 +1269,10 @@ pub unsafe fn gemv_lanes_raw(
 ) -> bool {
     debug_assert!(outs.len() == acts.len() && nc % ty.nr() == 0 && k % ty.qk() == 0);
     let nl = outs.len();
+    #[cfg(draft_asm)]
+    if nl == 1 && wave6_decode(ty, k, outs[0], w, acts[0], nc) {
+        return true;
+    }
     if !(1..=vl_max_lanes_for(ty)).contains(&nl) || nc == 0 {
         return false;
     }

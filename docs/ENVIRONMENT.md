@@ -151,6 +151,11 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 ## Flash engine (`qwen4exp`)
 
+The C++ prefill selector in `qwen4exp/csrc/qsa_union.inc` also reads
+`OXE_QSA_UNION`. The default enables the union path for eligible compact
+selectors. Set it to `0` to compare the four-token path with the mask path
+in the graph self-test. This switch is independent of assembly selection.
+
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
 | `OXE_QSA_EXACT_PRUNE` | qwen4exp/src/qsa_exact_prune.rs | `auto` (default) or `1` enables, `off` or `0` disables at context creation | Cache exact per-channel bounds for compact QSA decode and verification. Costs about 2 MiB per attention layer at 1M context, capped at 32 MiB per context. Build cost and loose bounds can slow diffuse workloads. | tuning |
@@ -220,7 +225,7 @@ Names a `build.rs` reads, or sets with `cargo:rustc-env` for the crate to read w
 |---|---|---|---|---|
 | `OXF_GGML_PROD` | qwen4exp/build.rs | directory; default `$HOME/.cache/local-ai/snapdragon-engine/ggml-prod` | location of the production ggml archives (build panics if `lib/libggml-cpu.a` is missing) | build |
 | `OXE_GIT_COMMIT` | oxe-cli/build.rs, qwen4exp/build.rs | set by those scripts: short commit, `-dirty` suffix | engine commit recorded in reports and receipts | build |
-| `OXE_ASM_KERNELS` | kernels-sys/build.rs, qwen4exp/build.rs | `off` selects intrinsics, otherwise enabled | Build-time switch for all hand-scheduled AArch64 assembly kernels (`Q4_K`/`Q6_K`/`Q3_K`/`Q5_K`/`Q8_0`/`IQ4_XS`/`IQ3_*`/attention/GDN/QSA/drafter) on little-endian AArch64 Linux. Wave 3 GDN, QSA and draft loops, [Wave 4 fused RMSNorm, SwiGLU, RoPE, router and recurrent gates](asm-wave4.md), and Wave 4C sampling also check `off` at first use. Rebuild with `off` to disable all waves, including shared KV attention and four-row activation packing. | build |
+| `OXE_ASM_KERNELS` | kernels-sys/build.rs, qwen4exp/build.rs | `off` selects intrinsics, otherwise enabled | Build-time switch for all hand-scheduled AArch64 assembly kernels (`Q4_K`/`Q6_K`/`Q3_K`/`Q5_K`/`Q8_0`/`IQ4_XS`/`IQ3_*`/attention/GDN/QSA/drafter) on little-endian AArch64 Linux. Wave 3 GDN, QSA and draft loops, [Wave 4 fused RMSNorm, SwiGLU, RoPE, router and recurrent gates](asm-wave4.md), Wave 4C sampling and the Wave 6 Rust GEMV dispatch also check `off` at first use. Rebuild with `off` to disable all waves, including shared KV attention and four-row activation packing. | build |
 | `OXE_KERNEL_CFLAGS` | kernels-sys/src/lib.rs | set by `kernels-sys/build.rs` | compile flags of the C/C++ kernels, recorded in reports | build |
 | `OXE_INT8_GEMM_CFLAGS` | int8-gemm/src/lib.rs | set by `int8-gemm/build.rs` | compile flags of the int8 GEMM kernels, recorded in reports | build |
 | `OXF_KERNEL_CFLAGS` | qwen4exp/src/lib.rs | set by `qwen4exp/build.rs` | compile flags of the Flash kernels, recorded in receipts | build |

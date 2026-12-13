@@ -17,6 +17,36 @@ dense data. Restore a GGUF to use the existing inference engines. This release
 provides the offline compiler and a Rust plane reader. Serving, KV reuse,
 sampling and runtime expert selection are unchanged.
 
+## Optional dense panels (strict v2)
+
+Use `oxe compile --strict --dense model.gguf --out model.oxe2` to prepare
+weights for the AArch64 streaming kernel. The default compiler still writes
+v1. Older readers reject v2. Verification and byte-for-byte GGUF restoration
+use the same commands for both versions.
+
+The version byte after `OXE2` is 2. A chunk with a whole number of four-row
+panels and no silent rows or silent partners uses one raw index byte
+`0xff`, a raw low plane, and empty high and cold planes. All other chunks
+use the v1 representation. A panel contains consecutive K blocks. Within
+each block the row number varies fastest for each metadata field and each
+four-byte code word. All fields are little endian.
+
+* Q4_K uses 592 bytes per panel block. Eight groups of four unsigned
+  scale bytes precede eight groups of four unsigned minima. Both are
+  bounded by 63. Next come four binary16 scales and four binary16 minimum
+  scales, then the 32 four-byte words of nibble codes interleaved by row.
+* Q6_K uses 1096 bytes per panel block. Sixteen groups of four signed
+  scale bytes precede four binary16 scales and 64 four-byte words of
+  centered codes per row, in activation order. Each code is in −32..31.
+
+This increases raw storage per 256 weights from 144 to 148 bytes for
+Q4_K and from 210 to 274 for Q6_K, before page padding. Zero groups in
+dense panels stay in the live stream. The reader checks code ranges,
+reconstructs the original packing, verifies paired row flags and checks
+both certificates. The 8192-block limit still applies. See the
+[Wave 6 measurements](lab-notes/ARM64-WAVE6-UNLEASHED.md) for workload
+and hardware limits.
+
 ## Strict v1
 
 The source certificate covers every original byte, including metadata,
