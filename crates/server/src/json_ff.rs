@@ -47,8 +47,9 @@ const MAX_SCHEMA_OWNED_BYTES: usize = 256 * 1024;
 /// Hard cap on aggregate branch-state byte steps spent validating enum candidates against sibling
 /// schemas during HTTP compilation (prevents multi-branch `anyOf` × `enum` CPU DoS).
 const MAX_SIBLING_VALIDATE_WORK: usize = 65_536;
-/// Hard cap on total runtime automaton states / union branch instances expanded from a schema.
-const MAX_RUNTIME_AUTOMATON_STATES: usize = 4096;
+/// Hard cap on total runtime automaton states / union branch instances expanded from a schema
+/// (keeps per-token runtime union masking strictly O(vocab) with bounded worst-case work).
+const MAX_RUNTIME_AUTOMATON_STATES: usize = 64;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
 const MAX_NUMBER_DIGITS: u16 = 30;
 /// Maximum JSON number exponent magnitude (further bounded by exact IEEE-754 `f64::is_finite`
