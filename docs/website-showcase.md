@@ -1,22 +1,21 @@
 # oxe
 
 ## Homepage
-### Local LLM inference at Snapdragon X silicon speed
-Run 15B–35B MoE and dense GGUF models natively on Snapdragon X laptops and mini PCs under Linux—up to **1,000,000-token bit-exact context in 868.7 MiB KV RAM**, Hexagon v73 HMX NPU prefill up to **717.9 tok/s**, Oryon `i8mm` 16-lane SMMLA + lossless speculative decoding up to **225.9 tok/s** (`8.88×` `llama.cpp`), and zero-reload `:fast`/`:turbo` modes behind an OpenAI-compatible API.
+### Local AI on Snapdragon X
+Run large language models on Snapdragon X laptops and mini PCs. Optimized for Omarchy Linux, with up to 1 million tokens of context on Qwen4-35B-A3B using a 32 GiB system.
 
 [Explore oxe](/oxe)
 
 ## Hero
-### Run 15B–35B models up to 1M context locally on Snapdragon X
-`oxe` is a Linux `aarch64` inference engine engineered from the silicon up for Snapdragon X (`X1E80100` 12-core X Elite & `X1P42100` 8-core X Plus). Default strict mode delivers mathematically identical output to plain autoregression with zero quality loss, **1M-token NVMe-paged QSA context in 868.7 MiB RAM** (`0.89–0.94 ms` `io_uring READ_FIXED` gather, `7.50 GiB` RAM saved), **`0.67–0.72 ms`** HTTP overhead, and **`0.000%`** idle CPU—while opt-in `:fast` and `:turbo` aliases run side-by-side in the same resident process with zero reload and zero extra RAM.
+### One million tokens of context on a Snapdragon PC
+Run Qwen4-35B-A3B on a 32 GiB Snapdragon X laptop or mini PC. OXE keeps the context cache under 1 GiB of RAM by paging it to SSD. Optimized for Omarchy Linux, with an OpenAI-compatible API.
 
-- [See the benchmarks](#benchmarks)
-- [How we measured](#methodology)
 - [Get started](#quickstart)
+- [See the benchmarks](#benchmarks)
 
 ## Benchmarks
-### Strict lossless speed vs `llama.cpp` on Snapdragon X
-Matched results on Snapdragon X Linux (`aarch64`, `MemorySwapMax=0`) across **12-core Snapdragon X Elite (`X1E80100`, 32 GiB RAM, 6-SP Adreno X1-85)** and **8-core Snapdragon X Plus (`X1P42100`, 32 GiB RAM, 2-SP Adreno X1-45)** using identical GGUF weights, prompts, context (`16384`, with bit-exact **1,000,000-token NVMe-paged QSA** in `868.7 MiB` RAM for `Qwen4-35B-A3B`), and greedy decoding (`temperature=0`, `enable_thinking=false`). Strict mode matches plain autoregression with zero quality loss, adding **`0.67–0.72 ms`** median HTTP overhead on X Elite 12c (`0.9–2.4 ms` on X Plus 8c) and **`0.000%`** idle CPU (`0` idle leader wakeups).
+### Prompt and generation speed on Snapdragon X
+These speed tests used a 16K context on 32 GiB Snapdragon X Elite and X Plus systems. OXE and the `llama.cpp` baseline used the same model files and prompts for each comparison.
 
 ```oxe-benchmarks
 {
@@ -24,6 +23,44 @@ Matched results on Snapdragon X Linux (`aarch64`, `MemorySwapMax=0`) across **12
   "release": "v0.5.17",
   "releaseLabel": "Measured with oxe v0.5.17",
   "sourceLabel": "View this page’s source on GitHub",
+  "memoryComparison": {
+    "title": "What fits in 32 GiB?",
+    "context": "Total engine RAM at 1M-token context · Qwen4-35B-A3B UD-Q4_K_S · oxe v0.5.17",
+    "reference": {
+      "label": "32 GiB installed RAM",
+      "gib": 32
+    },
+    "series": [
+      {
+        "label": "OXE · SSD-backed cache",
+        "basis": "Reported engine RSS range",
+        "minGiB": 22,
+        "maxGiB": 23,
+        "highlight": true
+      },
+      {
+        "label": "llama.cpp · quantized cache",
+        "basis": "Estimated total · Q8_0 keys, Q4_0 values",
+        "minGiB": 30,
+        "maxGiB": 31
+      },
+      {
+        "label": "llama.cpp · default FP16 cache",
+        "basis": "Estimated total · FP16 keys and values",
+        "minGiB": 41,
+        "maxGiB": 43
+      }
+    ],
+    "cache": {
+      "label": "of RAM for the context cache",
+      "mib": 868.7,
+      "detail": "OXE keeps the attention index and frequently used cache pages in RAM. It reads the remaining pages from an NVMe SSD as needed."
+    },
+    "evidence": {
+      "label": "See the memory breakdown",
+      "url": "https://github.com/oxstack/oxe/blob/45c700bcc264e8a6569bc77afd11cb41c510fd39/README.md#L90-L98"
+    }
+  },
   "charts": [
     {
       "metric": "prefill",
@@ -127,8 +164,8 @@ All primary numbers were measured on **12-core Qualcomm Snapdragon X Elite (`X1E
 - **Correctness & operational gates:** Every strict-mode generation is checked for bit-exact SHA-256 parity against plain autoregression (`9/9` X Elite 12c + `3/3` X Plus 8c bit-exact on MiniCPM5, `3/3` bit-exact on Nanbeige, `3/3` X Elite 12c + `2/3` X Plus 8c on Qwen4; exact Leviathan rejection sampling at `T > 0`; `0-ULP` `memcmp == 0` verified at 1M-context NVMe QSA). Opt-in `:fast` and `:turbo` modes share the same resident process with strict `fast_taint_pos` KV isolation and keep prompt prefill 100% lossless. Every release verifies Peak `VmHWM` (`6.51 GiB` Nanbeige, `10.59 GiB` MiniCPM5 Strict / `17.04 GiB` `W4A8` host bank, `22.23 GiB` Qwen4 Strict), median HTTP/Oxe added overhead (`0.67–0.72 ms` X Elite 12c, `0.9–2.4 ms` X Plus 8c), and settled idle CPU (`0.000%`, `0` idle leader wakeups).
 - **Source evidence:** Full per-workload tables, 1M-context NVMe QSA architecture, quality-mode definitions, and replication commands live in [README.md](https://github.com/oxstack/oxe/blob/v0.5.17/README.md).
 
-### 1,000,000-token context in 868.7 MiB KV RAM (`22.5×` less RAM than standard `llama.cpp`)
-At **1,000,000 tokens** on `Qwen4-35B-A3B` (`UD-Q4_K_S`, ~20.5 GiB weights), standard `llama.cpp` (`FP16` KV default) requires **~19.7 GiB of KV RAM (~41–43 GiB total)**—making 1M context impossible on a 32 GiB laptop or mini PC without heavy swapping (even manual `-ctk q8_0 -ctv q4_0` still needs **8.34 GiB KV / ~30–31 GiB total**). With `OXE_QWEN4_NVME_KV=auto`, `oxe` keeps only the `610.4 MiB` Indexer-K + a `256 MiB` Clock hot cache in RAM (**`868.7 MiB` total KV RAM — `22.5×` smaller**, **~22–23 GiB total RSS**, ~9 GiB free on a 32 GiB machine) and gathers cold K/V pages from NVMe via `io_uring READ_FIXED` in **`0.89–0.94 ms`** with **0-ULP bit-exact (`memcmp == 0`)** parity.
+### Long-context memory
+The 1M-token comparison uses Qwen4-35B-A3B `UD-Q4_K_S` with `OXE_QWEN4_NVME_KV=auto`. OXE’s 22–23 GiB is the reported engine RSS range. The `llama.cpp` ranges are estimates that include weights, KV cache, and runtime. Installed RAM also serves the OS and other applications. The 868.7 MiB figure covers OXE’s resident attention index and cache pages. The reported bit-exact check compares the SSD-paged attention path to its in-memory reference. [Memory figures and verification details](https://github.com/oxstack/oxe/blob/45c700bcc264e8a6569bc77afd11cb41c510fd39/README.md#L90-L98).
 
 ## Quickstart
 ### Run oxe on Snapdragon X
