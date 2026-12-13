@@ -10,7 +10,7 @@ import struct
 import subprocess
 import time
 
-from triple_prod import api, cases
+from triple_prod import api, cases, ticks
 
 
 def run(args, asm, plane, audit=False, direct=False):
@@ -33,6 +33,7 @@ def run(args, asm, plane, audit=False, direct=False):
                OXE_PLANE_HEAD=plane, OXE_TRIPLE_AUDIT=str(int(audit)))
     path = args.output / (tag + ".log")
     results = {}
+    idle = {}
     with path.open("w") as log:
         server = subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
         try:
@@ -57,9 +58,21 @@ def run(args, asm, plane, audit=False, direct=False):
                 if tm["mode"] != "strict" or bool(tm["cache_n"]) != (name == "warm"):
                     raise RuntimeError(f"{tag} {name} unexpected mode or prefix {tm}")
                 digest = hashlib.sha256(struct.pack("<65I", *reply["tokens"])).hexdigest()
-                results[name] = dict(tm, http_tps=65 / wall, token_sha256=digest)
+                overhead = 1000 * wall - sum(tm[k] for k in ("queue_ms", "prompt_ms", "predicted_ms"))
+                results[name] = dict(tm, http_tps=65 / wall, http_ms=1000 * wall,
+                                     overhead_ms=overhead, token_sha256=digest)
                 time.sleep(.15)
-            status = Path(f"/proc/{server.pid}/status").read_text()
+            proc = Path(f"/proc/{server.pid}")
+            if args.compare_builds and not audit:
+                time.sleep(1)
+                start = time.perf_counter()
+                before = ticks(proc)
+                time.sleep(5)
+                delta = ticks(proc) - before
+                elapsed = time.perf_counter() - start
+                idle = dict(ticks=delta, seconds=elapsed,
+                            cpu_pct=100 * delta / os.sysconf("SC_CLK_TCK") / elapsed)
+            status = (proc / "status").read_text()
             hwm = int(status.split("VmHWM:")[1].split()[0])
         finally:
             if server.poll() is None:
@@ -68,7 +81,7 @@ def run(args, asm, plane, audit=False, direct=False):
     logits = re.findall(r"rows=65 vocab=(\d+) sha256=([a-f0-9]{64})", path.read_text())
     if audit and len(logits) != len(results):
         raise RuntimeError(f"incomplete audit in {path}")
-    record = dict(tag=tag, peak_kib=hwm, requests=results, logits=logits)
+    record = dict(tag=tag, peak_kib=hwm, requests=results, logits=logits, idle=idle)
     (args.output / (tag + ".json")).write_text(json.dumps(record, indent=2) + "\n")
     print(tag, hwm, [round(r["http_tps"], 2) for r in results.values()], flush=True)
     return [r["token_sha256"] for r in results.values()], logits
@@ -81,11 +94,31 @@ def main():
     parser.add_argument("--server", type=Path, default=Path("target/release/oxe-server"))
     parser.add_argument("--models", type=Path, default=Path("/mnt/data/models"))
     parser.add_argument("--direct", action="store_true", help="only compare single-token heads")
+    parser.add_argument("--compare-builds", type=Path,
+                        help="compare off/oxe-server and on/oxe-server in this directory")
     args = parser.parse_args()
+    if args.compare_builds and args.direct:
+        parser.error("--compare-builds runs the speculative comparison")
     group = next(line[4:] for line in Path("/proc/self/cgroup").read_text().splitlines()
                  if line.startswith("0::/"))
     if (Path("/sys/fs/cgroup") / group / "memory.swap.max").read_text().strip() != "0":
         raise RuntimeError("run in a MemorySwapMax=0 scope")
+    if args.compare_builds:
+        root = args.output
+        reference = None
+        for phase, order in (("audit", ("off", "on")), ("forward", ("off", "on")),
+                             ("reverse", ("on", "off"))):
+            args.output = root / phase
+            args.output.mkdir(parents=True, exist_ok=True)
+            for asm in order:
+                args.server = args.compare_builds / asm / "oxe-server"
+                plane = "off" if asm == "off" else "auto"
+                ids, logits = run(args, asm, plane, audit=phase == "audit")
+                if reference is None:
+                    reference = ids, logits
+                if ids != reference[0] or (phase == "audit" and logits != reference[1]):
+                    raise RuntimeError(f"strict mismatch for {phase=} {asm=}")
+        return
     args.output.mkdir(parents=True, exist_ok=True)
     if args.direct:
         reference, _ = run(args, "on", "off", direct=True)

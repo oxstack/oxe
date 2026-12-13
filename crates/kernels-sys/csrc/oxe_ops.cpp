@@ -22,6 +22,8 @@ void oxe_w2_rope(float *, float *, const float *, int);
 void oxe_w2_silu(const float *, const float *, float *, int);
 using F16Steps = void(const __fp16 *const *, const __fp16 *const *, float16x8_t *, int64_t, int64_t, int);
 F16Steps oxe_w4_f16_1, oxe_w4_f16_2;
+using HalfPair = void(int, const ggml_fp16_t *, int64_t, int, const ggml_fp16_t *, int64_t, float *, int64_t);
+HalfPair oxe_w4_half2;
 // GCC contracts vsub(vmul(x, scale), max) in the production build.
 // Clang rounds the product first. Select here so mixed CC/CXX builds
 // follow the compiler that builds the intrinsics fallback.
@@ -1003,12 +1005,24 @@ void oxe_dot_f16_tile_f32(int n, const ggml_fp16_t * x, int64_t xs, int nx, cons
 // beyond n (see the tail rule above); x rows must be readable up to max(n_full).
 void oxe_dot_f16_tile(int n, const ggml_fp16_t * x, int64_t xs, int nx, const ggml_fp16_t * y, int64_t ys, int ny,
                       float * out, int64_t ox, int64_t oy, const int * n_full) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (ox == 1 && nx > 0 && n > 0 && n % 32 == 0 && ny >= 2) {
+        int c = 0;
 #ifdef OXE_W4_KV
-    // A padded tail can change negative zero. Keep the reference fixup there.
-    if (!n_full && n > 0 && n % 32 == 0 && nx > 0 && ny % 4 == 0 && ox == 1) {
-        for (int c = 0; c < ny; c += 4)
-            oxe_w4_half4(n, x, xs, nx, y + c * ys, ys, out + c * oy, oy);
-        return;
+        if (!n_full) {
+            for (; c <= ny - 4; c += 4)
+                oxe_w4_half4(n, x, xs, nx, y + c*ys, ys, out + c*oy, oy);
+        }
+#endif
+        if (!n_full && nx % 2 == 0) {
+            for (; c <= ny - 2; c += 2)
+                oxe_w4_half2(n, x, xs, nx, y + c*ys, ys, out + c*oy, oy);
+        }
+        if (c == ny) return;
+        y += c * ys;
+        out += c * oy;
+        if (n_full) n_full += c;
+        ny -= c;
     }
 #endif
     if (n % 32 != 0) {
@@ -1055,6 +1069,17 @@ void oxe_dot_f16_tile(int n, const ggml_fp16_t * x, int64_t xs, int nx, const gg
             for (int r = 0; r < nr; r++) {
                 for (int c = 0; c < nc; c++) {
                     float16x8_t * a = st + r * rs + c * 4;
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                    // With round-to-nearest, flipping a -0 lane to +0 can
+                    // only affect a reduction whose result was itself -0.
+                    const float dot = oxe_f16_reduce(a[0], a[1], a[2], a[3]);
+                    uint32_t bits;
+                    memcpy(&bits, &dot, sizeof(bits));
+                    if (!n_full || n_full[c0 + c] <= n || bits != 0x80000000u) {
+                        out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = dot;
+                        continue;
+                    }
+#endif
                     if (n_full && n_full[c0 + c] > n && oxe_has_neg_zero(a)) {
                         for (int j = 0; j < 4; j++) {
                             for (int i = n + 8 * j; i < n_full[c0 + c]; i += 32) {
@@ -1470,6 +1495,19 @@ static inline float oxe_q8_d(const uint8_t * b) {
 
 extern "C" {
 
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+// SMMLA produces four scores per key. Transpose once for contiguous
+// position stores, including the partial query group.
+static inline void oxe_store_scores(float *o, int64_t stride, int cols,
+                                    float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d) {
+    const auto ab = vtrnq_f32(a, b), cd = vtrnq_f32(c, d);
+    vst1q_f32(o, vcombine_f32(vget_low_f32(ab.val[0]), vget_low_f32(cd.val[0])));
+    if (cols > 1) vst1q_f32(o + stride, vcombine_f32(vget_low_f32(ab.val[1]), vget_low_f32(cd.val[1])));
+    if (cols > 2) vst1q_f32(o + 2*stride, vcombine_f32(vget_high_f32(ab.val[0]), vget_high_f32(cd.val[0])));
+    if (cols > 3) vst1q_f32(o + 3*stride, vcombine_f32(vget_high_f32(ab.val[1]), vget_high_f32(cd.val[1])));
+}
+#endif
+
 // Scores of Q8_0 rows against Q8_0 columns: out[r*ox + c*oy] = ggml_vec_dot_q8_0_q8_0_generic(n,
 // x + r*xs, y + c*ys) bit for bit: per block the exact int32 sum of 32 products (sdot), then
 // sumf = fma(float(sumi), dx*dy, sumf) in block order (the generic loop as GCC contracts it).
@@ -1765,17 +1803,26 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                         acc31 = vfmaq_f32(acc31, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m12), vget_high_s32(m13))), vmulq_n_f32(dy1, x_dx[ib][3]));
                     }
 #endif
-                    const float32x4_t ra0[4] = {acc00, acc10, acc20, acc30};
-                    const float32x4_t ra1[4] = {acc01, acc11, acc21, acc31};
-                    for (int r = 0; r < nr; r++) {
-                        float a0[4], a1[4];
-                        vst1q_f32(a0, ra0[r]);
-                        vst1q_f32(a1, ra1[r]);
-                        for (int c = 0; c < nc0; c++) {
-                            out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a0[c];
-                        }
-                        for (int c = 0; c < nc1; c++) {
-                            out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + 4 + c) * oy] = a1[c];
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                    if (nr == 4 && ox == 1) {
+                        float *o = out + r0 + c0 * oy;
+                        oxe_store_scores(o, oy, nc0, acc00, acc10, acc20, acc30);
+                        oxe_store_scores(o + 4*oy, oy, nc1, acc01, acc11, acc21, acc31);
+                    } else
+#endif
+                    {
+                        const float32x4_t ra0[4] = {acc00, acc10, acc20, acc30};
+                        const float32x4_t ra1[4] = {acc01, acc11, acc21, acc31};
+                        for (int r = 0; r < nr; r++) {
+                            float a0[4], a1[4];
+                            vst1q_f32(a0, ra0[r]);
+                            vst1q_f32(a1, ra1[r]);
+                            for (int c = 0; c < nc0; c++) {
+                                out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a0[c];
+                            }
+                            for (int c = 0; c < nc1; c++) {
+                                out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + 4 + c) * oy] = a1[c];
+                            }
                         }
                     }
                 }
@@ -1802,12 +1849,20 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                         acc2 = vfmaq_f32(acc2, vcvtq_f32_s32(vcombine_s32(vget_low_s32(m10),  vget_low_s32(m11))),  vmulq_n_f32(dy0, x_dx[ib][2]));
                         acc3 = vfmaq_f32(acc3, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m10), vget_high_s32(m11))), vmulq_n_f32(dy0, x_dx[ib][3]));
                     }
-                    const float32x4_t ra[4] = {acc0, acc1, acc2, acc3};
-                    for (int r = 0; r < nr; r++) {
-                        float a[4];
-                        vst1q_f32(a, ra[r]);
-                        for (int c = 0; c < nc; c++) {
-                            out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a[c];
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                    if (nr == 4 && ox == 1) {
+                        float *o = out + r0 + c0 * oy;
+                        oxe_store_scores(o, oy, nc, acc0, acc1, acc2, acc3);
+                    } else
+#endif
+                    {
+                        const float32x4_t ra[4] = {acc0, acc1, acc2, acc3};
+                        for (int r = 0; r < nr; r++) {
+                            float a[4];
+                            vst1q_f32(a, ra[r]);
+                            for (int c = 0; c < nc; c++) {
+                                out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a[c];
+                            }
                         }
                     }
                 }
@@ -1886,17 +1941,26 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                     acc31 = vfmaq_f32(acc31, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m12), vget_high_s32(m13))), vmulq_n_f32(dy1, dx3));
                 }
 #endif
-                const float32x4_t ra0[4] = {acc00, acc10, acc20, acc30};
-                const float32x4_t ra1[4] = {acc01, acc11, acc21, acc31};
-                for (int r = 0; r < nr; r++) {
-                    float a0[4], a1[4];
-                    vst1q_f32(a0, ra0[r]);
-                    vst1q_f32(a1, ra1[r]);
-                    for (int c = 0; c < nc0; c++) {
-                        out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a0[c];
-                    }
-                    for (int c = 0; c < nc1; c++) {
-                        out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + 4 + c) * oy] = a1[c];
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                if (nr == 4 && ox == 1) {
+                    float *o = out + r0 + c0 * oy;
+                    oxe_store_scores(o, oy, nc0, acc00, acc10, acc20, acc30);
+                    oxe_store_scores(o + 4*oy, oy, nc1, acc01, acc11, acc21, acc31);
+                } else
+#endif
+                {
+                    const float32x4_t ra0[4] = {acc00, acc10, acc20, acc30};
+                    const float32x4_t ra1[4] = {acc01, acc11, acc21, acc31};
+                    for (int r = 0; r < nr; r++) {
+                        float a0[4], a1[4];
+                        vst1q_f32(a0, ra0[r]);
+                        vst1q_f32(a1, ra1[r]);
+                        for (int c = 0; c < nc0; c++) {
+                            out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a0[c];
+                        }
+                        for (int c = 0; c < nc1; c++) {
+                            out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + 4 + c) * oy] = a1[c];
+                        }
                     }
                 }
             }
@@ -1949,12 +2013,20 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                     acc2 = vfmaq_f32(acc2, vcvtq_f32_s32(vcombine_s32(vget_low_s32(m10),  vget_low_s32(m11))),  vmulq_n_f32(dy0, dx2));
                     acc3 = vfmaq_f32(acc3, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m10), vget_high_s32(m11))), vmulq_n_f32(dy0, dx3));
                 }
-                const float32x4_t ra[4] = {acc0, acc1, acc2, acc3};
-                for (int r = 0; r < nr; r++) {
-                    float a[4];
-                    vst1q_f32(a, ra[r]);
-                    for (int c = 0; c < nc; c++) {
-                        out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a[c];
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                if (nr == 4 && ox == 1) {
+                    float *o = out + r0 + c0 * oy;
+                    oxe_store_scores(o, oy, nc, acc0, acc1, acc2, acc3);
+                } else
+#endif
+                {
+                    const float32x4_t ra[4] = {acc0, acc1, acc2, acc3};
+                    for (int r = 0; r < nr; r++) {
+                        float a[4];
+                        vst1q_f32(a, ra[r]);
+                        for (int c = 0; c < nc; c++) {
+                            out[(int64_t) (r0 + r) * ox + (int64_t) (c0 + c) * oy] = a[c];
+                        }
                     }
                 }
             }
@@ -2445,10 +2517,20 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
                 any_p[p] |= pc[p];
             }
         }
+        // Dense chunks need no index list. Test eight positions at a time
+        // and build the original ordered list only when a zero is present.
         int n_active = 0;
-        for (int p = 0; p < np; p++) {
-            if (any_p[p] != 0) {
-                active_p[n_active++] = p;
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+        if (np % 8 == 0) {
+            uint16x8_t least = vdupq_n_u16(0xffff);
+            for (int p = 0; p < np; p += 8)
+                least = vminq_u16(least, vld1q_u16(any_p + p));
+            if (vminvq_u16(least)) n_active = np;
+        }
+#endif
+        if (n_active != np) {
+            for (int p = 0; p < np; p++) {
+                if (any_p[p] != 0) active_p[n_active++] = p;
             }
         }
         if (n_active == 0) {
@@ -2491,7 +2573,24 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
             }
             for (int blk = 0; blk < hd / 32; blk++) {
                 const uint8_t * b = v0 + blk * 34;
-                for (int p = 0; p < np; p++) {
+                int p = 0;
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                // Four adjacent positions share one scale conversion.
+                for (; p + 4 <= np; p += 4) {
+                    __fp16 scales[4];
+                    for (int i = 0; i < 4; ++i)
+                        memcpy(scales + i, b + (int64_t)(p + i) * vs, 2);
+                    const auto d = vcvt_f32_f16(vld1_f16(scales));
+                    for (int c = 0; c < nc4; c += 4) {
+                        const auto j = (int64_t)p * nc4 + c;
+                        vst1q_f32(w + j, vmulq_laneq_f32(vld1q_f32(pf + j), d, 0));
+                        vst1q_f32(w + j + nc4, vmulq_laneq_f32(vld1q_f32(pf + j + nc4), d, 1));
+                        vst1q_f32(w + j + 2LL*nc4, vmulq_laneq_f32(vld1q_f32(pf + j + 2LL*nc4), d, 2));
+                        vst1q_f32(w + j + 3LL*nc4, vmulq_laneq_f32(vld1q_f32(pf + j + 3LL*nc4), d, 3));
+                    }
+                }
+#endif
+                for (; p < np; p++) {
                     if (blk == 0 && p + 4 < np) {
                         const uint8_t * pv = v0 + (int64_t) (p + 4) * vs;
                         __builtin_prefetch(pv, 0, 0);

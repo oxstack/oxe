@@ -126,6 +126,13 @@ int main(int argc, char **argv) {
                 }
             });
             emit(out);
+            // Force opposite-sign maxima in both orders. The first one
+            // selects the signed Q8_K scale in each 256-element block.
+            if (trial == 6) {
+                fill(x.begin(), x.end(), 1.f);
+                for (int i = 0; i < 4 * k; ++i)
+                    up[i] = ((i / 256 + i) & 1) ? 1.f : -1.f;
+            }
             for (int rows : {4, 1}) {
                 out.assign(rows * k / 256 * 292, 0x55);
                 run(rows == 4 ? "gate4 4096" : "gate 4096", time, [&] {

@@ -197,40 +197,39 @@ entry \name
     mov x3,x14
     movi v23.4s,#0
     movi v24.4s,#0
-    movi v31.4s,#0
+    dup v25.4s,v17.s[1]
+    dup v31.4s,v17.s[3]
     mov w7,#32
 .Lgate_loop\@:
     ldp q30,q29,[x10],#32
     ldp q28,q27,[x11],#32
-    fsub v0.4s,v31.4s,v30.4s
-    exp4
+    fneg v0.4s,v30.4s
+    exp4 1
     fadd v5.4s,v22.4s,v5.4s
-    fsub v0.4s,v31.4s,v29.4s
+    fneg v0.4s,v29.4s
     fdiv v26.4s,v30.4s,v5.4s
-    exp4
+    exp4 1
     fadd v5.4s,v22.4s,v5.4s
     fmul v26.4s,v26.4s,v28.4s
     fdiv v5.4s,v29.4s,v5.4s
-    fabs v0.4s,v26.4s
-    fmax v23.4s,v23.4s,v0.4s
     fmul v5.4s,v5.4s,v27.4s
     stp q26,q5,[x3],#32
-    fabs v1.4s,v5.4s
-    fmax v24.4s,v24.4s,v1.4s
+    fmax v0.4s,v26.4s,v5.4s
+    fmin v1.4s,v26.4s,v5.4s
+    fmax v23.4s,v23.4s,v0.4s
+    fmin v24.4s,v24.4s,v1.4s
     subs w7,w7,#1
     b.ne .Lgate_loop\@
     mov w6,#-127
     scvtf s30,w6
     fmov s31,#1.0
-    mov v0.16b,v23.16b
-    mov v1.16b,v24.16b
-    movi v2.4s,#0
-    movi v3.4s,#0
+    fmaxv s0,v23.4s
+    fminv s1,v24.4s
 .if \mat
     mov x4,x14
     mov x5,x3
     mov x3,x15
-    pack_mat4
+    pack_mat4 1
     add x1,x1,#1168
 .else
     mov x0,x14
@@ -238,7 +237,7 @@ entry \name
     movi v27.4s,#0x40,lsl #16
     movi v29.4s,#0x4b,lsl #24
     orr v29.4s,#0x40,lsl #16
-    pack_q8k
+    pack_q8k 1
 8:
     add x1,x1,#292
 .endif

@@ -2,25 +2,34 @@
 // Signed byte codes are exactly representable in half, including -128.
 // Convert eight integers at once, then widen BEFORE the FP32 multiply.
 // The intermediate product can be outside the half range.
-template<bool Q4>
-static inline void fg_expand_v(const uint8_t *src, float *dst, int blocks) {
 #ifdef FG_WAVE4
-    if (blocks <= 0) return;
+template<bool Q4, bool Shift>
+static inline void fg_expand_v_asm(const uint8_t *src, float *dst, int blocks) {
     asm volatile(R"(
         .if %c[q4]
         movi v6.16b, #15
         movi v7.16b, #8
         .endif
     1:
-        ldr h0, [%[src]], #2
+        ldr h0, [%[src]]
         .if %c[q4]
-        ldr q1, [%[src]], #16
+        ldur q1, [%[src], #2]
+        add %[src], %[src], #18
         ushr v2.16b, v1.16b, #4
         and v1.16b, v1.16b, v6.16b
         sub v2.16b, v2.16b, v7.16b
         sub v1.16b, v1.16b, v7.16b
         .else
-        ldp q1, q2, [%[src]], #32
+        ldur q1, [%[src], #2]
+        ldur q2, [%[src], #18]
+        add %[src], %[src], #34
+        .endif
+        .if %c[shift]
+        // Rotate the byte codes so lanes 1..28 land in seven aligned vectors.
+        // The final vector then holds lanes 29, 30, 31, 0.
+        ext v3.16b, v1.16b, v2.16b, #1
+        ext v2.16b, v2.16b, v1.16b, #1
+        mov v1.16b, v3.16b
         .endif
         fcvt s0, h0
         sshll v16.8h, v1.8b, #0
@@ -43,13 +52,46 @@ static inline void fg_expand_v(const uint8_t *src, float *dst, int blocks) {
         fmul v\r\().4s, v\r\().4s, v0.s[0]
         .endr
         subs %w[n], %w[n], #1
-        st1 {v20.4s-v23.4s}, [%[dst]], #64
-        st1 {v24.4s-v27.4s}, [%[dst]], #64
+        .if %c[shift]
+        // Split this vector across the ends. The final aligned store
+        // overwrites the temporary copy of lane 0 at dst[28].
+        ext v27.16b, v27.16b, v27.16b, #12
+        str s27, [%[dst]]
+        str q27, [%[dst], #112]
+        stur q20, [%[dst], #4]
+        stur q21, [%[dst], #20]
+        stur q22, [%[dst], #36]
+        stur q23, [%[dst], #52]
+        stur q24, [%[dst], #68]
+        stur q25, [%[dst], #84]
+        stur q26, [%[dst], #100]
+        .else
+        str q20, [%[dst], #0]
+        str q21, [%[dst], #16]
+        str q22, [%[dst], #32]
+        str q23, [%[dst], #48]
+        str q24, [%[dst], #64]
+        str q25, [%[dst], #80]
+        str q26, [%[dst], #96]
+        str q27, [%[dst], #112]
+        .endif
+        add %[dst], %[dst], #128
         b.ne 1b
     )" : [src] "+&r"(src), [dst] "+&r"(dst), [n] "+&r"(blocks)
-       : [q4] "i"(int(Q4))
-       : "cc","memory","v0","v1","v2","v6","v7","v16","v17","v18","v19",
+       : [q4] "i"(int(Q4)), [shift] "i"(int(Shift))
+       : "cc","memory","v0","v1","v2","v3","v6","v7","v16","v17","v18","v19",
          "v20","v21","v22","v23","v24","v25","v26","v27");
+}
+#endif
+
+template<bool Q4>
+static inline void fg_expand_v(const uint8_t *src, float *dst, int blocks) {
+#ifdef FG_WAVE4
+    if (blocks <= 0) return;
+    if (!Q4 && (reinterpret_cast<uintptr_t>(dst) & 15) == 12)
+        fg_expand_v_asm<Q4, true>(src, dst, blocks);
+    else
+        fg_expand_v_asm<Q4, false>(src, dst, blocks);
 #else
     for (int b = 0; b < blocks; ++b) {
         const uint8_t *blk = src + size_t(b) * (Q4 ? 18 : 34);

@@ -855,8 +855,7 @@ entry oxe_w4_top16
 6:
 finish oxe_w4_top16
 
-// Ordered prefix sums for a point proposal. Only the four comparisons
-// can be parallelized. Never insert an extra rounding at the exclusion.
+// Ordered prefix sums. Never insert an extra rounding at the exclusion.
 entry oxe_w4_cdf
     mov x3,#0
     movi v1.4s,#0
@@ -870,6 +869,69 @@ entry oxe_w4_cdf
     cmp x6,#4
     b.lo 3f
 2:
+    // In one positive normal binade, a nonnegative addend advances the
+    // significand by a fixed number of ULPs, except at half-ULP ties.
+    // Probe both parities at the binade floor. A tie makes the rounded
+    // results equal or two ULPs apart instead of one. Reject the entire
+    // group on a tie, a negative or large input, an exponent change, or
+    // crossing the target. Monotonicity then proves every skipped prefix
+    // stayed in this binade and below or equal to the target.
+    cmp x6,#64
+    b.lo .Lordered
+    fmov w8,s1
+    and w9,w8,#0xff800000
+    cbz w9,.Lordered
+    // Restrict the accelerated scan to ordinary probabilities (sum < 1).
+    mov w10,#0x3f800000
+    cmp w9,w10
+    b.hs .Lordered
+    dup v16.4s,w9
+    add w10,w9,#1
+    dup v17.4s,w10
+    movi v18.4s,#0
+    movi v19.4s,#0
+    movi v20.4s,#0
+    movi v21.4s,#1
+    .irp off,0,32,64,96,128,160,192,224
+    ldp q2,q3,[x0,#\off]
+    fadd v4.4s,v16.4s,v2.4s
+    fadd v5.4s,v16.4s,v3.4s
+    fadd v6.4s,v17.4s,v2.4s
+    fadd v7.4s,v17.4s,v3.4s
+    umax v2.4s,v2.4s,v3.4s
+    sub v6.4s,v6.4s,v4.4s
+    sub v7.4s,v7.4s,v5.4s
+    add v4.4s,v4.4s,v5.4s
+    umax v18.4s,v18.4s,v2.4s
+    sub v6.4s,v6.4s,v21.4s
+    sub v7.4s,v7.4s,v21.4s
+    add v19.4s,v19.4s,v4.4s
+    orr v6.16b,v6.16b,v7.16b
+    orr v20.16b,v20.16b,v6.16b
+    .endr
+    cmhs v18.4s,v18.4s,v16.4s
+    orr v20.16b,v20.16b,v18.16b
+    umaxv s20,v20.4s
+    addv s19,v19.4s
+    fmov w10,s20
+    fmov w11,s19
+    cbnz w10,.Lordered
+    // Subtract the 64 copies of the floor modulo 2^32. The remaining
+    // increments sum to at most 64 * 2^23, so the delta cannot wrap.
+    sub w11,w11,w9,lsl #6
+    add w11,w11,w8
+    eor w10,w11,w9
+    lsr w10,w10,#23
+    cbnz w10,.Lordered
+    fmov s2,w11
+    fcmp s2,s0
+    b.hi .Lordered
+    fmov s1,s2
+    add x0,x0,#256
+    add x3,x3,#64
+    sub x5,x3,#1
+    b 1b
+.Lordered:
     ldp s2,s3,[x0]
     ldp s4,s5,[x0,#8]
     add x0,x0,#16

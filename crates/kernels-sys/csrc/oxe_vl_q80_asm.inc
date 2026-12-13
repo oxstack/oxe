@@ -6,16 +6,33 @@ extern "C" void oxe_w4_decode8(const void *, const void *, const void *, float *
 namespace {
 static_assert(sizeof(block_q8_0x4) == 136 && sizeof(block_q8_0) == 34);
 
-// Direct decode. Keep the two row chains independent and stream 8-byte
-// activation chunks without materializing a duplicated copy of the input.
+// Hoist repeated activation broadcasts for long row scans. Keep the scratch
+// out of the direct tail frame, bounded to 10 KiB even for large K.
+#ifdef KERNELS_SYS_WAVE2
+static __attribute__((noinline)) void oxe_vl_q80_decode_pre(
+        const block_q8_0x4 *w, const block_q8_0 *y, float *s, int nb, int panels) {
+    struct Activation { int8x16_t q[4]; float32x4_t d; };
+    static_assert(sizeof(Activation) == 80);
+    Activation a[128];
+    for (int b = 0; b < nb; ++b) {
+        oxe_vl_pack2(a[b].q, y[b].qs, y[b].qs);
+        oxe_vl_pack2(a[b].q + 2, y[b].qs + 16, y[b].qs + 16);
+        a[b].d = vcvt_f32_f16(vld1_dup_f16((const __fp16 *)&y[b].d));
+    }
+    for (int x = 0; x + 1 < panels; x += 2) {
+        const auto *base = w + size_t(x) * nb;
+        oxe_w4_decode8(base, base + nb, a, s + 4*x, nb);
+    }
+}
+#endif
 static void oxe_vl_q80_1lane_impl(int n, float *s, const void *vx, const void *vy, int nc) {
     if (n < QK8_0) return oxe_vl_zero(&s, 1, nc/4*4);
     const int nb = n / QK8_0;
     int x = 0;
 #ifdef KERNELS_SYS_WAVE2
-    for (; x + 1 < nc / 4; x += 2) {
-        const auto *w = (const block_q8_0x4 *)vx + size_t(x) * nb;
-        oxe_w4_decode8(w, w + nb, vy, s + 4*x, nb);
+    if (nb <= 128 && nc >= 8) {
+        oxe_vl_q80_decode_pre((const block_q8_0x4 *)vx, (const block_q8_0 *)vy, s, nb, nc/4);
+        x = nc/4 & ~1;
     }
 #endif
     for (; x < nc / 4; ++x) {
@@ -110,14 +127,24 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
                 stp q\l, q\h, [%[acc], #(32*\p)]
                 .endm
                 .macro dot p, l, h
-                // Stream each 80-byte pair in two post-index loads.
-                // v12 holds X2 until the first SMMLA pair consumes X0.
-                ld1 {v10.16b-v12.16b}, [%[a]], #48
+                // Independent addresses avoid a writeback chain across pairs.
+                .if \p < 7
+                ldp q10, q11, [%[a], #(80*\p)]
+                .else
+                ldr q10, [%[a], #(80*\p)]
+                ldr q11, [%[a], #(80*\p+16)]
+                .endif
+                ldr q12, [%[a], #(80*\p+32)]
                 movi v13.4s, #0
                 movi v14.4s, #0
                 smmla v13.4s, v0.16b, v10.16b
                 smmla v14.4s, v1.16b, v10.16b
-                ldp q10, q15, [%[a]], #32
+                .if \p < 6
+                ldp q10, q15, [%[a], #(80*\p+48)]
+                .else
+                ldr q10, [%[a], #(80*\p+48)]
+                ldr q15, [%[a], #(80*\p+64)]
+                .endif
                 smmla v13.4s, v2.16b, v11.16b
                 smmla v14.4s, v3.16b, v11.16b
                 fmul v11.4s, v15.4s, v8.4s
@@ -131,24 +158,100 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
                 fmla v\l\().4s, v13.4s, v11.4s
                 fmla v\h\().4s, v14.4s, v15.4s
                 .endm
+                .if %c[np] == 3 || %c[np] == 4
+                movi v7.4s, #0
+                .endif
                 cbnz %w[start], 2f
                 pairs clear
                 b 1f
             2:
                 pairs restore
             1:
+                .if %c[np] == 3 || %c[np] == 4
+                ldr d8, [%[w]]
+                ldur q0, [%[w], #8]
+                ldur q1, [%[w], #24]
+                ldur q2, [%[w], #40]
+                ldur q3, [%[w], #56]
+                fcvtl v8.4s, v8.4h
+                ldur q4, [%[w], #72]
+                ldur q5, [%[w], #88]
+                .else
                 ldr d8, [%[w]], #8
                 ldp q0, q1, [%[w]]
                 ldp q2, q3, [%[w], #32]
                 fcvtl v8.4s, v8.4h
                 ldp q4, q5, [%[w], #64]
                 ldp q6, q7, [%[w], #96]
+                .endif
                 zip2 v9.4s, v8.4s, v8.4s
                 zip1 v8.4s, v8.4s, v8.4s
+                .if %c[np] == 3 || %c[np] == 4
+                prfm pldl1strm, [%[w], #544]
+                prfm pldl1strm, [%[w], #672]
+                .else
                 prfm pldl1strm, [%[w], #536]
                 prfm pldl1strm, [%[w], #664]
+                .endif
+                .if %c[np] == 3 || %c[np] == 4
+                // Keep all six or eight integer chains independent. Weight
+                // registers are free for scales once the final pair retires.
+                .macro stage p,lo,hi,a,b,off
+                ldp q22, q23, [%[a], #(80*\p+\off)]
+                .if \off == 0
+                mov v\lo\().16b, v7.16b
+                mov v\hi\().16b, v7.16b
+                .endif
+                smmla v\lo\().4s, v\a\().16b, v22.16b
+                smmla v\hi\().4s, v\b\().16b, v22.16b
+                .if \off == 0
+                smmla v\lo\().4s, v2.16b, v23.16b
+                smmla v\hi\().4s, v3.16b, v23.16b
+                .else
+                smmla v\lo\().4s, v6.16b, v23.16b
+                smmla v\hi\().4s, v7.16b, v23.16b
+                .endif
+                .endm
+                .macro group a,b,off
+                stage 0,10,11,\a,\b,\off
+                stage 1,12,13,\a,\b,\off
+                stage 2,14,15,\a,\b,\off
+                .if %c[np] == 4
+                stage 3,20,21,\a,\b,\off
+                .endif
+                .endm
+                group 0,1,0
+                ldur q6, [%[w], #104]
+                ldur q7, [%[w], #120]
+                group 4,5,32
+                movi v7.4s, #0
+                .macro finish_pair p,lo,hi,l,h
+                ldr q0, [%[a], #(80*\p+64)]
+                scvtf v\lo\().4s, v\lo\().4s
+                scvtf v\hi\().4s, v\hi\().4s
+                fmul v1.4s, v0.4s, v8.4s
+                fmul v2.4s, v0.4s, v9.4s
+                fmla v\l\().4s, v\lo\().4s, v1.4s
+                fmla v\h\().4s, v\hi\().4s, v2.4s
+                .endm
+                finish_pair 0,10,11,24,16
+                finish_pair 1,12,13,25,17
+                finish_pair 2,14,15,26,18
+                .if %c[np] == 4
+                finish_pair 3,20,21,27,19
+                .endif
+                .purgem stage
+                .purgem group
+                .purgem finish_pair
+                .else
                 pairs dot
+                .endif
+                add %[a], %[a], #(80*%c[np])
+                .if %c[np] == 3 || %c[np] == 4
+                add %[w], %[w], #136
+                .else
                 add %[w], %[w], #128
+                .endif
                 subs %w[count], %w[count], #1
                 b.ne 1b
                 pairs save

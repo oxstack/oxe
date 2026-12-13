@@ -86,7 +86,7 @@ def main():
                 print(short, hex(pc), count, loads, stack, hist["sdot"], hist["smmla"], hist["fmla"])
     if args.check:
         required = {"oxe_w4_iq4xs", "oxe_w4_decode8", "oxe_w4_weights", "oxe_w4_weights_split",
-                    "oxe_w4_f16_1", "oxe_w4_f16_2", "oxe_dot_q8_tile_hoist_smmla",
+                    "oxe_w4_f16_1", "oxe_w4_f16_2", "oxe_w4_half2", "oxe_dot_q8_tile_hoist_smmla",
                     "oxe_w2_pv4", "oxe_w2_pv8", "oxe_vl_q4k_decode", "oxe_vl_q6k_decode",
                     "void expand<true>", "void expand<false>"}
         required.update(f"oxe_w2_qk{i}" for i in range(1, 5))
