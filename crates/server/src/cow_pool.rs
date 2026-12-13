@@ -1,0 +1,339 @@
+//! Worker-owned Linux COW images. A pristine SlotKv pins the sealed memfd even
+//! after fork_prefill closes its fd. Never return a used mapping to this LRU.
+use crate::workspace_sam::WorkspaceSamScope;
+use model::engine::{Engine, SlotKv, MAX_BATCH_SLOTS};
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
+pub(crate) const MIN_TOKENS: usize = 512;
+const MAX_IMAGES: usize = 64;
+pub(crate) const RESERVE: usize = 512 << 20;
+
+fn budget(mib: Option<&str>, total: usize) -> usize {
+    match mib {
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|m| m.checked_mul(1 << 20))
+            .unwrap_or(0),
+        None if total >= 28 << 30 => 512 << 20,
+        None => 256 << 20,
+    }
+}
+
+// Account for every finite ancestor, including the service's enclosing slice.
+// Failure to read a required counter disables allocation.
+pub(crate) fn headroom() -> Option<usize> {
+    let mut free = usize::try_from(crate::prefix_store::proc_mem_available()?).ok()?;
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = groups.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let dir = root.join(group);
+    for parent in dir.ancestors().take_while(|p| p.starts_with(root)) {
+        if parent == root && !parent.join("memory.max").exists() {
+            break;
+        }
+        let max = std::fs::read_to_string(parent.join("memory.max")).ok()?;
+        if max.trim() != "max" {
+            let used = std::fs::read_to_string(parent.join("memory.current")).ok()?;
+            free = free.min(
+                max.trim()
+                    .parse::<usize>()
+                    .ok()?
+                    .saturating_sub(used.trim().parse().ok()?),
+            );
+        }
+    }
+    Some(free)
+}
+
+pub(crate) fn resident(eng: &Engine<'_>, n: usize) -> usize {
+    let mem = eng.ctx_mem();
+    let d = &eng.plan.desc;
+    // SAFETY: sysconf has no pointer arguments or caller preconditions.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .unwrap_or(65536)
+        .max(4096);
+    let rows = d
+        .n_attention()
+        .saturating_mul(d.n_head_kv)
+        .saturating_mul(if eng.kv_type().v8() {
+            2
+        } else {
+            d.head_dim.saturating_add(1)
+        });
+    // Both ends of each strided row can be partial pages. Recurrent
+    // state is two contiguous ranges. Include alignment between arenas.
+    mem.kv_per_pos
+        .saturating_mul(n)
+        .saturating_add(rows.saturating_mul(2 * page))
+        .min(mem.kv)
+        .saturating_add(mem.recurrent)
+        .saturating_add(8 * page)
+}
+
+pub(crate) struct Request<'a> {
+    pub scope: &'a WorkspaceSamScope,
+    pub tokens: &'a [u32],
+    pub ubatch: usize,
+    pub strict_tail: bool,
+    pub splits: &'a [usize],
+}
+
+impl Request<'_> {
+    fn calls(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        crate::batch::prefill_plan(
+            0,
+            self.splits,
+            self.tokens.len(),
+            self.ubatch
+                .max(1)
+                .saturating_mul(crate::generate::CANCEL_UBATCHES.max(1)),
+        )
+    }
+}
+
+fn hash(tokens: &[u32]) -> u64 {
+    let mut h = DefaultHasher::new();
+    tokens.hash(&mut h);
+    h.finish()
+}
+
+struct Image {
+    scope: WorkspaceSamScope,
+    tokens: Box<[u32]>,
+    hash: u64,
+    ubatch: usize,
+    strict_tail: bool,
+    ends: Box<[usize]>,
+    logits: Arc<[f32]>,
+    views: Vec<SlotKv>,
+    charge: usize,
+}
+
+impl Image {
+    fn matches(&self, req: &Request<'_>) -> bool {
+        let Some(prefix) = req.tokens.get(..self.tokens.len()) else {
+            return false;
+        };
+        self.scope.key == req.scope.key
+            && Arc::ptr_eq(&self.scope.store, &req.scope.store)
+            && self.ubatch == req.ubatch
+            && self.strict_tail == req.strict_tail
+            && self.hash == hash(prefix)
+            && self.tokens.as_ref() == prefix
+            // A completed output call can supply a quiet prefix on the
+            // identical grid: only the final FFN row and head are skipped,
+            // after all KV and recurrent writes. Never do the reverse.
+            && (prefix.len()<req.tokens.len() || !self.logits.is_empty())
+            && req.calls().map(|c|c.0).take(self.ends.len()).eq(self.ends.iter().copied())
+    }
+}
+
+pub(crate) struct Pool {
+    pub(crate) limit: usize,
+    images: VecDeque<Image>,
+}
+
+impl Pool {
+    pub(crate) fn new() -> Self {
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("MemTotal:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<usize>()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+            .saturating_mul(1024);
+        Self {
+            limit: budget(
+                std::env::var("OXE_COW_PREFIX_POOL_MB").ok().as_deref(),
+                total,
+            ),
+            images: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.images.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+
+    pub(crate) fn trim_for(&mut self, growth: usize) {
+        if !headroom().is_some_and(|free| free >= growth.saturating_add(RESERVE)) {
+            self.clear();
+        }
+    }
+
+    fn reserve(&mut self, charge: usize, growth: usize) -> bool {
+        if charge > self.limit {
+            return false;
+        }
+        let mut used = self
+            .images
+            .iter()
+            .fold(0usize, |sum, e| sum.saturating_add(e.charge));
+        let need = charge.saturating_add(growth).saturating_add(RESERVE);
+        loop {
+            if self.images.len() < MAX_IMAGES
+                && used <= self.limit - charge
+                && headroom().is_some_and(|free| free >= need)
+            {
+                return true;
+            }
+            let Some(old) = self.images.pop_front() else {
+                return false;
+            };
+            used = used.saturating_sub(old.charge);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture(
+        &mut self,
+        eng: &mut Engine<'_>,
+        req: &Request<'_>,
+        logits: Option<&[f32]>,
+        growth: usize,
+    ) {
+        let n = eng.pos();
+        if n < MIN_TOKENS
+            || n > req.tokens.len()
+            || logits.is_some() != (n == req.tokens.len())
+            || self
+                .images
+                .iter()
+                .any(|e| e.tokens.len() == n && e.matches(req))
+        {
+            return;
+        }
+        let calls = req.calls().take_while(|c| c.0 <= n).enumerate();
+        let Some((last, (end, output))) = calls.last() else {
+            return;
+        };
+        if (end, output) != (n, logits.is_some()) {
+            return;
+        }
+        let charge = resident(eng, n)
+            .saturating_add(n.saturating_mul(4))
+            .saturating_add((last + 1).saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(std::mem::size_of_val(logits.unwrap_or_default()))
+            .saturating_add(16384);
+        if !self.reserve(charge, growth) {
+            return;
+        }
+        let Ok((views, _)) = eng.fork_prefill(MAX_BATCH_SLOTS - 1) else {
+            return;
+        };
+        let tokens = &req.tokens[..n];
+        self.images.push_back(Image {
+            scope: req.scope.clone(),
+            tokens: tokens.into(),
+            hash: hash(tokens),
+            ubatch: req.ubatch,
+            strict_tail: req.strict_tail,
+            ends: req.calls().take(last + 1).map(|c| c.0).collect(),
+            logits: logits.unwrap_or_default().into(),
+            views,
+            charge,
+        });
+    }
+
+    // Give queued peers unused mappings from this capture, leaving at
+    // least one pristine view for later arrivals.
+    pub(crate) fn followers(
+        &mut self,
+        req: &Request<'_>,
+        n: usize,
+        count: usize,
+    ) -> Option<Vec<SlotKv>> {
+        let entry = self.images.back_mut()?;
+        if entry.tokens.len() != n || entry.views.len() <= count || !entry.matches(req) {
+            return None;
+        }
+        Some(entry.views.split_off(entry.views.len() - count))
+    }
+
+    // Renew one pristine private mapping into a new set of four. The
+    // model API closes the fd and caps each fork at three followers.
+    // with_slot_kv restores the live recurrent ring index even on unwind.
+    fn refill(image: &mut Image, eng: &mut Engine<'_>, growth: usize) {
+        #[cfg(target_os = "linux")]
+        if image.views.len() == 1
+            && headroom().is_some_and(|free| {
+                free >= RESERVE.saturating_add(image.charge).saturating_add(growth)
+            })
+        {
+            if let Ok((views, _)) =
+                eng.with_slot_kv(&mut image.views[0], |e| e.fork_prefill(MAX_BATCH_SLOTS - 1))
+            {
+                image.views.extend(views);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (image, eng, growth);
+    }
+
+    pub(crate) fn replenish(&mut self, eng: &mut Engine<'_>) {
+        for image in &mut self.images {
+            Self::refill(image, eng, 0);
+        }
+    }
+
+    pub(crate) fn checkout(
+        &mut self,
+        eng: &mut Engine<'_>,
+        req: &Request<'_>,
+        growth: usize,
+    ) -> Option<(SlotKv, Arc<[f32]>)> {
+        let mut best = None;
+        let mut longest = 0;
+        for (index, image) in self.images.iter().enumerate().rev() {
+            if image.tokens.len() > longest && image.matches(req) {
+                best = Some(index);
+                longest = image.tokens.len();
+                if longest == req.tokens.len() {
+                    break;
+                }
+            }
+        }
+        let index = best?;
+        if headroom()? < RESERVE.saturating_add(growth) {
+            self.clear();
+            return None;
+        }
+        let mut image = self.images.remove(index)?;
+        // Sustained traffic can consume all spare views before the driver
+        // goes idle. Only renew the matching image in that case.
+        Self::refill(&mut image, eng, growth);
+        let view = image.views.pop()?;
+        let logits = Arc::clone(&image.logits);
+        if !image.views.is_empty() {
+            self.images.push_back(image);
+        }
+        Some((view, logits))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cow_pool_budget() {
+        assert_eq!(budget(None, 16 << 30), 256 << 20);
+        assert_eq!(budget(None, 31 << 30), 512 << 20);
+        for v in ["0", "-1", "18446744073709551615"] {
+            assert_eq!(budget(Some(v), 0), 0);
+        }
+    }
+}

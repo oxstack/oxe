@@ -335,49 +335,6 @@ fn taint_reuse(mode: FastMode) -> TaintReuse {
     }
 }
 
-/// Minimum physical memory headroom kept free when deciding whether to admit another concurrent
-/// batch slot under `MemorySwapMax=0` (512 MiB).
-const EXTRA_SLOT_MEM_RESERVE_BYTES: usize = 512 * 1024 * 1024;
-
-/// Read available physical memory headroom (bytes) respecting both host `MemAvailable` and any
-/// Linux cgroup v2 `memory.max` limit (returns `None` if unavailable on the platform).
-fn available_memory_bytes() -> Option<usize> {
-    let host_avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
-        s.lines().find_map(|line| {
-            let rest = line.strip_prefix("MemAvailable:")?;
-            let kb = rest.split_whitespace().next()?.parse::<usize>().ok()?;
-            Some(kb.saturating_mul(1024))
-        })
-    });
-
-    let cgroup_avail = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|cg| {
-            let rel = cg
-                .lines()
-                .find_map(|l| l.strip_prefix("0::"))
-                .unwrap_or("")
-                .trim();
-            let dir = if rel.is_empty() || rel == "/" {
-                "/sys/fs/cgroup".to_string()
-            } else {
-                format!("/sys/fs/cgroup{rel}")
-            };
-            let max_s = std::fs::read_to_string(format!("{dir}/memory.max")).ok()?;
-            let max_b = max_s.trim().parse::<usize>().ok()?;
-            let cur_s = std::fs::read_to_string(format!("{dir}/memory.current")).ok()?;
-            let cur_b = cur_s.trim().parse::<usize>().ok()?;
-            Some(max_b.saturating_sub(cur_b))
-        });
-
-    match (host_avail, cgroup_avail) {
-        (Some(h), Some(c)) => Some(h.min(c)),
-        (Some(h), None) => Some(h),
-        (None, Some(c)) => Some(c),
-        (None, None) => None,
-    }
-}
-
 /// Resolve the most conservative [`FastMode`] across all active slots in a packed batch so no
 /// request ever receives more aggressive approximation than it requested (`Strict` > `Fast` > `Turbo`).
 fn resolve_conservative_batch_mode(active: &[ActiveSlot]) -> FastMode {
@@ -773,49 +730,10 @@ pub(crate) fn prefill_plan(
 /// Bound the transient RAM copy and private growth before touching any
 /// follower pages. A declined group stays in FIFO order for serial admission.
 fn fork_fits(oxe: &OxeEngine, lanes: usize, prefix: usize, longest: usize) -> bool {
-    let mem = oxe.ctx_mem();
-    let headroom = crate::prefix_store::proc_mem_available().unwrap_or(0);
-    let mut available = headroom;
-    if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup") {
-        if let Some(group) = groups.lines().find_map(|l| l.strip_prefix("0::/")) {
-            let root = std::path::Path::new("/sys/fs/cgroup");
-            let dir = root.join(group);
-            for parent in dir.ancestors().take_while(|p| p.starts_with(root)) {
-                let read = |name: &str| {
-                    std::fs::read_to_string(parent.join(name))
-                        .ok()?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                };
-                if let (Some(limit), Some(used)) = (read("memory.max"), read("memory.current")) {
-                    available = available.min(limit.saturating_sub(used));
-                }
-            }
-        }
-    }
-    // Prefix copy and every private suffix can each straddle two partial
-    // pages per K/V row. Cap padding at the total KV mapping length.
-    let eng = oxe.core_engine();
-    let d = &eng.plan.desc;
-    let rows = d
-        .n_layer
-        .saturating_mul(d.n_head_kv)
-        .saturating_mul(if eng.kv_type().v8() {
-            2
-        } else {
-            d.head_dim.saturating_add(1)
-        });
-    let resident = |n: usize| {
-        mem.kv_per_pos
-            .saturating_mul(n)
-            .saturating_add(rows.saturating_mul(8192))
-            .min(mem.kv)
-            .saturating_add(mem.recurrent)
-    };
+    let resident = |n| crate::cow_pool::resident(oxe.core_engine(), n);
     let need = resident(prefix)
         .saturating_add(lanes.saturating_mul(resident(longest.saturating_sub(prefix))));
-    available >= need.saturating_add(64 << 20) as u64
+    crate::cow_pool::headroom().is_some_and(|available| available >= need.saturating_add(64 << 20))
 }
 
 fn request_limit(r: &PendingReq, ctx: usize) -> usize {
@@ -823,6 +741,38 @@ fn request_limit(r: &PendingReq, ctx: usize) -> usize {
         .len()
         .saturating_add(usize::try_from(r.gp.n_predict).unwrap_or(ctx))
         .min(ctx)
+}
+
+fn cow_request<'a>(
+    oxe: &OxeEngine,
+    req: &'a PendingReq,
+    ubatch: usize,
+    strict_tail: bool,
+    splits: &'a [usize],
+) -> Option<crate::cow_pool::Request<'a>> {
+    if req.prompt.len() < crate::cow_pool::MIN_TOKENS
+        || oxe.cow_pool.limit == 0
+        || oxe.has_dspark_drafter()
+        || !oxe.can_fork(ubatch)
+    {
+        return None;
+    }
+    Some(crate::cow_pool::Request {
+        scope: fork_scope(req, oxe.n_ctx())?,
+        tokens: &req.prompt,
+        ubatch,
+        strict_tail,
+        splits,
+    })
+}
+
+fn cold_splits(msg_split: bool, strict_tail: bool, req: &PendingReq) -> Vec<usize> {
+    let n = req.prompt.len();
+    let mut splits = compute_prefill_splits(msg_split, &req.gp, 0, n);
+    if strict_tail && n > 1 {
+        splits.push(n - 1);
+    }
+    splits
 }
 
 #[derive(Default)]
@@ -851,6 +801,7 @@ impl ForkGroup {
         req: &PendingReq,
         end: usize,
         logits: Option<&[f32]>,
+        cow: Option<&crate::cow_pool::Request<'_>>,
     ) {
         if self.plan.is_none() && st.batch.has_pending() {
             self.plan = Some((0, 0));
@@ -914,11 +865,32 @@ impl ForkGroup {
         if oxe.has_dspark_drafter() && (logits.is_none() || (oxe.is_moe() && target_b > 2)) {
             return;
         }
-        if !fork_fits(oxe, count + 1, at, self.longest) {
+        if !oxe.can_fork(w.ubatch) || !fork_fits(oxe, count + 1, at, self.longest) {
             self.serial = true;
             return;
         }
-        let Some(slots) = oxe.fork_batch(count) else {
+        let pooled = cow
+            .filter(|_| {
+                count < model::engine::MAX_BATCH_SLOTS - 1
+                    && at >= crate::cow_pool::MIN_TOKENS
+                    && !req.gp.cancelled()
+            })
+            .and_then(|key| {
+                let growth =
+                    crate::cow_pool::resident(oxe.core_engine(), self.longest.saturating_sub(at))
+                        .saturating_mul(count + 1);
+                oxe.capture_cow(key, logits, growth);
+                oxe.cow_pool.followers(key, at, count).map(|views| {
+                    views
+                        .into_iter()
+                        .map(|kv| OxeBatchSlot {
+                            kv,
+                            draft: OxeBatchDraft::new(),
+                        })
+                        .collect()
+                })
+            });
+        let Some(slots) = pooled.or_else(|| oxe.fork_batch(count)) else {
             return;
         };
         #[cfg(test)]
@@ -981,8 +953,35 @@ fn admit_primary_slot<E: Engine>(
 
     let fold_tail = !w.strict_t1_tail;
     let untainted = w.cache.strict_taint_pos().is_none();
+    let plan = cold_splits(w.msg_split, w.strict_t1_tail, &req);
+    let cow = cow_request(
+        downcast_oxe_mut(&mut w.engine),
+        &req,
+        w.ubatch,
+        w.strict_t1_tail,
+        &plan,
+    );
+    let scoped = cow.is_some();
     let logits_res: Result<Vec<f32>, GenError> = (|| {
-        if req.gp.cache_prompt && !req.gp.ephemeral {
+        if let Some(key) = &cow {
+            // The legacy live/parked cache has no tenant or call-plan key. Never
+            // use it as a fallback for a scoped miss, or publish this view there.
+            let t_res = Instant::now();
+            let oxe = downcast_oxe_mut(&mut w.engine);
+            let growth = crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx));
+            if let Some((kv, lg)) = oxe.checkout_cow(key, growth) {
+                cache_n = kv.pos();
+                oxe.adopt_cow(kv);
+                w.cache.adopt(&req.prompt[..cache_n], true);
+                resume_src = "cow";
+                resume_ms = ms_since(t_res);
+                if cache_n == n {
+                    return Ok(lg.to_vec());
+                }
+            } else {
+                w.cache.reset(&mut w.engine);
+            }
+        } else if req.gp.cache_prompt && !req.gp.ephemeral {
             let t_res = Instant::now();
             if fold_tail {
                 if let Some(lg) =
@@ -1018,13 +1017,16 @@ fn admit_primary_slot<E: Engine>(
             .ubatch
             .max(1)
             .saturating_mul(crate::generate::CANCEL_UBATCHES.max(1));
-        let mut splits = compute_prefill_splits(w.msg_split, &req.gp, cache_n, n);
-        if !fold_tail && n > cache_n + 1 && splits.last().copied() != Some(n - 1) {
-            splits.push(n - 1);
-        }
+        let splits = &plan[plan.partition_point(|&end| end <= cache_n)..];
+        let last_quiet = cow.as_ref().and_then(|_| {
+            prefill_plan(0, &plan, n, step)
+                .filter(|c| !c.1)
+                .last()
+                .map(|c| c.0)
+        });
         let cold = untainted && cache_n == 0 && w.engine.n_past() == 0;
         let mut pos = cache_n;
-        for (end, last) in prefill_plan(cache_n, &splits, n, step) {
+        for (end, last) in prefill_plan(cache_n, splits, n, step) {
             if req.gp.cancelled() {
                 return Err(GenError::Cancelled);
             }
@@ -1037,14 +1039,40 @@ fn admit_primary_slot<E: Engine>(
             };
             w.cache.appended(seg);
             if cold {
-                forks.boundary(st, w, &req, end, lg.as_deref());
+                forks.boundary(st, w, &req, end, lg.as_deref(), cow.as_ref());
+            }
+            // Capture complete prompts and natural divergence points. Avoid
+            // quadratic copies of every intermediate chunk on long contexts.
+            if let Some(key) = &cow {
+                if !req.gp.cancelled()
+                    && untainted
+                    && w.cache.strict_taint_pos().is_none()
+                    && (last
+                        || Some(end) == last_quiet
+                        || Some(&end) == plan.last()
+                        || end.is_power_of_two()
+                        || forks.plan.is_some_and(|(at, _)| at == end))
+                {
+                    let oxe = downcast_oxe_mut(&mut w.engine);
+                    let growth = crate::cow_pool::resident(
+                        oxe.core_engine(),
+                        request_limit(&req, n_ctx) - end,
+                    );
+                    let pending = forks.ready.iter().fold(growth, |total, (peer, view)| {
+                        total.saturating_add(crate::cow_pool::resident(
+                            oxe.core_engine(),
+                            request_limit(peer, n_ctx).saturating_sub(view.pos()),
+                        ))
+                    });
+                    oxe.capture_cow(key, lg.as_deref(), pending);
+                }
             }
             if let Some(lg) = lg {
                 w.cache.prompt_len = n;
                 if n - splits.last().copied().unwrap_or(cache_n) < 2 {
                     w.cache.clean = false;
                 }
-                if w.cache.strict_taint_pos().is_none() {
+                if !scoped && w.cache.strict_taint_pos().is_none() {
                     w.cache.record_last_prompt(&req.prompt, &lg);
                 }
                 return Ok(lg);
@@ -1152,10 +1180,14 @@ fn admit_primary_slot<E: Engine>(
         draft_n_accepted: 0,
         resume_src,
         resume_ms,
-        cache_live_synced: true,
+        cache_live_synced: !scoped,
     };
 
     // Sample and emit Token #1 directly from the exact prefill logits.
+    #[cfg(test)]
+    if let Some(trace) = &mut w.trace_logits {
+        trace.push(logits.clone());
+    }
     let (t1, p1, _, _) = slot.sample_from_logits(&logits);
     match slot.accept_token(&st.tok, t1, p1, n, n_ctx, w.repeat_watchdog, false) {
         Ok(true) => {
@@ -1165,12 +1197,18 @@ fn admit_primary_slot<E: Engine>(
         Ok(false) => {
             w.engine.set_cancel(None);
             w.engine.set_sam_scope(None);
+            if scoped {
+                w.cache.reset(&mut w.engine);
+            }
             slot.send_ok();
             Ok(None)
         }
         Err(e) => {
             w.engine.set_cancel(None);
             w.engine.set_sam_scope(None);
+            if scoped {
+                w.cache.reset(&mut w.engine);
+            }
             let _ = slot.done_tx.send(Err(e));
             Ok(None)
         }
@@ -1184,6 +1222,7 @@ fn admit_extra_slot<E: Engine>(
     mut req: PendingReq,
     slot_pool: &mut Vec<OxeBatchSlot>,
     capture_dspark_kv: bool,
+    reserved: usize,
     fork: Option<(OxeBatchSlot, &[f32])>,
 ) -> Option<ActiveSlot> {
     if req.gp.cancelled() {
@@ -1207,9 +1246,26 @@ fn admit_extra_slot<E: Engine>(
 
     let strict_t1_tail = w.strict_t1_tail;
     let oxe = downcast_oxe_mut(&mut w.engine);
-    let forked = fork.is_some();
+    let t0 = Instant::now();
+    let splits = cold_splits(w.msg_split, strict_t1_tail, &req);
+    let key = cow_request(oxe, &req, w.ubatch, strict_t1_tail, &splits);
+    let pooled = key.as_ref().filter(|_| fork.is_none()).and_then(|key| {
+        let growth = crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx));
+        oxe.checkout_cow(key, growth.saturating_add(reserved))
+    });
+    let resume_ms = ms_since(t0);
+    let from_pool = pooled.is_some();
+    let forked = fork.is_some() || from_pool;
     let (mut extra, shared_logits) = if let Some(pair) = fork {
         pair
+    } else if let Some((kv, ref logits)) = pooled {
+        (
+            OxeBatchSlot {
+                kv,
+                draft: OxeBatchDraft::new(),
+            },
+            logits.as_ref(),
+        )
     } else {
         (
             match slot_pool.pop() {
@@ -1230,9 +1286,8 @@ fn admit_extra_slot<E: Engine>(
     };
     let shared = extra.pos();
 
-    let splits = compute_prefill_splits(w.msg_split, &req.gp, 0, n);
-    let t0 = Instant::now();
     let result = if forked {
+        oxe.set_fast_mode(FastMode::Strict);
         oxe.finish_fork(&mut extra, &req.prompt, &splits, shared_logits, &req.gp)
     } else {
         oxe.prefill_batch_slot(
@@ -1252,6 +1307,15 @@ fn admit_extra_slot<E: Engine>(
             return None;
         }
     };
+    if let Some(key) = key.filter(|_| shared < n && !req.gp.cancelled()) {
+        let growth = crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx) - n);
+        oxe.capture_extra_cow(
+            &mut extra.kv,
+            &key,
+            &logits,
+            growth.saturating_add(reserved),
+        );
+    }
     let prompt_ms = ms_since(t0);
 
     // Handle prefill-only (`max_tokens: 0`) cleanly even when admitted concurrently.
@@ -1328,8 +1392,14 @@ fn admit_extra_slot<E: Engine>(
         t_decode_start: Instant::now(),
         draft_n: 0,
         draft_n_accepted: 0,
-        resume_src: if forked { "fork" } else { "cold" },
-        resume_ms: 0.0,
+        resume_src: if from_pool {
+            "cow"
+        } else if forked {
+            "fork"
+        } else {
+            "cold"
+        },
+        resume_ms: if from_pool { resume_ms } else { 0.0 },
         cache_live_synced: false,
     };
 
@@ -1395,11 +1465,20 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         // 1. If no active slot exists, pull the first pending request.
         if active.is_empty() {
             let Some(mut req) = st.batch.pop_pending() else {
+                downcast_oxe_mut(&mut w.engine).replenish_cow();
                 break;
             };
             if req.gp.cancelled() {
                 let _ = req.done_tx.send(Err(GenError::Cancelled));
                 continue;
+            }
+            // Yield retained RAM before an unrelated cold prompt (including
+            // delegated work) can fault in a new full-length arena.
+            let oxe = downcast_oxe_mut(&mut w.engine);
+            if !oxe.cow_pool.is_empty() {
+                let growth =
+                    crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx));
+                oxe.cow_pool.trim_for(growth);
             }
             // Always preserve `Worker::generate`'s enter_ephemeral/leave_ephemeral lifecycle for
             // ephemeral LAN-share requests, even when peers are queued; also use zero-overhead
@@ -1433,6 +1512,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 if let Some(first) = active.first_mut() {
                     oxe.capture_primary_draft(&first.all_tokens, &mut first.primary_draft);
                 }
+                let reserved = max_seqs
+                    .saturating_mul(crate::cow_pool::resident(oxe.core_engine(), forks.longest));
                 for (peer, slot) in forks.ready {
                     if let Some(s) = admit_extra_slot(
                         st,
@@ -1440,6 +1521,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                         peer,
                         &mut slot_pool,
                         false,
+                        reserved,
                         Some((slot, &forks.logits)),
                     ) {
                         active.push(s);
@@ -1464,7 +1546,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             };
             let (needed_kv_bytes, already_reserved_kv_bytes) = {
                 let oxe = downcast_oxe_mut(&mut w.engine);
-                let needed = oxe.estimate_batch_slot_bytes(next_target_toks);
+                let needed = crate::cow_pool::resident(oxe.core_engine(), next_target_toks)
+                    .max(oxe.estimate_batch_slot_bytes(next_target_toks));
                 let reserved: usize = active
                     .iter()
                     .map(|s| {
@@ -1475,15 +1558,17 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                         };
                         let cur_pos = s.kv_pos(oxe).max(1);
                         let target_pos = cur_pos.saturating_add(pred_rem).min(n_ctx);
-                        oxe.estimate_batch_slot_bytes(target_pos)
-                            .saturating_sub(oxe.estimate_batch_slot_bytes(cur_pos))
+                        crate::cow_pool::resident(
+                            oxe.core_engine(),
+                            target_pos.saturating_sub(cur_pos),
+                        )
                     })
                     .fold(0usize, usize::saturating_add);
                 (needed, reserved)
             };
-            if let Some(avail) = available_memory_bytes() {
+            if let Some(avail) = crate::cow_pool::headroom() {
                 let total_commitment = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
-                if avail.saturating_sub(EXTRA_SLOT_MEM_RESERVE_BYTES) < total_commitment {
+                if avail.saturating_sub(crate::cow_pool::RESERVE) < total_commitment {
                     break;
                 }
             }
@@ -1507,9 +1592,15 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let oxe = downcast_oxe_mut(&mut w.engine);
                 oxe.has_dspark_drafter() && (!oxe.is_moe() || target_b <= 2)
             };
-            if let Some(slot_s) =
-                admit_extra_slot(st, w, req, &mut slot_pool, capture_dspark_kv, None)
-            {
+            if let Some(slot_s) = admit_extra_slot(
+                st,
+                w,
+                req,
+                &mut slot_pool,
+                capture_dspark_kv,
+                already_reserved_kv_bytes,
+                None,
+            ) {
                 active.push(slot_s);
             }
         }
@@ -2071,6 +2162,10 @@ fn step_single_slot_fast<E: Engine>(
     match w.engine.decode(t) {
         Ok(logits_ref) => {
             let logits = logits_ref.to_vec();
+            #[cfg(test)]
+            if let Some(trace) = &mut w.trace_logits {
+                trace.push(logits.clone());
+            }
             slot.all_tokens.push(t);
             let (g, probs, _, _) = slot.sample_from_logits(&logits);
             let kv_after = pos0 + 1;
@@ -2159,7 +2254,7 @@ mod tests {
             &[0, 1],
             None,
             64,
-            512,
+            1024,
             if with_dspark { 4 } else { 0 },
             Some(dir.join("cache")),
         )
@@ -2184,6 +2279,7 @@ mod tests {
         (st, dir)
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn run_isolated_b1(st: &Arc<State<OxeEngine>>, prompt: &[u32], gp: GenParams) -> GenResult {
         let mut g = st.lock_worker();
         let w = &mut *g;
@@ -2204,10 +2300,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(all(target_arch = "aarch64", target_os = "linux")),
-        ignore = "ARM64 Linux engine"
-    )]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn batch_fork_strict_cohorts() {
         for dspark in [false, true] {
             let (st, dir) = make_minicpm5_state("fork", dspark, 4);
@@ -2339,10 +2432,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(all(target_arch = "aarch64", target_os = "linux")),
-        ignore = "ARM64 Linux engine"
-    )]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn batch_fork_fallback_cancel_and_reuse() {
         let (st, dir) = make_minicpm5_state("fork-reuse", false, 2);
         for case in [
@@ -2419,6 +2509,215 @@ mod tests {
                 assert!(second.is_err());
             }
         }
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn cow_staggered_tenants_and_private_tails() {
+        let (st, dir) = make_minicpm5_state("cow", false, 4);
+        let p: Vec<u32> = (0..529).map(|i| 2 + i % 57).collect();
+        let mut g = st.lock_worker();
+        let w = &mut *g;
+        w.engine.cow_pool.limit = 64 << 20;
+        w.strict_t1_tail = false;
+        let enqueue = |prompt: &[u32], tenant, ephemeral, cancelled| {
+            let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
+            let gp = GenParams {
+                session: Some("team".into()),
+                sam_scope: st.sam_scope(tenant, Some("team"), ephemeral),
+                ephemeral,
+                sampling: SamplingParams {
+                    seed: 1234,
+                    ..Default::default()
+                },
+                n_predict: 3,
+                ignore_eos: true,
+                spec_depth: Some(0),
+                cancel: Some(Arc::new(AtomicBool::new(cancelled))),
+                ..Default::default()
+            };
+            st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                prompt: prompt.to_vec(),
+                gp,
+                queued: Instant::now(),
+                done_tx,
+                on_partial: Box::new(|_| true),
+            });
+            st.batch.pending_count.fetch_add(1, Release);
+            rx
+        };
+        let run = |w: &mut Worker<OxeEngine>, prompt: &[u32], tenant, ephemeral, cancelled| {
+            w.trace_logits = Some(Vec::new());
+            let rx = enqueue(prompt, tenant, ephemeral, cancelled);
+            drive_oxe_batch(&st, w);
+            rx.recv().unwrap()
+        };
+        let bits = |w: &Worker<OxeEngine>| {
+            let rows = w.trace_logits.as_ref().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|v| v.len() == w.engine.n_vocab()));
+            rows.iter()
+                .flatten()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let a = run(w, &p, 7, false, false).unwrap();
+        let reference = bits(w);
+        assert_eq!(a.timings.cache_n, 0);
+        let b = run(w, &p, 8, false, false).unwrap();
+        assert_eq!(b.timings.cache_n, 0);
+        assert_eq!(a.tokens, b.tokens);
+        assert_eq!(bits(w), reference);
+        assert_eq!(run(w, &p, 7, true, false).unwrap().timings.cache_n, 0);
+        assert!(matches!(
+            run(w, &p, 7, false, true),
+            Err(GenError::Cancelled)
+        ));
+        for _ in 0..6 {
+            let hit = run(w, &p, 7, false, false).unwrap();
+            assert_eq!(hit.timings.resume_src, "cow");
+            assert_eq!(hit.timings.cache_n, p.len());
+            assert_eq!(hit.timings.prompt_n, 0);
+            assert_eq!(hit.tokens, a.tokens);
+            assert_eq!(bits(w), reference);
+            eprintln!("COW resume_ms={}", hit.timings.resume_ms);
+        }
+        let peers: Vec<_> = (0..4).map(|_| enqueue(&p, 7, false, false)).collect();
+        drive_oxe_batch(&st, w);
+        for rx in peers {
+            let hit = rx.recv().unwrap().unwrap();
+            assert_eq!((hit.timings.resume_src, hit.timings.prompt_n), ("cow", 0));
+            assert_eq!(hit.tokens, a.tokens);
+        }
+        let mut tail = p.clone();
+        tail[515] += 1;
+        let hit = run(w, &tail, 7, false, false).unwrap();
+        assert_eq!(hit.timings.cache_n, 512);
+        assert_eq!(hit.timings.prompt_n, 17);
+        let partial = bits(w);
+        w.engine.cow_pool.limit = 0;
+        let cold = run(w, &tail, 7, false, false).unwrap();
+        assert_eq!(cold.timings.cache_n, 0);
+        assert_eq!(cold.tokens, hit.tokens);
+        assert_eq!(bits(w), partial);
+        drop(g);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn cow_sealed_state_and_logits_zero_ulp() {
+        use crate::cow_pool::Request;
+        let (st, dir) = make_minicpm5_state("cow-bits", false, 4);
+        let mut guard = st.lock_worker();
+        let e = &mut guard.engine;
+        e.cow_pool.limit = 64 << 20;
+        #[cfg(feature = "npu-prefill")]
+        e.enable_test_attention(&dir.join("minicpm5.gguf"));
+        let p: Vec<u32> = (0..544).map(|i| 2 + i % 55).collect();
+        let scope = st.sam_scope(7, Some("bits"), false).unwrap();
+        let other = st.sam_scope(8, Some("bits"), false).unwrap();
+        let key = Request {
+            scope: &scope,
+            tokens: &p,
+            ubatch: 64,
+            strict_tail: false,
+            splits: &[],
+        };
+        let state = |e: &OxeEngine| {
+            let mut v = vec![];
+            e.core_engine().write_state(&mut v).unwrap();
+            v
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for chunk in p[..384].chunks(128) {
+            e.prefill_quiet(chunk).unwrap();
+        }
+        assert!(e.can_fork(64));
+        let branch = e.fork_batch(1).unwrap().pop().unwrap();
+        e.prefill_quiet(&p[384..512]).unwrap();
+        #[cfg(feature = "npu-prefill")]
+        {
+            let stats = e.core_engine().npu_prefill_stats().unwrap();
+            assert!(stats.calls > 0 && stats.attn_calls > 0 && stats.first_error.is_none());
+            eprintln!("NPU calls={} attn={}", stats.calls, stats.attn_calls);
+        }
+        let prefix = state(e);
+        let lg = bits(e.prefill(&p[512..]).unwrap());
+        let full = state(e);
+        let next = bits(e.decode(17).unwrap());
+        // The last FFN row and output head must not change KV. Exercise
+        // the final-to-quiet direction with actual host state and logits.
+        e.adopt_cow(branch.kv);
+        let final_logits = e.prefill(&p[384..512]).unwrap().to_vec();
+        assert!(prefix == state(e));
+        let exact = Request {
+            tokens: &p[..512],
+            ..key
+        };
+        e.capture_cow(&exact, Some(&final_logits), 0);
+        let (_, saved) = e.checkout_cow(&exact, 0).unwrap();
+        assert_eq!(bits(&saved), bits(&final_logits));
+        assert!(e
+            .checkout_cow(
+                &Request {
+                    scope: &other,
+                    ..key
+                },
+                0
+            )
+            .is_none());
+        assert!(e
+            .checkout_cow(
+                &Request {
+                    strict_tail: true,
+                    ..key
+                },
+                0
+            )
+            .is_none());
+        assert!(e.checkout_cow(&Request { ubatch: 32, ..key }, 0).is_none());
+        assert!(e
+            .checkout_cow(
+                &Request {
+                    splits: &[13],
+                    ..key
+                },
+                0
+            )
+            .is_none());
+        e.reset();
+        e.prefill(&[2, 3, 4]).unwrap();
+        let (kv, _) = e.checkout_cow(&key, 0).unwrap();
+        e.adopt_cow(kv);
+        assert!(prefix == state(e));
+        assert_eq!(lg, bits(e.prefill(&p[512..]).unwrap()));
+        assert!(full == state(e));
+        assert_eq!(next, bits(e.decode(17).unwrap()));
+        // Replace the LRU under a one-image budget using the same pristine KV.
+        let (kv, _) = e.checkout_cow(&key, 0).unwrap();
+        e.adopt_cow(kv);
+        e.cow_pool.limit = crate::cow_pool::resident(e.core_engine(), 512) + 32768;
+        let foreign = Request {
+            scope: &other,
+            ..key
+        };
+        e.capture_cow(&foreign, None, 0);
+        assert!(e.checkout_cow(&key, 0).is_none());
+        assert!(e
+            .checkout_cow(
+                &Request {
+                    tokens: &p[..512],
+                    ..foreign
+                },
+                0
+            )
+            .is_none());
+        assert!(e.checkout_cow(&foreign, 0).is_some());
+        drop(guard);
         drop(st);
         std::fs::remove_dir_all(dir).unwrap();
     }
