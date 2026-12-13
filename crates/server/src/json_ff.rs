@@ -24,7 +24,7 @@
 //!      to step-by-step masked constrained decoding (`OXE_JSON_FF=0` disables batching for A/B).
 
 use serde_json::Value as Json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokenizer::{attr, Token, Tokenizer};
 
@@ -34,6 +34,10 @@ const MAX_REF_DEPTH: usize = 64;
 const MAX_COMPILED_NODES: usize = 4096;
 /// Hard cap on total schema compilation node visits (guards degenerate DAG/union fan-out).
 const MAX_COMPILE_STEPS: usize = 16_384;
+/// Hard cap on distinct candidates accepted inside a single `enum` (prevents compile/runtime DoS).
+const MAX_ENUM_CANDIDATES: usize = 1024;
+/// Hard cap on total serialized candidate bytes across a single `enum`.
+const MAX_ENUM_BYTES: usize = 65_536;
 /// Hard cap on total runtime automaton states / union branch instances expanded from a schema.
 const MAX_RUNTIME_AUTOMATON_STATES: usize = 4096;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
@@ -288,9 +292,13 @@ impl JsonSchema {
         let mut auto = self.start_automaton();
         for (idx, &b) in text.as_bytes().iter().enumerate() {
             if !auto.step_byte(b) {
+                let mut end = text.len().min(idx.saturating_add(16));
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
                 return Err(format!(
                     "JSON schema rejection at byte offset {idx} (0x{b:02x}) in {:?}",
-                    &text[..text.len().min(idx + 16)]
+                    &text[..end]
                 ));
             }
         }
@@ -459,13 +467,34 @@ fn filter_enum_candidates_with_siblings(
         None
     };
 
+    if raw_items.len() > MAX_ENUM_CANDIDATES {
+        return Err(format!(
+            "JSON schema \"enum\" has {} candidates, exceeding limit ({MAX_ENUM_CANDIDATES})",
+            raw_items.len()
+        ));
+    }
+
     let mut candidates = Vec::with_capacity(raw_items.len());
+    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(raw_items.len());
+    let mut total_bytes: usize = 0;
     for &item in raw_items {
+        ctx.steps += 1;
+        if ctx.steps > MAX_COMPILE_STEPS {
+            return Err(format!(
+                "JSON schema compilation work budget exceeded ({MAX_COMPILE_STEPS} steps)"
+            ));
+        }
         if !check_numeric_siblings(item, obj)? {
             continue;
         }
         let bytes =
             serde_json::to_vec(item).map_err(|e| format!("enum/const serialize error: {e}"))?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_ENUM_BYTES {
+            return Err(format!(
+                "JSON schema \"enum\" serialized size exceeded limit ({MAX_ENUM_BYTES} bytes)"
+            ));
+        }
         if let Some(ref sib) = sibling_schema {
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
@@ -474,7 +503,7 @@ fn filter_enum_candidates_with_siblings(
                 continue;
             }
         }
-        if !candidates.contains(&bytes) {
+        if seen.insert(bytes.clone()) {
             candidates.push(bytes);
         }
     }
@@ -732,8 +761,27 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
             }
             ctx.push_node(SchemaNode::String { min_len, max_len })
         }
-        Some("integer") => ctx.push_node(SchemaNode::Integer),
-        Some("number") => ctx.push_node(SchemaNode::Number),
+        Some("integer") | Some("number") => {
+            for kw in [
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+            ] {
+                if obj.contains_key(kw) {
+                    return Err(format!(
+                        "JSON schema numeric constraint \"{kw}\" on \"{}\" is not supported (use \"enum\" or \"const\")",
+                        ty.unwrap_or("number")
+                    ));
+                }
+            }
+            if ty == Some("integer") {
+                ctx.push_node(SchemaNode::Integer)
+            } else {
+                ctx.push_node(SchemaNode::Number)
+            }
+        }
         Some("boolean") => ctx.push_node(SchemaNode::Boolean),
         Some("null") => ctx.push_node(SchemaNode::Null),
         Some("array") => {
@@ -5158,5 +5206,56 @@ mod tests {
                 "expected clear speedup for {name}, got {speedup:.2}x"
             );
         }
+    }
+
+    #[test]
+    fn enum_compilation_bounds_large_and_multibyte_and_numeric_keywords() {
+        // P1 Security: huge enum must be rejected immediately without quadratic dedup.
+        let huge: Vec<Json> = (0..5_000).map(Json::from).collect();
+        let err = JsonSchema::from_value(&serde_json::json!({ "enum": huge })).unwrap_err();
+        assert!(
+            err.contains("exceeding limit"),
+            "expected enum candidate limit error, got: {err}"
+        );
+
+        // P2: multibyte UTF-8 at byte offset + 16 in validate_json diagnostic must never panic.
+        let int_schema = JsonSchema::from_value(&serde_json::json!({ "type": "integer" })).unwrap();
+        let bad = "\"aaaaaaaaaaaaaaé\"";
+        let err = int_schema.validate_json(bad).unwrap_err();
+        assert!(err.contains("rejection"), "unexpected error: {err}");
+
+        let enum_multibyte = JsonSchema::from_value(&serde_json::json!({
+            "type": "integer",
+            "enum": [bad, 42]
+        }))
+        .unwrap();
+        assert!(enum_multibyte.validate_json("42").is_ok());
+
+        // P2: unsupported numeric constraints on ordinary integer/number schemas fail closed.
+        for kw in [
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+        ] {
+            let schema = serde_json::json!({ "type": "integer", kw: 2 });
+            let err = JsonSchema::from_value(&schema).unwrap_err();
+            assert!(
+                err.contains(kw),
+                "expected error mentioning {kw}, got: {err}"
+            );
+        }
+        // Still allowed when combined with enum/const!
+        let bounded_enum = JsonSchema::from_value(&serde_json::json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "enum": [0, 2, 5, 99]
+        }))
+        .unwrap();
+        assert!(bounded_enum.validate_json("2").is_ok());
+        assert!(bounded_enum.validate_json("0").is_err());
+        assert!(bounded_enum.validate_json("99").is_err());
     }
 }

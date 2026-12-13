@@ -137,6 +137,17 @@ impl BatchCoordinator {
         Some(req)
     }
 
+    fn peek_pending_non_ephemeral_budget_tokens(&self, n_ctx: usize) -> Option<usize> {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let req = q.pending.iter().find(|r| !r.gp.ephemeral)?;
+        let extra_pred = if req.gp.n_predict >= 0 {
+            req.gp.n_predict as usize
+        } else {
+            n_ctx.saturating_sub(req.prompt.len())
+        };
+        Some(req.prompt.len().saturating_add(extra_pred).min(n_ctx))
+    }
+
     fn pop_pending_non_ephemeral(&self) -> Option<PendingReq> {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         let pos = q.pending.iter().position(|r| !r.gp.ephemeral)?;
@@ -297,6 +308,99 @@ fn taint_reuse(mode: FastMode) -> TaintReuse {
         TaintReuse::Fast
     } else {
         TaintReuse::Strict
+    }
+}
+
+/// Minimum physical memory headroom kept free when deciding whether to admit another concurrent
+/// batch slot under `MemorySwapMax=0` (512 MiB).
+const EXTRA_SLOT_MEM_RESERVE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Read available physical memory headroom (bytes) respecting both host `MemAvailable` and any
+/// Linux cgroup v2 `memory.max` limit (returns `None` if unavailable on the platform).
+fn available_memory_bytes() -> Option<usize> {
+    let host_avail = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+        s.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemAvailable:")?;
+            let kb = rest.split_whitespace().next()?.parse::<usize>().ok()?;
+            Some(kb.saturating_mul(1024))
+        })
+    });
+
+    let cgroup_avail = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|cg| {
+            let rel = cg
+                .lines()
+                .find_map(|l| l.strip_prefix("0::"))
+                .unwrap_or("")
+                .trim();
+            let dir = if rel.is_empty() || rel == "/" {
+                "/sys/fs/cgroup".to_string()
+            } else {
+                format!("/sys/fs/cgroup{rel}")
+            };
+            let max_s = std::fs::read_to_string(format!("{dir}/memory.max")).ok()?;
+            let max_b = max_s.trim().parse::<usize>().ok()?;
+            let cur_s = std::fs::read_to_string(format!("{dir}/memory.current")).ok()?;
+            let cur_b = cur_s.trim().parse::<usize>().ok()?;
+            Some(max_b.saturating_sub(cur_b))
+        });
+
+    match (host_avail, cgroup_avail) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (Some(h), None) => Some(h),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+/// Resolve the most conservative [`FastMode`] across all active slots in a packed batch so no
+/// request ever receives more aggressive approximation than it requested (`Strict` > `Fast` > `Turbo`).
+fn resolve_conservative_batch_mode(active: &[ActiveSlot]) -> FastMode {
+    let mut best_cfg: Option<crate::engine::FastConfig> = None;
+    for s in active {
+        match s.gp.fast_mode {
+            FastMode::Strict => return FastMode::Strict,
+            FastMode::NearLossless(cfg) => {
+                best_cfg = Some(match best_cfg {
+                    None => cfg,
+                    Some(prev) => crate::engine::FastConfig {
+                        relax_delta: prev.relax_delta.min(cfg.relax_delta),
+                        gap_lock: match (prev.gap_lock > 0.0, cfg.gap_lock > 0.0) {
+                            (true, true) => prev.gap_lock.min(cfg.gap_lock),
+                            (true, false) => prev.gap_lock,
+                            (false, true) => cfg.gap_lock,
+                            (false, false) => 0.0,
+                        },
+                        moe_prune_tau: prev.moe_prune_tau.min(cfg.moe_prune_tau),
+                        moe_prune_tau_solo: prev.moe_prune_tau_solo.min(cfg.moe_prune_tau_solo),
+                        moe_min_k: prev.moe_min_k.max(cfg.moe_min_k),
+                        moe_edge_first: prev.moe_edge_first.max(cfg.moe_edge_first),
+                        moe_edge_last: prev.moe_edge_last.max(cfg.moe_edge_last),
+                        qsa_top_k: match (prev.qsa_top_k, cfg.qsa_top_k) {
+                            (0, _) | (_, 0) => 0,
+                            (a, b) => a.max(b),
+                        },
+                        fattn_mid_chunks: match (prev.fattn_mid_chunks, cfg.fattn_mid_chunks) {
+                            (0, _) | (_, 0) => 0,
+                            (a, b) => a.max(b),
+                        },
+                        fast_vocab_cap: match (prev.fast_vocab_cap, cfg.fast_vocab_cap) {
+                            (0, _) | (_, 0) => 0,
+                            (a, b) => a.max(b),
+                        },
+                        loop1_cascade: prev.loop1_cascade && cfg.loop1_cascade,
+                        loop1_deferred: prev.loop1_deferred && cfg.loop1_deferred,
+                        npu_verify: prev.npu_verify && cfg.npu_verify,
+                        turbo: prev.turbo && cfg.turbo,
+                    },
+                });
+            }
+        }
+    }
+    match best_cfg {
+        Some(cfg) => FastMode::NearLossless(cfg),
+        None => FastMode::Strict,
     }
 }
 
@@ -726,6 +830,39 @@ fn admit_primary_slot<E: Engine>(
     let prompt_ms = ms_since(t0);
     let prompt_n = n.saturating_sub(cache_n);
 
+    // Honor prefill-only (`n_predict == 0`) requests cleanly before sampling Token #1.
+    if req.gp.n_predict == 0 {
+        w.engine.set_cancel(None);
+        w.engine.set_sam_scope(None);
+        let res = GenResult {
+            text: String::new(),
+            tokens: Vec::new(),
+            stop: StopType::Limit,
+            stopping_word: String::new(),
+            truncated: false,
+            n_prompt: n,
+            n_decoded: 0,
+            timings: Timings {
+                cache_n,
+                prompt_n,
+                prompt_ms,
+                predicted_n: 0,
+                predicted_ms: 0.0,
+                resume_src,
+                resume_ms,
+                queue_ms,
+                render_ms: req.gp.render_ms,
+                tokenize_ms: req.gp.tokenize_ms,
+                mode: req.gp.fast_mode.as_str(),
+                ..Timings::default()
+            },
+            probs: Vec::new(),
+            reasoning_tokens: 0,
+        };
+        let _ = req.done_tx.send(Ok(res));
+        return Ok(None);
+    }
+
     let thinking_budget = match (req.gp.thinking_budget, req.gp.thinking_markers.clone()) {
         (Some(lim), Some(m)) => {
             let room = if req.gp.n_predict >= 0 {
@@ -964,8 +1101,15 @@ fn admit_extra_slot<E: Engine>(
 /// Main continuous batching loop executed while holding `Worker<E>` for `OxeEngine`.
 fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
-    let max_seqs = st.batch.max_seqs().clamp(1, MAX_BATCH_SEQS);
-    let supports_ms = downcast_oxe_mut(&mut w.engine).supports_multi_slot();
+    let (supports_ms, engine_max_lanes) = {
+        let oxe = downcast_oxe_mut(&mut w.engine);
+        (oxe.supports_multi_slot(), oxe.multi_slot_max_lanes())
+    };
+    let max_seqs = st
+        .batch
+        .max_seqs()
+        .clamp(1, MAX_BATCH_SEQS)
+        .min(engine_max_lanes.max(1));
     if !supports_ms || max_seqs <= 1 {
         while let Some(mut req) = st.batch.pop_pending() {
             if req.gp.cancelled() {
@@ -1014,8 +1158,21 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             continue;
         }
 
-        // 2. Admit newly arrived non-ephemeral pending requests up to `max_seqs` (dynamic join!).
+        // 2. Admit newly arrived non-ephemeral pending requests up to `max_seqs` (dynamic join!),
+        //    gating each extra slot against physical/cgroup KV memory headroom so concurrent
+        //    long-context requests never OOM-kill the server under `MemorySwapMax=0`.
         while active.len() < max_seqs && st.batch.has_pending() {
+            let Some(next_target_toks) = st.batch.peek_pending_non_ephemeral_budget_tokens(n_ctx)
+            else {
+                break;
+            };
+            let needed_kv_bytes =
+                downcast_oxe_mut(&mut w.engine).estimate_batch_slot_bytes(next_target_toks);
+            if let Some(avail) = available_memory_bytes() {
+                if avail.saturating_sub(EXTRA_SLOT_MEM_RESERVE_BYTES) < needed_kv_bytes {
+                    break;
+                }
+            }
             let Some(req) = st.batch.pop_pending_non_ephemeral() else {
                 break;
             };
@@ -1068,6 +1225,12 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 oxe.set_sam_scope(slot0.gp.sam_scope.clone());
                 in_multi_slot_mode = false;
             }
+            // Always ensure the surviving single slot runs in its own requested FastMode.
+            let survivor_mode = active[0].gp.fast_mode;
+            w.engine.set_fast_mode(survivor_mode);
+            if survivor_mode.is_fast() && active[0].fast_taint_pos.is_none() {
+                active[0].fast_taint_pos = Some(w.engine.n_past());
+            }
             let step_res =
                 step_single_slot_fast(&st.tok, w, &mut active[0], n_ctx, repeat_watchdog);
             match step_res {
@@ -1116,12 +1279,11 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         debug_assert!(in_multi_slot_mode);
         let b = active.len();
         let oxe = downcast_oxe_mut(&mut w.engine);
-        // Strictness invariant: whenever ANY active slot is Strict, the packed pass MUST run Strict.
-        let any_strict = active.iter().any(|s| s.gp.fast_mode == FastMode::Strict);
-        if any_strict {
-            oxe.set_fast_mode(FastMode::Strict);
-        } else {
-            oxe.set_fast_mode(active[0].gp.fast_mode);
+        // Conservative mode invariant: resolve the strictest FastMode across all active slots
+        // (`Strict` > `Fast` > `Turbo`) so no peer receives more aggressive approximation.
+        let batch_mode = resolve_conservative_batch_mode(&active);
+        oxe.set_fast_mode(batch_mode);
+        if batch_mode.is_fast() {
             for s in &mut active {
                 if s.fast_taint_pos.is_none() {
                     s.fast_taint_pos = Some(s.kv_pos(oxe));
@@ -1382,7 +1544,7 @@ fn retire_slot<E: Engine>(
     cancelled: bool,
 ) {
     if let Some(mut ex) = dead.extra.take() {
-        ex.reset();
+        ex.release_pages();
         slot_pool.push(ex);
         return;
     }
@@ -1408,7 +1570,7 @@ fn retire_slot<E: Engine>(
         oxe.swap_primary_with_slot(&mut promoted.kv);
         std::mem::swap(&mut remaining[0].primary_draft, &mut promoted.draft);
         remaining[0].cache_live_synced = false;
-        promoted.reset();
+        promoted.release_pages();
         slot_pool.push(promoted);
     }
 }
@@ -1941,5 +2103,71 @@ mod tests {
         }
         drop(st);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn conservative_batch_mode_respects_strict_over_fast_over_turbo() {
+        use crate::engine::FastConfig;
+        let fast = FastMode::NearLossless(FastConfig::default_near_lossless());
+        let turbo = FastMode::Turbo(FastConfig::default_turbo());
+        let make_slot = |mode: FastMode| {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            let mut gp = GenParams::default();
+            gp.fast_mode = mode;
+            ActiveSlot {
+                extra: None,
+                primary_draft: OxeBatchDraft::new(),
+                prompt: vec![2],
+                all_tokens: vec![2],
+                gp,
+                on_partial: Box::new(|_| true),
+                done_tx: tx,
+                sampler: Sampler::new(crate::sampling::SamplingParams::default()),
+                thinking_budget: None,
+                dec: StreamDecoder::default(),
+                generated: String::new(),
+                n_sent: 0,
+                tokens: Vec::new(),
+                probs_all: Vec::new(),
+                probs_sent: 0,
+                n_decoded: 0,
+                stop: StopType::None,
+                stopping_word: String::new(),
+                truncated: false,
+                pending_tok: Some(2),
+                fast_taint_pos: None,
+                queue_ms: 0.0,
+                cache_n: 0,
+                prompt_n: 1,
+                prompt_ms: 0.0,
+                t_decode_start: Instant::now(),
+                draft_n: 0,
+                draft_n_accepted: 0,
+                resume_src: "cold",
+                resume_ms: 0.0,
+                cache_live_synced: false,
+            }
+        };
+        // Turbo + Fast -> must NOT stay turbo; picks Fast's conservative thresholds.
+        let mixed = [make_slot(turbo), make_slot(fast)];
+        let got = resolve_conservative_batch_mode(&mixed);
+        assert!(!got.is_turbo(), "turbo+fast must not run in turbo mode");
+        assert!(got.is_fast());
+        let cfg = got.config().unwrap();
+        assert_eq!(
+            cfg.relax_delta,
+            FastConfig::default_near_lossless().relax_delta
+        );
+        assert_eq!(
+            cfg.fattn_mid_chunks,
+            FastConfig::default_near_lossless().fattn_mid_chunks
+        );
+
+        // Turbo + Strict -> must run Strict.
+        let with_strict = [make_slot(turbo), make_slot(FastMode::Strict)];
+        assert_eq!(
+            resolve_conservative_batch_mode(&with_strict),
+            FastMode::Strict
+        );
     }
 }

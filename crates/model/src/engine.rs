@@ -3542,6 +3542,42 @@ impl<'a> Engine<'a> {
         self.zero_v_kv(a, b, self.vcache, self.vcache8);
     }
 
+    /// Conservative estimate of physical RAM bytes an extra [`SlotKv`] will fault in for a
+    /// sequence reaching `seq_tokens` total positions (`prompt + predicted`, clamped to `n_ctx`).
+    pub fn estimate_slot_kv_bytes(&self, seq_tokens: usize) -> usize {
+        let d = &self.plan.desc;
+        let hd = d.head_dim;
+        let kv_len = if self.kv.k8() {
+            0
+        } else {
+            d.n_head_kv * self.n_ctx * hd
+        };
+        let fixed_bytes = self
+            .n_slots
+            .saturating_mul(self.conv_len_all.saturating_add(self.ssm_len_all))
+            .saturating_mul(std::mem::size_of::<f32>());
+        let kv_full_bytes = self.n_att.saturating_mul(
+            kv_len
+                .saturating_mul(std::mem::size_of::<u16>())
+                .saturating_add(self.v_len.saturating_mul(std::mem::size_of::<u16>()))
+                .saturating_add(self.k8_len)
+                .saturating_add(self.v8_len),
+        );
+        let toks = seq_tokens.clamp(1, self.n_ctx.max(1));
+        let kv_per_tok = kv_full_bytes.div_ceil(self.n_ctx.max(1));
+        // Account for 4 KiB page-rounding across every (attention layer, KV head, K/V) slice.
+        let page_cushion = self
+            .n_att
+            .saturating_mul(d.n_head_kv)
+            .saturating_mul(2)
+            .saturating_mul(4096);
+        let demand_kv = kv_per_tok
+            .saturating_mul(toks)
+            .saturating_add(page_cushion)
+            .min(kv_full_bytes);
+        fixed_bytes.saturating_add(demand_kv)
+    }
+
     /// Allocate an independent [`SlotKv`] with the exact KV + recurrent layout of this engine,
     /// backed by demand-paged 4 KiB anonymous memory so untouched positions consume 0 physical RAM.
     pub fn alloc_slot_kv(&self) -> Result<SlotKv, String> {

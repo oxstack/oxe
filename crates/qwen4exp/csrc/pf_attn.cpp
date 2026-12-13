@@ -61,8 +61,10 @@ Scratch & scratch() {
     return s;
 }
 
+// Live 12-core X Elite measurement showed the 4x4 NEON intrinsics QK path (58.15 ns) beats the
+// 2x2 inline-ASM split (70.00 ns) by 20.4%; keep ASM opt-in via PF_ATTN_FORCE_ASM.
 #if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && \
-    defined(__AARCH64EL__) && !defined(PF_ATTN_INTRINSICS)
+    defined(__AARCH64EL__) && defined(PF_ATTN_FORCE_ASM) && !defined(PF_ATTN_INTRINSICS)
 #include "pf_attn_asm.inc"
 #define PF_ATTN_ASM
 #endif

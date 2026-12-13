@@ -1509,6 +1509,13 @@ impl OxeEngine {
         self.eng.plan.desc.n_expert > 0
     }
 
+    /// Conservative estimate of physical RAM bytes an extra [`OxeBatchSlot`] will fault in for a
+    /// sequence reaching `seq_tokens` positions (target KV + optional DSpark KV buffer).
+    #[inline]
+    pub fn estimate_batch_slot_bytes(&self, seq_tokens: usize) -> usize {
+        self.eng.estimate_slot_kv_bytes(seq_tokens)
+    }
+
     /// Allocate a fresh, isolated [`OxeBatchSlot`] (4 KiB demand-paged KV + per-slot SAM/DSpark state).
     pub fn alloc_batch_slot(&self) -> Result<OxeBatchSlot> {
         let kv = self.eng.alloc_slot_kv().map_err(EngineError)?;

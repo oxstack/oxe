@@ -31,7 +31,7 @@ or sums, or nested row loops in Clang.
 
 The shim uses the existing `KERNELS_SYS_Q4K_ASM` build gate. The ops
 and PFG translation units receive no such define from Cargo. They use
-little-endian AArch64 with i8mm. Define `OXE_ASM_KERNELS_OFF` in C++
+little-endian AArch64 with i8mm. Define `NO_ASM_KERNELS` in C++
 flags to disable all three changes. Cargo's `OXE_ASM_KERNELS=off` alone
 only disables the shim change among these three.
 

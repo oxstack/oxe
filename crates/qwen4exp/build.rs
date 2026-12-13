@@ -45,11 +45,13 @@ fn main() {
     // PREFILL expert tiles (csrc/pf_expert.c + the tiles of pf_kernels.c), FMA contraction OFF: the fold is explicit
     let mut pf = cc::Build::new();
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    let use_asm = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
-        && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off")
-    {
+        && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
+    if use_asm {
         pf.define("QWEN4_LUT4_ASM", None).file("csrc/pf_lut4.S");
+    } else {
+        pf.define("NO_ASM_KERNELS", None);
     }
     pf.opt_level(3)
         .define("NDEBUG", None)
@@ -87,7 +89,11 @@ fn main() {
         );
     }
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
-    let objs = cc::Build::new()
+    let mut graph_cc = cc::Build::new();
+    if !use_asm {
+        graph_cc.define("PF_ATTN_INTRINSICS", None);
+    }
+    let objs = graph_cc
         .cpp(true)
         .opt_level(3)
         .define("NDEBUG", None)

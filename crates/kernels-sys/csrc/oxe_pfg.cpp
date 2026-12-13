@@ -235,7 +235,7 @@ static void pg_mk_f32_dup(int K, const __fp16 * Bp, const __fp16 * Ap, float * T
 }
 
 static void pg_mk_f32_elem(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__AARCH64EL__) && !defined(OXE_ASM_KERNELS_OFF)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__AARCH64EL__) && !defined(NO_ASM_KERNELS)
 #include "oxe_pfg_asm.inc"
 #else
     const float32x4_t zero = vdupq_n_f32(0.0f);

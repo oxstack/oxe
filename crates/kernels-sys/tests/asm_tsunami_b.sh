@@ -13,7 +13,7 @@ read -ra compiler <<< "${CXX:-g++}"
 read -ra runner <<< "${RUNNER:-}"
 for variant in ref asm; do
     opts=()
-    if [[ $variant == ref ]]; then opts=(-DOXE_ASM_KERNELS_OFF); fi
+    if [[ $variant == ref ]]; then opts=(-DNO_ASM_KERNELS); fi
     exe=$dir/$variant
     "${compiler[@]}" "${flags[@]}" "${opts[@]}" -I"$vendor" -I"$vendor/generated" -I../csrc \
         -c ../csrc/oxe_shim.cpp -o "$exe.shim.o"

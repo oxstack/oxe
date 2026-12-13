@@ -54,7 +54,7 @@ fn main() {
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
     } else {
-        cpp.define("OXE_ASM_KERNELS_OFF", None);
+        cpp.define("NO_ASM_KERNELS", None);
     }
     cpp.cpp(true)
         .include(&vendor)
@@ -72,7 +72,7 @@ fn main() {
     if use_asm {
         ops.define("KERNELS_SYS_PFA2X_ASM", None);
     } else {
-        ops.define("OXE_ASM_KERNELS_OFF", None);
+        ops.define("NO_ASM_KERNELS", None);
     }
     ops.cpp(true)
         .include(upstream.join("src"))
