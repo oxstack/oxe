@@ -24,20 +24,20 @@ The speed tests used Snapdragon X Elite and X Plus systems. RAM badges describe 
     "tiers": [
       {
         "title": "16 GiB Snapdragon X laptops and mini PCs",
-        "detail": "Everyday coding and multitasking",
+        "detail": "Everyday coding, 64K–256K resident context, and up to 1M-token streamed context",
         "capacityGiB": 16,
         "models": [
           {
             "name": "MiniCPM5-15B-A2.5B",
             "ram": {
               "minGiB": 10.54,
-              "maxGiB": 10.54,
-              "basis": "Reported peak RSS · oxe v0.5.18"
+              "maxGiB": 11.64,
+              "basis": "Reported peak VmHWM · 16K F16 to 128K KV8 context"
             },
-            "detail": "Resident weights for daily coding. Measured on 12-core X Elite at 858.7 tok/s cold prefill with opt-in W4A8 (688.1 tok/s strict W8) and 225.9 tok/s on an exact warm code edit in strict mode.",
+            "detail": "Resident weights for daily coding with verified long context on 12-core X Elite (Q4_K_M + DSpark, strict mode, Hexagon prefill, MemorySwapMax=0): 10.54 GiB at 16K (858.7 tok/s cold W4A8 / 688.1 strict W8 prefill, 225.9 tok/s warm code edit), 10.99 GiB at 64K F16, 11.64 GiB at 128K KV8 (0 limit hits under 13 GiB), and 13.26 GiB at 256K KV8 (configured-context fit checked with 248 uncached input → 19–25 output tokens).",
             "evidence": {
-              "label": "See the v0.5.18 MiniCPM5 measurements",
-              "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L11-L29"
+              "label": "See the v0.5.18 MiniCPM5 speed and 16 GiB context fits",
+              "url": "https://github.com/oxstack/oxe/blob/bcc47bc37c4e51c0159c689e5a99c4f098fe33db/README.md#L99-L107"
             }
           },
           {
@@ -45,9 +45,9 @@ The speed tests used Snapdragon X Elite and X Plus systems. RAM badges describe 
             "ram": {
               "minGiB": 6.51,
               "maxGiB": 6.51,
-              "basis": "Reported peak RSS · oxe v0.5.18"
+              "basis": "Reported peak RSS · 16K context · oxe v0.5.18"
             },
-            "detail": "A smaller resident model that leaves more room for your editor. On the published code workload, opt-in :fast reached 99.3 tok/s and strict warm code edit reached 90.2 tok/s.",
+            "detail": "A smaller resident model (Q6_K + DFlash2, 16K configured context) that leaves more room for your editor. On the published code workload, opt-in :fast reached 99.3 tok/s and strict warm code edit reached 90.2 tok/s.",
             "evidence": {
               "label": "See the v0.5.18 Nanbeige results",
               "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L13-L33"
@@ -55,10 +55,15 @@ The speed tests used Snapdragon X Elite and X Plus systems. RAM badges describe 
           },
           {
             "name": "Qwen4-35B-A3B with SSD streaming",
-            "detail": "Stream experts from NVMe to run a 35B model. The 16 GiB setup guide starts at 16K–32K context. Total RAM for the 1M-context streaming setup is still being verified.",
+            "ram": {
+              "minGiB": 9.1,
+              "maxGiB": 9.1,
+              "basis": "Reported peak VmHWM · 1M configured context · 16 GiB cgroup"
+            },
+            "detail": "Qwen4-35B-A3B UD-Q4_K_S + DFlash2-BF16 (strict mode, Hexagon device prefill) streaming cold experts from NVMe (86/256 resident) with 1,048,576-token configured context paged to SSD (898.32 MiB cache RAM). Verified on 12-core X Elite inside MemoryMax=13G, MemorySwapMax=0 on a 1,306-token uncached Rust prompt → 75 output tokens at 88.5 tok/s prefill and 16.1 tok/s decode (generated Rust passed 729/729 tests), leaving roughly 6.9 GiB free.",
             "evidence": {
-              "label": "See the 16 GiB Qwen4 setup",
-              "url": "https://github.com/oxstack/oxe/blob/v0.5.18/docs/SERVE.md#qwen4-35b-a3b-on-snapdragon"
+              "label": "See the verified 16 GiB 1M-context measurement",
+              "url": "https://github.com/oxstack/oxe/blob/bcc47bc37c4e51c0159c689e5a99c4f098fe33db/README.md#L86-L97"
             }
           }
         ]
