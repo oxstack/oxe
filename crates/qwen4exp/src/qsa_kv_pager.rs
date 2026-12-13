@@ -181,6 +181,76 @@ pub fn parse_nvme_kv_mode(val: Option<&str>) -> NvmeKvMode {
 /// - `OXE_QWEN4_NVME_KV=1` or explicit `page_dir_override`: activates with `OXE_QWEN4_NVME_KV_CACHE_MB`
 ///   (default `256 MiB`) and `OXE_QWEN4_KV_PAGE_DIR` (or `page_dir_override`).
 /// - `OXE_QWEN4_NVME_KV=auto`: activates automatically when `n_ctx > 65_536`.
+/// Returns `true` when `path` (or its nearest existing ancestor) resides on a RAM-backed Linux
+/// filesystem (`tmpfs` or `ramfs`), where storing a multi-GiB KV paging file would consume RAM
+/// instead of NVMe and risk OOM-killing a `MemorySwapMax=0` server.
+pub(crate) fn is_ram_backed_fs(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        let mut cur = path;
+        while !cur.exists() {
+            let Some(parent) = cur.parent() else {
+                return false;
+            };
+            if parent == cur {
+                return false;
+            }
+            cur = parent;
+        }
+        let Ok(cpath) = CString::new(cur.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `cpath` is a NUL-terminated path and `st` is valid writable memory.
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        let ftype = st.f_type as i64;
+        ftype == TMPFS_MAGIC || ftype == RAMFS_MAGIC
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Select a disk-backed default directory for QSA KV paging, never choosing a RAM-backed `tmpfs`.
+fn resolve_default_disk_page_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        candidates.push((PathBuf::from(xdg).join("oxe").join("qsa-kv"), true));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        candidates.push((
+            PathBuf::from(home)
+                .join(".cache")
+                .join("oxe")
+                .join("qsa-kv"),
+            true,
+        ));
+    }
+    candidates.push((PathBuf::from("/var/tmp"), false));
+    candidates.push((std::env::temp_dir(), false));
+    for (dir, create) in candidates {
+        if is_ram_backed_fs(&dir) {
+            continue;
+        }
+        if create {
+            if std::fs::create_dir_all(&dir).is_err() || is_ram_backed_fs(&dir) {
+                continue;
+            }
+        } else if !dir.is_dir() {
+            continue;
+        }
+        return Some(dir);
+    }
+    None
+}
+
 pub fn config_from_env(
     n_layers: usize,
     n_ctx: usize,
@@ -195,15 +265,36 @@ pub fn config_from_env(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let page_dir = page_dir_override.or(env_dir);
+    let explicit_dir = page_dir_override.or(env_dir);
     let active = match mode {
         NvmeKvMode::On => true,
         NvmeKvMode::Auto => n_ctx > AUTO_ACTIVATE_MIN_CTX,
-        NvmeKvMode::Off => page_dir.is_some(),
+        NvmeKvMode::Off => explicit_dir.is_some(),
     };
     if !active {
         return None;
     }
+    let page_dir = match explicit_dir {
+        Some(dir) => {
+            if is_ram_backed_fs(&dir) {
+                eprintln!(
+                    "qwen4-qsa-pager: refusing RAM-backed directory {} (tmpfs/ramfs would defeat KV RAM savings); point OXE_QWEN4_KV_PAGE_DIR at a disk-backed path",
+                    dir.display()
+                );
+                return None;
+            }
+            Some(dir)
+        }
+        None => match resolve_default_disk_page_dir() {
+            Some(dir) => Some(dir),
+            None => {
+                eprintln!(
+                    "qwen4-qsa-pager: refusing automatic NVMe paging — no disk-backed default directory found (all candidates are tmpfs/ramfs); set OXE_QWEN4_KV_PAGE_DIR to a disk-backed path"
+                );
+                return None;
+            }
+        },
+    };
     let cache_bytes = std::env::var("OXE_QWEN4_NVME_KV_CACHE_MB")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -842,7 +933,15 @@ impl QsaKvPager {
         let page_bytes = cfg.page_bytes();
         let cap_pages = cfg.effective_cached_pages();
         let dma_batch_pages = cfg.effective_dma_batch_pages();
-        let dir = cfg.page_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let dir = match cfg.page_dir.clone() {
+            Some(d) => d,
+            None => resolve_default_disk_page_dir().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "QsaKvPager: no disk-backed default directory available (all defaults are tmpfs/ramfs); set page_dir explicitly",
+                )
+            })?,
+        };
 
         let file = BackingFile::open(&dir, cfg.use_direct_io)?;
         let dma_buf = AlignedBuf::new(dma_batch_pages * page_bytes)?;
