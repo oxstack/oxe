@@ -845,6 +845,31 @@ pub fn default_device_session_slab_plan(
     }
 }
 
+/// Ordered deduplicated CDSP session-count probe list derived from
+/// [`default_device_session_slab_plan`] using live `MemAvailable` and `OXN_W4A8_MOE`, preserving
+/// descending fallbacks (`3 -> 2 -> 1`) whenever multi-session opens fail.
+pub fn default_device_session_probe(has_moe: bool, est_dense_bytes: usize) -> Vec<usize> {
+    let slab_plan = default_device_session_slab_plan(
+        has_moe,
+        est_dense_bytes,
+        DEFAULT_MOE_W4A8_EST_BYTES,
+        w4a8_moe_prepare_mode(),
+        read_mem_available_bytes(),
+    );
+    let mut probe = Vec::with_capacity(6);
+    for &(ns, _) in &slab_plan {
+        if !probe.contains(&ns) {
+            probe.push(ns);
+        }
+    }
+    for ns in [1usize, 2, 3, 4, 5] {
+        if !probe.contains(&ns) {
+            probe.push(ns);
+        }
+    }
+    probe
+}
+
 /// Starting CDSP session count for device probe (`ns >= 1`).
 /// - Pure-dense models above `1.9 GiB`: starts at `ceil(est_bytes / 700 MiB)` (e.g. `4` for
 ///   Nanbeige4.3-3B `Q6_K` `2.46 GiB` -> `[6, 5, 6, 5]` blocks/PD <= 800 MiB/PD, zero spills).

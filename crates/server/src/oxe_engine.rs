@@ -640,27 +640,41 @@ impl OxeEngine {
             }
             #[cfg(feature = "npu-device")]
             {
-                let plan = [1usize, 2, 3, 4, 5];
+                let has_moe = self.eng.plan.desc.has_moe_ffn();
                 let est_dense_bytes =
                     model::npu_prefill::estimate_dense_weight_bytes(self.eng.plan, &g, weights);
-                let start_ns = model::npu_prefill::initial_device_session_count(
-                    self.eng.plan.desc.has_moe_ffn(),
-                    est_dense_bytes,
-                    *plan.last().unwrap_or(&1),
-                );
-                let start_idx = plan.iter().position(|&n| n >= start_ns).unwrap_or(0);
-                let probe = &plan[start_idx..];
+                let probe =
+                    model::npu_prefill::default_device_session_probe(has_moe, est_dense_bytes);
+                let start_ns = probe[0];
                 if start_ns > 1 {
+                    let reason = if has_moe {
+                        "W4A8 MoE zero-copy residency"
+                    } else {
+                        "pure-dense model > 1.9 GiB"
+                    };
                     eprintln!(
-                        "oxe-server: pure-dense model estimated {:.1} MiB > 1.9 GiB; starting CDSP probe at {start_ns} sessions",
-                        est_dense_bytes as f64 / (1024.0 * 1024.0)
+                        "oxe-server: {reason} (dense {:.1} MiB); starting CDSP probe at {start_ns} sessions (fallbacks {:?})",
+                        est_dense_bytes as f64 / (1024.0 * 1024.0),
+                        &probe[1..]
                     );
                 }
                 let mut last_err = String::new();
                 let mut ok_stats = None;
                 for (attempt, &nsess) in probe.iter().enumerate() {
-                    let backend: Box<dyn oxn::Backend> =
-                        Box::new(oxn::device::Device::open(nsess)?);
+                    let backend: Box<dyn oxn::Backend> = match oxn::device::Device::open(nsess) {
+                        Ok(dev) => Box::new(dev),
+                        Err(e) => {
+                            last_err = e;
+                            if attempt + 1 >= probe.len() {
+                                return Err(last_err);
+                            }
+                            eprintln!(
+                                "oxe-server: {nsess}-session CDSP open failed ({last_err}); trying {} CDSP session(s)",
+                                probe[attempt + 1]
+                            );
+                            continue;
+                        }
+                    };
                     match self.eng.enable_npu_prefill(
                         &g,
                         &sha,
@@ -674,7 +688,7 @@ impl OxeEngine {
                         Ok(s) => {
                             if nsess > 1 {
                                 eprintln!(
-                                    "oxe-server: npu-prefill active across {nsess} CDSP sessions (64 MiB slabs — no reboot needed)"
+                                    "oxe-server: npu-prefill active across {nsess} CDSP sessions (no reboot needed)"
                                 );
                             }
                             ok_stats = Some(s);
@@ -690,7 +704,7 @@ impl OxeEngine {
                                 return Err(last_err);
                             }
                             eprintln!(
-                                "oxe-server: {nsess}-session PD FastRPC window exhausted ({last_err}); auto-expanding to {} CDSP sessions (64 MiB slabs)",
+                                "oxe-server: {nsess}-session PD FastRPC window exhausted ({last_err}); trying {} CDSP session(s)",
                                 probe[attempt + 1]
                             );
                         }
