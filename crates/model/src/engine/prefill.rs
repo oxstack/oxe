@@ -2472,23 +2472,21 @@ unsafe fn rope_neox_neon_head<const WRITE_F32: bool, const WRITE_F16: bool>(
     sin: *const f32,
     half: usize,
 ) {
-    use core::arch::aarch64::{vfmaq_f32, vld1q_f32, vmulq_f32, vnegq_f32, vst1q_f32, vst1q_u16};
+    use core::arch::aarch64::{vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vst1q_f32, vst1q_u16};
     let mut ic = 0usize;
     while ic < half {
         let x0a = vld1q_f32(src.add(ic));
         let x1a = vld1q_f32(src.add(half + ic));
         let ca = vld1q_f32(cos.add(ic));
         let sa = vld1q_f32(sin.add(ic));
-        // Match oxe_rope_neox_inplace: round x1*sin before the fused
-        // x0*cos subtraction. This path also writes f16 in the same pass.
-        let y0a = vfmaq_f32(vnegq_f32(vmulq_f32(x1a, sa)), x0a, ca);
+        let y0a = vfmsq_f32(vmulq_f32(x0a, ca), sa, x1a);
         let y1a = vfmaq_f32(vmulq_f32(x1a, ca), x0a, sa);
 
         let x0b = vld1q_f32(src.add(ic + 4));
         let x1b = vld1q_f32(src.add(half + ic + 4));
         let cb = vld1q_f32(cos.add(ic + 4));
         let sb = vld1q_f32(sin.add(ic + 4));
-        let y0b = vfmaq_f32(vnegq_f32(vmulq_f32(x1b, sb)), x0b, cb);
+        let y0b = vfmsq_f32(vmulq_f32(x0b, cb), sb, x1b);
         let y1b = vfmaq_f32(vmulq_f32(x1b, cb), x0b, sb);
 
         if WRITE_F32 {
