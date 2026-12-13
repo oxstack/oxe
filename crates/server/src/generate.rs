@@ -3936,7 +3936,12 @@ impl<E: Engine> Worker<E> {
 
         for ft in forced {
             if let Some(js) = run.json_state.as_mut() {
-                js.accept_token(tok, ft);
+                if !js.accept_token(tok, ft) {
+                    return Err(GenError::Engine(EngineError(
+                        "json_schema: forced token rejected or runtime state budget exceeded"
+                            .into(),
+                    )));
+                }
             }
             run.sampler.accept(ft);
             run.n_decoded += 1;
@@ -4055,11 +4060,9 @@ impl<E: Engine> Worker<E> {
         let diag = run.diag;
         if let Some(schema) = p.json_schema.as_ref() {
             if run.json_state.is_none() {
-                run.json_state = Some(crate::json_ff::JsonConstrainedState::new(
-                    schema,
-                    tok,
-                    p.ignore_eos,
-                ));
+                let st = crate::json_ff::JsonConstrainedState::new(schema, tok, p.ignore_eos)
+                    .map_err(|e| GenError::Engine(EngineError(e)))?;
+                run.json_state = Some(st);
             }
         }
         loop {
@@ -4093,7 +4096,12 @@ impl<E: Engine> Worker<E> {
                             ft
                         } else {
                             let mut masked = run.logits.clone();
-                            js.mask_logits(&mut masked);
+                            if js.mask_logits(&mut masked) == 0 {
+                                return Err(GenError::Engine(EngineError(
+                                    "json_schema: no schema-valid continuation tokens remain"
+                                        .into(),
+                                )));
+                            }
                             let picked = run.sampler.sample(&masked);
                             if p.n_probs > 0 {
                                 masked_logits = Some(masked);
@@ -4106,7 +4114,12 @@ impl<E: Engine> Worker<E> {
                 }
             };
             if let Some(js) = run.json_state.as_mut() {
-                js.accept_token(tok, t);
+                if !js.accept_token(tok, t) {
+                    return Err(GenError::Engine(EngineError(
+                        "json_schema: token rejected by automaton or runtime state budget exceeded"
+                            .into(),
+                    )));
+                }
             }
             if let Some(budget) = run.thinking_budget.as_mut() {
                 budget.accepted(t);

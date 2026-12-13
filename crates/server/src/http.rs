@@ -808,6 +808,7 @@ async fn try_handle_json_schema_request<E: Engine>(
     };
     let fast_sse = crate::api::ChatChunkFast::new(&meta);
     let n_prompt = prompt.len();
+    let stall = st.stream_stall;
     tokio::spawn(async move {
         struct NotifyOnDrop(Arc<tokio::sync::Notify>);
         impl Drop for NotifyOnDrop {
@@ -816,8 +817,13 @@ async fn try_handle_json_schema_request<E: Engine>(
             }
         }
         let _cancel_guard = NotifyOnDrop(done_notify);
-        if is_chat {
-            let _ = tx.send(fast_sse.sse_role_chunk()).await;
+        if is_chat
+            && !matches!(
+                tokio::time::timeout(stall, tx.send(fast_sse.sse_role_chunk())).await,
+                Ok(Ok(()))
+            )
+        {
+            return;
         }
         let tx2 = tx.clone();
         let fast_sse2 = crate::api::ChatChunkFast::new(&meta);
@@ -837,22 +843,20 @@ async fn try_handle_json_schema_request<E: Engine>(
                 );
                 format!("data: {}\n\n", serde_json::to_string(&j).unwrap())
             };
-            tx2.blocking_send(frame).is_ok()
+            crate::service::send_frame(&tx2, frame, stall)
         })
         .await;
         if let Ok(r) = res {
-            if is_chat {
+            let final_frame = if is_chat {
                 let fin = crate::api::chat_chunk(
                     &meta,
                     serde_json::json!({}),
                     Some(crate::api::finish_reason(r.stop, false)),
                 );
-                let _ = tx
-                    .send(format!(
-                        "data: {}\n\ndata: [DONE]\n\n",
-                        serde_json::to_string(&fin).unwrap()
-                    ))
-                    .await;
+                format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    serde_json::to_string(&fin).unwrap()
+                )
             } else {
                 let fin = crate::api::completion_final(
                     &model,
@@ -863,13 +867,9 @@ async fn try_handle_json_schema_request<E: Engine>(
                     return_tokens,
                     post,
                 );
-                let _ = tx
-                    .send(format!(
-                        "data: {}\n\n",
-                        serde_json::to_string(&fin).unwrap()
-                    ))
-                    .await;
-            }
+                format!("data: {}\n\n", serde_json::to_string(&fin).unwrap())
+            };
+            let _ = tokio::time::timeout(stall, tx.send(final_frame)).await;
         }
     });
     Some(Reply::Stream(rx))

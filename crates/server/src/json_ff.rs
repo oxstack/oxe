@@ -34,6 +34,8 @@ const MAX_REF_DEPTH: usize = 64;
 const MAX_COMPILED_NODES: usize = 4096;
 /// Hard cap on total schema compilation node visits (guards degenerate DAG/union fan-out).
 const MAX_COMPILE_STEPS: usize = 16_384;
+/// Hard cap on total runtime automaton states / union branch instances expanded from a schema.
+const MAX_RUNTIME_AUTOMATON_STATES: usize = 4096;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
 const MAX_NUMBER_DIGITS: u16 = 30;
 /// Maximum JSON number exponent magnitude (`1e300` is strictly finite in IEEE-754 `f64`).
@@ -210,25 +212,73 @@ impl<'a> CompileCtx<'a> {
 }
 
 impl JsonSchema {
-    /// Compile a JSON Schema (`serde_json::Value`) into an indexed automaton schema.
+    /// Compile a JSON Schema (`serde_json::Value`) into an indexed automaton schema, verifying
+    /// both compiled node budgets and bounded runtime union expansion.
     pub fn from_value(root_val: &Json) -> Result<Self, String> {
         let mut ctx = CompileCtx::new(root_val);
         let root = compile_node(root_val, &mut ctx, 0)?;
-        Ok(Self {
+        let schema = Self {
             nodes: ctx.nodes,
             root,
-        })
+        };
+        schema.check_runtime_union_budget()?;
+        Ok(schema)
     }
 
-    /// Create a fresh byte-level automaton at the start of this schema.
-    pub fn start_automaton(&self) -> JsonAutomaton {
+    /// Static bottom-up check over the acyclic compiled IR DAG verifying that no reachable union
+    /// node can expand into more than `MAX_RUNTIME_AUTOMATON_STATES` simultaneous runtime branches.
+    fn check_runtime_union_budget(&self) -> Result<(), String> {
+        let n = self.nodes.len();
+        let mut fanout = vec![1usize; n];
+        for (i, node) in self.nodes.iter().enumerate() {
+            let cost = match node {
+                SchemaNode::Union { branches, .. } => branches
+                    .iter()
+                    .fold(1usize, |acc, &b| acc.saturating_add(fanout[b])),
+                SchemaNode::Object {
+                    ordered_strict: true,
+                    props,
+                    ..
+                } if !props.is_empty() => fanout[props[0].schema].saturating_add(1),
+                SchemaNode::Boolean => 3,
+                _ => 1,
+            };
+            if cost > MAX_RUNTIME_AUTOMATON_STATES {
+                return Err(format!(
+                    "JSON schema runtime union expansion exceeds budget ({MAX_RUNTIME_AUTOMATON_STATES} states)"
+                ));
+            }
+            fanout[i] = cost;
+        }
+        // Also verify initial root automaton construction stays strictly within the runtime budget.
+        let _ = self.try_start_automaton()?;
+        Ok(())
+    }
+
+    /// Create a fresh byte-level automaton at the start of this schema, enforcing the hard
+    /// `MAX_RUNTIME_AUTOMATON_STATES` runtime expansion budget.
+    pub fn try_start_automaton(&self) -> Result<JsonAutomaton, String> {
+        let mut budget = MAX_RUNTIME_AUTOMATON_STATES;
         let mut a = JsonAutomaton {
             schema: Arc::new(self.clone()),
             stack: Vec::with_capacity(16),
             complete: false,
+            budget_exceeded: false,
         };
-        a.push_schema_node(self.root);
-        a
+        a.push_schema_node_bounded(self.root, &mut budget)?;
+        a.normalize_bounded(&mut budget)?;
+        Ok(a)
+    }
+
+    /// Create a fresh byte-level automaton at the start of this schema.
+    pub fn start_automaton(&self) -> JsonAutomaton {
+        self.try_start_automaton()
+            .unwrap_or_else(|_| JsonAutomaton {
+                schema: Arc::new(self.clone()),
+                stack: Vec::new(),
+                complete: false,
+                budget_exceeded: true,
+            })
     }
 
     /// Validate that `text` is 100% valid JSON accepted by this schema (including no duplicate
@@ -680,6 +730,7 @@ pub struct JsonAutomaton {
     schema: Arc<JsonSchema>,
     stack: Vec<Frame>,
     complete: bool,
+    budget_exceeded: bool,
 }
 
 /// Fast-path classification of the current automaton state for `< 0.2 ms` vocab masking.
@@ -698,6 +749,9 @@ enum MaskFastPath {
 impl JsonAutomaton {
     /// Whether the current prefix is a complete valid JSON document matching the schema.
     pub fn is_complete(&self) -> bool {
+        if self.budget_exceeded {
+            return false;
+        }
         if self.complete {
             return true;
         }
@@ -733,8 +787,32 @@ impl JsonAutomaton {
         (mask[0] | mask[1] | mask[2] | mask[3]) != 0
     }
 
-    /// Push a compiled schema node onto the stack and immediately normalize deterministic openers.
-    fn push_schema_node(&mut self, schema_idx: usize) {
+    /// Count total runtime frames + nested union branch states currently held by `self`.
+    fn runtime_state_count(&self) -> usize {
+        let mut total = self.stack.len().max(1);
+        for frame in &self.stack {
+            if let Frame::Union { branches, .. } = frame {
+                for br in branches {
+                    total = total.saturating_add(br.runtime_state_count());
+                }
+            }
+        }
+        total
+    }
+
+    /// Push a compiled schema node onto the stack while enforcing the hard runtime state budget.
+    fn push_schema_node_bounded(
+        &mut self,
+        schema_idx: usize,
+        budget: &mut usize,
+    ) -> Result<(), String> {
+        if *budget == 0 {
+            self.budget_exceeded = true;
+            return Err(format!(
+                "JSON schema runtime automaton expansion exceeded budget ({MAX_RUNTIME_AUTOMATON_STATES})"
+            ));
+        }
+        *budget -= 1;
         match &self.schema.nodes[schema_idx] {
             SchemaNode::Object {
                 props,
@@ -756,7 +834,7 @@ impl JsonAutomaton {
                             schema_idx,
                             next_field: 1,
                         });
-                        self.push_schema_node(first_val);
+                        self.push_schema_node_bounded(first_val, budget)?;
                         self.stack.push(Frame::Literal {
                             bytes: opener,
                             pos: 0,
@@ -800,8 +878,13 @@ impl JsonAutomaton {
                 });
             }
             SchemaNode::Boolean => {
-                // Represented cleanly via `OneOf` or inline literal? Even cleaner: check `Enum`
-                // semantics or dedicated 2-branch literals `"true"` / `"false"`.
+                if *budget < 2 {
+                    self.budget_exceeded = true;
+                    return Err(format!(
+                        "JSON schema runtime automaton expansion exceeded budget ({MAX_RUNTIME_AUTOMATON_STATES})"
+                    ));
+                }
+                *budget -= 2;
                 let mut b_true = JsonAutomaton {
                     schema: Arc::clone(&self.schema),
                     stack: vec![Frame::Literal {
@@ -809,6 +892,7 @@ impl JsonAutomaton {
                         pos: 0,
                     }],
                     complete: false,
+                    budget_exceeded: false,
                 };
                 let mut b_false = JsonAutomaton {
                     schema: Arc::clone(&self.schema),
@@ -817,9 +901,10 @@ impl JsonAutomaton {
                         pos: 0,
                     }],
                     complete: false,
+                    budget_exceeded: false,
                 };
-                b_true.normalize();
-                b_false.normalize();
+                b_true.normalize_bounded(budget)?;
+                b_false.normalize_bounded(budget)?;
                 self.stack.push(Frame::Union {
                     kind: UnionKind::AnyOf,
                     branches: vec![b_true, b_false],
@@ -867,15 +952,22 @@ impl JsonAutomaton {
                 }
             }
             SchemaNode::Union { kind, branches } => {
+                if branches.len() > *budget {
+                    self.budget_exceeded = true;
+                    return Err(format!(
+                        "JSON schema runtime automaton expansion exceeded budget ({MAX_RUNTIME_AUTOMATON_STATES})"
+                    ));
+                }
                 let mut sub = Vec::with_capacity(branches.len());
                 for &b_idx in branches {
                     let mut a = JsonAutomaton {
                         schema: Arc::clone(&self.schema),
                         stack: Vec::with_capacity(8),
                         complete: false,
+                        budget_exceeded: false,
                     };
-                    a.push_schema_node(b_idx);
-                    a.normalize();
+                    a.push_schema_node_bounded(b_idx, budget)?;
+                    a.normalize_bounded(budget)?;
                     sub.push(a);
                 }
                 self.stack.push(Frame::Union {
@@ -887,15 +979,27 @@ impl JsonAutomaton {
                 self.stack.push(Frame::AnyValueStart);
             }
         }
+        Ok(())
     }
 
-    /// Normalize finished parent transitions (e.g. `ObjectOrdered` ready for next field or `}`)
-    /// without consuming input bytes.
-    fn normalize(&mut self) {
+    fn push_schema_node(&mut self, schema_idx: usize) {
+        let cur = self.runtime_state_count();
+        let mut rem = MAX_RUNTIME_AUTOMATON_STATES.saturating_sub(cur);
+        if self.push_schema_node_bounded(schema_idx, &mut rem).is_err() {
+            self.budget_exceeded = true;
+        }
+    }
+
+    fn normalize_bounded(&mut self, budget: &mut usize) -> Result<(), String> {
         loop {
+            if self.budget_exceeded {
+                return Err(format!(
+                    "JSON schema runtime automaton expansion exceeded budget ({MAX_RUNTIME_AUTOMATON_STATES})"
+                ));
+            }
             let Some(top) = self.stack.last() else {
                 self.complete = true;
-                return;
+                return Ok(());
             };
             match top {
                 Frame::Literal { bytes, pos } if *pos >= bytes.len() => {
@@ -921,7 +1025,7 @@ impl JsonAutomaton {
                         {
                             *nf = next_field + 1;
                         }
-                        self.push_schema_node(val_schema);
+                        self.push_schema_node_bounded(val_schema, budget)?;
                         self.stack.push(Frame::Literal { bytes: sep, pos: 0 });
                     } else {
                         self.stack.pop();
@@ -936,12 +1040,28 @@ impl JsonAutomaton {
                         unreachable!()
                     };
                     let mut only = branches.pop().unwrap();
+                    if only.budget_exceeded {
+                        self.budget_exceeded = true;
+                        return Err(format!(
+                            "JSON schema runtime automaton expansion exceeded budget ({MAX_RUNTIME_AUTOMATON_STATES})"
+                        ));
+                    }
                     if !only.complete {
                         self.stack.append(&mut only.stack);
                     }
                 }
-                _ => return,
+                _ => return Ok(()),
             }
+        }
+    }
+
+    /// Normalize finished parent transitions (e.g. `ObjectOrdered` ready for next field or `}`)
+    /// without consuming input bytes.
+    fn normalize(&mut self) {
+        let cur = self.runtime_state_count();
+        let mut rem = MAX_RUNTIME_AUTOMATON_STATES.saturating_sub(cur);
+        if self.normalize_bounded(&mut rem).is_err() {
+            self.budget_exceeded = true;
         }
     }
 
@@ -949,7 +1069,7 @@ impl JsonAutomaton {
     /// On `false`, the automaton state is unspecified (callers should clone or use `can_accept_bytes`).
     pub fn step_byte(&mut self, b: u8) -> bool {
         self.normalize();
-        if self.complete {
+        if self.budget_exceeded || self.complete {
             return false;
         }
         loop {
@@ -1545,7 +1665,7 @@ impl JsonAutomaton {
 
     fn allowed_first_bytes_normalized(&self) -> [u64; 4] {
         let mut bits = [0u64; 4];
-        if self.complete {
+        if self.budget_exceeded || self.complete {
             return bits;
         }
         let Some(top) = self.stack.last() else {
@@ -1709,6 +1829,7 @@ impl JsonAutomaton {
                         schema: Arc::clone(&self.schema),
                         stack: Vec::with_capacity(4),
                         complete: false,
+                        budget_exceeded: false,
                     };
                     if *item_schema == usize::MAX {
                         sub.stack.push(Frame::AnyValueStart);
@@ -2604,11 +2725,12 @@ pub struct JsonConstrainedState {
 }
 
 impl JsonConstrainedState {
-    /// Initialize constrained decoding state for `schema` and `tok`.
-    pub fn new(schema: &JsonSchema, tok: &Tokenizer, ignore_eos: bool) -> Self {
+    /// Initialize constrained decoding state for `schema` and `tok`, enforcing the hard runtime
+    /// automaton state budget (`MAX_RUNTIME_AUTOMATON_STATES`).
+    pub fn new(schema: &JsonSchema, tok: &Tokenizer, ignore_eos: bool) -> Result<Self, String> {
         let vocab = VocabIndex::for_tokenizer(tok);
         let n_words = vocab.n_vocab.div_ceil(64);
-        let automaton = schema.start_automaton();
+        let automaton = schema.try_start_automaton()?;
         let scratch_auto = automaton.clone();
         let mut st = Self {
             vocab,
@@ -2621,7 +2743,7 @@ impl JsonConstrainedState {
             free_tokens_sampled: 0,
         };
         st.refresh_forced(tok);
-        st
+        Ok(st)
     }
 
     pub fn automaton(&self) -> &JsonAutomaton {
@@ -2641,24 +2763,23 @@ impl JsonConstrainedState {
         }
         let forced_bytes = self.automaton.forced_literal_bytes();
         if !forced_bytes.is_empty() {
-            if let Some(toks) = self.vocab.canonical_tokenize_literal(tok, &forced_bytes) {
-                for t in toks {
-                    self.forced_queue.push_back(t);
-                }
-                // Check whether the forced bytes finish the entire JSON document with no further
-                // bytes allowed — if so, append `preferred_eog` directly to the same forced run!
-                if !self.ignore_eos {
-                    if let Some(eog) = self.vocab.preferred_eog {
-                        let mut after = self.automaton.clone();
-                        if after.advance_bytes(&forced_bytes)
-                            && after.is_complete()
-                            && !after.can_accept_any_byte()
-                        {
+            let mut after = self.automaton.clone();
+            let lands_live_or_complete = after.advance_bytes(&forced_bytes)
+                && (after.is_complete() || after.can_accept_any_byte());
+            if lands_live_or_complete {
+                if let Some(toks) = self.vocab.canonical_tokenize_literal(tok, &forced_bytes) {
+                    for t in toks {
+                        self.forced_queue.push_back(t);
+                    }
+                    // Check whether the forced bytes finish the entire JSON document with no further
+                    // bytes allowed — if so, append `preferred_eog` directly to the same forced run!
+                    if !self.ignore_eos && after.is_complete() && !after.can_accept_any_byte() {
+                        if let Some(eog) = self.vocab.preferred_eog {
                             self.forced_queue.push_back(eog);
                         }
                     }
+                    return;
                 }
-                return;
             }
         }
         if !self.ignore_eos && self.automaton.is_complete() && !self.automaton.can_accept_any_byte()
@@ -2860,6 +2981,8 @@ impl JsonConstrainedState {
     pub fn mask_logits(&mut self, logits: &mut [f32]) -> usize {
         let count = self.compute_valid_mask();
         if count == 0 {
+            // Fail closed: mask EVERY logit to `-inf` rather than leaving invalid logits unmasked.
+            logits.fill(f32::NEG_INFINITY);
             return 0;
         }
         let n = logits.len();
@@ -3763,7 +3886,7 @@ mod tests {
 
         // Re-walk the automaton alongside `rf.probs` to verify EVERY reported probability row
         // contains ONLY valid constrained tokens and exact singleton `p = 1.0` for forced tokens!
-        let mut js = JsonConstrainedState::new(&schema, &tok, false);
+        let mut js = JsonConstrainedState::new(&schema, &tok, false).unwrap();
         for (i, (pf, ps)) in rf.probs.iter().zip(rs.probs.iter()).enumerate() {
             assert_eq!(pf.id, ps.id, "token id mismatch at prob row {i}");
             assert!(
@@ -3943,6 +4066,267 @@ mod tests {
             saw_cancel.load(Ordering::SeqCst),
             "non-streaming client disconnect did not cancel structured-output worker!"
         );
+        srv.abort();
+    }
+
+    #[test]
+    fn json_ff_nested_union_ref_dag_runtime_budget() {
+        let tok = make_test_tokenizer();
+
+        // 1) Compact 16-level nested-union `$ref` DAG: only 17 IR nodes, but 2^16 = 65,536
+        //    runtime union branches — MUST be rejected cleanly at schema compilation!
+        let mut defs = serde_json::Map::new();
+        defs.insert("u0".into(), json!({ "type": "string" }));
+        for i in 1..=16 {
+            let prev = format!("#/$defs/u{}", i - 1);
+            defs.insert(
+                format!("u{i}"),
+                json!({ "anyOf": [{ "$ref": prev }, { "$ref": prev }] }),
+            );
+        }
+        let bomb = json!({
+            "$defs": defs,
+            "$ref": "#/$defs/u16"
+        });
+        let err = JsonSchema::from_value(&bomb).unwrap_err();
+        assert!(
+            err.contains("budget"),
+            "expected runtime union expansion budget error, got: {err}"
+        );
+
+        // 2) Even if a compact union IR bypassed static check, `JsonConstrainedState::new` itself
+        //    MUST enforce `MAX_RUNTIME_AUTOMATON_STATES` cleanly without exhausting RAM!
+        let mut nodes = vec![SchemaNode::String {
+            min_len: 0,
+            max_len: None,
+        }];
+        for i in 0..16 {
+            nodes.push(SchemaNode::Union {
+                kind: UnionKind::AnyOf,
+                branches: vec![i, i],
+            });
+        }
+        let raw_schema = JsonSchema {
+            root: nodes.len() - 1,
+            nodes,
+        };
+        let rt_err = match JsonConstrainedState::new(&raw_schema, &tok, false) {
+            Ok(_) => panic!("expected runtime state budget rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            rt_err.contains("budget"),
+            "expected JsonConstrainedState::new budget error, got: {rt_err}"
+        );
+    }
+
+    #[test]
+    fn json_ff_fail_closed_zero_valid_tokens_duplicate_oneof() {
+        let tok = make_test_tokenizer();
+        let schema = Arc::new(
+            JsonSchema::from_value(&json!({
+                "oneOf": [
+                    { "const": null },
+                    { "const": null },
+                    { "const": true }
+                ]
+            }))
+            .unwrap(),
+        );
+        let n_id = tok.encode("n", false, false)[0];
+        let true_id = tok.encode("true", false, false)[0];
+
+        /// Mock engine that assigns a very high logit to a chosen preferred token ID.
+        struct PreferTokenEngine {
+            n_vocab: usize,
+            prefer: u32,
+            logits: Vec<f32>,
+            n_past: usize,
+        }
+        impl PreferTokenEngine {
+            fn new(n_vocab: usize, prefer: u32) -> Self {
+                let mut logits = vec![0.0; n_vocab];
+                logits[prefer as usize] = 100.0;
+                Self {
+                    n_vocab,
+                    prefer,
+                    logits,
+                    n_past: 0,
+                }
+            }
+        }
+        impl Engine for PreferTokenEngine {
+            type Snapshot = usize;
+            fn n_ctx(&self) -> usize {
+                256
+            }
+            fn n_vocab(&self) -> usize {
+                self.n_vocab
+            }
+            fn n_past(&self) -> usize {
+                self.n_past
+            }
+            fn reset(&mut self) {
+                self.n_past = 0;
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> crate::engine::Result<&[f32]> {
+                self.n_past += tokens.len();
+                let _ = self.prefer;
+                Ok(&self.logits)
+            }
+            fn snapshot(&mut self) -> crate::engine::Result<Self::Snapshot> {
+                Ok(self.n_past)
+            }
+            fn restore(&mut self, snap: &Self::Snapshot) -> crate::engine::Result<()> {
+                self.n_past = *snap;
+                Ok(())
+            }
+        }
+
+        let prompt = tok.encode("Choose:", false, false);
+
+        // 1) When the engine enters the duplicate-`null` shared prefix (`'n'`), zero valid
+        //    completions remain -> MUST fail closed with an explicit error (NEVER emit invalid JSON)!
+        for json_ff in [false, true] {
+            let gp = GenParams {
+                n_predict: 16,
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                json_schema: Some(Arc::clone(&schema)),
+                json_ff,
+                ..Default::default()
+            };
+            let mut w = Worker::new(PreferTokenEngine::new(tok.n_vocab(), n_id), 64);
+            let res = w.generate(&tok, &prompt, &gp, &mut |_| true);
+            match res {
+                Err(crate::generate::GenError::Engine(e)) => {
+                    assert!(
+                        e.0.contains("no schema-valid continuation tokens remain"),
+                        "unexpected fail-closed error (json_ff={json_ff}): {}",
+                        e.0
+                    );
+                }
+                other => panic!(
+                    "expected fail-closed GenError on duplicate oneOf dead end (json_ff={json_ff}), got {other:?}"
+                ),
+            }
+        }
+
+        // Direct unit check on `mask_logits`: when 0 valid tokens exist, ALL logits become `-inf`!
+        let mut js = JsonConstrainedState::new(&schema, &tok, false).unwrap();
+        assert!(js.accept_token(&tok, n_id));
+        let u_id = tok.encode("u", false, false)[0];
+        let l_id = tok.encode("l", false, false)[0];
+        assert!(js.accept_token(&tok, u_id));
+        assert!(js.accept_token(&tok, l_id));
+        let mut logits = vec![5.0f32; tok.n_vocab()];
+        assert_eq!(js.mask_logits(&mut logits), 0);
+        assert!(
+            logits.iter().all(|&v| v == f32::NEG_INFINITY),
+            "mask_logits must fill all logits with -inf when zero valid tokens remain"
+        );
+
+        // 2) When the engine prefers the unique valid branch (`true`), generation succeeds cleanly!
+        let gp_ok = GenParams {
+            n_predict: 16,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            json_schema: Some(Arc::clone(&schema)),
+            json_ff: true,
+            ..Default::default()
+        };
+        let mut w_ok = Worker::new(PreferTokenEngine::new(tok.n_vocab(), true_id), 64);
+        let r_ok = w_ok.generate(&tok, &prompt, &gp_ok, &mut |_| true).unwrap();
+        assert_eq!(r_ok.text, "true");
+        schema.validate_json(&r_ok.text).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_ff_http_stream_stall_cancels_worker() {
+        let tok = make_test_tokenizer();
+        let n_vocab = tok.n_vocab();
+        let worker = Worker::new(CausalMockEngine::new(n_vocab, 1024), 64);
+        let cfg = crate::service::Config {
+            model_name: "stall-test".into(),
+            fast_alias: None,
+            model_path: "stall.gguf".into(),
+            chat_opts: chat::ServerChatOptions::default(),
+            fingerprint: "fp_stall".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let mut st_raw = crate::service::State::new(cfg, tok, worker).unwrap();
+        // Short stall timeout so the test completes quickly when the client stops reading!
+        st_raw.stream_stall = std::time::Duration::from_millis(80);
+        let st = Arc::new(st_raw);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = st.clone();
+        let srv = tokio::spawn(async move {
+            let _ = crate::http::serve(st_srv, listener).await;
+        });
+
+        // Request a long structured JSON stream (`minLength: 400`) and keep the TCP socket open
+        // WITHOUT reading so the 256-slot SSE channel fills and hits `stream_stall`!
+        let payload = serde_json::to_vec(&json!({
+            "messages": [{"role": "user", "content": "stream long string"}],
+            "stream": true,
+            "temperature": 0.0,
+            "max_tokens": 600,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "long_str",
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["text"],
+                        "properties": {
+                            "text": { "type": "string", "minLength": 450, "maxLength": 550 }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        // Keep `_held_stream` open without reading a single response byte!
+        let _held_stream = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                addr.port(),
+                payload.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.write_all(&payload).unwrap();
+            stream.flush().unwrap();
+            stream
+        })
+        .await
+        .unwrap();
+
+        // Wait briefly for streaming to start and stall, then verify `st.lock_worker()` is NOT wedged!
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let st_check = st.clone();
+        let unlocked = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                let _guard = st_check.lock_worker();
+            }),
+        )
+        .await;
+        assert!(
+            unlocked.is_ok(),
+            "stalled structured-output streaming client wedged st.worker past stream_stall!"
+        );
+        drop(_held_stream);
         srv.abort();
     }
 
