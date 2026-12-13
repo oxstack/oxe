@@ -95,6 +95,7 @@ def fixtures():
 def rust():
     for source, reason in [
         ('fn main(){println!("42");}', "ok"),
+        ('fn main(){println!("42");std::process::exit(0);}', "ok"),
         ("fn main(){}", "wrong"),
         ("fn main(){let a=String::new();let _b=a;drop(a);}", "borrow"),
         (
@@ -113,7 +114,7 @@ def rust():
     }"""
     assert judge(solution, cases(0)) == "ok"
     print(
-        "PASS rustc --test, wrong answer, ownership, overflow, timeout, 300000 elements"
+        "PASS rustc binary, early exit(0), wrong answer, ownership, overflow, timeout, 300000 elements"
     )
 
 

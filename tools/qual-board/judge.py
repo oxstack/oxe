@@ -12,7 +12,7 @@ ROOT = sp.check_output(["rustc", "--print", "sysroot"], text=True).strip()
 def run(d, args, inp=b"", build=False):
     cmd = [
         "prlimit",
-        "--as=1610612736",
+        "--as=" + str(2684354560 if build else 1610612736),
         "--cpu=" + ("25:26" if build else "3:4"),
         "--fsize=" + str(16777216 if build else 4194304),
         "--nofile=128",
@@ -86,25 +86,15 @@ def judge(src, cases):
     if len(src) > 150000:
         return "length"
     with tempfile.TemporaryDirectory() as d:
-        Path(d, "main.rs").write_text(
-            src
-            + """
-#[test]
-fn qualification_case() {
-    println!("__START_OUTPUT__");
-    main();
-    println!("__END_OUTPUT__");
-}
-"""
-        )
+        Path(d, "main.rs").write_text(src)
         reason, _ = run(
             d,
             [
                 "/rust/bin/rustc",
-                "--test",
                 "--edition=2021",
                 "-Copt-level=2",
                 "-Coverflow-checks=yes",
+                "-Ccodegen-units=1",
                 "/work/main.rs",
                 "-o",
                 "/work/main",
@@ -119,15 +109,9 @@ fn qualification_case() {
         if not cases:
             raise ValueError("empty cases")
         for inp, expected in cases:
-            reason, out = run(
-                d,
-                ["/main", "--exact", "qualification_case", "--nocapture"],
-                inp.encode(),
-            )
+            reason, out = run(d, ["/main"], inp.encode())
             if reason != "ok":
                 return reason
-            _, start, body = out.partition(b"__START_OUTPUT__\n")
-            out, end, _ = body.partition(b"__END_OUTPUT__")
-            if not start or not end or out.split() != expected.encode().split():
+            if out.split() != expected.encode().split():
                 return "wrong"
         return "ok"

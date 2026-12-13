@@ -83,7 +83,7 @@ recreates the synthetic tool and retrieval tasks. The board records the
 manifest hash. Compare results only within the same suite.
 
 * **Competition coding** compiles a test calling the submitted `main` via
-  `rustc --test` with overflow checks. Each stdin case must match gold by
+  `rustc` as an ordinary binary with overflow checks (`-Coverflow-checks=yes`). Each stdin case must match gold by
   whitespace-separated bytes. Ownership diagnostics, arithmetic overflow,
   runtime failure, timeout and wrong output have separate labels. Generated
   tests reach 300,000 elements. CPU limits are 25 seconds for compilation
