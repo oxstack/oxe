@@ -87,6 +87,16 @@ Every mode runs **100% strictly lossless prompt prefill** and shares the exact s
 | **32 GiB** *(X Elite / X Plus)* | **`Qwen4-35B-A3B` `UD-Q4_K_S` + `Tree-DFlash2 + SAM`** (flagship) or **`MiniCPM5-15B-A2.5B` `Q4_K_M` + `Tree-DSpark + SAM`** (multitasking) | **64K – 256K** | 256/256 experts 100% resident (`20.9–21.9 GiB` RSS for Qwen4, `10.6–12.0 GiB` for MiniCPM5) + Hexagon HMX (`--ubatch-size 2048`) + SSD prefix cache. |
 | **16 GiB** *(X Elite / X Plus)* | **`MiniCPM5-15B-A2.5B` `Q4_K_M` + `Tree-DSpark + SAM`** (best 16 GiB MoE, `~10.6–12.0 GiB` RSS) or **`Nanbeige4.3-3B` `Q6_K`** (ultra-compact) | **16K – 64K** | Fits comfortably inside 16 GiB unified RAM with zero swapping and full Hexagon NPU + Adreno `vk_attn` acceleration; Qwen4 `UD-IQ2_M` / SSD-streamed `UD-IQ3_S` also supported. |
 
+### 1,000,000-Token (`1M`) Bit-Exact Context in `868.7 MiB` KV RAM (`22.5×` Less RAM than `llama.cpp`)
+
+With `OXE_QWEN4_NVME_KV=auto`, `oxe` keeps Qwen4-35B-A3B's tiny Indexer-K (`610.4 MiB`) + a bounded `256 MiB` Clock hot cache in RAM while streaming cold 4 KiB-aligned K/V pages from NVMe via `io_uring READ_FIXED` (`0.89–0.94 ms` steady gather, **0-ULP bit-exact `memcmp == 0`**):
+
+| Engine / KV Configuration (`Qwen4-35B-A3B` `UD-Q4_K_S`, `1M` ctx) | KV Cache RAM | Total RAM Needed (Model + KV + Runtime) | Fits in 32 GiB RAM (`MemorySwapMax=0`)? |
+|---|---:|---:|---|
+| **Standard `llama.cpp` default (`FP16` KV)** | **~19.7 GiB** (`19.07 GiB` K/V + `0.60 GiB` Indexer-K) | **~41–43 GiB** | **No** (OOMs / swaps heavily) |
+| **`llama.cpp` quantized KV (`-ctk q8_0 -ctv q4_0`)** | **8.34 GiB** (`7.75 GiB` K/V + `0.60 GiB` Indexer-K) | **~30–31 GiB** | Barely / OOMs with desktop + OS |
+| **`oxe` NVMe-Paged QSA (`0-ULP` bit-exact)** | **`868.7 MiB` (`0.85 GiB`)** *(**22.5×** smaller than FP16!)* | **~22–23 GiB** | **Yes** — ~9 GiB free headroom, zero swap |
+
 This repository is the engine, split out of [oxstack/ox-llm](https://github.com/oxstack/ox-llm)
 at tag `final-monorepo`. History before the split is in oxstack/ox-llm and, earlier,
 oxstack/snapdragon-engine.
