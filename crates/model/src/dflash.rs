@@ -795,6 +795,17 @@ impl ThpBytes {
     }
 
     #[inline]
+    #[cfg(feature = "npu-prefill")]
+    fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: backing buffer is valid for self.len bytes.
+            unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
+        }
+    }
+
+    #[inline]
     fn as_mut_slice(&mut self) -> &mut [u8] {
         if self.len == 0 {
             &mut []
@@ -878,6 +889,19 @@ impl DsparkWeight {
         match self {
             DsparkWeight::Packed { data, .. } => data.len(),
             DsparkWeight::Bf16 { data, .. } => data.len() * 2,
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    fn packed_q4k_slice(&self) -> Option<&[u8]> {
+        match self {
+            DsparkWeight::Packed {
+                ty: QType::Q4K,
+                data,
+                ..
+            } => Some(data.as_slice()),
+            _ => None,
         }
     }
 }
@@ -1963,6 +1987,9 @@ pub struct DsparkModel {
     /// Exact branch-and-bound / Top-64 counters (for diagnostics)
     pub bb_rows_eval: u64,
     pub bb_rows_total: u64,
+    /// Optional Hexagon v73 HMX drafter offload engine (`OXE_DFLASH_NPU`).
+    #[cfg(feature = "npu-prefill")]
+    npu: Option<crate::dflash_npu::DFlashNpuEngine>,
 }
 
 impl DsparkModel {
@@ -2280,6 +2307,68 @@ impl DsparkModel {
         let scratch = DraftScratch::new(&cfg, fc.k(), n_vocab);
         let markov_mode = MarkovMode::from_env();
 
+        #[cfg(feature = "npu-prefill")]
+        let npu: Option<crate::dflash_npu::DFlashNpuEngine> = {
+            #[cfg(feature = "npu-device")]
+            {
+                let npu_cfg = crate::dflash_npu::DFlashNpuConfig::from_env();
+                let shape = crate::dflash_npu::DFlashNpuShape {
+                    n_layer: cfg.n_layer,
+                    n_embd: cfg.n_embd,
+                    n_ff: cfg.n_ff,
+                    q_dim: cfg.n_head * cfg.head_dim,
+                    kv_dim: cfg.n_head_kv * cfg.head_dim,
+                    block_size: cfg.block_size,
+                    cpu_is_bf16: quant == DsparkQuant::Bf16,
+                    target_holds_npu: false,
+                };
+                let want = match npu_cfg.mode {
+                    crate::dflash_npu::DFlashNpuMode::Force => true,
+                    crate::dflash_npu::DFlashNpuMode::Auto => {
+                        crate::dflash_npu::should_auto_enable(&shape)
+                    }
+                    crate::dflash_npu::DFlashNpuMode::Off => false,
+                };
+                if want && probe_npu_device().is_some() {
+                    let layer_q4k: Vec<crate::dflash_npu::DFlashLayerQ4kRefs<'_>> = layers
+                        .iter()
+                        .map(|l| crate::dflash_npu::DFlashLayerQ4kRefs {
+                            q: l.attn_q.packed_q4k_slice(),
+                            k: l.attn_k.packed_q4k_slice(),
+                            v: l.attn_v.packed_q4k_slice(),
+                            attn_out: l.attn_out.packed_q4k_slice(),
+                            ffn_gate: l.ffn_gate.packed_q4k_slice(),
+                            ffn_up: l.ffn_up.packed_q4k_slice(),
+                            ffn_down: l.ffn_down.packed_q4k_slice(),
+                        })
+                        .collect();
+                    match crate::dflash_npu::DFlashNpuEngine::open_device_gguf(
+                        &g,
+                        cfg.n_layer,
+                        cfg.n_embd,
+                        cfg.n_ff,
+                        cfg.n_head * cfg.head_dim,
+                        cfg.n_head_kv * cfg.head_dim,
+                        npu_cfg,
+                        fc.packed_q4k_slice(),
+                        &layer_q4k,
+                    ) {
+                        Ok(eng) => Some(eng),
+                        Err(e) => {
+                            eprintln!("oxe dspark: NPU offload unavailable ({e}); staying on CPU");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "npu-device"))]
+            {
+                None
+            }
+        };
+
         let model = Self {
             cfg,
             quant,
@@ -2301,6 +2390,8 @@ impl DsparkModel {
             scratch,
             bb_rows_eval: 0,
             bb_rows_total: 0,
+            #[cfg(feature = "npu-prefill")]
+            npu,
         };
 
         let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -2323,6 +2414,82 @@ impl DsparkModel {
             g.release_range(ti, 0, ti.bytes() as usize);
         }
         Ok(model)
+    }
+
+    /// Attach a pre-built [`crate::dflash_npu::DFlashNpuEngine`] (e.g. emulator or live device).
+    #[cfg(feature = "npu-prefill")]
+    pub fn attach_npu_engine(&mut self, npu: crate::dflash_npu::DFlashNpuEngine) {
+        self.npu = Some(npu);
+    }
+
+    /// Build and attach a [`crate::dflash_npu::DFlashNpuEngine`] from a GGUF path and any `oxn::Backend`.
+    #[cfg(feature = "npu-prefill")]
+    pub fn attach_npu_backend(
+        &mut self,
+        draft_path: &Path,
+        backend: Box<dyn oxn::Backend>,
+        cfg: crate::dflash_npu::DFlashNpuConfig,
+    ) -> Result<(), String> {
+        let g = Gguf::open(draft_path)
+            .map_err(|e| format!("open dspark for npu {}: {e}", draft_path.display()))?;
+        let layer_q4k: Vec<crate::dflash_npu::DFlashLayerQ4kRefs<'_>> = self
+            .layers
+            .iter()
+            .map(|l| crate::dflash_npu::DFlashLayerQ4kRefs {
+                q: l.attn_q.packed_q4k_slice(),
+                k: l.attn_k.packed_q4k_slice(),
+                v: l.attn_v.packed_q4k_slice(),
+                attn_out: l.attn_out.packed_q4k_slice(),
+                ffn_gate: l.ffn_gate.packed_q4k_slice(),
+                ffn_up: l.ffn_up.packed_q4k_slice(),
+                ffn_down: l.ffn_down.packed_q4k_slice(),
+            })
+            .collect();
+        let eng = crate::dflash_npu::DFlashNpuEngine::from_backend_gguf(
+            backend,
+            &g,
+            self.cfg.n_layer,
+            self.cfg.n_embd,
+            self.cfg.n_ff,
+            self.cfg.n_head * self.cfg.head_dim,
+            self.cfg.n_head_kv * self.cfg.head_dim,
+            cfg,
+            self.fc.packed_q4k_slice(),
+            &layer_q4k,
+        )?;
+        self.npu = Some(eng);
+        Ok(())
+    }
+
+    /// Detach any attached Hexagon HMX engine (returns to pure CPU execution).
+    #[cfg(feature = "npu-prefill")]
+    pub fn detach_npu_engine(&mut self) {
+        self.npu = None;
+    }
+
+    /// True if an active (non-faulted) Hexagon HMX engine is attached.
+    #[cfg(feature = "npu-prefill")]
+    pub fn has_active_npu(&self) -> bool {
+        self.npu.as_ref().is_some_and(|e| e.is_active())
+    }
+
+    /// Snapshot runtime telemetry from the attached Hexagon HMX engine, if any.
+    #[cfg(feature = "npu-prefill")]
+    pub fn npu_stats(&self) -> Option<crate::dflash_npu::DFlashNpuStats> {
+        self.npu.as_ref().map(|e| e.stats())
+    }
+
+    /// Reset per-step telemetry counters on the attached Hexagon HMX engine, if any.
+    #[cfg(feature = "npu-prefill")]
+    pub fn reset_npu_stats(&self) {
+        if let Some(e) = &self.npu {
+            e.reset_step_stats();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_logits(&self) -> &[f32] {
+        &self.scratch.logits
     }
 
     /// Build a 2-slice `Q4_K_8x8` (or `Q2_K`) hot-vocabulary draft head from target GGUF `output.weight`
@@ -2694,37 +2861,131 @@ impl DsparkModel {
             let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
             let chunk_start_pos = start_pos + off;
 
-            pool.run_job(&|ctx: &mut Ctx| {
-                // SAFETY: all pointers are live for the duration of `run_job`, and every phase
-                // writes strictly disjoint slices separated by `ctx.barrier()`.
-                unsafe {
-                    inject_chunk_in_job(
-                        ctx,
-                        nth,
-                        cfg,
-                        fc,
-                        enc_norm,
-                        layers,
-                        kv_k_ptr as *mut u16,
-                        kv_vt_ptr as *mut u16,
-                        kv_n_ctx,
-                        kv_v_stride,
-                        chunk_start_pos,
+            #[cfg(feature = "npu-prefill")]
+            let mut npu_inj_done = false;
+            #[cfg(feature = "npu-prefill")]
+            if let Some(npu) = self.npu.as_ref().filter(|e| e.can_inject(n)) {
+                let kv_dim = cfg.n_head_kv * cfg.head_dim;
+                let n_layer = cfg.n_layer;
+                let mut all_kv_buf = vec![0.0f32; n * n_layer * 2 * kv_dim];
+                let ok = npu
+                    .run_fc(
+                        &self.scratch.inj_in[..n * in_dim],
                         n,
-                        m4,
-                        rem,
-                        inj_in_ptr as *const f32,
-                        inj_fc_ptr as *mut f32,
-                        inj_g_ptr as *mut f32,
-                        inj_k_ptr as *mut f32,
-                        inj_v_ptr as *mut f32,
-                        inj_rope_ptr as *mut f32,
-                        inj_tmp16_ptr as *mut u16,
-                        act4_ptr as *mut u8,
-                        act1_ptr as *mut u8,
-                    );
+                        &mut self.scratch.inj_fc[..n * de],
+                    )
+                    .is_ok();
+                if ok {
+                    for t in 0..n {
+                        rms_norm_mul_slice(
+                            &self.scratch.inj_fc[t * de..(t + 1) * de],
+                            enc_norm,
+                            &mut self.scratch.inj_g[t * de..(t + 1) * de],
+                            cfg.rms_eps,
+                        );
+                        rope_neox_cache_init(
+                            chunk_start_pos + t,
+                            cfg.head_dim,
+                            cfg.rope_freq_base,
+                            cfg.n_ctx_train,
+                            &mut self.scratch.inj_rope[t * cfg.head_dim..(t + 1) * cfg.head_dim],
+                        );
+                    }
+                    if npu
+                        .run_all_kv(&self.scratch.inj_g[..n * de], n, &mut all_kv_buf)
+                        .is_ok()
+                    {
+                        let hd = cfg.head_dim;
+                        let n_head_kv = cfg.n_head_kv;
+                        let eps = cfg.rms_eps;
+                        let row_stride = n_layer * 2 * kv_dim;
+                        let all_kv_ptr = all_kv_buf.as_mut_ptr() as usize;
+                        let total_items = n_layer * n * n_head_kv;
+                        pool.run_job(&|ctx: &mut Ctx| {
+                            let tid = ctx.tid;
+                            let mut idx = tid;
+                            while idx < total_items {
+                                let l = idx / (n * n_head_kv);
+                                let rem_i = idx % (n * n_head_kv);
+                                let t = rem_i / n_head_kv;
+                                let kvh = rem_i % n_head_kv;
+                                let pos = chunk_start_pos + t;
+                                unsafe {
+                                    let row_base = (all_kv_ptr as *mut f32).add(t * row_stride);
+                                    let k_head = std::slice::from_raw_parts_mut(
+                                        row_base.add((2 * l) * kv_dim + kvh * hd),
+                                        hd,
+                                    );
+                                    if let Some(kn) = &layers[l].attn_k_norm {
+                                        rms_norm_mul_inplace(k_head, kn, eps);
+                                    }
+                                    let rc = std::slice::from_raw_parts(
+                                        (inj_rope_ptr as *const f32).add(t * hd),
+                                        hd,
+                                    );
+                                    rope_neox_apply_inplace(k_head, rc);
+                                    let k_off = (l * n_head_kv + kvh) * kv_n_ctx * hd + pos * hd;
+                                    let k_dst = std::slice::from_raw_parts_mut(
+                                        (kv_k_ptr as *mut u16).add(k_off),
+                                        hd,
+                                    );
+                                    f32_to_f16_slice(k_head, k_dst);
+
+                                    let v_head = std::slice::from_raw_parts(
+                                        row_base.add((2 * l + 1) * kv_dim + kvh * hd),
+                                        hd,
+                                    );
+                                    let mut tmp16 = [0u16; 256];
+                                    f32_to_f16_slice(v_head, &mut tmp16[..hd]);
+                                    let v_base = (l * n_head_kv + kvh) * hd * kv_v_stride;
+                                    for d in 0..hd {
+                                        *(kv_vt_ptr as *mut u16)
+                                            .add(v_base + d * kv_v_stride + pos) = tmp16[d];
+                                    }
+                                }
+                                idx += nth;
+                            }
+                        });
+                        npu_inj_done = true;
+                    }
                 }
-            });
+            }
+            #[cfg(not(feature = "npu-prefill"))]
+            let npu_inj_done = false;
+
+            if !npu_inj_done {
+                pool.run_job(&|ctx: &mut Ctx| {
+                    // SAFETY: all pointers are live for the duration of `run_job`, and every phase
+                    // writes strictly disjoint slices separated by `ctx.barrier()`.
+                    unsafe {
+                        inject_chunk_in_job(
+                            ctx,
+                            nth,
+                            cfg,
+                            fc,
+                            enc_norm,
+                            layers,
+                            kv_k_ptr as *mut u16,
+                            kv_vt_ptr as *mut u16,
+                            kv_n_ctx,
+                            kv_v_stride,
+                            chunk_start_pos,
+                            n,
+                            m4,
+                            rem,
+                            inj_in_ptr as *const f32,
+                            inj_fc_ptr as *mut f32,
+                            inj_g_ptr as *mut f32,
+                            inj_k_ptr as *mut f32,
+                            inj_v_ptr as *mut f32,
+                            inj_rope_ptr as *mut f32,
+                            inj_tmp16_ptr as *mut u16,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                });
+            }
 
             off += n;
         }
@@ -2962,6 +3223,10 @@ impl DsparkModel {
                 .draft_head
                 .as_ref()
                 .filter(|dh| !dh.is_widened_to_full());
+            #[cfg(feature = "npu-prefill")]
+            let npu = self.npu.as_ref().filter(|e| e.is_active());
+            #[cfg(feature = "npu-prefill")]
+            let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
 
             let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
             let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
@@ -3133,6 +3398,10 @@ impl DsparkModel {
                     let q_act = layer.attn_q.act_type();
                     let qkv_same_act =
                         q_act == layer.attn_k.act_type() && q_act == layer.attn_v.act_type();
+                    #[cfg(feature = "npu-prefill")]
+                    let try_npu_qkv = npu.is_some_and(|e| e.is_active());
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let try_npu_qkv = false;
                     unsafe {
                         rms_norm_and_quantize_in_job(
                             tid,
@@ -3144,7 +3413,7 @@ impl DsparkModel {
                             eps,
                             de,
                             n_blk,
-                            q_act,
+                            if try_npu_qkv { None } else { q_act },
                             m4,
                             rem,
                             act4_ptr as *mut u8,
@@ -3153,7 +3422,61 @@ impl DsparkModel {
                     }
                     ctx.barrier();
 
-                    if qkv_same_act {
+                    #[cfg(feature = "npu-prefill")]
+                    let qkv_npu_done = if try_npu_qkv {
+                        if tid == 0 {
+                            let ok = unsafe {
+                                npu.unwrap()
+                                    .run_qkv(
+                                        l,
+                                        std::slice::from_raw_parts(
+                                            norm_ptr as *const f32,
+                                            n_blk * de,
+                                        ),
+                                        n_blk,
+                                        std::slice::from_raw_parts_mut(
+                                            q_ptr as *mut f32,
+                                            n_blk * q_dim,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            k_blk_ptr as *mut f32,
+                                            n_blk * kv_dim,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            v_blk_ptr as *mut f32,
+                                            n_blk * kv_dim,
+                                        ),
+                                    )
+                                    .is_ok()
+                            };
+                            npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                        }
+                        ctx.barrier();
+                        let done = npu_step_ok.load(std::sync::atomic::Ordering::Acquire);
+                        if !done {
+                            unsafe {
+                                quantize_input_in_job(
+                                    tid,
+                                    nth,
+                                    q_act,
+                                    norm_ptr as *const f32,
+                                    de,
+                                    m4,
+                                    rem,
+                                    act4_ptr as *mut u8,
+                                    act1_ptr as *mut u8,
+                                );
+                            }
+                            ctx.barrier();
+                        }
+                        done
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let qkv_npu_done = false;
+
+                    if !qkv_npu_done && qkv_same_act {
                         unsafe {
                             matmul_dspark_in_job(
                                 tid,
@@ -3199,7 +3522,7 @@ impl DsparkModel {
                             );
                         }
                         ctx.barrier();
-                    } else {
+                    } else if !qkv_npu_done {
                         unsafe {
                             matmul_dspark_in_job(
                                 tid,
@@ -3371,43 +3694,77 @@ impl DsparkModel {
                     ctx.barrier();
 
                     // 2e. Attention output projection
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            layer.attn_out.act_type(),
-                            attn_out_ptr as *const f32,
-                            q_dim,
-                            m4,
-                            rem,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
+                    #[cfg(feature = "npu-prefill")]
+                    let attn_out_npu_done = if npu.is_some_and(|e| e.is_active()) {
+                        if tid == 0 {
+                            let ok = unsafe {
+                                npu.unwrap()
+                                    .run_attn_out(
+                                        l,
+                                        std::slice::from_raw_parts(
+                                            attn_out_ptr as *const f32,
+                                            n_blk * q_dim,
+                                        ),
+                                        n_blk,
+                                        std::slice::from_raw_parts_mut(
+                                            proj_out_ptr as *mut f32,
+                                            n_blk * de,
+                                        ),
+                                    )
+                                    .is_ok()
+                            };
+                            npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                        }
+                        ctx.barrier();
+                        npu_step_ok.load(std::sync::atomic::Ordering::Acquire)
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let attn_out_npu_done = false;
+                    if !attn_out_npu_done {
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                layer.attn_out.act_type(),
+                                attn_out_ptr as *const f32,
+                                q_dim,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_out,
+                                attn_out_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                proj_out_ptr as *mut f32,
+                                de,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
                     }
-                    ctx.barrier();
-                    unsafe {
-                        matmul_dspark_in_job(
-                            tid,
-                            nth,
-                            &layer.attn_out,
-                            attn_out_ptr as *const f32,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            proj_out_ptr as *mut f32,
-                            de,
-                            0,
-                            n_blk,
-                            m4,
-                            rem,
-                        );
-                    }
-                    ctx.barrier();
 
                     // 2f+2g. Fused Residual Add (`h += proj_out`) + Pre-FFN RMSNorm + Gate/Up
                     // activation quantize on each thread's exact row groups (eliminates 1 barrier
                     // per layer = -5 barriers; 100% bit-exact!).
                     let g_act = layer.ffn_gate.act_type();
                     let gu_same_act = g_act == layer.ffn_up.act_type();
+                    #[cfg(feature = "npu-prefill")]
+                    let try_npu_ffn = npu.is_some_and(|e| e.is_active());
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let try_npu_ffn = false;
                     unsafe {
                         rms_norm_and_quantize_in_job(
                             tid,
@@ -3419,7 +3776,7 @@ impl DsparkModel {
                             eps,
                             de,
                             n_blk,
-                            g_act,
+                            if try_npu_ffn { None } else { g_act },
                             m4,
                             rem,
                             act4_ptr as *mut u8,
@@ -3438,63 +3795,207 @@ impl DsparkModel {
                         None
                     };
 
-                    let (g_range, u_range) = if gu_same_act {
-                        unsafe {
-                            let gr = matmul_dspark_in_job(
-                                tid,
-                                nth,
-                                &layer.ffn_gate,
-                                norm_ptr as *const f32,
-                                act4_ptr as *const u8,
-                                act1_ptr as *const u8,
-                                gate_ptr as *mut f32,
-                                ff,
-                                0,
-                                n_blk,
-                                m4,
-                                rem,
-                            );
-                            let ur = matmul_dspark_in_job(
-                                tid,
-                                nth,
-                                &layer.ffn_up,
-                                norm_ptr as *const f32,
-                                act4_ptr as *const u8,
-                                act1_ptr as *const u8,
-                                up_ptr as *mut f32,
-                                ff,
-                                0,
-                                n_blk,
-                                m4,
-                                rem,
-                            );
-                            (gr, ur)
+                    #[cfg(feature = "npu-prefill")]
+                    let ffn_npu_done = if try_npu_ffn {
+                        if tid == 0 {
+                            let ok = unsafe {
+                                npu.unwrap()
+                                    .run_ffn(
+                                        l,
+                                        std::slice::from_raw_parts(
+                                            norm_ptr as *const f32,
+                                            n_blk * de,
+                                        ),
+                                        n_blk,
+                                        std::slice::from_raw_parts_mut(
+                                            proj_out_ptr as *mut f32,
+                                            n_blk * de,
+                                        ),
+                                    )
+                                    .is_ok()
+                            };
+                            npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
                         }
-                    } else {
-                        let gr = unsafe {
-                            matmul_dspark_in_job(
-                                tid,
-                                nth,
-                                &layer.ffn_gate,
-                                norm_ptr as *const f32,
-                                act4_ptr as *const u8,
-                                act1_ptr as *const u8,
-                                gate_ptr as *mut f32,
-                                ff,
-                                0,
-                                n_blk,
-                                m4,
-                                rem,
-                            )
-                        };
                         ctx.barrier();
+                        let done = npu_step_ok.load(std::sync::atomic::Ordering::Acquire);
+                        if done {
+                            let mut b = tid;
+                            while b < n_blk {
+                                unsafe {
+                                    let hp = (h_ptr as *mut f32).add(b * de);
+                                    let pp = (proj_out_ptr as *const f32).add(b * de);
+                                    for i in 0..de {
+                                        *hp.add(i) += *pp.add(i);
+                                    }
+                                }
+                                b += nth;
+                            }
+                            ctx.barrier();
+                        } else {
+                            unsafe {
+                                quantize_input_in_job(
+                                    tid,
+                                    nth,
+                                    g_act,
+                                    norm_ptr as *const f32,
+                                    de,
+                                    m4,
+                                    rem,
+                                    act4_ptr as *mut u8,
+                                    act1_ptr as *mut u8,
+                                );
+                            }
+                            ctx.barrier();
+                        }
+                        done
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let ffn_npu_done = false;
+
+                    if !ffn_npu_done {
+                        let (g_range, u_range) = if gu_same_act {
+                            unsafe {
+                                let gr = matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_gate,
+                                    norm_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    gate_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                );
+                                let ur = matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_up,
+                                    norm_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    up_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                );
+                                (gr, ur)
+                            }
+                        } else {
+                            let gr = unsafe {
+                                matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_gate,
+                                    norm_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    gate_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                )
+                            };
+                            ctx.barrier();
+                            unsafe {
+                                quantize_input_in_job(
+                                    tid,
+                                    nth,
+                                    layer.ffn_up.act_type(),
+                                    norm_ptr as *const f32,
+                                    de,
+                                    m4,
+                                    rem,
+                                    act4_ptr as *mut u8,
+                                    act1_ptr as *mut u8,
+                                );
+                            }
+                            ctx.barrier();
+                            let ur = unsafe {
+                                matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_up,
+                                    norm_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    up_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                )
+                            };
+                            (gr, ur)
+                        };
+
+                        if g_range == u_range {
+                            // FUSED L1-hot SwiGLU on this thread's exact `[r0..r1)` columns!
+                            let (r0, r1) = g_range;
+                            if r1 > r0 {
+                                for b in 0..n_blk {
+                                    // SAFETY: disjoint `[r0..r1)` columns per thread.
+                                    unsafe {
+                                        let g_s = std::slice::from_raw_parts(
+                                            (gate_ptr as *const f32).add(b * ff + r0),
+                                            r1 - r0,
+                                        );
+                                        let u_s = std::slice::from_raw_parts(
+                                            (up_ptr as *const f32).add(b * ff + r0),
+                                            r1 - r0,
+                                        );
+                                        let o_s = std::slice::from_raw_parts_mut(
+                                            (swiglu_ptr as *mut f32).add(b * ff + r0),
+                                            r1 - r0,
+                                        );
+                                        swiglu_slice(g_s, u_s, o_s);
+                                    }
+                                }
+                            }
+                            ctx.barrier();
+                        } else {
+                            ctx.barrier();
+                            let c0 = tid * ff / nth;
+                            let c1 = (tid + 1) * ff / nth;
+                            if c1 > c0 {
+                                for b in 0..n_blk {
+                                    unsafe {
+                                        let g_s = std::slice::from_raw_parts(
+                                            (gate_ptr as *const f32).add(b * ff + c0),
+                                            c1 - c0,
+                                        );
+                                        let u_s = std::slice::from_raw_parts(
+                                            (up_ptr as *const f32).add(b * ff + c0),
+                                            c1 - c0,
+                                        );
+                                        let o_s = std::slice::from_raw_parts_mut(
+                                            (swiglu_ptr as *mut f32).add(b * ff + c0),
+                                            c1 - c0,
+                                        );
+                                        swiglu_slice(g_s, u_s, o_s);
+                                    }
+                                }
+                            }
+                            ctx.barrier();
+                        }
+
+                        // 2h. FFN Down projection + Fused L1-hot Residual Add (`h += proj_out`)!
                         unsafe {
                             quantize_input_in_job(
                                 tid,
                                 nth,
-                                layer.ffn_up.act_type(),
-                                norm_ptr as *const f32,
-                                de,
+                                layer.ffn_down.act_type(),
+                                swiglu_ptr as *const f32,
+                                ff,
                                 m4,
                                 rem,
                                 act4_ptr as *mut u8,
@@ -3502,119 +4003,36 @@ impl DsparkModel {
                             );
                         }
                         ctx.barrier();
-                        let ur = unsafe {
+                        let (d0, d1) = unsafe {
                             matmul_dspark_in_job(
                                 tid,
                                 nth,
-                                &layer.ffn_up,
-                                norm_ptr as *const f32,
+                                &layer.ffn_down,
+                                swiglu_ptr as *const f32,
                                 act4_ptr as *const u8,
                                 act1_ptr as *const u8,
-                                up_ptr as *mut f32,
-                                ff,
+                                proj_out_ptr as *mut f32,
+                                de,
                                 0,
                                 n_blk,
                                 m4,
                                 rem,
                             )
                         };
-                        (gr, ur)
-                    };
-
-                    if g_range == u_range {
-                        // FUSED L1-hot SwiGLU on this thread's exact `[r0..r1)` columns!
-                        let (r0, r1) = g_range;
-                        if r1 > r0 {
+                        if d1 > d0 {
                             for b in 0..n_blk {
-                                // SAFETY: disjoint `[r0..r1)` columns per thread.
+                                // SAFETY: disjoint `[d0..d1)` columns per thread.
                                 unsafe {
-                                    let g_s = std::slice::from_raw_parts(
-                                        (gate_ptr as *const f32).add(b * ff + r0),
-                                        r1 - r0,
-                                    );
-                                    let u_s = std::slice::from_raw_parts(
-                                        (up_ptr as *const f32).add(b * ff + r0),
-                                        r1 - r0,
-                                    );
-                                    let o_s = std::slice::from_raw_parts_mut(
-                                        (swiglu_ptr as *mut f32).add(b * ff + r0),
-                                        r1 - r0,
-                                    );
-                                    swiglu_slice(g_s, u_s, o_s);
+                                    let hp = (h_ptr as *mut f32).add(b * de + d0);
+                                    let pp = (proj_out_ptr as *const f32).add(b * de + d0);
+                                    for i in 0..(d1 - d0) {
+                                        *hp.add(i) += *pp.add(i);
+                                    }
                                 }
                             }
                         }
                         ctx.barrier();
-                    } else {
-                        ctx.barrier();
-                        let c0 = tid * ff / nth;
-                        let c1 = (tid + 1) * ff / nth;
-                        if c1 > c0 {
-                            for b in 0..n_blk {
-                                unsafe {
-                                    let g_s = std::slice::from_raw_parts(
-                                        (gate_ptr as *const f32).add(b * ff + c0),
-                                        c1 - c0,
-                                    );
-                                    let u_s = std::slice::from_raw_parts(
-                                        (up_ptr as *const f32).add(b * ff + c0),
-                                        c1 - c0,
-                                    );
-                                    let o_s = std::slice::from_raw_parts_mut(
-                                        (swiglu_ptr as *mut f32).add(b * ff + c0),
-                                        c1 - c0,
-                                    );
-                                    swiglu_slice(g_s, u_s, o_s);
-                                }
-                            }
-                        }
-                        ctx.barrier();
-                    }
-
-                    // 2h. FFN Down projection + Fused L1-hot Residual Add (`h += proj_out`)!
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            layer.ffn_down.act_type(),
-                            swiglu_ptr as *const f32,
-                            ff,
-                            m4,
-                            rem,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
-                    }
-                    ctx.barrier();
-                    let (d0, d1) = unsafe {
-                        matmul_dspark_in_job(
-                            tid,
-                            nth,
-                            &layer.ffn_down,
-                            swiglu_ptr as *const f32,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            proj_out_ptr as *mut f32,
-                            de,
-                            0,
-                            n_blk,
-                            m4,
-                            rem,
-                        )
-                    };
-                    if d1 > d0 {
-                        for b in 0..n_blk {
-                            // SAFETY: disjoint `[d0..d1)` columns per thread.
-                            unsafe {
-                                let hp = (h_ptr as *mut f32).add(b * de + d0);
-                                let pp = (proj_out_ptr as *const f32).add(b * de + d0);
-                                for i in 0..(d1 - d0) {
-                                    *hp.add(i) += *pp.add(i);
-                                }
-                            }
-                        }
-                    }
-                    ctx.barrier();
+                    } // !ffn_npu_done
                     if let Some(tf) = t_lf {
                         unsafe {
                             *(prof_ptr as *mut u64).add(3) += tf.elapsed().as_micros() as u64;
@@ -13763,6 +14181,9 @@ pub struct DFlash2Model {
     tree_cal_acc_ewma_fast: f32,
     tree_cal_steps_fast: u32,
     scratch: DFlash2Scratch,
+    /// Optional Hexagon v73 HMX drafter offload engine (`OXE_DFLASH_NPU`).
+    #[cfg(feature = "npu-prefill")]
+    npu: Option<crate::dflash_npu::DFlashNpuEngine>,
 }
 
 impl DFlash2Model {
@@ -14160,6 +14581,68 @@ impl DFlash2Model {
             .unwrap_or(1.0)
             .clamp(0.25, 4.0);
 
+        #[cfg(feature = "npu-prefill")]
+        let npu: Option<crate::dflash_npu::DFlashNpuEngine> = {
+            #[cfg(feature = "npu-device")]
+            {
+                let npu_cfg = crate::dflash_npu::DFlashNpuConfig::from_env();
+                let shape = crate::dflash_npu::DFlashNpuShape {
+                    n_layer: cfg.n_layer,
+                    n_embd: cfg.n_embd,
+                    n_ff: cfg.n_ff,
+                    q_dim: cfg.n_head * cfg.head_dim,
+                    kv_dim: cfg.n_head_kv * cfg.head_dim,
+                    block_size: cfg.block_size,
+                    cpu_is_bf16: quant == DFlash2Quant::Bf16,
+                    target_holds_npu: false,
+                };
+                let want = match npu_cfg.mode {
+                    crate::dflash_npu::DFlashNpuMode::Force => true,
+                    crate::dflash_npu::DFlashNpuMode::Auto => {
+                        crate::dflash_npu::should_auto_enable(&shape)
+                    }
+                    crate::dflash_npu::DFlashNpuMode::Off => false,
+                };
+                if want && probe_npu_device().is_some() {
+                    let layer_q4k: Vec<crate::dflash_npu::DFlashLayerQ4kRefs<'_>> = layers
+                        .iter()
+                        .map(|l| crate::dflash_npu::DFlashLayerQ4kRefs {
+                            q: l.attn_q.packed_q4k_slice(),
+                            k: l.attn_k.packed_q4k_slice(),
+                            v: l.attn_v.packed_q4k_slice(),
+                            attn_out: l.attn_out.packed_q4k_slice(),
+                            ffn_gate: l.ffn_gate.packed_q4k_slice(),
+                            ffn_up: l.ffn_up.packed_q4k_slice(),
+                            ffn_down: l.ffn_down.packed_q4k_slice(),
+                        })
+                        .collect();
+                    match crate::dflash_npu::DFlashNpuEngine::open_device_gguf(
+                        &g,
+                        cfg.n_layer,
+                        cfg.n_embd,
+                        cfg.n_ff,
+                        cfg.n_head * cfg.head_dim,
+                        cfg.n_head_kv * cfg.head_dim,
+                        npu_cfg,
+                        fc.packed_q4k_slice(),
+                        &layer_q4k,
+                    ) {
+                        Ok(eng) => Some(eng),
+                        Err(e) => {
+                            eprintln!("oxe dflash2: NPU offload unavailable ({e}); staying on CPU");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "npu-device"))]
+            {
+                None
+            }
+        };
+
         Ok(Self {
             cfg,
             quant,
@@ -14189,7 +14672,83 @@ impl DFlash2Model {
             tree_cal_acc_ewma_fast: 0.75,
             tree_cal_steps_fast: 0,
             scratch,
+            #[cfg(feature = "npu-prefill")]
+            npu,
         })
+    }
+
+    /// Attach a pre-built [`crate::dflash_npu::DFlashNpuEngine`] (e.g. emulator or live device).
+    #[cfg(feature = "npu-prefill")]
+    pub fn attach_npu_engine(&mut self, npu: crate::dflash_npu::DFlashNpuEngine) {
+        self.npu = Some(npu);
+    }
+
+    /// Build and attach a [`crate::dflash_npu::DFlashNpuEngine`] on any `oxn::Backend` using this
+    /// model's mmap-backed `draft_gguf` and repacked `Q4_K_8x8` weights.
+    #[cfg(feature = "npu-prefill")]
+    pub fn attach_npu_backend(
+        &mut self,
+        backend: Box<dyn oxn::Backend>,
+        cfg: crate::dflash_npu::DFlashNpuConfig,
+    ) -> Result<(), String> {
+        let layer_q4k: Vec<crate::dflash_npu::DFlashLayerQ4kRefs<'_>> = self
+            .layers
+            .iter()
+            .map(|l| crate::dflash_npu::DFlashLayerQ4kRefs {
+                q: l.attn_q.packed_q4k_slice(),
+                k: l.attn_k.packed_q4k_slice(),
+                v: l.attn_v.packed_q4k_slice(),
+                attn_out: l.attn_out.packed_q4k_slice(),
+                ffn_gate: l.ffn_gate.packed_q4k_slice(),
+                ffn_up: l.ffn_up.packed_q4k_slice(),
+                ffn_down: l.ffn_down.packed_q4k_slice(),
+            })
+            .collect();
+        let eng = crate::dflash_npu::DFlashNpuEngine::from_backend_gguf(
+            backend,
+            &self.draft_gguf,
+            self.cfg.n_layer,
+            self.cfg.n_embd,
+            self.cfg.n_ff,
+            self.cfg.n_head * self.cfg.head_dim,
+            self.cfg.n_head_kv * self.cfg.head_dim,
+            cfg,
+            self.fc.packed_q4k_slice(),
+            &layer_q4k,
+        )?;
+        self.npu = Some(eng);
+        Ok(())
+    }
+
+    /// Detach any attached Hexagon HMX engine (returns to pure CPU execution).
+    #[cfg(feature = "npu-prefill")]
+    pub fn detach_npu_engine(&mut self) {
+        self.npu = None;
+    }
+
+    /// True if an active (non-faulted) Hexagon HMX engine is attached.
+    #[cfg(feature = "npu-prefill")]
+    pub fn has_active_npu(&self) -> bool {
+        self.npu.as_ref().is_some_and(|e| e.is_active())
+    }
+
+    /// Snapshot runtime telemetry from the attached Hexagon HMX engine, if any.
+    #[cfg(feature = "npu-prefill")]
+    pub fn npu_stats(&self) -> Option<crate::dflash_npu::DFlashNpuStats> {
+        self.npu.as_ref().map(|e| e.stats())
+    }
+
+    /// Reset per-step telemetry counters on the attached Hexagon HMX engine, if any.
+    #[cfg(feature = "npu-prefill")]
+    pub fn reset_npu_stats(&self) {
+        if let Some(e) = &self.npu {
+            e.reset_step_stats();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_logits(&self) -> &[f32] {
+        &self.scratch.logits
     }
 
     #[inline]
@@ -14563,36 +15122,132 @@ impl DFlash2Model {
             let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
             let chunk_start = eff_start + off;
 
-            pool.run_job(&|ctx: &mut Ctx| {
-                // SAFETY: all pointers remain live for `run_job`; phases write disjoint slices.
-                unsafe {
-                    inject_dflash2_chunk_in_job(
-                        ctx,
-                        nth,
-                        cfg,
-                        fc,
-                        enc_norm,
-                        layers,
-                        kv_k_ptr as *mut u16,
-                        kv_vt_ptr as *mut u16,
-                        kv_cap,
-                        kv_v_stride,
-                        chunk_start,
+            #[cfg(feature = "npu-prefill")]
+            let mut npu_inj_done = false;
+            #[cfg(feature = "npu-prefill")]
+            if let Some(npu) = self.npu.as_ref().filter(|e| e.can_inject(n)) {
+                let kv_dim = cfg.n_head_kv * cfg.head_dim;
+                let n_layer = cfg.n_layer;
+                let mut all_kv_buf = vec![0.0f32; n * n_layer * 2 * kv_dim];
+                let ok = npu
+                    .run_fc(
+                        &self.scratch.inj_in[..n * in_dim],
                         n,
-                        m4,
-                        rem,
-                        inj_in_ptr as *const f32,
-                        inj_fc_ptr as *mut f32,
-                        inj_g_ptr as *mut f32,
-                        inj_k_ptr as *mut f32,
-                        inj_v_ptr as *mut f32,
-                        inj_rope_ptr as *mut f32,
-                        inj_tmp16_ptr as *mut u16,
-                        act4_ptr as *mut u8,
-                        act1_ptr as *mut u8,
-                    );
+                        &mut self.scratch.inj_fc[..n * de],
+                    )
+                    .is_ok();
+                if ok {
+                    for t in 0..n {
+                        rms_norm_mul_slice(
+                            &self.scratch.inj_fc[t * de..(t + 1) * de],
+                            enc_norm,
+                            &mut self.scratch.inj_g[t * de..(t + 1) * de],
+                            cfg.rms_eps,
+                        );
+                        rope_neox_cache_init(
+                            chunk_start + t,
+                            cfg.head_dim,
+                            cfg.rope_freq_base,
+                            cfg.n_ctx_train,
+                            &mut self.scratch.inj_rope[t * cfg.head_dim..(t + 1) * cfg.head_dim],
+                        );
+                    }
+                    if npu
+                        .run_all_kv(&self.scratch.inj_g[..n * de], n, &mut all_kv_buf)
+                        .is_ok()
+                    {
+                        let hd = cfg.head_dim;
+                        let n_head_kv = cfg.n_head_kv;
+                        let eps = cfg.rms_eps;
+                        let rope_neox = cfg.rope_neox;
+                        let row_stride = n_layer * 2 * kv_dim;
+                        let all_kv_ptr = all_kv_buf.as_mut_ptr() as usize;
+                        let total_items = n_layer * n * n_head_kv;
+                        pool.run_job(&|ctx: &mut Ctx| {
+                            let tid = ctx.tid;
+                            let mut idx = tid;
+                            while idx < total_items {
+                                let l = idx / (n * n_head_kv);
+                                let rem_i = idx % (n * n_head_kv);
+                                let t = rem_i / n_head_kv;
+                                let kvh = rem_i % n_head_kv;
+                                let pos = chunk_start + t;
+                                let slot = pos % kv_cap;
+                                unsafe {
+                                    let row_base = (all_kv_ptr as *mut f32).add(t * row_stride);
+                                    let k_head = std::slice::from_raw_parts_mut(
+                                        row_base.add((2 * l) * kv_dim + kvh * hd),
+                                        hd,
+                                    );
+                                    if let Some(kn) = &layers[l].attn_k_norm {
+                                        rms_norm_mul_inplace(k_head, kn, eps);
+                                    }
+                                    let rc = std::slice::from_raw_parts(
+                                        (inj_rope_ptr as *const f32).add(t * hd),
+                                        hd,
+                                    );
+                                    rope_apply_inplace(k_head, rc, rope_neox);
+                                    let k_off = (l * n_head_kv + kvh) * kv_cap * hd + slot * hd;
+                                    let k_dst = std::slice::from_raw_parts_mut(
+                                        (kv_k_ptr as *mut u16).add(k_off),
+                                        hd,
+                                    );
+                                    f32_to_f16_slice(k_head, k_dst);
+
+                                    let v_head = std::slice::from_raw_parts(
+                                        row_base.add((2 * l + 1) * kv_dim + kvh * hd),
+                                        hd,
+                                    );
+                                    let mut tmp16 = [0u16; 256];
+                                    f32_to_f16_slice(v_head, &mut tmp16[..hd]);
+                                    let v_base = (l * n_head_kv + kvh) * hd * kv_v_stride;
+                                    for d in 0..hd {
+                                        *(kv_vt_ptr as *mut u16)
+                                            .add(v_base + d * kv_v_stride + slot) = tmp16[d];
+                                    }
+                                }
+                                idx += nth;
+                            }
+                        });
+                        npu_inj_done = true;
+                    }
                 }
-            });
+            }
+            #[cfg(not(feature = "npu-prefill"))]
+            let npu_inj_done = false;
+
+            if !npu_inj_done {
+                pool.run_job(&|ctx: &mut Ctx| {
+                    // SAFETY: all pointers remain live for `run_job`; phases write disjoint slices.
+                    unsafe {
+                        inject_dflash2_chunk_in_job(
+                            ctx,
+                            nth,
+                            cfg,
+                            fc,
+                            enc_norm,
+                            layers,
+                            kv_k_ptr as *mut u16,
+                            kv_vt_ptr as *mut u16,
+                            kv_cap,
+                            kv_v_stride,
+                            chunk_start,
+                            n,
+                            m4,
+                            rem,
+                            inj_in_ptr as *const f32,
+                            inj_fc_ptr as *mut f32,
+                            inj_g_ptr as *mut f32,
+                            inj_k_ptr as *mut f32,
+                            inj_v_ptr as *mut f32,
+                            inj_rope_ptr as *mut f32,
+                            inj_tmp16_ptr as *mut u16,
+                            act4_ptr as *mut u8,
+                            act1_ptr as *mut u8,
+                        );
+                    }
+                });
+            }
             off += n;
         }
         self.kv.logical_len = eff_start + eff_count;
@@ -14931,6 +15586,10 @@ impl DFlash2Model {
             } else {
                 None
             };
+            #[cfg(feature = "npu-prefill")]
+            let npu = self.npu.as_ref().filter(|e| e.is_active());
+            #[cfg(feature = "npu-prefill")]
+            let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
             let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
             let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
             let pred_ty = self.pred_ti.ty;
@@ -15103,11 +15762,21 @@ impl DFlash2Model {
                     ctx.barrier();
 
                     // 2c+2d. Pre-conv (side=0): x_tilde = conv_pre(norm, D, attn_conv_base), fused
-                    // with L1-hot Q/K/V row quantization when `m4 == 0 && qkv_same` (-1 barrier/layer).
+                    // with L1-hot Q/K/V row quantization when `m4 == 0`:
+                    // - uniform (`qkv_same`): quantizes once into `act1` (-1 barrier/layer)
+                    // - mixed-precision (`Q` in Q4_K, `K/V` in Q8_0): dual-quantizes `xt_row` in L1
+                    //   into `act1` (`q_act`) + unused `act4` (`k_act`) so Q/K/V run back-to-back
+                    //   with ZERO intermediate barriers (-3 barriers/layer = -15 barriers/draft)!
                     let q_act = layer.attn_q.act_type();
-                    let qkv_same =
-                        q_act == layer.attn_k.act_type() && q_act == layer.attn_v.act_type();
-                    let fuse_2cd = m4 == 0 && qkv_same;
+                    let k_act = layer.attn_k.act_type();
+                    let kv_same = k_act == layer.attn_v.act_type();
+                    let qkv_same = q_act == k_act && kv_same;
+                    #[cfg(feature = "npu-prefill")]
+                    let try_npu_qkv = npu.is_some_and(|e| e.is_active());
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let try_npu_qkv = false;
+                    let fuse_2cd_uniform = !try_npu_qkv && m4 == 0 && qkv_same;
+                    let fuse_2cd_mixed = !try_npu_qkv && m4 == 0 && !qkv_same && kv_same;
                     let mut b = tid;
                     while b < n_blk {
                         unsafe {
@@ -15127,7 +15796,7 @@ impl DFlash2Model {
                                 de,
                                 group_size,
                             );
-                            if fuse_2cd {
+                            if fuse_2cd_uniform || fuse_2cd_mixed {
                                 if let Some(act) = q_act {
                                     let act_rb = act.bytes(de);
                                     kernels_sys::quantize_row_raw(
@@ -15137,15 +15806,63 @@ impl DFlash2Model {
                                         de,
                                     );
                                 }
+                                if fuse_2cd_mixed {
+                                    if let Some(act) = k_act {
+                                        let act_rb = act.bytes(de);
+                                        kernels_sys::quantize_row_raw(
+                                            act,
+                                            xt_row.as_ptr(),
+                                            (act4_ptr as *mut u8).add(b * act_rb),
+                                            de,
+                                        );
+                                    }
+                                }
                             }
                         }
                         b += nth;
                     }
                     ctx.barrier();
 
-                    // 2d. Fused Q, K, V projections on x_tilde (1 quantize + 0 barriers between Q/K/V)
-                    if qkv_same {
-                        if !fuse_2cd {
+                    // 2d. Fused Q, K, V projections on x_tilde (HMX or CPU)
+                    #[cfg(feature = "npu-prefill")]
+                    let qkv_npu_done = if try_npu_qkv {
+                        if tid == 0 {
+                            let ok = unsafe {
+                                npu.unwrap()
+                                    .run_qkv(
+                                        l,
+                                        std::slice::from_raw_parts(
+                                            x_tilde_ptr as *const f32,
+                                            n_blk * de,
+                                        ),
+                                        n_blk,
+                                        std::slice::from_raw_parts_mut(
+                                            q_ptr as *mut f32,
+                                            n_blk * q_dim,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            k_blk_ptr as *mut f32,
+                                            n_blk * kv_dim,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            v_blk_ptr as *mut f32,
+                                            n_blk * kv_dim,
+                                        ),
+                                    )
+                                    .is_ok()
+                            };
+                            npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                        }
+                        ctx.barrier();
+                        npu_step_ok.load(std::sync::atomic::Ordering::Acquire)
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let qkv_npu_done = false;
+
+                    if !qkv_npu_done && qkv_same {
+                        if !fuse_2cd_uniform {
                             unsafe {
                                 quantize_input_in_job(
                                     tid,
@@ -15206,7 +15923,55 @@ impl DFlash2Model {
                             );
                         }
                         ctx.barrier();
-                    } else if layer.attn_k.act_type() == layer.attn_v.act_type() {
+                    } else if !qkv_npu_done && fuse_2cd_mixed {
+                        // Both `q_act` (`act1`) and `k_act` (`act4`) were quantized L1-hot in 2c:
+                        // run Q, K, V back-to-back with ZERO intermediate barriers!
+                        unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_q,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                q_ptr as *mut f32,
+                                q_dim,
+                                0,
+                                n_blk,
+                                0,
+                                rem,
+                            );
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_k,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act4_ptr as *const u8,
+                                k_blk_ptr as *mut f32,
+                                kv_dim,
+                                0,
+                                n_blk,
+                                0,
+                                rem,
+                            );
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_v,
+                                x_tilde_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act4_ptr as *const u8,
+                                v_blk_ptr as *mut f32,
+                                kv_dim,
+                                0,
+                                n_blk,
+                                0,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
+                    } else if !qkv_npu_done && kv_same {
                         // Mixed-precision common case (`Q` in Q4_K, `K/V` both in Q8_0):
                         // quantize once for Q, then quantize once for K+V together (-2 barriers/layer).
                         unsafe {
@@ -15285,7 +16050,7 @@ impl DFlash2Model {
                             );
                         }
                         ctx.barrier();
-                    } else {
+                    } else if !qkv_npu_done {
                         for (w, dst, stride) in [
                             (&layer.attn_q, q_ptr, q_dim),
                             (&layer.attn_k, k_blk_ptr, kv_dim),
@@ -15390,37 +16155,67 @@ impl DFlash2Model {
                     ctx.barrier();
 
                     // 2g. Attention output projection -> proj_out
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            layer.attn_out.act_type(),
-                            attn_out_ptr as *const f32,
-                            q_dim,
-                            m4,
-                            rem,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
+                    #[cfg(feature = "npu-prefill")]
+                    let attn_out_npu_done = if npu.is_some_and(|e| e.is_active()) {
+                        if tid == 0 {
+                            let ok = unsafe {
+                                npu.unwrap()
+                                    .run_attn_out(
+                                        l,
+                                        std::slice::from_raw_parts(
+                                            attn_out_ptr as *const f32,
+                                            n_blk * q_dim,
+                                        ),
+                                        n_blk,
+                                        std::slice::from_raw_parts_mut(
+                                            proj_out_ptr as *mut f32,
+                                            n_blk * de,
+                                        ),
+                                    )
+                                    .is_ok()
+                            };
+                            npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                        }
+                        ctx.barrier();
+                        npu_step_ok.load(std::sync::atomic::Ordering::Acquire)
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let attn_out_npu_done = false;
+                    if !attn_out_npu_done {
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                layer.attn_out.act_type(),
+                                attn_out_ptr as *const f32,
+                                q_dim,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.attn_out,
+                                attn_out_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                proj_out_ptr as *mut f32,
+                                de,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
                     }
-                    ctx.barrier();
-                    unsafe {
-                        matmul_dspark_in_job(
-                            tid,
-                            nth,
-                            &layer.attn_out,
-                            attn_out_ptr as *const f32,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            proj_out_ptr as *mut f32,
-                            de,
-                            0,
-                            n_blk,
-                            m4,
-                            rem,
-                        );
-                    }
-                    ctx.barrier();
 
                     // 2h+2i. Fused Post-conv (side=1, reusing D!) + Residual Add + Pre-FFN RMSNorm
                     // + L1-hot FFN conv_proj quantization when `m4 == 0` (-1 barrier/layer).
@@ -15503,7 +16298,11 @@ impl DFlash2Model {
                     // quantization when `m4 == 0 && gu_same` (-1 barrier/layer).
                     let g_act = layer.ffn_gate.act_type();
                     let gu_same = g_act == layer.ffn_up.act_type();
-                    let fuse_2jk = m4 == 0 && gu_same;
+                    #[cfg(feature = "npu-prefill")]
+                    let try_npu_ffn = npu.is_some_and(|e| e.is_active());
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let try_npu_ffn = false;
+                    let fuse_2jk = !try_npu_ffn && m4 == 0 && gu_same;
                     let mut b = tid;
                     while b < n_blk {
                         unsafe {
@@ -15539,9 +16338,86 @@ impl DFlash2Model {
                     }
                     ctx.barrier();
 
-                    // 2k. Fused Gate + Up + L1-hot SwiGLU on x_tilde
-                    let (g_range, u_range) = if gu_same {
-                        if !fuse_2jk {
+                    // 2k+2l. Fused Gate + Up + SwiGLU + Down on x_tilde (HMX single-ioctl or CPU)
+                    #[cfg(feature = "npu-prefill")]
+                    let ffn_npu_done = if try_npu_ffn {
+                        if tid == 0 {
+                            let ok = unsafe {
+                                npu.unwrap()
+                                    .run_ffn(
+                                        l,
+                                        std::slice::from_raw_parts(
+                                            x_tilde_ptr as *const f32,
+                                            n_blk * de,
+                                        ),
+                                        n_blk,
+                                        std::slice::from_raw_parts_mut(
+                                            proj_out_ptr as *mut f32,
+                                            n_blk * de,
+                                        ),
+                                    )
+                                    .is_ok()
+                            };
+                            npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                        }
+                        ctx.barrier();
+                        npu_step_ok.load(std::sync::atomic::Ordering::Acquire)
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "npu-prefill"))]
+                    let ffn_npu_done = false;
+
+                    if !ffn_npu_done {
+                        let (g_range, u_range) = if gu_same {
+                            if !fuse_2jk {
+                                unsafe {
+                                    quantize_input_in_job(
+                                        tid,
+                                        nth,
+                                        g_act,
+                                        x_tilde_ptr as *const f32,
+                                        de,
+                                        m4,
+                                        rem,
+                                        act4_ptr as *mut u8,
+                                        act1_ptr as *mut u8,
+                                    );
+                                }
+                                ctx.barrier();
+                            }
+                            unsafe {
+                                let gr = matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_gate,
+                                    x_tilde_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    gate_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                );
+                                let ur = matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_up,
+                                    x_tilde_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    up_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                );
+                                (gr, ur)
+                            }
+                        } else {
                             unsafe {
                                 quantize_input_in_job(
                                     tid,
@@ -15556,182 +16432,136 @@ impl DFlash2Model {
                                 );
                             }
                             ctx.barrier();
-                        }
-                        unsafe {
-                            let gr = matmul_dspark_in_job(
-                                tid,
-                                nth,
-                                &layer.ffn_gate,
-                                x_tilde_ptr as *const f32,
-                                act4_ptr as *const u8,
-                                act1_ptr as *const u8,
-                                gate_ptr as *mut f32,
-                                ff,
-                                0,
-                                n_blk,
-                                m4,
-                                rem,
-                            );
-                            let ur = matmul_dspark_in_job(
-                                tid,
-                                nth,
-                                &layer.ffn_up,
-                                x_tilde_ptr as *const f32,
-                                act4_ptr as *const u8,
-                                act1_ptr as *const u8,
-                                up_ptr as *mut f32,
-                                ff,
-                                0,
-                                n_blk,
-                                m4,
-                                rem,
-                            );
+                            let gr = unsafe {
+                                matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_gate,
+                                    x_tilde_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    gate_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                )
+                            };
+                            ctx.barrier();
+                            unsafe {
+                                quantize_input_in_job(
+                                    tid,
+                                    nth,
+                                    layer.ffn_up.act_type(),
+                                    x_tilde_ptr as *const f32,
+                                    de,
+                                    m4,
+                                    rem,
+                                    act4_ptr as *mut u8,
+                                    act1_ptr as *mut u8,
+                                );
+                            }
+                            ctx.barrier();
+                            let ur = unsafe {
+                                matmul_dspark_in_job(
+                                    tid,
+                                    nth,
+                                    &layer.ffn_up,
+                                    x_tilde_ptr as *const f32,
+                                    act4_ptr as *const u8,
+                                    act1_ptr as *const u8,
+                                    up_ptr as *mut f32,
+                                    ff,
+                                    0,
+                                    n_blk,
+                                    m4,
+                                    rem,
+                                )
+                            };
                             (gr, ur)
-                        }
-                    } else {
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                g_act,
-                                x_tilde_ptr as *const f32,
-                                de,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
-                        }
-                        ctx.barrier();
-                        let gr = unsafe {
-                            matmul_dspark_in_job(
-                                tid,
-                                nth,
-                                &layer.ffn_gate,
-                                x_tilde_ptr as *const f32,
-                                act4_ptr as *const u8,
-                                act1_ptr as *const u8,
-                                gate_ptr as *mut f32,
-                                ff,
-                                0,
-                                n_blk,
-                                m4,
-                                rem,
-                            )
                         };
-                        ctx.barrier();
-                        unsafe {
-                            quantize_input_in_job(
-                                tid,
-                                nth,
-                                layer.ffn_up.act_type(),
-                                x_tilde_ptr as *const f32,
-                                de,
-                                m4,
-                                rem,
-                                act4_ptr as *mut u8,
-                                act1_ptr as *mut u8,
-                            );
-                        }
-                        ctx.barrier();
-                        let ur = unsafe {
-                            matmul_dspark_in_job(
-                                tid,
-                                nth,
-                                &layer.ffn_up,
-                                x_tilde_ptr as *const f32,
-                                act4_ptr as *const u8,
-                                act1_ptr as *const u8,
-                                up_ptr as *mut f32,
-                                ff,
-                                0,
-                                n_blk,
-                                m4,
-                                rem,
-                            )
-                        };
-                        (gr, ur)
-                    };
-                    if g_range == u_range {
-                        let (r0, r1) = g_range;
-                        if r1 > r0 {
-                            for b in 0..n_blk {
-                                unsafe {
-                                    let g_s = std::slice::from_raw_parts(
-                                        (gate_ptr as *const f32).add(b * ff + r0),
-                                        r1 - r0,
-                                    );
-                                    let u_s = std::slice::from_raw_parts(
-                                        (up_ptr as *const f32).add(b * ff + r0),
-                                        r1 - r0,
-                                    );
-                                    let o_s = std::slice::from_raw_parts_mut(
-                                        (swiglu_ptr as *mut f32).add(b * ff + r0),
-                                        r1 - r0,
-                                    );
-                                    swiglu_slice(g_s, u_s, o_s);
+                        if g_range == u_range {
+                            let (r0, r1) = g_range;
+                            if r1 > r0 {
+                                for b in 0..n_blk {
+                                    unsafe {
+                                        let g_s = std::slice::from_raw_parts(
+                                            (gate_ptr as *const f32).add(b * ff + r0),
+                                            r1 - r0,
+                                        );
+                                        let u_s = std::slice::from_raw_parts(
+                                            (up_ptr as *const f32).add(b * ff + r0),
+                                            r1 - r0,
+                                        );
+                                        let o_s = std::slice::from_raw_parts_mut(
+                                            (swiglu_ptr as *mut f32).add(b * ff + r0),
+                                            r1 - r0,
+                                        );
+                                        swiglu_slice(g_s, u_s, o_s);
+                                    }
                                 }
                             }
-                        }
-                        ctx.barrier();
-                    } else {
-                        ctx.barrier();
-                        let c0 = tid * ff / nth;
-                        let c1 = (tid + 1) * ff / nth;
-                        if c1 > c0 {
-                            for b in 0..n_blk {
-                                unsafe {
-                                    let g_s = std::slice::from_raw_parts(
-                                        (gate_ptr as *const f32).add(b * ff + c0),
-                                        c1 - c0,
-                                    );
-                                    let u_s = std::slice::from_raw_parts(
-                                        (up_ptr as *const f32).add(b * ff + c0),
-                                        c1 - c0,
-                                    );
-                                    let o_s = std::slice::from_raw_parts_mut(
-                                        (swiglu_ptr as *mut f32).add(b * ff + c0),
-                                        c1 - c0,
-                                    );
-                                    swiglu_slice(g_s, u_s, o_s);
+                            ctx.barrier();
+                        } else {
+                            ctx.barrier();
+                            let c0 = tid * ff / nth;
+                            let c1 = (tid + 1) * ff / nth;
+                            if c1 > c0 {
+                                for b in 0..n_blk {
+                                    unsafe {
+                                        let g_s = std::slice::from_raw_parts(
+                                            (gate_ptr as *const f32).add(b * ff + c0),
+                                            c1 - c0,
+                                        );
+                                        let u_s = std::slice::from_raw_parts(
+                                            (up_ptr as *const f32).add(b * ff + c0),
+                                            c1 - c0,
+                                        );
+                                        let o_s = std::slice::from_raw_parts_mut(
+                                            (swiglu_ptr as *mut f32).add(b * ff + c0),
+                                            c1 - c0,
+                                        );
+                                        swiglu_slice(g_s, u_s, o_s);
+                                    }
                                 }
                             }
+                            ctx.barrier();
                         }
-                        ctx.barrier();
-                    }
 
-                    // 2l. FFN Down projection -> proj_out
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            layer.ffn_down.act_type(),
-                            swiglu_ptr as *const f32,
-                            ff,
-                            m4,
-                            rem,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
-                    }
-                    ctx.barrier();
-                    unsafe {
-                        matmul_dspark_in_job(
-                            tid,
-                            nth,
-                            &layer.ffn_down,
-                            swiglu_ptr as *const f32,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            proj_out_ptr as *mut f32,
-                            de,
-                            0,
-                            n_blk,
-                            m4,
-                            rem,
-                        );
-                    }
-                    ctx.barrier();
+                        // 2l. FFN Down projection -> proj_out
+                        unsafe {
+                            quantize_input_in_job(
+                                tid,
+                                nth,
+                                layer.ffn_down.act_type(),
+                                swiglu_ptr as *const f32,
+                                ff,
+                                m4,
+                                rem,
+                                act4_ptr as *mut u8,
+                                act1_ptr as *mut u8,
+                            );
+                        }
+                        ctx.barrier();
+                        unsafe {
+                            matmul_dspark_in_job(
+                                tid,
+                                nth,
+                                &layer.ffn_down,
+                                swiglu_ptr as *const f32,
+                                act4_ptr as *const u8,
+                                act1_ptr as *const u8,
+                                proj_out_ptr as *mut f32,
+                                de,
+                                0,
+                                n_blk,
+                                m4,
+                                rem,
+                            );
+                        }
+                        ctx.barrier();
+                    } // !ffn_npu_done
 
                     // 2m. FFN Post-conv (side=1, reusing D!) + Residual Add (`h += y_tilde`)
                     let mut b = tid;
@@ -15757,8 +16587,11 @@ impl DFlash2Model {
                     ctx.barrier();
                 }
 
-                // Phase 3: Skip slot 0 completely! Fuse output_norm + L1-hot selector/lm_head
-                // quantization on draft slots `s = 0..n_draft` (block slots `b = s + 1`, -1 barrier).
+                // Phase 3: Skip slot 0 completely! Fuse output_norm + dual L1-hot selector/lm_head
+                // quantization on draft slots `s = 0..n_draft` (block slots `b = s + 1`):
+                // - `act1` always receives `lm_act` (ready immediately for `lm_head`)
+                // - when `sel_act != lm_act`, `act4` (unused at `m4 = 0`) receives `sel_act` L1-hot,
+                //   eliminating 2 barriers + 1 full DRAM read of `u_norm`!
                 let lm_act = if let Some(vh) = vocab_head {
                     Some(vh.qtype.act())
                 } else {
@@ -15775,7 +16608,7 @@ impl DFlash2Model {
                             de,
                         );
                         rms_norm_mul_slice(h_row, output_norm, u_row, eps);
-                        if let Some(act) = sel_act {
+                        if let Some(act) = lm_act {
                             let act_rb = act.bytes(de);
                             kernels_sys::quantize_row_raw(
                                 act,
@@ -15784,62 +16617,45 @@ impl DFlash2Model {
                                 de,
                             );
                         }
+                        if sel_act != lm_act {
+                            if let Some(act) = sel_act {
+                                let act_rb = act.bytes(de);
+                                kernels_sys::quantize_row_raw(
+                                    act,
+                                    u_row.as_ptr(),
+                                    (act4_ptr as *mut u8).add(s * act_rb),
+                                    de,
+                                );
+                            }
+                        }
                     }
                     s += nth;
                 }
                 ctx.barrier();
 
                 // Single-pass `m4 = 0, rem = n_draft` (`<= 7`) hits `gemv_lanes_raw`, reading
-                // `lm_head` and `selector_hidden` weights ONCE from DRAM across all 7 slots!
-                if sel_act == lm_act {
-                    unsafe {
-                        matmul_dspark_in_job(
-                            tid,
-                            nth,
-                            selector_hidden,
-                            u_norm_ptr as *const f32,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            sel_g_ptr as *mut f32,
-                            rank,
-                            0,
-                            n_draft,
-                            0,
-                            n_draft,
-                        );
-                    }
+                // `lm_head` and `selector_hidden` weights ONCE from DRAM across all 7 slots with
+                // ZERO intermediate barriers even when `sel_act != lm_act`!
+                let sel_act_ptr = if sel_act == lm_act {
+                    act1_ptr as *const u8
                 } else {
-                    unsafe {
-                        matmul_dspark_in_job(
-                            tid,
-                            nth,
-                            selector_hidden,
-                            u_norm_ptr as *const f32,
-                            act4_ptr as *const u8,
-                            act1_ptr as *const u8,
-                            sel_g_ptr as *mut f32,
-                            rank,
-                            0,
-                            n_draft,
-                            0,
-                            n_draft,
-                        );
-                    }
-                    ctx.barrier();
-                    unsafe {
-                        quantize_input_in_job(
-                            tid,
-                            nth,
-                            lm_act,
-                            u_norm_ptr as *const f32,
-                            de,
-                            0,
-                            n_draft,
-                            act4_ptr as *mut u8,
-                            act1_ptr as *mut u8,
-                        );
-                    }
-                    ctx.barrier();
+                    act4_ptr as *const u8
+                };
+                unsafe {
+                    matmul_dspark_in_job(
+                        tid,
+                        nth,
+                        selector_hidden,
+                        u_norm_ptr as *const f32,
+                        act4_ptr as *const u8,
+                        sel_act_ptr,
+                        sel_g_ptr as *mut f32,
+                        rank,
+                        0,
+                        n_draft,
+                        0,
+                        n_draft,
+                    );
                 }
 
                 let (s0, s1, d0, d1) = if let Some(vh) = vocab_head {

@@ -89,6 +89,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DFLASH2_HYBRID_TREE` | server/src/qwen4_engine.rs | `0` disables; `1` or unset: on | merges SAM (`min>=2`) + N-gram history branches into unified best-first DFlash2 verify trees | experiment |
 | `OXE_DFLASH2_MAX_CTX` | model/src/dflash.rs | integer or `0`/`unlimited`; default `8192` | caps KV ring buffer capacity for full-attention DFlash2 models omitting `sliding_window` | tuning |
 | `OXE_DFLASH2_MODEL` | server/src/oxe_engine.rs, server/src/qwen4_engine.rs | path to a DFlash2 GGUF | default DFlash2 draft model path when `--draft-model` is omitted | option |
+| `OXE_DFLASH_NPU` | model/src/dflash_npu.rs | `auto` (default), `1`/`on`/`w8`/`q4k` (optional `:perop`/`:hold`), or `0`/`off` | Hexagon v73 HMX offload (`OXN_GF_SWIGLU` + fused QKV/O/fc) for DFlash2 / DSpark speculative drafters | experiment |
 | `OXE_DFLASH2_QUANT` | model/src/dflash.rs | `f16`, `q8`, `q4_k`, or `auto`; default `q8_0` | weight precision of the Qwen4 DFlash2 drafter projections | experiment |
 | `OXE_DFLASH2_ROPE` | model/src/dflash.rs | `neox` or `norm`; default `neox` | optional RoPE layout override for DFlash2 drafters | experiment |
 | `OXE_DFLASH2_TAP_FEATURE` | model/src/dflash.rs | `1` / `0`; default `1` | toggle hidden-tap projection mode in Qwen4 DFlash2 | experiment |
