@@ -5,6 +5,9 @@
 
 #[path = "qsa_exact_prune.rs"]
 pub mod qsa_exact_prune;
+#[path = "qsa_precision.rs"]
+pub mod qsa_precision;
+use qsa_precision::Keys;
 
 type Release<'a> = dyn FnMut(usize, &[SelectedPool]) + 'a;
 
@@ -91,6 +94,8 @@ pub enum ScanError {
     BranchCount,
     TopK,
     PoolCount,
+    NonFiniteKey,
+    Allocation,
 }
 
 /// Reusable scratch bounded by 8 widened rows, 16 queries and 2k candidates
@@ -98,6 +103,7 @@ pub enum ScanError {
 pub struct QsaSharedIndexScan {
     tile: Vec<Row>,
     lanes: Vec<Lane>,
+    refinement: qsa_precision::Refinement,
 }
 
 struct Lane {
@@ -148,6 +154,7 @@ impl Default for QsaSharedIndexScan {
         Self {
             tile: vec![[0.; D]; TILE],
             lanes: Vec::new(),
+            refinement: Default::default(),
         }
     }
 }
@@ -160,17 +167,24 @@ impl QsaSharedIndexScan {
         prefix: &[PoolKey],
         branches: &[Branch<'_>],
     ) -> Result<Traffic, ScanError> {
-        self.run(prefix, branches, None, MAX_BRANCHES, None)
+        self.run(
+            &Keys::Plain(prefix.into()),
+            branches,
+            None,
+            MAX_BRANCHES,
+            None,
+        )
     }
 
     fn run(
         &mut self,
-        prefix: &[PoolKey],
+        prefix: &Keys,
         branches: &[Branch<'_>],
         directory: Option<&[qsa_exact_prune::Envelope]>,
         limit: usize,
         release: Option<&mut Release<'_>>,
     ) -> Result<Traffic, ScanError> {
+        self.refinement.reset(prefix, &self.lanes);
         if !(1..=limit).contains(&branches.len()) {
             return Err(ScanError::BranchCount);
         }
@@ -210,7 +224,7 @@ impl QsaSharedIndexScan {
         if let Some(blocks) = directory {
             self.prune(prefix, blocks, &mut traffic, release);
         } else {
-            self.stream(prefix, 0, 0..branches.len(), &mut traffic);
+            self.exhaustive(prefix, &mut traffic);
         }
         for (b, branch) in branches.iter().enumerate() {
             if !suffix_first {
@@ -220,6 +234,7 @@ impl QsaSharedIndexScan {
             lane.reduce();
             lane.best.sort_unstable_by_key(|p| p.id);
         }
+        self.refinement.finish(prefix);
         Ok(traffic)
     }
 
