@@ -372,6 +372,41 @@ impl Carve {
     }
 }
 
+/// First strict maximum above -inf. The kernel returns index zero when
+/// no element qualifies, so callers still compare the value with their seed.
+#[inline]
+fn first_max(row: &[f32]) -> usize {
+    let n = i32::try_from(row.len()).expect("head slice exceeds kernel range");
+    assert!(n > 0);
+    // SAFETY: n is the nonzero number of contiguous readable floats.
+    unsafe { ffi::oxe_argmax_first(row.as_ptr(), n) as usize }
+}
+
+/// Merge consecutive head slices in vocabulary order. Only a new winner can
+/// require a second scan. Exclude its position, preserving the earlier id on
+/// equal logits (including signed zeros) and ignoring NaNs like the scalar loop.
+fn head_top2(row: &[f32], base: usize, best: &mut (f32, u32), second: &mut (f32, u32)) {
+    if row.is_empty() {
+        return;
+    }
+    let i = first_max(row);
+    let value = row[i];
+    if value > best.0 {
+        *second = *best;
+        *best = (value, (base + i) as u32);
+        for (start, part) in [(0, &row[..i]), (i + 1, &row[i + 1..])] {
+            if !part.is_empty() {
+                let j = first_max(part);
+                if part[j] > second.0 {
+                    *second = (part[j], (base + start + j) as u32);
+                }
+            }
+        }
+    } else if value > second.0 {
+        *second = (value, (base + i) as u32);
+    }
+}
+
 /// Activation scratch for both formats, quantised on demand from the current f32 vector.
 struct Acts {
     q8k: Vec<u8>,
@@ -6180,6 +6215,50 @@ impl<'a> Engine<'a> {
         ts.acts.invalidate();
     }
 
+    /// Only omit the normalized float row when every consumer reads Q8_K.
+    /// The optional NPU routes can consume float input even for packed weights.
+    fn only_q8k(&self, w: &WeightRef) -> bool {
+        #[cfg(feature = "f32-reference")]
+        if self.f32_reference.is_some() {
+            return false;
+        }
+        #[cfg(feature = "npu-prefill")]
+        if self.npu_prefill.is_some() {
+            return false;
+        }
+        self.trace.is_none() && !w.is_f32() && w.qtype().act() == ActType::Q8K
+    }
+
+    fn norm_q8k(&self, ts: &mut ThreadState, src: Option<&[f32]>, wid: Tid) {
+        ts.acts.invalidate();
+        // Reuse the otherwise dead normalized row for one scratch block.
+        ops::rms_norm_mul_q8k(
+            src.unwrap_or(&ts.xin),
+            self.w(wid).f32_slice(),
+            &mut ts.acts.q8k,
+            (&mut ts.xn[..QK_K]).try_into().unwrap(),
+            self.plan.desc.rms_eps,
+        );
+        ts.acts.ok[0] = true;
+    }
+
+    fn attn_norm(&self, tss: &mut [ThreadState], lt: &LayerTensors) {
+        let Mixer::Attention { q, k, v, gate, .. } = lt.mixer else {
+            unreachable!()
+        };
+        let fused = [q, k, v]
+            .into_iter()
+            .chain(gate)
+            .all(|id| self.only_q8k(self.w(id)));
+        for ts in tss {
+            if fused {
+                self.norm_q8k(ts, None, lt.attn_norm);
+            } else {
+                self.norm(ts, None, lt.attn_norm);
+            }
+        }
+    }
+
     /// out[0..rows.len()) = W[rows] . x for expert `e`; `act` must be x quantised for W's type
     /// (ignored for F32 weights, which use ggml_vec_dot_f32 on `x`).
     #[inline]
@@ -6830,9 +6909,7 @@ impl<'a> Engine<'a> {
         else {
             unreachable!()
         };
-        for ts in tss.iter_mut() {
-            self.norm(ts, None, lt.attn_norm);
-        }
+        self.attn_norm(tss, lt);
         if tid == 0 && self.trace.is_some() {
             self.tr("attn_norm", Some(l), d.n_embd, 0, &tss[0].xn.clone());
         }
@@ -6965,9 +7042,7 @@ impl<'a> Engine<'a> {
             unreachable!()
         };
         let gate_tid = gate.expect("AttnQkvRowSplit requires separate attn_gate");
-        for ts in tss.iter_mut() {
-            self.norm(ts, None, lt.attn_norm);
-        }
+        self.attn_norm(tss, lt);
         if tid == 0 && self.trace.is_some() {
             self.tr("attn_norm", Some(l), d.n_embd, 0, &tss[0].xn.clone());
         }
@@ -7679,17 +7754,13 @@ impl<'a> Engine<'a> {
                     }
                     for p in a.max(pos0)..b {
                         let i = p - pos0;
-                        ffi::oxe_dot_q8_tile(
-                            hd as i32,
+                        kv8::score_local(
+                            hd,
                             tss[ln0 + i].kq8[kvh * rb..].as_ptr(),
-                            rb as i64,
-                            1,
                             aq8_base.add((c0 + i * group) * rb),
-                            rb as i64,
-                            ((nl - i) * group) as i32,
+                            (nl - i) * group,
                             self.akq.ptr_at((c0 + i * group) * self.acs + p),
-                            1,
-                            self.acs as i64,
+                            self.acs,
                         );
                     }
                 }
@@ -8651,34 +8722,26 @@ impl<'a> Engine<'a> {
                                     continue;
                                 }
                                 let anc_ln = tr.anc[ln][k] as usize;
-                                ffi::oxe_dot_q8_tile(
-                                    hd as i32,
+                                kv8::score_local(
+                                    hd,
                                     tss[anc_ln].kq8[kvh * rb..].as_ptr(),
-                                    rb as i64,
-                                    1,
                                     aq8_base.add((c0 + ln * group) * rb),
-                                    rb as i64,
-                                    group as i32,
+                                    group,
                                     self.akq.ptr_at((c0 + ln * group) * self.acs + p),
-                                    1,
-                                    self.acs as i64,
+                                    self.acs,
                                 );
                             }
                         }
                     } else {
                         for p in a.max(pos0)..b {
                             let i = p - pos0;
-                            ffi::oxe_dot_q8_tile(
-                                hd as i32,
+                            kv8::score_local(
+                                hd,
                                 tss[i].kq8[kvh * rb..].as_ptr(),
-                                rb as i64,
-                                1,
                                 aq8_base.add((c0 + i * group) * rb),
-                                rb as i64,
-                                ((nl - i) * group) as i32,
+                                (nl - i) * group,
                                 self.akq.ptr_at((c0 + i * group) * self.acs + p),
-                                1,
-                                self.acs as i64,
+                                self.acs,
                             );
                         }
                     }
@@ -10824,10 +10887,16 @@ impl<'a> Engine<'a> {
     fn post_norm(&self, tss: &mut [ThreadState], l: usize, tid: usize) {
         let d = &self.plan.desc;
         let wid = self.layer(l).post_norm;
+        let fused = matches!(&self.layer(l).ffn, Ffn::Dense(f)
+            if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)));
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: x1 complete (mixer barrier); read-only until the next mixer phase.
             let x1 = unsafe { self.x1.at(ln, 0..d.n_embd) };
-            self.norm(ts, Some(x1), wid);
+            if fused {
+                self.norm_q8k(ts, Some(x1), wid);
+            } else {
+                self.norm(ts, Some(x1), wid);
+            }
         }
         if tid == 0 && self.trace.is_some() {
             self.tr("attn_post_norm", Some(l), d.n_embd, 0, &tss[0].xn.clone());
@@ -11159,6 +11228,17 @@ impl<'a> Engine<'a> {
     ) {
         let d = &self.plan.desc;
         let lane_off = run.lane_offset;
+        let draft = if mtp {
+            self.mtp.as_ref().and_then(|m| m.w.draft.as_ref())
+        } else {
+            None
+        };
+        let w = match draft {
+            Some(dh) => dh.w,
+            None => *self.w(self.plan.output),
+        };
+        // Thread zero still publishes the full normalized hidden state.
+        let fused = tid != 0 && self.only_q8k(&w);
         for (ln, ts) in tss.iter_mut().enumerate() {
             if only_mask_lanes && mask & (1 << ln) == 0 {
                 continue;
@@ -11168,7 +11248,11 @@ impl<'a> Engine<'a> {
                 ts.xin
                     .copy_from_slice(unsafe { self.x2.at(ln, 0..d.n_embd) });
             }
-            self.norm(ts, None, norm);
+            if fused {
+                self.norm_q8k(ts, None, norm);
+            } else {
+                self.norm(ts, None, norm);
+            }
             if tid == 0 {
                 // SAFETY: thread 0 writes h_nextn; read only between runs.
                 unsafe {
@@ -11181,15 +11265,6 @@ impl<'a> Engine<'a> {
         if tid == 0 && self.trace.is_some() && (!only_mask_lanes || mask & 1 != 0) {
             self.tr("result_norm", None, d.n_embd, 0, &tss[0].xn.clone());
         }
-        let draft = if mtp {
-            self.mtp.as_ref().and_then(|m| m.w.draft.as_ref())
-        } else {
-            None
-        };
-        let w = match draft {
-            Some(dh) => dh.w,
-            None => *self.w(self.plan.output),
-        };
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
         let mut best2 = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
         let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
@@ -11228,14 +11303,7 @@ impl<'a> Engine<'a> {
                     ts.xn.as_ptr(),
                     act,
                 );
-                for (i, &val) in out_slice.iter().enumerate() {
-                    if val > b.0 {
-                        *b2 = *b;
-                        *b = (val, (rows.start + i) as u32);
-                    } else if val > b2.0 {
-                        *b2 = (val, (rows.start + i) as u32);
-                    }
-                }
+                head_top2(out_slice, rows.start, b, b2);
                 if cand_parent_mask & (1u32 << ln) != 0 {
                     for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                         if par as usize == ln {
@@ -11252,15 +11320,7 @@ impl<'a> Engine<'a> {
                     let c = step.min(rows.end - r);
                     self.prof_w(&w, c);
                     self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
-                    for i in 0..c {
-                        let val = ts.tmp[i];
-                        if val > b.0 {
-                            *b2 = *b;
-                            *b = (val, (r + i) as u32);
-                        } else if val > b2.0 {
-                            *b2 = (val, (r + i) as u32);
-                        }
-                    }
+                    head_top2(&ts.tmp[..c], r, b, b2);
                     if cand_parent_mask & (1u32 << ln) != 0 {
                         for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                             if par as usize == ln && tok >= r && tok < r + c {
@@ -11354,14 +11414,7 @@ impl<'a> Engine<'a> {
                         let out_slice = unsafe { self.logits.at(ln + lane_off, rows.clone()) };
                         let b = &mut best[ln];
                         let b2 = &mut best2[ln];
-                        for (i, &val) in out_slice.iter().enumerate() {
-                            if val > b.0 {
-                                *b2 = *b;
-                                *b = (val, (rows.start + i) as u32);
-                            } else if val > b2.0 {
-                                *b2 = (val, (rows.start + i) as u32);
-                            }
-                        }
+                        head_top2(out_slice, rows.start, b, b2);
                         if cand_parent_mask & (1u32 << ln) != 0 {
                             for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                                 if par as usize == ln {
@@ -11451,15 +11504,7 @@ impl<'a> Engine<'a> {
                         let b2 = &mut best2[ln];
                         // first strict maximum above -inf in row order (NaN never wins): with the
                         // thread-ordered gather this is exactly the server's sampling::argmax
-                        for i in 0..c {
-                            let val = ts.tmp[i];
-                            if val > b.0 {
-                                *b2 = *b;
-                                *b = (val, (r + i) as u32);
-                            } else if val > b2.0 {
-                                *b2 = (val, (r + i) as u32);
-                            }
-                        }
+                        head_top2(&ts.tmp[..c], r, b, b2);
                         if cand_parent_mask & (1u32 << ln) != 0 {
                             for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                                 if par as usize == ln && tok >= r && tok < r + c {
@@ -11825,14 +11870,7 @@ impl<'a> Engine<'a> {
             }
             let b = &mut best[ln];
             let b2 = &mut best2[ln];
-            for (i, &val) in slice.iter().enumerate() {
-                if val > b.0 {
-                    *b2 = *b;
-                    *b = (val, (rows.start + i) as u32);
-                } else if val > b2.0 {
-                    *b2 = (val, (rows.start + i) as u32);
-                }
-            }
+            head_top2(slice, rows.start, b, b2);
             if cand_parent_mask & (1u32 << ln) != 0 {
                 for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                     if par as usize == ln {
@@ -12752,6 +12790,10 @@ mod w5c_tests {
     }
 
     fn write_nanbeige_mini_model(path: &Path, skip_loop_final_norm: bool) {
+        write_nanbeige_gqa(path, skip_loop_final_norm, 2, 4);
+    }
+
+    fn write_nanbeige_gqa(path: &Path, skip_loop_final_norm: bool, nkvh: u64, group: u64) {
         let mut w = GgufWriter {
             kv: vec![],
             n_kv: 0,
@@ -12760,8 +12802,7 @@ mod w5c_tests {
         let a = "nanbeige";
         let vocab = 64u64;
         let e = 256u64;
-        let nh = 8u64;
-        let nkvh = 2u64;
+        let nh = nkvh * group;
         let hd = 64u64;
         let aw = nh * hd;
         let kvw = nkvh * hd;
@@ -12843,6 +12884,103 @@ mod w5c_tests {
             trace: false,
             profile: false,
         }
+    }
+
+    #[test]
+    fn head_top2_matches_scalar_across_tiles() {
+        let check = |row: &[f32]| {
+            let empty = (f32::NEG_INFINITY, u32::MAX);
+            let (mut best, mut second) = (empty, empty);
+            for (i, &v) in row.iter().enumerate() {
+                if v > best.0 {
+                    second = best;
+                    best = (v, i as u32);
+                } else if v > second.0 {
+                    second = (v, i as u32);
+                }
+            }
+            let bits = |(v, i): (f32, u32)| (v.to_bits(), i);
+            for width in [15, 16, 257, row.len()] {
+                let (mut a, mut b) = (empty, empty);
+                for (i, part) in row.chunks(width).enumerate() {
+                    head_top2(part, i * width, &mut a, &mut b);
+                }
+                assert_eq!((bits(a), bits(b)), (bits(best), bits(second)));
+            }
+        };
+        let mut row = vec![f32::NEG_INFINITY; 152_065];
+        row[0] = f32::NAN;
+        check(&row);
+        for (i, x) in [
+            (256, -0.0),
+            (257, 0.0),
+            (152_064, 1.0),
+            (45, 1.0),
+            (1024, f32::INFINITY),
+            (1025, f32::INFINITY),
+        ] {
+            row[i] = x;
+            check(&row);
+        }
+    }
+
+    /// Run with --nocapture to compare every logit bit and greedy token across builds.
+    #[test]
+    fn wave2_engine_transcript() {
+        let dir = std::env::temp_dir().join(format!("oxe-wave2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["minicpm5", "nanbeige", "mha", "gqa3", "qwen35moe", "dense"] {
+            let path = dir.join(format!("{name}.gguf"));
+            match name {
+                "minicpm5" => crate::testkit::mini_minicpm5_model(&path),
+                "nanbeige" => write_nanbeige_mini_model(&path, false),
+                "mha" => write_nanbeige_gqa(&path, false, 4, 1),
+                "gqa3" => write_nanbeige_gqa(&path, false, 4, 3),
+                "qwen35moe" => crate::testkit::mini_model(&path),
+                _ => crate::testkit::mini_dense_model(&path),
+            }
+            let (plan, ws, pool) = load_test_parts(&path, 2);
+            for fused in [false, true] {
+                let mut eng = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type: Some(KvType::KV8),
+                    },
+                )
+                .unwrap();
+                eng.set_attn_fused(fused);
+                eng.set_attn_fused_min_kv(0, 0);
+                eng.attn_min_kv = 0;
+                let record = |token: u32, row: &[f32]| {
+                    assert!(row.iter().all(|v| v.is_finite()));
+                    let best = (0..row.len())
+                        .reduce(|i, j| if row[j] > row[i] { j } else { i })
+                        .unwrap();
+                    assert_eq!(token as usize, best);
+                    println!(
+                        "wave2 {name} {fused} {token} {:?}",
+                        row.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+                };
+                let mut tok = eng
+                    .prefill(&pool, &[3, 5, 7, 11, 13, 17, 19, 23, 29], 9)
+                    .unwrap();
+                record(tok, eng.logits());
+                for _ in 0..4 {
+                    tok = eng.step(&pool, tok);
+                    record(tok, eng.logits());
+                }
+                let tokens = eng.verify(&pool, &[tok, 7, 11, 13, 17, 19, 23, 29]);
+                for (lane, &token) in tokens[..8].iter().enumerate() {
+                    record(token, eng.logits_lane(lane));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
