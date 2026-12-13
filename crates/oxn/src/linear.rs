@@ -2179,7 +2179,12 @@ impl NpuCtx {
                 .weights
                 .iter()
                 .enumerate()
-                .position(|(wi, w)| align_up(sim[wi]) + len <= w.buf.len)
+                .filter_map(|(wi, w)| {
+                    let off = align_up(sim[wi]);
+                    w.buf.len.checked_sub(off + len).map(|slack| (slack, wi))
+                })
+                .min_by_key(|&(slack, wi)| (slack, wi))
+                .map(|(_, wi)| wi)
             {
                 Some(wi) => sim[wi] = align_up(sim[wi]) + len,
                 None => return false,
@@ -2280,6 +2285,7 @@ impl NpuCtx {
         if cand_sessions.is_empty() {
             return Ok(None);
         }
+        let ns = self.sess.len();
         let mut last_alloc_err: Option<String> = None;
         'session_try: for &session in &cand_sessions {
             let mut be = self.backend.lock().expect("npu backend");
@@ -2292,7 +2298,13 @@ impl NpuCtx {
             for &len in blob_lens {
                 let fit = sim_used
                     .iter()
-                    .position(|&(u, cap_len)| align_up(u) + len <= cap_len);
+                    .enumerate()
+                    .filter_map(|(wi, &(u, cap_len))| {
+                        let off = align_up(u);
+                        cap_len.checked_sub(off + len).map(|slack| (slack, wi))
+                    })
+                    .min_by_key(|&(slack, wi)| (slack, wi))
+                    .map(|(_, wi)| wi);
                 if let Some(wi) = fit {
                     sim_used[wi].0 = align_up(sim_used[wi].0) + len;
                     continue;
@@ -2314,7 +2326,13 @@ impl NpuCtx {
                 loop {
                     match be.be.alloc(session, slab) {
                         Ok(buf) => {
-                            s.weight_slab_bytes = slab;
+                            // On single-session (`ns == 1`), do not permanently latch slab size
+                            // below 64 MiB after a transient single-slab failure.
+                            s.weight_slab_bytes = if ns == 1 {
+                                slab.max((64 << 20).min(s.weight_slab_bytes))
+                            } else {
+                                slab
+                            };
                             got = Some(buf);
                             break;
                         }
@@ -2427,6 +2445,7 @@ impl NpuCtx {
         let mut workers_used = 0;
         let mut blobs = Vec::with_capacity(nchunks * parts.len());
         let mut chosen_session = cand_sessions[0];
+        let ns = self.sess.len();
         let mut last_alloc_err: Option<String> = None;
         'session_try: for &session in &cand_sessions {
             chosen_session = session;
@@ -2436,11 +2455,17 @@ impl NpuCtx {
             for c in 0..nchunks {
                 for &(ot0, nt) in &parts {
                     let len = nt * strip;
-                    // first fit over this session's weight buffers, else a new buffer
+                    // best fit over this session's weight buffers (reclaims slack pockets), else a new buffer
                     let fit = s
                         .weights
                         .iter()
-                        .position(|w| align_up(w.used) + len <= w.buf.len);
+                        .enumerate()
+                        .filter_map(|(i, w)| {
+                            let off = align_up(w.used);
+                            w.buf.len.checked_sub(off + len).map(|slack| (slack, i))
+                        })
+                        .min_by_key(|&(slack, i)| (slack, i))
+                        .map(|(_, i)| i);
                     let (wi, off) = match fit {
                         Some(i) => (i, align_up(s.weights[i].used)),
                         None => {
@@ -2463,7 +2488,13 @@ impl NpuCtx {
                             loop {
                                 match be.be.alloc(session, slab) {
                                     Ok(buf) => {
-                                        s.weight_slab_bytes = slab;
+                                        // On single-session (`ns == 1`), do not permanently latch
+                                        // slab size below 64 MiB after a transient single-slab failure.
+                                        s.weight_slab_bytes = if ns == 1 {
+                                            slab.max((64 << 20).min(s.weight_slab_bytes))
+                                        } else {
+                                            slab
+                                        };
                                         got = Some(buf);
                                         break;
                                     }
@@ -5411,5 +5442,132 @@ mod tests {
         let lx = leg_ctx.act_zero_pad(0, 0, t, k, k).unwrap();
         let lm = leg_ctx.act_zero_pad(0, 1, t, ff, ff).unwrap();
         assert!(leg_ctx.run_swiglu_and_down(&l_gu, &l_dn, &lx, &lm).is_err());
+    }
+
+    #[test]
+    fn v0518_best_fit_slab_packing_and_ns1_non_latching_slab_floor() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Best-fit slab packing: when slab 0 has larger free slack (e.g. 16 MiB free) and
+        //    slab 1 has tighter free slack (e.g. 4 MiB free), a 2 MiB blob MUST pick slab 1
+        //    instead of first-fit slab 0, leaving slab 0 contiguous for a later 12 MiB blob!
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::new(8 << 20, 1)),
+            NpuConfig {
+                budget_bytes: 512 << 20,
+                kc_max: 0,
+                max_blob_bytes: 32 << 20,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..emu_cfg(512 << 20, 1, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        // Pre-seed two 32 MiB weight slabs on session 0: slab 0 with 16 MiB free, slab 1 with 4 MiB free.
+        {
+            let mut be = ctx.backend.lock().unwrap();
+            let b0 = be.be.alloc(0, 32 << 20).unwrap();
+            let b1 = be.be.alloc(0, 32 << 20).unwrap();
+            ctx.sess[0].weights.push(WeightBuf {
+                buf: b0,
+                used: 16 << 20,
+            });
+            ctx.sess[0].weights.push(WeightBuf {
+                buf: b1,
+                used: 28 << 20,
+            });
+        }
+        let slot1 = ctx.sess[0].weights[1].buf.slot;
+        // Pack a small ~1 MiB W8 linear (`O=512, K=2048`): best-fit MUST choose slab 1 (`slot1`)!
+        let q8_small = vec![0u8; 512 * (2048 / 32) * 34];
+        let lin_small = ctx
+            .add_linear("bf_small", &q8_small, 512, 2048, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lin_small.blobs[0].slot, slot1,
+            "best-fit packing must choose tighter slab 1 to preserve slab 0's contiguous space"
+        );
+
+        // 2. Non-latching slab floor on `ns == 1`: a transient single-slab failure that forces
+        //    one slab down to `32 MiB` MUST NOT permanently latch `weight_slab_bytes < 64 MiB`!
+        struct TransientFailBackend {
+            inner: Emu,
+            allocs: Arc<Mutex<Vec<(usize, bool)>>>,
+            fail_once_128: bool,
+            fail_once_64: bool,
+        }
+        impl Backend for TransientFailBackend {
+            fn name(&self) -> &'static str {
+                "transient-fail"
+            }
+            fn sessions(&self) -> usize {
+                1
+            }
+            fn vtcm_bytes(&self) -> u32 {
+                self.inner.vtcm_bytes()
+            }
+            fn alloc(&mut self, s: usize, n: usize) -> Result<Buf, String> {
+                if n == (128 << 20) && self.fail_once_128 {
+                    self.fail_once_128 = false;
+                    self.allocs.lock().unwrap().push((n, false));
+                    return Err("transient 128M fail".into());
+                }
+                if n == (64 << 20) && self.fail_once_64 {
+                    self.fail_once_64 = false;
+                    self.allocs.lock().unwrap().push((n, false));
+                    return Err("transient 64M fail".into());
+                }
+                let b = self.inner.alloc(s, n)?;
+                if n >= (16 << 20) {
+                    self.allocs.lock().unwrap().push((n, true));
+                }
+                Ok(b)
+            }
+            fn gemm(&mut self, s: usize, a: &GemmArgs) -> Result<GemmStats, String> {
+                self.inner.gemm(s, a)
+            }
+        }
+        let allocs = Arc::new(Mutex::new(Vec::new()));
+        let be = TransientFailBackend {
+            inner: Emu::new(8 << 20, 1),
+            allocs: Arc::clone(&allocs),
+            fail_once_128: true,
+            fail_once_64: true,
+        };
+        let mut ctx2 = NpuCtx::new(
+            Box::new(be),
+            NpuConfig {
+                budget_bytes: 512 << 20,
+                kc_max: 0,
+                max_blob_bytes: 128 << 20,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..emu_cfg(512 << 20, 1, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        // First linear forces transient step-down 128M (fail) -> 64M (fail) -> 32M (ok).
+        let q8_big = vec![0u8; 2048 * (8192 / 32) * 34]; // ~16.5 MiB packed W8
+        let _ = ctx2
+            .add_linear("t1", &q8_big, 2048, 8192, None)
+            .unwrap()
+            .unwrap();
+        // Second linear overflows the 32 MiB slab -> must retry `64 MiB` (NOT stay latched at 32 MiB)!
+        let _ = ctx2
+            .add_linear("t2", &q8_big, 2048, 8192, None)
+            .unwrap()
+            .unwrap();
+        let log = allocs.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                (128 << 20, false),
+                (64 << 20, false),
+                (32 << 20, true),
+                (64 << 20, true),
+            ],
+            "ns==1 must not permanently latch weight_slab_bytes below 64 MiB after transient failure"
+        );
     }
 }

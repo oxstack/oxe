@@ -137,9 +137,10 @@ fn pick_w8a8_k_blk(
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 const MAX_PD_BYTES: usize = 7usize << 29;
 
-/// Safe per-PD cap when carving out the zero-copy hot-expert `rpcmem` tier (3.00 GiB = 3072 MiB,
-/// leaving 512 MiB safety headroom under `MAX_PD_BYTES` = 3.50 GiB).
-pub const HOT_TIER_PD_CAP: usize = 3072 << 20;
+/// Safe per-PD cap when carving out the zero-copy hot-expert `rpcmem` tier (3.375 GiB = 3456 MiB,
+/// leaving 128 MiB safety headroom under `MAX_PD_BYTES` = 3.50 GiB; hardware PDs with tighter
+/// IOVA ceilings such as Purwa 850–900 MiB/PD stop cleanly on the first refused slab).
+pub const HOT_TIER_PD_CAP: usize = 3456 << 20;
 
 /// Maximum single hot-expert `rpcmem` slab size (128 MiB, matching the proven dense slab size
 /// so `fastrpc_mmap` never rejects oversized buffers on Snapdragon X Linux).
@@ -187,46 +188,63 @@ pub const QWEN4_NPU_MOE_D_BYTES: usize = 64 << 10;
 #[cfg(test)]
 const QWEN4_NPU_HC_OUT_HALF_BYTES: usize = QWEN4_NPU_ACT_BYTES / 4;
 
-/// Per-session activation staging size (`32 MiB` for `ns == 1`, `16 MiB` for `ns > 1`).
+/// Per-session activation staging size (`32 MiB` for `ns <= 2`, `16 MiB` for `ns > 2`).
 #[inline]
 pub const fn qwen4_npu_act_bytes(n_sessions: usize) -> usize {
-    if n_sessions > 1 {
+    if n_sessions > 2 {
         QWEN4_NPU_MULTI_ACT_BYTES
     } else {
         QWEN4_NPU_ACT_BYTES
     }
 }
 
-/// Per-session output staging size (`64 MiB` for `ns == 1`, `32 MiB` for `ns > 1`).
+/// Per-session output staging size (`64 MiB` for `ns <= 2`, `32 MiB` for `ns > 2`).
 #[inline]
 pub const fn qwen4_npu_out_bytes(n_sessions: usize) -> usize {
-    if n_sessions > 1 {
+    if n_sessions > 2 {
         QWEN4_NPU_MULTI_OUT_BYTES
     } else {
         QWEN4_NPU_OUT_BYTES
     }
 }
 
-/// Per-half size of `OXN_HC_F_OUT_ACT` cache (`8 MiB` for `ns == 1`, `4 MiB` for `ns > 1`).
+/// Slab-aware `(act_bytes, out_bytes)` staging pair for a `(n_sessions, max_blob_bytes)` attempt:
+/// - `ns <= 2` with `max_blob_bytes >= 64 MiB` (`(1, 128M)`, `(2, 128M)`, `(2, 64M)`, `(1, 64M)`):
+///   full `(32 MiB, 64 MiB)` staging so `T = 2048` never shatters into `2 × 1024` chunks and
+///   `hc_out_buf` (`8 MiB/half`) stays zero-repack up to `T = 2048`.
+/// - `ns > 2` (3/4-PD Purwa) or `max_blob_bytes < 64 MiB` (`32 MiB`-capped CMA):
+///   compact `(16 MiB, 32 MiB)` staging so `out` never exceeds the `32 MiB` slab ceiling.
+#[inline]
+pub const fn qwen4_npu_staging_bytes(n_sessions: usize, max_blob_bytes: usize) -> (usize, usize) {
+    if n_sessions <= 2 && max_blob_bytes >= (64 << 20) {
+        (QWEN4_NPU_ACT_BYTES, QWEN4_NPU_OUT_BYTES)
+    } else {
+        (QWEN4_NPU_MULTI_ACT_BYTES, QWEN4_NPU_MULTI_OUT_BYTES)
+    }
+}
+
+/// Per-half size of `OXN_HC_F_OUT_ACT` cache (`8 MiB` for `ns <= 2`, `4 MiB` for `ns > 2`).
 #[inline]
 pub const fn qwen4_npu_hc_out_half_bytes(n_sessions: usize) -> usize {
     qwen4_npu_act_bytes(n_sessions) / 4
 }
 
 /// Default CDSP `(n_sessions, max_blob_bytes)` auto-expansion plan:
-/// tries single-session with stepping slab sizes `128 -> 64 -> 32 MiB` first (eliminating
-/// unnecessary jumps from `(1, 128M)` straight to `(4, 32M)` when a PD has a smaller CMA/IOVA
-/// contiguous slab cap!), then `2` sessions (`32 MiB` slabs, `20L/PD`, upgraded `x=16, y=16, w=64 MiB`
-/// MoE staging), then `4` sessions (`10L/PD`, `x=16, y=16, w=32 MiB`), and finally `3` sessions
-/// (`13/14/13` split) if opening a 4th CDSP session fails.
+/// tries single-session `(1, 128M)` first, then 2-session `(2, 128M)` and `(2, 64M)` right after
+/// (only `17–19 / 32` slots/PD after dense+staging with `13–15` free slots/PD, single HMX lease
+/// switch, and full `act=32M` / `out=64M` staging so `T = 2048` never shatters into `2 × 1024`),
+/// before falling back to `(1, 64M)` / `(1, 32M)` / `(2, 32M)` / `(4, 32M)` / `(3, 32M)`.
 /// Every attempt enforces `oxn::MAX_SLOTS` via [`BoundedBackend`].
 #[inline]
 pub fn default_device_session_slab_plan(explicit_sess: Option<usize>) -> Vec<(usize, usize)> {
     match explicit_sess {
         Some(1) => vec![(1, 128 << 20), (1, 64 << 20), (1, 32 << 20)],
+        Some(2) => vec![(2, 128 << 20), (2, 64 << 20), (2, 32 << 20)],
         Some(n) => vec![(n, 32 << 20)],
         None => vec![
             (1, 128 << 20),
+            (2, 128 << 20),
+            (2, 64 << 20),
             (1, 64 << 20),
             (1, 32 << 20),
             (2, 32 << 20),
@@ -241,7 +259,7 @@ pub fn default_device_session_slab_plan(explicit_sess: Option<usize>) -> Vec<(us
 pub fn default_device_session_plan(explicit_sess: Option<usize>) -> Vec<usize> {
     let mut out = Vec::new();
     for (ns, _) in default_device_session_slab_plan(explicit_sess) {
-        if out.last().copied() != Some(ns) {
+        if !out.contains(&ns) {
             out.push(ns);
         }
     }
@@ -1733,6 +1751,13 @@ impl Qwen4NpuPrefill {
                             pack_threads,
                             slab_bytes,
                         )?;
+                        let has_fallback = plan.last() != Some(&(nsess, slab_bytes));
+                        if has_fallback && npu.has_slot_starved_staging() {
+                            return Err(format!(
+                                "qwen4-npu: exceeded {}-slot per-PD FastRPC table (insufficient slots for MoE/batch staging)",
+                                oxn::MAX_SLOTS
+                            ));
+                        }
                         if nsess > 1 || slab_bytes != (128 << 20) {
                             eprintln!(
                                 "qwen4-npu: active across {nsess} CDSP session(s) ({} MiB slabs, {:.2} GiB placed — no reboot needed)",
@@ -1750,8 +1775,27 @@ impl Qwen4NpuPrefill {
         }
     }
 
+    /// True when the active session layout exhausted FastRPC slots so badly that expected MoE
+    /// staging or the reserved `OXN_OP_BATCH` slot could not fit (e.g. `W8A8` stepping down from
+    /// `128 -> 64 MiB` inside 1 PD and landing at `31/32` slots -> dense-only NPU).
+    fn has_slot_starved_staging(&self) -> bool {
+        let moe_env_on = std::env::var("OXE_NPU_MOE")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let moe_expected = moe_env_on
+            && self
+                .ctx
+                .lock()
+                .map(|c| c.supports_moe_ffn())
+                .unwrap_or(false);
+        let moe_missing = moe_expected && self.moe.iter().any(Option::is_none);
+        let batch_starved = self.batch_supported
+            && (0..self.moe.len()).any(|s| self.pd_usage.used_slots(s) >= oxn::MAX_SLOTS);
+        moe_missing || batch_starved
+    }
+
     /// Execute the `(n_sessions, max_blob_bytes)` auto-expansion plan
-    /// (`[(1, 128M), (1, 64M), (1, 32M), (2, 32M), (4, 32M), (3, 32M)]` by default):
+    /// (`[(1, 128M), (2, 128M), (2, 64M), (1, 64M), (1, 32M), (2, 32M), (4, 32M), (3, 32M)]` by default):
     /// - On `nsess == 1`: if opening the single device fails (no DSP), returns immediately;
     ///   if weight placement exhausts the single-PD window or `oxn::MAX_SLOTS`, advances to the
     ///   next `(nsess, slab_bytes)` entry.
@@ -1852,8 +1896,7 @@ impl Qwen4NpuPrefill {
             usage: Arc::clone(&pd_usage),
         });
         let max_blob_bytes = max_blob_bytes.min(oxn::MAX_SLOT_BYTES);
-        let act_bytes = qwen4_npu_act_bytes(ns);
-        let out_bytes = qwen4_npu_out_bytes(ns);
+        let (act_bytes, out_bytes) = qwen4_npu_staging_bytes(ns, max_blob_bytes);
         let mut ctx = NpuCtx::new(
             bounded,
             NpuConfig {
@@ -2358,7 +2401,7 @@ impl Qwen4NpuPrefill {
             .map(|v| v != "0")
             .unwrap_or(true);
         let hc_out_act_cap = hc_out_act_env && ctx.supports_hc_out_act();
-        let hc_out_half_bytes = qwen4_npu_hc_out_half_bytes(ns);
+        let hc_out_half_bytes = act_bytes / 4;
         let hc_out_buf: Vec<Option<oxn::Buf>> = if hc_out_act_cap && hc_pre_gated_supported {
             (0..ctx.sessions())
                 .map(|s| ctx.alloc_aux_buf(s, 2 * hc_out_half_bytes).ok())
@@ -3121,7 +3164,7 @@ impl Qwen4NpuPrefill {
     }
 
     /// Allocate FastRPC-mapped `rpcmem` slabs for the zero-copy hot-expert tier across all layers
-    /// within `HOT_TIER_PD_CAP` (3.34 GiB) and remaining FastRPC slots. Returns `Ok(Vec::new())` if
+    /// within `HOT_TIER_PD_CAP` (3.375 GiB) and remaining FastRPC slots. Returns `Ok(Vec::new())` if
     /// the skeleton lacks `MOE_F_PER_EXPERT_WSLOT` or no hot slots fit within the PD cap.
     pub fn alloc_moe_hot_tier(
         &self,
@@ -3154,7 +3197,7 @@ impl Qwen4NpuPrefill {
             return Ok(Vec::new());
         }
         let pd_cap = pd_cap.min(MAX_PD_BYTES);
-        let eff_max_slab = if ns > 1 {
+        let eff_max_slab = if ns > 2 {
             max_slab_bytes.min(32 << 20)
         } else {
             max_slab_bytes
@@ -7564,7 +7607,7 @@ mod tests {
         let lut4_layers = vec![1_720_320usize; 40];
         // Dense W8 (15 slabs = 1920 MiB) + act/out (256 MiB) + MoE staging (176 MiB) = 2352 MiB, 22 slots used.
         let used_bytes = (256 + 1920 + 176) << 20;
-        let avail_bytes = HOT_TIER_PD_CAP - used_bytes; // 720 MiB
+        let avail_bytes = HOT_TIER_PD_CAP - used_bytes; // 1104 MiB under 3456 MiB cap
         let avail_slots = oxn::MAX_SLOTS - 22; // 10 slots
         let (hot_n, slabs) = plan_hot_slabs(
             &lut4_layers,
@@ -7573,7 +7616,7 @@ mod tests {
             avail_slots,
             MAX_HOT_SLAB_BYTES,
         );
-        assert_eq!(hot_n, 10);
+        assert_eq!(hot_n, 16);
         assert!(slabs.len() <= avail_slots);
         let total: usize = slabs.iter().map(|&(_, _, b)| b).sum();
         assert_eq!(total, hot_n * 40 * 1_720_320);
@@ -7592,9 +7635,9 @@ mod tests {
         assert_eq!(cursor, 40);
 
         // With trimmed 128 MiB act/out staging (32+32+64 MiB), +128 MiB PD headroom grows
-        // the zero-copy hot-expert tier by +2 slots/layer (10 -> 12, +80 hot experts across 40 layers).
+        // the zero-copy hot-expert tier by +2 slots/layer (16 -> 18, +80 hot experts across 40 layers).
         let used_bytes_trimmed = (128 + 1920 + 176) << 20;
-        let avail_bytes_trimmed = HOT_TIER_PD_CAP - used_bytes_trimmed; // 848 MiB
+        let avail_bytes_trimmed = HOT_TIER_PD_CAP - used_bytes_trimmed; // 1232 MiB
         let (hot_trimmed, slabs_trimmed) = plan_hot_slabs(
             &lut4_layers,
             256,
@@ -7602,7 +7645,7 @@ mod tests {
             avail_slots,
             MAX_HOT_SLAB_BYTES,
         );
-        assert_eq!(hot_trimmed, 12);
+        assert_eq!(hot_trimmed, 18);
         let total_trimmed: usize = slabs_trimmed.iter().map(|&(_, _, b)| b).sum();
         assert_eq!(total_trimmed, hot_trimmed * 40 * 1_720_320);
         assert!(used_bytes_trimmed + total_trimmed <= HOT_TIER_PD_CAP);
@@ -10382,6 +10425,8 @@ mod tests {
             default_device_session_slab_plan(None),
             vec![
                 (1, 128 << 20),
+                (2, 128 << 20),
+                (2, 64 << 20),
                 (1, 64 << 20),
                 (1, 32 << 20),
                 (2, 32 << 20),
@@ -10395,7 +10440,7 @@ mod tests {
         );
         assert_eq!(
             default_device_session_slab_plan(Some(2)),
-            vec![(2, 32 << 20)]
+            vec![(2, 128 << 20), (2, 64 << 20), (2, 32 << 20)]
         );
         assert_eq!(
             default_device_session_slab_plan(Some(3)),
@@ -10409,7 +10454,7 @@ mod tests {
         assert_eq!(default_device_session_plan(Some(3)), vec![3]);
         assert_eq!(default_device_session_plan(Some(4)), vec![4]);
 
-        // Case 1: (1, 128M) hits fastrpc_mmap cap -> steps down to (1, 64M) -> succeeds on 1 session!
+        // Case 1: 128 MiB slabs fail fastrpc_mmap -> skips (1, 128M) & (2, 128M), lands on (2, 64M)!
         let mut tried = Vec::new();
         let res_64 = Qwen4NpuPrefill::open_with_session_slab_plan(
             &default_device_session_slab_plan(None),
@@ -10423,22 +10468,20 @@ mod tests {
                 }
             },
         );
-        assert_eq!(res_64.unwrap(), (1, 64 << 20));
-        assert_eq!(tried, vec![(1, 128 << 20), (1, 64 << 20)]);
+        assert_eq!(res_64.unwrap(), (2, 64 << 20));
+        assert_eq!(tried, vec![(1, 128 << 20), (2, 128 << 20), (2, 64 << 20)]);
 
-        // Case 2: (1, 128M)/(1, 64M) hit mmap cap, (1, 32M) hits FastRPC MAX_SLOTS -> expands to (2, 32M)!
+        // Case 2: 128M & 64M hit mmap cap, (1, 32M) hits FastRPC MAX_SLOTS -> expands to (2, 32M)!
         let mut tried2 = Vec::new();
         let res_2 = Qwen4NpuPrefill::open_with_session_slab_plan(
             &default_device_session_slab_plan(None),
             |ns| Ok(Box::new(oxn::emu::Emu::new(8 << 20, ns))),
             |ns, slab, _be| {
                 tried2.push((ns, slab));
-                if ns == 1 {
-                    if slab == (32 << 20) {
-                        Err("qwen4-npu: exceeded 32-slot per-PD FastRPC table".into())
-                    } else {
-                        Err("fastrpc_mmap ENOMEM on 1-sess PD".into())
-                    }
+                if slab >= (64 << 20) {
+                    Err("fastrpc_mmap ENOMEM on >=64 MiB slab".into())
+                } else if ns == 1 {
+                    Err("qwen4-npu: exceeded 32-slot per-PD FastRPC table".into())
                 } else {
                     Ok((ns, slab))
                 }
@@ -10447,7 +10490,14 @@ mod tests {
         assert_eq!(res_2.unwrap(), (2, 32 << 20));
         assert_eq!(
             tried2,
-            vec![(1, 128 << 20), (1, 64 << 20), (1, 32 << 20), (2, 32 << 20)]
+            vec![
+                (1, 128 << 20),
+                (2, 128 << 20),
+                (2, 64 << 20),
+                (1, 64 << 20),
+                (1, 32 << 20),
+                (2, 32 << 20),
+            ]
         );
 
         // Case 3: ns=1..2 hit cap, opening 4 CDSP sessions fails -> cleanly falls back to (3, 32M)!
@@ -10471,7 +10521,7 @@ mod tests {
             },
         );
         assert_eq!(res3.unwrap(), 3);
-        assert_eq!(opened3, vec![1, 1, 1, 2, 4, 3]);
+        assert_eq!(opened3, vec![1, 2, 2, 1, 1, 2, 4, 3]);
 
         // Case 4: opening ns=1 fails (no DSP) -> fails immediately without probing further entries.
         let mut opened4 = Vec::new();
@@ -12281,5 +12331,182 @@ mod tests {
 
         let _ = std::fs::remove_file(&gguf_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn v0518_device_session_slab_plan_2pd_128m_64m_and_full_staging() {
+        let plan = default_device_session_slab_plan(None);
+        let pos_1_128 = plan
+            .iter()
+            .position(|&p| p == (1, 128 << 20))
+            .expect("(1, 128M) missing");
+        let pos_2_128 = plan
+            .iter()
+            .position(|&p| p == (2, 128 << 20))
+            .expect("(2, 128M) missing");
+        let pos_2_64 = plan
+            .iter()
+            .position(|&p| p == (2, 64 << 20))
+            .expect("(2, 64M) missing");
+        let pos_1_64 = plan
+            .iter()
+            .position(|&p| p == (1, 64 << 20))
+            .expect("(1, 64M) missing");
+        let pos_4_32 = plan
+            .iter()
+            .position(|&p| p == (4, 32 << 20))
+            .expect("(4, 32M) missing");
+        assert_eq!(pos_1_128, 0);
+        assert_eq!(pos_2_128, 1);
+        assert_eq!(pos_2_64, 2);
+        assert!(pos_2_64 < pos_1_64 && pos_2_64 < pos_4_32);
+
+        // 2-PD with >=64 MiB slabs gets full 32M/64M staging so T=2048 never chunks into 2x1024.
+        assert_eq!(
+            qwen4_npu_staging_bytes(1, 128 << 20),
+            (QWEN4_NPU_ACT_BYTES, QWEN4_NPU_OUT_BYTES)
+        );
+        assert_eq!(
+            qwen4_npu_staging_bytes(2, 128 << 20),
+            (QWEN4_NPU_ACT_BYTES, QWEN4_NPU_OUT_BYTES)
+        );
+        assert_eq!(
+            qwen4_npu_staging_bytes(2, 64 << 20),
+            (QWEN4_NPU_ACT_BYTES, QWEN4_NPU_OUT_BYTES)
+        );
+        // 32 MiB-capped slabs and 3/4-PD Purwa keep compact 16M/32M staging.
+        assert_eq!(
+            qwen4_npu_staging_bytes(2, 32 << 20),
+            (QWEN4_NPU_MULTI_ACT_BYTES, QWEN4_NPU_MULTI_OUT_BYTES)
+        );
+        assert_eq!(
+            qwen4_npu_staging_bytes(4, 32 << 20),
+            (QWEN4_NPU_MULTI_ACT_BYTES, QWEN4_NPU_MULTI_OUT_BYTES)
+        );
+        // HOT_TIER_PD_CAP raised to 3456 MiB, strictly below MAX_PD_BYTES (3584 MiB).
+        assert_eq!(HOT_TIER_PD_CAP, 3456 << 20);
+        assert!(HOT_TIER_PD_CAP < MAX_PD_BYTES);
+    }
+
+    #[test]
+    fn v0518_qwen4_w8a8_fits_1pd_128m_and_2pd_64m_within_max_slots() {
+        // Exact 40-layer + blk.40 MTP Qwen4-35B-A3B dense weight geometry (same order as
+        // `candidate_priority` in `Qwen4NpuPrefill::open_with_mtp`).
+        let mut specs: Vec<(i32, usize, usize, u8, bool)> = Vec::new();
+        for i in 0..40i32 {
+            // (layer, k, o, prio, keep_w8_for_hc)
+            specs.push((i, 8192, 256, 2, true)); // hc_attn_down
+            specs.push((i, 256, 8192, 2, true)); // hc_attn_up
+            specs.push((i, 8192, 256, 2, true)); // hc_ffn_down
+            specs.push((i, 256, 8192, 2, true)); // hc_ffn_up
+            specs.push((i, 2048, 1024, 1, false)); // ffn_gate_up_shexp.fused
+            specs.push((i, 512, 2048, 3, false)); // ffn_down_shexp
+            if i % 4 == 3 {
+                specs.push((i, 2048, 8192, 0, false)); // attn_q
+                specs.push((i, 2048, 1664, 2, false)); // attn_kv_index_qk.fused
+                specs.push((i, 4096, 2048, 0, false)); // attn_output
+            } else {
+                specs.push((i, 2048, 12288, 0, false)); // attn_qkv_gate.fused
+                specs.push((i, 4096, 2048, 0, false)); // ssm_out
+            }
+            if i == 1 {
+                specs.push((i, 2048, 8192, 0, false)); // ple_key
+            }
+        }
+        // blk.40 MTP catch-up projections
+        specs.push((40, 4096, 2048, 0, false)); // eh_proj
+        specs.push((40, 8192, 256, 2, true)); // hc_attn_down
+        specs.push((40, 256, 8192, 2, true)); // hc_attn_up
+        specs.push((40, 2048, 512, 2, false)); // attn_k
+        specs.push((40, 2048, 512, 2, false)); // attn_v
+        specs.sort_by_key(|s| s.3);
+
+        let sim = |ns: usize, slab_bytes: usize, w8a8: bool| -> (usize, Vec<usize>) {
+            let mut slabs: Vec<Vec<usize>> = vec![Vec::new(); ns];
+            let mut total_bytes = 0usize;
+            for &(layer, k, o, _, keep_w8) in &specs {
+                let s = contiguous_layer_session(layer, 40, ns);
+                let fmt = if w8a8 && !keep_w8 && k % 512 == 0 {
+                    oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk: 512,
+                        fwht64: true,
+                        two_pass: false,
+                    }
+                } else {
+                    oxn::wfmt::DenseWFmt::W8
+                };
+                let bytes = (o / 32) * fmt.strip_bytes(k);
+                total_bytes += bytes;
+                if let Some(u) = slabs[s]
+                    .iter_mut()
+                    .find(|u| ((**u + 127) & !127) + bytes <= slab_bytes)
+                {
+                    *u = ((*u + 127) & !127) + bytes;
+                } else {
+                    slabs[s].push(bytes);
+                }
+            }
+            // Add the 3 NpuCtx staging slots (a0, a1, out) per session.
+            let used_slots: Vec<usize> = slabs.iter().map(|v| v.len() + 3).collect();
+            (total_bytes, used_slots)
+        };
+
+        let (w8_bytes, w8_1pd) = sim(1, 128 << 20, false);
+        let (w8a8_bytes, w8a8_1pd) = sim(1, 128 << 20, true);
+        assert!(
+            w8a8_bytes < w8_bytes,
+            "W8A8 dense weights ({w8a8_bytes} B) must be smaller than W8 ({w8_bytes} B)"
+        );
+        // 1-PD (1, 128M): W8A8 uses 17 slots (14 weight + 3 staging) and <=24/32 with all aux
+        // staging (+7: hc_out + 4 MoE + attn_kv + batch_cmd), strictly <= W8 (19 / 26 slots)!
+        assert!(
+            w8a8_1pd[0] <= w8_1pd[0] && w8a8_1pd[0] + 7 <= oxn::MAX_SLOTS,
+            "W8A8 1-PD (1, 128M) must fit cleanly with full staging: w8a8={w8a8_1pd:?}, w8={w8_1pd:?}"
+        );
+        assert!(
+            oxn::MAX_SLOTS - (w8a8_1pd[0] + 7) >= 8,
+            "W8A8 1-PD (1, 128M) should leave >=8 free slots for hot experts, got {}",
+            oxn::MAX_SLOTS - (w8a8_1pd[0] + 7)
+        );
+
+        // 2-PD (2, 64M): BOTH W8A8 (17/32) and W8 (19/32) leave 13..15 free slots/PD before aux
+        // staging (6..8 free slots/PD AFTER hc_out + 4 MoE + attn_kv + batch_cmd)!
+        let (_, w8a8_2pd_64) = sim(2, 64 << 20, true);
+        let (_, w8_2pd_64) = sim(2, 64 << 20, false);
+        for (label, slots) in [("W8A8", &w8a8_2pd_64), ("W8", &w8_2pd_64)] {
+            for (s, &used) in slots.iter().enumerate() {
+                assert!(
+                    used <= 19 && used + 7 <= oxn::MAX_SLOTS,
+                    "{label} (2, 64M) PD{s} used {used} dense+act/out slots (expected <=19, +7 <= 32)"
+                );
+                assert!(
+                    oxn::MAX_SLOTS - (used + 7) >= 6,
+                    "{label} (2, 64M) PD{s} must leave >=6 free hot-tier slots after full staging"
+                );
+            }
+        }
+
+        // Verify why the old (1, 64M) order was a silent trap for W8A8: 28 weight + 3 staging = 31/32
+        // slots leaves ZERO room for MoE staging (+4), whereas (2, 64M) sits ahead of it now!
+        let (_, w8a8_1pd_64) = sim(1, 64 << 20, true);
+        assert!(
+            w8a8_1pd_64[0] + 4 > oxn::MAX_SLOTS,
+            "W8A8 (1, 64M) uses {} slots (starving 4-slot MoE staging)",
+            w8a8_1pd_64[0]
+        );
+
+        // Verify 2-PD hot-tier allocation uses >32 MiB slabs and benefits from HOT_TIER_PD_CAP=3456M.
+        let w4a8_slot = 1_597_440usize;
+        let layer_slots = vec![w4a8_slot; 40];
+        let (npu_2pd, _) = make_sim_multi_sess_npu(&[1137, 1137], &[23, 23], 3456);
+        let hot_2pd = npu_2pd.alloc_moe_hot_tier(&layer_slots, 256).unwrap();
+        assert_eq!(hot_2pd.len(), 40);
+        // 8 free slots * 128 MiB = 1024 MiB/PD -> >=32 W4A8 hot slots/layer (vs <=8 if capped at 32M)!
+        assert!(
+            hot_2pd[0].slots >= 30 && hot_2pd[20].slots >= 30,
+            "2-PD hot tier should use 128/64 MiB slabs for >=30 slots/layer, got [{}, {}]",
+            hot_2pd[0].slots,
+            hot_2pd[20].slots
+        );
     }
 }

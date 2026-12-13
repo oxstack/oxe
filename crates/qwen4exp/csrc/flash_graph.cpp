@@ -203,6 +203,17 @@ constexpr int FG_GRAPH_SLOTS = 25;
 
 struct fg_ctx;
 
+struct Qwen4BucketSlice {
+    int32_t lane;
+    int32_t start;
+    int32_t len;
+};
+
+struct Qwen4LaneBucket {
+    int32_t start;
+    int32_t len;
+};
+
 struct Qwen4AttnShared {
     FuseBarrier bar;
     int64_t n_active[FG_GRAPH_SLOTS];
@@ -216,6 +227,18 @@ struct Qwen4AttnShared {
     std::vector<uint32_t> u_seen;
     std::vector<int32_t> u_pos;
     std::vector<uint32_t> u_mask;
+    // Compact non-empty position-aligned (`logical_pos >> 8`) bucket descriptors.
+    std::vector<int32_t> u_b_start;
+    std::vector<int32_t> u_b_end;
+    std::vector<uint32_t> u_b_mask;
+    std::vector<int32_t> u_b_slot;
+    static constexpr int32_t MAX_WAVE_TB = 256; // Hard <= 4.0 MiB part_O cap at 16 heads x HEAD_D=256
+    std::vector<Qwen4BucketSlice> blk_slices;
+    std::vector<float> run_M;
+    std::vector<float> run_S;
+    int32_t lane_slot_off[FG_GRAPH_SLOTS + 1] = {};
+    int32_t lane_nb[FG_GRAPH_SLOTS] = {};
+    int32_t wave_b_end = 0;
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     alignas(64) float16_t u_qh[FG_GRAPH_SLOTS][16][HEAD_D];
     alignas(64) float u_qd[FG_GRAPH_SLOTS][16][HEAD_D / 32];
@@ -223,6 +246,9 @@ struct Qwen4AttnShared {
     // Tree verify extra tail cells per token (pre-p0 partial pool + node t's ancestor chain).
     const fg_ctx * ctx = nullptr;
     bool tree_active = false;
+    uint32_t tree_p0 = 0;
+    int32_t tree_n = 0;
+    int32_t tree_depth[FG_GRAPH_SLOTS] = {};
     uint32_t tree_pre_start = 0;
     int32_t tree_tail_cnt[FG_GRAPH_SLOTS] = {};
     int32_t tree_tail[FG_GRAPH_SLOTS][KPOOL + FG_GRAPH_SLOTS] = {};
@@ -1161,9 +1187,12 @@ static inline void qwen4_attn_block_gqa(
                     acc03 = vfmaq_f32(acc03, sum03, vmulq_n_f32(vld1q_f32(&qd[blk_i][0]), dk));
                     acc47 = vfmaq_f32(acc47, sum47, vmulq_n_f32(vld1q_f32(&qd[blk_i][4]), dk));
                 }
-                const float b = bias ? bias[j] : 0.0f;
-                const float32x4_t s03 = vfmaq_n_f32(vdupq_n_f32(b), acc03, scale);
-                const float32x4_t s47 = vfmaq_n_f32(vdupq_n_f32(b), acc47, scale);
+                const float32x4_t s03 = (bias && bias[j] != 0.0f)
+                    ? vfmaq_n_f32(vdupq_n_f32(bias[j]), acc03, scale)
+                    : vmulq_n_f32(acc03, scale);
+                const float32x4_t s47 = (bias && bias[j] != 0.0f)
+                    ? vfmaq_n_f32(vdupq_n_f32(bias[j]), acc47, scale)
+                    : vmulq_n_f32(acc47, scale);
                 float s[8];
                 vst1q_f32(s + 0, s03);
                 vst1q_f32(s + 4, s47);
@@ -2793,6 +2822,119 @@ static void fg_vk_qsa_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
+// Map a KV cell index to its logical token position so `logical_pos >> 8` bucket boundaries are
+// 100% identical across Plain T=1, Linear Verify T=2..25, Branching Tree Verify (where sibling nodes
+// occupy physical slots `p0 + node` past a 256-boundary while sharing logical depth `p0 + depth[node]`),
+// and NVMe-paged QSA (where compact gathered cells `0..n_uniq-1` map back to `paged_u_pos[cell]`).
+static inline int64_t qwen4_cell_logical_pos(
+    int32_t cell,
+    const Qwen4AttnShared * sh,
+    const uint32_t * phys_to_raw_pos,
+    int64_t phys_to_raw_len
+) {
+    const int64_t raw = (phys_to_raw_pos && (uint64_t) cell < (uint64_t) phys_to_raw_len)
+        ? (int64_t) phys_to_raw_pos[(size_t) cell]
+        : (int64_t) cell;
+    if (sh && sh->tree_active && raw >= (int64_t) sh->tree_p0) {
+        const int64_t node = raw - (int64_t) sh->tree_p0;
+        if (node >= 0 && node < (int64_t) sh->tree_n) {
+            return (int64_t) sh->tree_p0 + (int64_t) sh->tree_depth[node];
+        }
+    }
+    return raw;
+}
+
+static inline void qwen4_partition_lane_buckets(
+    const int32_t * pos,
+    int64_t na,
+    const Qwen4AttnShared * sh,
+    const uint32_t * phys_to_raw_pos,
+    int64_t phys_to_raw_len,
+    std::vector<Qwen4LaneBucket> & out
+) {
+    out.clear();
+    if (na <= 0) return;
+    if (!phys_to_raw_pos && !(sh && sh->tree_active) && pos[0] == 0 && pos[na - 1] == (int32_t) (na - 1)) {
+        for (int64_t j0 = 0; j0 < na; j0 += 256) {
+            out.push_back({(int32_t) j0, (int32_t) std::min<int64_t>(256, na - j0)});
+        }
+        return;
+    }
+    int64_t j = 0;
+    while (j < na) {
+        const int64_t b0 = qwen4_cell_logical_pos(pos[j], sh, phys_to_raw_pos, phys_to_raw_len) >> 8;
+        int64_t k = j + 1;
+        while (k < na && (k - j) < 256 &&
+               (qwen4_cell_logical_pos(pos[k], sh, phys_to_raw_pos, phys_to_raw_len) >> 8) == b0) {
+            ++k;
+        }
+        out.push_back({(int32_t) j, (int32_t) (k - j)});
+        j = k;
+    }
+}
+
+// Ascending online bucket-by-bucket merge: mathematically wave-invariant (0-ULP identical whether
+// all buckets run in one wave or bounded `MAX_WAVE_TB` waves for 128K-1M sparse QSA).
+static inline void qwen4_merge_head_buckets_online(
+    float * acc_O,
+    float & M,
+    float & S,
+    const float * part_M,
+    const float * part_S,
+    const float * part_O,
+    size_t base,
+    size_t stride_ms,
+    int64_t nbt
+) {
+    for (int64_t b = 0; b < nbt; ++b) {
+        const size_t idx = base + (size_t) b * stride_ms;
+        const float sb = part_S[idx];
+        if (sb == 0.0f) continue;
+        const float mb = part_M[idx];
+        const float * po = part_O + idx * HEAD_D;
+        if (S == 0.0f) {
+            M = mb;
+            S = sb;
+            std::memcpy(acc_O, po, HEAD_D * sizeof(float));
+        } else if (mb > M) {
+            const float alpha = expf(M - mb);
+            M = mb;
+            S = S * alpha + sb;
+            for (int64_t i = 0; i < HEAD_D; ++i) acc_O[i] = acc_O[i] * alpha + po[i];
+        } else {
+            const float beta = expf(mb - M);
+            S += sb * beta;
+            for (int64_t i = 0; i < HEAD_D; ++i) acc_O[i] += po[i] * beta;
+        }
+    }
+}
+
+static inline void qwen4_finalize_head_output(float * out, float S) {
+    if (S > 0.0f) {
+        const float inv = 1.0f / S;
+        for (int64_t i = 0; i < HEAD_D; ++i) out[i] *= inv;
+    } else {
+        std::fill(out, out + HEAD_D, 0.0f);
+    }
+}
+
+static inline void qwen4_merge_head_buckets(
+    float * out,
+    const float * part_M,
+    const float * part_S,
+    const float * part_O,
+    size_t base,
+    size_t stride_ms,
+    int64_t nbt
+) {
+    float M = -INFINITY;
+    float S = 0.0f;
+    std::fill(out, out + HEAD_D, 0.0f);
+    if (nbt <= 0) return;
+    qwen4_merge_head_buckets_online(out, M, S, part_M, part_S, part_O, base, stride_ms, nbt);
+    qwen4_finalize_head_output(out, S);
+}
+
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 static inline bool fg_qsa_verify_union_enabled() {
     static const bool on = []() {
@@ -2805,9 +2947,19 @@ static inline bool fg_qsa_verify_union_enabled() {
     return on;
 }
 
-// Exact Union-Pool Verify QSA (`2 <= n_eff <= FG_GRAPH_SLOTS`, GQA=8, Q8_0 K, Q8_0/Q4_0 V, I32 selector).
+struct Qwen4VerifyUnionTls {
+    static constexpr int64_t MAX_LANE_BLK = 256;
+    static constexpr int64_t MAX_U_BLK = 256 + FG_GRAPH_SLOTS;
+    alignas(64) float sco[FG_GRAPH_SLOTS][8][MAX_LANE_BLK];
+    alignas(64) float sco_t[MAX_U_BLK][FG_GRAPH_SLOTS][8];
+    uint16_t act_j[FG_GRAPH_SLOTS][MAX_LANE_BLK];
+};
+
+// Exact Position-Bucketed (`logical_pos >> 8`) Union-Pool Verify QSA (`2 <= n_eff <= FG_GRAPH_SLOTS`,
+// GQA=8, Q8_0 K, Q8_0/Q4_0 V, I32 selector).
 // Reads & dequantizes every shared K and V row ONCE across all verify tree/chain lanes (7-8x less DRAM),
-// while computing the exact same FP16-normalized Q * int8 K scores and FP32 V accumulation as T=1 decode.
+// while guaranteeing 0-ULP bitwise parity with T=1 decode across dense, sparse QSA, branching trees,
+// and NVMe-paged KV by partitioning into identical `logical_pos >> 8` 256-cell buckets!
 static void qwen4_attention_verify_union(
     ggml_tensor * dst,
     const ggml_tensor * q,
@@ -2818,14 +2970,15 @@ static void qwen4_attention_verify_union(
     int ith, int nth,
     float scale,
     bool v_q40,
-    Qwen4AttnShared * sh
+    Qwen4AttnShared * sh,
+    const uint32_t * phys_to_raw_pos,
+    int64_t phys_to_raw_len
 ) {
-    constexpr int64_t VBLK = 128;
     const int64_t heads = q->ne[2];
     const int64_t n_kvh = k->ne[2];
     const int64_t n_kv  = k->ne[1];
 
-    // Step 1: Parallel Q block-normalization across all threads + exact sorted union on ith == 0.
+    // Step 1: Parallel Q block-normalization across all threads + exact sorted union & `logical_pos >> 8` buckets on ith == 0.
     const int64_t total_qh = n_eff * heads;
     for (int64_t u = ith; u < total_qh; u += nth) {
         const int64_t h = u % heads;
@@ -2870,7 +3023,15 @@ static void qwen4_attention_verify_union(
                 }
             }
         }
-        std::sort(sh->u_pos.begin(), sh->u_pos.end());
+        if (sh->tree_active) {
+            std::sort(sh->u_pos.begin(), sh->u_pos.end(), [&](int32_t a, int32_t b) {
+                const int64_t la = qwen4_cell_logical_pos(a, sh, phys_to_raw_pos, phys_to_raw_len);
+                const int64_t lb = qwen4_cell_logical_pos(b, sh, phys_to_raw_pos, phys_to_raw_len);
+                return la != lb ? (la < lb) : (a < b);
+            });
+        } else {
+            std::sort(sh->u_pos.begin(), sh->u_pos.end());
+        }
         const size_t nu = sh->u_pos.size();
         sh->u_mask.resize(nu);
         for (size_t i = 0; i < nu; ++i) {
@@ -2878,11 +3039,28 @@ static void qwen4_attention_verify_union(
             sh->u_mask[i] = sh->u_seen[p];
             sh->u_seen[p] = 0u;
         }
-        const int64_t nb = std::max<int64_t>(1, ((int64_t) nu + VBLK - 1) / VBLK);
-        const size_t nslots = (size_t) n_eff * (size_t) heads * (size_t) nb;
-        sh->part_M.resize(nslots);
-        sh->part_S.resize(nslots);
-        sh->part_O.resize(nslots * HEAD_D);
+        sh->u_b_start.clear();
+        sh->u_b_end.clear();
+        sh->u_b_mask.clear();
+        size_t i = 0;
+        while (i < nu) {
+            const int64_t b0 = qwen4_cell_logical_pos(sh->u_pos[i], sh, phys_to_raw_pos, phys_to_raw_len) >> 8;
+            uint32_t bm = sh->u_mask[i];
+            size_t k_end = i + 1;
+            while (k_end < nu &&
+                   (k_end - i) < (size_t) Qwen4VerifyUnionTls::MAX_U_BLK &&
+                   (qwen4_cell_logical_pos(sh->u_pos[k_end], sh, phys_to_raw_pos, phys_to_raw_len) >> 8) == b0) {
+                bm |= sh->u_mask[k_end];
+                ++k_end;
+            }
+            sh->u_b_start.push_back((int32_t) i);
+            sh->u_b_end.push_back((int32_t) k_end);
+            sh->u_b_mask.push_back(bm);
+            i = k_end;
+        }
+        const int64_t nb = (int64_t) sh->u_b_start.size();
+        sh->run_M.assign((size_t) total_qh, -INFINITY);
+        sh->run_S.assign((size_t) total_qh, 0.0f);
     }
     sh->bar.wait(ith, nth);
 
@@ -2897,40 +3075,109 @@ static void qwen4_attention_verify_union(
         return;
     }
 
-    const int64_t nb = (n_u + VBLK - 1) / VBLK;
-    const int64_t total_units = n_kvh * nb;
+    // Zero destination accumulators once before bounded-wave online bucket merges.
+    for (int64_t uh = ith; uh < total_qh; uh += nth) {
+        const int64_t h = uh % heads;
+        const int64_t t = uh / heads;
+        auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+        std::fill(out, out + HEAD_D, 0.0f);
+    }
+
+    thread_local std::unique_ptr<Qwen4VerifyUnionTls> tls_ptr;
+    if (!tls_ptr) tls_ptr.reset(new Qwen4VerifyUnionTls());
+    Qwen4VerifyUnionTls & tls = *tls_ptr;
+
+    const int64_t nb = (int64_t) sh->u_b_start.size();
     const int32_t * u_pos = sh->u_pos.data();
     const uint32_t * u_mask = sh->u_mask.data();
     const uint8x16_t mask4 = vdupq_n_u8(0x0Fu);
     const int8x16_t sub8   = vdupq_n_s8(8);
 
-    // Step 2: Parallel (kv_head, chunk) pass — each K and V row loaded & widened ONCE across all active lanes.
-    for (int64_t u = ith; u < total_units; u += nth) {
-        const int64_t g  = u % n_kvh;
-        const int64_t b  = u / n_kvh;
-        const int64_t j0 = b * VBLK;
-        const int64_t nc = std::min<int64_t>(VBLK, n_u - j0);
+    // Bounded-wave bucket loop: caps `part_O` at `MAX_WAVE_TB * heads * HEAD_D` (<= 4.0 MiB)
+    // even for 128K-1M sparse QSA across 25 lanes, with 0 extra barriers on normal <=16K runs.
+    for (int64_t b0 = 0; b0 < nb; ) {
+        if (ith == 0) {
+            int32_t wave_tb = 0;
+            int64_t b1 = b0;
+            while (b1 < nb) {
+                const int32_t cnt = __builtin_popcount(sh->u_b_mask[(size_t) b1]);
+                if (b1 > b0 && wave_tb + cnt > Qwen4AttnShared::MAX_WAVE_TB) break;
+                wave_tb += cnt;
+                ++b1;
+            }
+            sh->wave_b_end = (int32_t) b1;
+            const int64_t wave_nb = b1 - b0;
+            for (int64_t t = 0; t < n_eff; ++t) sh->lane_nb[t] = 0;
+            for (int64_t b = b0; b < b1; ++b) {
+                uint32_t bm = sh->u_b_mask[(size_t) b];
+                while (bm) {
+                    const int t = __builtin_ctz(bm);
+                    bm &= (bm - 1u);
+                    sh->lane_nb[t]++;
+                }
+            }
+            int32_t total_tb = 0;
+            for (int64_t t = 0; t < n_eff; ++t) {
+                sh->lane_slot_off[t] = total_tb;
+                total_tb += sh->lane_nb[t];
+            }
+            sh->lane_slot_off[n_eff] = total_tb;
+            sh->u_b_slot.assign((size_t) wave_nb * (size_t) FG_GRAPH_SLOTS, -1);
+            int32_t cur_slot[FG_GRAPH_SLOTS];
+            for (int64_t t = 0; t < n_eff; ++t) cur_slot[t] = sh->lane_slot_off[t];
+            for (int64_t b = b0; b < b1; ++b) {
+                uint32_t bm = sh->u_b_mask[(size_t) b];
+                while (bm) {
+                    const int t = __builtin_ctz(bm);
+                    bm &= (bm - 1u);
+                    sh->u_b_slot[(size_t) (b - b0) * (size_t) FG_GRAPH_SLOTS + (size_t) t] = cur_slot[t]++;
+                }
+            }
+            const size_t nslots = (size_t) std::max<int32_t>(1, total_tb) * (size_t) heads;
+            sh->part_M.resize(nslots);
+            sh->part_S.resize(nslots);
+            sh->part_O.resize(nslots * HEAD_D);
+        }
+        sh->bar.wait(ith, nth);
+        const int64_t b1 = (int64_t) sh->wave_b_end;
+        const int64_t wave_nb = b1 - b0;
+        const int64_t total_units = n_kvh * wave_nb;
+
+        // Step 2: Parallel (kv_head, bucket) pass — each K and V row loaded & widened ONCE across all active lanes.
+        for (int64_t u = ith; u < total_units; u += nth) {
+            const int64_t g  = u % n_kvh;
+            const int64_t wb = u / n_kvh;
+            const int64_t b  = b0 + wb;
+        const int64_t j0 = sh->u_b_start[(size_t) b];
+        const int64_t nc = sh->u_b_end[(size_t) b] - j0;
+        const uint32_t b_mask = sh->u_b_mask[(size_t) b];
         const char * kbase = (const char *) k->data + g * k->nb[2];
         const char * vbase = (const char *) v->data + g * v->nb[2];
         const size_t knb1 = k->nb[1];
         const size_t vnb1 = v->nb[1];
 
-        alignas(64) float sco[FG_GRAPH_SLOTS][8][VBLK];
         alignas(64) float M[FG_GRAPH_SLOTS][8];
         alignas(64) float qd_loc[FG_GRAPH_SLOTS][HEAD_D / 32][8];
-        uint8_t act_j[FG_GRAPH_SLOTS][VBLK];
-        int act_cnt[FG_GRAPH_SLOTS] = {};
+        int act_cnt[FG_GRAPH_SLOTS];
+        bool t_written[FG_GRAPH_SLOTS];
 
-        for (int64_t t = 0; t < n_eff; ++t) {
-            for (int q_i = 0; q_i < 8; ++q_i) M[t][q_i] = -INFINITY;
-            for (int64_t bi = 0; bi < HEAD_D / 32; ++bi) {
-                for (int q_i = 0; q_i < 8; ++q_i) {
-                    qd_loc[t][bi][q_i] = sh->u_qd[t][g * 8 + q_i][bi];
+        {
+            uint32_t bm = b_mask;
+            while (bm) {
+                const int t = __builtin_ctz(bm);
+                bm &= (bm - 1u);
+                act_cnt[t] = 0;
+                t_written[t] = false;
+                for (int q_i = 0; q_i < 8; ++q_i) M[t][q_i] = -INFINITY;
+                for (int64_t bi = 0; bi < HEAD_D / 32; ++bi) {
+                    for (int q_i = 0; q_i < 8; ++q_i) {
+                        qd_loc[t][bi][q_i] = sh->u_qd[t][g * 8 + q_i][bi];
+                    }
                 }
             }
         }
 
-        // 2a. QK^T: single pass over K rows in chunk.
+        // 2a. QK^T: single pass over K rows in bucket.
         for (int64_t j = 0; j < nc; ++j) {
             if (j + 2 < nc) {
                 fg_prfm_kv_row(kbase + (size_t) u_pos[j0 + j + 2] * knb1, 272);
@@ -2942,7 +3189,8 @@ static void qwen4_attention_verify_union(
                 while (mm) {
                     const int t = __builtin_ctz(mm);
                     mm &= (mm - 1u);
-                    act_j[t][act_cnt[t]++] = (uint8_t) j;
+                    GGML_ASSERT(act_cnt[t] < Qwen4VerifyUnionTls::MAX_LANE_BLK);
+                    tls.act_j[t][act_cnt[t]++] = (uint16_t) j;
                 }
             }
             // Tile acc03/acc47 in 16-lane sub-tiles so T <= 16 keeps zero register spills while
@@ -3007,11 +3255,12 @@ static void qwen4_attention_verify_union(
                         const int tl = __builtin_ctz(mm);
                         mm &= (mm - 1u);
                         const int t = t_base + tl;
+                        const int aidx = act_cnt[t] - 1;
                         float s[8];
                         vst1q_f32(s + 0, vmulq_n_f32(acc03[tl], scale));
                         vst1q_f32(s + 4, vmulq_n_f32(acc47[tl], scale));
                         for (int q_i = 0; q_i < 8; ++q_i) {
-                            sco[t][q_i][j] = s[q_i];
+                            tls.sco[t][q_i][aidx] = s[q_i];
                             if (s[q_i] > M[t][q_i]) M[t][q_i] = s[q_i];
                         }
                     }
@@ -3019,49 +3268,44 @@ static void qwen4_attention_verify_union(
             }
         }
 
-        // 2b. Per-(token, head) exact expf over only active keys; store transposed into sco_t[j][t][8].
-        alignas(64) float sco_t[VBLK][FG_GRAPH_SLOTS][8];
-        for (int64_t t = 0; t < n_eff; ++t) {
-            const size_t base = ((size_t) t * (size_t) heads + (size_t) (g * 8)) * (size_t) nb + (size_t) b;
-            const int cnt = act_cnt[t];
-            if (cnt == 0) {
+        // 2b. Per-(token, head) exact exp over only active keys (in-place on dense tls.sco[t][q_i]);
+        // scatter into transposed tls.sco_t[j][t][8].
+        {
+            uint32_t bm = b_mask;
+            while (bm) {
+                const int t = __builtin_ctz(bm);
+                bm &= (bm - 1u);
+                const int32_t slot = sh->u_b_slot[(size_t) wb * (size_t) FG_GRAPH_SLOTS + (size_t) t];
+                const size_t sbase = (size_t) slot * (size_t) heads + (size_t) (g * 8);
+                const int cnt = act_cnt[t];
                 for (int q_i = 0; q_i < 8; ++q_i) {
-                    sh->part_M[base + (size_t) q_i * (size_t) nb] = -INFINITY;
-                    sh->part_S[base + (size_t) q_i * (size_t) nb] = 0.0f;
+                    float * sq = tls.sco[t][q_i];
+                    const float mq = M[t][q_i];
+                    const float32x4_t vmq = vdupq_n_f32(mq);
+                    float32x4_t vsum = vdupq_n_f32(0.0f);
+                    int idx = 0;
+                    for (; idx + 4 <= cnt; idx += 4) {
+                        const float32x4_t w = fg_neon_exp_f32x4(vsubq_f32(vld1q_f32(sq + idx), vmq));
+                        vst1q_f32(sq + idx, w);
+                        vsum = vaddq_f32(vsum, w);
+                    }
+                    float S = vaddvq_f32(vsum);
+                    for (; idx < cnt; ++idx) {
+                        const float w = expf(sq[idx] - mq);
+                        sq[idx] = w;
+                        S += w;
+                    }
+                    for (int k_i = 0; k_i < cnt; ++k_i) {
+                        tls.sco_t[tls.act_j[t][k_i]][t][q_i] = sq[k_i];
+                    }
+                    sh->part_M[sbase + (size_t) q_i] = mq;
+                    sh->part_S[sbase + (size_t) q_i] = S;
                 }
-                continue;
-            }
-            alignas(64) float tmp_s[VBLK];
-            for (int q_i = 0; q_i < 8; ++q_i) {
-                const float mq = M[t][q_i];
-                for (int idx = 0; idx < cnt; ++idx) {
-                    tmp_s[idx] = sco[t][q_i][act_j[t][idx]];
-                }
-                const float32x4_t vmq = vdupq_n_f32(mq);
-                float32x4_t vsum = vdupq_n_f32(0.0f);
-                int idx = 0;
-                for (; idx + 4 <= cnt; idx += 4) {
-                    const float32x4_t w = fg_neon_exp_f32x4(vsubq_f32(vld1q_f32(tmp_s + idx), vmq));
-                    vst1q_f32(tmp_s + idx, w);
-                    vsum = vaddq_f32(vsum, w);
-                }
-                float S = vaddvq_f32(vsum);
-                for (; idx < cnt; ++idx) {
-                    const float w = expf(tmp_s[idx] - mq);
-                    tmp_s[idx] = w;
-                    S += w;
-                }
-                for (int k_i = 0; k_i < cnt; ++k_i) {
-                    sco_t[act_j[t][k_i]][t][q_i] = tmp_s[k_i];
-                }
-                sh->part_M[base + (size_t) q_i * (size_t) nb] = mq;
-                sh->part_S[base + (size_t) q_i * (size_t) nb] = S;
             }
         }
 
-        // 2c. Single-pass 16-row L1-striped V dequant shared across all active tokens in chunk!
+        // 2c. Single-pass 16-row L1-striped V dequant shared across all active tokens in bucket!
         alignas(64) float vf[16][HEAD_D];
-        bool t_written[FG_GRAPH_SLOTS] = {};
         for (int64_t j1 = 0; j1 < nc; j1 += 16) {
             const int64_t nj = std::min<int64_t>(16, nc - j1);
             uint32_t stripe_mask = 0u;
@@ -3125,9 +3369,10 @@ static void qwen4_attention_verify_union(
                 const int t = __builtin_ctz(sm);
                 sm &= (sm - 1u);
                 const uint32_t bit = 1u << t;
-                const size_t base = ((size_t) t * (size_t) heads + (size_t) (g * 8)) * (size_t) nb + (size_t) b;
-                float * out_O = sh->part_O.data() + base * HEAD_D;
-                const size_t out_O_stride = (size_t) nb * HEAD_D;
+                const int32_t slot = sh->u_b_slot[(size_t) wb * (size_t) FG_GRAPH_SLOTS + (size_t) t];
+                const size_t sbase = (size_t) slot * (size_t) heads + (size_t) (g * 8);
+                float * out_O = sh->part_O.data() + sbase * HEAD_D;
+                constexpr size_t out_O_stride = HEAD_D;
                 const bool first_for_t = !t_written[t];
                 t_written[t] = true;
                 for (int64_t i0 = 0; i0 < HEAD_D; i0 += 8) {
@@ -3150,8 +3395,8 @@ static void qwen4_attention_verify_union(
                         if ((u_mask[j0 + j1 + jj] & bit) == 0u) continue;
                         const float32x4_t v0 = vld1q_f32(vf[jj] + i0 + 0);
                         const float32x4_t v1 = vld1q_f32(vf[jj] + i0 + 4);
-                        const float32x4_t wlo = vld1q_f32(sco_t[j1 + jj][t] + 0);
-                        const float32x4_t whi = vld1q_f32(sco_t[j1 + jj][t] + 4);
+                        const float32x4_t wlo = vld1q_f32(tls.sco_t[j1 + jj][t] + 0);
+                        const float32x4_t whi = vld1q_f32(tls.sco_t[j1 + jj][t] + 4);
                         a00 = vfmaq_laneq_f32(a00, v0, wlo, 0); a01 = vfmaq_laneq_f32(a01, v1, wlo, 0);
                         a10 = vfmaq_laneq_f32(a10, v0, wlo, 1); a11 = vfmaq_laneq_f32(a11, v1, wlo, 1);
                         a20 = vfmaq_laneq_f32(a20, v0, wlo, 2); a21 = vfmaq_laneq_f32(a21, v1, wlo, 2);
@@ -3173,36 +3418,38 @@ static void qwen4_attention_verify_union(
             }
         }
     }
-    sh->bar.wait(ith, nth);
+        sh->bar.wait(ith, nth);
 
-    // Step 3: Deterministic ascending block merge per (token, head).
-    for (int64_t uh = ith; uh < total_qh; uh += nth) {
-        const int64_t h = uh % heads;
-        const int64_t t = uh / heads;
-        auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
-        const size_t base = ((size_t) t * (size_t) heads + (size_t) h) * (size_t) nb;
-        float M = -INFINITY;
-        for (int64_t b = 0; b < nb; ++b) M = std::max(M, sh->part_M[base + (size_t) b]);
-        std::fill(out, out + HEAD_D, 0.0f);
-        if (M == -INFINITY) continue;
-        float S = 0.0f;
-        for (int64_t b = 0; b < nb; ++b) {
-            const float sb = sh->part_S[base + (size_t) b];
-            if (sb == 0.0f) continue;
-            const float w = expf(sh->part_M[base + (size_t) b] - M);
-            S += sb * w;
-            const float * po = sh->part_O.data() + (base + (size_t) b) * HEAD_D;
-            for (int64_t i = 0; i < HEAD_D; ++i) out[i] += po[i] * w;
+        // Step 3: Deterministic ascending `logical_pos >> 8` online bucket merge per (token, head).
+        const bool is_last_wave = (b1 == nb);
+        for (int64_t uh = ith; uh < total_qh; uh += nth) {
+            const int64_t h = uh % heads;
+            const int64_t t = uh / heads;
+            auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+            const int32_t s0 = sh->lane_slot_off[t];
+            const int32_t nbt = sh->lane_nb[t];
+            if (nbt > 0) {
+                qwen4_merge_head_buckets_online(
+                    out, sh->run_M[(size_t) uh], sh->run_S[(size_t) uh],
+                    sh->part_M.data(), sh->part_S.data(), sh->part_O.data(),
+                    (size_t) s0 * (size_t) heads + (size_t) h, (size_t) heads, (int64_t) nbt);
+            }
+            if (is_last_wave) {
+                qwen4_finalize_head_output(out, sh->run_S[(size_t) uh]);
+            }
         }
-        if (S > 0.0f) {
-            const float inv = 1.0f / S;
-            for (int64_t i = 0; i < HEAD_D; ++i) out[i] *= inv;
+        if (!is_last_wave) {
+            sh->bar.wait(ith, nth);
         }
+        b0 = b1;
     }
 }
 #endif
 
-static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
+static void qwen4_attention_impl(
+    ggml_tensor * dst, int ith, int nth, void * ud,
+    const uint32_t * phys_to_raw_pos, int64_t phys_to_raw_len
+) {
     const auto *q = dst->src[0], *k = dst->src[1], *v = dst->src[2], *mask = dst->src[3];
     const bool is_q80 = k->type == GGML_TYPE_Q8_0;
     const bool v_q40 = v->type == GGML_TYPE_Q4_0;
@@ -3215,102 +3462,119 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     const float scale = 1.0f / sqrtf((float) HEAD_D);
     constexpr int64_t BLK = 256;
 
-    // Parallel block-split path for short batches (decode / MTP verify: n_rows <= FG_GRAPH_SLOTS) when
-    // shared scratch/barrier is provided and nth > n_rows * n_kvh.
+    // Parallel bucket-split path for short batches (decode / MTP verify: n_rows <= FG_GRAPH_SLOTS) when
+    // shared scratch/barrier is provided and nth > n_eff * n_kvh.
     auto * sh = static_cast<Qwen4AttnShared *>(ud);
     const int64_t n_eff = (sh && sh->ctx && sh->ctx->lane_drop_enabled != 0 && n_rows <= FG_GRAPH_SLOTS)
         ? std::min<int64_t>(n_rows, std::max<int64_t>(1, sh->ctx->active_lanes.load(std::memory_order_relaxed)))
         : n_rows;
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-    // Exact Union-Pool Verify QSA (`2 <= n_eff <= FG_GRAPH_SLOTS`): reads shared KV rows ONCE across all tree/chain lanes!
+    // Exact Position-Bucketed Union-Pool Verify QSA (`2 <= n_eff <= FG_GRAPH_SLOTS`): reads shared KV rows ONCE across all tree/chain lanes!
     if (sh && n_eff >= 2 && n_rows <= FG_GRAPH_SLOTS && groups == 8 && heads <= 16 && is_q80 && is_compact_sel &&
         fg_qsa_verify_union_enabled()) {
-        qwen4_attention_verify_union(dst, q, k, v, mask, n_eff, ith, nth, scale, v_q40, sh);
+        qwen4_attention_verify_union(
+            dst, q, k, v, mask, n_eff, ith, nth, scale, v_q40, sh, phys_to_raw_pos, phys_to_raw_len);
         return;
     }
 #endif
     if (sh && n_rows <= FG_GRAPH_SLOTS && groups <= 16 && nth > n_eff * n_kvh && n_kv > BLK) {
         if (ith == 0) {
-            int64_t max_nb = 1;
+            sh->blk_slices.clear();
+            thread_local std::vector<Qwen4LaneBucket> lb;
+            int32_t total_tb = 0;
             for (int64_t t = 0; t < n_eff; ++t) {
+                const int32_t * pos_base = nullptr;
+                int64_t na = 0;
                 if (is_compact_sel) {
                     const int32_t * row = (const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]);
-                    sh->n_active[t] = (int64_t) row[0];
+                    na = (int64_t) row[0];
+                    pos_base = row + 1;
                 } else {
                     const auto * allowed = (const ggml_fp16_t *) ((const char *) mask->data + t * mask->nb[1]);
                     qwen4_scan_active_mask(allowed, n_kv, sh->act_pos[t], sh->act_bias[t]);
-                    sh->n_active[t] = (int64_t) sh->act_pos[t].size();
+                    na = (int64_t) sh->act_pos[t].size();
+                    pos_base = sh->act_pos[t].data();
                 }
-                const int64_t nb = (sh->n_active[t] + BLK - 1) / BLK;
-                if (nb > max_nb) max_nb = nb;
+                sh->n_active[t] = na;
+                qwen4_partition_lane_buckets(pos_base, na, sh, phys_to_raw_pos, phys_to_raw_len, lb);
+                sh->lane_slot_off[t] = total_tb;
+                sh->lane_nb[t] = (int32_t) lb.size();
+                for (const Qwen4LaneBucket & bk : lb) {
+                    sh->blk_slices.push_back({(int32_t) t, bk.start, bk.len});
+                }
+                total_tb += (int32_t) lb.size();
             }
-            const size_t nslots = (size_t) n_eff * (size_t) heads * (size_t) max_nb;
+            sh->lane_slot_off[n_eff] = total_tb;
+            const size_t nslots = (size_t) std::max<int32_t>(1, std::min<int32_t>(total_tb, Qwen4AttnShared::MAX_WAVE_TB)) * (size_t) heads;
             sh->part_M.resize(nslots);
             sh->part_S.resize(nslots);
             sh->part_O.resize(nslots * HEAD_D);
+            sh->run_M.assign((size_t) (n_eff * heads), -INFINITY);
+            sh->run_S.assign((size_t) (n_eff * heads), 0.0f);
         }
         sh->bar.wait(ith, nth);
-        int64_t max_nb = 1;
-        for (int64_t t = 0; t < n_eff; ++t) {
-            const int64_t nb = (sh->n_active[t] + BLK - 1) / BLK;
-            if (nb > max_nb) max_nb = nb;
-        }
-        const int64_t total_units = n_eff * n_kvh * max_nb;
-        for (int64_t u = ith; u < total_units; u += nth) {
-            const int64_t b = u % max_nb;
-            const int64_t g = (u / max_nb) % n_kvh;
-            const int64_t t = u / (max_nb * n_kvh);
-            const int64_t na = sh->n_active[t];
-            const int64_t j0 = b * BLK;
-            const int64_t nc = j0 < na ? std::min<int64_t>(BLK, na - j0) : 0;
-            const float * qs[16];
-            for (int64_t qi = 0; qi < groups; ++qi)
-                qs[qi] = (const float *) ((const char *) q->data + t * q->nb[1] + (g * groups + qi) * q->nb[2]);
-            float bM[16], bS[16];
-            const size_t base = ((size_t) t * (size_t) heads + (size_t) (g * groups)) * (size_t) max_nb + (size_t) b;
-            const int32_t * pos_ptr = is_compact_sel
-                ? ((const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]) + 1 + j0)
-                : (sh->act_pos[t].data() + j0);
-            const float * bias_ptr = is_compact_sel ? nullptr : (sh->act_bias[t].data() + j0);
-            qwen4_attn_block_gqa(
-                qs, groups,
-                (const char *) k->data + g * k->nb[2], k->nb[1],
-                (const char *) v->data + g * v->nb[2], v->nb[1],
-                pos_ptr, bias_ptr, nc,
-                scale, is_q80, bM, bS, sh->part_O.data() + base * HEAD_D, (size_t) max_nb * HEAD_D, v_q40);
-            for (int64_t qi = 0; qi < groups; ++qi) {
-                sh->part_M[base + (size_t) qi * (size_t) max_nb] = bM[qi];
-                sh->part_S[base + (size_t) qi * (size_t) max_nb] = bS[qi];
-            }
-        }
-        sh->bar.wait(ith, nth);
-        // Merge blocks in deterministic ascending block order per (token, head)
         const int64_t nh_tot = n_eff * heads;
         for (int64_t uh = ith; uh < nh_tot; uh += nth) {
             const int64_t h = uh % heads;
             const int64_t t = uh / heads;
-            const int64_t nb = (sh->n_active[t] + BLK - 1) / BLK;
             auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
-            if (nb == 0) {
-                std::fill(out, out + HEAD_D, 0.0f);
-                continue;
-            }
-            const size_t base = ((size_t) t * (size_t) heads + (size_t) h) * (size_t) max_nb;
-            float M = -INFINITY;
-            for (int64_t b = 0; b < nb; ++b) M = std::max(M, sh->part_M[base + (size_t) b]);
             std::fill(out, out + HEAD_D, 0.0f);
-            float S = 0.0f;
-            for (int64_t b = 0; b < nb; ++b) {
-                const float sb = sh->part_S[base + (size_t) b];
-                if (sb == 0.0f) continue;
-                const float w = expf(sh->part_M[base + (size_t) b] - M);
-                S += sb * w;
-                const float * po = sh->part_O.data() + (base + (size_t) b) * HEAD_D;
-                for (int64_t i = 0; i < HEAD_D; ++i) out[i] += po[i] * w;
+        }
+        const int64_t total_tb = (int64_t) sh->blk_slices.size();
+        if (total_tb == 0) {
+            return;
+        }
+        for (int64_t w0 = 0; w0 < total_tb; w0 += Qwen4AttnShared::MAX_WAVE_TB) {
+            const int64_t w1 = std::min<int64_t>(total_tb, w0 + Qwen4AttnShared::MAX_WAVE_TB);
+            const int64_t wave_tb = w1 - w0;
+            const int64_t total_units = wave_tb * n_kvh;
+            for (int64_t u = ith; u < total_units; u += nth) {
+                const int64_t g = u % n_kvh;
+                const int64_t local_slot = u / n_kvh;
+                const Qwen4BucketSlice sl = sh->blk_slices[(size_t) (w0 + local_slot)];
+                const int64_t t = sl.lane;
+                const float * qs[16];
+                for (int64_t qi = 0; qi < groups; ++qi)
+                    qs[qi] = (const float *) ((const char *) q->data + t * q->nb[1] + (g * groups + qi) * q->nb[2]);
+                float bM[16], bS[16];
+                const size_t sbase = (size_t) local_slot * (size_t) heads + (size_t) (g * groups);
+                const int32_t * pos_ptr = is_compact_sel
+                    ? ((const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]) + 1 + sl.start)
+                    : (sh->act_pos[t].data() + sl.start);
+                const float * bias_ptr = is_compact_sel ? nullptr : (sh->act_bias[t].data() + sl.start);
+                qwen4_attn_block_gqa(
+                    qs, groups,
+                    (const char *) k->data + g * k->nb[2], k->nb[1],
+                    (const char *) v->data + g * v->nb[2], v->nb[1],
+                    pos_ptr, bias_ptr, (int64_t) sl.len,
+                    scale, is_q80, bM, bS, sh->part_O.data() + sbase * HEAD_D, HEAD_D, v_q40);
+                for (int64_t qi = 0; qi < groups; ++qi) {
+                    sh->part_M[sbase + (size_t) qi] = bM[qi];
+                    sh->part_S[sbase + (size_t) qi] = bS[qi];
+                }
             }
-            if (S > 0.0f) {
-                const float inv = 1.0f / S;
-                for (int64_t i = 0; i < HEAD_D; ++i) out[i] *= inv;
+            sh->bar.wait(ith, nth);
+            const bool is_last_wave = (w1 == total_tb);
+            for (int64_t uh = ith; uh < nh_tot; uh += nth) {
+                const int64_t h = uh % heads;
+                const int64_t t = uh / heads;
+                auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+                const int64_t t0 = (int64_t) sh->lane_slot_off[t];
+                const int64_t t1 = t0 + (int64_t) sh->lane_nb[t];
+                const int64_t lo = std::max(t0, w0);
+                const int64_t hi = std::min(t1, w1);
+                if (lo < hi) {
+                    qwen4_merge_head_buckets_online(
+                        out, sh->run_M[(size_t) uh], sh->run_S[(size_t) uh],
+                        sh->part_M.data(), sh->part_S.data(), sh->part_O.data(),
+                        (size_t) (lo - w0) * (size_t) heads + (size_t) h, (size_t) heads, hi - lo);
+                }
+                if (is_last_wave) {
+                    qwen4_finalize_head_output(out, sh->run_S[(size_t) uh]);
+                }
+            }
+            if (!is_last_wave) {
+                sh->bar.wait(ith, nth);
             }
         }
         return;
@@ -3318,7 +3582,7 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // Standard per-(token, kv_head) path (prefill & selftest): zero barriers, GQA-shared NEON.
     // For prefill (n_rows >= 4, GQA=8, Q8_0, compact QSA selector), tile 4 consecutive query tokens
-    // per KV head so shared 256-key blocks load & dequantize K and V ONCE across 32 query heads.
+    // per KV head so shared `logical_pos >> 8` 256-key buckets load & dequantize K and V ONCE across 32 query heads.
     thread_local std::vector<int32_t> act_pos;
     thread_local std::vector<float> act_bias;
     thread_local std::vector<float> acc_all;
@@ -3375,7 +3639,7 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     // Wave 3B: CPU 16-token Union-Pool QSA Turbo (`OXE_QSA_UNION=0` escape hatch).
-    // Restricted to prefill (n_rows > FG_GRAPH_SLOTS) so T=1..8 verify matches T=1 FP32 decode bit-exactly.
+    // Restricted to prefill (n_rows > FG_GRAPH_SLOTS) so T=1..25 verify matches T=1 FP32 decode bit-exactly.
     if (n_rows > FG_GRAPH_SLOTS && groups == 8 && is_q80 && is_compact_sel && qsa_union_enabled()) {
         qwen4_attention_qsa_union(dst, q, k, v, mask, ith, nth, scale, v_q40);
         return;
@@ -3383,6 +3647,7 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     if (n_rows >= 4 && groups == 8 && is_q80 && is_compact_sel) {
         const int64_t n_tb = (n_rows + 3) / 4;
         const int64_t units_qt = n_tb * n_kvh;
+        thread_local std::vector<Qwen4LaneBucket> qt_b[4];
         for (int64_t u = ith; u < units_qt; u += nth) {
             const int64_t g = u % n_kvh;
             const int64_t tb = (u / n_kvh) * 4;
@@ -3395,7 +3660,8 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
                 const int32_t * row = (const int32_t *) ((const char *) mask->data + (size_t) (tb + qt) * mask->nb[1]);
                 na[qt] = (int64_t) row[0];
                 pb[qt] = row + 1;
-                const int64_t nb = (na[qt] + BLK - 1) / BLK;
+                qwen4_partition_lane_buckets(pb[qt], na[qt], sh, phys_to_raw_pos, phys_to_raw_len, qt_b[qt]);
+                const int64_t nb = (int64_t) qt_b[qt].size();
                 if (nb > max_nb) max_nb = nb;
                 for (int qi = 0; qi < 8; ++qi)
                     qs4[qt][qi] = (const float *) ((const char *) q->data + (tb + qt) * q->nb[1] + (g * 8 + qi) * q->nb[2]);
@@ -3416,14 +3682,15 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
             const char * kptr = (const char *) k->data + g * k->nb[2];
             const char * vptr = (const char *) v->data + g * v->nb[2];
             for (int64_t b = 0; b < max_nb; ++b) {
-                const int64_t j0 = b * BLK;
-                // Check if all `qn` tokens have the exact same active positions for this 256-key block.
-                bool shared_blk = (qn >= 2 && j0 < na[0]);
-                const int64_t nc0 = shared_blk ? std::min<int64_t>(BLK, na[0] - j0) : 0;
+                // Check if all `qn` tokens have the exact same active positions for this `logical_pos >> 8` bucket.
+                bool shared_blk = (qn >= 2 && b < (int64_t) qt_b[0].size());
+                const int64_t j0_0 = shared_blk ? qt_b[0][(size_t) b].start : 0;
+                const int64_t nc0 = shared_blk ? qt_b[0][(size_t) b].len : 0;
                 if (shared_blk) {
                     for (int64_t qt = 1; qt < qn; ++qt) {
-                        const int64_t ncq = (j0 < na[qt]) ? std::min<int64_t>(BLK, na[qt] - j0) : 0;
-                        if (ncq != nc0 || std::memcmp(pb[qt] + j0, pb[0] + j0, (size_t) nc0 * sizeof(int32_t)) != 0) {
+                        if (b >= (int64_t) qt_b[qt].size() ||
+                            qt_b[qt][(size_t) b].len != nc0 ||
+                            std::memcmp(pb[qt] + qt_b[qt][(size_t) b].start, pb[0] + j0_0, (size_t) nc0 * sizeof(int32_t)) != 0) {
                             shared_blk = false;
                             break;
                         }
@@ -3434,15 +3701,16 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
                     float * bO[4];
                     for (int64_t qt = 0; qt < qn; ++qt)
                         bO[qt] = all_O.data() + ((size_t) qt * per_tok_ms + (size_t) b * 8u) * HEAD_D;
-                    qwen4_attn_block_gqa_qt4(qs4, qn, kptr, k->nb[1], vptr, v->nb[1], pb[0] + j0, nc0, scale, bM, bS, bO, HEAD_D, v_q40);
+                    qwen4_attn_block_gqa_qt4(qs4, qn, kptr, k->nb[1], vptr, v->nb[1], pb[0] + j0_0, nc0, scale, bM, bS, bO, HEAD_D, v_q40);
                     for (int64_t qt = 0; qt < qn; ++qt) {
                         std::memcpy(all_M.data() + (size_t) qt * per_tok_ms + (size_t) b * 8u, bM[qt], 8 * sizeof(float));
                         std::memcpy(all_S.data() + (size_t) qt * per_tok_ms + (size_t) b * 8u, bS[qt], 8 * sizeof(float));
                     }
                 } else {
                     for (int64_t qt = 0; qt < qn; ++qt) {
-                        if (j0 >= na[qt]) continue;
-                        const int64_t nc = std::min<int64_t>(BLK, na[qt] - j0);
+                        if (b >= (int64_t) qt_b[qt].size()) continue;
+                        const int64_t j0 = qt_b[qt][(size_t) b].start;
+                        const int64_t nc = qt_b[qt][(size_t) b].len;
                         const size_t base = (size_t) qt * per_tok_ms + (size_t) b * 8u;
                         qwen4_attn_block_gqa(qs4[qt], 8, kptr, k->nb[1], vptr, v->nb[1], pb[qt] + j0, nullptr, nc,
                                              scale, true, all_M.data() + base, all_S.data() + base, all_O.data() + base * HEAD_D, HEAD_D, v_q40);
@@ -3450,43 +3718,18 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
             }
             for (int64_t qt = 0; qt < qn; ++qt) {
-                const int64_t nb = (na[qt] + BLK - 1) / BLK;
+                const int64_t nb = (int64_t) qt_b[qt].size();
                 const size_t tbase = (size_t) qt * per_tok_ms;
                 for (int qi = 0; qi < 8; ++qi) {
                     auto * out = (float *) ((char *) dst->data + (g * 8 + qi) * dst->nb[1] + (tb + qt) * dst->nb[2]);
-                    if (nb == 0) {
-                        std::fill(out, out + HEAD_D, 0.0f);
-                        continue;
-                    }
-                    if (nb == 1) {
-                        const float sb = all_S[tbase + (size_t) qi];
-                        const float inv = sb > 0.0f ? 1.0f / sb : 0.0f;
-                        const float * src = all_O.data() + (tbase + (size_t) qi) * HEAD_D;
-                        for (int64_t i = 0; i < HEAD_D; ++i) out[i] = src[i] * inv;
-                        continue;
-                    }
-                    float gM = -INFINITY;
-                    for (int64_t b = 0; b < nb; ++b) gM = std::max(gM, all_M[tbase + (size_t) b * 8u + (size_t) qi]);
-                    std::fill(out, out + HEAD_D, 0.0f);
-                    float S = 0.0f;
-                    for (int64_t b = 0; b < nb; ++b) {
-                        const float sb = all_S[tbase + (size_t) b * 8u + (size_t) qi];
-                        if (sb == 0.0f) continue;
-                        const float w = expf(all_M[tbase + (size_t) b * 8u + (size_t) qi] - gM);
-                        S += sb * w;
-                        const float * po = all_O.data() + (tbase + (size_t) b * 8u + (size_t) qi) * HEAD_D;
-                        for (int64_t i = 0; i < HEAD_D; ++i) out[i] += po[i] * w;
-                    }
-                    if (S > 0.0f) {
-                        const float inv = 1.0f / S;
-                        for (int64_t i = 0; i < HEAD_D; ++i) out[i] *= inv;
-                    }
+                    qwen4_merge_head_buckets(out, all_M.data(), all_S.data(), all_O.data(), tbase + (size_t) qi, 8u, nb);
                 }
             }
         }
         return;
     }
 #endif
+    thread_local std::vector<Qwen4LaneBucket> lane_buckets;
     const int64_t units = n_rows * n_kvh;
     for (int64_t u = ith; u < units; u += nth) {
         const int64_t g = u % n_kvh;
@@ -3516,15 +3759,18 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float * qs[16];
         for (int64_t qi = 0; qi < groups; ++qi)
             qs[qi] = (const float *) ((const char *) q->data + t * q->nb[1] + (g * groups + qi) * q->nb[2]);
-        const int64_t nb = (na + BLK - 1) / BLK;
+        qwen4_partition_lane_buckets(pos_base, na, sh, phys_to_raw_pos, phys_to_raw_len, lane_buckets);
+        const int64_t nb = (int64_t) lane_buckets.size();
         if (nb == 1) {
             float bM[16], bS[16];
             acc_all.resize((size_t) groups * HEAD_D);
+            const int64_t j0 = lane_buckets[0].start;
+            const int64_t nc = lane_buckets[0].len;
             qwen4_attn_block_gqa(
                 qs, groups,
                 (const char *) k->data + g * k->nb[2], k->nb[1],
                 (const char *) v->data + g * v->nb[2], v->nb[1],
-                pos_base, bias_base, na,
+                pos_base + j0, bias_base ? (bias_base + j0) : nullptr, nc,
                 scale, is_q80, bM, bS, acc_all.data(), HEAD_D, v_q40);
             for (int64_t qi = 0; qi < groups; ++qi) {
                 auto * out = (float *) ((char *) dst->data + (g * groups + qi) * dst->nb[1] + t * dst->nb[2]);
@@ -3533,15 +3779,14 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
                 for (int64_t i = 0; i < HEAD_D; ++i) out[i] = src[i] * inv;
             }
         } else {
-            // Deterministic 256-cell blocks merged in order (matches the block-split path bitwise)
-            float gM[16];
-            for (int64_t qi = 0; qi < groups; ++qi) gM[qi] = -INFINITY;
+            // Deterministic `logical_pos >> 8` 256-cell buckets merged in ascending order
+            // (bitwise identical across T=1, verify_union, block-split, qt4, tree, and NVMe-paged KV).
             all_M.resize((size_t) nb * (size_t) groups);
             all_S.resize((size_t) nb * (size_t) groups);
             all_O.resize((size_t) nb * (size_t) groups * HEAD_D);
             for (int64_t b = 0; b < nb; ++b) {
-                const int64_t j0 = b * BLK;
-                const int64_t nc = std::min<int64_t>(BLK, na - j0);
+                const int64_t j0 = lane_buckets[(size_t) b].start;
+                const int64_t nc = lane_buckets[(size_t) b].len;
                 qwen4_attn_block_gqa(
                     qs, groups,
                     (const char *) k->data + g * k->nb[2], k->nb[1],
@@ -3550,28 +3795,17 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
                     scale, is_q80, all_M.data() + (size_t) b * (size_t) groups,
                     all_S.data() + (size_t) b * (size_t) groups,
                     all_O.data() + (size_t) b * (size_t) groups * HEAD_D, HEAD_D, v_q40);
-                for (int64_t qi = 0; qi < groups; ++qi)
-                    gM[qi] = std::max(gM[qi], all_M[(size_t) b * (size_t) groups + (size_t) qi]);
             }
             for (int64_t qi = 0; qi < groups; ++qi) {
                 auto * out = (float *) ((char *) dst->data + (g * groups + qi) * dst->nb[1] + t * dst->nb[2]);
-                std::fill(out, out + HEAD_D, 0.0f);
-                float S = 0.0f;
-                for (int64_t b = 0; b < nb; ++b) {
-                    const float sb = all_S[(size_t) b * (size_t) groups + (size_t) qi];
-                    if (sb == 0.0f) continue;
-                    const float w = expf(all_M[(size_t) b * (size_t) groups + (size_t) qi] - gM[qi]);
-                    S += sb * w;
-                    const float * po = all_O.data() + ((size_t) b * (size_t) groups + (size_t) qi) * HEAD_D;
-                    for (int64_t i = 0; i < HEAD_D; ++i) out[i] += po[i] * w;
-                }
-                if (S > 0.0f) {
-                    const float inv = 1.0f / S;
-                    for (int64_t i = 0; i < HEAD_D; ++i) out[i] *= inv;
-                }
+                qwen4_merge_head_buckets(out, all_M.data(), all_S.data(), all_O.data(), (size_t) qi, (size_t) groups, nb);
             }
         }
     }
+}
+
+static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
+    qwen4_attention_impl(dst, ith, nth, ud, nullptr, 0);
 }
 
 // NVMe-paged QSA KV write op: quantizes K/V rows bit-identically to `ggml_set_rows`
@@ -3810,7 +4044,7 @@ static void fg_qsa_paged_attn_op(ggml_tensor * dst, int ith, int nth, void * ud)
     dst_proxy.src[1] = &k_tmp;
     dst_proxy.src[2] = &v_tmp;
     dst_proxy.src[3] = &sel_tmp;
-    qwen4_attention(&dst_proxy, ith, nth, ud);
+    qwen4_attention_impl(&dst_proxy, ith, nth, ud, sh->paged_u_pos.data(), n_uniq);
 }
 
 static void attn_pv_accum(float * acc, const float * p, const int64_t * cells, int nc, const char * vbase, size_t vnb1, int64_t DV) {
@@ -16419,6 +16653,11 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         int32_t * tidx = (int32_t *) g.tail_idxs->data;
         if (is_tree && c->qwen4_attn) {
             c->qwen4_attn->tree_active = true;
+            c->qwen4_attn->tree_p0 = p0;
+            c->qwen4_attn->tree_n = n_tokens;
+            for (int i = 0; i < n_tokens; ++i) {
+                c->qwen4_attn->tree_depth[i] = c->tree.depth[i];
+            }
             const uint32_t pre_start = (p0 / KPOOL) * KPOOL;
             c->qwen4_attn->tree_pre_start = pre_start;
             for (int i = 0; i < n_tokens; ++i) {
@@ -21648,6 +21887,417 @@ int fg_selftest_v0517_parity(int nth) {
         ggml_free(ctx);
     }
 
+    return 0;
+}
+
+// v0.5.18 Track 3: 0-ULP bitwise parity self-test for `logical_pos >> 8` position-bucketed QSA
+// across T = 1 (`qwen4_attention`) vs T = 2, 4, 9, 16, 25 (`qwen4_attention_verify_union`):
+//   1. Dense n_kv = 130 (crosses old VBLK = 128) & n_kv = 300 (crosses 256) — Q8_0 V & Q4_0 V
+//   2. Sparse QSA n_kv = 6000 with distinct per-lane top-k pools (~512 keys/lane & ~2048 keys/lane) — Q8_0 V & Q4_0 V
+//   3. Branching speculative tree (T = 16) straddling 256-bucket boundary at p0 = 254 (dense) and
+//      p0 = 5118 (sparse QSA) vs sequential Plain T = 1 along every node's ancestor path — Q8_0 V & Q4_0 V
+//   4. Compact remapped paged-KV logical-position parity (`phys_to_raw_pos`) — Q8_0 V & Q4_0 V
+int fg_selftest_v0518_qsa_0ulp(int nth) {
+    if (nth < 1) nth = 1;
+    constexpr int64_t DK = HEAD_D;
+    constexpr int64_t NH = 16;
+    constexpr int64_t NKV = 2;
+    constexpr int64_t GQA_W = DK * NKV;
+    constexpr int64_t MAX_KV = 6000;
+    constexpr int64_t MAX_T = FG_GRAPH_SLOTS; // 25
+
+    uint64_t rng = 0x0518BEEF87654321ULL;
+    auto rnd = [&]() -> float {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return ((float) (rng >> 40) / 16777216.0f) * 2.0f - 1.0f;
+    };
+
+    const size_t k_rb = ggml_row_size(GGML_TYPE_Q8_0, GQA_W);
+    const size_t v8_rb = ggml_row_size(GGML_TYPE_Q8_0, GQA_W);
+    const size_t v4_rb = ggml_row_size(GGML_TYPE_Q4_0, GQA_W);
+    const size_t q_bytes = (size_t) MAX_T * (size_t) NH * (size_t) DK * sizeof(float);
+    const size_t mem = (size_t) MAX_KV * ((size_t) GQA_W * sizeof(float) * 2 + k_rb + v8_rb + v4_rb + sizeof(int64_t))
+                       + q_bytes * 4 + (32ULL << 20);
+    std::vector<uint8_t> buf(mem);
+    ggml_init_params ip = {mem, buf.data(), false};
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return 1;
+
+    ggml_tensor * q_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DK, NH, MAX_T, 1);
+    ggml_tensor * k_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, GQA_W, MAX_KV);
+    ggml_tensor * v_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, GQA_W, MAX_KV);
+    ggml_tensor * k_st  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, GQA_W, MAX_KV);
+    ggml_tensor * v8_st = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, GQA_W, MAX_KV);
+    ggml_tensor * v4_st = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, GQA_W, MAX_KV);
+    ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, MAX_KV);
+
+    for (int64_t i = 0; i < ggml_nelements(q_raw); ++i) ((float *) q_raw->data)[i] = rnd() * 0.8f;
+    for (int64_t i = 0; i < ggml_nelements(k_f32); ++i) ((float *) k_f32->data)[i] = rnd() * 0.7f;
+    for (int64_t i = 0; i < ggml_nelements(v_f32); ++i) ((float *) v_f32->data)[i] = rnd() * 0.7f;
+    for (int64_t i = 0; i < MAX_KV; ++i) ((int64_t *) k_idxs->data)[i] = i;
+
+    {
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_st, k_f32, k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, v8_st, v_f32, k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, v4_st, v_f32, k_idxs));
+        ggml_graph_compute_with_ctx(ctx, gf, nth);
+    }
+
+    auto make_kv_view = [&](ggml_tensor * st, ggml_type ty, int64_t n_kv) -> ggml_tensor * {
+        return ggml_permute(ctx, ggml_view_4d(ctx, st, DK, NKV, n_kv, 1,
+                            ggml_row_size(ty, DK), ggml_row_size(ty, GQA_W),
+                            ggml_row_size(ty, GQA_W * n_kv), 0), 0, 2, 1, 3);
+    };
+    ggml_tensor * q_full = ggml_permute(ctx, q_raw, 0, 2, 1, 3); // [DK, MAX_T, NH, 1]
+
+    auto run_attn_raw = [&](ggml_tensor * q_t, ggml_tensor * k_t, ggml_tensor * v_t, ggml_tensor * sel_t,
+                            int run_nth, Qwen4AttnShared * sh,
+                            const uint32_t * phys_raw = nullptr, int64_t phys_len = 0) -> std::vector<float> {
+        const size_t tmem = (size_t) q_t->ne[1] * (size_t) NH * (size_t) DK * sizeof(float) + (2ULL << 20);
+        std::vector<uint8_t> tbuf(tmem);
+        ggml_context * tc = ggml_init({tmem, tbuf.data(), false});
+        struct PagedWrap {
+            Qwen4AttnShared * sh;
+            const uint32_t * phys_raw;
+            int64_t phys_len;
+        } pw{sh, phys_raw, phys_len};
+        auto op_fn = [](ggml_tensor * dst, int ith, int n, void * ud) {
+            auto * w = static_cast<PagedWrap *>(ud);
+            qwen4_attention_impl(dst, ith, n, w->sh, w->phys_raw, w->phys_len);
+        };
+        ggml_tensor * in[4] = {q_t, k_t, v_t, sel_t};
+        ggml_tensor * out = ggml_custom_4d(tc, GGML_TYPE_F32, DK, NH, q_t->ne[1], 1, in, 4, op_fn, GGML_N_TASKS_MAX, &pw);
+        ggml_cgraph * gf = ggml_new_graph(tc);
+        ggml_build_forward_expand(gf, out);
+        ggml_graph_compute_with_ctx(tc, gf, run_nth);
+        std::vector<float> res((const float *) out->data, (const float *) out->data + ggml_nelements(out));
+        ggml_free(tc);
+        return res;
+    };
+
+    auto bits_equal = [](const float * a, const float * b, size_t n, size_t * first_idx, uint32_t * ba, uint32_t * bb) -> bool {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t ua, ub;
+            std::memcpy(&ua, a + i, sizeof(ua));
+            std::memcpy(&ub, b + i, sizeof(ub));
+            if (ua != ub) {
+                if (first_idx) *first_idx = i;
+                if (ba) *ba = ua;
+                if (bb) *bb = ub;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    Qwen4AttnShared sh;
+    const int64_t widths[] = {2, 4, 9, 16, 25};
+
+    // Helper: compare T=1 (nth=1 and nth) vs T=2,4,9,16,25 for a given n_kv and per-lane selector table.
+    auto check_widths = [&](const char * tag, int64_t n_kv, const std::vector<std::vector<int32_t>> & lane_pos,
+                            int err_base) -> int {
+        int64_t max_na = 1;
+        for (int64_t t = 0; t < MAX_T; ++t) max_na = std::max<int64_t>(max_na, (int64_t) lane_pos[(size_t) t].size());
+        const size_t smem = (size_t) MAX_T * (size_t) (1 + max_na) * sizeof(int32_t) + (1ULL << 20);
+        std::vector<uint8_t> sbuf(smem);
+        ggml_context * sc = ggml_init({smem, sbuf.data(), false});
+        ggml_tensor * sel_all = ggml_new_tensor_2d(sc, GGML_TYPE_I32, 1 + max_na, MAX_T);
+        for (int64_t t = 0; t < MAX_T; ++t) {
+            int32_t * row = (int32_t *) ((char *) sel_all->data + (size_t) t * sel_all->nb[1]);
+            const auto & lp = lane_pos[(size_t) t];
+            row[0] = (int32_t) lp.size();
+            if (!lp.empty()) std::memcpy(row + 1, lp.data(), lp.size() * sizeof(int32_t));
+        }
+
+        for (int vmode_q4 = 0; vmode_q4 < 2; ++vmode_q4) {
+            ggml_tensor * k_v = make_kv_view(k_st, GGML_TYPE_Q8_0, n_kv);
+            ggml_tensor * v_v = make_kv_view(vmode_q4 ? v4_st : v8_st, vmode_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0, n_kv);
+
+            // Plain T=1 reference for every lane 0..MAX_T-1 (both nth=1 and caller nth).
+            std::vector<float> ref_all((size_t) MAX_T * (size_t) NH * (size_t) DK);
+            for (int64_t t = 0; t < MAX_T; ++t) {
+                ggml_tensor * q1 = ggml_view_3d(sc, q_full, DK, 1, NH, q_full->nb[1], q_full->nb[2], (size_t) t * q_full->nb[1]);
+                ggml_tensor * s1 = ggml_view_2d(sc, sel_all, 1 + max_na, 1, sel_all->nb[1], (size_t) t * sel_all->nb[1]);
+                auto r1 = run_attn_raw(q1, k_v, v_v, s1, 1, &sh);
+                auto rn = run_attn_raw(q1, k_v, v_v, s1, nth, &sh);
+                size_t fi = 0; uint32_t ba = 0, bb = 0;
+                if (!bits_equal(r1.data(), rn.data(), r1.size(), &fi, &ba, &bb)) {
+                    std::fprintf(stderr, "fg_selftest_v0518_qsa_0ulp FAIL %s q4=%d T=1 nth=1 vs nth=%d lane=%lld idx=%zu (0x%08x vs 0x%08x)\n",
+                                 tag, vmode_q4, nth, (long long) t, fi, ba, bb);
+                    ggml_free(sc);
+                    return err_base + 1;
+                }
+                std::memcpy(ref_all.data() + (size_t) t * (size_t) NH * (size_t) DK, r1.data(), r1.size() * sizeof(float));
+            }
+
+            // Verify widths T = 2, 4, 9, 16, 25.
+            for (int64_t T : widths) {
+                ggml_tensor * qt = ggml_view_3d(sc, q_full, DK, T, NH, q_full->nb[1], q_full->nb[2], 0);
+                ggml_tensor * st = ggml_view_2d(sc, sel_all, 1 + max_na, T, sel_all->nb[1], 0);
+                auto got = run_attn_raw(qt, k_v, v_v, st, nth, &sh);
+                size_t fi = 0; uint32_t ba = 0, bb = 0;
+                if (!bits_equal(got.data(), ref_all.data(), (size_t) T * (size_t) NH * (size_t) DK, &fi, &ba, &bb)) {
+                    std::fprintf(stderr, "fg_selftest_v0518_qsa_0ulp FAIL %s q4=%d T=%lld nth=%d idx=%zu (0x%08x vs 0x%08x)\n",
+                                 tag, vmode_q4, (long long) T, nth, fi, ba, bb);
+                    ggml_free(sc);
+                    return err_base + 2;
+                }
+            }
+        }
+        ggml_free(sc);
+        return 0;
+    };
+
+    // --- 1. Dense n_kv = 130 (crosses old VBLK = 128) & n_kv = 300 (crosses 256) ---
+    for (int64_t n_kv : {(int64_t) 130, (int64_t) 300}) {
+        std::vector<std::vector<int32_t>> lp((size_t) MAX_T);
+        for (int64_t t = 0; t < MAX_T; ++t) {
+            const int64_t len = n_kv - (MAX_T - 1 - t); // causal ramp crossing 128 / 256!
+            lp[(size_t) t].resize((size_t) len);
+            for (int64_t p = 0; p < len; ++p) lp[(size_t) t][(size_t) p] = (int32_t) p;
+        }
+        const int rc = check_widths(n_kv == 130 ? "dense_130" : "dense_300", n_kv, lp, n_kv == 130 ? 10 : 20);
+        if (rc != 0) { ggml_free(ctx); return rc; }
+    }
+
+    // --- 2. Sparse QSA n_kv = 6000 with distinct per-lane top-k pools (~512 keys/lane & ~2048 keys/lane) ---
+    std::vector<std::vector<int32_t>> sparse_512_lp((size_t) MAX_T);
+    for (int mode = 0; mode < 2; ++mode) {
+        const int64_t n_pools_sel = (mode == 0) ? 128 : 512; // ~512 keys/lane (union ~900) vs ~2048 keys/lane (union ~2800)
+        std::vector<std::vector<int32_t>> lp((size_t) MAX_T);
+        const int64_t n_pool_tot = (MAX_KV - MAX_T) / KPOOL;
+        std::vector<uint8_t> used((size_t) n_pool_tot, 0);
+        std::vector<int32_t> pids;
+        pids.reserve((size_t) n_pools_sel + 4);
+        for (int64_t t = 0; t < MAX_T; ++t) {
+            pids.clear();
+            auto add_p = [&](int32_t p) {
+                if (p >= 0 && p < n_pool_tot && !used[(size_t) p]) {
+                    used[(size_t) p] = 1;
+                    pids.push_back(p);
+                }
+            };
+            // Shared sinks + shared local window + lane-varying semantic pools across [4..n_pool_tot-17].
+            for (int32_t p = 0; p < 4; ++p) add_p(p);
+            for (int32_t p = (int32_t) (n_pool_tot - 16); p < (int32_t) n_pool_tot; ++p) add_p(p);
+            const int64_t mid_lo = 4, mid_span = n_pool_tot - 20;
+            // Deliberately create per-lane differences (mix of shared and lane-unique pools) + varying %4 tails!
+            for (int64_t s = 0; (int64_t) pids.size() < n_pools_sel && s < n_pools_sel * 8; ++s) {
+                const uint64_t h = (uint64_t) s * 2654435761ULL + ((s % 3 == 0) ? (uint64_t) (t + 1) * 9973ULL : (uint64_t) (t / 4) * 31337ULL);
+                add_p((int32_t) (mid_lo + (int64_t) (h % (uint64_t) mid_span)));
+            }
+            for (int32_t p : pids) used[(size_t) p] = 0;
+            std::sort(pids.begin(), pids.end());
+            auto & dst_p = lp[(size_t) t];
+            dst_p.reserve(pids.size() * KPOOL + (size_t) MAX_T);
+            for (int32_t ip : pids) {
+                // Deliberately drop 0..3 keys on selected pools? No: keep full 4-cell pools + varying tail `t % 4` + causal tip!
+                for (int k = 0; k < KPOOL; ++k) dst_p.push_back(ip * KPOOL + k);
+            }
+            // Add varying causal tail tokens so `cnt % 4` differs across lanes in the final bucket!
+            const int64_t tail_base = n_pool_tot * KPOOL;
+            for (int64_t k = 0; k <= t && tail_base + k < MAX_KV; ++k) {
+                dst_p.push_back((int32_t) (tail_base + k));
+            }
+        }
+        if (mode == 0) sparse_512_lp = lp;
+        const int rc = check_widths(mode == 0 ? "sparse_6000_512" : "sparse_6000_2048", MAX_KV, lp, mode == 0 ? 30 : 40);
+        if (rc != 0) { ggml_free(ctx); return rc; }
+    }
+
+    // --- 3. Branching speculative tree (T = 16) straddling 256-bucket boundaries at p0 = 254 (dense) & p0 = 5118 (sparse) ---
+    {
+        constexpr int64_t TREE_T = 16;
+        // Multi-branching tree: nodes 1, 5, 13 all have depth 1 -> logical pos `p0 + 1` (bucket 0 / 19)
+        // even though physical slots for nodes 5 and 13 are `p0 + 5` and `p0 + 13` (past the 256 boundary!).
+        const int32_t parent[TREE_T] = {-1, 0, 1, 2, 3, 0, 5, 6, 1, 8, 9, 5, 11, 0, 13, 14};
+        int32_t depth[TREE_T] = {};
+        for (int i = 0; i < TREE_T; ++i) depth[i] = (parent[i] < 0) ? 0 : (depth[parent[i]] + 1);
+
+        for (int tree_sparse = 0; tree_sparse < 2; ++tree_sparse) {
+            const uint32_t p0 = tree_sparse ? 5118u : 254u; // 5118 = 19 * 256 + 254 (straddles bucket 19 -> 20!)
+            const int64_t n_kv_tree = (int64_t) p0 + TREE_T;
+
+            // Build per-node prefix pools (identical prefix pools in both tree verify and sequential Plain T=1).
+            std::vector<std::vector<int32_t>> prefix_cells(TREE_T);
+            for (int t = 0; t < TREE_T; ++t) {
+                if (!tree_sparse) {
+                    prefix_cells[t].resize(p0);
+                    for (uint32_t p = 0; p < p0; ++p) prefix_cells[t][p] = (int32_t) p;
+                } else {
+                    const uint32_t pre_start = (p0 / KPOOL) * KPOOL; // 5116
+                    const int64_t n_pref_pools = (int64_t) (pre_start / KPOOL);
+                    std::vector<uint8_t> used((size_t) n_pref_pools, 0);
+                    std::vector<int32_t> pids;
+                    auto add_p = [&](int32_t ip) {
+                        if (ip >= 0 && ip < n_pref_pools && !used[(size_t) ip]) {
+                            used[(size_t) ip] = 1;
+                            pids.push_back(ip);
+                        }
+                    };
+                    for (int32_t ip = 0; ip < 4; ++ip) add_p(ip);
+                    for (int32_t ip = (int32_t) (n_pref_pools - 16); ip < (int32_t) n_pref_pools; ++ip) add_p(ip);
+                    for (int64_t s = 0; pids.size() < 128 && s < 1024; ++s) {
+                        const uint64_t h = (uint64_t) s * 2654435761ULL + ((s % 2 == 0) ? (uint64_t) (t + 1) * 7919ULL : 0ULL);
+                        add_p((int32_t) (4 + (int64_t) (h % (uint64_t) (n_pref_pools - 20))));
+                    }
+                    std::sort(pids.begin(), pids.end());
+                    for (int32_t ip : pids) {
+                        for (int k = 0; k < KPOOL; ++k) prefix_cells[t].push_back(ip * KPOOL + k);
+                    }
+                    for (uint32_t p = pre_start; p < p0; ++p) prefix_cells[t].push_back((int32_t) p);
+                }
+            }
+
+            const size_t tmem = (size_t) n_kv_tree * (k_rb + v8_rb + v4_rb) + (8ULL << 20);
+            std::vector<uint8_t> tbuf(tmem);
+            ggml_context * tc = ggml_init({tmem, tbuf.data(), false});
+            const int64_t max_sel = (int64_t) p0 + TREE_T;
+            ggml_tensor * sel_tree = ggml_new_tensor_2d(tc, GGML_TYPE_I32, 1 + max_sel, TREE_T);
+            for (int t = 0; t < TREE_T; ++t) {
+                int32_t * row = (int32_t *) ((char *) sel_tree->data + (size_t) t * sel_tree->nb[1]);
+                int32_t chain[TREE_T];
+                int clen = 0;
+                for (int32_t u = t; u >= 0; u = parent[u]) chain[clen++] = u;
+                int64_t na = 0;
+                for (int32_t p : prefix_cells[t]) row[1 + na++] = p;
+                for (int k = clen - 1; k >= 0; --k) row[1 + na++] = (int32_t) (p0 + (uint32_t) chain[k]);
+                row[0] = (int32_t) na;
+            }
+
+            // Scratch KV table for sequential Plain T=1 (committed ancestor path placed at logical slots p0..p0+depth[t]).
+            ggml_tensor * k_seq_st  = ggml_new_tensor_2d(tc, GGML_TYPE_Q8_0, GQA_W, n_kv_tree);
+            ggml_tensor * v8_seq_st = ggml_new_tensor_2d(tc, GGML_TYPE_Q8_0, GQA_W, n_kv_tree);
+            ggml_tensor * v4_seq_st = ggml_new_tensor_2d(tc, GGML_TYPE_Q4_0, GQA_W, n_kv_tree);
+            std::memcpy(k_seq_st->data, k_st->data, (size_t) p0 * k_rb);
+            std::memcpy(v8_seq_st->data, v8_st->data, (size_t) p0 * v8_rb);
+            std::memcpy(v4_seq_st->data, v4_st->data, (size_t) p0 * v4_rb);
+            ggml_tensor * sel_seq = ggml_new_tensor_2d(tc, GGML_TYPE_I32, 1 + max_sel, 1);
+
+            for (int vmode_q4 = 0; vmode_q4 < 2; ++vmode_q4) {
+                ggml_tensor * k_tv = make_kv_view(k_st, GGML_TYPE_Q8_0, n_kv_tree);
+                ggml_tensor * v_tv = make_kv_view(vmode_q4 ? v4_st : v8_st, vmode_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0, n_kv_tree);
+                ggml_tensor * qt = ggml_view_3d(tc, q_full, DK, TREE_T, NH, q_full->nb[1], q_full->nb[2], 0);
+
+                sh.tree_active = true;
+                sh.tree_p0 = p0;
+                sh.tree_n = TREE_T;
+                for (int i = 0; i < TREE_T; ++i) sh.tree_depth[i] = depth[i];
+                auto got_tree = run_attn_raw(qt, k_tv, v_tv, sel_tree, nth, &sh);
+                sh.tree_active = false;
+
+                // Compare every node `t` against Plain T=1 with its committed ancestor path in sequential logical slots!
+                for (int t = 0; t < TREE_T; ++t) {
+                    int32_t chain[TREE_T];
+                    int clen = 0;
+                    for (int32_t u = t; u >= 0; u = parent[u]) chain[clen++] = u;
+                    const int64_t n_kv_seq = (int64_t) p0 + (int64_t) clen;
+                    for (int k = 0; k < clen; ++k) {
+                        const int32_t node = chain[clen - 1 - k];
+                        const size_t src_slot = (size_t) (p0 + (uint32_t) node);
+                        const size_t dst_slot = (size_t) (p0 + (uint32_t) k);
+                        std::memcpy((char *) k_seq_st->data + dst_slot * k_rb, (const char *) k_st->data + src_slot * k_rb, k_rb);
+                        if (vmode_q4) {
+                            std::memcpy((char *) v4_seq_st->data + dst_slot * v4_rb, (const char *) v4_st->data + src_slot * v4_rb, v4_rb);
+                        } else {
+                            std::memcpy((char *) v8_seq_st->data + dst_slot * v8_rb, (const char *) v8_st->data + src_slot * v8_rb, v8_rb);
+                        }
+                    }
+                    int32_t * srow = (int32_t *) sel_seq->data;
+                    int64_t na = 0;
+                    for (int32_t p : prefix_cells[t]) srow[1 + na++] = p;
+                    for (int k = 0; k < clen; ++k) srow[1 + na++] = (int32_t) (p0 + (uint32_t) k);
+                    srow[0] = (int32_t) na;
+
+                    ggml_tensor * k_sv = ggml_permute(tc, ggml_view_4d(tc, k_seq_st, DK, NKV, n_kv_seq, 1,
+                                                      ggml_row_size(GGML_TYPE_Q8_0, DK), k_rb, k_rb * (size_t) n_kv_seq, 0), 0, 2, 1, 3);
+                    const ggml_type vty = vmode_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+                    const size_t vrb = vmode_q4 ? v4_rb : v8_rb;
+                    ggml_tensor * v_sv = ggml_permute(tc, ggml_view_4d(tc, vmode_q4 ? v4_seq_st : v8_seq_st, DK, NKV, n_kv_seq, 1,
+                                                      ggml_row_size(vty, DK), vrb, vrb * (size_t) n_kv_seq, 0), 0, 2, 1, 3);
+                    ggml_tensor * q1 = ggml_view_3d(tc, q_full, DK, 1, NH, q_full->nb[1], q_full->nb[2], (size_t) t * q_full->nb[1]);
+                    auto ref_node = run_attn_raw(q1, k_sv, v_sv, sel_seq, nth, &sh);
+                    size_t fi = 0; uint32_t ba = 0, bb = 0;
+                    if (!bits_equal(got_tree.data() + (size_t) t * (size_t) NH * (size_t) DK, ref_node.data(),
+                                    ref_node.size(), &fi, &ba, &bb)) {
+                        std::fprintf(stderr, "fg_selftest_v0518_qsa_0ulp FAIL tree(sparse=%d) q4=%d node=%d depth=%d nth=%d idx=%zu (0x%08x vs 0x%08x)\n",
+                                     tree_sparse, vmode_q4, t, depth[t], nth, fi, ba, bb);
+                        ggml_free(tc);
+                        ggml_free(ctx);
+                        return 50 + tree_sparse * 2 + vmode_q4;
+                    }
+                }
+            }
+            ggml_free(tc);
+        }
+    }
+
+    // --- 4. Paged-KV logical-position remapping (`phys_to_raw_pos`) 0-ULP parity vs RAM ---
+    {
+        constexpr int64_t PT = 16;
+        std::vector<uint32_t> u_raw;
+        for (int64_t t = 0; t < PT; ++t) {
+            for (int32_t p : sparse_512_lp[(size_t) t]) u_raw.push_back((uint32_t) p);
+        }
+        std::sort(u_raw.begin(), u_raw.end());
+        u_raw.erase(std::unique(u_raw.begin(), u_raw.end()), u_raw.end());
+        const int64_t n_uniq = (int64_t) u_raw.size();
+        int64_t max_na = 1;
+        for (int64_t t = 0; t < PT; ++t) max_na = std::max<int64_t>(max_na, (int64_t) sparse_512_lp[(size_t) t].size());
+
+        const size_t pmem = (size_t) n_uniq * (k_rb + v8_rb + v4_rb) + (size_t) PT * (size_t) (1 + max_na) * sizeof(int32_t) * 2 + (4ULL << 20);
+        std::vector<uint8_t> pbuf(pmem);
+        ggml_context * pc = ggml_init({pmem, pbuf.data(), false});
+        ggml_tensor * kp_st  = ggml_new_tensor_2d(pc, GGML_TYPE_Q8_0, GQA_W, n_uniq);
+        ggml_tensor * v8p_st = ggml_new_tensor_2d(pc, GGML_TYPE_Q8_0, GQA_W, n_uniq);
+        ggml_tensor * v4p_st = ggml_new_tensor_2d(pc, GGML_TYPE_Q4_0, GQA_W, n_uniq);
+        for (int64_t u = 0; u < n_uniq; ++u) {
+            const size_t raw = (size_t) u_raw[(size_t) u];
+            std::memcpy((char *) kp_st->data + (size_t) u * k_rb, (const char *) k_st->data + raw * k_rb, k_rb);
+            std::memcpy((char *) v8p_st->data + (size_t) u * v8_rb, (const char *) v8_st->data + raw * v8_rb, v8_rb);
+            std::memcpy((char *) v4p_st->data + (size_t) u * v4_rb, (const char *) v4_st->data + raw * v4_rb, v4_rb);
+        }
+        ggml_tensor * sel_ram = ggml_new_tensor_2d(pc, GGML_TYPE_I32, 1 + max_na, PT);
+        ggml_tensor * sel_pgd = ggml_new_tensor_2d(pc, GGML_TYPE_I32, 1 + max_na, PT);
+        for (int64_t t = 0; t < PT; ++t) {
+            int32_t * rr = (int32_t *) ((char *) sel_ram->data + (size_t) t * sel_ram->nb[1]);
+            int32_t * rp = (int32_t *) ((char *) sel_pgd->data + (size_t) t * sel_pgd->nb[1]);
+            const auto & lp = sparse_512_lp[(size_t) t];
+            rr[0] = rp[0] = (int32_t) lp.size();
+            for (size_t j = 0; j < lp.size(); ++j) {
+                rr[1 + j] = lp[j];
+                auto it = std::lower_bound(u_raw.begin(), u_raw.end(), (uint32_t) lp[j]);
+                rp[1 + j] = (int32_t) (it - u_raw.begin());
+            }
+        }
+        for (int vmode_q4 = 0; vmode_q4 < 2; ++vmode_q4) {
+            const ggml_type vty = vmode_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+            const size_t vrb = vmode_q4 ? v4_rb : v8_rb;
+            ggml_tensor * k_ram = make_kv_view(k_st, GGML_TYPE_Q8_0, MAX_KV);
+            ggml_tensor * v_ram = make_kv_view(vmode_q4 ? v4_st : v8_st, vty, MAX_KV);
+            ggml_tensor * k_pgd = ggml_permute(pc, ggml_view_4d(pc, kp_st, DK, NKV, n_uniq, 1,
+                                               ggml_row_size(GGML_TYPE_Q8_0, DK), k_rb, k_rb * (size_t) n_uniq, 0), 0, 2, 1, 3);
+            ggml_tensor * v_pgd = ggml_permute(pc, ggml_view_4d(pc, vmode_q4 ? v4p_st : v8p_st, DK, NKV, n_uniq, 1,
+                                               ggml_row_size(vty, DK), vrb, vrb * (size_t) n_uniq, 0), 0, 2, 1, 3);
+            ggml_tensor * qt = ggml_view_3d(pc, q_full, DK, PT, NH, q_full->nb[1], q_full->nb[2], 0);
+            auto ref_ram = run_attn_raw(qt, k_ram, v_ram, sel_ram, nth, &sh);
+            auto got_pgd = run_attn_raw(qt, k_pgd, v_pgd, sel_pgd, nth, &sh, u_raw.data(), n_uniq);
+            size_t fi = 0; uint32_t ba = 0, bb = 0;
+            if (!bits_equal(ref_ram.data(), got_pgd.data(), ref_ram.size(), &fi, &ba, &bb)) {
+                std::fprintf(stderr, "fg_selftest_v0518_qsa_0ulp FAIL paged_remap q4=%d nth=%d idx=%zu (0x%08x vs 0x%08x)\n",
+                             vmode_q4, nth, fi, ba, bb);
+                ggml_free(pc);
+                ggml_free(ctx);
+                return 60 + vmode_q4;
+            }
+        }
+        ggml_free(pc);
+    }
+
+    ggml_free(ctx);
     return 0;
 }
 } // extern "C"
