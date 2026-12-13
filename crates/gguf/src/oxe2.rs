@@ -1,0 +1,408 @@
+//! OXE2 strict v1. See docs/OXE2.md. All integer fields are little endian.
+mod quant;
+pub mod tiles;
+use super::{check_bounds, parse_header, Error, Header, Result, TensorInfo};
+use memmap2::Mmap;
+pub use quant::Kind;
+use quant::{Planes, Streams};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Write},
+    path::Path,
+};
+use tiles::Tiles;
+
+const MAGIC: &[u8; 8] = b"OXE2\x01\0\0\0";
+const PAGE: usize = 4096;
+const MAX_BLOCKS: usize = 8192;
+const MAX_HEADER: usize = 32 << 20;
+fn invalid() -> Error {
+    Error("invalid OXE2 layout or certificate".into())
+}
+fn ioerr(e: io::Error) -> Error {
+    Error(e.to_string())
+}
+fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (head, tail) = b.split_at_checked(n).ok_or_else(invalid)?;
+    *b = tail;
+    Ok(head)
+}
+fn number(b: &mut &[u8]) -> Result<usize> {
+    u64::from_le_bytes(take(b, 8)?.try_into().unwrap())
+        .try_into()
+        .map_err(|_| invalid())
+}
+fn mapping(path: &Path) -> Result<Mmap> {
+    let f = File::open(path).map_err(ioerr)?;
+    // SAFETY: as for Gguf::open, callers must keep mapped input files immutable.
+    unsafe { Mmap::map(&f) }.map_err(ioerr)
+}
+fn header(b: &[u8], size: usize) -> Result<Header> {
+    let h = parse_header(&b[..b.len().min(MAX_HEADER)])?;
+    check_bounds(&h, size as u64)?;
+    if h.data_offset > MAX_HEADER as u64 || h.data_offset > size as u64 {
+        return Err(invalid());
+    }
+    Ok(h)
+}
+
+struct Matrix<'a> {
+    tensor: &'a TensorInfo,
+    kind: Kind,
+    start: usize,
+    blocks: usize,
+    peer: Option<(&'a TensorInfo, Kind)>,
+}
+impl Matrix<'_> {
+    fn row_bytes(&self) -> usize {
+        self.blocks * self.kind.size()
+    }
+    fn chunks(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let rows = self.tensor.bytes() as usize / self.row_bytes();
+        let step = MAX_BLOCKS / self.blocks;
+        (0..rows).step_by(step).map(move |i| i..rows.min(i + step))
+    }
+}
+
+fn matrices(h: &Header) -> Result<Vec<Matrix<'_>>> {
+    let mut names = HashMap::new();
+    for t in &h.tensors {
+        if names.insert(t.name.as_str(), t).is_some() || t.shape.is_empty() || t.shape.contains(&0)
+        {
+            return Err(invalid());
+        }
+    }
+    let mut selected = Vec::new();
+    for t in &h.tensors {
+        let Some(kind) = Kind::of(t.ty) else { continue };
+        if t.name != "output.weight" && !t.name.ends_with("_exps.weight") {
+            continue;
+        }
+        if t.shape.len() < 2 || t.shape[0] % 256 != 0 || t.shape[0] / 256 > MAX_BLOCKS as u64 {
+            return Err(invalid());
+        }
+        let mut peer = None;
+        for (a, b) in [("gate", "up"), ("up", "gate")] {
+            if let Some(prefix) = t.name.strip_suffix(&format!("ffn_{a}_exps.weight")) {
+                if let Some(&u) = names.get(format!("{prefix}ffn_{b}_exps.weight").as_str()) {
+                    if u.shape != t.shape {
+                        return Err(invalid());
+                    }
+                    peer = Kind::of(u.ty).map(|k| (u, k));
+                }
+            }
+        }
+        selected.push(Matrix {
+            tensor: t,
+            kind,
+            start: (h.data_offset + t.offset) as usize,
+            blocks: (t.shape[0] / 256) as usize,
+            peer,
+        });
+    }
+    selected.sort_by_key(|m| m.start);
+    Ok(selected)
+}
+
+/// A bounded, read-only source model shared by compilation and report generation.
+pub struct Source {
+    map: Mmap,
+    header: Header,
+}
+impl Source {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let map = mapping(path.as_ref())?;
+        let header = header(&map, map.len())?;
+        matrices(&header)?;
+        Ok(Self { map, header })
+    }
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.map).into()
+    }
+    pub fn compile(&self, out: impl Write) -> Result<()> {
+        let mut w = Writer {
+            out,
+            hash: Sha256::new(),
+            pos: 0,
+        };
+        w.put(MAGIC)?;
+        w.num(self.map.len())?;
+        w.put(&self.digest())?;
+        w.align()?;
+        let mut pos = 0;
+        for m in matrices(&self.header)? {
+            w.put(self.map.get(pos..m.start).ok_or_else(invalid)?)?;
+            w.align()?;
+            pos = m.start;
+            for rows in m.chunks() {
+                let mut p = Planes::default();
+                for i in rows {
+                    let row = &self.map[pos..pos + m.row_bytes()];
+                    pos += row.len();
+                    let own = m.kind.silent_row(row);
+                    let paired = m.peer.is_some_and(|(t, k)| {
+                        let len = m.blocks * k.size();
+                        let off = (self.header.data_offset + t.offset) as usize + i * len;
+                        k.silent_row(&self.map[off..off + len])
+                    });
+                    let flags = own as u8 | ((paired as u8) << 1);
+                    p.index.push(flags);
+                    if flags != 0 {
+                        p.cold.extend(row);
+                    } else {
+                        for b in row.chunks_exact(m.kind.size()) {
+                            m.kind.pack(b, &mut p);
+                        }
+                    }
+                }
+                let planes = [p.index, p.low, p.high, p.cold]
+                    .map(|bytes| (bytes.len(), tiles::encode(&bytes)));
+                for (len, enc) in &planes {
+                    w.num(*len)?;
+                    w.num(enc.len())?;
+                }
+                w.align()?;
+                for (_, enc) in planes {
+                    w.put(&enc)?;
+                    w.align()?;
+                }
+            }
+        }
+        w.put(&self.map[pos..])?;
+        w.align()?;
+        w.put(&[0; PAGE - 32])?;
+        w.out.write_all(&w.hash.finalize()).map_err(ioerr)?;
+        w.out.flush().map_err(ioerr)
+    }
+}
+
+struct Writer<W> {
+    out: W,
+    hash: Sha256,
+    pos: usize,
+}
+impl<W: Write> Writer<W> {
+    fn put(&mut self, b: &[u8]) -> Result<()> {
+        self.pos = self.pos.checked_add(b.len()).ok_or_else(invalid)?;
+        self.hash.update(b);
+        self.out.write_all(b).map_err(ioerr)
+    }
+    fn num(&mut self, n: usize) -> Result<()> {
+        self.put(&(n as u64).to_le_bytes())
+    }
+    fn align(&mut self) -> Result<()> {
+        static ZERO: [u8; PAGE] = [0; PAGE];
+        self.put(&ZERO[..self.pos.wrapping_neg() % PAGE])
+    }
+}
+
+fn align(b: &mut &[u8]) -> Result<()> {
+    if take(b, b.len() % PAGE)?.iter().any(|x| *x != 0) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+fn plane<'a>(b: &mut &'a [u8], directory: &mut &[u8], limit: usize) -> Result<Tiles<'a>> {
+    let len = number(directory)?;
+    let encoded = number(directory)?;
+    if len > limit {
+        return Err(invalid());
+    }
+    let stream = Tiles::parse(take(b, encoded)?, len)?;
+    align(b)?;
+    Ok(stream)
+}
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub cold_rows: u64,
+    pub active_rows: u64,
+    pub cold_groups: u64,
+    pub source_bytes: u64,
+    pub compiled_bytes: u64,
+}
+/// Borrowed page records. The cold plane is unnecessary for reading active quants.
+pub struct Chunk<'a> {
+    pub name: &'a str,
+    pub paired: bool,
+    pub kind: Kind,
+    pub rows: std::ops::Range<usize>,
+    pub blocks_per_row: usize,
+    pub index: Tiles<'a>,
+    pub low: Tiles<'a>,
+    pub high: Tiles<'a>,
+    pub cold: Tiles<'a>,
+}
+
+pub struct Archive {
+    map: Mmap,
+    header: Header,
+    size: usize,
+    stats: Stats,
+}
+impl Archive {
+    /// Validate both SHA-256 certificates and the semantic index before exposing any view.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let map = mapping(path.as_ref())?;
+        let (body, hash) = map.split_at(map.len().saturating_sub(32));
+        if map.len() < PAGE * 3
+            || !map.len().is_multiple_of(PAGE)
+            || Sha256::digest(body)[..] != *hash
+        {
+            return Err(invalid());
+        }
+        let (mut b, padding) = body.split_at(map.len() - PAGE);
+        if padding.iter().any(|b| *b != 0) {
+            return Err(invalid());
+        }
+        if take(&mut b, 8)? != MAGIC {
+            return Err(invalid());
+        }
+        let size = number(&mut b)?;
+        take(&mut b, 32)?;
+        align(&mut b)?;
+        let header = header(b, size)?;
+        let mut archive = Self {
+            map,
+            header,
+            size,
+            stats: Stats::default(),
+        };
+        archive.stats = archive.reconstruct(io::sink())?;
+        Ok(archive)
+    }
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+    pub fn source_sha256(&self) -> &[u8] {
+        &self.map[16..48]
+    }
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+    pub fn visit<'a>(&'a self, mut visit: impl FnMut(Chunk<'a>)) -> Result<()> {
+        self.walk(|part| {
+            if let Part::Packed(c) = part {
+                visit(c);
+            }
+            Ok(())
+        })
+    }
+    fn walk<'a>(&'a self, mut emit: impl FnMut(Part<'a>) -> Result<()>) -> Result<()> {
+        let mut b = &self.map[PAGE..self.map.len() - PAGE];
+        let mut pos = 0;
+        for m in matrices(&self.header)? {
+            emit(Part::Raw(take(
+                &mut b,
+                m.start.checked_sub(pos).ok_or_else(invalid)?,
+            )?))?;
+            align(&mut b)?;
+            for rows in m.chunks() {
+                let limit = rows.len() * m.row_bytes();
+                let mut directory = take(&mut b, 64)?;
+                align(&mut b)?;
+                emit(Part::Packed(Chunk {
+                    name: &m.tensor.name,
+                    paired: m.peer.is_some(),
+                    kind: m.kind,
+                    rows,
+                    blocks_per_row: m.blocks,
+                    index: plane(&mut b, &mut directory, limit)?,
+                    low: plane(&mut b, &mut directory, limit)?,
+                    high: plane(&mut b, &mut directory, limit)?,
+                    cold: plane(&mut b, &mut directory, limit)?,
+                }))?;
+            }
+            pos = m.start + m.tensor.bytes() as usize;
+        }
+        emit(Part::Raw(take(&mut b, self.size - pos)?))?;
+        align(&mut b)?;
+        if !b.is_empty() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    pub fn reconstruct(&self, mut out: impl Write) -> Result<Stats> {
+        let mut stats = Stats {
+            source_bytes: self.size as u64,
+            compiled_bytes: self.map.len() as u64,
+            ..Stats::default()
+        };
+        let mut hash = Sha256::new();
+        let mut flags = HashMap::<String, (Sha256, Sha256)>::new();
+        self.walk(|part| {
+            let buffer;
+            let bytes = match part {
+                Part::Raw(b) => b,
+                Part::Packed(c) => {
+                    let pair = flags.entry(c.name.to_owned()).or_default();
+                    buffer = c.restore(&mut stats, pair)?;
+                    &buffer
+                }
+            };
+            hash.update(bytes);
+            out.write_all(bytes).map_err(ioerr)
+        })?;
+        for m in matrices(&self.header)? {
+            if let Some((peer, _)) = m.peer {
+                if flags[&m.tensor.name].0.clone().finalize()
+                    != flags[&peer.name].1.clone().finalize()
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        if &hash.finalize()[..] != self.source_sha256() {
+            return Err(invalid());
+        }
+        out.flush().map_err(ioerr)?;
+        Ok(stats)
+    }
+}
+enum Part<'a> {
+    Raw(&'a [u8]),
+    Packed(Chunk<'a>),
+}
+impl Chunk<'_> {
+    fn restore(&self, stats: &mut Stats, flags: &mut (Sha256, Sha256)) -> Result<Vec<u8>> {
+        let mut p = Streams {
+            index: &self.index.decode(),
+            low: &self.low.decode(),
+            high: &self.high.decode(),
+            cold: &self.cold.decode(),
+            silent_groups: 0,
+        };
+        let len = self.blocks_per_row * self.kind.size();
+        let mut buf = vec![0; len * self.rows.len()];
+        for row in buf.chunks_exact_mut(len) {
+            let f = take(&mut p.index, 1)?[0];
+            if f > 3 || (!self.paired && f > 1) {
+                return Err(invalid());
+            }
+            flags.0.update([f & 1]);
+            flags.1.update([f >> 1]);
+            if f != 0 {
+                row.copy_from_slice(take(&mut p.cold, len)?);
+                stats.cold_rows += 1;
+            } else {
+                for b in row.chunks_exact_mut(self.kind.size()) {
+                    self.kind.unpack(b, &mut p)?;
+                }
+                stats.active_rows += 1;
+            }
+            if self.kind.silent_row(row) != (f & 1 != 0) {
+                return Err(invalid());
+            }
+        }
+        if !p.index.is_empty() || !p.low.is_empty() || !p.high.is_empty() || !p.cold.is_empty() {
+            return Err(invalid());
+        }
+        stats.cold_groups += p.silent_groups;
+        Ok(buf)
+    }
+}

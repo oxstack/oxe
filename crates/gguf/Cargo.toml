@@ -8,6 +8,7 @@ description = "Narrow GGUF reader (mmap, header, metadata, tensor table); port o
 
 [dependencies]
 memmap2.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

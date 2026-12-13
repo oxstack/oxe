@@ -19,6 +19,8 @@ sched = { path = "../sched" }
 model = { path = "../model" }
 tokenizer = { path = "../tokenizer" }
 serde_json.workspace = true
+sha2.workspace = true
+serde = { version = "1", features = ["derive"] }
 oxn = { path = "../oxn", optional = true }
 oxe-supervisor = { path = "../supervisor" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "signal"] }
