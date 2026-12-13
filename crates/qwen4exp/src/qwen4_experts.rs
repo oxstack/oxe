@@ -211,6 +211,301 @@ impl W4a8LayerHotCache {
     }
 }
 
+/// Minimum post-load `MemAvailable` headroom floor (5 GiB) below which `W4a8HostBank` refuses
+/// to allocate, keeping 32 GiB `MemorySwapMax=0` hosts strictly OOM-immune.
+#[cfg(feature = "npu-prefill")]
+const W4A8_HOST_BANK_SAFETY_FLOOR_BYTES: u64 = 5u64 << 30;
+/// Default upper cap (3 GiB) on the on-demand `W4a8HostBank` cache when `OXE_W4A8_HOST_BANK_MB`
+/// is unset (`min(post_load_avail - 5 GiB, 3 GiB)`).
+#[cfg(feature = "npu-prefill")]
+const W4A8_HOST_BANK_DEFAULT_MAX_BYTES: u64 = 3u64 << 30;
+
+/// Compute the byte budget for Qwen4's RAM-headroom-bounded `W4a8HostBank`:
+/// - `OXE_W4A8_HOST_BANK_MB=0|off|false|no`: disabled (`0`).
+/// - Unset / empty / unparsable: `min(post_load_avail - 5 GiB, 3 GiB, max_useful)`.
+/// - Positive integer MiB `N`: `min(N MiB, post_load_avail - 5 GiB, max_useful)`.
+/// Always bounded strictly below `post_load_avail - 5 GiB` so `MemorySwapMax=0` hosts never OOM.
+#[cfg(feature = "npu-prefill")]
+fn resolve_w4a8_host_bank_budget(
+    env_val: Option<&str>,
+    post_load_avail_bytes: u64,
+    n_w4a8_layers: usize,
+) -> usize {
+    if n_w4a8_layers == 0 {
+        return 0;
+    }
+    let max_useful = n_w4a8_layers
+        .saturating_mul(EXPERTS)
+        .saturating_mul(W4A8_EXP_BYTES);
+    let headroom = post_load_avail_bytes
+        .saturating_sub(W4A8_HOST_BANK_SAFETY_FLOOR_BYTES)
+        .min(usize::MAX as u64) as usize;
+    if headroom < W4A8_EXP_BYTES {
+        return 0;
+    }
+    let default_cap = (W4A8_HOST_BANK_DEFAULT_MAX_BYTES as usize).min(headroom);
+    let requested = match env_val.map(str::trim) {
+        None | Some("") => default_cap,
+        Some(v) => {
+            let low = v.to_ascii_lowercase();
+            if matches!(low.as_str(), "0" | "off" | "false" | "no") {
+                return 0;
+            }
+            match low.parse::<u64>() {
+                Ok(0) => return 0,
+                Ok(mb) => mb.saturating_mul(1u64 << 20).min(usize::MAX as u64) as usize,
+                Err(_) => default_cap,
+            }
+        }
+    };
+    requested.min(headroom).min(max_useful)
+}
+
+#[cfg(feature = "npu-prefill")]
+enum HostBankBacking {
+    /// Demand-paged 2 MiB-aligned THP anonymous mapping (0 B RSS until slots are actually packed).
+    Arena(Arena),
+    /// Small contiguous heap buffer (used for sub-2 MiB unit test capacities).
+    Heap(Vec<u8>),
+}
+
+#[cfg(feature = "npu-prefill")]
+impl HostBankBacking {
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Arena(a) => a.ptr,
+            Self::Heap(v) => v.as_mut_ptr(),
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Arena(a) => a.ptr as *const u8,
+            Self::Heap(v) => v.as_ptr(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Arena(a) => a.len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+}
+
+/// RAM-headroom-bounded on-demand host cache of packed Wave 12 `OXN_MOE_W_W4A8` experts across
+/// all 40 Qwen4 layers (`40 * 256 = 10,240` expert keys).
+///
+/// Uses an O(1) flat key table (`40 KiB`), demand-paged THP backing (zero startup latency / zero
+/// unused RSS), CLOCK second-chance eviction, and per-pass `pin_epoch` guards so slots scheduled
+/// for read or pack in the current layer's multi-wave plan can never be evicted mid-layer.
+#[cfg(feature = "npu-prefill")]
+struct W4a8HostBank {
+    backing: HostBankBacking,
+    slot_bytes: usize,
+    capacity: usize,
+    n_layers: usize,
+    filled: usize,
+    /// `layer * EXPERTS + exp -> slot_idx` (`-1` = not cached).
+    key_to_slot: Vec<i32>,
+    /// `slot_idx -> key` (`-1` = empty or pack in flight).
+    slot_to_key: Vec<i32>,
+    /// CLOCK second-chance reference bit per slot.
+    slot_ref: Vec<u8>,
+    /// Epoch when each slot was last pinned by `begin_pass` / `lookup` / `reserve_for_pack`.
+    slot_pin_epoch: Vec<u64>,
+    pin_epoch: u64,
+    clock_hand: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    commits: u64,
+}
+
+#[cfg(feature = "npu-prefill")]
+// SAFETY: `W4a8HostBank` metadata is mutated solely by `ith == 0` between team barriers; worker
+// threads only read/write disjoint committed or reserved `slot_bytes` ranges between barriers.
+unsafe impl Send for W4a8HostBank {}
+#[cfg(feature = "npu-prefill")]
+unsafe impl Sync for W4a8HostBank {}
+
+#[cfg(feature = "npu-prefill")]
+impl W4a8HostBank {
+    fn new(budget_bytes: usize, n_layers: usize, slot_bytes: usize) -> Option<Self> {
+        if budget_bytes < slot_bytes || n_layers == 0 || slot_bytes == 0 {
+            return None;
+        }
+        let max_keys = n_layers.checked_mul(EXPERTS)?;
+        // `Arena::new` rounds up to 2 MiB huge-page granularity; clamp `capacity` so the actual
+        // mapped arena never exceeds `budget_bytes` when using `Arena`.
+        const HUGE: usize = 2 << 20;
+        let (backing, capacity) = if budget_bytes >= HUGE {
+            let aligned = budget_bytes & !(HUGE - 1);
+            let cap = (aligned / slot_bytes).min(max_keys);
+            if cap == 0 {
+                return None;
+            }
+            let bytes = cap.checked_mul(slot_bytes)?;
+            let arena = Arena::new(bytes, false).ok()?;
+            (HostBankBacking::Arena(arena), cap)
+        } else {
+            let cap = (budget_bytes / slot_bytes).min(max_keys);
+            if cap == 0 {
+                return None;
+            }
+            let bytes = cap.checked_mul(slot_bytes)?;
+            (HostBankBacking::Heap(vec![0u8; bytes]), cap)
+        };
+        Some(Self {
+            backing,
+            slot_bytes,
+            capacity,
+            n_layers,
+            filled: 0,
+            key_to_slot: vec![-1; max_keys],
+            slot_to_key: vec![-1; capacity],
+            slot_ref: vec![0; capacity],
+            slot_pin_epoch: vec![0; capacity],
+            pin_epoch: 0,
+            clock_hand: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            commits: 0,
+        })
+    }
+
+    #[inline]
+    fn key(layer: usize, exp: usize) -> usize {
+        layer * EXPERTS + exp
+    }
+
+    #[inline]
+    fn slot_ptr_const(&self, slot_idx: usize) -> *const u8 {
+        debug_assert!(slot_idx < self.capacity);
+        // SAFETY: `slot_idx < capacity` and `backing.len() >= capacity * slot_bytes`.
+        unsafe { self.backing.as_ptr().add(slot_idx * self.slot_bytes) }
+    }
+
+    #[inline]
+    fn slot_ptr_mut(&mut self, slot_idx: usize) -> *mut u8 {
+        debug_assert!(slot_idx < self.capacity);
+        // SAFETY: `slot_idx < capacity` and `backing.len() >= capacity * slot_bytes`.
+        unsafe { self.backing.as_mut_ptr().add(slot_idx * self.slot_bytes) }
+    }
+
+    #[inline]
+    fn begin_pass(&mut self) {
+        self.pin_epoch = self.pin_epoch.wrapping_add(1);
+        if self.pin_epoch == 0 {
+            self.slot_pin_epoch.fill(0);
+            self.pin_epoch = 1;
+        }
+    }
+
+    /// Look up `(layer, exp)` in O(1). On hit, pins the slot for the current layer pass and
+    /// returns its read-only pointer (`slot_bytes` valid packed `OXN_MOE_W_W4A8` bytes).
+    #[inline]
+    fn lookup(&mut self, layer: usize, exp: usize) -> Option<*const u8> {
+        if layer >= self.n_layers || exp >= EXPERTS {
+            return None;
+        }
+        let k = Self::key(layer, exp);
+        let s = self.key_to_slot[k];
+        if s < 0 {
+            return None;
+        }
+        let su = s as usize;
+        self.slot_ref[su] = 1;
+        self.slot_pin_epoch[su] = self.pin_epoch;
+        self.hits = self.hits.saturating_add(1);
+        Some(self.slot_ptr_const(su))
+    }
+
+    /// Reserve an unpinned slot for packing `(layer, exp)` on a cache miss (bumping `filled`
+    /// while cold, then CLOCK-evicting unpinned victims). The slot stays uncommitted (`-1`) until
+    /// [`Self::commit`] is called after all worker threads finish packing past the team barrier.
+    fn reserve_for_pack(&mut self, layer: usize, exp: usize) -> Option<(usize, *mut u8)> {
+        if layer >= self.n_layers || exp >= EXPERTS {
+            return None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        if self.filled < self.capacity {
+            let su = self.filled;
+            self.filled += 1;
+            self.slot_to_key[su] = -1;
+            self.slot_ref[su] = 1;
+            self.slot_pin_epoch[su] = self.pin_epoch;
+            return Some((su, self.slot_ptr_mut(su)));
+        }
+        if self.capacity == 0 {
+            return None;
+        }
+        let mut scanned = 0usize;
+        let limit = self.capacity * 2;
+        while scanned < limit {
+            let su = self.clock_hand;
+            self.clock_hand = (su + 1) % self.capacity;
+            scanned += 1;
+            if self.slot_pin_epoch[su] == self.pin_epoch {
+                continue;
+            }
+            if self.slot_ref[su] != 0 {
+                self.slot_ref[su] = 0;
+                continue;
+            }
+            let old_key = self.slot_to_key[su];
+            if old_key >= 0 {
+                let oku = old_key as usize;
+                if oku < self.key_to_slot.len() && self.key_to_slot[oku] == su as i32 {
+                    self.key_to_slot[oku] = -1;
+                }
+                self.evictions = self.evictions.saturating_add(1);
+            }
+            self.slot_to_key[su] = -1;
+            self.slot_ref[su] = 1;
+            self.slot_pin_epoch[su] = self.pin_epoch;
+            return Some((su, self.slot_ptr_mut(su)));
+        }
+        None
+    }
+
+    /// Publish a freshly packed `(layer, exp)` slot after the worker barrier completes.
+    #[inline]
+    fn commit(&mut self, slot_idx: usize, layer: usize, exp: usize) {
+        if slot_idx >= self.capacity || layer >= self.n_layers || exp >= EXPERTS {
+            return;
+        }
+        let k = Self::key(layer, exp);
+        let prev_key = self.slot_to_key[slot_idx];
+        if prev_key >= 0 && prev_key as usize != k {
+            let pku = prev_key as usize;
+            if pku < self.key_to_slot.len() && self.key_to_slot[pku] == slot_idx as i32 {
+                self.key_to_slot[pku] = -1;
+            }
+        }
+        let prev_slot = self.key_to_slot[k];
+        if prev_slot >= 0 && prev_slot as usize != slot_idx {
+            let psu = prev_slot as usize;
+            if psu < self.slot_to_key.len() && self.slot_to_key[psu] == k as i32 {
+                self.slot_to_key[psu] = -1;
+            }
+        }
+        self.slot_to_key[slot_idx] = k as i32;
+        self.key_to_slot[k] = slot_idx as i32;
+        self.slot_ref[slot_idx] = 1;
+        self.commits = self.commits.saturating_add(1);
+    }
+
+    #[inline]
+    fn mapped_bytes(&self) -> usize {
+        self.backing.len()
+    }
+}
+
 /// Pack one `block_lut4_r4` (`560 B / 4 rows × 256 K`) matrix `[o, k]` directly into Wave 12
 /// `OXN_MOE_W_W4A8` layout (strip-by-strip, 32 KiB stack/scratch, zero full-matrix f32 buffer).
 #[cfg(feature = "npu-prefill")]
@@ -1816,6 +2111,10 @@ struct Shared {
     /// (empty when `OXN_W4A8_MOE=off` or `CAP_W4A8_MOE` is absent).
     #[cfg(feature = "npu-prefill")]
     w4a8_hot: Vec<W4a8LayerHotCache>,
+    /// RAM-headroom-bounded on-demand host cache of packed `OXN_MOE_W_W4A8` experts (`None` when
+    /// `OXN_W4A8_MOE=off`, `OXE_W4A8_HOST_BANK_MB=0`, or post-load `MemAvailable <= 5 GiB`).
+    #[cfg(feature = "npu-prefill")]
+    w4a8_host_bank: Option<W4a8HostBank>,
 }
 
 #[derive(Default)]
@@ -2836,6 +3135,37 @@ impl Qwen4Experts {
         } else {
             format!("{min_hot_slots}..{max_hot_slots}/layer (avg {hot_slots_per_layer}, {total_hot_slots} total)")
         };
+        #[cfg(feature = "npu-prefill")]
+        let w4a8_host_bank: Option<W4a8HostBank> = if any_layer_w4a8 {
+            let n_w4a8_layers = layer_w4a8.iter().filter(|&&b| b).count();
+            let post_load_avail = mi
+                .avail
+                .saturating_sub(arena_bytes as u64)
+                .saturating_sub(w4a8_hot_tier_bytes as u64)
+                .saturating_sub(kv_budget_bytes);
+            let env_val = std::env::var("OXE_W4A8_HOST_BANK_MB").ok();
+            let bank_budget =
+                resolve_w4a8_host_bank_budget(env_val.as_deref(), post_load_avail, n_w4a8_layers);
+            let bank = W4a8HostBank::new(bank_budget, LAYERS, W4A8_EXP_BYTES);
+            if let Some(ref b) = bank {
+                eprintln!(
+                    "qwen4-r4: W4A8 host bank armed ({:.2} GiB budget, {} slots across {} layers, post-load MemAvailable {:.2} GiB, 5.00 GiB safety floor — demand-paged zero-repack cache)",
+                    b.mapped_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                    b.capacity,
+                    n_w4a8_layers,
+                    post_load_avail as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            } else if bank_budget == 0 {
+                eprintln!(
+                    "qwen4-r4: W4A8 host bank inactive (OXE_W4A8_HOST_BANK_MB={:?}, post-load MemAvailable {:.2} GiB, 5.00 GiB floor); using on-the-fly 1-pass W4A8 pack",
+                    env_val.as_deref().unwrap_or("auto"),
+                    post_load_avail as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
+            bank
+        } else {
+            None
+        };
         let w4a8_tag = if any_layer_w4a8 {
             ", w4a8_moe=true"
         } else {
@@ -2907,6 +3237,8 @@ impl Qwen4Experts {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot,
+                #[cfg(feature = "npu-prefill")]
+                w4a8_host_bank,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch,
@@ -5134,20 +5466,52 @@ impl Qwen4Experts {
             self.barrier.wait(nth);
         }
         if w.is_w4a8 {
-            let total_packs = w.w4a8_packs.len() * 3;
+            const W_CHUNKS: usize = 4;
+            let copy_parts = w.w4a8_copies.len() * W_CHUNKS;
+            let pack_parts = w.w4a8_packs.len() * 3;
+            let total_parts = copy_parts + pack_parts;
             loop {
                 let part = w.next_copy.fetch_add(1, Relaxed);
-                if part >= total_packs {
+                if part >= total_parts {
                     break;
                 }
-                let (local, dst_addr, _) = w.w4a8_packs[part / 3];
-                let mat = part % 3;
-                pack_expert_mat_to_w4a8(
-                    g,
-                    sh.b_wave_entries[0][local].ptr,
-                    dst_addr as *mut u8,
-                    mat,
-                );
+                if part < copy_parts {
+                    let (src_addr, dst_addr, _) = w.w4a8_copies[part / W_CHUNKS];
+                    let ch = part % W_CHUNKS;
+                    let lo = W4A8_EXP_BYTES * ch / W_CHUNKS;
+                    let hi = W4A8_EXP_BYTES * (ch + 1) / W_CHUNKS;
+                    std::ptr::copy_nonoverlapping(
+                        (src_addr as *const u8).add(lo),
+                        (dst_addr as *mut u8).add(lo),
+                        hi - lo,
+                    );
+                } else {
+                    let p = part - copy_parts;
+                    let task = w.w4a8_packs[p / 3];
+                    let mat = p % 3;
+                    if let Some((_, bank_addr, _)) = task.bank_cache {
+                        let bank_ptr = bank_addr as *mut u8;
+                        pack_expert_mat_to_w4a8(
+                            g,
+                            sh.b_wave_entries[0][task.local].ptr,
+                            bank_ptr,
+                            mat,
+                        );
+                        let (moff, mlen) = w4a8_mat_range(mat);
+                        std::ptr::copy_nonoverlapping(
+                            bank_ptr.add(moff),
+                            (task.dst_addr as *mut u8).add(moff),
+                            mlen,
+                        );
+                    } else {
+                        pack_expert_mat_to_w4a8(
+                            g,
+                            sh.b_wave_entries[0][task.local].ptr,
+                            task.dst_addr as *mut u8,
+                            mat,
+                        );
+                    }
+                }
             }
         } else {
             let bytes = 2 * g.gate_bytes + g.down_bytes;
@@ -5200,10 +5564,23 @@ impl Qwen4Experts {
                 cache.commit_tags(&sh_mut.moe_waves[idx].staged_tags);
             }
             if sh_mut.moe_waves[idx].is_w4a8 {
-                if let Some(hot) = sh_mut.w4a8_hot.get_mut(c.il as usize) {
-                    for &(_, _, hot_commit) in &sh_mut.moe_waves[idx].w4a8_packs {
+                let layer_u = c.il as usize;
+                if let Some(hot) = sh_mut.w4a8_hot.get_mut(layer_u) {
+                    for &(_, _, hot_commit) in &sh_mut.moe_waves[idx].w4a8_copies {
                         if let Some((slot_idx, exp_id)) = hot_commit {
                             hot.commit_packed(slot_idx, exp_id as usize);
+                        }
+                    }
+                    for task in &sh_mut.moe_waves[idx].w4a8_packs {
+                        if let Some((slot_idx, exp_id)) = task.hot_commit {
+                            hot.commit_packed(slot_idx, exp_id as usize);
+                        }
+                    }
+                }
+                if let Some(bank) = sh_mut.w4a8_host_bank.as_mut() {
+                    for task in &sh_mut.moe_waves[idx].w4a8_packs {
+                        if let Some((slot_idx, _, exp_id)) = task.bank_cache {
+                            bank.commit(slot_idx, layer_u, exp_id as usize);
                         }
                     }
                 }
@@ -5260,11 +5637,11 @@ impl Qwen4Experts {
                 Ok(_) => {
                     npu.record_moe_experts(w.locals.len() as u64);
                     let staged = if w.is_w4a8 {
-                        w.w4a8_packs.len()
+                        w.w4a8_packs.len() + w.w4a8_copies.len()
                     } else {
                         w.copies.len()
                     };
-                    npu.record_moe_zero_copy_experts((w.locals.len() - staged) as u64);
+                    npu.record_moe_zero_copy_experts(w.locals.len().saturating_sub(staged) as u64);
                 }
                 Err(e) => {
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
@@ -6643,6 +7020,11 @@ impl Qwen4Experts {
                                             } else {
                                                 None
                                             };
+                                            let w4a8_host_bank = if is_w4a8 {
+                                                sh.w4a8_host_bank.as_mut()
+                                            } else {
+                                                None
+                                            };
                                             sh.moe_waves = plan_moe_waves_impl(
                                                 &sh.b_pairs[w0_start..w0_end],
                                                 &sh.b_wave_entries[0],
@@ -6660,6 +7042,7 @@ impl Qwen4Experts {
                                                 &sh.b_experts[w0_start..w0_end],
                                                 is_w4a8,
                                                 w4a8_hot,
+                                                w4a8_host_bank,
                                             );
                                             npu_moe_e =
                                                 sh.moe_waves.iter().map(|w| w.locals.len()).sum();
@@ -7447,6 +7830,28 @@ fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
 }
 
 #[cfg(feature = "npu-prefill")]
+#[inline]
+const fn w4a8_mat_range(mat: usize) -> (usize, usize) {
+    match mat {
+        0 => (0, W4A8_GATE_BYTES),
+        1 => (W4A8_GATE_BYTES, W4A8_GATE_BYTES),
+        _ => (2 * W4A8_GATE_BYTES, W4A8_DOWN_BYTES),
+    }
+}
+
+#[cfg(feature = "npu-prefill")]
+#[derive(Clone, Copy)]
+struct W4a8PackTask {
+    local: usize,
+    dst_addr: usize,
+    /// `Some((hot_slot_idx, expert_id))` commits into `W4a8LayerHotCache` after barrier.
+    hot_commit: Option<(usize, u16)>,
+    /// `Some((bank_slot_idx, bank_ptr_addr, expert_id))` packs into `W4a8HostBank`, mirrors each
+    /// L2-hot matrix into `dst_addr`, and commits into `W4a8HostBank` after barrier.
+    bank_cache: Option<(usize, usize, u16)>,
+}
+
+#[cfg(feature = "npu-prefill")]
 struct MoeWave {
     /// Wave-0 `local` index for each expert packed into this wave (`locals.len() == y_offs.len()`).
     locals: Vec<usize>,
@@ -7463,12 +7868,13 @@ struct MoeWave {
     tok_idx: Vec<u16>,
     /// `(local, byte_off_in_st_w)` cold experts that must be copied into `st.w` for this wave.
     copies: Vec<(usize, usize)>,
-    /// True when this wave dispatches Wave 12 `OXN_MOE_W_W4A8` (`w4a8_packs` replaces `copies`).
+    /// True when this wave dispatches Wave 12 `OXN_MOE_W_W4A8` (`w4a8_packs` / `w4a8_copies` replace `copies`).
     is_w4a8: bool,
-    /// `(local, dst_ptr_addr, hot_commit)` experts packed into `OXN_MOE_W_W4A8` for this wave
-    /// (`hot_commit = Some((hot_slot_idx, expert_id))` commits into `W4a8LayerHotCache`,
-    /// `None` packs into transient `st.w`).
-    w4a8_packs: Vec<(usize, usize, Option<(usize, u16)>)>,
+    /// `(src_bank_ptr_addr, dst_ptr_addr, hot_commit)` zero-repack `W4a8HostBank` hits copied
+    /// directly into `st.w` or `W4a8LayerHotCache` via parallel 4-chunk `memcpy`.
+    w4a8_copies: Vec<(usize, usize, Option<(usize, u16)>)>,
+    /// Experts packed into `OXN_MOE_W_W4A8` for this wave (on `W4a8HostBank` miss or bank disabled).
+    w4a8_packs: Vec<W4a8PackTask>,
     /// `(global_slot_idx_in_cache, (layer, expert_id, bytes))` tags committed after `copies` finish.
     staged_tags: Vec<(usize, (u16, u16, u32))>,
     /// `(wave_expert_idx, row_tile_idx)` where `wave_expert_idx` indexes `locals` and `y_offs`.
@@ -7588,6 +7994,7 @@ fn plan_moe_waves_cached(
         experts,
         false,
         None,
+        None,
     )
 }
 
@@ -7610,7 +8017,13 @@ fn plan_moe_waves_impl(
     experts: &[u32],
     is_w4a8: bool,
     mut w4a8_hot: Option<&mut W4a8LayerHotCache>,
+    mut w4a8_host_bank: Option<&mut W4a8HostBank>,
 ) -> Vec<MoeWave> {
+    if is_w4a8 {
+        if let Some(bank) = w4a8_host_bank.as_deref_mut() {
+            bank.begin_pass();
+        }
+    }
     let pct = resolve_moe_pct(
         std::env::var("OXE_NPU_MOE_PCT").ok().as_deref(),
         overlap,
@@ -7812,6 +8225,7 @@ fn plan_moe_waves_impl(
     let mut remaining = hmx_limit;
     let mut bank_pinned = vec![false; slots_per_bank];
     let mut copy_wi = Vec::new();
+    let mut w4a8_copy_wi = Vec::new();
     let mut pack_wi = Vec::new();
 
     while remaining > 0 {
@@ -7819,6 +8233,7 @@ fn plan_moe_waves_impl(
         let bank_base = bank * slots_per_bank;
         bank_pinned.fill(false);
         copy_wi.clear();
+        w4a8_copy_wi.clear();
         pack_wi.clear();
         let mut used_bank_slots = 0usize;
         let args = oxn::MoeFfnArgs {
@@ -7846,6 +8261,7 @@ fn plan_moe_waves_impl(
             tok_idx: Vec::new(),
             copies: Vec::new(),
             is_w4a8,
+            w4a8_copies: Vec::new(),
             w4a8_packs: Vec::new(),
             staged_tags: Vec::new(),
             tiles: Vec::new(),
@@ -7948,12 +8364,26 @@ fn plan_moe_waves_impl(
                 if let Some((hs_idx, needs_pack)) = w4a8_hot_assign[local] {
                     let hs = w4a8_hot.as_deref().unwrap().slots[hs_idx];
                     if needs_pack {
-                        w.w4a8_packs.push((
-                            local,
-                            hs.ptr as usize,
-                            Some((hs_idx, experts[local] as u16)),
-                        ));
-                        pack_wi.push(wi);
+                        let exp_u = experts[local] as usize;
+                        let hit_ptr = w4a8_host_bank
+                            .as_deref_mut()
+                            .and_then(|b| b.lookup(layer, exp_u));
+                        if let Some(src_ptr) = hit_ptr {
+                            w.w4a8_copies.push((
+                                src_ptr as usize,
+                                hs.ptr as usize,
+                                Some((hs_idx, experts[local] as u16)),
+                            ));
+                            w4a8_copy_wi.push(wi);
+                        } else {
+                            w.w4a8_packs.push(W4a8PackTask {
+                                local,
+                                dst_addr: hs.ptr as usize,
+                                hot_commit: Some((hs_idx, experts[local] as u16)),
+                                bank_cache: None,
+                            });
+                            pack_wi.push(wi);
+                        }
                     }
                     (hs.slab_slot, hs.slab_off)
                 } else {
@@ -7973,8 +8403,43 @@ fn plan_moe_waves_impl(
                     used_bank_slots += 1;
                     // SAFETY: `off + bytes <= st.w.len` by `slots_per_bank` bound.
                     let dst_addr = unsafe { st.w.ptr.add(off) as usize };
-                    w.w4a8_packs.push((local, dst_addr, None));
-                    pack_wi.push(wi);
+                    let exp_u = experts[local] as usize;
+                    if let Some(host_bank) = w4a8_host_bank.as_deref_mut() {
+                        if let Some(src_ptr) = host_bank.lookup(layer, exp_u) {
+                            w.w4a8_copies.push((src_ptr as usize, dst_addr, None));
+                            w4a8_copy_wi.push(wi);
+                        } else if let Some((slot_idx, bank_ptr)) =
+                            host_bank.reserve_for_pack(layer, exp_u)
+                        {
+                            w.w4a8_packs.push(W4a8PackTask {
+                                local,
+                                dst_addr,
+                                hot_commit: None,
+                                bank_cache: Some((
+                                    slot_idx,
+                                    bank_ptr as usize,
+                                    experts[local] as u16,
+                                )),
+                            });
+                            pack_wi.push(wi);
+                        } else {
+                            w.w4a8_packs.push(W4a8PackTask {
+                                local,
+                                dst_addr,
+                                hot_commit: None,
+                                bank_cache: None,
+                            });
+                            pack_wi.push(wi);
+                        }
+                    } else {
+                        w.w4a8_packs.push(W4a8PackTask {
+                            local,
+                            dst_addr,
+                            hot_commit: None,
+                            bank_cache: None,
+                        });
+                        pack_wi.push(wi);
+                    }
                     if can_cache {
                         let tag = (cur_l, experts[local] as u16, bytes as u32);
                         sim_tags[bank_base + s] = Some(tag);
@@ -8028,6 +8493,7 @@ fn plan_moe_waves_impl(
                     .partition_point(|d| (d.y_off as usize) < w.y_offs[ea]);
                 let ta = w.tiles.partition_point(|&(wi, _)| wi < ea);
                 let ca = copy_wi.partition_point(|&wi| wi < ea);
+                let wca = w4a8_copy_wi.partition_point(|&wi| wi < ea);
                 let pa = pack_wi.partition_point(|&wi| wi < ea);
                 let mut args_b = w.args;
                 args_b.d_off = st.d_off + 4096;
@@ -8039,8 +8505,12 @@ fn plan_moe_waves_impl(
                 let b_staged_split = if is_w4a8 {
                     w.w4a8_packs[..pa]
                         .iter()
-                        .filter(|&&(_, _, hc)| hc.is_none())
+                        .filter(|t| t.hot_commit.is_none())
                         .count()
+                        + w.w4a8_copies[..wca]
+                            .iter()
+                            .filter(|&&(_, _, hc)| hc.is_none())
+                            .count()
                 } else {
                     ca
                 };
@@ -8064,6 +8534,7 @@ fn plan_moe_waves_impl(
                     tok_idx: Vec::new(),
                     copies: w.copies.split_off(ca),
                     is_w4a8,
+                    w4a8_copies: w.w4a8_copies.split_off(wca),
                     w4a8_packs: w.w4a8_packs.split_off(pa),
                     staged_tags: b_staged,
                     tiles: b_tiles,
@@ -8690,6 +9161,7 @@ mod mid_verify_tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -10009,6 +10481,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -10392,6 +10865,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..16)
@@ -10945,6 +11419,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -11871,6 +12346,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..8)
@@ -12670,17 +13146,29 @@ mod tests {
                         w.copies.is_empty(),
                         "W4A8 waves must use w4a8_packs, not copies"
                     );
-                    for &(local, dst_addr, hot_commit) in &w.w4a8_packs {
+                    for &(src_addr, dst_addr, hot_commit) in &w.w4a8_copies {
+                        std::ptr::copy_nonoverlapping(
+                            src_addr as *const u8,
+                            dst_addr as *mut u8,
+                            W4A8_EXP_BYTES,
+                        );
+                        if let (Some(h), Some((slot_idx, exp_id))) =
+                            (hot.as_deref_mut(), hot_commit)
+                        {
+                            h.commit_packed(slot_idx, exp_id as usize);
+                        }
+                    }
+                    for task in &w.w4a8_packs {
                         for mat in 0..3 {
                             pack_expert_mat_to_w4a8(
                                 &g_q4k,
-                                entries[local].ptr,
-                                dst_addr as *mut u8,
+                                entries[task.local].ptr,
+                                task.dst_addr as *mut u8,
                                 mat,
                             );
                         }
                         if let (Some(h), Some((slot_idx, exp_id))) =
-                            (hot.as_deref_mut(), hot_commit)
+                            (hot.as_deref_mut(), task.hot_commit)
                         {
                             h.commit_packed(slot_idx, exp_id as usize);
                         }
@@ -12774,12 +13262,13 @@ mod tests {
             &exp_ids,
             true,
             Some(&mut hot_cache),
+            None,
         );
         assert!(!waves_hot_p1.is_empty());
         let p1_hot_packs: usize = waves_hot_p1
             .iter()
             .flat_map(|w| w.w4a8_packs.iter())
-            .filter(|&&(_, _, hc)| hc.is_some())
+            .filter(|t| t.hot_commit.is_some())
             .count();
         assert_eq!(
             p1_hot_packs, hot_n,
@@ -12838,11 +13327,12 @@ mod tests {
             &exp_ids,
             true,
             Some(&mut hot_cache),
+            None,
         );
         let p2_hot_packs: usize = waves_hot_p2
             .iter()
             .flat_map(|w| w.w4a8_packs.iter())
-            .filter(|&&(_, _, hc)| hc.is_some())
+            .filter(|t| t.hot_commit.is_some())
             .count();
         assert_eq!(
             p2_hot_packs, 0,
@@ -12894,6 +13384,7 @@ mod tests {
                 &exp_ids,
                 true,
                 None,
+                None,
             );
             assert!(!waves_tr.is_empty());
             let out_tr = exec_w4a8_waves(&npu_tr, st_tr, &waves_tr, &mut tr_cache, None);
@@ -12902,5 +13393,333 @@ mod tests {
                 "Transient W4A8 staging (multiwave={multiwave}, gather={gather_rows}, fused={use_fused}) must be bitwise identical to hot-slab W4A8"
             );
         }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn v0517_w4a8_host_bank_budget_math() {
+        let gib = 1u64 << 30;
+        let mib = 1usize << 20;
+
+        // 1. Strict 5 GiB safety floor: post-load `MemAvailable <= 5 GiB` always returns 0 (OOM-immune).
+        assert_eq!(resolve_w4a8_host_bank_budget(None, 0, LAYERS), 0);
+        assert_eq!(resolve_w4a8_host_bank_budget(None, 5 * gib, LAYERS), 0);
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(Some("2048"), 5 * gib, LAYERS),
+            0
+        );
+
+        // 2. Default (unset) is `min(post_load_avail - 5 GiB, 3 GiB)`.
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(None, 7 * gib, LAYERS),
+            2usize << 30
+        );
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(None, 20 * gib, LAYERS),
+            3usize << 30
+        );
+
+        // 3. `OXE_W4A8_HOST_BANK_MB=0|off|false` explicitly disables the bank.
+        for off in ["0", "off", "OFF", "false", "no"] {
+            assert_eq!(
+                resolve_w4a8_host_bank_budget(Some(off), 20 * gib, LAYERS),
+                0
+            );
+        }
+
+        // 4. Explicit positive MiB override respects both the requested cap and the 5 GiB safety floor.
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(Some("1024"), 20 * gib, LAYERS),
+            1024 * mib
+        );
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(Some("6144"), 20 * gib, LAYERS),
+            6144 * mib
+        );
+        // Oversized request on tight 32 GiB host (7 GiB post-load avail) clamps to 2 GiB headroom!
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(Some("8192"), 7 * gib, LAYERS),
+            2usize << 30
+        );
+
+        // 5. Never exceeds `n_w4a8_layers * EXPERTS * W4A8_EXP_BYTES`, and 0 layers -> 0.
+        assert_eq!(resolve_w4a8_host_bank_budget(None, 20 * gib, 0), 0);
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(Some("4096"), 20 * gib, 1),
+            EXPERTS * W4A8_EXP_BYTES
+        );
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn v0517_w4a8_host_bank_hit_miss_eviction_and_pin_safety() {
+        let slot_b = 4096usize;
+        // Bounded capacity = 3 slots.
+        let mut bank = W4a8HostBank::new(3 * slot_b, 4, slot_b).expect("create small bank");
+        assert_eq!(bank.capacity, 3);
+
+        // Pass 1: fill 3 distinct experts across layers 0 and 1.
+        bank.begin_pass();
+        assert!(bank.lookup(0, 1).is_none());
+        let (s0, p0) = bank.reserve_for_pack(0, 1).expect("slot 0");
+        // Uncommitted slot must NOT be returned by lookup yet!
+        assert!(bank.lookup(0, 1).is_none());
+        unsafe { std::ptr::write_bytes(p0, 0x11, slot_b) };
+        bank.commit(s0, 0, 1);
+
+        let (s1, p1) = bank.reserve_for_pack(0, 2).expect("slot 1");
+        unsafe { std::ptr::write_bytes(p1, 0x22, slot_b) };
+        bank.commit(s1, 0, 2);
+
+        let (s2, p2) = bank.reserve_for_pack(1, 7).expect("slot 2");
+        unsafe { std::ptr::write_bytes(p2, 0x33, slot_b) };
+        bank.commit(s2, 1, 7);
+
+        // All 3 slots are pinned in Pass 1: a 4th miss in the SAME pass must NOT evict any pinned slot!
+        assert!(
+            bank.reserve_for_pack(1, 8).is_none(),
+            "pin_epoch must protect all slots reserved in the current layer pass"
+        );
+        assert_eq!(bank.evictions, 0);
+
+        // Pass 2: lookup (0, 1) and (1, 7) -> hits (and pins them for Pass 2), leaving (0, 2) unpinned.
+        bank.begin_pass();
+        let h0 = bank.lookup(0, 1).expect("hit (0, 1)");
+        let h2 = bank.lookup(1, 7).expect("hit (1, 7)");
+        unsafe {
+            assert_eq!(*h0, 0x11);
+            assert_eq!(*h2, 0x33);
+        }
+        assert_eq!(bank.hits, 2);
+
+        // Now reserve (2, 5): CLOCK must evict ONLY the unpinned victim (0, 2)!
+        let (sv, pv) = bank
+            .reserve_for_pack(2, 5)
+            .expect("evict unpinned slot (0, 2)");
+        assert_eq!(sv, s1);
+        assert_eq!(bank.evictions, 1);
+        assert!(bank.lookup(0, 2).is_none(), "evicted key must miss");
+        unsafe { std::ptr::write_bytes(pv, 0x44, slot_b) };
+        bank.commit(sv, 2, 5);
+
+        // Pass 3: (0, 1), (1, 7), and (2, 5) all hit with exact stored bytes!
+        bank.begin_pass();
+        unsafe {
+            assert_eq!(*bank.lookup(0, 1).unwrap(), 0x11);
+            assert_eq!(*bank.lookup(1, 7).unwrap(), 0x33);
+            assert_eq!(*bank.lookup(2, 5).unwrap(), 0x44);
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn v0517_w4a8_host_bank_multipass_zero_repack_parity() {
+        use crate::npu_prefill::{Qwen4NpuPrefill, TestW4a8MoeModeGuard};
+
+        let _g = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::Auto);
+        let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+        assert!(npu.moe_w4a8_active());
+        let st = npu.moe_staging().expect("moe staging");
+
+        let gate_bytes = FF_EXP * N_EMBD * std::mem::size_of::<f32>();
+        let down_bytes = N_EMBD * FF_EXP * std::mem::size_of::<f32>();
+        let exp_raw_bytes = 2 * gate_bytes + down_bytes;
+        let g_raw = LayerGeom {
+            gate_w: W::F32,
+            down_w: W::F32,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes,
+            down_bytes,
+            record: exp_raw_bytes,
+            slot: exp_raw_bytes.div_ceil(4096) * 4096,
+            base_off: 0,
+        };
+        const N_EXP: usize = 6;
+        const NT: usize = 64;
+
+        let mut raw_bufs: Vec<Vec<u8>> = Vec::with_capacity(N_EXP);
+        for e in 0..N_EXP {
+            let mut rec = vec![0u8; exp_raw_bytes];
+            let fslice = unsafe {
+                std::slice::from_raw_parts_mut(rec.as_mut_ptr() as *mut f32, exp_raw_bytes / 4)
+            };
+            for (idx, val) in fslice.iter_mut().enumerate() {
+                let s = ((idx.wrapping_mul(31) ^ e.wrapping_mul(97)) % 17) as f32 - 8.0;
+                *val = 0.015 * s;
+            }
+            raw_bufs.push(rec);
+        }
+        let entries: Vec<Entry> = raw_bufs
+            .iter_mut()
+            .map(|b| Entry {
+                ptr: b.as_mut_ptr(),
+                state: std::ptr::null(),
+                npu_slot: 0,
+                npu_off: 0,
+            })
+            .collect();
+        let pairs: Vec<Vec<(u32, u32)>> = (0..N_EXP)
+            .map(|e| {
+                let n = 16 + (N_EXP - e) * 4;
+                (0..n).map(|k| (((e * 7 + k) % NT) as u32, 0u32)).collect()
+            })
+            .collect();
+        let exp_ids: Vec<u32> = (0..N_EXP as u32).collect();
+        let mut src_x = vec![0.0f32; NT * N_EMBD];
+        for (i, v) in src_x.iter_mut().enumerate() {
+            *v = 0.04 * (((i * 19 + 5) % 23) as f32 - 11.0);
+        }
+
+        // Bounded host bank big enough to cache all 6 experts (16 MiB > 6 * 1.52 MiB).
+        let mut host_bank =
+            W4a8HostBank::new(16 << 20, LAYERS, W4A8_EXP_BYTES).expect("alloc host bank");
+        assert!(host_bank.capacity >= N_EXP);
+
+        let run_waves = |waves: &[MoeWave], bank: &mut W4a8HostBank, layer: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; N_EXP * 64 * N_EMBD];
+            unsafe {
+                std::ptr::write_bytes(st.y.ptr, 0, st.y.len);
+                if waves.first().is_some_and(|w| w.gather_rows) {
+                    for t in 0..NT {
+                        assert!(Qwen4Experts::pack_moe_x_rowmajor_row(
+                            src_x.as_ptr().add(t * N_EMBD),
+                            N_EMBD,
+                            st.x.ptr.cast::<u16>().add(t * N_EMBD),
+                        ));
+                    }
+                }
+                for w in waves {
+                    for &(src_addr, dst_addr, _) in &w.w4a8_copies {
+                        std::ptr::copy_nonoverlapping(
+                            src_addr as *const u8,
+                            dst_addr as *mut u8,
+                            W4A8_EXP_BYTES,
+                        );
+                    }
+                    for task in &w.w4a8_packs {
+                        if let Some((slot_idx, bank_addr, exp_id)) = task.bank_cache {
+                            for mat in 0..3 {
+                                pack_expert_mat_to_w4a8(
+                                    &g_raw,
+                                    entries[task.local].ptr,
+                                    bank_addr as *mut u8,
+                                    mat,
+                                );
+                                let (moff, mlen) = w4a8_mat_range(mat);
+                                std::ptr::copy_nonoverlapping(
+                                    (bank_addr as *const u8).add(moff),
+                                    (task.dst_addr as *mut u8).add(moff),
+                                    mlen,
+                                );
+                            }
+                            bank.commit(slot_idx, layer, exp_id as usize);
+                        } else {
+                            for mat in 0..3 {
+                                pack_expert_mat_to_w4a8(
+                                    &g_raw,
+                                    entries[task.local].ptr,
+                                    task.dst_addr as *mut u8,
+                                    mat,
+                                );
+                            }
+                        }
+                    }
+                    let d_rel = (w.args.d_off - st.d_off) as usize;
+                    std::ptr::copy_nonoverlapping(
+                        w.descs.as_ptr(),
+                        st.d.ptr.add(d_rel).cast(),
+                        w.descs.len(),
+                    );
+                    if w.gather_rows && !w.tok_idx.is_empty() {
+                        let idx_base =
+                            (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
+                        std::ptr::copy_nonoverlapping(
+                            w.tok_idx.as_ptr(),
+                            st.d.ptr.add(d_rel + idx_base).cast(),
+                            w.tok_idx.len(),
+                        );
+                    }
+                    npu.launch_moe_ffn(w.args).expect("w4a8 host bank launch");
+                    npu.wait_moe_ffn().expect("w4a8 host bank wait");
+                    for &(wi, rt) in &w.tiles {
+                        let local = w.locals[wi];
+                        let np = pairs[local].len();
+                        let dst_e = out.as_mut_ptr().add(local * 64 * N_EMBD);
+                        let pseudo_pairs: Vec<(u32, u32)> =
+                            (0..np).map(|m| (m as u32, 0u32)).collect();
+                        assert!(Qwen4Experts::unpack_expert_y_tile(
+                            st.y.ptr.add(w.y_offs[wi]).cast(),
+                            &pseudo_pairs,
+                            rt,
+                            dst_e.cast(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                        ));
+                    }
+                }
+            }
+            out
+        };
+
+        // Pass 1 (cold bank): packs all offloaded experts once and caches them in `host_bank`.
+        let waves_p1 = plan_moe_waves_impl(
+            &pairs,
+            &entries,
+            st,
+            false,
+            true,
+            W4A8_EXP_BYTES,
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+            8,
+            true,
+            true,
+            None,
+            0,
+            &exp_ids,
+            true,
+            None,
+            Some(&mut host_bank),
+        );
+        let p1_packs: usize = waves_p1.iter().map(|w| w.w4a8_packs.len()).sum();
+        let p1_copies: usize = waves_p1.iter().map(|w| w.w4a8_copies.len()).sum();
+        assert!(p1_packs >= 4 && p1_copies == 0);
+        let out_p1 = run_waves(&waves_p1, &mut host_bank, 0);
+        assert_eq!(host_bank.commits as usize, p1_packs);
+
+        // Pass 2 (warm bank, NO `MoeWBankCache` — simulates subsequent turn/layer staging):
+        // MUST hit `W4a8HostBank` with 0 repacks and produce bitwise-identical output!
+        let waves_p2 = plan_moe_waves_impl(
+            &pairs,
+            &entries,
+            st,
+            false,
+            true,
+            W4A8_EXP_BYTES,
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+            8,
+            true,
+            true,
+            None,
+            0,
+            &exp_ids,
+            true,
+            None,
+            Some(&mut host_bank),
+        );
+        let p2_packs: usize = waves_p2.iter().map(|w| w.w4a8_packs.len()).sum();
+        let p2_copies: usize = waves_p2.iter().map(|w| w.w4a8_copies.len()).sum();
+        assert_eq!(p2_packs, 0, "warm W4a8HostBank pass must do 0 repacks");
+        assert_eq!(
+            p2_copies, p1_packs,
+            "warm W4a8HostBank must memcpy all cached experts"
+        );
+        let out_p2 = run_waves(&waves_p2, &mut host_bank, 0);
+        assert_eq!(
+            out_p1, out_p2,
+            "zero-repack W4a8HostBank Pass 2 must be bitwise identical to Pass 1"
+        );
     }
 }
