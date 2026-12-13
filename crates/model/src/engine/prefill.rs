@@ -1348,7 +1348,7 @@ pub(crate) fn single_batch_vk_split(
     }
 }
 
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(feature = "npu-prefill")]
 #[inline]
 fn parse_dual_permille_env(key: &str) -> Option<usize> {
     std::env::var(key)
@@ -1415,7 +1415,7 @@ pub(crate) fn dual_ub_gpu_token_split_with_override(
 /// `uB` attention exceeds `uA FFN` time. Supports `OXE_VK_DUAL_UB_PERMILLE` (`0..=1000`).
 /// Returns `None` for full-GPU (`q_gpu_b = n_b`), `Some(0)` for full-CPU override, or
 /// `Some(q_gpu_b)` with `0 < q_gpu_b < n_b`.
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(feature = "npu-prefill")]
 #[inline]
 pub(crate) fn dual_ub_gpu_token_split(
     n_b: usize,
@@ -1463,11 +1463,14 @@ enum DualAttnPlan {
 /// Compute `(q_gpu_a, q_gpu_b, q_cpu_b, ua_use_cpu_tail)` token-range splits for Wave 10 Mode 2
 /// (`hybrid`: 3-way `Adreno || Oryon-CPU || Hexagon-HMX` DualPipe).
 ///
-/// - On MoE (`MiniCPM5`), Oryon CPU is busy with `uA MoE` (`moe_tail` + staging), so `q_cpu_b = 0`
-///   and Adreno runs `~75%` of `uB` for free during `uA MoE` while HMX sweeps the remaining `~25%`.
-/// - On Dense FFN (`Nanbeige`), Oryon CPU is completely free during `ffn_swiglu_uA` (`~30 ms`),
-///   so Adreno (`~45%`) AND Oryon CPU (`~30%`) BOTH run in parallel with `ffn_swiglu_uA` for free,
-///   leaving only `~25%` for Hexagon HMX `OXN_OP_ATTN` (`~8 ms`)!
+/// - On MoE (`MiniCPM5`), Oryon CPU is busy with `uA MoE` (`moe_tail` + staging), so `q_cpu_b = 0`:
+///   - Wave 10A (`!attn_v2`): Adreno runs `70-75%` of `uB` during `uA MoE`, HMX sweeps `25-30%`.
+///   - Wave 10B (`attn_v2`, `2.23x` faster gated HMX attention: `18.75 ms` for 2048): Adreno takes
+///     `50%` (`<=8c` 2-SP X1-45) / `60%` (`>8c` 6-SP X1-85) so GPU finishes strictly inside `uA MoE`
+///     with zero wait while Wave 10B HMX sweeps the remaining `40-50%` in `~5-7 ms`!
+/// - On Dense FFN (`Nanbeige`), Oryon CPU is completely free during `ffn_swiglu_uA` (`~28 ms`),
+///   so Adreno AND Oryon CPU BOTH run in parallel with `ffn_swiglu_uA` for free, leaving the tail
+///   for Hexagon HMX (`Wave 10B KV_Q8` `1.89x` faster -> larger HMX share `30-35%`).
 #[cfg(feature = "npu-prefill")]
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -1478,16 +1481,29 @@ fn dual_npu_hybrid_splits(
     nth: usize,
     is_dense_ffn: bool,
     group: usize,
+    attn_v2: bool,
     ub_override: Option<usize>,
     ua_override: Option<usize>,
     cpu_override: Option<usize>,
 ) -> (usize, usize, usize, bool) {
     let is_moe_like = !is_dense_ffn || group >= 16;
     let default_ub_p = if is_moe_like {
-        if nth <= 8 {
+        if attn_v2 {
+            if nth <= 8 {
+                500
+            } else {
+                600
+            }
+        } else if nth <= 8 {
             700
         } else {
             750
+        }
+    } else if attn_v2 {
+        if nth <= 8 {
+            350
+        } else {
+            450
         }
     } else if nth <= 8 {
         400
@@ -1505,7 +1521,11 @@ fn dual_npu_hybrid_splits(
     };
     // Optional Oryon CPU middle slice `[q_gpu_b .. q_gpu_b + q_cpu_b)` hidden inside `ffn_swiglu_uA`.
     let default_cpu_p = if !is_moe_like && ua_override.is_none() && n_b >= 256 {
-        350
+        if attn_v2 {
+            300
+        } else {
+            350
+        }
     } else {
         0
     };
@@ -1630,7 +1650,7 @@ pub(crate) fn dual_ua_gpu_token_split_with_override(
 /// `[q_gpu_a..n_a)` on Oryon CPU). Supports `OXE_VK_DUAL_UA_PERMILLE` (`0..=1000`).
 /// Returns `None` for full-GPU (`q_gpu_a = n_a`), `Some(0)` for full-CPU override, or
 /// `Some(q_gpu_a)` with `0 < q_gpu_a < n_a`.
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(feature = "npu-prefill")]
 #[inline]
 pub(crate) fn dual_ua_gpu_token_split(
     n_a: usize,
@@ -4868,25 +4888,27 @@ impl<'a> Engine<'a> {
                     | crate::npu_prefill::NpuAttnMode::Hybrid => true,
                     crate::npu_prefill::NpuAttnMode::Auto => {
                         !vk_active_s
+                            || npu.supports_attn_v2()
                             || group >= 16
                             || !matches!(self.plan.layers[l].ffn, Ffn::Dense(_))
                     }
                 };
                 let wout_ptr = self.ws.get(out).ptr;
                 let gated = gate.is_some();
+                let use_kv_q8 = self.npu_attn_kv_q8(npu);
                 let q_tile = if allow_single_npu {
                     npu.attn_max_nq(wout_ptr, 0, nh, hd, gated)
                 } else {
                     0
                 };
                 if q_tile >= 32 {
-                    if let Some(kv_st) = npu.attn_kv_only_staging_for(wout_ptr, p0 + n, nh, nkv, hd)
+                    if let Some(kv_st) =
+                        npu.attn_kv_only_staging_for(wout_ptr, p0 + n, nh, nkv, hd, use_kv_q8)
                     {
                         let nth = pf.nth;
                         let de = d.n_embd;
                         let scale = 1.0 / (hd as f32).sqrt();
                         let k8 = self.kv.k8();
-                        let v8 = self.kv.v8();
                         let rb = kv8::row_bytes(hd);
                         let gate_base = if gated {
                             pf.qkv.p(pf.ub * att_w)
@@ -4894,41 +4916,46 @@ impl<'a> Engine<'a> {
                             std::ptr::null()
                         };
                         // Stage K/V ONCE for all `[0..p0+n)`.
-                        for t in share(pf, ts, n, 4, tid) {
-                            unsafe {
-                                let pos = p0 + t;
-                                for kvh in 0..nkv {
-                                    let k_dst = kv_st
-                                        .k_ptr
-                                        .add(kvh * kv_st.kv_stride_elems as usize + pos * hd);
-                                    let v_dst = kv_st
-                                        .v_ptr
-                                        .add(kvh * kv_st.kv_stride_elems as usize + pos * hd);
-                                    if k8 {
-                                        let at = self.k8row(ai, kvh, pos);
-                                        kv8::deq_f16(
-                                            self.kcache8.at(at..at + rb),
-                                            hd,
-                                            &mut ts.tmpn[..hd],
-                                            std::slice::from_raw_parts_mut(k_dst, hd),
-                                        );
-                                    } else {
-                                        let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
-                                        std::ptr::copy_nonoverlapping(
-                                            self.kcache.ptr_at(at),
-                                            k_dst,
-                                            hd,
+                        // Wave 10B `ATTN_F_KV_Q8`: raw `block_q8_0` memcpy directly from `kcache8`/`vcache8`!
+                        if kv_st.kv_q8 {
+                            self.pf_npu_attn_stage_prefix_kv(pf, ts, l, p0 + n, kv_st, tid);
+                        } else {
+                            for t in share(pf, ts, n, 4, tid) {
+                                unsafe {
+                                    let pos = p0 + t;
+                                    for kvh in 0..nkv {
+                                        let k_dst = kv_st
+                                            .k_ptr
+                                            .add(kvh * kv_st.kv_stride_elems as usize + pos * hd);
+                                        let v_dst = kv_st
+                                            .v_ptr
+                                            .add(kvh * kv_st.kv_stride_elems as usize + pos * hd);
+                                        if k8 {
+                                            let at = self.k8row(ai, kvh, pos);
+                                            kv8::deq_f16(
+                                                self.kcache8.at(at..at + rb),
+                                                hd,
+                                                &mut ts.tmpn[..hd],
+                                                std::slice::from_raw_parts_mut(k_dst, hd),
+                                            );
+                                        } else {
+                                            let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
+                                            std::ptr::copy_nonoverlapping(
+                                                self.kcache.ptr_at(at),
+                                                k_dst,
+                                                hd,
+                                            );
+                                        }
+                                        ops::fp32_to_fp16(
+                                            pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
+                                            std::slice::from_raw_parts_mut(v_dst, hd),
                                         );
                                     }
-                                    ops::fp32_to_fp16(
-                                        pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
-                                        std::slice::from_raw_parts_mut(v_dst, hd),
-                                    );
                                 }
                             }
-                        }
-                        if p0 > 0 {
-                            self.pf_npu_attn_stage_prefix_kv(pf, ts, l, p0, kv_st, tid);
+                            if p0 > 0 {
+                                self.pf_npu_attn_stage_prefix_kv(pf, ts, l, p0, kv_st, tid);
+                            }
                         }
                         let chain_all = npu.attn_out_proj_fits(wout_ptr, n.min(q_tile), nh, hd);
                         let mut all_ok = true;
@@ -4944,6 +4971,7 @@ impl<'a> Engine<'a> {
                                 nkv,
                                 hd,
                                 gated,
+                                use_kv_q8,
                             ) else {
                                 all_ok = false;
                                 break;
@@ -5058,7 +5086,6 @@ impl<'a> Engine<'a> {
                         }
                         if all_ok {
                             if chain_all {
-                                let _ = v8;
                                 return;
                             }
                             self.bar(ctx, pf, PH_ATT_CORE);
@@ -7193,10 +7220,18 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Cooperatively populate prefix KV positions `[0..p0)` into Wave 10 `attn_kv` staging
-    /// (`[hkv, kv_stride_tok, hd]` row-major FP16):
+    /// True when Wave 10B zero-dequant `ATTN_F_KV_Q8` staging is active for this engine + NPU.
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    fn npu_attn_kv_q8(&self, npu: &crate::npu_prefill::Prefill) -> bool {
+        self.kv.k8() && self.kv.v8() && npu.supports_attn_v2()
+    }
+
+    /// Cooperatively populate prefix KV positions `[0..p0)` into Wave 10 `attn_kv` staging:
+    /// - Wave 10B `ATTN_F_KV_Q8` (`st.kv_q8`): direct contiguous `memcpy` of raw `block_q8_0`
+    ///   rows from `kcache8` and `vcache8` (zero CPU dequantization!).
     /// - `F16` KV (`MiniCPM5`): `memcpy` contiguous `K` rows + NEON 8×8 transpose `V^T -> V`.
-    /// - `KV8` (`Nanbeige`): 8T parallel Q8_0 -> FP16 dequantization (`< 0.1 ms` at 2K).
+    /// - Wave 10A `KV8` fallback (`!st.kv_q8`): 8T parallel Q8_0 -> FP16 dequantization.
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
     fn pf_npu_attn_stage_prefix_kv(
@@ -7229,6 +7264,15 @@ impl<'a> Engine<'a> {
             let p_end = (p_start + PBLK).min(p0);
             let count = p_end - p_start;
             unsafe {
+                if st.kv_q8 {
+                    let k_head_dst = (st.k_ptr as *mut u8).add(kvh * kv_stride + p_start * rb);
+                    let v_head_dst = (st.v_ptr as *mut u8).add(kvh * kv_stride + p_start * rb);
+                    let kat = self.k8row(ai, kvh, p_start);
+                    let vat = self.v8row(ai, kvh, p_start);
+                    std::ptr::copy_nonoverlapping(self.kcache8.ptr_at(kat), k_head_dst, count * rb);
+                    std::ptr::copy_nonoverlapping(self.vcache8.ptr_at(vat), v_head_dst, count * rb);
+                    continue;
+                }
                 let k_head_dst = st.k_ptr.add(kvh * kv_stride + p_start * hd);
                 let v_head_dst = st.v_ptr.add(kvh * kv_stride + p_start * hd);
                 if k8 {
@@ -7522,14 +7566,24 @@ impl<'a> Engine<'a> {
                                 kv8::quant_row(&ts.tmpn[..hd], self.kcache8.at(at..at + rb));
                                 #[cfg(feature = "npu-prefill")]
                                 if let Some(ns) = npu_stage {
-                                    let k_dst = ns
-                                        .staging
-                                        .k_ptr
-                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
-                                    ops::fp32_to_fp16(
-                                        &ts.tmpn[..hd],
-                                        std::slice::from_raw_parts_mut(k_dst, hd),
-                                    );
+                                    if ns.staging.kv_q8 {
+                                        let k_dst = (ns.staging.k_ptr as *mut u8).add(
+                                            kvh * ns.staging.kv_stride_elems as usize + pos * rb,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            self.kcache8.ptr_at(at),
+                                            k_dst,
+                                            rb,
+                                        );
+                                    } else {
+                                        let k_dst = ns.staging.k_ptr.add(
+                                            kvh * ns.staging.kv_stride_elems as usize + pos * hd,
+                                        );
+                                        ops::fp32_to_fp16(
+                                            &ts.tmpn[..hd],
+                                            std::slice::from_raw_parts_mut(k_dst, hd),
+                                        );
+                                    }
                                 }
                             } else {
                                 let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
@@ -7570,14 +7624,24 @@ impl<'a> Engine<'a> {
                                 kv8::quant_row(v_src, self.vcache8.at(at..at + rb));
                                 #[cfg(feature = "npu-prefill")]
                                 if let Some(ns) = npu_stage {
-                                    let v_dst = ns
-                                        .staging
-                                        .v_ptr
-                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
-                                    ops::fp32_to_fp16(
-                                        v_src,
-                                        std::slice::from_raw_parts_mut(v_dst, hd),
-                                    );
+                                    if ns.staging.kv_q8 {
+                                        let v_dst = (ns.staging.v_ptr as *mut u8).add(
+                                            kvh * ns.staging.kv_stride_elems as usize + pos * rb,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            self.vcache8.ptr_at(at),
+                                            v_dst,
+                                            rb,
+                                        );
+                                    } else {
+                                        let v_dst = ns.staging.v_ptr.add(
+                                            kvh * ns.staging.kv_stride_elems as usize + pos * hd,
+                                        );
+                                        ops::fp32_to_fp16(
+                                            v_src,
+                                            std::slice::from_raw_parts_mut(v_dst, hd),
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -7675,11 +7739,24 @@ impl<'a> Engine<'a> {
                             kv8::quant_row(kn, self.kcache8.at(at..at + rb));
                             #[cfg(feature = "npu-prefill")]
                             if let Some(ns) = npu_stage {
-                                let k_dst = ns
-                                    .staging
-                                    .k_ptr
-                                    .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
-                                ops::fp32_to_fp16(kn, std::slice::from_raw_parts_mut(k_dst, hd));
+                                if ns.staging.kv_q8 {
+                                    let k_dst = (ns.staging.k_ptr as *mut u8)
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * rb);
+                                    std::ptr::copy_nonoverlapping(
+                                        self.kcache8.ptr_at(at),
+                                        k_dst,
+                                        rb,
+                                    );
+                                } else {
+                                    let k_dst = ns
+                                        .staging
+                                        .k_ptr
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                    ops::fp32_to_fp16(
+                                        kn,
+                                        std::slice::from_raw_parts_mut(k_dst, hd),
+                                    );
+                                }
                             }
                         } else {
                             let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
@@ -7701,11 +7778,24 @@ impl<'a> Engine<'a> {
                             kv8::quant_row(v_src, self.vcache8.at(at..at + rb));
                             #[cfg(feature = "npu-prefill")]
                             if let Some(ns) = npu_stage {
-                                let v_dst = ns
-                                    .staging
-                                    .v_ptr
-                                    .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
-                                ops::fp32_to_fp16(v_src, std::slice::from_raw_parts_mut(v_dst, hd));
+                                if ns.staging.kv_q8 {
+                                    let v_dst = (ns.staging.v_ptr as *mut u8)
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * rb);
+                                    std::ptr::copy_nonoverlapping(
+                                        self.vcache8.ptr_at(at),
+                                        v_dst,
+                                        rb,
+                                    );
+                                } else {
+                                    let v_dst = ns
+                                        .staging
+                                        .v_ptr
+                                        .add(kvh * ns.staging.kv_stride_elems as usize + pos * hd);
+                                    ops::fp32_to_fp16(
+                                        v_src,
+                                        std::slice::from_raw_parts_mut(v_dst, hd),
+                                    );
+                                }
                             }
                         }
                     } else {
@@ -9248,7 +9338,7 @@ impl<'a> Engine<'a> {
         let (hd, nh, nkv) = (d.head_dim, d.n_head, d.n_head_kv);
         let n_b = n - n_a;
         if !npu.attn_enabled()
-            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || !npu.attn_head_dim_ok(hd)
             || p0 + n > 0xffff
             || n_a < 32
             || n_b < 32
@@ -9258,15 +9348,37 @@ impl<'a> Engine<'a> {
         }
         let wout_ptr = self.ws.get(out).ptr;
         let gated = gate.is_some();
+        let use_kv_q8 = self.npu_attn_kv_q8(npu);
         let kv_stride_tok = p0 + n;
         let only_fits = npu
-            .attn_staging_for(wout_ptr, 0, n_a, kv_stride_tok, nh, nkv, hd, gated)
+            .attn_staging_for(
+                wout_ptr,
+                0,
+                n_a,
+                kv_stride_tok,
+                nh,
+                nkv,
+                hd,
+                gated,
+                use_kv_q8,
+            )
             .is_some()
             && npu
-                .attn_staging_for(wout_ptr, 1, n_b, kv_stride_tok, nh, nkv, hd, gated)
+                .attn_staging_for(
+                    wout_ptr,
+                    1,
+                    n_b,
+                    kv_stride_tok,
+                    nh,
+                    nkv,
+                    hd,
+                    gated,
+                    use_kv_q8,
+                )
                 .is_some();
 
         let is_dense_ffn = matches!(lt.ffn, Ffn::Dense(_));
+        let attn_v2 = npu.supports_attn_v2();
         let mode = npu.attn_mode();
         let want_hybrid = match mode {
             crate::npu_prefill::NpuAttnMode::Off => return DualAttnPlan::Legacy,
@@ -9277,10 +9389,15 @@ impl<'a> Engine<'a> {
                     // No Adreno GPU: 100% Hexagon HMX FlashAttention-2 crushes CPU-only by 2-3x!
                     false
                 } else if is_dense_ffn && (nh / nkv) < 16 {
-                    // Dense FFN with Adreno GPU (e.g. Nanbeige4.3-3B): HMX is already 84% saturated
-                    // by `ffn_swiglu`, while Adreno + Oryon hide 91% of attention in parallel for
-                    // free; Legacy DualPipe is empirically fastest and 100% lossless!
-                    return DualAttnPlan::Legacy;
+                    // Dense FFN with Adreno GPU (e.g. Nanbeige4.3-3B): at short context (<4K),
+                    // HMX is already saturated by `ffn_swiglu` while Adreno + Oryon hide attention
+                    // in parallel for free. At >=4K context on Wave 10B (`attn_v2`), attention
+                    // spills past `ffn_swiglu`, so 3-way `Adreno || Oryon || Wave10B-HMX` kicks in!
+                    if attn_v2 && p0 + n >= 4096 {
+                        true
+                    } else {
+                        return DualAttnPlan::Legacy;
+                    }
                 } else {
                     // MoE / high-GQA (e.g. MiniCPM5-15B-A2.5B): Hybrid overlaps Adreno uB prefix
                     // with uA MoE while HMX runs zero-copy `Attn -> out_proj` on uA + uB tail!
@@ -9297,6 +9414,7 @@ impl<'a> Engine<'a> {
                 nth,
                 is_dense_ffn,
                 nh / nkv,
+                attn_v2,
                 npu.attn_hybrid_gpu_permille(),
                 npu.attn_hybrid_ua_gpu_permille(),
                 npu.attn_hybrid_cpu_permille(),
@@ -9313,19 +9431,39 @@ impl<'a> Engine<'a> {
                 return DualAttnPlan::Legacy;
             }
             let kv_ok = npu
-                .attn_kv_only_staging_for(wout_ptr, kv_stride_tok, nh, nkv, hd)
+                .attn_kv_only_staging_for(wout_ptr, kv_stride_tok, nh, nkv, hd, use_kv_q8)
                 .is_some();
             let a_ok = if !ua_use_cpu_tail && q_gpu_a < n_a {
                 let n_hmx_a = n_a - q_gpu_a;
-                npu.attn_staging_for(wout_ptr, 0, n_hmx_a, kv_stride_tok, nh, nkv, hd, gated)
-                    .is_some()
+                npu.attn_staging_for(
+                    wout_ptr,
+                    0,
+                    n_hmx_a,
+                    kv_stride_tok,
+                    nh,
+                    nkv,
+                    hd,
+                    gated,
+                    use_kv_q8,
+                )
+                .is_some()
             } else {
                 true
             };
             let b_ok = if hmx_start_b < n_b {
                 let n_hmx_b = n_b - hmx_start_b;
-                npu.attn_staging_for(wout_ptr, 1, n_hmx_b, kv_stride_tok, nh, nkv, hd, gated)
-                    .is_some()
+                npu.attn_staging_for(
+                    wout_ptr,
+                    1,
+                    n_hmx_b,
+                    kv_stride_tok,
+                    nh,
+                    nkv,
+                    hd,
+                    gated,
+                    use_kv_q8,
+                )
+                .is_some()
             } else {
                 true
             };
@@ -9400,20 +9538,31 @@ impl<'a> Engine<'a> {
                 };
                 let wout_ptr = self.ws.get(out).ptr;
                 let gated = gate.is_some();
+                let use_kv_q8 = self.npu_attn_kv_q8(npu);
                 let gate_base = if gated {
                     pf.qkv.p(pf.ub * att_w)
                 } else {
                     std::ptr::null()
                 };
                 let st_opt = if !ua_use_cpu_tail && q_gpu_a < n_a {
-                    npu.attn_staging_for(wout_ptr, 0, n_a - q_gpu_a, p0 + n, nh, nkv, hd, gated)
-                        .map(|staging| NpuAttnPrepStage {
-                            staging,
-                            q_start_rel: q_gpu_a,
-                            gate_base,
-                        })
+                    npu.attn_staging_for(
+                        wout_ptr,
+                        0,
+                        n_a - q_gpu_a,
+                        p0 + n,
+                        nh,
+                        nkv,
+                        hd,
+                        gated,
+                        use_kv_q8,
+                    )
+                    .map(|staging| NpuAttnPrepStage {
+                        staging,
+                        q_start_rel: q_gpu_a,
+                        gate_base,
+                    })
                 } else {
-                    npu.attn_kv_only_staging_for(wout_ptr, p0 + n, nh, nkv, hd)
+                    npu.attn_kv_only_staging_for(wout_ptr, p0 + n, nh, nkv, hd, use_kv_q8)
                         .map(|staging| NpuAttnPrepStage {
                             staging,
                             q_start_rel: n_a,
@@ -9734,12 +9883,15 @@ impl<'a> Engine<'a> {
         let wg_ptr = gate.map(|g| self.ws.get(g).ptr);
         let wout = *self.ws.get(out);
         let gated = gate.is_some();
+        let use_kv_q8 = self.npu_attn_kv_q8(npu);
         let gate_base = if gated {
             pf.qkv.p(pf.ub * att_w)
         } else {
             std::ptr::null()
         };
-        let Some(st_a) = npu.attn_staging_for(wout.ptr, 0, n_a, p0 + n, nh, nkv, hd, gated) else {
+        let Some(st_a) =
+            npu.attn_staging_for(wout.ptr, 0, n_a, p0 + n, nh, nkv, hd, gated, use_kv_q8)
+        else {
             self.pf_attention(ctx, pf, ts, l, n, p0);
             if run_full_ffn {
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
@@ -9748,7 +9900,9 @@ impl<'a> Engine<'a> {
             }
             return;
         };
-        let Some(st_b) = npu.attn_staging_for(wout.ptr, 1, n_b, p0 + n, nh, nkv, hd, gated) else {
+        let Some(st_b) =
+            npu.attn_staging_for(wout.ptr, 1, n_b, p0 + n, nh, nkv, hd, gated, use_kv_q8)
+        else {
             self.pf_attention(ctx, pf, ts, l, n, p0);
             if run_full_ffn {
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
@@ -11351,14 +11505,25 @@ impl<'a> Engine<'a> {
                 }
                 ctx.barrier();
             }
+            let use_kv_q8 = self.npu_attn_kv_q8(npu);
             let use_vk_b = !force_vk_dual_cpu && q_gpu_b > 0;
             let npu_stage_b = if is_npu_hybrid_b {
-                npu.attn_staging_for(wout.ptr, 1, n_b - hmx_start_b, p0 + n, nh, nkv, hd, gated)
-                    .map(|staging| NpuAttnPrepStage {
-                        staging,
-                        q_start_rel: hmx_start_b,
-                        gate_base,
-                    })
+                npu.attn_staging_for(
+                    wout.ptr,
+                    1,
+                    n_b - hmx_start_b,
+                    p0 + n,
+                    nh,
+                    nkv,
+                    hd,
+                    gated,
+                    use_kv_q8,
+                )
+                .map(|staging| NpuAttnPrepStage {
+                    staging,
+                    q_start_rel: hmx_start_b,
+                    gate_base,
+                })
             } else {
                 None
             };
@@ -11509,7 +11674,17 @@ impl<'a> Engine<'a> {
             // `Attn(OUT_HMX_TILES) -> out_proj` in ONE ioctl when `q_gpu_a == 0`!
             let ua_vk_ok = !force_vk_dual_cpu && q_gpu_a > 0 && crate::vk_attn::mt_slot_ok(0);
             let st_a_opt = if ua_npu_staged && !ua_use_cpu_tail && q_gpu_a < n_a {
-                npu.attn_staging_for(wout.ptr, 0, n_a - q_gpu_a, p0 + n, nh, nkv, hd, gated)
+                npu.attn_staging_for(
+                    wout.ptr,
+                    0,
+                    n_a - q_gpu_a,
+                    p0 + n,
+                    nh,
+                    nkv,
+                    hd,
+                    gated,
+                    use_kv_q8,
+                )
             } else {
                 None
             };
@@ -12087,12 +12262,146 @@ impl<'a> Engine<'a> {
         // `pf_dual_prep_ua_qkv_pack(l + 1)` into `act[0]` CONCURRENTLY with HMX `npu_attn_uB`!
         // Returns `(sub_b_out, prep_next_already_done)`.
         let ub_chained_attn = std::cell::Cell::new(false);
-        let run_npu_b_and_submit_out = |ctx: &mut Ctx,
-                                        ts: &mut PfThread,
-                                        overlap_prep_next: bool|
-         -> (bool, bool) {
-            ub_chained_attn.set(false);
-            if !is_npu_hybrid_b {
+        let run_npu_b_and_submit_out =
+            |ctx: &mut Ctx, ts: &mut PfThread, overlap_prep_next: bool| -> (bool, bool) {
+                ub_chained_attn.set(false);
+                if !is_npu_hybrid_b {
+                    let ok = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe { npu.submit_active_dense(1) };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    return (ok, false);
+                }
+                let Some(st_b) = npu.attn_staging_for(
+                    wout.ptr,
+                    1,
+                    n_b - hmx_start_b,
+                    p0 + n,
+                    nh,
+                    nkv,
+                    hd,
+                    gated,
+                    self.npu_attn_kv_q8(npu),
+                ) else {
+                    // Mid-layer NPU fault (e.g. `ffn_swiglu_uA` overflowed FP16): cleanly run
+                    // `[hmx_start_b..n_b)` on CPU and let `finish_b_out` run CPU `out_proj`!
+                    let n_cpu_b = n_b - hmx_start_b;
+                    self.pf_materialize_cpu_q_range(pf, ts, n_a + hmx_start_b, n_cpu_b, tid);
+                    ctx.barrier();
+                    self.pf_attention_tiled_range(
+                        pf,
+                        ts,
+                        l,
+                        n_a + hmx_start_b,
+                        n_cpu_b,
+                        p0 + n_a + hmx_start_b,
+                        tid,
+                        fa2_b,
+                        |t| {
+                            padded_n_kv(
+                                p0 + n_a + (((hmx_start_b + t) / lub + 1) * lub).min(n_b) - 1,
+                                n_ctx,
+                            )
+                        },
+                    );
+                    ctx.barrier();
+                    return (false, false);
+                };
+                if hmx_start_b == 0 && npu.attn_out_proj_fits(wout.ptr, n_b, nh, hd) {
+                    ub_chained_attn.set(true);
+                    let ok = if tid == 0 {
+                        let dsp0 = npu.dsp_us_total();
+                        let ok = unsafe {
+                            npu.submit_attn_and_out_proj(
+                                wout.ptr,
+                                st_b,
+                                p0 + n,
+                                p0 + n_a,
+                                scale,
+                                true,
+                                gated,
+                            )
+                        };
+                        if ok {
+                            if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                tr.mark_hmx_dense_submit(l, "npu_attn_out_uB", dsp0);
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    return (ok, false);
+                }
+                let sub_b_attn = if tid == 0 {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok = unsafe {
+                        npu.submit_attn(st_b, p0 + n, p0 + n_a + hmx_start_b, scale, true, gated)
+                    };
+                    if ok {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(l, "npu_attn_uB", dsp0);
+                        }
+                    }
+                    ok
+                } else {
+                    false
+                };
+                if overlap_prep_next {
+                    // `act[0]` is 100% free while HMX runs `npu_attn_uB` (`act[1]` + `attn_kv` -> `out`)!
+                    self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                }
+                if tid == 0 {
+                    if sub_b_attn {
+                        unsafe { npu.wait_dense_begin_unpack() };
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                        }
+                    } else {
+                        unsafe { npu.clear_unpack_slot() };
+                    }
+                }
+                ctx.barrier();
+                unsafe {
+                    npu.unpack_active_attn_f16(pf.o.p((n_a + hmx_start_b) * att_w), tid, nth);
+                }
+                ctx.barrier();
+                if !unsafe { npu.finish_unpack_dense(tid) } {
+                    let n_cpu_b = n_b - hmx_start_b;
+                    self.pf_materialize_cpu_q_range(pf, ts, n_a + hmx_start_b, n_cpu_b, tid);
+                    ctx.barrier();
+                    self.pf_attention_tiled_range(
+                        pf,
+                        ts,
+                        l,
+                        n_a + hmx_start_b,
+                        n_cpu_b,
+                        p0 + n_a + hmx_start_b,
+                        tid,
+                        fa2_b,
+                        |t| {
+                            padded_n_kv(
+                                p0 + n_a + (((hmx_start_b + t) / lub + 1) * lub).min(n_b) - 1,
+                                n_ctx,
+                            )
+                        },
+                    );
+                    ctx.barrier();
+                }
+                if tid == 0 {
+                    unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
+                }
+                ctx.barrier();
+                unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
+                ctx.barrier();
                 let ok = if tid == 0 {
                     let dsp0 = npu.dsp_us_total();
                     let ok = unsafe { npu.submit_active_dense(1) };
@@ -12105,136 +12414,8 @@ impl<'a> Engine<'a> {
                 } else {
                     false
                 };
-                return (ok, false);
-            }
-            let Some(st_b) =
-                npu.attn_staging_for(wout.ptr, 1, n_b - hmx_start_b, p0 + n, nh, nkv, hd, gated)
-            else {
-                // Mid-layer NPU fault (e.g. `ffn_swiglu_uA` overflowed FP16): cleanly run
-                // `[hmx_start_b..n_b)` on CPU and let `finish_b_out` run CPU `out_proj`!
-                let n_cpu_b = n_b - hmx_start_b;
-                self.pf_materialize_cpu_q_range(pf, ts, n_a + hmx_start_b, n_cpu_b, tid);
-                ctx.barrier();
-                self.pf_attention_tiled_range(
-                    pf,
-                    ts,
-                    l,
-                    n_a + hmx_start_b,
-                    n_cpu_b,
-                    p0 + n_a + hmx_start_b,
-                    tid,
-                    fa2_b,
-                    |t| {
-                        padded_n_kv(
-                            p0 + n_a + (((hmx_start_b + t) / lub + 1) * lub).min(n_b) - 1,
-                            n_ctx,
-                        )
-                    },
-                );
-                ctx.barrier();
-                return (false, false);
+                (ok, overlap_prep_next)
             };
-            if hmx_start_b == 0 && npu.attn_out_proj_fits(wout.ptr, n_b, nh, hd) {
-                ub_chained_attn.set(true);
-                let ok = if tid == 0 {
-                    let dsp0 = npu.dsp_us_total();
-                    let ok = unsafe {
-                        npu.submit_attn_and_out_proj(
-                            wout.ptr,
-                            st_b,
-                            p0 + n,
-                            p0 + n_a,
-                            scale,
-                            true,
-                            gated,
-                        )
-                    };
-                    if ok {
-                        if let Some(tr) = pf_tracer_mut(pf, tid) {
-                            tr.mark_hmx_dense_submit(l, "npu_attn_out_uB", dsp0);
-                        }
-                    }
-                    ok
-                } else {
-                    false
-                };
-                return (ok, false);
-            }
-            let sub_b_attn = if tid == 0 {
-                let dsp0 = npu.dsp_us_total();
-                let ok = unsafe {
-                    npu.submit_attn(st_b, p0 + n, p0 + n_a + hmx_start_b, scale, true, gated)
-                };
-                if ok {
-                    if let Some(tr) = pf_tracer_mut(pf, tid) {
-                        tr.mark_hmx_dense_submit(l, "npu_attn_uB", dsp0);
-                    }
-                }
-                ok
-            } else {
-                false
-            };
-            if overlap_prep_next {
-                // `act[0]` is 100% free while HMX runs `npu_attn_uB` (`act[1]` + `attn_kv` -> `out`)!
-                self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
-            }
-            if tid == 0 {
-                if sub_b_attn {
-                    unsafe { npu.wait_dense_begin_unpack() };
-                    if let Some(tr) = pf_tracer_mut(pf, tid) {
-                        tr.mark_hmx_dense_wait(npu.dsp_us_total());
-                    }
-                } else {
-                    unsafe { npu.clear_unpack_slot() };
-                }
-            }
-            ctx.barrier();
-            unsafe {
-                npu.unpack_active_attn_f16(pf.o.p((n_a + hmx_start_b) * att_w), tid, nth);
-            }
-            ctx.barrier();
-            if !unsafe { npu.finish_unpack_dense(tid) } {
-                let n_cpu_b = n_b - hmx_start_b;
-                self.pf_materialize_cpu_q_range(pf, ts, n_a + hmx_start_b, n_cpu_b, tid);
-                ctx.barrier();
-                self.pf_attention_tiled_range(
-                    pf,
-                    ts,
-                    l,
-                    n_a + hmx_start_b,
-                    n_cpu_b,
-                    p0 + n_a + hmx_start_b,
-                    tid,
-                    fa2_b,
-                    |t| {
-                        padded_n_kv(
-                            p0 + n_a + (((hmx_start_b + t) / lub + 1) * lub).min(n_b) - 1,
-                            n_ctx,
-                        )
-                    },
-                );
-                ctx.barrier();
-            }
-            if tid == 0 {
-                unsafe { npu.dense_begin_pack(wout.ptr, 1, n_b) };
-            }
-            ctx.barrier();
-            unsafe { npu.pack_active_slice(1, pf.o.p(n_a * att_w), tid, nth) };
-            ctx.barrier();
-            let ok = if tid == 0 {
-                let dsp0 = npu.dsp_us_total();
-                let ok = unsafe { npu.submit_active_dense(1) };
-                if ok {
-                    if let Some(tr) = pf_tracer_mut(pf, tid) {
-                        tr.mark_hmx_dense_submit(l, "out_uB", dsp0);
-                    }
-                }
-                ok
-            } else {
-                false
-            };
-            (ok, overlap_prep_next)
-        };
 
         // Helper closure to finalize HMX uB attn_output + residual -> pf.x1[n_a..n]
         let finish_b_out = |ctx: &mut Ctx, ts: &mut PfThread, sub_b_out: bool| {
@@ -16576,5 +16757,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn v0515_wave10b_dualpipe_hybrid_splits_recalibration() {
+        // MiniCPM5-like MoE (GQA=16, 2K chunk: n_a=1024, n_b=1024, p0=0):
+        // Wave 10B (`attn_v2=true`) is 2.23x faster gated HMX attention than Wave 10A,
+        // so Adreno gets a smaller `uB` share (finishes inside `uA MoE`) and HMX sweeps more!
+        let (_qa_10a_8, qb_10a_8, cb_10a_8, _) =
+            dual_npu_hybrid_splits(1024, 1024, 0, 8, false, 16, false, None, None, None);
+        let (_qa_10b_8, qb_10b_8, cb_10b_8, _) =
+            dual_npu_hybrid_splits(1024, 1024, 0, 8, false, 16, true, None, None, None);
+        assert_eq!(cb_10a_8, 0);
+        assert_eq!(cb_10b_8, 0);
+        assert!(
+            qb_10b_8 < qb_10a_8 && qb_10b_8 > 0,
+            "8c MoE Wave 10B q_gpu_b ({qb_10b_8}) must be smaller than Wave 10A ({qb_10a_8})"
+        );
+
+        let (_qa_10a_12, qb_10a_12, _, _) =
+            dual_npu_hybrid_splits(1024, 1024, 0, 12, false, 16, false, None, None, None);
+        let (_qa_10b_12, qb_10b_12, _, _) =
+            dual_npu_hybrid_splits(1024, 1024, 0, 12, false, 16, true, None, None, None);
+        assert!(
+            qb_10b_12 < qb_10a_12 && qb_10b_12 > qb_10b_8,
+            "12c MoE Wave 10B q_gpu_b ({qb_10b_12}) must be < Wave 10A ({qb_10a_12}) and > 8c ({qb_10b_8})"
+        );
+
+        // Nanbeige-like Dense FFN (GQA=6, 2K chunk):
+        // Wave 10B (`attn_v2=true`) leaves a larger HMX tail (`n_b - (q_gpu_b + q_cpu_b)`) than Wave 10A!
+        let (_qa_d_10a, qb_d_10a, cb_d_10a, ua_cpu_10a) =
+            dual_npu_hybrid_splits(1024, 1024, 0, 8, true, 6, false, None, None, None);
+        let (_qa_d_10b, qb_d_10b, cb_d_10b, ua_cpu_10b) =
+            dual_npu_hybrid_splits(1024, 1024, 0, 8, true, 6, true, None, None, None);
+        assert!(ua_cpu_10a && ua_cpu_10b);
+        assert!(cb_d_10b > 0 && qb_d_10b > 0);
+        let hmx_10a = 1024 - (qb_d_10a + cb_d_10a);
+        let hmx_10b = 1024 - (qb_d_10b + cb_d_10b);
+        assert!(
+            hmx_10b > hmx_10a,
+            "8c Dense Wave 10B HMX tail ({hmx_10b}) must exceed Wave 10A ({hmx_10a})"
+        );
     }
 }

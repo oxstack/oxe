@@ -409,6 +409,25 @@ impl Plan {
                 ffn,
             });
         }
+        let phases = Self::build_phases(desc, nthreads);
+        Ok(Plan {
+            desc: desc.clone(),
+            nthreads,
+            n_kv,
+            layers,
+            embd: find(h, "token_embd.weight")?,
+            out_norm: find(h, "output_norm.weight")?,
+            output: find(h, "output.weight")?,
+            phases,
+            head_chunk: 256,
+        })
+    }
+
+    /// Build the static per-thread phase schedule for `desc` at thread count `nthreads`.
+    /// Used by [`Plan::build`] and by `Engine`'s secondary `verify_team` schedule when
+    /// wide speculative verify (`T >= 4`) unclamps onto the larger `prefill_pool`.
+    pub fn build_phases(desc: &ModelDesc, nthreads: usize) -> Vec<Phase> {
+        assert!(nthreads >= 1);
         let n = nthreads;
         let d = desc;
         let mut phases = Vec::new();
@@ -561,17 +580,7 @@ impl Plan {
             barrier_after: false,
             work,
         });
-        Ok(Plan {
-            desc: desc.clone(),
-            nthreads,
-            n_kv,
-            layers,
-            embd: find(h, "token_embd.weight")?,
-            out_norm: find(h, "output_norm.weight")?,
-            output: find(h, "output.weight")?,
-            phases,
-            head_chunk: 256,
-        })
+        phases
     }
 
     /// True if any attention phase uses row-split `AttnQkvRowSplit`.

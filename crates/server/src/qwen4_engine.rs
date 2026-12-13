@@ -75,6 +75,11 @@ impl ModeSpecCost {
         self.strict.reset();
         self.fast.reset();
     }
+
+    fn set_expert_bytes(&mut self, bytes_per_expert: usize) {
+        self.strict.set_expert_bytes(bytes_per_expert);
+        self.fast.set_expert_bytes(bytes_per_expert);
+    }
 }
 
 impl std::ops::Deref for ModeSpecCost {
@@ -111,7 +116,47 @@ impl Qwen4SpecCost {
     }
 
     fn reset(&mut self) {
+        let eb = self.inner.expert_bytes();
         *self = Self::new();
+        self.inner.set_expert_bytes(eb);
+    }
+
+    fn set_expert_bytes(&mut self, bytes_per_expert: usize) {
+        self.inner.set_expert_bytes(bytes_per_expert);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_unique_experts_with_drop(
+        &mut self,
+        planned_lanes: usize,
+        active_lanes: usize,
+        planned_sibs: usize,
+        active_sibs: usize,
+        drop_layer: usize,
+        total_layers: usize,
+        mean_unique_per_layer: f64,
+    ) {
+        let planned = planned_lanes.clamp(1, qwen4exp::mtp_graph::MAX_VERIFY);
+        let active = active_lanes.clamp(1, planned);
+        if planned > model::dflash::SPEC_TREE_MAX_VERIFY {
+            return;
+        }
+        if active == planned {
+            self.inner
+                .observe_unique_experts(active, active_sibs, mean_unique_per_layer);
+            return;
+        }
+        let tot = total_layers.max(1);
+        let d = drop_layer.min(tot);
+        let mut eff_w =
+            model::dflash::SpecCostModel::effective_verify_width(planned, active, d, tot);
+        if planned > 1 {
+            eff_w = eff_w.max(2);
+        }
+        let eff_sibs = ((planned_sibs * d + active_sibs * (tot - d) + tot / 2) / tot)
+            .min(eff_w.saturating_sub(2));
+        self.inner
+            .observe_unique_experts(eff_w, eff_sibs, mean_unique_per_layer);
     }
 
     #[inline]
@@ -1914,6 +1959,80 @@ fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usi
     cpus
 }
 
+/// Minimum speculative verify width (`T >= 4`) at which Oryon cores scale better with
+/// full `verify_threads` (`threads_batch`: `8` on 8c, `12` on 12c) than barrier-sensitive
+/// single-token `dec_t1` (`6` on 8c, `8` on 12c).
+const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS: usize = 4;
+
+/// Select effective thread count for a Qwen4 verify pass of width `n_tokens`:
+/// keeps `dec_threads` (`6` on 8c, `8` on 12c) for narrow `T < 4` passes and unclamps to
+/// `verify_threads` (`8` on 8c, `12` on 12c) for speculative verify batches (`T >= 4`,
+/// including DFlash2 trees, SAM-15, and Burst-24).
+#[inline]
+pub(crate) fn select_qwen4_verify_threads(
+    n_tokens: usize,
+    dec_threads: usize,
+    verify_threads: usize,
+) -> usize {
+    if n_tokens >= QWEN4_VERIFY_UNCLAMP_MIN_TOKENS {
+        verify_threads
+    } else {
+        dec_threads
+    }
+}
+
+/// Decide whether to chain Block 2 for DFlash2 and return the maximum verify width (`Some(cap)`):
+/// - Explicit `OXE_SPEC_2BLOCK=1`: full budget (`T <= 15`) via `SpecCostModel::should_chain_second_block_cost`.
+/// - `:fast` / `:turbo` (unless `OXE_SPEC_2BLOCK=0`): unlocks `T <= 15` at `S_7 >= 0.35`, `draft_ms <= 8.0`.
+/// - EcoSpec default `:strict` (when `OXE_SPEC_2BLOCK` is unset): unlocks conditional 2-block chaining
+///   (`T = 9..12`) ONLY when `S_7 >= 0.65`, observed MoE expert overlap is strong
+///   (`chain_novel_ratio < 0.90`), and calibrated expert-byte `tok/ms` strictly improves.
+#[allow(clippy::too_many_arguments)]
+fn ecospec_two_block_verify_cap(
+    spec_cost: &model::dflash::SpecCostModel,
+    fast_mode: bool,
+    two_block_explicit: bool,
+    two_block_disabled_by_env: bool,
+    budget: usize,
+    s7: f32,
+    b1_exp_toks: f64,
+    b1_nodes: usize,
+    b1_draft_ms: f64,
+) -> Option<usize> {
+    if two_block_disabled_by_env {
+        return None;
+    }
+    let effective_two_block = two_block_explicit || fast_mode;
+    if effective_two_block
+        && should_chain_second_block_for_mode(
+            spec_cost,
+            fast_mode,
+            effective_two_block,
+            two_block_explicit || fast_mode,
+            budget,
+            s7,
+            b1_exp_toks,
+            b1_nodes,
+            b1_draft_ms,
+        )
+    {
+        return Some(budget);
+    }
+    if !fast_mode
+        && !two_block_explicit
+        && spec_cost.should_chain_second_block_ecospec(
+            budget,
+            s7,
+            b1_exp_toks,
+            b1_nodes,
+            b1_draft_ms,
+        )
+    {
+        return Some(budget.min(model::dflash::ECOSPEC_2BLOCK_MAX_VERIFY));
+    }
+    None
+}
+
 /// Decide whether to chain Block 2 (`T = 15`) for DFlash2.
 /// In `:strict`, delegates to the exact `SpecCostModel::should_chain_second_block_cost`.
 /// In `:fast` / `:turbo`, unlocks 2-block chaining (`T = 15`) even when `draft_ms > 4.5`
@@ -2307,6 +2426,21 @@ pub struct Qwen4Snapshot {
     toks: Vec<u32>,
 }
 
+fn format_qwen4_arith_id(
+    npu_mode: Option<&str>,
+    gpu_mode: Option<&str>,
+    kv_v_q4: bool,
+    qsa_attn_id: &str,
+) -> String {
+    let npu_tag = npu_mode.unwrap_or("none");
+    let gpu_tag = gpu_mode.unwrap_or("none");
+    format!(
+        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}",
+        std::env::consts::ARCH,
+        usize::from(kv_v_q4),
+    )
+}
+
 pub struct Qwen4Engine {
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
@@ -2317,6 +2451,7 @@ pub struct Qwen4Engine {
     _model: GraphModel,
     context: usize,
     threads: usize,
+    threads_verify: usize,
     threads_batch: usize,
     logits: Vec<f32>,
     logits_dirty_row: Option<usize>,
@@ -2894,13 +3029,14 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
-        let npu_tag = effective_npu_mode.unwrap_or("none");
-        let gpu_tag = gpu_mode.unwrap_or("none");
-        let arith_id = format!(
-            "qwen4-seg-v1 arch={} npu={npu_tag} gpu={gpu_tag} kv_v_q4={}",
-            std::env::consts::ARCH,
-            usize::from(kv_v_q4),
+        #[cfg(feature = "flash-npu")]
+        let qsa_attn_tag = npu.as_deref().map_or(
+            "qsa-off",
+            qwen4exp::npu_prefill::Qwen4NpuPrefill::qsa_attn_identity,
         );
+        #[cfg(not(feature = "flash-npu"))]
+        let qsa_attn_tag = "qsa-off";
+        let arith_id = format_qwen4_arith_id(effective_npu_mode, gpu_mode, kv_v_q4, qsa_attn_tag);
         if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
             eprintln!(
@@ -2917,6 +3053,10 @@ impl Qwen4Engine {
                 model::dflash::IndentReanchorTable::default(),
             ),
         };
+        let mut spec_cost = ModeSpecCost::new();
+        if let Some(ref exp) = experts {
+            spec_cost.set_expert_bytes(exp.avg_expert_bytes());
+        }
         Ok(Self {
             ctx,
             _experts: experts,
@@ -2926,6 +3066,7 @@ impl Qwen4Engine {
             _model: model,
             context,
             threads,
+            threads_verify: threads_batch,
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
@@ -2940,7 +3081,7 @@ impl Qwen4Engine {
             spec_win: SpecRewindWindow::new(),
             spec_drafted: 0,
             spec_accepted: 0,
-            spec_cost: ModeSpecCost::new(),
+            spec_cost,
             fast_relax_delta: 0.0,
             fast_gap_lock: 0.0,
             fast_moe_prune_tau: 0.0,
@@ -3127,6 +3268,8 @@ impl Qwen4Engine {
 
     /// Flush any deferred blk.40 prefill/prompt-lookup catch-up pass.
     fn flush_mtp_catchup(&mut self) -> Result<()> {
+        #[cfg(feature = "flash-npu")]
+        let _npu_lease = self._npu.as_deref().map(|n| n.begin_prefill_lease());
         let Some(m) = &mut self.mtp else {
             return Ok(());
         };
@@ -3191,6 +3334,8 @@ impl Qwen4Engine {
         } else {
             self.threads_batch
         };
+        #[cfg(feature = "flash-npu")]
+        let _npu_lease = self._npu.as_deref().map(|n| n.begin_prefill_lease());
         if let Some(m) = &mut self.mtp {
             if m.synced {
                 let pos0 = self.ctx.pos();
@@ -3244,6 +3389,8 @@ impl Qwen4Engine {
                 if !quiet {
                     self.ctx.release_prefill_scratch();
                 }
+                #[cfg(feature = "flash-npu")]
+                drop(_npu_lease);
                 self.observe_workspace_sam(tokens);
                 return Ok(());
             }
@@ -3298,6 +3445,8 @@ impl Qwen4Engine {
             self._model.release_cold_mmap_pages();
         }
         self.lookup.extend(tokens);
+        #[cfg(feature = "flash-npu")]
+        drop(_npu_lease);
         self.observe_workspace_sam(tokens);
         Ok(())
     }
@@ -3617,13 +3766,16 @@ impl Qwen4Engine {
                             let mut copyro_arm: Option<model::dflash::CoPyroArm> = None;
                             let mut grafted_hybrid = false;
                             let b1_draft_ms;
-                            let effective_two_block = df.two_block_enabled
-                                || (fast_active && !df.two_block_disabled_by_env);
+                            let may_chain_two_block = !df.two_block_disabled_by_env
+                                && (df.two_block_enabled
+                                    || fast_active
+                                    || (budget >= 9
+                                        && self.spec_cost.inner().novel_ratio_obs() > 0
+                                        && self.spec_cost.inner().chain_novel_ratio()
+                                            < model::dflash::ECOSPEC_MAX_CHAIN_NOVEL_RATIO));
                             let b1_cand_cap = if neural_max_draft < single_cap {
                                 (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
-                            } else if effective_two_block
-                                && budget >= model::dflash::SPEC_2BLOCK_MIN_VERIFY
-                            {
+                            } else if may_chain_two_block {
                                 (budget * 2)
                                     .clamp(16, model::dflash::TREE_DP_MAX_CAND)
                                     .min(model::dflash::TREE_DP_MAX_CAND.saturating_sub(single_cap))
@@ -3765,52 +3917,55 @@ impl Qwen4Engine {
                                     }
                                     walk = par as usize;
                                 }
-                                if should_chain_second_block_for_mode(
+                                if let Some(b2_cap) = ecospec_two_block_verify_cap(
                                     self.spec_cost.inner(),
                                     fast_active,
-                                    effective_two_block,
-                                    df.two_block_explicit || fast_active,
+                                    df.two_block_explicit,
+                                    df.two_block_disabled_by_env,
                                     budget,
                                     s7,
                                     b1_exp_toks,
                                     b1_depth as usize + 1,
                                     b1_draft_ms,
-                                ) && (d7_tok as usize) < self.logits.len()
-                                    && pos + (b1_depth as usize) + 1 < self.context
-                                {
-                                    let rem_drafts = (budget - 1)
-                                        .saturating_sub(b1_depth as usize)
-                                        .min(single_cap)
-                                        .min(
-                                            self.context
-                                                .saturating_sub(pos + (b1_depth as usize) + 1),
-                                        );
-                                    if rem_drafts > 0 {
-                                        self._model
-                                            .embed_token(d7_tok, &mut df.anchor_emb)
-                                            .map_err(EngineError)?;
-                                        let tb2 = std::time::Instant::now();
-                                        let b2 = {
-                                            let _pin = PinCpu0Guard::enter();
-                                            df.model.draft_block(
-                                                &df.pool,
-                                                d7_tok,
-                                                &df.anchor_emb,
-                                                pos + (b1_depth as usize),
-                                                rem_drafts,
-                                                ext_lm,
-                                            )
-                                        };
-                                        let b2_s = tb2.elapsed().as_secs_f64();
-                                        df.draft_s += b2_s;
-                                        block2_ms = b2_s * 1e3;
-                                        if cand.chain_linear_block2(
-                                            d7_idx,
-                                            &b2.tokens[..b2.len],
-                                            &b2.survivals[1..=b2.len],
-                                        ) > 0
-                                        {
-                                            df.two_block_steps += 1;
+                                ) {
+                                    if (d7_tok as usize) < self.logits.len()
+                                        && pos + (b1_depth as usize) + 1 < self.context
+                                    {
+                                        let rem_drafts = b2_cap
+                                            .saturating_sub(1)
+                                            .saturating_sub(b1_depth as usize)
+                                            .min(single_cap)
+                                            .min(
+                                                self.context
+                                                    .saturating_sub(pos + (b1_depth as usize) + 1),
+                                            );
+                                        if rem_drafts > 0 {
+                                            self._model
+                                                .embed_token(d7_tok, &mut df.anchor_emb)
+                                                .map_err(EngineError)?;
+                                            let tb2 = std::time::Instant::now();
+                                            let b2 = {
+                                                let _pin = PinCpu0Guard::enter();
+                                                df.model.draft_block(
+                                                    &df.pool,
+                                                    d7_tok,
+                                                    &df.anchor_emb,
+                                                    pos + (b1_depth as usize),
+                                                    rem_drafts,
+                                                    ext_lm,
+                                                )
+                                            };
+                                            let b2_s = tb2.elapsed().as_secs_f64();
+                                            df.draft_s += b2_s;
+                                            block2_ms = b2_s * 1e3;
+                                            if cand.chain_linear_block2(
+                                                d7_idx,
+                                                &b2.tokens[..b2.len],
+                                                &b2.survivals[1..=b2.len],
+                                            ) > 0
+                                            {
+                                                df.two_block_steps += 1;
+                                            }
                                         }
                                     }
                                 }
@@ -3882,6 +4037,10 @@ impl Qwen4Engine {
             self.ctx.set_verify_survival(&[]);
         }
 
+        let v_threads = select_qwen4_verify_threads(n, self.threads, self.threads_verify);
+        if let Some(ref exp) = self._experts {
+            exp.reset_verify_expert_stats();
+        }
         let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
         let mut all_am = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
         let mut argmaxes = Vec::<u32>::with_capacity(n);
@@ -3893,19 +4052,14 @@ impl Qwen4Engine {
                     .verify_tree(
                         vslice,
                         pslice,
-                        self.threads,
+                        v_threads,
                         &mut self.spec_lbuf,
                         &mut self.spec_hbuf,
                     )
                     .map_err(EngineError)?;
             } else {
                 self.ctx
-                    .verify(
-                        vslice,
-                        self.threads,
-                        &mut self.spec_lbuf,
-                        &mut self.spec_hbuf,
-                    )
+                    .verify(vslice, v_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
                     .map_err(EngineError)?;
             }
             let na = self.ctx.active_lanes().clamp(1, n);
@@ -3933,14 +4087,14 @@ impl Qwen4Engine {
                     .verify_tree_argmax(
                         vslice,
                         pslice,
-                        self.threads,
+                        v_threads,
                         &mut am[..n],
                         &mut self.spec_hbuf,
                     )
                     .map_err(EngineError)?;
             } else {
                 self.ctx
-                    .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
+                    .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
                     .map_err(EngineError)?;
             }
             let na = self.ctx.active_lanes().clamp(1, n);
@@ -3972,6 +4126,21 @@ impl Qwen4Engine {
         let total_layers = qwen4exp::qwen4_experts::LAYERS;
         let drop_layer = self.ctx.drop_layer().min(total_layers);
         if n <= model::dflash::SPEC_TREE_MAX_VERIFY {
+            if let Some(mean_unique) = self
+                ._experts
+                .as_deref()
+                .and_then(|e| e.take_verify_expert_stats())
+            {
+                self.spec_cost.observe_unique_experts_with_drop(
+                    n,
+                    n_active,
+                    planned_sibs,
+                    active_sibs,
+                    drop_layer,
+                    total_layers,
+                    mean_unique,
+                );
+            }
             self.spec_cost.observe_verify_tree_with_drop(
                 n,
                 n_active,
@@ -4506,6 +4675,10 @@ impl Qwen4Engine {
         let mut path_len = 1usize;
         let mut argmaxes = Vec::<u32>::with_capacity(n);
 
+        let v_threads = select_qwen4_verify_threads(n, self.threads, self.threads_verify);
+        if let Some(ref exp) = self._experts {
+            exp.reset_verify_expert_stats();
+        }
         let tv = std::time::Instant::now();
         if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
@@ -4514,20 +4687,30 @@ impl Qwen4Engine {
                     .verify_tree(
                         vslice,
                         &parents[..n],
-                        self.threads,
+                        v_threads,
                         &mut self.spec_lbuf,
                         &mut self.spec_hbuf,
                     )
                     .map_err(EngineError)?;
             } else {
                 self.ctx
-                    .verify(
-                        vslice,
-                        self.threads,
-                        &mut self.spec_lbuf,
-                        &mut self.spec_hbuf,
-                    )
+                    .verify(vslice, v_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
                     .map_err(EngineError)?;
+            }
+            if let Some(mean_unique) = self
+                ._experts
+                .as_deref()
+                .and_then(|e| e.take_verify_expert_stats())
+            {
+                self.spec_cost.observe_unique_experts_with_drop(
+                    n,
+                    n,
+                    n_siblings,
+                    n_siblings,
+                    qwen4exp::qwen4_experts::LAYERS,
+                    qwen4exp::qwen4_experts::LAYERS,
+                    mean_unique,
+                );
             }
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
@@ -4562,15 +4745,30 @@ impl Qwen4Engine {
                     .verify_tree_argmax(
                         vslice,
                         &parents[..n],
-                        self.threads,
+                        v_threads,
                         &mut am[..n],
                         &mut self.spec_hbuf,
                     )
                     .map_err(EngineError)?;
             } else {
                 self.ctx
-                    .verify_argmax(vslice, self.threads, &mut am[..n], &mut self.spec_hbuf)
+                    .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
                     .map_err(EngineError)?;
+            }
+            if let Some(mean_unique) = self
+                ._experts
+                .as_deref()
+                .and_then(|e| e.take_verify_expert_stats())
+            {
+                self.spec_cost.observe_unique_experts_with_drop(
+                    n,
+                    n,
+                    n_siblings,
+                    n_siblings,
+                    qwen4exp::qwen4_experts::LAYERS,
+                    qwen4exp::qwen4_experts::LAYERS,
+                    mean_unique,
+                );
             }
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
@@ -7676,5 +7874,129 @@ mod tests {
         est.observe(model::dflash::LinearCopySource::LiveSam, 15, 15);
         est.observe(model::dflash::LinearCopySource::LiveSam, 15, 15);
         assert!(est.is_high_confidence_exact(model::dflash::LinearCopySource::LiveSam, 5));
+    }
+
+    #[test]
+    fn v0515_split_dec_t1_vs_verify_threads_8c_and_12c() {
+        // 8c oscar-mini: dec_t1 = 6 for T < 4, verify_threads = 8 for T >= 4 (verify / verify_tree / Burst-24).
+        for n in 1..4 {
+            assert_eq!(select_qwen4_verify_threads(n, 6, 8), 6, "8c n={n}");
+        }
+        for n in [4usize, 8, 12, 16, 25] {
+            assert_eq!(select_qwen4_verify_threads(n, 6, 8), 8, "8c n={n}");
+        }
+        // 12c Yoga / X1 Elite: dec_t1 = 8 for T < 4, verify_threads = 12 for T >= 4.
+        for n in 1..4 {
+            assert_eq!(select_qwen4_verify_threads(n, 8, 12), 8, "12c n={n}");
+        }
+        for n in [4usize, 8, 12, 16, 25] {
+            assert_eq!(select_qwen4_verify_threads(n, 8, 12), 12, "12c n={n}");
+        }
+    }
+
+    #[test]
+    fn v0515_ecospec_qwen4_conditional_two_block_and_expert_byte_pricing() {
+        let mut cost = Qwen4SpecCost::new();
+        cost.set_expert_bytes(1_940_000);
+        for _ in 0..8 {
+            cost.observe_draft(2.5);
+        }
+
+        // Before observing expert overlap, strict default EcoSpec must NOT unlock 2-block.
+        assert_eq!(
+            ecospec_two_block_verify_cap(cost.inner(), false, false, false, 16, 0.80, 6.8, 8, 2.5),
+            None
+        );
+
+        // Observe high-overlap copy/syntax chain (~31 unique experts/layer at T=8).
+        for _ in 0..10 {
+            cost.observe_unique_experts_with_drop(8, 8, 0, 0, 40, 40, 31.0);
+        }
+        // Strict default EcoSpec unlocks T = 9..12 (cap = 12) when S_7 >= 0.65 AND overlap justifies it!
+        assert_eq!(
+            ecospec_two_block_verify_cap(cost.inner(), false, false, false, 16, 0.78, 6.8, 8, 2.5),
+            Some(12),
+            "high-overlap Qwen4 strict mode with S_7=0.78 must unlock EcoSpec T=9..12 (cap=12)"
+        );
+        // S_7 < 0.65 stays blocked even with high expert overlap!
+        assert_eq!(
+            ecospec_two_block_verify_cap(cost.inner(), false, false, false, 16, 0.60, 5.8, 8, 2.5),
+            None,
+            "S_7 < 0.65 must NOT unlock EcoSpec 2-block"
+        );
+        // Explicit OXE_SPEC_2BLOCK=0 always disables 2-block.
+        assert_eq!(
+            ecospec_two_block_verify_cap(cost.inner(), false, false, true, 16, 0.85, 7.0, 8, 2.5),
+            None
+        );
+
+        // Prose regime: high unique experts (~61/layer at T=8) blocks EcoSpec 2-block even at S_7=0.80,
+        // and prices candidate trees higher in expert DRAM bytes than naive uniform width pricing.
+        let mut prose = Qwen4SpecCost::new();
+        prose.set_expert_bytes(1_940_000);
+        for _ in 0..8 {
+            prose.observe_draft(2.5);
+        }
+        for _ in 0..10 {
+            prose.observe_unique_experts_with_drop(8, 8, 0, 0, 40, 40, 61.0);
+        }
+        assert_eq!(
+            ecospec_two_block_verify_cap(prose.inner(), false, false, false, 16, 0.80, 6.8, 8, 2.5),
+            None,
+            "novel-token prose must NOT unlock EcoSpec 2-block"
+        );
+
+        // Compare tree selection on a candidate tree with weak prose tail + siblings:
+        // EcoSpec expert-byte pricing yields strictly higher true tok/ms than uniform width pricing.
+        let mut cand = model::dflash::CandidateTree::root_only(7);
+        let mut par = 0usize;
+        let mut s = 1.0f32;
+        for (i, &p) in [0.82f32, 0.78, 0.75, 0.50, 0.44, 0.40, 0.38]
+            .iter()
+            .enumerate()
+        {
+            s *= p;
+            par = cand.push(par, 50 + i as u32, s).unwrap();
+        }
+        let _ = cand.push(0, 90, 0.16);
+        let _ = cand.push(1, 91, 0.14);
+        let _ = cand.push(2, 92, 0.12);
+
+        let mut uniform = model::dflash::SpecCostModel::for_dense(40, 2048, 8192);
+        uniform.observe_draft(2.5);
+        uniform.observe_verify(1, 17.5);
+        uniform.observe_verify(8, 17.5 + 7.0 * 1.8);
+
+        let sel_u = uniform.select_optimal_subtree_2d(&cand, 12, 1.0, 0.0);
+        let sel_e = prose.select_optimal_subtree_2d(&cand, 12, 1.0, 0.0);
+        let true_tps_u = sel_u.expected_tokens
+            / (2.5 + prose.inner().concave_verify_ms(sel_u.len, sel_u.n_siblings));
+        let true_tps_e = sel_e.expected_tokens
+            / (2.5 + prose.inner().concave_verify_ms(sel_e.len, sel_e.n_siblings));
+        assert!(
+            true_tps_e > true_tps_u,
+            "Qwen4 EcoSpec tree ({:.4} tok/ms, len={}) must beat uniform width pricing ({:.4} tok/ms, len={})",
+            true_tps_e,
+            sel_e.len,
+            true_tps_u,
+            sel_u.len
+        );
+    }
+
+    #[test]
+    fn v0515_qwen4_arith_id_distinguishes_qsa_attn_profile() {
+        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2");
+        let id_qsa_off = format_qwen4_arith_id(Some("device"), None, false, "qsa-off");
+        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off");
+        assert_ne!(
+            id_qsa_on, id_qsa_off,
+            "Qwen4Engine::arith_id must differ between Wave 10B QSA-active and QSA-off/fallback"
+        );
+        assert_ne!(
+            id_qsa_off, id_npu_off,
+            "Qwen4Engine::arith_id must still distinguish NPU-enabled vs NPU-disabled"
+        );
+        assert!(id_qsa_on.contains("qsa=qsa-v2"), "{id_qsa_on}");
+        assert!(id_qsa_off.contains("qsa=qsa-off"), "{id_qsa_off}");
     }
 }

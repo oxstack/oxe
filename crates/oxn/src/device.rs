@@ -682,6 +682,12 @@ impl Device {
         (self.query_info_caps() & crate::CAP_ATTN) != 0
     }
 
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_ATTN_V2` (Wave 10B: `ATTN_F_KV_Q8` + `D=256`).
+    pub fn has_attn_v2(&mut self) -> bool {
+        (self.query_info_caps() & (crate::CAP_ATTN | crate::CAP_ATTN_V2))
+            == (crate::CAP_ATTN | crate::CAP_ATTN_V2)
+    }
+
     /// Execute Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`).
     pub fn attn(&mut self, session: usize, p: &AttnParams) -> Result<GemmStats, String> {
         if self.failed() {
@@ -1039,6 +1045,15 @@ impl Backend for Device {
         Device::has_attn(self)
     }
 
+    fn supports_attn_v2(&mut self) -> bool {
+        Device::has_attn_v2(self)
+    }
+
+    fn supports_w8a8_swiglu(&mut self) -> bool {
+        let caps = self.query_info_caps();
+        (caps & crate::CAP_GEMM_W8A8) != 0 && (caps & crate::CAP_W8A8_SWIGLU) != 0
+    }
+
     fn batch(&mut self, session: usize, b: &BatchArgs) -> Result<GemmStats, String> {
         if self.failed() {
             return Err("device failed or closed".into());
@@ -1327,7 +1342,7 @@ mod attn_device_tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ref_attn_token(
+    fn ref_attn_token_d(
         q: &[u16],
         gate: Option<&[u16]>,
         k: &[u16],
@@ -1338,11 +1353,11 @@ mod attn_device_tests {
         hkv: usize,
         q_pos0: usize,
         kv_stride: usize,
+        d: usize,
         scale: f32,
         causal: bool,
         t: usize,
     ) -> Vec<f32> {
-        let d = 128usize;
         let gqa = hq / hkv;
         let valid_end = if causal {
             (q_pos0 + t + 1).min(nkv)
@@ -1351,11 +1366,12 @@ mod attn_device_tests {
         };
         let mut out = vec![0.0f32; hq * d];
         let mut scores = vec![0.0f32; valid_end];
+        let mut qf = vec![0.0f32; d];
+        let mut acc = vec![0.0f32; d];
         for hkv_i in 0..hkv {
             for g in 0..gqa {
                 let h = hkv_i * gqa + g;
                 let q_row = ((hkv_i * nq + t) * gqa + g) * d;
-                let mut qf = [0.0f32; 128];
                 for dim in 0..d {
                     qf[dim] = f16_to_f32(q[q_row + dim]);
                 }
@@ -1372,7 +1388,7 @@ mod attn_device_tests {
                         m = s;
                     }
                 }
-                let mut acc = [0.0f32; 128];
+                acc.fill(0.0);
                 let mut l = 0.0f32;
                 for (j, &s) in scores.iter().enumerate() {
                     let p = (s - m).exp();
@@ -1394,6 +1410,57 @@ mod attn_device_tests {
             }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_attn_token(
+        q: &[u16],
+        gate: Option<&[u16]>,
+        k: &[u16],
+        v: &[u16],
+        nq: usize,
+        nkv: usize,
+        hq: usize,
+        hkv: usize,
+        q_pos0: usize,
+        kv_stride: usize,
+        scale: f32,
+        causal: bool,
+        t: usize,
+    ) -> Vec<f32> {
+        ref_attn_token_d(
+            q, gate, k, v, nq, nkv, hq, hkv, q_pos0, kv_stride, 128, scale, causal, t,
+        )
+    }
+
+    fn quantize_q8_0_rows(src_f16: &[u16], d: usize) -> (Vec<u8>, Vec<u16>) {
+        let nrows = src_f16.len() / d;
+        let nb = d / 32;
+        let row_b = nb * 34;
+        let mut q8 = vec![0u8; nrows * row_b];
+        let mut deq_f16 = vec![0u16; src_f16.len()];
+        for r in 0..nrows {
+            for bi in 0..nb {
+                let mut amax = 0.0f32;
+                let mut vals = [0.0f32; 32];
+                for j in 0..32 {
+                    let v = f16_to_f32(src_f16[r * d + bi * 32 + j]);
+                    vals[j] = v;
+                    amax = amax.max(v.abs());
+                }
+                let dh = f32_to_f16(amax / 127.0);
+                let df = f16_to_f32(dh);
+                let inv = if df > 0.0 { 1.0 / df } else { 0.0 };
+                let off = r * row_b + bi * 34;
+                q8[off..off + 2].copy_from_slice(&dh.to_le_bytes());
+                for j in 0..32 {
+                    let q = (vals[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                    q8[off + 2 + j] = q as u8;
+                    deq_f16[r * d + bi * 32 + j] = f32_to_f16((q as f32) * df);
+                }
+            }
+        }
+        (q8, deq_f16)
     }
 
     fn compare_metrics(got: &[f32], exp: &[f32]) -> (f64, f32, f64) {
@@ -1911,6 +1978,1488 @@ mod attn_device_tests {
             dev.free_last(ob).unwrap();
             dev.free_last(kvb).unwrap();
             dev.free_last(qb).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn wave10b_live_hexagon_v73_accuracy_and_bench() {
+        let mut dev = Device::open(1).expect("Device::open(1) failed");
+        assert!(
+            dev.has_attn_v2(),
+            "loaded DSP skeleton does not advertise OXN_CAP_ATTN_V2"
+        );
+        eprintln!(
+            "[Wave10B] Opened Hexagon v73 CDSP: vtcm={} KiB, has_attn={}, has_attn_v2={}",
+            dev.vtcm_bytes() >> 10,
+            dev.has_attn(),
+            dev.has_attn_v2()
+        );
+
+        struct Case {
+            name: &'static str,
+            d: usize,
+            nq: usize,
+            nkv: usize,
+            hq: usize,
+            hkv: usize,
+            q_pos0: usize,
+            kv_stride_tok: usize,
+            flags: AttnFlags,
+            min_cos: f64,
+        }
+        let cases = [
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_F16",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_GATED",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_GATED_TILES",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::OUT_HMX_TILES,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_KV_Q8",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_2048_causal_GATED_Q8",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Nanbeige_GQA6_2048_causal_F16",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 24,
+                hkv: 4,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Nanbeige_GQA6_2048_causal_KV_Q8",
+                d: 128,
+                nq: 2048,
+                nkv: 2048,
+                hq: 24,
+                hkv: 4,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_2048_causal_F16",
+                d: 256,
+                nq: 2048,
+                nkv: 2048,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_2048_causal_KV_Q8",
+                d: 256,
+                nq: 2048,
+                nkv: 2048,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 0,
+                kv_stride_tok: 2048,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_tail_37x513_Q8_TL",
+                d: 256,
+                nq: 37,
+                nkv: 513,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 476,
+                kv_stride_tok: 576,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8 | AttnFlags::OUT_HMX_TILES,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "Qwen4_QSA_GQA8_D256_stream_32x8320",
+                d: 256,
+                nq: 32,
+                nkv: 8320,
+                hq: 16,
+                hkv: 2,
+                q_pos0: 8288,
+                kv_stride_tok: 8320,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_stream_16x8320",
+                d: 128,
+                nq: 16,
+                nkv: 8320,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 8304,
+                kv_stride_tok: 8320,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99999,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_stream3_32x16384_F16",
+                d: 128,
+                nq: 32,
+                nkv: 16384,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 16352,
+                kv_stride_tok: 16384,
+                flags: AttnFlags::CAUSAL,
+                min_cos: 0.99998,
+            },
+            Case {
+                name: "MiniCPM5_GQA16_stream3_32x16384_Q8",
+                d: 128,
+                nq: 32,
+                nkv: 16384,
+                hq: 32,
+                hkv: 2,
+                q_pos0: 16352,
+                kv_stride_tok: 16384,
+                flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                min_cos: 0.99998,
+            },
+        ];
+
+        for (ci, c) in cases.iter().enumerate() {
+            let d = c.d;
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let mut seed = 0x2026_10b0u32 + ci as u32 * 7919;
+            let gated = c.flags.contains(AttnFlags::GATED);
+            let kv_q8 = c.flags.contains(AttnFlags::KV_Q8);
+            let out_tiles = c.flags.contains(AttnFlags::OUT_HMX_TILES);
+            let causal = c.flags.contains(AttnFlags::CAUSAL);
+
+            let q_len = c.nq * c.hq * d;
+            let q_vals: Vec<u16> = (0..q_len)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+            let g_vals: Vec<u16> = if gated {
+                (0..q_len)
+                    .map(|_| f32_to_f16(rand_f(&mut seed, 2.0)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let q_bytes = q_len * 2;
+            let gate_off = ((q_bytes + 127) & !127) as u32;
+            let qb = dev
+                .alloc(
+                    0,
+                    round_4k(if gated {
+                        gate_off as usize + q_bytes
+                    } else {
+                        q_bytes
+                    }),
+                )
+                .unwrap();
+            write_u16_buf(&qb, 0, &q_vals);
+            if gated {
+                write_u16_buf(&qb, gate_off as usize, &g_vals);
+            }
+
+            let kv_ref_stride = c.nkv * d;
+            let k_f16_all: Vec<u16> = (0..c.hkv * kv_ref_stride)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+            let v_f16_all: Vec<u16> = (0..c.hkv * kv_ref_stride)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.7)))
+                .collect();
+
+            let (kv_head_stride, kvb, v_off, k_ref, v_ref) = if kv_q8 {
+                let row_b = crate::attn_kv_q8_row_bytes(d as u32) as usize;
+                let stride_b =
+                    crate::attn_kv_q8_head_stride_bytes(c.kv_stride_tok as u32, d as u32) as usize;
+                let kv_bytes = (c.hkv - 1) * stride_b + c.nkv * row_b;
+                let v_off = ((kv_bytes + 127) & !127) as u32;
+                let kvb = dev.alloc(0, round_4k(v_off as usize + kv_bytes)).unwrap();
+                let mut k_deq = vec![0u16; c.hkv * kv_ref_stride];
+                let mut v_deq = vec![0u16; c.hkv * kv_ref_stride];
+                for hi in 0..c.hkv {
+                    let (kq, kd) = quantize_q8_0_rows(
+                        &k_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                        d,
+                    );
+                    let (vq, vd) = quantize_q8_0_rows(
+                        &v_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                        d,
+                    );
+                    k_deq[hi * kv_ref_stride..(hi + 1) * kv_ref_stride].copy_from_slice(&kd);
+                    v_deq[hi * kv_ref_stride..(hi + 1) * kv_ref_stride].copy_from_slice(&vd);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            kq.as_ptr(),
+                            kvb.ptr.add(hi * stride_b),
+                            kq.len(),
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            vq.as_ptr(),
+                            kvb.ptr.add(v_off as usize + hi * stride_b),
+                            vq.len(),
+                        );
+                    }
+                }
+                (stride_b as u32, kvb, v_off, k_deq, v_deq)
+            } else {
+                let stride_e = c.kv_stride_tok * d;
+                let kv_bytes = ((c.hkv - 1) * stride_e + c.nkv * d) * 2;
+                let v_off = ((kv_bytes + 127) & !127) as u32;
+                let kvb = dev.alloc(0, round_4k(v_off as usize + kv_bytes)).unwrap();
+                for hi in 0..c.hkv {
+                    write_u16_buf(
+                        &kvb,
+                        hi * stride_e * 2,
+                        &k_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                    );
+                    write_u16_buf(
+                        &kvb,
+                        v_off as usize + hi * stride_e * 2,
+                        &v_f16_all[hi * kv_ref_stride..(hi + 1) * kv_ref_stride],
+                    );
+                }
+                (stride_e as u32, kvb, v_off, k_f16_all, v_f16_all)
+            };
+
+            let t_out = if out_tiles { (c.nq + 31) & !31 } else { c.nq };
+            let ob = dev.alloc(0, round_4k(t_out * c.hq * d * 2)).unwrap();
+            unsafe { std::ptr::write_bytes(ob.ptr, 0xaa, ob.len) };
+
+            let params = AttnParams {
+                q_slot: qb.slot,
+                q_off: 0,
+                kv_slot: kvb.slot,
+                k_off: 0,
+                v_off,
+                o_slot: ob.slot,
+                o_off: 0,
+                gate_off: if gated { gate_off } else { ATTN_GATE_NONE },
+                nq: c.nq as u32,
+                nkv: c.nkv as u32,
+                hq: c.hq as u32,
+                hkv: c.hkv as u32,
+                q_pos0: c.q_pos0 as u32,
+                kv_head_stride_elems: kv_head_stride,
+                scale_f32_bits: scale.to_bits(),
+                flags: c.flags,
+                head_dim: d as u32,
+            };
+
+            // Warmup + 5 timed runs
+            let _ = dev.attn(0, &params).unwrap();
+            let mut dsp_us_runs = Vec::new();
+            let mut wall_ms_runs = Vec::new();
+            let mut last_st = GemmStats::default();
+            for _ in 0..5 {
+                let st = dev.attn(0, &params).unwrap();
+                dsp_us_runs.push(st.dsp_us);
+                wall_ms_runs.push(st.wall_s * 1e3);
+                last_st = st;
+            }
+            dsp_us_runs.sort_unstable();
+            wall_ms_runs.sort_by(|a, b| a.total_cmp(b));
+            let med_dsp_ms = dsp_us_runs[2] as f64 / 1e3;
+            let min_dsp_ms = dsp_us_runs[0] as f64 / 1e3;
+            let med_wall_ms = wall_ms_runs[2];
+
+            let total_pairs: u64 = (0..c.nq)
+                .map(|t| if causal { (c.q_pos0 + t + 1).min(c.nkv) } else { c.nkv } as u64)
+                .sum();
+            let flops = 4.0 * (c.hq as f64) * (d as f64) * (total_pairs as f64);
+            let tflops = flops / (med_dsp_ms * 1e9);
+
+            let raw_o = read_u16_buf(&ob, 0, t_out * c.hq * d);
+            let nkt = c.hq * (d / 32);
+            if out_tiles {
+                for t in c.nq..t_out {
+                    for h in 0..c.hq {
+                        for dim in 0..d {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            let v = raw_o[(rt * nkt + kt) * 1024 + tile_idx(t % 32, dim % 32)];
+                            assert_eq!(v, 0, "non-zero pad row at t={t} h={h} dim={dim}");
+                        }
+                    }
+                }
+            }
+            let mut check_tokens: Vec<usize> = if c.nq <= 32 {
+                (0..c.nq).collect()
+            } else {
+                let step = c.nq / 16;
+                let mut v: Vec<usize> = (0..c.nq).step_by(step).collect();
+                if *v.last().unwrap() != c.nq - 1 {
+                    v.push(c.nq - 1);
+                }
+                v
+            };
+            check_tokens.sort_unstable();
+            check_tokens.dedup();
+            let mut got_f32 = Vec::with_capacity(check_tokens.len() * c.hq * d);
+            let mut exp_f32 = Vec::with_capacity(check_tokens.len() * c.hq * d);
+            for &t in &check_tokens {
+                let ref_t = ref_attn_token_d(
+                    &q_vals,
+                    if gated { Some(&g_vals) } else { None },
+                    &k_ref,
+                    &v_ref,
+                    c.nq,
+                    c.nkv,
+                    c.hq,
+                    c.hkv,
+                    c.q_pos0,
+                    kv_ref_stride,
+                    d,
+                    scale,
+                    causal,
+                    t,
+                );
+                exp_f32.extend_from_slice(&ref_t);
+                for h in 0..c.hq {
+                    for dim in 0..d {
+                        let bits = if out_tiles {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            raw_o[(rt * nkt + kt) * 1024 + tile_idx(t % 32, dim % 32)]
+                        } else {
+                            raw_o[(t * c.hq + h) * d + dim]
+                        };
+                        got_f32.push(f16_to_f32(bits));
+                    }
+                }
+            }
+            let (cos, max_abs, mean_abs) = compare_metrics(&got_f32, &exp_f32);
+            let hmx_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.hmx_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let s1_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.deq_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let mhz = if last_st.dsp_us > 0 {
+                last_st.pcycles as f64 / last_st.dsp_us as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[Wave10B] {:38} | cos={:.7} max_abs={:.5} mean_abs={:.6} | dsp={:.3}ms (min {:.3}ms) wall={:.3}ms | {:.2} TFLOPS | R={} Ck={} HMX={:.1}% S1={:.1}% {:.0}MHz steps={}",
+                c.name, cos, max_abs, mean_abs, med_dsp_ms, min_dsp_ms, med_wall_ms, tflops, last_st.r, last_st.c, hmx_pct, s1_pct, mhz, last_st.steps
+            );
+            assert!(
+                cos >= c.min_cos,
+                "{}: cos {:.7} < {:.5}",
+                c.name,
+                cos,
+                c.min_cos
+            );
+
+            dev.free_last(ob).unwrap();
+            dev.free_last(kvb).unwrap();
+            dev.free_last(qb).unwrap();
+        }
+    }
+
+    fn build_q4k_8x8_matrix(o: usize, k: usize, seed: &mut u32) -> (Vec<u8>, Vec<f32>) {
+        let nb = k / 256;
+        let nstrips = o / 32;
+        let strip_b = 4 * nb * 1152;
+        let mut raw = vec![0u8; nstrips * strip_b];
+        let mut f32_out = vec![0f32; o * k];
+        for ot in 0..nstrips {
+            for g in 0..4 {
+                for kb in 0..nb {
+                    let b = &mut raw[ot * strip_b + (g * nb + kb) * 1152..][..1152];
+                    let mut d_arr = [0f32; 8];
+                    let mut m_arr = [0f32; 8];
+                    for j in 0..8 {
+                        let d = 0.0003 + (rng(seed) % 50) as f32 * 4e-6;
+                        let dm = d * 7.5;
+                        let dh = f32_to_f16(d);
+                        let mh = f32_to_f16(dm);
+                        b[2 * j..2 * j + 2].copy_from_slice(&dh.to_le_bytes());
+                        b[16 + 2 * j..16 + 2 * j + 2].copy_from_slice(&mh.to_le_bytes());
+                        d_arr[j] = f16_to_f32(dh);
+                        m_arr[j] = f16_to_f32(mh);
+                    }
+                    // Pack 12-byte scales per sub-block ib in 0..8 matching deq_q45k_matrix_f32
+                    for ib in 0..8 {
+                        let mut s8 = [0u8; 8];
+                        let mut m8 = [0u8; 8];
+                        for j in 0..8 {
+                            let v = (1 + (rng(seed) % 16)) as u8;
+                            s8[j] = v;
+                            m8[j] = v;
+                        }
+                        let sc = &mut b[32 + 12 * ib..32 + 12 * ib + 12];
+                        for c in 0..4 {
+                            sc[c] = (s8[c] & 63) | ((s8[c + 4] >> 4) << 6);
+                            sc[4 + c] = (m8[c] & 63) | ((m8[c + 4] >> 4) << 6);
+                            sc[8 + c] = (s8[c + 4] & 15) | ((m8[c + 4] & 15) << 4);
+                        }
+                    }
+                    for sb in 0..4 {
+                        for chunk in 0..4 {
+                            for j in 0..8 {
+                                for pos in 0..8 {
+                                    let qlo = (rng(seed) & 0x0f) as u8;
+                                    let qhi = (rng(seed) & 0x0f) as u8;
+                                    b[128 + sb * 256 + chunk * 64 + j * 8 + pos] = qlo | (qhi << 4);
+                                }
+                            }
+                        }
+                    }
+                    // Exact dequant reference
+                    for j in 0..8 {
+                        let row = ot * 32 + g * 8 + j;
+                        for ib in 0..8 {
+                            let sc = &b[32 + 12 * ib..32 + 12 * ib + 12];
+                            let c = j & 3;
+                            let sv = if j < 4 {
+                                (sc[c] & 63) as u32
+                            } else {
+                                ((sc[8 + c] & 15) | ((sc[c] >> 6) << 4)) as u32
+                            };
+                            let mv = if j < 4 {
+                                (sc[4 + c] & 63) as u32
+                            } else {
+                                ((sc[8 + c] >> 4) | ((sc[4 + c] >> 6) << 4)) as u32
+                            };
+                            let scale = d_arr[j] * sv as f32;
+                            let minv = m_arr[j] * mv as f32;
+                            let sb = ib >> 1;
+                            let hi_nib = (ib & 1) != 0;
+                            for kl in 0..32 {
+                                let chunk = kl >> 3;
+                                let pos = kl & 7;
+                                let qbyte = b[128 + sb * 256 + chunk * 64 + j * 8 + pos];
+                                let q = if hi_nib { qbyte >> 4 } else { qbyte & 0x0f } as u32;
+                                f32_out[row * k + kb * 256 + ib * 32 + kl] =
+                                    scale * q as f32 - minv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (raw, f32_out)
+    }
+
+    fn build_lut4_iq4xs_matrix(o: usize, k: usize, seed: &mut u32) -> (Vec<u8>, Vec<f32>) {
+        const LUT: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let nb = k / 256;
+        let nstrips = o / 32;
+        let strip_b = 8 * nb * 560;
+        let mut raw = vec![0u8; nstrips * strip_b];
+        let mut f32_out = vec![0f32; o * k];
+        for ot in 0..nstrips {
+            for g in 0..8 {
+                for kb in 0..nb {
+                    let b = &mut raw[ot * strip_b + (g * nb + kb) * 560..][..560];
+                    let mut df = [0f32; 4];
+                    for r in 0..4 {
+                        df[r] = 0.00003 + (rng(seed) % 40) as f32 * 1e-6;
+                        b[r * 4..r * 4 + 4].copy_from_slice(&df[r].to_le_bytes());
+                    }
+                    for ib in 0..8 {
+                        let mut sc = [0f32; 4];
+                        for r in 0..4 {
+                            let s8 = (1 + (rng(seed) % 30)) as i8;
+                            b[16 + ib * 4 + r] = s8 as u8;
+                            sc[r] = df[r] * s8 as f32;
+                        }
+                        for chunk in 0..4 {
+                            for pair in 0..2 {
+                                for pos in 0..8 {
+                                    let qlo = (rng(seed) & 0x0f) as u8;
+                                    let qhi = (rng(seed) & 0x0f) as u8;
+                                    b[48 + ib * 64 + chunk * 16 + pair * 8 + pos] =
+                                        qlo | (qhi << 4);
+                                    let kl = chunk * 8 + pos;
+                                    let col = kb * 256 + ib * 32 + kl;
+                                    let row0 = ot * 32 + g * 4 + pair;
+                                    let row1 = ot * 32 + g * 4 + pair + 2;
+                                    f32_out[row0 * k + col] = sc[pair] * LUT[qlo as usize] as f32;
+                                    f32_out[row1 * k + col] =
+                                        sc[pair + 2] * LUT[qhi as usize] as f32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (raw, f32_out)
+    }
+
+    fn build_q6k_8x8_bytes_only(o: usize, k: usize, seed: &mut u32) -> Vec<u8> {
+        let nb = k / 256;
+        let nstrips = o / 32;
+        let strip_b = 4 * nb * 1680;
+        let mut raw = vec![0u8; nstrips * strip_b];
+        for ot in 0..nstrips {
+            for g in 0..4 {
+                for kb in 0..nb {
+                    let b = &mut raw[ot * strip_b + (g * nb + kb) * 1680..][..1680];
+                    for r in 0..8 {
+                        let dh = f32_to_f16(0.001 + (rng(seed) % 50) as f32 * 2e-5);
+                        b[r * 2..r * 2 + 2].copy_from_slice(&dh.to_le_bytes());
+                    }
+                    for i in 16..1680 {
+                        b[i] = (rng(seed) & 0x3f) as u8;
+                    }
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    #[ignore]
+    fn wave11_live_hexagon_v73_accuracy_and_bench() {
+        use crate::{
+            moe_matrix_bytes, w8a8_weight_bytes, BatchArgs, BatchCmd, GemmArgs, GemmW8a8Args,
+            MoeDesc, MoeFfnArgs, GF_Q6K, GF_SWIGLU, GF_W8, GF_YCOL, MOE_F_FULL, MOE_F_GATHER_ROWS,
+            MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8,
+            W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_SWIGLU, W8A8_F_X_TILES, W8A8_F_YCOL,
+        };
+
+        let mut dev = Device::open(1).expect("Device::open(1) failed");
+        let caps = dev.query_info_caps();
+        let has_w8a8_sw = dev.supports_w8a8_swiglu();
+        eprintln!(
+            "[Wave11] Opened Hexagon v73 CDSP: vtcm={} KiB, caps=0x{:x}, has_w8a8_swiglu={}",
+            dev.vtcm_bytes() >> 10,
+            caps,
+            has_w8a8_sw
+        );
+
+        // =========================================================================
+        // PART 1: Wave 11A MoE Benchmarks & Exact FP32 Accuracy Verification
+        // =========================================================================
+        struct MoeBenchCase {
+            name: &'static str,
+            k: usize,
+            ff: usize,
+            e_total: usize,
+            t_shared: usize,
+            kind: u32,
+            gather: bool,
+            r_list: Vec<usize>,
+        }
+        // 1) MiniCPM5 160E routed MoE (T=1024, top-8 -> ~51 tok/exp -> 2..3 tiles/exp, GATHER_ROWS)
+        let mut r_minicpm = Vec::with_capacity(160);
+        for i in 0..160 {
+            r_minicpm.push(if i % 5 == 0 { 3 } else { 2 });
+        }
+        // 2) Qwen4 256E routed MoE (T=1024, top-8 -> ~32 tok/exp -> 1..2 tiles/exp, GATHER_ROWS)
+        let mut r_qwen4 = Vec::with_capacity(256);
+        for i in 0..256 {
+            r_qwen4.push(if i % 3 == 0 { 2 } else { 1 });
+        }
+        // 3) MiniCPM5 shexp (T=512 -> 16 row tiles, GATHER_ROWS and normal)
+        let moe_cases = [
+            MoeBenchCase {
+                name: "MiniCPM5_160E_Q4K_GATHER_T1024",
+                k: 2048,
+                ff: 512,
+                e_total: 160,
+                t_shared: 1024,
+                kind: MOE_KIND_Q4K_8X8,
+                gather: true,
+                r_list: r_minicpm,
+            },
+            MoeBenchCase {
+                name: "MiniCPM5_shexp_Q4K_R16_GATHER",
+                k: 2048,
+                ff: 512,
+                e_total: 1,
+                t_shared: 512,
+                kind: MOE_KIND_Q4K_8X8,
+                gather: true,
+                r_list: vec![16],
+            },
+            MoeBenchCase {
+                name: "MiniCPM5_shexp_Q4K_R16_TILED",
+                k: 2048,
+                ff: 512,
+                e_total: 2,
+                t_shared: 1024,
+                kind: MOE_KIND_Q4K_8X8,
+                gather: false,
+                r_list: vec![16, 16],
+            },
+            MoeBenchCase {
+                name: "Qwen4_256E_LUT4_GATHER_T1024",
+                k: 2048,
+                ff: 512,
+                e_total: 256,
+                t_shared: 1024,
+                kind: MOE_KIND_LUT4_IQ4_XS,
+                gather: true,
+                r_list: r_qwen4,
+            },
+        ];
+
+        for mc in &moe_cases {
+            let mut seed = 0x11a0_0001u32 ^ (mc.e_total as u32 * 97) ^ (mc.kind * 313);
+            let k = mc.k;
+            let ff = mc.ff;
+            let nkt_k = k / 32;
+            let gate_b = moe_matrix_bytes(mc.kind, ff as u32, k as u32);
+            let down_b = moe_matrix_bytes(mc.kind, k as u32, ff as u32);
+            let exp_b = (2 * gate_b + down_b + 127) & !127;
+
+            // Build 4 distinct weight templates (realistic DRAM footprint via replicating across experts in 1 slab!)
+            // Keep total slab <= 256 MiB (e.g. 256 * 1.69 MiB = 432 MiB fits in 512 MiB!).
+            let (wg0, wg0_f32) = if mc.kind == MOE_KIND_Q4K_8X8 {
+                build_q4k_8x8_matrix(ff, k, &mut seed)
+            } else {
+                build_lut4_iq4xs_matrix(ff, k, &mut seed)
+            };
+            let (wu0, wu0_f32) = if mc.kind == MOE_KIND_Q4K_8X8 {
+                build_q4k_8x8_matrix(ff, k, &mut seed)
+            } else {
+                build_lut4_iq4xs_matrix(ff, k, &mut seed)
+            };
+            let (wd0, wd0_f32) = if mc.kind == MOE_KIND_Q4K_8X8 {
+                build_q4k_8x8_matrix(k, ff, &mut seed)
+            } else {
+                build_lut4_iq4xs_matrix(k, ff, &mut seed)
+            };
+
+            let n_unique_w = mc.e_total.min(8);
+            let w_total = round_4k(n_unique_w * exp_b);
+            let tot_r: usize = mc.r_list.iter().sum();
+            let max_r: usize = mc.r_list.iter().copied().max().unwrap_or(1);
+            // Keep Y buffer compact (<= 8 MiB) while preserving exact non-overwritten output
+            // slots for checked experts (0, 1, E-1) and non-overlapping ping-pong slots for the rest!
+            let y_slots = mc.e_total.min(8);
+            let y_slot_r = max_r;
+            let x_bytes = if mc.gather {
+                round_4k(mc.t_shared * k * 2)
+            } else {
+                round_4k(tot_r * nkt_k * 2048)
+            };
+            let y_bytes = round_4k(y_slots * y_slot_r * nkt_k * 2048);
+            let desc_tbl_b = (mc.e_total * 16 + 127) & !127;
+            let idx_total_b = tot_r * 64;
+            let d_bytes = round_4k(desc_tbl_b + idx_total_b + 128);
+
+            let xb = dev.alloc(0, x_bytes).unwrap();
+            let wb = dev.alloc(0, w_total).unwrap();
+            let yb = dev.alloc(0, y_bytes).unwrap();
+            let db = dev.alloc(0, d_bytes).unwrap();
+
+            // Fill weights across n_unique_w experts (so cache is genuinely cold in DDR!)
+            for ei in 0..n_unique_w {
+                let off = ei * exp_b;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wg0.as_ptr(), wb.ptr.add(off), gate_b);
+                    std::ptr::copy_nonoverlapping(wu0.as_ptr(), wb.ptr.add(off + gate_b), gate_b);
+                    std::ptr::copy_nonoverlapping(
+                        wd0.as_ptr(),
+                        wb.ptr.add(off + 2 * gate_b),
+                        down_b,
+                    );
+                }
+            }
+
+            // Fill shared X (row-major for gather, or pre-tiled for tiled)
+            let x_rm_f16: Vec<u16> = (0..mc.t_shared * k)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.5)))
+                .collect();
+            let x_rm_f32: Vec<f32> = x_rm_f16.iter().map(|&h| f16_to_f32(h)).collect();
+            if mc.gather {
+                write_u16_buf(&xb, 0, &x_rm_f16);
+            } else {
+                // Pack tiles for each expert slice from x_rm_f16
+                let mut r_off = 0usize;
+                for &re in &mc.r_list {
+                    let mut tiled = vec![0u16; re * nkt_k * 1024];
+                    for m in 0..re * 32 {
+                        let tok = (r_off * 32 + m) % mc.t_shared;
+                        for kk in 0..k {
+                            let tile = (m / 32) * nkt_k + kk / 32;
+                            tiled[tile * 1024 + tile_idx(m % 32, kk % 32)] = x_rm_f16[tok * k + kk];
+                        }
+                    }
+                    write_u16_buf(&xb, r_off * nkt_k * 2048, &tiled);
+                    r_off += re;
+                }
+            }
+
+            // Build descriptors & gather indices
+            // Map expert ei -> Y slot so experts 0, 1, and E-1 each own an unshared slot!
+            let y_slot_for = |ei: usize| -> usize {
+                if mc.e_total <= y_slots {
+                    ei
+                } else if ei == 0 {
+                    0
+                } else if ei == 1 {
+                    1
+                } else if ei + 1 == mc.e_total {
+                    2
+                } else {
+                    3 + (ei % (y_slots - 3))
+                }
+            };
+            let mut descs = Vec::with_capacity(mc.e_total);
+            let mut idx_per_exp: Vec<Vec<u16>> = Vec::with_capacity(mc.e_total);
+            let mut r_cur = 0usize;
+            let mut idx_off = desc_tbl_b;
+            for (ei, &re) in mc.r_list.iter().enumerate() {
+                let w_off = (ei % n_unique_w) * exp_b;
+                let y_off = y_slot_for(ei) * y_slot_r * nkt_k * 2048;
+                let x_off = if mc.gather {
+                    let n_rows = re * 32;
+                    let mut idxs = Vec::with_capacity(n_rows);
+                    let valid_rows = if re == 16 { n_rows } else { n_rows - 5 };
+                    for ri in 0..n_rows {
+                        if ri < valid_rows {
+                            // Mix contiguous runs and strided jumps like real top-8 routing
+                            let tok = if re == 16 {
+                                ri % mc.t_shared
+                            } else {
+                                (ei * 37 + ri * 7 + (ri / 4) * 13) % mc.t_shared
+                            };
+                            idxs.push(tok as u16);
+                        } else {
+                            idxs.push(MOE_GATHER_PAD);
+                        }
+                    }
+                    write_u16_buf(&db, idx_off, &idxs);
+                    idx_per_exp.push(idxs);
+                    let this_off = idx_off;
+                    idx_off += re * 64;
+                    this_off
+                } else {
+                    r_cur * nkt_k * 2048
+                };
+                descs.push(MoeDesc::with_wslot(
+                    x_off as u32,
+                    wb.slot,
+                    w_off as u32,
+                    y_off as u32,
+                    re as u32,
+                ));
+                r_cur += re;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    descs.as_ptr() as *const u8,
+                    db.ptr,
+                    descs.len() * std::mem::size_of::<MoeDesc>(),
+                );
+            }
+
+            let flags =
+                MOE_F_FULL | MOE_F_PER_EXPERT_WSLOT | if mc.gather { MOE_F_GATHER_ROWS } else { 0 };
+            let args = MoeFfnArgs {
+                x_slot: xb.slot,
+                x_off: 0,
+                w_slot: wb.slot,
+                w_off: 0,
+                y_slot: yb.slot,
+                y_off: 0,
+                d_slot: db.slot,
+                d_off: 0,
+                k: k as u32,
+                ff: ff as u32,
+                experts: mc.e_total as u32,
+                gate_kind: mc.kind,
+                down_kind: mc.kind,
+                flags,
+            };
+
+            // Warmup + 5 timed runs
+            let _ = dev.moe_ffn(0, &args).expect("moe_ffn warmup failed");
+            let mut dsp_ms = Vec::new();
+            let mut wall_ms = Vec::new();
+            let mut last_st = GemmStats::default();
+            for _ in 0..5 {
+                let st = dev.moe_ffn(0, &args).expect("moe_ffn bench failed");
+                dsp_ms.push(st.dsp_us as f64 / 1000.0);
+                wall_ms.push(st.wall_s * 1000.0);
+                last_st = st;
+            }
+            dsp_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            wall_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_dsp = dsp_ms[dsp_ms.len() / 2];
+            let min_dsp = dsp_ms[0];
+            let flops = 6.0 * (tot_r * 32) as f64 * k as f64 * ff as f64;
+            let tflops = flops / (med_dsp * 1e9);
+
+            // Accuracy check: verify expert 0, expert 1 (if E>1), and last expert (if E>2) against exact FP32!
+            let mut check_exps = vec![0usize];
+            if mc.e_total > 1 {
+                check_exps.push(1);
+            }
+            if mc.e_total > 2 {
+                check_exps.push(mc.e_total - 1);
+            }
+            let mut got_all = Vec::new();
+            let mut exp_all = Vec::new();
+            for &ei in &check_exps {
+                let r_start: usize = mc.r_list[..ei].iter().sum();
+                let re = mc.r_list[ei];
+                let y_e = read_u16_buf(
+                    &yb,
+                    y_slot_for(ei) * y_slot_r * nkt_k * 2048,
+                    re * nkt_k * 1024,
+                );
+                let sample_rows: Vec<usize> = vec![0, 1, re * 32 - 6, re * 32 - 1]
+                    .into_iter()
+                    .filter(|&r| r < re * 32)
+                    .collect();
+                for &m in &sample_rows {
+                    let is_pad = mc.gather && idx_per_exp[ei][m] == MOE_GATHER_PAD;
+                    let tok = if mc.gather {
+                        idx_per_exp[ei][m] as usize
+                    } else {
+                        (r_start * 32 + m) % mc.t_shared
+                    };
+                    let mut h = vec![0f64; ff];
+                    if !is_pad {
+                        for j in 0..ff {
+                            let (mut gv, mut uv) = (0f64, 0f64);
+                            for kk in 0..k {
+                                let xv = x_rm_f32[tok * k + kk] as f64;
+                                gv += xv * wg0_f32[j * k + kk] as f64;
+                                uv += xv * wu0_f32[j * k + kk] as f64;
+                            }
+                            h[j] = (gv / (1.0 + (-gv).exp())) * uv;
+                        }
+                    }
+                    for o_i in (0..k).step_by(8) {
+                        let mut ref_v = 0f64;
+                        if !is_pad {
+                            for j in 0..ff {
+                                ref_v += h[j] * wd0_f32[o_i * ff + j] as f64;
+                            }
+                        }
+                        let tile = (m / 32) * nkt_k + o_i / 32;
+                        let got = f16_to_f32(y_e[tile * 1024 + tile_idx(m % 32, o_i % 32)]);
+                        got_all.push(got);
+                        exp_all.push(ref_v as f32);
+                    }
+                }
+            }
+            let (cos, max_abs, mean_abs) = compare_metrics(&got_all, &exp_all);
+            let hmx_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.hmx_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let wait_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.wait_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            let deq_pct = if last_st.pcycles > 0 {
+                100.0 * last_st.deq_pcycles as f64 / last_st.pcycles as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[Wave11-MoE] {:30} | cos={:.7} max={:.5} mean={:.6} | dsp={:.3}ms (min {:.3}ms) | {:.2} TFLOPS | R={} C={} HMX={:.1}% WAIT={:.1}% DEQ={:.1}%",
+                mc.name, cos, max_abs, mean_abs, med_dsp, min_dsp, tflops, last_st.r, last_st.c, hmx_pct, wait_pct, deq_pct
+            );
+            assert!(
+                cos >= 0.99995,
+                "{}: MoE cos {:.7} < 0.99995 (max_abs={:.5})",
+                mc.name,
+                cos,
+                max_abs
+            );
+
+            dev.free_last(db).unwrap();
+            dev.free_last(yb).unwrap();
+            dev.free_last(wb).unwrap();
+            dev.free_last(xb).unwrap();
+        }
+
+        // =========================================================================
+        // PART 2: Wave 11B W8A8+SwiGLU Live Accuracy Check (2-pass & 3-pass + Batch Chain)
+        // =========================================================================
+        if has_w8a8_sw {
+            let mut seed = 0x11b0_7777u32;
+            let (t, k, ff, k_blk) = (96usize, 512usize, 256usize, 256usize);
+            let o_gu = 2 * ff;
+            let nkt_k = k / 32;
+            let x_rm_f16: Vec<u16> = (0..t * k)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.5)))
+                .collect();
+            let x_rm_f32: Vec<f32> = x_rm_f16.iter().map(|&h| f16_to_f32(h)).collect();
+            let mut x_tiled = vec![0u16; t * k];
+            for m in 0..t {
+                for kk in 0..k {
+                    let tile = (m / 32) * nkt_k + kk / 32;
+                    x_tiled[tile * 1024 + tile_idx(m % 32, kk % 32)] = x_rm_f16[m * k + kk];
+                }
+            }
+            let wg_f32: Vec<f32> = (0..ff * k).map(|_| rand_f(&mut seed, 0.25)).collect();
+            let wu_f32: Vec<f32> = (0..ff * k).map(|_| rand_f(&mut seed, 0.25)).collect();
+            let wd_f32: Vec<f32> = (0..k * ff).map(|_| rand_f(&mut seed, 0.25)).collect();
+            let mut w_inter = vec![0f32; o_gu * k];
+            for p in 0..(ff / 32) {
+                for rr in 0..32 {
+                    let s = (p * 32 + rr) * k;
+                    let dg = ((2 * p) * 32 + rr) * k;
+                    let du = ((2 * p + 1) * 32 + rr) * k;
+                    w_inter[dg..dg + k].copy_from_slice(&wg_f32[s..s + k]);
+                    w_inter[du..du + k].copy_from_slice(&wu_f32[s..s + k]);
+                }
+            }
+            let mut w_gu_p = vec![0u8; w8a8_weight_bytes(o_gu as u32, k as u32, k_blk as u32)];
+            let mut w_dn_p = vec![0u8; w8a8_weight_bytes(k as u32, ff as u32, k_blk as u32)];
+            crate::wfmt::pack_w8a8_from_f32(&mut w_gu_p, &w_inter, o_gu, k, k_blk, true);
+            crate::wfmt::pack_w8a8_from_f32(&mut w_dn_p, &wd_f32, k, ff, k_blk, true);
+
+            let xb = dev.alloc(0, round_4k(t * k * 2)).unwrap();
+            let wgub = dev.alloc(0, round_4k(w_gu_p.len())).unwrap();
+            let wdnb = dev.alloc(0, round_4k(w_dn_p.len())).unwrap();
+            let midb = dev.alloc(0, round_4k(t * ff * 2)).unwrap();
+            let yb = dev.alloc(0, round_4k(t * k * 2)).unwrap();
+            let cmdb = dev.alloc(0, 4096).unwrap();
+            write_u16_buf(&xb, 0, &x_tiled);
+            unsafe {
+                std::ptr::copy_nonoverlapping(w_gu_p.as_ptr(), wgub.ptr, w_gu_p.len());
+                std::ptr::copy_nonoverlapping(w_dn_p.as_ptr(), wdnb.ptr, w_dn_p.len());
+            }
+
+            // Compute exact FP32 reference for mid (SwiGLU) and y (full FFN)
+            let mut ref_mid = vec![0f32; t * ff];
+            let mut ref_y = vec![0f32; t * k];
+            for m in 0..t {
+                for j in 0..ff {
+                    let (mut gv, mut uv) = (0f64, 0f64);
+                    for kk in 0..k {
+                        let xv = x_rm_f32[m * k + kk] as f64;
+                        gv += xv * wg_f32[j * k + kk] as f64;
+                        uv += xv * wu_f32[j * k + kk] as f64;
+                    }
+                    ref_mid[m * ff + j] = ((gv / (1.0 + (-gv).exp())) * uv) as f32;
+                }
+                for o_i in 0..k {
+                    let mut sum = 0f64;
+                    for j in 0..ff {
+                        sum += ref_mid[m * ff + j] as f64 * wd_f32[o_i * ff + j] as f64;
+                    }
+                    ref_y[m * k + o_i] = sum as f32;
+                }
+            }
+
+            for &(two_pass, label) in &[(true, "W8A8_SWIGLU_2PASS"), (false, "W8A8_SWIGLU_3PASS")] {
+                let mut gu_fl = W8A8_F_FWHT64 | W8A8_F_X_TILES | W8A8_F_SWIGLU;
+                let mut dn_fl = W8A8_F_FWHT64 | W8A8_F_X_TILES | W8A8_F_YCOL;
+                if two_pass {
+                    gu_fl |= W8A8_F_2PASS;
+                    dn_fl |= W8A8_F_2PASS;
+                }
+                let cmds = [
+                    BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        x_slot: xb.slot,
+                        w_slot: wgub.slot,
+                        y_slot: midb.slot,
+                        t: t as u32,
+                        k: k as u32,
+                        o: o_gu as u32,
+                        k_blk: k_blk as u32,
+                        flags: gu_fl,
+                        ..Default::default()
+                    }),
+                    BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        x_slot: midb.slot,
+                        w_slot: wdnb.slot,
+                        y_slot: yb.slot,
+                        t: t as u32,
+                        k: ff as u32,
+                        o: k as u32,
+                        k_blk: k_blk as u32,
+                        flags: dn_fl,
+                        ..Default::default()
+                    }),
+                ];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cmds.as_ptr() as *const u8,
+                        cmdb.ptr,
+                        std::mem::size_of_val(&cmds),
+                    );
+                }
+                dev.batch(
+                    0,
+                    &BatchArgs {
+                        cmd_slot: cmdb.slot,
+                        cmd_off: 0,
+                        count: 2,
+                        flags: 0,
+                    },
+                )
+                .expect("W8A8+SwiGLU chained batch failed");
+
+                let mid_u16 = read_u16_buf(&midb, 0, t * ff);
+                let mut got_mid = vec![0f32; t * ff];
+                let not_mid = ff / 32;
+                for m in 0..t {
+                    for j in 0..ff {
+                        let tile = (m / 32) * not_mid + j / 32;
+                        got_mid[m * ff + j] =
+                            f16_to_f32(mid_u16[tile * 1024 + tile_idx(m % 32, j % 32)]);
+                    }
+                }
+                let y_u16 = read_u16_buf(&yb, 0, t * k);
+                let mut got_y = vec![0f32; t * k];
+                let nrt = t / 32;
+                for m in 0..t {
+                    for o_i in 0..k {
+                        let tile = (o_i / 32) * nrt + m / 32;
+                        got_y[m * k + o_i] =
+                            f16_to_f32(y_u16[tile * 1024 + tile_idx(m % 32, o_i % 32)]);
+                    }
+                }
+                let (cos_m, max_m, _) = compare_metrics(&got_mid, &ref_mid);
+                let (cos_y, max_y, _) = compare_metrics(&got_y, &ref_y);
+                eprintln!(
+                    "[Wave11-W8A8-Acc] {:20} | mid_cos={:.7} (max={:.5}) | ffn_cos={:.7} (max={:.5})",
+                    label, cos_m, max_m, cos_y, max_y
+                );
+                assert!(cos_m > 0.999, "{label}: mid cos {cos_m:.7} <= 0.999");
+                assert!(cos_y > 0.9985, "{label}: ffn cos {cos_y:.7} <= 0.9985");
+            }
+
+            dev.free_last(cmdb).unwrap();
+            dev.free_last(yb).unwrap();
+            dev.free_last(midb).unwrap();
+            dev.free_last(wdnb).unwrap();
+            dev.free_last(wgub).unwrap();
+            dev.free_last(xb).unwrap();
+        }
+
+        // =========================================================================
+        // PART 3: Dense FFN Live Benchmarks (Nanbeige K=3072,FF=10752 & MiniCPM5 L0 K=2048,FF=8192, T=1024)
+        // Comparing Q6_K GF_SWIGLU vs W8 GF_SWIGLU vs Wave 11B W8A8+SwiGLU (chained GateUp -> Down in 1 OXN_OP_BATCH!)
+        // Splits FF into K-chunks (3x3584 for Nanbeige, 2x4096 for MiniCPM5) matching production NpuCtx slabs!
+        // =========================================================================
+        for &(name, t, k, ff, nchunks, k_blk) in &[
+            (
+                "Nanbeige_FFN_K3072_FF10752_T1024",
+                1024usize,
+                3072usize,
+                10752usize,
+                3usize,
+                512usize,
+            ),
+            (
+                "MiniCPM5_L0_K2048_FF8192_T1024",
+                1024usize,
+                2048usize,
+                8192usize,
+                2usize,
+                512usize,
+            ),
+        ] {
+            let ff_c = ff / nchunks;
+            let o_gu_c = 2 * ff_c;
+            let flops = 6.0 * t as f64 * k as f64 * ff as f64;
+            let mut seed = 0x11b0_9999u32 ^ (k as u32);
+            let xb = dev.alloc(0, round_4k(t * k * 2)).unwrap();
+            let midb = dev.alloc(0, round_4k(t * ff_c * 2)).unwrap();
+            let yb = dev.alloc(0, round_4k(nchunks * t * k * 2)).unwrap();
+            let cmdb = dev.alloc(0, 4096).unwrap();
+            let x_init: Vec<u16> = (0..t * k)
+                .map(|_| f32_to_f16(rand_f(&mut seed, 0.5)))
+                .collect();
+            write_u16_buf(&xb, 0, &x_init);
+
+            // (a) Q6_K OXN_GF_SWIGLU -> Q6_K Down (chained OXN_OP_BATCH across all nchunks)
+            {
+                let wg_bytes = moe_matrix_bytes(crate::MOE_KIND_Q6K_8X8, o_gu_c as u32, k as u32);
+                let wd_bytes = moe_matrix_bytes(crate::MOE_KIND_Q6K_8X8, k as u32, ff_c as u32);
+                let wg_raw = build_q6k_8x8_bytes_only(o_gu_c, k, &mut seed);
+                let wd_raw = build_q6k_8x8_bytes_only(k, ff_c, &mut seed);
+                let wgub = dev.alloc(0, round_4k(wg_bytes)).unwrap();
+                let wdnb = dev.alloc(0, round_4k(wd_bytes)).unwrap();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wg_raw.as_ptr(), wgub.ptr, wg_bytes);
+                    std::ptr::copy_nonoverlapping(wd_raw.as_ptr(), wdnb.ptr, wd_bytes);
+                }
+                let mut cmds = Vec::with_capacity(2 * nchunks);
+                for c in 0..nchunks {
+                    cmds.push(BatchCmd::gemm(&GemmArgs {
+                        x_slot: xb.slot,
+                        w_slot: wgub.slot,
+                        y_slot: midb.slot,
+                        t: t as u32,
+                        k: k as u32,
+                        o: o_gu_c as u32,
+                        flags: GF_Q6K | GF_SWIGLU,
+                        r: 0,
+                        c: 4,
+                        ..Default::default()
+                    }));
+                    cmds.push(BatchCmd::gemm(&GemmArgs {
+                        x_slot: midb.slot,
+                        w_slot: wdnb.slot,
+                        y_slot: yb.slot,
+                        y_off: (c * t * k * 2) as u32,
+                        t: t as u32,
+                        k: ff_c as u32,
+                        o: k as u32,
+                        flags: GF_Q6K | GF_YCOL,
+                        r: 0,
+                        c: 4,
+                        ..Default::default()
+                    }));
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cmds.as_ptr() as *const u8,
+                        cmdb.ptr,
+                        cmds.len() * std::mem::size_of::<BatchCmd>(),
+                    );
+                }
+                let ba = BatchArgs {
+                    cmd_slot: cmdb.slot,
+                    cmd_off: 0,
+                    count: cmds.len() as u32,
+                    flags: 0,
+                };
+                let _ = dev.batch(0, &ba).expect("Q6_K GF_SWIGLU batch warmup");
+                let mut ms = Vec::new();
+                let mut st_last = GemmStats::default();
+                for _ in 0..5 {
+                    st_last = dev.batch(0, &ba).unwrap();
+                    ms.push(st_last.dsp_us as f64 / 1000.0);
+                }
+                ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = ms[ms.len() / 2];
+                let tops = flops / (med * 1e9);
+                eprintln!(
+                    "[Wave11-FFN] {:32} | Q6K_GF_SWIGLU  | dsp={:.3}ms (min {:.3}ms) | {:.2} TFLOPS | HMX={:.1}%",
+                    name, med, ms[0], tops, 100.0 * st_last.hmx_pcycles as f64 / st_last.pcycles.max(1) as f64
+                );
+                dev.free_last(wdnb).unwrap();
+                dev.free_last(wgub).unwrap();
+            }
+
+            // (b) W8 OXN_GF_SWIGLU -> W8 Down (chained OXN_OP_BATCH across all nchunks)
+            {
+                let wg_bytes = (o_gu_c / 32) * (k / 32) * 1152;
+                let wd_bytes = (k / 32) * (ff_c / 32) * 1152;
+                let wgub = dev.alloc(0, round_4k(wg_bytes)).unwrap();
+                let wdnb = dev.alloc(0, round_4k(wd_bytes)).unwrap();
+                let mut cmds = Vec::with_capacity(2 * nchunks);
+                for c in 0..nchunks {
+                    cmds.push(BatchCmd::gemm(&GemmArgs {
+                        x_slot: xb.slot,
+                        w_slot: wgub.slot,
+                        y_slot: midb.slot,
+                        t: t as u32,
+                        k: k as u32,
+                        o: o_gu_c as u32,
+                        flags: GF_W8 | GF_SWIGLU,
+                        r: 0,
+                        c: 4,
+                        ..Default::default()
+                    }));
+                    cmds.push(BatchCmd::gemm(&GemmArgs {
+                        x_slot: midb.slot,
+                        w_slot: wdnb.slot,
+                        y_slot: yb.slot,
+                        y_off: (c * t * k * 2) as u32,
+                        t: t as u32,
+                        k: ff_c as u32,
+                        o: k as u32,
+                        flags: GF_W8 | GF_YCOL,
+                        r: 0,
+                        c: 4,
+                        ..Default::default()
+                    }));
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cmds.as_ptr() as *const u8,
+                        cmdb.ptr,
+                        cmds.len() * std::mem::size_of::<BatchCmd>(),
+                    );
+                }
+                let ba = BatchArgs {
+                    cmd_slot: cmdb.slot,
+                    cmd_off: 0,
+                    count: cmds.len() as u32,
+                    flags: 0,
+                };
+                let _ = dev.batch(0, &ba).expect("W8 GF_SWIGLU batch warmup");
+                let mut ms = Vec::new();
+                let mut st_last = GemmStats::default();
+                for _ in 0..5 {
+                    st_last = dev.batch(0, &ba).unwrap();
+                    ms.push(st_last.dsp_us as f64 / 1000.0);
+                }
+                ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = ms[ms.len() / 2];
+                let tops = flops / (med * 1e9);
+                eprintln!(
+                    "[Wave11-FFN] {:32} | W8_GF_SWIGLU   | dsp={:.3}ms (min {:.3}ms) | {:.2} TFLOPS | HMX={:.1}%",
+                    name, med, ms[0], tops, 100.0 * st_last.hmx_pcycles as f64 / st_last.pcycles.max(1) as f64
+                );
+                dev.free_last(wdnb).unwrap();
+                dev.free_last(wgub).unwrap();
+            }
+
+            // (c) Wave 11B W8A8+SwiGLU -> W8A8 Down (chained OXN_OP_BATCH in ONE ioctl!)
+            if has_w8a8_sw {
+                let wg_bytes = w8a8_weight_bytes(o_gu_c as u32, k as u32, k_blk as u32);
+                let wd_bytes = w8a8_weight_bytes(k as u32, ff_c as u32, k_blk as u32);
+                let wgub = dev.alloc(0, round_4k(wg_bytes)).unwrap();
+                let wdnb = dev.alloc(0, round_4k(wd_bytes)).unwrap();
+                let mut cmds = Vec::with_capacity(2 * nchunks);
+                for c in 0..nchunks {
+                    cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        x_slot: xb.slot,
+                        w_slot: wgub.slot,
+                        y_slot: midb.slot,
+                        t: t as u32,
+                        k: k as u32,
+                        o: o_gu_c as u32,
+                        k_blk: k_blk as u32,
+                        flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_SWIGLU,
+                        ..Default::default()
+                    }));
+                    cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        x_slot: midb.slot,
+                        w_slot: wdnb.slot,
+                        y_slot: yb.slot,
+                        y_off: (c * t * k * 2) as u32,
+                        t: t as u32,
+                        k: ff_c as u32,
+                        o: k as u32,
+                        k_blk: k_blk as u32,
+                        flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_YCOL,
+                        ..Default::default()
+                    }));
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cmds.as_ptr() as *const u8,
+                        cmdb.ptr,
+                        cmds.len() * std::mem::size_of::<BatchCmd>(),
+                    );
+                }
+                let ba = BatchArgs {
+                    cmd_slot: cmdb.slot,
+                    cmd_off: 0,
+                    count: cmds.len() as u32,
+                    flags: 0,
+                };
+                let _ = dev.batch(0, &ba).expect("W8A8+SwiGLU batch warmup");
+                let mut ms = Vec::new();
+                let mut st_last = GemmStats::default();
+                for _ in 0..5 {
+                    st_last = dev.batch(0, &ba).unwrap();
+                    ms.push(st_last.dsp_us as f64 / 1000.0);
+                }
+                ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = ms[ms.len() / 2];
+                let tops = flops / (med * 1e9);
+                eprintln!(
+                    "[Wave11-FFN] {:32} | W8A8_SWIGLU_2P | dsp={:.3}ms (min {:.3}ms) | {:.2} TOPS   | HMX={:.1}% DEQ={:.1}% WAIT={:.1}%",
+                    name, med, ms[0], tops,
+                    100.0 * st_last.hmx_pcycles as f64 / st_last.pcycles.max(1) as f64,
+                    100.0 * st_last.deq_pcycles as f64 / st_last.pcycles.max(1) as f64,
+                    100.0 * st_last.wait_pcycles as f64 / st_last.pcycles.max(1) as f64,
+                );
+                // Per-op breakdown for 1 chunk: GateUp plain vs GateUp+SwiGLU vs Down
+                let st_gu_sw = dev
+                    .gemm_w8a8(
+                        0,
+                        &GemmW8a8Args {
+                            x_slot: xb.slot,
+                            w_slot: wgub.slot,
+                            y_slot: midb.slot,
+                            t: t as u32,
+                            k: k as u32,
+                            o: o_gu_c as u32,
+                            k_blk: k_blk as u32,
+                            flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_SWIGLU,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                let st_dn = dev
+                    .gemm_w8a8(
+                        0,
+                        &GemmW8a8Args {
+                            x_slot: midb.slot,
+                            w_slot: wdnb.slot,
+                            y_slot: yb.slot,
+                            t: t as u32,
+                            k: ff_c as u32,
+                            o: k as u32,
+                            k_blk: k_blk as u32,
+                            flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_YCOL,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                for (lbl, st) in [("GateUp+SwiGLU(1ch)", &st_gu_sw), ("Down(1ch)", &st_dn)] {
+                    let pc = st.pcycles.max(1) as f64;
+                    let mhz = st.pcycles as f64 / st.dsp_us.max(1) as f64;
+                    eprintln!(
+                        "   -> {:20} dsp={:.3}ms ({:.0}MHz) | HMX={:.1}% DEQ={:.1}% WAIT={:.1}% | r={} c={} steps={} pc/step={:.0}",
+                        lbl, st.dsp_us as f64 / 1000.0, mhz,
+                        100.0 * st.hmx_pcycles as f64 / pc,
+                        100.0 * st.deq_pcycles as f64 / pc,
+                        100.0 * st.wait_pcycles as f64 / pc,
+                        st.r, st.c, st.steps,
+                        st.pcycles as f64 / st.steps.max(1) as f64
+                    );
+                }
+                dev.free_last(wdnb).unwrap();
+                dev.free_last(wgub).unwrap();
+            }
+
+            // (d) Wave 11B W8A8+SwiGLU with large K_blk (1024/1792 for Nanbeige, 2048 for MiniCPM5 L0!)
+            if has_w8a8_sw {
+                let kb_gu = if k % 2048 == 0 { 2048usize } else { 1024usize };
+                let kb_dn = if ff_c % 2048 == 0 {
+                    2048usize
+                } else if ff_c % 1792 == 0 {
+                    1792usize
+                } else {
+                    1024usize
+                };
+                let wg_bytes = w8a8_weight_bytes(o_gu_c as u32, k as u32, kb_gu as u32);
+                let wd_bytes = w8a8_weight_bytes(k as u32, ff_c as u32, kb_dn as u32);
+                let wgub = dev.alloc(0, round_4k(wg_bytes)).unwrap();
+                let wdnb = dev.alloc(0, round_4k(wd_bytes)).unwrap();
+                let mut cmds = Vec::with_capacity(2 * nchunks);
+                for c in 0..nchunks {
+                    cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        x_slot: xb.slot,
+                        w_slot: wgub.slot,
+                        y_slot: midb.slot,
+                        t: t as u32,
+                        k: k as u32,
+                        o: o_gu_c as u32,
+                        k_blk: kb_gu as u32,
+                        flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_SWIGLU,
+                        ..Default::default()
+                    }));
+                    cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        x_slot: midb.slot,
+                        w_slot: wdnb.slot,
+                        y_slot: yb.slot,
+                        y_off: (c * t * k * 2) as u32,
+                        t: t as u32,
+                        k: ff_c as u32,
+                        o: k as u32,
+                        k_blk: kb_dn as u32,
+                        flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_YCOL,
+                        ..Default::default()
+                    }));
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cmds.as_ptr() as *const u8,
+                        cmdb.ptr,
+                        cmds.len() * std::mem::size_of::<BatchCmd>(),
+                    );
+                }
+                let ba = BatchArgs {
+                    cmd_slot: cmdb.slot,
+                    cmd_off: 0,
+                    count: cmds.len() as u32,
+                    flags: 0,
+                };
+                let _ = dev.batch(0, &ba).expect("W8A8+SwiGLU large-kblk warmup");
+                let mut ms = Vec::new();
+                let mut st_last = GemmStats::default();
+                for _ in 0..5 {
+                    st_last = dev.batch(0, &ba).unwrap();
+                    ms.push(st_last.dsp_us as f64 / 1000.0);
+                }
+                ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = ms[ms.len() / 2];
+                let tops = flops / (med * 1e9);
+                eprintln!(
+                    "[Wave11-FFN] {:32} | W8A8_SW_KB{}/{} | dsp={:.3}ms (min {:.3}ms) | {:.2} TOPS   | HMX={:.1}% DEQ={:.1}% WAIT={:.1}%",
+                    name, kb_gu, kb_dn, med, ms[0], tops,
+                    100.0 * st_last.hmx_pcycles as f64 / st_last.pcycles.max(1) as f64,
+                    100.0 * st_last.deq_pcycles as f64 / st_last.pcycles.max(1) as f64,
+                    100.0 * st_last.wait_pcycles as f64 / st_last.pcycles.max(1) as f64,
+                );
+                dev.free_last(wdnb).unwrap();
+                dev.free_last(wgub).unwrap();
+            }
+
+            dev.free_last(cmdb).unwrap();
+            dev.free_last(yb).unwrap();
+            dev.free_last(midb).unwrap();
+            dev.free_last(xb).unwrap();
         }
     }
 }

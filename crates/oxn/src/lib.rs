@@ -84,7 +84,11 @@ pub const HC_CAP_OUT_ACT: u32 = 1 << 9;
 pub const CAP_GEMM_SWIGLU: u32 = 1 << 10;
 pub const MOE_CAP_GATHER_ROWS: u32 = 1 << 11;
 pub const CAP_ATTN: u32 = 1 << 12;
-pub const CAPS_ALL: u32 = 0x1fff;
+/// Wave 10B: `ATTN_F_KV_Q8` Q8_0 KV cache dequantization, `head_dim = 256`, and `Bk = 256` HMX tiling.
+pub const CAP_ATTN_V2: u32 = 1 << 13;
+/// Wave 11B: `OXN_W8A8_F_SWIGLU` fused gate+up HVX Q15 SwiGLU epilogue inside `w8a8_combine_worker`.
+pub const CAP_W8A8_SWIGLU: u32 = 1 << 14;
+pub const CAPS_ALL: u32 = 0x7fff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -98,20 +102,44 @@ pub const HC_MAX_M: u32 = 512;
 pub const BATCH_MAX: u32 = 64;
 pub const BATCH_F_KNOWN: u32 = 0;
 
-/// `OXN_OP_ATTN` (Wave 10 Hexagon v73 HMX FlashAttention-2) flags & constants
+/// `OXN_OP_ATTN` (Wave 10/10B Hexagon v73 HMX FlashAttention-2) flags & constants
 /// (`npu/oxn/common/oxn_proto.h`, `npu/oxn/common/oxn_attn_check.h`).
 pub const ATTN_F_CAUSAL: u32 = 0x01;
 pub const ATTN_F_GATED: u32 = 0x02;
-/// Reserved for future Q8 KV cache support; currently rejected by validation.
+/// Wave 10B: K and V are stored as contiguous ggml `block_q8_0` rows (`34 B` per 32 elements:
+/// `136 B/row` for `D = 128`, `272 B/row` for `D = 256`), dequantized into FP16 HMX tiles in VTCM.
+/// When set, `AttnParams::kv_head_stride_elems` specifies the KV-head stride in **bytes**
+/// (`>= nkv * attn_kv_q8_row_bytes(head_dim)`, multiple of `128`). Requires [`CAP_ATTN_V2`].
 pub const ATTN_F_KV_Q8: u32 = 0x04;
 /// Write FP16 output directly in HMX activation tile layout `[align_up(Nq,32)/32][Hq*(D/32)]`
 /// with exact `0.0` row padding in `[Nq, T_pad)` for zero-copy `OXN_OP_BATCH` chaining into `out_proj`.
 pub const ATTN_F_OUT_HMX_TILES: u32 = 0x08;
-/// Use degree-3 minimax polynomial for `exp(x)` on HVX (slightly faster, ~10-bit mantissa).
+/// Use degree-3 minimax polynomial for `exp(x)` on HVX (Wave 10B uses lossless 0.22-ULP deg-3 by default).
 pub const ATTN_F_FAST_EXP: u32 = 0x10;
-pub const ATTN_F_KNOWN: u32 = ATTN_F_CAUSAL | ATTN_F_GATED | ATTN_F_OUT_HMX_TILES | ATTN_F_FAST_EXP;
+pub const ATTN_F_KNOWN: u32 =
+    ATTN_F_CAUSAL | ATTN_F_GATED | ATTN_F_KV_Q8 | ATTN_F_OUT_HMX_TILES | ATTN_F_FAST_EXP;
 pub const ATTN_GATE_NONE: u32 = 0xffff_ffff;
 pub const ATTN_HEAD_DIM_SUPPORTED: u32 = 128;
+pub const ATTN_HEAD_DIM_256: u32 = 256;
+pub const ATTN_Q8_BLK_BYTES: u32 = 34;
+
+/// True when `head_dim` is supported by Wave 10B `OXN_OP_ATTN` (`128` or `256`).
+#[inline]
+pub const fn attn_head_dim_supported(head_dim: u32) -> bool {
+    head_dim == ATTN_HEAD_DIM_SUPPORTED || head_dim == ATTN_HEAD_DIM_256
+}
+
+/// Bytes per `Q8_0` K/V row for `head_dim` (`136` for `D = 128`, `272` for `D = 256`).
+#[inline]
+pub const fn attn_kv_q8_row_bytes(head_dim: u32) -> u32 {
+    (head_dim / 32) * ATTN_Q8_BLK_BYTES
+}
+
+/// 128-byte-aligned head stride in bytes for `ATTN_F_KV_Q8` given `nkv_stride_tok` rows per KV head.
+#[inline]
+pub const fn attn_kv_q8_head_stride_bytes(nkv_stride_tok: u32, head_dim: u32) -> u32 {
+    (nkv_stride_tok * attn_kv_q8_row_bytes(head_dim) + 127) & !127
+}
 
 /// Strongly-typed bitflags for [`AttnParams::flags`].
 #[repr(transparent)]
@@ -172,18 +200,23 @@ impl std::ops::BitAnd for AttnFlags {
 
 /// Parameters for `OXN_OP_ATTN = 19` (Hexagon v73 HMX FlashAttention-2).
 ///
-/// ## Tensor Layouts (all IEEE binary16 FP16, all DDR byte offsets 128-byte aligned)
-/// Let `gqa = hq / hkv` and `d = head_dim` (currently `128`):
+/// ## Tensor Layouts (all DDR byte offsets 128-byte aligned)
+/// Let `gqa = hq / hkv` and `d = head_dim` (`128` for Wave 10A/10B, `256` with [`CAP_ATTN_V2`]):
 /// - **Q** (`q_slot`, `q_off`): `[hkv, nq, gqa, d]` row-major FP16.
 ///   Element `(hkv_i, t, g, dim)` (query head `h = hkv_i * gqa + g`, token `t`) is at
 ///   FP16 index `((hkv_i * nq + t) * gqa + g) * d + dim`.
 /// - **Gate** (`q_slot`, `gate_off`, when [`AttnFlags::GATED`] is set; else [`ATTN_GATE_NONE`]):
 ///   Same `[hkv, nq, gqa, d]` row-major FP16 layout as Q. Fused epilogue computes
-///   `O *= sigmoid(gate)` in FP32 before FP16 conversion.
-/// - **K, V** (`kv_slot`, `k_off` / `v_off`): `[hkv, kv_stride_tok, d]` row-major FP16, where
-///   consecutive KV heads are `kv_head_stride_elems` FP16 elements apart
-///   (`>= nkv * d`, multiple of 64 so every KV head is 128-byte aligned).
-///   Element `(hkv_i, j, dim)` is at FP16 index `hkv_i * kv_head_stride_elems + j * d + dim`.
+///   `O *= sigmoid(gate)` before storing FP16 output.
+/// - **K, V** (`kv_slot`, `k_off` / `v_off`):
+///   - When [`AttnFlags::KV_Q8`] is **not** set: `[hkv, kv_stride_tok, d]` row-major FP16, where
+///     consecutive KV heads are `kv_head_stride_elems` FP16 elements apart
+///     (`>= nkv * d`, multiple of 64 so every KV head is 128-byte aligned).
+///     Element `(hkv_i, j, dim)` is at FP16 index `hkv_i * kv_head_stride_elems + j * d + dim`.
+///   - When [`AttnFlags::KV_Q8`] **is** set (requires [`CAP_ATTN_V2`]): `[hkv, nkv]` rows of ggml
+///     `block_q8_0` (`34 B` per 32 elements: `136 B/row` for `d = 128`, `272 B/row` for `d = 256`).
+///     `kv_head_stride_elems` carries the KV-head stride in **bytes**
+///     (`>= nkv * attn_kv_q8_row_bytes(d)`, multiple of 128).
 /// - **O** (`o_slot`, `o_off`):
 ///   - When [`AttnFlags::OUT_HMX_TILES`] is **not** set: row-major FP16 `[nq, hq, d]`
 ///     (`((t * hq + h) * d + dim)`).
@@ -349,7 +382,9 @@ pub const W8A8_F_YCOL: u32 = 0x01;
 pub const W8A8_F_FWHT64: u32 = 0x02;
 pub const W8A8_F_2PASS: u32 = 0x04;
 pub const W8A8_F_X_TILES: u32 = 0x08;
-pub const W8A8_F_KNOWN: u32 = 0x0f;
+/// Wave 11B: fused gate+up HVX Q15 SwiGLU epilogue (interleaved `[g_j, u_j]` -> half-width `Y[T, O/2]`).
+pub const W8A8_F_SWIGLU: u32 = 0x10;
+pub const W8A8_F_KNOWN: u32 = 0x1f;
 pub const W8A8_WT_TILE_BYTES: usize = 1024;
 pub const W8A8_META_BYTES: usize = 256;
 pub const W8A8_MAX_K_BLK: u32 = 2048;
@@ -376,6 +411,27 @@ pub const fn w8a8_auto_shift(k_blk: u32) -> u32 {
     } else {
         5
     }
+}
+
+/// Minimum VTCM bytes required by `OXN_OP_GEMM_W8A8` (`oxn_w8a8_vtcm_min` in `oxn_w8a8.h`).
+#[inline]
+pub const fn w8a8_vtcm_min(k: u32, k_blk: u32, flags: u32) -> usize {
+    const fn au2048(v: usize) -> usize {
+        (v + 2047) & !2047
+    }
+    let nkt = (k / 32) as usize;
+    let nkb = (k / k_blk) as usize;
+    let rec = w8a8_kblk_col_bytes(k_blk);
+    let n_passes = if (flags & W8A8_F_2PASS) != 0 { 2 } else { 3 };
+    let c_min = if (flags & W8A8_F_SWIGLU) != 0 { 2 } else { 1 };
+    let fixed = 2048 + au2048(nkt * 2048) + au2048(nkb * 64 * 4);
+    let ov_prep = 2 * au2048(64 * k_blk as usize * 2) + au2048(64 * k_blk as usize * 4);
+    let ov_gemm = 2 * au2048(c_min * rec)
+        + 2 * au2048(c_min * 128)
+        + 2 * au2048(n_passes * c_min * 2048)
+        + au2048(c_min * 64 * 32 * 4)
+        + 2 * au2048(2 * 2048);
+    fixed + if ov_prep > ov_gemm { ov_prep } else { ov_gemm }
 }
 
 /// Maximum mapped buffer slots per FastRPC session (`OXN_MAX_SLOTS`).
@@ -454,6 +510,56 @@ pub const fn moe_matrix_bytes(kind: u32, o: u32, k: u32) -> usize {
     (o / 32) as usize * moe_strip32_bytes(kind, k) as usize
 }
 
+/// Exact VTCM bytes needed by `oxn_moe_ffn_run` (`oxn_moe_ffn_vtcm_need_ex` in `oxn_moe_check.h`).
+/// Reflects Wave 11A `ubuf`/`obuf[0..1]` overlay and optional `abuf[2]` in `MOE_F_GATHER_ROWS` mode.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn moe_ffn_vtcm_need_ex(
+    k: u32,
+    ff: u32,
+    gate_kind: u32,
+    down_kind: u32,
+    r_cap: u32,
+    c_gu: u32,
+    c_dn: u32,
+    flags: u32,
+    dbl_abuf: bool,
+) -> u64 {
+    const fn au2048(v: u64) -> u64 {
+        (v + 2047) & !2047
+    }
+    let nkt_k = (k / 32) as u64;
+    let nkt_ff = (ff / 32) as u64;
+    let gu_strip = moe_strip32_bytes(gate_kind, k) as u64;
+    let dn_strip = moe_strip32_bytes(down_kind, ff) as u64;
+    let r = r_cap as u64;
+    let cg = c_gu as u64;
+    let cd = c_dn as u64;
+    let a_blk_sz = au2048(r * nkt_k * 2048);
+    let gu_act_sz = au2048(r * nkt_ff * 2048);
+    let s_gu = cg * gu_strip;
+    let s_dn = cd * dn_strip;
+    let s_blk_sz = au2048((if s_gu > s_dn { s_gu } else { s_dn }) + 128);
+    let w_gu = cg * nkt_k * 2048;
+    let w_dn = cd * nkt_ff * 2048;
+    let w_blk_sz = au2048(if w_gu > w_dn { w_gu } else { w_dn });
+    let c_max = if cd > cg { cd } else { cg };
+    let o_blk_sz = au2048(r * c_max * 2048);
+    let uo_blk_sz = if 2 * o_blk_sz > gu_act_sz {
+        2 * o_blk_sz
+    } else {
+        gu_act_sz
+    };
+    let act_bytes = if (flags & MOE_F_GATHER_ROWS) != 0 {
+        (if dbl_abuf { 3 } else { 2 }) * a_blk_sz
+    } else if dbl_abuf {
+        2 * a_blk_sz
+    } else {
+        a_blk_sz
+    };
+    8192 + act_bytes + gu_act_sz + uo_blk_sz + 2 * s_blk_sz + 2 * w_blk_sz
+}
+
 /// Exact VTCM bytes needed by `oxn_moe_ffn_run` (`oxn_moe_ffn_vtcm_need` in `oxn_moe_check.h`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -467,38 +573,17 @@ pub const fn moe_ffn_vtcm_need(
     flags: u32,
     dbl_abuf: bool,
 ) -> u64 {
-    const fn au2048(v: u64) -> u64 {
-        (v + 2047) & !2047
-    }
-    let nkt_k = (k / 32) as u64;
-    let nkt_ff = (ff / 32) as u64;
-    let c_dn: u64 = if k >= 512 && ff <= 512 && nkt_k >= 16 {
+    let nkt_k = k / 32;
+    let c_dn: u32 = if k >= 512 && ff <= 512 && nkt_k >= 16 {
         16
     } else if nkt_k < 4 {
         nkt_k
     } else {
         4
     };
-    let gu_strip = moe_strip32_bytes(gate_kind, k) as u64;
-    let dn_strip = moe_strip32_bytes(down_kind, ff) as u64;
-    let r = r_cap as u64;
-    let cg = c_gu as u64;
-    let a_blk_sz = au2048(r * nkt_k * 2048);
-    let gu_act_sz = au2048(r * nkt_ff * 2048);
-    let s_gu = cg * gu_strip;
-    let s_dn = c_dn * dn_strip;
-    let s_blk_sz = au2048((if s_gu > s_dn { s_gu } else { s_dn }) + 128);
-    let w_gu = cg * nkt_k * 2048;
-    let w_dn = c_dn * nkt_ff * 2048;
-    let w_blk_sz = au2048(if w_gu > w_dn { w_gu } else { w_dn });
-    let c_max = if c_dn > cg { c_dn } else { cg };
-    let o_blk_sz = au2048(r * c_max * 2048);
-    let act_bytes = if (flags & MOE_F_GATHER_ROWS) != 0 || dbl_abuf {
-        2 * a_blk_sz
-    } else {
-        a_blk_sz
-    };
-    8192 + act_bytes + 2 * gu_act_sz + 2 * s_blk_sz + 2 * w_blk_sz + 2 * o_blk_sz
+    moe_ffn_vtcm_need_ex(
+        k, ff, gate_kind, down_kind, r_cap, c_gu, c_dn, flags, dbl_abuf,
+    )
 }
 
 /// Minimum VTCM bytes (`R_cap = 1`, `C_gu = min(FF/32, 4)`) required by `oxn_moe_ffn_check`.
@@ -848,6 +933,16 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_ATTN` (`OXN_OP_ATTN = 19`, bit 12).
     fn supports_attn(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_ATTN_V2` (Wave 10B:
+    /// `ATTN_F_KV_Q8` + `head_dim = 256` + `Bk = 256`, bit 13).
+    fn supports_attn_v2(&mut self) -> bool {
+        false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_W8A8_SWIGLU` (Wave 11B:
+    /// `OXN_W8A8_F_SWIGLU` fused gate+up HVX Q15 SwiGLU epilogue, bit 14).
+    fn supports_w8a8_swiglu(&mut self) -> bool {
         false
     }
     /// Switch VTCM+HMX resource mode on `session` (`hold == true` => `OXN_RES_HOLD`,
