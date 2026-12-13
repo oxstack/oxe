@@ -738,6 +738,15 @@ async fn try_handle_json_schema_request<E: Engine>(
         gp.n_predict = st.default_max_tokens;
     }
     gp.json_schema = Some(schema);
+    if gp.thinking_budget.is_some() {
+        return Some(Reply::Json(
+            400,
+            crate::api::error_json(
+                400,
+                "thinking_budget is not supported with json_schema response_format",
+            ),
+        ));
+    }
     if let Some(ff) = b.get("json_ff").and_then(serde_json::Value::as_bool) {
         gp.json_ff = ff;
     }

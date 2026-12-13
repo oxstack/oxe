@@ -44,6 +44,9 @@ const MAX_OBJECT_KEYS: usize = 1024;
 const MAX_REQUIRED_KEY_BYTES: usize = 65_536;
 /// Hard cap on total owned string/byte storage across an entire compiled schema IR.
 const MAX_SCHEMA_OWNED_BYTES: usize = 256 * 1024;
+/// Hard cap on aggregate branch-state byte steps spent validating enum candidates against sibling
+/// schemas during HTTP compilation (prevents multi-branch `anyOf` × `enum` CPU DoS).
+const MAX_SIBLING_VALIDATE_WORK: usize = 65_536;
 /// Hard cap on total runtime automaton states / union branch instances expanded from a schema.
 const MAX_RUNTIME_AUTOMATON_STATES: usize = 4096;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
@@ -312,6 +315,26 @@ impl JsonSchema {
             })
     }
 
+    /// Validate `text` against this schema while charging every automaton byte step (weighted by
+    /// active union branch count) against `work_budget`. Returns `Ok(true)` if valid, `Ok(false)`
+    /// if rejected by the schema, or `Err(msg)` if `work_budget` is exhausted.
+    fn validate_json_bounded(&self, text: &str, work_budget: &mut usize) -> Result<bool, String> {
+        let mut auto = self.start_automaton();
+        for &b in text.as_bytes() {
+            let cost = auto.runtime_state_count().max(1);
+            if cost > *work_budget {
+                return Err(format!(
+                    "JSON schema sibling validation work budget exceeded ({MAX_SIBLING_VALIDATE_WORK} branch-steps)"
+                ));
+            }
+            *work_budget -= cost;
+            if !auto.step_byte(b) {
+                return Ok(false);
+            }
+        }
+        Ok(auto.is_complete())
+    }
+
     /// Validate that `text` is 100% valid JSON accepted by this schema (including no duplicate
     /// keys, finite numbers, strict escapes, and complete document termination).
     pub fn validate_json(&self, text: &str) -> Result<Json, String> {
@@ -516,6 +539,7 @@ fn filter_enum_candidates_with_siblings(
     let mut candidates = Vec::with_capacity(raw_items.len());
     let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(raw_items.len());
     let mut total_bytes: usize = 0;
+    let mut sib_work_budget = MAX_SIBLING_VALIDATE_WORK;
     for &item in raw_items {
         ctx.steps += 1;
         if ctx.steps > MAX_COMPILE_STEPS {
@@ -538,7 +562,7 @@ fn filter_enum_candidates_with_siblings(
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            if sib.validate_json(text).is_err() {
+            if !sib.validate_json_bounded(text, &mut sib_work_budget)? {
                 continue;
             }
         }

@@ -1198,17 +1198,36 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         }
 
         // 2. Admit newly arrived non-ephemeral pending requests up to `max_seqs` (dynamic join!),
-        //    gating each extra slot against physical/cgroup KV memory headroom so concurrent
-        //    long-context requests never OOM-kill the server under `MemorySwapMax=0`.
+        //    gating each extra slot against physical/cgroup KV memory headroom minus aggregate
+        //    remaining KV commitments of all already-active demand-paged slots so concurrent
+        //    short-prompt/no-limit requests can never OOM-kill the server under `MemorySwapMax=0`.
         while active.len() < max_seqs && st.batch.has_pending() {
             let Some(next_target_toks) = st.batch.peek_pending_non_ephemeral_budget_tokens(n_ctx)
             else {
                 break;
             };
-            let needed_kv_bytes =
-                downcast_oxe_mut(&mut w.engine).estimate_batch_slot_bytes(next_target_toks);
+            let (needed_kv_bytes, already_reserved_kv_bytes) = {
+                let oxe = downcast_oxe_mut(&mut w.engine);
+                let needed = oxe.estimate_batch_slot_bytes(next_target_toks);
+                let reserved: usize = active
+                    .iter()
+                    .map(|s| {
+                        let pred_rem = if s.gp.n_predict >= 0 {
+                            (s.gp.n_predict as usize).saturating_sub(s.n_decoded)
+                        } else {
+                            n_ctx.saturating_sub(s.kv_pos(oxe))
+                        };
+                        let cur_pos = s.kv_pos(oxe).max(1);
+                        let target_pos = cur_pos.saturating_add(pred_rem).min(n_ctx);
+                        oxe.estimate_batch_slot_bytes(target_pos)
+                            .saturating_sub(oxe.estimate_batch_slot_bytes(cur_pos))
+                    })
+                    .fold(0usize, usize::saturating_add);
+                (needed, reserved)
+            };
             if let Some(avail) = available_memory_bytes() {
-                if avail.saturating_sub(EXTRA_SLOT_MEM_RESERVE_BYTES) < needed_kv_bytes {
+                let total_commitment = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
+                if avail.saturating_sub(EXTRA_SLOT_MEM_RESERVE_BYTES) < total_commitment {
                     break;
                 }
             }
