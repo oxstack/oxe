@@ -1,0 +1,146 @@
+Subject: [PATCH] [Clang][Hexagon] Expose the HMX assembler feature on v68 and later
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+Base-commit: 8edf2ad47a4a5ff6187ef1b8876851ad2b8136a6
+Prerequisite: llvm/ subtree changes from 34f2fb6b56d03b62885900c86f5c83e4c9d63641
+
+The upstream change introduced the MC implementation and driver options
+together. This independent Clang backport targets the MC-only split.
+Use the Hexagon feature group for last-option-wins handling, forward
+the effective enable to external llvm-mc, and expose HMX independently
+of HVX. Reject enabling HMX below the first supported instruction set.
+Do not apply on top of the full upstream change.
+
+diff --git a/clang/include/clang/Options/Options.td b/clang/include/clang/Options/Options.td
+index 5bafc0c8..7db6a06d 100644
+--- a/clang/include/clang/Options/Options.td
++++ b/clang/include/clang/Options/Options.td
+@@ -7373,6 +7373,10 @@ def mno_nvs : Flag<["-"], "mno-nvs">, Group<m_hexagon_Features_Group>,
+   HelpText<"Disable generation of new-value stores">;
+ def mcabac: Flag<["-"], "mcabac">, Group<m_hexagon_Features_Group>,
+   HelpText<"Enable CABAC instructions">;
++def mhexagon_hmx : Flag<["-"], "mhmx">, Group<m_hexagon_Features_Group>,
++  HelpText<"Enable Hexagon Matrix Extensions (HMX)">;
++def mno_hexagon_hmx : Flag<["-"], "mno-hmx">, Group<m_hexagon_Features_Group>,
++  HelpText<"Disable Hexagon Matrix Extensions (HMX)">;
+ def mhexagon_hlx : Flag<["-"], "mhlx">, Group<m_hexagon_Features_Group>,
+   Visibility<[ClangOption, CC1Option]>,
+   HelpText<"Enable Hexagon eLementwise eXtensions">;
+diff --git a/clang/lib/Basic/Targets/Hexagon.cpp b/clang/lib/Basic/Targets/Hexagon.cpp
+index 3355c96f..2aca0ea2 100644
+--- a/clang/lib/Basic/Targets/Hexagon.cpp
++++ b/clang/lib/Basic/Targets/Hexagon.cpp
+@@ -60,6 +60,11 @@ void HexagonTargetInfo::getTargetDefines(const LangOptions &Opts,
+   if (HasHVXIeeeFp)
+     Builder.defineMacro("__HVX_IEEE_FP__");
+
++  if (hasFeature("hmx")) {
++    Builder.defineMacro("__HMX__");
++    Builder.defineMacro("__HMX_ARCH__", ArchVersion);
++  }
++
+   if (hasFeature("hlx")) {
+     Builder.defineMacro("__HLX__");
+     Builder.defineMacro("__HLX_ARCH__", "85");
+@@ -119,6 +124,8 @@ bool HexagonTargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
+       HasHVXIeeeFp = true;
+     else if (F == "+audio")
+       HasAudio = true;
++    else if (F == "+hmx" || F == "-hmx")
++      HasHMX = F == "+hmx";
+     else if (F == "+hlx")
+       HasHLX = true;
+     else if (F == "-hlx")
+@@ -218,6 +225,7 @@ bool HexagonTargetInfo::hasFeature(StringRef Feature) const {
+       .Case("hvx-ieee-fp", HasHVXIeeeFp)
+       .Case("long-calls", UseLongCalls)
+       .Case("audio", HasAudio)
++      .Case("hmx", HasHMX)
+       .Case("hlx", HasHLX)
+       .Default(false);
+ }
+diff --git a/clang/lib/Basic/Targets/Hexagon.h b/clang/lib/Basic/Targets/Hexagon.h
+index facbddb8..63518f24 100644
+--- a/clang/lib/Basic/Targets/Hexagon.h
++++ b/clang/lib/Basic/Targets/Hexagon.h
+@@ -34,6 +34,7 @@ class LLVM_LIBRARY_VISIBILITY HexagonTargetInfo : public TargetInfo {
+   bool HasHVX128B = false;
+   bool HasHVXIeeeFp = false;
+   bool HasAudio = false;
++  bool HasHMX = false;
+   bool HasHLX = false;
+   bool UseLongCalls = false;
+
+diff --git a/clang/lib/Driver/ToolChains/Hexagon.cpp b/clang/lib/Driver/ToolChains/Hexagon.cpp
+index 8d25cb6e..dcc2f3d5 100644
+--- a/clang/lib/Driver/ToolChains/Hexagon.cpp
++++ b/clang/lib/Driver/ToolChains/Hexagon.cpp
+@@ -188,6 +188,14 @@ void hexagon::getHexagonTargetFeatures(const Driver &D,
+
+   handleHVXTargetFeatures(D, Args, Features, Cpu, HasHVX);
+
++  // The earliest HMX instructions require v68. HVX is independent.
++  if (Args.hasFlag(options::OPT_mhexagon_hmx, options::OPT_mno_hexagon_hmx,
++                   false)) {
++    unsigned CpuVer;
++    if (Cpu.substr(1).getAsInteger(10, CpuVer) || CpuVer < 68)
++      D.Diag(diag::err_drv_unsupported_opt_for_target) << "-mhmx" << Cpu;
++  }
++
+   // HLX is available on v85 and later.
+   if (Arg *A = Args.getLastArg(options::OPT_mhexagon_hlx,
+                                options::OPT_mno_hexagon_hlx)) {
+@@ -247,6 +255,10 @@ void hexagon::Assembler::ConstructJob(Compilation &C, const JobAction &JA,
+       CmdArgs.push_back("-mhvx-ieee-fp");
+   }
+
++  if (Args.hasFlag(options::OPT_mhexagon_hmx, options::OPT_mno_hexagon_hmx,
++                   false))
++    CmdArgs.push_back("-mhmx");
++
+   if (Args.hasFlag(options::OPT_mhexagon_hlx, options::OPT_mno_hexagon_hlx,
+                    false))
+     CmdArgs.push_back("-mhlx");
+diff --git a/clang/test/Driver/hexagon-hmx-v73.c b/clang/test/Driver/hexagon-hmx-v73.c
+new file mode 100644
+index 00000000..b1a2f186
+--- /dev/null
++++ b/clang/test/Driver/hexagon-hmx-v73.c
+@@ -0,0 +1,38 @@
++// REQUIRES: hexagon-registered-target
++// RUN: %clang -target hexagon -mv73 -mhvx -mhmx -### -c %s 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=ON
++// RUN: %clang -target hexagon -mv73 -mno-hmx -mhmx -### -c %s 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=ON
++// RUN: %clang -target hexagon -mv73 -mhmx -mno-hmx -### -c %s 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=OFF
++// RUN: %clang -target hexagon -mv73 -mhvx -mhmx -c %s -o %t.o
++// RUN: llvm-objdump -d --mattr=+hmx %t.o \
++// RUN:   | FileCheck %s --check-prefix=ASM
++// RUN: %clang -target hexagon -mv73 -mhmx -dM -E %s \
++// RUN:   | FileCheck %s --check-prefix=HMX --implicit-check-not=__HVX__
++// RUN: %clang -target hexagon -mv73 -mhvx -dM -E %s \
++// RUN:   | FileCheck %s --check-prefix=HVX --implicit-check-not=__HMX
++// RUN: %clang -target hexagon -mv73 -mhvx -mhmx -mno-hmx -dM -E %s \
++// RUN:   | FileCheck %s --check-prefix=HVX --implicit-check-not=__HMX
++// RUN: %clang -target hexagon -mv73 -mhmx -fno-integrated-as -### -c %s 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=EXT
++// RUN: not %clang -target hexagon -mv67 -mhmx -c %s -o %t.o 2>&1 \
++// RUN:   | FileCheck %s --check-prefix=ERR
++// RUN: %clang -target hexagon -mv67 -mhmx -mno-hmx -fsyntax-only %s
++
++// ON-NOT: "-target-feature" "-hmx"
++// ON: "-target-feature" "+hmx"
++// ON-NOT: "-target-feature" "-hmx"
++// OFF-NOT: "-target-feature" "+hmx"
++// OFF: "-target-feature" "-hmx"
++// OFF-NOT: "-target-feature" "+hmx"
++// HMX-DAG: #define __HMX__ 1
++// HMX-DAG: #define __HMX_ARCH__ 73
++// HVX: #define __HVX__ 1
++// EXT: llvm-mc{{.*}}"-mhmx"
++// ERR: error: unsupported option '-mhmx' for target 'v67'
++// ASM: mxclracc.hf
++
++void clear_acc(void) {
++  __asm__ volatile("mxclracc.hf");
++}
